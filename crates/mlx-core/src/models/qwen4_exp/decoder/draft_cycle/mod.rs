@@ -1121,16 +1121,32 @@ impl super::super::Inner {
     /// Live byte footprint of held draft rings and pending taps beyond the
     /// single DFlash2 lane reserved by [`Self::reserved_draft_lane_bytes`].
     pub(in super::super) fn extra_draft_state_bytes(&self) -> u64 {
+        self.extra_draft_state_bytes_excluding(&[])
+    }
+
+    /// Projected [`Self::extra_draft_state_bytes`] after evicting `excluded`
+    /// sequences, without mutating live draft lanes.
+    pub(in super::super) fn extra_draft_state_bytes_excluding(&self, excluded: &[SeqId]) -> u64 {
         let Some(slot) = self.draft.as_ref() else {
             return 0;
         };
-        if slot.lanes.len() <= 1 {
+        let remaining_count = slot
+            .lanes
+            .keys()
+            .filter(|seq| !excluded.contains(seq))
+            .count();
+        if remaining_count <= 1 {
             return 0;
         }
-        let reserved = self.reserved_draft_lane_seq();
+        let reserved = slot
+            .lanes
+            .keys()
+            .copied()
+            .filter(|seq| !excluded.contains(seq))
+            .min();
         slot.lanes
             .iter()
-            .filter(|&(&seq, _)| Some(seq) != reserved)
+            .filter(|&(&seq, _)| !excluded.contains(&seq) && Some(seq) != reserved)
             .fold(0u64, |acc, (&seq, lane)| {
                 acc.saturating_add(self.draft_lane_live_bytes(seq, lane))
             })

@@ -2764,6 +2764,7 @@ fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: boo
         row_access_seq: 0,
         row_last_used: Default::default(),
         evicted_barrier_seqs: Vec::new(),
+        in_chat_barrier: false,
         pending_turn_salt: std::cell::Cell::new(None),
         active_seq: None,
         mtp: Default::default(),

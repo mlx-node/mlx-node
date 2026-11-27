@@ -3156,9 +3156,47 @@ pub(crate) fn next_command_pages<P>(
         .sum()
 }
 
+struct PrefillBreakPlan {
+    breaks: Vec<u32>,
+    whole: bool,
+    exact: bool,
+}
+
+fn plan_prefill_breaks<B: HybridSchedulerBackend>(
+    inner: &B,
+    seq_id: SeqId,
+    cached_prefix: u32,
+    prompt_tokens: u32,
+    extra_breaks: Vec<u32>,
+) -> PrefillBreakPlan {
+    let whole = inner.scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix);
+    if let Some(ends) = inner.scheduler_prefill_ends(seq_id, prompt_tokens, cached_prefix)
+        && ends.last() == Some(&prompt_tokens)
+        && ends.first().is_some_and(|&end| end > cached_prefix)
+        && ends.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return PrefillBreakPlan {
+            breaks: ends,
+            whole,
+            exact: true,
+        };
+    }
+    let slice = if whole {
+        u32::MAX
+    } else {
+        inner.scheduler_prefill_slice_tokens()
+    };
+    PrefillBreakPlan {
+        breaks: prefill_slice_ends(cached_prefix, prompt_tokens, slice, extra_breaks),
+        whole,
+        exact: false,
+    }
+}
+
 /// The pinned prefill ends of one prompt and whether the family runs each
 /// slice as one step outside the budget: the family's own ends when it fixes
 /// them, else the slice grid (for a whole prompt the one end `prompt`).
+#[cfg(test)]
 pub(crate) fn prefill_breaks<B: HybridSchedulerBackend>(
     inner: &B,
     seq_id: SeqId,
@@ -3166,23 +3204,8 @@ pub(crate) fn prefill_breaks<B: HybridSchedulerBackend>(
     prompt_tokens: u32,
     extra_breaks: Vec<u32>,
 ) -> (Vec<u32>, bool) {
-    let whole = inner.scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix);
-    if let Some(ends) = inner.scheduler_prefill_ends(seq_id, prompt_tokens, cached_prefix)
-        && ends.last() == Some(&prompt_tokens)
-        && ends.first().is_some_and(|&end| end > cached_prefix)
-        && ends.windows(2).all(|pair| pair[0] < pair[1])
-    {
-        return (ends, whole);
-    }
-    let slice = if whole {
-        u32::MAX
-    } else {
-        inner.scheduler_prefill_slice_tokens()
-    };
-    (
-        prefill_slice_ends(cached_prefix, prompt_tokens, slice, extra_breaks),
-        whole,
-    )
+    let plan = plan_prefill_breaks(inner, seq_id, cached_prefix, prompt_tokens, extra_breaks);
+    (plan.breaks, plan.whole)
 }
 
 /// A final prefill slice's sampling distribution as the one row the dense
@@ -3215,13 +3238,16 @@ pub(crate) fn repin_whole_prefills<'a, B: HybridSchedulerBackend, P: 'a>(
             continue;
         }
         let extra_breaks = std::mem::take(&mut turn.pinned_prefill_breaks);
-        (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) = prefill_breaks(
+        let plan = plan_prefill_breaks(
             inner,
             turn.seq_id,
             turn.num_computed_tokens,
             turn.prompt_tokens,
             extra_breaks,
         );
+        turn.pinned_prefill_breaks = plan.breaks;
+        turn.whole_prompt_prefill = plan.whole;
+        turn.exact_prefill_breaks = plan.exact;
     }
 }
 
@@ -3334,6 +3360,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             | ChatCmd::StreamSessionContinueTool { config, .. } => Some(config),
             ChatCmd::ResetCaches { .. } | ChatCmd::ReleaseCacheOwner { .. } => None,
         }
+    }
+
+    fn chat_owner_id(command: &ChatCmd) -> Option<&str> {
+        Self::chat_config(command).map(|config| config.cache_owner_id.as_deref().unwrap_or(""))
     }
 
     fn chat_has_explicit_owner(command: &ChatCmd) -> bool {
@@ -3485,16 +3515,36 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         has_media || (is_continue && !owner_known)
     }
 
+    fn pending_control_uses_owner(&self, owner_id: &str) -> bool {
+        self.scheduler
+            .pending_exclusives()
+            .map(|queued| &queued.command)
+            .chain(self.scheduler.pending_barriers())
+            .any(|command| {
+                command
+                    .as_chat()
+                    .and_then(Self::chat_owner_id)
+                    .is_some_and(|control_owner| control_owner == owner_id)
+            })
+    }
+
+    /// Whether a global fence (`ResetCaches` or any non-chat barrier) is
+    /// already waiting in `self.scheduler`'s control queues. Owner-specific
+    /// exclusive chat turns (e.g. image barriers) are NOT global fences, so
+    /// unrelated idle `ReleaseCacheOwner` commands may still drain ahead of
+    /// them.
+    fn has_global_control_fence(&self) -> bool {
+        self.scheduler.pending_barriers().next().is_some()
+            || self.scheduler.pending_exclusives().any(|queued| {
+                matches!(
+                    queued.command.as_chat(),
+                    None | Some(ChatCmd::ResetCaches { .. })
+                )
+            })
+    }
+
     fn cache_owner_release_blocked(&self, owner_id: &str) -> bool {
-        let Some(&seq_id) = self.owner_sequences.get(owner_id) else {
-            return false;
-        };
-        self.scheduler.contains_seq(seq_id)
-            || self
-                .prepared_waiting
-                .iter()
-                .chain(&self.held)
-                .any(|prepared| prepared.owner_id == owner_id)
+        self.pending_control_uses_owner(owner_id) || self.owner_has_in_flight_turn(owner_id)
     }
 
     fn release_cache_owner_with<F>(&mut self, owner_id: &str, release: F) -> Result<()>
@@ -6283,13 +6333,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     }
                     extra_breaks.sort_unstable();
                     extra_breaks.dedup();
-                    (leader.pinned_prefill_breaks, leader.whole_prompt_prefill) = prefill_breaks(
+                    let plan = plan_prefill_breaks(
                         inner,
                         leader.seq_id,
                         leader.num_computed_tokens,
                         target,
                         extra_breaks,
                     );
+                    leader.pinned_prefill_breaks = plan.breaks;
+                    leader.whole_prompt_prefill = plan.whole;
+                    leader.exact_prefill_breaks = plan.exact;
                 }
             }
         }
@@ -6855,8 +6908,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.inner
                 .extra_prefill_breaks_for(seq_id, prompt_len, cached_prefix);
         extra_breaks.extend(pinned_breaks);
-        let (breaks, whole_prompt_prefill) =
-            prefill_breaks(&self.inner, seq_id, cached_prefix, prompt_len, extra_breaks);
+        let break_plan =
+            plan_prefill_breaks(&self.inner, seq_id, cached_prefix, prompt_len, extra_breaks);
         let turn_cancelled = Arc::clone(&cancelled);
         let draft_allowance = if payload.scheduled_speculation.is_some() {
             payload.params.mtp_depth as u32
@@ -6868,7 +6921,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             seq_id,
             admitted.tokens,
             payload.prefix.effective_cached_prefix_len() as u32,
-            breaks,
+            break_plan.breaks,
             Some(cancelled),
             payload,
         ) {
@@ -6895,7 +6948,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         .with_recurrent_state_reservation(reservation_state_bytes)
         .with_scheduled_state_reservation(scheduled_state_bytes);
         turn.decode_draft_allowance = draft_allowance;
-        turn.whole_prompt_prefill = whole_prompt_prefill;
+        turn.whole_prompt_prefill = break_plan.whole;
+        turn.exact_prefill_breaks = break_plan.exact;
         repin_whole_prefills(&self.inner, self.scheduler.turns_mut());
         turn.submitted_order = order;
         turn.overtaken = overtaken;
@@ -7175,13 +7229,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         turn.payload
             .profiler
             .set_prompt_tokens(restored.profiler_prefill_tokens);
-        (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) = prefill_breaks(
+        let plan = plan_prefill_breaks(
             &self.inner,
             seq_id,
             turn.num_computed_tokens,
             turn.prompt_tokens,
             restored.extra_prefill_breaks,
         );
+        turn.pinned_prefill_breaks = plan.breaks;
+        turn.whole_prompt_prefill = plan.whole;
+        turn.exact_prefill_breaks = plan.exact;
         if let Err(error) =
             self.scheduler
                 .wake_from_ssd(seq_id, restored.bytes_restored, restored.wait)
@@ -7343,8 +7400,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.inner.scheduler_prefill_slice_tokens(),
         ) {
             Ok(replay) => {
-                (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) =
-                    prefill_breaks(&self.inner, turn.seq_id, 0, turn.prompt_tokens, Vec::new());
+                let plan = plan_prefill_breaks(
+                    &self.inner,
+                    turn.seq_id,
+                    0,
+                    turn.prompt_tokens,
+                    Vec::new(),
+                );
+                turn.pinned_prefill_breaks = plan.breaks;
+                turn.whole_prompt_prefill = plan.whole;
+                turn.exact_prefill_breaks = plan.exact;
                 replay
             }
             Err(error) => {
@@ -7677,13 +7742,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let extra_breaks =
             self.inner
                 .extra_prefill_breaks_for(turn.seq_id, target, turn.num_computed_tokens);
-        (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) = prefill_breaks(
+        let plan = plan_prefill_breaks(
             &self.inner,
             turn.seq_id,
             turn.num_computed_tokens,
             target,
             extra_breaks,
         );
+        turn.pinned_prefill_breaks = plan.breaks;
+        turn.whole_prompt_prefill = plan.whole;
+        turn.exact_prefill_breaks = plan.exact;
         let Some(replay) = turn.payload.preemption_replay.as_mut() else {
             self.fail_preempted(
                 turn,
@@ -8015,6 +8083,51 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         })
     }
 
+    /// Drain any unblocked `ChatCmd::ReleaseCacheOwner` commands from
+    /// `self.pending`, even while ordinary admission is paused behind a pending
+    /// owner-scoped exclusive chat command, deferred memory admission, lane
+    /// capacity, or prefix budget. Preserves per-owner FIFO order (never
+    /// overtaking an earlier queued command for the same owner) and stops at a
+    /// global reset or non-chat barrier — whether already promoted into
+    /// `self.scheduler`'s control queues or still queued in `self.pending`.
+    fn drain_ready_cache_owner_releases(&mut self) {
+        if self.has_global_control_fence() {
+            return;
+        }
+        let mut blocked_owners: HashSet<String> = HashSet::new();
+        let mut idx = 0usize;
+        while idx < self.pending.len() {
+            let Some(command) = self.pending.get(idx) else {
+                break;
+            };
+            match command.as_chat() {
+                Some(ChatCmd::ReleaseCacheOwner { owner_id, .. }) => {
+                    if blocked_owners.contains(owner_id)
+                        || self.cache_owner_release_blocked(owner_id)
+                    {
+                        blocked_owners.insert(owner_id.clone());
+                        idx += 1;
+                        continue;
+                    }
+                    let Some(Queued { command, .. }) = self.pending.remove(idx) else {
+                        break;
+                    };
+                    if let Ok(ChatCmd::ReleaseCacheOwner { owner_id, reply }) = command.into_chat()
+                    {
+                        let _ = reply.send(self.release_cache_owner_now(&owner_id));
+                    }
+                }
+                Some(ChatCmd::ResetCaches { .. }) | None => break,
+                Some(chat) => {
+                    if let Some(owner_id) = Self::chat_owner_id(chat) {
+                        blocked_owners.insert(owner_id.to_owned());
+                    }
+                    idx += 1;
+                }
+            }
+        }
+    }
+
     /// Admit ready commands from `self.pending` into scheduled lanes or
     /// exclusive/barrier control slots. Returns `true` when any command was
     /// blocked on lane capacity, same-owner ordering, or held starts.
@@ -8214,6 +8327,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 }
             }
         }
+        self.drain_ready_cache_owner_releases();
         lanes_or_held
     }
 
@@ -16583,6 +16697,7 @@ mod coalesce_tests {
         max_num_seqs: usize,
         block_size: u32,
         prefill_slice: u32,
+        explicit_prefill_ends: Option<Vec<u32>>,
         measured: bool,
         coalesce_min_tokens: Option<u32>,
         governor: &'static Governor,
@@ -16647,6 +16762,7 @@ mod coalesce_tests {
                 max_num_seqs,
                 block_size: 32,
                 prefill_slice: 4096,
+                explicit_prefill_ends: None,
                 measured,
                 coalesce_min_tokens,
                 governor,
@@ -16993,6 +17109,14 @@ mod coalesce_tests {
         }
         fn scheduler_prefill_slice_tokens(&self) -> u32 {
             self.prefill_slice
+        }
+        fn scheduler_prefill_ends(
+            &self,
+            _seq_id: SeqId,
+            _prompt_tokens: u32,
+            _cached_prefix: u32,
+        ) -> Option<Vec<u32>> {
+            self.explicit_prefill_ends.clone()
         }
         fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
             self.measured.then_some(MeasuredConfig {
@@ -18726,6 +18850,412 @@ mod coalesce_tests {
                     .any(|a| a.tokens.len() == 13_632 && a.kind == PublishedKind::OrdinaryHead),
                 "leader must still publish static structural OrdinaryHead at 13632"
             );
+        }
+    }
+
+    #[test]
+    fn plan_prefill_breaks_marks_exact_only_for_scheduler_prefill_ends() {
+        let (mut backend, _io) = CoalesceMockBackend::new(4, false, None);
+        backend.prefill_slice = 1024;
+        backend.rolling_interval = 0;
+
+        // Default fixed chunking (`scheduler_prefill_ends` -> `None`) must NOT
+        // mark `exact`, keeping `.min(budget)` slicing for non-pinned families.
+        let default_plan = plan_prefill_breaks(&backend, 1, 0, 2500, Vec::new());
+        assert_eq!(default_plan.breaks, vec![1024, 2048, 2500]);
+        assert!(!default_plan.whole);
+        assert!(!default_plan.exact);
+
+        // Explicit `scheduler_prefill_ends` -> `Some(ends)` marks `exact = true`
+        // both in `plan_prefill_breaks` and on admitted `TurnState`.
+        backend.explicit_prefill_ends = Some(vec![736, 1760, 2500]);
+        let exact_plan = plan_prefill_breaks(&backend, 1, 0, 2500, Vec::new());
+        assert_eq!(exact_plan.breaks, vec![736, 1760, 2500]);
+        assert!(!exact_plan.whole);
+        assert!(exact_plan.exact);
+
+        let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+        let (prepared, _cancel, _reply) =
+            make_prepared(&mut state, "exact-owner", shared_prompt(1000, 2500, 1));
+        let seq_id = prepared.seq_id;
+        assert!(!state.start_prepared(prepared));
+        let turn = state
+            .scheduler
+            .turns()
+            .find(|t| t.seq_id == seq_id)
+            .expect("admitted turn");
+        assert!(turn.exact_prefill_breaks);
+        assert_eq!(turn.pinned_prefill_breaks, vec![736, 1760, 2500]);
+    }
+
+    #[test]
+    fn release_cache_owner_drains_idle_owners_while_exclusive_barrier_is_pending() {
+        let make_msg = |text: &str, with_image: bool| ChatMessage {
+            role: "user".to_string(),
+            content: text.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: with_image.then(|| vec![napi::bindgen_prelude::Uint8Array::new(vec![1, 2, 3])]),
+            audio: None,
+        };
+        let make_owner_cfg = |owner: &str| ChatConfig {
+            cache_owner_id: Some(owner.to_string()),
+            reuse_cache: Some(true),
+            max_new_tokens: Some(4),
+            ..tiny_turn_config(None, 4)
+        };
+
+        // Part A: An active scheduled lane is running when an image barrier enters
+        // `exclusive_lane` (`has_pending_control() == true`). Idle owners must be
+        // released immediately — both on the pass that enqueues the barrier and on
+        // subsequent passes while waiting for the active lane to drain — while:
+        //   - the still-running owner,
+        //   - the pending barrier command's own owner,
+        //   - an owner queued behind an earlier pending turn for that same owner,
+        //   - an owner queued behind an earlier pending `ResetCaches`
+        // all remain safely blocked.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, _r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(13_656, 14_500, 1));
+            assert!(!state.start_prepared(p_active));
+
+            for (owner, seq_id) in [
+                ("owner-idle-same-pass", 900u32),
+                ("owner-idle-later", 901u32),
+                ("owner-barrier", 902u32),
+                ("owner-queued-turn", 903u32),
+                ("owner-behind-reset", 904u32),
+            ] {
+                state.owner_sequences.insert(owner.to_string(), seq_id);
+                state.owner_states.insert(owner.to_string(), vec![1, 2, 3]);
+                state.inner.seq_committed.insert(seq_id, 128);
+            }
+
+            // Pass 1: Image barrier for "owner-barrier" followed immediately by
+            // ReleaseCacheOwner("owner-idle-same-pass") in the same batch.
+            let (img_reply, _img_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::SessionStart {
+                messages: vec![make_msg("describe image", true)],
+                config: make_owner_cfg("owner-barrier"),
+                reply: img_reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }))
+            .unwrap();
+            let (rel_same_tx, mut rel_same_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-same-pass".to_string(),
+                reply: rel_same_tx,
+            }))
+            .unwrap();
+
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(
+                state.scheduler.has_pending_control(),
+                "image barrier must be waiting in exclusive_lane behind active lane"
+            );
+            assert!(
+                matches!(rel_same_rx.try_recv(), Ok(Ok(()))),
+                "idle owner queued behind a newly-enqueued exclusive barrier must release on the same pass"
+            );
+            assert!(!state.owner_sequences.contains_key("owner-idle-same-pass"));
+            assert!(!state.owner_states.contains_key("owner-idle-same-pass"));
+            assert!(!state.inner.seq_committed.contains_key(&900));
+            assert!(
+                state.cache_owner_release_blocked("owner-barrier"),
+                "pending exclusive barrier's own owner must be marked release-blocked"
+            );
+            assert!(
+                state.cache_owner_release_blocked("owner-active"),
+                "still-running lane owner must be marked release-blocked"
+            );
+
+            // Pass 2: While `has_pending_control()` is ALREADY true and `owner-active`
+            // is still running, queue releases for all blocked/unblocked cases.
+            let (rel_active_tx, mut rel_active_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-active".to_string(),
+                reply: rel_active_tx,
+            }))
+            .unwrap();
+            let (rel_barrier_tx, mut rel_barrier_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-barrier".to_string(),
+                reply: rel_barrier_tx,
+            }))
+            .unwrap();
+            let (cont_tx, _cont_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::SessionContinue {
+                messages: vec![make_msg("continue before release", false)],
+                config: make_owner_cfg("owner-queued-turn"),
+                reply: cont_tx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }))
+            .unwrap();
+            let (rel_queued_tx, mut rel_queued_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-queued-turn".to_string(),
+                reply: rel_queued_tx,
+            }))
+            .unwrap();
+            let (rel_idle_later_tx, mut rel_idle_later_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-later".to_string(),
+                reply: rel_idle_later_tx,
+            }))
+            .unwrap();
+            let (reset_tx, _reset_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ResetCaches {
+                reply: reset_tx,
+            }))
+            .unwrap();
+            let (rel_behind_reset_tx, mut rel_behind_reset_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-behind-reset".to_string(),
+                reply: rel_behind_reset_tx,
+            }))
+            .unwrap();
+
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(
+                state.scheduler.has_pending_control(),
+                "image barrier must still be waiting while active lane continues prefilling"
+            );
+            assert!(
+                matches!(rel_idle_later_rx.try_recv(), Ok(Ok(()))),
+                "idle owner must release immediately while exclusive barrier is pending"
+            );
+            assert!(!state.owner_sequences.contains_key("owner-idle-later"));
+            assert!(!state.owner_states.contains_key("owner-idle-later"));
+            assert!(!state.inner.seq_committed.contains_key(&901));
+
+            assert!(
+                rel_active_rx.try_recv().is_err(),
+                "still-running owner's release must stay blocked"
+            );
+            assert!(state.owner_sequences.contains_key("owner-active"));
+
+            assert!(
+                rel_barrier_rx.try_recv().is_err(),
+                "pending barrier's own owner release must stay blocked"
+            );
+            assert_eq!(state.owner_sequences.get("owner-barrier"), Some(&902));
+            assert!(state.owner_states.contains_key("owner-barrier"));
+            assert!(state.inner.seq_committed.contains_key(&902));
+
+            assert!(
+                rel_queued_rx.try_recv().is_err(),
+                "release behind an earlier queued turn for the same owner must stay blocked"
+            );
+            assert_eq!(state.owner_sequences.get("owner-queued-turn"), Some(&903));
+            assert!(state.owner_states.contains_key("owner-queued-turn"));
+            assert!(state.inner.seq_committed.contains_key(&903));
+
+            assert!(
+                rel_behind_reset_rx.try_recv().is_err(),
+                "release queued behind ResetCaches must not cross the reset barrier"
+            );
+            assert_eq!(state.owner_sequences.get("owner-behind-reset"), Some(&904));
+            assert!(state.owner_states.contains_key("owner-behind-reset"));
+            assert!(state.inner.seq_committed.contains_key(&904));
+        }
+
+        // Part B: A brand-new barrier owner (not yet present in `owner_sequences`)
+        // must ALSO block a later `ReleaseCacheOwner` so the release cannot resolve
+        // prematurely as a no-op before the barrier turn runs and populates the cache.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, _r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(13_656, 14_500, 1));
+            assert!(!state.start_prepared(p_active));
+
+            let (img_reply, _img_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::SessionStart {
+                messages: vec![make_msg("brand new barrier owner", true)],
+                config: make_owner_cfg("owner-brand-new"),
+                reply: img_reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }))
+            .unwrap();
+            let (rel_new_tx, mut rel_new_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-brand-new".to_string(),
+                reply: rel_new_tx,
+            }))
+            .unwrap();
+
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(state.scheduler.has_pending_control());
+            assert!(!state.owner_sequences.contains_key("owner-brand-new"));
+            assert!(
+                state.cache_owner_release_blocked("owner-brand-new"),
+                "brand-new owner pending in exclusive_lane must still block ReleaseCacheOwner"
+            );
+            assert!(
+                rel_new_rx.try_recv().is_err(),
+                "ReleaseCacheOwner for a brand-new barrier owner must wait until after the barrier runs"
+            );
+        }
+
+        // Part C1: Once `ResetCaches` has already been promoted into `exclusive_lane`,
+        // a later `ReleaseCacheOwner` for even an idle owner MUST stay fenced behind it
+        // rather than overtaking the global reset.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, mut r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(1000, 3000, 1));
+            assert!(!state.start_prepared(p_active));
+
+            state
+                .owner_sequences
+                .insert("owner-idle-after-promoted-reset".to_string(), 910);
+            state
+                .owner_states
+                .insert("owner-idle-after-promoted-reset".to_string(), vec![4, 5, 6]);
+            state.inner.seq_committed.insert(910, 64);
+
+            let (reset_tx, mut reset_rx) = tokio::sync::oneshot::channel();
+            state.scheduler.enqueue_exclusive(Queued {
+                command: ModelCommand::from_chat(ChatCmd::ResetCaches { reply: reset_tx }),
+                arrival: Arrival {
+                    at: Instant::now(),
+                    mark: state.timeline,
+                },
+            });
+            let (rel_tx, mut rel_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-after-promoted-reset".to_string(),
+                reply: rel_tx,
+            }))
+            .unwrap();
+
+            // Pass 1: active lane prefills 0..2048; promoted ResetCaches fences ReleaseCacheOwner.
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(state.has_global_control_fence());
+            assert!(reset_rx.try_recv().is_err());
+            assert!(
+                rel_rx.try_recv().is_err(),
+                "ReleaseCacheOwner must not overtake a promoted ResetCaches in exclusive_lane"
+            );
+            assert_eq!(
+                state.owner_sequences.get("owner-idle-after-promoted-reset"),
+                Some(&910)
+            );
+            assert!(
+                state
+                    .owner_states
+                    .contains_key("owner-idle-after-promoted-reset")
+            );
+            assert!(state.inner.seq_committed.contains_key(&910));
+
+            let mut reset_done = false;
+            let mut rel_done = false;
+            for _ in 0..8 {
+                if !state.has_turns() {
+                    break;
+                }
+                assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+                if !reset_done && matches!(reset_rx.try_recv(), Ok(Ok(()))) {
+                    reset_done = true;
+                }
+                if !rel_done && matches!(rel_rx.try_recv(), Ok(Ok(()))) {
+                    assert!(
+                        reset_done,
+                        "ReleaseCacheOwner resolved before promoted ResetCaches!"
+                    );
+                    rel_done = true;
+                }
+            }
+            assert!(!state.has_turns());
+            assert!(matches!(r_active.try_recv(), Ok(Ok(_))));
+            assert!(reset_done && rel_done);
+        }
+
+        // Part C2: A non-chat barrier (e.g. `ModelCommand::SchedulerStats`) promoted
+        // into `scheduler.barriers` via `admit_pending` also fences later idle
+        // `ReleaseCacheOwner` commands until the barrier executes.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, mut r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(1000, 3000, 1));
+            assert!(!state.start_prepared(p_active));
+
+            state
+                .owner_sequences
+                .insert("owner-idle-after-barrier".to_string(), 911);
+            state
+                .owner_states
+                .insert("owner-idle-after-barrier".to_string(), vec![7, 8, 9]);
+            state.inner.seq_committed.insert(911, 64);
+
+            let (stats_tx, mut stats_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::scheduler_stats(stats_tx)).unwrap();
+            let (rel_tx, mut rel_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-after-barrier".to_string(),
+                reply: rel_tx,
+            }))
+            .unwrap();
+
+            // Pass 1: SchedulerStats promotes to `scheduler.barriers` while active lane
+            // prefills 0..2048; idle ReleaseCacheOwner behind it stays fenced.
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(state.has_global_control_fence());
+            assert!(stats_rx.try_recv().is_err());
+            assert!(
+                rel_rx.try_recv().is_err(),
+                "ReleaseCacheOwner must not overtake a promoted non-chat barrier"
+            );
+            assert_eq!(
+                state.owner_sequences.get("owner-idle-after-barrier"),
+                Some(&911)
+            );
+            assert!(state.owner_states.contains_key("owner-idle-after-barrier"));
+            assert!(state.inner.seq_committed.contains_key(&911));
+
+            let mut stats_done = false;
+            let mut rel_done = false;
+            for _ in 0..8 {
+                if !state.has_turns() {
+                    break;
+                }
+                assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+                if !stats_done && matches!(stats_rx.try_recv(), Ok(Ok(_))) {
+                    stats_done = true;
+                }
+                if !rel_done && matches!(rel_rx.try_recv(), Ok(Ok(()))) {
+                    assert!(
+                        stats_done,
+                        "ReleaseCacheOwner resolved before promoted non-chat barrier!"
+                    );
+                    rel_done = true;
+                }
+            }
+            assert!(!state.has_turns());
+            assert!(matches!(r_active.try_recv(), Ok(Ok(_))));
+            assert!(stats_done && rel_done);
+            assert!(
+                !state
+                    .owner_sequences
+                    .contains_key("owner-idle-after-barrier")
+            );
+            assert!(!state.owner_states.contains_key("owner-idle-after-barrier"));
+            assert!(!state.inner.seq_committed.contains_key(&911));
         }
     }
 }

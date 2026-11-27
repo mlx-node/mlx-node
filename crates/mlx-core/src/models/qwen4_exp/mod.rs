@@ -138,6 +138,10 @@ struct Inner {
     /// reached `prime_prefix_state`/`prefill`; drained by `execute_chat_barrier`
     /// to drop their owner-table entries only when eviction actually happened.
     evicted_barrier_seqs: Vec<u32>,
+    /// True while inside `execute_chat_barrier`, so KV-pressure and
+    /// `state_room`-pressure idle-row reclamation runs only when
+    /// `evicted_barrier_seqs` will be drained back into `owners`.
+    in_chat_barrier: bool,
     /// Resolved `cache_salt` of the turn currently passing through
     /// `admit_paged_turn` -> `render_live_continuation`, so
     /// `session_media_matches_payloads` can force cold multimodal replay when
@@ -227,6 +231,7 @@ impl Inner {
                 let fingerprint = prefix_disk::fingerprint(
                     identity?,
                     auxiliary,
+                    self.vision.identity(),
                     &self.decoder.config,
                     adapter.layer_kv_pool(),
                     window,
@@ -504,10 +509,11 @@ impl ChatBackend for Inner {
         }
     }
     fn session_media_matches_payloads(&self, images: &[Vec<u8>], audio: &[Vec<u8>]) -> bool {
-        if !audio.is_empty()
-            || self.decoder.media_digests
-                != crate::engine::cache::compute_image_cache_keys(images).1
-        {
+        let digests = crate::engine::cache::compute_image_cache_keys(images).1;
+        let Some(words) = media::digest_words(&digests) else {
+            return false;
+        };
+        if !audio.is_empty() || self.decoder.media_digests != words {
             return false;
         }
         match (self.pending_turn_salt.get(), self.decoder.paged.as_ref()) {
@@ -1223,6 +1229,7 @@ impl Qwen4ExpModel {
                     row_access_seq: 0,
                     row_last_used: std::collections::HashMap::new(),
                     evicted_barrier_seqs: Vec::new(),
+                    in_chat_barrier: false,
                     pending_turn_salt: std::cell::Cell::new(None),
                     active_seq: None,
                     mtp: mtp::State::default(),

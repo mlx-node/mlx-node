@@ -80,14 +80,18 @@ pub(super) struct Cell {
     pub(super) grid: usize,
     pub(super) layers: Vec<LayerCell>,
     pub(super) draft: Option<DraftCell>,
+    pub(super) is_media: bool,
     pub(super) rope_delta: i64,
-    pub(super) media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+    pub(super) media_digests: Vec<super::media::MediaDigest>,
     pub(super) media_prompt_len: usize,
 }
 
 impl Cell {
     pub(super) fn is_media(&self) -> bool {
-        !self.media_digests.is_empty() || self.rope_delta != 0 || self.media_prompt_len > 0
+        self.is_media
+            || !self.media_digests.is_empty()
+            || self.rope_delta != 0
+            || self.media_prompt_len > 0
     }
 
     pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
@@ -240,16 +244,27 @@ fn pass_keys_inner(
 /// strictly disjoint.
 const IMAGE_TURN_EXTRA_KEY_DOMAIN_V1: u64 = u64::from_le_bytes(*b"Q4IMG001");
 
+/// Whether `extra_keys` came from [`image_block_keys`] (a media-bearing turn
+/// whose stored cell carries no inline MTP draft history).
+pub(super) fn is_media_extra_keys(extra_keys: &[Vec<u64>]) -> bool {
+    extra_keys
+        .first()
+        .is_some_and(|keys| keys.len() >= 3 && keys[0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1)
+}
+
 /// Per-block extra keys for an image-bearing prompt with pass ends `ends`
-/// under prefill window `grid`. Every block before the final pass carries both
-/// its pass key (binding `grid`, `[start, end)`, internal ends, tokens, and
-/// image digests in that pass) and its per-block 256-bit image digests from
-/// `build_paged_extra_keys`. Block 0 prepends `IMAGE_TURN_EXTRA_KEY_DOMAIN_V1`
-/// so image and text prefix chains are strictly disjoint.
+/// under prefill window `grid` and attached vision projector fingerprint
+/// `vision_fingerprint`. Every block before the final pass carries both its
+/// pass key (binding `grid`, `[start, end)`, internal ends, tokens, and image
+/// digests in that pass) and its per-block 256-bit image digests from
+/// `build_paged_extra_keys`. Block 0 prepends `[IMAGE_TURN_EXTRA_KEY_DOMAIN_V1,
+/// vision_fingerprint]` so image and text prefix chains are strictly disjoint
+/// and different projectors never share cached blocks or prefix states.
 pub(super) fn image_block_keys(
     tokens: &[u32],
     ends: &[usize],
     grid: usize,
+    vision_fingerprint: u64,
     image_token_positions: &[(u32, u64)],
 ) -> Vec<Vec<u64>> {
     let mut keys = pass_keys_inner(tokens, ends, grid, image_token_positions);
@@ -264,6 +279,7 @@ pub(super) fn image_block_keys(
     for (block, extra) in keys.iter_mut().zip(image_keys) {
         block.extend(extra);
     }
+    keys[0].insert(0, vision_fingerprint);
     keys[0].insert(0, IMAGE_TURN_EXTRA_KEY_DOMAIN_V1);
     keys
 }
@@ -668,9 +684,15 @@ impl States {
     }
 
     /// The state memory gives up first: a checkpoint (oldest publication),
-    /// else the least recently used ordinary state; only a RAM copy with no
+    /// else an ordinary state — preferring durable (SSD-backed) entries whose
+    /// RAM drop is lossless, then non-media entries, then non-durable media
+    /// entries, breaking ties by least recently used. Only a RAM copy with no
     /// disk write in flight, never one in use, nor one of `skip`.
-    fn victim(&self, skip: &[EntryId]) -> Option<EntryId> {
+    fn victim_with(
+        &self,
+        skip: &[EntryId],
+        is_durable: &impl Fn(&Entry<Cell>) -> bool,
+    ) -> Option<EntryId> {
         let free = || {
             self.store.entries().filter(|entry| {
                 entry.ram().is_some()
@@ -682,18 +704,30 @@ impl States {
         free()
             .filter(|entry| entry.checkpoint())
             .min_by_key(|entry| entry.publication())
-            .or_else(|| free().min_by_key(|entry| entry.last_used()))
+            .or_else(|| {
+                free().min_by_key(|entry| {
+                    let non_durable = !is_durable(entry);
+                    let protect_media = non_durable && entry.ram().is_some_and(Cell::is_media);
+                    (non_durable, protect_media, entry.last_used())
+                })
+            })
             .map(|entry| entry.id())
     }
 
     /// The states to drop so that `need` more bytes fit in `room`, and the
     /// bytes they hold; `None` when the states in use alone leave too
-    /// little. Drops nothing.
-    pub(super) fn room_for(&self, room: u64, need: u64) -> Option<(Vec<EntryId>, u64)> {
+    /// little. Drops nothing. Uses `is_durable` to decide which entries get
+    /// durable-first RAM eviction priority.
+    pub(super) fn room_for_with(
+        &self,
+        room: u64,
+        need: u64,
+        is_durable: &impl Fn(&Entry<Cell>) -> bool,
+    ) -> Option<(Vec<EntryId>, u64)> {
         let mut victims = Vec::new();
         let mut freed = 0u64;
         while self.bytes().saturating_sub(freed).saturating_add(need) > room {
-            let id = self.victim(&victims)?;
+            let id = self.victim_with(&victims, is_durable)?;
             let gives = self.store.get(id).map_or(0, |entry| {
                 let lineage = if durable(entry) {
                     lineage_bytes(entry.depth(), entry.chain().len())
@@ -708,17 +742,28 @@ impl States {
         Some((victims, freed))
     }
 
+    /// [`Self::room_for_with`] using [`durable`] as the durability check.
+    #[cfg(test)]
+    pub(super) fn room_for(&self, room: u64, need: u64) -> Option<(Vec<EntryId>, u64)> {
+        self.room_for_with(room, need, &durable)
+    }
+
     /// Memory gives up `id`'s RAM copy: a state whose whole chain is on disk
     /// stays there alone, any other goes.
     pub(super) fn release(&mut self, id: EntryId) {
         release(&mut self.store, &mut self.counters, id);
     }
 
-    /// Gives up RAM copies toward `shortfall` bytes; the bytes freed.
-    pub(super) fn reclaim(&mut self, shortfall: u64) -> u64 {
+    /// Gives up RAM copies toward `shortfall` bytes; the bytes freed. Uses
+    /// `is_durable` to decide which entries get durable-first eviction order.
+    pub(super) fn reclaim_with(
+        &mut self,
+        shortfall: u64,
+        is_durable: &impl Fn(&Entry<Cell>) -> bool,
+    ) -> u64 {
         let before = self.bytes();
         while before.saturating_sub(self.bytes()) < shortfall {
-            let Some(id) = self.victim(&[]) else {
+            let Some(id) = self.victim_with(&[], is_durable) else {
                 break;
             };
             self.release(id);
@@ -1086,7 +1131,9 @@ mod tests {
         assert_eq!(ends1, [96, 110]);
         assert_eq!(replay_row(&cuts1, &ends1, t1.len()), 96);
 
-        let img_keys1 = image_block_keys(&t1, &ends1, 1024, &img_a);
+        let fp_a = 0x1111_2222_3333_4444u64;
+        let fp_b = 0x5555_6666_7777_8888u64;
+        let img_keys1 = image_block_keys(&t1, &ends1, 1024, fp_a, &img_a);
         let text_keys1 = pass_keys(&t1, &ends1, 1024);
         assert_eq!(
             img_keys1.len(),
@@ -1096,26 +1143,35 @@ mod tests {
         assert_eq!(text_keys1.len(), 3);
         assert_eq!(text_keys1[0].len(), 1);
         assert!(
-            img_keys1[0].len() >= 2 && img_keys1[0][0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1,
-            "image block 0 must carry domain tag + pass_key and stay disjoint from text"
+            img_keys1[0].len() >= 3
+                && img_keys1[0][0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1
+                && img_keys1[0][1] == fp_a,
+            "image block 0 must carry domain tag + vision_fingerprint + pass_key and stay disjoint from text"
         );
+        assert!(is_media_extra_keys(&img_keys1));
+        assert!(!is_media_extra_keys(&text_keys1));
         assert_ne!(img_keys1[0], text_keys1[0]);
+
+        // Different vision projector fingerprint changes block 0 (and therefore
+        // every chained block hash in the prefix).
+        let img_keys_fp_b = image_block_keys(&t1, &ends1, 1024, fp_b, &img_a);
+        assert_ne!(img_keys1[0], img_keys_fp_b[0]);
 
         // Different image inside pass [0, 96) changes every block in that pass,
         // including pure-text block 0, preventing first-writer-wins KV reuse.
-        let img_keys_b = image_block_keys(&t1, &ends1, 1024, &img_b);
+        let img_keys_b = image_block_keys(&t1, &ends1, 1024, fp_a, &img_b);
         assert_ne!(img_keys1[0], img_keys_b[0]);
         assert_ne!(img_keys1[1], img_keys_b[1]);
         assert_ne!(img_keys1[2], img_keys_b[2]);
 
         // Different pass cuts over identical tokens and image change keys.
         let ends_cut = pass_ends(t1.len(), &[64, 96], grid(1024));
-        let img_keys_cut = image_block_keys(&t1, &ends_cut, 1024, &img_a);
+        let img_keys_cut = image_block_keys(&t1, &ends_cut, 1024, fp_a, &img_a);
         assert_ne!(img_keys1[0], img_keys_cut[0]);
         assert_ne!(img_keys1[2], img_keys_cut[2]);
 
         // Different prefill grid over identical pass ends changes keys.
-        let img_keys_grid = image_block_keys(&t1, &ends1, 512, &img_a);
+        let img_keys_grid = image_block_keys(&t1, &ends1, 512, fp_a, &img_a);
         assert_ne!(img_keys1[0], img_keys_grid[0]);
 
         // Turn 2 extends Turn 1: shared prefix passes [0, 96) produce identical
@@ -1131,7 +1187,7 @@ mod tests {
         let ends2 = pass_ends(t2.len(), &cuts2, grid(1024));
         assert_eq!(ends2, [96, 128, 150]);
         assert_eq!(replay_row(&cuts2, &ends2, t2.len()), 128);
-        let img_keys2 = image_block_keys(&t2, &ends2, 1024, &img_a);
+        let img_keys2 = image_block_keys(&t2, &ends2, 1024, fp_a, &img_a);
         assert_eq!(img_keys2.len(), 4);
         assert_eq!(img_keys2[..3], img_keys1[..3]);
 
@@ -1140,6 +1196,9 @@ mod tests {
         let raw_cuts = vec![66usize.next_multiple_of(BLOCK_ROWS)];
         let raw_ends = pass_ends(t1.len(), &raw_cuts, grid(1024));
         assert_eq!(replay_row(&raw_cuts, &raw_ends, t1.len()), 96);
-        assert_eq!(image_block_keys(&t1, &raw_ends, 1024, &img_a).len(), 3);
+        assert_eq!(
+            image_block_keys(&t1, &raw_ends, 1024, fp_a, &img_a).len(),
+            3
+        );
     }
 }

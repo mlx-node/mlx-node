@@ -39,6 +39,8 @@ pub(super) fn image_processor() -> QwenImageProcessor {
 
 pub struct Vision {
     config: Option<QwenVisionConfig>,
+    identity: Option<String>,
+    fingerprint: u64,
     encoder: Option<QwenVisionEncoder>,
     cache: HashMap<(ImageCacheDigest, [i32; 3]), MxArray>,
     cache_order: VecDeque<(ImageCacheDigest, [i32; 3])>,
@@ -65,10 +67,40 @@ pub struct Prepared {
     pub last_image_end: usize,
 }
 
+/// 256-bit canonical image payload digest words (little-endian), matching
+/// [`ImageCacheDigest`]'s exact 256-bit identity for serialization in
+/// `prefix_disk`.
+pub(super) type MediaDigest = [u64; 4];
+
+/// Extract the canonical 256-bit little-endian words for each
+/// [`ImageCacheDigest`] so Qwen4 prefix cells can persist and restore media
+/// identity through `prefix_disk`.
+pub(super) fn digest_words(digests: &[ImageCacheDigest]) -> Option<Vec<MediaDigest>> {
+    if digests.is_empty() {
+        return Some(Vec::new());
+    }
+    let tokens = vec![0u32; digests.len()];
+    let counts = vec![1usize; digests.len()];
+    let mapped =
+        crate::engine::cache::map_expanded_image_token_positions(&tokens, 0, &counts, digests)
+            .ok()?;
+    if mapped.len() != digests.len() * 4 {
+        return None;
+    }
+    Some(
+        mapped
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| [chunk[0].1, chunk[1].1, chunk[2].1, chunk[3].1])
+            .collect(),
+    )
+}
+
 impl Prepared {
     /// Exact causal `(rope_delta, digests, media_prompt_len)` at block row
     /// `row` (`row <= positions.len()`).
-    pub(super) fn media_metadata_at(&self, row: usize) -> (i64, Vec<ImageCacheDigest>, usize) {
+    pub(super) fn media_metadata_at(&self, row: usize) -> Option<(i64, Vec<MediaDigest>, usize)> {
         let mut completed_digests = Vec::with_capacity(self.digests.len());
         let mut media_prompt_len = 0usize;
         for (&(start, end), &digest) in self.image_runs.iter().zip(&self.digests) {
@@ -95,7 +127,11 @@ impl Prepared {
                 .unwrap_or(0);
             max_pos + 1 - row as i64
         };
-        (rope_delta, completed_digests, media_prompt_len)
+        Some((
+            rope_delta,
+            digest_words(&completed_digests)?,
+            media_prompt_len,
+        ))
     }
 }
 
@@ -160,6 +196,12 @@ pub(super) fn load_vision_tensor(store: &mut Store, name: &str) -> Result<MxArra
 impl Vision {
     pub fn available(&self) -> bool {
         self.config.is_some()
+    }
+    pub(super) fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
+    }
+    pub(super) fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
     pub(super) fn validate_metadata_entries(
         raw: &serde_json::Value,
@@ -309,6 +351,8 @@ impl Vision {
         if raw.get("vision_config").is_none() {
             return Ok(Self {
                 config: None,
+                identity: None,
+                fingerprint: 0,
                 encoder: None,
                 cache: HashMap::new(),
                 cache_order: VecDeque::new(),
@@ -323,8 +367,14 @@ impl Vision {
             .map(|(k, t)| (k.as_str(), t))
             .collect();
         let cfg = Self::validate_metadata_entries(raw, &tensors, target)?;
+        let (identity, fingerprint) = match store.vision_identity_parts(&raw["vision_config"]) {
+            Some((id, fp)) => (Some(id), fp),
+            None => (None, 0),
+        };
         Ok(Self {
             config: Some(cfg),
+            identity,
+            fingerprint,
             encoder: None,
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
@@ -555,11 +605,15 @@ impl Inner {
         // until `paged_prefill` knows the true post-`prime_prefix_state` base.
         let (grids_thw, counts) = processor.plan_grids_and_token_counts(&refs, 2)?;
         let tokens = inject_image_placeholders(args.tokens, &counts)?;
-        if tokens.len() > self.decoder.context_window {
-            return Err(Error::from_reason(
-                "Qwen4 expanded image prompt exceeds context budget",
-            ));
-        }
+        let effective_window = self.effective_context_limit().min(u32::MAX as usize) as u32;
+        let max_output =
+            crate::engine::scheduler::context_output_budget(tokens.len(), effective_window)?;
+        let mut expanded_params = args.params.clone();
+        expanded_params.max_new_tokens = expanded_params
+            .max_new_tokens
+            .min(i32::try_from(max_output).unwrap_or(i32::MAX));
+        let mut expanded_config = args.config.clone();
+        expanded_config.max_new_tokens = Some(expanded_params.max_new_tokens);
         let image_runs = find_image_runs(&tokens, &counts)?;
         let last_image_end = image_runs.last().map_or(0, |&(_, end)| end);
         let image_token_positions = crate::engine::cache::map_expanded_image_token_positions(
@@ -613,8 +667,8 @@ impl Inner {
             tokens: &tokens,
             tokenizer: args.tokenizer,
             eos_id: args.eos_id,
-            config: args.config,
-            params: args.params,
+            config: &expanded_config,
+            params: &expanded_params,
             thinking: args.thinking,
             plan: args.plan,
             sink: args.sink,

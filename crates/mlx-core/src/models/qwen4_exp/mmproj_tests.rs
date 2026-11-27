@@ -784,6 +784,7 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
         row_access_seq: 0,
         row_last_used: HashMap::new(),
         evicted_barrier_seqs: Vec::new(),
+        in_chat_barrier: false,
         pending_turn_salt: std::cell::Cell::new(None),
         active_seq: None,
         mtp: Default::default(),
@@ -910,6 +911,9 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
 
     // Remove mmproj file on disk AND drop vision encoder before Turn 2: if Turn 2
     // attempted to re-encode the image it would fail immediately.
+    // Truncate before unlinking so any cached file descriptor inside `Store`
+    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+    fs::write(&mmproj_path, b"").unwrap();
     fs::remove_file(&mmproj_path).unwrap();
     inner.vision =
         media::Vision::metadata(&serde_json::Value::Null, &inner.decoder.weights, &cfg).unwrap();
@@ -1383,6 +1387,7 @@ fn build_multimodal_inner(name: &str, direct: bool) -> (TestDir, PathBuf, config
         row_access_seq: 0,
         row_last_used: HashMap::new(),
         evicted_barrier_seqs: Vec::new(),
+        in_chat_barrier: false,
         pending_turn_salt: std::cell::Cell::new(None),
         active_seq: None,
         mtp: Default::default(),
@@ -1579,6 +1584,9 @@ fn image_prefix_cache_hits_across_fresh_owners_skips_vit_and_matches_cold_turn2(
     // Delete `mmproj` AND drop the loaded vision encoder + vision cache while
     // keeping `vision.available() == true`: if Turn 2 tried to reload `mmproj`
     // or run `QwenVisionEncoder::forward`, it would fail immediately.
+    // Truncate before unlinking so any cached file descriptor inside `Store`
+    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+    fs::write(&mmproj_path, b"").unwrap();
     fs::remove_file(&mmproj_path).unwrap();
     driver.state.inner.vision.drop_encoder_and_cache_for_test();
     assert!(driver.state.inner.vision.encoder().is_none());
@@ -1717,6 +1725,9 @@ fn image_decode_rows_do_not_publish_prefix_state_and_cold_turn2_enables_vit_skip
     // Delete `mmproj` and drop vision encoder/cache before Turn 3: Turn 3 hits
     // Turn 2's cold prefill replay point (>= 96 >= last_image_end) and skips
     // ViT completely with exact cold parity.
+    // Truncate before unlinking so any cached file descriptor inside `Store`
+    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+    fs::write(&mmproj_path, b"").unwrap();
     fs::remove_file(&mmproj_path).unwrap();
     driver.state.inner.vision.drop_encoder_and_cache_for_test();
     assert!(driver.state.inner.vision.encoder().is_none());
@@ -2197,17 +2208,56 @@ fn write_int8_multimodal_qwen4_gguf(dst: &Path) {
     fs::write(dst, build_minimal_gguf(&meta_refs, &tensor_refs)).unwrap();
 }
 
-fn build_int8_multimodal_inner(name: &str, grid: usize) -> (TestDir, PathBuf, Inner) {
-    let dir = TestDir::new(name);
-    let model_path = dir.0.join("model.gguf");
-    write_int8_multimodal_qwen4_gguf(&model_path);
-    let mmproj_path = dir.0.join("mmproj-BF16.gguf");
-    fs::write(
-        &mmproj_path,
-        build_qwen4_mmproj_gguf(32, Some(vec![false]), false, None, true, false),
-    )
-    .unwrap();
+/// Rebuild a GGUF projector with identical metadata, tensor shapes, and file
+/// size, perturbing BF16 `mm.2.weight` entries so two same-geometry projectors
+/// produce distinct visual embeddings and distinct vision identities.
+fn mmproj_with_perturbed_merger(base_bytes: &[u8]) -> Vec<u8> {
+    let parsed = crate::utils::gguf::parse_gguf_reader(std::io::Cursor::new(base_bytes)).unwrap();
+    let meta_refs: Vec<(&str, GgufMetaValue)> = parsed
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let mut perturbed = Vec::new();
+    let mut found = false;
+    for t in &parsed.tensors {
+        let s = (parsed.data_offset + t.offset) as usize;
+        let n = t.data_size().unwrap() as usize;
+        if t.name == "mm.2.weight" {
+            found = true;
+            assert_eq!(t.tensor_type, GgufTensorType::BF16);
+            perturbed = base_bytes[s..s + n]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|pair| {
+                    let bits = u16::from_le_bytes(*pair);
+                    let val = half::bf16::from_bits(bits).to_f32() + 0.25;
+                    half::bf16::from_f32(val).to_bits().to_le_bytes()
+                })
+                .collect();
+        }
+    }
+    assert!(found, "expected mm.2.weight in fixture mmproj");
+    let tensors: Vec<(&str, &[u64], GgufTensorType, &[u8])> = parsed
+        .tensors
+        .iter()
+        .map(|t| {
+            let s = (parsed.data_offset + t.offset) as usize;
+            let n = t.data_size().unwrap() as usize;
+            let data = if t.name == "mm.2.weight" {
+                perturbed.as_slice()
+            } else {
+                &base_bytes[s..s + n]
+            };
+            (t.name.as_str(), t.dims.as_slice(), t.tensor_type, data)
+        })
+        .collect();
+    build_minimal_gguf(&meta_refs, &tensors)
+}
 
+fn open_int8_multimodal_inner_at(dir: &Path, grid: usize) -> Inner {
+    let model_path = dir.join("model.gguf");
     let mut store = weights::Store::open_fixture(&model_path, None).unwrap();
     let mut cfg = gguf::config(&store).unwrap();
     cfg.kv_format = crate::transformer::KvFormat::Int8;
@@ -2219,9 +2269,9 @@ fn build_int8_multimodal_inner(name: &str, grid: usize) -> (TestDir, PathBuf, In
     decoder.paged = Some(paged::create_fixture(&cfg).unwrap());
     decoder.prefill_window_pin = Some(grid);
     decoder.refresh_prefill_window();
-    let tokenizer = multimodal_test_tokenizer(&dir.0);
+    let tokenizer = multimodal_test_tokenizer(dir);
     let open = vec![0u32, 4u32];
-    let inner = Inner {
+    Inner {
         decoder,
         tokenizer,
         defaults: Default::default(),
@@ -2230,6 +2280,7 @@ fn build_int8_multimodal_inner(name: &str, grid: usize) -> (TestDir, PathBuf, In
         row_access_seq: 0,
         row_last_used: HashMap::new(),
         evicted_barrier_seqs: Vec::new(),
+        in_chat_barrier: false,
         pending_turn_salt: std::cell::Cell::new(None),
         active_seq: None,
         mtp: Default::default(),
@@ -2247,7 +2298,20 @@ fn build_int8_multimodal_inner(name: &str, grid: usize) -> (TestDir, PathBuf, In
         disk: None,
         telemetry: Arc::new(prefix_disk::Telemetry::default()),
         draft: None,
-    };
+    }
+}
+
+fn build_int8_multimodal_inner(name: &str, grid: usize) -> (TestDir, PathBuf, Inner) {
+    let dir = TestDir::new(name);
+    let model_path = dir.0.join("model.gguf");
+    write_int8_multimodal_qwen4_gguf(&model_path);
+    let mmproj_path = dir.0.join("mmproj-BF16.gguf");
+    fs::write(
+        &mmproj_path,
+        build_qwen4_mmproj_gguf(32, Some(vec![false]), false, None, true, false),
+    )
+    .unwrap();
+    let inner = open_int8_multimodal_inner_at(&dir.0, grid);
     (dir, mmproj_path, inner)
 }
 
@@ -2405,6 +2469,9 @@ fn int8_kv_image_prefix_warm_vs_cold_logits_parity_and_pass_cut_isolation() {
         .release_request_for(1)
         .unwrap();
     warm.release_scheduled_recurrent_for(1);
+    // Truncate before unlinking so any cached file descriptor inside `Store`
+    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+    fs::write(&mmproj_path, b"").unwrap();
     fs::remove_file(&mmproj_path).unwrap();
     warm.vision.drop_encoder_and_cache_for_test();
 
@@ -2904,6 +2971,9 @@ fn deferred_vision_load_failure_at_full_capacity_preserves_lru_victim() {
     // PNG: fast validation, header-only grid planning, and M-RoPE setup in
     // `run_media` all succeed, then lazy `Vision::load` fails inside
     // `prime_prefix_state -> prepare_media_suffix_embeddings` BEFORE eviction.
+    // Truncate before unlinking so any cached file descriptor inside `Store`
+    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+    fs::write(&mmproj_path, b"").unwrap();
     fs::remove_file(&mmproj_path).unwrap();
     let red_png = encode_solid_png(64, 64, [220, 30, 30]);
 
@@ -3045,4 +3115,624 @@ fn exclusive_dflash2_image_turn_evicting_lru_victim_keeps_draft_taps_active() {
     );
     assert_eq!(spec_res.text, ar_res.text);
     assert_eq!(spec_res.raw_text, ar_res.raw_text);
+}
+
+/// Bug A regression: image prefix states persist to `prefix_disk` (`FORMAT = 4`)
+/// with their full `(rope_delta, media_digests, media_prompt_len)` metadata and
+/// KV chains, surviving both same-process RAM eviction and cross-process
+/// restart adoption. On restore, ViT is skipped completely (even with `mmproj`
+/// removed) and prefill + decode logits match a cold run bit-for-bit on an
+/// Int8 paged KV pool.
+#[test]
+fn image_prefix_state_persists_to_prefix_disk_and_restores_matching_cold_logits() {
+    use super::prefix_disk_tests::{Root, on_disk, settle};
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let make_turn1_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", "t13 t14 t15 t16 t17".into()),
+            text_message(
+                "user",
+                "followup t20 t21 t22 t23 t24 t25 t26 t27 t28 t29 t30 t31 t32".into(),
+            ),
+        ]
+    };
+
+    // Cold Turn 2 reference on Int8 KV pool.
+    let (_cold_dir, _, mut cold) = build_int8_multimodal_inner("int8-img-disk-cold", 64);
+    let (cold_cached2, cold_logits2) =
+        prefill_multimodal_logits(&mut cold, 1, make_turn2_msgs(), true);
+    assert_eq!(cold_cached2, 0);
+    let step_tok = cold_logits2
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    let cold_decode_logits = super::f32s(&cold.decoder.step(step_tok).unwrap());
+
+    // 1. Same-process RAM eviction -> SSD restore skips ViT and matches cold bit-for-bit.
+    {
+        let root = Root::new();
+        let (_warm_dir, mmproj_path, warm_raw) =
+            build_int8_multimodal_inner("int8-img-disk-evict", 64);
+        let mut warm = on_disk(warm_raw, &root);
+        let (cached1, _) = prefill_multimodal_logits(&mut warm, 1, make_turn1_msgs(), true);
+        assert_eq!(cached1, 0);
+        assert_eq!(warm.vision.encoder_forward_calls(), 1);
+        warm.finalize_paged_turn(true, 0);
+        settle(&mut warm);
+
+        assert_eq!(warm.telemetry.durable.load(Ordering::Relaxed), 1);
+        let (entry_id, want_delta, want_digests, want_media_len) = {
+            let entry = warm
+                .prefix_states
+                .store
+                .entries()
+                .find(|entry| entry.depth() == 96)
+                .expect("image replay entry at row 96 must exist");
+            assert!(prefix_state::durable(entry));
+            let cell = entry.ram().expect("RAM copy before eviction");
+            assert!(cell.is_media());
+            assert_ne!(cell.rope_delta, 0);
+            assert!(!cell.media_digests.is_empty());
+            assert!(cell.media_prompt_len > 0);
+            (
+                entry.id(),
+                cell.rope_delta,
+                cell.media_digests.clone(),
+                cell.media_prompt_len,
+            )
+        };
+
+        // Release seq 1, drop the image state's RAM copy (keeping its SSD copy),
+        // remove `mmproj`, and drop the vision encoder + feature cache.
+        warm.decoder
+            .paged
+            .as_mut()
+            .unwrap()
+            .release_request_for(1)
+            .unwrap();
+        warm.release_scheduled_recurrent_for(1);
+        warm.prefix_states.release(entry_id);
+        assert!(
+            warm.prefix_states
+                .store
+                .get(entry_id)
+                .unwrap()
+                .ram()
+                .is_none()
+        );
+        assert_eq!(warm.prefix_states.counters.dropped_memory, 0);
+        // Truncate before unlinking so any cached file descriptor inside `Store`
+        // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+        fs::write(&mmproj_path, b"").unwrap();
+        fs::remove_file(&mmproj_path).unwrap();
+        warm.vision.drop_encoder_and_cache_for_test();
+        assert!(warm.vision.encoder().is_none());
+
+        let (cached2, warm_logits2) =
+            prefill_multimodal_logits(&mut warm, 2, make_turn2_msgs(), true);
+        assert_eq!(
+            cached2, 96,
+            "Turn 2 must restore image state from prefix_disk"
+        );
+        assert_eq!(warm.telemetry.disk_restored.load(Ordering::Relaxed), 1);
+        assert!(
+            warm.vision.encoder().is_none(),
+            "SSD-restored image Turn 2 must skip Vision::load"
+        );
+        assert_eq!(warm.vision.encoder_forward_calls(), 1);
+        assert_eq!(warm.decoder.rope_delta, want_delta);
+        assert_eq!(warm.decoder.media_digests, want_digests);
+        assert_eq!(warm.decoder.media_prompt_len, want_media_len);
+        let warm_decode_logits = super::f32s(&warm.decoder.step(step_tok).unwrap());
+        assert_eq!(warm_logits2, cold_logits2);
+        assert_eq!(warm_decode_logits, cold_decode_logits);
+    }
+
+    // 2. Cross-process restart adoption (reopening the same model + mmproj
+    //    directory) -> SSD restore skips ViT and matches cold bit-for-bit.
+    {
+        let root = Root::new();
+        let (first_dir, first_mmproj, first_raw) =
+            build_int8_multimodal_inner("int8-img-disk-restart", 64);
+        let (want_delta, want_digests, want_media_len, first_vis_id, first_vis_fp) = {
+            let mut first = on_disk(first_raw, &root);
+            let (cached1, _) = prefill_multimodal_logits(&mut first, 1, make_turn1_msgs(), true);
+            assert_eq!(cached1, 0);
+            first.finalize_paged_turn(true, 0);
+            settle(&mut first);
+            assert_eq!(first.telemetry.durable.load(Ordering::Relaxed), 1);
+            let entry = first
+                .prefix_states
+                .store
+                .entries()
+                .find(|entry| entry.depth() == 96)
+                .unwrap();
+            let cell = entry.ram().unwrap();
+            (
+                cell.rope_delta,
+                cell.media_digests.clone(),
+                cell.media_prompt_len,
+                first.vision.identity().map(str::to_owned),
+                first.vision.fingerprint(),
+            )
+        };
+
+        let restart_raw = open_int8_multimodal_inner_at(&first_dir.0, 64);
+        assert_eq!(restart_raw.vision.identity(), first_vis_id.as_deref());
+        assert_eq!(restart_raw.vision.fingerprint(), first_vis_fp);
+        let mut restarted = on_disk(restart_raw, &root);
+        assert_eq!(restarted.telemetry.adopted.load(Ordering::Relaxed), 1);
+        let adopted_entry = restarted
+            .prefix_states
+            .store
+            .entries()
+            .find(|entry| entry.depth() == 96)
+            .expect("restarted model must adopt durable image state at row 96");
+        assert!(adopted_entry.ram().is_none());
+        assert!(prefix_state::durable(adopted_entry));
+
+        fs::remove_file(&first_mmproj).unwrap();
+        let (restart_cached, restart_logits2) =
+            prefill_multimodal_logits(&mut restarted, 1, make_turn2_msgs(), true);
+        assert_eq!(restart_cached, 96);
+        assert_eq!(restarted.telemetry.disk_restored.load(Ordering::Relaxed), 1);
+        assert!(
+            restarted.vision.encoder().is_none(),
+            "restarted model restoring image state from SSD must never load ViT"
+        );
+        assert_eq!(restarted.vision.encoder_forward_calls(), 0);
+        assert_eq!(restarted.decoder.rope_delta, want_delta);
+        assert_eq!(restarted.decoder.media_digests, want_digests);
+        assert_eq!(restarted.decoder.media_prompt_len, want_media_len);
+        let restart_decode_logits = super::f32s(&restarted.decoder.step(step_tok).unwrap());
+        assert_eq!(restart_logits2, cold_logits2);
+        assert_eq!(restart_decode_logits, cold_decode_logits);
+    }
+}
+
+/// Finding 1 regression: replacing the companion `mmproj-*.gguf` with another
+/// projector of identical geometry and file size (different weights) changes
+/// both `vision.identity()` (binding `prefix_disk::fingerprint`) and
+/// `vision.fingerprint()` (binding `image_block_keys`), so a restarted model
+/// does NOT adopt/reuse the old projector's SSD image state or skip ViT.
+#[test]
+fn replacing_mmproj_with_same_geometry_invalidates_ssd_image_prefix_state() {
+    use super::prefix_disk_tests::{Root, on_disk, settle};
+    use crate::engine::backend::PagedBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let make_turn1_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", "t13 t14 t15 t16 t17".into()),
+            text_message(
+                "user",
+                "followup t20 t21 t22 t23 t24 t25 t26 t27 t28 t29 t30 t31 t32".into(),
+            ),
+        ]
+    };
+
+    let (dir, mmproj_path, first_raw) = build_int8_multimodal_inner("int8-img-mmproj-swap", 64);
+    let mmproj_a_bytes = fs::read(&mmproj_path).unwrap();
+    let mmproj_b_bytes = mmproj_with_perturbed_merger(&mmproj_a_bytes);
+    assert_eq!(
+        mmproj_a_bytes.len(),
+        mmproj_b_bytes.len(),
+        "test must hold geometry and byte length identical across projector swap"
+    );
+
+    let (vis_id_a, vis_fp_a) = {
+        let mut first = on_disk(first_raw, &root);
+        let (cached1, _) = prefill_multimodal_logits(&mut first, 1, make_turn1_msgs(), true);
+        assert_eq!(cached1, 0);
+        assert_eq!(first.vision.encoder_forward_calls(), 1);
+        first.finalize_paged_turn(true, 0);
+        settle(&mut first);
+        assert_eq!(first.telemetry.durable.load(Ordering::Relaxed), 1);
+        (
+            first.vision.identity().unwrap().to_owned(),
+            first.vision.fingerprint(),
+        )
+    };
+
+    // Cold reference under projector A.
+    let (_cold_a_dir, _, mut cold_a) = build_int8_multimodal_inner("int8-img-swap-cold-a", 64);
+    let (_, cold_a_logits) = prefill_multimodal_logits(&mut cold_a, 1, make_turn2_msgs(), true);
+
+    // Replace `mmproj-BF16.gguf` in-place with same-geometry projector B and
+    // reopen the same model directory against the same SSD cache root.
+    fs::write(&mmproj_path, &mmproj_b_bytes).unwrap();
+    let second_raw = open_int8_multimodal_inner_at(&dir.0, 64);
+    assert_ne!(
+        second_raw.vision.identity(),
+        Some(vis_id_a.as_str()),
+        "swapped same-geometry mmproj must produce a distinct vision identity"
+    );
+    assert_ne!(
+        second_raw.vision.fingerprint(),
+        vis_fp_a,
+        "swapped same-geometry mmproj must produce a distinct image_block_keys fingerprint"
+    );
+    let mut second = on_disk(second_raw, &root);
+    assert_eq!(
+        second.telemetry.adopted.load(Ordering::Relaxed),
+        0,
+        "swapped mmproj must not adopt old projector's SSD prefix states"
+    );
+
+    let (cached2, second_logits2) =
+        prefill_multimodal_logits(&mut second, 1, make_turn2_msgs(), true);
+    assert_eq!(
+        cached2, 0,
+        "swapped mmproj must cold-prefill instead of reusing stale projector-A state"
+    );
+    assert_eq!(second.telemetry.disk_restored.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        second.vision.encoder_forward_calls(),
+        1,
+        "swapped mmproj must run ViT with the new projector weights"
+    );
+
+    // Verify cold parity against projector B and divergence from projector A.
+    let mut cold_b = open_int8_multimodal_inner_at(&dir.0, 64);
+    let (_, cold_b_logits) = prefill_multimodal_logits(&mut cold_b, 1, make_turn2_msgs(), true);
+    assert_eq!(second_logits2, cold_b_logits);
+    assert_ne!(second_logits2, cold_a_logits);
+}
+
+/// Finding 2 regression: at full owner capacity (`LANES == 4`), when an
+/// incoming 5th-owner image turn sees a disk-only image state whose KV chain
+/// is intact but `disk.read_state` fails (corrupted SSD state file) AND
+/// fallback lazy `Vision::load` fails (`mmproj` deleted), the turn errors out
+/// cleanly BEFORE `evict_excess_idle_rows`, preserving every parked peer's
+/// recurrent row, KV block table, and scheduler owner records.
+#[test]
+fn failed_ssd_image_restore_and_missing_mmproj_preserves_lru_victim_at_full_capacity() {
+    use super::prefix_disk_tests::{Root, files, on_disk, settle};
+
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let (_dir, mmproj_path, _cfg, inner_raw) =
+        build_multimodal_inner("failed-ssd-restore-preserve", false);
+    let inner = on_disk(inner_raw, &root);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let turn_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // 1. Seed a durable SSD-only image prefix state at row 96 >= last_image_end,
+    //    then release its owner and drop its RAM copy + vision encoder/cache.
+    let seed_turn = driver
+        .session_start(
+            "img-seed",
+            vec![image_user_message(&red_png, long_user_prompt_text())],
+            turn_cfg.clone(),
+        )
+        .unwrap();
+    assert!(seed_turn.num_tokens > 0);
+    settle(&mut driver.state.inner);
+    assert_eq!(
+        driver.state.inner.telemetry.durable.load(Ordering::Relaxed),
+        1
+    );
+    let img_entry_id = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|entry| entry.depth() == 96)
+        .expect("image replay entry at row 96 must exist")
+        .id();
+    driver.release_owner("img-seed");
+    driver.state.inner.prefix_states.release(img_entry_id);
+    assert!(
+        driver
+            .state
+            .inner
+            .prefix_states
+            .store
+            .get(img_entry_id)
+            .unwrap()
+            .ram()
+            .is_none()
+    );
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+    // 2. Fill all `LANES == 4` slots with distinct parked text peers.
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let mut victim_turn1_text = String::new();
+    for i in 1..=super::LANES {
+        let res = driver
+            .session_start(
+                &format!("parked-{i}"),
+                vec![text_message("user", format!("describe t{}", 10 + i))],
+                text_cfg.clone(),
+            )
+            .unwrap();
+        if i == 1 {
+            victim_turn1_text = res.text;
+        }
+    }
+    assert_eq!(driver.state.inner.rows.len(), super::LANES);
+    assert_eq!(driver.state.owner_sequences.len(), super::LANES);
+    let victim_seq = driver.state.owner_sequences["parked-1"];
+    let victim_saved_before = driver.state.owner_states["parked-1"].clone();
+    let victim_tokens_before = driver
+        .state
+        .inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_table_for(victim_seq)
+        .expect("victim KV block table must exist")
+        .num_tokens();
+
+    // 3. Corrupt the SSD state file (leaving KV chain indexed intact so
+    //    `chain_whole` succeeds while `disk.read_state` fails) AND delete
+    //    `mmproj` so fallback lazy ViT load fails too.
+    let state_files = files(&root, "dflash2_state");
+    assert!(!state_files.is_empty());
+    for path in state_files {
+        fs::write(&path, b"corrupted-state-payload").unwrap();
+    }
+    // Truncate before unlinking so any cached file descriptor inside `Store`
+    // also hits EOF when fallback lazy `Vision::load` tries to read weights.
+    fs::write(&mmproj_path, b"").unwrap();
+    fs::remove_file(&mmproj_path).unwrap();
+
+    // 4. Incoming 5th-owner image turn fails BEFORE evicting `parked-1`.
+    let err = driver
+        .session_start(
+            "img-5",
+            vec![
+                image_user_message(&red_png, long_user_prompt_text()),
+                text_message("assistant", seed_turn.text),
+                text_message("user", "followup t15 t16".into()),
+            ],
+            turn_cfg,
+        )
+        .unwrap_err();
+    assert!(!err.reason.is_empty());
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .telemetry
+            .disk_restored
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(!driver.state.owner_sequences.contains_key("img-5"));
+    assert!(!driver.state.owner_states.contains_key("img-5"));
+    assert_eq!(driver.state.owner_sequences.len(), super::LANES);
+    assert_eq!(
+        driver.state.owner_sequences.get("parked-1"),
+        Some(&victim_seq)
+    );
+    assert_eq!(
+        driver.state.owner_states.get("parked-1"),
+        Some(&victim_saved_before)
+    );
+    assert!(
+        driver.state.inner.rows.contains_key(&victim_seq),
+        "failed SSD restore + missing mmproj must preserve LRU victim's recurrent row"
+    );
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(victim_seq)
+            .map(|t| t.num_tokens()),
+        Some(victim_tokens_before),
+        "failed SSD restore + missing mmproj must preserve LRU victim's KV block table"
+    );
+
+    // LRU victim `parked-1` continues with full live KV reuse.
+    let victim_turn2 = driver
+        .session_continue(
+            "parked-1",
+            vec![
+                text_message("user", "describe t11".into()),
+                text_message("assistant", victim_turn1_text),
+                text_message("user", "followup".into()),
+            ],
+            text_cfg,
+        )
+        .expect("preserved LRU victim must continue normally after failed SSD image restore");
+    assert_eq!(victim_turn2.cached_tokens, victim_saved_before.len() as u32);
+    assert!(victim_turn2.num_tokens > 0);
+}
+
+/// Bug B regression: when 3 idle parked text subagents (< `LANES == 4`) hold
+/// 6 of 8 total KV blocks so `evict_excess_idle_rows` does not trigger, an
+/// incoming exclusive image barrier turn (and a subsequent live image
+/// `SessionContinue`) reclaims LRU idle parked rows cleanly on KV reservation
+/// pressure instead of failing with `context_length_exceeded`, syncs `owners`,
+/// and still preserves parked sessions on rejected barrier commands.
+#[test]
+fn exclusive_image_barrier_reclaims_idle_parked_rows_under_kv_pool_pressure() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, cfg, mut inner) = build_multimodal_inner("barrier-kv-pressure", false);
+    // Tight fixed 8-block (256-token) KV pool matching cfg.context_length.
+    inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 8, 8).unwrap());
+    let mut driver = MultimodalDriver::new(inner);
+
+    let cfg_turn = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // Park 3 distinct text subagents (< LANES == 4): 36 prompt tokens + 5
+    // template tokens + 2 decode = 43 tokens = 2 distinct blocks each (6 live
+    // non-evictable blocks total, leaving only 2 free blocks).
+    for i in 0..3usize {
+        let content = (0..36usize)
+            .map(|k| format!("t{}", 8 + (k + i * 7) % 56))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let res = driver
+            .session_start(
+                &format!("sub-{}", i + 1),
+                vec![text_message("user", content)],
+                cfg_turn.clone(),
+            )
+            .unwrap();
+        assert!(res.num_tokens > 0);
+    }
+    assert_eq!(driver.state.inner.rows.len(), 3);
+    assert_eq!(driver.state.owner_sequences.len(), 3);
+    {
+        let telemetry = driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_telemetry()
+            .unwrap();
+        assert_eq!(
+            telemetry.free_blocks + telemetry.evictable_blocks,
+            2,
+            "3 parked subagents must hold 6 of 8 blocks, leaving only 2 available"
+        );
+    }
+
+    // Exclusive image turn needs 3 blocks (64 image + 3 text + 5 template = 72
+    // tokens) while only 2 blocks are free and `rows.len() == 3 < LANES`: must
+    // reclaim LRU idle victim `sub-1` instead of returning `context_length_exceeded`.
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let img_turn1 = driver
+        .session_start(
+            "img-1",
+            vec![image_user_message(&red_png, "describe t20 t21".into())],
+            cfg_turn.clone(),
+        )
+        .expect("exclusive image barrier must reclaim LRU idle row under KV pool pressure");
+    assert!(img_turn1.num_tokens > 0);
+    assert!(
+        !driver.state.owner_sequences.contains_key("sub-1"),
+        "reclaimed LRU victim sub-1 must be removed from owner_sequences"
+    );
+    assert!(
+        !driver.state.owner_states.contains_key("sub-1"),
+        "reclaimed LRU victim sub-1 must be removed from owner_states"
+    );
+    assert!(driver.state.owner_sequences.contains_key("sub-2"));
+    assert!(driver.state.owner_sequences.contains_key("sub-3"));
+    assert!(driver.state.owner_sequences.contains_key("img-1"));
+
+    // Live image SessionContinue (`warm == true`) extends `img-1` from 3 blocks
+    // to 5 blocks (+2 blocks needed with only 1 available): must reclaim LRU
+    // `sub-2` BEFORE `continue_turn` runs so `img-1` retains its full live KV
+    // prefix (`cached_tokens == img1_saved_len`).
+    let img1_saved_len = driver.state.owner_states["img-1"].len();
+    let followup_text = (8..60u32)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let img_turn2 = driver
+        .session_continue(
+            "img-1",
+            vec![
+                image_user_message(&red_png, "describe t20 t21".into()),
+                text_message("assistant", img_turn1.text),
+                text_message("user", followup_text),
+            ],
+            cfg_turn.clone(),
+        )
+        .expect("live image SessionContinue must reclaim idle row before continue_turn drops live prefix");
+    assert_eq!(
+        img_turn2.cached_tokens, img1_saved_len as u32,
+        "live image SessionContinue must retain its full live KV prefix after reclaiming sub-2"
+    );
+    assert!(img_turn2.num_tokens > 0);
+    assert!(!driver.state.owner_sequences.contains_key("sub-2"));
+    assert!(!driver.state.owner_states.contains_key("sub-2"));
+    assert!(driver.state.owner_sequences.contains_key("sub-3"));
+
+    // A rejected invalid-image barrier command under KV pressure must STILL
+    // preserve the remaining idle owner `sub-3`.
+    let bad_err = driver
+        .session_start(
+            "bad-img",
+            vec![image_user_message(&[0, 1, 2, 3], "describe".into())],
+            cfg_turn.clone(),
+        )
+        .unwrap_err();
+    assert!(!bad_err.reason.is_empty());
+    assert!(
+        driver.state.owner_sequences.contains_key("sub-3"),
+        "rejected barrier command under KV pressure must not evict remaining idle owner sub-3"
+    );
+    let sub3_seq = driver.state.owner_sequences["sub-3"];
+    assert!(driver.state.inner.rows.contains_key(&sub3_seq));
+
+    // Finding 4 regression: an oversized image prompt meeting/exceeding the
+    // effective 256-token context window must be rejected with
+    // `context_length_exceeded` BEFORE evicting `sub-3` or `img-1`.
+    let oversized_text = (0..200usize)
+        .map(|k| format!("t{}", 8 + k % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ctx_err = driver
+        .session_start(
+            "oversized-img",
+            vec![image_user_message(&red_png, oversized_text)],
+            cfg_turn,
+        )
+        .unwrap_err();
+    assert!(
+        ctx_err.reason.starts_with("context_length_exceeded:"),
+        "expected context_length_exceeded rejection, got: {}",
+        ctx_err.reason
+    );
+    assert!(driver.state.owner_sequences.contains_key("sub-3"));
+    assert!(driver.state.inner.rows.contains_key(&sub3_seq));
+    assert!(driver.state.owner_sequences.contains_key("img-1"));
 }

@@ -136,6 +136,7 @@ fn fixture_fingerprint(inner: &Inner, identity: &str) -> ColdCacheFingerprint {
     prefix_disk::fingerprint(
         identity,
         None,
+        inner.vision.identity(),
         &inner.decoder.config,
         inner.decoder.paged.as_ref().unwrap().layer_kv_pool(),
         inner.decoder.prefill_slice_size(),
@@ -259,7 +260,7 @@ fn entry_at(inner: &Inner, depth: usize) -> &crate::disk_tier::store::Entry<pref
 }
 
 /// The object files of `group` in every namespace under `root`.
-fn files(root: &Root, group: &str) -> Vec<PathBuf> {
+pub(super) fn files(root: &Root, group: &str) -> Vec<PathBuf> {
     let suffix = format!(".{group}.safetensors");
     let mut out: Vec<PathBuf> = root
         .namespaces()
@@ -574,21 +575,36 @@ fn the_fingerprint_binds_the_math() {
     let inner = reuse_inner();
     let config = &inner.decoder.config;
     let pool = inner.decoder.paged.as_ref().unwrap().layer_kv_pool();
-    let of = |identity: &str, window: usize, open: &[u32], scratch: Option<u64>, head: bool| {
-        prefix_disk::fingerprint(identity, None, config, pool, window, open, scratch, head).unwrap()
+    let of = |identity: &str,
+              vision: Option<&str>,
+              window: usize,
+              open: &[u32],
+              scratch: Option<u64>,
+              head: bool| {
+        prefix_disk::fingerprint(
+            identity, None, vision, config, pool, window, open, scratch, head,
+        )
+        .unwrap()
     };
-    let base = of("a", 32, &[], None, true);
-    assert_eq!(base, of("a", 32, &[], None, true));
+    let base = of("a", None, 32, &[], None, true);
+    assert_eq!(base, of("a", None, 32, &[], None, true));
     assert_eq!(base, fixture_fingerprint(&inner, "a"));
+    let vision_a = of("a", Some("vision-a"), 32, &[], None, true);
     for (name, other) in [
-        ("checkpoint", of("b", 32, &[], None, true)),
-        ("window", of("a", 64, &[], None, true)),
-        ("opening", of("a", 32, &[62, 63], None, true)),
-        ("scratch", of("a", 32, &[], Some(1 << 20), true)),
-        ("head", of("a", 32, &[], None, false)),
+        ("checkpoint", of("b", None, 32, &[], None, true)),
+        ("vision", vision_a),
+        ("window", of("a", None, 64, &[], None, true)),
+        ("opening", of("a", None, 32, &[62, 63], None, true)),
+        ("scratch", of("a", None, 32, &[], Some(1 << 20), true)),
+        ("head", of("a", None, 32, &[], None, false)),
     ] {
         assert_ne!(base, other, "{name}");
     }
+    assert_ne!(
+        vision_a,
+        of("a", Some("vision-b"), 32, &[], None, true),
+        "distinct vision identities must produce distinct disk fingerprints"
+    );
 }
 
 /// A restarted model finds its states in its own namespace directory, the
@@ -1395,6 +1411,7 @@ fn a_state_record_has_one_fixed_span() {
             waiting: None,
             seed: draft.seed.clone(),
         }),
+        is_media: false,
         rope_delta: 0,
         media_digests: Vec::new(),
         media_prompt_len: 0,
@@ -2182,4 +2199,449 @@ fn an_evicted_state_leaves_the_store() {
             assert_eq!(logits, cold_logits_on(reuse_inner(), &b), "{case}");
         }
     }
+}
+
+/// Media cells round-trip their exact `is_media`, `rope_delta`,
+/// `media_prompt_len`, `media_digests`, and layer arrays through `FORMAT = 4`
+/// on both `has_mtp = true` and `has_mtp = false` lanes, and malformed headers
+/// (excess digest count, non-media with media fields, media with draft) are
+/// rejected cleanly without unbounded allocation.
+#[test]
+fn media_cell_format_v4_round_trip_and_header_validation() {
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+    turn(&mut inner, 1, &prompt(100, 1));
+    finish(&mut inner);
+    let text_cell = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|entry| entry.depth() == 96)
+        .and_then(|entry| entry.ram())
+        .unwrap();
+    let digests = vec![
+        [
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_AAAA_BBBB_CCCC,
+            0xDDDD_EEEE_FFFF_0001,
+        ],
+        [
+            0x0102_0304_0506_0708,
+            0x090A_0B0C_0D0E_0F10,
+            0x1112_1314_1516_1718,
+            0x191A_1B1C_1D1E_1F20,
+        ],
+    ];
+    let media_cell = prefix_state::Cell {
+        grid: text_cell.grid,
+        layers: text_cell
+            .layers
+            .iter()
+            .map(|layer| prefix_state::LayerCell {
+                conv: layer.conv.clone(),
+                recurrent: layer.recurrent.clone(),
+                ple_conv: layer.ple_conv.clone(),
+                index_blocks: layer.index_blocks,
+            })
+            .collect(),
+        draft: None,
+        is_media: true,
+        rope_delta: -42,
+        media_digests: digests.clone(),
+        media_prompt_len: 80,
+    };
+    let layers = media_cell.layers.len();
+    for lane_has_mtp in [false, true] {
+        let span = memory::encoded_state_bytes(&inner.decoder.config, lane_has_mtp) as usize;
+        assert!(prefix_disk::encoded_len(&media_cell) <= span);
+        let mut buf = vec![0u8; span];
+        assert!(prefix_disk::encode_cell_into(&media_cell, &mut buf).unwrap());
+        let got = prefix_disk::decode_cell(&buf, layers, lane_has_mtp, Vec::new()).unwrap();
+        assert!(got.is_media());
+        assert!(got.is_media);
+        assert!(got.draft.is_none());
+        assert_eq!(got.rope_delta, -42);
+        assert_eq!(got.media_digests, digests);
+        assert_eq!(got.media_prompt_len, 80);
+        assert!(record_bits(&got) == record_bits(&media_cell));
+
+        // Corrupt `digests_len` past MAX_MEDIA_DIGESTS (16) -> rejected.
+        let mut too_many = buf.clone();
+        too_many[38..42].copy_from_slice(&17u32.to_le_bytes());
+        assert!(prefix_disk::decode_cell(&too_many, layers, lane_has_mtp, Vec::new()).is_none());
+
+        // Corrupt `is_media = 0` while `rope_delta != 0` -> rejected.
+        let mut non_media_with_delta = buf.clone();
+        non_media_with_delta[21] = 0;
+        assert!(
+            prefix_disk::decode_cell(&non_media_with_delta, layers, lane_has_mtp, Vec::new())
+                .is_none()
+        );
+
+        // Corrupt `draft = 1` while `is_media = 1` -> rejected.
+        let mut media_with_draft = buf.clone();
+        media_with_draft[20] = 1;
+        assert!(
+            prefix_disk::decode_cell(&media_with_draft, layers, lane_has_mtp, Vec::new()).is_none()
+        );
+    }
+
+    // Media cell with a draft payload must refuse to encode.
+    let bad_media = prefix_state::Cell {
+        grid: text_cell.grid,
+        layers: text_cell
+            .layers
+            .iter()
+            .map(|layer| prefix_state::LayerCell {
+                conv: layer.conv.clone(),
+                recurrent: layer.recurrent.clone(),
+                ple_conv: layer.ple_conv.clone(),
+                index_blocks: layer.index_blocks,
+            })
+            .collect(),
+        draft: text_cell.draft.clone(),
+        is_media: true,
+        rope_delta: -42,
+        media_digests: digests,
+        media_prompt_len: 80,
+    };
+    let span = memory::encoded_state_bytes(&inner.decoder.config, true) as usize;
+    let mut buf = vec![0u8; span];
+    assert!(!prefix_disk::encode_cell_into(&bad_media, &mut buf).unwrap());
+}
+
+/// RAM eviction prefers durable (SSD-backed) entries over non-durable entries
+/// (even when the durable entry is more recently used), and among non-durable
+/// entries prefers evicting text states before image states.
+#[test]
+fn durable_text_state_is_evicted_from_ram_before_non_durable_image_state() {
+    use crate::disk_tier::store::{Lineage, StateClass, lineage_bytes};
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    settle(&mut inner);
+
+    // Keep only the durable text replay state at depth 96.
+    let text_id = entry_at(&inner, 96).id();
+    assert!(prefix_state::durable(entry_at(&inner, 96)));
+    let others: Vec<_> = inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|entry| entry.id())
+        .filter(|&id| id != text_id)
+        .collect();
+    for id in others {
+        inner.prefix_states.store.remove(id);
+    }
+
+    let clone_layers = |cell: &prefix_state::Cell| -> Vec<prefix_state::LayerCell> {
+        cell.layers
+            .iter()
+            .map(|layer| prefix_state::LayerCell {
+                conv: layer.conv.clone(),
+                recurrent: layer.recurrent.clone(),
+                ple_conv: layer.ple_conv.clone(),
+                index_blocks: layer.index_blocks,
+            })
+            .collect()
+    };
+    let (grid, media_layers, text2_layers, text2_draft) = {
+        let cell = inner
+            .prefix_states
+            .store
+            .get(text_id)
+            .and_then(|entry| entry.ram())
+            .unwrap();
+        (
+            cell.grid,
+            clone_layers(cell),
+            clone_layers(cell),
+            cell.draft.clone(),
+        )
+    };
+
+    // Insert a non-durable image state, then touch the durable text state so
+    // the durable text state has a STRICTLY NEWER `last_used` stamp.
+    let media_tokens = prompt(96, 7);
+    let media_id = inner
+        .prefix_states
+        .store
+        .insert(
+            Lineage {
+                tokens: &media_tokens,
+                extra_keys: &[],
+                salt: 0,
+            },
+            prefix_state::Cell {
+                grid,
+                layers: media_layers,
+                draft: None,
+                is_media: true,
+                rope_delta: -12,
+                media_digests: vec![[1, 2, 3, 4]],
+                media_prompt_len: 64,
+            },
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+    inner.prefix_states.store.touch(text_id);
+    assert!(
+        inner.prefix_states.store.get(text_id).unwrap().last_used()
+            > inner.prefix_states.store.get(media_id).unwrap().last_used()
+    );
+
+    // Tight room forcing 1 victim: durable text state must be chosen before
+    // the older non-durable image state.
+    let held = inner.prefix_states.bytes();
+    let need = memory::state_bytes(&inner.decoder.config, 32, GRID as u64, inner.has_mtp)
+        + lineage_bytes(32, 1);
+    let (victims, _) = inner.prefix_states.room_for(held + need - 1, need).unwrap();
+    assert_eq!(
+        victims,
+        vec![text_id],
+        "durable SSD-backed text state must be evicted from RAM before non-durable image state"
+    );
+    inner.prefix_states.release(text_id);
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(text_id)
+            .unwrap()
+            .ram()
+            .is_none()
+    );
+    assert!(prefix_state::durable(
+        inner.prefix_states.store.get(text_id).unwrap()
+    ));
+    assert!(
+        inner
+            .prefix_states
+            .store
+            .get(media_id)
+            .unwrap()
+            .ram()
+            .is_some()
+    );
+    assert_eq!(inner.prefix_states.counters.dropped_memory, 0);
+
+    // Without disk backing (both non-durable), a newer non-durable text state
+    // must still be evicted before the older non-durable image state.
+    let text2_tokens = prompt(96, 9);
+    let text2_id = inner
+        .prefix_states
+        .store
+        .insert(
+            Lineage {
+                tokens: &text2_tokens,
+                extra_keys: &[],
+                salt: 0,
+            },
+            prefix_state::Cell {
+                grid,
+                layers: text2_layers,
+                draft: text2_draft,
+                is_media: false,
+                rope_delta: 0,
+                media_digests: Vec::new(),
+                media_prompt_len: 0,
+            },
+            StateClass::Ordinary,
+        )
+        .unwrap()
+        .id;
+    assert!(
+        inner.prefix_states.store.get(text2_id).unwrap().last_used()
+            > inner.prefix_states.store.get(media_id).unwrap().last_used()
+    );
+    let held2 = inner.prefix_states.bytes();
+    let (victims2, _) = inner
+        .prefix_states
+        .room_for(held2 + need - 1, need)
+        .unwrap();
+    assert_eq!(
+        victims2,
+        vec![text2_id],
+        "non-durable text state must be evicted before non-durable image state"
+    );
+}
+
+/// Finding 5 regression: if one SSD chain object of a previously-durable entry
+/// has been evicted from the cold-cache index, RAM eviction must prefer a
+/// still-intact durable entry instead of giving durable-first priority to the
+/// degraded entry.
+#[test]
+fn ram_eviction_prefers_intact_ssd_chain_over_degraded_durable_entry() {
+    use crate::disk_tier::store::{Lineage, lineage_bytes};
+    let _host = memory::scoped_fixture_host();
+    let root = Root::new();
+    let mut inner = on_disk(reuse_inner(), &root);
+
+    let a = prompt(100, 1);
+    turn(&mut inner, 1, &a);
+    finish(&mut inner);
+    settle(&mut inner);
+    let id_a = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|entry| entry.depth() == 96)
+        .unwrap()
+        .id();
+
+    let b = prompt(100, 2);
+    turn(&mut inner, 2, &b);
+    finish(&mut inner);
+    settle(&mut inner);
+    let id_b = inner
+        .prefix_states
+        .store
+        .entries()
+        .find(|entry| entry.depth() == 96 && entry.id() != id_a)
+        .unwrap()
+        .id();
+
+    // Keep only the two settled depth-96 entries so eviction chooses between them.
+    let others: Vec<_> = inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|entry| entry.id())
+        .filter(|&id| id != id_a && id != id_b)
+        .collect();
+    for id in others {
+        inner.prefix_states.store.remove(id);
+    }
+
+    assert!(prefix_state::durable(
+        inner.prefix_states.store.get(id_a).unwrap()
+    ));
+    assert!(prefix_state::durable(
+        inner.prefix_states.store.get(id_b).unwrap()
+    ));
+    assert!(inner.entry_durable_intact(inner.prefix_states.store.get(id_a).unwrap()));
+    assert!(inner.entry_durable_intact(inner.prefix_states.store.get(id_b).unwrap()));
+    assert!(
+        inner.prefix_states.store.get(id_b).unwrap().last_used()
+            > inner.prefix_states.store.get(id_a).unwrap().last_used()
+    );
+
+    // Remove one SSD KV block from the OLDER entry `id_a`'s chain: its store
+    // `DiskCopy` still reads `landed && !chain_owed`, yet its SSD chain is no
+    // longer intact.
+    let fp = fixture_fingerprint(&inner, "fixture");
+    let kv_key_a = {
+        let entry = inner.prefix_states.store.get(id_a).unwrap();
+        let lineage = Lineage {
+            tokens: entry.tokens(),
+            extra_keys: entry.extra_keys(),
+            salt: entry.salt(),
+        };
+        crate::disk_tier::state_disk::lineage_keys(
+            ColdGroup::Kv,
+            fp,
+            lineage,
+            prefix_state::BLOCK_ROWS as u32,
+        )[0]
+    };
+    assert!(store(&inner).remove(&kv_key_a));
+
+    assert!(prefix_state::durable(
+        inner.prefix_states.store.get(id_a).unwrap()
+    ));
+    assert!(!inner.entry_durable_intact(inner.prefix_states.store.get(id_a).unwrap()));
+    assert!(inner.entry_durable_intact(inner.prefix_states.store.get(id_b).unwrap()));
+
+    // Even though `id_b` is strictly newer than `id_a`, RAM planning must pick
+    // `id_b` because `id_b`'s SSD chain is intact while `id_a`'s is degraded.
+    let held = inner.prefix_states.bytes();
+    let need = memory::state_bytes(&inner.decoder.config, 32, GRID as u64, inner.has_mtp)
+        + lineage_bytes(32, 1);
+    inner.prefix_states.room_override = Some(held + need - 1);
+    let (idle_victims, state_victims, _) = inner.plan_state_room_victims(3, need).unwrap();
+    assert!(idle_victims.is_empty());
+    assert_eq!(
+        state_victims,
+        vec![id_b],
+        "RAM eviction must prefer still-intact durable entry id_b over degraded entry id_a"
+    );
+    inner.prefix_states.room_override = None;
+
+    // `reclaim_for_scheduled_state` must apply the same intact-SSD ordering.
+    assert!(inner.reclaim_for_scheduled_state(1));
+    assert!(inner.prefix_states.store.get(id_b).unwrap().ram().is_none());
+    assert!(inner.prefix_states.store.get(id_a).unwrap().ram().is_some());
+}
+
+/// Finding 3 regression: inside an exclusive chat barrier, when an optional
+/// state capture cannot fit in `state_room` even after evicting EVERY eligible
+/// idle peer row, `plan_state_room_victims` returns `None` and evicts ZERO
+/// peers; when attainable, it selects only the minimal LRU prefix of peers.
+#[test]
+fn unattainable_state_room_does_not_evict_any_idle_parked_peer() {
+    let _host = memory::scoped_fixture_host();
+    let mut inner = reuse_inner();
+
+    // Park 3 distinct idle peers (seqs 1, 2, 3) with LRU order 1 < 2 < 3.
+    for seq in 1..=3u32 {
+        turn(&mut inner, seq, &prompt(60, seq));
+        finish(&mut inner);
+    }
+    inner.activate_paged_seq(4).unwrap();
+    assert_eq!(inner.rows.len(), 3);
+    assert!(inner.open_turns.is_empty());
+    // Clear stored states so `state_room` depends solely on parked rows.
+    let all_ids: Vec<_> = inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|entry| entry.id())
+        .collect();
+    for id in all_ids {
+        inner.prefix_states.store.remove(id);
+    }
+    assert_eq!(inner.prefix_states.bytes(), 0);
+
+    inner.in_chat_barrier = true;
+
+    // 1. Unattainable even after evicting ALL 3 idle peers -> returns `None`
+    //    and leaves every single parked peer intact.
+    let max_attainable = inner.projected_state_room_excluding(&[1, 2, 3]);
+    assert!(
+        inner
+            .plan_state_room_victims(4, max_attainable.saturating_add(1))
+            .is_none(),
+        "unattainable state capture must refuse without evicting peers"
+    );
+    assert_eq!(inner.rows.len(), 3);
+    assert!(inner.evicted_barrier_seqs.is_empty());
+    for seq in 1..=3u32 {
+        assert!(inner.rows.contains_key(&seq));
+    }
+
+    // 2. Also verify tiny dynamic budget (0 attainable room) evicts zero peers.
+    let saved_budget = inner.memory_plan.dynamic_budget_bytes;
+    inner.memory_plan.dynamic_budget_bytes = 1;
+    assert!(inner.plan_state_room_victims(4, 1).is_none());
+    assert_eq!(inner.rows.len(), 3);
+    assert!(inner.evicted_barrier_seqs.is_empty());
+    inner.memory_plan.dynamic_budget_bytes = saved_budget;
+
+    // 3. Attainable only after evicting 2 LRU peers -> plans minimal `[1, 2]`,
+    //    leaving peer 3 untouched and mutating nothing until committed.
+    let room_after_1 = inner.projected_state_room_excluding(&[1]);
+    let room_after_2 = inner.projected_state_room_excluding(&[1, 2]);
+    assert!(room_after_2 > room_after_1);
+    let need_two = room_after_1 + 1;
+    let (planned_idle, planned_states, _) = inner.plan_state_room_victims(4, need_two).unwrap();
+    assert_eq!(planned_idle, vec![1, 2]);
+    assert!(planned_states.is_empty());
+    assert_eq!(inner.rows.len(), 3);
+    assert!(inner.evicted_barrier_seqs.is_empty());
 }

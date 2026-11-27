@@ -219,7 +219,7 @@ pub struct DecoderState {
     history: Vec<u32>,
     positions: Vec<[i64; 3]>,
     rope_delta: i64,
-    media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+    media_digests: Vec<super::media::MediaDigest>,
     media_prompt_len: usize,
     last_chunk_hidden: Vec<MxArray>,
     cancelled: Option<Arc<AtomicBool>>,
@@ -262,7 +262,7 @@ pub struct Decoder {
     pub history: Vec<u32>,
     pub positions: Vec<[i64; 3]>,
     pub rope_delta: i64,
-    pub media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+    pub media_digests: Vec<super::media::MediaDigest>,
     /// Token position immediately past the last image placeholder in this
     /// sequence (retained across prefix-state restores when `positions` is
     /// empty so `template_history_comparison_tokens` still collapses image
@@ -695,8 +695,9 @@ impl Decoder {
     fn cell_from_caches(
         caches: &[LayerCache],
         grid: usize,
+        is_media: bool,
         rope_delta: i64,
-        media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+        media_digests: Vec<super::media::MediaDigest>,
         media_prompt_len: usize,
     ) -> Result<Option<super::prefix_state::Cell>> {
         let copy = |array: &Option<MxArray>| array.as_ref().map(MxArray::deep_copy).transpose();
@@ -721,6 +722,7 @@ impl Decoder {
             grid,
             layers,
             draft: None,
+            is_media,
             rope_delta,
             media_digests,
             media_prompt_len,
@@ -740,7 +742,7 @@ impl Decoder {
         if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
             return Ok(None);
         }
-        Self::cell_from_caches(&self.caches, grid, 0, Vec::new(), 0)
+        Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0)
     }
 
     /// The cell outside the pool at this row with explicit media metadata
@@ -750,7 +752,7 @@ impl Decoder {
         &self,
         grid: usize,
         rope_delta: i64,
-        media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+        media_digests: Vec<super::media::MediaDigest>,
         media_prompt_len: usize,
     ) -> Result<Option<super::prefix_state::Cell>> {
         if self.paged.is_none() {
@@ -759,6 +761,7 @@ impl Decoder {
         Self::cell_from_caches(
             &self.caches,
             grid,
+            true,
             rope_delta,
             media_digests,
             media_prompt_len,
