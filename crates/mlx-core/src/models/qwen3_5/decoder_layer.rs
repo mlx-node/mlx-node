@@ -1157,6 +1157,11 @@ impl DecoderLayer {
             .forward_store_residual_with_int8(&normed, &h, int8_act)
     }
 
+    /// Whether this layer is a full-attention layer with M-RoPE initialized.
+    pub(crate) fn has_mrope(&self) -> bool {
+        matches!(&self.attn, AttentionType::Full(attn) if attn.has_mrope())
+    }
+
     /// A text prefill chunk through a full-attention layer whose output no
     /// one reads: input norm and the attention's K/V store, no output.
     pub(crate) fn store_paged_kv(

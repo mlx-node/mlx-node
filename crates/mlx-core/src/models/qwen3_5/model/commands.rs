@@ -411,10 +411,11 @@ impl HybridSchedulerBackend for Qwen35Inner {
         } else {
             self.has_speculative_weights()
         };
-        has_spec
-            && self.paged_adapter.is_some()
-            && self.config.recurrent_state_bytes() > 0
-            && self.cached_rope_deltas.unwrap_or(0) == 0
+        // Scheduled lanes only run text-only sequences (image turns and
+        // continuations of barrier image sessions stay on the barrier via
+        // `chat_requires_barrier`), so barrier seq 0's `cached_rope_deltas`
+        // must not force independent text subagents off the scheduled lane.
+        has_spec && self.paged_adapter.is_some() && self.config.recurrent_state_bytes() > 0
     }
     fn scheduled_draft_state_bytes(&self, total_tokens: u32) -> u64 {
         if !self.is_moe()
@@ -679,7 +680,13 @@ impl HybridSchedulerBackend for Qwen35Inner {
     }
 
     fn retained_state_entries(&self) -> usize {
-        self.gdn_prefix_checkpoints.len() + usize::from(self.gdn_last_history_checkpoint.is_some())
+        self.gdn_prefix_checkpoints.len()
+            + usize::from(self.gdn_last_history_checkpoint.is_some())
+            + usize::from(
+                self.parked_barrier_session
+                    .as_ref()
+                    .is_some_and(|parked| parked.gdn_last_history_checkpoint.is_some()),
+            )
     }
 
     fn scheduled_speculation_owners(&self) -> usize {
@@ -824,10 +831,7 @@ impl HybridSchedulerBackend for Qwen35Inner {
     /// A draft load's text prefills take the draft-lane path; a pass checks
     /// the sequence's own path again.
     fn prefill_runs_in_passes(&self, seq_id: SeqId) -> bool {
-        !self.is_moe()
-            && self.dflash2.is_some()
-            && !self.scheduled_mtp.owners.contains_key(&seq_id)
-            && self.cached_rope_deltas.unwrap_or(0) == 0
+        !self.is_moe() && self.dflash2.is_some() && !self.scheduled_mtp.owners.contains_key(&seq_id)
     }
 
     fn prefill_rows_done(&self, seq_id: SeqId) -> Option<u32> {
@@ -935,8 +939,12 @@ impl HybridSchedulerBackend for Qwen35Inner {
     }
 
     /// The scheduler installs the owner's history before it activates the
-    /// sequence on some paths: the live draft window no longer matches it.
-    fn install_owner_state(&mut self, _seq_id: SeqId, state: &Self::OwnerState) {
+    /// sequence on some paths: stash barrier seq 0's live session before any
+    /// scheduled sequence (`seq_id != 0`) touches `cached_token_history`.
+    fn install_owner_state(&mut self, seq_id: SeqId, state: &Self::OwnerState) {
+        if seq_id != 0 {
+            self.park_barrier_session_if_needed();
+        }
         if self.active_scheduled_seq.is_none() {
             self.drop_live_dflash2_window("install_owner_state");
         }
@@ -965,6 +973,29 @@ impl HybridSchedulerBackend for Qwen35Inner {
             full_tokens,
             cache_salt: base.cache_salt,
             gdn_prefix_already_primed: !first_chunk || base.gdn_prefix_already_primed,
+        }
+    }
+
+    fn execute_chat_barrier(
+        &mut self,
+        command: ChatCmd,
+        _owners: crate::engine::hybrid_scheduler::SchedulerOwnerContext<'_, Self::OwnerState>,
+    ) {
+        self.restore_barrier_session_if_parked();
+        crate::engine::cmd::handle_chat_cmd(self, command);
+    }
+
+    fn execute_barrier(
+        &mut self,
+        command: crate::engine::model_command::ModelCommand<Self::FamilyCommand>,
+        owners: crate::engine::hybrid_scheduler::SchedulerOwnerContext<'_, Self::OwnerState>,
+    ) {
+        self.restore_barrier_session_if_parked();
+        match command {
+            crate::engine::model_command::ModelCommand::Chat(chat) => {
+                self.execute_chat_barrier(*chat, owners);
+            }
+            other => crate::engine::model_command::handle_model_command(self, other),
         }
     }
 

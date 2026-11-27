@@ -172,9 +172,6 @@ impl Qwen35Inner {
             || !reuse_cache
             || self.dflash2.is_none()
             || self.draft_lane_turn()
-            || self.cached_rope_deltas.unwrap_or(0) != 0
-            || self.cached_image_key.is_some()
-            || !self.cached_paged_image_token_positions.is_empty()
             || self.dflash2_states.disk.is_none()
         {
             return false;

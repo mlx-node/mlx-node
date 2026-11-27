@@ -80,7 +80,7 @@ use super::state_disk::{
     BoundaryDraftWindow, CaptureOptions, Inkling2StateStore, PackedDraftWindow,
     planned_rolling_checkpoints,
 };
-use super::vision::expand_image_tokens;
+use super::vision::{expand_image_tokens, expand_image_tokens_with_spans, probe_image_grid_bytes};
 
 /// Per-run performance summary returned by [`Inkling2Model::generate_greedy_paged`].
 #[derive(Debug, Clone, Copy)]
@@ -242,6 +242,35 @@ pub struct Inkling2PagedRuntime {
     /// (up to `16 MiB` per lane slot, reused only once `ws.is_available()` confirms the prior wave
     /// finished and detached its MLX graph node).
     pub(crate) persistent_mpp_workspaces: Vec<Option<MxArray>>,
+    /// Turn-scoped multimodal payload metadata staged by `run_paged_multimodal_turn`, read by
+    /// `prime_prefix_state` (for `extra_keys` prefix lookup) and consumed by `paged_prefill*`
+    /// (for reusing upfront-encoded suffix embeddings or skipping ViT on cached images).
+    pub(crate) pending_multimodal: Option<PendingMultimodalTurn>,
+    /// Sequences whose `prime_dspark_prefix_state` preserved an image-covering target prefix
+    /// without a restorable draft context and must run AR fallback during `paged_prefill_with_draft_state`
+    /// and `begin_dspark_decode` instead of discarding the target prefix and re-running ViT.
+    pub(crate) dspark_ar_fallback_seqs: HashSet<SeqId>,
+}
+
+/// One image staged for a paged multimodal turn before prefix lookup decides whether its ViT
+/// encoding can be skipped.
+pub(crate) struct PendingMultimodalImage {
+    pub(crate) bytes: Vec<u8>,
+    /// First `IMAGE_PAD_ID` token index belonging to this image in `expanded_tokens`.
+    pub(crate) pad_start: usize,
+    /// One-past-the-last `IMAGE_PAD_ID` token index belonging to this image in `expanded_tokens`.
+    pub(crate) pad_end: usize,
+    /// Full `[pad_end - pad_start, D]` ViT embeddings pre-encoded before `prime_prefix_state`
+    /// mutates `seq_id` when the read-only prefix probe shows this image is uncached.
+    pub(crate) pre_encoded: Option<MxArray>,
+}
+
+/// Turn-scoped multimodal metadata staged across `prime_prefix_state` -> `paged_prefill*`.
+pub(crate) struct PendingMultimodalTurn {
+    pub(crate) image_key: u64,
+    pub(crate) image_token_positions: Vec<(u32, u64)>,
+    pub(crate) extra_keys: Vec<Vec<u64>>,
+    pub(crate) images: Vec<PendingMultimodalImage>,
 }
 
 impl Inkling2PagedRuntime {
@@ -288,6 +317,8 @@ impl Inkling2PagedRuntime {
             seq_image_lineage: HashMap::new(),
             seq_extra_capture_boundaries: HashMap::new(),
             persistent_mpp_workspaces: Vec::new(),
+            pending_multimodal: None,
+            dspark_ar_fallback_seqs: HashSet::new(),
         })
     }
 
@@ -319,6 +350,52 @@ impl Inkling2PagedRuntime {
             seq_image_lineage: HashMap::new(),
             seq_extra_capture_boundaries: HashMap::new(),
             persistent_mpp_workspaces: Vec::new(),
+            pending_multimodal: None,
+            dspark_ar_fallback_seqs: HashSet::new(),
+        }
+    }
+
+    /// Whether live sequence `seq_id` is bound to `cache_salt` across both Group 0's
+    /// adapter-bound `request_cache_salt` and `seq_cache_salt`. Fails closed when neither
+    /// salt is recorded or when either disagrees with `cache_salt`.
+    pub(crate) fn live_seq_matches_cache_salt(&self, seq_id: SeqId, cache_salt: u64) -> bool {
+        let adapter_salt = self
+            .coordinator
+            .full_adapter()
+            .request_cache_salt_for(seq_id);
+        let runtime_salt = self.seq_cache_salt.get(&seq_id).copied();
+        match (adapter_salt, runtime_salt) {
+            (Some(a), Some(r)) => a == cache_salt && r == cache_salt,
+            (Some(a), None) => a == cache_salt,
+            (None, Some(r)) => r == cache_salt,
+            (None, None) => false,
+        }
+    }
+
+    /// Resolve expanded image placeholder `(token_pos, digest_word)` positions for `seq_id`,
+    /// preferring per-sequence `seq_image_lineage` over the active owner's cached slice.
+    pub(crate) fn seq_image_lineage_positions(&self, seq_id: SeqId) -> &[(u32, u64)] {
+        if let Some((_, positions)) = self.seq_image_lineage.get(&seq_id) {
+            positions.as_slice()
+        } else if self.active_seq == seq_id {
+            self.cached_paged_image_token_positions.as_slice()
+        } else {
+            &[]
+        }
+    }
+
+    /// Build per-block `extra_keys` for `seq_id` over `total_tokens` (empty for text turns;
+    /// `build_paged_extra_keys(total_tokens, block_size, positions)` for image-lineage turns).
+    pub(crate) fn seq_extra_keys(&self, seq_id: SeqId, total_tokens: usize) -> Vec<Vec<u64>> {
+        let positions = self.seq_image_lineage_positions(seq_id);
+        if positions.is_empty() {
+            Vec::new()
+        } else {
+            crate::engine::build_paged_extra_keys(
+                total_tokens,
+                self.coordinator.block_size(),
+                positions,
+            )
         }
     }
 
@@ -656,6 +733,7 @@ impl Inkling2PagedRuntime {
         self.seq_cache_salt.remove(&seq_id);
         self.seq_image_lineage.remove(&seq_id);
         self.seq_extra_capture_boundaries.remove(&seq_id);
+        self.dspark_ar_fallback_seqs.remove(&seq_id);
         Ok(())
     }
 
@@ -672,6 +750,7 @@ impl Inkling2PagedRuntime {
         self.seq_cache_salt.remove(&seq_id);
         self.seq_image_lineage.remove(&seq_id);
         self.seq_extra_capture_boundaries.remove(&seq_id);
+        self.dspark_ar_fallback_seqs.remove(&seq_id);
     }
 
     pub fn snapshot_conv_state(&self, seq_id: SeqId) -> Option<Inkling2ShortConvState> {
@@ -1520,7 +1599,7 @@ impl Inkling2Inner {
         planned_rows: &[(SeqId, u32)],
         taps: &[MxArray],
     ) {
-        if taps.is_empty() || self.cached_image_key.is_some() {
+        if taps.is_empty() {
             return;
         }
         let any_reuse = self
@@ -1940,10 +2019,7 @@ impl Inkling2Inner {
                 self.active_draft_tap_visits()
                     .map(|taps| taps.to_vec())
                     .unwrap_or_default()
-            } else if reuse_cache
-                && self.cached_image_key.is_none()
-                && let Some(ref draft) = self.dflash2
-            {
+            } else if reuse_cache && let Some(ref draft) = self.dflash2 {
                 draft.config.target_layers.clone()
             } else {
                 Vec::new()
@@ -2736,10 +2812,7 @@ impl Inkling2Inner {
                 self.active_draft_tap_visits()
                     .map(|taps| taps.to_vec())
                     .unwrap_or_default()
-            } else if reuse_cache
-                && self.cached_image_key.is_none()
-                && let Some(ref draft) = self.dflash2
-            {
+            } else if reuse_cache && let Some(ref draft) = self.dflash2 {
                 draft.config.target_layers.clone()
             } else {
                 Vec::new()
@@ -2814,6 +2887,107 @@ impl Inkling2Inner {
         }
     }
 
+    /// Install or clear multimodal image lineage for `seq_id` (and the active owner fields when
+    /// `seq_id` is the active sequence).
+    pub(crate) fn set_seq_image_lineage(
+        &mut self,
+        seq_id: SeqId,
+        image_lineage: Option<(u64, &[(u32, u64)])>,
+    ) {
+        match image_lineage {
+            Some((key, positions)) => {
+                let is_active = self.paged.as_ref().is_none_or(|rt| rt.active_seq == seq_id);
+                if is_active {
+                    self.cached_image_key = Some(key);
+                }
+                if let Some(rt) = self.paged.as_mut() {
+                    let owned = positions.to_vec();
+                    if rt.active_seq == seq_id {
+                        rt.cached_paged_image_token_positions = owned.clone();
+                    }
+                    rt.seq_image_lineage.insert(seq_id, (key, owned));
+                }
+            }
+            None => self.clear_seq_image_lineage(seq_id),
+        }
+    }
+
+    /// Consume any staged multimodal images for the active turn, reusing any upfront pre-encoded
+    /// embeddings and running ViT ONLY as a defensive fallback for images whose `IMAGE_PAD_ID`
+    /// positions extend into the uncached suffix `[cached_prefix_len..)`, slicing any leading
+    /// rows already covered by the cached prefix.
+    ///
+    /// Returns `Ok(None)` with zero ViT calls when no pending multimodal turn is active OR when
+    /// every image is completely covered by `[0..cached_prefix_len)`.
+    pub(crate) fn take_and_encode_pending_multimodal_suffix(
+        &mut self,
+        cached_prefix_len: usize,
+    ) -> Result<Option<MxArray>> {
+        let Some(mut pending) = self
+            .paged
+            .as_mut()
+            .and_then(|rt| rt.pending_multimodal.take())
+        else {
+            return Ok(None);
+        };
+        let mut needed: Vec<PendingMultimodalImage> = pending
+            .images
+            .drain(..)
+            .filter(|img| img.pad_end > cached_prefix_len)
+            .collect();
+        if needed.is_empty() {
+            if let Some(last_end) = pending
+                .image_token_positions
+                .iter()
+                .map(|&(pos, _)| pos as usize + 1)
+                .max()
+            {
+                tracing::info!(
+                    target: "mlx_core::inference",
+                    event = "vlm_vision_tower_skip",
+                    model = "inkling2",
+                    cached_prefix_tokens = cached_prefix_len,
+                    last_image_exclusive = last_end,
+                    "skipping Inkling2 ViT because all image spans are covered by cached prefix"
+                );
+            }
+            return Ok(None);
+        }
+        let mut emb_chunks = Vec::with_capacity(needed.len());
+        for mut img in needed.drain(..) {
+            let expected_rows = img.pad_end.saturating_sub(img.pad_start);
+            let mut emb = if let Some(pre) = img.pre_encoded.take() {
+                pre
+            } else {
+                let vision = self
+                    .vision_encoder
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Inkling2 vision encoder is not loaded"))?;
+                let (encoded, grid_rows, grid_cols) = vision.encode_image_bytes(&img.bytes)?;
+                let actual_rows = grid_rows.saturating_mul(grid_cols);
+                if actual_rows != expected_rows {
+                    return Err(Error::from_reason(format!(
+                        "Inkling2 vision: probed {expected_rows} tokens but ViT produced {actual_rows} ({grid_rows}x{grid_cols})"
+                    )));
+                }
+                MxArray::eval_arrays_with_context(&[&encoded], "inkling2::vision::encode")?;
+                encoded
+            };
+            let skip_rows = cached_prefix_len.saturating_sub(img.pad_start);
+            if skip_rows > 0 {
+                let d = emb.shape()?[1];
+                emb = emb.slice(&[skip_rows as i64, 0], &[expected_rows as i64, d])?;
+            }
+            emb_chunks.push(emb);
+        }
+        if emb_chunks.len() == 1 {
+            Ok(emb_chunks.pop())
+        } else {
+            let refs: Vec<&MxArray> = emb_chunks.iter().collect();
+            Ok(Some(MxArray::concatenate_many(refs, Some(0))?))
+        }
+    }
+
     pub(crate) fn maybe_capture_rolling_checkpoint(
         &mut self,
         seq_id: SeqId,
@@ -2839,9 +3013,6 @@ impl Inkling2Inner {
         conv: &Inkling2ShortConvState,
         cache_salt: u64,
     ) -> Result<()> {
-        if self.seq_has_image_lineage(seq_id) {
-            return Ok(());
-        }
         let now = self.governor_now();
         let governor = self
             .memory_registration
@@ -2872,29 +3043,33 @@ impl Inkling2Inner {
         } else {
             return Ok(());
         };
+        let extra_keys = rt.seq_extra_keys(seq_id, source.len());
         let draft_win = rt
             .block_boundary_draft_window
             .get(&seq_id)
             .filter(|(wb, _)| *wb == end_u32)
             .map(|(_, w)| w);
         let is_ordinary = class == StateClass::Ordinary;
-        let _ = rt.state_store.capture_boundary_with_window_and_options(
-            &mut rt.coordinator,
-            conv,
-            seq_id,
-            source,
-            end_u32,
-            cache_salt,
-            class,
-            draft_win,
-            governor,
-            CaptureOptions {
-                keep_prev_checkpoint: is_ordinary,
-                enqueue_write_behind: is_ordinary,
-                is_head: is_extra_head,
-                now,
-            },
-        )?;
+        let _ = rt
+            .state_store
+            .capture_boundary_with_window_and_options_and_extra_keys(
+                &mut rt.coordinator,
+                conv,
+                seq_id,
+                source,
+                end_u32,
+                &extra_keys,
+                cache_salt,
+                class,
+                draft_win,
+                governor,
+                CaptureOptions {
+                    keep_prev_checkpoint: is_ordinary,
+                    enqueue_write_behind: is_ordinary,
+                    is_head: is_extra_head,
+                    now,
+                },
+            )?;
         Ok(())
     }
 
@@ -2952,9 +3127,6 @@ impl Inkling2Inner {
         seq_id: SeqId,
         prev_pos: u32,
     ) {
-        if self.seq_has_image_lineage(seq_id) || self.cached_image_key.is_some() {
-            return;
-        }
         let Some((boundary, conv, cache_salt, tokens)) = self.paged.as_ref().and_then(|rt| {
             if !rt.seq_reuse_cache(seq_id) {
                 return None;
@@ -2987,27 +3159,32 @@ impl Inkling2Inner {
         let Some(rt) = self.paged.as_mut() else {
             return;
         };
+        let extra_keys = rt.seq_extra_keys(seq_id, tokens.len());
         let draft_win = rt
             .block_boundary_draft_window
             .get(&seq_id)
             .filter(|(wb, _)| *wb == boundary)
             .map(|(_, w)| w);
-        if let Err(err) = rt.state_store.capture_boundary_with_window_and_options(
-            &mut rt.coordinator,
-            &conv,
-            seq_id,
-            &tokens,
-            boundary,
-            cache_salt,
-            StateClass::Checkpoint,
-            draft_win,
-            governor,
-            CaptureOptions {
-                keep_prev_checkpoint: true,
-                now,
-                ..CaptureOptions::default()
-            },
-        ) {
+        if let Err(err) = rt
+            .state_store
+            .capture_boundary_with_window_and_options_and_extra_keys(
+                &mut rt.coordinator,
+                &conv,
+                seq_id,
+                &tokens,
+                boundary,
+                &extra_keys,
+                cache_salt,
+                StateClass::Checkpoint,
+                draft_win,
+                governor,
+                CaptureOptions {
+                    keep_prev_checkpoint: true,
+                    now,
+                    ..CaptureOptions::default()
+                },
+            )
+        {
             tracing::warn!(
                 target: "mlx_core::inkling2::state_disk",
                 seq_id,
@@ -3295,11 +3472,8 @@ impl Inkling2Inner {
             }
         }
 
-        let has_image_lineage = self.seq_has_image_lineage(seq_id);
         let capture_prefix = capture_prefix.filter(|prefix| {
             prefix.reuse_cache
-                && image_embeddings.is_none()
-                && !has_image_lineage
                 && existing as usize == prefix.effective_cached_prefix_len
                 && existing as usize + tokens.len() <= prefix.full_tokens.len()
         });
@@ -3316,8 +3490,6 @@ impl Inkling2Inner {
             .is_some_and(|rt| rt.seq_reuse_cache(seq_id));
         let dflash2_ar_taps: Vec<usize> = if tap_visit_indices.is_empty()
             && allow_draft_window
-            && image_embeddings.is_none()
-            && !has_image_lineage
             && let Some(ref draft) = self.dflash2
         {
             draft.config.target_layers.clone()
@@ -3608,10 +3780,7 @@ impl Inkling2Inner {
             .paged
             .as_ref()
             .is_some_and(|rt| rt.seq_reuse_cache(seq_id));
-        let tap_visits = if allow_draft_window
-            && self.cached_image_key.is_none()
-            && let Some(ref draft) = self.dflash2
-        {
+        let tap_visits = if allow_draft_window && let Some(ref draft) = self.dflash2 {
             draft.config.target_layers.clone()
         } else {
             Vec::new()
@@ -3718,10 +3887,7 @@ impl Inkling2Inner {
             .paged
             .as_ref()
             .is_some_and(|rt| seq_ids.iter().any(|&sid| rt.seq_reuse_cache(sid)));
-        let tap_visits = if self.cached_image_key.is_none()
-            && any_reuse
-            && let Some(ref draft) = self.dflash2
-        {
+        let tap_visits = if any_reuse && let Some(ref draft) = self.dflash2 {
             draft.config.target_layers.clone()
         } else {
             Vec::new()
@@ -6139,42 +6305,39 @@ impl PagedStepModel for Inkling2PagedDecode<'_> {
                 .map_err(Error::from_reason)?;
             (seq_id, pos)
         };
-        let no_image = self.model.cached_image_key.is_none();
         let reuse_cache = self
             .model
             .paged
             .as_ref()
             .is_some_and(|rt| rt.seq_reuse_cache(seq_id));
-        let has_matching_dflash2 = no_image
-            && self.model.dflash2.is_some()
+        let has_matching_dflash2 = self.model.dflash2.is_some()
             && matches!(
                 self.model.dspark_turn_contexts.get(&seq_id),
                 Some(Inkling2DraftContext::Dflash2(dctx))
                     if dctx.committed_len() as u32 == first_pos
             );
-        let has_matching_dspark = no_image
+        let has_matching_dspark = self.model.cached_image_key.is_none()
             && self.model.dspark.is_some()
             && matches!(
                 self.model.dspark_turn_contexts.get(&seq_id),
                 Some(Inkling2DraftContext::Dspark(dctx))
                     if dctx.committed_len as u32 == first_pos
             );
-        let tap_visits =
-            if has_matching_dflash2 || (no_image && reuse_cache && self.model.dflash2.is_some()) {
-                self.model
-                    .dflash2
-                    .as_ref()
-                    .map(|d| d.config.target_layers.clone())
-                    .unwrap_or_default()
-            } else if has_matching_dspark {
-                self.model
-                    .dspark
-                    .as_ref()
-                    .map(|d| d.config.target_layer_ids.clone())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+        let tap_visits = if has_matching_dflash2 || (reuse_cache && self.model.dflash2.is_some()) {
+            self.model
+                .dflash2
+                .as_ref()
+                .map(|d| d.config.target_layers.clone())
+                .unwrap_or_default()
+        } else if has_matching_dspark {
+            self.model
+                .dspark
+                .as_ref()
+                .map(|d| d.config.target_layer_ids.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let (_, step_pos, taps) = self.model.paged_decode_step_with_taps(
             seq_id,
@@ -6281,7 +6444,7 @@ impl PagedStepModel for Inkling2PagedDecode<'_> {
                     drop_draft_state(self.model, seq_id);
                 }
             }
-        } else if no_image && reuse_cache && self.model.dflash2.is_some() {
+        } else if reuse_cache && self.model.dflash2.is_some() {
             if taps.is_empty() {
                 if let Some(rt) = self.model.paged.as_mut() {
                     rt.invalidate_draft_window(seq_id);
@@ -6856,6 +7019,11 @@ impl ChatBackend for Inkling2Inner {
         }
     }
 
+    /// Inkling2 renders chat prompts natively in Rust (`tools/inkling.rs`) rather than through a
+    /// Jinja template, so Jinja continuation splicing is disabled. `ChatCmd::SessionContinue` on
+    /// image sessions routes directly through `run_paged_multimodal_turn`, where header-only
+    /// `probe_image_grid_bytes` + live/`StateStore` `extra_keys` prefix hits skip ViT cleanly and
+    /// any history/image divergence falls back to full-media replay.
     fn uses_jinja_continuation(&self) -> bool {
         false
     }
@@ -6877,6 +7045,7 @@ impl ChatBackend for Inkling2Inner {
         let _ = self.retract_open_dspark_wave();
         if let Some(ref mut rt) = self.paged {
             rt.cached_paged_image_token_positions.clear();
+            rt.pending_multimodal = None;
             if scope == ResetScope::Command {
                 self.dspark_turn_contexts.clear();
                 self.scheduled_dspark.clear();
@@ -6894,6 +7063,7 @@ impl ChatBackend for Inkling2Inner {
                 rt.seq_cache_salt.clear();
                 rt.seq_image_lineage.clear();
                 rt.seq_extra_capture_boundaries.clear();
+                rt.dspark_ar_fallback_seqs.clear();
                 rt.persistent_mpp_workspaces.clear();
             } else {
                 let seq = rt.active_seq;
@@ -7022,12 +7192,18 @@ impl ChatBackend for Inkling2Inner {
             MediaPlan::NONE
         };
         let paged_spec = self.paged.is_some() && self.has_speculative_draft();
+        let paged_dflash2 = self.paged.is_some() && self.dflash2.is_some();
         let cuda_spec =
             self.paged.is_none() && self.use_cuda_fast() && self.has_speculative_draft();
+        let speculative_media = if paged_dflash2 {
+            MediaCapabilities::IMAGES
+        } else {
+            MediaCapabilities::NONE
+        };
         let speculative = if paged_spec || cuda_spec {
             Some(SpeculativePlan {
                 kind: SpeculativeKind::DraftModel,
-                supported_input_media: MediaCapabilities::NONE,
+                supported_input_media: speculative_media,
                 supported_context_media: MediaCapabilities::NONE,
                 supports_paged_attention: paged_spec,
                 supports_streaming: true,
@@ -7077,9 +7253,16 @@ impl ChatBackend for Inkling2Inner {
     }
 
     /// Execute an image-bearing turn on the exclusive barrier lane:
-    /// encodes all images with the PE-Lang ViT, expands `IMAGE_PAD_ID` placeholders, prefills on
-    /// the block-paged hybrid pools (or flat fallback), runs the shared decode loop, and finalizes.
+    /// - Paged path: header-only grid probe -> `expand_image_tokens_with_spans` -> image-keyed
+    ///   `StateStore` / `PrefixRegistry` lookup (`extra_keys`) -> ViT ONLY for images extending
+    ///   past `cached_prefix_len` (zero ViT on multi-turn hits!) -> shared `run_paged_dspark_turn`
+    ///   (DFlash2) or `run_paged_turn` (AR fallback).
+    /// - Flat/CUDA fallback: encodes all images with the PE-Lang ViT, expands `IMAGE_PAD_ID`
+    ///   placeholders, prefills on flat/CUDA cache, runs the shared decode loop, and finalizes.
     fn run_multimodal_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        if self.paged.is_some() {
+            return self.run_paged_multimodal_turn(args);
+        }
         let vision = self
             .vision_encoder
             .as_ref()
@@ -7088,7 +7271,7 @@ impl ChatBackend for Inkling2Inner {
         let mut grids = Vec::with_capacity(args.media.images.len());
         for img_bytes in args.media.images {
             let (emb, grid_rows, grid_cols) = vision.encode_image_bytes(img_bytes)?;
-            emb.eval();
+            MxArray::eval_arrays_with_context(&[&emb], "inkling2::vision::encode")?;
             emb_chunks.push(emb);
             grids.push((grid_rows, grid_cols));
         }
@@ -7384,6 +7567,138 @@ impl ChatBackend for Inkling2Inner {
     }
 }
 
+impl Inkling2Inner {
+    /// Paged multimodal whole-turn driver:
+    /// 1. Probe `(grid_rows, grid_cols)` from image headers (zero pixel decode / zero ViT),
+    ///    expand `IMAGE_PAD_ID` tokens, compute `(image_key, image_token_positions, extra_keys)`.
+    /// 2. Perform a read-only prefix probe (live continuation + salted `StateStore` lookup) BEFORE
+    ///    mutating `seq_id`, and upfront-encode ONLY uncached images (`pad_end > candidate_cached_len`).
+    ///    If pixel decode or ViT fails, return `Err` immediately without touching `seq_id` or calling
+    ///    `abort_paged_turn`, leaving any established live session 100% intact.
+    /// 3. Stage `pending_multimodal` on `Inkling2PagedRuntime` and route through the shared
+    ///    `run_paged_dspark_turn` (when `enable_mtp && self.dflash2.is_some()`) or
+    ///    `run_paged_turn` (AR fallback). `paged_prefill*` reuses pre-encoded embeddings and skips
+    ///    ViT completely for images covered by `[0..cached_prefix_len)`.
+    fn run_paged_multimodal_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        let vision_cfg = self
+            .vision_encoder
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Inkling2 vision encoder is not loaded"))?
+            .config
+            .clone();
+        let mut grids = Vec::with_capacity(args.media.images.len());
+        for img_bytes in args.media.images {
+            grids.push(probe_image_grid_bytes(img_bytes, &vision_cfg)?);
+        }
+        let image_token_counts: Vec<usize> = grids.iter().map(|(r, c)| r * c).collect();
+        let (expanded_tokens, pad_spans) =
+            expand_image_tokens_with_spans(args.tokens, &image_token_counts)?;
+        let pending = if args.media.images.is_empty() {
+            None
+        } else {
+            let (image_key, per_image_digests) =
+                crate::engine::compute_image_cache_keys(args.media.images);
+            let image_token_positions = crate::engine::map_expanded_image_token_positions(
+                &expanded_tokens,
+                IMAGE_PAD_ID,
+                &image_token_counts,
+                &per_image_digests,
+            )
+            .map_err(Error::from_reason)?;
+            let (seq_id, bs) = {
+                let rt = self
+                    .paged
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
+                (rt.active_seq, rt.coordinator.block_size())
+            };
+            let extra_keys = crate::engine::build_paged_extra_keys(
+                expanded_tokens.len(),
+                bs,
+                &image_token_positions,
+            );
+            let reuse_cache = if args.plan.is_delta {
+                true
+            } else {
+                args.params.reuse_cache
+            };
+            let candidate_cached_len = self.probe_prefix_cached_len_readonly(
+                seq_id,
+                &expanded_tokens,
+                reuse_cache,
+                args.params.cache_salt,
+                Some((image_key, image_token_positions.as_slice())),
+                &extra_keys,
+            );
+            let vision = self
+                .vision_encoder
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Inkling2 vision encoder is not loaded"))?;
+            let mut images = Vec::with_capacity(args.media.images.len());
+            for (bytes, (pad_start, pad_end)) in args.media.images.iter().zip(pad_spans) {
+                let pre_encoded = if pad_end > candidate_cached_len {
+                    let (emb, grid_rows, grid_cols) = vision.encode_image_bytes(bytes)?;
+                    let expected_rows = pad_end.saturating_sub(pad_start);
+                    let actual_rows = grid_rows.saturating_mul(grid_cols);
+                    if actual_rows != expected_rows {
+                        return Err(Error::from_reason(format!(
+                            "Inkling2 vision: probed {expected_rows} tokens but ViT produced {actual_rows} ({grid_rows}x{grid_cols})"
+                        )));
+                    }
+                    MxArray::eval_arrays_with_context(&[&emb], "inkling2::vision::encode")?;
+                    Some(emb)
+                } else {
+                    None
+                };
+                images.push(PendingMultimodalImage {
+                    bytes: bytes.clone(),
+                    pad_start,
+                    pad_end,
+                    pre_encoded,
+                });
+            }
+            Some(PendingMultimodalTurn {
+                image_key,
+                image_token_positions,
+                extra_keys,
+                images,
+            })
+        };
+
+        if let Some(rt) = self.paged.as_mut() {
+            rt.pending_multimodal = pending;
+        }
+        let mut mm_args = WholeTurnArgs {
+            tokens: &expanded_tokens,
+            config: args.config,
+            params: args.params,
+            tokenizer: args.tokenizer,
+            eos_id: args.eos_id,
+            thinking: args.thinking,
+            plan: args.plan,
+            media: crate::engine::plan::MediaInputs {
+                images: args.media.images,
+                audio: args.media.audio,
+            },
+            sink: args.sink,
+            cancelled: args.cancelled,
+        };
+        let use_dflash2 = matches!(
+            args.plan.decoder,
+            crate::engine::plan::DecoderPlan::Speculative(_)
+        ) && self.dflash2.is_some();
+        let res = if use_dflash2 {
+            crate::engine::dspark_turn::run_paged_dspark_turn(self, &mut mm_args)
+        } else {
+            run_paged_turn(self, &mut mm_args)
+        };
+        if let Some(rt) = self.paged.as_mut() {
+            rt.pending_multimodal = None;
+        }
+        res
+    }
+}
+
 impl PagedBackend for Inkling2Inner {
     type PagedDecode<'a>
         = PagedStepper<Inkling2PagedDecode<'a>>
@@ -7404,7 +7719,28 @@ impl PagedBackend for Inkling2Inner {
             .as_ref()
             .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?
             .active_seq;
-        let prefix = self.prepare_prefix_sync(seq_id, plan, reuse_cache, cache_salt)?;
+        let (image_lineage, extra_keys): (Option<(u64, Vec<(u32, u64)>)>, Vec<Vec<u64>>) =
+            if let Some(mm) = self
+                .paged
+                .as_ref()
+                .and_then(|rt| rt.pending_multimodal.as_ref())
+            {
+                (
+                    Some((mm.image_key, mm.image_token_positions.clone())),
+                    mm.extra_keys.clone(),
+                )
+            } else {
+                (None, Vec::new())
+            };
+        let lineage_ref = image_lineage.as_ref().map(|(k, pos)| (*k, pos.as_slice()));
+        let prefix = self.prepare_prefix_sync_with_extra_keys(
+            seq_id,
+            plan,
+            reuse_cache,
+            cache_salt,
+            lineage_ref,
+            &extra_keys,
+        )?;
         if let Some(rt) = self.paged.as_mut() {
             rt.seq_reuse_cache.insert(seq_id, prefix.reuse_cache);
             rt.seq_cache_salt.insert(seq_id, prefix.cache_salt);
@@ -7429,10 +7765,12 @@ impl PagedBackend for Inkling2Inner {
         self.dspark_turn_contexts.remove(&seq_id);
         self.scheduled_dspark.seq_lanes.remove(&seq_id);
         self.scheduled_dspark.sync_decode_limit();
+        let suffix_emb =
+            self.take_and_encode_pending_multimodal_suffix(prefix.effective_cached_prefix_len)?;
         let (logits, _) = self.paged_prefill_sequence_with_taps_and_prefix(
             seq_id,
             suffix_tokens,
-            None,
+            suffix_emb.as_ref(),
             &[],
             Some(prefix),
             None,
@@ -7452,7 +7790,6 @@ impl PagedBackend for Inkling2Inner {
         let Some(seq_id) = self.paged.as_ref().map(|rt| rt.active_seq) else {
             return;
         };
-        let has_image_lineage = self.seq_has_image_lineage(seq_id);
         let now = self.governor_now();
         let governor = self
             .memory_registration
@@ -7465,71 +7802,64 @@ impl PagedBackend for Inkling2Inner {
                 rt.coordinator.activate_request_all(seq_id)?;
                 rt.coordinator.eval_pending_pool_writes_all()?;
                 if reuse_cache {
-                    let extra_keys = if rt.cached_paged_image_token_positions.is_empty() {
-                        Vec::new()
-                    } else {
-                        let total_tokens = rt
-                            .coordinator
-                            .full_adapter()
-                            .request_tokens_for(seq_id)
-                            .map_or(0, |t| t.len());
-                        let bs = rt.coordinator.block_size();
-                        crate::engine::build_paged_extra_keys(
-                            total_tokens,
-                            bs,
-                            &rt.cached_paged_image_token_positions,
-                        )
-                    };
+                    let total_tokens = rt
+                        .coordinator
+                        .full_adapter()
+                        .request_tokens_for(seq_id)
+                        .map_or(0, |t| t.len());
+                    let extra_keys = rt.seq_extra_keys(seq_id, total_tokens);
                     rt.coordinator
                         .finalize_keep_live_all(seq_id, &extra_keys, cache_salt)?;
 
                     // Capture turn-end ordinary state (`StateClass::Ordinary`) into the hybrid
                     // StateStore (40 SWA trailing blocks + 48 ShortConv states + optional DFlash2
                     // 4-bit DraftContextWindow) anchored on the exact deepest complete `block_size`
-                    // boundary where ShortConv was snapshotted!
-                    if !has_image_lineage {
-                        let recorded = rt.coordinator.request_token_count_all(seq_id).unwrap_or(0);
-                        let bs = rt.coordinator.block_size().max(1);
-                        if let Some((boundary, conv)) = rt.current_block_boundary_conv(seq_id)
-                            && boundary > 0
-                            && boundary <= recorded
-                            && boundary.is_multiple_of(bs)
-                            && let Some(tokens) = rt
-                                .coordinator
-                                .full_adapter()
-                                .request_tokens_for(seq_id)
-                                .map(|t| t.to_vec())
-                            && tokens.len() >= boundary as usize
+                    // boundary where ShortConv was snapshotted (isolated via `extra_keys` for
+                    // image-bearing sessions).
+                    let recorded = rt.coordinator.request_token_count_all(seq_id).unwrap_or(0);
+                    let bs = rt.coordinator.block_size().max(1);
+                    if let Some((boundary, conv)) = rt.current_block_boundary_conv(seq_id)
+                        && boundary > 0
+                        && boundary <= recorded
+                        && boundary.is_multiple_of(bs)
+                        && let Some(tokens) = rt
+                            .coordinator
+                            .full_adapter()
+                            .request_tokens_for(seq_id)
+                            .map(|t| t.to_vec())
+                        && tokens.len() >= boundary as usize
+                    {
+                        let capture_extra_keys = rt.seq_extra_keys(seq_id, tokens.len());
+                        let draft_win = rt
+                            .block_boundary_draft_window
+                            .get(&seq_id)
+                            .filter(|(wb, _)| *wb == boundary)
+                            .map(|(_, w)| w);
+                        if let Err(err) = rt
+                            .state_store
+                            .capture_boundary_with_window_and_options_and_extra_keys(
+                                &mut rt.coordinator,
+                                &conv,
+                                seq_id,
+                                &tokens,
+                                boundary,
+                                &capture_extra_keys,
+                                cache_salt,
+                                StateClass::Ordinary,
+                                draft_win,
+                                governor,
+                                CaptureOptions {
+                                    keep_prev_checkpoint: true,
+                                    enqueue_write_behind: true,
+                                    is_head: false,
+                                    now,
+                                },
+                            )
                         {
-                            let draft_win = rt
-                                .block_boundary_draft_window
-                                .get(&seq_id)
-                                .filter(|(wb, _)| *wb == boundary)
-                                .map(|(_, w)| w);
-                            if let Err(err) =
-                                rt.state_store.capture_boundary_with_window_and_options(
-                                    &mut rt.coordinator,
-                                    &conv,
-                                    seq_id,
-                                    &tokens,
-                                    boundary,
-                                    cache_salt,
-                                    StateClass::Ordinary,
-                                    draft_win,
-                                    governor,
-                                    CaptureOptions {
-                                        keep_prev_checkpoint: true,
-                                        enqueue_write_behind: true,
-                                        is_head: false,
-                                        now,
-                                    },
-                                )
-                            {
-                                tracing::warn!(
-                                    target: "mlx_core::inkling2::paged",
-                                    "Inkling2 finalize StateStore capture at boundary={boundary} failed: {err}"
-                                );
-                            }
+                            tracing::warn!(
+                                target: "mlx_core::inkling2::paged",
+                                "Inkling2 finalize StateStore capture at boundary={boundary} failed: {err}"
+                            );
                         }
                     }
                 } else {
@@ -7674,6 +8004,8 @@ impl PagedBackend for Inkling2Inner {
             let seq = rt.active_seq;
             rt.state_store.clear_seq_checkpoint(seq);
             rt.cached_paged_image_token_positions.clear();
+            rt.pending_multimodal = None;
+            rt.dspark_ar_fallback_seqs.remove(&seq);
             rt.release_sequence(seq);
             self.dspark_turn_contexts.remove(&seq);
             self.scheduled_dspark.seq_lanes.remove(&seq);
@@ -10113,13 +10445,13 @@ mod dflash2_plan_tests {
         let block_size = backend.dflash2.as_ref().unwrap().config.block_size;
         assert_eq!(block_size, DFLASH2_DRAFT_PROPOSALS);
 
-        // 1. `execution_plan()` must advertise `SpeculativePlan` when DFlash2 + paged are active.
+        // 1. `execution_plan()` must advertise `SpeculativePlan` with image media support when DFlash2 + paged are active.
         let exec = backend.execution_plan();
         assert_eq!(
             exec.speculative,
             Some(SpeculativePlan {
                 kind: SpeculativeKind::DraftModel,
-                supported_input_media: MediaCapabilities::NONE,
+                supported_input_media: MediaCapabilities::IMAGES,
                 supported_context_media: MediaCapabilities::NONE,
                 supports_paged_attention: true,
                 supports_streaming: true,

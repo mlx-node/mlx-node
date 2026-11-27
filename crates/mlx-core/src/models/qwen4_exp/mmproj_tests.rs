@@ -781,11 +781,16 @@ fn gguf_mmproj_image_turn_and_live_continuation_reuse_without_reencoding_vision(
         defaults: Default::default(),
         saved_history: Vec::new(),
         rows: HashMap::new(),
+        row_access_seq: 0,
+        row_last_used: HashMap::new(),
+        evicted_barrier_seqs: Vec::new(),
+        pending_turn_salt: std::cell::Cell::new(None),
         active_seq: None,
         mtp: Default::default(),
         has_mtp: false,
         vision,
         media_prefill: None,
+        exclusive_draft_armed: false,
         _pool_guard: None,
         memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
         max_context: None,
@@ -1250,4 +1255,1794 @@ fn incomplete_or_mismatched_shape_sole_mmproj_degrades_cleanly_to_text_only() {
             "{label}: supports_images must stay false"
         );
     }
+}
+
+/// Write a multimodal GGUF checkpoint from a source GGUF (either BF16 stock or
+/// direct-bank Q5_1 routed experts) by expanding `token_embd.weight` /
+/// `output.weight` past `IMAGE_TOKEN_ID` and setting `context_length = 256`
+/// plus M-RoPE `dimension_sections = [1, 1, 0, 0]`.
+fn write_multimodal_qwen4_gguf_from(src: &Path, dst: &Path) {
+    let parsed = parse_gguf(src).unwrap();
+    let raw_file = fs::read(src).unwrap();
+    let target_vocab = 248_064usize;
+
+    let mut metadata: Vec<(String, GgufMetaValue)> = parsed
+        .metadata
+        .iter()
+        .map(|(k, v)| {
+            if k == "qwen4exp.context_length" {
+                (k.clone(), GgufMetaValue::Uint32(256))
+            } else if k == "qwen4exp.ple.layer_multipliers" {
+                (
+                    k.clone(),
+                    GgufMetaValue::ArrayU64(vec![
+                        23_703_573_157_769,
+                        20_109_073_645_365,
+                        8_052_911_324_071,
+                    ]),
+                )
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect();
+    if !metadata
+        .iter()
+        .any(|(k, _)| k == "qwen4exp.rope.dimension_sections")
+    {
+        metadata.push((
+            "qwen4exp.rope.dimension_sections".into(),
+            GgufMetaValue::ArrayI32(vec![1, 1, 0, 0]),
+        ));
+    }
+
+    let mut owned_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    for t in &parsed.tensors {
+        let start = (parsed.data_offset + t.offset) as usize;
+        let len = t.data_size().unwrap() as usize;
+        let slice = &raw_file[start..start + len];
+        if t.name == "token_embd.weight" || t.name == "output.weight" {
+            let width = t.dims[0] as usize;
+            let row_bytes = width * t.tensor_type.type_size();
+            let mut expanded = vec![0u8; target_vocab * row_bytes];
+            expanded[..slice.len()].copy_from_slice(slice);
+            owned_tensors.push((
+                t.name.clone(),
+                vec![t.dims[0], target_vocab as u64],
+                t.tensor_type,
+                expanded,
+            ));
+        } else {
+            owned_tensors.push((
+                t.name.clone(),
+                t.dims.clone(),
+                t.tensor_type,
+                slice.to_vec(),
+            ));
+        }
+    }
+    let meta_refs: Vec<(&str, GgufMetaValue)> = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let tensor_refs: Vec<(&str, &[u64], GgufTensorType, &[u8])> = owned_tensors
+        .iter()
+        .map(|(n, d, ty, data)| (n.as_str(), d.as_slice(), *ty, data.as_slice()))
+        .collect();
+    fs::write(dst, build_minimal_gguf(&meta_refs, &tensor_refs)).unwrap();
+}
+
+fn build_multimodal_inner(name: &str, direct: bool) -> (TestDir, PathBuf, config::Config, Inner) {
+    let dir = TestDir::new(name);
+    let model_path = dir.0.join("model.gguf");
+    if direct {
+        let base = dir.0.join("base-direct.gguf");
+        let _ = super::write_direct_gguf_fixture(&base);
+        write_multimodal_qwen4_gguf_from(&base, &model_path);
+    } else {
+        write_multimodal_qwen4_gguf(&model_path);
+    }
+    let mmproj_path = dir.0.join("mmproj-BF16.gguf");
+    fs::write(
+        &mmproj_path,
+        build_qwen4_mmproj_gguf(32, Some(vec![false]), false, None, true, false),
+    )
+    .unwrap();
+
+    let mut store = weights::Store::open_fixture(&model_path, None).unwrap();
+    let mut cfg = gguf::config(&store).unwrap();
+    let raw = load_plan::attach_auxiliary(&mut store, &mut cfg, &model_path, None).unwrap();
+    let vision = media::Vision::metadata(&raw, &store, &cfg).unwrap();
+    assert!(vision.available());
+
+    let mut decoder = decoder::Decoder::new(cfg.clone(), store).unwrap();
+    decoder.paged = Some(paged::create_fixture(&cfg).unwrap());
+    if direct {
+        super::go_live(&mut decoder, 0);
+        assert!(decoder.weights.plan.direct);
+        let probe = MxArray::from_uint32(&[0], &[1]).unwrap();
+        for layer in 0..decoder.config.num_hidden_layers {
+            decoder
+                .weights
+                .device_expert_slots(layer, &probe)
+                .unwrap()
+                .expect("direct layer banks filled");
+        }
+        decoder.weights.start_direct_fill().unwrap();
+        decoder.weights.publish_live();
+    }
+    let tokenizer = multimodal_test_tokenizer(&dir.0);
+    // Assistant opening `<|im_start|> assistant` matches `multimodal_test_tokenizer`.
+    let open = vec![0u32, 4u32];
+    let inner = Inner {
+        decoder,
+        tokenizer,
+        defaults: Default::default(),
+        saved_history: Vec::new(),
+        rows: HashMap::new(),
+        row_access_seq: 0,
+        row_last_used: HashMap::new(),
+        evicted_barrier_seqs: Vec::new(),
+        pending_turn_salt: std::cell::Cell::new(None),
+        active_seq: None,
+        mtp: Default::default(),
+        has_mtp: false,
+        vision,
+        media_prefill: None,
+        exclusive_draft_armed: false,
+        _pool_guard: None,
+        memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
+        max_context: None,
+        open_turns: Default::default(),
+        exclusive_turn: false,
+        wired: None,
+        prefix_states: prefix_state::States::new(open),
+        disk: None,
+        telemetry: Arc::new(prefix_disk::Telemetry::default()),
+        draft: None,
+    };
+    (dir, mmproj_path, cfg, inner)
+}
+
+struct MultimodalDriver {
+    state: crate::engine::hybrid_scheduler::HybridSchedulerState<Inner>,
+    sender: tokio::sync::mpsc::UnboundedSender<ModelCommand>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<ModelCommand>,
+}
+
+impl MultimodalDriver {
+    fn new(inner: Inner) -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            state: crate::engine::hybrid_scheduler::HybridSchedulerState::new(inner).unwrap(),
+            sender,
+            receiver,
+        }
+    }
+
+    fn drive_chat(
+        &mut self,
+        mut rx: tokio::sync::oneshot::Receiver<Result<crate::engine::types::ChatResult>>,
+    ) -> Result<crate::engine::types::ChatResult> {
+        for _ in 0..4096 {
+            if let Ok(result) = rx.try_recv() {
+                return result;
+            }
+            assert!(matches!(
+                self.state.drive(&mut self.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+        }
+        panic!("multimodal scheduler turn did not finish");
+    }
+
+    fn session_start(
+        &mut self,
+        owner: &str,
+        messages: Vec<ChatMessage>,
+        config: ChatConfig,
+    ) -> Result<crate::engine::types::ChatResult> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let cmd = crate::engine::cmd::ChatCmd::SessionStart {
+            messages,
+            config: ChatConfig {
+                cache_owner_id: Some(owner.to_string()),
+                ..config
+            },
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        self.sender.send(ModelCommand::from_chat(cmd)).unwrap();
+        self.drive_chat(rx)
+    }
+
+    fn session_continue(
+        &mut self,
+        owner: &str,
+        messages: Vec<ChatMessage>,
+        config: ChatConfig,
+    ) -> Result<crate::engine::types::ChatResult> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let cmd = crate::engine::cmd::ChatCmd::SessionContinue {
+            messages,
+            config: ChatConfig {
+                cache_owner_id: Some(owner.to_string()),
+                ..config
+            },
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        self.sender.send(ModelCommand::from_chat(cmd)).unwrap();
+        self.drive_chat(rx)
+    }
+
+    fn release_owner(&mut self, owner: &str) {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let cmd = crate::engine::cmd::ChatCmd::ReleaseCacheOwner {
+            owner_id: owner.to_string(),
+            reply,
+        };
+        self.sender.send(ModelCommand::from_chat(cmd)).unwrap();
+        for _ in 0..64 {
+            if rx.try_recv().is_ok() {
+                return;
+            }
+            assert!(matches!(
+                self.state.drive(&mut self.receiver),
+                crate::model_thread::LoopControl::Continue
+            ));
+        }
+        panic!("release_owner did not finish");
+    }
+}
+
+fn long_user_prompt_text() -> String {
+    // 36 known tokens after the 64-token image so total prompt > 96 tokens
+    // and the replay boundary at row 96 lies strictly past the image run.
+    (8..44u32)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn image_user_message(png: &[u8], text: String) -> ChatMessage {
+    ChatMessage {
+        role: "user".into(),
+        content: text,
+        tool_calls: None,
+        tool_call_id: None,
+        is_error: None,
+        reasoning_content: None,
+        thinking_enabled: None,
+        images: Some(vec![png.to_vec().into()]),
+        audio: None,
+    }
+}
+
+fn text_message(role: &str, content: String) -> ChatMessage {
+    ChatMessage {
+        role: role.into(),
+        content,
+        tool_calls: None,
+        tool_call_id: None,
+        is_error: None,
+        reasoning_content: None,
+        thinking_enabled: None,
+        images: None,
+        audio: None,
+    }
+}
+
+/// `/v1/messages` style fresh `cacheOwnerId` + `release_owner` every turn:
+/// Turn 2 hits Turn 1's image-keyed prefix state (`cached_tokens >= 96`),
+/// skips `Vision::load` and `QwenVisionEncoder::forward` even after `mmproj`
+/// and the vision encoder + vision cache are dropped, and produces exact
+/// greedy output matching a cold Turn 2.
+#[test]
+fn image_prefix_cache_hits_across_fresh_owners_skips_vit_and_matches_cold_turn2() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, mmproj_path, _cfg, inner) =
+        build_multimodal_inner("image-prefix-fresh-owner", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let turn_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // Place the image in Turn 1's first user message followed by >= 32 tokens
+    // of conversation text so `last_image_end < 96 < prompt_len`: Turn 1
+    // publishes a prefill replay point at row 96 strictly past the image.
+    let make_turn1_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let turn1 = driver
+        .session_start("req-1", make_turn1_msgs(), turn_cfg.clone())
+        .unwrap();
+    assert_eq!(turn1.cached_tokens, 0);
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    assert!(
+        driver.state.inner.prefix_states.counters.published >= 1,
+        "Turn 1 image prompt must publish an image-keyed prefix state"
+    );
+
+    // Simulate `/v1/messages` `disposeSession` releasing the live owner.
+    driver.release_owner("req-1");
+
+    // Delete `mmproj` AND drop the loaded vision encoder + vision cache while
+    // keeping `vision.available() == true`: if Turn 2 tried to reload `mmproj`
+    // or run `QwenVisionEncoder::forward`, it would fail immediately.
+    fs::remove_file(&mmproj_path).unwrap();
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", turn1.text.clone()),
+            text_message("user", "followup t15 t16".into()),
+        ]
+    };
+    let turn2_warm = driver
+        .session_start("req-2", make_turn2_msgs(), turn_cfg.clone())
+        .unwrap();
+    assert!(
+        turn2_warm.cached_tokens >= 96,
+        "fresh-owner Turn 2 must reuse Turn 1's image prefix state (got cached_tokens={})",
+        turn2_warm.cached_tokens
+    );
+    assert!(
+        driver.state.inner.vision.encoder().is_none(),
+        "Turn 2 must not reload the vision encoder when all images are inside the cached prefix"
+    );
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+
+    // Compare against a completely cold Turn 2 on a fresh model.
+    let (_cold_dir, _, _, cold_inner) = build_multimodal_inner("image-prefix-cold-turn2", false);
+    let mut cold_driver = MultimodalDriver::new(cold_inner);
+    let turn2_cold = cold_driver
+        .session_start("cold-req", make_turn2_msgs(), turn_cfg)
+        .unwrap();
+    assert_eq!(turn2_cold.cached_tokens, 0);
+    assert_eq!(
+        turn2_warm.text, turn2_cold.text,
+        "warm image prefix-resumed Turn 2 must match cold Turn 2 greedy output"
+    );
+    assert_eq!(turn2_warm.raw_text, turn2_cold.raw_text);
+}
+
+/// Decode rows must NEVER publish image prefix states (matching text turns'
+/// cold-prefill-only invariant): when Turn 1's image spans across row 64 and
+/// decode crosses block boundary 96, only the cold prefill replay at row 64 is
+/// published. Turn 2 resumes from row 64, cold-prefills past the image and
+/// publishes row 96, and Turn 3 (fresh owner, with `mmproj` removed) hits
+/// `cached_tokens >= 96` and skips ViT completely with exact cold parity.
+#[test]
+fn image_decode_rows_do_not_publish_prefix_state_and_cold_turn2_enables_vit_skip() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, mmproj_path, _cfg, inner) = build_multimodal_inner("image-no-decode-publish", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    // 22 text tokens + 64 image tokens + 5 template tokens = 91 prompt tokens
+    // (`last_image_end = 88 < 96`, prefill replay point = 64 < 88). Generating
+    // 8 reply tokens crosses block boundary 96 during decode.
+    let prompt_text = (8..30u32)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let turn1 = driver
+        .session_start(
+            "req-1",
+            vec![image_user_message(&red_png, prompt_text.clone())],
+            ChatConfig {
+                max_new_tokens: Some(8),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let depths: Vec<usize> = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|e| e.depth())
+        .collect();
+    assert!(
+        depths.contains(&64) && !depths.contains(&96),
+        "Turn 1 decode must not publish decode-row depth 96; only prefill depth 64 should exist (depths={depths:?})"
+    );
+    assert_eq!(turn1.cached_tokens, 0);
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("req-1");
+
+    // Turn 2 with a fresh owner resumes at Turn 1's cold prefill point (64),
+    // cold-prefills the remaining image tail + Turn 1's reply + Turn 2's
+    // prompt, and publishes the cold prefill replay point at >= 96.
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, prompt_text.clone()),
+            text_message("assistant", turn1.text.clone()),
+            text_message("user", "followup t10 t11".into()),
+        ]
+    };
+    let turn_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let turn2 = driver
+        .session_start("req-2", make_turn2_msgs(), turn_cfg.clone())
+        .unwrap();
+    assert_eq!(
+        turn2.cached_tokens, 64,
+        "Turn 2 must resume at Turn 1's prefill replay point 64"
+    );
+    let depths_after_t2: Vec<usize> = driver
+        .state
+        .inner
+        .prefix_states
+        .store
+        .entries()
+        .map(|e| e.depth())
+        .collect();
+    assert!(
+        depths_after_t2.iter().any(|&d| d >= 96),
+        "Turn 2 cold prefill must publish a prefix state at >= 96 (depths={depths_after_t2:?})"
+    );
+    driver.release_owner("req-2");
+
+    // Verify Turn 2 matches a completely cold run.
+    let (_cold2_dir, _, _, cold2_inner) = build_multimodal_inner("image-no-decode-cold-t2", false);
+    let mut cold2_driver = MultimodalDriver::new(cold2_inner);
+    let cold_turn2 = cold2_driver
+        .session_start("cold-2", make_turn2_msgs(), turn_cfg.clone())
+        .unwrap();
+    assert_eq!(turn2.text, cold_turn2.text);
+    assert_eq!(turn2.raw_text, cold_turn2.raw_text);
+
+    // Delete `mmproj` and drop vision encoder/cache before Turn 3: Turn 3 hits
+    // Turn 2's cold prefill replay point (>= 96 >= last_image_end) and skips
+    // ViT completely with exact cold parity.
+    fs::remove_file(&mmproj_path).unwrap();
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    assert!(driver.state.inner.vision.encoder().is_none());
+    let calls_before_t3 = driver.state.inner.vision.encoder_forward_calls();
+
+    let make_turn3_msgs = || {
+        vec![
+            image_user_message(&red_png, prompt_text.clone()),
+            text_message("assistant", turn1.text.clone()),
+            text_message("user", "followup t10 t11".into()),
+            text_message("assistant", turn2.text.clone()),
+            text_message("user", "followup t12 t13".into()),
+        ]
+    };
+    let turn3 = driver
+        .session_start("req-3", make_turn3_msgs(), turn_cfg.clone())
+        .unwrap();
+    assert!(
+        turn3.cached_tokens >= 96,
+        "Turn 3 must hit Turn 2's cold prefill replay point >= 96 (got {})",
+        turn3.cached_tokens
+    );
+    assert!(
+        driver.state.inner.vision.encoder().is_none(),
+        "Turn 3 must skip Vision::load completely"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        calls_before_t3
+    );
+
+    let (_cold3_dir, _, _, cold3_inner) = build_multimodal_inner("image-no-decode-cold-t3", false);
+    let mut cold3_driver = MultimodalDriver::new(cold3_inner);
+    let cold_turn3 = cold3_driver
+        .session_start("cold-3", make_turn3_msgs(), turn_cfg)
+        .unwrap();
+    assert_eq!(turn3.text, cold_turn3.text);
+    assert_eq!(turn3.raw_text, cold_turn3.raw_text);
+}
+
+/// An interleaved text subagent turn between image Turn 1 and image Turn 2
+/// must not evict or collide with Turn 1's image-keyed prefix state.
+#[test]
+fn image_prefix_cache_survives_interleaved_text_subagent_turn() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, _cfg, inner) = build_multimodal_inner("image-prefix-subagent", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let turn_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    let turn1 = driver
+        .session_start(
+            "main-1",
+            vec![image_user_message(&red_png, long_user_prompt_text())],
+            turn_cfg.clone(),
+        )
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("main-1");
+
+    // Interleaved text-only subagent turn with fresh owner.
+    let subagent = driver
+        .session_start(
+            "subagent-1",
+            vec![text_message("user", long_user_prompt_text())],
+            turn_cfg.clone(),
+        )
+        .unwrap();
+    assert_eq!(subagent.cached_tokens, 0);
+    driver.release_owner("subagent-1");
+
+    // Turn 2 on a fresh main owner still hits Turn 1's image prefix state and
+    // skips `QwenVisionEncoder::forward`.
+    let turn2 = driver
+        .session_start(
+            "main-2",
+            vec![
+                image_user_message(&red_png, long_user_prompt_text()),
+                text_message("assistant", turn1.text.clone()),
+                text_message("user", "followup t15 t16".into()),
+            ],
+            turn_cfg,
+        )
+        .unwrap();
+    assert!(
+        turn2.cached_tokens >= 96,
+        "Turn 2 after interleaved subagent must still hit cached image prefix (got {})",
+        turn2.cached_tokens
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        1,
+        "Turn 2 must skip ViT completely after interleaved subagent"
+    );
+}
+
+/// Different image bytes with identical dimensions and identical expanded
+/// token IDs must NEVER hit Turn 1's cached image state (cross-image
+/// isolation).
+#[test]
+fn different_image_bytes_with_identical_tokens_does_not_hit_cached_image_state() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, _cfg, inner) = build_multimodal_inner("image-prefix-isolation", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let blue_png = encode_solid_png(64, 64, [30, 30, 220]);
+    let turn_cfg = ChatConfig {
+        max_new_tokens: Some(3),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    let turn1 = driver
+        .session_start(
+            "owner-red",
+            vec![image_user_message(&red_png, long_user_prompt_text())],
+            turn_cfg.clone(),
+        )
+        .unwrap();
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.release_owner("owner-red");
+
+    let turn2 = driver
+        .session_start(
+            "owner-blue",
+            vec![
+                image_user_message(&blue_png, long_user_prompt_text()),
+                text_message("assistant", turn1.text),
+                text_message("user", "followup".into()),
+            ],
+            turn_cfg,
+        )
+        .unwrap();
+    assert_eq!(
+        turn2.cached_tokens, 0,
+        "different image payload must never reuse cached prefix state"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        2,
+        "different image payload must run ViT"
+    );
+}
+
+fn multimodal_draft(cfg: &config::Config) -> Arc<crate::models::qwen3_5::dflash2::DFlash2Model> {
+    let target = crate::models::qwen3_5::config::Qwen3_5Config {
+        rope_scaling: None,
+        qwen35_gguf_gdn_layout: None,
+        kv_format: None,
+        vocab_size: cfg.vocab_size as i32,
+        hidden_size: cfg.hidden_size as i32,
+        num_layers: cfg.num_hidden_layers as i32,
+        num_heads: cfg.num_attention_heads as i32,
+        num_kv_heads: cfg.num_key_value_heads as i32,
+        intermediate_size: 64,
+        rms_norm_eps: cfg.rms_norm_eps,
+        head_dim: cfg.head_dim as i32,
+        tie_word_embeddings: false,
+        attention_bias: false,
+        max_position_embeddings: 256,
+        pad_token_id: 0,
+        eos_token_id: 2,
+        bos_token_id: 1,
+        linear_num_value_heads: 2,
+        linear_num_key_heads: 2,
+        linear_key_head_dim: 8,
+        linear_value_head_dim: 8,
+        linear_conv_kernel_dim: 4,
+        full_attention_interval: 4,
+        partial_rotary_factor: 0.25,
+        rope_theta: 10_000.0,
+        paged_cache_memory_mb: None,
+        paged_block_size: None,
+        n_mtp_layers: 0,
+    };
+    unsafe { mlx_sys::mlx_seed(0x5EED_0E5A) };
+    Arc::new(
+        crate::models::qwen3_5::dflash2::tiny_dflash2_model_with_block(
+            &target,
+            crate::models::qwen3_5::dflash2::DFLASH2_DRAFT_PROPOSALS,
+        )
+        .unwrap(),
+    )
+}
+
+/// Multimodal image turns with an attached DFlash2 draft model run DFlash2
+/// speculative decoding (`mtp_cycles > 0`) on BOTH cold Turn 1 and
+/// prefix-resumed Turn 2, matching greedy autoregressive output exactly.
+#[test]
+fn multimodal_image_turn_runs_dflash2_speculative_decode_and_matches_greedy_ar() {
+    let _host = memory::scoped_fixture_host();
+    let (_spec_dir, _, cfg, mut spec_inner) = build_multimodal_inner("image-dflash2-spec", true);
+    spec_inner.set_draft(Some(multimodal_draft(&cfg))).unwrap();
+    let plan = spec_inner.execution_plan();
+    let spec_plan = plan
+        .speculative
+        .expect("draft-attached inner must publish a speculative execution plan");
+    assert_eq!(spec_plan.supported_input_media, MediaCapabilities::IMAGES);
+    assert_eq!(spec_plan.supported_context_media, MediaCapabilities::IMAGES);
+
+    let mut spec_driver = MultimodalDriver::new(spec_inner);
+    let (_ar_dir, _, _, ar_inner) = build_multimodal_inner("image-dflash2-ar", true);
+    let mut ar_driver = MultimodalDriver::new(ar_inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let spec_cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        enable_mtp: Some(true),
+        report_performance: Some(true),
+        ..Default::default()
+    };
+    let ar_cfg = ChatConfig {
+        enable_mtp: Some(false),
+        ..spec_cfg.clone()
+    };
+
+    // Turn 1 (cold image prompt with >= 32 tokens after image so row 96 is
+    // strictly past `last_image_end`): DFlash2 runs speculative cycles and
+    // matches greedy AR.
+    let make_turn1_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let spec_t1 = spec_driver
+        .session_start("spec-1", make_turn1_msgs(), spec_cfg.clone())
+        .unwrap();
+    let ar_t1 = ar_driver
+        .session_start("ar-1", make_turn1_msgs(), ar_cfg.clone())
+        .unwrap();
+    let perf_t1 = spec_t1
+        .performance
+        .as_ref()
+        .expect("report_performance must populate metrics");
+    assert!(
+        perf_t1.mtp_cycles.unwrap_or(0) > 0,
+        "Turn 1 image turn with DFlash2 must execute speculative cycles (got {:?})",
+        perf_t1.mtp_cycles
+    );
+    assert_eq!(
+        spec_t1.text, ar_t1.text,
+        "Turn 1 DFlash2 image output must match greedy AR"
+    );
+    assert_eq!(spec_t1.raw_text, ar_t1.raw_text);
+
+    // Release owners, drop vision encoder + cache, and run Turn 2 with fresh
+    // owners: DFlash2 resumes from image prefix cache, skips Vision::load/ViT
+    // completely, runs speculative cycles, and matches AR.
+    spec_driver.release_owner("spec-1");
+    ar_driver.release_owner("ar-1");
+    spec_driver
+        .state
+        .inner
+        .vision
+        .drop_encoder_and_cache_for_test();
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", spec_t1.text.clone()),
+            text_message("user", "followup t15 t16".into()),
+        ]
+    };
+    let spec_t2 = spec_driver
+        .session_start("spec-2", make_turn2_msgs(), spec_cfg)
+        .unwrap();
+    let ar_t2 = ar_driver
+        .session_start("ar-2", make_turn2_msgs(), ar_cfg)
+        .unwrap();
+    assert!(
+        spec_t2.cached_tokens >= 96,
+        "Turn 2 DFlash2 image turn must reuse Turn 1's cached prefix (got {})",
+        spec_t2.cached_tokens
+    );
+    assert!(
+        spec_driver.state.inner.vision.encoder().is_none(),
+        "Turn 2 DFlash2 image turn must not reload vision encoder"
+    );
+    assert_eq!(
+        spec_driver.state.inner.vision.encoder_forward_calls(),
+        1,
+        "Turn 2 DFlash2 image turn must skip ViT"
+    );
+    let perf_t2 = spec_t2
+        .performance
+        .as_ref()
+        .expect("Turn 2 report_performance must populate metrics");
+    assert!(
+        perf_t2.mtp_cycles.unwrap_or(0) > 0,
+        "Turn 2 prefix-resumed image turn with DFlash2 must execute speculative cycles (got {:?})",
+        perf_t2.mtp_cycles
+    );
+    assert_eq!(
+        spec_t2.text, ar_t2.text,
+        "Turn 2 DFlash2 image output must match greedy AR"
+    );
+    assert_eq!(spec_t2.raw_text, ar_t2.raw_text);
+}
+
+/// When 4 idle parked owners occupy all `LANES` slots, an incoming exclusive
+/// image turn evicts the LRU idle owner cleanly instead of erroring with
+/// `"Qwen4 exclusive owner capacity reached"`.
+#[test]
+fn exclusive_image_turn_evicts_idle_parked_owner_when_four_owners_parked() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, _cfg, inner) = build_multimodal_inner("image-evict-parked", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    for i in 1..=4 {
+        let _ = driver
+            .session_start(
+                &format!("parked-{i}"),
+                vec![text_message("user", format!("describe t{}", 10 + i))],
+                text_cfg.clone(),
+            )
+            .unwrap();
+    }
+    assert_eq!(driver.state.inner.rows.len(), 4);
+
+    // 5th owner is an exclusive image turn: must succeed by evicting an idle
+    // parked row rather than returning an exclusive owner capacity error.
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let img_turn = driver
+        .session_start(
+            "image-5",
+            vec![image_user_message(&red_png, "describe t20 t21".into())],
+            text_cfg,
+        )
+        .expect("5th exclusive image turn must evict an idle parked owner instead of erroring");
+    assert!(img_turn.num_tokens > 0);
+    assert!(
+        driver.state.inner.rows.len() + usize::from(driver.state.inner.active_seq.is_some())
+            <= super::LANES
+    );
+}
+
+/// Build a multimodal GGUF checkpoint widened to `head_dim = 128` so an actual
+/// Int8 paged KV pool serves full-attention layers alongside `mmproj-BF16.gguf`.
+fn write_int8_multimodal_qwen4_gguf(dst: &Path) {
+    let src = fixture().join("bf16/paged/model.gguf");
+    let parsed = parse_gguf(&src).unwrap();
+    let raw_file = fs::read(&src).unwrap();
+    let target_vocab = 248_064usize;
+    let wide_hd = 128usize;
+
+    let meta_map: HashMap<&str, &GgufMetaValue> = parsed
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    let h = meta_map["qwen4exp.embedding_length"].as_u64().unwrap() as usize;
+    let nh = meta_map["qwen4exp.attention.head_count"].as_u64().unwrap() as usize;
+    let kh = meta_map["qwen4exp.attention.head_count_kv"]
+        .as_u64()
+        .unwrap() as usize;
+
+    let mut metadata: Vec<(String, GgufMetaValue)> = parsed
+        .metadata
+        .iter()
+        .map(|(k, v)| {
+            if k == "qwen4exp.context_length" {
+                (k.clone(), GgufMetaValue::Uint32(256))
+            } else if k == "qwen4exp.attention.key_length" || k == "qwen4exp.attention.value_length"
+            {
+                (k.clone(), GgufMetaValue::Uint32(wide_hd as u32))
+            } else if k == "qwen4exp.ple.layer_multipliers" {
+                (
+                    k.clone(),
+                    GgufMetaValue::ArrayU64(vec![
+                        23_703_573_157_769,
+                        20_109_073_645_365,
+                        8_052_911_324_071,
+                    ]),
+                )
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect();
+    metadata.push((
+        "qwen4exp.rope.dimension_sections".into(),
+        GgufMetaValue::ArrayI32(vec![1, 1, 0, 0]),
+    ));
+
+    let fill_tensor = |name: &str, count: usize, scale: f32, ty: GgufTensorType| -> Vec<u8> {
+        let seed = name
+            .bytes()
+            .fold(7u64, |a, b| a.wrapping_mul(31).wrapping_add(b.into()));
+        (0..count as u64)
+            .flat_map(|i| {
+                let x = (i.wrapping_add(seed)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+                let val = if scale == 0.0 {
+                    1.0
+                } else {
+                    ((x % 2001) as f32 / 1000.0 - 1.0) * scale
+                };
+                match ty {
+                    GgufTensorType::F32 => val.to_le_bytes().to_vec(),
+                    GgufTensorType::BF16 => {
+                        half::bf16::from_f32(val).to_bits().to_le_bytes().to_vec()
+                    }
+                    other => panic!("unexpected tensor type {other:?} for {name}"),
+                }
+            })
+            .collect()
+    };
+
+    let mut owned_tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    for t in &parsed.tensors {
+        let start = (parsed.data_offset + t.offset) as usize;
+        let len = t.data_size().unwrap() as usize;
+        let slice = &raw_file[start..start + len];
+        if t.name == "token_embd.weight" || t.name == "output.weight" {
+            let width = t.dims[0] as usize;
+            let row_bytes = width * t.tensor_type.type_size();
+            let mut expanded = vec![0u8; target_vocab * row_bytes];
+            expanded[..slice.len()].copy_from_slice(slice);
+            owned_tensors.push((
+                t.name.clone(),
+                vec![t.dims[0], target_vocab as u64],
+                t.tensor_type,
+                expanded,
+            ));
+        } else if t.name.ends_with(".attn_q.weight") {
+            let dims = vec![h as u64, (nh * 2 * wide_hd) as u64];
+            let payload = fill_tensor(&t.name, h * nh * 2 * wide_hd, 0.25, t.tensor_type);
+            owned_tensors.push((t.name.clone(), dims, t.tensor_type, payload));
+        } else if t.name.ends_with(".attn_k.weight") || t.name.ends_with(".attn_v.weight") {
+            let dims = vec![h as u64, (kh * wide_hd) as u64];
+            let payload = fill_tensor(&t.name, h * kh * wide_hd, 0.25, t.tensor_type);
+            owned_tensors.push((t.name.clone(), dims, t.tensor_type, payload));
+        } else if t.name.ends_with(".attn_output.weight") {
+            let dims = vec![(nh * wide_hd) as u64, h as u64];
+            let payload = fill_tensor(&t.name, nh * wide_hd * h, 0.0625, t.tensor_type);
+            owned_tensors.push((t.name.clone(), dims, t.tensor_type, payload));
+        } else if t.name.ends_with(".attn_q_norm.weight") || t.name.ends_with(".attn_k_norm.weight")
+        {
+            let dims = vec![wide_hd as u64];
+            let payload = fill_tensor(&t.name, wide_hd, 0.0, t.tensor_type);
+            owned_tensors.push((t.name.clone(), dims, t.tensor_type, payload));
+        } else {
+            owned_tensors.push((
+                t.name.clone(),
+                t.dims.clone(),
+                t.tensor_type,
+                slice.to_vec(),
+            ));
+        }
+    }
+
+    let meta_refs: Vec<(&str, GgufMetaValue)> = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let tensor_refs: Vec<(&str, &[u64], GgufTensorType, &[u8])> = owned_tensors
+        .iter()
+        .map(|(n, d, ty, data)| (n.as_str(), d.as_slice(), *ty, data.as_slice()))
+        .collect();
+    fs::write(dst, build_minimal_gguf(&meta_refs, &tensor_refs)).unwrap();
+}
+
+fn build_int8_multimodal_inner(name: &str, grid: usize) -> (TestDir, PathBuf, Inner) {
+    let dir = TestDir::new(name);
+    let model_path = dir.0.join("model.gguf");
+    write_int8_multimodal_qwen4_gguf(&model_path);
+    let mmproj_path = dir.0.join("mmproj-BF16.gguf");
+    fs::write(
+        &mmproj_path,
+        build_qwen4_mmproj_gguf(32, Some(vec![false]), false, None, true, false),
+    )
+    .unwrap();
+
+    let mut store = weights::Store::open_fixture(&model_path, None).unwrap();
+    let mut cfg = gguf::config(&store).unwrap();
+    cfg.kv_format = crate::transformer::KvFormat::Int8;
+    let raw = load_plan::attach_auxiliary(&mut store, &mut cfg, &model_path, None).unwrap();
+    let vision = media::Vision::metadata(&raw, &store, &cfg).unwrap();
+    assert!(vision.available());
+
+    let mut decoder = decoder::Decoder::new(cfg.clone(), store).unwrap();
+    decoder.paged = Some(paged::create_fixture(&cfg).unwrap());
+    decoder.prefill_window_pin = Some(grid);
+    decoder.refresh_prefill_window();
+    let tokenizer = multimodal_test_tokenizer(&dir.0);
+    let open = vec![0u32, 4u32];
+    let inner = Inner {
+        decoder,
+        tokenizer,
+        defaults: Default::default(),
+        saved_history: Vec::new(),
+        rows: HashMap::new(),
+        row_access_seq: 0,
+        row_last_used: HashMap::new(),
+        evicted_barrier_seqs: Vec::new(),
+        pending_turn_salt: std::cell::Cell::new(None),
+        active_seq: None,
+        mtp: Default::default(),
+        has_mtp: false,
+        vision,
+        media_prefill: None,
+        exclusive_draft_armed: false,
+        _pool_guard: None,
+        memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
+        max_context: None,
+        open_turns: Default::default(),
+        exclusive_turn: false,
+        wired: None,
+        prefix_states: prefix_state::States::new(open),
+        disk: None,
+        telemetry: Arc::new(prefix_disk::Telemetry::default()),
+        draft: None,
+    };
+    (dir, mmproj_path, inner)
+}
+
+/// Helper to prime + prefill a multimodal chat turn directly and return
+/// `(cached_tokens, prefill_logits_f32)` for bit-exact int8 KV parity checks.
+fn prefill_multimodal_logits(
+    inner: &mut Inner,
+    seq: u32,
+    messages: Vec<ChatMessage>,
+    reuse: bool,
+) -> (usize, Vec<f32>) {
+    use crate::engine::backend::{PagedBackend, PagedPrefix};
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+    use crate::engine::session::{TurnKind, admit_paged_turn};
+    use crate::vision::qwen::prompt::{IMAGE_TOKEN_ID, get_rope_index, inject_image_placeholders};
+
+    inner.activate_paged_seq(seq).unwrap();
+    let cfg = ChatConfig {
+        max_new_tokens: Some(1),
+        temperature: Some(0.0),
+        reuse_cache: Some(reuse),
+        ..Default::default()
+    };
+    let admitted = admit_paged_turn(inner, messages, cfg, TurnKind::Start, false).unwrap();
+    let processor = media::image_processor();
+    let refs: Vec<_> = admitted.images.iter().map(Vec::as_slice).collect();
+    let digests = crate::engine::cache::compute_image_cache_keys(&admitted.images).1;
+    let (grids_thw, counts) = processor.plan_grids_and_token_counts(&refs, 2).unwrap();
+    let tokens = inject_image_placeholders(&admitted.tokens, &counts).unwrap();
+    let mut image_runs = Vec::new();
+    let mut pos = 0usize;
+    for &count in &counts {
+        while tokens[pos] != IMAGE_TOKEN_ID as u32 {
+            pos += 1;
+        }
+        image_runs.push((pos, pos + count));
+        pos += count;
+    }
+    let last_image_end = image_runs.last().map_or(0, |&(_, end)| end);
+    let image_token_positions = crate::engine::cache::map_expanded_image_token_positions(
+        &tokens,
+        IMAGE_TOKEN_ID as u32,
+        &counts,
+        &digests,
+    )
+    .unwrap();
+    let grid_flat: Vec<i32> = grids_thw.iter().flat_map(|g| g.iter().copied()).collect();
+    let grid_arr = MxArray::from_int32(&grid_flat, &[grids_thw.len() as i64, 3]).unwrap();
+    let ids = MxArray::from_uint32(&tokens, &[1, tokens.len() as i64]).unwrap();
+    let (positions_arr, delta) = get_rope_index(&ids, Some(&grid_arr), 2, IMAGE_TOKEN_ID).unwrap();
+    let positions_flat = positions_arr.to_int32().unwrap();
+    let positions: Vec<[i64; 3]> = (0..tokens.len())
+        .map(|i| {
+            [
+                positions_flat[i] as i64,
+                positions_flat[tokens.len() + i] as i64,
+                positions_flat[2 * tokens.len() + i] as i64,
+            ]
+        })
+        .collect();
+    inner.media_prefill = Some(media::Prepared {
+        raw_images: admitted.images,
+        grids_thw,
+        counts,
+        suffix_embeddings: None,
+        positions,
+        delta,
+        digests,
+        image_runs,
+        image_token_positions,
+        last_image_end,
+    });
+    let prefix = inner
+        .prime_prefix_state(&tokens, reuse, 32, &[], 0)
+        .unwrap();
+    let cached = prefix.effective_cached_prefix_len();
+    let logits = inner
+        .paged_prefill(
+            &tokens[cached..],
+            &prefix,
+            crate::stream::Stream::default(crate::stream::DeviceType::Gpu),
+        )
+        .unwrap();
+    let out = super::f32s(&logits);
+    inner.media_prefill = None;
+    (cached, out)
+}
+
+/// Finding 1 regression: on an actual Int8 paged KV pool with multi-pass
+/// prefill (`grid = 64`):
+/// 1. Warm Turn 2 (longer prompt sharing Turn 1's prefix passes `[0, 64), [64, 96)`)
+///    hits row 96, skips ViT completely, and matches a completely cold Turn 2's
+///    prefill logits AND greedy step logits bit-for-bit.
+/// 2. Decode rows crossing a block boundary never publish a prefix state.
+/// 3. A prompt with incompatible pass cuts inside `[0, 96)` (`[32, 96)` instead
+///    of `[64, 96)`) refuses to pair with Turn 1's cached KV/recurrent state
+///    and still matches cold logits bit-for-bit.
+#[test]
+fn int8_kv_image_prefix_warm_vs_cold_logits_parity_and_pass_cut_isolation() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let (_warm_dir, mmproj_path, mut warm) = build_int8_multimodal_inner("int8-img-warm", 64);
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+
+    // Turn 1: image at [3..67] (`last_image_end = 67`), followed by text past
+    // row 96 so `cuts = [64, 96]`, `ends = [64, 96, 115]`, replay = 96 >= 67.
+    let make_turn1_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+        ]
+    };
+    let (cached1, logits1) = prefill_multimodal_logits(&mut warm, 1, make_turn1_msgs(), true);
+    assert_eq!(cached1, 0);
+    assert_eq!(warm.vision.encoder_forward_calls(), 1);
+    // Advance 20 decode tokens so `history.len()` crosses block boundary 128
+    // during decode, then finalize: decode rows MUST NOT publish depth 128.
+    let mut last_tok = logits1
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    for _ in 0..20 {
+        let step = super::f32s(&warm.decoder.step(last_tok).unwrap());
+        last_tok = step
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+    }
+    assert!(warm.decoder.history.len() >= 128);
+    warm.finalize_paged_turn(true, 0);
+    let depths: Vec<usize> = warm
+        .prefix_states
+        .store
+        .entries()
+        .map(|e| e.depth())
+        .collect();
+    assert_eq!(
+        depths,
+        vec![96],
+        "only prefill replay row 96 may be published; decode rows must not publish (depths={depths:?})"
+    );
+
+    // Release seq 1 and remove mmproj + drop encoder/cache before Turn 2.
+    warm.decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .release_request_for(1)
+        .unwrap();
+    warm.release_scheduled_recurrent_for(1);
+    fs::remove_file(&mmproj_path).unwrap();
+    warm.vision.drop_encoder_and_cache_for_test();
+
+    // Turn 2: fresh seq 2, longer prompt (~150 tokens) with same prefix passes
+    // `[0, 64), [64, 96)` -> hits row 96 >= last_image_end (67), skips ViT,
+    // and matches cold logits bit-for-bit!
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", "t13 t14 t15 t16 t17".into()),
+            text_message(
+                "user",
+                "followup t20 t21 t22 t23 t24 t25 t26 t27 t28 t29 t30 t31 t32".into(),
+            ),
+        ]
+    };
+    let (cached2, warm_logits2) = prefill_multimodal_logits(&mut warm, 2, make_turn2_msgs(), true);
+    assert_eq!(cached2, 96, "int8 Turn 2 must hit Turn 1's replay row 96");
+    assert!(warm.vision.encoder().is_none(), "Turn 2 must not load ViT");
+    assert_eq!(warm.vision.encoder_forward_calls(), 1);
+    let warm_step_tok = warm_logits2
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32;
+    let warm_decode_logits = super::f32s(&warm.decoder.step(warm_step_tok).unwrap());
+
+    let (_cold_dir, _, mut cold) = build_int8_multimodal_inner("int8-img-cold", 64);
+    let (cold_cached2, cold_logits2) =
+        prefill_multimodal_logits(&mut cold, 1, make_turn2_msgs(), true);
+    assert_eq!(cold_cached2, 0);
+    let cold_decode_logits = super::f32s(&cold.decoder.step(warm_step_tok).unwrap());
+    assert_eq!(
+        warm_logits2, cold_logits2,
+        "int8 warm image prefix-resumed prefill logits must match cold bit-for-bit"
+    );
+    assert_eq!(
+        warm_decode_logits, cold_decode_logits,
+        "int8 warm image prefix-resumed decode logits must match cold bit-for-bit"
+    );
+
+    // Incompatible pass-cut isolation UNDER THE SAME `grid = 64`: enabling
+    // `host_prefill_scratch` halves pass rows past row 64 (`ends = [64, 80, 96, 105]`
+    // instead of `[64, 96, 105]`) while keeping `cell.grid == 64` unchanged, so
+    // `prune(adapter, 64)` keeps the stored state and ONLY `pass_keys` inside
+    // `image_block_keys` prevents pairing incompatible pass cuts with KV pages.
+    let (_cut_dir, _, mut cut_warm) = build_int8_multimodal_inner("int8-img-cut", 64);
+    let _ = prefill_multimodal_logits(&mut cut_warm, 1, make_turn1_msgs(), true);
+    cut_warm.finalize_paged_turn(true, 0);
+    cut_warm
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .release_request_for(1)
+        .unwrap();
+    cut_warm.release_scheduled_recurrent_for(1);
+    let scratch_cfg = Arc::clone(&cut_warm.decoder.config);
+    let halved_scratch = Some(memory::prefill_scratch(&scratch_cfg, 32, 64));
+    cut_warm.decoder.host_prefill_scratch = halved_scratch;
+    assert!(
+        cut_warm.decoder.prefill_rows_at(64) < 32,
+        "halved scratch must split pass [64, 96) under the same grid=64"
+    );
+    let (cut_cached, cut_logits) =
+        prefill_multimodal_logits(&mut cut_warm, 2, make_turn1_msgs(), true);
+    assert_eq!(
+        cut_cached, 0,
+        "same-grid image prompt with different pass cuts must never reuse an incompatible recurrent cell"
+    );
+    let (_cut_cold_dir, _, mut cut_cold) = build_int8_multimodal_inner("int8-img-cut-cold", 64);
+    cut_cold.decoder.host_prefill_scratch = halved_scratch;
+    let (_, cut_cold_logits) = prefill_multimodal_logits(&mut cut_cold, 1, make_turn1_msgs(), true);
+    assert_eq!(
+        cut_logits, cut_cold_logits,
+        "same-grid pass-cut fallback must match cold logits bit-for-bit on int8 KV"
+    );
+}
+
+/// Finding 2 regression: same-owner image `SessionStart` extending the old
+/// prompt under a NEW `cache_salt` rejects live continuation inside
+/// `prime_prefix_state` and lazily prepares image embeddings from row 0 inside
+/// `paged_prefill`, succeeding with exact cold parity (never failing with
+/// `"Qwen4 media prefill skipped image embeddings before last image end"`).
+#[test]
+fn same_owner_image_session_start_with_new_cache_salt_falls_back_cleanly_with_cold_parity() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, _cfg, inner) = build_multimodal_inner("image-salt-change", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let turn1_msgs = vec![
+        image_user_message(&red_png, "describe".into()),
+        text_message("assistant", long_user_prompt_text()),
+        text_message("user", "t10 t11 t12".into()),
+    ];
+    let turn1 = driver
+        .session_start(
+            "same-owner",
+            turn1_msgs,
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-101".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(turn1.cached_tokens, 0);
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    // Keep `"same-owner"` LIVE (do NOT release) and drop the loaded vision
+    // encoder + feature cache to prove lazy ViT reload works after live
+    // continuation is rejected for the new `cache_salt`.
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", long_user_prompt_text()),
+            text_message("user", "t10 t11 t12".into()),
+            text_message("assistant", turn1.text.clone()),
+            text_message("user", "followup t15 t16".into()),
+        ]
+    };
+    let salt2_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        cache_salt: Some("salt-202".to_string()),
+        ..Default::default()
+    };
+    let turn2 = driver
+        .session_start("same-owner", make_turn2_msgs(), salt2_cfg.clone())
+        .expect("same-owner image SessionStart with a new cache_salt must not fail due to stale ViT skip");
+    assert_eq!(
+        turn2.cached_tokens, 0,
+        "new cache_salt must reject old live prefix and run cold"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        2,
+        "rejected live prefix must lazily reload and invoke ViT"
+    );
+
+    // Compare against a completely cold run under salt 202.
+    let (_cold_dir, _, _, cold_inner) = build_multimodal_inner("image-salt-change-cold", false);
+    let mut cold_driver = MultimodalDriver::new(cold_inner);
+    let cold_turn2 = cold_driver
+        .session_start("cold-owner", make_turn2_msgs(), salt2_cfg.clone())
+        .unwrap();
+    assert_eq!(turn2.text, cold_turn2.text);
+    assert_eq!(turn2.raw_text, cold_turn2.raw_text);
+
+    // Follow-up Turn 3 on a fresh owner with the SAME new salt (202) now hits
+    // Turn 2's published prefix state (>= 96 >= last_image_end = 67) and skips
+    // ViT cleanly.
+    driver.release_owner("same-owner");
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+    let turn3_msgs = vec![
+        image_user_message(&red_png, "describe".into()),
+        text_message("assistant", long_user_prompt_text()),
+        text_message("user", "t10 t11 t12".into()),
+        text_message("assistant", turn1.text),
+        text_message("user", "followup t15 t16".into()),
+        text_message("assistant", turn2.text),
+        text_message("user", "followup t17 t18".into()),
+    ];
+    let turn3 = driver
+        .session_start("fresh-202", turn3_msgs, salt2_cfg)
+        .unwrap();
+    assert!(
+        turn3.cached_tokens >= 96,
+        "fresh owner under salt 202 must hit Turn 2's prefix state (got {})",
+        turn3.cached_tokens
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 2);
+}
+
+/// Finding 3 regression: at full owner capacity (`LANES == 4`), BOTH a
+/// rejected invalid image `SessionStart` AND an unknown-owner `SessionContinue`
+/// fail cleanly while preserving the LRU victim's model row, KV block table,
+/// and scheduler owner records so the victim can continue normally afterwards.
+#[test]
+fn rejected_barrier_commands_at_full_capacity_preserve_lru_victim_session() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, _cfg, inner) = build_multimodal_inner("barrier-reject-preserve", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let mut victim_turn1_text = String::new();
+    for i in 1..=super::LANES {
+        let res = driver
+            .session_start(
+                &format!("parked-{i}"),
+                vec![text_message("user", format!("describe t{}", 10 + i))],
+                text_cfg.clone(),
+            )
+            .unwrap();
+        if i == 1 {
+            victim_turn1_text = res.text;
+        }
+    }
+    assert_eq!(driver.state.inner.rows.len(), super::LANES);
+    assert_eq!(driver.state.owner_sequences.len(), super::LANES);
+    let victim_seq = driver.state.owner_sequences["parked-1"];
+    let victim_saved_before = driver.state.owner_states["parked-1"].clone();
+    let victim_tokens_before = driver
+        .state
+        .inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_table_for(victim_seq)
+        .expect("victim KV block table must exist")
+        .num_tokens();
+    assert!(victim_tokens_before > 0);
+
+    // 1. Rejected invalid-image SessionStart for a 5th owner must fail without
+    // evicting `parked-1` (or any other live owner).
+    let invalid_img = vec![0u8, 1, 2, 3];
+    let bad_img_err = driver
+        .session_start(
+            "bad-img-5",
+            vec![image_user_message(&invalid_img, "describe".into())],
+            text_cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(
+        !bad_img_err.reason.is_empty(),
+        "invalid image SessionStart must fail"
+    );
+    assert!(!driver.state.owner_sequences.contains_key("bad-img-5"));
+    assert!(!driver.state.owner_states.contains_key("bad-img-5"));
+    assert_eq!(
+        driver.state.owner_sequences.get("parked-1"),
+        Some(&victim_seq)
+    );
+    assert_eq!(
+        driver.state.owner_states.get("parked-1"),
+        Some(&victim_saved_before)
+    );
+    assert!(
+        driver.state.inner.rows.contains_key(&victim_seq),
+        "rejected invalid image start must preserve LRU victim's recurrent row"
+    );
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(victim_seq)
+            .map(|t| t.num_tokens()),
+        Some(victim_tokens_before),
+        "rejected invalid image start must preserve LRU victim's KV block table"
+    );
+
+    // 2. Rejected unknown-owner SessionContinue for a 5th owner must fail
+    // without evicting `parked-1` (or any other live owner).
+    let unknown_err = driver
+        .session_continue(
+            "unknown-continue-5",
+            vec![text_message("user", "followup".into())],
+            text_cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(
+        unknown_err.reason.contains("initialized session"),
+        "expected unknown-owner continue error, got: {}",
+        unknown_err.reason
+    );
+    assert!(
+        !driver
+            .state
+            .owner_sequences
+            .contains_key("unknown-continue-5")
+    );
+    assert!(!driver.state.owner_states.contains_key("unknown-continue-5"));
+    assert_eq!(
+        driver.state.owner_sequences.get("parked-1"),
+        Some(&victim_seq)
+    );
+    assert_eq!(
+        driver.state.owner_states.get("parked-1"),
+        Some(&victim_saved_before)
+    );
+    assert!(
+        driver.state.inner.rows.contains_key(&victim_seq),
+        "rejected unknown-owner continue must preserve LRU victim's recurrent row"
+    );
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(victim_seq)
+            .map(|t| t.num_tokens()),
+        Some(victim_tokens_before),
+        "rejected unknown-owner continue must preserve LRU victim's KV block table"
+    );
+
+    // 3. Victim `parked-1` continues normally afterwards with live prefix reuse!
+    let victim_turn2 = driver
+        .session_continue(
+            "parked-1",
+            vec![
+                text_message("user", "describe t11".into()),
+                text_message("assistant", victim_turn1_text),
+                text_message("user", "followup".into()),
+            ],
+            text_cfg,
+        )
+        .expect("preserved LRU victim must continue normally after rejected barrier commands");
+    assert_eq!(
+        victim_turn2.cached_tokens,
+        victim_saved_before.len() as u32,
+        "preserved LRU victim must reuse its full live KV + recurrent state"
+    );
+    assert!(victim_turn2.num_tokens > 0);
+}
+
+/// Round 2 Finding 1 regression: changing `cache_salt` on an image
+/// `SessionContinue` must NEVER silently drop vision conditioning and embed
+/// `<|image_pad|>` as plain text.
+/// - End-to-end `SessionContinue`: `session_media_matches_payloads` detects
+///   the salt mismatch before `admit_paged_turn` strips images, forcing a cold
+///   multimodal replay via `run_media` with full ViT conditioning that matches
+///   a cold run bit-for-bit.
+/// - Direct `prime_prefix_state` hard invariant: if an expanded image-delta
+///   token slice ever reaches `prime_prefix_state` without `media_prefill`
+///   when `!warm`, it returns an explicit `Err` without resetting the live row.
+#[test]
+fn changed_cache_salt_on_image_session_continue_never_drops_vision() {
+    use crate::engine::backend::PagedBackend;
+    use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, _cfg, inner) = build_multimodal_inner("image-continue-salt-change", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let turn1 = driver
+        .session_start(
+            "img-owner",
+            vec![image_user_message(&red_png, "describe".into())],
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                cache_salt: Some("salt-a".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(turn1.cached_tokens, 0);
+    assert_eq!(driver.state.inner.vision.encoder_forward_calls(), 1);
+    driver.state.inner.vision.drop_encoder_and_cache_for_test();
+
+    // Continue the SAME image owner under a NEW `cache_salt`: must NOT strip
+    // images and cold-prefill `<|image_pad|>` as plain text; must cold-replay
+    // through ViT and match a completely cold Turn 2 bit-for-bit.
+    let make_turn2_msgs = || {
+        vec![
+            image_user_message(&red_png, "describe".into()),
+            text_message("assistant", turn1.text.clone()),
+            text_message("user", "followup t15 t16".into()),
+        ]
+    };
+    let salt_b_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        cache_salt: Some("salt-b".to_string()),
+        ..Default::default()
+    };
+    let turn2 = driver
+        .session_continue("img-owner", make_turn2_msgs(), salt_b_cfg.clone())
+        .expect("changed-salt image SessionContinue must cleanly cold-replay through ViT");
+    assert_eq!(
+        turn2.cached_tokens, 0,
+        "changed cache_salt must reject live continuation under the old salt"
+    );
+    assert_eq!(
+        driver.state.inner.vision.encoder_forward_calls(),
+        2,
+        "changed-salt image SessionContinue must run ViT rather than dropping vision"
+    );
+
+    let (_cold_dir, _, _, cold_inner) =
+        build_multimodal_inner("image-continue-salt-change-cold", false);
+    let mut cold_driver = MultimodalDriver::new(cold_inner);
+    let cold_turn2 = cold_driver
+        .session_start("cold-owner", make_turn2_msgs(), salt_b_cfg)
+        .unwrap();
+    assert_eq!(
+        turn2.text, cold_turn2.text,
+        "changed-salt image SessionContinue must match cold image output bit-for-bit"
+    );
+    assert_eq!(turn2.raw_text, cold_turn2.raw_text);
+
+    // Direct hard-invariant check on `prime_prefix_state`: an expanded
+    // image-token delta without `media_prefill` under a mismatched salt must
+    // return an explicit error instead of resetting and prefilling `<|image_pad|>`
+    // as plain text.
+    let seq = driver.state.owner_sequences["img-owner"];
+    driver.state.inner.activate_paged_seq(seq).unwrap();
+    let saved_len = driver.state.inner.decoder.history.len();
+    let saved_digests = driver.state.inner.decoder.media_digests.clone();
+    assert!(!saved_digests.is_empty());
+    let mut expanded_delta = driver.state.inner.decoder.history.clone();
+    expanded_delta.extend_from_slice(&[6, 15, 16]);
+    assert!(expanded_delta.contains(&(IMAGE_TOKEN_ID as u32)));
+    assert!(driver.state.inner.media_prefill.is_none());
+    let err = driver
+        .state
+        .inner
+        .prime_prefix_state(&expanded_delta, true, 32, &[], 0xDEAD_BEEF_CAFE_0001)
+        .err()
+        .expect("prime_prefix_state must refuse cold-prefilling expanded image placeholders without media_prefill");
+    assert!(
+        err.reason
+            .contains("image placeholders without image payloads"),
+        "unexpected error: {}",
+        err.reason
+    );
+    assert_eq!(
+        driver.state.inner.decoder.history.len(),
+        saved_len,
+        "refused prime_prefix_state must not silently reset the live image row"
+    );
+    assert_eq!(driver.state.inner.decoder.media_digests, saved_digests);
+}
+
+/// Round 2 Finding 2 regression: at full owner capacity (`LANES == 4`), a 5th
+/// owner whose image passes fast header validation + grid planning in
+/// `run_media` but fails during lazy vision weight loading / pixel decoding in
+/// `prepare_media_suffix_embeddings` must fail cleanly WITHOUT evicting the
+/// LRU idle victim's row, KV block table, or scheduler owner records.
+#[test]
+fn deferred_vision_load_failure_at_full_capacity_preserves_lru_victim() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, mmproj_path, _cfg, inner) =
+        build_multimodal_inner("deferred-vision-fail-preserve", false);
+    let mut driver = MultimodalDriver::new(inner);
+
+    let text_cfg = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+    let mut victim_turn1_text = String::new();
+    for i in 1..=super::LANES {
+        let res = driver
+            .session_start(
+                &format!("parked-{i}"),
+                vec![text_message("user", format!("describe t{}", 10 + i))],
+                text_cfg.clone(),
+            )
+            .unwrap();
+        if i == 1 {
+            victim_turn1_text = res.text;
+        }
+    }
+    assert_eq!(driver.state.inner.rows.len(), super::LANES);
+    assert!(driver.state.inner.vision.encoder().is_none());
+    let victim_seq = driver.state.owner_sequences["parked-1"];
+    let victim_saved_before = driver.state.owner_states["parked-1"].clone();
+    let victim_tokens_before = driver
+        .state
+        .inner
+        .decoder
+        .paged
+        .as_ref()
+        .unwrap()
+        .block_table_for(victim_seq)
+        .expect("victim KV block table must exist")
+        .num_tokens();
+
+    // Remove the lazy `mmproj` file before the 5th owner arrives with a valid
+    // PNG: fast validation, header-only grid planning, and M-RoPE setup in
+    // `run_media` all succeed, then lazy `Vision::load` fails inside
+    // `prime_prefix_state -> prepare_media_suffix_embeddings` BEFORE eviction.
+    fs::remove_file(&mmproj_path).unwrap();
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+
+    let err = driver
+        .session_start(
+            "bad-vision-5",
+            vec![image_user_message(&red_png, "describe".into())],
+            text_cfg.clone(),
+        )
+        .unwrap_err();
+    assert!(
+        !err.reason.is_empty(),
+        "missing mmproj must fail during deferred Vision::load in prime_prefix_state"
+    );
+    assert!(driver.state.inner.vision.encoder().is_none());
+    assert!(!driver.state.owner_sequences.contains_key("bad-vision-5"));
+    assert!(!driver.state.owner_states.contains_key("bad-vision-5"));
+    assert_eq!(driver.state.owner_sequences.len(), super::LANES);
+    assert_eq!(
+        driver.state.owner_sequences.get("parked-1"),
+        Some(&victim_seq)
+    );
+    assert_eq!(
+        driver.state.owner_states.get("parked-1"),
+        Some(&victim_saved_before)
+    );
+    assert!(
+        driver.state.inner.rows.contains_key(&victim_seq),
+        "deferred vision failure must preserve LRU victim's recurrent row"
+    );
+    assert_eq!(
+        driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(victim_seq)
+            .map(|t| t.num_tokens()),
+        Some(victim_tokens_before),
+        "deferred vision failure must preserve LRU victim's KV block table"
+    );
+
+    // LRU victim `parked-1` continues normally with full live KV reuse.
+    let victim_turn2 = driver
+        .session_continue(
+            "parked-1",
+            vec![
+                text_message("user", "describe t11".into()),
+                text_message("assistant", victim_turn1_text),
+                text_message("user", "followup".into()),
+            ],
+            text_cfg,
+        )
+        .expect("preserved LRU victim must continue normally after deferred vision failure");
+    assert_eq!(victim_turn2.cached_tokens, victim_saved_before.len() as u32);
+    assert!(victim_turn2.num_tokens > 0);
+}
+
+/// Round 2 Finding 3 regression: when 4 idle owners occupy all `LANES` slots
+/// (including draft lanes), an incoming 5th-owner image turn with DFlash2
+/// enabled evicts the LRU idle owner cleanly WITHOUT turning off the incoming
+/// turn's armed draft taps, executes DFlash2 speculative decoding
+/// (`mtp_cycles > 0`), and matches greedy AR output bit-for-bit.
+#[test]
+fn exclusive_dflash2_image_turn_evicting_lru_victim_keeps_draft_taps_active() {
+    let _host = memory::scoped_fixture_host();
+    let (_spec_dir, _, cfg, mut spec_inner) =
+        build_multimodal_inner("image-dflash2-evict-spec", true);
+    spec_inner.set_draft(Some(multimodal_draft(&cfg))).unwrap();
+    let mut spec_driver = MultimodalDriver::new(spec_inner);
+
+    let (_ar_dir, _, _, ar_inner) = build_multimodal_inner("image-dflash2-evict-ar", true);
+    let mut ar_driver = MultimodalDriver::new(ar_inner);
+
+    let parked_cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        enable_mtp: Some(true),
+        ..Default::default()
+    };
+    for i in 1..=super::LANES {
+        let _ = spec_driver
+            .session_start(
+                &format!("parked-{i}"),
+                vec![text_message("user", format!("describe t{}", 10 + i))],
+                parked_cfg.clone(),
+            )
+            .unwrap();
+    }
+    assert_eq!(spec_driver.state.inner.rows.len(), super::LANES);
+    assert_eq!(spec_driver.state.owner_sequences.len(), super::LANES);
+
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let spec_cfg = ChatConfig {
+        max_new_tokens: Some(8),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        enable_mtp: Some(true),
+        report_performance: Some(true),
+        ..Default::default()
+    };
+    let ar_cfg = ChatConfig {
+        enable_mtp: Some(false),
+        ..spec_cfg.clone()
+    };
+    let make_img_msgs = || vec![image_user_message(&red_png, "describe t20 t21".into())];
+
+    let spec_res = spec_driver
+        .session_start("image-5", make_img_msgs(), spec_cfg)
+        .expect("5th-owner DFlash2 image turn must evict LRU idle owner without disabling its own draft taps");
+    let ar_res = ar_driver
+        .session_start("ar-image", make_img_msgs(), ar_cfg)
+        .unwrap();
+
+    assert!(
+        !spec_driver.state.owner_sequences.contains_key("parked-1"),
+        "LRU idle victim parked-1 must be evicted from owner_sequences"
+    );
+    assert!(
+        spec_driver.state.owner_sequences.contains_key("image-5"),
+        "new image-5 owner must be registered"
+    );
+    assert!(
+        spec_driver.state.inner.rows.len()
+            + usize::from(spec_driver.state.inner.active_seq.is_some())
+            <= super::LANES
+    );
+    let perf = spec_res
+        .performance
+        .as_ref()
+        .expect("report_performance must populate metrics");
+    assert!(
+        perf.mtp_cycles.unwrap_or(0) > 0,
+        "5th-owner image turn after LRU eviction must still run DFlash2 speculative cycles (got {:?})",
+        perf.mtp_cycles
+    );
+    assert_eq!(spec_res.text, ar_res.text);
+    assert_eq!(spec_res.raw_text, ar_res.raw_text);
 }

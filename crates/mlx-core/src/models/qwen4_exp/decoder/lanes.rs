@@ -41,6 +41,7 @@ impl Decoder {
         std::mem::swap(&mut self.positions, &mut state.positions);
         std::mem::swap(&mut self.rope_delta, &mut state.rope_delta);
         std::mem::swap(&mut self.media_digests, &mut state.media_digests);
+        std::mem::swap(&mut self.media_prompt_len, &mut state.media_prompt_len);
         std::mem::swap(&mut self.last_chunk_hidden, &mut state.last_chunk_hidden);
         std::mem::swap(&mut self.cancelled, &mut state.cancelled);
         std::mem::swap(&mut self.route_guard, &mut state.route_guard);
@@ -343,6 +344,7 @@ impl Decoder {
                     positions: lane.state.positions.clone(),
                     rope_delta: lane.state.rope_delta,
                     media_digests: lane.state.media_digests.clone(),
+                    media_prompt_len: lane.state.media_prompt_len,
                     last_chunk_hidden: Vec::new(),
                     cancelled: lane.state.cancelled.clone(),
                     route_guard: lane.state.route_guard.clone(),

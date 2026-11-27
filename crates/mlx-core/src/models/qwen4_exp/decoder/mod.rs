@@ -220,6 +220,7 @@ pub struct DecoderState {
     positions: Vec<[i64; 3]>,
     rope_delta: i64,
     media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+    media_prompt_len: usize,
     last_chunk_hidden: Vec<MxArray>,
     cancelled: Option<Arc<AtomicBool>>,
     route_guard: RouteGuard,
@@ -262,6 +263,11 @@ pub struct Decoder {
     pub positions: Vec<[i64; 3]>,
     pub rope_delta: i64,
     pub media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+    /// Token position immediately past the last image placeholder in this
+    /// sequence (retained across prefix-state restores when `positions` is
+    /// empty so `template_history_comparison_tokens` still collapses image
+    /// runs).
+    pub media_prompt_len: usize,
     pub cancelled: Option<Arc<AtomicBool>>,
     /// Splash `Engine::stop` ends a lane at its pass boundary: inside a
     /// decode pass the cancel flag is left to the step-boundary snapshot,
@@ -507,6 +513,7 @@ impl Decoder {
             positions: Vec::new(),
             rope_delta: 0,
             media_digests: Vec::new(),
+            media_prompt_len: 0,
             cancelled: None,
             decode_pass: false,
             paged: None,
@@ -591,6 +598,7 @@ impl Decoder {
             positions: self.positions.clone(),
             rope_delta: self.rope_delta,
             media_digests: self.media_digests.clone(),
+            media_prompt_len: self.media_prompt_len,
             last_chunk_hidden: self.last_chunk_hidden.clone(),
             cancelled: self.cancelled.clone(),
             route_guard: self.route_guard.clone(),
@@ -654,6 +662,7 @@ impl Decoder {
             positions: std::mem::take(&mut self.positions),
             rope_delta: self.rope_delta,
             media_digests: self.media_digests.clone(),
+            media_prompt_len: self.media_prompt_len,
             last_chunk_hidden: std::mem::take(&mut self.last_chunk_hidden),
             cancelled: self.cancelled.take(),
             route_guard: std::mem::take(&mut self.route_guard),
@@ -669,20 +678,30 @@ impl Decoder {
         self.positions = state.positions;
         self.rope_delta = state.rope_delta;
         self.media_digests = state.media_digests;
+        self.media_prompt_len = state.media_prompt_len;
         self.last_chunk_hidden = state.last_chunk_hidden;
         self.cancelled = state.cancelled;
         self.route_guard = state.route_guard;
     }
-    /// The cell outside the pool at this row, in storage of its own; `None`
-    /// where an indexer key still waits for a block or a cache holds rows
-    /// the pool does not (no pages, image positions, draft history).
-    pub(super) fn cell(&self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
-        if self.paged.is_none() || !self.positions.is_empty() {
-            return Ok(None);
-        }
+
+    /// Whether this sequence uses M-RoPE positions or a non-zero M-RoPE delta
+    /// (including after restoring a media prefix cell whose image tokens lie
+    /// strictly before the cached boundary, leaving `positions` empty).
+    #[inline]
+    pub(super) fn has_media_rope(&self) -> bool {
+        !self.positions.is_empty() || self.rope_delta != 0
+    }
+
+    fn cell_from_caches(
+        caches: &[LayerCache],
+        grid: usize,
+        rope_delta: i64,
+        media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+        media_prompt_len: usize,
+    ) -> Result<Option<super::prefix_state::Cell>> {
         let copy = |array: &Option<MxArray>| array.as_ref().map(MxArray::deep_copy).transpose();
-        let mut layers = Vec::with_capacity(self.caches.len());
-        for cache in &self.caches {
+        let mut layers = Vec::with_capacity(caches.len());
+        for cache in caches {
             if !cache.index_tail.is_empty()
                 || cache.index_keys.is_some()
                 || cache.draft_rows.is_some()
@@ -702,12 +721,48 @@ impl Decoder {
             grid,
             layers,
             draft: None,
+            rope_delta,
+            media_digests,
+            media_prompt_len,
         };
         let arrays: Vec<&MxArray> = cell.arrays().collect();
         if !arrays.is_empty() {
             MxArray::eval_arrays(&arrays)?;
         }
         Ok(Some(cell))
+    }
+
+    /// The cell outside the pool at this row for a text sequence, in storage
+    /// of its own; `None` where an indexer key still waits for a block or a
+    /// cache holds rows the pool does not (no pages, media M-RoPE, draft
+    /// history).
+    pub(super) fn cell(&self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
+        if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
+            return Ok(None);
+        }
+        Self::cell_from_caches(&self.caches, grid, 0, Vec::new(), 0)
+    }
+
+    /// The cell outside the pool at this row with explicit media metadata
+    /// (`rope_delta`, completed `media_digests`, and `media_prompt_len` at
+    /// `self.history.len()`).
+    pub(super) fn cell_with_media(
+        &self,
+        grid: usize,
+        rope_delta: i64,
+        media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+        media_prompt_len: usize,
+    ) -> Result<Option<super::prefix_state::Cell>> {
+        if self.paged.is_none() {
+            return Ok(None);
+        }
+        Self::cell_from_caches(
+            &self.caches,
+            grid,
+            rope_delta,
+            media_digests,
+            media_prompt_len,
+        )
     }
 
     /// Resume at the row `cell` was taken at: copies of its arrays become the
@@ -734,6 +789,9 @@ impl Decoder {
             cache.index_blocks = layer.index_blocks;
         }
         self.history = history.to_vec();
+        self.rope_delta = cell.rope_delta;
+        self.media_digests = cell.media_digests.clone();
+        self.media_prompt_len = cell.media_prompt_len;
         let arrays: Vec<&MxArray> = self.caches.iter().flat_map(LayerCache::arrays).collect();
         if !arrays.is_empty() {
             MxArray::eval_arrays(&arrays)?;
@@ -753,6 +811,7 @@ impl Decoder {
         self.positions.clear();
         self.rope_delta = 0;
         self.media_digests.clear();
+        self.media_prompt_len = 0;
         self.last_chunk_hidden.clear();
         self.group_streams.clear();
         if let Some(taps) = &mut self.hidden_taps {
@@ -2020,6 +2079,32 @@ impl Decoder {
         self.weights
             .lookup_rows(&key, &[token as usize])?
             .reshape(&[1, 1, self.config.hidden_size as i64])
+    }
+
+    /// Batched token embedding lookup bounded to `Store::lookup_rows` staging
+    /// limits, returning `[1, tokens.len(), hidden_size]`.
+    pub fn embed_tokens(&mut self, tokens: &[u32]) -> Result<MxArray> {
+        if tokens.is_empty() {
+            return Err(Error::from_reason(
+                "Qwen4 cannot embed an empty token slice",
+            ));
+        }
+        let key = self.key("embed_tokens.weight", "token_embd.weight");
+        let width = self.config.hidden_size;
+        let max_rows =
+            ((super::weights::MAX_READ_BYTES / ((width as u64).saturating_mul(4).max(1))) as usize)
+                .clamp(1, 4096);
+        let mut parts = Vec::with_capacity(tokens.len().div_ceil(max_rows));
+        for chunk in tokens.chunks(max_rows) {
+            let ids: Vec<usize> = chunk.iter().map(|&t| t as usize).collect();
+            parts.push(self.weights.lookup_rows(&key, &ids)?);
+        }
+        let rows = if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+        };
+        rows.reshape(&[1, tokens.len() as i64, width as i64])
     }
 
     pub fn verify_chunk(&mut self, tokens: &[u32]) -> Result<(MxArray, Vec<DecoderState>)> {

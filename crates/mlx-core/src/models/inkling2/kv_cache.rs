@@ -709,10 +709,35 @@ impl Inkling2KVCacheCoordinator {
         boundary: u32,
         cache_salt: u64,
     ) -> std::result::Result<(), String> {
+        self.register_full_committed_blocks_with_extra_keys(seq_id, boundary, &[], cache_salt)
+    }
+
+    /// Register Group 0 (8 Global visits) committed blocks up to `boundary` in the prefix cache
+    /// with per-block `extra_keys_per_block` (blocks past the slice carry no extra keys).
+    pub fn register_full_committed_blocks_with_extra_keys(
+        &mut self,
+        seq_id: u32,
+        boundary: u32,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+    ) -> std::result::Result<(), String> {
         let full = self.inner.full_adapter_mut();
         full.activate_request(seq_id)?;
-        let keys = crate::engine::build_paged_extra_keys(boundary as usize, full.block_size(), &[]);
-        full.register_committed_blocks(boundary as usize, &keys, cache_salt)
+        let bs = full.block_size().max(1) as usize;
+        let num_blocks = (boundary as usize) / bs;
+        if num_blocks == 0 {
+            return Ok(());
+        }
+        let owned_keys;
+        let keys: &[Vec<u64>] = if extra_keys_per_block.len() >= num_blocks {
+            &extra_keys_per_block[..num_blocks]
+        } else {
+            owned_keys = (0..num_blocks)
+                .map(|b| extra_keys_per_block.get(b).cloned().unwrap_or_default())
+                .collect::<Vec<_>>();
+            &owned_keys
+        };
+        full.register_committed_blocks(boundary as usize, keys, cache_salt)
     }
 
     /// Register Group 0 full blocks for reuse during preemption/finalization.
@@ -722,9 +747,49 @@ impl Inkling2KVCacheCoordinator {
         cache_salt: u64,
         capture_cold: bool,
     ) -> std::result::Result<u32, String> {
-        self.inner
-            .full_adapter_mut()
-            .register_full_blocks_for_reuse_for(seq_id, &[], cache_salt, capture_cold)
+        self.register_full_blocks_for_reuse_for_with_extra_keys(
+            seq_id,
+            &[],
+            cache_salt,
+            capture_cold,
+        )
+    }
+
+    /// Register Group 0 full blocks for reuse during preemption/finalization with per-block
+    /// `extra_keys_per_block` (blocks past the slice carry no extra keys).
+    pub fn register_full_blocks_for_reuse_for_with_extra_keys(
+        &mut self,
+        seq_id: u32,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+        capture_cold: bool,
+    ) -> std::result::Result<u32, String> {
+        let full = self.inner.full_adapter_mut();
+        if extra_keys_per_block.iter().all(Vec::is_empty) {
+            return full.register_full_blocks_for_reuse_for(seq_id, &[], cache_salt, capture_cold);
+        }
+        full.activate_request(seq_id)?;
+        let num_tokens = full.request_tokens().len();
+        let bs = full.block_size().max(1) as usize;
+        let num_blocks = num_tokens / bs;
+        if num_blocks == 0 {
+            return Ok(0);
+        }
+        let owned_keys;
+        let keys: &[Vec<u64>] = if extra_keys_per_block.len() >= num_blocks {
+            &extra_keys_per_block[..num_blocks]
+        } else {
+            owned_keys = (0..num_blocks)
+                .map(|b| extra_keys_per_block.get(b).cloned().unwrap_or_default())
+                .collect::<Vec<_>>();
+            &owned_keys
+        };
+        if capture_cold {
+            full.register_full_blocks_for_reuse_per_block(keys, cache_salt)
+        } else {
+            full.register_committed_blocks(num_blocks * bs, keys, cache_salt)?;
+            Ok(num_blocks as u32)
+        }
     }
 
     /// Update Group 0's pinned state-mark block hashes (blocks referenced by StateStore entries).

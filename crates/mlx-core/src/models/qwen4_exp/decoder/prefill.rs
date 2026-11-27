@@ -797,6 +797,7 @@ impl Decoder {
                         positions: self.positions.clone(),
                         rope_delta: self.rope_delta,
                         media_digests: self.media_digests.clone(),
+                        media_prompt_len: self.media_prompt_len,
                         last_chunk_hidden: Vec::new(),
                         cancelled: self.cancelled.clone(),
                         route_guard: self.route_guard.clone(),

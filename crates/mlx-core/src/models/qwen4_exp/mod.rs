@@ -132,11 +132,23 @@ struct Inner {
     defaults: ModelGenerationDefaults,
     saved_history: Vec<u32>,
     rows: std::collections::HashMap<u32, decoder::DecoderState>,
+    row_access_seq: u64,
+    row_last_used: std::collections::HashMap<u32, u64>,
+    /// Idle victims actually evicted during an exclusive barrier turn once it
+    /// reached `prime_prefix_state`/`prefill`; drained by `execute_chat_barrier`
+    /// to drop their owner-table entries only when eviction actually happened.
+    evicted_barrier_seqs: Vec<u32>,
+    /// Resolved `cache_salt` of the turn currently passing through
+    /// `admit_paged_turn` -> `render_live_continuation`, so
+    /// `session_media_matches_payloads` can force cold multimodal replay when
+    /// a `SessionContinue` changes `cache_salt` instead of stripping images.
+    pending_turn_salt: std::cell::Cell<Option<u64>>,
     active_seq: Option<u32>,
     mtp: mtp::State,
     has_mtp: bool,
     vision: media::Vision,
     media_prefill: Option<media::Prepared>,
+    exclusive_draft_armed: bool,
     _pool_guard: Option<crate::cache_limit::PoolCacheLimitGuard>,
     /// The memory plan the load settled on: the pool, the window and the
     /// dynamic budget the scheduled state shares with the pool.
@@ -387,11 +399,17 @@ impl ChatBackend for Inner {
     fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
         use crate::engine::plan::*;
         let speculative = if self.draft.is_some() {
+            let paged = self.decoder.paged.is_some();
+            let media_caps = if paged {
+                MediaCapabilities::IMAGES
+            } else {
+                MediaCapabilities::NONE
+            };
             Some(SpeculativePlan {
                 kind: SpeculativeKind::DraftModel,
-                supported_input_media: MediaCapabilities::NONE,
-                supported_context_media: MediaCapabilities::NONE,
-                supports_paged_attention: self.decoder.paged.is_some(),
+                supported_input_media: media_caps,
+                supported_context_media: media_caps,
+                supports_paged_attention: paged,
                 supports_streaming: true,
             })
         } else if self.has_mtp && self.decoder.paged.is_some() {
@@ -446,7 +464,9 @@ impl ChatBackend for Inner {
         // that lands here would otherwise decode AR under `enableMtp: true`.
         if matches!(
             args.plan.decoder,
-            crate::engine::plan::DecoderPlan::Speculative(_)
+            crate::engine::plan::DecoderPlan::Speculative(
+                crate::engine::plan::SpeculativeKind::NativeMtp
+            )
         ) && args.params.cache_owner_id.is_empty()
         {
             return Err(Error::from_reason(
@@ -457,7 +477,18 @@ impl ChatBackend for Inner {
                 },
             ));
         }
-        crate::engine::paged_turn::run_paged_turn(self, args)
+        let arm_draft = matches!(
+            args.plan.decoder,
+            crate::engine::plan::DecoderPlan::Speculative(
+                crate::engine::plan::SpeculativeKind::DraftModel
+            )
+        ) && self.exclusive_draft_eligible();
+        if arm_draft {
+            self.arm_exclusive_draft_turn()?;
+        }
+        let result = crate::engine::paged_turn::run_paged_turn(self, args);
+        self.disarm_exclusive_draft_turn();
+        result
     }
     fn run_multimodal_turn(
         &mut self,
@@ -473,9 +504,20 @@ impl ChatBackend for Inner {
         }
     }
     fn session_media_matches_payloads(&self, images: &[Vec<u8>], audio: &[Vec<u8>]) -> bool {
-        audio.is_empty()
-            && self.decoder.media_digests
-                == crate::engine::cache::compute_image_cache_keys(images).1
+        if !audio.is_empty()
+            || self.decoder.media_digests
+                != crate::engine::cache::compute_image_cache_keys(images).1
+        {
+            return false;
+        }
+        match (self.pending_turn_salt.get(), self.decoder.paged.as_ref()) {
+            (Some(salt), Some(adapter)) => {
+                let seq = self.active_seq.unwrap_or(0);
+                adapter.is_live_for_continue_for(seq)
+                    && adapter.request_cache_salt_for(seq) == Some(salt)
+            }
+            _ => true,
+        }
     }
     fn template_history_comparison_tokens<'a>(
         &self,
@@ -484,10 +526,14 @@ impl ChatBackend for Inner {
         let positions: Vec<(u32, u64)> = if self.decoder.media_digests.is_empty() {
             Vec::new()
         } else {
+            let media_len = self
+                .decoder
+                .media_prompt_len
+                .max(self.decoder.positions.len());
             self.decoder
                 .history
                 .iter()
-                .take(self.decoder.positions.len())
+                .take(media_len)
                 .enumerate()
                 .filter(|(_, t)| **t == IMAGE_TOKEN_ID as u32)
                 .map(|(i, _)| (i as u32, 0))
@@ -540,6 +586,7 @@ impl ChatBackend for Inner {
         } else {
             greedy && params.mtp_adaptive_depth
         };
+        self.pending_turn_salt.set(Some(params.cache_salt));
         params
     }
     fn session_eos_id(&self, tok: &Qwen3Tokenizer) -> Result<u32> {
@@ -569,7 +616,12 @@ impl ChatBackend for Inner {
                 }
             }
             self.rows.clear();
+            self.row_last_used.clear();
+            self.evicted_barrier_seqs.clear();
+            self.pending_turn_salt.set(None);
             self.active_seq = None;
+            self.exclusive_draft_armed = false;
+            self.vision.clear_cache();
             self.mtp = mtp::State::default();
             self.reset_all_draft_lanes();
             self.prefix_states.reset(self.disk.is_some());
@@ -635,6 +687,9 @@ impl ChatBackend for Inner {
             return Err(Error::from_reason(format!(
                 "qwen4_exp prompt exceeds the {window}-token window of the memory plan"
             )));
+        }
+        if let Some(seq) = self.active_seq {
+            self.evict_excess_idle_rows(seq)?;
         }
         let _context = StreamContext::new(stream);
         self.decoder.prefill_prompt(tokens)?.squeeze(Some(&[1]))
@@ -1165,11 +1220,16 @@ impl Qwen4ExpModel {
                     defaults,
                     saved_history: Vec::new(),
                     rows: std::collections::HashMap::new(),
+                    row_access_seq: 0,
+                    row_last_used: std::collections::HashMap::new(),
+                    evicted_barrier_seqs: Vec::new(),
+                    pending_turn_salt: std::cell::Cell::new(None),
                     active_seq: None,
                     mtp: mtp::State::default(),
                     has_mtp,
                     vision,
                     media_prefill: None,
+                    exclusive_draft_armed: false,
                     _pool_guard: pool_guard,
                     memory_plan,
                     max_context,
@@ -1459,11 +1519,13 @@ impl Qwen4ExpModel {
     pub fn has_mtp_weights(&self) -> bool {
         self.has_mtp || self.has_draft
     }
-    /// SSD-backed draft and verification work is opt-in; head availability
-    /// alone does not establish a latency benefit for the current workload.
+    /// Auto-enable speculation when a DFlash2 draft model is attached; actual
+    /// drafting stays gated on direct bank residency inside `draft_turn`.
+    /// SSD-backed inline MTP without DFlash2 stays opt-in because head
+    /// availability alone does not guarantee a latency benefit.
     #[napi]
     pub fn mtp_auto_enabled(&self) -> bool {
-        false
+        self.has_draft
     }
     #[napi]
     pub fn has_block_paged_cache(&self) -> bool {

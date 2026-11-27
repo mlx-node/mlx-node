@@ -422,6 +422,274 @@ pub(crate) fn get_rope_index(
     Ok((position_ids, rope_deltas))
 }
 
+/// Pure-CPU deterministic M-RoPE plan computed from header-probed image grids
+/// and expanded token IDs, without decoding image pixels or allocating any
+/// full-prompt MLX position tensor.
+#[derive(Debug, Clone)]
+pub(crate) struct ImageRopePlan {
+    /// `[run_start, run_end)` token span in `expanded_tokens` for each image.
+    pub(crate) image_spans: Vec<(usize, usize)>,
+    /// Global M-RoPE delta (`max_position + 1 - seq_len`), bit-identical to
+    /// [`get_rope_index`].
+    pub(crate) rope_deltas: i64,
+    /// Validated `(run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count))`
+    /// per image in token order.
+    per_image_offsets: Vec<(usize, (i64, i64, i64, usize))>,
+    seq_len: usize,
+}
+
+impl ImageRopePlan {
+    /// Whether any image placeholder token lies at or after `suffix_start`.
+    pub(crate) fn suffix_has_image(&self, suffix_start: usize) -> bool {
+        self.image_spans.iter().any(|&(_, end)| end > suffix_start)
+    }
+
+    /// Build `[3, 1, suffix_len]` M-RoPE `position_ids` for the uncached suffix
+    /// `[suffix_start..seq_len)`, bit-identical to slicing [`get_rope_index`]'s
+    /// output along axis 2 at `suffix_start..seq_len`.
+    pub(crate) fn build_suffix_position_ids(&self, suffix_start: usize) -> Result<MxArray> {
+        if suffix_start >= self.seq_len {
+            return Err(Error::new(
+                Status::InvalidArg,
+                format!(
+                    "build_suffix_position_ids requires suffix_start ({suffix_start}) < seq_len ({})",
+                    self.seq_len
+                ),
+            ));
+        }
+        let suffix_len = self.seq_len - suffix_start;
+        let mut t_positions = Vec::with_capacity(suffix_len);
+        let mut h_positions = Vec::with_capacity(suffix_len);
+        let mut w_positions = Vec::with_capacity(suffix_len);
+
+        if self.per_image_offsets.is_empty() {
+            for idx in suffix_start..self.seq_len {
+                let p = idx as i32;
+                t_positions.push(p);
+                h_positions.push(p);
+                w_positions.push(p);
+            }
+        } else {
+            let mut cursor: usize = 0;
+            let mut current_pos: i64 = 0;
+
+            for (run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count)) in
+                self.per_image_offsets.iter().copied()
+            {
+                if cursor < run_start {
+                    let gap_len = run_start - cursor;
+                    let skip = suffix_start.saturating_sub(cursor).min(gap_len);
+                    current_pos += skip as i64;
+                    for _ in (cursor + skip)..run_start {
+                        let p = current_pos as i32;
+                        t_positions.push(p);
+                        h_positions.push(p);
+                        w_positions.push(p);
+                        current_pos += 1;
+                    }
+                }
+
+                let run_end = run_start + count;
+                let image_base = current_pos;
+                let max_axis = std::cmp::max(
+                    llm_grid_t - 1,
+                    std::cmp::max(llm_grid_h - 1, llm_grid_w - 1),
+                );
+                if run_end > suffix_start {
+                    let mut token_idx = run_start;
+                    for t_idx in 0..llm_grid_t {
+                        for h_idx in 0..llm_grid_h {
+                            for w_idx in 0..llm_grid_w {
+                                if token_idx >= suffix_start {
+                                    t_positions.push((image_base + t_idx) as i32);
+                                    h_positions.push((image_base + h_idx) as i32);
+                                    w_positions.push((image_base + w_idx) as i32);
+                                }
+                                token_idx += 1;
+                            }
+                        }
+                    }
+                }
+                current_pos = image_base + max_axis + 1;
+                cursor = run_end;
+            }
+
+            if cursor < self.seq_len {
+                let tail_len = self.seq_len - cursor;
+                let skip = suffix_start.saturating_sub(cursor).min(tail_len);
+                current_pos += skip as i64;
+                for _ in (cursor + skip)..self.seq_len {
+                    let p = current_pos as i32;
+                    t_positions.push(p);
+                    h_positions.push(p);
+                    w_positions.push(p);
+                    current_pos += 1;
+                }
+            }
+        }
+
+        let suffix_len_i64 = suffix_len as i64;
+        let t_arr = MxArray::from_int32(&t_positions, &[1, suffix_len_i64])?;
+        let h_arr = MxArray::from_int32(&h_positions, &[1, suffix_len_i64])?;
+        let w_arr = MxArray::from_int32(&w_positions, &[1, suffix_len_i64])?;
+        MxArray::stack(vec![&t_arr, &h_arr, &w_arr], Some(0))
+    }
+}
+
+/// Compute the deterministic M-RoPE delta and per-image token spans directly
+/// from `expanded_tokens` and header-probed `grids` (`[t, h, w]` per image) on
+/// CPU, matching [`get_rope_index`] without pixel decode or full-prompt tensor
+/// allocation.
+pub(crate) fn plan_rope_index_from_grids(
+    expanded_tokens: &[u32],
+    grids: &[[i32; 3]],
+    spatial_merge_size: i32,
+    image_token_id: i32,
+) -> Result<ImageRopePlan> {
+    let seq_len = expanded_tokens.len();
+    let image_token_u32 = image_token_id as u32;
+
+    let mut image_runs: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut i = 0;
+        while i < seq_len {
+            if expanded_tokens[i] == image_token_u32 {
+                let start = i;
+                while i < seq_len && expanded_tokens[i] == image_token_u32 {
+                    i += 1;
+                }
+                image_runs.push((start, i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if image_runs.is_empty() {
+        let max_position = if seq_len == 0 { 0 } else { seq_len as i64 - 1 };
+        let rope_deltas = max_position + 1 - seq_len as i64;
+        return Ok(ImageRopePlan {
+            image_spans: Vec::new(),
+            rope_deltas,
+            per_image_offsets: Vec::new(),
+            seq_len,
+        });
+    }
+
+    let num_images = grids.len();
+    if num_images == 0 {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "plan_rope_index_from_grids: prompt carries image tokens but grids is empty",
+        ));
+    }
+
+    let mut image_token_info: Vec<(i64, i64, i64, usize)> = Vec::with_capacity(num_images);
+    let mut total_expected_tokens = 0usize;
+    for &[t, h, w] in grids {
+        let llm_grid_t = i64::from(t);
+        let llm_grid_h = i64::from(h) / i64::from(spatial_merge_size);
+        let llm_grid_w = i64::from(w) / i64::from(spatial_merge_size);
+        let num_tokens = (llm_grid_t * llm_grid_h * llm_grid_w) as usize;
+        image_token_info.push((llm_grid_t, llm_grid_h, llm_grid_w, num_tokens));
+        total_expected_tokens += num_tokens;
+    }
+
+    let total_image_tokens: usize = image_runs.iter().map(|(s, e)| e - s).sum();
+    if total_expected_tokens != total_image_tokens {
+        return Err(Error::new(
+            Status::GenericFailure,
+            format!(
+                "Image token count mismatch: expected {} from grid, found {} in prompt",
+                total_expected_tokens, total_image_tokens,
+            ),
+        ));
+    }
+
+    let per_image_offsets: Vec<(usize, (i64, i64, i64, usize))> = if image_runs.len() == num_images
+    {
+        for (run_idx, (run_start, run_end)) in image_runs.iter().enumerate() {
+            let expected = image_token_info[run_idx].3;
+            let actual = run_end - run_start;
+            if expected != actual {
+                return Err(Error::new(
+                    Status::GenericFailure,
+                    format!(
+                        "Image run {run_idx} has {actual} placeholder tokens but its grid expects {expected}",
+                    ),
+                ));
+            }
+        }
+        image_runs
+            .iter()
+            .zip(image_token_info.iter().copied())
+            .map(|((start, _), info)| (*start, info))
+            .collect()
+    } else if image_runs.len() == 1 {
+        let big_start = image_runs[0].0;
+        let mut offsets = Vec::with_capacity(num_images);
+        let mut cursor = big_start;
+        for info in image_token_info.iter().copied() {
+            offsets.push((cursor, info));
+            cursor += info.3;
+        }
+        offsets
+    } else {
+        return Err(Error::new(
+            Status::GenericFailure,
+            format!(
+                "Image run layout mismatch: prompt carries {} contiguous image-token runs but {} images \
+                 were processed; expected either one run per image or a single contiguous fallback run \
+                 containing every image's tokens.",
+                image_runs.len(),
+                num_images,
+            ),
+        ));
+    };
+
+    let image_spans: Vec<(usize, usize)> = per_image_offsets
+        .iter()
+        .map(|&(start, (_, _, _, count))| (start, start + count))
+        .collect();
+
+    let mut cursor: usize = 0;
+    let mut current_pos: i64 = 0;
+    let mut max_position: Option<i64> = None;
+    for (run_start, (llm_grid_t, llm_grid_h, llm_grid_w, count)) in
+        per_image_offsets.iter().copied()
+    {
+        if cursor < run_start {
+            current_pos += (run_start - cursor) as i64;
+            let gap_max = current_pos - 1;
+            max_position = Some(max_position.map_or(gap_max, |m| m.max(gap_max)));
+        }
+        let image_base = current_pos;
+        let max_axis = std::cmp::max(
+            llm_grid_t - 1,
+            std::cmp::max(llm_grid_h - 1, llm_grid_w - 1),
+        );
+        if count > 0 {
+            let img_max = image_base + max_axis;
+            max_position = Some(max_position.map_or(img_max, |m| m.max(img_max)));
+        }
+        current_pos = image_base + max_axis + 1;
+        cursor = run_start + count;
+    }
+    if cursor < seq_len {
+        current_pos += (seq_len - cursor) as i64;
+        let tail_max = current_pos - 1;
+        max_position = Some(max_position.map_or(tail_max, |m| m.max(tail_max)));
+    }
+    let rope_deltas = max_position.unwrap_or(0) + 1 - seq_len as i64;
+
+    Ok(ImageRopePlan {
+        image_spans,
+        rope_deltas,
+        per_image_offsets,
+        seq_len,
+    })
+}
+
 /// Merge image features into input embeddings at image token positions
 pub(crate) fn merge_input_ids_with_image_features(
     image_token_id: i32,

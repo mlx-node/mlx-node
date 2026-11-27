@@ -244,6 +244,9 @@ pub(super) fn decode_cell(
         grid,
         layers,
         draft,
+        rope_delta: 0,
+        media_digests: Vec::new(),
+        media_prompt_len: 0,
     })
 }
 
@@ -337,7 +340,8 @@ impl PrefixCodec for Qwen4Codec {
     }
 
     fn state_matches_lane(&self, cell: &Cell, _row: usize) -> bool {
-        cell.grid == self.grid
+        !cell.is_media()
+            && cell.grid == self.grid
             && cell.layers.len() == self.layers
             && cell.draft.is_some() == self.has_mtp
     }

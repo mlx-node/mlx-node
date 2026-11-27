@@ -122,30 +122,44 @@ impl QwenImageProcessor {
         images: &[&[u8]],
         spatial_merge_size: i32,
     ) -> Result<Vec<usize>> {
-        images
-            .iter()
-            .map(|data| {
-                let reader = ImageReader::new(Cursor::new(*data))
-                    .with_guessed_format()
-                    .map_err(|e| {
-                        crate::vision::validate::image_processing_error(format!(
-                            "Failed to inspect image format: {e}"
-                        ))
-                    })?;
-                let (width, height) = reader.into_dimensions().map_err(|e| {
+        self.plan_grids_and_token_counts(images, spatial_merge_size)
+            .map(|(_, counts)| counts)
+    }
+
+    /// Plan both `[grid_t, grid_h, grid_w]` and merged language-token counts
+    /// for each encoded image from image headers alone (no pixel decoding, no
+    /// resizing, no MLX array allocation).
+    pub(crate) fn plan_grids_and_token_counts(
+        &self,
+        images: &[&[u8]],
+        spatial_merge_size: i32,
+    ) -> Result<(Vec<[i32; 3]>, Vec<usize>)> {
+        let mut grids = Vec::with_capacity(images.len());
+        let mut counts = Vec::with_capacity(images.len());
+        for data in images {
+            let reader = ImageReader::new(Cursor::new(*data))
+                .with_guessed_format()
+                .map_err(|e| {
                     crate::vision::validate::image_processing_error(format!(
-                        "Failed to inspect image dimensions: {e}"
+                        "Failed to inspect image format: {e}"
                     ))
                 })?;
-                let geometry = self.plan_geometry(width, height)?;
-                merged_image_token_count(
-                    geometry.grid_t,
-                    geometry.grid_h,
-                    geometry.grid_w,
-                    spatial_merge_size,
-                )
-            })
-            .collect()
+            let (width, height) = reader.into_dimensions().map_err(|e| {
+                crate::vision::validate::image_processing_error(format!(
+                    "Failed to inspect image dimensions: {e}"
+                ))
+            })?;
+            let geometry = self.plan_geometry(width, height)?;
+            let count = merged_image_token_count(
+                geometry.grid_t,
+                geometry.grid_h,
+                geometry.grid_w,
+                spatial_merge_size,
+            )?;
+            grids.push([geometry.grid_t, geometry.grid_h, geometry.grid_w]);
+            counts.push(count);
+        }
+        Ok((grids, counts))
     }
 
     fn plan_geometry(&self, orig_width: u32, orig_height: u32) -> Result<QwenImageGeometry> {

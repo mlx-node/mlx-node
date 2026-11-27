@@ -234,7 +234,7 @@ fn wave_forward(
             lane.gdn = Some(gdn);
         }
     }
-    let rope_deltas = inner.cached_rope_deltas.unwrap_or(0);
+    let rope_deltas = 0;
     let mut tapes: Vec<Vec<Option<GdnLayerTape>>> = lent.iter().map(|_| Vec::new()).collect();
     let lanes = &inner.dflash2_states.seq_lanes;
     let mut wave = Vec::with_capacity(lent.len());
@@ -1270,7 +1270,7 @@ impl LaneVerify<'_> {
                 continue;
             }
             HybridSchedulerBackend::activate_paged_seq(inner, seq)?;
-            let rope_deltas = inner.cached_rope_deltas.unwrap_or(0);
+            let rope_deltas = 0;
             let caches = inner
                 .caches
                 .as_mut()

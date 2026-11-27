@@ -4781,7 +4781,7 @@ fn run_single_dflash2(
         reuse_cache: true,
     };
     let first_logits = inner
-        .paged_prefill_dflash2_with_taps(seq_id, prompt_ids, &bench_prefix, &mut draft_ctx)
+        .paged_prefill_dflash2_with_taps(seq_id, prompt_ids, None, &bench_prefix, &mut draft_ctx)
         .expect("dflash2 prefill");
     draft_ctx.eval_state().expect("eval dflash2 ctx");
     let mut anchor = first_logits
@@ -5159,7 +5159,7 @@ fn profile_dflash2_propose(
         reuse_cache: true,
     };
     let first_logits = inner
-        .paged_prefill_dflash2_with_taps(seq_id, ctx_prompt, &bench_prefix, &mut draft_ctx)
+        .paged_prefill_dflash2_with_taps(seq_id, ctx_prompt, None, &bench_prefix, &mut draft_ctx)
         .expect("dflash2 prefill");
     draft_ctx.eval_state().expect("eval ctx");
     let anchor = first_logits

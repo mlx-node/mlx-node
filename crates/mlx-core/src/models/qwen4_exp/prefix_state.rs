@@ -75,14 +75,21 @@ impl DraftCell {
 
 /// A sequence's state outside the KV pool at one row, with the prefill
 /// window of the load that produced it. Its arrays own their storage; a
-/// load with the MTP head always carries the draft part.
+/// load with the MTP head always carries the draft part for text turns.
 pub(super) struct Cell {
     pub(super) grid: usize,
     pub(super) layers: Vec<LayerCell>,
     pub(super) draft: Option<DraftCell>,
+    pub(super) rope_delta: i64,
+    pub(super) media_digests: Vec<crate::engine::cache::ImageCacheDigest>,
+    pub(super) media_prompt_len: usize,
 }
 
 impl Cell {
+    pub(super) fn is_media(&self) -> bool {
+        !self.media_digests.is_empty() || self.rope_delta != 0 || self.media_prompt_len > 0
+    }
+
     pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         self.layers
             .iter()
@@ -166,6 +173,15 @@ pub(super) fn pass_ends(
 /// prompt does not cut at, and a short key list stops the pool's lookup
 /// there.
 pub(super) fn pass_keys(tokens: &[u32], ends: &[usize], grid: usize) -> Vec<Vec<u64>> {
+    pass_keys_inner(tokens, ends, grid, &[])
+}
+
+fn pass_keys_inner(
+    tokens: &[u32],
+    ends: &[usize],
+    grid: usize,
+    image_token_positions: &[(u32, u64)],
+) -> Vec<Vec<u64>> {
     let Some(&last) = ends.last() else {
         return Vec::new();
     };
@@ -198,6 +214,15 @@ pub(super) fn pass_keys(tokens: &[u32], ends: &[usize], grid: usize) -> Vec<Vec<
                         .filter(|&&row| row > start && row < end)
                         .map(|&row| row as u64),
                 );
+                if !image_token_positions.is_empty() {
+                    for &(pos, digest) in image_token_positions
+                        .iter()
+                        .filter(|&&(pos, _)| (pos as usize) >= start && (pos as usize) < end)
+                    {
+                        extra.push(pos as u64);
+                        extra.push(digest);
+                    }
+                }
                 let key = mlx_paged_attn::hash_tokens(&tokens[start..end], 0, &extra);
                 memo = Some((start, end, key));
                 key
@@ -205,6 +230,41 @@ pub(super) fn pass_keys(tokens: &[u32], ends: &[usize], grid: usize) -> Vec<Vec<
         };
         keys.push(vec![key]);
     }
+    keys
+}
+
+/// Domain marker prepended to block 0's extra keys for image-bearing turns
+/// (`Q4IMG001` in LE bytes). Text-only `pass_keys` emit 0 or 1 key word per
+/// block; block 0 here always carries at least 2 words (`domain`, `pass_key`,
+/// plus any block-0 image digests), keeping image and text prefix namespaces
+/// strictly disjoint.
+const IMAGE_TURN_EXTRA_KEY_DOMAIN_V1: u64 = u64::from_le_bytes(*b"Q4IMG001");
+
+/// Per-block extra keys for an image-bearing prompt with pass ends `ends`
+/// under prefill window `grid`. Every block before the final pass carries both
+/// its pass key (binding `grid`, `[start, end)`, internal ends, tokens, and
+/// image digests in that pass) and its per-block 256-bit image digests from
+/// `build_paged_extra_keys`. Block 0 prepends `IMAGE_TURN_EXTRA_KEY_DOMAIN_V1`
+/// so image and text prefix chains are strictly disjoint.
+pub(super) fn image_block_keys(
+    tokens: &[u32],
+    ends: &[usize],
+    grid: usize,
+    image_token_positions: &[(u32, u64)],
+) -> Vec<Vec<u64>> {
+    let mut keys = pass_keys_inner(tokens, ends, grid, image_token_positions);
+    if keys.is_empty() {
+        return keys;
+    }
+    let image_keys = crate::engine::cache::build_paged_extra_keys(
+        keys.len() * BLOCK_ROWS,
+        BLOCK_ROWS as u32,
+        image_token_positions,
+    );
+    for (block, extra) in keys.iter_mut().zip(image_keys) {
+        block.extend(extra);
+    }
+    keys[0].insert(0, IMAGE_TURN_EXTRA_KEY_DOMAIN_V1);
     keys
 }
 
@@ -313,6 +373,9 @@ pub(super) struct Counters {
 pub(super) struct Turn {
     pub(super) salt: u64,
     pub(super) prompt_len: usize,
+    /// Whether this turn carries image media (`extra_keys` from
+    /// [`image_block_keys`] rather than text [`pass_keys`]).
+    pub(super) is_media: bool,
     /// The row the turn resumed at (0 when cold).
     pub(super) resume: usize,
     /// Every pass end of the prompt ([`pass_ends`]), ascending, the last at
@@ -881,6 +944,7 @@ mod tests {
         let mut turn = Turn {
             salt: 0,
             prompt_len: 100,
+            is_media: false,
             resume: 0,
             ends: ends.clone(),
             lineage: Vec::new(),
@@ -940,6 +1004,7 @@ mod tests {
         let turn = Turn {
             salt: 0,
             prompt_len: len,
+            is_media: false,
             resume: 0,
             ends: ends.clone(),
             lineage: Vec::new(),
@@ -992,5 +1057,89 @@ mod tests {
                 (14_976, 15_100)
             ]
         );
+    }
+
+    /// Image block keys bind pass boundaries, prefill window `grid`, and image
+    /// digests: block 0 is strictly disjoint from text `pass_keys` even when
+    /// block 0 has only text tokens, different pass cuts or images anywhere in
+    /// a pass produce distinct keys, final-pass blocks emit no key, and Turn 1
+    /// and Turn 2 sharing prefix passes emit identical keys up to replay.
+    #[test]
+    fn image_block_keys_bind_pass_cuts_grid_and_image_digests() {
+        let mut t1 = vec![1u32; 110];
+        t1[100..102].copy_from_slice(&OPEN);
+        // Image sits in rows 36..66 (blocks 1 and 2; block 0 is pure text).
+        let img_a: Vec<(u32, u64)> = (36..66u32)
+            .flat_map(|pos| [(pos, 0xAAAA_0001u64), (pos, 0xAAAA_0002u64)])
+            .collect();
+        let img_b: Vec<(u32, u64)> = (36..66u32)
+            .flat_map(|pos| [(pos, 0xBBBB_0001u64), (pos, 0xBBBB_0002u64)])
+            .collect();
+
+        // Prompt-prefix-invariant cuts: assistant opening (96) + image end (96).
+        let mut cuts1 = boundaries(&t1, &OPEN);
+        cuts1.push(66usize.next_multiple_of(BLOCK_ROWS));
+        cuts1.sort_unstable();
+        cuts1.dedup();
+        assert_eq!(cuts1, [96]);
+        let ends1 = pass_ends(t1.len(), &cuts1, grid(1024));
+        assert_eq!(ends1, [96, 110]);
+        assert_eq!(replay_row(&cuts1, &ends1, t1.len()), 96);
+
+        let img_keys1 = image_block_keys(&t1, &ends1, 1024, &img_a);
+        let text_keys1 = pass_keys(&t1, &ends1, 1024);
+        assert_eq!(
+            img_keys1.len(),
+            3,
+            "blocks 0..3 covered; final pass omitted"
+        );
+        assert_eq!(text_keys1.len(), 3);
+        assert_eq!(text_keys1[0].len(), 1);
+        assert!(
+            img_keys1[0].len() >= 2 && img_keys1[0][0] == IMAGE_TURN_EXTRA_KEY_DOMAIN_V1,
+            "image block 0 must carry domain tag + pass_key and stay disjoint from text"
+        );
+        assert_ne!(img_keys1[0], text_keys1[0]);
+
+        // Different image inside pass [0, 96) changes every block in that pass,
+        // including pure-text block 0, preventing first-writer-wins KV reuse.
+        let img_keys_b = image_block_keys(&t1, &ends1, 1024, &img_b);
+        assert_ne!(img_keys1[0], img_keys_b[0]);
+        assert_ne!(img_keys1[1], img_keys_b[1]);
+        assert_ne!(img_keys1[2], img_keys_b[2]);
+
+        // Different pass cuts over identical tokens and image change keys.
+        let ends_cut = pass_ends(t1.len(), &[64, 96], grid(1024));
+        let img_keys_cut = image_block_keys(&t1, &ends_cut, 1024, &img_a);
+        assert_ne!(img_keys1[0], img_keys_cut[0]);
+        assert_ne!(img_keys1[2], img_keys_cut[2]);
+
+        // Different prefill grid over identical pass ends changes keys.
+        let img_keys_grid = image_block_keys(&t1, &ends1, 512, &img_a);
+        assert_ne!(img_keys1[0], img_keys_grid[0]);
+
+        // Turn 2 extends Turn 1: shared prefix passes [0, 96) produce identical
+        // block keys for blocks 0..3 so Turn 2 hits Turn 1's replay state.
+        let mut t2 = t1.clone();
+        t2.resize(150, 2);
+        t2[138..140].copy_from_slice(&OPEN);
+        let mut cuts2 = boundaries(&t2, &OPEN);
+        cuts2.push(66usize.next_multiple_of(BLOCK_ROWS));
+        cuts2.sort_unstable();
+        cuts2.dedup();
+        assert_eq!(cuts2, [96, 128]);
+        let ends2 = pass_ends(t2.len(), &cuts2, grid(1024));
+        assert_eq!(ends2, [96, 128, 150]);
+        assert_eq!(replay_row(&cuts2, &ends2, t2.len()), 128);
+        let img_keys2 = image_block_keys(&t2, &ends2, 1024, &img_a);
+        assert_eq!(img_keys2.len(), 4);
+        assert_eq!(img_keys2[..3], img_keys1[..3]);
+
+        // Non-chat prompt (no assistant openings): image-end cut still yields
+        // replay row 96 covered by `image_block_keys`.
+        let raw_cuts = vec![66usize.next_multiple_of(BLOCK_ROWS)];
+        let raw_ends = pass_ends(t1.len(), &raw_cuts, grid(1024));
+        assert_eq!(replay_row(&raw_cuts, &raw_ends, t1.len()), 96);
+        assert_eq!(image_block_keys(&t1, &raw_ends, 1024, &img_a).len(), 3);
     }
 }

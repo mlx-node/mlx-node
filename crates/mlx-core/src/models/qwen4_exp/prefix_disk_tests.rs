@@ -1395,6 +1395,9 @@ fn a_state_record_has_one_fixed_span() {
             waiting: None,
             seed: draft.seed.clone(),
         }),
+        rope_delta: 0,
+        media_digests: Vec::new(),
+        media_prompt_len: 0,
     };
     let span = memory::encoded_state_bytes(&inner.decoder.config, true) as usize;
     let (large, small) = (

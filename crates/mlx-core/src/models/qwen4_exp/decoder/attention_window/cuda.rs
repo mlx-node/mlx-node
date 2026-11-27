@@ -48,7 +48,7 @@ impl Decoder {
         if !super::super::super::cuda_qwen4_fast_enabled()
             || self.paged.is_some()
             || cache.draft_rows.is_some()
-            || !self.positions.is_empty()
+            || self.has_media_rope()
             || self.yarn.is_some()
             || qg.dtype()? != DType::BFloat16
             || k_proj.dtype()? != DType::BFloat16
@@ -199,7 +199,7 @@ impl Decoder {
         if !super::super::super::cuda_qwen4_fast_enabled()
             || self.paged.is_some()
             || cache.draft_rows.is_some()
-            || !self.positions.is_empty()
+            || self.has_media_rope()
             || self.yarn.is_some()
             || self.position_override.is_some()
             || x.dtype()? != DType::BFloat16
@@ -345,7 +345,7 @@ impl Decoder {
         if !super::super::super::cuda_qwen4_fast_enabled()
             || self.paged.is_some()
             || cache.draft_rows.is_some()
-            || !self.positions.is_empty()
+            || self.has_media_rope()
             || self.yarn.is_some()
             || self.position_override.is_some()
             || x.dtype()? != DType::BFloat16
@@ -563,7 +563,7 @@ impl Decoder {
             c.indexer_head_dim,
             true,
         )?;
-        let rotated = if self.scope.is_empty() && self.positions.is_empty() && self.yarn.is_none() {
+        let rotated = if self.scope.is_empty() && !self.has_media_rope() && self.yarn.is_none() {
             if total_new_blocks == 1 {
                 self.rope(&norms, tape.pre_kv_len - tail)?
             } else {

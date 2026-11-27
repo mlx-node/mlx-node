@@ -386,7 +386,7 @@ impl<'a> DraftStepper<'a> {
         let c = &decoder.config;
         let flat_cuda_tree_capable = decoder.paged.is_none()
             && super::super::cuda_qwen4_fast_enabled()
-            && decoder.positions.is_empty()
+            && !decoder.has_media_rope()
             && decoder.yarn.is_none()
             && c.hidden_size == 2560
             && c.hc_count == 4
@@ -693,6 +693,16 @@ impl DsparkStepper for DraftStepper<'_> {
         }
     }
 
+    fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
+        if self.decoder.history.len() + rows > self.decoder.context_window {
+            return Ok(false);
+        }
+        let Some(adapter) = self.decoder.paged.as_mut() else {
+            return Ok(true);
+        };
+        Ok(adapter.reserve_rows(rows as u32).is_ok())
+    }
+
     fn finish(self) -> Result<()> {
         self.print_tree_stats();
         self.decoder.settle_cuda_pending_gdn()?;
@@ -909,7 +919,7 @@ fn empty_proposal() -> DsparkProposal {
 /// The draft beside the model's sequences: the model and per-`SeqId` contexts
 /// (bounded by `LANES = 4`), plus a solo context for direct non-scheduled runs.
 pub(in super::super) struct DraftSlot {
-    model: Arc<DFlash2Model>,
+    pub(in super::super) model: Arc<DFlash2Model>,
     lanes: std::collections::HashMap<SeqId, DraftLane>,
     last_seq: Option<SeqId>,
     /// Fallback context for non-scheduled / flat turns (`active_seq == None`).
@@ -1224,7 +1234,7 @@ impl super::super::Inner {
         } else {
             false
         };
-        if turn_off {
+        if turn_off && !self.exclusive_draft_armed {
             self.decoder.draft_taps_off();
         }
     }
@@ -1439,7 +1449,7 @@ impl super::super::Inner {
         } else {
             false
         };
-        if turn_off {
+        if turn_off && !self.exclusive_draft_armed {
             self.decoder.draft_taps_off();
         }
     }

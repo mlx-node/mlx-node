@@ -2629,6 +2629,11 @@ fn exclusive_owner_admission_bounds_state_and_preserves_existing_sessions() {
             .prefill_chunk(&[seq + 2], None, false)
             .unwrap();
     }
+    // When all 4 slots are actively open in `open_turns`, admission refuses
+    // without disturbing any active sequence.
+    for seq in 1..=4 {
+        inner.open_turns.insert(seq);
+    }
     let before = inner.decoder.paged.as_ref().unwrap().live_seq_ids();
     let bytes = inner.decoder.weights.bytes_read;
     assert!(inner.activate_exclusive_seq(5).is_err());
@@ -2636,18 +2641,34 @@ fn exclusive_owner_admission_bounds_state_and_preserves_existing_sessions() {
     assert_eq!(inner.decoder.history, [6]);
     assert_eq!(inner.decoder.weights.bytes_read, bytes);
     assert_eq!(inner.decoder.paged.as_ref().unwrap().live_seq_ids(), before);
+
+    // Once the 4 rows are idle (parked, not in `open_turns`), activating a 5th
+    // exclusive sequence defers eviction until `evict_excess_idle_rows` /
+    // `prime_prefix_state` so rejected barrier commands cannot destroy a live
+    // victim before validation; once prefill admission runs, the LRU idle row
+    // is evicted cleanly to stay within `LANES`.
+    inner.open_turns.clear();
     inner.activate_exclusive_seq(2).unwrap();
     assert_eq!(inner.decoder.history, [4]);
-    inner
-        .decoder
-        .paged
-        .as_mut()
-        .unwrap()
-        .release_request_for(1)
-        .unwrap();
-    inner.release_scheduled_recurrent_for(1);
+    // Usage order is now 1 (oldest), 3, 4, 2 (newest): admitting 5 defers
+    // eviction at activation time and evicts 1 when `evict_excess_idle_rows`
+    // runs.
     inner.activate_exclusive_seq(5).unwrap();
     assert!(inner.decoder.history.is_empty());
+    assert!(
+        inner.has_scheduled_recurrent(1),
+        "activation alone must not prematurely evict victim 1 before command validation"
+    );
+    inner.evict_excess_idle_rows(5).unwrap();
+    assert!(
+        !inner.has_scheduled_recurrent(1),
+        "LRU idle row 1 must be evicted once prefill admission runs"
+    );
+    assert_eq!(inner.evicted_barrier_seqs, vec![1]);
+    assert!(
+        inner.rows.len() + usize::from(inner.active_seq.is_some()) <= super::LANES,
+        "retained rows must stay bounded by LANES"
+    );
     for seq in 2..=4 {
         inner.activate_exclusive_seq(seq).unwrap();
         assert_eq!(inner.decoder.history, [seq + 2]);
@@ -2740,11 +2761,16 @@ fn inner_over(mut decoder: decoder::Decoder, vision: media::Vision, has_mtp: boo
         defaults: Default::default(),
         saved_history: Vec::new(),
         rows: Default::default(),
+        row_access_seq: 0,
+        row_last_used: Default::default(),
+        evicted_barrier_seqs: Vec::new(),
+        pending_turn_salt: std::cell::Cell::new(None),
         active_seq: None,
         mtp: Default::default(),
         has_mtp,
         vision,
         media_prefill: None,
+        exclusive_draft_armed: false,
         _pool_guard: None,
         memory_plan: crate::engine::memory_plan::MemoryPlan::with_dynamic(memory::WORKING_BYTES),
         max_context: None,
@@ -9719,6 +9745,7 @@ fn exclusive_activation_failure_finishes_stream_progress() {
             .decoder
             .prefill_chunk(&[seq + 2], None, false)
             .unwrap();
+        inner.open_turns.insert(seq);
     }
     let mut sequences = std::collections::HashMap::new();
     let mut states = std::collections::HashMap::new();

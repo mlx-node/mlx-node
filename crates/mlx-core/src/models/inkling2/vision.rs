@@ -18,6 +18,103 @@ use super::config::Inkling2VisionConfig;
 /// Maximum merged vision tokens per image (matches llama.cpp `mtmd-image.cpp` cap of 4096).
 const MAX_VISION_TOKENS: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    static VISION_ENCODE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_vision_encode_calls() {
+    VISION_ENCODE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn vision_encode_calls() -> usize {
+    VISION_ENCODE_CALLS.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn oriented_dimensions(w: usize, h: usize, orientation: Orientation) -> (usize, usize) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (h, w),
+        Orientation::NoTransforms
+        | Orientation::Rotate180
+        | Orientation::FlipHorizontal
+        | Orientation::FlipVertical => (w, h),
+    }
+}
+
+/// Header-only grid probe: validates payload size, image format, pixel count, and
+/// decoder allocation limits, reads dimensions + EXIF orientation without decoding
+/// any pixels, and returns `(grid_rows, grid_cols)` identical to [`preprocess_image_bytes`].
+pub fn probe_image_grid_bytes(
+    bytes: &[u8],
+    config: &Inkling2VisionConfig,
+) -> Result<(usize, usize)> {
+    let alignment = config.alignment();
+    if alignment == 0 {
+        return Err(Error::from_reason(
+            "Inkling2 vision: alignment (patch_size * spatial_merge_size) must be > 0",
+        ));
+    }
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return Err(image_processing_error(format!(
+            "Inkling2 vision: image payload length {} out of range 1..={MAX_IMAGE_BYTES}",
+            bytes.len()
+        )));
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| {
+            image_processing_error(format!("Inkling2 vision: failed to read image: {e}"))
+        })?;
+    match reader.format() {
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Gif | ImageFormat::WebP) => {}
+        other => {
+            return Err(image_processing_error(format!(
+                "Inkling2 vision: unsupported image format {other:?}"
+            )));
+        }
+    }
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS.saturating_mul(16).max(128 * 1024 * 1024));
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|e| {
+        image_processing_error(format!("Inkling2 vision: failed to decode image: {e}"))
+    })?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w).saturating_mul(u64::from(h)) > MAX_IMAGE_PIXELS {
+        return Err(image_processing_error(format!(
+            "Inkling2 vision: image dimensions {w}x{h} exceed {MAX_IMAGE_PIXELS} pixel limit"
+        )));
+    }
+    limits.reserve(decoder.total_bytes()).map_err(|e| {
+        image_processing_error(format!(
+            "Inkling2 vision: decoded image exceeds allocation limit: {e}"
+        ))
+    })?;
+    decoder.set_limits(limits).map_err(|e| {
+        image_processing_error(format!(
+            "Inkling2 vision: failed to apply decoder allocation limits: {e}"
+        ))
+    })?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let (orig_w, orig_h) = oriented_dimensions(w as usize, h as usize, orientation);
+    let (target_w, target_h) = fit_vision_dimensions(orig_w, orig_h, alignment, MAX_VISION_TOKENS);
+    let grid_rows = target_h.div_ceil(alignment);
+    let grid_cols = target_w.div_ceil(alignment);
+    let total_tokens = grid_rows.saturating_mul(grid_cols);
+    if total_tokens > MAX_VISION_TOKENS {
+        return Err(Error::from_reason(format!(
+            "Inkling2 vision: padded token grid {grid_rows}x{grid_cols} ({total_tokens}) exceeds limit {MAX_VISION_TOKENS}"
+        )));
+    }
+    Ok((grid_rows, grid_cols))
+}
+
 /// Preprocessed image tensor ready for [`Inkling2VisionEncoder::encode`].
 pub struct PreprocessedImage {
     /// Normalized pixel values `[H_pad, W_pad, 3]` in FP32.
@@ -526,10 +623,16 @@ pub fn preprocess_dynamic_image(
 }
 
 /// Expand each `<|content_image|>` (`200005`) token in `prompt_ids` into
-/// `[200005, 200054, ..., 200054]` (`count` copies of `IMAGE_PAD_ID = 200054`).
-pub fn expand_image_tokens(prompt_ids: &[u32], image_token_counts: &[usize]) -> Result<Vec<u32>> {
+/// `[200005, 200054, ..., 200054]` (`count` copies of `IMAGE_PAD_ID = 200054`),
+/// returning `(expanded_tokens, per_image_pad_spans)` where each `(pad_start, pad_end)` is the
+/// half-open range of `IMAGE_PAD_ID` indices belonging to that image.
+pub fn expand_image_tokens_with_spans(
+    prompt_ids: &[u32],
+    image_token_counts: &[usize],
+) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
     let total_pad: usize = image_token_counts.iter().sum();
     let mut expanded = Vec::with_capacity(prompt_ids.len() + total_pad);
+    let mut spans = Vec::with_capacity(image_token_counts.len());
     let mut img_idx = 0usize;
     for &tok in prompt_ids {
         expanded.push(tok);
@@ -540,7 +643,10 @@ pub fn expand_image_tokens(prompt_ids: &[u32], image_token_counts: &[usize]) -> 
                     image_token_counts.len()
                 ))
             })?;
+            let pad_start = expanded.len();
             expanded.extend(std::iter::repeat_n(IMAGE_PAD_ID, count));
+            let pad_end = expanded.len();
+            spans.push((pad_start, pad_end));
             img_idx += 1;
         }
     }
@@ -550,7 +656,13 @@ pub fn expand_image_tokens(prompt_ids: &[u32], image_token_counts: &[usize]) -> 
             image_token_counts.len()
         )));
     }
-    Ok(expanded)
+    Ok((expanded, spans))
+}
+
+/// Expand each `<|content_image|>` (`200005`) token in `prompt_ids` into
+/// `[200005, 200054, ..., 200054]` (`count` copies of `IMAGE_PAD_ID = 200054`).
+pub fn expand_image_tokens(prompt_ids: &[u32], image_token_counts: &[usize]) -> Result<Vec<u32>> {
+    expand_image_tokens_with_spans(prompt_ids, image_token_counts).map(|(expanded, _)| expanded)
 }
 
 /// Dense linear layer for the PE-Lang ViT that keeps matrix multiplications in `weight.dtype()`
@@ -828,6 +940,8 @@ impl Inkling2VisionEncoder {
     /// projector dtype before the spatial merge + MLP and returns `[grid_rows * grid_cols, projection_dim]`
     /// in BF16 (ready to overwrite `IMAGE_PAD_ID` positions **after** `embed_norm`).
     pub fn encode(&self, prep: &PreprocessedImage) -> Result<MxArray> {
+        #[cfg(test)]
+        VISION_ENCODE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         let p = self.config.patch_size;
         let m = self.config.spatial_merge_size;
         let h_p = prep.grid_rows * m;
@@ -1693,5 +1807,91 @@ mod tests {
             "upscale exceeded O(target_h) vertical weight evals: got {up_evals}"
         );
         assert_eq!(up_out.get_pixel(0, 200).0, [64, 128, 192, 255]);
+    }
+
+    #[test]
+    fn probe_image_grid_bytes_matches_preprocess_across_orientations_and_limits() {
+        let cfg = Inkling2VisionConfig::default();
+
+        // 1. Normal PNG (50x30 -> grid 1x2)
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(50, 30, image::Rgb([255, 0, 0])))
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let prep_png = preprocess_image_bytes(&png_bytes, &cfg).unwrap();
+        assert_eq!(
+            probe_image_grid_bytes(&png_bytes, &cfg).unwrap(),
+            (prep_png.grid_rows, prep_png.grid_cols)
+        );
+
+        // 2. EXIF Orientation 6 (90° CW) JPEG: stored 80x40 -> rotated 40x80 -> grid (2, 1)
+        let mut raw_jpeg = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(80, 40, image::Rgb([10, 20, 30])))
+            .write_to(&mut Cursor::new(&mut raw_jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        let exif_app1: [u8; 36] = [
+            0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'I', b'I', 0x2A, 0x00,
+            0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut oriented_jpeg = Vec::with_capacity(raw_jpeg.len() + exif_app1.len());
+        oriented_jpeg.extend_from_slice(&raw_jpeg[..2]);
+        oriented_jpeg.extend_from_slice(&exif_app1);
+        oriented_jpeg.extend_from_slice(&raw_jpeg[2..]);
+        let prep_orient = preprocess_image_bytes(&oriented_jpeg, &cfg).unwrap();
+        assert_eq!(
+            probe_image_grid_bytes(&oriented_jpeg, &cfg).unwrap(),
+            (prep_orient.grid_rows, prep_orient.grid_cols)
+        );
+        assert_eq!(
+            probe_image_grid_bytes(&oriented_jpeg, &cfg).unwrap(),
+            (2, 1)
+        );
+
+        // 3. Oversized image (3200x3200 -> fit_vision_dimensions downscale)
+        let mut big_png = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(
+            3200,
+            3200,
+            image::Rgb([100, 150, 200]),
+        ))
+        .write_to(&mut Cursor::new(&mut big_png), ImageFormat::Png)
+        .unwrap();
+        let prep_big = preprocess_image_bytes(&big_png, &cfg).unwrap();
+        assert_eq!(
+            probe_image_grid_bytes(&big_png, &cfg).unwrap(),
+            (prep_big.grid_rows, prep_big.grid_cols)
+        );
+
+        // 4. Error validation matches preprocess_image_bytes (empty, >32 MiB, >32 MP, 0-dim, BMP)
+        assert!(
+            probe_image_grid_bytes(&[], &cfg)
+                .unwrap_err()
+                .reason
+                .starts_with(crate::vision::validate::IMAGE_PROCESSING_ERROR_PREFIX)
+        );
+        assert!(
+            probe_image_grid_bytes(&vec![0u8; MAX_IMAGE_BYTES + 1], &cfg)
+                .unwrap_err()
+                .reason
+                .starts_with(crate::vision::validate::IMAGE_PROCESSING_ERROR_PREFIX)
+        );
+        let mut over_32mp = png_bytes.clone();
+        over_32mp[16..20].copy_from_slice(&8000u32.to_be_bytes());
+        over_32mp[20..24].copy_from_slice(&5000u32.to_be_bytes());
+        assert!(
+            probe_image_grid_bytes(&over_32mp, &cfg)
+                .unwrap_err()
+                .reason
+                .starts_with(crate::vision::validate::IMAGE_PROCESSING_ERROR_PREFIX)
+        );
+        let mut zero_dim = png_bytes;
+        zero_dim[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(
+            probe_image_grid_bytes(&zero_dim, &cfg)
+                .unwrap_err()
+                .reason
+                .starts_with(crate::vision::validate::IMAGE_PROCESSING_ERROR_PREFIX)
+        );
     }
 }

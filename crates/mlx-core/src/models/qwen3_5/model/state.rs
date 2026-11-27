@@ -76,6 +76,25 @@ pub(super) struct DenseGdnHistoryCheckpoint {
     pub(super) last_used: u64,
 }
 
+/// Complete barrier seq 0 live session state stashed while scheduled text
+/// sequences (`seq_id != 0`) borrow `caches`, `cached_token_history`,
+/// `gdn_last_history_checkpoint`, and active owner metadata. Restored before
+/// barrier admission so unrelated scheduled turns never overwrite or wipe
+/// barrier seq 0's live session.
+pub(super) struct ParkedBarrierSession {
+    pub(super) caches: Option<Vec<Qwen3_5LayerCache>>,
+    pub(super) cached_token_history: Vec<u32>,
+    pub(super) cached_image_key: Option<u64>,
+    pub(super) cached_paged_image_token_positions: Vec<(u32, u64)>,
+    pub(super) cached_rope_deltas: Option<i32>,
+    pub(super) dflash2_context: Option<crate::models::qwen3_5::dflash2::DFlash2ContextCache>,
+    pub(super) gdn_last_history_checkpoint: Option<DenseGdnHistoryCheckpoint>,
+    pub(super) active_cache_owner_id: String,
+    pub(super) gdn_root_cache_owner_id: Option<String>,
+    pub(super) gdn_root_cache_owner_is_explicit: bool,
+    pub(super) paged_gdn_state_dirty: bool,
+}
+
 pub(crate) struct DenseGdnPrefixPreparation {
     pub(crate) state: &'static str,
     /// The KV prefix the turn resumes from: the prepare's, or 0 once a

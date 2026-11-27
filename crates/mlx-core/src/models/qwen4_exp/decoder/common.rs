@@ -317,7 +317,7 @@ impl Decoder {
     }
 
     pub(super) fn rope(&self, x: &MxArray, pos: usize) -> Result<MxArray> {
-        if !self.scope.is_empty() || self.positions.is_empty() {
+        if !self.scope.is_empty() || !self.has_media_rope() {
             return math::rope(
                 x,
                 pos,

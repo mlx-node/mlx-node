@@ -262,35 +262,85 @@ impl PagedBackend for Inner {
         salt: u64,
     ) -> Result<Prefix> {
         let seq = self.active_seq.unwrap_or(0);
-        self.activate_paged_seq(seq)?;
-        self.close_prefix_turn(seq);
-        // A live continuation needs the row's whole history (decode rows
-        // included) as the prompt's prefix; it publishes no state.
+        self.activate_row(seq)?;
+        // Read-only live-continuation check BEFORE evicting idle victims or
+        // mutating `adapter`/`self.decoder`, so a rejected image continuation
+        // or lazy vision failure cannot destroy an unrelated live session.
+        let media_matches = match &self.media_prefill {
+            Some(media) => self.decoder.media_digests == media.digests,
+            None => true,
+        };
+        let adapter_warm = self.decoder.paged.as_ref().is_none_or(|adapter| {
+            adapter.is_live_for_continue_for(seq)
+                && adapter.request_cache_salt_for(seq) == Some(salt)
+        });
         let warm = reuse
+            && media_matches
+            && adapter_warm
             && !self.decoder.history.is_empty()
             && tokens.len() > self.decoder.history.len()
             && tokens.starts_with(&self.decoder.history);
-        if !warm {
-            self.decoder.reset();
-            self.saved_history.clear();
-            self.reset_draft_lane_context(seq);
+        if !warm
+            && self.media_prefill.is_none()
+            && !self.decoder.media_digests.is_empty()
+            && tokens.contains(&(IMAGE_TOKEN_ID as u32))
+        {
+            return Err(Error::from_reason(
+                "Qwen4 image continuation lost its live prefix (for example after a cache_salt change or eviction) and cannot cold-prefill image placeholders without image payloads; restart the turn with image inputs",
+            ));
         }
         if self.decoder.paged.is_none() {
+            let expected_cached = if warm { self.decoder.history.len() } else { 0 };
+            if self
+                .media_prefill
+                .as_ref()
+                .is_some_and(|media| expected_cached < media.last_image_end)
+            {
+                self.prepare_media_suffix_embeddings(expected_cached, &tokens[expected_cached..])?;
+            }
+            self.evict_excess_idle_rows(seq)?;
+            self.close_prefix_turn(seq);
+            if !warm {
+                self.decoder.reset();
+                self.saved_history.clear();
+                self.reset_draft_lane_context(seq);
+            }
             let cached = if warm { self.decoder.history.len() } else { 0 };
             return Ok(Prefix {
                 cached,
                 suffix: tokens.len() - cached,
             });
         }
-        // Token ids do not identify an image: an image row neither resumes
-        // nor publishes, and keeps the plain window walk.
+        // Unidentified image placeholder tokens (without `media_prefill`
+        // digests) neither resume nor publish. Image turns with prepared
+        // `media_prefill` digests key every block via `image_block_keys`.
+        let is_media = !warm && self.media_prefill.is_some();
         let text =
             !warm && self.media_prefill.is_none() && !tokens.contains(&(IMAGE_TOKEN_ID as u32));
+        let tracked = text || is_media;
         let grid = self.decoder.prefill_slice_size();
-        // Every text prompt, reused or not, cuts its passes where a cold
-        // prefill of it does.
+        // Every tracked prompt, reused or not, cuts its passes where a cold
+        // prefill of it does. Image turns use only prompt-prefix-invariant
+        // boundaries (assistant openings plus each image run's block-aligned
+        // end strictly below `tokens.len()`), never a length-dependent tail.
         let (cuts, ends) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+            let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
+                self.decoder.prefill_rows_at(row)
+            });
+            (cuts, ends)
+        } else if is_media {
+            let mut cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+            if let Some(media) = &self.media_prefill {
+                for &(_, end) in &media.image_runs {
+                    let aligned = end.next_multiple_of(prefix_state::BLOCK_ROWS);
+                    if aligned > 0 && aligned < tokens.len() {
+                        cuts.push(aligned);
+                    }
+                }
+                cuts.sort_unstable();
+                cuts.dedup();
+            }
             let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
                 self.decoder.prefill_rows_at(row)
             });
@@ -298,14 +348,13 @@ impl PagedBackend for Inner {
         } else {
             (Vec::new(), Vec::new())
         };
-        let publish = text && reuse;
-        if text && !reuse {
-            self.prefix_states.counters.skipped_reuse_off += 1;
-        }
-        let keys = if publish {
-            prefix_state::pass_keys(tokens, &ends, grid)
-        } else {
+        let publish = tracked && reuse;
+        let keys = if !publish {
             Vec::new()
+        } else if let Some(media) = &self.media_prefill {
+            prefix_state::image_block_keys(tokens, &ends, grid, &media.image_token_positions)
+        } else {
+            prefix_state::pass_keys(tokens, &ends, grid)
         };
         let hit = if publish {
             let adapter =
@@ -317,14 +366,40 @@ impl PagedBackend for Inner {
         } else {
             None
         };
+        // Materialize lazy ViT / pixel embeddings BEFORE evicting any idle
+        // victim or mutating `adapter`/`self.decoder`: if ViT weight load or
+        // pixel decode fails, parked peer sessions remain completely intact.
+        let expected_cached = if warm {
+            self.decoder.history.len()
+        } else {
+            hit.map_or(0, |h| h.depth)
+        };
+        if self
+            .media_prefill
+            .as_ref()
+            .is_some_and(|media| expected_cached < media.last_image_end)
+        {
+            self.prepare_media_suffix_embeddings(expected_cached, &tokens[expected_cached..])?;
+        }
+        self.evict_excess_idle_rows(seq)?;
+        self.activate_paged_seq(seq)?;
+        self.close_prefix_turn(seq);
+        if !warm {
+            self.decoder.reset();
+            self.saved_history.clear();
+            self.reset_draft_lane_context(seq);
+        }
+        if tracked && !reuse {
+            self.prefix_states.counters.skipped_reuse_off += 1;
+        }
         // After a command reset the purged prefix is prefilled again, as the
-        // adapter skips its own cold restore once.
+        // adapter skips its own cold restore once. Disk tier stays text-only.
         let skip_disk = self
             .disk
             .as_mut()
             .is_some_and(super::prefix_disk::Disk::take_skip);
         let mut from_disk = None;
-        let hit = if publish && !skip_disk && self.disk.is_some() {
+        let hit = if publish && !is_media && !skip_disk && self.disk.is_some() {
             match self.resume_from_disk(tokens, &keys, salt, hit) {
                 Some((deeper, id)) => {
                     from_disk = Some(id);
@@ -358,6 +433,14 @@ impl PagedBackend for Inner {
         let mut resumed = None;
         let mut cached = 0;
         if plan.cached_prefix_len as usize != expected {
+            if self.media_prefill.is_none()
+                && !self.decoder.media_digests.is_empty()
+                && tokens.contains(&(IMAGE_TOKEN_ID as u32))
+            {
+                return Err(Error::from_reason(
+                    "Qwen4 image continuation lost its live KV prefix and cannot cold-prefill image placeholders without image payloads; restart the turn with image inputs",
+                ));
+            }
             if let (Some(id), Some(disk)) = (from_disk, self.disk.as_mut()) {
                 disk.discard(&mut self.prefix_states.store, id);
             }
@@ -409,7 +492,7 @@ impl PagedBackend for Inner {
                 self.mtp.forget(seq);
             }
         }
-        if text {
+        if tracked {
             self.open_prefix_turn(
                 seq,
                 tokens,
@@ -418,6 +501,7 @@ impl PagedBackend for Inner {
                 cached,
                 resumed,
                 publish,
+                is_media,
             );
         }
         // When resuming a preempted turn, `seq` is already in `open_turns` and
@@ -435,6 +519,22 @@ impl PagedBackend for Inner {
     }
     fn paged_prefill(&mut self, tokens: &[u32], _: &Prefix, stream: Stream) -> Result<MxArray> {
         record_base_gpu_stream(Stream::default(DeviceType::Gpu));
+        let base = self.decoder.history.len();
+        if self.media_prefill.is_some() {
+            if let Err(err) = self.prepare_media_suffix_embeddings(base, tokens) {
+                stream.synchronize();
+                if let Some(adapter) = &mut self.decoder.paged {
+                    drain_paged_writes_before_release(adapter);
+                } else {
+                    synchronize_gpu_streams();
+                }
+                stream.synchronize();
+                return Err(err);
+            }
+            if let Some(media) = self.media_prefill.as_mut() {
+                media.raw_images.clear();
+            }
+        }
         let result = {
             let _context = crate::stream::StreamContext::new(stream);
             let seq = self.active_seq.unwrap_or(0);
@@ -507,18 +607,78 @@ impl PagedBackend for Inner {
         &mut self,
         _: &crate::engine::params::ChatParams,
     ) -> Result<bool> {
-        // The scheduled lane owns proposal/verification transactions. An owned
-        // turn routed here (cold continue of an unknown owner,
-        // MLX_SERVE_FORCE_SERIAL) serves target AR without opening a second,
-        // competing speculative cache owner. An ownerless one never gets here:
-        // `run_paged_turn` refuses it before prefill.
-        Ok(false)
+        // Exclusive paged turns (including multimodal turns) run DFlash2
+        // speculative decoding when armed before prefill and direct banks are
+        // ready. Native MTP stays on the shared scheduler.
+        if !self.exclusive_draft_armed || !self.exclusive_draft_eligible() {
+            self.disarm_exclusive_draft_turn();
+            return Ok(false);
+        }
+        let rows = super::decoder::DRAFT_VERIFY_ROWS;
+        if self.decoder.history.len() + rows > self.decoder.context_window {
+            self.disarm_exclusive_draft_turn();
+            return Ok(false);
+        }
+        if let Some(adapter) = self.decoder.paged.as_mut()
+            && adapter.reserve_rows(rows as u32).is_err()
+        {
+            self.disarm_exclusive_draft_turn();
+            return Ok(false);
+        }
+        Ok(true)
     }
-    /// The row stays live without publishing its blocks: rows a decode wrote
-    /// are not what a cold prefill writes. States published during the
-    /// prefill stay.
-    fn finalize_paged_turn(&mut self, reuse: bool, _: u64) {
-        self.close_prefix_turn(self.active_seq.unwrap_or(0));
+    fn run_paged_speculative_decode(
+        &mut self,
+        args: crate::engine::backend::PagedSpeculativeArgs<'_, '_, '_>,
+    ) -> Result<()> {
+        let draft_block_size = self
+            .draft
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen4 paged speculative decode missing draft"))?
+            .model
+            .config
+            .block_size
+            .max(1);
+        let block_size = (super::decoder::DRAFT_VERIFY_ROWS - 1).min(draft_block_size);
+        let mut params = args.params.clone();
+        params.extra_eos_ids = crate::engine::backend::ChatBackend::extra_eos_ids(self);
+        let mut rng = rand::rng();
+        let turn_token_observer = crate::engine::backend::ChatBackend::turn_token_observer(self);
+        let _outcome = crate::engine::dspark_turn::run_dspark_turn(
+            self,
+            &mut rng,
+            crate::engine::dspark_turn::DsparkTurnArgs {
+                y: args.y,
+                block_size,
+                params: &params,
+                reasoning_tracker: args.reasoning_tracker,
+                thinking: None,
+                profiler: args.profiler,
+                max_new_tokens: args.max_new_tokens,
+                eos_id: args.eos_id,
+                generated_tokens: args.generated_tokens,
+                token_history: args.token_history,
+                finish_reason: args.finish_reason,
+                first_token_instant: args.first_token_instant,
+                report_perf: args.report_perf,
+                generation_stream: args.generation_stream,
+                cancel_flag: args.cancel_flag,
+                turn_token_observer,
+            },
+            args.streaming,
+        )?;
+        Ok(())
+    }
+    /// The row stays live without publishing decode blocks: rows a decode
+    /// wrote are not equivalent to a cold prefill on an int8 KV pool. States
+    /// published during prefill stay.
+    fn finalize_paged_turn(&mut self, reuse: bool, _salt: u64) {
+        let seq = self.active_seq.unwrap_or(0);
+        if self.exclusive_draft_armed {
+            self.exclusive_draft_armed = false;
+            self.end_draft_turn(seq);
+        }
+        self.close_prefix_turn(seq);
         if let Some(adapter) = &mut self.decoder.paged {
             let result = if reuse {
                 adapter.finalize_turn_keep_live_no_prefix()
@@ -529,6 +689,9 @@ impl PagedBackend for Inner {
                 self.decoder.reset();
                 self.saved_history.clear();
             }
+        }
+        if !reuse {
+            self.reset_draft_lane(seq);
         }
     }
     fn save_paged_history(&mut self, _: &[u32], _: &[u32], _: bool, reuse: bool) -> Result<()> {
@@ -546,6 +709,7 @@ impl PagedBackend for Inner {
     /// once its blocks were registered.
     fn abort_paged_turn(&mut self) {
         let seq = self.active_seq.unwrap_or(0);
+        self.exclusive_draft_armed = false;
         self.close_prefix_turn(seq);
         if let Some(adapter) = &mut self.decoder.paged {
             drain_paged_writes_before_release(adapter);
@@ -560,17 +724,85 @@ impl PagedBackend for Inner {
 }
 
 impl Inner {
+    /// Whether an exclusive paged turn (including image turns) can run
+    /// DFlash2 speculative decoding: attached draft + paged cache + direct
+    /// expert banks filled.
+    pub(super) fn exclusive_draft_eligible(&self) -> bool {
+        self.draft.is_some()
+            && self.decoder.paged.is_some()
+            && self.decoder.weights.plan.direct
+            && !self.decoder.weights.direct_fill_pass()
+    }
+
+    pub(super) fn arm_exclusive_draft_turn(&mut self) -> Result<()> {
+        let Some(model) = self.draft.as_ref().map(|slot| slot.model.clone()) else {
+            return Ok(());
+        };
+        self.decoder.draft_taps_on(&model)?;
+        self.exclusive_draft_armed = true;
+        Ok(())
+    }
+
+    pub(super) fn disarm_exclusive_draft_turn(&mut self) {
+        if self.exclusive_draft_armed {
+            self.exclusive_draft_armed = false;
+            let seq = self.active_seq.unwrap_or(0);
+            self.end_draft_turn(seq);
+        }
+    }
+
+    fn evictable_idle_victim(&self, keep_seq: SeqId) -> Option<SeqId> {
+        self.rows
+            .keys()
+            .copied()
+            .filter(|id| *id != keep_seq && !self.open_turns.contains(id))
+            .min_by_key(|id| (self.row_last_used.get(id).copied().unwrap_or(0), *id))
+            .or_else(|| {
+                self.active_seq
+                    .filter(|id| *id != keep_seq && !self.open_turns.contains(id))
+            })
+    }
+
+    /// Activate `seq` for an exclusive barrier turn. When `rows + active_seq`
+    /// is at capacity, verify that at least one evictable idle victim exists
+    /// (`!open_turns.contains(id)`) without evicting it yet; actual eviction is
+    /// deferred until `prime_prefix_state`/`prefill` so rejected commands
+    /// (invalid media, unknown-owner continuations, cancelled turns) never
+    /// destroy an unrelated live session.
     pub(super) fn activate_exclusive_seq(&mut self, seq: SeqId) -> Result<()> {
-        // Media runs behind a scheduler barrier, outside ordinary admission.
-        // Bound retained auxiliary rows before creating another request there.
         if !self.has_scheduled_recurrent(seq)
             && self.rows.len() + usize::from(self.active_seq.is_some()) >= self.scheduler_capacity()
+            && self.evictable_idle_victim(seq).is_none()
         {
             return Err(Error::from_reason(
                 "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
             ));
         }
         self.activate_paged_seq(seq)
+    }
+
+    /// Evict least-recently-used idle rows (`id != keep_seq && !open_turns`)
+    /// until `rows + active_seq` fits within `scheduler_capacity()`, recording
+    /// every evicted `SeqId` in `self.evicted_barrier_seqs` so
+    /// `execute_chat_barrier` removes only actually-evicted owner records.
+    pub(super) fn evict_excess_idle_rows(&mut self, keep_seq: SeqId) -> Result<()> {
+        let cap = self.scheduler_capacity();
+        while self.rows.len() + usize::from(self.active_seq.is_some()) > cap {
+            let Some(victim) = self.evictable_idle_victim(keep_seq) else {
+                return Err(Error::from_reason(
+                    "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
+                ));
+            };
+            if let Some(adapter) = &mut self.decoder.paged
+                && adapter.block_table_for(victim).is_some()
+            {
+                drain_paged_writes_before_release(adapter);
+                let _ = adapter.release_request_for(victim);
+            }
+            self.release_scheduled_recurrent_for(victim);
+            self.evicted_barrier_seqs.push(victim);
+        }
+        Ok(())
     }
 
     /// The pool's share of the dynamic budget now.
@@ -606,14 +838,16 @@ impl Inner {
             }
             self.active_seq = Some(seq);
         }
+        self.row_access_seq = self.row_access_seq.wrapping_add(1);
+        self.row_last_used.insert(seq, self.row_access_seq);
         self.saved_history = self.decoder.history.clone();
         Ok(())
     }
 }
 impl Inner {
-    /// Opens `seq`'s text turn of `tokens`: its pass ends, and when it may
-    /// publish, its points past `resume`, with the block of the state it
-    /// resumed from in use.
+    /// Opens `seq`'s turn of `tokens`: its pass ends, and when it may publish,
+    /// its points past `resume`, with the block of the state it resumed from in
+    /// use.
     #[allow(clippy::too_many_arguments)]
     fn open_prefix_turn(
         &mut self,
@@ -624,6 +858,7 @@ impl Inner {
         resume: usize,
         resumed: Option<u64>,
         publish: bool,
+        is_media: bool,
     ) {
         let grid = self.decoder.prefill_slice_size();
         let states = &mut self.prefix_states;
@@ -665,6 +900,7 @@ impl Inner {
             prefix_state::Turn {
                 salt,
                 prompt_len: tokens.len(),
+                is_media,
                 resume,
                 ends,
                 lineage: tokens[..last].to_vec(),
@@ -680,6 +916,7 @@ impl Inner {
             },
         );
         if publish
+            && !is_media
             && let Some(disk) = self.disk.as_mut()
             && let Some(turn) = self.prefix_states.turns.get(&seq)
         {
@@ -929,6 +1166,7 @@ impl Inner {
         let Some(turn) = self.prefix_states.turns.get_mut(&seq) else {
             return;
         };
+        let is_media = turn.is_media;
         if turn.chain.len() < blocks || turn.keys.len() < blocks {
             self.prefix_states.counters.refused_register += 1;
             turn.canonical = false;
@@ -957,9 +1195,9 @@ impl Inner {
             self.prefix_states.counters.refused_live += 1;
             return;
         }
-        // On a load with the MTP head a state never goes without the draft
-        // history the cold prefill has there.
-        let draft = if self.has_mtp {
+        // On a load with the MTP head a text state never goes without the draft
+        // history the cold prefill has there. Image turns do not use native MTP.
+        let draft = if self.has_mtp && !is_media {
             match self
                 .mtp
                 .capture(seq, row, grid, self.decoder.config.indexer_compress_ratio)
@@ -973,6 +1211,13 @@ impl Inner {
         } else {
             None
         };
+        let media_meta = is_media
+            .then(|| {
+                self.media_prefill
+                    .as_ref()
+                    .map(|media| media.media_metadata_at(row))
+            })
+            .flatten();
         let Some(adapter) = self.decoder.paged.as_mut() else {
             return;
         };
@@ -994,7 +1239,14 @@ impl Inner {
         for id in victims {
             prefix_state::release(&mut states.store, &mut states.counters, id);
         }
-        let cell = match self.decoder.cell(grid) {
+        let cell_res = match media_meta {
+            Some((rope_delta, digests, media_prompt_len)) => {
+                self.decoder
+                    .cell_with_media(grid, rope_delta, digests, media_prompt_len)
+            }
+            None => self.decoder.cell(grid),
+        };
+        let cell = match cell_res {
             Ok(Some(cell)) => prefix_state::Cell { draft, ..cell },
             Ok(None) | Err(_) => {
                 states.counters.refused_register += 1;
@@ -1047,7 +1299,9 @@ impl Inner {
             turn.uses.push(mark);
             turn.replay = Some((id, row));
         }
-        if let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut()) {
+        if !is_media
+            && let (Some(disk), Some(adapter)) = (self.disk.as_mut(), self.decoder.paged.as_mut())
+        {
             let draft = states
                 .store
                 .get(id)
@@ -1064,6 +1318,7 @@ impl Inner {
             seq,
             row,
             checkpoint = point.checkpoint,
+            is_media,
             states = states.store.bytes().entries,
             bytes = states.store.bytes().state_bytes,
             "published a stored state"
@@ -1162,14 +1417,24 @@ impl Inner {
             let chunk = &tokens[start..end];
             let next = &tokens[end..(end + window).min(tokens.len())];
             let embeddings = if let Some(media) = &self.media_prefill {
-                self.decoder.positions = media.positions.clone();
                 self.decoder.rope_delta = media.delta;
                 self.decoder.media_digests = media.digests.clone();
-                Some(
-                    media
-                        .embeddings
-                        .slice_axis(1, base as i64, (base + chunk.len()) as i64)?,
-                )
+                self.decoder.media_prompt_len = media.last_image_end;
+                if let Some((offset, ref emb)) = media.suffix_embeddings {
+                    self.decoder.positions = media.positions.clone();
+                    let rel = base.checked_sub(offset).ok_or_else(|| {
+                        Error::from_reason("Qwen4 media suffix embeddings missed prefill base")
+                    })?;
+                    Some(emb.slice_axis(1, rel as i64, (rel + chunk.len()) as i64)?)
+                } else {
+                    if base < media.last_image_end {
+                        return Err(Error::from_reason(
+                            "Qwen4 media prefill skipped image embeddings before last image end",
+                        ));
+                    }
+                    self.decoder.positions.clear();
+                    None
+                }
             } else {
                 None
             };
@@ -1516,6 +1781,7 @@ impl HybridSchedulerBackend for Inner {
         self.close_prefix_turn(seq);
         self.reset_draft_lane(seq);
         self.rows.remove(&seq);
+        self.row_last_used.remove(&seq);
         self.mtp.release(seq);
         if self.active_seq == Some(seq) {
             self.decoder.reset();
@@ -1564,14 +1830,32 @@ impl HybridSchedulerBackend for Inner {
         command: crate::engine::cmd::ChatCmd,
         owners: crate::engine::hybrid_scheduler::SchedulerOwnerContext<'_, Vec<u32>>,
     ) {
+        self.evicted_barrier_seqs.clear();
+        let sub_owners = crate::engine::hybrid_scheduler::SchedulerOwnerContext {
+            owner_sequences: &mut *owners.owner_sequences,
+            owner_states: &mut *owners.owner_states,
+            next_seq_id: &mut *owners.next_seq_id,
+        };
         crate::engine::hybrid_scheduler::execute_exclusive_owner_barrier(
             self,
             command,
-            owners,
+            sub_owners,
             Self::activate_exclusive_seq,
             |inner| inner.saved_history.clone(),
             Self::park_row,
         );
+        for victim in self.evicted_barrier_seqs.drain(..) {
+            let stale_owners: Vec<String> = owners
+                .owner_sequences
+                .iter()
+                .filter(|&(_, &id)| id == victim)
+                .map(|(owner, _)| owner.clone())
+                .collect();
+            for owner in stale_owners {
+                owners.owner_sequences.remove(&owner);
+                owners.owner_states.remove(&owner);
+            }
+        }
     }
     fn step_executor(&mut self) -> Self::StepExecutor<'_> {
         HybridStepExecutor::new(self)

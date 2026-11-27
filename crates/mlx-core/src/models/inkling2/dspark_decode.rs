@@ -37,11 +37,13 @@ struct OpenInkling2TreeVerify {
     used_placeholders: bool,
 }
 
-/// Per-turn state for [`Inkling2DsparkStepper`] (serves both DFlash2 and DSpark drafters).
+/// Per-turn state for [`Inkling2DsparkStepper`] (serves both DFlash2 and DSpark drafters,
+/// as well as target-prefix-preserving AR fallback when an image-bearing prefix hit has no
+/// restorable draft context).
 pub(crate) struct Inkling2DsparkStepper<'a> {
     inner: &'a mut Inkling2Inner,
     seq_id: SeqId,
-    ctx: Inkling2DraftContext,
+    ctx: Option<Inkling2DraftContext>,
     _decode_limit: crate::cache_limit::DecodeCacheLimitGuard,
     adaptive_depth: AdaptiveDraftDepth,
     tap_visits: Vec<usize>,
@@ -336,8 +338,9 @@ impl Inkling2DsparkStepper<'_> {
         // 3. Append ONLY the `keep` accepted tokens' tapped hiddens into the draft context!
         if !self.ar_fallback
             && let Some(taps) = taps
+            && let Some(ctx) = self.ctx.as_mut()
         {
-            match &mut self.ctx {
+            match ctx {
                 Inkling2DraftContext::Dspark(dctx) => {
                     if let Some(ref draft) = self.inner.dspark {
                         dctx.append_taps(draft, &taps, keep)?;
@@ -393,7 +396,7 @@ impl Inkling2DsparkStepper<'_> {
 
 impl DsparkStepper for Inkling2DsparkStepper<'_> {
     fn supports_adaptive_ar_fallback(&self) -> bool {
-        true
+        !self.ar_fallback && self.ctx.is_some()
     }
 
     fn enter_ar_fallback(&mut self) -> Result<()> {
@@ -407,10 +410,16 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
     }
 
     fn materialize_adaptive_state(&self) -> Result<()> {
-        self.ctx.eval_state()
+        if let Some(ref ctx) = self.ctx {
+            ctx.eval_state()?;
+        }
+        Ok(())
     }
 
     fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
+        if self.ar_fallback || self.ctx.is_none() {
+            return Ok(true);
+        }
         self.inner
             .reserve_lookahead_exclusive(self.seq_id, rows)
             .map_err(Error::from_reason)
@@ -434,7 +443,17 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                 keep_probabilities: None,
             });
         }
-        let prop = match &mut self.ctx {
+        let Some(ctx) = self.ctx.as_mut() else {
+            return Ok(DsparkProposal {
+                draft_ids: Vec::new(),
+                device_draft_ids: None,
+                device_draft_sparse: None,
+                draft_dists: Vec::new(),
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            });
+        };
+        let prop = match ctx {
             Inkling2DraftContext::Dspark(dctx) => {
                 let effective_len = if params.mtp_adaptive_depth {
                     self.adaptive_depth.current_depth(max_len)
@@ -526,8 +545,9 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
         let _ = self.inner.settle_paged_step(self.seq_id)?;
         if !self.ar_fallback
             && let Some(taps) = taps
+            && let Some(ctx) = self.ctx.as_mut()
         {
-            match &mut self.ctx {
+            match ctx {
                 Inkling2DraftContext::Dspark(dctx) => {
                     if let Some(ref draft) = self.inner.dspark {
                         dctx.append_taps(draft, &taps, 1)?;
@@ -599,8 +619,10 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
 
     fn finish(self) -> Result<()> {
         self.ensure_clean("finish")?;
-        if !self.ar_fallback {
-            self.inner.park_turn_draft_context(self.seq_id, self.ctx);
+        if !self.ar_fallback
+            && let Some(ctx) = self.ctx
+        {
+            self.inner.park_turn_draft_context(self.seq_id, ctx);
         } else {
             self.inner.dspark_turn_contexts.remove(&self.seq_id);
         }
@@ -616,7 +638,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
     }
 
     fn supports_tree_verify(&self) -> bool {
-        matches!(self.ctx, Inkling2DraftContext::Dflash2(_))
+        matches!(self.ctx, Some(Inkling2DraftContext::Dflash2(_)))
             && self.tree_policy.tree_path_active()
             && !self.ar_fallback
     }
@@ -626,7 +648,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
             && self.tree_policy.lookup_enabled
             && !self.ar_fallback
             && !tokens.is_empty()
-            && let Inkling2DraftContext::Dflash2(dctx) = &mut self.ctx
+            && let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_mut()
         {
             dctx.observe_tokens(tokens);
         }
@@ -650,7 +672,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
         // no strong suffix match, and switch seamlessly into `M=8..16` Verify Tree + SAM
         // the instant SAM finds a match >= `sam_trigger_len` with `remaining >= 4`.
         let (use_tree_cycle, peek_match_len) = {
-            let Inkling2DraftContext::Dflash2(dctx) = &self.ctx else {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_ref() else {
                 return Err(Error::from_reason(
                     "Inkling2 verify_tree_greedy requires DFlash2 draft context",
                 ));
@@ -674,7 +696,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
             let cap = draft_slots.min(max_depth).min(max_nodes.saturating_sub(1));
             let verify_len = 1 + cap;
             let mut prop_opt = if cap > 0 {
-                let Inkling2DraftContext::Dflash2(dctx) = &mut self.ctx else {
+                let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_mut() else {
                     return Err(Error::from_reason(
                         "Inkling2 verify_tree_greedy requires DFlash2 draft context",
                     ));
@@ -859,7 +881,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
 
         // 1. Propose transition lattice from compiled 5-layer Metal NAX DFlash2 draft.
         let lattice = {
-            let Inkling2DraftContext::Dflash2(dctx) = &mut self.ctx else {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_mut() else {
                 return Err(Error::from_reason(
                     "Inkling2 verify_tree_greedy requires DFlash2 draft context",
                 ));
@@ -877,7 +899,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
 
         // 2. Query suffix-automaton prompt lookup and build cost-aware verify tree (M <= 16).
         let (lookup, mut tree) = {
-            let Inkling2DraftContext::Dflash2(dctx) = &self.ctx else {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_ref() else {
                 return Err(Error::from_reason(
                     "Inkling2 verify_tree_greedy requires DFlash2 draft context",
                 ));
@@ -907,7 +929,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                     continue;
                 }
                 tree = {
-                    let Inkling2DraftContext::Dflash2(dctx) = &self.ctx else {
+                    let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_ref() else {
                         return Err(Error::from_reason(
                             "Inkling2 verify_tree_greedy requires DFlash2 draft context",
                         ));
@@ -1038,7 +1060,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
         };
 
         let (walk, lookup_accepted) = {
-            let Inkling2DraftContext::Dflash2(dctx) = &mut self.ctx else {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_mut() else {
                 if let Some(rt) = self.inner.paged.as_mut() {
                     let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
                     if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
@@ -1196,7 +1218,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
 
         // 5. Gather and fuse ONLY the accepted path's target taps into the DFlash2 KV ring.
         if !self.ar_fallback
-            && let Inkling2DraftContext::Dflash2(dctx) = &mut self.ctx
+            && let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_mut()
         {
             let fused_kept = if let Some(ref draft) = self.inner.dflash2 {
                 let kept_tokens: Vec<u32> = if contiguous {
@@ -1254,23 +1276,30 @@ impl DsparkBackend for Inkling2Inner {
                     Error::from_reason("Inkling2 has no loaded speculative draft model")
                 })?
                 .to_vec();
-            let seq_id = self
-                .paged
-                .as_ref()
-                .ok_or_else(|| {
+            let (seq_id, start_ar_fallback) = {
+                let rt = self.paged.as_mut().ok_or_else(|| {
                     Error::from_reason("Inkling2 speculative decode requires paged runtime")
-                })?
-                .active_seq;
-            let mut ctx = self.dspark_turn_contexts.remove(&seq_id).ok_or_else(|| {
-                Error::from_reason(format!(
-                    "Inkling2 speculative turn context missing for seq {seq_id} (prefill did not seed it)"
-                ))
-            })?;
-            if let Inkling2DraftContext::Dflash2(ref mut dctx) = ctx {
-                // Reset SAM index so `run_dspark_turn`'s `observe_emitted_tokens(hist)`
-                // populates the full conversation history without duplicating prior turns.
-                dctx.reset_lookup_for_turn();
-            }
+                })?;
+                let seq_id = rt.active_seq;
+                let ar_fallback = rt.dspark_ar_fallback_seqs.remove(&seq_id);
+                (seq_id, ar_fallback)
+            };
+            let ctx = if start_ar_fallback {
+                self.dspark_turn_contexts.remove(&seq_id);
+                None
+            } else {
+                let mut ctx = self.dspark_turn_contexts.remove(&seq_id).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "Inkling2 speculative turn context missing for seq {seq_id} (prefill did not seed it)"
+                    ))
+                })?;
+                if let Inkling2DraftContext::Dflash2(ref mut dctx) = ctx {
+                    // Reset SAM index so `run_dspark_turn`'s `observe_emitted_tokens(hist)`
+                    // populates the full conversation history without duplicating prior turns.
+                    dctx.reset_lookup_for_turn();
+                }
+                Some(ctx)
+            };
             let decode_limit = crate::cache_limit::coordinator().push_decode_limit(
                 crate::cache_limit::decode_cache_limit(
                     super::memory::decode_transient_bytes(&self.config, 1).max(64 << 20),
@@ -1285,7 +1314,7 @@ impl DsparkBackend for Inkling2Inner {
                     adaptive_depth: AdaptiveDraftDepth::new(expected),
                     tap_visits,
                     tree_policy: Inkling2VerifyTreePolicy::from_env(),
-                    ar_fallback: false,
+                    ar_fallback: start_ar_fallback,
                     open_ticket: None,
                     open_tape: None,
                     open_taps: None,
@@ -1382,11 +1411,15 @@ impl PagedDsparkBackend for Inkling2Inner {
         reuse_cache: bool,
         cache_salt: u64,
     ) -> Result<Self::PrefixState> {
-        let seq_id = self
-            .paged
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?
-            .active_seq;
+        let seq_id = {
+            let rt = self
+                .paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
+            let seq_id = rt.active_seq;
+            rt.dspark_ar_fallback_seqs.remove(&seq_id);
+            seq_id
+        };
 
         let prefix = self.prime_prefix_state(tokens, reuse_cache, 0, &[], cache_salt)?;
         let boundary = prefix.effective_cached_prefix_len;
@@ -1428,7 +1461,7 @@ impl PagedDsparkBackend for Inkling2Inner {
                     Err(err) => {
                         tracing::warn!(
                             "Inkling2 exclusive DFlash2 record_only failed for seq {seq_id} at \
-                             boundary {boundary} (falling back to cold prefill): {err}"
+                             boundary {boundary} (falling back): {err}"
                         );
                         if let Some(rt) = self.paged.as_mut() {
                             rt.invalidate_draft_window(seq_id);
@@ -1495,7 +1528,7 @@ impl PagedDsparkBackend for Inkling2Inner {
                     Err(err) => {
                         tracing::warn!(
                             "Inkling2 exclusive DFlash2 context restore failed for seq {seq_id} \
-                             at boundary {boundary} (falling back to cold prefill): {err}"
+                             at boundary {boundary} (falling back): {err}"
                         );
                         if let Some(rt) = self.paged.as_mut() {
                             rt.invalidate_draft_window(seq_id);
@@ -1505,8 +1538,26 @@ impl PagedDsparkBackend for Inkling2Inner {
             }
         }
 
-        // Prefix hit had no matching draft context (e.g. bundled DSpark on a cold restore,
-        // or a legacy anchor without a draft window when `suffix_len < sliding_window`):
+        // If the valid restored target prefix covers image tokens, NEVER discard it and
+        // re-prime cold at depth 0 (which would force ViT to rerun!). Keep the restored
+        // target KV + ShortConv frontier and run clean AR fallback for this turn.
+        let prefix_covers_images = boundary > 0
+            && self.paged.as_ref().is_some_and(|rt| {
+                rt.seq_image_lineage_positions(seq_id)
+                    .iter()
+                    .any(|&(pos, _)| (pos as usize) < boundary)
+            });
+        if prefix_covers_images {
+            self.dspark_turn_contexts.remove(&seq_id);
+            if let Some(rt) = self.paged.as_mut() {
+                rt.invalidate_draft_window(seq_id);
+                rt.dspark_ar_fallback_seqs.insert(seq_id);
+            }
+            return Ok(prefix);
+        }
+
+        // Text-only prefix hit had no matching draft context (e.g. bundled DSpark on a cold
+        // restore, or a legacy anchor without a draft window when `suffix_len < sliding_window`):
         // restart fresh so speculative prefill seeds the draft context cleanly from position 0,
         // preserving the caller's `reuse_cache` publication policy on the returned prefix state.
         self.dspark_turn_contexts.remove(&seq_id);
@@ -1527,11 +1578,27 @@ impl PagedDsparkBackend for Inkling2Inner {
         stream: Stream,
     ) -> Result<MxArray> {
         let _ctx = StreamContext::new(stream);
-        let seq_id = self
-            .paged
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?
-            .active_seq;
+        let (seq_id, ar_fallback) = {
+            let rt = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
+            let seq_id = rt.active_seq;
+            (seq_id, rt.dspark_ar_fallback_seqs.contains(&seq_id))
+        };
+        let suffix_emb =
+            self.take_and_encode_pending_multimodal_suffix(prefix.effective_cached_prefix_len)?;
+        if ar_fallback {
+            let (logits_2d, _) = self.paged_prefill_sequence_with_taps_and_prefix(
+                seq_id,
+                suffix_tokens,
+                suffix_emb.as_ref(),
+                &[],
+                Some(prefix),
+                None,
+            )?;
+            return logits_2d.squeeze(Some(&[0]));
+        }
         if self.dflash2.is_some() {
             let mut draft_ctx = match self.dspark_turn_contexts.remove(&seq_id) {
                 Some(Inkling2DraftContext::Dflash2(ctx)) => ctx,
@@ -1545,6 +1612,7 @@ impl PagedDsparkBackend for Inkling2Inner {
             let logits_2d = self.paged_prefill_dflash2_with_taps(
                 seq_id,
                 suffix_tokens,
+                suffix_emb.as_ref(),
                 prefix,
                 &mut draft_ctx,
             )?;
@@ -1571,7 +1639,7 @@ impl PagedDsparkBackend for Inkling2Inner {
         let (logits_2d, _) = self.paged_prefill_sequence_with_taps_and_prefix(
             seq_id,
             suffix_tokens,
-            None,
+            suffix_emb.as_ref(),
             &tap_visits,
             Some(prefix),
             Some(&mut draft_ctx),

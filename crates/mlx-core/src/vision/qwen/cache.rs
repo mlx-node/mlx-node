@@ -667,7 +667,7 @@ fn projected_vision_feature_bytes(
 /// language model forward pass, and the request's image features: while the
 /// caller holds them no reclaim takes their entries. Used by both dense and
 /// MoE VLM prefill.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn vlm_prepare_vision_features(
     input_ids: &MxArray,
     per_image_hashes: &[engine::ImageCacheDigest],
@@ -693,7 +693,7 @@ pub(crate) fn vlm_prepare_vision_features(
 
 /// Like [`vlm_prepare_vision_features`], using a caller-specified `image_token_id`
 /// when merging vision embeddings and computing M-RoPE positions.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn vlm_prepare_vision_features_with_token_id(
     input_ids: &MxArray,
     per_image_hashes: &[engine::ImageCacheDigest],
@@ -749,6 +749,117 @@ pub(crate) fn vlm_prepare_vision_features_with_token_id(
             inputs_embeds,
             position_ids,
             rope_deltas,
+        },
+        held,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) static SUFFIX_VISION_ENCODE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Prepare suffix-only vision embeddings and `[3, 1, suffix_len]` M-RoPE
+/// positions for `[cached_prefix_len..prompt_len)`.
+///
+/// Only images whose placeholder span overlaps `[cached_prefix_len..)` are
+/// decoded, resized, and encoded (through `vision_cache`). Cached images and
+/// cached prefix tokens incur zero pixel decoding, zero ViT compute, and zero
+/// token embedding / merge work.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vlm_prepare_suffix_vision_features(
+    suffix_tokens: &[u32],
+    cached_prefix_len: usize,
+    images: &[&[u8]],
+    per_image_hashes: &[engine::ImageCacheDigest],
+    rope_plan: &crate::vision::qwen::prompt::ImageRopePlan,
+    image_processor: &crate::vision::qwen::processing::QwenImageProcessor,
+    vision_encoder: &QwenVisionEncoder,
+    spatial_merge_size: i32,
+    text_model_embedding: &Embedding,
+    generation_stream: Stream,
+    vision_cache: &VisionCache,
+) -> Result<(VisionMerge, Vec<MxArray>)> {
+    #[cfg(test)]
+    SUFFIX_VISION_ENCODE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let needed_indices: Vec<usize> = rope_plan
+        .image_spans
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(_, run_end))| (run_end > cached_prefix_len).then_some(idx))
+        .collect();
+    if needed_indices.is_empty() {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "vlm_prepare_suffix_vision_features called when suffix contains no images",
+        ));
+    }
+
+    let needed_images: Vec<&[u8]> = needed_indices.iter().map(|&i| images[i]).collect();
+    let needed_hashes: Vec<engine::ImageCacheDigest> = needed_indices
+        .iter()
+        .map(|&i| per_image_hashes[i])
+        .collect();
+    let processed = image_processor.process_many(&needed_images)?;
+
+    let suffix_input_ids = MxArray::from_uint32(suffix_tokens, &[1, suffix_tokens.len() as i64])?;
+    // Replace `IMAGE_TOKEN_ID` with 0 for the text-embedding gather only; every
+    // image placeholder position is overwritten by `vision_features` in
+    // `merge_input_ids_with_image_features` below.
+    let embed_tokens: Vec<u32> = suffix_tokens
+        .iter()
+        .map(|&tok| if tok == IMAGE_TOKEN_ID as u32 { 0 } else { tok })
+        .collect();
+    let embed_input_ids = MxArray::from_uint32(&embed_tokens, &[1, embed_tokens.len() as i64])?;
+    let text_embeds = {
+        let _stream_ctx = StreamContext::new(generation_stream);
+        text_model_embedding.forward(&embed_input_ids)?
+    };
+    let embed_dtype = text_embeds.dtype()?;
+    let (mut vision_features, held) = encode_images_cached(
+        &needed_hashes,
+        &processed,
+        vision_encoder,
+        spatial_merge_size,
+        embed_dtype,
+        generation_stream,
+        vision_cache,
+    )?;
+    drop(processed);
+
+    // If the first needed image straddles `cached_prefix_len` (its run began
+    // before the cached boundary), slice off the already-cached leading rows so
+    // the remaining feature rows match the image placeholder tokens in
+    // `suffix_tokens` 1-to-1.
+    let first_needed_start = rope_plan.image_spans[needed_indices[0]].0;
+    if first_needed_start < cached_prefix_len {
+        let trim = (cached_prefix_len - first_needed_start) as i64;
+        let total_rows = vision_features.shape_at(0)?;
+        vision_features = vision_features.slice_axis(0, trim, total_rows)?;
+    }
+
+    let inputs_embeds = {
+        let _stream_ctx = StreamContext::new(generation_stream);
+        let vf_cast = if vision_features.dtype()? != embed_dtype {
+            vision_features.astype(embed_dtype)?
+        } else {
+            vision_features
+        };
+        merge_input_ids_with_image_features(
+            IMAGE_TOKEN_ID,
+            &vf_cast,
+            &text_embeds,
+            &suffix_input_ids,
+        )?
+    };
+
+    let position_ids = rope_plan.build_suffix_position_ids(cached_prefix_len)?;
+
+    Ok((
+        VisionMerge {
+            inputs_embeds,
+            position_ids,
+            rope_deltas: rope_plan.rope_deltas,
         },
         held,
     ))

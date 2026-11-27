@@ -5,17 +5,19 @@ use super::*;
 impl Qwen35Inner {
     /// Single-turn image-bearing block-paged dispatch (sync or streaming).
     ///
-    /// Processes images, merges vision features into token embeddings, computes
-    /// M-RoPE positions, prefills through the paged adapter via
-    /// [`crate::models::qwen3_5::paged_forward::run_paged_vlm_prefill`], and
-    /// runs the plain autoregressive decode loop.
+    /// Probes image dimensions from headers alone, expands placeholders,
+    /// computes deterministic M-RoPE offsets and per-image block keys, and
+    /// looks up the paged prefix cache BEFORE decoding pixels, running ViT, or
+    /// embedding the prompt. When all images fall inside the cached prefix,
+    /// image decode, ViT, and full-prompt embedding/merge are skipped entirely
+    /// and only the uncached text suffix is embedded with scalar M-RoPE offset
+    /// `pos + rope_deltas`.
     ///
-    /// Same-image live histories continue in place; fresh histories look up
-    /// full blocks using per-image content keys and prefill only the uncached
-    /// suffix. Decode rotates at the physical token count plus the cached
-    /// M-RoPE delta (`cached_rope_deltas`). This core runs plain autoregressive
-    /// decode with no draft/verify; MTP weights are ignored, so an MTP-enabled
-    /// session's image turns route here and decode as AR.
+    /// When `decoder` selects dense `DraftModel` (`DFlash2`), prefill taps
+    /// hidden states into the draft ring, decode runs speculative propose +
+    /// verify with `rope_position_offset = pos + rope_deltas`, and turn-end
+    /// `Ordinary` image-keyed states (GDN + `DraftContextWindow`) are
+    /// published covering all full blocks of `prompt + reply`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn vision_paged_turn_core(
         &mut self,
@@ -28,6 +30,7 @@ impl Qwen35Inner {
         stream: Option<(&StreamSender<'_>, &AtomicBool)>,
         thinking: ThinkingSetup,
         config: &crate::engine::types::ChatConfig,
+        decoder: crate::engine::plan::DecoderPlan,
     ) -> Result<TurnOutput> {
         let is_streaming = stream.is_some();
         let core_name = if is_streaming {
@@ -52,16 +55,37 @@ impl Qwen35Inner {
                 }
             };
 
-        self.dflash2_context = None;
+        let use_dflash2 = !self.is_moe()
+            && self.dflash2.is_some()
+            && matches!(
+                decoder,
+                crate::engine::plan::DecoderPlan::Speculative(
+                    crate::engine::plan::SpeculativeKind::DraftModel
+                )
+            );
+        if let Some(draft) = self.dflash2.as_ref().filter(|_| use_dflash2) {
+            p.enable_mtp = true;
+            p.mtp_depth = draft.config.block_size;
+        }
         self.dflash2_turn_state = None;
-        self.dflash2_prefix.note_drop(core_name, DropKind::Dirtied);
+        self.dflash2_turn_end_snapshot = None;
+        if let Some(tracker) = self.dflash2_decode_boundary_tracker.take() {
+            self.dflash2_states
+                .idle_lane
+                .give_window(Some(tracker.lane_window));
+        }
+        if !use_dflash2 {
+            let ring = self.dflash2_context.take();
+            self.dflash2_states.idle_lane.give_ring(ring);
+            self.dflash2_prefix.note_drop(core_name, DropKind::Dirtied);
+        }
 
         let include_reasoning = p.include_reasoning;
         let think_end_id = tokenizer.think_end_id();
         let think_end_str = tokenizer.think_end_str().map(|s| s.to_string());
         let thinking_enabled = thinking.enabled;
-        let mut reasoning_tracker =
-            engine::ReasoningTracker::from_setup(&thinking, &tokenizer.think_end(config));
+        let close_tokens = tokenizer.think_end(config);
+        let mut reasoning_tracker = engine::ReasoningTracker::from_setup(&thinking, &close_tokens);
 
         let generation_start = if report_perf {
             Some(std::time::Instant::now())
@@ -83,11 +107,12 @@ impl Qwen35Inner {
             )
         });
 
+        // Header-only image dimension probe: zero pixel decode, zero ViT, zero
+        // MLX allocations before prefix cache lookup.
         let sms = self.spatial_merge_size.unwrap_or(2);
         let image_refs: Vec<&[u8]> = images.iter().map(|v| v.as_slice()).collect();
-        let processed = img_proc.process_many(&image_refs)?;
-        let per_image_token_counts =
-            compute_image_token_counts_per_image(&processed.grid_thw(), sms)?;
+        let (image_grids, per_image_token_counts) =
+            img_proc.plan_grids_and_token_counts(&image_refs, sms)?;
         let expanded_tokens = inject_image_placeholders(&tokens, &per_image_token_counts)?;
         self.preflight_paged_context(expanded_tokens.len(), &mut p)?;
         let (image_cache_key, per_image_hashes) = engine::compute_image_cache_keys(images);
@@ -98,32 +123,13 @@ impl Qwen35Inner {
             &per_image_hashes,
         )
         .map_err(Error::from_reason)?;
-        let prompt_token_count = expanded_tokens.len() as u32;
-
-        let embed = self.embedding.clone();
-        let input_ids = MxArray::from_uint32(&expanded_tokens, &[1, expanded_tokens.len() as i64])?;
-
-        let generation_stream = Stream::generation();
-
-        // Held until the prefill that reads `merge` has run: a reclaim takes
-        // only features nothing holds (Splash `Runtime::prefillAsync` gives
-        // an image's rows to the cache once they are in).
-        let (merge, held_images) = vlm_prepare_vision_features(
-            &input_ids,
-            &per_image_hashes,
-            &processed,
-            &vision_encoder,
+        let rope_plan = crate::vision::qwen::prompt::plan_rope_index_from_grids(
+            &expanded_tokens,
+            &image_grids,
             sms,
-            &embed,
-            generation_stream,
-            &self.vision_cache,
+            IMAGE_TOKEN_ID,
         )?;
-        // `merge` only retains evaluated per-image features and newly-built
-        // text/position arrays. Release the aggregate f32 pixel tensor before
-        // language prefill instead of keeping every historical image alive for
-        // the rest of the turn.
-        drop(processed);
-        crate::array::clear_cache();
+        let prompt_token_count = expanded_tokens.len() as u32;
 
         let total_budget = expanded_tokens.len() as u32;
         let block_size = self
@@ -149,6 +155,8 @@ impl Qwen35Inner {
         )?;
         let plan = prefix_resolution.effective_plan;
         let cached_prefix_len = plan.cached_prefix_len;
+        let cached_prefix_len_us = cached_prefix_len as usize;
+        let suffix_has_image = rope_plan.suffix_has_image(cached_prefix_len_us);
         tracing::info!(
             target: "mlx_core::inference",
             event = "vlm_prefix_plan",
@@ -159,44 +167,138 @@ impl Qwen35Inner {
             candidate_cached_prefix_tokens = prefix_resolution.candidate_cached_prefix_len,
             effective_cached_prefix_tokens = cached_prefix_len,
             cached_prefix_tokens = cached_prefix_len,
-            suffix_tokens = expanded_tokens.len() - cached_prefix_len as usize,
+            suffix_tokens = expanded_tokens.len() - cached_prefix_len_us,
+            suffix_has_image,
+            use_dflash2,
             continued_live_prefix = plan.continued_live_prefix,
             same_live_image,
             gdn_prefix_already_primed = prefix_resolution.gdn_prefix_already_primed,
             downgraded_to_cold = prefix_resolution.downgraded_to_cold,
             "image-aware paged prefix planned"
         );
+
+        let embed = self.embedding.clone();
+        let generation_stream = Stream::generation();
+
+        // Only decode, resize, ViT-encode, and merge images whose tokens sit at
+        // or after `cached_prefix_len`. When all images lie inside the cached
+        // prefix, skip image decode, ViT, and full-prompt embedding completely.
+        let (merge, held_images) = if suffix_has_image {
+            match crate::vision::qwen::cache::vlm_prepare_suffix_vision_features(
+                &expanded_tokens[cached_prefix_len_us..],
+                cached_prefix_len_us,
+                &image_refs,
+                &per_image_hashes,
+                &rope_plan,
+                &img_proc,
+                &vision_encoder,
+                sms,
+                &embed,
+                generation_stream,
+                &self.vision_cache,
+            ) {
+                Ok((merge, held)) => {
+                    crate::array::clear_cache();
+                    (Some(merge), held)
+                }
+                Err(error) => {
+                    self.invalidate_dense_paged_session(&format!(
+                        "VLM {mode_label} suffix vision preparation failure"
+                    ));
+                    return Err(error);
+                }
+            }
+        } else {
+            (None, Vec::new())
+        };
+
         let gdn_prefix_already_primed = prefix_resolution.gdn_prefix_already_primed;
+        let rope_deltas_i32 = merge
+            .as_ref()
+            .map_or(rope_plan.rope_deltas, |m| m.rope_deltas) as i32;
+        let seq = crate::models::qwen3_5::dflash2_turn::DFlash2Target::lane_seq(self);
+        let restored_from_cache = matches!(
+            self.gdn_in_use.get(&seq),
+            Some(
+                crate::engine::governor::ledger::UnitKey::Store(_)
+                    | crate::engine::governor::ledger::UnitKey::Ladder { .. }
+                    | crate::engine::governor::ledger::UnitKey::History
+            )
+        );
+        let live_image_continuation = same_live_image
+            && cached_prefix_len_us > 0
+            && !restored_from_cache
+            && (plan.continued_live_prefix
+                || (self.cached_token_history.len() == cached_prefix_len_us
+                    && expanded_tokens.starts_with(&self.cached_token_history)));
+        let uses_mrope = self.layers.iter().any(DecoderLayer::has_mrope);
+        let suffix_position_ids = if merge.is_none() && uses_mrope {
+            Some(rope_plan.build_suffix_position_ids(cached_prefix_len_us)?)
+        } else {
+            None
+        };
         self.cached_token_history.clear();
         self.cached_image_key = None;
-        self.cached_paged_image_token_positions.clear();
-        // Store the image prefill's compressed-position delta so a later text
-        // warm-continuation rotates its queries at the same compressed M-RoPE
-        // positions the image keys were written with.
-        self.cached_rope_deltas = Some(merge.rope_deltas as i32);
+        // Keep image positions populated during the turn so `serial_text_lane()`
+        // stays false (host refusal never attempts text-only replay on an image
+        // turn) and `paged_block_keys` reflects this turn's image lineage.
+        self.cached_paged_image_token_positions = image_token_positions.clone();
+        // Store the image prefill's compressed-position delta so suffix prefill,
+        // decode, and a later text warm-continuation rotate queries at the same
+        // compressed M-RoPE positions the image keys were written with.
+        self.cached_rope_deltas = Some(rope_deltas_i32);
 
         let layer_kinds = crate::models::qwen3_5::decoder_layer::compute_layer_kinds(
             self.config.num_layers as usize,
             |i| self.config.is_linear_layer(i),
         );
 
+        let mut profiler = crate::decode_profiler::DecodeProfiler::new(
+            if is_streaming {
+                "vlm_paged_stream"
+            } else {
+                "vlm_paged"
+            },
+            self.family_name(),
+        );
+        profiler.set_prompt_tokens((expanded_tokens.len() - cached_prefix_len_us) as u32);
+        profiler.snapshot_memory_before();
+
         let turn_cancel = self.turn_cancel.clone();
         let cancel_flag = stream.map(|(_, flag)| flag).or(turn_cancel.as_deref());
-        let forward_result = (|| -> Result<(Vec<u32>, String)> {
+        let block_size_us = block_size.max(1) as usize;
+        let mut latest_ar_boundary: Option<(usize, Vec<Qwen3_5LayerCache>)> = None;
+        let mut prefill_gdn_fallback: Option<(usize, Vec<Qwen3_5LayerCache>)> = None;
+
+        let forward_result = (|| -> Result<(Vec<u32>, String, bool)> {
+            profiler.begin_prefill();
             let last_logits = {
                 let _stream_ctx = StreamContext::new(generation_stream);
-                self.vlm_lane_prefill(
+                self.vlm_lane_prefill_inner(
                     &expanded_tokens,
                     &lookup_extra_keys,
-                    &merge,
+                    merge.as_ref(),
+                    suffix_position_ids.as_ref(),
+                    rope_deltas_i32,
                     cached_prefix_len,
                     gdn_prefix_already_primed,
                     p.cache_salt,
                     p.reuse_cache,
                     &layer_kinds,
+                    use_dflash2,
+                    use_dflash2 && p.reuse_cache,
+                    live_image_continuation,
                 )?
             };
+            profiler.end_prefill();
             let (last_logits, gdn_checkpoint) = last_logits;
+            if p.reuse_cache
+                && let Some(cp) = gdn_checkpoint.last()
+                && cp.prefix_len > 0
+                && let Some(cloned) = clone_dense_linear_layer_caches(&self.config, &cp.caches)
+            {
+                prefill_gdn_fallback = Some((cp.prefix_len as usize, cloned));
+            }
             self.publish_dense_gdn_materialized_prefix_checkpoint_with_keys(
                 &expanded_tokens,
                 &lookup_extra_keys,
@@ -215,10 +317,91 @@ impl Qwen35Inner {
                 first_token_instant = Some(std::time::Instant::now());
             }
 
-            // Autoregressive decode: scalar-offset RoPE, not M-RoPE.
             let max_new_tokens = p.max_new_tokens;
             let mut generated_tokens: Vec<u32> =
                 Vec::with_capacity(engine::generated_capacity_hint(max_new_tokens));
+
+            if use_dflash2 {
+                if max_new_tokens <= 0 {
+                    if let Some(window) = self.dflash2_states.lane_window.take() {
+                        self.dflash2_states.idle_lane.give_window(Some(window));
+                    }
+                    self.dflash2_turn_state = None;
+                    return Ok((generated_tokens, String::from("length"), false));
+                }
+                let draft_block_size = self
+                    .dflash2
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Qwen3.8 DFlash2 companion disappeared"))?
+                    .config
+                    .block_size;
+                if p.reuse_cache
+                    && let Some(lane_window) = self.dflash2_states.lane_window.take()
+                {
+                    if lane_window.end() as usize == expanded_tokens.len() {
+                        let initial_snapshot = if expanded_tokens.len() % block_size_us == 0
+                            && expanded_tokens.len() > cached_prefix_len_us
+                        {
+                            let linear =
+                                crate::models::qwen3_5::paged_forward::snapshot_live_linear(
+                                    self.caches.as_deref(),
+                                )?;
+                            let window_snap = lane_window.snapshot()?;
+                            Some(
+                                crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot {
+                                    depth: expanded_tokens.len(),
+                                    linear,
+                                    window: Some(window_snap),
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        self.dflash2_decode_boundary_tracker = Some(
+                            crate::models::qwen3_5::dflash2_decode::DecodeBoundaryTracker {
+                                block_size: block_size_us,
+                                committed_len: expanded_tokens.len(),
+                                lane_window,
+                                latest: initial_snapshot,
+                            },
+                        );
+                    } else {
+                        self.dflash2_states.idle_lane.give_window(Some(lane_window));
+                    }
+                }
+                let mut finish_reason = String::from("length");
+                let mut rng = rand::rng();
+                let streaming_ctx = match (stream, turn_streaming.as_mut()) {
+                    (Some((cb, cancelled)), Some(ts)) => ts.ctx(Some(cb.0), Some(cancelled)),
+                    _ => None,
+                };
+                let outcome = crate::engine::dspark_turn::run_dspark_turn(
+                    self,
+                    &mut rng,
+                    crate::engine::dspark_turn::DsparkTurnArgs {
+                        y,
+                        block_size: draft_block_size,
+                        params: &p,
+                        reasoning_tracker: &mut reasoning_tracker,
+                        thinking: Some((thinking, &close_tokens)),
+                        profiler: &mut profiler,
+                        max_new_tokens,
+                        eos_id: eos_token_id,
+                        generated_tokens: &mut generated_tokens,
+                        token_history: &mut token_history,
+                        finish_reason: &mut finish_reason,
+                        first_token_instant: &mut first_token_instant,
+                        report_perf,
+                        generation_stream,
+                        cancel_flag,
+                        turn_token_observer: None,
+                    },
+                    streaming_ctx,
+                )?;
+                return Ok((generated_tokens, finish_reason, outcome.last_in_cache));
+            }
+
+            // Autoregressive decode: scalar-offset RoPE, not M-RoPE.
             let mut finish_reason = String::from("length");
 
             for step in 0..max_new_tokens {
@@ -320,6 +503,20 @@ impl Qwen35Inner {
                     logits.squeeze(Some(&[1]))?
                 };
 
+                if p.reuse_cache
+                    && let Some(cur) = self
+                        .paged_adapter
+                        .as_ref()
+                        .map(|adapter| adapter.current_token_count() as usize)
+                    && cur > 0
+                    && cur % block_size_us == 0
+                    && let Ok(linear) = crate::models::qwen3_5::paged_forward::snapshot_live_linear(
+                        self.caches.as_deref(),
+                    )
+                {
+                    latest_ar_boundary = Some((cur, linear));
+                }
+
                 if let Some(forced_id) = reasoning_tracker.take_forced_token() {
                     let forced_id = forced_id as i32;
                     y = MxArray::from_int32(&[forced_id], &[1])?;
@@ -334,7 +531,7 @@ impl Qwen35Inner {
                 crate::array::maybe_clear_cache_for_paged_step(step);
             }
 
-            Ok((generated_tokens, finish_reason))
+            Ok((generated_tokens, finish_reason, false))
         })();
 
         // Terminal lifecycle, mirroring `finalize_paged_turn`. The error path
@@ -345,9 +542,13 @@ impl Qwen35Inner {
         // NON-continuable (request released AND history cleared AND image key
         // None) so a follow-up text continue is safely rejected instead of
         // cold-prefilling image-placeholder ids as ordinary tokens.
-        let (generated_tokens, finish_reason) = match forward_result {
+        let (generated_tokens, finish_reason, last_in_cache) = match forward_result {
             Ok(t) => t,
             Err(e) => {
+                self.dflash2_states.end_turn(0);
+                if let Some(window) = self.dflash2_states.lane_window.take() {
+                    self.dflash2_states.idle_lane.give_window(Some(window));
+                }
                 self.invalidate_dense_paged_session(&format!(
                     "VLM {mode_label} prefill/decode failure"
                 ));
@@ -356,13 +557,17 @@ impl Qwen35Inner {
         };
 
         // Build the saved history: the EXPANDED (image-placeholder) prompt plus
-        // all generated tokens except the last — the paged decode loop never
-        // forwards the final sampled token into the cache, so it would not match
-        // the live `request_tokens` (drop-last rule shared with the text paged
-        // core).
+        // all generated tokens that were actually written into the target KV +
+        // GDN caches (`last_in_cache` is true only when DFlash2 stopped on an
+        // accepted draft token whose K/V + GDN row was already committed).
         let mut full_history = expanded_tokens.clone();
         if !generated_tokens.is_empty() {
-            full_history.extend_from_slice(&generated_tokens[..generated_tokens.len() - 1]);
+            let kept = if last_in_cache {
+                generated_tokens.len()
+            } else {
+                generated_tokens.len() - 1
+            };
+            full_history.extend_from_slice(&generated_tokens[..kept]);
         }
 
         // Keep-live registration must run before the GDN checkpoint, which
@@ -379,7 +584,55 @@ impl Qwen35Inner {
                     full_history.len(),
                 )
                 .is_ok();
+        let turn_end_snapshot = self.dflash2_turn_end_snapshot.take();
         let continuable = if keep_live_ok {
+            // Publish a turn-end `Ordinary` image-keyed state covering all full
+            // blocks of `prompt + reply` (GDN + `DraftContextWindow` when
+            // DFlash2 ran) so a follow-up turn with a fresh `cacheOwnerId` or
+            // after interleaved subagents matches the full `prompt + reply`.
+            let last_full_block = (full_history.len() / block_size_us) * block_size_us;
+            let turn_end_anchor = turn_end_snapshot
+                .filter(|snap| snap.depth > 0 && snap.depth <= last_full_block)
+                .or_else(|| {
+                    latest_ar_boundary
+                        .filter(|(depth, _)| *depth > 0 && *depth <= last_full_block)
+                        .map(|(depth, linear)| {
+                            crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot {
+                                depth,
+                                linear,
+                                window: None,
+                            }
+                        })
+                })
+                .or_else(|| {
+                    prefill_gdn_fallback
+                        .filter(|(depth, _)| *depth > 0 && *depth <= last_full_block)
+                        .map(|(depth, linear)| {
+                            crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot {
+                                depth,
+                                linear,
+                                window: None,
+                            }
+                        })
+                });
+            if let Some(snap) = turn_end_anchor {
+                let finalize_extra_keys = engine::build_paged_extra_keys(
+                    full_history.len(),
+                    block_size,
+                    &image_token_positions,
+                );
+                let _ = crate::models::qwen3_5::dflash2_turn::publish_turn_end_state(
+                    self,
+                    &full_history[..snap.depth],
+                    &finalize_extra_keys,
+                    p.cache_salt,
+                    crate::models::qwen3_5::dflash2_state::paged::PagedAnchor {
+                        linear: snap.linear,
+                        window: snap.window,
+                    },
+                );
+            }
+            self.dflash2_states.end_turn(0);
             self.cached_token_history = full_history;
             self.cached_image_key = Some(image_cache_key);
             self.cached_paged_image_token_positions = image_token_positions.clone();
@@ -397,6 +650,7 @@ impl Qwen35Inner {
                 }
             }
         } else {
+            self.dflash2_states.end_turn(0);
             false
         };
 
@@ -434,12 +688,16 @@ impl Qwen35Inner {
         }
 
         let performance = if report_perf {
-            compute_performance_metrics(
+            let mut metrics = compute_performance_metrics(
                 generation_start,
                 first_token_instant,
-                expanded_tokens.len() - cached_prefix_len as usize,
+                expanded_tokens.len() - cached_prefix_len_us,
                 generated_tokens.len(),
-            )
+            );
+            if let Some(m) = metrics.as_mut() {
+                profiler.fill_mtp_acceptance(m);
+            }
+            metrics
         } else {
             None
         };
@@ -491,7 +749,8 @@ impl Qwen35Inner {
 
     /// The image prefill of `expanded_tokens` from `cached`, whose blocks
     /// carry `extra_keys`: its chunks reach the turn's state points
-    /// ([`crate::models::qwen3_5::dflash2_turn::image_lane_prefill`]).
+    /// ([`crate::models::qwen3_5::dflash2_turn::image_lane_prefill_with_options`]).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn vlm_lane_prefill(
         &mut self,
@@ -507,6 +766,43 @@ impl Qwen35Inner {
         MxArray,
         Vec<crate::models::qwen3_5::paged_forward::MaterializedGdnPrefixCheckpoint>,
     )> {
+        self.vlm_lane_prefill_inner(
+            expanded_tokens,
+            extra_keys,
+            Some(merge),
+            None,
+            merge.rope_deltas as i32,
+            cached,
+            gdn_prefix_already_primed,
+            cache_salt,
+            reuse,
+            layer_kinds,
+            false,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vlm_lane_prefill_inner(
+        &mut self,
+        expanded_tokens: &[u32],
+        extra_keys: &[Vec<u64>],
+        merge: Option<&crate::engine::vision::VisionMerge>,
+        suffix_position_ids: Option<&MxArray>,
+        rope_deltas: i32,
+        cached: u32,
+        gdn_prefix_already_primed: bool,
+        cache_salt: u64,
+        reuse: bool,
+        layer_kinds: &[crate::models::qwen3_5::decoder_layer::Qwen3_5LayerKind],
+        retain_dflash2_for_decode: bool,
+        capture_to_end: bool,
+        live_continuation: bool,
+    ) -> Result<(
+        MxArray,
+        Vec<crate::models::qwen3_5::paged_forward::MaterializedGdnPrefixCheckpoint>,
+    )> {
         let embed = self.embedding.clone();
         let turn_cancel = self.turn_cancel.clone();
         let seq = crate::models::qwen3_5::dflash2_turn::DFlash2Target::lane_seq(self);
@@ -517,7 +813,7 @@ impl Qwen35Inner {
         let chunk_rows = crate::models::qwen3_5::paged_forward::prefill_chunk_rows(
             self.cold_gdn_prefill_chunk_size(),
         );
-        crate::models::qwen3_5::dflash2_turn::image_lane_prefill(
+        crate::models::qwen3_5::dflash2_turn::image_lane_prefill_with_options(
             self,
             expanded_tokens,
             extra_keys,
@@ -526,12 +822,17 @@ impl Qwen35Inner {
             reuse,
             restored,
             chunk_rows,
+            retain_dflash2_for_decode,
+            capture_to_end,
+            live_continuation,
             |inner| inner.dflash2.take(),
             |inner, draft| inner.dflash2 = Some(draft),
             |target, sink| {
-                crate::models::qwen3_5::paged_forward::run_paged_vlm_prefill(
+                crate::models::qwen3_5::paged_forward::run_paged_vlm_prefill_suffix(
                     expanded_tokens,
                     merge,
+                    suffix_position_ids,
+                    rope_deltas,
                     cached,
                     gdn_prefix_already_primed,
                     &embed,

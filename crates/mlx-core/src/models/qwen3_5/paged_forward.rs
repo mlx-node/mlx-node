@@ -1957,10 +1957,50 @@ fn run_paged_prefill_layers(
 /// With `taps` the chunks book through `target` and reach the turn's state
 /// points as a text prefill's do (Splash `publishReachedStateBoundaries`
 /// runs for an image request too).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_paged_vlm_prefill(
     expanded_tokens: &[u32],
     merge: &VisionMerge,
+    cached_prefix_len: u32,
+    gdn_prefix_already_primed: bool,
+    embed: &Embedding,
+    target: &mut dyn PrefillTarget<DecoderLayer>,
+    layer_kinds: &[Qwen3_5LayerKind],
+    turn_cancel: Option<&AtomicBool>,
+    taps: Option<&mut dyn PrefillTapSink>,
+) -> Result<(MxArray, Vec<MaterializedGdnPrefixCheckpoint>)> {
+    run_paged_vlm_prefill_suffix(
+        expanded_tokens,
+        Some(merge),
+        None,
+        merge.rope_deltas as i32,
+        cached_prefix_len,
+        gdn_prefix_already_primed,
+        embed,
+        target,
+        layer_kinds,
+        turn_cancel,
+        taps,
+    )
+}
+
+/// Paged VLM prefill supporting three suffix representations:
+/// - `Some(merge)` with full-prompt tensors (`len == prompt_len`),
+/// - `Some(merge)` with suffix-only tensors (`len == prompt_len - cached_prefix_len`),
+/// - `None` when every image placeholder lies inside `[0..cached_prefix_len)`,
+///   embedding only the uncached text suffix chunks. When the model uses M-RoPE,
+///   callers pass lightweight `suffix_position_ids` (`[3, 1, suffix_len]` or
+///   `[3, 1, prompt_len]`) built on CPU from `ImageRopePlan` so cached-vision
+///   suffix prefill executes the exact same M-RoPE rotary arithmetic as cold
+///   prefill without running vision or merging `inputs_embeds`; otherwise scalar
+///   RoPE offset `chunk_first_position + rope_deltas` is used.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_paged_vlm_prefill_suffix(
+    expanded_tokens: &[u32],
+    merge: Option<&VisionMerge>,
+    suffix_position_ids: Option<&MxArray>,
+    rope_deltas: i32,
     cached_prefix_len: u32,
     gdn_prefix_already_primed: bool,
     embed: &Embedding,
@@ -1986,14 +2026,40 @@ pub(crate) fn run_paged_vlm_prefill(
             cached_prefix_len, prompt_len
         )));
     }
-    let embed_len = merge.inputs_embeds.shape_at(1)?;
-    let position_len = merge.position_ids.shape_at(2)?;
-    if embed_len != prompt_len as i64 || position_len != prompt_len as i64 {
-        return Err(Error::from_reason(format!(
-            "run_paged_vlm_prefill merge length mismatch: tokens={} inputs_embeds={} position_ids={}",
-            prompt_len, embed_len, position_len
-        )));
-    }
+    let suffix_len = prompt_len - cached_prefix_len_us;
+    let merge_slice_base: usize = if let Some(merge) = merge {
+        let embed_len = merge.inputs_embeds.shape_at(1)?;
+        let position_len = merge.position_ids.shape_at(2)?;
+        if embed_len == prompt_len as i64 && position_len == prompt_len as i64 {
+            cached_prefix_len_us
+        } else if embed_len == suffix_len as i64 && position_len == suffix_len as i64 {
+            0
+        } else {
+            return Err(Error::from_reason(format!(
+                "run_paged_vlm_prefill merge length mismatch: tokens={} suffix={} inputs_embeds={} position_ids={}",
+                prompt_len, suffix_len, embed_len, position_len
+            )));
+        }
+    } else {
+        0
+    };
+    let pos_slice_base: usize = if merge.is_none()
+        && let Some(pos_ids) = suffix_position_ids
+    {
+        let position_len = pos_ids.shape_at(2)?;
+        if position_len == prompt_len as i64 {
+            cached_prefix_len_us
+        } else if position_len == suffix_len as i64 {
+            0
+        } else {
+            return Err(Error::from_reason(format!(
+                "run_paged_vlm_prefill suffix_position_ids length mismatch: tokens={} suffix={} position_ids={}",
+                prompt_len, suffix_len, position_len
+            )));
+        }
+    } else {
+        0
+    };
     let adapter_prefix_len = target.parts()?.adapter.current_token_count();
     if adapter_prefix_len != cached_prefix_len {
         return Err(Error::from_reason(format!(
@@ -2056,14 +2122,28 @@ pub(crate) fn run_paged_vlm_prefill(
         let absolute_start = cached_prefix_len_us + range.start;
         let absolute_end = cached_prefix_len_us + range.end;
         let chunk_tokens = &expanded_tokens[absolute_start..absolute_end];
-        let chunk_embeds =
-            merge
-                .inputs_embeds
-                .slice_axis(1, absolute_start as i64, absolute_end as i64)?;
-        let chunk_positions =
-            merge
-                .position_ids
-                .slice_axis(2, absolute_start as i64, absolute_end as i64)?;
+        let (chunk_embeds, chunk_positions, chunk_rope_deltas) = if let Some(merge) = merge {
+            let slice_start = (merge_slice_base + range.start) as i64;
+            let slice_end = (merge_slice_base + range.end) as i64;
+            (
+                Some(merge.inputs_embeds.slice_axis(1, slice_start, slice_end)?),
+                Some(merge.position_ids.slice_axis(2, slice_start, slice_end)?),
+                // The explicit M-RoPE grid is authoritative for image prefill.
+                0,
+            )
+        } else if let Some(pos_ids) = suffix_position_ids {
+            let slice_start = (pos_slice_base + range.start) as i64;
+            let slice_end = (pos_slice_base + range.end) as i64;
+            (
+                None,
+                Some(pos_ids.slice_axis(2, slice_start, slice_end)?),
+                // Explicit M-RoPE coordinates already carry `rope_deltas` and
+                // execute the same M-RoPE rotary arithmetic as cold turns.
+                0,
+            )
+        } else {
+            (None, None, rope_deltas)
+        };
 
         let context_after = absolute_end as u32;
         let is_last_chunk = chunk_idx + 1 == total_chunks;
@@ -2085,10 +2165,9 @@ pub(crate) fn run_paged_vlm_prefill(
             parts.caches,
             layer_kinds,
             parts.adapter,
-            Some(&chunk_embeds),
-            Some(&chunk_positions),
-            // The explicit M-RoPE grid is authoritative for image prefill.
-            0,
+            chunk_embeds.as_ref(),
+            chunk_positions.as_ref(),
+            chunk_rope_deltas,
             &tap_layers,
             if is_last_chunk {
                 ChunkOutput::Read

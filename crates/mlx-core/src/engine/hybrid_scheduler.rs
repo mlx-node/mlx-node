@@ -9247,8 +9247,19 @@ pub(crate) mod tests {
         state.inner.cached_rope_deltas = Some(3);
         let (command, _rx) = sync_start(mtp_config());
         assert!(
-            state.chat_requires_barrier(&command),
-            "an image context keeps the whole turn"
+            !state.chat_requires_barrier(&command),
+            "barrier seq 0's cached_rope_deltas must not force fresh text starts onto the barrier"
+        );
+        let (cont_tx, _cont_rx) = tokio::sync::oneshot::channel();
+        let cont = ChatCmd::SessionContinue {
+            messages: Vec::new(),
+            config: mtp_config(),
+            reply: cont_tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(
+            state.chat_requires_barrier(&cont),
+            "continuing an image context on barrier seq 0 stays on the barrier"
         );
     }
 

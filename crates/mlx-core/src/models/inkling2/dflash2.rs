@@ -1485,11 +1485,26 @@ impl Inkling2Inner {
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
+        image_embeddings: Option<&MxArray>,
         prefix: &super::paged_forward::Inkling2PrefixState,
         ctx: &mut Inkling2Dflash2Context,
     ) -> Result<MxArray> {
         if tokens.is_empty() {
             return Err(Error::from_reason("Inkling2 DFlash2 prefill: empty tokens"));
+        }
+        let mut img_cursor = 0usize;
+        if let Some(img_emb) = image_embeddings {
+            let total_pads = tokens
+                .iter()
+                .filter(|&&tok| tok == crate::tools::inkling::IMAGE_PAD_ID)
+                .count();
+            let img_rows = img_emb.shape()?[0] as usize;
+            if total_pads != img_rows {
+                return Err(Error::from_reason(format!(
+                    "Inkling2 DFlash2 prefill: prompt has {total_pads} IMAGE_PAD tokens \
+                     but image_embeddings has {img_rows} rows"
+                )));
+            }
         }
         let (chunk_limit, bs) = {
             let rt = self.paged.as_ref().ok_or_else(|| {
@@ -1619,11 +1634,31 @@ impl Inkling2Inner {
                 self.record_tokens_all_exclusive(seq_id, sub_chunk)
                     .map_err(Error::from_reason)?;
 
+                let chunk_img = if let Some(img_emb) = image_embeddings {
+                    let pad_count = sub_chunk
+                        .iter()
+                        .filter(|&&tok| tok == crate::tools::inkling::IMAGE_PAD_ID)
+                        .count();
+                    if pad_count > 0 {
+                        let d = img_emb.shape()?[1];
+                        let slice = img_emb.slice(
+                            &[img_cursor as i64, 0],
+                            &[(img_cursor + pad_count) as i64, d],
+                        )?;
+                        img_cursor += pad_count;
+                        Some(slice)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 let tap_arg: &[usize] = if needs_taps { &tap_visits } else { &[] };
                 let (logits_opt, taps) = self.forward_paged_single_chunk_with_taps(
                     seq_id,
                     sub_chunk,
-                    None,
+                    chunk_img.as_ref(),
                     first_pos,
                     is_final_chunk,
                     tap_arg,
@@ -2317,7 +2352,7 @@ mod unit_tests {
 
             let mut ctx = Inkling2Dflash2Context::new(&inner.dflash2.as_ref().unwrap().config);
             let _logits = inner
-                .paged_prefill_dflash2_with_taps(seq_id, &prompt, &prefix, &mut ctx)
+                .paged_prefill_dflash2_with_taps(seq_id, &prompt, None, &prefix, &mut ctx)
                 .expect("paged_prefill_dflash2_with_taps");
 
             let rt = inner.paged.as_ref().expect("paged");
@@ -2382,7 +2417,7 @@ mod unit_tests {
             .expect("prepare control");
         let mut ctx = Inkling2Dflash2Context::new(&ctrl.dflash2.as_ref().unwrap().config);
         let _ = ctrl
-            .paged_prefill_dflash2_with_taps(2, &prompt, &prefix, &mut ctx)
+            .paged_prefill_dflash2_with_taps(2, &prompt, None, &prefix, &mut ctx)
             .expect("control prefill");
         let depths: Vec<usize> = ctrl
             .paged

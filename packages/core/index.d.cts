@@ -2767,8 +2767,10 @@ export declare class Qwen4ExpModel {
    */
   hasMtpWeights(): boolean;
   /**
-   * SSD-backed draft and verification work is opt-in; head availability
-   * alone does not establish a latency benefit for the current workload.
+   * Auto-enable speculation when a DFlash2 draft model is attached; actual
+   * drafting stays gated on direct bank residency inside `draft_turn`.
+   * SSD-backed inline MTP without DFlash2 stays opt-in because head
+   * availability alone does not guarantee a latency benefit.
    */
   mtpAutoEnabled(): boolean;
   hasBlockPagedCache(): boolean;

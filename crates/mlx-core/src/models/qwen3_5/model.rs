@@ -62,8 +62,7 @@ use crate::models::qwen3_5::persistence;
 use crate::vision::qwen::encoder::QwenVisionEncoder;
 use crate::vision::qwen::processing::QwenImageProcessor;
 use crate::vision::qwen::prompt::{
-    IMAGE_TOKEN_ID, compute_image_token_counts_per_image, expanded_prompt_token_count,
-    inject_image_placeholders,
+    IMAGE_TOKEN_ID, expanded_prompt_token_count, inject_image_placeholders,
 };
 
 // This stays a FILE, not `model/mod.rs`: promoting it re-roots every
@@ -110,9 +109,9 @@ pub(crate) use self::mtp::Qwen35Decode;
 use self::paged_backend::{Qwen35PrefixState, StreamSender};
 use self::state::{
     DenseGdnCheckpointStoreTrace, DenseGdnHistoryCheckpoint, DenseGdnPrefixCheckpoint,
-    DenseGdnPrefixPreparation, apply_qwen35_dense_planned_decoder, clone_dense_linear_layer_caches,
-    dense_paged_frontier_skew, dense_paged_linear_caches_ready, fresh_dense_layer_caches,
-    qwen35_dense_media_plan, qwen35_dense_session_media,
+    DenseGdnPrefixPreparation, ParkedBarrierSession, apply_qwen35_dense_planned_decoder,
+    clone_dense_linear_layer_caches, dense_paged_frontier_skew, dense_paged_linear_caches_ready,
+    fresh_dense_layer_caches, qwen35_dense_media_plan, qwen35_dense_session_media,
     qwen35_dense_session_media_matches_payloads,
 };
 pub(crate) use self::state::{
@@ -120,7 +119,7 @@ pub(crate) use self::state::{
     qwen35_dense_vision_active, token_prefix_mismatch_trace,
 };
 use crate::engine::scheduler::context_output_budget;
-use crate::vision::qwen::cache::{VisionCache, VisionCacheInner, vlm_prepare_vision_features};
+use crate::vision::qwen::cache::{VisionCache, VisionCacheInner};
 
 pub(crate) type Qwen35SchedulerState =
     crate::engine::hybrid_scheduler::HybridSchedulerState<Qwen35Inner>;
@@ -259,6 +258,15 @@ pub(crate) struct Qwen35Inner {
     /// re-finalizes the request in the shared prefix cache.
     pub(crate) cached_paged_image_token_positions: Vec<(u32, u64)>,
     pub(crate) cached_rope_deltas: Option<i32>,
+    /// Optional block-boundary tracker installed by `vision_paged_turn_core`
+    /// during DFlash2 decode so turn-end `Ordinary` image-keyed states cover
+    /// all full blocks of `prompt + reply`.
+    pub(crate) dflash2_decode_boundary_tracker:
+        Option<crate::models::qwen3_5::dflash2_decode::DecodeBoundaryTracker>,
+    /// Latest full-block snapshot (`linear` + `DraftContextWindow`) produced
+    /// by `dflash2_decode_boundary_tracker` when DFlash2 decode finishes.
+    pub(crate) dflash2_turn_end_snapshot:
+        Option<crate::models::qwen3_5::dflash2_decode::TurnEndBoundarySnapshot>,
     pub(crate) model_id: u64,
     active_cache_owner_id: String,
     gdn_root_cache_owner_id: Option<String>,
@@ -303,6 +311,19 @@ pub(crate) struct Qwen35Inner {
     scheduled_recurrent: RecurrentStateTable<Vec<Qwen3_5LayerCache>>,
     scheduled_mtp: crate::models::qwen3_5::scheduled_mtp::ScheduledMtpState,
     pub(crate) active_scheduled_seq: Option<SeqId>,
+    /// Stashed barrier seq 0 live session state while scheduled text sequences
+    /// (`seq_id != 0`) borrow `caches`, `cached_token_history`, and history
+    /// checkpoints. Restored before barrier admission so scheduled turns never
+    /// clobber or clear barrier seq 0's live session.
+    parked_barrier_session: Option<ParkedBarrierSession>,
+    /// One-shot staged DFlash2 restore verified and claimed BEFORE releasing
+    /// live image seq 0, consumed immediately by `prime_dspark_prefix_state`.
+    pub(crate) pending_image_dflash2_restore:
+        Option<crate::models::qwen3_5::dflash2_turn::StagedParkedRestore>,
+    /// True while a live image-derived text continuation runs on the live AR
+    /// fallback lane of a DFlash2-loaded model so `PagedBackend` keeps seq 0
+    /// live instead of bouncing back into `prime_dspark_prefix_state`.
+    pub(crate) live_image_ar_turn: bool,
     /// The engine-computed
     /// accepted-but-unemitted tail of the most recent PAGED MTP turn. The
     /// paged epilogues record it (instead of discarding the turn outcome) so

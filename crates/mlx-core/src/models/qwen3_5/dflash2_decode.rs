@@ -14,6 +14,23 @@ use super::dflash2_turn::{DFlash2Target, DFlash2TurnState};
 use super::gdn_blob::GdnStateBlobs;
 use super::model::{PREFILL_STEP_SIZE, Qwen35Inner};
 
+/// Exact full-block snapshot (`linear` GDN + optional 4-bit `DraftContextWindow`)
+/// captured during decode so a VLM turn can publish an `Ordinary` image-keyed
+/// state covering `prompt + reply` full blocks at turn end.
+pub(crate) struct TurnEndBoundarySnapshot {
+    pub(crate) depth: usize,
+    pub(crate) linear: Vec<super::layer_cache::Qwen3_5LayerCache>,
+    pub(crate) window: Option<super::draft_context::DraftContextWindow>,
+}
+
+/// Tracks block-boundary crossings during a DFlash2 VLM decode turn.
+pub(crate) struct DecodeBoundaryTracker {
+    pub(crate) block_size: usize,
+    pub(crate) committed_len: usize,
+    pub(crate) lane_window: super::draft_context::DraftContextWindow,
+    pub(crate) latest: Option<TurnEndBoundarySnapshot>,
+}
+
 pub(crate) struct Qwen35DFlash2Stepper<'a> {
     inner: &'a mut Qwen35Inner,
     context: DFlash2ContextCache,
@@ -45,6 +62,7 @@ pub(crate) struct Qwen35DFlash2Stepper<'a> {
     last_tree_len: usize,
     verify_confidence: Option<MxArray>,
     verify_row_budget: Option<MxArray>,
+    boundary_tracker: Option<DecodeBoundaryTracker>,
     paged: PagedVerifyLane,
 }
 
@@ -871,6 +889,20 @@ impl Qwen35DFlash2Stepper<'_> {
     }
 
     fn append_tapped(&mut self, tapped: &[MxArray], token_ids: &[u32]) -> Result<()> {
+        let _ = self.append_tapped_inner(tapped, token_ids, false)?;
+        Ok(())
+    }
+
+    /// Append kept verify taps to the draft K/V ring. When `return_fused` is
+    /// true, returns the `[1, keep, hidden]` fused bf16 rows so a decode
+    /// block-boundary tracker can write them into its `DraftContextWindow`
+    /// without running `fuse_context` a second time.
+    fn append_tapped_inner(
+        &mut self,
+        tapped: &[MxArray],
+        token_ids: &[u32],
+        return_fused: bool,
+    ) -> Result<Option<MxArray>> {
         let is_moe = self.inner.is_moe();
         let draft = self
             .inner
@@ -897,7 +929,24 @@ impl Qwen35DFlash2Stepper<'_> {
             self.context
                 .append_full_width_prefix(draft, &fused, self.next_position, token_ids)?;
             self.next_position = self.next_position.saturating_add(keep as i32);
-            return Ok(());
+            let kept_fused = if return_fused {
+                Some(fused.slice_axis(1, 0, keep as i64)?)
+            } else {
+                None
+            };
+            return Ok(kept_fused);
+        }
+        if return_fused {
+            let keep_i64 = keep as i64;
+            let sliced = tapped
+                .iter()
+                .map(|hidden| hidden.slice_axis(1, 0, keep_i64))
+                .collect::<Result<Vec<_>>>()?;
+            let fused = draft.fuse_context(&sliced)?;
+            let projected = self.context.project(draft, &fused, self.next_position)?;
+            self.context.append_projected(projected, token_ids)?;
+            self.next_position = self.next_position.saturating_add(keep as i32);
+            return Ok(Some(fused));
         }
         self.next_position = append_kept_taps(
             draft,
@@ -906,7 +955,7 @@ impl Qwen35DFlash2Stepper<'_> {
             tapped,
             token_ids,
         )?;
-        Ok(())
+        Ok(None)
     }
 
     fn append_tapped_tree(
@@ -1445,12 +1494,56 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
         }
         self.commit_paged_cycle(keep)?;
         timeline::mark(Mark::CommitKv);
+        // When tracking full-block boundaries for turn-end image state capture,
+        // snapshot the exact GDN state at the crossed block boundary BEFORE
+        // `retain` swaps parity — right now `self.inner.caches` holds the
+        // post-fold settled GDN state at `prev`.
+        let crossed_boundary = self.boundary_tracker.as_ref().and_then(|tracker| {
+            let prev = tracker.committed_len;
+            let next = prev + keep;
+            let boundary = (next / tracker.block_size) * tracker.block_size;
+            (boundary > prev).then(|| (prev, boundary, boundary - prev))
+        });
+        let boundary_linear = if let Some((_, _, delta)) = crossed_boundary {
+            let gdn_blobs = self.gdn_blobs.as_ref().ok_or_else(missing_cells)?;
+            let caches =
+                self.inner.caches.as_deref().ok_or_else(|| {
+                    Error::from_reason("Qwen3.8 DFlash2 target caches are absent")
+                })?;
+            Some(gdn_blobs.snapshot_after_prefix(caches, &tape, delta)?)
+        } else {
+            None
+        };
         self.gdn_blobs
             .as_mut()
             .ok_or_else(missing_cells)?
             .retain(&tape, keep)?;
         timeline::mark(Mark::CommitGdn);
-        self.append_tapped(&tapped, &verified_ids[..keep])?;
+        let track_boundary = self.boundary_tracker.is_some();
+        let fused_keep =
+            self.append_tapped_inner(&tapped, &verified_ids[..keep], track_boundary)?;
+        if let (Some(tracker), Some(fused_keep)) = (self.boundary_tracker.as_mut(), fused_keep) {
+            let prev = tracker.committed_len;
+            let next = prev + keep;
+            if let (Some((_, boundary, delta)), Some(linear)) = (crossed_boundary, boundary_linear)
+            {
+                let head = fused_keep.slice_axis(1, 0, delta as i64)?;
+                tracker.lane_window.store_rows(&head, prev as u32)?;
+                let window_snap = tracker.lane_window.snapshot()?;
+                if delta < keep {
+                    let tail = fused_keep.slice_axis(1, delta as i64, keep as i64)?;
+                    tracker.lane_window.store_rows(&tail, boundary as u32)?;
+                }
+                tracker.latest = Some(TurnEndBoundarySnapshot {
+                    depth: boundary,
+                    linear,
+                    window: Some(window_snap),
+                });
+            } else {
+                tracker.lane_window.store_rows(&fused_keep, prev as u32)?;
+            }
+            tracker.committed_len = next;
+        }
         timeline::mark(Mark::CommitRing);
         Ok(())
     }
@@ -1528,6 +1621,13 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
             .as_mut()
             .ok_or_else(missing_cells)?
             .settle(caches)?;
+        if let Some(tracker) = self.boundary_tracker.take() {
+            self.inner
+                .dflash2_states
+                .idle_lane
+                .give_window(Some(tracker.lane_window));
+            self.inner.dflash2_turn_end_snapshot = tracker.latest;
+        }
         let config = self
             .inner
             .dflash2
@@ -1955,7 +2055,7 @@ impl DsparkBackend for Qwen35Inner {
                 )),
             ),
         };
-        if !eager_flat && self.active_scheduled_seq.is_none() {
+        if !eager_flat && self.serial_text_lane() {
             self.serial_decode = Some(crate::models::qwen3_5::dflash2_turn::SerialDecode::DFlash2);
         }
         let cuda_deferred_eligible = eager_flat
@@ -1993,6 +2093,7 @@ impl DsparkBackend for Qwen35Inner {
             .unwrap_or(super::verify_tree::MAX_TREE_NODES)
             .clamp(2, super::verify_tree::MAX_TREE_NODES);
         let lookup_enabled = std::env::var("MLX_DFLASH2_LOOKUP").ok().as_deref() != Some("0");
+        let boundary_tracker = self.dflash2_decode_boundary_tracker.take();
         timeline::begin_turn();
         Ok(Qwen35DFlash2Stepper {
             inner: self,
@@ -2017,6 +2118,7 @@ impl DsparkBackend for Qwen35Inner {
             last_tree_len: 0,
             verify_confidence: None,
             verify_row_budget: None,
+            boundary_tracker,
             paged,
         })
     }
@@ -2026,6 +2128,12 @@ impl Drop for Qwen35DFlash2Stepper<'_> {
     fn drop(&mut self) {
         timeline::end_turn();
         self.inner.serial_decode = None;
+        if let Some(tracker) = self.boundary_tracker.take() {
+            self.inner
+                .dflash2_states
+                .idle_lane
+                .give_window(Some(tracker.lane_window));
+        }
         if let Some(mut pending) = self.cuda_pending_gdn.take()
             && let Some(caches) = self.inner.caches.as_mut()
         {
@@ -2200,12 +2308,7 @@ impl crate::engine::dspark_turn::PagedDsparkBackend for Qwen35Inner {
     }
 
     fn paged_spec_seq_id(&self) -> u32 {
-        self.paged_adapter
-            .as_ref()
-            .and_then(
-                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::active_seq_id,
-            )
-            .unwrap_or(0)
+        self.active_scheduled_seq.unwrap_or(0)
     }
 
     fn prime_dspark_prefix_state(
@@ -2215,14 +2318,82 @@ impl crate::engine::dspark_turn::PagedDsparkBackend for Qwen35Inner {
         cache_salt: u64,
     ) -> Result<Self::PrefixState> {
         let seq = self.active_scheduled_seq.unwrap_or(0);
-        crate::models::qwen3_5::dflash2_turn::prime_dflash2_turn(
+        // Preserve barrier seq 0's image lineage across `install_parked_state`
+        // when a text-only delta continues a live image session on DFlash2.
+        let preserved_image = (seq == 0
+            && self.cached_image_key.is_some()
+            && !self.cached_paged_image_token_positions.is_empty()
+            && !self.cached_token_history.is_empty()
+            && tokens.starts_with(&self.cached_token_history))
+        .then(|| {
+            let last_image_end = self
+                .cached_paged_image_token_positions
+                .iter()
+                .map(|&(pos, _)| pos as usize + 1)
+                .max()
+                .unwrap_or(0);
+            (
+                self.cached_image_key,
+                self.cached_paged_image_token_positions.clone(),
+                self.cached_rope_deltas,
+                self.cached_token_history.clone(),
+                last_image_end,
+            )
+        });
+        let mut staged = self.pending_image_dflash2_restore.take();
+        if staged.is_none()
+            && let Some((_, ref positions, _, _, last_image_end)) = preserved_image
+            && last_image_end > 0
+        {
+            let block_size = self.paged_adapter.as_ref().map_or(
+                1,
+                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::block_size,
+            );
+            let extra_keys =
+                crate::engine::build_paged_extra_keys(tokens.len(), block_size, positions);
+            staged = crate::models::qwen3_5::dflash2_turn::stage_covering_image_dflash2_restore(
+                self,
+                tokens,
+                &extra_keys,
+                reuse_cache,
+                cache_salt,
+                last_image_end,
+            )?;
+            if staged.is_none() {
+                return Err(Error::from_reason(
+                    "image-conditioned DFlash2 prefix could not be restored through all image tokens; refusing to replay image placeholders as plain text",
+                ));
+            }
+        }
+        let last_image_end = preserved_image.as_ref().map_or(0, |p| p.4);
+        let prefix = crate::models::qwen3_5::dflash2_turn::prime_dflash2_turn_with_staged(
             self,
             tokens,
             reuse_cache,
             cache_salt,
             seq,
-            |inner, hit| inner.prime_dense_prefix(tokens, cache_salt, Some(hit)),
-        )
+            staged,
+            |inner, hit| {
+                if let Some((key, positions, rope_deltas, history, _)) = preserved_image {
+                    inner.cached_image_key = key;
+                    inner.cached_paged_image_token_positions = positions;
+                    inner.cached_rope_deltas = rope_deltas;
+                    if inner.cached_token_history.is_empty() {
+                        inner.cached_token_history = history;
+                    }
+                }
+                inner.prime_dense_prefix(tokens, cache_salt, Some(hit))
+            },
+        )?;
+        if last_image_end > 0
+            && crate::engine::backend::PagedPrefix::effective_cached_prefix_len(&prefix)
+                < last_image_end
+        {
+            return Err(Error::from_reason(
+                "image-conditioned DFlash2 prefix could not be restored through all image tokens; refusing to replay image placeholders as plain text",
+            ));
+        }
+        Ok(prefix)
     }
 }
 
@@ -2353,10 +2524,23 @@ impl DFlash2Target for Qwen35Inner {
         self.serial_decode.filter(|_| self.serial_text_lane())
     }
 
+    fn take_live_dflash2_ring_at(&mut self, depth: usize) -> Option<DFlash2ContextCache> {
+        self.dflash2_context
+            .take_if(|ring| usize::try_from(ring.logical_len()) == Ok(depth))
+    }
+
+    fn install_dflash2_turn_state(&mut self, context: DFlash2ContextCache, next_position: i32) {
+        self.dflash2_turn_state = Some(DFlash2TurnState {
+            context,
+            next_position,
+        });
+    }
+
     fn serial_text_lane(&self) -> bool {
         self.active_scheduled_seq.is_none()
             && self.cached_image_key.is_none()
             && self.cached_paged_image_token_positions.is_empty()
+            && self.cached_rope_deltas.unwrap_or(0) == 0
     }
 
     fn set_serial_decode(

@@ -323,13 +323,18 @@ impl ChatBackend for Qwen35Inner {
                 })
             }
         } else if self.dflash2.is_some() {
+            let paged_media = if self.paged_adapter.is_some() {
+                MediaCapabilities::IMAGES
+            } else {
+                MediaCapabilities::NONE
+            };
             Some(SpeculativePlan {
                 kind: SpeculativeKind::DraftModel,
-                supported_input_media: MediaCapabilities::NONE,
-                supported_context_media: MediaCapabilities::NONE,
-                // Metal verifies on the paged pool (scheduled lanes). Off Metal
-                // the cold-start eager flat lane verifies with ordinary MLX ops
-                // and cache rollback.
+                supported_input_media: paged_media,
+                supported_context_media: paged_media,
+                // Metal verifies on the paged pool (scheduled lanes + image turns).
+                // Off Metal the cold-start eager flat lane verifies with ordinary
+                // MLX ops and cache rollback.
                 supports_paged_attention: self.paged_adapter.is_some(),
                 supports_streaming: true,
             })
@@ -411,11 +416,17 @@ impl ChatBackend for Qwen35Inner {
     }
 
     fn run_paged_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        if self.active_scheduled_seq.is_none() {
+            self.restore_barrier_session_if_parked();
+        }
         self.paged_turn_entry(args)
             .map_err(|error| crate::models::qwen3_5::dflash2_turn::whole_turn_oom(self, error))
     }
 
     fn run_speculative_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        if self.active_scheduled_seq.is_none() {
+            self.restore_barrier_session_if_parked();
+        }
         if self.is_moe() {
             return Err(Error::from_reason(
                 "Qwen3.5 MoE has no flat speculative turn",
@@ -436,6 +447,9 @@ impl ChatBackend for Qwen35Inner {
     }
 
     fn run_multimodal_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        if self.active_scheduled_seq.is_none() {
+            self.restore_barrier_session_if_parked();
+        }
         self.multimodal_turn_entry(args)
             .map_err(|error| crate::models::qwen3_5::dflash2_turn::whole_turn_oom(self, error))
     }
@@ -481,6 +495,7 @@ impl Qwen35Inner {
                     Some((&cb, cancelled)),
                     args.thinking,
                     args.config,
+                    args.plan.decoder,
                 )
             }
             _ => self.vision_paged_turn_core(
@@ -493,6 +508,7 @@ impl Qwen35Inner {
                 None,
                 args.thinking,
                 args.config,
+                args.plan.decoder,
             ),
         }
     }

@@ -2811,11 +2811,23 @@ impl Inkling2StateStore {
         false
     }
 
-    /// Deepest restorable state strictly shorter than `tokens.len()`.
+    /// Deepest restorable text-lineage state strictly shorter than `tokens.len()`.
     pub(crate) fn lookup_deepest_restorable(
         &self,
         coordinator: &Inkling2KVCacheCoordinator,
         tokens: &[u32],
+        cache_salt: u64,
+    ) -> Option<StoreHit> {
+        self.lookup_deepest_restorable_with_extra_keys(coordinator, tokens, &[], cache_salt)
+    }
+
+    /// Deepest restorable state strictly shorter than `tokens.len()`, keyed by per-block
+    /// `extra_keys` (empty slice = text-only lineage).
+    pub(crate) fn lookup_deepest_restorable_with_extra_keys(
+        &self,
+        coordinator: &Inkling2KVCacheCoordinator,
+        tokens: &[u32],
+        extra_keys: &[Vec<u64>],
         cache_salt: u64,
     ) -> Option<StoreHit> {
         if tokens.len() <= 1 {
@@ -2823,7 +2835,11 @@ impl Inkling2StateStore {
         }
         self.store
             .deepest_accepted_within(
-                Lineage::text(tokens, cache_salt),
+                Lineage {
+                    tokens,
+                    extra_keys,
+                    salt: cache_salt,
+                },
                 tokens.len().saturating_sub(1),
                 |id| self.is_restorable(coordinator, id),
             )
@@ -2865,6 +2881,7 @@ impl Inkling2StateStore {
             seq_id,
             tokens,
             boundary,
+            &[],
             cache_salt,
             class,
             draft_window.map(DraftWindowInput::Packed),
@@ -2953,12 +2970,46 @@ impl Inkling2StateStore {
         governor: Option<(&Governor, u64)>,
         opts: CaptureOptions,
     ) -> Result<Option<EntryId>> {
+        self.capture_boundary_with_window_and_options_and_extra_keys(
+            coordinator,
+            conv_state,
+            seq_id,
+            tokens,
+            boundary,
+            &[],
+            cache_salt,
+            class,
+            draft_window,
+            governor,
+            opts,
+        )
+    }
+
+    /// Per-block `extra_keys`-aware variant of
+    /// [`Self::capture_boundary_with_window_and_options`], isolating multimodal image-bearing
+    /// anchors by their per-block image digests alongside `(tokens, cache_salt)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_boundary_with_window_and_options_and_extra_keys(
+        &mut self,
+        coordinator: &mut Inkling2KVCacheCoordinator,
+        conv_state: &Inkling2ShortConvState,
+        seq_id: SeqId,
+        tokens: &[u32],
+        boundary: u32,
+        extra_keys: &[Vec<u64>],
+        cache_salt: u64,
+        class: StateClass,
+        draft_window: Option<&BoundaryDraftWindow>,
+        governor: Option<(&Governor, u64)>,
+        opts: CaptureOptions,
+    ) -> Result<Option<EntryId>> {
         self.capture_boundary_inner(
             coordinator,
             conv_state,
             seq_id,
             tokens,
             boundary,
+            extra_keys,
             cache_salt,
             class,
             draft_window.map(DraftWindowInput::Boundary),
@@ -3043,6 +3094,7 @@ impl Inkling2StateStore {
         seq_id: SeqId,
         tokens: &[u32],
         boundary: u32,
+        extra_keys: &[Vec<u64>],
         cache_salt: u64,
         class: StateClass,
         draft_window: Option<DraftWindowInput<'_>>,
@@ -3059,7 +3111,13 @@ impl Inkling2StateStore {
             )
         })?;
 
-        let lineage = Lineage::text(&tokens[..boundary as usize], cache_salt);
+        let blocks = (boundary / bs) as usize;
+        let boundary_extra_keys = &extra_keys[..extra_keys.len().min(blocks)];
+        let lineage = Lineage {
+            tokens: &tokens[..boundary as usize],
+            extra_keys: boundary_extra_keys,
+            salt: cache_salt,
+        };
         let (_mark, existing_id) = self.store.locate(lineage);
 
         // 1. Early reuse fast-path BEFORE any SWA/conv/draft readback, host allocation, or
@@ -3100,7 +3158,12 @@ impl Inkling2StateStore {
                         .eval_pending_pool_writes_all()
                         .map_err(Error::from_reason)?;
                     coordinator
-                        .register_full_committed_blocks(seq_id, boundary, cache_salt)
+                        .register_full_committed_blocks_with_extra_keys(
+                            seq_id,
+                            boundary,
+                            boundary_extra_keys,
+                            cache_salt,
+                        )
                         .map_err(Error::from_reason)?;
                 }
                 if let Some(prev_cp) = self.seq_checkpoints.remove(&seq_id)
@@ -3189,7 +3252,12 @@ impl Inkling2StateStore {
         let existing_chain_was_hot =
             existing_id.is_some_and(|id| self.chain_is_hot(coordinator, id));
         coordinator
-            .register_full_committed_blocks(seq_id, boundary, cache_salt)
+            .register_full_committed_blocks_with_extra_keys(
+                seq_id,
+                boundary,
+                boundary_extra_keys,
+                cache_salt,
+            )
             .map_err(Error::from_reason)?;
 
         // Snapshot flat raw SWA blocks covering `[max(0, boundary - sliding_window) .. boundary)`.
@@ -5503,14 +5571,35 @@ pub(crate) fn start_global_chain_prefetch(
     cache_salt: u64,
     state_key: Option<ColdCacheKey>,
 ) -> Option<ChainPrefetchStart> {
+    start_global_chain_prefetch_with_extra_keys(adapter, tokens, &[], depth, cache_salt, state_key)
+}
+
+/// Per-block `extra_keys`-aware variant of [`start_global_chain_prefetch`].
+pub(crate) fn start_global_chain_prefetch_with_extra_keys(
+    adapter: &mut PagedKVCacheAdapter,
+    tokens: &[u32],
+    extra_keys: &[Vec<u64>],
+    depth: usize,
+    cache_salt: u64,
+    state_key: Option<ColdCacheKey>,
+) -> Option<ChainPrefetchStart> {
     let cap = u32::try_from(tokens.len()).ok()?.saturating_sub(1);
-    let bs = adapter.block_size();
-    let keys = crate::engine::build_paged_extra_keys(tokens.len(), bs, &[]);
+    let bs = adapter.block_size().max(1) as usize;
+    let num_blocks = tokens.len().div_ceil(bs);
+    let owned_keys;
+    let keys: &[Vec<u64>] = if extra_keys.len() >= num_blocks {
+        &extra_keys[..num_blocks]
+    } else {
+        owned_keys = (0..num_blocks)
+            .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
+            .collect::<Vec<_>>();
+        &owned_keys
+    };
     Some(adapter.begin_chain_prefetch(
         tokens,
         cap,
         depth,
-        mlx_paged_attn::PrefixKeys::PerBlock(&keys),
+        mlx_paged_attn::PrefixKeys::PerBlock(keys),
         cache_salt,
         state_key,
     ))
@@ -12483,6 +12572,7 @@ mod tests {
                     2,
                     &tokens_a,
                     64,
+                    &[],
                     salt_a,
                     StateClass::Ordinary,
                     Some(DraftWindowInput::Packed(&dw64)),
@@ -12760,6 +12850,7 @@ mod tests {
                     2,
                     &tokens_fail,
                     64,
+                    &[],
                     salt_fail,
                     StateClass::Ordinary,
                     Some(DraftWindowInput::Packed(&dw64)),

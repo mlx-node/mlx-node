@@ -1107,9 +1107,7 @@ impl LaneVerify<'_> {
                 .paged
                 .as_ref()
                 .is_some_and(|rt| rt.seq_reuse_cache(seq_id));
-            let taps_arg: &[usize] = if is_spec
-                || (peer_reuse_cache && inner.dflash2.is_some() && inner.cached_image_key.is_none())
-            {
+            let taps_arg: &[usize] = if is_spec || (peer_reuse_cache && inner.dflash2.is_some()) {
                 &tap_visits
             } else {
                 &[]
