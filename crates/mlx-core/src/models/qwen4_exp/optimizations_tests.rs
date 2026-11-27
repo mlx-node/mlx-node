@@ -1691,12 +1691,12 @@ fn codex_p2_follow_batch_failure_preserves_healthy_peers_via_solo_fallback() {
         cold.release_scheduled_recurrent_for(seq);
     }
 
-    // Part C: 3 warm lanes where middle lane `seqs[1]` has a corrupted ring buffer
-    // so `append_batched` advances warm lane 0 completely before failing on lane 1.
-    // Restoring every lane's pre-append `DFlash2ContextCache` snapshot discards the
-    // failed batched projection graph so healthy warm lanes 0 and 2 rebuild via
-    // fresh solo `follow_history` + `propose_draft` matching clean solo baselines
-    // bit-for-bit, while only corrupted warm lane 1 fails.
+    // Part C: 3 warm wrapped lanes where middle lane `seqs[1]` has a corrupted
+    // ring buffer (`[1, 1, 1, 1]`): `snapshot_for_append` isolates corrupted
+    // lane 1 before `append_batched` (or `restore_append_rollback` rolls back
+    // healthy peers if `append_batched` fails mid-wave), so healthy warm lanes
+    // 0 and 2 still match clean solo baselines bit-for-bit while only corrupted
+    // warm lane 1 fails.
     let (mut base3, base3_anchors) = setup_lanes(3);
     let mut base3_cold_ids = Vec::with_capacity(3);
     for j in 0..3 {
@@ -1752,7 +1752,7 @@ fn codex_p2_follow_batch_failure_preserves_healthy_peers_via_solo_fallback() {
             .expect("warm lane 1 must exist"),
         1,
     );
-    let broken3_props = {
+    let mut broken3_props = {
         let mut r0 = rand::rngs::StdRng::seed_from_u64(400);
         let mut r1 = rand::rngs::StdRng::seed_from_u64(401);
         let mut r2 = rand::rngs::StdRng::seed_from_u64(402);
@@ -1785,24 +1785,20 @@ fn codex_p2_follow_batch_failure_preserves_healthy_peers_via_solo_fallback() {
         broken3.propose_scheduled_batch(&mut reqs)
     };
     assert_eq!(broken3_props.len(), 3);
-    assert_eq!(
-        broken3_props[0]
-            .as_ref()
-            .expect("healthy warm lane 0 must recover via solo follow + propose")
-            .draft_ids,
-        base3_warm_ids[0]
-    );
+    let prop0 = broken3_props[0]
+        .as_mut()
+        .expect("healthy warm lane 0 must recover cleanly");
+    prop0.materialize_draft_ids().unwrap();
+    assert_eq!(prop0.draft_ids, base3_warm_ids[0]);
     assert!(
         broken3_props[1].is_err(),
         "corrupted warm lane 1 must fail cleanly in isolation"
     );
-    assert_eq!(
-        broken3_props[2]
-            .as_ref()
-            .expect("healthy warm lane 2 must recover via solo follow + propose")
-            .draft_ids,
-        base3_warm_ids[2]
-    );
+    let prop2 = broken3_props[2]
+        .as_mut()
+        .expect("healthy warm lane 2 must recover cleanly");
+    prop2.materialize_draft_ids().unwrap();
+    assert_eq!(prop2.draft_ids, base3_warm_ids[2]);
     assert_same_draft_views(&broken3, &base3, seqs[0], "isolated warm lane 0");
     assert_same_draft_views(&broken3, &base3, seqs[2], "isolated warm lane 2");
     for &seq in &seqs {

@@ -78,6 +78,7 @@ import { basename, dirname, join, resolve, sep, win32 } from 'node:path';
 import { downloadFileToCacheDir, getRepoFolderName, listFiles, type ListFileEntry, modelInfo } from '@huggingface/hub';
 import { type CatalogTarget, catalogTargetForSlug, catalogTargets, catalogUpdateRepos } from '@mlx-node/agent/catalog';
 import { isDraftCompanion } from '@mlx-node/lm/draft-companion';
+import { isGgufProjectorName } from '@mlx-node/lm/model-discovery';
 
 /** How long a resolved set of catalog shas is reused before re-dialling HF. */
 const CATALOG_SHA_TTL_MS = 6 * 60 * 60 * 1000;
@@ -97,6 +98,7 @@ const CATALOG_SHA_PROBE_TIMEOUT_MS = 15 * 1000;
 import { catalogBlocker, configlessBuildOf, heldByOtherBuild } from './catalog.js';
 import {
   candidateFolders,
+  catalogFolder,
   checksumOf,
   digestMatches,
   type FileFingerprint,
@@ -2135,16 +2137,47 @@ export class DownloadManager {
         fingerprint: at.fingerprint,
       });
     }
+    const primaryPath = primaries[0]!.file.path;
+    const primaryFolder = catalogFolder(primaryPath);
+    const parentFolder = primaryFolder === '' ? undefined : catalogFolder(primaryFolder);
+    const beside = dirname(holder.found.get(primaryPath)!.realPath);
+    const besideParent = parentFolder === undefined ? undefined : dirname(beside);
+    const isUsable = async (
+      item: LocateDownload,
+      candidate: FoundFile | null,
+      sum: ReturnType<typeof checksumOf>,
+    ): Promise<boolean> => {
+      if (candidate === null || sum === null || Number(candidate.fingerprint.size) !== item.file.size) return false;
+      if (isLinkableFile(item.file.path)) return !this.failedBefore(candidate, sum.oid);
+      return (
+        item.file.size <= LOCATE_SMALL_MAX_BYTES && (await digestMatches(candidate.realPath, sum).catch(() => false))
+      );
+    };
     const download: LocateDownload[] = [];
     for (const item of wanted) {
       if (isWeightFile(item.file.path)) continue;
-      const at = await findWanted(holder.dir, item.file.path);
       const sum = checksumOf(item.file);
-      let usable = at !== null && sum !== null && Number(at.fingerprint.size) === item.file.size;
-      if (usable && isLinkableFile(item.file.path)) usable = !this.failedBefore(at!, sum!.oid);
-      else if (usable) {
-        usable =
-          item.file.size <= LOCATE_SMALL_MAX_BYTES && (await digestMatches(at!.realPath, sum!).catch(() => false));
+      let at = await findWanted(holder.dir, item.file.path);
+      let usable = await isUsable(item, at, sum);
+      if (isGgufProjectorName(basename(item.file.path))) {
+        const name = basename(item.file.path);
+        const allowParent = besideParent !== undefined && catalogFolder(item.file.path) === parentFolder;
+        const aligned = (candidate: FoundFile): boolean => {
+          const dir = dirname(candidate.realPath);
+          return dir === beside || (allowParent && dir === besideParent);
+        };
+        if (!usable || !aligned(at!)) {
+          const fallbackDirs: string[] = [beside];
+          if (allowParent && besideParent !== beside) fallbackDirs.push(besideParent);
+          for (const dir of fallbackDirs) {
+            const candidate = await foundAt(join(dir, name));
+            if (await isUsable(item, candidate, sum)) {
+              at = candidate;
+              usable = true;
+              break;
+            }
+          }
+        }
       }
       if (usable) {
         use.push({

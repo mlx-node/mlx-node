@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import {
   readGgufArchitecture,
   readGgufArchitectureSync,
+  readGgufDiscoveryMetadata,
+  readGgufDiscoveryMetadataSync,
   readGgufHeader,
   readGgufSourceArchitecture,
 } from '../src/gguf-metadata.js';
@@ -180,6 +182,63 @@ describe('native-free GGUF metadata', () => {
     expect(() => readGgufArchitectureSync(path)).toThrow('regular file');
     execFileSync('mkfifo', [join(root, 'config.json')]);
     await expect(detectModelType(root)).rejects.toThrow('Cannot detect model type');
+  });
+
+  it('reads clip projector fields and architecture embedding_length regardless of key order', async () => {
+    const i32 = (value: number): Buffer => {
+      const result = Buffer.alloc(4);
+      result.writeInt32LE(value);
+      return result;
+    };
+    const i64 = (value: bigint): Buffer => {
+      const result = Buffer.alloc(8);
+      result.writeBigInt64LE(value);
+      return result;
+    };
+    // Projector metadata: clip.projector_type, clip.has_vision_encoder, clip.vision.projection_dim.
+    // `clip.vision.embedding_length` must not populate `embeddingLength` for architecture `clip`.
+    writeFileSync(
+      path,
+      header([
+        architecture('clip'),
+        entry('clip.projector_type', 8, str('qwen3vl_merger')),
+        entry('clip.has_vision_encoder', 7, Buffer.from([1])),
+        entry('clip.vision.projection_dim', 4, u32(2560)),
+        entry('clip.vision.embedding_length', 4, u32(1152)),
+      ]),
+    );
+    const expectedClip = {
+      architecture: 'clip',
+      clipProjectorType: 'qwen3vl_merger',
+      hasVisionEncoder: true,
+      projectionDim: 2560,
+    };
+    await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedClip);
+    expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedClip);
+
+    // Backbone embedding_length appearing BEFORE general.architecture, plus INT32/UINT64/INT64/BOOL(false).
+    for (const [type, buf, expected] of [
+      [4, u32(2560), 2560],
+      [5, i32(2560), 2560],
+      [10, u64(2560), 2560],
+      [11, i64(2560n), 2560],
+    ] as const) {
+      writeFileSync(
+        path,
+        header([
+          entry('qwen4exp.embedding_length', type, buf),
+          entry('clip.has_vision_encoder', 7, Buffer.from([0])),
+          architecture('qwen4exp'),
+        ]),
+      );
+      const expectedBackbone = {
+        architecture: 'qwen4exp',
+        hasVisionEncoder: false,
+        embeddingLength: expected,
+      };
+      await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedBackbone);
+      expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedBackbone);
+    }
   });
 });
 

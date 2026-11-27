@@ -280,15 +280,16 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         // The four shards sit in the repo folder `UD-Q4_K_XL/`, and downloads keep
         // repo paths, so they install to `<slug>/UD-Q4_K_XL/`. The routed experts
         // and the shard-4 n-gram table stream from SSD, so the weights may exceed
-        // RAM. A GGUF load is text-only: the repo's `mmproj-*.gguf` and MTP GGUF
-        // files are never paired, so they are not globbed.
+        // RAM. The vision tower is `mmproj-BF16.gguf`, paired from the repo root
+        // (BF16 before F16); the repo's MTP GGUF files are never paired, so they
+        // are not globbed.
         id: 'UD-Q4_K_XL',
         hfRepo: 'unsloth/Qwen3.8-Flash-Next-GGUF',
-        globs: ['*UD-Q4_K_XL*'],
+        globs: ['*UD-Q4_K_XL*', 'mmproj-BF16.gguf'],
         assetsRepo: 'Qwen/Qwen3.8-Flash-Next',
-        sizeGb: 111.3,
+        sizeGb: 112.2,
         source: 'Unsloth GGUF',
-        included: 'Text only · streams from SSD',
+        included: 'Vision included · streams from SSD',
       },
     ],
   },

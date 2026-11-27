@@ -110,6 +110,9 @@ impl Tensor {
     }
 }
 impl Tensor {
+    pub(super) fn is_gguf(&self) -> bool {
+        matches!(self.encoding, Encoding::Gguf(_))
+    }
     pub fn width(&self) -> Result<usize> {
         self.shape
             .last()
@@ -1363,6 +1366,14 @@ impl Store {
         self.cache_bytes
     }
     #[cfg(test)]
+    pub(super) fn protected_bytes(&self) -> u64 {
+        self.protected_bytes
+    }
+    #[cfg(test)]
+    pub(super) fn protected_holds(&self, name: &str) -> bool {
+        self.protected.iter().any(|(n, _, _)| n == name)
+    }
+    #[cfg(test)]
     pub(super) fn set_cache_limit(&mut self, bytes: u64) {
         self.cache_limit = bytes;
         self.plan.budget = bytes;
@@ -1372,6 +1383,106 @@ impl Store {
         self.tensors
             .get(name)
             .ok_or_else(|| err(format!("Missing qwen4_exp tensor {name}")))
+    }
+
+    /// Validate and prepare dense-float `visual.*` tensor descriptors from a
+    /// companion `mmproj-*.gguf` without mutating `self`.
+    pub(super) fn prepare_gguf_vision(
+        &self,
+        mmproj_path: &Path,
+        header: &GgufFile,
+    ) -> Result<Vec<(String, Tensor)>> {
+        let canonical = mmproj_path.canonicalize().map_err(err)?;
+        let file_len = fs::metadata(&canonical).map_err(err)?.len();
+        crate::utils::gguf_source::check_tensor_bounds(header, file_len, &canonical)?;
+        if header.tensors.is_empty() {
+            return Err(err(format!(
+                "Qwen4 vision mmproj '{}' contains no tensors",
+                canonical.display()
+            )));
+        }
+        let mut prepared = Vec::with_capacity(header.tensors.len());
+        let mut seen = HashSet::with_capacity(header.tensors.len());
+        for t in &header.tensors {
+            if !matches!(
+                t.tensor_type,
+                GgufTensorType::F32 | GgufTensorType::F16 | GgufTensorType::BF16
+            ) {
+                return Err(err(format!(
+                    "Qwen4 vision mmproj tensor '{}' has unsupported type {}; only F32/F16/BF16 are supported",
+                    t.name,
+                    t.tensor_type.name()
+                )));
+            }
+            if t.dims.is_empty()
+                || t.dims.iter().any(|&d| d == 0 || d > i64::MAX as u64)
+                || t.dims
+                    .iter()
+                    .try_fold(1u64, |a, &b| a.checked_mul(b))
+                    .is_none()
+            {
+                return Err(err(format!(
+                    "Invalid Qwen4 vision mmproj tensor dimensions: {}",
+                    t.name
+                )));
+            }
+            let mapped = crate::utils::gguf::gguf_name_to_hf(&t.name);
+            let Some(rest) = mapped.strip_prefix("vision_tower.") else {
+                return Err(err(format!(
+                    "Unexpected Qwen4 vision mmproj tensor '{}' (mapped to '{mapped}')",
+                    t.name
+                )));
+            };
+            let key = format!("visual.{rest}");
+            if !seen.insert(key.clone()) || self.tensors.contains_key(&key) {
+                return Err(err(format!(
+                    "Duplicate Qwen4 vision mmproj tensor '{key}' (from '{}')",
+                    t.name
+                )));
+            }
+            let shape = t
+                .dims
+                .iter()
+                .rev()
+                .map(|&d| usize::try_from(d).map_err(err))
+                .collect::<Result<Vec<_>>>()?;
+            let offset = header
+                .data_offset
+                .checked_add(t.offset)
+                .ok_or_else(|| err("GGUF offset overflow"))?;
+            let bytes = t.data_size()?;
+            prepared.push((
+                key,
+                Tensor {
+                    path: canonical.clone(),
+                    shape,
+                    offset,
+                    bytes,
+                    encoding: Encoding::Gguf(t.tensor_type),
+                },
+            ));
+        }
+        Ok(prepared)
+    }
+
+    pub(super) fn insert_gguf_vision(&mut self, prepared: Vec<(String, Tensor)>) -> Result<()> {
+        for (key, tensor) in prepared {
+            self.insert(key, tensor)?;
+        }
+        Ok(())
+    }
+
+    /// Attach dense-float vision tensors from a companion `mmproj-*.gguf`
+    /// projector into `self.tensors` under the `"visual."` namespace, without
+    /// altering `self.gguf_source` (which tracks only main model shards).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn attach_gguf_vision(
+        &mut self,
+        mmproj_path: &Path,
+        header: &GgufFile,
+    ) -> Result<()> {
+        let prepared = self.prepare_gguf_vision(mmproj_path, header)?;
+        self.insert_gguf_vision(prepared)
     }
 
     /// Attach only the released auxiliary subtrees. Target weights and their
@@ -1406,6 +1517,23 @@ impl Store {
     }
     pub fn read(&mut self, name: &str, start: usize, rows: usize) -> Result<Arc<Weight>> {
         self.read_impl(name, start, rows, false)
+    }
+
+    /// Bounded positional read that skips `Store.cache` and `Store.protected`.
+    /// Used by one-shot consumers (such as `Vision::load`) that retain the
+    /// assembled tensors directly and are already budgeted separately.
+    pub(super) fn read_uncached(
+        &mut self,
+        name: &str,
+        start: usize,
+        rows: usize,
+    ) -> Result<Weight> {
+        let direct_gate = self.plan.use_direct_turn_floor();
+        let weight = self.import_bounded_with(name, start, rows, false, || {
+            super::memory::check_growth_headroom(direct_gate)
+        })?;
+        self.growth_bytes += weight.bytes()?;
+        Ok(weight)
     }
 
     /// Import a bounded group through the ordinary checkpoint reader.
@@ -1482,26 +1610,14 @@ impl Store {
         })
     }
 
-    fn read_impl_with(
+    fn import_bounded_with(
         &mut self,
         name: &str,
         start: usize,
         rows: usize,
         lookup: bool,
         growth_check: impl FnOnce() -> Result<()>,
-    ) -> Result<Arc<Weight>> {
-        if let Some(bank) = self.banks.get(name) {
-            let d = self.descriptor(name)?;
-            d.range(start, rows)?;
-            return Ok(Arc::new(bank.slice_rows(start, rows)?));
-        }
-        let key = (name.to_string(), start, rows);
-        if let Some(w) = self.cache.get(&key).cloned() {
-            if !self.protected.contains(&key) {
-                self.touch(key);
-            }
-            return Ok(w);
-        }
+    ) -> Result<Weight> {
         let d = self.descriptor(name)?.clone();
         let (_, bytes) = d.range(start, rows)?;
         let cache_limit = self.cache_limit;
@@ -1540,6 +1656,30 @@ impl Store {
             MxArray::eval_arrays_with_context(&arrays, "qwen4::weights::loaded")?;
         }
         self.count_bytes_read(bytes);
+        Ok(weight)
+    }
+
+    fn read_impl_with(
+        &mut self,
+        name: &str,
+        start: usize,
+        rows: usize,
+        lookup: bool,
+        growth_check: impl FnOnce() -> Result<()>,
+    ) -> Result<Arc<Weight>> {
+        if let Some(bank) = self.banks.get(name) {
+            let d = self.descriptor(name)?;
+            d.range(start, rows)?;
+            return Ok(Arc::new(bank.slice_rows(start, rows)?));
+        }
+        let key = (name.to_string(), start, rows);
+        if let Some(w) = self.cache.get(&key).cloned() {
+            if !self.protected.contains(&key) {
+                self.touch(key);
+            }
+            return Ok(w);
+        }
+        let weight = self.import_bounded_with(name, start, rows, lookup, growth_check)?;
         self.retain_read(name, key, weight, lookup, rows)
     }
 

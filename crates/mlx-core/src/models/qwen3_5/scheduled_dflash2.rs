@@ -7,8 +7,8 @@ use napi::bindgen_prelude::{Error, Result};
 
 use super::decoder_layer::{AttentionType, DecoderLayer};
 use super::dflash2::{
-    DFLASH2_DRAFT_PROPOSALS, DFLASH2_VERIFY_ROWS, DFlash2BatchProposalLane, DFlash2ContextCache,
-    DFlash2Model, DenseTargetView, SelectorPath,
+    DFLASH2_DRAFT_PROPOSALS, DFLASH2_VERIFY_ROWS, DFlash2AppendRollback, DFlash2BatchProposalLane,
+    DFlash2ContextCache, DFlash2Model, DenseTargetView, SelectorPath,
 };
 use super::dflash2_decode::{DraftedProposals, draft_greedy_block, full_verify_ids, propose_block};
 use super::dflash2_state::paged::{DraftLane, OpenVerify};
@@ -1680,20 +1680,75 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                 continue;
             }
 
-            for item in &mut chunk {
-                item.lane.ring.save_pre_propose_handles();
+            let mut batch_chunk: Vec<ExtractedTap> = Vec::with_capacity(chunk.len());
+            let mut rollbacks: Vec<DFlash2AppendRollback> = Vec::with_capacity(chunk.len());
+            let mut snapshot_solo: Vec<ExtractedTap> = Vec::new();
+            for item in chunk {
+                match item.lane.ring.snapshot_for_append_lazy(item.keep) {
+                    Ok(rollback) => {
+                        batch_chunk.push(item);
+                        rollbacks.push(rollback);
+                    }
+                    Err(_) => {
+                        // Snapshot graph build failed (e.g. corrupted ring buffer):
+                        // isolate this lane to solo append without disturbing healthy peers.
+                        snapshot_solo.push(item);
+                    }
+                }
             }
-            let before_state: Vec<(Vec<i64>, i32, usize)> = chunk
-                .iter()
-                .map(|item| {
-                    (
-                        DFlash2Model::context_window_ends(&item.lane.ring),
-                        item.lane.ring.logical_len(),
-                        item.lane.ring.token_history().len(),
-                    )
-                })
-                .collect();
+            if batch_chunk.len() == 1 {
+                rollbacks.clear();
+                snapshot_solo.append(&mut batch_chunk);
+            } else if batch_chunk.len() >= 2 {
+                // Materialize all wrapped-lane rollback copies in ONE shared
+                // GPU sync before `append_batched` mutates ring buffers in
+                // place. If that shared eval fails, nothing has mutated yet:
+                // drop the rollbacks and isolate every lane in the chunk to
+                // solo append so healthy peers survive.
+                let rollback_refs: Vec<&DFlash2AppendRollback> = rollbacks.iter().collect();
+                if DFlash2ContextCache::materialize_append_rollbacks(
+                    &rollback_refs,
+                    "dflash2::snapshot_for_append_batch",
+                )
+                .is_err()
+                {
+                    rollbacks.clear();
+                    snapshot_solo.append(&mut batch_chunk);
+                }
+            }
+            for mut item in snapshot_solo {
+                let res = (|| -> Result<()> {
+                    let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
+                    append_single_lane_taps(
+                        draft,
+                        &mut item.lane,
+                        &item.open.tapped,
+                        &item.open.ids[..item.keep],
+                    )?;
+                    let mut solo_arrays = Vec::new();
+                    item.lane.ring.collect_arrays(&mut solo_arrays);
+                    if !solo_arrays.is_empty() {
+                        MxArray::flush_graph_barrier_with_context(
+                            &solo_arrays,
+                            "scheduled_dflash2_append_solo",
+                        )?;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        let orig_idx = item.orig_idx;
+                        finish_ok(self.0, item);
+                        results[orig_idx] = Some(Ok(()));
+                    }
+                    Err(err) => results[item.orig_idx] = Some(Err(err)),
+                }
+            }
+            if batch_chunk.is_empty() {
+                continue;
+            }
 
+            let mut chunk = batch_chunk;
             let batch_res: Result<()> = (|| {
                 let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
                 let mut stacked_taps = Vec::with_capacity(draft_taps_len);
@@ -1714,11 +1769,27 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                     .iter_mut()
                     .map(|item| (&mut item.lane.ring, &item.open.ids[..item.keep]))
                     .collect();
-                DFlash2ContextCache::append_batched(draft, &fused_all, &mut lane_args)
+                DFlash2ContextCache::append_batched(draft, &fused_all, &mut lane_args)?;
+                drop(lane_args);
+                // Submit batched ring writes while `rollbacks` are still live so
+                // a submission/flush error restores overwritten wrapped slots and
+                // recovers healthy peers via isolated solo appends.
+                let mut flush_arrays = Vec::new();
+                for item in &chunk {
+                    item.lane.ring.collect_arrays(&mut flush_arrays);
+                }
+                if !flush_arrays.is_empty() {
+                    MxArray::flush_graph_barrier_with_context(
+                        &flush_arrays,
+                        "scheduled_dflash2_append_batch",
+                    )?;
+                }
+                Ok(())
             })();
 
             match batch_res {
                 Ok(()) => {
+                    drop(rollbacks);
                     for mut item in chunk {
                         item.lane.next_position =
                             item.lane.next_position.saturating_add(item.keep as i32);
@@ -1727,45 +1798,21 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                         results[orig_idx] = Some(Ok(()));
                     }
                 }
-                Err(batch_err) => {
-                    for (mut item, (prev_ends, prev_logical, prev_history_len)) in
-                        chunk.into_iter().zip(before_state)
-                    {
-                        let after_ends = DFlash2Model::context_window_ends(&item.lane.ring);
-                        let after_logical = item.lane.ring.logical_len();
-                        let after_history_len = item.lane.ring.token_history().len();
-                        let expected_logical = prev_logical.saturating_add(item.keep as i32);
-                        let expected_end = i64::from(expected_logical);
-
-                        if after_logical == expected_logical
-                            && after_history_len == prev_history_len + item.keep
-                            && after_ends.iter().all(|&end| end == expected_end)
-                        {
-                            // This lane committed all `item.keep` rows before a later
-                            // lane failed inside `append_batched`: preserve it cleanly.
-                            item.lane.next_position =
-                                item.lane.next_position.saturating_add(item.keep as i32);
-                            let orig_idx = item.orig_idx;
-                            finish_ok(self.0, item);
-                            results[orig_idx] = Some(Ok(()));
+                Err(_) => {
+                    for (mut item, rollback) in chunk.into_iter().zip(rollbacks) {
+                        // Restore exact pre-append ring handles (and any overwritten
+                        // wrapped slots) before solo retry so neither a partial
+                        // `append_batched` nor a failed `scheduled_dflash2_append_batch`
+                        // flush can leave broken graph handles or overwritten slots in
+                        // healthy peers.
+                        if let Err(err) = item.lane.ring.restore_append_rollback(rollback) {
+                            tracing::warn!(
+                                "Qwen3.8 DFlash2: rollback restore failed for seq {}: {err}; discarding draft owner",
+                                item.seq
+                            );
+                            results[item.orig_idx] = Some(Err(err));
                             continue;
                         }
-
-                        if after_logical != prev_logical
-                            || after_history_len != prev_history_len
-                            || after_ends != prev_ends
-                        {
-                            // Partially mutated lane: discard stale owner without
-                            // disturbing healthy peers.
-                            results[item.orig_idx] =
-                                Some(Err(Error::from_reason(batch_err.reason.clone())));
-                            continue;
-                        }
-
-                        // Restore exact pre-append ring handles before solo retry in case a
-                        // wrap-around `DraftKvWindow::append` replaced segment 1's K/V handles
-                        // and failed on segment 2 before `window.end` advanced.
-                        item.lane.ring.restore_pre_propose_handles();
                         let retry = (|| -> Result<()> {
                             let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
                             append_single_lane_taps(
@@ -1773,7 +1820,16 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                                 &mut item.lane,
                                 &item.open.tapped,
                                 &item.open.ids[..item.keep],
-                            )
+                            )?;
+                            let mut solo_arrays = Vec::new();
+                            item.lane.ring.collect_arrays(&mut solo_arrays);
+                            if !solo_arrays.is_empty() {
+                                MxArray::flush_graph_barrier_with_context(
+                                    &solo_arrays,
+                                    "scheduled_dflash2_append_solo",
+                                )?;
+                            }
+                            Ok(())
                         })();
                         match retry {
                             Ok(()) => {

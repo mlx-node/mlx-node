@@ -1222,6 +1222,7 @@ describe('DownloadManager', () => {
       cacheDir,
       fetchImpl: makeFetchImpl({
         ...Object.fromEntries(shards.map((path) => [path, 100])),
+        'mmproj-BF16.gguf': 100,
         'config.json': 12,
         'tokenizer.json': 20,
       }),
@@ -1230,10 +1231,16 @@ describe('DownloadManager', () => {
     await waitFor(() => manager.jobs().some((job) => job.id === id && ['done', 'error'].includes(job.state)));
     expect(manager.jobs().find((job) => job.id === id)?.state).toBe('done');
     expect([...hub.downloadedFrom].sort()).toEqual(
-      [...shards.map((path) => `${repo}/${path}`), `${assetsRepo}/config.json`, `${assetsRepo}/tokenizer.json`].sort(),
+      [
+        ...shards.map((path) => `${repo}/${path}`),
+        `${repo}/mmproj-BF16.gguf`,
+        `${assetsRepo}/config.json`,
+        `${assetsRepo}/tokenizer.json`,
+      ].sort(),
     );
     const item = catalogWithState(modelsDir).find((candidate) => candidate.label === 'Qwen3.8-Flash-Next')!.builds[0];
     for (const shard of shards) expect(existsSync(join(modelsDir, item.slug, shard)), shard).toBe(true);
+    expect(existsSync(join(modelsDir, item.slug, 'mmproj-BF16.gguf'))).toBe(true);
     expect(existsSync(join(modelsDir, item.slug, 'config.json'))).toBe(true);
     expect(item).toMatchObject({ installed: true, present: true, blockedByForeignDir: false, blocker: null });
     await manager.shutdown();

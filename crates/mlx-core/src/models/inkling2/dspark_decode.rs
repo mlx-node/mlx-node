@@ -1574,7 +1574,7 @@ impl PagedDsparkBackend for Inkling2Inner {
             None,
             &tap_visits,
             Some(prefix),
-            |draft, taps, chunk_len| draft_ctx.append_taps(draft, taps, chunk_len),
+            Some(&mut draft_ctx),
         )?;
         self.dspark_turn_contexts
             .insert(seq_id, Inkling2DraftContext::Dspark(draft_ctx));

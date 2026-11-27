@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -52,6 +52,7 @@ vi.mock('@huggingface/hub', () => ({
   },
 }));
 
+import { globSetLacksProjector } from '../../packages/cli/src/commands/download-model-helpers.js';
 import { checkGgufTargets, planGgufProjectors, run } from '../../packages/cli/src/commands/download-model.js';
 
 function serve(path: string, bytes: Uint8Array<ArrayBuffer>): void {
@@ -150,6 +151,35 @@ describe('download model GGUF header check', () => {
     expect(marker.files).toContain('mmproj-BF16.gguf');
   });
 
+  it('downloads the parent-folder vision projector for a qwen4exp split set in UD-Q4_K_XL/', async () => {
+    for (const k of [1, 2]) {
+      serve(
+        `UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-0000${k}-of-00002.gguf`,
+        tinyGgufBytes({
+          arch: 'qwen4exp',
+          metadata: [
+            ['split.no', { u16: k - 1 }],
+            ['split.count', { u16: 2 }],
+          ],
+          tensors: [[`t${k}.weight`, [8]]],
+        }),
+      );
+    }
+    serve('mmproj-BF16.gguf', tinyGgufBytes({ arch: 'clip' }));
+    serve('mmproj-F16.gguf', tinyGgufBytes({ arch: 'clip' }));
+    await download('*UD-Q4_K_XL*');
+    expect([...hub.downloaded].sort()).toEqual([
+      'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf',
+      'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf',
+      'mmproj-BF16.gguf',
+    ]);
+    expect(existsSync(join(outputDir, 'mmproj-BF16.gguf'))).toBe(true);
+    const marker = JSON.parse(readFileSync(join(outputDir, '.mlx-download-complete.json'), 'utf8')) as {
+      files: string[];
+    };
+    expect(marker.files).toContain('mmproj-BF16.gguf');
+  });
+
   it('says a weight with no projector beside it loads text-only, and installs it', async () => {
     serve('Tiny-UD-Q4_K_M.gguf', tinyGgufBytes({ arch: 'inkling2' }));
     const log = vi.spyOn(console, 'log');
@@ -163,6 +193,30 @@ describe('download model GGUF header check', () => {
     }
     expect(hub.downloaded).toEqual(['Tiny-UD-Q4_K_M.gguf']);
     expect(existsSync(join(outputDir, '.mlx-download-complete.json'))).toBe(true);
+  });
+
+  it('refuses a glob selecting two tied BF16 projectors before downloading or writing the completion marker', async () => {
+    for (const k of [1, 2]) {
+      serve(
+        `UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-0000${k}-of-00002.gguf`,
+        tinyGgufBytes({
+          arch: 'qwen4exp',
+          metadata: [
+            ['split.no', { u16: k - 1 }],
+            ['split.count', { u16: 2 }],
+          ],
+          tensors: [[`t${k}.weight`, [8]]],
+        }),
+      );
+    }
+    serve('UD-Q4_K_XL/mmproj-a-BF16.gguf', tinyGgufBytes({ arch: 'clip' }));
+    serve('UD-Q4_K_XL/mmproj-b-BF16.gguf', tinyGgufBytes({ arch: 'clip' }));
+    await expect(download('*UD-Q4_K_XL*')).rejects.toThrow(
+      /Refusing to download ambiguous vision projectors .*UD-Q4_K_XL\/mmproj-a-BF16\.gguf.*UD-Q4_K_XL\/mmproj-b-BF16\.gguf/,
+    );
+    expect(hub.downloaded).toEqual([]);
+    expect(existsSync(join(outputDir, '.mlx-download-complete.json'))).toBe(false);
+    expect(existsSync(join(outputDir, 'UD-Q4_K_XL'))).toBe(false);
   });
 
   it('adds the projector to a folder that holds the matched weight when the revision cannot be resolved', async () => {
@@ -183,7 +237,7 @@ describe('planGgufProjectors', () => {
     const repo = ['M-UD-Q4_K_M.gguf', 'mmproj-BF16.gguf', 'mmproj-F16.gguf'];
     expect(
       planGgufProjectors([['M-UD-Q4_K_M.gguf']], ['qwen35'], repo, ['M-UD-Q4_K_M.gguf', 'mmproj-F16.gguf']),
-    ).toEqual({ add: [], without: [] });
+    ).toEqual({ add: [], without: [], conflicts: [] });
   });
 
   it('names the projectors of the folder when none names a precision the loader takes', () => {
@@ -191,6 +245,7 @@ describe('planGgufProjectors', () => {
     expect(planGgufProjectors([['M-UD-Q4_K_M.gguf']], ['qwen35'], repo, ['M-UD-Q4_K_M.gguf'])).toEqual({
       add: [],
       without: [{ weight: 'M-UD-Q4_K_M.gguf', tied: [], unranked: ['mmproj-model.gguf'] }],
+      conflicts: [],
     });
   });
 
@@ -199,10 +254,137 @@ describe('planGgufProjectors', () => {
     expect(planGgufProjectors([target], ['qwen35'], [...target, 'mmproj-BF16.gguf'], target)).toEqual({
       add: [],
       without: [{ weight: target[0], tied: [], unranked: [] }],
+      conflicts: [],
     });
     expect(planGgufProjectors([target], ['qwen35'], [...target, 'BF16/mmproj-BF16.gguf'], target)).toEqual({
       add: [{ path: 'BF16/mmproj-BF16.gguf', weight: target[0] }],
       without: [],
+      conflicts: [],
     });
+  });
+
+  it('plans a parent-folder projector for qwen4exp shards in UD-Q4_K_XL/ when the subfolder has none', () => {
+    const target = [
+      'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf',
+      'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf',
+    ];
+    const repo = [...target, 'mmproj-BF16.gguf', 'mmproj-F16.gguf'];
+    expect(planGgufProjectors([target], ['qwen4exp'], repo, target)).toEqual({
+      add: [{ path: 'mmproj-BF16.gguf', weight: target[0] }],
+      without: [],
+      conflicts: [],
+    });
+    // Already selected in parent folder -> nothing added.
+    expect(planGgufProjectors([target], ['qwen4exp'], repo, [...target, 'mmproj-BF16.gguf'])).toEqual({
+      add: [],
+      without: [],
+      conflicts: [],
+    });
+    // Weight folder projector wins over parent folder projector.
+    expect(planGgufProjectors([target], ['qwen4exp'], [...repo, 'UD-Q4_K_XL/mmproj-F16.gguf'], target)).toEqual({
+      add: [{ path: 'UD-Q4_K_XL/mmproj-F16.gguf', weight: target[0] }],
+      without: [],
+      conflicts: [],
+    });
+    // Tied parent projectors fail closed; unranked parent projectors are reported.
+    expect(
+      planGgufProjectors([target], ['qwen4exp'], [...target, 'mmproj-a-BF16.gguf', 'mmproj-b-BF16.gguf'], target),
+    ).toEqual({
+      add: [],
+      without: [{ weight: target[0], tied: ['mmproj-a-BF16.gguf', 'mmproj-b-BF16.gguf'], unranked: [] }],
+      conflicts: [],
+    });
+    expect(planGgufProjectors([target], ['qwen4exp'], [...target, 'mmproj-Q8_0.gguf'], target)).toEqual({
+      add: [],
+      without: [{ weight: target[0], tied: [], unranked: ['mmproj-Q8_0.gguf'] }],
+      conflicts: [],
+    });
+  });
+
+  it('falls back to the parent-folder projector when the qwen4exp subfolder only has an unranked projector, but still fails closed on a valid sibling tie', () => {
+    const target = [
+      'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf',
+      'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf',
+    ];
+    // Unranked/quantized sibling projector does not block parent fallback (whether excluded or matched by a folder glob).
+    const withUnrankedSibling = [...target, 'UD-Q4_K_XL/mmproj-Q8_0.gguf', 'mmproj-BF16.gguf'];
+    expect(planGgufProjectors([target], ['qwen4exp'], withUnrankedSibling, target)).toEqual({
+      add: [{ path: 'mmproj-BF16.gguf', weight: target[0] }],
+      without: [],
+      conflicts: [],
+    });
+    expect(
+      planGgufProjectors([target], ['qwen4exp'], withUnrankedSibling, [...target, 'UD-Q4_K_XL/mmproj-Q8_0.gguf']),
+    ).toEqual({
+      add: [{ path: 'mmproj-BF16.gguf', weight: target[0] }],
+      without: [],
+      conflicts: [],
+    });
+    // When parent also has no projector, preserve the sibling's unranked diagnostic.
+    expect(planGgufProjectors([target], ['qwen4exp'], [...target, 'UD-Q4_K_XL/mmproj-Q8_0.gguf'], target)).toEqual({
+      add: [],
+      without: [{ weight: target[0], tied: [], unranked: ['mmproj-Q8_0.gguf'] }],
+      conflicts: [],
+    });
+    // Valid same-tier sibling tie stays ambiguous and does NOT fall back to parent.
+    expect(
+      planGgufProjectors(
+        [target],
+        ['qwen4exp'],
+        [...target, 'UD-Q4_K_XL/mmproj-a-BF16.gguf', 'UD-Q4_K_XL/mmproj-b-BF16.gguf', 'mmproj-BF16.gguf'],
+        target,
+      ),
+    ).toEqual({
+      add: [],
+      without: [{ weight: target[0], tied: ['mmproj-a-BF16.gguf', 'mmproj-b-BF16.gguf'], unranked: [] }],
+      conflicts: [],
+    });
+    // Selected same-tier tie reports an explicit conflict rather than silently treating it as already-selected.
+    expect(
+      planGgufProjectors(
+        [target],
+        ['qwen4exp'],
+        [...target, 'UD-Q4_K_XL/mmproj-a-BF16.gguf', 'UD-Q4_K_XL/mmproj-b-BF16.gguf', 'mmproj-BF16.gguf'],
+        [...target, 'UD-Q4_K_XL/mmproj-a-BF16.gguf', 'UD-Q4_K_XL/mmproj-b-BF16.gguf'],
+      ),
+    ).toEqual({
+      add: [],
+      without: [],
+      conflicts: [{ weight: target[0], tied: ['UD-Q4_K_XL/mmproj-a-BF16.gguf', 'UD-Q4_K_XL/mmproj-b-BF16.gguf'] }],
+    });
+    // Selected same-tier tie in the parent folder also reports an explicit conflict.
+    expect(
+      planGgufProjectors(
+        [target],
+        ['qwen4exp'],
+        [...target, 'mmproj-a-BF16.gguf', 'mmproj-b-BF16.gguf'],
+        [...target, 'mmproj-a-BF16.gguf', 'mmproj-b-BF16.gguf'],
+      ),
+    ).toEqual({
+      add: [],
+      without: [],
+      conflicts: [{ weight: target[0], tied: ['mmproj-a-BF16.gguf', 'mmproj-b-BF16.gguf'] }],
+    });
+  });
+
+  it('globSetLacksProjector detects missing parent-folder mmproj-BF16.gguf for qwen4exp subfolder weights', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mlx-gguf-lacks-proj-'));
+    try {
+      const shard1 = 'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf';
+      const shard2 = 'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf';
+      mkdirSync(join(dir, 'UD-Q4_K_XL'), { recursive: true });
+      writeFileSync(join(dir, shard1), tinyGgufBytes({ arch: 'qwen4exp' }));
+      writeFileSync(join(dir, shard2), tinyGgufBytes({ arch: 'qwen4exp' }));
+      const remotePaths = [shard1, shard2, 'mmproj-BF16.gguf', 'mmproj-F16.gguf'];
+      expect(await globSetLacksProjector(dir, ['UD-Q4_K_XL'], remotePaths, ['*UD-Q4_K_XL*'])).toBe(true);
+      expect(await globSetLacksProjector(dir, ['UD-Q4_K_XL', 'mmproj-BF16.gguf'], remotePaths, ['*UD-Q4_K_XL*'])).toBe(
+        false,
+      );
+      expect(await globSetLacksProjector(dir, ['UD-Q4_K_XL'], remotePaths, ['*UD-Q4_K_XL*', 'mmproj-BF16.gguf'])).toBe(
+        false,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

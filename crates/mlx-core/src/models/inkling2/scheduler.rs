@@ -2847,7 +2847,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
     }
 
     fn supports_sampled_adaptive_scheduled_speculation(&self) -> bool {
-        true
+        self.dflash2.is_none() && self.dspark.is_some()
     }
 
     fn speculative_turn_requires_exclusive_lane(

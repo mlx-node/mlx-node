@@ -26,10 +26,10 @@ use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 use rand::Rng;
 
-pub(crate) use cache::DFlash2ContextCache;
 use cache::kquant_rows_merge;
 #[cfg(test)]
 use cache::store_window_tail;
+pub(crate) use cache::{DFlash2AppendRollback, DFlash2ContextCache};
 #[cfg(test)]
 pub(crate) use cache::{DraftKvWindow, RING_ALLOCATIONS};
 use compiled::CompiledDraft;

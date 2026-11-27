@@ -2959,4 +2959,58 @@ mod accept_with_residual_tests {
         assert_close(rows[0], 1.0, 1e-5); // row 0 → token 0
         assert_close(rows[5], 1.0, 1e-5); // row 1 → token 1
     }
+
+    /// Regression: bf16 logits with distinct values near 0 must not collapse into
+    /// the same bf16 bin when subtracting `logsumexp` (which shifts exponents up
+    /// into `[4, 8)` where bf16 ULP is 0.03125), flipping top-k ordering against
+    /// f32 `sampling_distribution` and `dflash2_rows.metal`.
+    #[test]
+    fn bf16_top_k_preserves_logit_order_without_logprob_bin_collapse() {
+        let mut raw = vec![0.0f32; 64];
+        for v in raw.iter_mut().take(5) {
+            *v = 0.5;
+        }
+        // Both values are exact in BF16 (125/512 and 128/512) and strictly ordered:
+        // raw[20] > raw[10], yet `bf16(raw[i] - logsumexp)` collapses both to the
+        // same bf16 bin, so bf16 argpartition tie-breaks toward the smaller id (10).
+        raw[10] = 125.0 / 512.0;
+        raw[20] = 128.0 / 512.0;
+        let logits_f32 = MxArray::from_float32(&raw, &[64]).expect("f32 logits");
+        let logits_bf16 = logits_f32.astype(DType::BFloat16).expect("bf16 logits");
+        assert_eq!(
+            logits_bf16
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()[10],
+            raw[10]
+        );
+        assert_eq!(
+            logits_bf16
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()[20],
+            raw[20]
+        );
+        let cfg = SamplingConfig {
+            temperature: Some(1.0),
+            top_k: Some(6),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+        };
+        let dist_f32 = dist_vec(&sampling_distribution(&logits_f32, Some(cfg)).expect("dist f32"));
+        let dist_bf16 =
+            dist_vec(&sampling_distribution(&logits_bf16, Some(cfg)).expect("dist bf16"));
+        assert!(
+            dist_bf16[20] > 0.0 && dist_bf16[10] == 0.0,
+            "bf16 top_k must keep strictly higher logit (id 20) over lower logit (id 10): p[10]={}, p[20]={}",
+            dist_bf16[10],
+            dist_bf16[20]
+        );
+        for (i, (&a, &b)) in dist_bf16.iter().zip(&dist_f32).enumerate() {
+            assert_close(a, b, 1e-6);
+            assert_eq!(a > 0.0, b > 0.0, "support mismatch at token {i}");
+        }
+    }
 }

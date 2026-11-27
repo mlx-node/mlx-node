@@ -56,7 +56,7 @@ use super::attention::global_log_scale_tau_for_positions;
 use super::attn_res::{ATTN_RES_EPS, apply_sublayer_rms_norm};
 use super::config::Inkling2Config;
 use super::dflash2::Inkling2DraftContext;
-use super::dspark::Inkling2DsparkModel;
+use super::dspark::Inkling2DsparkContext;
 use super::kernels::{
     Inkling2KvDtype, inkling2_block_attn_res, inkling2_lm_head_softcap,
     inkling2_lm_head_softcap_argmax, inkling2_paged_attention_ex_tree,
@@ -3217,20 +3217,18 @@ impl Inkling2Inner {
         tokens: &[u32],
         image_embeddings: Option<&MxArray>,
     ) -> Result<(MxArray, u32)> {
-        self.paged_prefill_sequence_with_taps(seq_id, tokens, image_embeddings, &[], |_, _, _| {
-            Ok(())
-        })
+        self.paged_prefill_sequence_with_taps(seq_id, tokens, image_embeddings, &[], None)
     }
 
     /// Chunked in-place paged prefill with optional target hidden state tap capture (`[5, 23, 41, 48]`)
-    /// delivered per chunk to `on_chunk_taps` (used by DSpark speculative decoding).
+    /// delivered per chunk to `dspark_ctx` (used by Bundled DSpark speculative decoding).
     pub(crate) fn paged_prefill_sequence_with_taps(
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
         image_embeddings: Option<&MxArray>,
         tap_visit_indices: &[usize],
-        on_chunk_taps: impl FnMut(&Inkling2DsparkModel, &[MxArray], usize) -> Result<()>,
+        dspark_ctx: Option<&mut Inkling2DsparkContext>,
     ) -> Result<(MxArray, u32)> {
         self.paged_prefill_sequence_with_taps_and_prefix(
             seq_id,
@@ -3238,7 +3236,7 @@ impl Inkling2Inner {
             image_embeddings,
             tap_visit_indices,
             None,
-            on_chunk_taps,
+            dspark_ctx,
         )
     }
 
@@ -3253,7 +3251,7 @@ impl Inkling2Inner {
         image_embeddings: Option<&MxArray>,
         tap_visit_indices: &[usize],
         capture_prefix: Option<&Inkling2PrefixState>,
-        mut on_chunk_taps: impl FnMut(&Inkling2DsparkModel, &[MxArray], usize) -> Result<()>,
+        mut dspark_ctx: Option<&mut Inkling2DsparkContext>,
     ) -> Result<(MxArray, u32)> {
         if tokens.is_empty() {
             return Err(Error::from_reason(
@@ -3434,8 +3432,9 @@ impl Inkling2Inner {
                 total_pruned = total_pruned.saturating_add(pruned);
                 if !tap_visit_indices.is_empty()
                     && let Some(ref draft) = self.dspark
+                    && let Some(ctx) = dspark_ctx.as_deref_mut()
                 {
-                    on_chunk_taps(draft, &taps, chunk.len())?;
+                    ctx.append_taps(draft, &taps, chunk.len())?;
                 } else if allow_draft_window && !dflash2_ar_taps.is_empty() && !taps.is_empty() {
                     self.record_taps_to_draft_window_best_effort(
                         seq_id,
@@ -3464,7 +3463,25 @@ impl Inkling2Inner {
 
                 if is_final_chunk {
                     final_logits = logits_opt;
-                } else {
+                } else if abs_sub_end == abs_chunk_end {
+                    let mut flush_arrays: Vec<&MxArray> = Vec::new();
+                    if let Some(ctx) = dspark_ctx.as_deref() {
+                        ctx.collect_arrays(&mut flush_arrays);
+                    }
+                    if let Some(dw) = self
+                        .paged
+                        .as_ref()
+                        .and_then(|rt| rt.draft_windows.get(&seq_id))
+                    {
+                        dw.collect_arrays(&mut flush_arrays);
+                    }
+                    flush_arrays.retain(|arr| !arr.is_available());
+                    if !flush_arrays.is_empty() {
+                        MxArray::flush_graph_barrier_with_context(
+                            &flush_arrays,
+                            "inkling2_prefill_chunk",
+                        )?;
+                    }
                     crate::array::clear_cache();
                 }
                 abs_sub_start = abs_sub_end;
@@ -7418,7 +7435,7 @@ impl PagedBackend for Inkling2Inner {
             None,
             &[],
             Some(prefix),
-            |_, _, _| Ok(()),
+            None,
         )?;
         // `run_paged_turn` expects `[vocab]` (or `[1, vocab]`; `squeeze([0])` matches gemma4).
         logits.squeeze(Some(&[0]))
@@ -11561,6 +11578,264 @@ mod dflash2_plan_tests {
                     .unwrap(),
                 ScheduledPrefillPass::Done(Some(_))
             ));
+        }
+    }
+
+    /// Regression: cache-enabled Bundled DSpark prefill (`paged_prefill_sequence_with_taps_and_prefix`)
+    /// must NOT flush/clear the allocator pool at interior checkpoint or prompt-junction sub-splits
+    /// (`abs_sub_end < abs_chunk_end`), while still flushing lazy draft state cleanly at full
+    /// non-final outer chunk boundaries (`abs_sub_end == abs_chunk_end && !is_final_chunk`),
+    /// matching the unsplit baseline logits.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundled_dspark_prefill_skips_clear_cache_at_interior_splits_and_matches_unsplit_logits() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::engine::backend::{ChatBackend, PagedBackend};
+        use crate::engine::dspark_turn::PagedDsparkBackend;
+        use crate::models::inkling2::dspark::{
+            Inkling2DsparkDraftConfig, Inkling2DsparkModel, Inkling2MarkovHead,
+        };
+        use crate::nn::RoPE;
+
+        let build_dspark_inner = |max_chunk: u32| {
+            let mut inner =
+                super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+                    512, None, 64, 2,
+                );
+            inner.dflash2 = None;
+            let hidden = inner.config.hidden_size;
+            let vocab = inner.config.vocab_size;
+            let rank = 8usize;
+            inner.dspark = Some(Inkling2DsparkModel {
+                config: Inkling2DsparkDraftConfig {
+                    hidden_size: hidden,
+                    intermediate_size: hidden * 2,
+                    num_hidden_layers: 0,
+                    num_attention_heads: inner.config.num_attention_heads,
+                    num_key_value_heads: inner.config.num_key_value_heads,
+                    head_dim: inner.config.head_dim,
+                    rope_theta: 10_000.0,
+                    rms_norm_eps: 1e-6,
+                    vocab_size: vocab,
+                    unpadded_vocab_size: vocab,
+                    block_size: 8,
+                    target_layer_ids: vec![0],
+                    markov_rank: rank,
+                    sliding_window: 64,
+                    sliding_window_pattern: Vec::new(),
+                    final_logit_softcapping: 30.0,
+                    max_position_embeddings: 512,
+                },
+                layers: Vec::new(),
+                output_norm: MxArray::ones(&[hidden as i64], Some(DType::Float32)).unwrap(),
+                mask_embd: MxArray::zeros(&[1, hidden as i64], Some(DType::BFloat16)).unwrap(),
+                fuse_alpha: vec![vec![1.0]],
+                markov_head: Inkling2MarkovHead {
+                    markov_rank: rank,
+                    dflare_norm: MxArray::ones(&[hidden as i64], Some(DType::Float32)).unwrap(),
+                    markov_w1: MxArray::zeros(&[vocab as i64, rank as i64], Some(DType::BFloat16))
+                        .unwrap(),
+                    rnn_bias_f32: MxArray::zeros(&[1, (3 * rank) as i64], Some(DType::Float32))
+                        .unwrap(),
+                    rnn_proj_rec_w_t: MxArray::zeros(
+                        &[(2 * rank) as i64, (3 * rank) as i64],
+                        Some(DType::BFloat16),
+                    )
+                    .unwrap(),
+                    rnn_proj_ctx_w_t: MxArray::zeros(
+                        &[(2 * hidden) as i64, (3 * rank) as i64],
+                        Some(DType::BFloat16),
+                    )
+                    .unwrap(),
+                    fold_weight_q8: None,
+                    fold_weight_t: None,
+                    fold_bias: MxArray::zeros(&[1, vocab as i64], Some(DType::BFloat16)).unwrap(),
+                    one_scalar: MxArray::scalar_float(1.0).unwrap(),
+                },
+                rope: RoPE::new(
+                    inner.config.head_dim as i32,
+                    Some(false),
+                    Some(10_000.0),
+                    Some(1.0),
+                ),
+            });
+            inner
+                .enable_paged(Inkling2PagedConfig {
+                    kv_format: default_inkling2_kv_format(),
+                    block_size: 32,
+                    max_model_len: 512,
+                    max_chunk,
+                    max_concurrent_sequences: 2,
+                    gpu_memory_mb: None,
+                })
+                .expect("enable_paged");
+            inner
+        };
+
+        let gen_stream = Stream::generation();
+        // Prompt length 133 with bs=32 and max_chunk=256 splits at interior breakpoint 64 and
+        // prompt junction 128 followed by a 5-token tail [128..133) inside a single outer chunk.
+        let prompt: Vec<u32> = (0u32..133u32).map(|i| 10 + ((i * 7) % 70)).collect();
+
+        // 1. Unsplit cold baseline (`reuse_cache = false`, single [0..133) chunk).
+        let (baseline_logits, baseline_argmax) = {
+            let mut inner = build_dspark_inner(256);
+            let prefix = inner
+                .prime_dspark_prefix_state(&prompt, false, 0xD501)
+                .expect("cold prime");
+            let logits = inner
+                .paged_prefill_with_draft_state(&prompt, &prefix, gen_stream)
+                .expect("cold prefill");
+            let vals = logits.to_float32().unwrap().to_vec();
+            let am = logits.argmax(0, Some(false)).unwrap();
+            am.eval();
+            let tok = am.item_at_int32(0).unwrap() as u32;
+            inner.finalize_paged_turn(false, 0xD501);
+            (vals, tok)
+        };
+
+        // 2. Cache-enabled single-outer-chunk prefill with interior splits [0..64), [64..128), [128..133):
+        //    must NOT hit `inkling2_prefill_chunk` flush/clear_cache barrier, must leave `dspark_ctx`
+        //    lazy before `y.eval()`, and must match both the unsplit baseline (within BF16 GEMM
+        //    chunk-tiling tolerance) and the multi-outer-chunk run bit-for-bit.
+        let (interior_logits, interior_f_rnn) = {
+            let mut inner = build_dspark_inner(256);
+            inner.set_pending_prefix_breakpoints(prompt.len() as u32, &[65]);
+            let prefix = inner
+                .prime_dspark_prefix_state(&prompt, true, 0xD502)
+                .expect("cached prime");
+            let _no_interior_flush = crate::array::fail_native_call_at(
+                "inkling2_prefill_chunk",
+                "interior checkpoint/junction split must not flush or clear_cache mid-chunk",
+            );
+            let logits = inner
+                .paged_prefill_with_draft_state(&prompt, &prefix, gen_stream)
+                .expect("cached interior-split prefill must not hit outer-chunk flush");
+            drop(_no_interior_flush);
+
+            let seq_id = inner.paged.as_ref().unwrap().active_seq;
+            let ctx = inner
+                .dspark_turn_contexts
+                .get(&seq_id)
+                .expect("dspark ctx stored");
+            assert_eq!(ctx.committed_len(), prompt.len() as i32);
+            let mut ctx_arrays = Vec::new();
+            ctx.collect_arrays(&mut ctx_arrays);
+            assert!(
+                ctx_arrays.iter().any(|a| !a.is_available()),
+                "interior splits must leave Bundled DSpark draft context lazy before y.eval()"
+            );
+
+            let am = logits.argmax(0, Some(false)).unwrap();
+            am.eval();
+            assert_eq!(
+                am.item_at_int32(0).unwrap() as u32,
+                baseline_argmax,
+                "interior-split cached prefill argmax must match unsplit baseline"
+            );
+            let got = logits.to_float32().unwrap().to_vec();
+            assert_eq!(got.len(), baseline_logits.len());
+            for (idx, (&a, &b)) in got.iter().zip(&baseline_logits).enumerate() {
+                assert!(
+                    (a - b).abs() < 5e-2,
+                    "interior-split logit[{idx}] mismatch vs unsplit: {a} vs {b}"
+                );
+            }
+            ctx.eval_state().expect("eval interior dspark ctx");
+            let mut eval_arrays = Vec::new();
+            ctx.collect_arrays(&mut eval_arrays);
+            let f_rnn_vals: Vec<u32> = eval_arrays
+                .iter()
+                .flat_map(|arr| {
+                    arr.astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            inner.finalize_paged_turn(true, 0xD502);
+            (got, f_rnn_vals)
+        };
+
+        // 3. Multi-outer-chunk prefill (`max_chunk = 64` -> outer chunks [0..64), [64..128), [128..133)):
+        //    outer chunk boundary `64` MUST flush unevaluated draft state before `clear_cache()`,
+        //    and the full run produces bit-identical logits and draft state to the interior-split run.
+        {
+            let mut inner = build_dspark_inner(64);
+            let prefix = inner
+                .prime_dspark_prefix_state(&prompt, true, 0xD503)
+                .expect("multi-chunk prime");
+            let _expect_outer_flush = crate::array::fail_native_call_at(
+                "inkling2_prefill_chunk",
+                "injected outer-chunk flush",
+            );
+            let err = match inner.paged_prefill_with_draft_state(&prompt, &prefix, gen_stream) {
+                Ok(_) => panic!("non-final outer chunk boundary must flush lazy draft state"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason.contains("injected outer-chunk flush"),
+                "unexpected error: {}",
+                err.reason
+            );
+            drop(_expect_outer_flush);
+            inner.abort_paged_turn();
+        }
+        {
+            let mut inner = build_dspark_inner(64);
+            let prefix = inner
+                .prime_dspark_prefix_state(&prompt, true, 0xD504)
+                .expect("multi-chunk prime");
+            let logits = inner
+                .paged_prefill_with_draft_state(&prompt, &prefix, gen_stream)
+                .expect("multi-chunk cached prefill");
+            let seq_id = inner.paged.as_ref().unwrap().active_seq;
+            let ctx = inner
+                .dspark_turn_contexts
+                .get(&seq_id)
+                .expect("dspark ctx stored");
+            assert_eq!(ctx.committed_len(), prompt.len() as i32);
+            let am = logits.argmax(0, Some(false)).unwrap();
+            am.eval();
+            assert_eq!(
+                am.item_at_int32(0).unwrap() as u32,
+                baseline_argmax,
+                "multi-chunk cached prefill argmax must match unsplit baseline"
+            );
+            let got = logits.to_float32().unwrap().to_vec();
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                interior_logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "interior-split (no mid-chunk clear_cache) logits must be bit-identical to flushed outer-chunk prefill"
+            );
+            ctx.eval_state().expect("eval multi-chunk dspark ctx");
+            let mut eval_arrays = Vec::new();
+            ctx.collect_arrays(&mut eval_arrays);
+            let f_rnn_vals: Vec<u32> = eval_arrays
+                .iter()
+                .flat_map(|arr| {
+                    arr.astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                f_rnn_vals, interior_f_rnn,
+                "interior-split Bundled DSpark draft context must be bit-identical to flushed outer-chunk prefill"
+            );
+            inner.finalize_paged_turn(true, 0xD504);
         }
     }
 }

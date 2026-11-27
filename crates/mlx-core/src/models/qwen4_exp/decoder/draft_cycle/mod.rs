@@ -13,8 +13,8 @@ use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledProposalR
 use crate::engine::params::ChatParams;
 use crate::engine::verification_budget::choose_verification_lengths;
 use crate::models::qwen3_5::dflash2::{
-    DFLASH2_DRAFT_PROPOSALS, DFlash2BatchProposalLane, DFlash2ContextCache, DFlash2Model,
-    SelectorPath, load_dflash2, read_dflash2_config,
+    DFLASH2_DRAFT_PROPOSALS, DFlash2AppendRollback, DFlash2BatchProposalLane, DFlash2ContextCache,
+    DFlash2Model, SelectorPath, load_dflash2, read_dflash2_config,
 };
 use crate::models::qwen3_5::verify_tree::{
     LookupAcceptance, LookupIndex, TreeCostModel, VerifyBudget,
@@ -799,10 +799,10 @@ pub(in super::super) struct DraftLane {
     /// Unread target hidden taps captured for this sequence (prefill slices or
     /// parked passes), bounded to the draft ring.
     pub(in super::super) pending_taps: Vec<TappedRows>,
-    /// Pre-append context and pending taps saved across an async `follow_batch`
-    /// so `restore_draft_handles` can still recover if Metal reports an error
-    /// later during `eval_scheduled_draft_arrays`.
-    pub(in super::super) pre_propose_rollback: Option<(DFlash2ContextCache, Vec<TappedRows>)>,
+    /// Pre-append rollback snapshot and pending taps saved across an async
+    /// `follow_batch` so `restore_draft_handles` can still recover if Metal
+    /// reports an error later during `eval_scheduled_draft_arrays`.
+    pub(in super::super) pre_propose_rollback: Option<(DFlash2AppendRollback, Vec<TappedRows>)>,
 }
 
 impl DraftLane {
@@ -816,9 +816,13 @@ impl DraftLane {
         }
     }
 
-    fn restore_rollback(&mut self) {
-        if let Some((prev_ctx, mut prev_taps)) = self.pre_propose_rollback.take() {
-            self.context = prev_ctx;
+    fn restore_rollback(&mut self) -> Result<()> {
+        if let Some((rollback, mut prev_taps)) = self.pre_propose_rollback.take() {
+            if let Err(err) = self.context.restore_append_rollback(rollback) {
+                self.context.reset();
+                self.pending_taps.clear();
+                return Err(err);
+            }
             if !prev_taps.is_empty() {
                 prev_taps.append(&mut self.pending_taps);
                 self.pending_taps = prev_taps;
@@ -826,6 +830,7 @@ impl DraftLane {
         } else {
             self.context.restore_pre_propose_handles();
         }
+        Ok(())
     }
 
     fn push_taps(&mut self, passes: Vec<TappedRows>, keep: usize) {
@@ -1244,10 +1249,18 @@ impl super::super::Inner {
     /// pending taps from an async `follow_batch`) for `seq` after a failed
     /// batched proposal before retrying solo.
     pub(in super::super) fn restore_draft_handles(&mut self, seq: SeqId) {
-        if let Some(slot) = self.draft.as_mut()
+        let failed = if let Some(slot) = self.draft.as_mut()
             && let Some(lane) = slot.lanes.get_mut(&seq)
         {
-            lane.restore_rollback();
+            lane.restore_rollback().err()
+        } else {
+            None
+        };
+        if let Some(err) = failed {
+            tracing::warn!(
+                "Qwen4Exp draft: failed to restore rollback for seq {seq}: {err}; clearing draft lane"
+            );
+            self.reset_draft_lane(seq);
         }
     }
 
@@ -1651,6 +1664,8 @@ impl super::super::Inner {
         let has_test_hooks = self.draft.as_ref().is_some_and(|slot| {
             slot.forced.is_some()
                 || slot.drawn.is_some()
+                || slot.drawn_once.is_some()
+                || slot.capture_context
                 || slot.fail_at.is_some()
                 || slot.confidence.is_some()
         });
@@ -1722,7 +1737,7 @@ impl super::super::Inner {
         // Keep each lane's `pending_taps` intact until its append + flush
         // succeeds so any `append_batched` or `follow_batch` failure recovers
         // healthy peers cleanly via solo follow + propose.
-        let mut batch_append_ready: Vec<(SeqId, MxArray, Vec<u32>)> = Vec::new();
+        let mut batch_append_ready: Vec<(usize, SeqId, MxArray, Vec<u32>)> = Vec::new();
         let mut batch_append_ids: std::collections::HashSet<SeqId> =
             std::collections::HashSet::new();
         let mut follow_batch_failed = false;
@@ -1730,8 +1745,8 @@ impl super::super::Inner {
             && let Some(slot) = self.draft.as_mut()
         {
             let model = Arc::clone(&slot.model);
-            for (_, seq, history, _, _, _) in &candidates {
-                let Some(lane) = slot.lanes.get_mut(seq) else {
+            for &(idx, seq, ref history, _, _, _) in &candidates {
+                let Some(lane) = slot.lanes.get_mut(&seq) else {
                     continue;
                 };
                 let ctx_len = usize::try_from(lane.context.logical_len()).ok();
@@ -1747,63 +1762,119 @@ impl super::super::Inner {
                 {
                     let pass = &lane.pending_taps[0];
                     if let Ok(fused) = model.fuse_context(&pass.hidden) {
-                        batch_append_ids.insert(*seq);
-                        batch_append_ready.push((*seq, fused, history[base..].to_vec()));
+                        batch_append_ids.insert(seq);
+                        batch_append_ready.push((idx, seq, fused, history[base..].to_vec()));
                     }
                 }
             }
             if batch_append_ready.len() >= 2 {
-                let fused_all = MxArray::concatenate_many(
-                    batch_append_ready.iter().map(|(_, f, _)| f).collect(),
-                    Some(1),
-                );
-                let mut extracted: Vec<(SeqId, DraftLane, Vec<u32>, DFlash2ContextCache)> =
-                    Vec::with_capacity(batch_append_ready.len());
-                for (seq, _, kept_tokens) in batch_append_ready {
+                let mut extracted: Vec<(
+                    usize,
+                    SeqId,
+                    DraftLane,
+                    MxArray,
+                    Vec<u32>,
+                    DFlash2AppendRollback,
+                )> = Vec::with_capacity(batch_append_ready.len());
+                for (idx, seq, fused, kept_tokens) in batch_append_ready {
                     if let Some(lane) = slot.lanes.remove(&seq) {
-                        let prev_context = lane.context.clone();
-                        extracted.push((seq, lane, kept_tokens, prev_context));
-                    }
-                }
-                let batch_res = fused_all.and_then(|fused| {
-                    let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> = extracted
-                        .iter_mut()
-                        .map(|(_, lane, toks, _)| (&mut lane.context, toks.as_slice()))
-                        .collect();
-                    DFlash2ContextCache::append_batched(&model, &fused, &mut refs)?;
-                    let mut arrays = Vec::new();
-                    for (_, lane, ..) in &extracted {
-                        lane.context.collect_arrays(&mut arrays);
-                    }
-                    if !arrays.is_empty() {
-                        MxArray::flush_graph_barrier_with_context(
-                            &arrays,
-                            "qwen4::draft::follow_batch",
-                        )?;
-                    }
-                    Ok(())
-                });
-                match batch_res {
-                    Ok(()) => {
-                        for (seq, mut lane, _, prev_context) in extracted {
-                            let prev_taps = std::mem::take(&mut lane.pending_taps);
-                            lane.pre_propose_rollback = Some((prev_context, prev_taps));
-                            lane.context.clear_pre_propose_handles();
-                            slot.lanes.insert(seq, lane);
+                        match lane.context.snapshot_for_append_lazy(kept_tokens.len()) {
+                            Ok(rollback) => {
+                                extracted.push((idx, seq, lane, fused, kept_tokens, rollback));
+                            }
+                            Err(_) => {
+                                // Snapshot failed (e.g. corrupted ring buffer): leave this
+                                // lane out of the batch so it falls through to solo catchup
+                                // without disturbing healthy peers.
+                                batch_append_ids.remove(&seq);
+                                slot.lanes.insert(seq, lane);
+                            }
                         }
                     }
-                    Err(_) => {
+                }
+                if extracted.len() < 2 {
+                    for (_, seq, lane, ..) in extracted {
+                        batch_append_ids.remove(&seq);
+                        slot.lanes.insert(seq, lane);
+                    }
+                } else {
+                    // Materialize all wrapped-lane rollback copies in ONE shared
+                    // GPU sync before `append_batched` mutates ring buffers in
+                    // place. If that shared eval fails, nothing has mutated yet:
+                    // return every lane untouched and fall back to isolated solo
+                    // follow + propose so healthy peers survive.
+                    let rollback_refs: Vec<&DFlash2AppendRollback> =
+                        extracted.iter().map(|(_, _, _, _, _, rb)| rb).collect();
+                    if DFlash2ContextCache::materialize_append_rollbacks(
+                        &rollback_refs,
+                        "dflash2::snapshot_for_append_batch",
+                    )
+                    .is_err()
+                    {
                         follow_batch_failed = true;
-                        for (seq, mut lane, _, prev_context) in extracted {
-                            // Restore every participating lane's pre-append context
-                            // snapshot (completely discarding the failed batched
-                            // projection graph) while keeping `pending_taps` intact
-                            // so each lane runs a fresh solo `follow_history` +
-                            // `propose_draft`, isolating any genuinely broken lane.
-                            lane.context = prev_context;
-                            lane.pre_propose_rollback = None;
+                        for (_, seq, lane, ..) in extracted {
                             batch_append_ids.remove(&seq);
                             slot.lanes.insert(seq, lane);
+                        }
+                    } else {
+                        let fused_all = MxArray::concatenate_many(
+                            extracted.iter().map(|(_, _, _, f, _, _)| f).collect(),
+                            Some(1),
+                        );
+                        let batch_res = fused_all.and_then(|fused| {
+                            let mut refs: Vec<(&mut DFlash2ContextCache, &[u32])> = extracted
+                                .iter_mut()
+                                .map(|(_, _, lane, _, toks, _)| {
+                                    (&mut lane.context, toks.as_slice())
+                                })
+                                .collect();
+                            DFlash2ContextCache::append_batched(&model, &fused, &mut refs)?;
+                            let mut arrays = Vec::new();
+                            for (_, _, lane, ..) in &extracted {
+                                lane.context.collect_arrays(&mut arrays);
+                            }
+                            if !arrays.is_empty() {
+                                MxArray::flush_graph_barrier_with_context(
+                                    &arrays,
+                                    "qwen4::draft::follow_batch",
+                                )?;
+                            }
+                            Ok(())
+                        });
+                        match batch_res {
+                            Ok(()) => {
+                                for (_, seq, mut lane, _, _, rollback) in extracted {
+                                    let prev_taps = std::mem::take(&mut lane.pending_taps);
+                                    lane.pre_propose_rollback = Some((rollback, prev_taps));
+                                    lane.context.clear_pre_propose_handles();
+                                    slot.lanes.insert(seq, lane);
+                                }
+                            }
+                            Err(_) => {
+                                follow_batch_failed = true;
+                                for (idx, seq, mut lane, _, _, rollback) in extracted {
+                                    // Restore every participating lane's pre-append snapshot
+                                    // (including any overwritten ring slots when wrapped) while
+                                    // keeping `pending_taps` intact so each healthy lane runs a
+                                    // fresh solo `follow_history` + `propose_draft`.
+                                    batch_append_ids.remove(&seq);
+                                    lane.pre_propose_rollback = None;
+                                    if let Err(err) = lane.context.restore_append_rollback(rollback)
+                                    {
+                                        tracing::warn!(
+                                            "Qwen4Exp draft: follow_batch rollback failed for seq {seq}: {err}; failing lane"
+                                        );
+                                        lane.context.reset();
+                                        lane.pending_taps.clear();
+                                        lane.active_turn = false;
+                                        results[idx] = Some(Err(Error::from_reason(format!(
+                                            "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                            err.reason
+                                        ))));
+                                    }
+                                    slot.lanes.insert(seq, lane);
+                                }
+                            }
                         }
                     }
                 }
@@ -2050,7 +2121,12 @@ impl super::super::Inner {
                             Ok(proposal)
                         }
                         Err(error) => {
-                            lane.context.restore_pre_propose_handles();
+                            if let Err(rb_err) = lane.restore_rollback() {
+                                tracing::warn!(
+                                    "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                );
+                                lane.active_turn = false;
+                            }
                             Err(Error::from_reason(format!(
                                 "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
                                 error.reason
@@ -2107,7 +2183,20 @@ impl super::super::Inner {
                     {
                         if in_eval {
                             drop(raw);
-                            lane.restore_rollback();
+                            if let Err(rb_err) = lane.restore_rollback() {
+                                tracing::warn!(
+                                    "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; failing lane"
+                                );
+                                lane.active_turn = false;
+                                if let Some(slot) = self.draft.as_mut() {
+                                    slot.lanes.insert(seq, lane);
+                                }
+                                results[idx] = Some(Err(Error::from_reason(format!(
+                                    "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                    rb_err.reason
+                                ))));
+                                continue;
+                            }
                             if let Some(slot) = self.draft.as_mut() {
                                 slot.lanes.insert(seq, lane);
                             }
@@ -2162,7 +2251,20 @@ impl super::super::Inner {
                                 Ok(prop)
                             }
                             Ok(_) => {
-                                lane.context.restore_pre_propose_handles();
+                                if let Err(rb_err) = lane.restore_rollback() {
+                                    tracing::warn!(
+                                        "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; failing lane"
+                                    );
+                                    lane.active_turn = false;
+                                    if let Some(slot) = self.draft.as_mut() {
+                                        slot.lanes.insert(seq, lane);
+                                    }
+                                    results[idx] = Some(Err(Error::from_reason(format!(
+                                        "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
+                                        rb_err.reason
+                                    ))));
+                                    continue;
+                                }
                                 if let Some(slot) = self.draft.as_mut() {
                                     slot.lanes.insert(seq, lane);
                                 }
@@ -2170,7 +2272,12 @@ impl super::super::Inner {
                                 continue;
                             }
                             Err(error) => {
-                                lane.context.restore_pre_propose_handles();
+                                if let Err(rb_err) = lane.restore_rollback() {
+                                    tracing::warn!(
+                                        "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                    );
+                                    lane.active_turn = false;
+                                }
                                 Err(Error::from_reason(format!(
                                     "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
                                     error.reason
@@ -2285,7 +2392,12 @@ impl super::super::Inner {
                             Ok(proposal)
                         })()
                         .map_err(|error| {
-                            lane.context.restore_pre_propose_handles();
+                            if let Err(rb_err) = lane.restore_rollback() {
+                                tracing::warn!(
+                                    "Qwen4Exp draft: rollback restore failed for seq {seq}: {rb_err}; clearing lane"
+                                );
+                                lane.active_turn = false;
+                            }
                             Error::from_reason(format!(
                                 "qwen4_exp DFlash2 draft: the proposal failed, so the turn fails: {}",
                                 error.reason

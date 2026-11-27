@@ -1,7 +1,12 @@
 import { totalmem } from 'node:os';
 
 import { familyDataFor } from '@mlx-node/lm/family-data';
-import { isGgufCompanionName, isGgufProjectorName, pickGgufProjector } from '@mlx-node/lm/model-discovery';
+import {
+  ggufProjectorChecksParent,
+  isGgufCompanionName,
+  isGgufProjectorName,
+  pickGgufProjector,
+} from '@mlx-node/lm/model-discovery';
 import { ggufNames, ggufVariant } from '@mlx-node/lm/model-variant';
 import { describe, expect, it } from 'vite-plus/test';
 
@@ -484,7 +489,7 @@ describe('builds', () => {
       ],
       [
         'Qwen3.8-Flash-Next',
-        [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 111.3, 'Unsloth GGUF']],
+        [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 112.2, 'Unsloth GGUF']],
       ],
       ['Hy4-flash', [['Q4_K_M', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 168.3, 'AngelSlim GGUF']]],
     ]);
@@ -581,8 +586,9 @@ describe('the files each build installs', () => {
           'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf',
           'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf',
           'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf',
+          'mmproj-BF16.gguf',
         ],
-        111_334_654_778,
+        112_242_197_722,
       ],
       [
         'Hy4-flash',
@@ -658,6 +664,11 @@ describe('the files each build installs', () => {
 
   it('a GGUF build takes the one projector its loader pairs, and a build whose loader takes none takes none', () => {
     const projectorFamilies: string[] = [];
+    const folderNames = (listing: RepoFiles, folder: string): string[] =>
+      listing
+        .map(([path]) => path)
+        .filter((path) => path.startsWith(folder) && !path.slice(folder.length).includes('/'))
+        .map((path) => path.slice(folder.length));
     for (const { entry, build } of ALL_BUILDS) {
       const listing = REPO_FILES.get(build.hfRepo);
       if (listing === undefined || entry.ggufFamily === undefined || build.globs === undefined) continue;
@@ -666,20 +677,29 @@ describe('the files each build installs', () => {
       const selected = selectedFiles(build, listing);
       const weight = selected.find((path) => path.endsWith('.gguf') && !isGgufCompanionName(path.split('/').pop()!))!;
       const folder = weight.includes('/') ? weight.slice(0, weight.lastIndexOf('/') + 1) : '';
-      const names = listing
-        .map(([path]) => path)
-        .filter((path) => path.startsWith(folder) && !path.slice(folder.length).includes('/'))
-        .map((path) => path.slice(folder.length));
-      const picked = pickGgufProjector(architecture!, weight.slice(folder.length), names)?.name;
+      let pickedFolder = folder;
+      let picked = pickGgufProjector(architecture!, weight.slice(folder.length), folderNames(listing, folder))?.name;
+      if (picked === undefined && folder !== '' && ggufProjectorChecksParent(architecture!)) {
+        const trimmed = folder.slice(0, -1);
+        pickedFolder = trimmed.includes('/') ? trimmed.slice(0, trimmed.lastIndexOf('/') + 1) : '';
+        picked = pickGgufProjector(
+          architecture!,
+          weight.slice(folder.length),
+          folderNames(listing, pickedFolder),
+        )?.name;
+      }
       if (picked !== undefined) projectorFamilies.push(`${entry.label} ${build.id}`);
       const projectors = selected.filter((path) => isGgufProjectorName(path.split('/').pop()!));
-      expect(projectors, `${entry.label} ${build.id}`).toEqual(picked === undefined ? [] : [`${folder}${picked}`]);
+      expect(projectors, `${entry.label} ${build.id}`).toEqual(
+        picked === undefined ? [] : [`${pickedFolder}${picked}`],
+      );
     }
     expect(projectorFamilies).toEqual([
       'Qwen3.8-27B UD-Q4_K_XL',
       'Qwen3.8-27B UD-Q4_K_M',
       'Inkling-2-Mini UD-Q4_K_XL',
       'Inkling-2-Mini UD-Q4_K_M',
+      'Qwen3.8-Flash-Next UD-Q4_K_XL',
     ]);
   });
 

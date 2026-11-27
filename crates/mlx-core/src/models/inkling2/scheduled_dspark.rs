@@ -2287,7 +2287,7 @@ mod tests {
                 &prompt_ids,
                 None,
                 &tap_visits,
-                |draft, taps, len| draft_ctx.append_taps(draft, taps, len),
+                Some(&mut draft_ctx),
             )
             .expect("dspark prefill");
         draft_ctx.eval_state().expect("eval draft ctx");

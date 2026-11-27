@@ -7963,17 +7963,47 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         deferred
     }
 
+    /// Whether `owner_id` already has a turn in flight (active/waiting in
+    /// `self.scheduler`, waiting for memory in `self.prepared_waiting`, or
+    /// coalescing in `self.held`).
+    fn owner_has_in_flight_turn(&self, owner_id: &str) -> bool {
+        self.owner_sequences
+            .get(owner_id)
+            .copied()
+            .is_some_and(|seq_id| self.scheduler.contains_seq(seq_id))
+            || self
+                .scheduler
+                .turns()
+                .any(|turn| turn.payload.owner_id == owner_id)
+            || self
+                .prepared_waiting
+                .iter()
+                .chain(&self.held)
+                .any(|prepared| prepared.owner_id == owner_id)
+    }
+
     /// Whether admitting `chat` at `self.pending[pending_idx]` faces concurrent
-    /// chat demand (work already active/waiting/held, or another distinct-owner
-    /// chat queued in `self.pending`). Non-chat commands (e.g. `ReleaseCacheOwner`,
-    /// `ResetCaches`) and duplicate same-owner turns do not trigger fallback.
+    /// chat demand from a distinct peer (active/waiting/prepared/held turn of a
+    /// different owner, or another distinct-owner chat queued in `self.pending`).
+    /// Non-chat commands (e.g. `ReleaseCacheOwner`, `ResetCaches`) and active or
+    /// queued turns belonging to the same owner do not trigger fallback.
     fn has_concurrent_chat_demand(&self, pending_idx: usize, chat: &ChatCmd) -> bool {
-        if self.scheduler.has_work() || self.prepared_waiting.is_some() || !self.held.is_empty() {
-            return true;
-        }
         let my_owner = Self::chat_config(chat)
             .and_then(|config| config.cache_owner_id.as_deref())
             .unwrap_or_default();
+        let is_distinct_active = |other_owner: &str| my_owner.is_empty() || other_owner != my_owner;
+        if self
+            .scheduler
+            .turns()
+            .any(|turn| is_distinct_active(&turn.payload.owner_id))
+            || self
+                .prepared_waiting
+                .iter()
+                .chain(&self.held)
+                .any(|prepared| is_distinct_active(&prepared.owner_id))
+        {
+            return true;
+        }
         self.pending.iter().enumerate().any(|(j, queued)| {
             j != pending_idx
                 && queued.as_chat().is_some_and(|other| {
@@ -8056,8 +8086,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         let owner = Self::chat_config(chat)
                             .and_then(|config| config.cache_owner_id.as_deref())
                             .unwrap_or_default();
+                        let owner_active_fallback = concurrent_demand
+                            && self.chat_requires_barrier_with_concurrency(chat, false)
+                            && self.owner_has_in_flight_turn(owner);
                         if blocked_owners.contains(owner)
                             || self.held.iter().any(|prepared| prepared.owner_id == owner)
+                            || owner_active_fallback
                         {
                             blocked_owners.insert(owner.to_owned());
                             lanes_or_held = true;
@@ -9981,6 +10015,213 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn inkling2_dflash2_auto_same_owner_continuation_waits_without_rejection() {
+        use crate::models::inkling2::dflash2::{
+            Inkling2VerifyTreeMode, TEST_VERIFY_TREE_MODE_OVERRIDE,
+        };
+        use crate::models::inkling2::model::Inkling2Inner;
+        use crate::models::inkling2::scheduler::tests::build_synthetic_dflash2_inner_with_window;
+        use crate::tokenizer::ChatMessage;
+
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+
+        struct ModeGuard(Option<Inkling2VerifyTreeMode>);
+        impl ModeGuard {
+            fn set(mode: Inkling2VerifyTreeMode) -> Self {
+                let prev = TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.replace(Some(mode)));
+                Self(prev)
+            }
+        }
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
+        let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+        let make_state = || {
+            let inner = build_synthetic_dflash2_inner_with_window(256, None, 64, 4);
+            HybridSchedulerState::new(inner).expect("dflash2 scheduler")
+        };
+        let user_msg = |text: &str| {
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: text.to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            }]
+        };
+        let ar_cfg = |owner: &str| ChatConfig {
+            enable_mtp: Some(false),
+            reuse_cache: Some(true),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            cache_owner_id: Some(owner.to_string()),
+            ..ChatConfig::default()
+        };
+        let greedy_auto_cfg = |owner: &str| ChatConfig {
+            enable_mtp: Some(true),
+            reuse_cache: Some(true),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            top_k: Some(0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            cache_owner_id: Some(owner.to_string()),
+            ..ChatConfig::default()
+        };
+        let make_start = |owner: &str, text: &str, config: ChatConfig| {
+            let _ = owner;
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let cmd = ChatCmd::SessionStart {
+                messages: user_msg(text),
+                config,
+                reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            (cmd, rx)
+        };
+        let make_continue = |text: &str, config: ChatConfig| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let cmd = ChatCmd::SessionContinue {
+                messages: user_msg(text),
+                config,
+                reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            (cmd, rx)
+        };
+        let drive_until_idle = |state: &mut HybridSchedulerState<Inkling2Inner>| {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for _ in 0..128 {
+                if !state.scheduler.has_work()
+                    && state.pending.is_empty()
+                    && state.prepared_waiting.is_none()
+                    && state.held.is_empty()
+                {
+                    break;
+                }
+                assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            }
+            assert!(
+                !state.scheduler.has_work()
+                    && state.pending.is_empty()
+                    && state.prepared_waiting.is_none()
+                    && state.held.is_empty(),
+                "scheduler did not drain cleanly"
+            );
+        };
+
+        // Case 1: Owner A has a scheduled AR turn in flight (no distinct peer), and submits a
+        // same-owner full-depth greedy DFlash2 Auto continuation. `has_concurrent_chat_demand`
+        // must return `false`, queueing it behind A's active turn instead of rejecting it.
+        {
+            let mut state = make_state();
+            let (cmd_a1, mut rx_a1) = make_start("owner-a", "turn one", ar_cfg("owner-a"));
+            state.receive(ModelCommand::from_chat(cmd_a1));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                1,
+                "owner A's scheduled AR turn must be in flight"
+            );
+
+            let (cmd_a2, mut rx_a2) = make_continue("turn two", greedy_auto_cfg("owner-a"));
+            assert!(
+                !state.has_concurrent_chat_demand(0, &cmd_a2),
+                "in-flight turn of the same owner must NOT count as concurrent peer demand"
+            );
+            state.receive(ModelCommand::from_chat(cmd_a2));
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "solo same-owner greedy Auto continuation must queue on exclusive lane behind owner A's active turn"
+            );
+            assert!(
+                rx_a2.try_recv().is_err(),
+                "same-owner continuation must wait cleanly and never be rejected while owner A is in flight"
+            );
+
+            drive_until_idle(&mut state);
+            assert!(
+                matches!(rx_a1.try_recv(), Ok(Ok(_))),
+                "owner A's initial AR turn must succeed"
+            );
+            assert!(
+                matches!(rx_a2.try_recv(), Ok(Ok(_))),
+                "owner A's greedy DFlash2 Auto continuation must succeed after turn 1 completes"
+            );
+        }
+
+        // Case 2: Owner A has a scheduled AR turn in flight, and BOTH a same-owner greedy
+        // DFlash2 Auto continuation AND a distinct peer B arrive together. Owner B must overlap
+        // concurrently with A on scheduled lanes, while owner A's continuation waits cleanly
+        // until A finishes (never rejected with "already has an in-flight scheduled turn").
+        {
+            let mut state = make_state();
+            let (cmd_a1, mut rx_a1) = make_start("owner-a", "turn one", ar_cfg("owner-a"));
+            state.receive(ModelCommand::from_chat(cmd_a1));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                1
+            );
+
+            let (cmd_a2, mut rx_a2) = make_continue("turn two", greedy_auto_cfg("owner-a"));
+            let (cmd_b, mut rx_b) =
+                make_start("owner-b", "peer b turn", greedy_auto_cfg("owner-b"));
+            state.receive(ModelCommand::from_chat(cmd_a2));
+            state.receive(ModelCommand::from_chat(cmd_b));
+            state.admit_pending(&mut deferred, None);
+
+            assert!(
+                !state.scheduler.has_pending_control(),
+                "owner A's deferred continuation must not enqueue a control barrier blocking peer B"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                2,
+                "distinct peer B must admit immediately and overlap concurrently with owner A"
+            );
+            assert_eq!(
+                state.pending.len(),
+                1,
+                "owner A's continuation must stay queued while owner A's first turn is still in flight"
+            );
+            assert!(
+                rx_a2.try_recv().is_err(),
+                "owner A's continuation must NOT be rejected while owner A is in flight"
+            );
+
+            drive_until_idle(&mut state);
+            assert!(
+                matches!(rx_a1.try_recv(), Ok(Ok(_))),
+                "owner A's initial AR turn must succeed"
+            );
+            assert!(
+                matches!(rx_b.try_recv(), Ok(Ok(_))),
+                "distinct peer B must succeed"
+            );
+            assert!(
+                matches!(rx_a2.try_recv(), Ok(Ok(_))),
+                "owner A's continuation must admit and succeed after owner A's first turn completes"
+            );
+        }
+    }
+
+    #[test]
     fn inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive() {
         use std::collections::HashMap;
 
@@ -9997,6 +10238,8 @@ pub(crate) mod tests {
         };
         use crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkStates;
         use crate::models::quantized_linear::LinearProj;
+        use crate::models::qwen3_5::config::Qwen3_5Config;
+        use crate::models::qwen3_5::dflash2::tiny_dflash2_model_with_block;
         use crate::nn::{Embedding, Linear, RoPE};
         use crate::transformer::Activations;
         use mlx_paged_attn::CacheRecency;
@@ -10007,67 +10250,48 @@ pub(crate) mod tests {
             return;
         }
 
-        // 1. Inkling2 (Bundled DSpark): `mtp_adaptive_depth=true` + sampled temperature
-        //    must stay on multi-lane scheduled verifier (`adaptive_requires_exclusive_lane == false`).
-        let d = 256usize;
-        let vocab = 64usize;
-        let unpadded_vocab = 60usize;
-        let rank = 16usize;
-        let emb_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
-        let lm_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
-        let out_q = MxArray::zeros(&[1, d as i64], Some(DType::Float32)).unwrap();
-        let mut inkling2 = Inkling2Inner {
-            config: Inkling2Config {
-                model_type: "inkling2".to_string(),
-                hidden_size: d,
-                num_hidden_layers: 2,
-                num_physical_layers: Some(2),
-                num_attention_heads: 2,
-                num_key_value_heads: 1,
-                head_dim: 128,
-                value_head_dim: None,
-                vocab_size: vocab,
-                padded_vocab_size: Some(vocab),
-                unpadded_vocab_size: Some(unpadded_vocab),
-                rms_norm_eps: 1e-6,
-                max_position_embeddings: 256,
-                sliding_window: 64,
-                sliding_window_pattern: vec![true, false],
-                local_layer_ids: vec![0],
-                sconv_kernel_size: 4,
-                n_layers_per_attn_res_block: 2,
-                d_rel: 16,
-                rel_extent: 64,
-                qk_l2_clip_threshold: 16.0,
-                rel_l2_clip_threshold: 8.0,
-                log_scaling_n_floor: 4,
-                log_scaling_alpha: 0.25,
-                num_experts: 4,
-                num_experts_per_tok: 2,
-                moe_intermediate_size: Some(64),
-                intermediate_size: Some(64),
-                route_scale: 1.0,
-                mlp_gate_softcap: 15.0,
-                mlp_up_softcap: 15.0,
-                final_logit_softcapping: 30.0,
-                loop_config: None,
-                vision_config: None,
-                dspark_config: None,
-                eos_token_id: 2,
-                pad_token_id: 0,
-                gate_up_interleaved: false,
-            },
-            embed_tokens: Embedding::from_weight(&emb_w).unwrap(),
-            embed_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
-            layers: Vec::new(),
-            output_res_query_t: out_q.transpose(None).unwrap(),
-            output_res_query: out_q,
-            output_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
-            lm_head: LinearProj::Standard(Linear::from_weights(&lm_w, None).unwrap()),
-            lm_head_bf16_unpadded: None,
-            vision_encoder: None,
-            tokenizer: Some(tiny_qwen_tokenizer()),
-            dspark: Some(Inkling2DsparkModel {
+        let make_inkling2 = |with_dflash2: bool, with_dspark: bool| {
+            let d = 256usize;
+            let vocab = 64usize;
+            let unpadded_vocab = 60usize;
+            let rank = 16usize;
+            let emb_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
+            let lm_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
+            let out_q = MxArray::zeros(&[1, d as i64], Some(DType::Float32)).unwrap();
+            let dflash2 = with_dflash2.then(|| {
+                let draft_target = Qwen3_5Config {
+                    rope_scaling: None,
+                    qwen35_gguf_gdn_layout: None,
+                    kv_format: None,
+                    vocab_size: vocab as i32,
+                    hidden_size: d as i32,
+                    num_layers: 4,
+                    num_heads: 2,
+                    num_kv_heads: 1,
+                    intermediate_size: 512,
+                    rms_norm_eps: 1e-6,
+                    head_dim: 128,
+                    tie_word_embeddings: false,
+                    attention_bias: false,
+                    max_position_embeddings: 256,
+                    pad_token_id: 0,
+                    eos_token_id: 2,
+                    bos_token_id: 1,
+                    linear_num_value_heads: 2,
+                    linear_num_key_heads: 2,
+                    linear_key_head_dim: 8,
+                    linear_value_head_dim: 8,
+                    linear_conv_kernel_dim: 4,
+                    full_attention_interval: 4,
+                    partial_rotary_factor: 0.25,
+                    rope_theta: 10_000.0,
+                    paged_cache_memory_mb: None,
+                    paged_block_size: None,
+                    n_mtp_layers: 0,
+                };
+                tiny_dflash2_model_with_block(&draft_target, 7).expect("tiny DFlash2 draft")
+            });
+            let dspark = with_dspark.then(|| Inkling2DsparkModel {
                 config: Inkling2DsparkDraftConfig {
                     hidden_size: d,
                     intermediate_size: d,
@@ -10114,48 +10338,123 @@ pub(crate) mod tests {
                     one_scalar: MxArray::scalar_float(1.0).unwrap(),
                 },
                 rope: RoPE::new(128, Some(false), Some(1_000_000.0), Some(1.0)),
-            }),
-            dflash2: None,
-            dflash2_identity: None,
-            dspark_turn_contexts: HashMap::new(),
-            cuda_dflash2_ctx: None,
-            cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
-            cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(),
-            cuda_dspark_ctx: None,
-            scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
-            paged: None,
-            flat_cache: None,
-            cuda_cache: None,
-            cuda_kv_format: crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat::Bf16,
-            cached_token_history: Vec::new(),
-            cached_image_key: None,
-            turn_cancel: None,
-            model_id: next_inkling2_model_id(),
-            memory_plan: None,
-            memory_registration: None,
-            wired: None,
-            cache_recency: Arc::new(CacheRecency::new()),
-            decode_share: default_decode_share(),
-            max_context: None,
-            activations: Activations::Auto,
-            disk_options: DiskTierOptions::default(),
-            prefill_runs: HashMap::new(),
+            });
+            let mut inner = Inkling2Inner {
+                config: Inkling2Config {
+                    model_type: "inkling2".to_string(),
+                    hidden_size: d,
+                    num_hidden_layers: 2,
+                    num_physical_layers: Some(2),
+                    num_attention_heads: 2,
+                    num_key_value_heads: 1,
+                    head_dim: 128,
+                    value_head_dim: None,
+                    vocab_size: vocab,
+                    padded_vocab_size: Some(vocab),
+                    unpadded_vocab_size: Some(unpadded_vocab),
+                    rms_norm_eps: 1e-6,
+                    max_position_embeddings: 256,
+                    sliding_window: 64,
+                    sliding_window_pattern: vec![true, false],
+                    local_layer_ids: vec![0],
+                    sconv_kernel_size: 4,
+                    n_layers_per_attn_res_block: 2,
+                    d_rel: 16,
+                    rel_extent: 64,
+                    qk_l2_clip_threshold: 16.0,
+                    rel_l2_clip_threshold: 8.0,
+                    log_scaling_n_floor: 4,
+                    log_scaling_alpha: 0.25,
+                    num_experts: 4,
+                    num_experts_per_tok: 2,
+                    moe_intermediate_size: Some(64),
+                    intermediate_size: Some(64),
+                    route_scale: 1.0,
+                    mlp_gate_softcap: 15.0,
+                    mlp_up_softcap: 15.0,
+                    final_logit_softcapping: 30.0,
+                    loop_config: None,
+                    vision_config: None,
+                    dspark_config: None,
+                    eos_token_id: 2,
+                    pad_token_id: 0,
+                    gate_up_interleaved: false,
+                },
+                embed_tokens: Embedding::from_weight(&emb_w).unwrap(),
+                embed_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                layers: Vec::new(),
+                output_res_query_t: out_q.transpose(None).unwrap(),
+                output_res_query: out_q,
+                output_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                lm_head: LinearProj::Standard(Linear::from_weights(&lm_w, None).unwrap()),
+                lm_head_bf16_unpadded: None,
+                vision_encoder: None,
+                tokenizer: Some(tiny_qwen_tokenizer()),
+                dspark,
+                dflash2,
+                dflash2_identity: None,
+                dspark_turn_contexts: HashMap::new(),
+                cuda_dflash2_ctx: None,
+                cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
+                cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(
+                ),
+                cuda_dspark_ctx: None,
+                scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
+                paged: None,
+                flat_cache: None,
+                cuda_cache: None,
+                cuda_kv_format: crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat::Bf16,
+                cached_token_history: Vec::new(),
+                cached_image_key: None,
+                turn_cancel: None,
+                model_id: next_inkling2_model_id(),
+                memory_plan: None,
+                memory_registration: None,
+                wired: None,
+                cache_recency: Arc::new(CacheRecency::new()),
+                decode_share: default_decode_share(),
+                max_context: None,
+                activations: Activations::Auto,
+                disk_options: DiskTierOptions::default(),
+                prefill_runs: HashMap::new(),
+            };
+            inner
+                .enable_paged(Inkling2PagedConfig {
+                    kv_format: default_inkling2_kv_format(),
+                    block_size: 32,
+                    max_model_len: 128,
+                    max_chunk: 64,
+                    max_concurrent_sequences: 4,
+                    gpu_memory_mb: None,
+                })
+                .expect("enable_paged");
+            inner
         };
-        inkling2
-            .enable_paged(Inkling2PagedConfig {
-                kv_format: default_inkling2_kv_format(),
-                block_size: 32,
-                max_model_len: 128,
-                max_chunk: 64,
-                max_concurrent_sequences: 4,
-                gpu_memory_mb: None,
-            })
-            .expect("enable_paged");
-        assert!(inkling2.supports_adaptive_scheduled_speculation());
-        assert!(inkling2.supports_sampled_adaptive_scheduled_speculation());
-        let mut inkling_state = HybridSchedulerState::new(inkling2).expect("inkling2 scheduler");
 
-        // 2. Qwen3.5 (DFlash2): `supports_sampled_adaptive_scheduled_speculation() == false`,
+        // 1. Inkling2 (Bundled DSpark: `dflash2=None, dspark=Some`): `mtp_adaptive_depth=true` +
+        //    sampled temperature must stay on multi-lane scheduled verifier.
+        let inkling2_dspark = make_inkling2(false, true);
+        assert!(inkling2_dspark.supports_adaptive_scheduled_speculation());
+        assert!(inkling2_dspark.supports_sampled_adaptive_scheduled_speculation());
+        let mut inkling_state =
+            HybridSchedulerState::new(inkling2_dspark).expect("inkling2 dspark scheduler");
+
+        // 2. Inkling2 (DFlash2: `dflash2=Some`): scheduled DFlash2 does not run `AdaptiveDraftDepth`
+        //    EMA, so `supports_sampled_adaptive_scheduled_speculation() == false` (even when `dspark`
+        //    is also populated); explicit `mtp_adaptive_depth=true` sampled turns stay exclusive on
+        //    the whole-turn break-even policy, while default `mtp_adaptive_depth=None` resolves
+        //    `false` and stays scheduled.
+        let inkling2_dflash2 = make_inkling2(true, false);
+        assert!(inkling2_dflash2.supports_adaptive_scheduled_speculation());
+        assert!(!inkling2_dflash2.supports_sampled_adaptive_scheduled_speculation());
+        assert!(
+            !make_inkling2(true, true).supports_sampled_adaptive_scheduled_speculation(),
+            "DFlash2 takes precedence over Bundled DSpark and must not advertise sampled adaptive scheduled speculation"
+        );
+        let mut inkling_dflash2_state =
+            HybridSchedulerState::new(inkling2_dflash2).expect("inkling2 dflash2 scheduler");
+
+        // 3. Qwen3.5 (DFlash2): `supports_sampled_adaptive_scheduled_speculation() == false`,
         //    so sampled + `mtp_adaptive_depth=true` MUST remain on the exclusive lane.
         let qwen35 = crate::models::qwen3_5::dflash2_decode::paged_dflash2_tests::tiny_paged_int8_dflash_inner(
             0xDFA5_3506,
@@ -10199,10 +10498,26 @@ pub(crate) mod tests {
                 cache_owner_id: Some("sampled-adaptive".to_string()),
                 ..ChatConfig::default()
             };
+            let explicit_adaptive_cfg = ChatConfig {
+                mtp_adaptive_depth: Some(true),
+                ..cfg.clone()
+            };
             let inkling_params = inkling_state.inner.resolve_params(&cfg);
             assert!(
                 inkling_params.mtp_adaptive_depth,
                 "Bundled DSpark with mtp_depth=None must resolve mtp_adaptive_depth=true"
+            );
+            let df2_default_params = inkling_dflash2_state.inner.resolve_params(&cfg);
+            assert!(
+                !df2_default_params.mtp_adaptive_depth,
+                "Inkling2 DFlash2 with mtp_adaptive_depth=None must resolve mtp_adaptive_depth=false"
+            );
+            let df2_adaptive_params = inkling_dflash2_state
+                .inner
+                .resolve_params(&explicit_adaptive_cfg);
+            assert!(
+                df2_adaptive_params.mtp_adaptive_depth,
+                "Inkling2 DFlash2 with explicit mtp_adaptive_depth=Some(true) must preserve true"
             );
             let mut qwen_params = qwen_state.inner.resolve_params(&cfg);
             qwen_params.mtp_adaptive_depth = true;
@@ -10215,13 +10530,27 @@ pub(crate) mod tests {
                     let (c, rx) = sync_start(cfg.clone());
                     (c, Box::new(rx))
                 };
+                let (explicit_cmd, _keep_explicit): (ChatCmd, Box<dyn std::any::Any>) = if streaming
+                {
+                    let (c, rx) = streaming_start(explicit_adaptive_cfg.clone());
+                    (c, Box::new(rx))
+                } else {
+                    let (c, rx) = sync_start(explicit_adaptive_cfg.clone());
+                    (c, Box::new(rx))
+                };
+
+                // (a) Inkling2 Bundled DSpark: sampled + adaptive stays scheduled.
                 assert!(
                     !inkling_state.adaptive_requires_exclusive_lane(&inkling_params, streaming),
-                    "Inkling2 sampled adaptive (temp={temperature:?}, streaming={streaming}) must stay scheduled"
+                    "Inkling2 Bundled DSpark sampled adaptive (temp={temperature:?}, streaming={streaming}) must stay scheduled"
                 );
                 assert!(
                     !inkling_state.chat_requires_barrier(&cmd),
-                    "Inkling2 sampled adaptive (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                    "Inkling2 Bundled DSpark sampled adaptive (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                );
+                assert!(
+                    !inkling_state.chat_requires_barrier(&explicit_cmd),
+                    "Inkling2 Bundled DSpark explicit mtp_adaptive_depth=true sampled (temp={temperature:?}, streaming={streaming}) must not require barrier"
                 );
                 let inkling_plan = TurnPlan::resolve(
                     inkling_state.inner.execution_plan(),
@@ -10270,11 +10599,126 @@ pub(crate) mod tests {
                 );
                 assert!(
                     ink_prepared.is_some(),
-                    "Inkling2 sampled adaptive (temp={temperature:?}, streaming={streaming}) must be admitted by prepare_admitted"
+                    "Inkling2 Bundled DSpark sampled adaptive (temp={temperature:?}, streaming={streaming}) must be admitted by prepare_admitted"
                 );
                 inkling_state.owner_sequences.remove(&ink_owner);
                 inkling_state.owner_states.remove(&ink_owner);
 
+                // (b) Inkling2 DFlash2 + default `mtp_adaptive_depth=None` (resolves `false`): scheduled.
+                assert!(
+                    !inkling_dflash2_state
+                        .adaptive_requires_exclusive_lane(&df2_default_params, streaming),
+                    "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must stay scheduled"
+                );
+                assert!(
+                    !inkling_dflash2_state.chat_requires_barrier(&cmd),
+                    "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                );
+                let df2_plan = TurnPlan::resolve(
+                    inkling_dflash2_state.inner.execution_plan(),
+                    TurnRequest {
+                        is_delta: false,
+                        input_media: MediaCapabilities::NONE,
+                        context_media: MediaCapabilities::NONE,
+                        speculative_requested: true,
+                        streaming,
+                    },
+                );
+                let df2_default_admitted = make_admitted(
+                    df2_plan,
+                    cfg.clone(),
+                    df2_default_params.clone(),
+                    inkling_dflash2_state.inner.thinking_setup(&cfg),
+                );
+                let (df2_d_tx, _df2_d_rx) = tokio::sync::oneshot::channel();
+                let (df2_d_stx, _df2_d_srx) = crate::model_thread::stream_channel(4);
+                let df2_d_seq = inkling_dflash2_state.next_seq_id;
+                inkling_dflash2_state.next_seq_id =
+                    inkling_dflash2_state.next_seq_id.saturating_add(1);
+                let df2_d_owner = format!("ink-df2-def-{temperature:?}-{streaming}");
+                inkling_dflash2_state
+                    .owner_sequences
+                    .insert(df2_d_owner.clone(), df2_d_seq);
+                let df2_d_prepared = inkling_dflash2_state.prepare_admitted(
+                    df2_default_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(df2_d_stx)
+                        } else {
+                            ScheduledReply::Sync(df2_d_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: df2_d_owner.clone(),
+                        seq_id: df2_d_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: inkling_dflash2_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    df2_d_prepared.is_some(),
+                    "Inkling2 DFlash2 sampled default (temp={temperature:?}, streaming={streaming}) must be admitted by prepare_admitted"
+                );
+                inkling_dflash2_state.owner_sequences.remove(&df2_d_owner);
+                inkling_dflash2_state.owner_states.remove(&df2_d_owner);
+
+                // (c) Inkling2 DFlash2 + explicit `mtp_adaptive_depth=Some(true)`: exclusive.
+                assert!(
+                    inkling_dflash2_state
+                        .adaptive_requires_exclusive_lane(&df2_adaptive_params, streaming),
+                    "Inkling2 DFlash2 sampled explicit mtp_adaptive_depth=true (temp={temperature:?}, streaming={streaming}) must remain exclusive"
+                );
+                assert!(
+                    inkling_dflash2_state.chat_requires_barrier(&explicit_cmd),
+                    "Inkling2 DFlash2 sampled explicit mtp_adaptive_depth=true (temp={temperature:?}, streaming={streaming}) must require barrier"
+                );
+                let df2_adaptive_admitted = make_admitted(
+                    df2_plan,
+                    explicit_adaptive_cfg.clone(),
+                    df2_adaptive_params.clone(),
+                    inkling_dflash2_state
+                        .inner
+                        .thinking_setup(&explicit_adaptive_cfg),
+                );
+                let (df2_a_tx, _df2_a_rx) = tokio::sync::oneshot::channel();
+                let (df2_a_stx, _df2_a_srx) = crate::model_thread::stream_channel(4);
+                let df2_a_seq = inkling_dflash2_state.next_seq_id;
+                inkling_dflash2_state.next_seq_id =
+                    inkling_dflash2_state.next_seq_id.saturating_add(1);
+                let df2_a_owner = format!("ink-df2-adap-{temperature:?}-{streaming}");
+                inkling_dflash2_state
+                    .owner_sequences
+                    .insert(df2_a_owner.clone(), df2_a_seq);
+                let df2_a_prepared = inkling_dflash2_state.prepare_admitted(
+                    df2_adaptive_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(df2_a_stx)
+                        } else {
+                            ScheduledReply::Sync(df2_a_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: df2_a_owner.clone(),
+                        seq_id: df2_a_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: inkling_dflash2_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    df2_a_prepared.is_none(),
+                    "Inkling2 DFlash2 sampled explicit mtp_adaptive_depth=true (temp={temperature:?}, streaming={streaming}) must be rejected by prepare_admitted"
+                );
+
+                // (d) Qwen3.5 (DFlash2): sampled + adaptive must remain exclusive.
                 assert!(
                     qwen_state.adaptive_requires_exclusive_lane(&qwen_params, streaming),
                     "Qwen3.5 sampled adaptive (temp={temperature:?}, streaming={streaming}) must remain exclusive"

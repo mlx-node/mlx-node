@@ -677,6 +677,77 @@ describe('Locate: a split set', () => {
     }
     expect(lstatSync(join(modelsDir, FLASH_SLUG, 'config.json')).isFile()).toBe(true);
   });
+
+  it('requires a parent-folder vision projector beside the shard folder for linked mode', async () => {
+    const mmproj = 'mmproj-BF16.gguf';
+    const mmprojBytes = Buffer.alloc(128, 0x33);
+    hub.manifests[FLASH_REPO] = [
+      ...SHARDS.map((path, i) => entryOf(path, Buffer.alloc(64 + i, 0x21))),
+      entryOf(mmproj, mmprojBytes),
+    ];
+    const shardFiles = Object.fromEntries(SHARDS.map((path, i) => [path, Buffer.alloc(64 + i, 0x21)]));
+
+    // Shards on another disk without root mmproj-BF16.gguf: refused rather than downloading an unreachable projector.
+    const withoutProjector = userFolder('flash-no-mmproj', shardFiles);
+    expect(await refusal(manager({ sameVolume: otherDisk }), withoutProjector, FLASH_SLUG)).toBe(NOT_BESIDE(mmproj));
+
+    // Shards in a symlinked variant folder whose real parent lacks mmproj-BF16.gguf: refused.
+    const externalShards = userFolder('flash-external-shards', shardFiles);
+    const misaligned = userFolder('flash-misaligned', { [mmproj]: mmprojBytes });
+    symlinkSync(join(externalShards, 'UD-Q4_K_XL'), join(misaligned, 'UD-Q4_K_XL'));
+    expect(await refusal(manager({ sameVolume: otherDisk }), misaligned, FLASH_SLUG)).toBe(NOT_BESIDE(mmproj));
+
+    // With root mmproj-BF16.gguf present beside UD-Q4_K_XL/ (at dirname(beside)): linked mode succeeds.
+    const withProjector = userFolder('flash-with-mmproj', { ...shardFiles, [mmproj]: mmprojBytes });
+    const { plan, events } = await locate(manager({ sameVolume: otherDisk }), withProjector, FLASH_SLUG);
+    expect(plan.mode).toBe('linked');
+    expect(events.at(-1)?.type).toBe('done');
+    for (const path of SHARDS) {
+      expect(readlinkSync(join(modelsDir, FLASH_SLUG, path))).toBe(join(withProjector, path));
+    }
+    expect(readlinkSync(join(modelsDir, FLASH_SLUG, mmproj))).toBe(join(withProjector, mmproj));
+    expect(lstatSync(join(modelsDir, FLASH_SLUG, 'config.json')).isFile()).toBe(true);
+    expect(hub.downloaded).not.toContain(mmproj);
+  });
+
+  it('gathers a vision projector sitting beside the shards in UD-Q4_K_XL/ when locating the repo root', async () => {
+    const mmproj = 'mmproj-BF16.gguf';
+    const mmprojBytes = Buffer.alloc(128, 0x33);
+    hub.manifests[FLASH_REPO] = [
+      ...SHARDS.map((path, i) => entryOf(path, Buffer.alloc(64 + i, 0x21))),
+      entryOf(mmproj, mmprojBytes),
+    ];
+    const shardFiles = Object.fromEntries(SHARDS.map((path, i) => [path, Buffer.alloc(64 + i, 0x21)]));
+
+    // Selecting the repo root when mmproj-BF16.gguf sits beside the shards inside UD-Q4_K_XL/.
+    const besideShards = userFolder('flash-mmproj-beside-shards', {
+      ...shardFiles,
+      [`UD-Q4_K_XL/${mmproj}`]: mmprojBytes,
+    });
+    const { plan, events } = await locate(manager({ sameVolume: otherDisk }), besideShards, FLASH_SLUG);
+    expect(plan.mode).toBe('linked');
+    expect(plan.use.count).toBe(SHARDS.length + 1);
+    expect(events.at(-1)?.type).toBe('done');
+    for (const path of SHARDS) {
+      expect(readlinkSync(join(modelsDir, FLASH_SLUG, path))).toBe(join(besideShards, path));
+    }
+    expect(readlinkSync(join(modelsDir, FLASH_SLUG, mmproj))).toBe(join(besideShards, 'UD-Q4_K_XL', mmproj));
+    expect(lstatSync(join(modelsDir, FLASH_SLUG, 'config.json')).isFile()).toBe(true);
+    expect(hub.downloaded).not.toContain(mmproj);
+
+    // Picking the variant folder directly when mmproj-BF16.gguf sits in its parent folder (dirname(beside)) also works.
+    rmSync(join(modelsDir, FLASH_SLUG), { recursive: true, force: true });
+    const parentProjector = userFolder('flash-pick-variant-dir', { ...shardFiles, [mmproj]: mmprojBytes });
+    const directVariant = await locate(
+      manager({ sameVolume: otherDisk }),
+      join(parentProjector, 'UD-Q4_K_XL'),
+      FLASH_SLUG,
+    );
+    expect(directVariant.plan.mode).toBe('linked');
+    expect(directVariant.events.at(-1)?.type).toBe('done');
+    expect(readlinkSync(join(modelsDir, FLASH_SLUG, mmproj))).toBe(join(parentProjector, mmproj));
+    expect(hub.downloaded).not.toContain(mmproj);
+  });
 });
 
 describe('Locate: job, shared', () => {

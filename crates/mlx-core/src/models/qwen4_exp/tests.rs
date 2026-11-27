@@ -16,6 +16,8 @@ mod draft_view;
 mod hidden_taps;
 #[path = "lanes_tests.rs"]
 mod lanes;
+#[path = "mmproj_tests.rs"]
+mod mmproj;
 #[path = "optimizations_tests.rs"]
 mod optimizations;
 #[path = "prefill_store_tests.rs"]
@@ -2274,6 +2276,10 @@ fn vision_merger_is_assembled_across_bounded_reads() {
     assert_eq!(&*value.shape().unwrap(), &[width as i64, width as i64]);
     assert_eq!(value.dtype().unwrap(), crate::array::DType::BFloat16);
     assert_eq!(store.bytes_read, (elements * 2) as u64);
+    assert_eq!(store.cached_bytes(), 0);
+    assert_eq!(store.protected_bytes(), 0);
+    assert!(!store.lru_holds(key));
+    assert!(!store.protected_holds(key));
     let value = value.reshape(&[-1]).unwrap();
     for (index, want) in [
         (0, 1.0),

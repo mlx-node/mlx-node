@@ -1,6 +1,7 @@
 use super::{config::Config, weights::Store};
 use crate::utils::gguf::{
-    GgufMetaValue, acquire_leased_gguf_assets_sidecar, native_gguf_cache_root,
+    GgufFile, GgufMetaValue, acquire_leased_gguf_assets_sidecar,
+    discover_qwen3vl_mmproj_in_dir_with, is_qwen3vl_mmproj_gguf, native_gguf_cache_root,
     write_embedded_gpt2_tokenizer,
 };
 #[cfg(all(test, unix))]
@@ -9,7 +10,7 @@ use crate::utils::gguf::{
 };
 use napi::{Error, Result};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn integers(m: &HashMap<String, GgufMetaValue>, key: &str) -> Result<Vec<u64>> {
@@ -125,6 +126,15 @@ pub fn config(store: &Store) -> Result<Config> {
         return Err(Error::from_reason("Invalid GGUF attention head dimension"));
     }
     let mut rope = json!({"rope_theta":theta,"partial_rotary_factor":dims as f64/head_dim as f64});
+    // Real Qwen3.8-Flash-Next GGUFs declare `qwen4exp.rope.dimension_sections`
+    // (e.g. `[11, 11, 10, 0]`) for interleaved 3-axis M-RoPE on image tokens.
+    if let Ok(sections) = integers(m, "qwen4exp.rope.dimension_sections")
+        && sections.len() >= 3
+        && sections[..3].iter().any(|&s| s > 0)
+    {
+        rope["mrope_section"] = json!(&sections[..3]);
+        rope["mrope_interleaved"] = json!(true);
+    }
     // Splash `GgufImage`: a set `rope.scaling.type` other than `none` is an
     // already scaled target, which `Config::validate` refuses.
     if let Some(scaling) = m
@@ -161,6 +171,164 @@ pub fn config(store: &Store) -> Result<Config> {
         json!(store.descriptor("token_embd.weight")?.rows()?),
     );
     Config::parse(&json!({"model_type":"qwen4_exp","text_config":Value::Object(text)}))
+}
+
+/// Synthesize `{"vision_config": {...}}` from a validated `mmproj-*.gguf` header.
+fn build_mmproj_vision_json(
+    mmproj_path: &Path,
+    header: &GgufFile,
+    has_patch_1: bool,
+) -> Result<Value> {
+    if let Some(deepstack) = header.metadata.get("clip.vision.is_deepstack_layers")
+        && !deepstack
+            .as_bool_array()
+            .is_some_and(|flags| flags.iter().all(|&flag| !flag))
+    {
+        return Err(Error::from_reason(
+            "Unsupported Qwen4 vision mmproj: DeepStack layers are not supported",
+        ));
+    }
+
+    let get_u64 = |key: &str| header.metadata.get(key).and_then(GgufMetaValue::as_u64);
+    let mut vc = serde_json::Map::new();
+    for (hf_key, gguf_key) in [
+        ("hidden_size", "clip.vision.embedding_length"),
+        ("intermediate_size", "clip.vision.feed_forward_length"),
+        ("num_heads", "clip.vision.attention.head_count"),
+        ("depth", "clip.vision.block_count"),
+        ("patch_size", "clip.vision.patch_size"),
+        ("spatial_merge_size", "clip.vision.spatial_merge_size"),
+        ("out_hidden_size", "clip.vision.projection_dim"),
+    ] {
+        let value = get_u64(gguf_key).ok_or_else(|| {
+            Error::from_reason(format!(
+                "Companion vision projector '{}' is missing '{gguf_key}'",
+                mmproj_path.display()
+            ))
+        })?;
+        vc.insert(hf_key.to_string(), json!(value));
+    }
+    if let Some(image_size) = get_u64("clip.vision.image_size") {
+        vc.insert("image_size".to_string(), json!(image_size));
+    }
+    if let Some(temporal_patch_size) = get_u64("clip.vision.temporal_patch_size") {
+        vc.insert(
+            "temporal_patch_size".to_string(),
+            json!(temporal_patch_size),
+        );
+    } else if has_patch_1 {
+        vc.insert("temporal_patch_size".to_string(), json!(2));
+    }
+    vc.insert("deepstack_visual_indexes".to_string(), json!([]));
+    Ok(json!({ "vision_config": Value::Object(vc) }))
+}
+
+/// Discover and attach a companion `mmproj-*.gguf` Qwen3-VL vision projector
+/// from the model's sibling directory first (logical, then canonical), then
+/// its parent directory (logical, then canonical) when the main GGUF shards
+/// live in a quantization subfolder (e.g. `UD-Q4_K_XL/`), deduplicating by
+/// canonicalized directory path so each physical directory is scanned at most
+/// once.
+///
+/// Optional candidates are validated for payload bounds, vision tensor mapping,
+/// patch shape, and `Vision::metadata` geometry BEFORE ranking dtype tiers; any
+/// truncated or invalid optional candidate is skipped with a warning so valid
+/// lower-tier fallbacks win or text-only loads succeed cleanly (`Ok(Value::Null)`).
+pub(crate) fn attach_mmproj(
+    weights: &mut Store,
+    config: &Config,
+    model_path: &Path,
+) -> Result<Value> {
+    let canonical_model = model_path
+        .canonicalize()
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+    let logical_model = if model_path.is_absolute() {
+        model_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(model_path))
+            .unwrap_or_else(|_| model_path.to_path_buf())
+    };
+    let logical_sibling = logical_model.parent();
+    let canonical_sibling = canonical_model.parent();
+    let logical_parent = logical_sibling.and_then(Path::parent);
+    let canonical_parent = canonical_sibling.and_then(Path::parent);
+
+    // Search sibling directories before parent directories (logical before
+    // canonical within each tier), deduplicating by canonical directory path.
+    let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::with_capacity(4);
+    for candidate_dir in [
+        logical_sibling,
+        canonical_sibling,
+        logical_parent,
+        canonical_parent,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate_dir.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(canon_dir) = candidate_dir.canonicalize() else {
+            continue;
+        };
+        if seen_dirs.insert(canon_dir.clone()) {
+            search_dirs.push(canon_dir);
+        }
+    }
+
+    let expected_dim = config.hidden_size as u64;
+    let mut found: Option<(PathBuf, GgufFile)> = None;
+    for dir in &search_dirs {
+        if std::fs::read_dir(dir).is_err() {
+            continue;
+        }
+        found = discover_qwen3vl_mmproj_in_dir_with(
+            dir,
+            Some(expected_dim),
+            "Qwen4Exp",
+            |path, header| {
+                if !is_qwen3vl_mmproj_gguf(header, Some(expected_dim)) {
+                    return Err(Error::from_reason(format!(
+                        "Companion vision projector '{}' failed Qwen4Exp mmproj validation",
+                        path.display()
+                    )));
+                }
+                let prepared = weights.prepare_gguf_vision(path, header)?;
+                let has_patch_1 = prepared
+                    .iter()
+                    .any(|(k, _)| k == "visual.patch_embed.proj.weight.1");
+                let raw = build_mmproj_vision_json(path, header, has_patch_1)?;
+                let visual_refs: Vec<(&str, &super::weights::Tensor)> =
+                    prepared.iter().map(|(k, t)| (k.as_str(), t)).collect();
+                super::media::Vision::validate_metadata_entries(&raw, &visual_refs, config)?;
+                Ok(())
+            },
+        )?;
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((mmproj_path, header)) = found else {
+        return Ok(Value::Null);
+    };
+
+    let prepared = weights.prepare_gguf_vision(&mmproj_path, &header)?;
+    let has_patch_1 = prepared
+        .iter()
+        .any(|(k, _)| k == "visual.patch_embed.proj.weight.1");
+    let raw = build_mmproj_vision_json(&mmproj_path, &header, has_patch_1)?;
+    let visual_refs: Vec<(&str, &super::weights::Tensor)> =
+        prepared.iter().map(|(k, t)| (k.as_str(), t)).collect();
+    super::media::Vision::validate_metadata_entries(&raw, &visual_refs, config)?;
+    weights.insert_gguf_vision(prepared)?;
+
+    tracing::info!(
+        "Qwen4Exp: attached companion vision mmproj '{}'",
+        mmproj_path.display()
+    );
+    Ok(raw)
 }
 
 /// Tokenizer-only assets in the application cache; the checkpoint stays read-only.

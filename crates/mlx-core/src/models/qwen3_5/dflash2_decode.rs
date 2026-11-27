@@ -14602,6 +14602,199 @@ pub(crate) mod paged_dflash2_tests {
     }
 
     #[test]
+    fn scheduled_dflash2_append_batch_flush_failure_restores_wrapped_rollbacks_and_recovers()
+    -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_append_batch_flush_failure_restores_wrapped_rollbacks_and_recovers",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
+        };
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9919;
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let setup_three = || -> Result<(Qwen35Inner, Vec<(u32, u32, u32)>)> {
+            let mut inner = lanes_inner(seed, false, 3);
+            let mut lanes = Vec::with_capacity(3);
+            for seq in 1..=3u32 {
+                let p = wave_prompt(seq, 40);
+                let base = scheduled_prime(&mut inner, seq, &p)?;
+                let resumed = base.effective_cached_prefix_len();
+                assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                    &mut inner,
+                    seq,
+                    resumed as u32
+                )?);
+                let logits = scheduled_last_slice(&mut inner, seq, &p, &base, resumed)?;
+                let anchor = argmax_rows(&logits)?[0];
+                lanes.push((seq, anchor, p.len() as u32));
+            }
+            Ok((inner, lanes))
+        };
+
+        let (mut faulted, lanes) = setup_three()?;
+        let (mut clean, _) = setup_three()?;
+        let mut verify_rows = Vec::with_capacity(3);
+        for &(seq, anchor, pos) in &lanes {
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut faulted,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut clean,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut clean,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            let mut tokens = Vec::with_capacity(DFLASH2_VERIFY_ROWS);
+            tokens.push(anchor);
+            tokens.extend(prop.draft_ids.iter().map(|&id| id as u32));
+            verify_rows.push(ScheduledVerifyRow {
+                seq_id: seq,
+                first_position: pos,
+                tokens,
+                speculative: true,
+            });
+        }
+
+        let f_logits = HybridSchedulerBackend::run_scheduled_verify(&mut faulted, &verify_rows)?;
+        f_logits.eval();
+        let c_logits = HybridSchedulerBackend::run_scheduled_verify(&mut clean, &verify_rows)?;
+        c_logits.eval();
+
+        let commits = [
+            ScheduledVerifyCommit { seq_id: 1, keep: 3 },
+            ScheduledVerifyCommit { seq_id: 2, keep: 4 },
+            ScheduledVerifyCommit { seq_id: 3, keep: 2 },
+        ];
+        // Confirm all three lanes are genuinely wrapped and will overwrite live
+        // ring slots during the batched append.
+        for commit in &commits {
+            let ring = &faulted.dflash2_states.seq_lanes[&commit.seq_id].ring;
+            assert_eq!(ring.logical_len(), 40);
+            let probe = ring.snapshot_for_append_lazy(commit.keep)?;
+            let mut saved = Vec::new();
+            probe.collect_saved_arrays(&mut saved);
+            assert!(
+                !saved.is_empty(),
+                "lane {} must be wrapped with overwritten live slots",
+                commit.seq_id
+            );
+        }
+
+        // Clean twin commits through the batched append + flush barrier without rollback.
+        let _ = crate::array::take_waited_evals();
+        for res in HybridSchedulerBackend::commit_scheduled_verify(&mut clean, &commits)? {
+            res?;
+        }
+        let clean_waited = crate::array::take_waited_evals();
+        assert_eq!(
+            clean_waited
+                .iter()
+                .filter(|ctx| ctx.as_str() == "dflash2::snapshot_for_append_batch")
+                .count(),
+            1,
+            "clean batched commit must materialize wrapped rollbacks in one batch barrier: {clean_waited:?}"
+        );
+        assert!(
+            !clean_waited
+                .iter()
+                .any(|ctx| ctx.as_str() == "dflash2::restore_append_rollback"),
+            "clean batched commit must not roll back: {clean_waited:?}"
+        );
+
+        // Inject a failure at `"scheduled_dflash2_append_batch"` (after `append_batched`
+        // mutates wrapped ring buffers and before `rollbacks` are dropped): every lane
+        // must restore its wrapped rollback snapshot and recover cleanly via solo append.
+        let _ = crate::array::take_waited_evals();
+        let faulted_results = {
+            let _armed = crate::array::fail_native_call_at(
+                "scheduled_dflash2_append_batch",
+                "injected_scheduled_dflash2_append_batch_failure",
+            );
+            HybridSchedulerBackend::commit_scheduled_verify(&mut faulted, &commits)?
+        };
+        let faulted_waited = crate::array::take_waited_evals();
+        assert_eq!(
+            faulted_waited
+                .iter()
+                .filter(|ctx| ctx.as_str() == "dflash2::snapshot_for_append_batch")
+                .count(),
+            1,
+            "faulted batched commit must materialize wrapped rollbacks once: {faulted_waited:?}"
+        );
+        assert_eq!(
+            faulted_waited
+                .iter()
+                .filter(|ctx| ctx.as_str() == "dflash2::restore_append_rollback")
+                .count(),
+            3,
+            "failing scheduled_dflash2_append_batch must restore all 3 wrapped rollbacks while still live: {faulted_waited:?}"
+        );
+
+        assert_eq!(faulted_results.len(), 3);
+        for (idx, res) in faulted_results.into_iter().enumerate() {
+            assert!(
+                res.is_ok(),
+                "lane {} must recover via rollback + solo append, got {:?}",
+                idx + 1,
+                res
+            );
+        }
+
+        for ((seq, expected_pos), &(_, anchor, _)) in [(1u32, 43i32), (2u32, 44i32), (3u32, 42i32)]
+            .into_iter()
+            .zip(&lanes)
+        {
+            assert_eq!(
+                faulted.dflash2_states.seq_lanes[&seq].next_position, expected_pos,
+                "recovered lane {seq} next_position"
+            );
+            let got_ring = ring_state(&faulted.dflash2_states.seq_lanes[&seq].ring)?;
+            let want_ring = ring_state(&clean.dflash2_states.seq_lanes[&seq].ring)?;
+            assert_ring_close(
+                &got_ring,
+                &want_ring,
+                &format!("append-batch-flush-failure recovered lane {seq}"),
+            );
+            let mut rng = rand::rng();
+            let mut next_prop = HybridSchedulerBackend::propose_scheduled(
+                &mut faulted,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            next_prop.materialize_draft_ids()?;
+            assert_eq!(
+                next_prop.draft_ids.len(),
+                DFLASH2_DRAFT_PROPOSALS,
+                "recovered lane {seq} must propose cleanly on the next cycle"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn prefill_slice_already_synchronized_is_truthful_across_slice_kinds() -> Result<()> {
         if crate::test_support::paged_prefill_unsupported(
             "prefill_slice_already_synchronized_is_truthful_across_slice_kinds",

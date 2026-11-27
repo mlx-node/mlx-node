@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vite-plus/test';
 
 import {
+  ggufProjectorChecksParent,
   ggufSplitPartNames,
   isBonsaiPq2GgufName,
   isGgufCompanionName,
@@ -184,9 +185,31 @@ describe('pickGgufProjector', () => {
     ).toEqual({ name: undefined, tied: ['mmproj-a-bf16.gguf', 'mmproj-b-BF16.gguf'] });
   });
 
+  it('takes BF16, then F16, then F32 beside a Qwen3.8-Flash-Next (qwen4exp) weight and fails closed on ties', () => {
+    expect(pick('qwen4exp', ['mmproj-F32.gguf', 'mmproj-F16.gguf', 'mmproj-BF16.gguf'])).toBe('mmproj-BF16.gguf');
+    expect(pick('qwen4exp', ['mmproj-F32.gguf', 'mmproj-F16.gguf'])).toBe('mmproj-F16.gguf');
+    expect(pick('qwen4exp', ['mmproj-F32.gguf'])).toBe('mmproj-F32.gguf');
+    expect(pickGgufProjector('qwen4exp', 'M-UD-Q4_K_XL.gguf', ['mmproj-model-Q8_0.gguf'])).toEqual({
+      name: undefined,
+      tied: [],
+    });
+    expect(
+      pickGgufProjector('qwen4exp', 'M.gguf', ['mmproj-b-BF16.gguf', 'mmproj-a-bf16.gguf', 'mmproj-F16.gguf']),
+    ).toEqual({ name: undefined, tied: ['mmproj-a-bf16.gguf', 'mmproj-b-BF16.gguf'] });
+  });
+
   it('answers nothing for an architecture whose loader takes no projector', () => {
-    for (const architecture of ['qwen35moe', 'clef', 'qwen4exp', 'hy_v4_flash', 'deepseek41', 'muse-glimmer']) {
+    for (const architecture of ['qwen35moe', 'clef', 'hy_v4_flash', 'deepseek41', 'muse-glimmer']) {
       expect(pickGgufProjector(architecture, 'M.gguf', ['mmproj-BF16.gguf']), architecture).toBeUndefined();
+    }
+  });
+});
+
+describe('ggufProjectorChecksParent', () => {
+  it('is true only for architectures whose loader also scans the parent folder', () => {
+    expect(ggufProjectorChecksParent('qwen4exp')).toBe(true);
+    for (const architecture of ['qwen35', 'qwen35moe', 'gemma4', 'inkling2', 'inkling2_loop', 'hy_v4_flash']) {
+      expect(ggufProjectorChecksParent(architecture), architecture).toBe(false);
     }
   });
 });

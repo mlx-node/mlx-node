@@ -119,7 +119,7 @@ describe('runFirstRunWizard', () => {
     expect(question.choices.map((c) => c.name)).toEqual([
       'Qwen3.8-27B (~18.6 GB) — Best tool use — recommended default',
       'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context',
-      'Qwen3.8-Flash-Next (~111.3 GB) — 125B MoE, 512 experts streamed from SSD',
+      'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
       'Hy4-flash (~168.3 GB) — 512-expert MoE streamed from SSD, 256K context',
     ]);
 

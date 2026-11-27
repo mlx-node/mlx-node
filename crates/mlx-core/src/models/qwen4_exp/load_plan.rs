@@ -575,7 +575,7 @@ pub(super) fn attach_auxiliary(
         return super::auxiliary::attach(weights, config, Path::new(aux));
     }
     if weights.gguf {
-        return Ok(serde_json::Value::Null);
+        return super::gguf::attach_mmproj(weights, config, path);
     }
     Ok(serde_json::from_slice(&std::fs::read(
         path.join("config.json"),

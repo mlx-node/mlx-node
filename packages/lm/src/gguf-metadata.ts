@@ -203,11 +203,52 @@ export async function readGgufHeader(read: GgufByteSource, size: number, chunk =
 const MAX_CHAT_TEMPLATE_BYTES = 1024 * 1024;
 /** Maximum length of `tokenizer.ggml.model` decoded during lightweight discovery (`"gpt2"` is 4 bytes). */
 const MAX_TOKENIZER_MODEL_BYTES = 64;
-/** Maximum length of `clip.vision.projector_type` decoded during lightweight discovery (`"inkling2v"` is 9 bytes). */
+/** Maximum length of `clip.vision.projector_type` / `clip.projector_type` decoded during lightweight discovery. */
 const MAX_PROJECTOR_TYPE_BYTES = 64;
+const GGUF_TYPE_UINT32 = 4;
 const GGUF_TYPE_INT32 = 5;
+const GGUF_TYPE_BOOL = 7;
 const GGUF_TYPE_STRING = 8;
 const GGUF_TYPE_ARRAY = 9;
+const GGUF_TYPE_UINT64 = 10;
+const GGUF_TYPE_INT64 = 11;
+const EMBEDDING_LENGTH_SUFFIX = '.embedding_length';
+
+async function readUnsignedIntValue(reader: HeaderCursor, type: number): Promise<number | undefined> {
+  if (type === GGUF_TYPE_UINT32) return (await reader.bytes(4)).readUInt32LE();
+  if (type === GGUF_TYPE_INT32) {
+    const value = (await reader.bytes(4)).readInt32LE();
+    return value >= 0 ? value : undefined;
+  }
+  if (type === GGUF_TYPE_UINT64) {
+    const value = (await reader.bytes(8)).readBigUInt64LE();
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : undefined;
+  }
+  if (type === GGUF_TYPE_INT64) {
+    const value = (await reader.bytes(8)).readBigInt64LE();
+    return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : undefined;
+  }
+  await reader.skipValue(type);
+  return undefined;
+}
+
+function readUnsignedIntValueSync(reader: SyncWindowReader, type: number): number | undefined {
+  if (type === GGUF_TYPE_UINT32) return reader.bytes(4).readUInt32LE();
+  if (type === GGUF_TYPE_INT32) {
+    const value = reader.bytes(4).readInt32LE();
+    return value >= 0 ? value : undefined;
+  }
+  if (type === GGUF_TYPE_UINT64) {
+    const value = reader.bytes(8).readBigUInt64LE();
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : undefined;
+  }
+  if (type === GGUF_TYPE_INT64) {
+    const value = reader.bytes(8).readBigInt64LE();
+    return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : undefined;
+  }
+  reader.skipValue(type);
+  return undefined;
+}
 
 export interface GgufDiscoveryMetadata {
   architecture: string;
@@ -218,8 +259,16 @@ export interface GgufDiscoveryMetadata {
    * reconstructs when no sidecar `tokenizer.json` is present.
    */
   hasEmbeddedGpt2Tokenizer?: boolean;
-  /** `clip.vision.projector_type` of a vision projector GGUF. */
+  /** `clip.vision.projector_type` of a vision projector GGUF (e.g. `"inkling2v"`). */
   projectorType?: string;
+  /** `clip.projector_type` of a vision projector GGUF (e.g. `"qwen3vl_merger"`). */
+  clipProjectorType?: string;
+  /** `clip.has_vision_encoder` of a vision projector GGUF. */
+  hasVisionEncoder?: boolean;
+  /** `clip.vision.projection_dim` of a vision projector GGUF. */
+  projectionDim?: number;
+  /** `${architecture}.embedding_length` of the backbone GGUF. */
+  embeddingLength?: number;
 }
 
 export async function readGgufDiscoveryMetadata(path: string): Promise<GgufDiscoveryMetadata> {
@@ -255,6 +304,10 @@ export async function readGgufSourceDiscoveryMetadata(
   let chatTemplate: string | undefined;
   let tokenizerModel: string | undefined;
   let projectorType: string | undefined;
+  let clipProjectorType: string | undefined;
+  let hasVisionEncoder: boolean | undefined;
+  let projectionDim: number | undefined;
+  const embeddingLengths = new Map<string, number>();
   let tokensCount: number | undefined;
   let tokenTypeCount: number | undefined;
   let hasMerges = false;
@@ -288,6 +341,20 @@ export async function readGgufSourceDiscoveryMetadata(
       } else {
         reader.skip(length);
       }
+    } else if (key === 'clip.projector_type' && type === GGUF_TYPE_STRING) {
+      const length = await reader.length();
+      if (length <= MAX_PROJECTOR_TYPE_BYTES) {
+        clipProjectorType = new TextDecoder('utf-8').decode(await reader.bytes(length));
+      } else {
+        reader.skip(length);
+      }
+    } else if (key === 'clip.has_vision_encoder' && type === GGUF_TYPE_BOOL) {
+      hasVisionEncoder = (await reader.bytes(1))[0] !== 0;
+    } else if (key === 'clip.vision.projection_dim') {
+      projectionDim = await readUnsignedIntValue(reader, type);
+    } else if (key.endsWith(EMBEDDING_LENGTH_SUFFIX)) {
+      const value = await readUnsignedIntValue(reader, type);
+      if (value !== undefined) embeddingLengths.set(key.slice(0, -EMBEDDING_LENGTH_SUFFIX.length), value);
     } else if (key === 'tokenizer.ggml.tokens' && type === GGUF_TYPE_ARRAY) {
       const element = await reader.u32();
       const length = await reader.length();
@@ -308,6 +375,7 @@ export async function readGgufSourceDiscoveryMetadata(
     }
   }
   if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
+  const embeddingLength = embeddingLengths.get(architecture);
   const hasEmbeddedGpt2Tokenizer =
     tokenizerModel === 'gpt2' &&
     tokensCount !== undefined &&
@@ -319,6 +387,10 @@ export async function readGgufSourceDiscoveryMetadata(
     ...(chatTemplate !== undefined ? { chatTemplate } : {}),
     ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
     ...(projectorType !== undefined ? { projectorType } : {}),
+    ...(clipProjectorType !== undefined ? { clipProjectorType } : {}),
+    ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
+    ...(projectionDim !== undefined ? { projectionDim } : {}),
+    ...(embeddingLength !== undefined ? { embeddingLength } : {}),
   };
 }
 
@@ -425,6 +497,11 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
     let architecture: string | undefined;
     let chatTemplate: string | undefined;
     let tokenizerModel: string | undefined;
+    let projectorType: string | undefined;
+    let clipProjectorType: string | undefined;
+    let hasVisionEncoder: boolean | undefined;
+    let projectionDim: number | undefined;
+    const embeddingLengths = new Map<string, number>();
     let tokensCount: number | undefined;
     let tokenTypeCount: number | undefined;
     let hasMerges = false;
@@ -451,6 +528,27 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
         } else {
           reader.skip(length);
         }
+      } else if (key === 'clip.vision.projector_type' && type === GGUF_TYPE_STRING) {
+        const length = reader.length();
+        if (length <= MAX_PROJECTOR_TYPE_BYTES) {
+          projectorType = new TextDecoder('utf-8').decode(reader.bytes(length));
+        } else {
+          reader.skip(length);
+        }
+      } else if (key === 'clip.projector_type' && type === GGUF_TYPE_STRING) {
+        const length = reader.length();
+        if (length <= MAX_PROJECTOR_TYPE_BYTES) {
+          clipProjectorType = new TextDecoder('utf-8').decode(reader.bytes(length));
+        } else {
+          reader.skip(length);
+        }
+      } else if (key === 'clip.has_vision_encoder' && type === GGUF_TYPE_BOOL) {
+        hasVisionEncoder = reader.bytes(1)[0] !== 0;
+      } else if (key === 'clip.vision.projection_dim') {
+        projectionDim = readUnsignedIntValueSync(reader, type);
+      } else if (key.endsWith(EMBEDDING_LENGTH_SUFFIX)) {
+        const value = readUnsignedIntValueSync(reader, type);
+        if (value !== undefined) embeddingLengths.set(key.slice(0, -EMBEDDING_LENGTH_SUFFIX.length), value);
       } else if (key === 'tokenizer.ggml.tokens' && type === GGUF_TYPE_ARRAY) {
         const element = reader.u32();
         const length = reader.length();
@@ -471,6 +569,7 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
       }
     }
     if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
+    const embeddingLength = embeddingLengths.get(architecture);
     const hasEmbeddedGpt2Tokenizer =
       tokenizerModel === 'gpt2' &&
       tokensCount !== undefined &&
@@ -481,6 +580,11 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
       architecture,
       ...(chatTemplate !== undefined ? { chatTemplate } : {}),
       ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
+      ...(projectorType !== undefined ? { projectorType } : {}),
+      ...(clipProjectorType !== undefined ? { clipProjectorType } : {}),
+      ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
+      ...(projectionDim !== undefined ? { projectionDim } : {}),
+      ...(embeddingLength !== undefined ? { embeddingLength } : {}),
     };
   } finally {
     closeSync(fd);
