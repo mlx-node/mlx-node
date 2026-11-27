@@ -90,20 +90,67 @@ pub(super) fn memo_ring_mask(
     {
         return Ok(mask.clone());
     }
-    let key_len = slots + rows;
-    let mut visible = Vec::with_capacity((rows * key_len) as usize);
-    for r in 0..rows {
-        let query = query_base + r;
-        for slot in 0..slots {
-            let row = end - 1 - (end - 1 - slot).rem_euclid(slots);
-            visible.push(u8::from(row >= start && row < end && query - row < window));
-        }
-        for j in 0..rows {
-            visible.push(u8::from(query - (end + j) < window));
-        }
+    let slots_i32 = i32::try_from(slots)
+        .map_err(|_| Error::from_reason("DFlash2 ring mask: slots exceeds i32"))?;
+    let rows_i32 = i32::try_from(rows)
+        .map_err(|_| Error::from_reason("DFlash2 ring mask: rows exceeds i32"))?;
+    if slots <= 0 || rows <= 0 {
+        return Err(Error::from_reason(
+            "DFlash2 ring mask requires positive slots and rows",
+        ));
     }
-    let mask = MxArray::from_uint8(&visible, &[1, 1, rows, key_len])?
-        .not_equal(&MxArray::from_uint8(&[0], &[1])?)?;
+    // Vectorized GPU validity mask (zero host Vec allocation / zero 16 KB CPU->GPU upload):
+    // For each physical ring slot s in 0..slots, its logical age behind `end - 1` is
+    // `d(s) = (end - 1 - s).rem_euclid(slots) = where(head >= s, head - s, head - s + slots)`
+    // where `head = (end - 1).rem_euclid(slots)`. Then `row = end - 1 - d`, so:
+    //   row < end                 <=> d >= 0 (always true)
+    //   row >= start              <=> d < end - start = live
+    //   (query_base + r) - row < window <=> d + r < window - gap - 1
+    // and for each tail block column j in 0..rows:
+    //   (query_base + r) - (end + j) < window <=> r - j < window - gap.
+    let head = (end - 1).rem_euclid(slots) as i32;
+    let live_limit = (end - start).clamp(0, slots) as i32;
+    let gap = query_base - end;
+    let ring_win_limit = (window - gap - 1).clamp(0, slots + rows) as i32;
+    let tail_win_limit = (window - gap).clamp(-rows, rows) as i32;
+
+    let slot_idx = MxArray::arange(
+        0.0,
+        slots as f64,
+        Some(1.0),
+        Some(crate::array::DType::Int32),
+    )?;
+    let head_arr = MxArray::scalar_int(head)?;
+    let diff = head_arr.sub(&slot_idx)?;
+    let d_row = diff
+        .greater_equal(&MxArray::scalar_int(0)?)?
+        .where_(&diff, &diff.add(&MxArray::scalar_int(slots_i32)?)?)?
+        .reshape(&[1, slots])?;
+    let r_col = MxArray::arange(
+        0.0,
+        rows as f64,
+        Some(1.0),
+        Some(crate::array::DType::Int32),
+    )?
+    .reshape(&[rows, 1])?;
+    let ring_live = d_row.less(&MxArray::scalar_int(live_limit)?)?;
+    let ring_win = d_row
+        .add(&r_col)?
+        .less(&MxArray::scalar_int(ring_win_limit)?)?;
+    let ring_mask = ring_live.logical_and(&ring_win)?;
+    let j_row = MxArray::arange(
+        0.0,
+        rows as f64,
+        Some(1.0),
+        Some(crate::array::DType::Int32),
+    )?
+    .reshape(&[1, rows])?;
+    let tail_mask = r_col
+        .sub(&j_row)?
+        .less(&MxArray::scalar_int(tail_win_limit)?)?;
+    let _ = rows_i32;
+    let mask =
+        MxArray::concatenate(&ring_mask, &tail_mask, 1)?.reshape(&[1, 1, rows, slots + rows])?;
     *memo = Some((key, Some(mask.clone())));
     Ok(Some(mask))
 }
@@ -221,6 +268,7 @@ impl DFlash2Attention {
     /// The block's roped queries `[B, HQ, T, D]` and its K/V rows
     /// `[B, HK, T, D]` at positions `query_base + t`. The merged `q|k|v`
     /// matmul serves up to `max_rows` rows (see `DFlash2Model::merged_rows`).
+    #[cfg(test)]
     pub(super) fn project_block(
         &self,
         x: &MxArray,
@@ -601,11 +649,30 @@ impl DFlash2Layer {
 
     /// Returns either complete hidden state or a pending residual and delta
     /// for the next norm, according to the selected convolution arithmetic.
+    #[allow(dead_code)]
     pub(super) fn forward(
         &self,
         input: DraftResidual<'_>,
         window: &mut DraftKvWindow,
         query_base: i32,
+        mask: Option<&MxArray>,
+        merged_rows: i64,
+    ) -> Result<DraftLayerOutput> {
+        let batch = match input {
+            DraftResidual::Hidden(hidden) => hidden.shape_at(0)?,
+            DraftResidual::Pending(hidden, _) => hidden.shape_at(0)?,
+        };
+        let offsets = MxArray::from_int32(&vec![query_base; batch as usize], &[batch])?;
+        self.forward_with_offsets(input, window, &offsets, mask, merged_rows)
+    }
+
+    /// Single-lane (or same-window) layer forward consuming pre-built RoPE
+    /// `offsets` (`[B]` Int32), hoisted once across all draft layers per wave.
+    pub(super) fn forward_with_offsets(
+        &self,
+        input: DraftResidual<'_>,
+        window: &mut DraftKvWindow,
+        offsets: &MxArray,
         mask: Option<&MxArray>,
         merged_rows: i64,
     ) -> Result<DraftLayerOutput> {
@@ -618,7 +685,7 @@ impl DFlash2Layer {
         let (prepared, dynamic) = self.attention_conv.prepare(&normed)?;
         let (queries, block_keys, block_values) =
             self.attention
-                .project_block(&prepared, query_base, merged_rows)?;
+                .project_block_offsets(&prepared, offsets, merged_rows)?;
         let (keys, values) = window.with_block(&block_keys, &block_values)?;
         let attention = self
             .attention
@@ -693,5 +760,101 @@ impl DFlash2Layer {
             &dynamic,
             &hidden,
         )
+    }
+}
+
+#[cfg(test)]
+mod ring_mask_tests {
+    use super::*;
+
+    fn cpu_ring_mask_reference(
+        query_base: i64,
+        rows: i64,
+        start: i64,
+        end: i64,
+        slots: i64,
+        window: i64,
+    ) -> Vec<u8> {
+        let key_len = slots + rows;
+        let mut visible = Vec::with_capacity((rows * key_len) as usize);
+        for r in 0..rows {
+            let query = query_base + r;
+            for slot in 0..slots {
+                let row = end - 1 - (end - 1 - slot).rem_euclid(slots);
+                visible.push(u8::from(row >= start && row < end && query - row < window));
+            }
+            for j in 0..rows {
+                visible.push(u8::from(query - (end + j) < window));
+            }
+        }
+        visible
+    }
+
+    #[test]
+    fn gpu_ring_mask_matches_cpu_reference_across_wraparound_edge_cases() {
+        let cases: &[(i64, i64, i64, i64, i64, i64)] = &[
+            // (slots, window, rows, start, end, query_base)
+            // Small ring edge cases: empty, partial, exact boundary, wrapped, multi-wrap.
+            (8, 8, 4, 0, 0, 0),
+            (8, 8, 4, 0, 5, 5),
+            (8, 8, 4, 1, 8, 8),
+            (8, 8, 4, 2, 9, 9),
+            (8, 8, 4, 9, 16, 16),
+            (8, 8, 4, 14, 21, 21),
+            (8, 8, 4, 14, 21, 23), // positive gap
+            (8, 8, 4, 14, 21, 19), // negative gap
+            (8, 8, 4, 14, 21, 35), // huge gap -> all false
+            (16, 12, 8, 5, 17, 17),
+            (16, 16, 1, 10, 25, 25),
+            // Production 2048-slot ring across end in [0, 16, 2040, 2048, 2056, 4096]
+            // and multiple wrap points (including reserve=8 block width).
+            (2048, 2048, 8, 0, 0, 0),
+            (2048, 2048, 8, 0, 16, 16),
+            (2048, 2048, 8, 0, 2040, 2040),
+            (2048, 2048, 8, 1, 2048, 2048),
+            (2048, 2048, 8, 9, 2056, 2056),
+            (2048, 2048, 8, 500, 2547, 2547),
+            (2048, 2048, 8, 2049, 4096, 4096),
+            (2048, 2048, 8, 2050, 4097, 4097),
+            (2048, 2048, 8, 2050, 4097, 4100),
+            (2048, 2048, 8, 2050, 4097, 6200),
+        ];
+
+        for &(slots, window, rows, start, end, query_base) in cases {
+            let mut memo: SlidingMaskMemo = None;
+            let mask = memo_ring_mask(&mut memo, query_base, rows, start, end, slots, window)
+                .expect("memo_ring_mask")
+                .expect("Some(mask)");
+            assert_eq!(
+                mask.shape().unwrap().as_ref(),
+                &[1, 1, rows, slots + rows],
+                "shape mismatch for slots={slots} end={end} query_base={query_base}"
+            );
+            let bool_ref = MxArray::from_uint8(&[1], &[1])
+                .unwrap()
+                .not_equal(&MxArray::from_uint8(&[0], &[1]).unwrap())
+                .unwrap();
+            assert_eq!(
+                unsafe { sys::mlx_array_dtype(mask.as_raw_ptr()) },
+                unsafe { sys::mlx_array_dtype(bool_ref.as_raw_ptr()) },
+                "GPU ring mask must have exact MLX bool dtype"
+            );
+            let got: Vec<u8> = mask
+                .astype(crate::array::DType::Uint8)
+                .unwrap()
+                .to_uint8()
+                .unwrap();
+            let expected = cpu_ring_mask_reference(query_base, rows, start, end, slots, window);
+            assert_eq!(
+                got, expected,
+                "GPU ring mask diverged from CPU reference at slots={slots}, window={window}, rows={rows}, start={start}, end={end}, query_base={query_base}"
+            );
+
+            // Second call with same ring key must hit memo and return exact cached handle.
+            let hit = memo_ring_mask(&mut memo, query_base, rows, start, end, slots, window)
+                .expect("memo hit")
+                .expect("Some(hit)");
+            assert_eq!(hit.as_raw_ptr(), mask.as_raw_ptr());
+        }
     }
 }

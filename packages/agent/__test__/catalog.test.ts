@@ -384,6 +384,7 @@ describe('install folders', () => {
       ['CLEF (27B)', 'Q4_K_M', 'clef-gguf-q4_k_m'],
       ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
+      ['Hy4-flash', 'Hy4-flash DFly2-B6', 'hy4-flash-dfly2-b6'],
     ]);
     const names = folders.map((row) => row[2]);
     expect(new Set(names).size).toBe(names.length);
@@ -702,6 +703,7 @@ describe('download targets', () => {
       ['draft', 'inkling-2-mini-dflash2', 'incoai/Inkling-2-Mini-DFlash2'],
       ['build', 'qwen3.8-flash-next-gguf', 'unsloth/Qwen3.8-Flash-Next-GGUF'],
       ['build', 'hy4-flash-gguf', 'AngelSlim/Hy4-flash-GGUF'],
+      ['draft', 'hy4-flash-dfly2-b6', 'AngelSlim/Hy4-flash-DFly2-B6'],
       ['build', 'clairic-flash-gguf', 'Brooooooklyn/Clairic-Flash-GGUF'],
       ['build', 'clairic-gguf', 'Brooooooklyn/Clairic-GGUF'],
       ['build', 'clef-flash-gguf', 'ggml-org/Clef-Flash-GGUF'],
@@ -751,16 +753,21 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     expect(catalogTargetForSlug('hy4-flash-gguf', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', 'darwin')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-DFly2-B6');
+    expect(catalogUpdateRepos('darwin')).toContain('AngelSlim/Hy4-flash-DFly2-B6');
     for (const platform of ['win32', 'linux'] as const) {
       const slugs = catalogTargets(platform).map((t) => t.slug);
       expect(slugs, platform).not.toContain('hy4-flash-gguf');
+      expect(slugs, platform).not.toContain('hy4-flash-dfly2-b6');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit-fast');
       expect(catalogTargetForSlug('hy4-flash-gguf', platform)).toBeUndefined();
+      expect(catalogTargetForSlug('hy4-flash-dfly2-b6', platform)).toBeUndefined();
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       const updates = catalogUpdateRepos(platform);
       expect(updates).toContain('AngelSlim/Hy4-flash-GGUF');
+      expect(updates).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
       expect(updates).toContain('tencent/Hy4-flash');
       expect(updates).toContain('unsloth/Qwen3.8-27B-GGUF');
       expect(updates).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
@@ -785,7 +792,7 @@ describe('MODEL_CATALOG', () => {
     expect(MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash')!.minMemoryGb).toBeGreaterThanOrEqual(39);
   });
 
-  it('Qwen3.8-27B and Inkling-2-Mini carry auto-installed DFlash2 companions', () => {
+  it('Qwen3.8-27B, Inkling-2-Mini, and Hy4-flash carry auto-installed speculative companions', () => {
     const qwen = MODEL_CATALOG.find((entry) => entry.label === 'Qwen3.8-27B');
     expect(qwen?.draft).toEqual({
       label: 'DFlash2',
@@ -800,8 +807,16 @@ describe('MODEL_CATALOG', () => {
       sizeGb: 1.0,
       autoInstall: true,
     });
+    const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash');
+    expect(hy4?.draft).toEqual({
+      label: 'Hy4-flash DFly2-B6',
+      hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
+      sizeGb: 6.24,
+      autoInstall: true,
+      platforms: ['darwin'],
+    });
     for (const entry of MODEL_CATALOG) {
-      if (entry.label === 'Qwen3.8-27B' || entry.label === 'Inkling-2-Mini') continue;
+      if (entry.label === 'Qwen3.8-27B' || entry.label === 'Inkling-2-Mini' || entry.label === 'Hy4-flash') continue;
       expect(entry.draft, entry.label).toBeUndefined();
     }
   });

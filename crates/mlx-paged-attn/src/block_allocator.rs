@@ -67,8 +67,14 @@
 //!   xxhash with a fixed seed (vLLM's default).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Global epoch bumped whenever any [`PhysicalBlock`]'s `ref_count` crosses the
+/// cache-only boundary (`ref_count == 1`), i.e. transitions `0 <-> 1` or
+/// `1 <-> 2`. Catches external `Arc<PhysicalBlock>` pins such as `cold_cache.rs`
+/// without false invalidations on `2 <-> 3`+ transitions or struct bloat.
+static BLOCK_REF_ONE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 use crate::prefix_registry::{PrefixKeys, hash_block};
 use crate::recency::CacheRecency;
@@ -100,12 +106,22 @@ impl PhysicalBlock {
 
     /// Increment the reference count
     pub fn incref(&self) {
-        self.ref_count.fetch_add(1, Ordering::SeqCst);
+        if self.ref_count.load(Ordering::SeqCst) <= 1 {
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
+        let prev = self.ref_count.fetch_add(1, Ordering::SeqCst);
+        if prev <= 1 {
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Decrement the reference count, returns true if it reached zero
     pub fn decref(&self) -> bool {
-        self.ref_count.fetch_sub(1, Ordering::SeqCst) == 1
+        let prev = self.ref_count.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 || prev == 2 {
+            BLOCK_REF_ONE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
+        prev == 1
     }
 
     /// Get the current reference count
@@ -174,6 +190,29 @@ pub struct BlockAllocator {
 
     /// Hashes a state needs: their chains are never taken.
     state_marks: HashSet<u64>,
+
+    /// Monotonic epoch bumped whenever `prefix_cache` or `prefix_cache_identities`
+    /// mutates.
+    prefix_cache_epoch: u64,
+
+    /// Monotonic epoch bumped whenever `state_marks` mutates.
+    state_marks_epoch: u64,
+
+    /// Cached `(reusable, evictable)` block counts keyed by
+    /// `(prefix_cache_epoch, state_marks_epoch, BLOCK_REF_ONE_EPOCH)`.
+    telemetry_cache: Mutex<Option<TelemetryCache>>,
+
+    #[cfg(test)]
+    telemetry_recomputes: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TelemetryCache {
+    prefix_cache_epoch: u64,
+    state_marks_epoch: u64,
+    ref_epoch: u64,
+    reusable: u32,
+    evictable: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -296,6 +335,11 @@ impl BlockAllocator {
             leaves: BTreeSet::new(),
             child_count: HashMap::new(),
             state_marks: HashSet::new(),
+            prefix_cache_epoch: 0,
+            state_marks_epoch: 0,
+            telemetry_cache: Mutex::new(None),
+            #[cfg(test)]
+            telemetry_recomputes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -366,10 +410,11 @@ impl BlockAllocator {
 
     /// Drop `hash`'s identity and unlink it from its parent.
     fn drop_identity(&mut self, hash: u64, stamp: Option<u64>) {
-        if let Some(identity) = self.prefix_cache_identities.remove(&hash)
-            && identity.parent_hash != 0
-        {
-            self.unlink_child(identity.parent_hash, stamp);
+        if let Some(identity) = self.prefix_cache_identities.remove(&hash) {
+            self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+            if identity.parent_hash != 0 {
+                self.unlink_child(identity.parent_hash, stamp);
+            }
         }
     }
 
@@ -377,6 +422,9 @@ impl BlockAllocator {
     /// block's ref count and `allocated` to the caller.
     fn forget(&mut self, hash: u64) -> Option<Arc<PhysicalBlock>> {
         let block = self.prefix_cache.remove(&hash);
+        if block.is_some() {
+            self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+        }
         if let Some(block) = &block
             && self.block_hashes.get(&block.block_id) == Some(&hash)
         {
@@ -539,7 +587,9 @@ impl BlockAllocator {
     /// caller (Splash `KvPool::takeFreePages` hands out a free page only
     /// while more than `held` are free).
     pub fn reserve(&mut self, n: u32, held: u32) -> Result<Vec<Arc<PhysicalBlock>>, u32> {
-        if !self.can_allocate(n.saturating_add(held)) {
+        let need = n.saturating_add(held);
+        let free = self.num_free_blocks();
+        if free < need && free.saturating_add(self.live_evictable_blocks()) < need {
             return Err(0);
         }
         let mut taken = Vec::with_capacity(n as usize);
@@ -574,6 +624,7 @@ impl BlockAllocator {
     /// Replace the set of hashes a state needs.
     pub fn set_state_marks(&mut self, hashes: impl IntoIterator<Item = u64>) {
         self.state_marks = hashes.into_iter().collect();
+        self.state_marks_epoch = self.state_marks_epoch.wrapping_add(1);
     }
 
     /// The oldest marked leaf nothing holds, as `(stamp, hash)`.
@@ -860,6 +911,8 @@ impl BlockAllocator {
                 self.free_blocks.push_back(block_id);
             }
         }
+        self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+        self.state_marks_epoch = self.state_marks_epoch.wrapping_add(1);
     }
 
     /// Register a block in the prefix cache
@@ -954,6 +1007,7 @@ impl BlockAllocator {
             }
         }
         self.prefix_cache.insert(hash, block);
+        self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
         true
     }
 
@@ -1023,6 +1077,7 @@ impl BlockAllocator {
         if had_identity && old_parent == parent_hash {
             return;
         }
+        self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
         if old_parent != 0 {
             let stamp = self.stamps.get(&hash).copied();
             self.unlink_child(old_parent, stamp);
@@ -1539,6 +1594,9 @@ impl BlockAllocator {
             self.block_hashes.insert(to, hash);
             self.prefix_cache.insert(hash, block);
         }
+        if !plan.moves.is_empty() {
+            self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+        }
         let taken: HashSet<u32> = plan.moves.iter().map(|&(_, to)| to).collect();
         self.free_blocks
             .retain(|&id| id < cut && !taken.contains(&id));
@@ -1559,29 +1617,113 @@ impl BlockAllocator {
             return true;
         }
         let evictable = self.num_evictable_blocks();
-        free + evictable >= num_blocks
+        if free + evictable >= num_blocks {
+            return true;
+        }
+        // Recheck live refcounts before rejecting so a stale cached `evictable`
+        // (e.g. mid external `decref` before its epoch bump) never causes a
+        // false capacity rejection.
+        free + self.live_evictable_blocks() >= num_blocks
+    }
+
+    fn scan_reusable_and_evictable_blocks(&self) -> (u32, u32) {
+        if self.state_marks.is_empty() {
+            let count = self
+                .prefix_cache
+                .values()
+                .filter(|block| block.get_ref_count() == 1)
+                .count() as u32;
+            (count, count)
+        } else {
+            let closure = self.marked_closure();
+            let mut reusable = 0u32;
+            let mut evictable = 0u32;
+            for (hash, block) in &self.prefix_cache {
+                if block.get_ref_count() == 1 {
+                    reusable += 1;
+                    if !closure.contains(hash) {
+                        evictable += 1;
+                    }
+                }
+            }
+            (reusable, evictable)
+        }
+    }
+
+    /// Compute the fresh evictable count directly from live block refcounts
+    /// without trusting `telemetry_cache`, and refresh `telemetry_cache` under
+    /// lock with `ref_epoch` read before scanning.
+    fn live_evictable_blocks(&self) -> u32 {
+        if self.prefix_cache.is_empty() {
+            return 0;
+        }
+        let ref_epoch = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+        let mut cache = self
+            .telemetry_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.telemetry_recomputes.fetch_add(1, Ordering::Relaxed);
+        let (reusable, evictable) = self.scan_reusable_and_evictable_blocks();
+        *cache = Some(TelemetryCache {
+            prefix_cache_epoch: self.prefix_cache_epoch,
+            state_marks_epoch: self.state_marks_epoch,
+            ref_epoch,
+            reusable,
+            evictable,
+        });
+        evictable
+    }
+
+    /// Cached `(reusable, evictable)` counts of cache-only (`ref_count == 1`)
+    /// prefix-cache blocks: `reusable` includes marked chains, `evictable`
+    /// excludes them.
+    ///
+    /// Cache hits are O(1). Misses compute both counts in a single scan over
+    /// `prefix_cache` (computing `marked_closure()` at most once when
+    /// `state_marks` is non-empty). Reading `BLOCK_REF_ONE_EPOCH` before the
+    /// scan guarantees we never cache a pre-mutation refcount under a
+    /// post-mutation epoch when external holders (e.g. `cold_cache.rs`) call
+    /// `PhysicalBlock::incref` / `decref` concurrently.
+    pub fn reusable_and_evictable_blocks(&self) -> (u32, u32) {
+        if self.prefix_cache.is_empty() {
+            return (0, 0);
+        }
+        let ref_epoch = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+        let mut cache = self
+            .telemetry_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = *cache
+            && entry.prefix_cache_epoch == self.prefix_cache_epoch
+            && entry.state_marks_epoch == self.state_marks_epoch
+            && entry.ref_epoch == ref_epoch
+        {
+            return (entry.reusable, entry.evictable);
+        }
+        #[cfg(test)]
+        self.telemetry_recomputes.fetch_add(1, Ordering::Relaxed);
+        let (reusable, evictable) = self.scan_reusable_and_evictable_blocks();
+        *cache = Some(TelemetryCache {
+            prefix_cache_epoch: self.prefix_cache_epoch,
+            state_marks_epoch: self.state_marks_epoch,
+            ref_epoch,
+            reusable,
+            evictable,
+        });
+        (reusable, evictable)
     }
 
     /// Cache-only blocks [`Self::allocate`] may take: every ref-1 cached
     /// block outside a marked chain. Active request blocks have refcount
     /// greater than one and are deliberately excluded.
     pub fn num_evictable_blocks(&self) -> u32 {
-        if self.state_marks.is_empty() {
-            return self.num_reusable_blocks();
-        }
-        let closure = self.marked_closure();
-        self.prefix_cache
-            .iter()
-            .filter(|(hash, block)| block.get_ref_count() == 1 && !closure.contains(hash))
-            .count() as u32
+        self.reusable_and_evictable_blocks().1
     }
 
     /// Every cache-only block, marked chains included.
     pub fn num_reusable_blocks(&self) -> u32 {
-        self.prefix_cache
-            .values()
-            .filter(|block| block.get_ref_count() == 1)
-            .count() as u32
+        self.reusable_and_evictable_blocks().0
     }
 
     /// Total blocks [`Self::allocate`] could currently hand out: genuinely
@@ -4095,5 +4237,213 @@ mod tests {
             .expect("two of six beside four held");
         assert_eq!(taken.len(), 2);
         assert_eq!(hit_len(&mut allocator, &tokens), 1);
+    }
+
+    fn brute_force_reusable_and_evictable(allocator: &BlockAllocator) -> (u32, u32) {
+        let closure = allocator.marked_closure();
+        let mut reusable = 0u32;
+        let mut evictable = 0u32;
+        for (hash, block) in &allocator.prefix_cache {
+            if block.get_ref_count() == 1 {
+                reusable += 1;
+                if !closure.contains(hash) {
+                    evictable += 1;
+                }
+            }
+        }
+        (reusable, evictable)
+    }
+
+    fn assert_telemetry_matches(allocator: &BlockAllocator, expected: (u32, u32), label: &str) {
+        let brute = brute_force_reusable_and_evictable(allocator);
+        assert_eq!(brute, expected, "{label}: brute force mismatch");
+        assert_eq!(
+            allocator.reusable_and_evictable_blocks(),
+            expected,
+            "{label}: reusable_and_evictable_blocks mismatch"
+        );
+        assert_eq!(
+            allocator.num_reusable_blocks(),
+            expected.0,
+            "{label}: num_reusable_blocks mismatch"
+        );
+        assert_eq!(
+            allocator.num_evictable_blocks(),
+            expected.1,
+            "{label}: num_evictable_blocks mismatch"
+        );
+    }
+
+    #[test]
+    fn telemetry_cache_tracks_refcounts_external_pins_marks_and_eviction() {
+        let mut allocator = BlockAllocator::new(6, 6, 4);
+        assert_telemetry_matches(&allocator, (0, 0), "empty allocator");
+
+        // Cache two chains: [a0, a1] and [b0]. All are still held (ref_count == 2).
+        let a_tokens: Vec<u32> = (0..8).collect();
+        let b_tokens: Vec<u32> = (100..104).collect();
+        let (a_blocks, a_hashes) = cache_chain(&mut allocator, &a_tokens);
+        let (b_blocks, b_hashes) = cache_chain(&mut allocator, &b_tokens);
+        assert_telemetry_matches(&allocator, (0, 0), "all cached blocks still held");
+
+        // Release request refs (2 -> 1): all 3 cached blocks become reusable & evictable.
+        for block in a_blocks.into_iter().chain(b_blocks) {
+            allocator.free(block);
+        }
+        assert_telemetry_matches(&allocator, (3, 3), "all 3 cached blocks released");
+
+        // Repeated calls with no mutation hit the O(1) cache (retry if a
+        // parallel test thread happens to bump the global ref epoch mid-check).
+        let mut saw_cache_hit = false;
+        for _ in 0..8 {
+            let _ = allocator.reusable_and_evictable_blocks();
+            let epoch_before = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            let recomputes_before = allocator.telemetry_recomputes.load(Ordering::Relaxed);
+            assert_eq!(allocator.reusable_and_evictable_blocks(), (3, 3));
+            assert_eq!(allocator.num_reusable_blocks(), 3);
+            assert_eq!(allocator.num_evictable_blocks(), 3);
+            let epoch_after = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            if epoch_before == epoch_after {
+                assert_eq!(
+                    allocator.telemetry_recomputes.load(Ordering::Relaxed),
+                    recomputes_before,
+                    "repeated telemetry reads without mutations must hit the O(1) cache"
+                );
+                saw_cache_hit = true;
+                break;
+            }
+        }
+        assert!(saw_cache_hit, "expected at least one uncontended cache hit");
+
+        // External Arc<PhysicalBlock> pin (like cold_cache.rs:2060): 1 -> 2 removes from reusable.
+        let pinned = allocator.cached_block(b_hashes[0]).expect("b0 cached");
+        pinned.incref();
+        assert_eq!(pinned.get_ref_count(), 2);
+        assert_telemetry_matches(&allocator, (2, 2), "external incref 1 -> 2");
+
+        // Higher-ref transitions (2 -> 3 -> 2) do not change cache-only state or invalidate cache.
+        let mut saw_no_false_invalidation = false;
+        for _ in 0..8 {
+            let _ = allocator.reusable_and_evictable_blocks();
+            let epoch_before = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            let recomputes_before = allocator.telemetry_recomputes.load(Ordering::Relaxed);
+            pinned.incref();
+            assert_eq!(pinned.get_ref_count(), 3);
+            assert!(!pinned.decref());
+            assert_eq!(pinned.get_ref_count(), 2);
+            assert_eq!(allocator.reusable_and_evictable_blocks(), (2, 2));
+            let epoch_after = BLOCK_REF_ONE_EPOCH.load(Ordering::SeqCst);
+            if epoch_before == epoch_after {
+                assert_eq!(
+                    allocator.telemetry_recomputes.load(Ordering::Relaxed),
+                    recomputes_before,
+                    "2 -> 3 -> 2 refcount transitions must not cause false cache invalidations"
+                );
+                saw_no_false_invalidation = true;
+                break;
+            }
+        }
+        assert!(
+            saw_no_false_invalidation,
+            "expected at least one uncontended 2 -> 3 -> 2 transition"
+        );
+
+        // External unpin (like cold_cache.rs:2089): 2 -> 1 restores reusable & evictable.
+        assert!(!pinned.decref());
+        assert_eq!(pinned.get_ref_count(), 1);
+        assert_telemetry_matches(&allocator, (3, 3), "external decref 2 -> 1");
+
+        // External 1 -> 0 -> 1 transitions also invalidate cleanly.
+        assert!(pinned.decref());
+        assert_eq!(pinned.get_ref_count(), 0);
+        assert_telemetry_matches(&allocator, (2, 2), "external decref 1 -> 0");
+        pinned.incref();
+        assert_eq!(pinned.get_ref_count(), 1);
+        assert_telemetry_matches(&allocator, (3, 3), "external incref 0 -> 1");
+
+        // State marks protect a_hashes[1] and its ancestor a_hashes[0], leaving b0 evictable.
+        allocator.set_state_marks([a_hashes[1]]);
+        assert_telemetry_matches(&allocator, (3, 1), "marked chain [a0, a1]");
+
+        // Clearing state marks restores all 3 as evictable.
+        allocator.set_state_marks([]);
+        assert_telemetry_matches(&allocator, (3, 3), "cleared state marks");
+
+        // Re-mark [a0, a1] and evict the oldest dead leaf (b0).
+        allocator.set_state_marks([a_hashes[1]]);
+        assert!(allocator.evict_oldest_dead_leaf().is_some());
+        assert_telemetry_matches(&allocator, (2, 0), "after evicting b0");
+
+        // Register a fresh prefix block directly via register_prefix, then release it.
+        let fresh = allocator.allocate().unwrap();
+        assert!(allocator.register_prefix(Arc::clone(&fresh), 0xDEAD_BEEF));
+        assert_telemetry_matches(&allocator, (2, 0), "after register_prefix (still held)");
+        allocator.free(fresh);
+        assert_telemetry_matches(&allocator, (3, 1), "after freeing newly registered block");
+
+        // Purge clears prefix cache and marks.
+        allocator.purge_prefix_cache();
+        assert_telemetry_matches(&allocator, (0, 0), "after purge_prefix_cache");
+    }
+
+    #[test]
+    fn reserve_sees_live_evictable_after_external_incref_and_stale_cache_window() {
+        let mut allocator = BlockAllocator::new(3, 3, 4);
+        let x_tokens: Vec<u32> = (0..8).collect();
+        let (x_blocks, x_hashes) = cache_chain(&mut allocator, &x_tokens);
+        for block in x_blocks {
+            allocator.free(block);
+        }
+        let held = allocator.allocate().unwrap();
+        assert_eq!(allocator.num_free_blocks(), 0);
+        assert_eq!(allocator.num_evictable_blocks(), 2);
+
+        // 1. External PhysicalBlock::incref() pins x1 (1 -> 2): reserve(2, 0) must
+        //    return Err(0) without evicting x0.
+        let pinned = allocator.cached_block(x_hashes[1]).expect("x1 cached");
+        pinned.incref();
+        assert_eq!(pinned.get_ref_count(), 2);
+        assert!(matches!(allocator.reserve(2, 0), Err(0)));
+        assert!(allocator.is_cached(x_hashes[0]), "x0 must not be evicted");
+        assert!(allocator.is_cached(x_hashes[1]), "x1 must remain cached");
+        assert_eq!(allocator.num_free_blocks(), 0);
+        assert!(!pinned.decref());
+        assert_eq!(pinned.get_ref_count(), 1);
+
+        // 2. Simulate the exact stale-telemetry-cache window where an external thread
+        //    has incremented ref_count (1 -> 2) before its post-bump of BLOCK_REF_ONE_EPOCH:
+        //    warm telemetry_cache with evictable == 2, then increment ref_count directly
+        //    without bumping BLOCK_REF_ONE_EPOCH.
+        assert_eq!(allocator.num_evictable_blocks(), 2);
+        pinned.ref_count.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(pinned.get_ref_count(), 2);
+        // reserve() must check live_evictable_blocks() and refuse without evicting x0.
+        assert!(matches!(allocator.reserve(2, 0), Err(0)));
+        assert!(
+            allocator.is_cached(x_hashes[0]),
+            "x0 must not be evicted under stale telemetry_cache"
+        );
+        assert!(
+            allocator.is_cached(x_hashes[1]),
+            "x1 must remain cached under stale telemetry_cache"
+        );
+        assert_eq!(allocator.num_free_blocks(), 0);
+
+        // 3. Simulate the reverse mid-decref window: telemetry_cache holds evictable == 1
+        //    while ref_count has already dropped 2 -> 1 before BLOCK_REF_ONE_EPOCH bumps.
+        //    can_allocate(2) must recheck live refcounts and return true.
+        assert_eq!(allocator.num_evictable_blocks(), 1);
+        pinned.ref_count.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(pinned.get_ref_count(), 1);
+        assert!(
+            allocator.can_allocate(2),
+            "can_allocate must recheck live refcounts on stale low cache"
+        );
+        let taken = allocator.reserve(2, 0).expect("both blocks now evictable");
+        assert_eq!(taken.len(), 2);
+        for block in taken {
+            allocator.free(block);
+        }
+        allocator.free(held);
     }
 }

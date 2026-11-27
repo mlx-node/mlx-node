@@ -564,7 +564,7 @@ impl Disk {
                 self.0.restored();
                 Read::Cell(cell)
             }
-            DiskRead::Busy => Read::Busy,
+            DiskRead::Busy | DiskRead::Io => Read::Busy,
             DiskRead::Failed => Read::Failed,
         }
     }

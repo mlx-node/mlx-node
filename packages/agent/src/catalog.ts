@@ -8,7 +8,7 @@
 
 import { totalmem } from 'node:os';
 
-import { INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
+import { HY4_FLASH_DFLY2_B6, INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
 
 const GIB = 2 ** 30;
 
@@ -149,8 +149,16 @@ export interface CatalogEntry {
   /**
    * Companion draft weights, downloaded to their own folder and never offered as a chat model.
    * When `autoInstall` is true, installing a build of this entry downloads the draft alongside it.
+   * Optional `platforms` restricts the companion to matching platforms (absent means every platform
+   * supported by the entry).
    */
-  draft?: { label: string; hfRepo: string; sizeGb: number; autoInstall?: boolean };
+  draft?: {
+    label: string;
+    hfRepo: string;
+    sizeGb: number;
+    autoInstall?: boolean;
+    platforms?: readonly NodeJS.Platform[];
+  };
 }
 
 /** The files Inkling-2-Mini's GGUF builds take beside the weight: the vision tower and the root DSpark draft. */
@@ -341,6 +349,10 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         minGpuMemoryGb: 96,
       },
     ],
+    // Shared AngelSlim DFly2-B6 draft pairs with Hy4-flash on macOS Metal and
+    // takes precedence over the inline MTP head; downloaded alongside any darwin
+    // build install (Windows/Linux CUDA SPARK builds use inline MTP-3).
+    draft: { ...HY4_FLASH_DFLY2_B6, autoInstall: true, platforms: ['darwin'] },
   },
   {
     label: 'Gemma-4-12B',
@@ -579,7 +591,9 @@ function filterEntryForPlatform(entry: CatalogEntry, platform: NodeJS.Platform):
   const [first, ...rest] = entry.builds.filter((build) => catalogSupportedOnPlatform(build, platform));
   if (first === undefined) return undefined;
   const builds: readonly [CatalogBuild, ...CatalogBuild[]] = [first, ...rest];
-  return builds.length === entry.builds.length ? entry : { ...entry, builds };
+  const draft =
+    entry.draft !== undefined && catalogSupportedOnPlatform(entry.draft, platform) ? entry.draft : undefined;
+  return builds.length === entry.builds.length && draft === entry.draft ? entry : { ...entry, builds, draft };
 }
 
 function filterEntryForHost(
@@ -591,7 +605,9 @@ function filterEntryForHost(
   const [first, ...rest] = entry.builds.filter((build) => catalogBuildSupportedOnHost(build, platform, gpu));
   if (first === undefined) return undefined;
   const builds: readonly [CatalogBuild, ...CatalogBuild[]] = [first, ...rest];
-  return builds.length === entry.builds.length ? entry : { ...entry, builds };
+  const draft =
+    entry.draft !== undefined && catalogSupportedOnPlatform(entry.draft, platform) ? entry.draft : undefined;
+  return builds.length === entry.builds.length && draft === entry.draft ? entry : { ...entry, builds, draft };
 }
 
 /**

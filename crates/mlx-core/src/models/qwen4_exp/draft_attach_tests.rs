@@ -280,8 +280,8 @@ impl Driver {
         panic!("the turn did not finish");
     }
 
-    /// One turn of `owner` on `prompt` under `config`, then its release.
-    pub(super) fn turn(
+    /// One turn of `owner` on `prompt` under `config`, leaving `owner` cached.
+    pub(super) fn turn_keep_owner(
         &mut self,
         owner: &str,
         prompt: &[u32],
@@ -301,7 +301,11 @@ impl Driver {
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         assert!(self.sender.send(ModelCommand::from_chat(command)).is_ok());
-        let result = self.drive(rx);
+        self.drive(rx)
+    }
+
+    /// Release `owner` and wait for its cache state to drop.
+    pub(super) fn release_owner(&mut self, owner: &str) {
         let (reply, mut rx) = tokio::sync::oneshot::channel();
         let release = ChatCmd::ReleaseCacheOwner {
             owner_id: owner.to_string(),
@@ -310,7 +314,7 @@ impl Driver {
         assert!(self.sender.send(ModelCommand::from_chat(release)).is_ok());
         for _ in 0..64 {
             if rx.try_recv().is_ok() {
-                return result;
+                return;
             }
             assert!(matches!(
                 self.state.drive(&mut self.receiver),
@@ -318,6 +322,18 @@ impl Driver {
             ));
         }
         panic!("the owner was not released");
+    }
+
+    /// One turn of `owner` on `prompt` under `config`, then its release.
+    pub(super) fn turn(
+        &mut self,
+        owner: &str,
+        prompt: &[u32],
+        config: ChatConfig,
+    ) -> Result<ChatResult> {
+        let result = self.turn_keep_owner(owner, prompt, config);
+        self.release_owner(owner);
+        result
     }
 }
 
@@ -981,10 +997,21 @@ fn a_drafted_turn_reports_its_cycles() {
     let mut full = plain.tokens.clone();
     full.push(0);
     driver.state.inner.draft_slot().unwrap().forced = Some(forced(full, vocab, Rc::clone(&ks)));
-    let result = driver.turn("a", &prompt, drafted_config(16, 0.0)).unwrap();
+    let result = driver
+        .turn_keep_owner("a", &prompt, drafted_config(16, 0.0))
+        .unwrap();
     assert_eq!(result.text, plain.text, "the drafted turn's text");
     let held = driver.state.inner.draft_bytes_held();
-    assert!(held > 0, "the context the turn left is held: {held} B");
+    assert!(
+        held > 0,
+        "the context the turn left is held while owner is live: {held} B"
+    );
+    driver.release_owner("a");
+    assert_eq!(
+        driver.state.inner.draft_bytes_held(),
+        0,
+        "releasing the owner reclaims its draft lane immediately"
+    );
     let slot = driver.state.inner.draft_slot().unwrap();
     let offered: Vec<usize> = slot.offered.iter().map(|&(_, _, n)| n).collect();
     let rows: Vec<usize> = slot.proposals.iter().map(|&(_, row, _)| row).collect();

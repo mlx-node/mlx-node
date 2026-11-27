@@ -90,6 +90,31 @@ describe('discoverLocalChatModels — GGUF variant folders', () => {
     expect(found[0]!.preset.sampling).toMatchObject({ temperature: 0.9, topP: 1.0 });
   });
 
+  it('skips hy4-flash-dfly2-b6 draft companions without onEntryFailure while discovering sibling hy4-flash-gguf', async () => {
+    const dir = modelsDir('hy4-with-dfly2', {
+      'hy4-flash-gguf/Hy4-flash-Q4_K_M-00001-of-00002.gguf': minimalGguf('hy_v4_flash'),
+      'hy4-flash-gguf/Hy4-flash-Q4_K_M-00002-of-00002.gguf': 'shard',
+      'hy4-flash-dfly2-b6/config.json': JSON.stringify({
+        model_type: 'hy4_angelspec_draft',
+        architectures: ['HY4DFlyDraftModel'],
+        block_size: 6,
+      }),
+      'hy4-flash-dfly2-b6/model.safetensors': 'dfly2-weights',
+      // Also cover model_type-only and incomplete draft directories.
+      'hy4-dfly2-incomplete/config.json': JSON.stringify({ model_type: 'hy4_angelspec_draft' }),
+    });
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map((m) => ({ name: m.name, modelType: m.modelType, path: m.path }))).toEqual([
+      {
+        name: 'Hy4-flash-Q4_K_M',
+        modelType: 'hy_v4_flash',
+        path: join(dir, 'hy4-flash-gguf', 'Hy4-flash-Q4_K_M-00001-of-00002.gguf'),
+      },
+    ]);
+  });
+
   it('keeps the id of a single file, and a split set beside it with the same stem takes its folder', async () => {
     const dir = modelsDir('split-beside-single', {
       'direct/X.gguf': minimalGguf('qwen4exp'),

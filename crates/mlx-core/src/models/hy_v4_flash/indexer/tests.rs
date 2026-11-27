@@ -636,8 +636,12 @@ fn truncate_and_restore_keep_the_picks() {
         want[21..]
     );
 
+    let first_before = st.len() - st.held();
     st.truncate(16).unwrap();
-    assert_eq!((st.len(), st.pooled_len(), st.held()), (16, 4, 0));
+    assert_eq!(
+        (st.len(), st.pooled_len(), st.held()),
+        (16, 4, 16usize.saturating_sub(first_before))
+    );
     assert!(st.restore(full).is_err());
     assert_eq!(
         select_split(&ix, &w, &mut st, &xs[16..], &qrs[16..], 16, &[3, 4]),
@@ -676,7 +680,7 @@ fn a_failed_update_keeps_the_indexer_state() {
     let (xs, mut st) = (inputs(12, D, 21), IndexerState::new(32, &g));
     ix.update(&w, &rows_of(&xs[..8]), 0, &mut st).unwrap();
     let before = (st.len(), st.pooled_len(), st.held());
-    assert_eq!(before, (8, 2, g.kpool - 1 + WINDOW_SLACK));
+    assert_eq!(before, (8, 2, (g.kpool - 1 + WINDOW_SLACK).min(8)));
     {
         let _a = crate::array::fail_native_call_at("hy_v4_flash indexer tail", "test: tail failed");
         assert!(ix.update(&w, &rows_of(&xs[8..12]), 8, &mut st).is_err());
@@ -1541,5 +1545,1120 @@ mod fused_metal {
         assert_eq!((snap_v(&st), live_p(&st)), (snap0, pool0));
         ix.update(&w, &rows_of(&xs[18..22]), 18, &mut st).unwrap();
         assert_eq!((st.len(), st.pooled_len()), (22, 5));
+    }
+
+    #[test]
+    fn tok_tail_o1_truncate_and_rollback_five_and_six() {
+        crate::models::hy_v4_flash::exact_f32();
+        let g = IndexerGeometry { n_top: 8, ..real() };
+        let keep = g.kpool - 1 + WINDOW_SLACK;
+        assert_eq!(WINDOW_SLACK, 6);
+        assert_eq!(keep, 9);
+        let all_rows = inputs(48, g.head_dim, 477);
+        let flat_slice =
+            |r: Range<usize>| all_rows[r].iter().flatten().copied().collect::<Vec<_>>();
+
+        for drop_n in [5usize, 6usize] {
+            let mut tail = TokTail::new(&g);
+            tail.push(&rows_of(&all_rows[0..18])).unwrap();
+            assert_eq!(tail.rollback_slack(), 6);
+            let (bpos, bheld) = (tail.len(), tail.held());
+            assert_eq!((bpos, bheld), (18, keep));
+
+            // Push drop_n rows and verify O(1) rollback_push (0 evals).
+            tail.push(&rows_of(&all_rows[18..18 + drop_n])).unwrap();
+            assert_eq!(tail.len(), 18 + drop_n);
+            let ev0 = crate::models::hy_v4_flash::stats::thread_evals();
+            tail.rollback_push(bpos, bheld);
+            assert_eq!(
+                crate::models::hy_v4_flash::stats::thread_evals(),
+                ev0,
+                "rollback_push drop={drop_n} must trigger 0 evals"
+            );
+            assert_eq!((tail.len(), tail.held()), (bpos, bheld));
+            assert_eq!(
+                read_f32(tail.snapshot().unwrap().rows().unwrap()),
+                flat_slice(bpos - bheld..bpos),
+                "rollback_push drop={drop_n} rows"
+            );
+
+            // Push drop_n rows again and verify O(1) truncate_in_place (0 evals).
+            tail.push(&rows_of(&all_rows[18..18 + drop_n])).unwrap();
+            let ev1 = crate::models::hy_v4_flash::stats::thread_evals();
+            tail.truncate_in_place(bpos).unwrap();
+            assert_eq!(
+                crate::models::hy_v4_flash::stats::thread_evals(),
+                ev1,
+                "truncate_in_place drop={drop_n} must trigger 0 evals"
+            );
+            assert_eq!(tail.len(), bpos);
+            assert_eq!(
+                read_f32(tail.snapshot().unwrap().rows().unwrap()),
+                flat_slice(bpos - tail.held()..bpos),
+                "truncate_in_place drop={drop_n} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_paged_indexer_score_topk_and_select_batch_match_solo_bitwise() {
+        crate::models::hy_v4_flash::exact_f32();
+        let g = IndexerGeometry { n_top: 8, ..real() };
+        assert_eq!(g.first_sparse(), 36);
+        let (w, _hw) = indexer_weights(&g, 509);
+        let ix = Indexer::new(g.clone(), &w).unwrap();
+
+        let pg = PageGeometry {
+            layers: 1,
+            half: 32,
+            index_rows: (BLOCK as usize / g.kpool) as u32,
+            index_dim: g.head_dim as u32,
+        };
+        let Ok(mut adapter_solo) = create(&pg, 1024, 32, 32, u64::MAX) else {
+            return;
+        };
+        let Ok(mut adapter_batch) = create(&pg, 1024, 32, 32, u64::MAX) else {
+            return;
+        };
+
+        // 4 lanes with mixed context lengths:
+        // - Lane 0: 64 prefix + 6 decode (all 6 sparse)
+        // - Lane 1: 98 prefix + 6 decode (all 6 sparse, deeper context / more pages)
+        // - Lane 2: 33 prefix + 6 decode (straddles first_sparse=36: 3 dense + 3 sparse)
+        // - Lane 3: 10 prefix + 6 decode (all 6 dense)
+        let lane_specs: [(SeqId, usize, usize, u64); 4] = [
+            (10, 64, 6, 511),
+            (20, 98, 6, 517),
+            (30, 33, 6, 521),
+            (40, 10, 6, 523),
+        ];
+
+        let mut lane_xs = Vec::new();
+        let mut lane_qrs = Vec::new();
+        let mut solo_states = Vec::new();
+        let mut batch_states = Vec::new();
+
+        for &(seq, pref, dec, seed) in &lane_specs {
+            let total = pref + dec;
+            let xs = inputs(total, D, seed);
+            let qrs = inputs(total, Q_LORA, seed + 1);
+            let (xp, qp) = (rows_of(&xs[..pref]), rows_of(&qrs[..pref]));
+
+            let mut st_s = PagedIndexerState::new(0, &g);
+            let mut st_b = PagedIndexerState::new(0, &g);
+            // Interleave dummy sequence allocations so physical block IDs are non-contiguous.
+            let dummy = 1000 + seq;
+            adapter_solo.record_tokens_for(dummy, &[7; 32]).unwrap();
+            adapter_batch.record_tokens_for(dummy, &[7; 32]).unwrap();
+            adapter_solo.record_tokens_for(seq, &vec![2; pref]).unwrap();
+            adapter_batch
+                .record_tokens_for(seq, &vec![2; pref])
+                .unwrap();
+
+            let slots_s = SlotMap::of(&adapter_solo).unwrap();
+            let slots_b = SlotMap::of(&adapter_batch).unwrap();
+            let _ = ix
+                .select_paged_slots(
+                    &w,
+                    call(&xp, &qp, 0, RowKind::Prefill),
+                    &mut st_s,
+                    &mut adapter_solo,
+                    &slots_s,
+                )
+                .unwrap();
+            let _ = ix
+                .select_paged_slots(
+                    &w,
+                    call(&xp, &qp, 0, RowKind::Prefill),
+                    &mut st_b,
+                    &mut adapter_batch,
+                    &slots_b,
+                )
+                .unwrap();
+
+            lane_xs.push(rows_of(&xs[pref..total]));
+            lane_qrs.push(rows_of(&qrs[pref..total]));
+            solo_states.push(st_s);
+            batch_states.push(st_b);
+        }
+
+        // Record decode tokens for all 4 lanes on both adapters in identical order so
+        // physical block allocation matches 1:1.
+        let mut solo_maps = Vec::new();
+        let mut batch_maps = Vec::new();
+        for &(seq, _pref, dec, _) in &lane_specs {
+            adapter_solo.record_tokens_for(seq, &vec![3; dec]).unwrap();
+            solo_maps.push(SlotMap::of(&adapter_solo).unwrap());
+            adapter_batch.record_tokens_for(seq, &vec![3; dec]).unwrap();
+            batch_maps.push(SlotMap::of(&adapter_batch).unwrap());
+        }
+
+        // Wave-hoist indexer projections over all 24 rows (4 lanes × 6 rows).
+        let wave_spans: Vec<(usize, usize)> = lane_specs
+            .iter()
+            .map(|&(_, pref, dec, _)| (pref, dec))
+            .collect();
+        let wave =
+            crate::models::hy_v4_flash::batch::Wave::new(RowKind::Decode, &wave_spans, Some(32))
+                .unwrap();
+        let x_wave = MxArray::concatenate_many(lane_xs.iter().collect(), Some(0)).unwrap();
+        let qr_wave = MxArray::concatenate_many(lane_qrs.iter().collect(), Some(0)).unwrap();
+        let pos_arr =
+            crate::models::hy_v4_flash::ops::rope_positions_f32(&wave.positions()).unwrap();
+        let pre_all = PrecomputedIndexer {
+            tok_k: ix.tok_k_for(&w, &x_wave, RowKind::Decode).unwrap(),
+            iq: Some(
+                ix.queries_for_with_pos(&w, &qr_wave, &pos_arr, RowKind::Decode)
+                    .unwrap(),
+            ),
+            hw: Some(ix.head_weights(&w, &x_wave, RowKind::Decode).unwrap()),
+        };
+        let pre_owners: Vec<PrecomputedIndexer> =
+            (0..4).map(|i| pre_all.owner(&wave, i).unwrap()).collect();
+
+        // 1. Solo per-lane select_paged_slots (reusing pre_owners so both paths see
+        //    identical projections, verifying batched score+topk is 100% bitwise identical).
+        let mut solo_outs = Vec::with_capacity(4);
+        for (i, &(seq, pref, _, _)) in lane_specs.iter().enumerate() {
+            adapter_solo.activate_request(seq).unwrap();
+            let c = call(&lane_xs[i], &lane_qrs[i], pref, RowKind::Decode);
+            let got = ix
+                .select_paged_slots_with_pre(
+                    &w,
+                    c,
+                    Some(&pre_owners[i]),
+                    &mut solo_states[i],
+                    &mut adapter_solo,
+                    &solo_maps[i],
+                )
+                .unwrap();
+            solo_outs.push(got);
+        }
+
+        // 2. Direct batched kernel check (try_indexer_score_decode_batched +
+        //    try_indexer_topk_cells_batched) on the 3 sparse lanes vs single-lane kernels.
+        if unsafe { mlx_sys::mlx_metal_is_available() } {
+            let sparse_ids = [0usize, 1, 2];
+            let k_pool = adapter_solo.index_pool_array(0).unwrap();
+            let mut lane_bids: Vec<Vec<i32>> = Vec::new();
+            for &li in &sparse_ids {
+                adapter_solo.activate_request(lane_specs[li].0).unwrap();
+                lane_bids.push(
+                    adapter_solo
+                        .block_table()
+                        .unwrap()
+                        .block_ids()
+                        .into_iter()
+                        .map(|b| b as i32)
+                        .collect(),
+                );
+            }
+            let max_pages = lane_bids.iter().map(Vec::len).max().unwrap();
+            let plans: Vec<CallPlan> = sparse_ids
+                .iter()
+                .map(|&li| g.plan(lane_specs[li].1, lane_specs[li].2))
+                .collect();
+            let n_g_max = plans.iter().map(|p| p.cols).max().unwrap();
+            let max_s = plans.iter().map(|p| p.sparse.len()).max().unwrap();
+
+            let mut qs = Vec::new();
+            let mut ws = Vec::new();
+            let mut meta = Vec::new();
+            let mut pt = Vec::new();
+            let mut vis = Vec::new();
+            let mut ts = Vec::new();
+            let mut tl = Vec::new();
+            let mut rl = Vec::new();
+            let mut solo_scores = Vec::new();
+            let mut solo_topk = Vec::new();
+
+            for (bi, (&li, plan)) in sparse_ids.iter().zip(&plans).enumerate() {
+                let start = lane_specs[li].1;
+                let lo_r = (plan.sparse.start - start) as i64;
+                let hi_r = (plan.sparse.end - start) as i64;
+                let ql = pre_owners[li]
+                    .iq
+                    .as_ref()
+                    .unwrap()
+                    .slice(&[lo_r, 0, 0], &[hi_r, g.n_heads as i64, g.head_dim as i64])
+                    .unwrap();
+                let wl = pre_owners[li]
+                    .hw
+                    .as_ref()
+                    .unwrap()
+                    .slice(&[lo_r, 0], &[hi_r, g.n_heads as i64])
+                    .unwrap();
+                let s_start = vis.len();
+                let s_count = plan.sparse.len();
+                meta.extend_from_slice(&[s_start as i32, s_count as i32, plan.cols as i32, 0]);
+                pt.extend_from_slice(&lane_bids[bi]);
+                pt.extend(std::iter::repeat_n(0i32, max_pages - lane_bids[bi].len()));
+                let mut l_vis = Vec::new();
+                let mut l_ts = Vec::new();
+                let mut l_tl = Vec::new();
+                for t in plan.sparse.clone() {
+                    let v = g.visible(t) as i32;
+                    let c = g.tail_cells(t);
+                    vis.push(v);
+                    ts.push(c.start as i32);
+                    tl.push(c.len() as i32);
+                    rl.push(bi as i32);
+                    l_vis.push(v);
+                    l_ts.push(c.start as i32);
+                    l_tl.push(c.len() as i32);
+                }
+                let p_arr =
+                    MxArray::from_int32(&lane_bids[bi], &[lane_bids[bi].len() as i64]).unwrap();
+                let v_arr = MxArray::from_int32(&l_vis, &[s_count as i64]).unwrap();
+                let sc = crate::models::hy_v4_flash::ops::try_indexer_score_causal(
+                    &ql,
+                    &wl,
+                    &k_pool,
+                    Some(&p_arr),
+                    Some(&v_arr),
+                    plan.cols,
+                    0,
+                )
+                .unwrap()
+                .expect("solo indexer_score_causal");
+                let tk = crate::models::hy_v4_flash::ops::try_indexer_topk_cells(
+                    &sc,
+                    &v_arr,
+                    &MxArray::from_int32(&l_ts, &[s_count as i64]).unwrap(),
+                    &MxArray::from_int32(&l_tl, &[s_count as i64]).unwrap(),
+                    Some(&p_arr),
+                    g.n_top,
+                    g.kpool,
+                    g.kmax(),
+                    BLOCK as usize,
+                )
+                .unwrap()
+                .expect("solo indexer_topk_cells");
+                solo_scores.push((s_start, s_count, plan.cols, read_f32(&sc)));
+                solo_topk.push((s_start, s_count, read_i32(&tk)));
+                qs.push(ql);
+                ws.push(wl);
+            }
+
+            let q_all = MxArray::concatenate_many(qs.iter().collect(), Some(0)).unwrap();
+            let w_all = MxArray::concatenate_many(ws.iter().collect(), Some(0)).unwrap();
+            let pt_arr =
+                MxArray::from_int32(&pt, &[sparse_ids.len() as i64, max_pages as i64]).unwrap();
+            let meta_arr = MxArray::from_int32(&meta, &[sparse_ids.len() as i64, 4]).unwrap();
+            let sc_all = crate::models::hy_v4_flash::ops::try_indexer_score_decode_batched(
+                &q_all,
+                &w_all,
+                &k_pool,
+                Some(&pt_arr),
+                &meta_arr,
+                n_g_max,
+                max_s,
+            )
+            .unwrap()
+            .expect("batched indexer_score_decode");
+            let sc_all_f32 = read_f32(&sc_all);
+            for (bi, (s_start, s_count, cols, want_sc)) in solo_scores.iter().enumerate() {
+                for r in 0..*s_count {
+                    let row_got =
+                        &sc_all_f32[(s_start + r) * n_g_max..(s_start + r) * n_g_max + cols];
+                    let row_want = &want_sc[r * cols..(r + 1) * cols];
+                    let got_bits: Vec<u32> = row_got.iter().map(|v| v.to_bits()).collect();
+                    let want_bits: Vec<u32> = row_want.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(
+                        got_bits, want_bits,
+                        "batched score lane={bi} r={r} must be bitwise identical"
+                    );
+                }
+            }
+            let s_tot = vis.len() as i64;
+            let tk_all = crate::models::hy_v4_flash::ops::try_indexer_topk_cells_batched(
+                &sc_all,
+                &MxArray::from_int32(&vis, &[s_tot]).unwrap(),
+                &MxArray::from_int32(&ts, &[s_tot]).unwrap(),
+                &MxArray::from_int32(&tl, &[s_tot]).unwrap(),
+                Some(&pt_arr),
+                &MxArray::from_int32(&rl, &[s_tot]).unwrap(),
+                g.n_top,
+                g.kpool,
+                g.kmax(),
+                BLOCK as usize,
+            )
+            .unwrap()
+            .expect("batched indexer_topk_cells");
+            let tk_all_i32 = read_i32(&tk_all);
+            let kmax = g.kmax();
+            for (bi, (s_start, s_count, want_tk)) in solo_topk.iter().enumerate() {
+                assert_eq!(
+                    &tk_all_i32[s_start * kmax..(s_start + s_count) * kmax],
+                    want_tk.as_slice(),
+                    "batched topk lane={bi} must be bitwise identical"
+                );
+            }
+        }
+
+        // 3. End-to-end select_paged_slots_batch across all 4 lanes (including mixed
+        //    sparse, straddling-first_sparse, and dense-only) matches solo 100% bitwise.
+        let mut batch_lanes: Vec<PagedBatchLane<'_>> = batch_states
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| PagedBatchLane {
+                seq: lane_specs[i].0,
+                x: &lane_xs[i],
+                qr: &lane_qrs[i],
+                start: lane_specs[i].1,
+                pre: Some(&pre_owners[i]),
+                state,
+                slots: &batch_maps[i],
+            })
+            .collect();
+        let batch_outs = ix
+            .select_paged_slots_batch(&w, &mut batch_lanes, &mut adapter_batch, RowKind::Decode)
+            .unwrap();
+        assert_eq!(batch_outs.len(), 4);
+        for i in 0..4 {
+            assert_eq!(
+                read_i32(&batch_outs[i]),
+                read_i32(&solo_outs[i]),
+                "select_paged_slots_batch lane {i} vs solo select_paged_slots"
+            );
+            assert_eq!(
+                (
+                    batch_states[i].len(),
+                    batch_states[i].pooled_len(),
+                    batch_states[i].tail().held(),
+                ),
+                (
+                    solo_states[i].len(),
+                    solo_states[i].pooled_len(),
+                    solo_states[i].tail().held(),
+                ),
+                "select_paged_slots_batch lane {i} state metadata"
+            );
+        }
+
+        // 4. Error in lane 2 rolls back lanes 0..=2 cleanly.
+        let snap_before: Vec<_> = batch_states
+            .iter()
+            .map(|st| {
+                (
+                    st.len(),
+                    st.pooled_len(),
+                    st.tail().held(),
+                    read_f32(st.tail().snapshot().unwrap().rows().unwrap()),
+                )
+            })
+            .collect();
+        let bad_pre = PrecomputedIndexer {
+            tok_k: MxArray::zeros(&[1, g.head_dim as i64], Some(DType::Float32)).unwrap(),
+            iq: None,
+            hw: None,
+        };
+        let mut err_maps = Vec::new();
+        for &(seq, _, dec, _) in &lane_specs {
+            adapter_batch.record_tokens_for(seq, &vec![4; dec]).unwrap();
+            err_maps.push(SlotMap::of(&adapter_batch).unwrap());
+        }
+        let mut bad_lanes: Vec<PagedBatchLane<'_>> = batch_states
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| PagedBatchLane {
+                seq: lane_specs[i].0,
+                x: &lane_xs[i],
+                qr: &lane_qrs[i],
+                start: lane_specs[i].1 + lane_specs[i].2,
+                pre: if i == 2 { Some(&bad_pre) } else { None },
+                state,
+                slots: &err_maps[i],
+            })
+            .collect();
+        assert!(
+            ix.select_paged_slots_batch(&w, &mut bad_lanes, &mut adapter_batch, RowKind::Decode)
+                .is_err(),
+            "bad precomputed tok_k on lane 2 must fail"
+        );
+        for (i, st) in batch_states.iter().enumerate() {
+            let after = (
+                st.len(),
+                st.pooled_len(),
+                st.tail().held(),
+                read_f32(st.tail().snapshot().unwrap().rows().unwrap()),
+            );
+            assert_eq!(after, snap_before[i], "rollback lane {i} must be exact");
+        }
+    }
+
+    fn cpu_f2ui(f: f32) -> u32 {
+        if f.is_nan() {
+            return 0;
+        }
+        if f == 0.0 {
+            return 0x8000_0000;
+        }
+        let u = f.to_bits();
+        if (u & 0x8000_0000) != 0 {
+            !u
+        } else {
+            u | 0x8000_0000
+        }
+    }
+
+    fn cpu_topk_cells(
+        rows: &[Vec<f32>],
+        vis: &[i32],
+        ts: &[i32],
+        tl: &[i32],
+        page_rows: Option<&[Vec<i32>]>,
+        row_lane: &[i32],
+        (n_top, kpool, kmax): (usize, usize, usize),
+    ) -> Vec<i32> {
+        let block = BLOCK as usize;
+        let map_cell = |cell: usize, pages: Option<&[i32]>| -> i32 {
+            match pages {
+                None => cell as i32,
+                Some(p) => {
+                    let pi = cell / block;
+                    if pi >= p.len() || p[pi] < 0 {
+                        -1
+                    } else {
+                        p[pi] * BLOCK as i32 + (cell % block) as i32
+                    }
+                }
+            }
+        };
+        let mut out = vec![-1i32; rows.len() * kmax];
+        for r in 0..rows.len() {
+            let pages = match page_rows {
+                None => None,
+                Some(pt) => {
+                    let rl = row_lane[r];
+                    if rl < 0 || rl as usize >= pt.len() {
+                        continue;
+                    }
+                    Some(pt[rl as usize].as_slice())
+                }
+            };
+            let v = (vis[r].max(0) as usize).min(rows[r].len());
+            let tail_start = ts[r].max(0) as usize;
+            let tail_len = tl[r].max(0) as usize;
+            let row_out = &mut out[r * kmax..(r + 1) * kmax];
+            let base = if v <= n_top {
+                let nv = v * kpool;
+                for (i, slot) in row_out.iter_mut().enumerate().take(nv.min(kmax)) {
+                    *slot = map_cell(i, pages);
+                }
+                nv
+            } else {
+                let mut idx: Vec<(u32, usize)> =
+                    (0..v).map(|g| (cpu_f2ui(rows[r][g]), g)).collect();
+                idx.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut picked: Vec<usize> = idx[..n_top].iter().map(|&(_, g)| g).collect();
+                picked.sort_unstable();
+                for (gi, &gid) in picked.iter().enumerate() {
+                    for sub in 0..kpool {
+                        let dst = gi * kpool + sub;
+                        if dst < kmax {
+                            row_out[dst] = map_cell(gid * kpool + sub, pages);
+                        }
+                    }
+                }
+                n_top * kpool
+            };
+            for off in 0..tail_len {
+                if base + off < kmax {
+                    row_out[base + off] = map_cell(tail_start + off, pages);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn indexer_topk_cells_radix_rem_race_and_boundary_ties_match_cpu() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        // Case A: Adversarial 511 ones + 2 zeros with N_g=513, vis=513, n_top=512
+        // plus all-equal ties, replicated across 16 concurrent rows to stress SIMD scheduling.
+        let mut base_513 = Vec::new();
+        // 511 ones followed by 2 zeros.
+        let mut r_tail_zeros = vec![1.0f32; 513];
+        r_tail_zeros[511] = 0.0;
+        r_tail_zeros[512] = 0.0;
+        base_513.push(r_tail_zeros);
+        // 2 zeros followed by 511 ones.
+        let mut r_head_zeros = vec![1.0f32; 513];
+        r_head_zeros[0] = 0.0;
+        r_head_zeros[1] = 0.0;
+        base_513.push(r_head_zeros);
+        // 2 zeros scattered inside 511 ones.
+        let mut r_mid_zeros = vec![1.0f32; 513];
+        r_mid_zeros[100] = 0.0;
+        r_mid_zeros[400] = 0.0;
+        base_513.push(r_mid_zeros);
+        // All-equal ties (1.0 and signed +/-0.0).
+        base_513.push(vec![1.0f32; 513]);
+        base_513.push(
+            (0..513)
+                .map(|g| if g % 2 == 0 { -0.0f32 } else { 0.0f32 })
+                .collect(),
+        );
+        let rows_513: Vec<Vec<f32>> = (0..16)
+            .map(|i| base_513[i % base_513.len()].clone())
+            .collect();
+
+        // Case B: n_top=511 with 510 ones + 10 zeros (N_g=520, vis=520).
+        let mut base_520 = Vec::new();
+        let mut b0 = vec![1.0f32; 520];
+        b0[510..520].fill(0.0);
+        base_520.push(b0);
+        let mut b1 = vec![1.0f32; 520];
+        b1[0..10].fill(0.0);
+        base_520.push(b1);
+        let mut b2 = vec![1.0f32; 520];
+        for z in 0..10 {
+            b2[z * 50 + 7] = 0.0;
+        }
+        base_520.push(b2);
+        base_520.push(vec![0.5f32; 520]);
+        let rows_520: Vec<Vec<f32>> = (0..16)
+            .map(|i| base_520[i % base_520.len()].clone())
+            .collect();
+
+        let cases = [
+            (
+                "511_ones_2_zeros_ntop_512",
+                &rows_513,
+                (512usize, 4usize, 2052usize),
+            ),
+            (
+                "510_ones_10_zeros_ntop_511",
+                &rows_520,
+                (511usize, 4usize, 2048usize),
+            ),
+        ];
+
+        for (label, rows, spec) in cases {
+            let s = rows.len();
+            let ng = rows[0].len();
+            let vis = vec![ng as i32; s];
+            let ts = vec![(ng * spec.1) as i32; s];
+            let tl: Vec<i32> = (0..s).map(|r| ((r % 4) + 1) as i32).collect();
+            let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+            let sc = arr(&flat, &[s, ng]);
+            let (vis_a, ts_a, tl_a) = (i32_arr(&vis), i32_arr(&ts), i32_arr(&tl));
+
+            let max_cell = ng * spec.1 + 4;
+            let np = max_cell.div_ceil(BLOCK as usize);
+            let single_pages = scattered_pages(np, np + 13);
+            let single_pages_a = page_ids(&single_pages).unwrap();
+            let single_pt: Vec<Vec<i32>> = vec![single_pages.iter().map(|&b| b as i32).collect()];
+            let zero_lanes = vec![0i32; s];
+
+            // Single-lane flat & paged.
+            for (mode, p_arr, p_ref) in [
+                ("single-flat", None, None),
+                (
+                    "single-paged",
+                    Some(&single_pages_a),
+                    Some(single_pt.as_slice()),
+                ),
+            ] {
+                let got = crate::models::hy_v4_flash::ops::try_indexer_topk_cells(
+                    &sc,
+                    &vis_a,
+                    &ts_a,
+                    &tl_a,
+                    p_arr,
+                    spec.0,
+                    spec.1,
+                    spec.2,
+                    BLOCK as usize,
+                )
+                .unwrap()
+                .expect("try_indexer_topk_cells");
+                let want = cpu_topk_cells(rows, &vis, &ts, &tl, p_ref, &zero_lanes, spec);
+                assert_eq!(read_i32(&got), want, "{label} ({mode})");
+            }
+
+            // Batched flat & paged (4 lanes with distinct scattered page tables).
+            let n_lanes = 4usize;
+            let lane_pages: Vec<Vec<i32>> = (0..n_lanes)
+                .map(|l| {
+                    scattered_pages(np, np + 17 + l * 3)
+                        .into_iter()
+                        .map(|b| b as i32)
+                        .collect()
+                })
+                .collect();
+            let pt_flat: Vec<i32> = lane_pages.iter().flatten().copied().collect();
+            let pt_arr = MxArray::from_int32(&pt_flat, &[n_lanes as i64, np as i64]).unwrap();
+            let rl: Vec<i32> = (0..s).map(|r| (r % n_lanes) as i32).collect();
+            let rl_a = i32_arr(&rl);
+
+            for (mode, p_arr, p_ref) in [
+                ("batched-flat", None, None),
+                ("batched-paged", Some(&pt_arr), Some(lane_pages.as_slice())),
+            ] {
+                let got = crate::models::hy_v4_flash::ops::try_indexer_topk_cells_batched(
+                    &sc,
+                    &vis_a,
+                    &ts_a,
+                    &tl_a,
+                    p_arr,
+                    &rl_a,
+                    spec.0,
+                    spec.1,
+                    spec.2,
+                    BLOCK as usize,
+                )
+                .unwrap()
+                .expect("try_indexer_topk_cells_batched");
+                let want = cpu_topk_cells(rows, &vis, &ts, &tl, p_ref, &rl, spec);
+                assert_eq!(read_i32(&got), want, "{label} ({mode})");
+            }
+        }
+    }
+
+    #[test]
+    fn batched_indexer_gpu_bounds_checks_clamp_oob_meta_lanes_and_pages() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        // 1. Score decode batched: OOB lane_meta (s_start >= s_tot, s_start < 0,
+        //    s_start + s_count > s_tot, N_g > n_g_max, start_g beyond max_pages/n_pool)
+        //    and negative / OOB physical page IDs.
+        let (s_tot, h, d, n_g_max, index_rows) = (4usize, 4usize, 128usize, 16usize, 8usize);
+        let q = arr(&vec![1.0f32; s_tot * h * d], &[s_tot, h, d]);
+        let w = arr(&vec![1.0f32; s_tot * h], &[s_tot, h]);
+
+        // Paged k_pool: 2 physical blocks of 8×128; block 0 = 1.0, block 1 = 2.0.
+        let mut k_paged_vals = vec![1.0f32; index_rows * d];
+        k_paged_vals.extend(std::iter::repeat_n(2.0f32, index_rows * d));
+        let k_paged = arr(&k_paged_vals, &[2, index_rows, d])
+            .astype(DType::Float16)
+            .unwrap();
+        // Flat k_pool: 16 rows = 1.0f16.
+        let k_flat = arr(&vec![1.0f32; 16 * d], &[16, d])
+            .astype(DType::Float16)
+            .unwrap();
+
+        // 4 lanes, max_pages = 2:
+        // - lane 0: s_start=0, s_count=2, N_g=32 (> n_g_max), start_g=0; pages=[0, -1]
+        // - lane 1: s_start=2, s_count=10 (s_start+s_count > s_tot), N_g=16, start_g=0; pages=[1, 999]
+        // - lane 2: s_start=4 (>= s_tot), s_count=2, N_g=16, start_g=0; pages=[0, 1]
+        // - lane 3: s_start=-1 (< 0), s_count=2, N_g=16, start_g=0; pages=[0, 1]
+        let meta = MxArray::from_int32(
+            &[
+                0, 2, 32, 0, // lane 0: N_g > n_g_max
+                2, 10, 16, 0, // lane 1: s_count overflows s_tot
+                4, 2, 16, 0, // lane 2: s_start >= s_tot
+                -1, 2, 16, 0, // lane 3: negative s_start
+            ],
+            &[4, 4],
+        )
+        .unwrap();
+        let pt_score = MxArray::from_int32(&[0, -1, 1, 999, 0, 1, 0, 1], &[4, 2]).unwrap();
+
+        // Expected score for valid key = sum_{h=0..4} 1.0 * relu(128 * k_val) = 4 * 128 * k_val.
+        let want_b0 = 4.0f32 * 128.0 * 1.0;
+        let want_b1 = 4.0f32 * 128.0 * 2.0;
+
+        for max_s in [1usize, 4usize] {
+            let sc_paged = crate::models::hy_v4_flash::ops::try_indexer_score_decode_batched(
+                &q,
+                &w,
+                &k_paged,
+                Some(&pt_score),
+                &meta,
+                n_g_max,
+                max_s,
+            )
+            .unwrap()
+            .expect("batched score paged");
+            let vals = read_f32(&sc_paged);
+            assert_eq!(vals.len(), s_tot * n_g_max);
+            // Row 0 (always covered by lane 0 in both SHARE_S and !SHARE_S):
+            assert_eq!(&vals[0..8], &[want_b0; 8], "paged max_s={max_s} r=0 valid");
+            assert_eq!(&vals[8..16], &[0.0; 8], "paged max_s={max_s} r=0 neg page");
+            // Row 2 (lane 1 first row): block 1 valid, page 1 = 999 OOB -> 0.0.
+            assert_eq!(
+                &vals[2 * n_g_max..2 * n_g_max + 8],
+                &[want_b1; 8],
+                "paged max_s={max_s} r=2 valid"
+            );
+            assert_eq!(
+                &vals[2 * n_g_max + 8..2 * n_g_max + 16],
+                &[0.0; 8],
+                "paged max_s={max_s} r=2 OOB phys_page"
+            );
+            if max_s > 1 {
+                // Rows 1 and 3 also covered under SHARE_S.
+                assert_eq!(&vals[n_g_max..n_g_max + 8], &[want_b0; 8]);
+                assert_eq!(&vals[n_g_max + 8..n_g_max + 16], &[0.0; 8]);
+                assert_eq!(&vals[3 * n_g_max..3 * n_g_max + 8], &[want_b1; 8]);
+                assert_eq!(&vals[3 * n_g_max + 8..3 * n_g_max + 16], &[0.0; 8]);
+            }
+        }
+
+        // Flat batched score with start_g + g exceeding k_pool rows (n_pool = 16).
+        let flat_meta = MxArray::from_int32(
+            &[
+                0, 2, 16, 12, // rows 12..16 valid, 16..28 OOB -> 0.0
+                2, 2, 16, 100, // all OOB -> 0.0
+            ],
+            &[2, 4],
+        )
+        .unwrap();
+        let sc_flat = crate::models::hy_v4_flash::ops::try_indexer_score_decode_batched(
+            &q, &w, &k_flat, None, &flat_meta, n_g_max, 2,
+        )
+        .unwrap()
+        .expect("batched score flat");
+        let flat_vals = read_f32(&sc_flat);
+        for r in 0..2 {
+            for g in 0..4 {
+                assert_eq!(flat_vals[r * n_g_max + g], want_b0);
+            }
+            for g in 4..16 {
+                assert_eq!(flat_vals[r * n_g_max + g], 0.0);
+            }
+        }
+        for r in 2..4 {
+            for g in 0..16 {
+                assert_eq!(flat_vals[r * n_g_max + g], 0.0);
+            }
+        }
+
+        // 2. Top-k cells batched: OOB row_lane (< 0 and >= n_lanes), negative page ID,
+        //    and logical cells indexing past max_pages across both fast (vis <= n_top)
+        //    and radix (vis > n_top) paths.
+        // page_table [2, 2]:
+        // - lane 0: [3, -1] (page 0 -> phys 3, page 1 -> negative, page 2+ -> OOB)
+        // - lane 1: [5, 7]  (page 0 -> phys 5, page 1 -> phys 7, page 2+ -> OOB)
+        let pt_tk = MxArray::from_int32(&[3, -1, 5, 7], &[2, 2]).unwrap();
+        let pt_vec = vec![vec![3, -1], vec![5, 7]];
+        let (n_top, kpool, kmax) = (4usize, 4usize, 20usize);
+        // 24 groups = 96 cells = 3 pages (page 2 is OOB for max_pages=2).
+        let ng_tk = 24usize;
+        // Row 0 (lane 0, vis=3 <= n_top fast path, tail on page 1 (-1) and page 2 (OOB))
+        // Row 1 (lane 0, vis=20 > n_top radix path, highest scores on groups 0, 8(neg page), 16(OOB page), 1)
+        // Row 2 (lane 1, vis=20 > n_top radix path, highest scores on groups 0, 8(page 1), 16(OOB page), 1)
+        // Row 3 (row_lane=2 >= n_lanes -> all -1)
+        // Row 4 (row_lane=-1 < 0 -> all -1)
+        let mut r_radix = vec![0.0f32; ng_tk];
+        r_radix[0] = 10.0;
+        r_radix[1] = 9.0;
+        r_radix[8] = 8.0; // cells 32..36 -> page 1
+        r_radix[16] = 7.0; // cells 64..68 -> page 2 (OOB)
+        let tk_rows = vec![
+            vec![1.0f32; ng_tk],
+            r_radix.clone(),
+            r_radix,
+            vec![1.0f32; ng_tk],
+            vec![1.0f32; ng_tk],
+        ];
+        let tk_vis = [3, 20, 20, 20, 3];
+        let tk_ts = [32, 64, 60, 0, 0];
+        let tk_tl = [4, 2, 4, 2, 2];
+        let tk_rl = [0, 0, 1, 2, -1];
+        let tk_flat: Vec<f32> = tk_rows.iter().flatten().copied().collect();
+        let tk_sc = arr(&tk_flat, &[tk_rows.len(), ng_tk]);
+        let got_tk = crate::models::hy_v4_flash::ops::try_indexer_topk_cells_batched(
+            &tk_sc,
+            &i32_arr(&tk_vis),
+            &i32_arr(&tk_ts),
+            &i32_arr(&tk_tl),
+            Some(&pt_tk),
+            &i32_arr(&tk_rl),
+            n_top,
+            kpool,
+            kmax,
+            BLOCK as usize,
+        )
+        .unwrap()
+        .expect("batched topk bounds");
+        let want_tk = cpu_topk_cells(
+            &tk_rows,
+            &tk_vis,
+            &tk_ts,
+            &tk_tl,
+            Some(&pt_vec),
+            &tk_rl,
+            (n_top, kpool, kmax),
+        );
+        let got_tk_v = read_i32(&got_tk);
+        assert_eq!(got_tk_v, want_tk, "batched topk OOB lane/page bounds");
+        // Explicitly assert OOB lane rows (rows 3 and 4) are all -1.
+        assert!(got_tk_v[3 * kmax..4 * kmax].iter().all(|&v| v == -1));
+        assert!(got_tk_v[4 * kmax..5 * kmax].iter().all(|&v| v == -1));
+
+        // 3. Unbatched top-k with 1-D page_ids containing negative / OOB page accesses.
+        let p1d = MxArray::from_int32(&[4, -1], &[2]).unwrap();
+        let got_single = crate::models::hy_v4_flash::ops::try_indexer_topk_cells(
+            &tk_sc.slice(&[1, 0], &[2, ng_tk as i64]).unwrap(),
+            &i32_arr(&[20]),
+            &i32_arr(&[64]),
+            &i32_arr(&[2]),
+            Some(&p1d),
+            n_top,
+            kpool,
+            kmax,
+            BLOCK as usize,
+        )
+        .unwrap()
+        .expect("single topk page bounds");
+        let want_single = cpu_topk_cells(
+            &tk_rows[1..2],
+            &[20],
+            &[64],
+            &[2],
+            Some(&[vec![4, -1]]),
+            &[0],
+            (n_top, kpool, kmax),
+        );
+        assert_eq!(
+            read_i32(&got_single),
+            want_single,
+            "single topk page bounds"
+        );
+    }
+
+    /// Reusing one `WaveIndexerBatchMeta` across multiple indexed layers matches
+    /// fresh `select_paged_slots_batch` bit-for-bit, never materializes unused
+    /// `SlotMap` GPU arrays on pure-sparse decode waves, and cleanly ignores
+    /// stale metadata after a block table mutation.
+    #[test]
+    fn wave_indexer_batch_meta_reused_across_layers_matches_fresh_and_keeps_slotmap_lazy() {
+        const LAYERS: usize = 3;
+        let g = IndexerGeometry { n_top: 8, ..real() };
+        let pg = PageGeometry {
+            layers: LAYERS as u32,
+            half: 32,
+            index_rows: BLOCK / g.kpool as u32,
+            index_dim: g.head_dim as u32,
+        };
+        let mut adapter_fresh = match create(&pg, 256, 64, 64, u64::MAX) {
+            Ok(a) => a,
+            Err(e) if crate::test_support::metal_device_absent(&e.to_string()) => {
+                eprintln!("skipping wave_indexer_batch_meta test: {e}");
+                return;
+            }
+            Err(e) => panic!("Hy4 paged pool: {e}"),
+        };
+        let mut adapter_meta = create(&pg, 256, 64, 64, u64::MAX).unwrap();
+
+        let weights: Vec<IndexerWeights> = (0..LAYERS)
+            .map(|l| indexer_weights(&g, 801 + l as u64 * 17).0)
+            .collect();
+        let ix = Indexer::new(g.clone(), &weights[0]).unwrap();
+
+        // 4 all-sparse lanes with distinct lengths and non-contiguous physical pages.
+        let lane_specs_full: [(SeqId, usize, usize, u64); 4] = [
+            (10, 64, 6, 611),
+            (20, 98, 6, 617),
+            (30, 44, 6, 623),
+            (40, 76, 6, 629),
+        ];
+
+        let mut lane_xs = Vec::new();
+        let mut lane_qrs = Vec::new();
+        let mut fresh_states: Vec<Vec<PagedIndexerState>> =
+            (0..LAYERS).map(|_| Vec::with_capacity(4)).collect();
+        let mut meta_states: Vec<Vec<PagedIndexerState>> =
+            (0..LAYERS).map(|_| Vec::with_capacity(4)).collect();
+
+        for &(seq, pref, dec, seed) in &lane_specs_full {
+            let total = pref + dec;
+            let xs = inputs(total, D, seed);
+            let qrs = inputs(total, Q_LORA, seed + 1);
+            let (xp, qp) = (rows_of(&xs[..pref]), rows_of(&qrs[..pref]));
+
+            let dummy = 2000 + seq;
+            adapter_fresh.record_tokens_for(dummy, &[7; 32]).unwrap();
+            adapter_meta.record_tokens_for(dummy, &[7; 32]).unwrap();
+            adapter_fresh
+                .record_tokens_for(seq, &vec![2; pref])
+                .unwrap();
+            adapter_meta.record_tokens_for(seq, &vec![2; pref]).unwrap();
+
+            let slots_f = SlotMap::of(&adapter_fresh).unwrap();
+            let slots_m = SlotMap::of(&adapter_meta).unwrap();
+            for l in 0..LAYERS {
+                let mut st_f = PagedIndexerState::new(l as u32, &g);
+                let mut st_m = PagedIndexerState::new(l as u32, &g);
+                let _ = ix
+                    .select_paged_slots(
+                        &weights[l],
+                        call(&xp, &qp, 0, RowKind::Prefill),
+                        &mut st_f,
+                        &mut adapter_fresh,
+                        &slots_f,
+                    )
+                    .unwrap();
+                let _ = ix
+                    .select_paged_slots(
+                        &weights[l],
+                        call(&xp, &qp, 0, RowKind::Prefill),
+                        &mut st_m,
+                        &mut adapter_meta,
+                        &slots_m,
+                    )
+                    .unwrap();
+                fresh_states[l].push(st_f);
+                meta_states[l].push(st_m);
+            }
+            lane_xs.push(rows_of(&xs[pref..total]));
+            lane_qrs.push(rows_of(&qrs[pref..total]));
+        }
+
+        let mut fresh_maps = Vec::new();
+        let mut meta_maps = Vec::new();
+        for &(seq, _, dec, _) in &lane_specs_full {
+            adapter_fresh.record_tokens_for(seq, &vec![3; dec]).unwrap();
+            let fm = SlotMap::of(&adapter_fresh).unwrap();
+            assert!(!fm.is_materialized(), "SlotMap::of must be lazy");
+            fresh_maps.push(fm);
+
+            adapter_meta.record_tokens_for(seq, &vec![3; dec]).unwrap();
+            let mm = SlotMap::of(&adapter_meta).unwrap();
+            assert!(!mm.is_materialized(), "SlotMap::of must be lazy");
+            meta_maps.push(mm);
+        }
+
+        // Hoist WaveIndexerBatchMeta ONCE for all 3 indexed layers.
+        let specs: Vec<(SeqId, usize, usize)> = lane_specs_full
+            .iter()
+            .map(|&(seq, pref, dec, _)| (seq, pref, dec))
+            .collect();
+        let batch_meta = ix
+            .build_paged_batch_meta(&specs, &adapter_meta)
+            .unwrap()
+            .expect("4 sparse lanes must build WaveIndexerBatchMeta");
+
+        for l in 0..LAYERS {
+            let mut fresh_lanes: Vec<PagedBatchLane<'_>> = fresh_states[l]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, state)| PagedBatchLane {
+                    seq: lane_specs_full[i].0,
+                    x: &lane_xs[i],
+                    qr: &lane_qrs[i],
+                    start: lane_specs_full[i].1,
+                    pre: None,
+                    state,
+                    slots: &fresh_maps[i],
+                })
+                .collect();
+            let fresh_outs = ix
+                .select_paged_slots_batch(
+                    &weights[l],
+                    &mut fresh_lanes,
+                    &mut adapter_fresh,
+                    RowKind::Decode,
+                )
+                .unwrap();
+
+            let mut meta_lanes: Vec<PagedBatchLane<'_>> = meta_states[l]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, state)| PagedBatchLane {
+                    seq: lane_specs_full[i].0,
+                    x: &lane_xs[i],
+                    qr: &lane_qrs[i],
+                    start: lane_specs_full[i].1,
+                    pre: None,
+                    state,
+                    slots: &meta_maps[i],
+                })
+                .collect();
+            let meta_outs = ix
+                .select_paged_slots_batch_with_meta(
+                    &weights[l],
+                    &mut meta_lanes,
+                    &mut adapter_meta,
+                    RowKind::Decode,
+                    Some(&batch_meta),
+                )
+                .unwrap();
+
+            assert_eq!(meta_outs.len(), 4);
+            for i in 0..4 {
+                assert_eq!(
+                    read_i32(&meta_outs[i]),
+                    read_i32(&fresh_outs[i]),
+                    "layer {l} lane {i}: reused WaveIndexerBatchMeta must match fresh batch bit-for-bit"
+                );
+            }
+        }
+
+        if unsafe { mlx_sys::mlx_metal_is_available() } {
+            for (i, m) in meta_maps.iter().enumerate() {
+                assert!(
+                    !m.is_materialized(),
+                    "pure-sparse decode wave must never materialize SlotMap for lane {i}"
+                );
+            }
+        }
+
+        // Passing stale `batch_meta` on the next step (new start + new physical page)
+        // must cleanly reject the stale cache and still match fresh batch bit-for-bit.
+        let mut next_fresh_maps = Vec::new();
+        let mut next_meta_maps = Vec::new();
+        for &(seq, _, dec, _) in &lane_specs_full {
+            adapter_fresh.record_tokens_for(seq, &vec![4; dec]).unwrap();
+            next_fresh_maps.push(SlotMap::of(&adapter_fresh).unwrap());
+            adapter_meta.record_tokens_for(seq, &vec![4; dec]).unwrap();
+            next_meta_maps.push(SlotMap::of(&adapter_meta).unwrap());
+        }
+        let mut next_fresh_lanes: Vec<PagedBatchLane<'_>> = fresh_states[0]
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| PagedBatchLane {
+                seq: lane_specs_full[i].0,
+                x: &lane_xs[i],
+                qr: &lane_qrs[i],
+                start: lane_specs_full[i].1 + lane_specs_full[i].2,
+                pre: None,
+                state,
+                slots: &next_fresh_maps[i],
+            })
+            .collect();
+        let next_fresh_outs = ix
+            .select_paged_slots_batch(
+                &weights[0],
+                &mut next_fresh_lanes,
+                &mut adapter_fresh,
+                RowKind::Decode,
+            )
+            .unwrap();
+        let mut next_meta_lanes: Vec<PagedBatchLane<'_>> = meta_states[0]
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| PagedBatchLane {
+                seq: lane_specs_full[i].0,
+                x: &lane_xs[i],
+                qr: &lane_qrs[i],
+                start: lane_specs_full[i].1 + lane_specs_full[i].2,
+                pre: None,
+                state,
+                slots: &next_meta_maps[i],
+            })
+            .collect();
+        let next_meta_outs = ix
+            .select_paged_slots_batch_with_meta(
+                &weights[0],
+                &mut next_meta_lanes,
+                &mut adapter_meta,
+                RowKind::Decode,
+                Some(&batch_meta),
+            )
+            .unwrap();
+        for i in 0..4 {
+            assert_eq!(
+                read_i32(&next_meta_outs[i]),
+                read_i32(&next_fresh_outs[i]),
+                "stale WaveIndexerBatchMeta fallback lane {i} must match fresh batch"
+            );
+        }
     }
 }

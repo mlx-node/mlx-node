@@ -129,11 +129,33 @@ impl Decoder {
         Ok(windows.len() > 1
             && windows.iter().all(|w| w.len() > 8)
             && self.verification.is_none()
-            && self.device_routes.is_none()
+            && self.device_routes.is_off()
             && self.gguf()
             && !self.weights.plan.direct
             && self.resident_banks(i).is_none()
             && self.weights.expert_slot_capacity(experts, top)? > 0)
+    }
+
+    /// Metal direct residency: wait for layer `i`'s direct fill if still
+    /// running and run short-prefill (`M >= 2`) routed experts directly on
+    /// GPU-resident banks without host route readbacks (`selected.to_uint32()`)
+    /// or `from_uint32` re-upload.
+    fn metal_direct_resident_banks(
+        &mut self,
+        i: usize,
+        selected: &MxArray,
+        tokens: i64,
+    ) -> Result<Option<(Banks, MxArray, usize)>> {
+        if tokens >= 2
+            && self.weights.plan.direct
+            && crate::engine::persistence::compiled_forward_backend_available()
+        {
+            let Some((banks, local)) = self.weights.device_expert_slots(i, selected)? else {
+                return Ok(None);
+            };
+            return Ok(Some((banks, local, self.config.num_experts)));
+        }
+        Ok(None)
     }
 
     pub(super) fn resident_experts(
@@ -143,14 +165,16 @@ impl Decoder {
         scores: &MxArray,
         i: usize,
     ) -> Result<Option<MxArray>> {
+        let tokens = x.shape()?[1];
         let (banks, ids, experts) = if let Some(banks) = self.resident_banks(i) {
             (banks, selected.reshape(&[-1])?, self.config.num_experts)
         } else if let Some(direct) = self.cuda_direct_resident_banks(i, selected)? {
             direct
+        } else if let Some(direct) = self.metal_direct_resident_banks(i, selected, tokens)? {
+            direct
         } else {
             return Ok(None);
         };
-        let tokens = x.shape()?[1];
         let top = self.config.num_experts_per_tok;
         let h = self.config.hidden_size;
         if top == 10
@@ -976,7 +1000,7 @@ impl Decoder {
                     self.submit(&[&out], "qwen4::batch::mlp")?;
                 }
             }
-        } else if !self.async_device_prefill() || (i >= 1 && (i - 1).is_multiple_of(3)) {
+        } else if !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3)) {
             self.submit(&[&out], "qwen4::batch::mlp")?;
         }
         Ok((out, next_normed))
@@ -1012,12 +1036,13 @@ impl Decoder {
         let out = Self::inject(x, branch, &gate)?;
         // The next router readback (or final window output) fences this
         // graph. Slot-bank readers remain retained until their own fence.
-        // Reference schedule: first two layers, then groups of three.
+        // Submit Layer 0 immediately so GPU overlaps with Layer 1 PLE, then
+        // groups of three.
         if self.cuda_deferred_state() {
             if (i + 1).is_multiple_of(6) {
                 self.submit(&[&out], "qwen4::batch::mlp")?;
             }
-        } else if !self.async_device_prefill() || (i >= 1 && (i - 1).is_multiple_of(3)) {
+        } else if !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3)) {
             self.submit(&[&out], "qwen4::batch::mlp")?;
         }
 
@@ -1026,7 +1051,7 @@ impl Decoder {
 
     pub(super) fn moe_batch(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
         let (selected, scores) = self.route_window(x, i)?;
-        if self.device_routes.is_none()
+        if self.device_routes.is_off()
             && let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)?
         {
             return Ok(out);
@@ -1088,7 +1113,7 @@ impl Decoder {
         let c = self.config.clone();
         let tokens = x.shape()?[1] as usize;
         let top = c.num_experts_per_tok;
-        let resident = if self.device_routes.is_some() {
+        let resident = if self.device_routes.is_active() {
             Some(self.tentative_prefill_experts(x, selected, scores, i)?)
         } else {
             self.resident_experts(x, selected, scores, i)?

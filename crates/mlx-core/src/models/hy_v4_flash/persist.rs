@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 #[cfg(test)]
 use std::time::Instant;
@@ -24,8 +25,8 @@ use super::mtp::{LagMark, Lagged};
 use super::owner::draft_state_at;
 use super::paged::{PAGE_DTYPE, PageGeometry};
 use super::persist_codec::{
-    StateShape, block_layout, decode_segment, decode_state, encode_segment, encode_state_into,
-    split_block,
+    DraftShape, StateShape, block_layout, decode_segment, decode_state, encode_segment,
+    encode_state_into, split_block, try_decode_segment, try_decode_state_at,
 };
 use super::persist_writer::{Closer, Telemetry};
 use super::prefill::{BLOCK_ROWS, StateRow, turn_row};
@@ -36,7 +37,9 @@ use super::prefix_state::{
 use crate::array::MxArray;
 #[cfg(test)]
 use crate::disk_tier::binary_codec::draft_segment_key;
-use crate::disk_tier::prefix_disk::{DiskRead, FlushPolicy, PrefixCodec, PrefixDisk};
+use crate::disk_tier::prefix_disk::{
+    DecodeOutcome, DiskRead, FlushPolicy, PrefixCodec, PrefixDisk,
+};
 use crate::disk_tier::state_disk::lineage_keys;
 use crate::disk_tier::store::{EntryId, HybridStateStore, Lineage};
 use crate::disk_tier::{DiskTier, DiskTierOptions, PersistentIdentity, TierHandle};
@@ -53,6 +56,8 @@ pub const FLAT_RUN: usize = 32;
 pub const TAG: &str = "hy4-prefix-v1";
 /// The most bytes one MTP segment object may read.
 pub const SEGMENT_BOUND: u64 = 4 << 20;
+/// Generous safetensors framing margin above one exact `HY4G` segment payload.
+const SEGMENT_SIDECAR_MARGIN: u64 = 4096;
 
 pub(crate) type Store = HybridStateStore<Held<PrefixState>>;
 
@@ -367,12 +372,36 @@ impl PrefixCodec for Hy4Codec {
         decode_state(bytes, &self.shape, segments).filter(|state| state.row == row)
     }
 
+    fn try_decode_state(
+        &self,
+        bytes: &[u8],
+        row: usize,
+        segments: Vec<Arc<Segment>>,
+    ) -> DecodeOutcome<PrefixState> {
+        match try_decode_state_at(bytes, &self.shape, Some(row), segments) {
+            Ok(Some(state)) => DecodeOutcome::Ok(state),
+            Ok(None) => DecodeOutcome::Corrupt,
+            Err(err) => DecodeOutcome::Materialize(err),
+        }
+    }
+
     fn encode_segment(&self, _stride: usize, segment: &Arc<Segment>) -> Result<Option<Vec<u8>>> {
         encode_segment(segment)
     }
 
     fn decode_segment(&self, bytes: &[u8]) -> Option<Arc<Segment>> {
         Some(Arc::new(decode_segment(bytes, self.shape.draft.as_ref()?)?))
+    }
+
+    fn try_decode_segment(&self, bytes: &[u8]) -> DecodeOutcome<Arc<Segment>> {
+        let Some(draft) = self.shape.draft.as_ref() else {
+            return DecodeOutcome::Corrupt;
+        };
+        match try_decode_segment(bytes, draft) {
+            Ok(Some(seg)) => DecodeOutcome::Ok(Arc::new(seg)),
+            Ok(None) => DecodeOutcome::Corrupt,
+            Err(err) => DecodeOutcome::Materialize(err),
+        }
     }
 
     /// Prompt-end replay states (cold `!any_written` states and warm
@@ -396,11 +425,13 @@ pub enum Read {
     State(PrefixState),
     /// The staging buffer did not come back in time: the object stays.
     Busy,
+    /// A transient OS I/O error occurred while reading: the object stayed on disk.
+    Io,
     /// It did not read back: the object is gone.
     Failed,
 }
 
-pub(crate) struct Disk(PrefixDisk<Hy4Codec>);
+pub(crate) struct Disk(PrefixDisk<Hy4Codec>, Arc<AtomicUsize>, Arc<AtomicU64>);
 
 impl Deref for Disk {
     type Target = PrefixDisk<Hy4Codec>;
@@ -430,7 +461,78 @@ impl Disk {
             layout: block_layout(&page),
             page,
         };
-        PrefixDisk::open(tier, telemetry, codec).map(Self)
+        PrefixDisk::open(tier, telemetry, codec).map(|disk| {
+            Self(
+                disk,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicU64::new(0)),
+            )
+        })
+    }
+
+    /// Counter bounding concurrent detached async SSD state reader threads
+    /// (`hy4-ssd-state-read`) for this disk tier.
+    pub(crate) fn inflight_state_reads(&self) -> &Arc<AtomicUsize> {
+        &self.1
+    }
+
+    /// Counter tracking raw host bytes reserved by all in-flight async SSD
+    /// state + MTP segment restores (while reading, queued, or parked in
+    /// `StatePhase::Ready`).
+    pub(crate) fn inflight_state_bytes(&self) -> &Arc<AtomicU64> {
+        &self.2
+    }
+
+    /// Current live raw host bytes reserved across all in-flight async SSD
+    /// restore tickets.
+    pub(crate) fn inflight_state_bytes_count(&self) -> u64 {
+        self.2.load(Ordering::Acquire)
+    }
+
+    /// Exact encoded byte length of one valid `HY4G` MTP draft segment when MTP
+    /// is enabled on this disk tier.
+    pub(crate) fn segment_encoded_bytes(&self) -> Option<u64> {
+        self.0
+            .codec
+            .shape
+            .draft
+            .as_ref()
+            .map(DraftShape::segment_encoded_bytes)
+    }
+
+    /// Tight upper bound on one `HybridDraft` sidecar `.safetensors` file read
+    /// passed to `ColdCacheManager::load_object`.
+    pub(crate) fn segment_read_bound(&self) -> u64 {
+        self.segment_encoded_bytes()
+            .map_or(SEGMENT_BOUND, |encoded| {
+                encoded
+                    .saturating_add(SEGMENT_SIDECAR_MARGIN)
+                    .min(SEGMENT_BOUND)
+            })
+    }
+
+    /// Upper-bound raw host bytes held in flight while reading and buffering
+    /// one `HY4S` state payload (`payload_bytes`) plus `segment_count` `HY4G`
+    /// segment payloads (including one transient sidecar read buffer when
+    /// segments are present).
+    pub(crate) fn raw_restore_bytes(
+        &self,
+        payload_bytes: u64,
+        segment_count: usize,
+    ) -> Option<u64> {
+        if segment_count == 0 {
+            return Some(payload_bytes);
+        }
+        let seg_bytes = self.segment_encoded_bytes()?;
+        let all_segments = (segment_count as u64).checked_mul(seg_bytes)?;
+        payload_bytes
+            .checked_add(all_segments)?
+            .checked_add(self.segment_read_bound())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_state_read_count(&self) -> usize {
+        self.1.load(Ordering::Acquire)
     }
 
     /// The adapter restores the KV blocks of a state's chain from this
@@ -449,7 +551,7 @@ impl Disk {
         if !fits {
             return Err(bad("the pool's page is not the stored blocks' page"));
         }
-        self.0.attach_kv_only(adapter);
+        self.0.attach_state_only(adapter);
         Ok(())
     }
 
@@ -592,6 +694,7 @@ impl Disk {
         {
             DiskRead::State(state) => Read::State(state),
             DiskRead::Busy => Read::Busy,
+            DiskRead::Io => Read::Io,
             DiskRead::Failed => Read::Failed,
         }
     }
@@ -925,7 +1028,7 @@ impl FlatTier {
             SEGMENT_BOUND,
         ) {
             Read::State(s) => s,
-            Read::Busy => return None,
+            Read::Busy | Read::Io => return None,
             Read::Failed => {
                 self.states.store_mut().remove(id);
                 return None;

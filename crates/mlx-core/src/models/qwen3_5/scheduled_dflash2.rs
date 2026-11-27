@@ -6,25 +6,31 @@
 use napi::bindgen_prelude::{Error, Result};
 
 use super::decoder_layer::{AttentionType, DecoderLayer};
-use super::dflash2::DFLASH2_VERIFY_ROWS;
-use super::dflash2_decode::{draft_greedy_block, full_verify_ids, propose_block};
-use super::dflash2_state::paged::OpenVerify;
+use super::dflash2::{
+    DFLASH2_DRAFT_PROPOSALS, DFLASH2_VERIFY_ROWS, DFlash2BatchProposalLane, DFlash2ContextCache,
+    DFlash2Model, DenseTargetView, SelectorPath,
+};
+use super::dflash2_decode::{DraftedProposals, draft_greedy_block, full_verify_ids, propose_block};
+use super::dflash2_state::paged::{DraftLane, OpenVerify};
 use super::gated_delta_net::GdnLayerTape;
 use super::gdn_blob::GdnStateBlobs;
 use super::model::{LentRecurrent, Qwen35Inner};
-use super::paged_forward::{VerifyWaveLane, paged_verify_wave};
-use super::scheduled_mtp::MtpCache;
-use crate::array::MxArray;
-use crate::engine::backend::DsparkProposal;
+use super::paged_forward::{
+    VerifyInput, VerifyWaveLaneInput, paged_verify_wave_input,
+    run_recorded_dflash2_verify_step_input,
+};
+use crate::array::{DType, MxArray};
+use crate::engine::backend::{DsparkProposal, SpecFrontier};
 use crate::engine::dspark_timeline::{self as timeline, Mark};
 use crate::engine::hybrid_scheduler::{
-    HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
+    HybridSchedulerBackend, ScheduledProposalRequest, ScheduledVerifyCommit, ScheduledVerifyRow,
 };
 use crate::engine::params::ChatParams;
 use crate::engine::scheduled_verify::{
     ScheduledDraftVerify, ScheduledVerifyBatch, partition_verify_wave_groups,
 };
-use crate::transformer::paged_kv_cache_adapter::PagedRaggedRow;
+use crate::engine::spec_paged::SpecPagedCache;
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, PagedRaggedRow};
 
 fn missing_lane(seq: u32) -> Error {
     Error::from_reason(format!("scheduled DFlash2 sequence {seq} has no lane"))
@@ -113,13 +119,14 @@ fn wave_groups(inner: &Qwen35Inner, rows: &[(PagedRaggedRow, Vec<u32>)]) -> Vec<
 
 /// One verify wave over `group` (indexes of `rows`): every lane's cells lent
 /// out at once, a lane without packed cells packed, one
-/// [`paged_verify_wave`], and every lent set given back on every exit. Each
-/// lane's verify is then open; returns each lane's logits `[1, 8, vocab]`.
+/// [`paged_verify_wave_input`], and every lent set given back on every exit.
+/// Each lane's verify is then open; returns each lane's logits `[1, 8, vocab]`.
 /// On an error every lane's slots view its current cell again, and the
 /// caller's transaction retracts every row of the step.
 fn run_wave(
     inner: &mut Qwen35Inner,
     rows: &[(PagedRaggedRow, Vec<u32>)],
+    lane_device_ids: &[Option<MxArray>],
     group: &[usize],
     tap_layers: &[usize],
     tiled: bool,
@@ -138,7 +145,15 @@ fn run_wave(
         }
     }
     let planes_before = crate::models::quantized_linear::planes_calls();
-    let waved = wave_forward(inner, rows, group, &mut lent, tap_layers, tiled);
+    let waved = wave_forward(
+        inner,
+        rows,
+        lane_device_ids,
+        group,
+        &mut lent,
+        tap_layers,
+        tiled,
+    );
     let planes_calls = crate::models::quantized_linear::planes_calls() - planes_before;
     let logits = match waved {
         Ok(waved) => open_wave(inner, rows, group, waved, planes_calls),
@@ -199,6 +214,7 @@ fn open_wave(
 fn wave_forward(
     inner: &mut Qwen35Inner,
     rows: &[(PagedRaggedRow, Vec<u32>)],
+    lane_device_ids: &[Option<MxArray>],
     group: &[usize],
     lent: &mut [LentRecurrent],
     tap_layers: &[usize],
@@ -227,9 +243,16 @@ fn wave_forward(
             .get(&cells.seq)
             .and_then(|lane| lane.gdn.as_ref())
             .ok_or_else(super::dflash2_decode::missing_cells)?;
-        wave.push(VerifyWaveLane {
+        let ids = match lane_device_ids[index].as_ref() {
+            Some(dev) => VerifyInput::Device {
+                ids: dev,
+                rows: rows[index].1.len(),
+            },
+            None => VerifyInput::Host(&rows[index].1),
+        };
+        wave.push(VerifyWaveLaneInput {
             seq: cells.seq,
-            ids: &rows[index].1,
+            ids,
             caches: &mut cells.caches,
             gdn,
             tape,
@@ -240,7 +263,7 @@ fn wave_forward(
         .paged_adapter
         .as_mut()
         .ok_or_else(|| Error::from_reason("DFlash2 verify has no paged adapter"))?;
-    let outputs = paged_verify_wave(
+    let outputs = paged_verify_wave_input(
         &mut wave,
         &inner.embedding,
         &inner.layers,
@@ -344,6 +367,297 @@ pub(crate) fn propose(
     Ok(proposal)
 }
 
+/// Batched multi-lane draft proposal across up to `WAVE_LANES` (4) eligible
+/// DFlash2 lanes in ONE shared draft forward (`DFlash2Model::propose_with_batched`),
+/// cutting 4-lane draft `lm_head` weight streaming by 4×.
+pub(crate) fn propose_batch(
+    inner: &mut Qwen35Inner,
+    requests: &mut [ScheduledProposalRequest<'_>],
+) -> Vec<Result<DsparkProposal>> {
+    if requests.len() <= 1 {
+        return requests
+            .iter_mut()
+            .map(|req| {
+                propose(
+                    inner,
+                    req.seq_id,
+                    req.anchor,
+                    req.max_drafts,
+                    req.params,
+                    req.rng,
+                )
+            })
+            .collect();
+    }
+    if inner.dflash2.is_none() {
+        return (0..requests.len()).map(|_| Err(missing_draft())).collect();
+    }
+
+    struct ExtractedPropose {
+        orig_idx: usize,
+        seq: u32,
+        anchor: u32,
+        max_drafts: usize,
+        temperature: f64,
+        device_path: bool,
+        lane: DraftLane,
+    }
+
+    let mut results: Vec<Option<Result<DsparkProposal>>> =
+        (0..requests.len()).map(|_| None).collect();
+    let mut extracted: Vec<ExtractedPropose> = Vec::with_capacity(requests.len());
+    for (i, req) in requests.iter().enumerate() {
+        match inner.dflash2_states.seq_lanes.remove(&req.seq_id) {
+            None => results[i] = Some(Err(missing_lane(req.seq_id))),
+            Some(lane) if lane.open.is_some() => {
+                inner.dflash2_states.seq_lanes.insert(req.seq_id, lane);
+                results[i] = Some(Err(Error::from_reason(
+                    "scheduled DFlash2 propose: prior verify was not committed",
+                )));
+            }
+            Some(lane) => {
+                let temperature = req
+                    .params
+                    .sampling_config
+                    .unwrap_or_default()
+                    .temperature
+                    .unwrap_or(1.0);
+                let device_path = req.params.repetition_penalty == 1.0
+                    && req.params.presence_penalty == 0.0
+                    && req.params.frequency_penalty == 0.0;
+                extracted.push(ExtractedPropose {
+                    orig_idx: i,
+                    seq: req.seq_id,
+                    anchor: req.anchor,
+                    max_drafts: req.max_drafts,
+                    temperature,
+                    device_path,
+                    lane,
+                });
+            }
+        }
+    }
+
+    if !extracted.is_empty() {
+        let mut all_rngs: Vec<&mut dyn rand::Rng> = Vec::with_capacity(extracted.len());
+        let mut next_ext = 0usize;
+        for (i, req) in requests.iter_mut().enumerate() {
+            if next_ext < extracted.len() && extracted[next_ext].orig_idx == i {
+                all_rngs.push(req.rng);
+                next_ext += 1;
+            }
+        }
+        let mut rng_iter = all_rngs.into_iter();
+        let mut ext_iter = extracted.into_iter();
+        let Some(draft) = inner.dflash2.as_ref() else {
+            return (0..requests.len()).map(|_| Err(missing_draft())).collect();
+        };
+        let embedding = &inner.embedding;
+        let lm_head = inner.lm_head.as_ref();
+
+        while ext_iter.len() > 0 {
+            let remaining = ext_iter.len();
+            // Avoid a trailing singleton chunk (e.g. 5 lanes -> 3 + 2 instead of 4 + 1)
+            // so every lane in a multi-lane batch runs through `propose_with_batched`,
+            // keeping its pre-propose ring handles intact for `restore_draft_handles`.
+            let chunk_len = if remaining == WAVE_LANES + 1 {
+                WAVE_LANES - 1
+            } else {
+                remaining.min(WAVE_LANES)
+            };
+            let mut chunk: Vec<ExtractedPropose> = ext_iter.by_ref().take(chunk_len).collect();
+            let mut rng_chunk: Vec<&mut dyn rand::Rng> =
+                rng_iter.by_ref().take(chunk_len).collect();
+
+            if chunk.len() == 1 {
+                let Some(mut item) = chunk.pop() else {
+                    continue;
+                };
+                let Some(rng) = rng_chunk.pop() else {
+                    inner.dflash2_states.seq_lanes.insert(item.seq, item.lane);
+                    results[item.orig_idx] = Some(Err(Error::from_reason(
+                        "scheduled DFlash2 propose_batch missing rng slot",
+                    )));
+                    continue;
+                };
+                let res = {
+                    let _focus = timeline::focus_lane(item.seq);
+                    draft
+                        .propose(
+                            embedding,
+                            lm_head,
+                            &mut item.lane.ring,
+                            item.anchor,
+                            DFLASH2_DRAFT_PROPOSALS,
+                            item.temperature,
+                            item.device_path,
+                            None,
+                            rng,
+                        )
+                        .and_then(|(path, draft_sparse_dists)| {
+                            timeline::mark(Mark::DraftGraph);
+                            let (draft_ids, device_draft_ids, device_draft_sparse) = match path {
+                                SelectorPath::Device(ids) => (Vec::new(), Some(ids), None),
+                                SelectorPath::Sampled { ids, rows } => {
+                                    (Vec::new(), Some(ids), Some(rows))
+                                }
+                                SelectorPath::Host(ids) => (ids, None, None),
+                            };
+                            if crate::accelerator::supports_async_overlap() {
+                                let mut submit_refs: Vec<&MxArray> = Vec::with_capacity(3);
+                                if let Some(ids) = &device_draft_ids {
+                                    submit_refs.push(ids);
+                                }
+                                if let Some(rows) = &device_draft_sparse {
+                                    submit_refs.push(&rows.ids);
+                                    submit_refs.push(&rows.probs);
+                                }
+                                if !submit_refs.is_empty() {
+                                    MxArray::flush_graph_barrier_with_context(
+                                        &submit_refs,
+                                        "scheduled_dflash2_propose_batch",
+                                    )?;
+                                }
+                            }
+                            let mut proposal = DsparkProposal {
+                                draft_ids,
+                                device_draft_ids,
+                                device_draft_sparse,
+                                draft_dists: Vec::new(),
+                                draft_sparse_dists,
+                                keep_probabilities: None,
+                            };
+                            let drafted = match &proposal.device_draft_ids {
+                                Some(ids) => DraftedProposals::Device(ids.clone()),
+                                None => DraftedProposals::Host(
+                                    proposal.draft_ids.iter().map(|&id| id as u32).collect(),
+                                ),
+                            };
+                            item.lane.drafted = Some(drafted);
+                            proposal.truncate(item.max_drafts);
+                            Ok(proposal)
+                        })
+                };
+                if res.is_err() {
+                    item.lane.ring.restore_pre_propose_handles();
+                    item.lane.drafted = None;
+                }
+                inner.dflash2_states.seq_lanes.insert(item.seq, item.lane);
+                results[item.orig_idx] = Some(res);
+                continue;
+            }
+
+            let mut target = DenseTargetView { embedding, lm_head };
+            let mut batch_lanes: Vec<DFlash2BatchProposalLane<'_>> = chunk
+                .iter_mut()
+                .map(|item| DFlash2BatchProposalLane {
+                    context: &mut item.lane.ring,
+                    anchor: item.anchor,
+                    temperature: item.temperature,
+                    device_path: item.device_path,
+                    want_confidence: false,
+                })
+                .collect();
+            let batch_out = draft.propose_with_batched(
+                &mut target,
+                &mut batch_lanes,
+                &mut rng_chunk,
+                DFLASH2_DRAFT_PROPOSALS,
+            );
+            drop(batch_lanes);
+
+            let mut wave_submit_arrays: Vec<MxArray> = Vec::with_capacity(chunk.len() * 3);
+            let mut wave_submitted_lanes: Vec<(usize, u32)> = Vec::with_capacity(chunk.len());
+            for (mut item, outcome) in chunk.into_iter().zip(batch_out) {
+                match outcome {
+                    Ok((path, draft_sparse_dists, _conf)) => {
+                        timeline::lane_mark(item.seq, Mark::DraftGraph);
+                        let (draft_ids, device_draft_ids, device_draft_sparse) = match path {
+                            SelectorPath::Device(ids) => (Vec::new(), Some(ids), None),
+                            SelectorPath::Sampled { ids, rows } => {
+                                (Vec::new(), Some(ids), Some(rows))
+                            }
+                            SelectorPath::Host(ids) => (ids, None, None),
+                        };
+                        let before = wave_submit_arrays.len();
+                        if let Some(ids) = &device_draft_ids {
+                            wave_submit_arrays.push(ids.clone());
+                        }
+                        if let Some(rows) = &device_draft_sparse {
+                            wave_submit_arrays.push(rows.ids.clone());
+                            wave_submit_arrays.push(rows.probs.clone());
+                        }
+                        if wave_submit_arrays.len() > before {
+                            wave_submitted_lanes.push((item.orig_idx, item.seq));
+                        }
+                        let mut proposal = DsparkProposal {
+                            draft_ids,
+                            device_draft_ids,
+                            device_draft_sparse,
+                            draft_dists: Vec::new(),
+                            draft_sparse_dists,
+                            keep_probabilities: None,
+                        };
+                        let drafted = match &proposal.device_draft_ids {
+                            Some(ids) => DraftedProposals::Device(ids.clone()),
+                            None => DraftedProposals::Host(
+                                proposal.draft_ids.iter().map(|&id| id as u32).collect(),
+                            ),
+                        };
+                        item.lane.drafted = Some(drafted);
+                        proposal.truncate(item.max_drafts);
+                        inner.dflash2_states.seq_lanes.insert(item.seq, item.lane);
+                        results[item.orig_idx] = Some(Ok(proposal));
+                    }
+                    Err(err) => {
+                        item.lane.ring.restore_pre_propose_handles();
+                        item.lane.drafted = None;
+                        inner.dflash2_states.seq_lanes.insert(item.seq, item.lane);
+                        results[item.orig_idx] = Some(Err(err));
+                    }
+                }
+            }
+            if !wave_submit_arrays.is_empty() && crate::accelerator::supports_async_overlap() {
+                let submit_refs: Vec<&MxArray> = wave_submit_arrays.iter().collect();
+                if let Err(err) = MxArray::flush_graph_barrier_with_context(
+                    &submit_refs,
+                    "scheduled_dflash2_propose_batch",
+                ) {
+                    for (orig_idx, seq) in wave_submitted_lanes {
+                        if let Some(lane) = inner.dflash2_states.seq_lanes.get_mut(&seq) {
+                            lane.ring.restore_pre_propose_handles();
+                            lane.drafted = None;
+                        }
+                        results[orig_idx] = Some(Err(Error::from_reason(err.reason.clone())));
+                    }
+                }
+            }
+        }
+    }
+
+    results
+        .into_iter()
+        .map(|opt| {
+            opt.unwrap_or_else(|| {
+                Err(Error::from_reason(
+                    "scheduled DFlash2 propose_batch missing slot",
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Restore pre-proposal committed `DraftKvWindow` ring handles for `seq`
+/// before retrying solo `propose_scheduled` after a failed batched draft
+/// evaluation, ensuring solo propose never re-evaluates arrays from a failed
+/// Metal command buffer.
+pub(crate) fn restore_draft_handles(inner: &mut Qwen35Inner, seq: u32) {
+    if let Some(lane) = inner.dflash2_states.seq_lanes.get_mut(&seq) {
+        lane.ring.restore_pre_propose_handles();
+        lane.drafted = None;
+    }
+}
+
 /// The step's verify: 2..=4 plain lanes per wave, every other row its own
 /// `[1, 8]` verify. Each row's ids (anchor, then the driver's
 /// proposals as the engine left them, a thinking cut's included) completed
@@ -373,27 +687,32 @@ pub(crate) fn verify(inner: &mut Qwen35Inner, rows: &[ScheduledVerifyRow]) -> Re
             .ok_or_else(|| missing_lane(row.seq_id))?
             .drafted
             .take();
-        let drafted = match drafted {
-            Some(drafted) => drafted.host()?,
-            None => {
-                let draft = inner.dflash2.as_ref().ok_or_else(missing_draft)?;
-                let ring = &mut inner
-                    .dflash2_states
-                    .seq_lanes
-                    .get_mut(&row.seq_id)
-                    .ok_or_else(|| missing_lane(row.seq_id))?
-                    .ring;
-                draft_greedy_block(
-                    draft,
-                    &inner.embedding,
-                    inner.lm_head.as_ref(),
-                    ring,
-                    row.tokens[0],
-                )?
-            }
+        let ids = if row.tokens.len() == DFLASH2_VERIFY_ROWS {
+            timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
+            row.tokens.clone()
+        } else {
+            let drafted = match drafted {
+                Some(drafted) => drafted.host()?,
+                None => {
+                    let draft = inner.dflash2.as_ref().ok_or_else(missing_draft)?;
+                    let ring = &mut inner
+                        .dflash2_states
+                        .seq_lanes
+                        .get_mut(&row.seq_id)
+                        .ok_or_else(|| missing_lane(row.seq_id))?
+                        .ring;
+                    draft_greedy_block(
+                        draft,
+                        &inner.embedding,
+                        inner.lm_head.as_ref(),
+                        ring,
+                        row.tokens[0],
+                    )?
+                }
+            };
+            timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
+            full_verify_ids(&row.tokens, &drafted)?
         };
-        timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
-        let ids = full_verify_ids(&row.tokens, &drafted)?;
         timeline::lane_mark(row.seq_id, Mark::VerifyInput);
         // Splash `PagedAttention::addVerify`: the booking covers the 8 rows
         // before anything is recorded.
@@ -429,14 +748,284 @@ pub(crate) fn verify(inner: &mut Qwen35Inner, rows: &[ScheduledVerifyRow]) -> Re
     Ok(packed)
 }
 
+/// Device-ID scheduled verify eliminating SYNC #1: speculative rows whose draft
+/// IDs live on GPU stay device-resident through `[N, 8]` `embed` and the target
+/// forward, recording `u32::MAX` placeholders into the paged cache that
+/// [`patch_verify_tokens`] overwrites after the single verify+accept sync.
+pub(crate) fn verify_device(
+    inner: &mut Qwen35Inner,
+    rows: &[ScheduledVerifyRow],
+    device_draft_ids: &[Option<&MxArray>],
+    greedy_argmax: bool,
+) -> Result<MxArray> {
+    if device_draft_ids.len() != rows.len() {
+        return Err(Error::from_reason(format!(
+            "scheduled DFlash2 verify_device width mismatch: device_draft_ids={} != rows={}",
+            device_draft_ids.len(),
+            rows.len()
+        )));
+    }
+    if greedy_argmax {
+        return Err(Error::from_reason(
+            "scheduled Qwen3.8 DFlash2 does not support greedy_argmax verify",
+        ));
+    }
+    if device_draft_ids.iter().all(Option::is_none) {
+        return verify(inner, rows);
+    }
+    let window = inner.pool_context_limit();
+    let mut full_rows = Vec::with_capacity(rows.len());
+    let mut full_device_drafts: Vec<Option<MxArray>> = Vec::with_capacity(rows.len());
+
+    for (row, &dev_opt) in rows.iter().zip(device_draft_ids) {
+        if row.tokens.is_empty() {
+            return Err(Error::from_reason("an empty scheduled DFlash2 row"));
+        }
+        if !row.speculative {
+            if dev_opt.is_some() {
+                return Err(Error::from_reason(
+                    "scheduled DFlash2 verify_device received device drafts for AR peer",
+                ));
+            }
+            full_rows.push(ScheduledVerifyRow {
+                seq_id: row.seq_id,
+                first_position: row.first_position,
+                tokens: row.tokens.clone(),
+                speculative: false,
+            });
+            full_device_drafts.push(None);
+            continue;
+        }
+        if row.tokens.len() > DFLASH2_VERIFY_ROWS {
+            return Err(Error::from_reason(format!(
+                "scheduled DFlash2 verify_device row width {} exceeds {DFLASH2_VERIFY_ROWS}",
+                row.tokens.len()
+            )));
+        }
+
+        let (full_tokens, full_dev) = if let Some(dev_ids) = dev_opt {
+            if dev_ids.ndim()? != 1 || dev_ids.shape_at(0)? + 1 != row.tokens.len() as i64 {
+                return Err(Error::from_reason(format!(
+                    "scheduled DFlash2 verify_device draft shape {:?} does not match row width {}",
+                    dev_ids.shape()?.as_ref(),
+                    row.tokens.len()
+                )));
+            }
+            let draft_len = row.tokens.len() - 1;
+            if row.tokens.len() == DFLASH2_VERIFY_ROWS {
+                let lane = inner
+                    .dflash2_states
+                    .seq_lanes
+                    .get_mut(&row.seq_id)
+                    .ok_or_else(|| missing_lane(row.seq_id))?;
+                lane.drafted = None;
+                let mut placeholder_row = vec![0u32; DFLASH2_VERIFY_ROWS];
+                placeholder_row[0] = row.tokens[0];
+                timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
+                (placeholder_row, Some(dev_ids.clone()))
+            } else {
+                // Keep `lane.drafted` until `patch_verify_tokens` completes the
+                // short host row to 8 tokens after the single verify+accept sync.
+                let tail_opt = match inner
+                    .dflash2_states
+                    .seq_lanes
+                    .get(&row.seq_id)
+                    .ok_or_else(|| missing_lane(row.seq_id))?
+                    .drafted
+                    .as_ref()
+                {
+                    Some(DraftedProposals::Device(full_drafted)) => {
+                        if full_drafted.ndim()? != 1
+                            || full_drafted.shape_at(0)? < DFLASH2_DRAFT_PROPOSALS as i64
+                        {
+                            return Err(Error::from_reason(
+                                "scheduled DFlash2 short device draft tail shape invalid",
+                            ));
+                        }
+                        let tail = full_drafted.slice_axis(
+                            0,
+                            draft_len as i64,
+                            DFLASH2_DRAFT_PROPOSALS as i64,
+                        )?;
+                        let full = if draft_len == 0 {
+                            tail.astype(DType::Int32)?
+                        } else {
+                            MxArray::concatenate(
+                                &dev_ids.astype(DType::Int32)?,
+                                &tail.astype(DType::Int32)?,
+                                0,
+                            )?
+                        };
+                        Some(full)
+                    }
+                    Some(DraftedProposals::Host(full_drafted)) => {
+                        if full_drafted.len() < DFLASH2_DRAFT_PROPOSALS {
+                            return Err(Error::from_reason(
+                                "scheduled DFlash2 short host draft tail too short",
+                            ));
+                        }
+                        let tail_i32: Vec<i32> = full_drafted[draft_len..DFLASH2_DRAFT_PROPOSALS]
+                            .iter()
+                            .map(|&id| id as i32)
+                            .collect();
+                        let tail = MxArray::from_int32(&tail_i32, &[tail_i32.len() as i64])?;
+                        let full = if draft_len == 0 {
+                            tail
+                        } else {
+                            MxArray::concatenate(&dev_ids.astype(DType::Int32)?, &tail, 0)?
+                        };
+                        Some(full)
+                    }
+                    None => None,
+                };
+                if let Some(full_dev) = tail_opt {
+                    let mut placeholder_row = vec![0u32; DFLASH2_VERIFY_ROWS];
+                    placeholder_row[0] = row.tokens[0];
+                    timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
+                    (placeholder_row, Some(full_dev))
+                } else {
+                    // No saved full draft: materialize host draft IDs and fall back
+                    // to the host path for this row.
+                    let draft = inner.dflash2.as_ref().ok_or_else(missing_draft)?;
+                    let ring = &mut inner
+                        .dflash2_states
+                        .seq_lanes
+                        .get_mut(&row.seq_id)
+                        .ok_or_else(|| missing_lane(row.seq_id))?
+                        .ring;
+                    let drafted = draft_greedy_block(
+                        draft,
+                        &inner.embedding,
+                        inner.lm_head.as_ref(),
+                        ring,
+                        row.tokens[0],
+                    )?;
+                    let mut host_prefix = Vec::with_capacity(row.tokens.len());
+                    host_prefix.push(row.tokens[0]);
+                    if draft_len > 0 {
+                        let vals = dev_ids.astype(DType::Int32)?.to_int32()?;
+                        host_prefix.extend(vals.iter().map(|&id| id as u32));
+                    }
+                    timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
+                    (full_verify_ids(&host_prefix, &drafted)?, None)
+                }
+            }
+        } else {
+            let drafted = inner
+                .dflash2_states
+                .seq_lanes
+                .get_mut(&row.seq_id)
+                .ok_or_else(|| missing_lane(row.seq_id))?
+                .drafted
+                .take();
+            let ids = if row.tokens.len() == DFLASH2_VERIFY_ROWS {
+                timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
+                row.tokens.clone()
+            } else {
+                let drafted = match drafted {
+                    Some(drafted) => drafted.host()?,
+                    None => {
+                        let draft = inner.dflash2.as_ref().ok_or_else(missing_draft)?;
+                        let ring = &mut inner
+                            .dflash2_states
+                            .seq_lanes
+                            .get_mut(&row.seq_id)
+                            .ok_or_else(|| missing_lane(row.seq_id))?
+                            .ring;
+                        draft_greedy_block(
+                            draft,
+                            &inner.embedding,
+                            inner.lm_head.as_ref(),
+                            ring,
+                            row.tokens[0],
+                        )?
+                    }
+                };
+                timeline::lane_mark(row.seq_id, Mark::ProposalReadback);
+                full_verify_ids(&row.tokens, &drafted)?
+            };
+            (ids, None)
+        };
+
+        timeline::lane_mark(row.seq_id, Mark::VerifyInput);
+        let adapter = inner
+            .paged_adapter
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("DFlash2 verify has no paged adapter"))?;
+        adapter
+            .activate_request(row.seq_id)
+            .map_err(Error::from_reason)?;
+        super::paged_forward::require_verify_chunk(full_tokens.len(), adapter, window)?;
+        timeline::lane_mark(row.seq_id, Mark::VerifyReserve);
+        full_rows.push(ScheduledVerifyRow {
+            seq_id: row.seq_id,
+            first_position: row.first_position,
+            tokens: full_tokens,
+            speculative: true,
+        });
+        full_device_drafts.push(full_dev);
+    }
+
+    let dev_refs: Vec<Option<&MxArray>> = full_device_drafts.iter().map(Option::as_ref).collect();
+    let logits = LaneVerify(inner).verify_scheduled_rows_device(&full_rows, &dev_refs, false)?;
+    let mut parts = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let start = full_rows[..index]
+            .iter()
+            .map(|row| row.tokens.len())
+            .sum::<usize>() as i64;
+        parts.push(logits.slice_axis(0, start, start + row.tokens.len() as i64)?);
+    }
+    let packed = MxArray::concatenate_many(parts.iter().collect(), Some(0))?;
+    for row in rows {
+        timeline::lane_mark(row.seq_id, Mark::VerifyGraph);
+    }
+    Ok(packed)
+}
+
+/// Patch placeholder (`u32::MAX`) verify token records for `seq_id` with real
+/// host token IDs (`[anchor, draft_0, ...]`) after the single verify+accept
+/// sync and before [`commit`]. Short rows (`len < 8`) are completed from the
+/// lane's saved full draft block so all 8 open-ticket placeholder slots match.
+pub(crate) fn patch_verify_tokens(
+    inner: &mut Qwen35Inner,
+    seq_id: u32,
+    tokens: &[u32],
+) -> Result<()> {
+    if tokens.len() == DFLASH2_VERIFY_ROWS {
+        if let Some(lane) = inner.dflash2_states.seq_lanes.get_mut(&seq_id) {
+            lane.drafted = None;
+        }
+        return LaneVerify(inner).patch_scheduled_verify_tokens(seq_id, tokens);
+    }
+    let drafted = inner
+        .dflash2_states
+        .seq_lanes
+        .get_mut(&seq_id)
+        .ok_or_else(|| missing_lane(seq_id))?
+        .drafted
+        .take()
+        .ok_or_else(|| {
+            Error::from_reason(format!(
+                "scheduled DFlash2 patch_verify_tokens for seq {seq_id}: missing tail draft for row width {}",
+                tokens.len()
+            ))
+        })?
+        .host()?;
+    let full = full_verify_ids(tokens, &drafted)?;
+    LaneVerify(inner).patch_scheduled_verify_tokens(seq_id, &full)
+}
+
 /// Closes each lane's verify keeping `keep` rows (cursor, GDN parity, ring
-/// append of the kept taps), then queues each kept lane's arrays without a
-/// blocking eval (the whole turn's `eval_boundary`).
+/// append of the kept taps), then flushes all kept lanes' newly mutated cache
+/// and ring arrays in ONE checked batched graph barrier (safe on CUDA and
+/// propagates Metal errors).
 pub(crate) fn commit(
     inner: &mut Qwen35Inner,
     rows: &[ScheduledVerifyCommit],
 ) -> Result<Vec<Result<()>>> {
     let results = LaneVerify(inner).commit_scheduled_rows(rows)?;
+    let mut owned: Vec<MxArray> = Vec::new();
     for (row, result) in rows.iter().zip(&results) {
         if result.is_err() || row.keep == 0 {
             continue;
@@ -447,7 +1036,15 @@ pub(crate) fn commit(
         if let Some(lane) = inner.dflash2_states.seq_lanes.get(&row.seq_id) {
             lane.ring.collect_arrays(&mut arrays);
         }
-        MxArray::async_eval_arrays(&arrays);
+        for arr in arrays {
+            if !arr.is_available() {
+                owned.push(arr.clone());
+            }
+        }
+    }
+    if !owned.is_empty() {
+        let refs: Vec<&MxArray> = owned.iter().collect();
+        MxArray::flush_graph_barrier_with_context(&refs, "scheduled_dflash2_commit")?;
     }
     Ok(results)
 }
@@ -505,56 +1102,113 @@ fn restore_views(inner: &mut Qwen35Inner, seq: u32) -> Result<()> {
         .apply_views(caches)
 }
 
-struct LaneVerify<'a>(&'a mut Qwen35Inner);
+/// Paged cache facade for scheduled DFlash2 verification, supporting
+/// `patch_recorded_tokens` for device-resident verify cycles.
+struct DFlash2Cache<'a>(Option<&'a mut PagedKVCacheAdapter>);
 
-impl ScheduledDraftVerify for LaneVerify<'_> {
-    type Cache<'a>
-        = MtpCache<'a>
-    where
-        Self: 'a;
-
-    fn verify_cache(&mut self) -> Self::Cache<'_> {
-        MtpCache(self.0.paged_adapter.as_mut())
+impl DFlash2Cache<'_> {
+    fn adapter(&mut self) -> std::result::Result<&mut PagedKVCacheAdapter, String> {
+        self.0
+            .as_deref_mut()
+            .ok_or_else(|| "scheduled DFlash2 has no paged adapter".into())
     }
+}
 
-    fn take_verify_batch(&mut self) -> Option<ScheduledVerifyBatch> {
-        self.0.dflash2_states.lane_batch.take()
-    }
-
-    fn store_verify_batch(&mut self, batch: ScheduledVerifyBatch) {
-        self.0.dflash2_states.lane_batch = Some(batch);
-    }
-
-    fn validate_draft_owner(&self, row: &ScheduledVerifyRow) -> Result<()> {
-        if !row.speculative {
-            if row.tokens.len() != 1 || self.0.dflash2_states.seq_lanes.contains_key(&row.seq_id) {
-                return Err(Error::from_reason(
-                    "scheduled DFlash2 peer/verify row mismatch",
-                ));
-            }
-            return Ok(());
+impl SpecPagedCache for DFlash2Cache<'_> {
+    fn reserve_lookahead(&mut self, seq: u32, rows: usize) -> std::result::Result<bool, String> {
+        match self.adapter()?.reserve_rows_for(
+            seq,
+            u32::try_from(rows).map_err(|_| "DFlash2 reservation overflow")?,
+        ) {
+            Ok(_) => Ok(true),
+            Err(error) if error.starts_with("context_length_exceeded:") => Ok(false),
+            Err(error) => Err(error),
         }
-        let lane = self
-            .0
-            .dflash2_states
-            .seq_lanes
-            .get(&row.seq_id)
-            .ok_or_else(|| missing_lane(row.seq_id))?;
-        if !row.speculative
-            || row.tokens.len() != DFLASH2_VERIFY_ROWS
-            || lane.open.is_some()
-            || i64::from(lane.next_position) != i64::from(row.first_position)
+    }
+
+    fn record_rows(&mut self, seq: u32, tokens: &[u32]) -> std::result::Result<(), String> {
+        self.adapter()?.record_tokens_for(seq, tokens)
+    }
+
+    fn patch_recorded_tokens(
+        &mut self,
+        seq: u32,
+        tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        let adapter = self.adapter()?;
+        adapter.activate_request(seq)?;
+        adapter.patch_last_recorded_tokens(tokens)
+    }
+
+    fn rollback_rows(&mut self, seq: u32, rows: usize) -> std::result::Result<(), String> {
+        let adapter = self.adapter()?;
+        if adapter.eval_pending_pool_writes().is_err() {
+            adapter.discard_pending_pool_writes();
+        }
+        adapter.rollback_last_tokens_for(
+            seq,
+            u32::try_from(rows).map_err(|_| "DFlash2 rollback overflow")?,
+        )
+    }
+
+    fn frontier(&self, seq: u32) -> Option<SpecFrontier> {
+        self.0
+            .as_deref()?
+            .current_token_count_for(seq)
+            .map(|n| SpecFrontier {
+                attn_tokens: u64::from(n),
+                recurrent_tokens: None,
+            })
+    }
+
+    fn settle_committed(&mut self, seq: u32, tokens: u64) -> std::result::Result<(), String> {
+        if self
+            .frontier(seq)
+            .is_none_or(|frontier| frontier.attn_tokens != tokens)
         {
-            return Err(Error::from_reason(
-                "scheduled DFlash2 lane/verify row mismatch",
-            ));
+            return Err("scheduled DFlash2 settlement frontier mismatch".into());
         }
         Ok(())
     }
 
-    fn run_packed_target(
+    fn settle_captures_durable_state(&self) -> bool {
+        false
+    }
+}
+
+/// Append one dense Qwen3.8 lane's kept taps, using full-width 8-row NAX
+/// projection for `keep in 2..=8` (matching `Qwen35DFlash2Stepper::append_tapped`).
+fn append_single_lane_taps(
+    draft: &DFlash2Model,
+    lane: &mut DraftLane,
+    tapped: &[MxArray],
+    kept: &[u32],
+) -> Result<()> {
+    let keep = kept.len();
+    let full_width = (2..=DFLASH2_VERIFY_ROWS).contains(&keep)
+        && draft.config.block_size == DFLASH2_DRAFT_PROPOSALS
+        && lane.next_position == lane.ring.logical_len()
+        && draft.validate_context_for_append(&lane.ring, keep).is_ok()
+        && tapped
+            .first()
+            .is_some_and(|hidden| hidden.shape_at(1).is_ok_and(|rows| rows == 8));
+    if full_width {
+        let fused = draft.fuse_context(tapped)?;
+        lane.ring
+            .append_full_width_prefix(draft, &fused, lane.next_position, kept)?;
+        lane.next_position = lane.next_position.saturating_add(keep as i32);
+        return Ok(());
+    }
+    lane.append_kept(draft, tapped, kept)
+}
+
+struct LaneVerify<'a>(&'a mut Qwen35Inner);
+
+impl LaneVerify<'_> {
+    fn run_packed_target_inner(
         &mut self,
         rows: &[(PagedRaggedRow, Vec<u32>)],
+        device_draft_ids: &[Option<&MxArray>],
     ) -> Result<(MxArray, Vec<MxArray>)> {
         let inner = &mut *self.0;
         let tap_layers = inner
@@ -580,15 +1234,30 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                     ),
                 ));
         }
+
+        // Build per-lane `[8]` Uint32 device arrays `[anchor, device_draft_ids..]`
+        // for any lane supplied with device-resident draft IDs.
+        let mut lane_device_ids: Vec<Option<MxArray>> = Vec::with_capacity(rows.len());
+        for ((_, host_ids), &dev_opt) in rows.iter().zip(device_draft_ids) {
+            if let Some(dev_drafts) = dev_opt {
+                let anchor = MxArray::from_uint32(&[host_ids[0]], &[1])?;
+                let drafts_u32 = dev_drafts.astype(DType::Uint32)?;
+                let full_dev = MxArray::concatenate(&anchor, &drafts_u32, 0)?;
+                lane_device_ids.push(Some(full_dev));
+            } else {
+                lane_device_ids.push(None);
+            }
+        }
+
         let tiled = inner.config.qwen35_gguf_gdn_layout.as_deref() == Some("tiled");
         let mut outputs: Vec<Option<MxArray>> = rows.iter().map(|_| None).collect();
         for group in wave_groups(inner, rows) {
-            let logits = run_wave(inner, rows, &group, &tap_layers, tiled)?;
+            let logits = run_wave(inner, rows, &lane_device_ids, &group, &tap_layers, tiled)?;
             for (index, logits) in group.into_iter().zip(logits) {
                 outputs[index] = Some(logits.transpose(Some(&[1, 0, 2]))?);
             }
         }
-        for ((row, ids), output) in rows.iter().zip(outputs.iter_mut()) {
+        for (index, ((row, ids), output)) in rows.iter().zip(outputs.iter_mut()).enumerate() {
             if output.is_some() {
                 continue;
             }
@@ -630,8 +1299,15 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                 .ok_or_else(|| Error::from_reason("DFlash2 verify has no paged adapter"))?;
             let mut tape = Vec::new();
             let planes_before = crate::models::quantized_linear::planes_calls();
-            let (logits, tapped) = super::paged_forward::run_recorded_dflash2_verify_step(
-                ids,
+            let verify_input = match lane_device_ids[index].as_ref() {
+                Some(dev) => VerifyInput::Device {
+                    ids: dev,
+                    rows: ids.len(),
+                },
+                None => VerifyInput::Host(ids),
+            };
+            let (logits, tapped) = run_recorded_dflash2_verify_step_input(
+                verify_input,
                 &inner.embedding,
                 &mut inner.layers,
                 caches,
@@ -666,6 +1342,86 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             MxArray::concatenate_many(outputs.iter().collect(), Some(0))?,
             Vec::new(),
         ))
+    }
+}
+
+impl ScheduledDraftVerify for LaneVerify<'_> {
+    type Cache<'a>
+        = DFlash2Cache<'a>
+    where
+        Self: 'a;
+
+    fn verify_cache(&mut self) -> Self::Cache<'_> {
+        DFlash2Cache(self.0.paged_adapter.as_mut())
+    }
+
+    fn take_verify_batch(&mut self) -> Option<ScheduledVerifyBatch> {
+        self.0.dflash2_states.lane_batch.take()
+    }
+
+    fn store_verify_batch(&mut self, batch: ScheduledVerifyBatch) {
+        self.0.dflash2_states.lane_batch = Some(batch);
+    }
+
+    fn validate_draft_owner(&self, row: &ScheduledVerifyRow) -> Result<()> {
+        if !row.speculative {
+            if row.tokens.len() != 1 || self.0.dflash2_states.seq_lanes.contains_key(&row.seq_id) {
+                return Err(Error::from_reason(
+                    "scheduled DFlash2 peer/verify row mismatch",
+                ));
+            }
+            return Ok(());
+        }
+        let lane = self
+            .0
+            .dflash2_states
+            .seq_lanes
+            .get(&row.seq_id)
+            .ok_or_else(|| missing_lane(row.seq_id))?;
+        if !row.speculative
+            || row.tokens.len() != DFLASH2_VERIFY_ROWS
+            || lane.open.is_some()
+            || i64::from(lane.next_position) != i64::from(row.first_position)
+        {
+            return Err(Error::from_reason(
+                "scheduled DFlash2 lane/verify row mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    fn run_packed_target(
+        &mut self,
+        rows: &[(PagedRaggedRow, Vec<u32>)],
+    ) -> Result<(MxArray, Vec<MxArray>)> {
+        let all_none = vec![None; rows.len()];
+        self.run_packed_target_inner(rows, &all_none)
+    }
+
+    fn run_packed_target_device(
+        &mut self,
+        rows: &[(PagedRaggedRow, Vec<u32>)],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<(MxArray, Vec<MxArray>)> {
+        if greedy_argmax {
+            return Err(Error::from_reason(
+                "scheduled Qwen3.8 DFlash2 does not support greedy_argmax verify",
+            ));
+        }
+        if device_draft_ids.iter().all(Option::is_none) {
+            return self.run_packed_target(rows);
+        }
+        self.run_packed_target_inner(rows, device_draft_ids)
+    }
+
+    fn on_patch_verify_tokens(&mut self, seq_id: u32, tokens: &[u32]) -> Result<()> {
+        if let Some(lane) = self.0.dflash2_states.seq_lanes.get_mut(&seq_id)
+            && let Some(open) = lane.open.as_mut()
+        {
+            open.ids = tokens.to_vec();
+        }
+        Ok(())
     }
 
     fn commit_target_state(&mut self, seq: u32, keep: usize) -> Result<()> {
@@ -716,8 +1472,11 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             .and_then(|lane| lane.open.take())
             .is_some();
         // The failure that aborts this lane fails its turn; the slots only
-        // matter to a lane that lives on.
+        // matter to a lane that lives on. Mid-forward failures in single-lane
+        // and wave verify already drain and restore committed views in place
+        // without changing `active_scheduled_seq`.
         if verified {
+            crate::array::synchronize();
             let _ = restore_views(self.0, seq);
         }
     }
@@ -742,7 +1501,7 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             .seq_lanes
             .get_mut(&seq)
             .ok_or_else(|| missing_lane(seq))?;
-        lane.append_kept(draft, &open.tapped, kept)?;
+        append_single_lane_taps(draft, lane, &open.tapped, kept)?;
         lane.verifies.record(open.lanes);
         lane.planes_calls += open.planes_calls;
         if open.lanes > 1 {
@@ -750,6 +1509,295 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
         }
         timeline::lane_mark(seq, Mark::CommitRing);
         Ok(())
+    }
+
+    fn supports_batched_append_taps(&self) -> bool {
+        true
+    }
+
+    fn append_committed_taps_batch(
+        &mut self,
+        items: &[(u32, &[MxArray], usize)],
+    ) -> Vec<Result<()>> {
+        if items.len() <= 1 {
+            return items
+                .iter()
+                .map(|&(seq, taps, keep)| self.append_committed_taps(seq, taps, keep))
+                .collect();
+        }
+        let Some(draft_taps_len) = self
+            .0
+            .dflash2
+            .as_ref()
+            .map(|draft| draft.config.target_layers.len())
+        else {
+            return (0..items.len()).map(|_| Err(missing_draft())).collect();
+        };
+
+        struct ExtractedTap {
+            orig_idx: usize,
+            seq: u32,
+            lane: DraftLane,
+            open: OpenVerify,
+            keep: usize,
+            batch_eligible: bool,
+        }
+
+        let mut results: Vec<Option<Result<()>>> = (0..items.len()).map(|_| None).collect();
+        let mut extracted: Vec<ExtractedTap> = Vec::with_capacity(items.len());
+        for (i, &(seq, _, keep)) in items.iter().enumerate() {
+            match self.0.dflash2_states.seq_lanes.remove(&seq) {
+                None => results[i] = Some(Err(missing_lane(seq))),
+                Some(mut lane) => {
+                    let Some(open) = lane.open.take() else {
+                        self.0.dflash2_states.seq_lanes.insert(seq, lane);
+                        results[i] = Some(Err(Error::from_reason(
+                            "scheduled DFlash2 commit has no target taps",
+                        )));
+                        continue;
+                    };
+                    if keep == 0 {
+                        self.0.dflash2_states.seq_lanes.insert(seq, lane);
+                        results[i] = Some(Ok(()));
+                        continue;
+                    }
+                    let validate = (|| -> Result<bool> {
+                        let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
+                        if open.ids.len() < keep {
+                            return Err(Error::from_reason(
+                                "scheduled DFlash2 keeps more rows than it verified",
+                            ));
+                        }
+                        if open.tapped.len() != draft_taps_len || draft_taps_len == 0 {
+                            return Err(Error::from_reason(format!(
+                                "scheduled DFlash2 commit expected {draft_taps_len} taps, got {}",
+                                open.tapped.len()
+                            )));
+                        }
+                        for tap in &open.tapped {
+                            let rows = tap.shape_at(1)? as usize;
+                            if rows < keep {
+                                return Err(Error::from_reason(format!(
+                                    "scheduled DFlash2 commit keep={keep} exceeds tap rows {rows}"
+                                )));
+                            }
+                        }
+                        let keep_i32 = i32::try_from(keep).map_err(|_| {
+                            Error::from_reason("scheduled DFlash2 commit keep overflow")
+                        })?;
+                        lane.next_position.checked_add(keep_i32).ok_or_else(|| {
+                            Error::from_reason("scheduled DFlash2 context position overflow")
+                        })?;
+                        let batch_eligible = lane.ring.logical_len() == lane.next_position
+                            && draft.validate_context_for_append(&lane.ring, keep).is_ok();
+                        Ok(batch_eligible)
+                    })();
+                    match validate {
+                        Ok(batch_eligible) => extracted.push(ExtractedTap {
+                            orig_idx: i,
+                            seq,
+                            lane,
+                            open,
+                            keep,
+                            batch_eligible,
+                        }),
+                        Err(err) => {
+                            // Target already committed `keep > 0`: discard stale draft
+                            // owner without disturbing healthy peers.
+                            results[i] = Some(Err(err));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut batched: Vec<ExtractedTap> = Vec::with_capacity(extracted.len());
+        let mut solo: Vec<ExtractedTap> = Vec::new();
+        for item in extracted {
+            if item.batch_eligible {
+                batched.push(item);
+            } else {
+                solo.push(item);
+            }
+        }
+
+        let finish_ok = |inner: &mut Qwen35Inner, mut item: ExtractedTap| {
+            item.lane.verifies.record(item.open.lanes);
+            item.lane.planes_calls += item.open.planes_calls;
+            if item.open.lanes > 1 {
+                item.lane.wave_planes_calls += item.open.planes_calls;
+            }
+            let seq = item.seq;
+            inner.dflash2_states.seq_lanes.insert(seq, item.lane);
+            timeline::lane_mark(seq, Mark::CommitRing);
+        };
+
+        for mut item in solo {
+            let res = (|| -> Result<()> {
+                let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
+                append_single_lane_taps(
+                    draft,
+                    &mut item.lane,
+                    &item.open.tapped,
+                    &item.open.ids[..item.keep],
+                )
+            })();
+            match res {
+                Ok(()) => {
+                    let orig_idx = item.orig_idx;
+                    finish_ok(self.0, item);
+                    results[orig_idx] = Some(Ok(()));
+                }
+                Err(err) => results[item.orig_idx] = Some(Err(err)),
+            }
+        }
+
+        let mut iter = batched.into_iter();
+        while iter.len() > 0 {
+            let chunk_len = iter.len().min(WAVE_LANES);
+            let mut chunk: Vec<ExtractedTap> = iter.by_ref().take(chunk_len).collect();
+            if chunk.len() == 1 {
+                let Some(mut item) = chunk.pop() else {
+                    continue;
+                };
+                let res = (|| -> Result<()> {
+                    let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
+                    append_single_lane_taps(
+                        draft,
+                        &mut item.lane,
+                        &item.open.tapped,
+                        &item.open.ids[..item.keep],
+                    )
+                })();
+                match res {
+                    Ok(()) => {
+                        let orig_idx = item.orig_idx;
+                        finish_ok(self.0, item);
+                        results[orig_idx] = Some(Ok(()));
+                    }
+                    Err(err) => results[item.orig_idx] = Some(Err(err)),
+                }
+                continue;
+            }
+
+            for item in &mut chunk {
+                item.lane.ring.save_pre_propose_handles();
+            }
+            let before_state: Vec<(Vec<i64>, i32, usize)> = chunk
+                .iter()
+                .map(|item| {
+                    (
+                        DFlash2Model::context_window_ends(&item.lane.ring),
+                        item.lane.ring.logical_len(),
+                        item.lane.ring.token_history().len(),
+                    )
+                })
+                .collect();
+
+            let batch_res: Result<()> = (|| {
+                let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
+                let mut stacked_taps = Vec::with_capacity(draft_taps_len);
+                for tap_idx in 0..draft_taps_len {
+                    let mut slices = Vec::with_capacity(chunk.len());
+                    for item in &chunk {
+                        slices.push(item.open.tapped[tap_idx].slice_axis(
+                            1,
+                            0,
+                            item.keep as i64,
+                        )?);
+                    }
+                    let refs: Vec<&MxArray> = slices.iter().collect();
+                    stacked_taps.push(MxArray::concatenate_many(refs, Some(1))?);
+                }
+                let fused_all = draft.fuse_context(&stacked_taps)?;
+                let mut lane_args: Vec<(&mut DFlash2ContextCache, &[u32])> = chunk
+                    .iter_mut()
+                    .map(|item| (&mut item.lane.ring, &item.open.ids[..item.keep]))
+                    .collect();
+                DFlash2ContextCache::append_batched(draft, &fused_all, &mut lane_args)
+            })();
+
+            match batch_res {
+                Ok(()) => {
+                    for mut item in chunk {
+                        item.lane.next_position =
+                            item.lane.next_position.saturating_add(item.keep as i32);
+                        let orig_idx = item.orig_idx;
+                        finish_ok(self.0, item);
+                        results[orig_idx] = Some(Ok(()));
+                    }
+                }
+                Err(batch_err) => {
+                    for (mut item, (prev_ends, prev_logical, prev_history_len)) in
+                        chunk.into_iter().zip(before_state)
+                    {
+                        let after_ends = DFlash2Model::context_window_ends(&item.lane.ring);
+                        let after_logical = item.lane.ring.logical_len();
+                        let after_history_len = item.lane.ring.token_history().len();
+                        let expected_logical = prev_logical.saturating_add(item.keep as i32);
+                        let expected_end = i64::from(expected_logical);
+
+                        if after_logical == expected_logical
+                            && after_history_len == prev_history_len + item.keep
+                            && after_ends.iter().all(|&end| end == expected_end)
+                        {
+                            // This lane committed all `item.keep` rows before a later
+                            // lane failed inside `append_batched`: preserve it cleanly.
+                            item.lane.next_position =
+                                item.lane.next_position.saturating_add(item.keep as i32);
+                            let orig_idx = item.orig_idx;
+                            finish_ok(self.0, item);
+                            results[orig_idx] = Some(Ok(()));
+                            continue;
+                        }
+
+                        if after_logical != prev_logical
+                            || after_history_len != prev_history_len
+                            || after_ends != prev_ends
+                        {
+                            // Partially mutated lane: discard stale owner without
+                            // disturbing healthy peers.
+                            results[item.orig_idx] =
+                                Some(Err(Error::from_reason(batch_err.reason.clone())));
+                            continue;
+                        }
+
+                        // Restore exact pre-append ring handles before solo retry in case a
+                        // wrap-around `DraftKvWindow::append` replaced segment 1's K/V handles
+                        // and failed on segment 2 before `window.end` advanced.
+                        item.lane.ring.restore_pre_propose_handles();
+                        let retry = (|| -> Result<()> {
+                            let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
+                            append_single_lane_taps(
+                                draft,
+                                &mut item.lane,
+                                &item.open.tapped,
+                                &item.open.ids[..item.keep],
+                            )
+                        })();
+                        match retry {
+                            Ok(()) => {
+                                let orig_idx = item.orig_idx;
+                                finish_ok(self.0, item);
+                                results[orig_idx] = Some(Ok(()));
+                            }
+                            Err(err) => results[item.orig_idx] = Some(Err(err)),
+                        }
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or_else(|| {
+                    Err(Error::from_reason(
+                        "scheduled DFlash2 append_committed_taps_batch missing slot",
+                    ))
+                })
+            })
+            .collect()
     }
 
     fn discard_draft_owner(&mut self, seq: u32) {

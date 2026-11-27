@@ -4971,6 +4971,26 @@ export interface HyV4FlashContextLimits {
 
 export interface HyV4FlashLoadOptions {
   /**
+   * Optional explicit external DFly2 speculative drafter directory.
+   * Strict: fails hard on load, validation, or memory-fit error; pass
+   * `"none"` / `"off"` / `""` to disable DFly2 (native `MLX_HY4_MTP` is
+   * unaffected unless `MLX_HY4_MTP=0`).
+   */
+  draftModelPath?: string;
+  /**
+   * Optional auto-discovered external DFly2 companion directory candidate
+   * from the host `modelsDir`, tried with soft fallback to sibling DFly2,
+   * native MTP, or pure AR on load/validation/memory-fit error. Ignored
+   * when `draftModelPath` is set or `autoLoadDraft === false`.
+   */
+  autoDraftModelPath?: string;
+  /**
+   * Auto-discover a colocated `<modelDir>/draft/`, external, or sibling
+   * `hy4-flash-dfly2-b6/` DFly2 companion when `draftModelPath` is unset
+   * (default `true`). Does not disable native `MLX_HY4_MTP`.
+   */
+  autoLoadDraft?: boolean;
+  /**
    * Context token limit (`--max-context`): the admission budgets for at
    * most this many tokens (and at most 262,144).
    */
@@ -5107,6 +5127,10 @@ export interface HyV4FlashResidencyInfo {
   evalsPerWave: number;
   /** Milliseconds of prefill slices run while another scheduled turn was open. */
   prefillChunkStallMs: number;
+  /** Active speculative drafter (`"dfly2-b6"`, `"mtp"`, or undefined when none). */
+  draftKind?: string;
+  /** Resident bytes of the active drafter plus draft LM head, or undefined when none. */
+  draftBytes?: number;
 }
 
 /** The last saved turn of the session (prompt and output ids). */

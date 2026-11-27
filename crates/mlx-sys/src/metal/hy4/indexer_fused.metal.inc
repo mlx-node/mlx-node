@@ -14,6 +14,51 @@ inline void hy4_idx_m3_mma(
   acc.y = c_mat.thread_elements()[1];
 }
 
+inline bool hy4_is_neg(int v) {
+  return v < 0;
+}
+inline bool hy4_is_neg(uint) {
+  return false;
+}
+
+template <bool PAGED, int INDEX_ROWS, typename KPtr, typename PagePtr>
+inline float4 hy4_load_k_vec4(
+    KPtr k_pool,
+    PagePtr page_ids,
+    size_t page_base,
+    uint max_pages,
+    uint n_pool,
+    uint start_g,
+    uint g,
+    uint N_g,
+    size_t col_off) {
+  if (g < N_g) {
+    const uint g_abs = start_g + g;
+    if (g_abs >= start_g) {
+      if constexpr (PAGED) {
+        const uint page_idx = g_abs / uint(INDEX_ROWS);
+        if (page_idx < max_pages) {
+          const int phys_page = page_ids[page_base + size_t(page_idx)];
+          if (phys_page >= 0 && uint(phys_page) < n_pool) {
+            const uint local_row = g_abs - page_idx * uint(INDEX_ROWS);
+            const size_t k_row =
+                size_t(uint(phys_page)) * size_t(INDEX_ROWS) +
+                size_t(local_row);
+            return *reinterpret_cast<const device float4*>(
+                k_pool + k_row * 128u + col_off);
+          }
+        }
+      } else {
+        if (g_abs < n_pool) {
+          return *reinterpret_cast<const device float4*>(
+              k_pool + size_t(g_abs) * 128u + col_off);
+        }
+      }
+    }
+  }
+  return float4(0.0f);
+}
+
 template <
     bool PAGED,
     int INDEX_ROWS,
@@ -145,6 +190,159 @@ inline void hy4_indexer_score_decode_impl(
               metal::max(dot0[kg].y, 0.0f),
               w1 * metal::max(dot1[kg].y, 0.0f)));
       // Lanes sharing the same fn differ only in bits 1, 2, 4 (fm = [b4 b2 b1]).
+      sk += simd_shuffle_xor(sk, ushort(2));
+      sk += simd_shuffle_xor(sk, ushort(4));
+      sk += simd_shuffle_xor(sk, ushort(16));
+      if (fm == 0u) {
+        const uint gc = g0 + kg * 8u + fn;
+        if (gc < N_g) {
+          out_row[gc] = sk.x;
+        }
+        if (gc + 1u < N_g) {
+          out_row[gc + 1u] = sk.y;
+        }
+      }
+    }
+  }
+}
+
+template <
+    bool PAGED,
+    int INDEX_ROWS,
+    typename QPtr,
+    typename WPtr,
+    typename KPtr,
+    typename PagePtr,
+    typename MetaPtr>
+inline void hy4_indexer_score_decode_batched_m3_impl(
+    QPtr q,
+    WPtr w,
+    KPtr k_pool,
+    PagePtr page_table,
+    MetaPtr lane_meta,
+    device float* out,
+    threadgroup half* k_tile,
+    int H,
+    uint n_lanes,
+    uint max_pages,
+    uint out_stride,
+    uint s_tot,
+    uint n_pool,
+    uint lane_id,
+    uint g_tile,
+    uint lane) {
+  constexpr uint PAD = 136u;
+  if (lane_id >= n_lanes) {
+    return;
+  }
+  const auto raw_s_start = lane_meta[size_t(lane_id) * 4u + 0u];
+  const auto raw_s_count = lane_meta[size_t(lane_id) * 4u + 1u];
+  const auto raw_n_g = lane_meta[size_t(lane_id) * 4u + 2u];
+  const auto raw_start_g = lane_meta[size_t(lane_id) * 4u + 3u];
+  if (hy4_is_neg(raw_s_start)) {
+    return;
+  }
+  const uint s_start = uint(raw_s_start);
+  if (s_start >= s_tot) {
+    return;
+  }
+  const uint s_count = hy4_is_neg(raw_s_count)
+      ? 0u
+      : metal::min(uint(raw_s_count), s_tot - s_start);
+  const uint N_g =
+      hy4_is_neg(raw_n_g) ? 0u : metal::min(uint(raw_n_g), out_stride);
+  const bool start_g_ok = !hy4_is_neg(raw_start_g);
+  const uint start_g = start_g_ok ? uint(raw_start_g) : 0u;
+  const uint g0 = g_tile * 32u;
+  if (s_count == 0u || g0 >= N_g) {
+    return;
+  }
+  const size_t page_base = size_t(lane_id) * size_t(max_pages);
+
+  const uint lane_r = lane >> 4;
+  const uint c8 = lane & 15u;
+  #pragma unroll
+  for (uint rb = 0u; rb < 32u; rb += 2u) {
+    const uint r = rb + lane_r;
+    const uint g = g0 + r;
+    threadgroup float4* dst =
+        reinterpret_cast<threadgroup float4*>(k_tile + r * PAD + c8 * 8u);
+    *dst = start_g_ok
+        ? hy4_load_k_vec4<PAGED, INDEX_ROWS>(
+              k_pool, page_table, page_base, max_pages, n_pool, start_g, g, N_g,
+              size_t(c8) * 8u)
+        : float4(0.0f);
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint qid = lane >> 2;
+  const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+  const uint fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+  const bool ok0 = int(fm) < H;
+  const bool ok1 = (int(fm) + 8) < H;
+  const bool has_hi_heads = (H > 8);
+
+  for (uint s_loc = 0u; s_loc < s_count; ++s_loc) {
+    const uint s = s_start + s_loc;
+    const device float* q_s = q + size_t(s) * size_t(H) * 128u;
+    float2 dot0[4];
+    float2 dot1[4];
+    #pragma unroll
+    for (uint kg = 0u; kg < 4u; ++kg) {
+      dot0[kg] = float2(0.0f);
+      dot1[kg] = float2(0.0f);
+    }
+
+    #pragma unroll
+    for (uint d = 0u; d < 128u; d += 8u) {
+      const float2 q0_f = ok0
+          ? float2(
+                q_s[size_t(fm) * 128u + size_t(d + fn)],
+                q_s[size_t(fm) * 128u + size_t(d + fn + 1u)])
+          : float2(0.0f);
+      const half2 q0_hi = half2(q0_f);
+      const half2 q0_lo = half2(q0_f - float2(q0_hi));
+
+      half2 q1_hi = half2(0.0h);
+      half2 q1_lo = half2(0.0h);
+      if (has_hi_heads) {
+        const float2 q1_f = ok1
+            ? float2(
+                  q_s[size_t(fm + 8u) * 128u + size_t(d + fn)],
+                  q_s[size_t(fm + 8u) * 128u + size_t(d + fn + 1u)])
+            : float2(0.0f);
+        q1_hi = half2(q1_f);
+        q1_lo = half2(q1_f - float2(q1_hi));
+      }
+
+      #pragma unroll
+      for (uint kg = 0u; kg < 4u; ++kg) {
+        simdgroup_half8x8 mk;
+        simdgroup_load(mk, k_tile + (kg * 8u) * PAD + d, PAD, ulong2(0), true);
+        hy4_idx_m3_mma(dot0[kg], q0_hi, mk);
+        hy4_idx_m3_mma(dot0[kg], q0_lo, mk);
+        if (has_hi_heads) {
+          hy4_idx_m3_mma(dot1[kg], q1_hi, mk);
+          hy4_idx_m3_mma(dot1[kg], q1_lo, mk);
+        }
+      }
+    }
+
+    const float w0 = ok0 ? w[size_t(s) * size_t(H) + size_t(fm)] : 0.0f;
+    const float w1 = ok1 ? w[size_t(s) * size_t(H) + size_t(fm + 8u)] : 0.0f;
+    device float* out_row = out + size_t(s) * size_t(out_stride);
+
+    #pragma unroll
+    for (uint kg = 0u; kg < 4u; ++kg) {
+      float2 sk(
+          metal::fma(
+              w0,
+              metal::max(dot0[kg].x, 0.0f),
+              w1 * metal::max(dot1[kg].x, 0.0f)),
+          metal::fma(
+              w0,
+              metal::max(dot0[kg].y, 0.0f),
+              w1 * metal::max(dot1[kg].y, 0.0f)));
       sk += simd_shuffle_xor(sk, ushort(2));
       sk += simd_shuffle_xor(sk, ushort(4));
       sk += simd_shuffle_xor(sk, ushort(16));
@@ -570,60 +768,66 @@ template <
     bool PAGED,
     int INDEX_ROWS,
     bool SHARE_S,
+    bool BATCHED,
+    int S_CHUNK,
     typename QPtr,
     typename WPtr,
     typename KPtr,
     typename PagePtr,
-    typename ParamsPtr>
+    typename MetaPtr>
 inline void hy4_indexer_score_decode_nax_impl(
     QPtr q,
     WPtr w,
     KPtr k_pool,
     PagePtr page_ids,
-    ParamsPtr params,
+    MetaPtr meta,
     device float* out,
     threadgroup half* k_tile,
     int H,
-    uint s_grid,
+    uint n_lanes,
+    uint max_pages,
+    uint out_stride,
+    uint s_tot,
+    uint n_pool,
+    uint z_grid,
     uint g_tile,
+    uint tid,
+    uint sg,
     uint lane) {
-  constexpr uint PAD = 136u;
-
-  const uint S = params[0];
-  const uint N_g = params[1];
-  const uint start_g = params[2];
-  const uint g0 = g_tile * 32u;
-  if ((!SHARE_S && s_grid >= S) || g0 >= N_g) {
-    return;
-  }
-
-  // Each half-warp (16 lanes) loads one 256-byte key row via half8 (float4).
-  const uint lane_r = lane >> 4;
-  const uint c8 = lane & 15u;
-  STEEL_PRAGMA_UNROLL
-  for (uint rb = 0u; rb < 32u; rb += 2u) {
-    const uint r = rb + lane_r;
-    const uint g = g0 + r;
-    threadgroup float4* dst =
-        reinterpret_cast<threadgroup float4*>(k_tile + r * PAD + c8 * 8u);
-    if (g < N_g) {
-      const uint g_abs = start_g + g;
-      size_t k_row;
-      if constexpr (PAGED) {
-        const uint page_idx = g_abs / uint(INDEX_ROWS);
-        const uint local_row = g_abs - page_idx * uint(INDEX_ROWS);
-        const int phys_page = page_ids[page_idx];
-        k_row = size_t(phys_page) * size_t(INDEX_ROWS) + size_t(local_row);
-      } else {
-        k_row = size_t(g_abs);
-      }
-      *dst = *reinterpret_cast<const device float4*>(
-          k_pool + k_row * 128u + size_t(c8) * 8u);
-    } else {
-      *dst = float4(0.0f);
+  uint s_start;
+  uint s_count;
+  uint N_g;
+  uint start_g;
+  bool start_g_ok = true;
+  size_t page_base = 0ul;
+  if constexpr (BATCHED) {
+    if (z_grid >= n_lanes) {
+      return;
     }
+    const auto raw_s_start = meta[size_t(z_grid) * 4u + 0u];
+    const auto raw_s_count = meta[size_t(z_grid) * 4u + 1u];
+    const auto raw_n_g = meta[size_t(z_grid) * 4u + 2u];
+    const auto raw_start_g = meta[size_t(z_grid) * 4u + 3u];
+    if (hy4_is_neg(raw_s_start)) {
+      return;
+    }
+    s_start = uint(raw_s_start);
+    if (s_start >= s_tot) {
+      return;
+    }
+    s_count = hy4_is_neg(raw_s_count)
+        ? 0u
+        : metal::min(uint(raw_s_count), s_tot - s_start);
+    N_g = hy4_is_neg(raw_n_g) ? 0u : metal::min(uint(raw_n_g), out_stride);
+    start_g_ok = !hy4_is_neg(raw_start_g);
+    start_g = start_g_ok ? uint(raw_start_g) : 0u;
+    page_base = size_t(z_grid) * size_t(max_pages);
+  } else {
+    s_start = 0u;
+    s_count = metal::min(uint(meta[0]), s_tot);
+    N_g = metal::min(uint(meta[1]), out_stride);
+    start_g = uint(meta[2]);
   }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
 
   using hfrag_t = typename mlx::steel::BaseNAXFrag::template dtype_frag_t<half>;
   using ffrag_t = typename mlx::steel::BaseNAXFrag::template dtype_frag_t<float>;
@@ -634,97 +838,292 @@ inline void hy4_indexer_score_decode_nax_impl(
   const bool ok0 = int(fm) < H;
   const bool ok1 = (int(fm) + 8) < H;
 
-  const uint s_lo = SHARE_S ? 0u : s_grid;
-  const uint s_hi = SHARE_S ? S : (s_grid + 1u);
+  if constexpr (!SHARE_S) {
+    // 4 SGs split BG=128 keys (32 keys/SG), BK=32 swizzled (128 * 32 * 2B = 8 KiB).
+    const uint s_row = BATCHED ? s_start : z_grid;
+    const uint g0 = g_tile * 128u;
+    if ((BATCHED ? (s_count == 0u) : (s_row >= s_count)) || s_row >= s_tot ||
+        g0 >= N_g) {
+      return;
+    }
+    const uint r_base = sg * 32u;
+    const uint g_sg = g0 + r_base;
+    const bool sg_active = (g_sg < N_g);
+    const device float* q_s = q + size_t(s_row) * size_t(H) * 128u;
 
-  for (uint s = s_lo; s < s_hi; ++s) {
-    const device float* q_s = q + size_t(s) * size_t(H) * 128u;
     ffrag_t dot0 = ffrag_t(0.0f);
     ffrag_t dot1 = ffrag_t(0.0f);
 
-    // Split F32 Q into FP16 hi + residual to preserve <= 1e-3 accuracy across D=128.
     STEEL_PRAGMA_UNROLL
-    for (int d = 0; d < 128; d += 16) {
-      const float4 qa = ok0
-          ? *reinterpret_cast<const device float4*>(
-                q_s + size_t(fm) * 128u + size_t(d + int(fn)))
-          : float4(0.0f);
-      const float4 qb = ok1
-          ? *reinterpret_cast<const device float4*>(
-                q_s + size_t(fm + 8) * 128u + size_t(d + int(fn)))
-          : float4(0.0f);
-      const half4 ha = half4(qa);
-      const half4 hb = half4(qb);
-      const half4 la = half4(qa - float4(ha));
-      const half4 lb = half4(qb - float4(hb));
-      const hfrag_t q_hi(ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w);
-      const hfrag_t q_lo(la.x, la.y, la.z, la.w, lb.x, lb.y, lb.z, lb.w);
+    for (uint d_blk = 0u; d_blk < 128u; d_blk += 32u) {
+      if (d_blk > 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (uint i = tid; i < 128u * 4u; i += 128u) {
+        const uint r = i >> 2;
+        const uint c8 = i & 3u;
+        const uint sw = c8 ^ (r & 3u);
+        const uint g = g0 + r;
+        threadgroup float4* dst =
+            reinterpret_cast<threadgroup float4*>(k_tile + r * 32u + sw * 8u);
+        *dst = start_g_ok
+            ? hy4_load_k_vec4<PAGED, INDEX_ROWS>(
+                  k_pool, page_ids, page_base, max_pages, n_pool, start_g, g,
+                  N_g, size_t(d_blk + c8 * 8u))
+            : float4(0.0f);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      const half4 k0a = *reinterpret_cast<const threadgroup half4*>(
-          k_tile + size_t(fm) * PAD + size_t(d + int(fn)));
-      const half4 k0b = *reinterpret_cast<const threadgroup half4*>(
-          k_tile + size_t(fm + 8) * PAD + size_t(d + int(fn)));
-      const half4 k1a = *reinterpret_cast<const threadgroup half4*>(
-          k_tile + size_t(16 + fm) * PAD + size_t(d + int(fn)));
-      const half4 k1b = *reinterpret_cast<const threadgroup half4*>(
-          k_tile + size_t(24 + fm) * PAD + size_t(d + int(fn)));
-      const hfrag_t kf0(k0a.x, k0a.y, k0a.z, k0a.w, k0b.x, k0b.y, k0b.z, k0b.w);
-      const hfrag_t kf1(k1a.x, k1a.y, k1a.z, k1a.w, k1b.x, k1b.y, k1b.z, k1b.w);
+      if (sg_active) {
+        STEEL_PRAGMA_UNROLL
+        for (int d_loc = 0; d_loc < 32; d_loc += 16) {
+          const int d = int(d_blk) + d_loc;
+          const float4 qa = ok0
+              ? *reinterpret_cast<const device float4*>(
+                    q_s + size_t(fm) * 128u + size_t(d + int(fn)))
+              : float4(0.0f);
+          const float4 qb = ok1
+              ? *reinterpret_cast<const device float4*>(
+                    q_s + size_t(fm + 8) * 128u + size_t(d + int(fn)))
+              : float4(0.0f);
+          const half4 ha = half4(qa);
+          const half4 hb = half4(qb);
+          const half4 la = half4(qa - float4(ha));
+          const half4 lb = half4(qb - float4(hb));
+          const hfrag_t q_hi(ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w);
+          const hfrag_t q_lo(la.x, la.y, la.z, la.w, lb.x, lb.y, lb.z, lb.w);
 
-      mlx::steel::BaseNAXFrag::mma(
-          dot0, dot1, q_hi, metal::false_type{}, kf0, kf1, metal::true_type{});
-      mlx::steel::BaseNAXFrag::mma(
-          dot0, dot1, q_lo, metal::false_type{}, kf0, kf1, metal::true_type{});
+          const uint c = uint(d_loc + int(fn));
+          const uint c8 = c >> 3;
+          const uint sub4 = c & 4u;
+          const uint sw_off = ((c8 ^ (uint(fm) & 3u)) << 3) + sub4;
+          const half4 k0a = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + uint(fm)) * 32u + sw_off);
+          const half4 k0b = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + uint(fm) + 8u) * 32u + sw_off);
+          const half4 k1a = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + 16u + uint(fm)) * 32u + sw_off);
+          const half4 k1b = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + 24u + uint(fm)) * 32u + sw_off);
+          const hfrag_t kf0(k0a.x, k0a.y, k0a.z, k0a.w, k0b.x, k0b.y, k0b.z, k0b.w);
+          const hfrag_t kf1(k1a.x, k1a.y, k1a.z, k1a.w, k1b.x, k1b.y, k1b.z, k1b.w);
+
+          mlx::steel::BaseNAXFrag::mma(
+              dot0, dot1, q_hi, metal::false_type{}, kf0, kf1, metal::true_type{});
+          mlx::steel::BaseNAXFrag::mma(
+              dot0, dot1, q_lo, metal::false_type{}, kf0, kf1, metal::true_type{});
+        }
+      }
     }
 
-    const float w0 = ok0 ? w[size_t(s) * size_t(H) + size_t(fm)] : 0.0f;
-    const float w1 = ok1 ? w[size_t(s) * size_t(H) + size_t(fm) + 8u] : 0.0f;
+    if (sg_active) {
+      const float w0 = ok0 ? w[size_t(s_row) * size_t(H) + size_t(fm)] : 0.0f;
+      const float w1 = ok1 ? w[size_t(s_row) * size_t(H) + size_t(fm) + 8u] : 0.0f;
 
-    float4 s0(
-        metal::fma(w0, metal::max(dot0[0], 0.0f), w1 * metal::max(dot0[4], 0.0f)),
-        metal::fma(w0, metal::max(dot0[1], 0.0f), w1 * metal::max(dot0[5], 0.0f)),
-        metal::fma(w0, metal::max(dot0[2], 0.0f), w1 * metal::max(dot0[6], 0.0f)),
-        metal::fma(w0, metal::max(dot0[3], 0.0f), w1 * metal::max(dot0[7], 0.0f)));
-    float4 s1(
-        metal::fma(w0, metal::max(dot1[0], 0.0f), w1 * metal::max(dot1[4], 0.0f)),
-        metal::fma(w0, metal::max(dot1[1], 0.0f), w1 * metal::max(dot1[5], 0.0f)),
-        metal::fma(w0, metal::max(dot1[2], 0.0f), w1 * metal::max(dot1[6], 0.0f)),
-        metal::fma(w0, metal::max(dot1[3], 0.0f), w1 * metal::max(dot1[7], 0.0f)));
+      float4 s0(
+          metal::fma(w0, metal::max(dot0[0], 0.0f), w1 * metal::max(dot0[4], 0.0f)),
+          metal::fma(w0, metal::max(dot0[1], 0.0f), w1 * metal::max(dot0[5], 0.0f)),
+          metal::fma(w0, metal::max(dot0[2], 0.0f), w1 * metal::max(dot0[6], 0.0f)),
+          metal::fma(w0, metal::max(dot0[3], 0.0f), w1 * metal::max(dot0[7], 0.0f)));
+      float4 s1(
+          metal::fma(w0, metal::max(dot1[0], 0.0f), w1 * metal::max(dot1[4], 0.0f)),
+          metal::fma(w0, metal::max(dot1[1], 0.0f), w1 * metal::max(dot1[5], 0.0f)),
+          metal::fma(w0, metal::max(dot1[2], 0.0f), w1 * metal::max(dot1[6], 0.0f)),
+          metal::fma(w0, metal::max(dot1[3], 0.0f), w1 * metal::max(dot1[7], 0.0f)));
 
-    // Lanes sharing the same fn differ only in bits 1, 2, 4 (fm = [b4 b2 b1]).
-    s0 += simd_shuffle_xor(s0, ushort(2));
-    s0 += simd_shuffle_xor(s0, ushort(4));
-    s0 += simd_shuffle_xor(s0, ushort(16));
+      s0 += simd_shuffle_xor(s0, ushort(2));
+      s0 += simd_shuffle_xor(s0, ushort(4));
+      s0 += simd_shuffle_xor(s0, ushort(16));
 
-    s1 += simd_shuffle_xor(s1, ushort(2));
-    s1 += simd_shuffle_xor(s1, ushort(4));
-    s1 += simd_shuffle_xor(s1, ushort(16));
+      s1 += simd_shuffle_xor(s1, ushort(2));
+      s1 += simd_shuffle_xor(s1, ushort(4));
+      s1 += simd_shuffle_xor(s1, ushort(16));
 
-    if (fm == 0) {
-      device float* out_row = out + size_t(s) * size_t(N_g);
-      const uint base0 = g0 + uint(fn);
-      const uint base1 = base0 + 16u;
-      if (base0 + 4u <= N_g) {
-        out_row[base0 + 0u] = s0.x;
-        out_row[base0 + 1u] = s0.y;
-        out_row[base0 + 2u] = s0.z;
-        out_row[base0 + 3u] = s0.w;
-      } else {
-        for (uint j = 0u; j < 4u; ++j) {
-          if (base0 + j < N_g) {
-            out_row[base0 + j] = s0[j];
+      if (fm == 0) {
+        device float* out_row = out + size_t(s_row) * size_t(out_stride);
+        const uint base0 = g_sg + uint(fn);
+        const uint base1 = base0 + 16u;
+        if (base0 + 4u <= N_g) {
+          out_row[base0 + 0u] = s0.x;
+          out_row[base0 + 1u] = s0.y;
+          out_row[base0 + 2u] = s0.z;
+          out_row[base0 + 3u] = s0.w;
+        } else {
+          for (uint j = 0u; j < 4u; ++j) {
+            if (base0 + j < N_g) {
+              out_row[base0 + j] = s0[j];
+            }
+          }
+        }
+        if (base1 + 4u <= N_g) {
+          out_row[base1 + 0u] = s1.x;
+          out_row[base1 + 1u] = s1.y;
+          out_row[base1 + 2u] = s1.z;
+          out_row[base1 + 3u] = s1.w;
+        } else {
+          for (uint j = 0u; j < 4u; ++j) {
+            if (base1 + j < N_g) {
+              out_row[base1 + j] = s1[j];
+            }
           }
         }
       }
-      if (base1 + 4u <= N_g) {
-        out_row[base1 + 0u] = s1.x;
-        out_row[base1 + 1u] = s1.y;
-        out_row[base1 + 2u] = s1.z;
-        out_row[base1 + 3u] = s1.w;
-      } else {
-        for (uint j = 0u; j < 4u; ++j) {
-          if (base1 + j < N_g) {
-            out_row[base1 + j] = s1[j];
+    }
+    return;
+  }
+
+  // SHARE_S: 4 SGs = 2 SG_G (keys 0..31 / 32..63) x 2 SG_S (even/odd s rows),
+  // BG=64, BK=64 swizzled k_tile (64 * 64 * 2B = 8 KiB TG mem -> 4 TGs/core = 512 thr/core).
+  const uint g0 = g_tile * 64u;
+  if (s_count == 0u || g0 >= N_g) {
+    return;
+  }
+  const uint sg_g = sg & 1u;
+  const uint sg_s = sg >> 1;
+  const uint r_base = sg_g * 32u;
+  const uint g_sg = g0 + r_base;
+  const bool sg_g_active = (g_sg < N_g);
+
+  for (uint s_base = 0u; s_base < s_count; s_base += uint(2 * S_CHUNK)) {
+    ffrag_t dot0[S_CHUNK];
+    ffrag_t dot1[S_CHUNK];
+    STEEL_PRAGMA_UNROLL
+    for (int si = 0; si < S_CHUNK; ++si) {
+      dot0[si] = ffrag_t(0.0f);
+      dot1[si] = ffrag_t(0.0f);
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (uint d_half = 0u; d_half < 2u; ++d_half) {
+      if (d_half > 0u || s_base > 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (uint i = tid; i < 64u * 8u; i += 128u) {
+        const uint r = i >> 3;
+        const uint c8 = i & 7u;
+        const uint sw = uint(hy4_swz_c8(int(c8), int(r)));
+        const uint g = g0 + r;
+        threadgroup float4* dst =
+            reinterpret_cast<threadgroup float4*>(k_tile + r * 64u + sw * 8u);
+        *dst = start_g_ok
+            ? hy4_load_k_vec4<PAGED, INDEX_ROWS>(
+                  k_pool, page_ids, page_base, max_pages, n_pool, start_g, g,
+                  N_g, size_t(d_half * 64u + c8 * 8u))
+            : float4(0.0f);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (sg_g_active) {
+        const int d_off = int(d_half) * 64;
+        STEEL_PRAGMA_UNROLL
+        for (int d_loc = 0; d_loc < 64; d_loc += 16) {
+          const int c = d_loc + int(fn);
+          const int c8 = c >> 3;
+          const int sub4 = c & 4;
+          const uint sw_off = uint((hy4_swz_c8(c8, int(fm)) << 3) + sub4);
+          const half4 k0a = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + uint(fm)) * 64u + sw_off);
+          const half4 k0b = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + uint(fm) + 8u) * 64u + sw_off);
+          const half4 k1a = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + 16u + uint(fm)) * 64u + sw_off);
+          const half4 k1b = *reinterpret_cast<const threadgroup half4*>(
+              k_tile + (r_base + 24u + uint(fm)) * 64u + sw_off);
+          const hfrag_t kf0(k0a.x, k0a.y, k0a.z, k0a.w, k0b.x, k0b.y, k0b.z, k0b.w);
+          const hfrag_t kf1(k1a.x, k1a.y, k1a.z, k1a.w, k1b.x, k1b.y, k1b.z, k1b.w);
+
+          const int d = d_off + d_loc;
+          STEEL_PRAGMA_UNROLL
+          for (int si = 0; si < S_CHUNK; ++si) {
+            const uint s_loc = s_base + uint(si) * 2u + sg_s;
+            if (s_loc < s_count) {
+              const device float* q_s =
+                  q + size_t(s_start + s_loc) * size_t(H) * 128u;
+              const float4 qa = ok0
+                  ? *reinterpret_cast<const device float4*>(
+                        q_s + size_t(fm) * 128u + size_t(d + int(fn)))
+                  : float4(0.0f);
+              const float4 qb = ok1
+                  ? *reinterpret_cast<const device float4*>(
+                        q_s + size_t(fm + 8) * 128u + size_t(d + int(fn)))
+                  : float4(0.0f);
+              const half4 ha = half4(qa);
+              const half4 hb = half4(qb);
+              const half4 la = half4(qa - float4(ha));
+              const half4 lb = half4(qb - float4(hb));
+              const hfrag_t q_hi(ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w);
+              const hfrag_t q_lo(la.x, la.y, la.z, la.w, lb.x, lb.y, lb.z, lb.w);
+
+              mlx::steel::BaseNAXFrag::mma(
+                  dot0[si], dot1[si], q_hi, metal::false_type{}, kf0, kf1,
+                  metal::true_type{});
+              mlx::steel::BaseNAXFrag::mma(
+                  dot0[si], dot1[si], q_lo, metal::false_type{}, kf0, kf1,
+                  metal::true_type{});
+            }
+          }
+        }
+      }
+    }
+
+    if (sg_g_active) {
+      STEEL_PRAGMA_UNROLL
+      for (int si = 0; si < S_CHUNK; ++si) {
+        const uint s_loc = s_base + uint(si) * 2u + sg_s;
+        if (s_loc < s_count) {
+          const uint s_row = s_start + s_loc;
+          const float w0 = ok0 ? w[size_t(s_row) * size_t(H) + size_t(fm)] : 0.0f;
+          const float w1 = ok1 ? w[size_t(s_row) * size_t(H) + size_t(fm) + 8u] : 0.0f;
+
+          float4 s0(
+              metal::fma(w0, metal::max(dot0[si][0], 0.0f), w1 * metal::max(dot0[si][4], 0.0f)),
+              metal::fma(w0, metal::max(dot0[si][1], 0.0f), w1 * metal::max(dot0[si][5], 0.0f)),
+              metal::fma(w0, metal::max(dot0[si][2], 0.0f), w1 * metal::max(dot0[si][6], 0.0f)),
+              metal::fma(w0, metal::max(dot0[si][3], 0.0f), w1 * metal::max(dot0[si][7], 0.0f)));
+          float4 s1(
+              metal::fma(w0, metal::max(dot1[si][0], 0.0f), w1 * metal::max(dot1[si][4], 0.0f)),
+              metal::fma(w0, metal::max(dot1[si][1], 0.0f), w1 * metal::max(dot1[si][5], 0.0f)),
+              metal::fma(w0, metal::max(dot1[si][2], 0.0f), w1 * metal::max(dot1[si][6], 0.0f)),
+              metal::fma(w0, metal::max(dot1[si][3], 0.0f), w1 * metal::max(dot1[si][7], 0.0f)));
+
+          s0 += simd_shuffle_xor(s0, ushort(2));
+          s0 += simd_shuffle_xor(s0, ushort(4));
+          s0 += simd_shuffle_xor(s0, ushort(16));
+
+          s1 += simd_shuffle_xor(s1, ushort(2));
+          s1 += simd_shuffle_xor(s1, ushort(4));
+          s1 += simd_shuffle_xor(s1, ushort(16));
+
+          if (fm == 0) {
+            device float* out_row = out + size_t(s_row) * size_t(out_stride);
+            const uint base0 = g_sg + uint(fn);
+            const uint base1 = base0 + 16u;
+            if (base0 + 4u <= N_g) {
+              out_row[base0 + 0u] = s0.x;
+              out_row[base0 + 1u] = s0.y;
+              out_row[base0 + 2u] = s0.z;
+              out_row[base0 + 3u] = s0.w;
+            } else {
+              for (uint j = 0u; j < 4u; ++j) {
+                if (base0 + j < N_g) {
+                  out_row[base0 + j] = s0[j];
+                }
+              }
+            }
+            if (base1 + 4u <= N_g) {
+              out_row[base1 + 0u] = s1.x;
+              out_row[base1 + 1u] = s1.y;
+              out_row[base1 + 2u] = s1.z;
+              out_row[base1 + 3u] = s1.w;
+            } else {
+              for (uint j = 0u; j < 4u; ++j) {
+                if (base1 + j < N_g) {
+                  out_row[base1 + j] = s1[j];
+                }
+              }
+            }
           }
         }
       }
@@ -748,13 +1147,24 @@ inline uint hy4_f2ui(float f) {
 }
 
 template <bool PAGED, typename PagePtr>
-inline int hy4_map_cell(uint cell, PagePtr page_ids, uint block_size) {
+inline int hy4_map_cell(
+    uint cell,
+    PagePtr page_ids,
+    uint block_size,
+    uint max_pages) {
   if constexpr (PAGED) {
-    if (block_size == 32u) {
-      return page_ids[cell >> 5] * 32 + int(cell & 31u);
+    const uint page_idx =
+        (block_size == 32u) ? (cell >> 5) : (cell / block_size);
+    if (page_idx >= max_pages) {
+      return -1;
     }
-    return page_ids[cell / block_size] * int(block_size) +
-        int(cell % block_size);
+    const int phys_page = page_ids[page_idx];
+    if (phys_page < 0) {
+      return -1;
+    }
+    const uint local_off =
+        (block_size == 32u) ? (cell & 31u) : (cell - page_idx * block_size);
+    return phys_page * int(block_size) + int(local_off);
   } else {
     return int(cell);
   }
@@ -762,11 +1172,13 @@ inline int hy4_map_cell(uint cell, PagePtr page_ids, uint block_size) {
 
 template <
     bool PAGED,
+    bool BATCHED,
     typename ScoresPtr,
     typename VisPtr,
     typename TailStartPtr,
     typename TailLenPtr,
     typename PagePtr,
+    typename RowLanePtr,
     typename ParamsPtr>
 inline void hy4_indexer_topk_cells_impl(
     ScoresPtr scores,
@@ -774,15 +1186,18 @@ inline void hy4_indexer_topk_cells_impl(
     TailStartPtr tail_starts,
     TailLenPtr tail_lens,
     PagePtr page_ids,
+    RowLanePtr row_lane,
     ParamsPtr params,
     device int* out,
     threadgroup atomic_uint* hist,
+    threadgroup uint* sg_gt,
     threadgroup uint* sg_eq,
-    threadgroup uint* sg_keep,
     threadgroup uint* sel_groups,
     threadgroup uint* tg_state,
     uint S,
     uint N_g,
+    uint n_lanes,
+    uint max_pages,
     uint r,
     uint tid,
     uint lane,
@@ -794,6 +1209,20 @@ inline void hy4_indexer_topk_cells_impl(
   const uint kpool = params[1];
   const uint kmax = params[2];
   const uint block_size = params[3];
+  const size_t out_base = size_t(r) * size_t(kmax);
+
+  size_t page_off = 0ul;
+  if constexpr (BATCHED && PAGED) {
+    const auto raw_lane = row_lane[r];
+    if (hy4_is_neg(raw_lane) || uint(raw_lane) >= n_lanes) {
+      for (uint i = tid; i < kmax; i += 512u) {
+        out[out_base + size_t(i)] = -1;
+      }
+      return;
+    }
+    page_off = size_t(uint(raw_lane)) * size_t(max_pages);
+  }
+  const auto row_pages = page_ids + page_off;
 
   const int raw_vis = visible_groups[r];
   const uint vis = (raw_vis > 0) ? metal::min(uint(raw_vis), N_g) : 0u;
@@ -801,18 +1230,17 @@ inline void hy4_indexer_topk_cells_impl(
   const int raw_tl = tail_lens[r];
   const uint tail_start = (raw_ts > 0) ? uint(raw_ts) : 0u;
   const uint tail_len = (raw_tl > 0) ? uint(raw_tl) : 0u;
-  const size_t out_base = size_t(r) * size_t(kmax);
 
   if (vis <= n_top) {
     const uint n_vis_cells = vis * kpool;
     const uint total_valid = n_vis_cells + tail_len;
-    for (uint i = tid; i < kmax; i += 256u) {
+    for (uint i = tid; i < kmax; i += 512u) {
       int slot = -1;
       if (i < n_vis_cells) {
-        slot = hy4_map_cell<PAGED>(i, page_ids, block_size);
+        slot = hy4_map_cell<PAGED>(i, row_pages, block_size, max_pages);
       } else if (i < total_valid) {
         slot = hy4_map_cell<PAGED>(
-            tail_start + (i - n_vis_cells), page_ids, block_size);
+            tail_start + (i - n_vis_cells), row_pages, block_size, max_pages);
       }
       out[out_base + size_t(i)] = slot;
     }
@@ -828,36 +1256,70 @@ inline void hy4_indexer_topk_cells_impl(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (int p = 3; p >= 0; --p) {
-    const uint shift = uint(p) * 8u;
+  // 3-pass 11+11+10-bit descending radix selection with parallel 16-SG SIMD prefix scan.
+  constexpr uint kShifts[3] = {21u, 10u, 0u};
+  constexpr uint kBuckets[3] = {2048u, 2048u, 1024u};
+  constexpr uint kMasks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+
+#pragma unroll
+  for (int p = 0; p < 3; ++p) {
+    const uint shift = kShifts[p];
+    const uint n_buckets = kBuckets[p];
+    const uint bmask = kMasks[p];
     const uint prefix = tg_state[0];
     const uint mask = tg_state[1];
-    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    const uint rem = tg_state[2];
+
+    for (uint i = tid; i < n_buckets; i += 512u) {
+      atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint g = tid; g < vis; g += 256u) {
+    for (uint g = tid; g < vis; g += 512u) {
       const uint key = hy4_f2ui(scores[sc_base + size_t(g)]);
       if ((key & mask) == prefix) {
-        const uint bucket = (key >> shift) & 0xFFu;
+        const uint bucket = (key >> shift) & bmask;
         atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid == 0u) {
-      const uint rem = tg_state[2];
-      uint cum = 0u;
-      uint chosen = 0u;
-      for (int b = 255; b >= 0; --b) {
-        const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
-        if (cum + c >= rem) {
-          chosen = uint(b);
+    const uint chunk = n_buckets >> 9; // 4 for 2048, 2 for 1024
+    const uint d0 = tid * chunk;
+    uint cv[4];
+    uint t_tot = 0u;
+    for (uint k = 0u; k < chunk; ++k) {
+      const uint c = atomic_load_explicit(
+          &hist[(n_buckets - 1u) - (d0 + k)], memory_order_relaxed);
+      cv[k] = c;
+      t_tot += c;
+    }
+
+    const uint sg_ex = simd_prefix_exclusive_sum(t_tot);
+    const uint sg_tot = simd_sum(t_tot);
+    if (lane == 0u) {
+      sg_gt[sg] = sg_tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sv = (lane < 16u) ? sg_gt[lane] : 0u;
+    const uint sv_ex = simd_prefix_exclusive_sum(sv);
+    const uint my_sg_base = simd_shuffle(sv_ex, ushort(sg));
+    const uint base_cum = my_sg_base + sg_ex;
+
+    if (base_cum < rem && base_cum + t_tot >= rem) {
+      uint cum = base_cum;
+      uint chosen_d = d0;
+      for (uint k = 0u; k < chunk; ++k) {
+        if (cum + cv[k] >= rem) {
+          chosen_d = d0 + k;
           break;
         }
-        cum += c;
+        cum += cv[k];
       }
+      const uint chosen = (n_buckets - 1u) - chosen_d;
       tg_state[0] = prefix | (chosen << shift);
-      tg_state[1] = mask | (0xFFu << shift);
+      tg_state[1] = mask | (bmask << shift);
       tg_state[2] = rem - cum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -866,9 +1328,11 @@ inline void hy4_indexer_topk_cells_impl(
   const uint thr = tg_state[0];
   const uint need_ties = tg_state[2];
 
+  // 1-barrier double-buffered collect pass (512 elements/iter, exact ascending-g tie-break).
   uint seen_eq = 0u;
   uint out_cnt = 0u;
-  for (uint base = 0u; base < vis; base += 256u) {
+  uint buf = 0u;
+  for (uint base = 0u; base < vis; base += 512u) {
     const uint g = base + tid;
     uint is_gt = 0u;
     uint is_eq = 0u;
@@ -878,49 +1342,42 @@ inline void hy4_indexer_topk_cells_impl(
       is_eq = (key == thr) ? 1u : 0u;
     }
 
+    const uint gt_lane_ex = simd_prefix_exclusive_sum(is_gt);
+    const uint gt_sg_tot = simd_sum(is_gt);
     const uint eq_lane_ex = simd_prefix_exclusive_sum(is_eq);
     const uint eq_sg_tot = simd_sum(is_eq);
     if (lane == 0u) {
-      sg_eq[sg] = eq_sg_tot;
+      sg_gt[buf * 16u + sg] = gt_sg_tot;
+      sg_eq[buf * 16u + sg] = eq_sg_tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint eq_sg_ex = 0u;
-    for (uint i = 0u; i < sg; ++i) {
-      eq_sg_ex += sg_eq[i];
-    }
-    uint eq_chunk_tot = eq_sg_ex;
-    for (uint i = sg; i < 8u; ++i) {
-      eq_chunk_tot += sg_eq[i];
-    }
-    const uint eq_rank = seen_eq + eq_sg_ex + eq_lane_ex;
-    seen_eq += eq_chunk_tot;
+    const uint rem_ties = (seen_eq < need_ties) ? (need_ties - seen_eq) : 0u;
+    const uint s_gt = (lane < 16u) ? sg_gt[buf * 16u + lane] : 0u;
+    const uint s_eq = (lane < 16u) ? sg_eq[buf * 16u + lane] : 0u;
+    const uint s_eq_ex = simd_prefix_exclusive_sum(s_eq);
+    const uint chunk_eq_tot = simd_sum(s_eq);
+    const uint s_kept_eq =
+        (s_eq_ex < rem_ties) ? metal::min(s_eq, rem_ties - s_eq_ex) : 0u;
+    const uint s_kept = s_gt + s_kept_eq;
+    const uint s_kept_ex = simd_prefix_exclusive_sum(s_kept);
+    const uint chunk_kept_tot = simd_sum(s_kept);
 
-    const uint keep =
-        (is_gt != 0u || (is_eq != 0u && eq_rank < need_ties)) ? 1u : 0u;
+    const uint eq_sg_ex = simd_shuffle(s_eq_ex, ushort(sg));
+    const uint keep_sg_ex = simd_shuffle(s_kept_ex, ushort(sg));
+    const uint sg_rem_ties =
+        (eq_sg_ex < rem_ties) ? (rem_ties - eq_sg_ex) : 0u;
 
-    const uint keep_lane_ex = simd_prefix_exclusive_sum(keep);
-    const uint keep_sg_tot = simd_sum(keep);
-    if (lane == 0u) {
-      sg_keep[sg] = keep_sg_tot;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint keep_sg_ex = 0u;
-    for (uint i = 0u; i < sg; ++i) {
-      keep_sg_ex += sg_keep[i];
-    }
-    uint keep_chunk_tot = keep_sg_ex;
-    for (uint i = sg; i < 8u; ++i) {
-      keep_chunk_tot += sg_keep[i];
-    }
-    if (keep != 0u) {
+    if (is_gt != 0u || (is_eq != 0u && eq_lane_ex < sg_rem_ties)) {
+      const uint keep_lane_ex = gt_lane_ex + metal::min(eq_lane_ex, sg_rem_ties);
       const uint pos = out_cnt + keep_sg_ex + keep_lane_ex;
       if (pos < n_top) {
         sel_groups[pos] = g;
       }
     }
-    out_cnt += keep_chunk_tot;
+    seen_eq += chunk_eq_tot;
+    out_cnt += chunk_kept_tot;
+    buf ^= 1u;
     if (out_cnt >= n_top) {
       break;
     }
@@ -928,18 +1385,20 @@ inline void hy4_indexer_topk_cells_impl(
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint n_sel_cells = n_top * kpool;
+  const uint n_sel = metal::min(out_cnt, n_top);
+  const uint n_sel_cells = n_sel * kpool;
   const uint total_valid = n_sel_cells + tail_len;
-  for (uint i = tid; i < kmax; i += 256u) {
+  for (uint i = tid; i < kmax; i += 512u) {
     int slot = -1;
     if (i < n_sel_cells) {
       const uint g_id =
           (kpool == 4u) ? sel_groups[i >> 2] : sel_groups[i / kpool];
       const uint sub = (kpool == 4u) ? (i & 3u) : (i % kpool);
-      slot = hy4_map_cell<PAGED>(g_id * kpool + sub, page_ids, block_size);
+      slot = hy4_map_cell<PAGED>(
+          g_id * kpool + sub, row_pages, block_size, max_pages);
     } else if (i < total_valid) {
       slot = hy4_map_cell<PAGED>(
-          tail_start + (i - n_sel_cells), page_ids, block_size);
+          tail_start + (i - n_sel_cells), row_pages, block_size, max_pages);
     }
     out[out_base + size_t(i)] = slot;
   }

@@ -238,6 +238,10 @@ pub struct Inkling2PagedRuntime {
     /// breakpoints or shared-prefix coalescing), captured as durable `StateClass::Ordinary` prompt
     /// heads (`is_head = true`).
     pub(crate) seq_extra_capture_boundaries: HashMap<SeqId, SeqCaptureBoundaries>,
+    /// Persistent per-lane FP32 MPP attention workspaces reused across steady-state verify waves
+    /// (up to `16 MiB` per lane slot, reused only once `ws.is_available()` confirms the prior wave
+    /// finished and detached its MLX graph node).
+    pub(crate) persistent_mpp_workspaces: Vec<Option<MxArray>>,
 }
 
 impl Inkling2PagedRuntime {
@@ -283,6 +287,7 @@ impl Inkling2PagedRuntime {
             cached_paged_image_token_positions: Vec::new(),
             seq_image_lineage: HashMap::new(),
             seq_extra_capture_boundaries: HashMap::new(),
+            persistent_mpp_workspaces: Vec::new(),
         })
     }
 
@@ -313,6 +318,7 @@ impl Inkling2PagedRuntime {
             cached_paged_image_token_positions: Vec::new(),
             seq_image_lineage: HashMap::new(),
             seq_extra_capture_boundaries: HashMap::new(),
+            persistent_mpp_workspaces: Vec::new(),
         }
     }
 
@@ -693,9 +699,12 @@ pub(crate) struct Inkling2VerifyTreeInput<'a> {
 /// one forward call (Group 0: 8 Global visits, Group 1: 40 SWA visits).
 struct GroupAttentionMeta {
     block_table_1d: Option<MxArray>,
-    /// Per-sequence 1D block tables (for per-lane `inkling2_paged_prefill_attention` inside
-    /// stacked `[N * K]` multi-lane DSpark/DFlash2 verify waves).
+    /// Per-sequence 1D block tables (built ONLY for multi-lane groups that actually run per-lane
+    /// `inkling2_paged_prefill_attention` inside stacked `[N * K]` verify waves).
     per_seq_block_tables_1d: Vec<MxArray>,
+    /// Hoisted per-lane `(block_table_2d [1, nb], seq_len [1], cu_seqlens_q [2])` for non-MPP
+    /// peer lanes inside mixed multi-lane MPP verify waves (eliminates 16×/wave metadata uploads).
+    per_seq_fallback_meta: Vec<Option<(MxArray, MxArray, MxArray)>>,
     block_table_2d: MxArray,
     seq_lens: MxArray,
     cu_seqlens_q: MxArray,
@@ -902,11 +911,40 @@ pub(crate) fn resolved_int8_query_from(
     }
 }
 
-/// Build `[num_seqs, max_blocks]` (and optional 1D `[num_blocks]` when `num_seqs == 1`) block-table
-/// metadata for one KV cache group across `seqs = [(seq_id, query_len)]`.
+/// Maximum per-lane persistent MPP workspace size kept across verify waves (`16 MiB` = 4M floats).
+/// Larger prefill workspaces are released after the prefill chunk finishes instead of pinned.
+const MAX_PERSISTENT_MPP_WORKSPACE_FLOATS: usize = 4 * 1024 * 1024;
+
+/// Reuse a completed persistent MPP workspace (`is_available()` guarantees the previous wave's
+/// Metal command buffer finished and its MLX graph node is detached) or allocate a fresh buffer.
+fn take_or_alloc_mpp_workspace(cached: Option<MxArray>, needed_floats: u64) -> Result<MxArray> {
+    if let Some(ws) = cached
+        && ws.is_available()
+        && ws.dtype()? == DType::Float32
+        && ws.ndim()? == 1
+        && ws.size()? >= needed_floats
+    {
+        return Ok(ws);
+    }
+    MxArray::zeros(&[needed_floats as i64], Some(DType::Float32))
+}
+
+/// Build `[num_seqs, max_blocks]` (and optional 1D / per-lane metadata ONLY when the group's
+/// attention dispatch actually consumes them) for one KV cache group across `seqs = [(seq_id, query_len)]`.
+#[cfg(test)]
 fn build_group_attention_meta(
     adapter: &PagedKVCacheAdapter,
     seqs: &[(SeqId, u32)],
+) -> Result<GroupAttentionMeta> {
+    build_group_attention_meta_for_mode(adapter, seqs, seqs.len() == 1, seqs.len() > 1, None)
+}
+
+fn build_group_attention_meta_for_mode(
+    adapter: &PagedKVCacheAdapter,
+    seqs: &[(SeqId, u32)],
+    need_block_table_1d: bool,
+    need_per_seq_1d: bool,
+    fallback_lane_specs: Option<&[Option<(u32, u32)>]>,
 ) -> Result<GroupAttentionMeta> {
     let num_seqs = seqs.len();
     if num_seqs == 0 {
@@ -943,39 +981,68 @@ fn build_group_attention_meta(
     }
     let max_blocks = max_blocks.max(1);
     let mut bt_flat = vec![0i32; num_seqs * max_blocks];
-    let mut per_seq_block_tables_1d = Vec::with_capacity(num_seqs);
+    let mut per_seq_block_tables_1d = if need_per_seq_1d {
+        Vec::with_capacity(num_seqs)
+    } else {
+        Vec::new()
+    };
+    let mut per_seq_fallback_meta = if fallback_lane_specs.is_some() {
+        Vec::with_capacity(num_seqs)
+    } else {
+        Vec::new()
+    };
     let mut per_seq_live_blocks = Vec::with_capacity(num_seqs);
     let mut all_seen: HashSet<u32> = HashSet::new();
     for (s_idx, table) in tables.iter().enumerate() {
         let row_off = s_idx * max_blocks;
         let nb = table.num_blocks().max(1);
-        let mut seq_bt = vec![0i32; nb];
+        let mut seq_bt = if need_per_seq_1d {
+            vec![0i32; nb]
+        } else {
+            Vec::new()
+        };
         let used_blocks =
             (table.num_tokens().div_ceil(block_size) as usize).min(table.blocks().len());
         let mut seq_seen: HashSet<u32> = HashSet::with_capacity(used_blocks);
         for (b_idx, block) in table.blocks().iter().enumerate() {
             let bid = block.block_id as i32;
             bt_flat[row_off + b_idx] = bid;
-            seq_bt[b_idx] = bid;
+            if need_per_seq_1d {
+                seq_bt[b_idx] = bid;
+            }
             if b_idx < used_blocks {
                 seq_seen.insert(block.block_id);
                 all_seen.insert(block.block_id);
             }
         }
         per_seq_live_blocks.push(seq_seen.len() as i32);
-        per_seq_block_tables_1d.push(MxArray::from_int32(&seq_bt, &[nb as i64])?);
+        if need_per_seq_1d {
+            let bt_1d = MxArray::from_int32(&seq_bt, &[nb as i64])?;
+            if let Some(specs) = fallback_lane_specs {
+                if let Some((first_pos, q_len)) = specs.get(s_idx).copied().flatten() {
+                    let bt_lane = bt_1d.reshape(&[1, nb as i64])?;
+                    let sl_lane = MxArray::from_int32(&[(first_pos + q_len) as i32], &[1])?;
+                    let cu_lane = MxArray::from_int32(&[0, q_len as i32], &[2])?;
+                    per_seq_fallback_meta.push(Some((bt_lane, sl_lane, cu_lane)));
+                } else {
+                    per_seq_fallback_meta.push(None);
+                }
+            }
+            per_seq_block_tables_1d.push(bt_1d);
+        }
     }
-    let block_table_1d = if num_seqs == 1 {
-        Some(per_seq_block_tables_1d[0].clone())
+    let block_table_2d = MxArray::from_int32(&bt_flat, &[num_seqs as i64, max_blocks as i64])?;
+    let block_table_1d = if need_block_table_1d && num_seqs == 1 {
+        Some(block_table_2d.reshape(&[max_blocks as i64])?)
     } else {
         None
     };
-    let block_table_2d = MxArray::from_int32(&bt_flat, &[num_seqs as i64, max_blocks as i64])?;
     let seq_lens = MxArray::from_int32(&seq_lens_vec, &[num_seqs as i64])?;
     let cu_seqlens_q = MxArray::from_int32(&cu_q_vec, &[(num_seqs + 1) as i64])?;
     Ok(GroupAttentionMeta {
         block_table_1d,
         per_seq_block_tables_1d,
+        per_seq_fallback_meta,
         block_table_2d,
         seq_lens,
         cu_seqlens_q,
@@ -983,17 +1050,6 @@ fn build_group_attention_meta(
         per_seq_live_blocks,
         write_slot_mapping: None,
     })
-}
-
-fn async_eval_conv_state(state: &Inkling2ShortConvState) {
-    let mut arrays: Vec<&MxArray> = Vec::with_capacity(state.visits.len() * 4);
-    for v in &state.visits {
-        arrays.push(&v.k);
-        arrays.push(&v.v);
-        arrays.push(&v.attn_post);
-        arrays.push(&v.mlp_post);
-    }
-    MxArray::async_eval_arrays(&arrays);
 }
 
 #[derive(Clone, Copy)]
@@ -1015,22 +1071,21 @@ fn paged_submit_schedule() -> SubmitSchedule {
             Ok("2_16_32") => SubmitSchedule::Early2_16_32,
             Ok("exp" | "2_6_14_30") => SubmitSchedule::Exp2_6_14_30,
             Ok("legacy") => SubmitSchedule::Legacy,
-            // With MoE and KV-pool CB-budget accounting fixed, MLX naturally auto-commits
-            // balanced command buffers (~50 ops/CB) without mid-forward `async_eval` stalls
-            // inside `t_build` (previously triggering `MAX_ACTIVE_TASKS=10` CPU blocks).
-            _ => SubmitSchedule::None,
+            // Wake the idle Metal GPU after just 2 visits (`visit_idx == 1, 15, 31`: max 3
+            // flushes/wave so MLX never hits `MAX_ACTIVE_TASKS = 10` stalls while overlapping
+            // early GPU execution with CPU graph construction across the remaining 46 visits).
+            _ => SubmitSchedule::Early2_16_32,
         },
     )
 }
 
 /// Queue periodic decode/verify visits onto Metal while the CPU builds later visits,
 /// hiding CPU graph-build latency behind GPU execution without excessive command-buffer splits.
-/// Defaults to `Early2_16_32` (`visit_idx == 1, 15, 31`: 3 mid-forward splits, removing the 4x
-/// single-visit splits while keeping M=1, M=4, M=8, and M=32 GPU pipelines fed).
+/// Defaults to `Early2_16_32` (`visit_idx == 1, 15, 31`: 3 mid-forward flushes max).
 #[inline]
-fn maybe_submit_paged_visit(visit_idx: usize, num_visits: usize, partial: &MxArray) {
+fn maybe_submit_paged_visit(visit_idx: usize, num_visits: usize, partial: &MxArray) -> Result<()> {
     if visit_idx + 1 >= num_visits {
-        return;
+        return Ok(());
     }
     let should_submit = match paged_submit_schedule() {
         SubmitSchedule::None => false,
@@ -1041,8 +1096,38 @@ fn maybe_submit_paged_visit(visit_idx: usize, num_visits: usize, partial: &MxArr
         }
         SubmitSchedule::Legacy => visit_idx < 4 || visit_idx % 8 == 3,
     };
-    if should_submit && crate::engine::persistence::compiled_forward_backend_available() {
-        MxArray::async_eval_arrays(&[partial]);
+    if should_submit && crate::accelerator::supports_async_overlap() {
+        MxArray::flush_graph_barrier_with_context(&[partial], "inkling2_wave_early_flush")?;
+    }
+    Ok(())
+}
+
+/// Multi-token paged prefill per-visit memory/pipeline barrier.
+///
+/// On Metal (`supports_async_overlap()`), flushes a non-blocking checked graph barrier every
+/// `paged_prefill_eval_interval()` visits (default 8, skipping the final visit), eliminating 6
+/// blocking CPU stalls + 6 `clear_cache()` wipes per prefill chunk. Off Metal, preserves the
+/// synchronous `eval` + `clear_cache` fallback.
+#[inline]
+fn maybe_submit_inkling2_prefill_visit(
+    visit_idx: usize,
+    num_visits: usize,
+    partial: &MxArray,
+) -> Result<()> {
+    if visit_idx + 1 >= num_visits {
+        return Ok(());
+    }
+    if crate::accelerator::supports_async_overlap() {
+        let interval = crate::array::paged_prefill_eval_interval();
+        if interval > 0 && (visit_idx + 1).is_multiple_of(interval as usize) {
+            MxArray::flush_graph_barrier_with_context(
+                &[partial],
+                "inkling2_prefill_layer_barrier",
+            )?;
+        }
+        Ok(())
+    } else {
+        crate::array::maybe_eval_clear_for_paged_prefill_layer(visit_idx, partial)
     }
 }
 
@@ -1532,15 +1617,21 @@ impl Inkling2Inner {
         rt.coordinator
             .eval_pending_pool_writes_all()
             .map_err(Error::from_reason)?;
+        let mut arrays: Vec<&MxArray> = Vec::new();
         if let Some(conv) = rt.conv_states.get(&seq_id) {
-            async_eval_conv_state(conv);
+            for v in &conv.visits {
+                arrays.push(&v.k);
+                arrays.push(&v.v);
+                arrays.push(&v.attn_post);
+                arrays.push(&v.mlp_post);
+            }
         }
         if let Some(dw) = rt.draft_windows.get(&seq_id) {
-            let mut arrays = Vec::with_capacity(1);
             dw.collect_arrays(&mut arrays);
-            if !arrays.is_empty() {
-                MxArray::async_eval_arrays(&arrays);
-            }
+        }
+        arrays.retain(|arr| !arr.is_available());
+        if !arrays.is_empty() {
+            MxArray::flush_graph_barrier_with_context(&arrays, "inkling2_settle_paged_step")?;
         }
         rt.coordinator
             .prune_sliding_all(seq_id)
@@ -1578,6 +1669,9 @@ impl Inkling2Inner {
         let target_u32 = u32::try_from(unit_start).unwrap_or(u32::MAX);
         if let Some(rt) = self.paged.as_mut() {
             let _ = rt.coordinator.eval_pending_pool_writes_all();
+            // Drain any asynchronously submitted Metal prefill windows before
+            // rolling back and returning physical KV slots to the allocator.
+            crate::array::synchronize();
             if let Ok(committed) = rt.coordinator.request_token_count_all(seq_id) {
                 let delta = committed.saturating_sub(target_u32);
                 if delta > 0 {
@@ -1919,9 +2013,13 @@ impl Inkling2Inner {
                         // Anchor SWA pruning at `unit_start` so both lossless rollback and
                         // boundary checkpoint capture keep every in-window block alive.
                         let _ = self.settle_paged_step_committed(seq_id, unit_start_u32)?;
-                        if !taps.is_empty() {
-                            let tap_refs: Vec<&MxArray> = taps.iter().collect();
-                            MxArray::eval_arrays(&tap_refs)?;
+                        let tap_refs: Vec<&MxArray> =
+                            taps.iter().filter(|t| !t.is_available()).collect();
+                        if !tap_refs.is_empty() {
+                            MxArray::eval_arrays_with_context(
+                                &tap_refs,
+                                "inkling2_prefill_subslice_taps",
+                            )?;
                         }
                     } else if let Some(rt) = self.paged.as_mut() {
                         rt.coordinator
@@ -2089,6 +2187,7 @@ impl Inkling2Inner {
             };
 
             let mut loop_outcome: Result<bool> = Ok(false); // Ok(true) => paused
+            let mut prev_barrier: Option<Vec<MxArray>> = None;
             while run.next_visit < num_visits {
                 if self
                     .turn_cancel
@@ -2199,8 +2298,11 @@ impl Inkling2Inner {
                 run.next_visit += 1;
                 visits_this_pass += 1;
 
-                // Check budget every 4 visits after evaluating the graph so wall-clock timing
-                // reflects actual Metal execution.
+                // Check budget every 4 visits. On Metal (`supports_async_overlap()`), use a
+                // double-buffered 1-window overlap: submit each 4-visit window asynchronously,
+                // then wait on the *previous* window at the next 4-visit checkpoint so CPU graph
+                // building overlaps GPU execution while `pass_started.elapsed()` reflects real
+                // GPU time and at most one 4-visit window is ever in flight past `budget`.
                 if let Some(budget) = budget_ms
                     && run.next_visit < num_visits
                     && visits_this_pass >= 4
@@ -2216,22 +2318,87 @@ impl Inkling2Inner {
                         }
                     }
                     to_eval.push(&run.partial);
-                    if let Err(err) = MxArray::eval_arrays(&to_eval) {
-                        loop_outcome = Err(err);
-                        break;
-                    }
-                    if let Some(rt) = self.paged.as_mut()
-                        && let Err(err) = rt
-                            .coordinator
-                            .eval_pending_pool_writes_all()
-                            .map_err(Error::from_reason)
-                    {
-                        loop_outcome = Err(err);
-                        break;
-                    }
-                    if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget {
-                        loop_outcome = Ok(true);
-                        break;
+                    if crate::accelerator::supports_async_overlap() {
+                        if let Some(prev) = prev_barrier.take() {
+                            let prev_refs: Vec<&MxArray> = prev.iter().collect();
+                            if let Err(err) = MxArray::eval_arrays_with_context(
+                                &prev_refs,
+                                "inkling2_prefill_pass_prev_barrier",
+                            ) {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                        }
+                        if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget {
+                            // Materialize the current window cleanly before pausing/yielding
+                            // back to the scheduler.
+                            if let Err(err) = MxArray::eval_arrays_with_context(
+                                &to_eval,
+                                "inkling2_prefill_pass_pause",
+                            ) {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                            if let Some(rt) = self.paged.as_mut()
+                                && let Err(err) = rt
+                                    .coordinator
+                                    .eval_pending_pool_writes_all()
+                                    .map_err(Error::from_reason)
+                            {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                            loop_outcome = Ok(true);
+                            break;
+                        }
+                        if let Some(rt) = self.paged.as_mut() {
+                            let num_groups = rt.coordinator.groups().len();
+                            let mut pool_err = None;
+                            for gid in 0..num_groups {
+                                if let Err(err) = rt
+                                    .coordinator
+                                    .adapter_mut(gid)
+                                    .and_then(|adapter| adapter.async_eval_pending_pool_writes())
+                                    .map_err(Error::from_reason)
+                                {
+                                    pool_err = Some(err);
+                                    break;
+                                }
+                            }
+                            if let Some(err) = pool_err {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                        }
+                        if let Err(err) = MxArray::flush_graph_barrier_with_context(
+                            &to_eval,
+                            "inkling2_prefill_pass_barrier",
+                        ) {
+                            loop_outcome = Err(err);
+                            break;
+                        }
+                        prev_barrier = Some(to_eval.iter().map(|&arr| arr.clone()).collect());
+                    } else {
+                        if let Err(err) = MxArray::eval_arrays_with_context(
+                            &to_eval,
+                            "inkling2_prefill_pass_barrier",
+                        ) {
+                            loop_outcome = Err(err);
+                            break;
+                        }
+                        if let Some(rt) = self.paged.as_mut()
+                            && let Err(err) = rt
+                                .coordinator
+                                .eval_pending_pool_writes_all()
+                                .map_err(Error::from_reason)
+                        {
+                            loop_outcome = Err(err);
+                            break;
+                        }
+                        if pass_started.elapsed().as_secs_f64() * 1000.0 >= budget {
+                            loop_outcome = Ok(true);
+                            break;
+                        }
                     }
                 }
             }
@@ -2242,6 +2409,10 @@ impl Inkling2Inner {
             }
             match loop_outcome {
                 Err(err) => {
+                    if crate::accelerator::supports_async_overlap() && budget_ms.is_some() {
+                        // Drain any in-flight async window before aborting and freeing KV slots.
+                        crate::array::synchronize();
+                    }
                     self.prefill_runs.insert(seq_id, run);
                     self.abort_prefill_run(seq_id);
                     return Err(err);
@@ -2276,7 +2447,18 @@ impl Inkling2Inner {
                 let logits = match logits_opt {
                     Some(l) => Some(l.squeeze(Some(&[0]))?),
                     None => {
-                        run.partial.eval();
+                        // Coalesce `run.partial` and all `run.captured_taps` (including
+                        // `final_norm_opt` just pushed above) into ONE GPU sync per sub-slice.
+                        let mut to_eval: Vec<&MxArray> =
+                            Vec::with_capacity(1 + run.captured_taps.len());
+                        to_eval.push(&run.partial);
+                        for tap in &run.captured_taps {
+                            to_eval.push(tap);
+                        }
+                        MxArray::eval_arrays_with_context(
+                            &to_eval,
+                            "inkling2_prefill_pass_subslice",
+                        )?;
                         None
                     }
                 };
@@ -2290,9 +2472,16 @@ impl Inkling2Inner {
                     // Anchor SWA pruning at `unit_start` so rolling back if a later sub-slice
                     // hits `allocation_blocked` or cancellation never touches pruned null blocks.
                     let _ = self.settle_paged_step_committed(seq_id, unit_start_u32)?;
-                    if !run.captured_taps.is_empty() {
-                        let tap_refs: Vec<&MxArray> = run.captured_taps.iter().collect();
-                        MxArray::eval_arrays(&tap_refs)?;
+                    let tap_refs: Vec<&MxArray> = run
+                        .captured_taps
+                        .iter()
+                        .filter(|t| !t.is_available())
+                        .collect();
+                    if !tap_refs.is_empty() {
+                        MxArray::eval_arrays_with_context(
+                            &tap_refs,
+                            "inkling2_prefill_pass_subslice_taps",
+                        )?;
                     }
                 }
                 let conv_after = self
@@ -2492,7 +2681,13 @@ impl Inkling2Inner {
                         .adapter_mut(gid)
                         .map_err(Error::from_reason)?;
                     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-                    let mut meta = build_group_attention_meta(adapter, &seq_q_lens)?;
+                    let mut meta = build_group_attention_meta_for_mode(
+                        adapter,
+                        &seq_q_lens,
+                        use_mpp_prefill,
+                        false,
+                        None,
+                    )?;
                     #[cfg(target_os = "macos")]
                     {
                         meta.write_slot_mapping = Some(
@@ -2960,7 +3155,15 @@ impl Inkling2Inner {
                     }
                     LogitsOutput::FullSoftcap => {
                         let w_unpadded = if out_cols < vocab_cols {
-                            w.slice_axis(0, 0, out_cols as i64)?
+                            if let Some(ref cached) = self.lm_head_bf16_unpadded
+                                && cached.shape_at(0)? as usize == out_cols
+                                && cached.shape_at(1)? == k
+                                && cached.dtype()? == DType::BFloat16
+                            {
+                                cached.clone()
+                            } else {
+                                w.slice_axis(0, 0, out_cols as i64)?
+                            }
                         } else {
                             w
                         };
@@ -3340,7 +3543,7 @@ impl Inkling2Inner {
             /* last_only */ true,
             tap_visits,
             None,
-            /* save_pre_wave_convs */ true,
+            /* save_pre_wave_convs */ !save_prev_snapshot,
         );
         let (logits, taps) = match forward_res {
             Ok((Some(l), taps)) => (l, taps),
@@ -3522,7 +3725,7 @@ impl Inkling2Inner {
             /* last_only */ false,
             &tap_visits,
             None,
-            /* save_pre_wave_convs */ true,
+            /* save_pre_wave_convs */ false,
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -4061,8 +4264,52 @@ impl Inkling2Inner {
                     .coordinator
                     .adapter_mut(gid)
                     .map_err(Error::from_reason)?;
+                let is_local_group = adapter.sliding_window() > 0;
+                let (need_bt_1d, need_per_seq_1d, fallback_specs) = match mode {
+                    PagedWaveMode::Single {
+                        use_mpp_prefill, ..
+                    } => (use_mpp_prefill, false, None),
+                    PagedWaveMode::BatchedDecode { .. } => (false, false, None),
+                    PagedWaveMode::RaggedVerify {
+                        ragged_rows,
+                        use_mpp_verify,
+                        use_swa_mpp_verify,
+                        ..
+                    } => {
+                        let group_uses_mpp = (!is_local_group && use_mpp_verify)
+                            || (is_local_group && use_swa_mpp_verify);
+                        if !group_uses_mpp {
+                            (false, false, None)
+                        } else if ragged_rows.len() == 1 {
+                            (true, false, None)
+                        } else {
+                            let specs: Vec<Option<(u32, u32)>> = ragged_rows
+                                .iter()
+                                .map(|r| {
+                                    let lane_mpp = if is_local_group {
+                                        lane_uses_swa_mpp_verify(r, true)
+                                    } else {
+                                        lane_uses_mpp_verify(r, true)
+                                    };
+                                    if lane_mpp {
+                                        None
+                                    } else {
+                                        Some((r.first_logical_position, r.query_len))
+                                    }
+                                })
+                                .collect();
+                            (false, true, Some(specs))
+                        }
+                    }
+                };
                 #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-                let mut meta = build_group_attention_meta(adapter, seq_q_lens)?;
+                let mut meta = build_group_attention_meta_for_mode(
+                    adapter,
+                    seq_q_lens,
+                    need_bt_1d,
+                    need_per_seq_1d,
+                    fallback_specs.as_deref(),
+                )?;
                 #[cfg(target_os = "macos")]
                 {
                     meta.write_slot_mapping = Some(match mode {
@@ -4108,10 +4355,11 @@ impl Inkling2Inner {
                         self.config.num_attention_heads as u32,
                         self.config.head_dim as u32,
                     );
-                    vec![Some(MxArray::zeros(
-                        &[floats as i64],
-                        Some(DType::Float32),
-                    )?)]
+                    let cached = rt
+                        .persistent_mpp_workspaces
+                        .first_mut()
+                        .and_then(Option::take);
+                    vec![Some(take_or_alloc_mpp_workspace(cached, floats)?)]
                 }
                 PagedWaveMode::RaggedVerify {
                     ragged_rows,
@@ -4121,7 +4369,7 @@ impl Inkling2Inner {
                 } if use_mpp_verify || use_swa_mpp_verify => {
                     let cores = device_gpu_cores();
                     let mut per_lane = Vec::with_capacity(ragged_rows.len());
-                    for r in ragged_rows {
+                    for (lane_idx, r) in ragged_rows.iter().enumerate() {
                         if lane_uses_mpp_verify(r, use_mpp_verify)
                             || lane_uses_swa_mpp_verify(r, use_swa_mpp_verify)
                         {
@@ -4133,10 +4381,11 @@ impl Inkling2Inner {
                                 self.config.num_attention_heads as u32,
                                 self.config.head_dim as u32,
                             );
-                            per_lane.push(Some(MxArray::zeros(
-                                &[lane_floats as i64],
-                                Some(DType::Float32),
-                            )?));
+                            let cached = rt
+                                .persistent_mpp_workspaces
+                                .get_mut(lane_idx)
+                                .and_then(Option::take);
+                            per_lane.push(Some(take_or_alloc_mpp_workspace(cached, lane_floats)?));
                         } else {
                             per_lane.push(None);
                         }
@@ -4310,13 +4559,13 @@ impl Inkling2Inner {
                     )?;
                 }
 
-                // Multi-token prefill: smooth peak VRAM every K visits.
-                // Decode / verify: pipeline early + periodic async Metal submissions so the GPU
+                // Multi-token prefill: non-blocking Metal barrier every K visits (sync+clear off Metal).
+                // Decode / verify: pipeline early + periodic checked async Metal flushes so the GPU
                 // executes visits while the CPU finishes building the rest of the 48-visit graph!
                 if is_multi_token_prefill {
-                    crate::array::maybe_eval_clear_for_paged_prefill_layer(visit_idx, partial)?;
+                    maybe_submit_inkling2_prefill_visit(visit_idx, num_visits, partial)?;
                 } else {
-                    maybe_submit_paged_visit(visit_idx, num_visits, partial);
+                    maybe_submit_paged_visit(visit_idx, num_visits, partial)?;
                 }
                 Ok(())
             };
@@ -4370,23 +4619,42 @@ impl Inkling2Inner {
         })();
 
         // Restore pre-wave ShortConv states on error so partial mid-wave mutations never leak;
-        // commit updated states only when all 48 visits succeeded.
+        // commit updated states and persist verify-sized MPP workspaces only on success.
         if wave_res.is_ok() {
             for (sid, st) in active_convs {
                 rt.conv_states.insert(sid, st);
             }
-        } else if save_pre_wave_convs {
-            for (sid, st) in pre_wave_convs {
-                rt.conv_states.insert(sid, st);
-            }
-        } else if let Some(all_tapes) = conv_tapes.as_deref() {
-            for ((sid, mut st), tape) in active_convs.into_iter().zip(all_tapes.iter()) {
-                let _ = tape.commit_prefix(0, &mut st);
-                rt.conv_states.insert(sid, st);
+            if !mpp_workspaces.is_empty() {
+                if rt.persistent_mpp_workspaces.len() < mpp_workspaces.len() {
+                    rt.persistent_mpp_workspaces
+                        .resize_with(mpp_workspaces.len(), || None);
+                }
+                for (lane_idx, ws_opt) in mpp_workspaces.into_iter().enumerate() {
+                    if let Some(ws) = ws_opt
+                        && ws
+                            .size()
+                            .ok()
+                            .is_some_and(|n| (n as usize) <= MAX_PERSISTENT_MPP_WORKSPACE_FLOATS)
+                    {
+                        rt.persistent_mpp_workspaces[lane_idx] = Some(ws);
+                    }
+                }
             }
         } else {
-            for (sid, st) in active_convs {
-                rt.conv_states.insert(sid, st);
+            rt.persistent_mpp_workspaces.clear();
+            if save_pre_wave_convs {
+                for (sid, st) in pre_wave_convs {
+                    rt.conv_states.insert(sid, st);
+                }
+            } else if let Some(all_tapes) = conv_tapes.as_deref() {
+                for ((sid, mut st), tape) in active_convs.into_iter().zip(all_tapes.iter()) {
+                    let _ = tape.commit_prefix(0, &mut st);
+                    rt.conv_states.insert(sid, st);
+                }
+            } else {
+                for (sid, st) in active_convs {
+                    rt.conv_states.insert(sid, st);
+                }
             }
         }
         wave_res?;
@@ -4406,7 +4674,14 @@ impl Inkling2Inner {
             captured_taps.push(norm_all);
         }
         if logits_opt.is_none() {
-            partial.eval();
+            // Coalesce `partial` and all `captured_taps` (including `final_norm_opt` just pushed
+            // above) into ONE checked GPU sync instead of syncing `partial` and `taps` separately.
+            let mut to_eval: Vec<&MxArray> = Vec::with_capacity(1 + captured_taps.len());
+            to_eval.push(&partial);
+            for tap in &captured_taps {
+                to_eval.push(tap);
+            }
+            MxArray::eval_arrays_with_context(&to_eval, "inkling2_prefill_subslice")?;
         }
         Ok((logits_opt, captured_taps))
     }
@@ -4921,20 +5196,32 @@ fn dispatch_paged_attention_kernel_ex(
                         *ws = ws_next;
                         (out_l, lse_l)
                     } else {
-                        let bt_1d = &group_meta.per_seq_block_tables_1d[lane_idx];
-                        let bt_lane = bt_1d.reshape(&[1, bt_1d.shape_at(0)?])?;
-                        let sl_lane = MxArray::from_int32(
-                            &[(r.first_logical_position + r.query_len) as i32],
-                            &[1],
-                        )?;
-                        let cu_lane = MxArray::from_int32(&[0, r.query_len as i32], &[2])?;
+                        let owned_fallback;
+                        let (bt_lane, sl_lane, cu_lane) = if let Some((bt, sl, cu)) = group_meta
+                            .per_seq_fallback_meta
+                            .get(lane_idx)
+                            .and_then(Option::as_ref)
+                        {
+                            (bt, sl, cu)
+                        } else {
+                            let bt_1d = &group_meta.per_seq_block_tables_1d[lane_idx];
+                            owned_fallback = (
+                                bt_1d.reshape(&[1, bt_1d.shape_at(0)?])?,
+                                MxArray::from_int32(
+                                    &[(r.first_logical_position + r.query_len) as i32],
+                                    &[1],
+                                )?,
+                                MxArray::from_int32(&[0, r.query_len as i32], &[2])?,
+                            );
+                            (&owned_fallback.0, &owned_fallback.1, &owned_fallback.2)
+                        };
                         inkling2_paged_attention_ex_tree(
                             &q_lane,
                             k_pool,
                             v_pool,
-                            &bt_lane,
-                            &sl_lane,
-                            &cu_lane,
+                            bt_lane,
+                            sl_lane,
+                            cu_lane,
                             k_scale,
                             v_scale,
                             Some(&rb_lane),
@@ -6590,6 +6877,7 @@ impl ChatBackend for Inkling2Inner {
                 rt.seq_cache_salt.clear();
                 rt.seq_image_lineage.clear();
                 rt.seq_extra_capture_boundaries.clear();
+                rt.persistent_mpp_workspaces.clear();
             } else {
                 let seq = rt.active_seq;
                 self.dspark_turn_contexts.remove(&seq);
@@ -7252,6 +7540,26 @@ impl PagedBackend for Inkling2Inner {
             self.scheduled_dspark.seq_lanes.remove(&seq_id);
             self.scheduled_dspark.sync_decode_limit();
             self.clear_seq_image_lineage(seq_id);
+        } else if res.is_ok()
+            && let Some(ctx) = self.dspark_turn_contexts.get(&seq_id)
+        {
+            let mut arrays = Vec::new();
+            ctx.collect_arrays(&mut arrays);
+            arrays.retain(|arr| !arr.is_available());
+            if !arrays.is_empty()
+                && let Err(err) = MxArray::flush_graph_barrier_with_context(
+                    &arrays,
+                    "inkling2_finalize_draft_ctx",
+                )
+            {
+                tracing::warn!(
+                    target: "mlx_core::inkling2::paged",
+                    seq_id,
+                    error = %err,
+                    "Inkling2 finalize: flushing parked draft context failed; dropping parked draft context"
+                );
+                self.dspark_turn_contexts.remove(&seq_id);
+            }
         }
         if let Err(error) = res {
             tracing::warn!(
@@ -11064,5 +11372,195 @@ mod dflash2_plan_tests {
             "restored exclusive DSpark structural anchor must match cold greedy argmax"
         );
         inner.finalize_paged_turn(true, salt);
+    }
+
+    /// Regression: contended resumable prefill (`budget_ms = Some(...)`) on Metal
+    /// uses double-buffered 1-window overlap so `prev_barrier` is waited on at the
+    /// next 4-visit checkpoint (bounding in-flight queuing to `budget_ms`), while
+    /// uncontended prefill (`budget_ms = None`) never blocks mid-pass.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resumable_prefill_double_buffered_overlap_bounds_queuing_and_preserves_parity() {
+        if !crate::engine::persistence::compiled_forward_backend_available()
+            || !crate::accelerator::supports_async_overlap()
+        {
+            return;
+        }
+        use crate::engine::hybrid_scheduler::ScheduledPrefillPass;
+
+        let build_12_visit_inner = || {
+            let mut inner =
+                super::super::scheduler::tests::build_synthetic_dflash2_inner(512, None);
+            let mut extra1 =
+                super::super::scheduler::tests::build_synthetic_dflash2_inner(512, None);
+            let mut extra2 =
+                super::super::scheduler::tests::build_synthetic_dflash2_inner(512, None);
+            inner.layers.extend(std::mem::take(&mut extra1.layers));
+            inner.layers.extend(std::mem::take(&mut extra2.layers));
+            inner.config.num_hidden_layers = 12;
+            inner.config.num_physical_layers = Some(12);
+            inner.config.sliding_window_pattern = [true, false, true, false].repeat(3);
+            inner.config.local_layer_ids = vec![0, 2, 4, 6, 8, 10];
+            inner.dflash2 = None;
+            inner
+                .enable_paged(Inkling2PagedConfig {
+                    kv_format: default_inkling2_kv_format(),
+                    block_size: 32,
+                    max_model_len: 512,
+                    max_chunk: 128,
+                    max_concurrent_sequences: 2,
+                    gpu_memory_mb: None,
+                })
+                .expect("enable_paged on 12-visit model");
+            assert_eq!(inner.config.visits().len(), 12);
+            inner
+        };
+
+        let gen_stream = Stream::generation();
+        let prompt: Vec<u32> = (0u32..32u32).map(|i| 10 + (i % 80)).collect();
+
+        // 1. Baseline (`budget_ms = None`): single pass logits.
+        let baseline_logits = {
+            let mut inner = build_12_visit_inner();
+            inner
+                .prepare_prefix_sync(1, &prompt, false, 0xF100)
+                .unwrap();
+            match inner
+                .run_paged_prefill_pass(
+                    1,
+                    &prompt,
+                    0,
+                    prompt.len(),
+                    0xF100,
+                    false,
+                    gen_stream,
+                    None,
+                )
+                .unwrap()
+            {
+                ScheduledPrefillPass::Done(Some(logits)) => logits.to_float32().unwrap().to_vec(),
+                _ => panic!("expected Done(Some) for unbounded prefill"),
+            }
+        };
+
+        // 2. Contended pass (`budget_ms = Some(10_000.0)`): checkpoint 1 (visit 4) submits
+        //    [0..3] async, checkpoint 2 (visit 8) MUST wait on `prev_barrier` via
+        //    `"inkling2_prefill_pass_prev_barrier"`, proving at most 1 window is queued!
+        {
+            let mut inner = build_12_visit_inner();
+            inner
+                .prepare_prefix_sync(1, &prompt, false, 0xF101)
+                .unwrap();
+            let _fail = crate::array::fail_native_call_at(
+                "inkling2_prefill_pass_prev_barrier",
+                "injected prev barrier wait",
+            );
+            let err = match inner.run_paged_prefill_pass(
+                1,
+                &prompt,
+                0,
+                prompt.len(),
+                0xF101,
+                false,
+                gen_stream,
+                Some(10_000.0),
+            ) {
+                Ok(_) => panic!("checkpoint 2 must wait on prev_barrier when budget_ms is Some"),
+                Err(err) => err,
+            };
+            assert!(
+                err.reason.contains("injected prev barrier wait"),
+                "unexpected error: {}",
+                err.reason
+            );
+            // Rollback must restore frontier cleanly after mid-pass failure.
+            let rt = inner.paged.as_ref().expect("paged");
+            assert_eq!(rt.coordinator.request_token_count_all(1).unwrap(), 0);
+        }
+
+        // 3. Parity for `budget_ms = Some(10_000.0)` (1 pass) and `budget_ms = Some(0.0)`
+        //    (3 passes: pauses at visit 4 and visit 8, finishes at visit 12).
+        for (budget, expected_pauses) in [(Some(10_000.0), 0usize), (Some(0.0), 2usize)] {
+            let mut inner = build_12_visit_inner();
+            inner
+                .prepare_prefix_sync(1, &prompt, false, 0xF102)
+                .unwrap();
+            let mut pauses = 0usize;
+            let logits = loop {
+                match inner
+                    .run_paged_prefill_pass(
+                        1,
+                        &prompt,
+                        0,
+                        prompt.len(),
+                        0xF102,
+                        false,
+                        gen_stream,
+                        budget,
+                    )
+                    .unwrap()
+                {
+                    ScheduledPrefillPass::Paused => {
+                        pauses += 1;
+                        assert!(pauses <= 4, "too many pauses");
+                    }
+                    ScheduledPrefillPass::Done(Some(logits)) => {
+                        break logits.to_float32().unwrap().to_vec();
+                    }
+                    ScheduledPrefillPass::Done(None) => panic!("expected logits at prompt end"),
+                }
+            };
+            assert_eq!(pauses, expected_pauses, "budget={budget:?}");
+            assert_eq!(logits.len(), baseline_logits.len());
+            for (idx, (&got, &want)) in logits.iter().zip(&baseline_logits).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-3,
+                    "budget={budget:?} logit[{idx}] mismatch: {got} vs {want}"
+                );
+            }
+        }
+
+        // 4. Uncontended resume (`budget_ms = None` after a `Some(0.0)` pause): must NOT wait
+        //    mid-pass on `inkling2_prefill_pass_prev_barrier`.
+        {
+            let mut inner = build_12_visit_inner();
+            inner
+                .prepare_prefix_sync(1, &prompt, false, 0xF103)
+                .unwrap();
+            assert!(matches!(
+                inner
+                    .run_paged_prefill_pass(
+                        1,
+                        &prompt,
+                        0,
+                        prompt.len(),
+                        0xF103,
+                        false,
+                        gen_stream,
+                        Some(0.0),
+                    )
+                    .unwrap(),
+                ScheduledPrefillPass::Paused
+            ));
+            let _fail = crate::array::fail_native_call_at(
+                "inkling2_prefill_pass_prev_barrier",
+                "uncontended resume must not hit prev barrier",
+            );
+            assert!(matches!(
+                inner
+                    .run_paged_prefill_pass(
+                        1,
+                        &prompt,
+                        0,
+                        prompt.len(),
+                        0xF103,
+                        false,
+                        gen_stream,
+                        None,
+                    )
+                    .unwrap(),
+                ScheduledPrefillPass::Done(Some(_))
+            ));
+        }
     }
 }

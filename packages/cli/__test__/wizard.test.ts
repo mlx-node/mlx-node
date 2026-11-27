@@ -90,13 +90,50 @@ describe('runFirstRunWizard', () => {
     expect(logs.some((line) => line.includes('DFlash2'))).toBe(true);
   });
 
+  it('downloads both the chosen Hy4-flash build and its autoInstall DFly2-B6 companion on darwin', async () => {
+    const downloads: string[][] = [];
+    const logs: string[] = [];
+    const select = vi
+      .fn<
+        ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
+      >()
+      .mockResolvedValueOnce('Hy4-flash');
+
+    const slug = await runFirstRunWizard({
+      io: { select, isTTY: true, log: (line) => logs.push(line) },
+      download: async (argv) => {
+        downloads.push(argv);
+      },
+      modelsDir: MODELS_DIR,
+      totalMemBytes: 128 * GIB,
+      platform: 'darwin',
+    });
+
+    expect(slug).toBe('hy4-flash-gguf');
+    expect(downloads).toEqual([
+      [
+        '-m',
+        'AngelSlim/Hy4-flash-GGUF',
+        '-g',
+        'Hy4-flash-Q4_K_M-*',
+        '--assets-repo',
+        'tencent/Hy4-flash',
+        '--complete',
+        '-o',
+        join(MODELS_DIR, 'hy4-flash-gguf'),
+      ],
+      ['-m', 'AngelSlim/Hy4-flash-DFly2-B6', '--complete', '-o', join(MODELS_DIR, 'hy4-flash-dfly2-b6')],
+    ]);
+    expect(logs.some((line) => line.includes('Hy4-flash DFly2-B6'))).toBe(true);
+  });
+
   it('downloads only the chosen build for models without a companion draft', async () => {
     const downloads: string[][] = [];
     const select = vi
       .fn<
         ({ message, choices }: { message: string; choices: Array<{ name: string; value: string }> }) => Promise<string>
       >()
-      .mockResolvedValueOnce('Hy4-flash');
+      .mockResolvedValueOnce('Qwen3.8-Flash-Next');
 
     const slug = await runFirstRunWizard({
       io: { select, isTTY: true, log: () => {} },
@@ -108,9 +145,9 @@ describe('runFirstRunWizard', () => {
       platform: 'darwin',
     });
 
-    expect(slug).toBe('hy4-flash-gguf');
+    expect(slug).toBe('qwen3.8-flash-next-gguf');
     expect(downloads).toHaveLength(1);
-    expect(downloads[0]).toContain('AngelSlim/Hy4-flash-GGUF');
+    expect(downloads[0]).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
   });
 
   it('continues with Inkling-2-Mini and logs a retry hint if the companion download fails', async () => {
@@ -152,13 +189,17 @@ describe('runFirstRunWizard', () => {
     expect(err.message).toContain(
       `&& mlx download model -m incoai/Inkling-2-Mini-DFlash2 --complete -o ${join(MODELS_DIR, 'inkling-2-mini-dflash2')}`,
     );
+    expect(err.message).toContain(
+      `&& mlx download model -m AngelSlim/Hy4-flash-DFly2-B6 --complete -o ${join(MODELS_DIR, 'hy4-flash-dfly2-b6')}`,
+    );
     const lines = err.message.split('\n');
     const flashNextLine = lines.find((line) => line.includes('unsloth/Qwen3.8-Flash-Next-GGUF'));
     const hy4Line = lines.find((line) => line.includes('AngelSlim/Hy4-flash-GGUF'));
     expect(flashNextLine).toBeDefined();
     expect(flashNextLine).not.toContain(' && ');
     expect(hy4Line).toBeDefined();
-    expect(hy4Line).not.toContain(' && ');
+    expect(hy4Line).toContain(' && ');
+    expect(hy4Line).toContain('AngelSlim/Hy4-flash-DFly2-B6');
   });
 
   it('offers Hy4-flash SPARK-4Bit builds (and omits darwin Q4_K_M) on win32 and linux Spark hosts', async () => {
@@ -228,6 +269,7 @@ describe('runFirstRunWizard', () => {
       if (!(err instanceof Error)) return;
       expect(err.message).toContain('Hy4-flash-SPARK-4Bit.gguf');
       expect(err.message).not.toContain('*Q4_K_M*');
+      expect(err.message).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
       expect(err.message).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
     }
   });

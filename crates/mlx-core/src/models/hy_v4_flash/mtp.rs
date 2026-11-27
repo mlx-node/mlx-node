@@ -345,7 +345,7 @@ pub fn draft_head_bytes(scan: &Scan) -> Result<u64> {
     }
 }
 
-fn build_draft_head(output: &Dense) -> Result<Option<Dense>> {
+pub(crate) fn build_draft_head(output: &Dense) -> Result<Option<Dense>> {
     let mode = mtp_head_mode()?;
     if mode == MtpHeadMode::Bf16 {
         return Ok(None);
@@ -1914,6 +1914,7 @@ impl Lagged {
         let want = Want {
             logits: super::model::Logits::Last,
             hidden: true,
+            topk: false,
         };
         let out = model
             .forward(&mut self.trunk, &[token], RowKind::Decode, want, None, None)

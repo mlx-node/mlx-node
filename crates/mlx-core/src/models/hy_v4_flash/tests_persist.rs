@@ -240,7 +240,7 @@ fn identity_text_is_pinned() {
          shard bb\n\
          config cc\n\
          page block=32 layers=12 heads=1 half=288 dtype=Float16 token-major index=8x128 index-dtype=Float16\n\
-         window 512 slack 3\n\
+         window 512 slack 6\n\
          mtp on\n\
          gpu 17\n"
     );
@@ -1460,6 +1460,239 @@ fn legacy_ssd_cold_replay_entry_resumes_under_new_pass_keys() {
             assert!(st.promote(id, restored));
             assert_eq!(st.lookup(pk_new, &|_| true), Some((id, p_row)));
         }
-        Read::Busy | Read::Failed => panic!("legacy SSD replay state failed to read back"),
+        Read::Busy | Read::Io | Read::Failed => {
+            panic!("legacy SSD replay state failed to read back")
+        }
     }
+}
+
+/// Phase-1 host validation in `try_decode_state_at` and `try_decode_segment`
+/// must enforce exact layer kinds, open KV/pooled shapes, and dtypes BEFORE
+/// entering Phase 2 MLX allocation, and `DraftShape::segment_encoded_bytes()`
+/// must match `encode_segment` to the byte.
+#[test]
+fn phase1_codec_validation_rejects_malformed_mtp_before_mlx_allocation() {
+    use super::persist_codec::{
+        TestEvalFaultGuard, encode_segment, test_decode_state_phase2_calls, try_decode_segment,
+        try_decode_state,
+    };
+    use crate::disk_tier::binary_codec::{DTYPE_F16, DTYPE_F32};
+
+    let mut cfg = tiny_cfg();
+    let mut mtp_layer = cfg.layers[1].clone();
+    mtp_layer.mtp = true;
+    mtp_layer.engram = None;
+    cfg.layers.push(mtp_layer);
+    let shape = StateShape::of(&cfg, true).unwrap();
+    let ds = shape.draft.as_ref().unwrap();
+    let row = 2 * BLOCK_ROWS;
+    let tok = tokens(row + 4);
+    let (_, mut state) = make_cell_state(&cfg, &tok[..row], &[row], false);
+
+    let whole = segments_at(row);
+    assert_eq!(whole, 1);
+    let m = row - 1;
+    let open_rows = m - whole * BLOCK_ROWS;
+    let per = BLOCK_ROWS / ds.index.kpool;
+    let closed_open = open_rows / ds.index.kpool;
+    assert!(open_rows > 0 && closed_open > 0);
+
+    let seg = Arc::new(Segment {
+        kv: MxArray::zeros(&[BLOCK_ROWS as i64, ds.width], Some(DType::Float16)).unwrap(),
+        pooled: MxArray::zeros(
+            &[per as i64, ds.index.head_dim as i64],
+            Some(DType::Float16),
+        )
+        .unwrap(),
+    });
+    let seg_bytes = encode_segment(&seg).unwrap().unwrap();
+    assert_eq!(
+        seg_bytes.len() as u64,
+        ds.segment_encoded_bytes(),
+        "segment_encoded_bytes must match encode_segment output to the byte"
+    );
+
+    let open = OpenRows {
+        kv: MxArray::zeros(&[open_rows as i64, ds.width], Some(DType::Float16)).unwrap(),
+        pooled: Some(
+            MxArray::zeros(
+                &[closed_open as i64, ds.index.head_dim as i64],
+                Some(DType::Float16),
+            )
+            .unwrap(),
+        ),
+    };
+    let tail_rows = (ds.index.kpool - 1 + WINDOW_SLACK).min(m);
+    let tail = TokTail::of_rows(
+        &ds.index,
+        Some(
+            MxArray::zeros(
+                &[tail_rows as i64, ds.index.head_dim as i64],
+                Some(DType::Float32),
+            )
+            .unwrap(),
+        ),
+        m,
+    )
+    .unwrap();
+    let seed = MxArray::zeros(&[1, ds.dim], Some(DType::Float32)).unwrap();
+    state.draft = Some(DraftState {
+        segments: vec![Arc::clone(&seg)],
+        open: Some(open),
+        tail,
+        seed,
+    });
+
+    let mut valid_buf = vec![0u8; shape.span_bytes() as usize];
+    assert!(encode_state_into(&state, &mut valid_buf).unwrap());
+
+    // Sanity: unmodified payload decodes cleanly.
+    let decoded = try_decode_state(&valid_buf, &shape, vec![Arc::clone(&seg)])
+        .unwrap()
+        .expect("valid MTP state must decode");
+    assert_eq!(decoded.row, row);
+
+    // Helper: compute offset of each serialized array descriptor in `valid_buf`.
+    // Header: magic(4) + format(4) + row(8) + n_layers(4) + n_layers*(kind(1)+len(8)) +
+    //         draft_flag(1) + whole(8) + m(8) + array_count(4).
+    let n_layers = shape.layers.len();
+    let layer0_kind_off = 4 + 4 + 8 + 4;
+    let arrays_off = layer0_kind_off + n_layers * 9 + 1 + 8 + 8 + 4;
+    // All `n_layers + 4` arrays are present and 2D (1 + 1 + 1 + 16 = 19 bytes each).
+    let desc_off = |idx: usize| arrays_off + idx * 19;
+
+    // Arm eval fault so any accidental entry into Phase 2 fails loudly as Err!
+    let _fault = TestEvalFaultGuard::arm("Phase 1 must reject before Phase 2");
+    let phase2_before = test_decode_state_phase2_calls();
+
+    // 1. Wrong trunk layer kind byte (flip Window=0 to Tail=1).
+    let mut bad_kind = valid_buf.clone();
+    bad_kind[layer0_kind_off] = 1;
+    assert!(
+        try_decode_state(&bad_kind, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "wrong trunk layer kind byte must return Ok(None)"
+    );
+
+    // 2. Wrong trunk window dtype (F32 instead of F16; pad buffer so `raw_arrays` succeeds).
+    let mut bad_win_dt = valid_buf.clone();
+    bad_win_dt.resize(valid_buf.len() * 2, 0);
+    bad_win_dt[desc_off(0) + 1] = DTYPE_F32;
+    assert!(
+        try_decode_state(&bad_win_dt, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "f32 window array must return Ok(None)"
+    );
+
+    // 3. Wrong trunk tail dtype (F16 instead of F32).
+    let mut bad_tail_dt = valid_buf.clone();
+    bad_tail_dt[desc_off(1) + 1] = DTYPE_F16;
+    assert!(
+        try_decode_state(&bad_tail_dt, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "f16 tail array must return Ok(None)"
+    );
+
+    // 4. Bad open KV column width (keep open_rows, mutate width - 1).
+    let open_kv_idx = n_layers;
+    let mut bad_open_kv_w = valid_buf.clone();
+    let bad_w = (ds.width - 1) as u64;
+    bad_open_kv_w[desc_off(open_kv_idx) + 11..desc_off(open_kv_idx) + 19]
+        .copy_from_slice(&bad_w.to_le_bytes());
+    assert!(
+        try_decode_state(&bad_open_kv_w, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "mismatched open KV column width must return Ok(None)"
+    );
+
+    // 5. Wrong open KV dtype (F32 instead of F16; pad buffer so `raw_arrays` succeeds).
+    let mut bad_open_kv_dt = valid_buf.clone();
+    bad_open_kv_dt.resize(valid_buf.len() * 2, 0);
+    bad_open_kv_dt[desc_off(open_kv_idx) + 1] = DTYPE_F32;
+    assert!(
+        try_decode_state(&bad_open_kv_dt, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "f32 open KV must return Ok(None)"
+    );
+
+    // 6. Missing required open pooled array (`None` when `closed_open > 0`).
+    let mut state_no_pooled = state;
+    state_no_pooled
+        .draft
+        .as_mut()
+        .unwrap()
+        .open
+        .as_mut()
+        .unwrap()
+        .pooled = None;
+    let mut missing_pooled_buf = vec![0u8; shape.span_bytes() as usize];
+    assert!(encode_state_into(&state_no_pooled, &mut missing_pooled_buf).unwrap());
+    assert!(
+        try_decode_state(&missing_pooled_buf, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "missing open pooled array when closed_open > 0 must return Ok(None)"
+    );
+
+    // 7. Wrong open pooled dtype (F32 instead of F16; pad buffer so `raw_arrays` succeeds).
+    let open_pooled_idx = n_layers + 1;
+    let mut bad_open_pooled_dt = valid_buf.clone();
+    bad_open_pooled_dt.resize(valid_buf.len() * 2, 0);
+    bad_open_pooled_dt[desc_off(open_pooled_idx) + 1] = DTYPE_F32;
+    assert!(
+        try_decode_state(&bad_open_pooled_dt, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "f32 open pooled must return Ok(None)"
+    );
+
+    // 8. Wrong seed dtype (F16 instead of F32).
+    let seed_idx = n_layers + 3;
+    let mut bad_seed_dt = valid_buf.clone();
+    bad_seed_dt[desc_off(seed_idx) + 1] = DTYPE_F16;
+    assert!(
+        try_decode_state(&bad_seed_dt, &shape, vec![Arc::clone(&seg)])
+            .unwrap()
+            .is_none(),
+        "f16 seed must return Ok(None)"
+    );
+
+    assert_eq!(
+        test_decode_state_phase2_calls(),
+        phase2_before,
+        "all malformed MTP HY4S cases must be rejected in Phase 1 before any MLX allocation"
+    );
+
+    // 9. Corrupt segment dtypes in `try_decode_segment` (kv F32, pooled F32).
+    let seg_f32_kv = Segment {
+        kv: MxArray::zeros(&[BLOCK_ROWS as i64, ds.width], Some(DType::Float32)).unwrap(),
+        pooled: MxArray::zeros(
+            &[per as i64, ds.index.head_dim as i64],
+            Some(DType::Float16),
+        )
+        .unwrap(),
+    };
+    let bad_seg_kv = encode_segment(&seg_f32_kv).unwrap().unwrap();
+    assert!(
+        try_decode_segment(&bad_seg_kv, ds).unwrap().is_none(),
+        "f32 segment kv must be rejected in Phase 1"
+    );
+    let seg_f32_pooled = Segment {
+        kv: MxArray::zeros(&[BLOCK_ROWS as i64, ds.width], Some(DType::Float16)).unwrap(),
+        pooled: MxArray::zeros(
+            &[per as i64, ds.index.head_dim as i64],
+            Some(DType::Float32),
+        )
+        .unwrap(),
+    };
+    let bad_seg_pooled = encode_segment(&seg_f32_pooled).unwrap().unwrap();
+    assert!(
+        try_decode_segment(&bad_seg_pooled, ds).unwrap().is_none(),
+        "f32 segment pooled must be rejected in Phase 1"
+    );
 }

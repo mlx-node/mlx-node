@@ -10,6 +10,7 @@ pub mod cache;
 pub mod chat;
 pub mod config;
 pub mod cuda_forward;
+pub mod dfly2;
 pub mod engram;
 pub mod f8;
 pub mod finalize;
@@ -28,6 +29,7 @@ pub(crate) mod persist_codec;
 pub(crate) mod persist_writer;
 pub mod prefill;
 pub mod prefix_state;
+pub(crate) mod restore;
 pub mod rows;
 pub mod scan;
 pub mod sched;
@@ -42,11 +44,15 @@ mod cuda_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
+mod tests_async_restore;
+#[cfg(test)]
 mod tests_batch;
 #[cfg(test)]
 mod tests_chat;
 #[cfg(test)]
 mod tests_config;
+#[cfg(test)]
+mod tests_dfly2_integration;
 #[cfg(test)]
 mod tests_llama;
 #[cfg(test)]

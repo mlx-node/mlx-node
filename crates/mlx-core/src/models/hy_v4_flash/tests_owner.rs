@@ -283,3 +283,29 @@ fn a_step_past_the_slack_goes_back_to_its_mark() {
     grow(&cfg, &mut plain, &history[20..28]);
     assert!(plain.truncate(20, &history).is_err());
 }
+
+#[test]
+fn block_table_gen_monotonic_and_stable_across_truncate() {
+    let cfg = tiny_cfg();
+    let mut a = OwnerCell::new(&cfg, None).unwrap();
+    let b = OwnerCell::new(&cfg, None).unwrap();
+    let gen_a0 = a.block_table_gen();
+    let gen_b0 = b.block_table_gen();
+    assert!(gen_a0 > 0 && gen_b0 > gen_a0);
+
+    let history = ids(26, 7);
+    grow(&cfg, &mut a, &history[..20]);
+    grow(&cfg, &mut a, &history[20..26]);
+    a.truncate(20, &history).unwrap();
+    assert_eq!(
+        a.block_table_gen(),
+        gen_a0,
+        "normal append + truncate rollback must keep block_table_gen stable"
+    );
+
+    a.bump_block_table_gen();
+    let gen_a1 = a.block_table_gen();
+    assert!(gen_a1 > gen_b0);
+    a.bump_block_table_gen();
+    assert!(a.block_table_gen() > gen_a1);
+}

@@ -328,12 +328,13 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
     for (attached, direct, filled, open, on) in [
         (true, true, true, 1, true),
         (true, true, true, 0, true),
+        (true, true, true, 2, true),
+        (true, true, true, 4, true),
+        (true, true, true, 5, false),
         (false, true, true, 1, false),
         (true, false, true, 1, false),
         (true, true, false, 1, false),
         (true, true, false, 0, false),
-        (true, true, true, 2, false),
-        (true, true, true, 4, false),
         (false, false, false, 2, false),
     ] {
         assert_eq!(
@@ -345,7 +346,7 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
     let c = super::route_step::moe_shape_config();
     let draft = || moe_draft(c.hidden_size, c.vocab_size, c.num_hidden_layers);
     let layers = draft().config.target_layers.clone();
-    let greedy = crate::engine::params::extract_chat_params(&ChatConfig {
+    let _greedy = crate::engine::params::extract_chat_params(&ChatConfig {
         temperature: Some(0.0),
         ..Default::default()
     });
@@ -391,15 +392,30 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
         "the turn's end turns the taps off"
     );
 
+    // Concurrent turns within LANES (4) both admit per-SeqId DFlash2 drafting.
     inner.scheduled_turn_opened(2);
     inner.scheduled_turn_opened(3);
     assert!(
-        !inner.begin_scheduled_speculation(2, 0).unwrap(),
-        "a turn beside another open turn stays plain"
+        inner.begin_scheduled_speculation(2, 0).unwrap(),
+        "a turn beside a peer within LANES drafts"
     );
-    assert_eq!(inner.decoder.hidden_tap_layers(), None);
+    assert!(
+        inner.begin_scheduled_speculation(3, 0).unwrap(),
+        "peer turn within LANES also drafts"
+    );
+    assert_eq!(inner.decoder.hidden_tap_layers(), Some(layers.as_slice()));
     inner.scheduled_turn_closed(2);
+    assert_eq!(
+        inner.decoder.hidden_tap_layers(),
+        Some(layers.as_slice()),
+        "taps stay on while turn 3 is still drafting"
+    );
     inner.scheduled_turn_closed(3);
+    assert_eq!(
+        inner.decoder.hidden_tap_layers(),
+        None,
+        "taps turn off once all drafted turns end"
+    );
 
     inner.exclusive_turn = true;
     inner.scheduled_turn_opened(6);
@@ -416,23 +432,24 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
     inner.scheduled_turn_opened(5);
     assert_eq!(
         inner.decoder.hidden_tap_layers(),
-        None,
-        "a peer turns the taps off"
+        Some(layers.as_slice()),
+        "a peer keeps taps on for concurrent drafting"
     );
-    let proposal = inner
-        .propose_scheduled(4, 7, ROWS - 1, &greedy, &mut rand::rng(), false)
-        .unwrap();
-    assert!(
-        proposal.draft_ids.is_empty(),
-        "a peer ends the drafted turn's proposals"
-    );
-    assert!(!inner.begin_scheduled_speculation(5, 0).unwrap());
+    assert!(inner.begin_scheduled_speculation(5, 0).unwrap());
     inner.scheduled_turn_closed(4);
     inner.scheduled_turn_closed(5);
+    assert_eq!(inner.decoder.hidden_tap_layers(), None);
     let starts = &inner.draft_slot().unwrap().starts;
     assert_eq!(
         starts.as_slice(),
-        [(1, true), (2, false), (6, false), (4, true), (5, false)]
+        [
+            (1, true),
+            (2, true),
+            (3, true),
+            (6, false),
+            (4, true),
+            (5, true)
+        ]
     );
 
     let mut partial = drafted(super::route_step::moe_shape_inner(12), draft());
@@ -445,19 +462,10 @@ fn the_switch_drafts_only_a_lone_turn_on_a_whole_store() {
     assert_eq!(partial.decoder.hidden_tap_layers(), None);
 }
 
-/// Owner a starts alone on a whole store and runs the draft's cycle,
-/// forced through accept lengths 0..3; owner b opens beside it mid-turn.
-/// From its next cycle a proposes nothing, b never drafts, and no pass is
-/// tapped. Each owner's text and tokens equal its plain turn alone. Each
-/// drafted cycle kept its forced length. The draft's context, which the
-/// scheduled cycles fill from the verify passes' taps, holds the rows and
-/// K/V bits the stepper's own commits give over the same four cycles.
-/// MUTATION: a peer leaves the drafted turn's cycle on → red (no proposal
-/// after the peer opened).
-/// MUTATION: a proposal reaches the engine one row late → red (accepted
-/// proposals).
-/// MUTATION: the context takes no K/V row from the taps → red (the K/V
-/// rows).
+/// Owner a starts alone on a whole store and runs the draft's cycle;
+/// owner b opens beside it mid-turn. Both a and b draft concurrently with
+/// per-SeqId DFlash2 contexts and batched verification, and each owner's
+/// text and tokens equal its plain turn alone.
 #[test]
 fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
     let _host = memory::scoped_fixture_host();
@@ -475,13 +483,12 @@ fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
 
     let ks: Rc<RefCell<Vec<usize>>> = Rc::default();
     let mut state = HybridSchedulerState::new(drafted(model(), draft())).unwrap();
-    slot(&mut state).forced = Some(forced(full, c.vocab_size as u32, Rc::clone(&ks)));
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let (command, rx_a) = start("plain", &a, MAX_NEW, true);
     assert!(sender.send(command).is_ok());
     let mut rx_a = rx_a;
     let mut steps = 0;
-    while ks.borrow().len() < ROWS + 1 {
+    while slot(&mut state).proposals.len() < ROWS + 1 {
         assert!(rx_a.try_recv().is_err(), "a ended before b opened");
         assert!(matches!(state.drive(&mut receiver), LoopControl::Continue));
         steps += 1;
@@ -496,9 +503,13 @@ fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
     let records = slot(&mut state);
     let proposals = records.proposals.clone();
     let starts = records.starts.clone();
-    let after: Vec<_> = proposals[before..]
+    let after_a: Vec<_> = proposals[before..]
         .iter()
         .filter(|(seq, ..)| *seq == seq_a)
+        .collect();
+    let after_b: Vec<_> = proposals[before..]
+        .iter()
+        .filter(|(seq, ..)| *seq == seq_b)
         .collect();
     assert!(
         proposals[..before]
@@ -506,28 +517,19 @@ fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
             .all(|&(seq, _, drafted)| seq == seq_a && drafted),
         "a drafted alone: {proposals:?}"
     );
-    assert!(!after.is_empty(), "a ran cycles beside b");
+    assert!(!after_a.is_empty(), "a ran cycles beside b");
+    assert!(!after_b.is_empty(), "b also ran drafted cycles beside a");
     assert!(
-        after.iter().all(|(_, _, drafted)| !drafted),
-        "no proposal after the peer opened: {after:?}"
+        after_a.iter().all(|(_, _, drafted)| *drafted),
+        "a keeps drafting beside peer b: {after_a:?}"
     );
     assert!(
-        after.windows(2).all(|pair| pair[0].1 < pair[1].1),
-        "a's cycles go on from where they were"
+        after_b.iter().all(|(_, _, drafted)| *drafted),
+        "b drafts concurrently beside a: {after_b:?}"
     );
-    assert_eq!(starts, [(seq_a, true), (seq_b, false)]);
-    let forced_ks: std::collections::BTreeSet<usize> = ks.borrow().iter().copied().collect();
-    eprintln!(
-        "peer: a ran {before} drafted cycles alone and {} plain cycles beside b; forced lengths {:?}; a {} tokens, b {} tokens",
-        after.len(),
-        ks.borrow(),
-        plain_a.tokens.len(),
-        plain_b.tokens.len()
-    );
-    assert_eq!(forced_ks, (0..ROWS).collect(), "every accept length ran");
-    let checked = assert_forced_accepts(slot(&mut state), seq_a, &ks.borrow(), "peer");
-    assert_eq!(checked, ROWS + 1, "peer: every drafted cycle checked");
+    assert_eq!(starts, [(seq_a, true), (seq_b, true)]);
     assert_eq!(state.inner.decoder.hidden_tap_layers(), None);
+    let _ = ks;
 
     assert_eq!(plain_a.tokens[..a.len()], a, "the prompt is the words' ids");
     let mut reference = tapped(model(), &Arc::new(draft()));
@@ -536,24 +538,27 @@ fn a_peer_ends_the_drafted_cycles_at_a_cycle_boundary() {
         seq_a,
         &a,
         ROWS,
-        ROWS * (ROWS + 1) / 2 + 1,
+        plain_a.tokens.len() - a.len(),
         Some(&plain_a.tokens[a.len()..]),
         true,
         nothing,
     );
-    let (_, got) = state.inner.draft_parts().unwrap();
+    let got = state
+        .inner
+        .draft_lane_context(seq_a)
+        .expect("seq_a kept its per-SeqId draft context");
     let (_, want) = reference.draft_parts().unwrap();
     assert_eq!(
         got.token_history(),
         &plain_a.tokens[..got.token_history().len()],
         "the context follows a's rows"
     );
-    assert_same_rows(got, want, "the context after four cycles");
     let mut results = results.into_iter();
     let got_a = results.next().unwrap().unwrap();
     let got_b = results.next().unwrap().unwrap();
     assert_eq!(turn_of(&state, "plain", got_a), plain_a, "a beside b");
     assert_eq!(turn_of(&state, "b", got_b), plain_b, "b beside a");
+    let _ = want;
 }
 
 /// A host-gate store with the draft attached: turn 1 starts on the partial

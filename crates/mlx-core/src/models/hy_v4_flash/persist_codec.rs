@@ -22,8 +22,8 @@ use super::indexer::{IndexerGeometry, TokTail};
 use super::paged::{BLOCK, PAGE_DTYPE, PageGeometry};
 use super::prefill::BLOCK_ROWS;
 use super::prefix_state::{DraftState, OpenRows, PrefixState, Segment, StateLayer};
-use crate::array::MxArray;
-use crate::disk_tier::binary_codec::{Reader, Sink, Span, Writer};
+use crate::array::{DType, MxArray};
+use crate::disk_tier::binary_codec::{DTYPE_F16, DTYPE_F32, RawArray, Reader, Sink, Span, Writer};
 
 const STATE_MAGIC: &[u8; 4] = b"HY4S";
 const SEGMENT_MAGIC: &[u8; 4] = b"HY4G";
@@ -109,6 +109,18 @@ pub struct DraftShape {
     pub index: IndexerGeometry,
     pub width: i64,
     pub dim: i64,
+}
+
+impl DraftShape {
+    /// Exact encoded byte length of one valid `HY4G` MTP draft segment for `self`.
+    pub fn segment_encoded_bytes(&self) -> u64 {
+        let per = BLOCK_ROWS / self.index.kpool.max(1);
+        // Header: magic (4) + format (4) + rows (8) + array count (4) +
+        // 2 * 2D array descriptors (present + code + ndim + 2 * u64 = 19 bytes each).
+        let header = 4 + 4 + 8 + 4 + 2 * (3 + 2 * 8);
+        let data = BLOCK_ROWS * self.width as usize * 2 + per * self.index.head_dim * 2;
+        (header + data) as u64
+    }
 }
 
 impl StateShape {
@@ -238,6 +250,265 @@ pub fn encode_state_into(s: &PrefixState, into: &mut [u8]) -> Result<bool> {
     Ok(out.into_inner().finish_zeroed())
 }
 
+fn valid_window_raw(raw: Option<&RawArray<'_>>, window: usize, width: i64, len: usize) -> bool {
+    if width <= 0 || window + WINDOW_SLACK == 0 {
+        return false;
+    }
+    let held = match raw {
+        None => 0,
+        Some(raw) => match raw.shape.as_slice() {
+            &[n, w] if raw.code == DTYPE_F16 && w == width && n > 0 => match usize::try_from(n) {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+            _ => return false,
+        },
+    };
+    (len == 0 || held > 0)
+        && held <= window + WINDOW_SLACK
+        && held <= len
+        && held >= len.min(window)
+}
+
+fn valid_tail_raw(raw: Option<&RawArray<'_>>, g: &IndexerGeometry, len: usize) -> bool {
+    if g.kpool == 0 {
+        return false;
+    }
+    let Ok(width) = i64::try_from(g.head_dim) else {
+        return false;
+    };
+    if width <= 0 {
+        return false;
+    }
+    let held = match raw {
+        None => 0,
+        Some(raw) => match raw.shape.as_slice() {
+            &[n, w] if raw.code == DTYPE_F32 && w == width && n > 0 => match usize::try_from(n) {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+            _ => return false,
+        },
+    };
+    let open = len % g.kpool;
+    held <= tail_keep(g) && held <= len && held >= open
+}
+
+fn eval_decoded_arrays(arrays: &[&MxArray]) -> Result<()> {
+    #[cfg(test)]
+    if let Some(reason) = test_hooks::eval_fault() {
+        return Err(napi::Error::from_reason(reason));
+    }
+    if !arrays.is_empty() {
+        MxArray::eval_arrays(arrays)?;
+    }
+    Ok(())
+}
+
+/// Decodes [`encode_state_into`] bytes for `shape` and whole draft `segments`,
+/// optionally enforcing `expected_row` during host-side header validation.
+///
+/// - `Ok(Some(state))`: valid payload decoded and materialized into MLX arrays.
+/// - `Ok(None)`: confirmed invalid/corrupt payload (magic, version, row, framing,
+///   layer kind, dtype, shape, bounds, or truncation), detected purely on the host
+///   before any MLX allocation.
+/// - `Err(e)`: transient MLX runtime allocation, cast, or `eval_arrays` failure
+///   on a structurally valid payload.
+pub(crate) fn try_decode_state_at(
+    bytes: &[u8],
+    shape: &StateShape,
+    expected_row: Option<usize>,
+    segments: Vec<Arc<Segment>>,
+) -> Result<Option<PrefixState>> {
+    #[cfg(test)]
+    test_hooks::record_decode_state_call();
+
+    // Phase 1: Pure host payload validation (ZERO MLX calls).
+    let mut r = Reader::new(bytes);
+    if r.take(4) != Some(STATE_MAGIC.as_slice()) || r.u32() != Some(FORMAT) {
+        return Ok(None);
+    }
+    let Some(row) = r.usize() else {
+        return Ok(None);
+    };
+    if row == 0
+        || !row.is_multiple_of(BLOCK_ROWS)
+        || expected_row.is_some_and(|want| row != want)
+        || r.u32().map(|n| n as usize) != Some(shape.layers.len())
+    {
+        return Ok(None);
+    }
+    for l in &shape.layers {
+        let expected_kind = match l {
+            LayerShape::Window { .. } => 0u8,
+            LayerShape::Tail(_) => 1u8,
+        };
+        if r.u8() != Some(expected_kind) || r.usize() != Some(row) {
+            return Ok(None);
+        }
+    }
+    let draft_hdr = match r.u8() {
+        Some(0) => None,
+        Some(1) => match (r.usize(), r.usize()) {
+            (Some(whole), Some(m)) => Some((whole, m)),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if draft_hdr.is_some() != shape.draft.is_some() {
+        return Ok(None);
+    }
+    let count = shape.layers.len() + if draft_hdr.is_some() { 4 } else { 0 };
+    let Some(raw_arrays) = r.raw_arrays(count, false) else {
+        return Ok(None);
+    };
+    let mut raw_iter = raw_arrays.into_iter();
+    let mut layer_raws = Vec::with_capacity(shape.layers.len());
+    for l in &shape.layers {
+        let Some(raw) = raw_iter.next() else {
+            return Ok(None);
+        };
+        let valid = match l {
+            LayerShape::Window { window, width } => {
+                valid_window_raw(raw.as_ref(), *window, *width, row)
+            }
+            LayerShape::Tail(g) => valid_tail_raw(raw.as_ref(), g, row),
+        };
+        if !valid {
+            return Ok(None);
+        }
+        layer_raws.push(raw);
+    }
+    let draft_raws = match (draft_hdr, &shape.draft) {
+        (Some((whole, m)), Some(ds)) => {
+            if ds.index.kpool == 0
+                || !BLOCK_ROWS.is_multiple_of(ds.index.kpool)
+                || ds.width <= 0
+                || ds.dim <= 0
+                || ds.index.head_dim == 0
+            {
+                return Ok(None);
+            }
+            let Ok(head_dim) = i64::try_from(ds.index.head_dim) else {
+                return Ok(None);
+            };
+            let (Some(kv_raw), Some(pooled_raw), Some(tail_raw), Some(Some(seed_raw))) = (
+                raw_iter.next(),
+                raw_iter.next(),
+                raw_iter.next(),
+                raw_iter.next(),
+            ) else {
+                return Ok(None);
+            };
+            if m.checked_add(1) != Some(row) || whole != segments.len() || whole != m / BLOCK_ROWS {
+                return Ok(None);
+            }
+            let per = (BLOCK_ROWS / ds.index.kpool) as i64;
+            for seg in &segments {
+                let kv_ok = seg.kv.dtype().ok() == Some(DType::Float16)
+                    && seg.kv.shape().ok().as_deref() == Some(&[BLOCK_ROWS as i64, ds.width][..]);
+                let pooled_ok = seg.pooled.dtype().ok() == Some(DType::Float16)
+                    && seg.pooled.shape().ok().as_deref() == Some(&[per, head_dim][..]);
+                if !kv_ok || !pooled_ok {
+                    return Ok(None);
+                }
+            }
+            let open_rows = m - whole * BLOCK_ROWS;
+            let closed_open = open_rows / ds.index.kpool;
+            let open_raw = if open_rows == 0 {
+                if kv_raw.is_some() || pooled_raw.is_some() {
+                    return Ok(None);
+                }
+                None
+            } else {
+                let Some(kv) = kv_raw else {
+                    return Ok(None);
+                };
+                if kv.code != DTYPE_F16 || kv.shape.as_slice() != [open_rows as i64, ds.width] {
+                    return Ok(None);
+                }
+                let pooled = if closed_open > 0 {
+                    let Some(p) = pooled_raw else {
+                        return Ok(None);
+                    };
+                    if p.code != DTYPE_F16 || p.shape.as_slice() != [closed_open as i64, head_dim] {
+                        return Ok(None);
+                    }
+                    Some(p)
+                } else {
+                    if pooled_raw.is_some() {
+                        return Ok(None);
+                    }
+                    None
+                };
+                Some((kv, pooled))
+            };
+            if seed_raw.code != DTYPE_F32 || seed_raw.shape.as_slice() != [1, ds.dim] {
+                return Ok(None);
+            }
+            if !valid_tail_raw(tail_raw.as_ref(), &ds.index, m) {
+                return Ok(None);
+            }
+            Some((ds, m, open_raw, tail_raw, seed_raw))
+        }
+        (None, None) => None,
+        _ => return Ok(None),
+    };
+    if raw_iter.next().is_some() {
+        return Ok(None);
+    }
+
+    // Phase 2: MLX allocation, cast, and evaluation (all failures are transient MLX errors).
+    #[cfg(test)]
+    test_hooks::record_decode_state_phase2_call();
+    let mut layers = Vec::with_capacity(shape.layers.len());
+    for (l, raw) in shape.layers.iter().zip(layer_raws) {
+        let rows = raw.map(|a| a.to_mx_array()).transpose()?;
+        layers.push(match l {
+            LayerShape::Window { window, width } => StateLayer::Window(
+                WindowRingSnapshot::of_rows(*window, WINDOW_SLACK, *width, rows, row)?,
+            ),
+            LayerShape::Tail(g) => StateLayer::Tail(TokTail::of_rows(g, rows, row)?),
+        });
+    }
+    let draft = match draft_raws {
+        Some((ds, m, open_raw, tail_raw, seed_raw)) => {
+            let open = match open_raw {
+                Some((kv_raw, pooled_raw)) => Some(OpenRows {
+                    kv: kv_raw.to_mx_array()?,
+                    pooled: pooled_raw.map(|a| a.to_mx_array()).transpose()?,
+                }),
+                None => None,
+            };
+            let tail_arr = tail_raw.map(|a| a.to_mx_array()).transpose()?;
+            let seed = seed_raw.to_mx_array()?;
+            Some(DraftState {
+                segments,
+                open,
+                tail: TokTail::of_rows(&ds.index, tail_arr, m)?,
+                seed,
+            })
+        }
+        None => None,
+    };
+    let state = PrefixState { row, layers, draft };
+    let live = state_arrays(&state);
+    let live: Vec<&MxArray> = live.into_iter().flatten().collect();
+    eval_decoded_arrays(&live)?;
+    Ok(Some(state))
+}
+
+/// The state of [`encode_state_into`] of a load of `shape`, its draft's
+/// whole segments `segments`: `Ok(None)` for corrupt/invalid bytes, `Err` for
+/// transient MLX materialization/evaluation failure.
+pub fn try_decode_state(
+    bytes: &[u8],
+    shape: &StateShape,
+    segments: Vec<Arc<Segment>>,
+) -> Result<Option<PrefixState>> {
+    try_decode_state_at(bytes, shape, None, segments)
+}
+
 /// The state of [`encode_state_into`] of a load of `shape`, its draft's
 /// whole segments `segments`; `None` for bytes that are not one.
 pub fn decode_state(
@@ -245,82 +516,7 @@ pub fn decode_state(
     shape: &StateShape,
     segments: Vec<Arc<Segment>>,
 ) -> Option<PrefixState> {
-    let mut r = Reader::new(bytes);
-    if r.take(4)? != STATE_MAGIC || r.u32()? != FORMAT {
-        return None;
-    }
-    let row = r.usize()?;
-    if row == 0 || !row.is_multiple_of(BLOCK_ROWS) || r.u32()? as usize != shape.layers.len() {
-        return None;
-    }
-    for _ in &shape.layers {
-        let _kind = r.u8()?;
-        if r.usize()? != row {
-            return None;
-        }
-    }
-    let draft = match r.u8()? {
-        0 => None,
-        1 => Some((r.usize()?, r.usize()?)),
-        _ => return None,
-    };
-    if draft.is_some() != shape.draft.is_some() {
-        return None;
-    }
-    let count = shape.layers.len() + if draft.is_some() { 4 } else { 0 };
-    let mut arrays = r.arrays(count, false)?.into_iter();
-    let mut layers = Vec::with_capacity(shape.layers.len());
-    for l in &shape.layers {
-        let rows = arrays.next()?;
-        layers.push(match l {
-            LayerShape::Window { window, width } => StateLayer::Window(
-                WindowRingSnapshot::of_rows(*window, WINDOW_SLACK, *width, rows, row).ok()?,
-            ),
-            LayerShape::Tail(g) => StateLayer::Tail(TokTail::of_rows(g, rows, row).ok()?),
-        });
-    }
-    let draft = match (draft, &shape.draft) {
-        (Some((whole, m)), Some(ds)) => {
-            let (kv, pooled, tail, seed) = (
-                arrays.next()?,
-                arrays.next()?,
-                arrays.next()?,
-                arrays.next()??,
-            );
-            if m + 1 != row || whole != segments.len() || whole != m / BLOCK_ROWS {
-                return None;
-            }
-            let open_rows = m - whole * BLOCK_ROWS;
-            let open = match kv {
-                Some(kv) if open_rows > 0 && kv.shape_at(0).ok()? as usize == open_rows => {
-                    Some(OpenRows { kv, pooled })
-                }
-                None if open_rows == 0 => None,
-                _ => return None,
-            };
-            if seed.shape().ok()?.as_ref() != [1, ds.dim] {
-                return None;
-            }
-            Some(DraftState {
-                segments,
-                open,
-                tail: TokTail::of_rows(&ds.index, tail, m).ok()?,
-                seed,
-            })
-        }
-        (None, None) => None,
-        _ => return None,
-    };
-    if arrays.next().is_some() {
-        return None;
-    }
-    let state = PrefixState { row, layers, draft };
-    let live = state_arrays(&state);
-    let live: Vec<&MxArray> = live.into_iter().flatten().collect();
-    if !live.is_empty() {
-        MxArray::eval_arrays(&live).ok()?;
-    }
-    Some(state)
+    try_decode_state(bytes, shape, segments).ok().flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -337,23 +533,115 @@ pub fn encode_segment(s: &Segment) -> Result<Option<Vec<u8>>> {
     Ok(ok.then(|| out.into_inner()))
 }
 
+/// The inverse of [`encode_segment`] for the draft of `shape`: `Ok(None)` for
+/// confirmed invalid/corrupt bytes, `Err` for transient MLX materialization or
+/// evaluation failure.
+pub fn try_decode_segment(bytes: &[u8], shape: &DraftShape) -> Result<Option<Segment>> {
+    // Phase 1: Pure host payload validation (ZERO MLX calls).
+    let mut r = Reader::new(bytes);
+    if r.take(4) != Some(SEGMENT_MAGIC.as_slice())
+        || r.u32() != Some(FORMAT)
+        || r.usize() != Some(BLOCK_ROWS)
+    {
+        return Ok(None);
+    }
+    let Some(raw_arrays) = r.raw_arrays(2, false) else {
+        return Ok(None);
+    };
+    let mut raw_iter = raw_arrays.into_iter();
+    let (Some(Some(kv_raw)), Some(Some(pooled_raw))) = (raw_iter.next(), raw_iter.next()) else {
+        return Ok(None);
+    };
+    if !r.at_end() {
+        return Ok(None);
+    }
+    if shape.index.kpool == 0
+        || !BLOCK_ROWS.is_multiple_of(shape.index.kpool)
+        || shape.width <= 0
+        || shape.index.head_dim == 0
+    {
+        return Ok(None);
+    }
+    let Ok(head_dim) = i64::try_from(shape.index.head_dim) else {
+        return Ok(None);
+    };
+    let per = (BLOCK_ROWS / shape.index.kpool) as i64;
+    let fits = kv_raw.code == DTYPE_F16
+        && kv_raw.shape.as_slice() == [BLOCK_ROWS as i64, shape.width]
+        && pooled_raw.code == DTYPE_F16
+        && pooled_raw.shape.as_slice() == [per, head_dim];
+    if !fits {
+        return Ok(None);
+    }
+
+    // Phase 2: MLX allocation and evaluation (all failures are transient MLX errors).
+    let kv = kv_raw.to_mx_array()?;
+    let pooled = pooled_raw.to_mx_array()?;
+    eval_decoded_arrays(&[&kv, &pooled])?;
+    Ok(Some(Segment { kv, pooled }))
+}
+
 /// The inverse of [`encode_segment`] for the draft of `shape`.
 pub fn decode_segment(bytes: &[u8], shape: &DraftShape) -> Option<Segment> {
-    let mut r = Reader::new(bytes);
-    if r.take(4)? != SEGMENT_MAGIC || r.u32()? != FORMAT || r.usize()? != BLOCK_ROWS {
-        return None;
+    try_decode_segment(bytes, shape).ok().flatten()
+}
+
+#[cfg(test)]
+pub(crate) use self::test_hooks::{
+    TestEvalFaultGuard, test_decode_state_calls, test_decode_state_phase2_calls,
+};
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static DECODE_STATE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static DECODE_STATE_PHASE2_CALLS: Cell<usize> = const { Cell::new(0) };
+        static EVAL_FAULT: RefCell<Option<String>> = const { RefCell::new(None) };
     }
-    let mut arrays = r.arrays(2, false)?.into_iter();
-    let (kv, pooled) = (arrays.next()??, arrays.next()??);
-    if !r.at_end() {
-        return None;
+
+    pub(super) fn record_decode_state_call() {
+        DECODE_STATE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     }
-    let per = (BLOCK_ROWS / shape.index.kpool.max(1)) as i64;
-    let fits = kv.shape().ok()?.as_ref() == [BLOCK_ROWS as i64, shape.width]
-        && pooled.shape().ok()?.as_ref() == [per, shape.index.head_dim as i64];
-    if !fits {
-        return None;
+
+    pub(super) fn record_decode_state_phase2_call() {
+        DECODE_STATE_PHASE2_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     }
-    MxArray::eval_arrays(&[&kv, &pooled]).ok()?;
-    Some(Segment { kv, pooled })
+
+    pub(super) fn eval_fault() -> Option<String> {
+        EVAL_FAULT.with(|slot| slot.borrow().clone())
+    }
+
+    /// Number of times `try_decode_state_at` has been entered on the current
+    /// thread (used to assert early fallbacks skip decoding/MLX allocation).
+    pub(crate) fn test_decode_state_calls() -> usize {
+        DECODE_STATE_CALLS.with(Cell::get)
+    }
+
+    /// Number of times `try_decode_state_at` passed Phase 1 host validation and
+    /// entered Phase 2 MLX allocation on the current thread.
+    pub(crate) fn test_decode_state_phase2_calls() -> usize {
+        DECODE_STATE_PHASE2_CALLS.with(Cell::get)
+    }
+
+    /// Thread-local RAII fault injector forcing `eval_decoded_arrays` inside
+    /// `try_decode_state` / `try_decode_segment` to return a transient MLX
+    /// evaluation error while armed.
+    pub(crate) struct TestEvalFaultGuard {
+        prev: Option<String>,
+    }
+
+    impl TestEvalFaultGuard {
+        pub(crate) fn arm(reason: impl Into<String>) -> Self {
+            let prev = EVAL_FAULT.with(|slot| slot.borrow_mut().replace(reason.into()));
+            Self { prev }
+        }
+    }
+
+    impl Drop for TestEvalFaultGuard {
+        fn drop(&mut self) {
+            EVAL_FAULT.with(|slot| *slot.borrow_mut() = self.prev.take());
+        }
+    }
 }

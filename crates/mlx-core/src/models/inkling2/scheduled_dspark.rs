@@ -119,6 +119,14 @@ impl SpecPagedCache for CoordinatorCache<'_> {
         self.coord_mut()?.record_rows(seq_id, tokens)
     }
 
+    fn patch_recorded_tokens(
+        &mut self,
+        seq_id: u32,
+        tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        self.coord_mut()?.patch_recorded_tokens(seq_id, tokens)
+    }
+
     fn rollback_rows(&mut self, seq_id: u32, rows: usize) -> std::result::Result<(), String> {
         self.coord_mut()?.rollback_rows(seq_id, rows)
     }
@@ -774,37 +782,51 @@ impl Inkling2Inner {
         LaneVerify(self).verify_scheduled_rows(rows)
     }
 
+    /// Device-ID and optional greedy-argmax variant of [`Self::verify_scheduled_dspark`].
+    pub(crate) fn verify_scheduled_dspark_device(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        LaneVerify(self).verify_scheduled_rows_device(rows, device_draft_ids, greedy_argmax)
+    }
+
+    /// Patch placeholder verify token records for `seq_id` with real host token IDs
+    /// (`[anchor, draft_0, ...]`) before [`Self::commit_scheduled_dspark`].
+    pub(crate) fn patch_scheduled_dspark_verify_tokens(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+    ) -> Result<()> {
+        LaneVerify(self).patch_scheduled_verify_tokens(seq_id, tokens)
+    }
+
     /// Commit one scheduled verify step across all rows in the wave.
     pub(crate) fn commit_scheduled_dspark(
         &mut self,
         rows: &[ScheduledVerifyCommit],
     ) -> Result<Vec<Result<()>>> {
         let results = LaneVerify(self).commit_scheduled_rows(rows)?;
-        // Queue async eval of committed ShortConv + DraftContextWindow + DSpark/DFlash2 context arrays.
+        // Flush ONLY the newly mutated/unevaluated draft context & draft window roots via a
+        // checked graph barrier (avoiding a ~2.5-3.2 ms CPU walk over `192 * N` ShortConv leaves).
         let mut arrays: Vec<&MxArray> = Vec::new();
         for (row, res) in rows.iter().zip(&results) {
             if res.is_err() || row.keep == 0 {
                 continue;
             }
-            if let Some(ref rt) = self.paged {
-                if let Some(conv) = rt.conv_states.get(&row.seq_id) {
-                    for v in &conv.visits {
-                        arrays.push(&v.k);
-                        arrays.push(&v.v);
-                        arrays.push(&v.attn_post);
-                        arrays.push(&v.mlp_post);
-                    }
-                }
-                if let Some(dw) = rt.draft_windows.get(&row.seq_id) {
-                    dw.collect_arrays(&mut arrays);
-                }
+            if let Some(ref rt) = self.paged
+                && let Some(dw) = rt.draft_windows.get(&row.seq_id)
+            {
+                dw.collect_arrays(&mut arrays);
             }
             if let Some(lane) = self.scheduled_dspark.seq_lanes.get(&row.seq_id) {
                 lane.ctx.collect_arrays(&mut arrays);
             }
         }
+        arrays.retain(|arr| !arr.is_available());
         if !arrays.is_empty() {
-            MxArray::async_eval_arrays(&arrays);
+            MxArray::flush_graph_barrier_with_context(&arrays, "inkling2_scheduled_commit")?;
         }
         Ok(results)
     }
@@ -918,7 +940,252 @@ fn select_verify_wave_groups_from_lanes(
     )
 }
 
+fn build_wave_device_ids(
+    indices: &[usize],
+    rows: &[(PagedRaggedRow, Vec<u32>)],
+    device_draft_ids: &[Option<&MxArray>],
+) -> Result<MxArray> {
+    let mut parts: Vec<MxArray> = Vec::with_capacity(indices.len() * 2);
+    for &idx in indices {
+        let (_, ids) = &rows[idx];
+        if let Some(dev_ids) = device_draft_ids[idx] {
+            parts.push(MxArray::from_int32(&[ids[0] as i32], &[1])?);
+            let dev_len = dev_ids.shape_at(0)?;
+            if dev_len > 0 {
+                let dev_i32 = if dev_ids.dtype()? == crate::array::DType::Int32 {
+                    dev_ids.clone()
+                } else {
+                    dev_ids.astype(crate::array::DType::Int32)?
+                };
+                parts.push(dev_i32);
+            }
+        } else {
+            let host_i32: Vec<i32> = ids.iter().map(|&t| t as i32).collect();
+            parts.push(MxArray::from_int32(&host_i32, &[host_i32.len() as i64])?);
+        }
+    }
+    if parts.len() == 1 {
+        parts
+            .pop()
+            .ok_or_else(|| Error::from_reason("build_wave_device_ids: empty device ids"))
+    } else {
+        let refs: Vec<&MxArray> = parts.iter().collect();
+        MxArray::concatenate_many(refs, Some(0))
+    }
+}
+
 struct LaneVerify<'a>(&'a mut Inkling2Inner);
+
+impl LaneVerify<'_> {
+    fn run_packed_target_inner(
+        &mut self,
+        rows: &[(PagedRaggedRow, Vec<u32>)],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<(MxArray, Vec<MxArray>)> {
+        let inner = &mut *self.0;
+        let tap_visits = inner
+            .active_draft_tap_visits()
+            .ok_or_else(missing_draft)?
+            .to_vec();
+        let drafting = rows
+            .iter()
+            .any(|(row, _)| inner.scheduled_dspark.seq_lanes.contains_key(&row.seq_id));
+        if drafting && inner.scheduled_dspark.lane_decode_limit.is_none() {
+            inner.scheduled_dspark.lane_decode_limit = Some(
+                crate::cache_limit::coordinator().push_decode_limit(
+                    crate::cache_limit::decode_cache_limit(
+                        super::memory::decode_transient_bytes(
+                            &inner.config,
+                            INKLING2_WAVE_LANES as u32,
+                        )
+                        .max(64 << 20),
+                    ),
+                ),
+            );
+        }
+
+        let mut outputs: Vec<Option<MxArray>> = rows.iter().map(|_| None).collect();
+
+        // 1. Run 2..=4 lane stacked `[N * 8]` verify waves!
+        for group in select_verify_wave_groups(inner, rows) {
+            let n_lanes = group.len();
+            let wave_has_device = group.iter().any(|&idx| device_draft_ids[idx].is_some());
+            let (wave_out, wave_taps, wave_tapes) = if wave_has_device {
+                let wave_ragged: Vec<PagedRaggedRow> =
+                    group.iter().map(|&idx| rows[idx].0).collect();
+                let wave_dev_ids = build_wave_device_ids(&group, rows, device_draft_ids)?;
+                inner.paged_verify_ragged_taped_device(
+                    &wave_ragged,
+                    &wave_dev_ids,
+                    &tap_visits,
+                    greedy_argmax,
+                )?
+            } else {
+                let wave_rows: Vec<(PagedRaggedRow, Vec<u32>)> =
+                    group.iter().map(|&idx| rows[idx].clone()).collect();
+                if greedy_argmax {
+                    inner.paged_verify_ragged_taped_greedy(&wave_rows, &tap_visits)?
+                } else {
+                    inner.paged_verify_ragged_taped(&wave_rows, &tap_visits)?
+                }
+            };
+
+            let d = inner.config.hidden_size as i64;
+            let mut row_off = 0i64;
+            if greedy_argmax {
+                let wave_argmax = if wave_out.dtype()? == crate::array::DType::Int32 {
+                    wave_out
+                } else {
+                    wave_out.astype(crate::array::DType::Int32)?
+                };
+                for (&orig_idx, tape) in group.iter().zip(wave_tapes) {
+                    let (row, ids) = &rows[orig_idx];
+                    let len = ids.len() as i64;
+                    let lane_argmax = wave_argmax.slice(&[row_off], &[row_off + len])?;
+                    let mut lane_taps = Vec::with_capacity(wave_taps.len());
+                    for tap in &wave_taps {
+                        lane_taps.push(tap.slice(&[row_off, 0], &[row_off + len, d])?);
+                    }
+                    let lane = inner
+                        .scheduled_dspark
+                        .seq_lanes
+                        .get_mut(&row.seq_id)
+                        .ok_or_else(|| missing_lane(row.seq_id))?;
+                    lane.open = Some(OpenInkling2Verify {
+                        tape,
+                        tapped: lane_taps,
+                        verify_tokens: ids.clone(),
+                        lanes_in_wave: n_lanes,
+                        drafted: ids.len().saturating_sub(1),
+                    });
+                    outputs[orig_idx] = Some(lane_argmax);
+                    row_off += len;
+                }
+            } else {
+                let vocab = wave_out.shape()?[1];
+                for (&orig_idx, tape) in group.iter().zip(wave_tapes) {
+                    let (row, ids) = &rows[orig_idx];
+                    let len = ids.len() as i64;
+                    let lane_logits = wave_out
+                        .slice(&[row_off, 0], &[row_off + len, vocab])?
+                        .reshape(&[len, 1, vocab])?;
+                    let mut lane_taps = Vec::with_capacity(wave_taps.len());
+                    for tap in &wave_taps {
+                        lane_taps.push(tap.slice(&[row_off, 0], &[row_off + len, d])?);
+                    }
+                    let lane = inner
+                        .scheduled_dspark
+                        .seq_lanes
+                        .get_mut(&row.seq_id)
+                        .ok_or_else(|| missing_lane(row.seq_id))?;
+                    lane.open = Some(OpenInkling2Verify {
+                        tape,
+                        tapped: lane_taps,
+                        verify_tokens: ids.clone(),
+                        lanes_in_wave: n_lanes,
+                        drafted: ids.len().saturating_sub(1),
+                    });
+                    outputs[orig_idx] = Some(lane_logits);
+                    row_off += len;
+                }
+            }
+            inner.scheduled_dspark.total_verify_waves += 1;
+            inner.scheduled_dspark.multi_lane_verify_waves += 1;
+            inner.scheduled_dspark.max_verify_wave_lanes =
+                inner.scheduled_dspark.max_verify_wave_lanes.max(n_lanes);
+        }
+
+        // 2. Run any remaining solo speculative lane or non-speculative AR peer row
+        for (idx, ((row, ids), out_slot)) in rows.iter().zip(outputs.iter_mut()).enumerate() {
+            if out_slot.is_some() {
+                continue;
+            }
+            let seq_id = row.seq_id;
+            let is_spec = inner.scheduled_dspark.seq_lanes.contains_key(&seq_id);
+            let peer_reuse_cache = inner
+                .paged
+                .as_ref()
+                .is_some_and(|rt| rt.seq_reuse_cache(seq_id));
+            let taps_arg: &[usize] = if is_spec
+                || (peer_reuse_cache && inner.dflash2.is_some() && inner.cached_image_key.is_none())
+            {
+                &tap_visits
+            } else {
+                &[]
+            };
+            let (out_raw, taps, mut tapes) = if device_draft_ids[idx].is_some() {
+                let solo_dev_ids = build_wave_device_ids(&[idx], rows, device_draft_ids)?;
+                inner.paged_verify_ragged_taped_device(
+                    &[*row],
+                    &solo_dev_ids,
+                    taps_arg,
+                    greedy_argmax,
+                )?
+            } else {
+                let single = [(*row, ids.clone())];
+                if greedy_argmax {
+                    inner.paged_verify_ragged_taped_greedy(&single, taps_arg)?
+                } else {
+                    inner.paged_verify_ragged_taped(&single, taps_arg)?
+                }
+            };
+            let tape = tapes.pop().ok_or_else(|| {
+                Error::from_reason("scheduled Inkling2 verify produced no ShortConvTape")
+            })?;
+            let lane_out = if greedy_argmax {
+                if out_raw.dtype()? == crate::array::DType::Int32 {
+                    out_raw
+                } else {
+                    out_raw.astype(crate::array::DType::Int32)?
+                }
+            } else {
+                let len = ids.len() as i64;
+                let vocab = out_raw.shape()?[1];
+                out_raw.reshape(&[len, 1, vocab])?
+            };
+            if is_spec {
+                let lane = inner
+                    .scheduled_dspark
+                    .seq_lanes
+                    .get_mut(&seq_id)
+                    .ok_or_else(|| missing_lane(seq_id))?;
+                lane.open = Some(OpenInkling2Verify {
+                    tape,
+                    tapped: taps,
+                    verify_tokens: ids.clone(),
+                    lanes_in_wave: 1,
+                    drafted: ids.len().saturating_sub(1),
+                });
+                inner.scheduled_dspark.total_verify_waves += 1;
+                inner.scheduled_dspark.max_verify_wave_lanes =
+                    inner.scheduled_dspark.max_verify_wave_lanes.max(1);
+            } else {
+                inner
+                    .scheduled_dspark
+                    .peer_tapes
+                    .insert(seq_id, (tape, taps));
+            }
+            *out_slot = Some(lane_out);
+        }
+
+        let packed_parts: Vec<MxArray> = outputs
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                Error::from_reason("scheduled Inkling2 DSpark verify left a row unrun")
+            })?;
+        let packed_out = if packed_parts.len() == 1 {
+            packed_parts.into_iter().next().ok_or_else(|| {
+                Error::from_reason("scheduled Inkling2 DSpark verify produced empty outputs")
+            })?
+        } else {
+            let refs: Vec<&MxArray> = packed_parts.iter().collect();
+            MxArray::concatenate_many(refs, Some(0))?
+        };
+        Ok((packed_out, Vec::new()))
+    }
+}
 
 impl ScheduledDraftVerify for LaneVerify<'_> {
     type Cache<'a>
@@ -969,133 +1236,29 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
         &mut self,
         rows: &[(PagedRaggedRow, Vec<u32>)],
     ) -> Result<(MxArray, Vec<MxArray>)> {
-        let inner = &mut *self.0;
-        let tap_visits = inner
-            .active_draft_tap_visits()
-            .ok_or_else(missing_draft)?
-            .to_vec();
-        let drafting = rows
-            .iter()
-            .any(|(row, _)| inner.scheduled_dspark.seq_lanes.contains_key(&row.seq_id));
-        if drafting && inner.scheduled_dspark.lane_decode_limit.is_none() {
-            inner.scheduled_dspark.lane_decode_limit = Some(
-                crate::cache_limit::coordinator().push_decode_limit(
-                    crate::cache_limit::decode_cache_limit(
-                        super::memory::decode_transient_bytes(
-                            &inner.config,
-                            INKLING2_WAVE_LANES as u32,
-                        )
-                        .max(64 << 20),
-                    ),
-                ),
-            );
+        let all_none = vec![None; rows.len()];
+        self.run_packed_target_inner(rows, &all_none, false)
+    }
+
+    fn run_packed_target_device(
+        &mut self,
+        rows: &[(PagedRaggedRow, Vec<u32>)],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<(MxArray, Vec<MxArray>)> {
+        if !greedy_argmax && device_draft_ids.iter().all(Option::is_none) {
+            return self.run_packed_target(rows);
         }
+        self.run_packed_target_inner(rows, device_draft_ids, greedy_argmax)
+    }
 
-        let mut outputs: Vec<Option<MxArray>> = rows.iter().map(|_| None).collect();
-
-        // 1. Run 2..=4 lane stacked `[N * 8]` verify waves!
-        for group in select_verify_wave_groups(inner, rows) {
-            let wave_rows: Vec<(PagedRaggedRow, Vec<u32>)> =
-                group.iter().map(|&idx| rows[idx].clone()).collect();
-            let n_lanes = group.len();
-            let (wave_logits_2d, wave_taps, wave_tapes) =
-                inner.paged_verify_ragged_taped(&wave_rows, &tap_visits)?;
-
-            let vocab = wave_logits_2d.shape()?[1];
-            let d = inner.config.hidden_size as i64;
-            let mut row_off = 0i64;
-            for ((&orig_idx, (_, ids)), tape) in group.iter().zip(&wave_rows).zip(wave_tapes) {
-                let len = ids.len() as i64;
-                let lane_logits = wave_logits_2d
-                    .slice(&[row_off, 0], &[row_off + len, vocab])?
-                    .reshape(&[len, 1, vocab])?;
-                let mut lane_taps = Vec::with_capacity(wave_taps.len());
-                for tap in &wave_taps {
-                    lane_taps.push(tap.slice(&[row_off, 0], &[row_off + len, d])?);
-                }
-                let seq_id = rows[orig_idx].0.seq_id;
-                let lane = inner
-                    .scheduled_dspark
-                    .seq_lanes
-                    .get_mut(&seq_id)
-                    .ok_or_else(|| missing_lane(seq_id))?;
-                lane.open = Some(OpenInkling2Verify {
-                    tape,
-                    tapped: lane_taps,
-                    verify_tokens: ids.clone(),
-                    lanes_in_wave: n_lanes,
-                    drafted: ids.len().saturating_sub(1),
-                });
-                outputs[orig_idx] = Some(lane_logits);
-                row_off += len;
-            }
-            inner.scheduled_dspark.total_verify_waves += 1;
-            inner.scheduled_dspark.multi_lane_verify_waves += 1;
-            inner.scheduled_dspark.max_verify_wave_lanes =
-                inner.scheduled_dspark.max_verify_wave_lanes.max(n_lanes);
+    fn on_patch_verify_tokens(&mut self, seq_id: u32, tokens: &[u32]) -> Result<()> {
+        if let Some(lane) = self.0.scheduled_dspark.seq_lanes.get_mut(&seq_id)
+            && let Some(open) = lane.open.as_mut()
+        {
+            open.verify_tokens = tokens.to_vec();
         }
-
-        // 2. Run any remaining solo speculative lane or non-speculative AR peer row
-        for ((row, ids), out_slot) in rows.iter().zip(outputs.iter_mut()) {
-            if out_slot.is_some() {
-                continue;
-            }
-            let seq_id = row.seq_id;
-            let is_spec = inner.scheduled_dspark.seq_lanes.contains_key(&seq_id);
-            let peer_reuse_cache = inner
-                .paged
-                .as_ref()
-                .is_some_and(|rt| rt.seq_reuse_cache(seq_id));
-            let taps_arg: &[usize] = if is_spec
-                || (peer_reuse_cache && inner.dflash2.is_some() && inner.cached_image_key.is_none())
-            {
-                &tap_visits
-            } else {
-                &[]
-            };
-            let single = [(*row, ids.clone())];
-            let (logits_2d, taps, mut tapes) =
-                inner.paged_verify_ragged_taped(&single, taps_arg)?;
-            let tape = tapes.pop().ok_or_else(|| {
-                Error::from_reason("scheduled Inkling2 verify produced no ShortConvTape")
-            })?;
-            let len = ids.len() as i64;
-            let vocab = logits_2d.shape()?[1];
-            let logits_3d = logits_2d.reshape(&[len, 1, vocab])?;
-            if is_spec {
-                let lane = inner
-                    .scheduled_dspark
-                    .seq_lanes
-                    .get_mut(&seq_id)
-                    .ok_or_else(|| missing_lane(seq_id))?;
-                lane.open = Some(OpenInkling2Verify {
-                    tape,
-                    tapped: taps,
-                    verify_tokens: ids.clone(),
-                    lanes_in_wave: 1,
-                    drafted: ids.len().saturating_sub(1),
-                });
-                inner.scheduled_dspark.total_verify_waves += 1;
-                inner.scheduled_dspark.max_verify_wave_lanes =
-                    inner.scheduled_dspark.max_verify_wave_lanes.max(1);
-            } else {
-                inner
-                    .scheduled_dspark
-                    .peer_tapes
-                    .insert(seq_id, (tape, taps));
-            }
-            *out_slot = Some(logits_3d);
-        }
-
-        let packed_parts: Vec<MxArray> = outputs
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                Error::from_reason("scheduled Inkling2 DSpark verify left a row unrun")
-            })?;
-        let refs: Vec<&MxArray> = packed_parts.iter().collect();
-        let packed_logits = MxArray::concatenate_many(refs, Some(0))?;
-        Ok((packed_logits, Vec::new()))
+        Ok(())
     }
 
     fn commit_target_state(&mut self, seq: u32, keep: usize) -> Result<()> {
@@ -1104,7 +1267,7 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             if let Some(ref mut rt) = self.0.paged
                 && let Some(conv) = rt.conv_states.get_mut(&seq)
             {
-                peer_tape.commit_prefix(keep, conv)?;
+                peer_tape.commit_prefix_after_linear_forward(keep, conv)?;
                 if keep > 0
                     && let Ok(committed) = rt.coordinator.request_token_count_all(seq)
                 {
@@ -1156,7 +1319,7 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
         if let Some(ref mut rt) = self.0.paged
             && let Some(conv) = rt.conv_states.get_mut(&seq)
         {
-            tape.commit_prefix(keep, conv)?;
+            tape.commit_prefix_after_linear_forward(keep, conv)?;
             if keep > 0
                 && let Ok(committed) = rt.coordinator.request_token_count_all(seq)
             {

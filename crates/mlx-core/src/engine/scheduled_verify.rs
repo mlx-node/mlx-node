@@ -41,6 +41,7 @@ struct VerifyEntry {
     seq_id: u32,
     ticket: VerifyTicket,
     tapped: Option<Vec<MxArray>>,
+    needs_patch: bool,
 }
 
 pub(crate) trait ScheduledDraftVerify: Sized {
@@ -55,6 +56,28 @@ pub(crate) trait ScheduledDraftVerify: Sized {
         &mut self,
         rows: &[(PagedRaggedRow, Vec<u32>)],
     ) -> Result<(MxArray, Vec<MxArray>)>;
+    /// Device-ID and optional greedy-argmax variant of [`Self::run_packed_target`].
+    ///
+    /// `device_draft_ids` is parallel to `rows`: `Some(&[L_i] Int32)` carries
+    /// device-resident draft token IDs for `rows[i]` (whose `tokens[0]` is the
+    /// host anchor and `tokens.len() == 1 + L_i`); `None` uses `rows[i].tokens`.
+    /// When `greedy_argmax` is `true`, backends opting into greedy scheduled
+    /// verification return `[total_rows]` Int32 argmax IDs as the first element
+    /// instead of `[total_rows, vocab]` logits.
+    fn run_packed_target_device(
+        &mut self,
+        rows: &[(PagedRaggedRow, Vec<u32>)],
+        _device_draft_ids: &[Option<&MxArray>],
+        _greedy_argmax: bool,
+    ) -> Result<(MxArray, Vec<MxArray>)> {
+        self.run_packed_target(rows)
+    }
+    /// Optional hook invoked by [`Self::patch_scheduled_verify_tokens`] after the
+    /// paged cache's placeholder records are overwritten with real host tokens.
+    #[allow(dead_code)]
+    fn on_patch_verify_tokens(&mut self, _seq_id: u32, _tokens: &[u32]) -> Result<()> {
+        Ok(())
+    }
     fn append_committed_taps(&mut self, seq_id: u32, taps: &[MxArray], keep: usize) -> Result<()>;
     /// Optional batched tap-append hook so multi-lane drafters (e.g. Inkling2 DSpark) can run
     /// one stacked Q8_0 `kv_ctx` projection across all lanes in a verify wave.
@@ -116,6 +139,16 @@ pub(crate) trait ScheduledDraftVerify: Sized {
     }
 
     fn verify_scheduled_rows(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+        let all_none = vec![None; rows.len()];
+        self.verify_scheduled_rows_device(rows, &all_none, false)
+    }
+
+    fn verify_scheduled_rows_device(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
         if let Some(abandoned) = self.take_verify_batch() {
             self.retract_verify_batch(abandoned)?;
             return Err(Error::from_reason(
@@ -125,12 +158,26 @@ pub(crate) trait ScheduledDraftVerify: Sized {
         if rows.is_empty() {
             return Err(Error::from_reason("empty scheduled verifier batch"));
         }
+        if device_draft_ids.len() != rows.len() {
+            return Err(Error::from_reason(format!(
+                "scheduled verifier device_draft_ids width {} != rows width {}",
+                device_draft_ids.len(),
+                rows.len()
+            )));
+        }
         let mut seen = HashSet::with_capacity(rows.len());
         let mut packed = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (row, dev_ids) in rows.iter().zip(device_draft_ids) {
             if !seen.insert(row.seq_id) || row.tokens.is_empty() {
                 return Err(Error::from_reason(
                     "duplicate or empty scheduled verifier row",
+                ));
+            }
+            if let Some(dev_ids) = dev_ids
+                && (dev_ids.ndim()? != 1 || dev_ids.shape_at(0)? + 1 != row.tokens.len() as i64)
+            {
+                return Err(Error::from_reason(
+                    "scheduled verifier device_draft_ids shape does not match row width",
                 ));
             }
             self.validate_scheduled_verify_row(row)?;
@@ -147,13 +194,22 @@ pub(crate) trait ScheduledDraftVerify: Sized {
         let mut batch = ScheduledVerifyBatch {
             entries: Vec::with_capacity(rows.len()),
         };
-        for row in rows {
-            let recorded = self.verify_cache().record_verify(row.seq_id, &row.tokens);
+        for (row, dev_ids) in rows.iter().zip(device_draft_ids) {
+            let needs_patch = dev_ids.is_some();
+            let placeholders;
+            let record_slice: &[u32] = if needs_patch {
+                placeholders = vec![u32::MAX; row.tokens.len()];
+                &placeholders
+            } else {
+                &row.tokens
+            };
+            let recorded = self.verify_cache().record_verify(row.seq_id, record_slice);
             match recorded {
                 Ok(ticket) => batch.entries.push(VerifyEntry {
                     seq_id: row.seq_id,
                     ticket,
                     tapped: None,
+                    needs_patch,
                 }),
                 Err(error) => {
                     self.retract_verify_batch(batch)?;
@@ -161,37 +217,73 @@ pub(crate) trait ScheduledDraftVerify: Sized {
                 }
             }
         }
-        let forward = self
-            .run_packed_target(&packed)
-            .and_then(|(logits, tapped)| {
-                let mut start = 0i64;
-                for (entry, row) in batch.entries.iter_mut().zip(rows) {
-                    let end = start + row.tokens.len() as i64;
-                    if row.speculative {
-                        entry.tapped = Some(
-                            tapped
-                                .iter()
-                                .map(|h| {
-                                    h.slice_axis(0, start, end)
-                                        .and_then(|h| h.transpose(Some(&[1, 0, 2])))
-                                })
-                                .collect::<Result<Vec<_>>>()?,
-                        );
-                    }
-                    start = end;
+        let use_device_hook = greedy_argmax || device_draft_ids.iter().any(Option::is_some);
+        let forward = if use_device_hook {
+            self.run_packed_target_device(&packed, device_draft_ids, greedy_argmax)
+        } else {
+            self.run_packed_target(&packed)
+        }
+        .and_then(|(logits, tapped)| {
+            let mut start = 0i64;
+            for (entry, row) in batch.entries.iter_mut().zip(rows) {
+                let end = start + row.tokens.len() as i64;
+                if row.speculative {
+                    entry.tapped = Some(
+                        tapped
+                            .iter()
+                            .map(|h| {
+                                h.slice_axis(0, start, end)
+                                    .and_then(|h| h.transpose(Some(&[1, 0, 2])))
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                    );
                 }
-                Ok(logits)
-            });
+                start = end;
+            }
+            Ok(logits)
+        });
         match forward {
             Ok(logits) => {
                 self.store_verify_batch(batch);
                 Ok(logits)
             }
             Err(error) => {
+                // Drain any mid-forward submitted GPU work (e.g., chunked flushes)
+                // before returning rolled-back physical KV slots to the allocator.
+                crate::array::synchronize();
                 self.retract_verify_batch(batch)?;
                 Err(error)
             }
         }
+    }
+
+    #[allow(dead_code)]
+    fn patch_scheduled_verify_tokens(&mut self, seq_id: u32, tokens: &[u32]) -> Result<()> {
+        let mut batch = self.take_verify_batch().ok_or_else(|| {
+            Error::from_reason("patch_scheduled_verify_tokens: no open scheduled verifier batch")
+        })?;
+        let res = (|| {
+            let entry = batch
+                .entries
+                .iter_mut()
+                .find(|entry| entry.seq_id == seq_id)
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "patch_scheduled_verify_tokens: sequence {seq_id} not in open batch"
+                    ))
+                })?;
+            if !entry.needs_patch {
+                return Ok(());
+            }
+            self.verify_cache()
+                .patch_verify_tokens(seq_id, &entry.ticket, tokens)
+                .map_err(Error::from_reason)?;
+            self.on_patch_verify_tokens(seq_id, tokens)?;
+            entry.needs_patch = false;
+            Ok(())
+        })();
+        self.store_verify_batch(batch);
+        res
     }
 
     fn commit_scheduled_rows(&mut self, rows: &[ScheduledVerifyCommit]) -> Result<Vec<Result<()>>> {
@@ -215,10 +307,19 @@ pub(crate) trait ScheduledDraftVerify: Sized {
         // All target frontiers settle before any durable checkpoint can see
         // this batch. Failed owners keep zero rows; valid peers keep their own prefix.
         for (entry, row) in batch.entries.into_iter().zip(rows) {
-            let result = self
-                .verify_cache()
-                .commit_cycle(row.seq_id, entry.ticket, row.keep)
-                .map_err(Error::from_reason);
+            let result = if row.keep > 0 && entry.needs_patch {
+                let _ = self
+                    .verify_cache()
+                    .commit_cycle(row.seq_id, entry.ticket, 0);
+                Err(Error::from_reason(format!(
+                    "scheduled verifier row for sequence {} was not patched before commit",
+                    row.seq_id
+                )))
+            } else {
+                self.verify_cache()
+                    .commit_cycle(row.seq_id, entry.ticket, row.keep)
+                    .map_err(Error::from_reason)
+            };
             contexts.push(entry.tapped);
             results.push(result);
         }
@@ -327,9 +428,12 @@ mod tests {
     #[derive(Default)]
     struct FaultModel {
         cursors: HashMap<u32, u64>,
+        recorded_tokens: HashMap<u32, Vec<u32>>,
         batch: Option<ScheduledVerifyBatch>,
         events: Vec<String>,
         fault: &'static str,
+        forward_sync_count: Option<u32>,
+        rollback_sync_counts: Vec<u32>,
     }
 
     struct Cache<'a>(&'a mut FaultModel);
@@ -343,15 +447,49 @@ mod tests {
                 return Err("injected record failure".into());
             }
             *self.0.cursors.get_mut(&seq).unwrap() += tokens.len() as u64;
+            self.0
+                .recorded_tokens
+                .entry(seq)
+                .or_default()
+                .extend_from_slice(tokens);
             self.0.events.push(format!("record:{seq}"));
             Ok(())
         }
+        fn patch_recorded_tokens(
+            &mut self,
+            seq: u32,
+            tokens: &[u32],
+        ) -> std::result::Result<(), String> {
+            let entry = self
+                .0
+                .recorded_tokens
+                .get_mut(&seq)
+                .ok_or_else(|| format!("missing recorded tokens for {seq}"))?;
+            let len = entry.len();
+            if tokens.len() > len {
+                return Err("patch exceeds recorded tokens".into());
+            }
+            let tail = &mut entry[len - tokens.len()..];
+            if tail.iter().any(|&t| t != u32::MAX) {
+                return Err("tail is not placeholder".into());
+            }
+            tail.copy_from_slice(tokens);
+            self.0.events.push(format!("patch:{seq}"));
+            Ok(())
+        }
         fn rollback_rows(&mut self, seq: u32, rows: usize) -> std::result::Result<(), String> {
+            self.0
+                .rollback_sync_counts
+                .push(crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(|c| c.get()));
             self.0.events.push(format!("rollback:{seq}"));
             if seq == 1 && self.0.fault == "rollback" {
                 return Err("injected rollback failure".into());
             }
             *self.0.cursors.get_mut(&seq).unwrap() -= rows as u64;
+            if let Some(toks) = self.0.recorded_tokens.get_mut(&seq) {
+                let keep = toks.len().saturating_sub(rows);
+                toks.truncate(keep);
+            }
             Ok(())
         }
         fn settle_committed(&mut self, seq: u32, tokens: u64) -> std::result::Result<(), String> {
@@ -391,6 +529,8 @@ mod tests {
             &mut self,
             rows: &[(PagedRaggedRow, Vec<u32>)],
         ) -> Result<(MxArray, Vec<MxArray>)> {
+            self.forward_sync_count =
+                Some(crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(|c| c.get()));
             self.events.push("forward".into());
             if self.fault == "forward" {
                 return Err(Error::from_reason("injected forward failure"));
@@ -401,6 +541,49 @@ mod tests {
                 .collect::<Vec<_>>();
             let array = MxArray::from_float32(&values, &[values.len() as i64, 1, 1])?;
             Ok((array.clone(), vec![array]))
+        }
+        fn run_packed_target_device(
+            &mut self,
+            rows: &[(PagedRaggedRow, Vec<u32>)],
+            device_draft_ids: &[Option<&MxArray>],
+            greedy_argmax: bool,
+        ) -> Result<(MxArray, Vec<MxArray>)> {
+            self.forward_sync_count =
+                Some(crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(|c| c.get()));
+            self.events
+                .push(format!("forward_device:greedy={greedy_argmax}"));
+            if self.fault == "forward" {
+                return Err(Error::from_reason("injected forward failure"));
+            }
+            let mut taps_vals = Vec::new();
+            let mut argmax_vals = Vec::new();
+            for ((_, tokens), dev_ids) in rows.iter().zip(device_draft_ids) {
+                taps_vals.push(tokens[0] as f32);
+                argmax_vals.push(tokens[0] as i32);
+                if let Some(dev_ids) = dev_ids {
+                    let host = dev_ids.to_int32()?;
+                    for &id in host.as_ref() {
+                        taps_vals.push(id as f32);
+                        argmax_vals.push(id);
+                    }
+                } else {
+                    for &id in &tokens[1..] {
+                        taps_vals.push(id as f32);
+                        argmax_vals.push(id as i32);
+                    }
+                }
+            }
+            let tapped = MxArray::from_float32(&taps_vals, &[taps_vals.len() as i64, 1, 1])?;
+            let out = if greedy_argmax {
+                MxArray::from_int32(&argmax_vals, &[argmax_vals.len() as i64])?
+            } else {
+                tapped.clone()
+            };
+            Ok((out, vec![tapped]))
+        }
+        fn on_patch_verify_tokens(&mut self, seq_id: u32, _tokens: &[u32]) -> Result<()> {
+            self.events.push(format!("on_patch:{seq_id}"));
+            Ok(())
         }
         fn append_committed_taps(&mut self, seq: u32, taps: &[MxArray], keep: usize) -> Result<()> {
             self.events.push(format!("append:{seq}"));
@@ -655,5 +838,123 @@ mod tests {
         assert_eq!(model.cursors[&1], 5, "bad lane was never touched");
         assert!(model.events.contains(&"settle:2".into()));
         assert!(!model.events.contains(&"record:1".into()));
+    }
+
+    #[test]
+    fn device_verify_records_placeholders_patches_and_commits_cleanly() {
+        let (mut model, mut rows) = fixture("");
+        // Lane 1 uses device draft IDs [11, 12] with placeholder zeros in `rows[0].tokens[1..]`.
+        rows[0].tokens = vec![10, 0, 0];
+        let dev1 = MxArray::from_int32(&[11, 12], &[2]).unwrap();
+        let argmax = model
+            .verify_scheduled_rows_device(&rows, &[Some(&dev1), None], true)
+            .unwrap();
+        assert_eq!(argmax.to_int32().unwrap().as_ref(), &[10, 11, 12, 20, 21]);
+        // Lane 1 must have recorded u32::MAX placeholders; lane 2 recorded real host tokens.
+        assert_eq!(
+            model.recorded_tokens[&1],
+            vec![u32::MAX, u32::MAX, u32::MAX]
+        );
+        assert_eq!(model.recorded_tokens[&2], vec![20, 21]);
+        // Patch lane 1 with real verified tokens before commit.
+        model
+            .patch_scheduled_verify_tokens(1, &[10, 11, 12])
+            .unwrap();
+        assert_eq!(model.recorded_tokens[&1], vec![10, 11, 12]);
+        let results = model
+            .commit_scheduled_rows(&[
+                ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                ScheduledVerifyCommit { seq_id: 2, keep: 1 },
+            ])
+            .unwrap();
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(model.recorded_tokens[&1], vec![10, 11]);
+        assert_eq!(model.recorded_tokens[&2], vec![20]);
+        assert!(model.events.contains(&"forward_device:greedy=true".into()));
+        assert!(model.events.contains(&"patch:1".into()));
+        assert!(model.events.contains(&"on_patch:1".into()));
+    }
+
+    #[test]
+    fn device_verify_unpatched_keep_positive_fails_while_keep_zero_rolls_back() {
+        let (mut model, mut rows) = fixture("");
+        rows[0].tokens = vec![10, 0, 0];
+        rows[1].tokens = vec![20, 0];
+        let dev1 = MxArray::from_int32(&[11, 12], &[2]).unwrap();
+        let dev2 = MxArray::from_int32(&[21], &[1]).unwrap();
+        model
+            .verify_scheduled_rows_device(&rows, &[Some(&dev1), Some(&dev2)], false)
+            .unwrap()
+            .eval();
+        // Leave lane 1 unpatched with keep=2 (must refuse and rollback to 0!),
+        // and leave lane 2 unpatched with keep=0 (must rollback cleanly and return Ok!).
+        let results = model
+            .commit_scheduled_rows(&[
+                ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                ScheduledVerifyCommit { seq_id: 2, keep: 0 },
+            ])
+            .unwrap();
+        assert!(
+            results[0].is_err(),
+            "unpatched device row with keep > 0 must be refused"
+        );
+        assert!(
+            results[1].is_ok(),
+            "unpatched device row with keep = 0 must rollback cleanly"
+        );
+        assert_eq!(model.cursors, HashMap::from([(1, 7), (2, 9)]));
+        assert!(model.recorded_tokens[&1].is_empty());
+        assert!(model.recorded_tokens[&2].is_empty());
+    }
+
+    #[test]
+    fn failed_forward_synchronizes_gpu_before_retracting_kv_tickets() {
+        // Host path (`verify_scheduled_rows` delegates to `verify_scheduled_rows_device`).
+        {
+            crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(|c| c.set(0));
+            let (mut model, rows) = fixture("forward");
+            assert!(model.verify_scheduled_rows(&rows).is_err());
+            assert_eq!(model.forward_sync_count, Some(0));
+            assert_eq!(
+                crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(|c| c.get()),
+                1,
+                "verify_scheduled_rows forward error must call synchronize() once"
+            );
+            assert_eq!(model.rollback_sync_counts.len(), 2);
+            assert!(
+                model.rollback_sync_counts.iter().all(|&count| count >= 1),
+                "synchronize() must run BEFORE retract_verify_batch rolls back any KV ticket: {:?}",
+                model.rollback_sync_counts
+            );
+            assert_eq!(model.cursors, HashMap::from([(1, 7), (2, 9)]));
+            assert!(model.batch.is_none());
+        }
+
+        // Device-ID / greedy-argmax path (`verify_scheduled_rows_device`).
+        {
+            crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(|c| c.set(0));
+            let (mut model, mut rows) = fixture("forward");
+            rows[0].tokens = vec![10, 0, 0];
+            let dev1 = MxArray::from_int32(&[11, 12], &[2]).unwrap();
+            assert!(
+                model
+                    .verify_scheduled_rows_device(&rows, &[Some(&dev1), None], true)
+                    .is_err()
+            );
+            assert_eq!(model.forward_sync_count, Some(0));
+            assert_eq!(
+                crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(|c| c.get()),
+                1,
+                "verify_scheduled_rows_device forward error must call synchronize() once"
+            );
+            assert_eq!(model.rollback_sync_counts.len(), 2);
+            assert!(
+                model.rollback_sync_counts.iter().all(|&count| count >= 1),
+                "synchronize() must run BEFORE retract_verify_batch rolls back any KV ticket: {:?}",
+                model.rollback_sync_counts
+            );
+            assert_eq!(model.cursors, HashMap::from([(1, 7), (2, 9)]));
+            assert!(model.batch.is_none());
+        }
     }
 }

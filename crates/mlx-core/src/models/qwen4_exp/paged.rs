@@ -10,7 +10,7 @@ use crate::engine::hybrid_scheduler::{
 };
 use crate::engine::paged_stepper::PagedStepper;
 use crate::models::qwen3_5::dflash2_state::store::{EntryId, StoreHit};
-use crate::stream::Stream;
+use crate::stream::{DeviceType, Stream};
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 use crate::vision::qwen::prompt::IMAGE_TOKEN_ID;
 use napi::{Error, Result};
@@ -135,7 +135,49 @@ fn build(
     let pool =
         mlx_paged_attn::LayerKVPool::new_with_layout(cfg, initial, max, dtype, page_layout(config))
             .map_err(|e| Error::from_reason(e.to_string()))?;
+    record_base_gpu_stream(Stream::default(DeviceType::Gpu));
     PagedKVCacheAdapter::new(allocator, Arc::new(pool), 32).map_err(Error::from_reason)
+}
+
+thread_local! {
+    static BASE_GPU_STREAM: std::cell::Cell<Option<Stream>> = const { std::cell::Cell::new(None) };
+}
+
+fn record_base_gpu_stream(stream: Stream) {
+    let generation = Stream::generation();
+    if stream.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(stream)));
+    }
+}
+
+/// Synchronize `Stream::generation()`, `Stream::default(DeviceType::Gpu)`, any
+/// thread-local recorded base GPU stream (for callers nested inside
+/// `StreamContext`), and the thread's active default stream
+/// (`crate::array::synchronize()`).
+pub(super) fn synchronize_gpu_streams() {
+    Stream::generation().synchronize();
+    Stream::default(DeviceType::Gpu).synchronize();
+    if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
+        base.synchronize();
+    }
+    crate::array::synchronize();
+}
+
+/// Flush any lazy native pool-write graphs while the sequence still owns its
+/// physical pages — discarding retained dirty graphs if evaluation fails so an
+/// aborted request can never write into recycled pages later — and drain both
+/// `Stream::generation()` and `Stream::default(DeviceType::Gpu)` before
+/// releasing pages back to the pool.
+pub(super) fn drain_paged_writes_before_release(adapter: &mut PagedKVCacheAdapter) {
+    Stream::generation().synchronize();
+    Stream::default(DeviceType::Gpu).synchronize();
+    if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
+        base.synchronize();
+    }
+    if adapter.eval_pending_pool_writes().is_err() {
+        adapter.discard_pending_pool_writes();
+    }
+    synchronize_gpu_streams();
 }
 
 /// The native bridge compacts strided inputs and preserves offsets for
@@ -231,6 +273,7 @@ impl PagedBackend for Inner {
         if !warm {
             self.decoder.reset();
             self.saved_history.clear();
+            self.reset_draft_lane_context(seq);
         }
         if self.decoder.paged.is_none() {
             let cached = if warm { self.decoder.history.len() } else { 0 };
@@ -325,6 +368,7 @@ impl PagedBackend for Inner {
                 .allocate_suffix_blocks(tokens.len() as u32)
                 .map_err(Error::from_reason)?;
             self.decoder.reset();
+            self.reset_draft_lane_context(seq);
         } else if let Some(hit) = hit {
             cached = hit.depth;
             let entry = self
@@ -376,61 +420,85 @@ impl PagedBackend for Inner {
                 publish,
             );
         }
+        // When resuming a preempted turn, `seq` is already in `open_turns` and
+        // `preempt_scheduled_cache` removed it from `open_draft_turns`; restore
+        // its draft-admission reservation now before replay starts.
+        if let Some(seq) = self.active_seq
+            && self.open_turns.contains(&seq)
+        {
+            self.draft_peer_opened(seq);
+        }
         Ok(Prefix {
             cached,
             suffix: tokens.len() - cached,
         })
     }
     fn paged_prefill(&mut self, tokens: &[u32], _: &Prefix, stream: Stream) -> Result<MxArray> {
-        let _context = crate::stream::StreamContext::new(stream);
-        let seq = self.active_seq.unwrap_or(0);
-        let base = self.decoder.history.len();
-        let grid = self.decoder.prefill_slice_size();
-        let limit = self
-            .decoder
-            .group_limit(base, tokens.len())
-            .unwrap_or(super::decoder::GroupLimit::Windows(1));
-        let runs = self
-            .prefix_states
-            .turns
-            .get(&seq)
-            .filter(|_| self.media_prefill.is_none())
-            .map(|turn| turn.runs(base, base + tokens.len(), grid, limit));
-        let logits = if let Some(runs) = runs {
-            // Group mode follows the direct-fill state at execution time; a
-            // group holds only whole windows of the turn's passes.
-            let mut logits = None;
-            for run in runs {
-                let (from, to) = (run[0].0, run[run.len() - 1].1);
-                let group = run.len() > 1 && self.decoder.group_limit(from, to - from).is_some();
-                logits = Some(if group {
-                    let windows: Vec<&[u32]> = run
-                        .iter()
-                        .map(|&(start, end)| &tokens[start - base..end - base])
-                        .collect();
-                    let logits =
-                        self.prefill_group_run(seq, &windows, to == base + tokens.len())?;
-                    let cut_ok = self
-                        .prefix_states
-                        .turns
-                        .get(&seq)
-                        .is_some_and(|turn| turn.cold_pass(from, to));
-                    self.reach_prefix_point(seq, to, cut_ok);
-                    logits
+        record_base_gpu_stream(Stream::default(DeviceType::Gpu));
+        let result = {
+            let _context = crate::stream::StreamContext::new(stream);
+            let seq = self.active_seq.unwrap_or(0);
+            (|| -> Result<MxArray> {
+                let base = self.decoder.history.len();
+                let grid = self.decoder.prefill_slice_size();
+                let limit = self
+                    .decoder
+                    .group_limit(base, tokens.len())
+                    .unwrap_or(super::decoder::GroupLimit::Windows(1));
+                let runs = self
+                    .prefix_states
+                    .turns
+                    .get(&seq)
+                    .filter(|_| self.media_prefill.is_none())
+                    .map(|turn| turn.runs(base, base + tokens.len(), grid, limit));
+                let logits = if let Some(runs) = runs {
+                    // Group mode follows the direct-fill state at execution time; a
+                    // group holds only whole windows of the turn's passes.
+                    let mut logits = None;
+                    for run in runs {
+                        let (from, to) = (run[0].0, run[run.len() - 1].1);
+                        let group =
+                            run.len() > 1 && self.decoder.group_limit(from, to - from).is_some();
+                        logits = Some(if group {
+                            let windows: Vec<&[u32]> = run
+                                .iter()
+                                .map(|&(start, end)| &tokens[start - base..end - base])
+                                .collect();
+                            let logits =
+                                self.prefill_group_run(seq, &windows, to == base + tokens.len())?;
+                            let cut_ok = self
+                                .prefix_states
+                                .turns
+                                .get(&seq)
+                                .is_some_and(|turn| turn.cold_pass(from, to));
+                            self.reach_prefix_point(seq, to, cut_ok);
+                            logits
+                        } else {
+                            self.prefill_windows(seq, tokens, from - base, to - base)?
+                        });
+                    }
+                    logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))?
+                } else if self.media_prefill.is_none()
+                    && let Some(limit) = self.decoder.group_limit(base, tokens.len())
+                {
+                    self.prefill_group_part(seq, tokens, limit)?
                 } else {
-                    self.prefill_windows(seq, tokens, from - base, to - base)?
-                });
-            }
-            logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))?
-        } else if self.media_prefill.is_none()
-            && let Some(limit) = self.decoder.group_limit(base, tokens.len())
-        {
-            self.prefill_group_part(seq, tokens, limit)?
-        } else {
-            self.prefill_windows(seq, tokens, 0, tokens.len())?
+                    self.prefill_windows(seq, tokens, 0, tokens.len())?
+                };
+                self.close_prefill_owner(seq);
+                logits.squeeze(Some(&[1]))
+            })()
         };
-        self.close_prefill_owner(seq);
-        logits.squeeze(Some(&[1]))
+        if result.is_err() {
+            stream.synchronize();
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
+            stream.synchronize();
+        }
+        result
     }
     fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
         Ok(PagedStepper(Step(self)))
@@ -477,10 +545,15 @@ impl PagedBackend for Inner {
     /// States published before the failure stay: each was published only
     /// once its blocks were registered.
     fn abort_paged_turn(&mut self) {
-        self.close_prefix_turn(self.active_seq.unwrap_or(0));
+        let seq = self.active_seq.unwrap_or(0);
+        self.close_prefix_turn(seq);
         if let Some(adapter) = &mut self.decoder.paged {
+            drain_paged_writes_before_release(adapter);
             let _ = adapter.release_request();
+        } else {
+            synchronize_gpu_streams();
         }
+        self.reset_draft_lane(seq);
         self.decoder.reset();
         self.saved_history.clear();
     }
@@ -521,6 +594,7 @@ impl Inner {
 
     fn park_row(&mut self) {
         if let Some(seq) = self.active_seq.take() {
+            self.drain_active_taps_to_lane(seq);
             self.rows.insert(seq, self.decoder.take_state());
         }
     }
@@ -801,7 +875,9 @@ impl Inner {
         let c = &self.decoder.config;
         let held = (self.rows.len() + usize::from(self.active_seq.is_some())) as u64
             * super::memory::row_state_bytes(c)
-            + self.mtp.held_bytes(c);
+            + self.mtp.held_bytes(c)
+            + self.reserved_draft_lane_bytes()
+            + self.extra_draft_state_bytes();
         super::memory::state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
@@ -1167,6 +1243,12 @@ impl HybridSchedulerBackend for Inner {
     fn supports_adaptive_scheduled_speculation(&self) -> bool {
         self.has_mtp || self.draft.is_some()
     }
+    fn scheduled_sampled_rows(&self) -> bool {
+        self.draft.is_some()
+    }
+    fn complete_scheduled_draft_state(&self, seq_ids: &[SeqId]) -> Result<()> {
+        self.complete_draft_state(seq_ids)
+    }
     /// A draft's rows come from its own rule, never from a measured cost.
     fn scheduled_verification_budget(
         &mut self,
@@ -1211,6 +1293,21 @@ impl HybridSchedulerBackend for Inner {
             }
             inner.propose_mtp(seq, anchor, cap, params, rng, confidence)
         })
+    }
+    fn propose_scheduled_batch(
+        &mut self,
+        requests: &mut [crate::engine::hybrid_scheduler::ScheduledProposalRequest<'_>],
+    ) -> Vec<Result<crate::engine::backend::DsparkProposal>> {
+        self.in_decode_pass(|inner| inner.propose_draft_batch(requests))
+    }
+    fn restore_scheduled_draft_handles(&mut self, seq_id: SeqId) {
+        self.restore_draft_handles(seq_id);
+    }
+    fn validate_scheduled_verify_row(
+        &mut self,
+        row: &crate::engine::hybrid_scheduler::ScheduledVerifyRow,
+    ) -> Result<()> {
+        self.validate_verify_row(row)
     }
     fn run_scheduled_verify(
         &mut self,
@@ -1315,9 +1412,11 @@ impl HybridSchedulerBackend for Inner {
                     self.decoder.context_window,
                 ),
                 &self.pool_charge(),
-            ),
+            )
+            .saturating_sub(self.reserved_draft_lane_bytes()),
             held: (self.rows.len() + usize::from(self.active_seq.is_some())) as u64 * row
                 + self.mtp.held_bytes(c)
+                + self.extra_draft_state_bytes()
                 + self.prefix_states.bytes(),
         })
     }
@@ -1336,6 +1435,7 @@ impl HybridSchedulerBackend for Inner {
             || paged.try_release_pool_extents(shortfall, true) > 0
     }
     fn scheduled_state_candidate_bytes(&self, seq: SeqId, tokens: u32, speculative: bool) -> u64 {
+        self.note_draft_candidate_speculative(seq, speculative);
         let c = &self.decoder.config;
         let row = if self.has_scheduled_recurrent(seq) {
             0
@@ -1349,6 +1449,7 @@ impl HybridSchedulerBackend for Inner {
         let rows = u64::from(tokens).saturating_sub(held);
         let draft = if speculative && self.draft.is_some() {
             super::decoder::DRAFT_VERIFY_ROWS as u64 * super::memory::row_state_bytes(c)
+                + self.extra_draft_candidate_bytes(seq)
         } else if speculative {
             super::memory::draft_state_bytes(c, rows)
                 + rows * super::memory::draft_index_bytes_per_token(c)
@@ -1365,6 +1466,7 @@ impl HybridSchedulerBackend for Inner {
         let c = &self.decoder.config;
         u64::from(self.has_scheduled_recurrent(seq)) * super::memory::row_state_bytes(c)
             + self.mtp.owner_held_bytes(c, seq)
+            + self.extra_draft_lane_held_bytes(seq)
     }
     fn has_scheduled_recurrent(&self, seq: SeqId) -> bool {
         self.active_seq == Some(seq) || self.rows.contains_key(&seq)
@@ -1398,10 +1500,12 @@ impl HybridSchedulerBackend for Inner {
         _: crate::engine::scheduler::PreemptionMode,
     ) -> Result<()> {
         self.close_prefix_turn(seq);
+        self.reset_draft_lane(seq);
         let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
             Error::from_reason("qwen4_exp cache manager is unavailable during preemption")
         })?;
         if adapter.block_table_for(seq).is_some() {
+            drain_paged_writes_before_release(adapter);
             adapter
                 .release_request_for(seq)
                 .map_err(Error::from_reason)?;
@@ -1410,6 +1514,7 @@ impl HybridSchedulerBackend for Inner {
     }
     fn release_scheduled_recurrent_for(&mut self, seq: SeqId) {
         self.close_prefix_turn(seq);
+        self.reset_draft_lane(seq);
         self.rows.remove(&seq);
         self.mtp.release(seq);
         if self.active_seq == Some(seq) {
@@ -1473,9 +1578,60 @@ impl HybridSchedulerBackend for Inner {
     }
 }
 
+/// Per-sequence cache of the `[num_blocks]` Int32 page-table `MxArray` used by
+/// `gather_window`, keyed on `(metadata_identity, physical_revision, num_blocks)`
+/// so 12 QSA layers × 4 verify rows × 4 lanes avoid rebuilding and uploading the
+/// same page table on every gather.
+#[derive(Default)]
+pub(super) struct GatherBlockTableCache {
+    entries: std::collections::HashMap<u64, (u64, usize, MxArray)>,
+}
+
+impl GatherBlockTableCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get_or_build(
+        &mut self,
+        table: &mlx_paged_attn::SequenceBlockTable,
+        block_size: usize,
+        base: usize,
+    ) -> Result<MxArray> {
+        let identity = table.metadata_identity();
+        let revision = table.physical_revision();
+        let num_blocks = table.num_blocks();
+        if num_blocks * block_size < base {
+            return Err(Error::from_reason(
+                "Qwen4 page table does not cover its retained prefix",
+            ));
+        }
+        if let Some((cached_rev, cached_blocks, cached_arr)) = self.entries.get(&identity)
+            && *cached_rev == revision
+            && *cached_blocks == num_blocks
+        {
+            return Ok(cached_arr.clone());
+        }
+        let blocks = crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
+        if blocks.len() * block_size < base {
+            return Err(Error::from_reason(
+                "Qwen4 page table does not cover its retained prefix",
+            ));
+        }
+        let arr = MxArray::from_int32(&blocks, &[blocks.len() as i64])?;
+        if self.entries.len() >= 16 {
+            self.entries.clear();
+        }
+        self.entries
+            .insert(identity, (revision, num_blocks, arr.clone()));
+        Ok(arr)
+    }
+}
+
 /// Sparse logical indices stay on GPU. One gather combines prior pages and
 /// the uncommitted current chunk without a CPU readback or split/concatenation.
 /// Int8 pool rows come back as BF16 values (`dequantize_kv_rows` bits).
+#[cfg(test)]
 pub(super) fn gather_window(
     adapter: &PagedKVCacheAdapter,
     layer: u32,
@@ -1484,16 +1640,47 @@ pub(super) fn gather_window(
     values: &MxArray,
     base: usize,
 ) -> Result<(MxArray, MxArray)> {
+    gather_window_with_cache(adapter, layer, tokens, keys, values, base, None)
+}
+
+pub(super) fn gather_window_cached(
+    adapter: &PagedKVCacheAdapter,
+    layer: u32,
+    tokens: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    base: usize,
+    cache: &mut GatherBlockTableCache,
+) -> Result<(MxArray, MxArray)> {
+    gather_window_with_cache(adapter, layer, tokens, keys, values, base, Some(cache))
+}
+
+fn gather_window_with_cache(
+    adapter: &PagedKVCacheAdapter,
+    layer: u32,
+    tokens: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    base: usize,
+    cache: Option<&mut GatherBlockTableCache>,
+) -> Result<(MxArray, MxArray)> {
     let table = adapter
         .block_table()
         .ok_or_else(|| Error::from_reason("Qwen4 missing page table"))?;
-    let blocks = crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
-    if blocks.len() * (adapter.block_size() as usize) < base {
-        return Err(Error::from_reason(
-            "Qwen4 page table does not cover its retained prefix",
-        ));
-    }
-    let blocks = MxArray::from_int32(&blocks, &[blocks.len() as i64])?;
+    let block_size = adapter.block_size() as usize;
+    let blocks = match cache {
+        Some(cache) => cache.get_or_build(table, block_size, base)?,
+        None => {
+            let blocks =
+                crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
+            if blocks.len() * block_size < base {
+                return Err(Error::from_reason(
+                    "Qwen4 page table does not cover its retained prefix",
+                ));
+            }
+            MxArray::from_int32(&blocks, &[blocks.len() as i64])?
+        }
+    };
     let kp = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
     let vp = adapter
         .value_pool_array(layer)
@@ -1502,16 +1689,7 @@ pub(super) fn gather_window(
         .scale_pool_arrays(layer)
         .map_err(Error::from_reason)?;
     crate::kernels::qwen4::metal::gather_window(
-        &kp,
-        &vp,
-        &ks,
-        &vs,
-        &blocks,
-        tokens,
-        keys,
-        values,
-        base,
-        adapter.block_size() as usize,
+        &kp, &vp, &ks, &vs, &blocks, tokens, keys, values, base, block_size,
     )
 }
 
@@ -1588,6 +1766,12 @@ impl Inner {
             .and(result);
         }
         if result.is_err() {
+            // Flush lazy pool writes and drain both GPU streams before releasing KV blocks / state.
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
             // A failed layer has no trusted frontier in any participating row.
             for &(seq, _) in rows {
                 if let Some(adapter) = &mut self.decoder.paged
@@ -1629,6 +1813,12 @@ impl Inner {
             MxArray::concatenate_many(logits.iter().collect(), Some(0))
         })();
         if result.is_err() {
+            // Flush lazy pool writes and drain both GPU streams before releasing KV blocks / state.
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
             // A failed layer has no trusted frontier in any participating row.
             for &(seq, _) in rows {
                 if let Some(adapter) = &mut self.decoder.paged

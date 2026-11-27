@@ -31,22 +31,27 @@ use rand::Rng;
 
 use napi::{Error, Result};
 
-use super::attention::PagedPool;
+use super::attention::{PagedPool, Projected};
 use super::batch::{Core, MIN_Q8_ROWS, Owners as WaveOwners, Wave};
-use super::chat::{Inner, PREFILL_CANCELLED};
-use super::indexer::PagedIndexing;
+use super::block::Block;
+use super::chat::{Inner, PREFILL_CANCELLED, SpecDrafter};
+use super::dfly2::{Dfly2LaneInput, Dfly2LaneSampling, TargetLayerKv};
+use super::indexer::{PagedBatchLane, PagedIndexing, PrecomputedIndexer};
 use super::ladder::{Kind, RAM_STATES};
-use super::model::{Logits, Model, Output, Want};
+use super::model::{Logits, Model, Output, TopkCapture, Want};
 use super::moe::RowKind;
 use super::mtp::{MtpLayer, lag_chunk};
 use super::owner::{CellLayer, OwnerCell, Owners};
-use super::paged::{BLOCK, PageGeometry, SlotMap, create};
+use super::paged::{self, BLOCK, PageGeometry, SlotMap, create};
 use super::persist::{Disk, FlatTier, PoolBlocks, Read, SEGMENT_BOUND};
 use super::prefill::{BLOCK_ROWS, Grid, is_checkpoint};
 use super::prefix_state::{Key, States, Turn, WRITE_TAG, prompt_keys, turn_keys};
-use super::spec::{self, LOOKAHEAD_MAX};
+use super::restore::Hy4RestoreTicket;
+use super::sparse::{KeyRows, gather_sink_attention_rows_split_q_for};
+use super::spec::{self, LOOKAHEAD_MAX, extract_ordered_topk, last_row_copy, row_slice};
 use super::stats::{self, Counters, WaveSample};
 use super::store::{SPLITK_ENV, Store, kv_per_token, ladder_bytes_for, lane_bytes, splitk_min_m};
+use super::weights::LayerWeights;
 use crate::array::{DType, MxArray};
 use crate::cache_limit::{PoolCacheLimitGuard, coordinator};
 use crate::engine::backend::{DsparkProposal, PagedBackend, PagedPrefix, PagedSpeculativeArgs};
@@ -54,9 +59,10 @@ use crate::engine::governor::governor::{
     Governor, MemoryAccounts, ModelGuard, ModelRegistration, start_under_growth_lock,
 };
 use crate::engine::hybrid_scheduler::{
-    HybridSchedulerBackend, HybridSchedulerState, HybridStepExecutor, NoRestoreTicket,
-    ScheduledProposalRequest, ScheduledStateCapacity, ScheduledVerifyCommit, ScheduledVerifyRow,
-    SchedulerOwnerContext, StepClaims, scheduler_max_num_seqs_for,
+    HybridSchedulerBackend, HybridSchedulerState, HybridStepExecutor, ScheduledPrefixAdmission,
+    ScheduledProposalRequest, ScheduledRestoreResult, ScheduledStateCapacity,
+    ScheduledVerifyCommit, ScheduledVerifyRow, SchedulerOwnerContext, StepClaims,
+    scheduler_max_num_seqs_for,
 };
 use crate::engine::mtp_turn::{MtpTurnArgs, run_mtp_turn, turn_lookahead_rows};
 use crate::engine::paged_epilogue::FinalTokenPolicy;
@@ -65,7 +71,7 @@ use crate::engine::params::ChatParams;
 use crate::engine::scheduler::{PreemptionMode, StepKind, StepPlan};
 use crate::models::qwen3_5::gdn_checkpoint_store::compute_paged_prefix_block_hashes;
 use crate::stream::{Stream, StreamContext};
-use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, RestoreUploadBudget, SeqId};
 
 /// Steps of one busy period between two re-admission checks.
 pub const READMIT_EVERY: u32 = 128;
@@ -507,18 +513,19 @@ pub fn commit_len(open: Open, keep: usize) -> Result<usize> {
     Ok(open.start + keep)
 }
 
-/// Effective decode-wave row cap in paged mode. With MTP enabled and no
-/// explicit split-K override, accommodates all admitted lanes at maximum draft
-/// depth (`lanes * LOOKAHEAD_MAX`) so multi-lane depth 2-3 waves are not
-/// throttled back to depth 1.
+/// Effective decode-wave row cap in paged mode. With speculative lookahead
+/// (`max_lookahead > 1`, e.g. `MTP_DEPTH_MAX + 1 = 4` for NativeMtp or `6` for
+/// DFly2-B6) and no explicit split-K override, accommodates all admitted lanes
+/// at maximum lookahead (`lanes * max_lookahead`) so multi-lane waves are not
+/// throttled back.
 pub fn mtp_wave_row_cap(
     base_row_cap: usize,
     lanes: usize,
-    mtp: bool,
+    max_lookahead: usize,
     splitk_override: bool,
 ) -> usize {
-    if mtp && !splitk_override && base_row_cap >= MIN_Q8_ROWS as usize {
-        base_row_cap.max(lanes.saturating_mul(LOOKAHEAD_MAX))
+    if max_lookahead > 1 && !splitk_override && base_row_cap >= MIN_Q8_ROWS as usize {
+        base_row_cap.max(lanes.saturating_mul(max_lookahead))
     } else {
         base_row_cap
     }
@@ -531,11 +538,43 @@ pub fn rows_fit(rows: usize, len: usize, ctx: usize, row_cap: usize) -> bool {
     rows > 0 && rows <= LOOKAHEAD_MAX.min(row_cap) && len + rows <= ctx
 }
 
-/// The paged mode's MTP: the verify being planned and the open ones.
-#[derive(Debug, Default)]
+/// Validated per-lane DFly2 conditioning seed captured on the final prefill
+/// chunk or on commit of the previous verify wave.
+#[derive(Clone)]
+pub(crate) struct Dfly2Seed {
+    pub pos: usize,
+    pub block_table_gen: u64,
+    pub table_identity: u64,
+    /// Post-`output_norm` trunk hidden row `[1, D]` f32.
+    pub h_prev: MxArray,
+    /// Physical pool slot indices `[1, kmax]` i32 ordered by `target_kv_layers`.
+    pub topk_slots: Vec<MxArray>,
+}
+
+/// Uncommitted per-lane DFly2 capture from an open `run_scheduled_verify` wave.
+pub(crate) struct Dfly2VerifyCapture {
+    pub start: usize,
+    pub rows: usize,
+    /// Post-`output_norm` trunk hidden rows `[rows, D]` f32.
+    pub hidden: MxArray,
+    /// Physical pool slot indices `[rows, kmax]` i32 ordered by `target_kv_layers`.
+    pub topk_slots: Vec<MxArray>,
+}
+
+/// Per-sequence DFly2 state in the paged scheduler.
+#[derive(Default)]
+pub(crate) struct Dfly2LaneState {
+    pub seed: Option<Dfly2Seed>,
+    pub pending_verify: Option<Dfly2VerifyCapture>,
+}
+
+/// The paged mode's speculation state: the verify being planned, open verifies,
+/// and per-lane DFly2 conditioning seeds.
+#[derive(Default)]
 pub struct Spec {
     pub budget: WaveBudget,
     pub open: HashMap<SeqId, Open>,
+    pub(crate) dfly2_lanes: HashMap<SeqId, Dfly2LaneState>,
 }
 
 /// The paged mode of a load.
@@ -560,6 +599,8 @@ pub struct Paged {
     _pool: PoolCacheLimitGuard,
     /// The model's registration with the memory governor.
     pub(crate) governor: ModelGuard<'static>,
+    #[cfg(test)]
+    pub(crate) test_state_budget: Option<u64>,
 }
 
 impl Drop for Paged {
@@ -594,11 +635,22 @@ impl Paged {
     /// The model registers with the memory governor, which admits the pool
     /// as the start's runway.
     pub fn open(store: &Store) -> Result<Self> {
+        let max_lookahead = if store.mtp {
+            super::chat::MTP_DEPTH_MAX + 1
+        } else {
+            1
+        };
+        Self::open_with_lookahead(store, max_lookahead)
+    }
+
+    /// [`Self::open`] with an explicit speculative wave lookahead (`block_size`
+    /// for DFly2, `MTP_DEPTH_MAX + 1` for NativeMtp, `1` for AR).
+    pub fn open_with_lookahead(store: &Store, max_lookahead: usize) -> Result<Self> {
         let cfg = store.model.cfg();
         let g = PageGeometry::of(cfg)?;
         let lanes = lanes(store.lanes, store.row_cap);
         let splitk_override = splitk_min_m(std::env::var(SPLITK_ENV).ok().as_deref()).is_some();
-        let row_cap = mtp_wave_row_cap(store.row_cap, lanes, store.mtp, splitk_override);
+        let row_cap = mtp_wave_row_cap(store.row_cap, lanes, max_lookahead, splitk_override);
         let max_blocks = store.ctx.div_ceil(BLOCK as usize) + lanes + 1;
         let max_blocks = u32::try_from(max_blocks).map_err(|_| bad("pool blocks exceed u32"))?;
         let page = g.block_bytes()?;
@@ -644,6 +696,8 @@ impl Paged {
             lines: HashMap::new(),
             _pool: pool,
             governor,
+            #[cfg(test)]
+            test_state_budget: None,
         })
     }
 
@@ -688,18 +742,36 @@ impl Paged {
         block_bytes(&self.adapter)
     }
 
-    /// Bytes outside the pool: owner cells, RAM states and the turn states
-    /// the open turns hold.
+    /// Bytes outside the pool: owner cells, RAM states, open turns' held turn
+    /// candidates, and raw host payloads currently held in flight by async SSD
+    /// restore tickets.
     pub fn state_bytes(&self) -> u64 {
         let held: u64 = self.turns.values().map(|t| t.turn.held_bytes()).sum();
-        self.owners.bytes() + self.states.held_bytes() + held
+        let inflight = self
+            .disk
+            .as_ref()
+            .map_or(0, Disk::inflight_state_bytes_count);
+        self.owners.bytes() + self.states.held_bytes() + held + inflight
     }
 
     /// Byte budget left for RAM prefix states under `total_budget`, after
-    /// subtracting live owner cells and open turns' held turn candidates.
-    pub fn state_ram_budget(&self, total_budget: u64) -> u64 {
+    /// subtracting live owner cells and open turns' held turn candidates (before
+    /// deducting `inflight_state_bytes`).
+    pub(crate) fn state_ram_budget_base(&self, total_budget: u64) -> u64 {
         let held: u64 = self.turns.values().map(|t| t.turn.held_bytes()).sum();
         total_budget.saturating_sub(self.owners.bytes().saturating_add(held))
+    }
+
+    /// Byte budget left for RAM prefix states under `total_budget`, after
+    /// subtracting live owner cells, open turns' held turn candidates, and
+    /// live raw host payloads held in flight by async SSD restore tickets.
+    pub fn state_ram_budget(&self, total_budget: u64) -> u64 {
+        let inflight = self
+            .disk
+            .as_ref()
+            .map_or(0, Disk::inflight_state_bytes_count);
+        self.state_ram_budget_base(total_budget)
+            .saturating_sub(inflight)
     }
 
     /// Byte budget left for RAM prefix states when restoring `seq` from a disk
@@ -722,7 +794,7 @@ impl Paged {
         )
     }
 
-    fn live_tokens(&self, seq: SeqId) -> &[u32] {
+    pub(super) fn live_tokens(&self, seq: SeqId) -> &[u32] {
         self.adapter.request_tokens_for(seq).unwrap_or(&[])
     }
 
@@ -755,7 +827,9 @@ impl Paged {
                 }
                 hold_turn_state(self, seq, mtp_loaded);
             }
-            Err(_) => lose(self, seq, was == Some(seq)),
+            Err(_) => {
+                lose(self, seq, was == Some(seq));
+            }
         }
         reactivate(self, was)?;
         cut.map(|()| held - len)
@@ -774,10 +848,7 @@ impl Paged {
 
 /// Bytes of `adapter`'s blocks.
 fn block_bytes(adapter: &PagedKVCacheAdapter) -> u64 {
-    let blocks = adapter
-        .block_telemetry()
-        .map_or(0, |t| u64::from(t.total_blocks));
-    blocks * adapter.bytes_per_block().unwrap_or(0)
+    u64::from(adapter.block_capacity()) * adapter.bytes_per_block().unwrap_or(0)
 }
 
 /// Routed experts one row picks over the trunk's streamed layers.
@@ -832,6 +903,8 @@ pub struct Rows<'a> {
     pub seq: SeqId,
     pub ids: &'a [u32],
     pub logits: Logits,
+    pub hidden: bool,
+    pub topk: bool,
 }
 
 /// The wave's owners: their taken cells, the pool, their slot maps.
@@ -842,6 +915,8 @@ struct PagedOwners<'a> {
     starts: &'a [usize],
     maps: &'a [SlotMap],
     run_mtp: bool,
+    indexer_meta: Option<super::indexer::WaveIndexerBatchMeta>,
+    indexer_meta_built: bool,
 }
 
 impl WaveOwners for PagedOwners<'_> {
@@ -865,7 +940,8 @@ impl WaveOwners for PagedOwners<'_> {
         match (self.rows.get(owner), self.cells.get(owner)) {
             (Some(r), Some(c)) => Want {
                 logits: r.logits,
-                hidden: self.run_mtp && c.draft().is_some(),
+                hidden: r.hidden || (self.run_mtp && c.draft().is_some()),
+                topk: r.topk,
             },
             _ => Want::STATE,
         }
@@ -916,9 +992,188 @@ impl WaveOwners for PagedOwners<'_> {
                     state,
                     kind: call.kind,
                 };
-                mla.core_indexed_paged(&call.w.attn, call.p, call.start, &mut pool, &mut ix)
+                mla.core_indexed_paged_with_topk_pre(
+                    &call.w.attn,
+                    call.p,
+                    call.start,
+                    &mut pool,
+                    &mut ix,
+                    call.topk_out,
+                    call.topk_last_row_only,
+                    call.indexer_pre,
+                )
             }
         }
+    }
+
+    fn core_indexed_wave(
+        &mut self,
+        wave: &Wave,
+        blk: &Block,
+        w: &LayerWeights,
+        p: &Projected,
+        pre: &PrecomputedIndexer,
+        topk_sink: Option<(&mut [Option<MxArray>], bool)>,
+    ) -> Result<Option<Vec<MxArray>>> {
+        let n_owners = wave.owners();
+        if n_owners < 2
+            || self.rows.len() != n_owners
+            || self.cells.len() != n_owners
+            || self.maps.len() != n_owners
+        {
+            return Ok(None);
+        }
+        let (Some(indexer), Some(weights)) = (blk.indexer(), w.indexer.as_ref()) else {
+            return Ok(None);
+        };
+        let l = blk.layer();
+        let mut common_pool_layer: Option<u32> = None;
+        for cell in self.cells.iter() {
+            let Some(CellLayer::Index(st)) = cell.layers().get(l) else {
+                return Ok(None);
+            };
+            match common_pool_layer {
+                None => common_pool_layer = Some(st.layer()),
+                Some(prev) if prev == st.layer() => {}
+                Some(_) => return Ok(None),
+            }
+        }
+        let Some(pool_layer) = common_pool_layer else {
+            return Ok(None);
+        };
+
+        // 1. Write each owner's latent KV rows into the shared paged pool layer.
+        let mut owner_ps = Vec::with_capacity(n_owners);
+        let mut owner_pres = Vec::with_capacity(n_owners);
+        for (i, span) in wave.spans().iter().enumerate() {
+            let po = p.owner(wave, i)?;
+            let pre_i = pre.owner(wave, i)?;
+            let seq = self.rows[i].seq;
+            self.adapter.activate_request(seq).map_err(bad)?;
+            let base = u32::try_from(span.start).map_err(|_| bad("position exceeds u32"))?;
+            if let Some((k0, k1)) = &po.kv_split {
+                paged::write_latent_split(self.adapter, pool_layer, k0, k1, base, base)?;
+            } else {
+                paged::write_latent(self.adapter, pool_layer, &po.kv, base, base)?;
+            }
+            owner_ps.push(po);
+            owner_pres.push(pre_i);
+        }
+
+        // 2. Run batched paged indexer update + score + top-k across all owners.
+        // Hoist wave-wide indexer batch metadata once on the first indexed layer
+        // and reuse across all remaining indexed layers of this wave.
+        let tp_ix = stats::prof_start();
+        if !self.indexer_meta_built {
+            let lane_specs: Vec<(SeqId, usize, usize)> = self
+                .rows
+                .iter()
+                .zip(wave.spans())
+                .map(|(r, span)| (r.seq, span.start, span.rows))
+                .collect();
+            self.indexer_meta = indexer.build_paged_batch_meta(&lane_specs, self.adapter)?;
+            self.indexer_meta_built = true;
+        }
+        let slot_lists = {
+            let mut batch_lanes = Vec::with_capacity(n_owners);
+            for (((r, span), (po, pre_i)), (cell, map)) in self
+                .rows
+                .iter()
+                .zip(wave.spans())
+                .zip(owner_ps.iter().zip(&owner_pres))
+                .zip(self.cells.iter_mut().zip(self.maps))
+            {
+                let Some(CellLayer::Index(state)) = cell.layers_mut().get_mut(l) else {
+                    return Err(bad(format!(
+                        "layer {l}: an indexed cell missing for owner {}",
+                        r.seq
+                    )));
+                };
+                batch_lanes.push(PagedBatchLane {
+                    seq: r.seq,
+                    x: &po.x,
+                    qr: &po.qr,
+                    start: span.start,
+                    pre: Some(pre_i),
+                    state,
+                    slots: map,
+                });
+            }
+            indexer.select_paged_slots_batch_with_meta(
+                weights,
+                &mut batch_lanes,
+                self.adapter,
+                wave.kind(),
+                self.indexer_meta.as_ref(),
+            )?
+        };
+        if let Some((topk_slots, last_only)) = topk_sink {
+            for (i, slots) in slot_lists.iter().enumerate() {
+                if self.want(i).topk {
+                    let captured = if last_only && slots.shape_at(0)? > 1 {
+                        let r = slots.shape_at(0)?;
+                        let c = slots.shape_at(1)?;
+                        slots.slice(&[r - 1, 0], &[r, c])?
+                    } else {
+                        slots.clone()
+                    };
+                    topk_slots[i] = Some(captured);
+                }
+            }
+        }
+        if tp_ix.is_some() {
+            let slot_refs: Vec<&MxArray> = slot_lists.iter().collect();
+            stats::prof_end(stats::Phase::Indexer, tp_ix, &slot_refs)?;
+        }
+
+        // 3. Run sparse MLA attention over the shared paged KV pool planes.
+        // When every owner has the same `kmax` (always true once all lanes are
+        // sparse), stack `slot_lists` and execute one batched attention kernel
+        // directly over `p.q [M, H, 576]` (bitwise identical per row since
+        // `n_splits` depends only on `(H, kmax)` and each query row runs
+        // independently).
+        let tp_sp = stats::prof_start();
+        let (k, v) = paged::planes(self.adapter, pool_layer)?;
+        let g = blk.mla().geometry();
+        let first_kmax = slot_lists[0].shape_at(1)?;
+        let uniform_kmax = slot_lists
+            .iter()
+            .skip(1)
+            .all(|s| s.shape_at(1).ok() == Some(first_kmax));
+        let outs = if uniform_kmax {
+            let slots_all = MxArray::concatenate_many(slot_lists.iter().collect(), Some(0))?;
+            let o_all = gather_sink_attention_rows_split_q_for(
+                &p.q,
+                p.q_pe.as_ref(),
+                KeyRows::Split(&k, &v),
+                &slots_all,
+                g.kv_lora as i64,
+                &w.attn.sinks,
+                g.scale,
+                wave.kind(),
+            )?;
+            vec![o_all]
+        } else {
+            let mut outs = Vec::with_capacity(n_owners);
+            for (po, slots) in owner_ps.iter().zip(&slot_lists) {
+                outs.push(gather_sink_attention_rows_split_q_for(
+                    &po.q,
+                    po.q_pe.as_ref(),
+                    KeyRows::Split(&k, &v),
+                    slots,
+                    g.kv_lora as i64,
+                    &w.attn.sinks,
+                    g.scale,
+                    wave.kind(),
+                )?);
+            }
+            outs
+        };
+        if tp_sp.is_some() {
+            let out_refs: Vec<&MxArray> = outs.iter().collect();
+            stats::prof_end(stats::Phase::Sparse, tp_sp, &out_refs)?;
+        }
+        Ok(Some(outs))
     }
 }
 
@@ -929,6 +1184,8 @@ struct Run<'a> {
     kind: RowKind,
     row_cap: usize,
     cancel: Option<&'a dyn Fn(usize) -> bool>,
+    capture_topk: Option<TopkCapture<'a>>,
+    async_head: bool,
 }
 
 impl Run<'_> {
@@ -967,7 +1224,7 @@ impl Run<'_> {
             .collect();
         let cap = (self.kind == RowKind::Decode).then_some(self.row_cap);
         let wave = Wave::new(self.kind, &spans, cap)?;
-        let outs = self.model.wave(
+        let outs = self.model.wave_with_topk_async_head(
             &mut PagedOwners {
                 adapter: &mut *adapter,
                 rows,
@@ -975,12 +1232,24 @@ impl Run<'_> {
                 starts,
                 maps: &maps,
                 run_mtp: self.mtp.is_some(),
+                indexer_meta: None,
+                indexer_meta_built: false,
             },
             &wave,
             self.cancel,
             None,
+            self.capture_topk,
+            self.async_head,
         )?;
-        adapter.eval_pending_pool_writes().map_err(bad)?;
+        let defer_sync = self.async_head
+            && self.model.bank_is_direct()
+            && self.kind.is_decode()
+            && !stats::profiling();
+        if defer_sync {
+            adapter.async_eval_pending_pool_writes().map_err(bad)?;
+        } else {
+            adapter.eval_pending_pool_writes().map_err(bad)?;
+        }
         for (cell, r) in cells.iter_mut().zip(rows) {
             cell.advance(r.ids)?;
         }
@@ -1007,7 +1276,7 @@ impl Run<'_> {
                 lag_chunk(m, self.model, d, start, r.ids, h)?;
             }
             if self.kind.is_decode() && !stats::profiling() {
-                stats::async_flush();
+                stats::async_flush("hy_v4_flash MTP lag async")?;
             } else {
                 stats::flush("hy_v4_flash MTP lag")?;
             }
@@ -1037,7 +1306,14 @@ fn disk_published(p: &mut Paged, seq: SeqId, row: usize, id: u64, replay: Option
 
 /// `seq`'s lineage `tokens[..row]` keyed by `keys` owes the disk its
 /// chain from now on.
-fn disk_start(p: &mut Paged, seq: SeqId, tokens: &[u32], keys: &[Vec<u64>], salt: u64, row: usize) {
+pub(super) fn disk_start(
+    p: &mut Paged,
+    seq: SeqId,
+    tokens: &[u32],
+    keys: &[Vec<u64>],
+    salt: u64,
+    row: usize,
+) {
     let Some(disk) = p.disk.as_mut() else {
         return;
     };
@@ -1056,10 +1332,47 @@ fn disk_start(p: &mut Paged, seq: SeqId, tokens: &[u32], keys: &[Vec<u64>], salt
     disk.start(seq, &tokens[..row], keys, &hot, salt);
 }
 
+/// Grows an extent-backed paged pool before restoring cold KV blocks below `row`
+/// (a no-op when the pool is already at `max_total_blocks` or all blocks are hot).
+pub(super) fn grow_for_restore(
+    adapter: &mut PagedKVCacheAdapter,
+    tokens: &[u32],
+    keys: &[Vec<u64>],
+    salt: u64,
+    row: usize,
+) {
+    let can_grow = adapter
+        .block_telemetry()
+        .is_ok_and(|t| t.total_blocks < t.max_total_blocks);
+    if !can_grow {
+        return;
+    }
+    let blocks = row / BLOCK_ROWS;
+    if blocks == 0 || keys.len() < blocks || tokens.len() < row {
+        return;
+    }
+    let hot = compute_paged_prefix_block_hashes(
+        tokens,
+        row as u32,
+        BLOCK_ROWS as u32,
+        &keys[..blocks],
+        salt,
+    )
+    .unwrap_or_default();
+    let cached = hot
+        .iter()
+        .take_while(|&&hash| adapter.prefix_cached(hash))
+        .count();
+    let missing = blocks.saturating_sub(cached);
+    if missing > 0 {
+        adapter.grow_for(u32::try_from(missing).unwrap_or(u32::MAX));
+    }
+}
+
 /// `seq`'s turn ended: its turn state publishes under write-path keys, its
 /// blocks below registered under them, and the owner keeps the keys of its
 /// cell's whole blocks for its next turn.
-fn publish_turn(p: &mut Paged, seq: SeqId, plan: &mut TurnPlan, state_budget: u64) {
+pub(super) fn publish_turn(p: &mut Paged, seq: SeqId, plan: &mut TurnPlan, state_budget: u64) {
     let Some(kv_end) = p.owners.get(seq).map(OwnerCell::len) else {
         return;
     };
@@ -1194,7 +1507,7 @@ pub(crate) fn resume_from_disk(
                 );
                 return Some((id, row));
             }
-            Read::Busy => return None,
+            Read::Busy | Read::Io => return None,
             Read::Failed => {
                 states.store_mut().remove(id);
             }
@@ -1229,17 +1542,27 @@ fn forget_above(p: &mut Paged, seq: SeqId, len: usize) {
 /// A publishing turn of `seq` whose cell stands at a block row keeps the
 /// cell's state there as its turn state candidate.
 pub(super) fn hold_turn_state(p: &mut Paged, seq: SeqId, mtp_loaded: bool) {
-    let Some(plan) = p.turns.get_mut(&seq).filter(|t| t.publish) else {
-        return;
+    let wants = {
+        let Some(plan) = p.turns.get(&seq).filter(|t| t.publish) else {
+            return;
+        };
+        let Some(cell) = p.owners.get(seq) else {
+            return;
+        };
+        !cell.is_empty() && cell.len().is_multiple_of(BLOCK_ROWS) && plan.turn.wants(cell.len())
     };
+    if !wants {
+        return;
+    }
     let Some(cell) = p.owners.get_mut(seq) else {
         return;
     };
-    if cell.is_empty() || !cell.len().is_multiple_of(BLOCK_ROWS) || !plan.turn.wants(cell.len()) {
-        return;
-    }
     match cell.state() {
-        Ok(Some(s)) if !mtp_loaded || s.draft.is_some() => plan.turn.hold(s),
+        Ok(Some(s)) if !mtp_loaded || s.draft.is_some() => {
+            if let Some(plan) = p.turns.get_mut(&seq) {
+                plan.turn.hold(s);
+            }
+        }
         Ok(Some(_) | None) => {}
         Err(e) => tracing::warn!("hy_v4_flash turn state of owner {seq}: {}", e.reason),
     }
@@ -1257,6 +1580,7 @@ fn lose(p: &mut Paged, seq: SeqId, active: bool) {
         disk.close(seq);
     }
     p.spec.open.remove(&seq);
+    p.spec.dfly2_lanes.remove(&seq);
     if active {
         p.saved.clear();
     }
@@ -1305,6 +1629,7 @@ impl Inner {
     /// `hold_turn` captures a block-row turn state candidate after the wave;
     /// speculative verify waves pass `false` and capture in [`Self::cut_owner`]
     /// once acceptance is decided.
+    #[allow(clippy::too_many_arguments)]
     fn wave_rows(
         &mut self,
         rows: &[Rows<'_>],
@@ -1312,14 +1637,25 @@ impl Inner {
         run_mtp: bool,
         hold_turn: bool,
         cancel: Option<&dyn Fn(usize) -> bool>,
+        capture_topk: Option<TopkCapture<'_>>,
+        async_head: bool,
     ) -> Result<Vec<Output>> {
-        let out = self.wave_once(rows, kind, run_mtp, hold_turn, cancel);
+        let out = self.wave_once(
+            rows,
+            kind,
+            run_mtp,
+            hold_turn,
+            cancel,
+            capture_topk,
+            async_head,
+        );
         if kind.is_decode() {
             self.publish(None);
         }
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wave_once(
         &mut self,
         rows: &[Rows<'_>],
@@ -1327,6 +1663,8 @@ impl Inner {
         run_mtp: bool,
         hold_turn: bool,
         cancel: Option<&dyn Fn(usize) -> bool>,
+        capture_topk: Option<TopkCapture<'_>>,
+        async_head: bool,
     ) -> Result<Vec<Output>> {
         let mut seen = HashSet::new();
         if rows.is_empty() || rows.iter().any(|r| !seen.insert(r.seq) || r.ids.is_empty()) {
@@ -1334,11 +1672,13 @@ impl Inner {
         }
         let Inner {
             store,
-            mtp,
+            drafter,
             paged,
             waves,
             ..
         } = self;
+        let mtp = drafter.as_mtp();
+        let run_mtp = run_mtp && mtp.is_some();
         let p = paged.as_mut().ok_or_else(no_pool)?;
         let was = p.owners.active();
         let clock = kind.is_decode().then(|| WaveClock::start(store));
@@ -1347,7 +1687,7 @@ impl Inner {
             fresh.push(if p.owners.contains(r.seq) {
                 None
             } else {
-                Some(new_cell(store, run_mtp.then_some(mtp.as_ref()).flatten())?)
+                Some(new_cell(store, run_mtp.then_some(mtp).flatten())?)
             });
         }
         let mut cells = Vec::with_capacity(rows.len());
@@ -1365,13 +1705,18 @@ impl Inner {
         let starts: Vec<usize> = cells.iter().map(OwnerCell::len).collect();
         let run = Run {
             model: &store.model,
-            mtp: if run_mtp { mtp.as_ref() } else { None },
+            mtp: if run_mtp { mtp } else { None },
             kind,
             row_cap: p.row_cap,
             cancel,
+            capture_topk,
+            async_head,
         };
         let mut recorded = 0;
         let out = run.step(&mut p.adapter, rows, &mut cells, &starts, &mut recorded);
+        if out.is_err() && async_head {
+            crate::array::synchronize();
+        }
         let mut lost = Vec::new();
         for (i, (r, mut cell)) in rows.iter().zip(cells).enumerate() {
             if out.is_err() {
@@ -1390,7 +1735,7 @@ impl Inner {
             lose(p, seq, was == Some(seq));
         }
         if out.is_ok() && kind == RowKind::Decode && hold_turn {
-            let mtp_loaded = mtp.is_some();
+            let mtp_loaded = drafter.is_mtp();
             for r in rows {
                 hold_turn_state(p, r.seq, mtp_loaded);
             }
@@ -1475,36 +1820,66 @@ impl Inner {
     /// Makes `seq` the active owner (a new one gets an empty cell).
     fn activate_row(&mut self, seq: SeqId) -> Result<()> {
         let Inner {
-            store, mtp, paged, ..
+            store,
+            drafter,
+            paged,
+            ..
         } = self;
         let p = paged.as_mut().ok_or_else(no_pool)?;
         if p.owners.active() != Some(seq) || !p.owners.contains(seq) {
-            p.owners.activate(seq, || new_cell(store, mtp.as_ref()))?;
+            p.owners
+                .activate(seq, || new_cell(store, drafter.as_mtp()))?;
             p.saved = p.live_tokens(seq).to_vec();
         }
         Ok(())
     }
 
     /// `seq`'s cell replaced by an empty one.
-    fn fresh_row(&mut self, seq: SeqId) -> Result<()> {
+    pub(super) fn fresh_row(&mut self, seq: SeqId) -> Result<()> {
         let Inner {
-            store, mtp, paged, ..
+            store,
+            drafter,
+            paged,
+            ..
         } = self;
         let p = paged.as_mut().ok_or_else(no_pool)?;
+        p.spec.dfly2_lanes.remove(&seq);
         p.owners.release(seq);
-        p.owners.activate(seq, || new_cell(store, mtp.as_ref()))?;
+        p.owners
+            .activate(seq, || new_cell(store, drafter.as_mtp()))?;
         Ok(())
+    }
+
+    /// Exclusive paged DFly2 prefill on `seq`: arms `dfly2_lanes[seq]` and
+    /// captures `Dfly2Seed` on the final chunk.
+    pub(super) fn prefill_rows_dfly2(&mut self, seq: SeqId, tokens: &[u32]) -> Result<MxArray> {
+        self.paged_mut()?
+            .spec
+            .dfly2_lanes
+            .insert(seq, Dfly2LaneState::default());
+        self.prefill_rows(seq, tokens, true, true)?
+            .ok_or_else(|| bad("DFly2 prefill returned no logits"))
     }
 
     /// Prefill of `tokens` at the end of `seq`'s cell, in chunks ending at
     /// its turn's grid ends; the last chunk's last-row logits `[vocab]`
-    /// with `logits`. A cancel fails with `PREFILL_CANCELLED`.
+    /// with `logits`. When `capture_dfly2` is true, the **final** chunk ONLY
+    /// captures `hidden` + target `topk` (`last_row_only: true`) and seeds
+    /// `p.spec.dfly2_lanes[seq]`. A cancel fails with `PREFILL_CANCELLED`.
     fn prefill_rows(
         &mut self,
         seq: SeqId,
         tokens: &[u32],
         logits: bool,
+        capture_dfly2: bool,
     ) -> Result<Option<MxArray>> {
+        let dfly2_target_layers: Option<Vec<usize>> = if capture_dfly2 {
+            self.drafter
+                .as_dfly2()
+                .map(|d| d.config().target_kv_layers.clone())
+        } else {
+            None
+        };
         let (base, ends, lookahead_prompt) = {
             let p = self.paged()?;
             let base = p.owners.get(seq).map_or(0, OwnerCell::len);
@@ -1562,6 +1937,15 @@ impl Inner {
                     return Err(Error::from_reason(PREFILL_CANCELLED));
                 }
                 let last = end == base + tokens.len();
+                let seed_here = last && dfly2_target_layers.is_some();
+                let capture = if seed_here {
+                    dfly2_target_layers.as_deref().map(|layers| TopkCapture {
+                        layers,
+                        last_row_only: true,
+                    })
+                } else {
+                    None
+                };
                 let rows = [Rows {
                     seq,
                     ids: &tokens[from - base..end - base],
@@ -1570,6 +1954,8 @@ impl Inner {
                     } else {
                         Logits::None
                     },
+                    hidden: seed_here,
+                    topk: seed_here,
                 }];
                 let outs = match self.wave_rows(
                     &rows,
@@ -1577,6 +1963,8 @@ impl Inner {
                     true,
                     false,
                     Some(layer_cancel),
+                    capture,
+                    false,
                 ) {
                     Ok(o) => o,
                     Err(_) if cancelled(&self.cancel) => {
@@ -1585,7 +1973,48 @@ impl Inner {
                     Err(e) => return Err(e),
                 };
                 self.publish_at(seq, end);
-                out = outs.into_iter().next().and_then(|o| o.logits);
+                let first_out = outs.into_iter().next();
+                if seed_here
+                    && let (Some(o), Some(target_layers)) =
+                        (&first_out, dfly2_target_layers.as_deref())
+                {
+                    let hidden = o
+                        .hidden
+                        .as_ref()
+                        .ok_or_else(|| bad("DFly2 prefill returned no hidden state"))?;
+                    let h_prev = last_row_copy(hidden)?;
+                    let topk_raw = extract_ordered_topk(&o.topk, target_layers, 1)?;
+                    let mut topk_slots = Vec::with_capacity(topk_raw.len());
+                    for t in &topk_raw {
+                        topk_slots.push(t.deep_copy()?);
+                    }
+                    let mut to_eval: Vec<&MxArray> = Vec::with_capacity(1 + topk_slots.len());
+                    to_eval.push(&h_prev);
+                    to_eval.extend(topk_slots.iter());
+                    MxArray::eval_arrays_with_context(&to_eval, "hy_v4_flash dfly2 prefill seed")?;
+                    let p = self.paged_mut()?;
+                    let cell = p
+                        .owners
+                        .get(seq)
+                        .ok_or_else(|| bad(format!("owner {seq} missing cell after prefill")))?;
+                    let table_identity = p
+                        .adapter
+                        .block_table_for(seq)
+                        .ok_or_else(|| {
+                            bad(format!("owner {seq} missing block table after prefill"))
+                        })?
+                        .metadata_identity();
+                    let lane = p.spec.dfly2_lanes.entry(seq).or_default();
+                    lane.pending_verify = None;
+                    lane.seed = Some(Dfly2Seed {
+                        pos: cell.len(),
+                        block_table_gen: cell.block_table_gen(),
+                        table_identity,
+                        h_prev,
+                        topk_slots,
+                    });
+                }
+                out = first_out.and_then(|o| o.logits);
                 from = end;
             }
             out.map(|l| l.reshape(&[-1])).transpose()
@@ -1599,7 +2028,7 @@ impl Inner {
     /// At a prompt state row of a publishing turn: registers `seq`'s blocks
     /// below `row` and publishes its cell there. A refusal costs reuse only.
     fn publish_at(&mut self, seq: SeqId, row: usize) {
-        let mtp_loaded = self.mtp.is_some();
+        let mtp_loaded = self.drafter.is_mtp();
         let state_budget = self.state_budget();
         let Some(p) = self.paged.as_mut() else {
             return;
@@ -1660,9 +2089,11 @@ impl Inner {
                 seq,
                 ids: id,
                 logits: Logits::Last,
+                hidden: false,
+                topk: false,
             })
             .collect();
-        let outs = self.wave_rows(&wave, RowKind::Decode, false, true, None)?;
+        let outs = self.wave_rows(&wave, RowKind::Decode, false, true, None, None, false)?;
         let mut logits = Vec::with_capacity(outs.len());
         for o in outs {
             let l = o
@@ -1677,16 +2108,39 @@ impl Inner {
         }
     }
 
+    pub(super) fn restore_budget(&self) -> RestoreBudget {
+        let cfg = self.store.model.cfg();
+        let mtp_on = self.drafter.is_mtp();
+        RestoreBudget {
+            total: self.state_budget(),
+            owner_base: lane_bytes(cfg, mtp_on, self.store.ctx),
+            mtp_row: kv_per_token(cfg, mtp_on).saturating_sub(kv_per_token(cfg, false)),
+        }
+    }
+
     /// Admission of `tokens` on the active owner: the live cell continues,
     /// or a stored state resumes (RAM with a cached chain, else read back
     /// from disk, its blocks restored by the adapter's cold walk), or the
     /// prompt is cold. The turn's keys say how it writes its blocks.
-    fn prime(&mut self, tokens: &[u32], reuse: bool, salt: u64) -> Result<Prefix> {
+    pub(super) fn prime(&mut self, tokens: &[u32], reuse: bool, salt: u64) -> Result<Prefix> {
+        self.prime_with_disk(tokens, reuse, salt, true)
+    }
+
+    /// Like [`Self::prime`], skipping any synchronous SSD walk when `allow_disk`
+    /// is `false` (used by async restore fallback paths).
+    pub(super) fn prime_with_disk(
+        &mut self,
+        tokens: &[u32],
+        reuse: bool,
+        salt: u64,
+        allow_disk: bool,
+    ) -> Result<Prefix> {
         let seq = self.paged()?.owners.active().unwrap_or(0);
         self.activate_paged_seq(seq)?;
         let (warm, cell_len) = {
             let p = self.paged_mut()?;
             p.turns.remove(&seq);
+            p.spec.dfly2_lanes.remove(&seq);
             let live = p.live_tokens(seq);
             let cell_len = p.owners.get(seq).map_or(0, OwnerCell::len);
             let warm = reuse
@@ -1705,22 +2159,15 @@ impl Inner {
         let ends = self.grid.ends(0, tokens);
         let pass = pass_keys(tokens, &ends, self.grid.chunk());
         let nonce = rand::random::<u64>();
-        let restore_budget = {
-            let cfg = self.store.model.cfg();
-            let mtp_on = self.mtp.is_some();
-            RestoreBudget {
-                total: self.state_budget(),
-                owner_base: lane_bytes(cfg, mtp_on, self.store.ctx),
-                mtp_row: kv_per_token(cfg, mtp_on).saturating_sub(kv_per_token(cfg, false)),
-            }
-        };
+        let restore_budget = self.restore_budget();
         let Inner {
             store,
-            mtp,
+            drafter,
             paged,
             grid,
             ..
         } = self;
+        let mtp = drafter.as_mtp();
         let p = paged.as_mut().ok_or_else(no_pool)?;
         let prompt = Key {
             tokens,
@@ -1734,7 +2181,11 @@ impl Inner {
         } else {
             None
         };
-        let skip_disk = p.disk.as_mut().is_some_and(Disk::take_skip);
+        let skip_disk = if allow_disk {
+            p.disk.as_mut().is_some_and(Disk::take_skip)
+        } else {
+            true
+        };
         let mut from_disk = None;
         let hit = if reuse && !warm && !skip_disk && p.disk.is_some() {
             match resume_from_disk(p, seq, prompt, hit, restore_budget) {
@@ -1754,6 +2205,15 @@ impl Inner {
         };
         let keys = prompt_keys(tokens, from, &line, &pass, ends.contains(&from), nonce);
         let (skip_lookup, max_hit) = lookup_bounds(hit.map(|h| h.1), tokens.len());
+        if let Some((_, depth)) = hit
+            && allow_disk
+        {
+            if from_disk.is_some() {
+                grow_for_restore(&mut p.adapter, tokens, &keys, salt, depth);
+            }
+            p.adapter
+                .arm_state_restore(u32::try_from(depth).unwrap_or(u32::MAX));
+        }
         let plan = p
             .adapter
             .prepare_turn_per_block_with_max_cache_hit_tokens(
@@ -1777,17 +2237,20 @@ impl Inner {
                 .allocate_suffix_blocks(tokens.len() as u32)
                 .map_err(bad)?;
             p.owners.release(seq);
-            p.owners.activate(seq, || new_cell(store, mtp.as_ref()))?;
+            p.owners.activate(seq, || new_cell(store, mtp))?;
             0
         } else if let Some((id, depth)) = hit {
             let state = p
                 .states
                 .get(id)
                 .ok_or_else(|| bad("a stored state vanished at restore"))?;
-            let draft = mtp.as_ref().map(|m| m.new_draft(store.ctx));
+            let draft = mtp.map(|m| m.new_draft(store.ctx));
             let cell = OwnerCell::from_state(store.model.cfg(), state, &tokens[..depth], draft)?;
             p.owners.release(seq);
             p.owners.activate(seq, || Ok(cell))?;
+            p.adapter
+                .confirm_aux_prefix_primed(u32::try_from(depth).unwrap_or(u32::MAX))
+                .map_err(bad)?;
             p.states.touch(id);
             p.restored += 1;
             if from_disk == Some(id)
@@ -1838,8 +2301,10 @@ impl Inner {
             return;
         };
         let Some(mut plan) = p.turns.remove(&seq) else {
+            p.spec.dfly2_lanes.remove(&seq);
             return;
         };
+        p.spec.dfly2_lanes.remove(&seq);
         if reuse && plan.publish {
             publish_turn(p, seq, &mut plan, state_budget);
         }
@@ -1866,6 +2331,8 @@ impl Inner {
             let _ = p.adapter.release_request_for(seq);
             p.turns.remove(&seq);
             p.lines.remove(&seq);
+            p.spec.open.remove(&seq);
+            p.spec.dfly2_lanes.remove(&seq);
             p.saved.clear();
         }
         if let Err(e) = self.fresh_row(seq) {
@@ -1884,6 +2351,7 @@ impl Inner {
             if let Some(seq) = p.owners.active() {
                 p.turns.remove(&seq);
                 p.lines.remove(&seq);
+                p.spec.open.remove(&seq);
                 self.fresh_row(seq)?;
             }
             return Ok(());
@@ -1900,6 +2368,9 @@ impl Inner {
         p.turns.clear();
         p.lines.clear();
         p.saved.clear();
+        p.spec.open.clear();
+        p.spec.dfly2_lanes.clear();
+        p.spec.budget.close();
         p.adapter
             .release_request_and_purge_prefix_cache()
             .map_err(bad)?;
@@ -1949,8 +2420,12 @@ impl Inner {
     /// floor and draft keys, the RAM states, and the MTP rows of the
     /// admitted context.
     fn state_budget(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(budget) = self.paged.as_ref().and_then(|p| p.test_state_budget) {
+            return budget;
+        }
         let cfg = self.store.model.cfg();
-        let mtp = self.mtp.is_some();
+        let mtp = self.drafter.is_mtp();
         let lanes = self.paged.as_ref().map_or(1, |p| p.lanes);
         let mtp_row = kv_per_token(cfg, mtp).saturating_sub(kv_per_token(cfg, false));
         (lanes as u64) * lane_bytes(cfg, mtp, self.store.ctx)
@@ -1961,7 +2436,7 @@ impl Inner {
     /// MTP rows `tokens` adds to a sequence.
     fn draft_bytes(&self, tokens: u64) -> u64 {
         let cfg = self.store.model.cfg();
-        let mtp = self.mtp.is_some();
+        let mtp = self.drafter.is_mtp();
         kv_per_token(cfg, mtp).saturating_sub(kv_per_token(cfg, false)) * tokens
     }
 }
@@ -2015,9 +2490,12 @@ impl Inner {
         persist_state: bool,
     ) -> Result<(MxArray, MxArray)> {
         let Inner {
-            store, mtp, paged, ..
+            store,
+            drafter,
+            paged,
+            ..
         } = self;
-        let m = mtp.as_ref().ok_or_else(no_mtp)?;
+        let m = drafter.as_mtp().ok_or_else(no_mtp)?;
         let p = paged.as_mut().ok_or_else(no_pool)?;
         let d = p
             .owners
@@ -2123,7 +2601,7 @@ impl Inner {
         if requests.is_empty() {
             return Vec::new();
         }
-        if self.mtp.is_none() {
+        if !self.drafter.is_mtp() {
             return requests.iter().map(|_| Err(no_mtp())).collect();
         }
         let grants: Vec<usize> = match self.paged_mut() {
@@ -2268,7 +2746,7 @@ impl Inner {
         let run_res: Result<()> = (|| {
             let tp_mtp = stats::prof_start();
             let _scope = stats::DeferScope::enter();
-            let m = self.mtp.as_ref().ok_or_else(no_mtp)?;
+            let m = self.drafter.as_mtp().ok_or_else(no_mtp)?;
             let model = &self.store.model;
             let token_embd = model.weights().token_embd();
 
@@ -2450,6 +2928,412 @@ impl Inner {
         results
     }
 
+    /// Maps each DFly2 `target_kv_layers` trunk index to its paged pool layer id.
+    fn dfly2_target_pool_layers(&self, target_layers: &[usize]) -> Result<Vec<u32>> {
+        let map = paged::pool_layers(self.store.model.cfg());
+        let mut out = Vec::with_capacity(target_layers.len());
+        for &layer_idx in target_layers {
+            let pool_layer = map.get(layer_idx).copied().flatten().ok_or_else(|| {
+                bad(format!(
+                    "DFly2 target layer {layer_idx} is not an indexed trunk layer"
+                ))
+            })?;
+            out.push(pool_layer);
+        }
+        Ok(out)
+    }
+
+    /// Single-lane DFly2-B6 draft proposal on paged KV caches (used by
+    /// exclusive paged turns and scheduled single-lane propose).
+    pub(super) fn propose_dfly2_one(
+        &mut self,
+        seq: SeqId,
+        anchor: u32,
+        max_drafts: usize,
+        params: &ChatParams,
+        rng: &mut dyn Rng,
+    ) -> Result<DsparkProposal> {
+        self.propose_dfly2_one_inner(seq, anchor, max_drafts, params, rng, true)
+    }
+
+    fn propose_dfly2_one_inner(
+        &mut self,
+        seq: SeqId,
+        anchor: u32,
+        max_drafts: usize,
+        params: &ChatParams,
+        rng: &mut dyn Rng,
+        arm_engram: bool,
+    ) -> Result<DsparkProposal> {
+        if max_drafts == 0 {
+            return Ok(empty_proposal());
+        }
+        #[cfg(test)]
+        if let Some(err) = take_test_dfly2_solo_fault(seq) {
+            return Err(err);
+        }
+        let target_layers = self
+            .drafter
+            .as_dfly2()
+            .ok_or_else(|| bad("DFly2 proposal requested without DFly2 drafter"))?
+            .config()
+            .target_kv_layers
+            .clone();
+        let pool_layers = self.dfly2_target_pool_layers(&target_layers)?;
+        let Inner {
+            store,
+            drafter,
+            paged,
+            ..
+        } = self;
+        let dfly2 = drafter
+            .as_dfly2()
+            .ok_or_else(|| bad("DFly2 proposal requested without DFly2 drafter"))?;
+        let (prop, _anchor_warm) = {
+            let p = paged.as_ref().ok_or_else(no_pool)?;
+            let (pos, seed) = validate_dfly2_lane(p, seq, target_layers.len())?;
+
+            // Stage 1 early Engram prefetch: warm anchor token rows while DFly2 runs on GPU.
+            let anchor_warm = if arm_engram {
+                let hist = p.live_tokens(seq);
+                store.model.warm_engram_anchors(&[(hist, anchor)]).ok()
+            } else {
+                None
+            };
+
+            let mut planes: Vec<(MxArray, MxArray)> = Vec::with_capacity(pool_layers.len());
+            if pos >= 1 {
+                for &pool_layer in &pool_layers {
+                    planes.push(paged::planes(&p.adapter, pool_layer)?);
+                }
+            }
+            let kv_views: Vec<TargetLayerKv<'_>> = match seed {
+                Some(s) => planes
+                    .iter()
+                    .zip(&s.topk_slots)
+                    .map(|((k0, k1), topk)| TargetLayerKv::Present {
+                        keys: KeyRows::Split(k0, k1),
+                        topk,
+                    })
+                    .collect(),
+                None => vec![TargetLayerKv::Empty; target_layers.len()],
+            };
+            let target_cfg = params.sampling_config.unwrap_or_default();
+            let greedy =
+                crate::sampling::is_greedy_temperature(target_cfg.temperature.unwrap_or(1.0));
+            let sampling = if greedy {
+                Dfly2LaneSampling::Greedy
+            } else {
+                Dfly2LaneSampling::Stochastic {
+                    config: target_cfg,
+                    rng,
+                    sparse_top_k: spec::dfly2_sparse_top_k(params, greedy),
+                }
+            };
+            let mut lane = Dfly2LaneInput {
+                anchor,
+                position: pos,
+                h_prev: seed.map(|s| &s.h_prev),
+                target_kv: &kv_views,
+                max_drafts: max_drafts.min(dfly2.max_drafts()),
+                sampling,
+            };
+            let weights = store.model.weights();
+            (
+                dfly2.propose_one(weights.token_embd(), weights.output(), &mut lane),
+                anchor_warm,
+            )
+        };
+        let prop = prop?;
+        // Stage 2 early Engram prefetch: kick off [anchor, drafts..] SSD reads before verify.
+        if arm_engram {
+            let p = paged.as_ref().ok_or_else(no_pool)?;
+            let mut verify_ids = Vec::with_capacity(1 + prop.draft_ids.len());
+            verify_ids.push(anchor);
+            let mut ids_ok = true;
+            for &d in &prop.draft_ids {
+                match u32::try_from(d) {
+                    Ok(id) => verify_ids.push(id),
+                    Err(_) => {
+                        ids_ok = false;
+                        break;
+                    }
+                }
+            }
+            if ids_ok {
+                let hist = p.live_tokens(seq);
+                if let Ok(Some(prefetched)) =
+                    store.model.prefetch_engram_tokens(&[(hist, &verify_ids)])
+                {
+                    store.model.arm_decode_engram(prefetched);
+                }
+            }
+        }
+        Ok(from_dfly2_proposal(prop))
+    }
+
+    /// Batched multi-lane DFly2-B6 draft proposal across all valid `cap > 0`
+    /// lanes in ONE GPU pass. Any lane failing `(pos, block_table_gen,
+    /// table_identity)` validation is isolated with a per-lane `Err` before
+    /// batching; if the batched Metal pass fails, batch outputs are discarded
+    /// (never re-eval'd) and each lane retries solo via [`Self::propose_dfly2_one_inner`].
+    fn propose_dfly2_batch(
+        &mut self,
+        requests: &mut [ScheduledProposalRequest<'_>],
+    ) -> Vec<Result<DsparkProposal>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let target_layers = match self.drafter.as_dfly2() {
+            Some(d) => d.config().target_kv_layers.clone(),
+            None => {
+                return requests
+                    .iter()
+                    .map(|_| Err(bad("DFly2 proposal requested without DFly2 drafter")))
+                    .collect();
+            }
+        };
+        let pool_layers = match self.dfly2_target_pool_layers(&target_layers) {
+            Ok(v) => v,
+            Err(e) => {
+                return requests
+                    .iter()
+                    .map(|_| Err(Error::from_reason(e.reason.clone())))
+                    .collect();
+            }
+        };
+        let grants: Vec<usize> = match self.paged_mut() {
+            Ok(p) => {
+                let row_cap = p.row_cap;
+                requests
+                    .iter()
+                    .map(|req| p.spec.budget.grant(req.seq_id, req.max_drafts, row_cap))
+                    .collect()
+            }
+            Err(e) => {
+                return requests
+                    .iter()
+                    .map(|_| Err(Error::from_reason(e.reason.clone())))
+                    .collect();
+            }
+        };
+
+        let mut results: Vec<Result<DsparkProposal>> =
+            (0..requests.len()).map(|_| Ok(empty_proposal())).collect();
+        let mut retry_list: Vec<(usize, SeqId, usize)> = Vec::new();
+        let batch_err_out: Option<Error>;
+
+        {
+            let Inner {
+                store,
+                drafter,
+                paged,
+                ..
+            } = self;
+            let Some(dfly2) = drafter.as_dfly2() else {
+                return requests
+                    .iter()
+                    .map(|_| Err(bad("DFly2 proposal requested without DFly2 drafter")))
+                    .collect();
+            };
+            let p = match paged.as_ref() {
+                Some(p) => p,
+                None => {
+                    return requests.iter().map(|_| Err(no_pool())).collect();
+                }
+            };
+
+            struct ActiveDfly2<'a> {
+                req_idx: usize,
+                seq: SeqId,
+                grant: usize,
+                pos: usize,
+                seed: Option<&'a Dfly2Seed>,
+            }
+
+            let mut active: Vec<ActiveDfly2<'_>> = Vec::with_capacity(requests.len());
+            let mut seen = HashSet::with_capacity(requests.len());
+            for (i, (&grant, req)) in grants.iter().zip(requests.iter()).enumerate() {
+                if grant == 0 {
+                    continue;
+                }
+                if !seen.insert(req.seq_id) {
+                    results[i] = Err(bad(format!(
+                        "duplicate owner {} in DFly2 proposal batch",
+                        req.seq_id
+                    )));
+                    continue;
+                }
+                match validate_dfly2_lane(p, req.seq_id, target_layers.len()) {
+                    Ok((pos, seed)) => active.push(ActiveDfly2 {
+                        req_idx: i,
+                        seq: req.seq_id,
+                        grant,
+                        pos,
+                        seed,
+                    }),
+                    Err(e) => {
+                        results[i] = Err(e);
+                    }
+                }
+            }
+
+            if active.is_empty() {
+                arm_dfly2_engram_prefetch(store, p, requests, &results);
+                return results;
+            }
+
+            // Stage 1 early Engram prefetch: warm anchor tokens across surviving
+            // lanes while DFly2 runs on the GPU; keep handles alive through Stage 2.
+            let owner_anchors: Vec<(&[u32], u32)> = requests
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| results[*i].is_ok())
+                .map(|(_, req)| (p.live_tokens(req.seq_id), req.anchor))
+                .collect();
+            let _anchor_warm = store.model.warm_engram_anchors(&owner_anchors).ok();
+
+            let any_pos = active.iter().any(|l| l.pos >= 1);
+            let mut planes: Vec<(MxArray, MxArray)> = Vec::with_capacity(pool_layers.len());
+            if any_pos {
+                for &pool_layer in &pool_layers {
+                    match paged::planes(&p.adapter, pool_layer) {
+                        Ok(pair) => planes.push(pair),
+                        Err(e) => {
+                            for lane in &active {
+                                results[lane.req_idx] = Err(Error::from_reason(e.reason.clone()));
+                            }
+                            return results;
+                        }
+                    }
+                }
+            }
+
+            let mut kv_storage: Vec<Vec<TargetLayerKv<'_>>> = Vec::with_capacity(active.len());
+            for lane in &active {
+                let views = match lane.seed {
+                    Some(s) => planes
+                        .iter()
+                        .zip(&s.topk_slots)
+                        .map(|((k0, k1), topk)| TargetLayerKv::Present {
+                            keys: KeyRows::Split(k0, k1),
+                            topk,
+                        })
+                        .collect(),
+                    None => vec![TargetLayerKv::Empty; target_layers.len()],
+                };
+                kv_storage.push(views);
+            }
+
+            let max_drafts_cap = dfly2.max_drafts();
+            let mut lane_inputs: Vec<Dfly2LaneInput<'_>> = Vec::with_capacity(active.len());
+            let mut req_iter = requests.iter_mut().enumerate();
+            for (lane, kv_views) in active.iter().zip(&kv_storage) {
+                let req = loop {
+                    match req_iter.next() {
+                        Some((idx, r)) if idx == lane.req_idx => break r,
+                        Some(_) => continue,
+                        None => {
+                            for m in &active {
+                                results[m.req_idx] = Err(bad("DFly2 proposal index mismatch"));
+                            }
+                            return results;
+                        }
+                    }
+                };
+                let target_cfg = req.params.sampling_config.unwrap_or_default();
+                let greedy =
+                    crate::sampling::is_greedy_temperature(target_cfg.temperature.unwrap_or(1.0));
+                let sampling = if greedy {
+                    Dfly2LaneSampling::Greedy
+                } else {
+                    Dfly2LaneSampling::Stochastic {
+                        config: target_cfg,
+                        rng: &mut *req.rng,
+                        sparse_top_k: spec::dfly2_sparse_top_k(req.params, greedy),
+                    }
+                };
+                lane_inputs.push(Dfly2LaneInput {
+                    anchor: req.anchor,
+                    position: lane.pos,
+                    h_prev: lane.seed.map(|s| &s.h_prev),
+                    target_kv: kv_views.as_slice(),
+                    max_drafts: lane.grant.min(max_drafts_cap),
+                    sampling,
+                });
+            }
+
+            let weights = store.model.weights();
+            #[cfg(test)]
+            let injected_err = if active.len() > 1 {
+                take_test_dfly2_batch_fault()
+            } else {
+                None
+            };
+            #[cfg(not(test))]
+            let injected_err: Option<Error> = None;
+
+            let batch_res = match injected_err {
+                Some(e) => Err(e),
+                None => {
+                    dfly2.propose_batch(weights.token_embd(), weights.output(), &mut lane_inputs)
+                }
+            };
+            // Release mutable borrows of `requests` before Stage 2 Engram prefetch.
+            drop(lane_inputs);
+            match batch_res {
+                Ok(props) => {
+                    for (lane, prop) in active.iter().zip(props) {
+                        results[lane.req_idx] = Ok(from_dfly2_proposal(prop));
+                    }
+                    // Stage 2 early Engram prefetch across all succeeding lanes.
+                    arm_dfly2_engram_prefetch(store, p, requests, &results);
+                    return results;
+                }
+                Err(e) => {
+                    batch_err_out = Some(e);
+                    for lane in &active {
+                        retry_list.push((lane.req_idx, lane.seq, lane.grant));
+                    }
+                }
+            }
+        }
+
+        // Batch failed: discard batch outputs (never re-eval) and retry solo so
+        // healthy peers survive cleanly.
+        if retry_list.len() == 1 {
+            if let Some(e) = batch_err_out {
+                results[retry_list[0].0] = Err(e);
+            }
+            if let Some(p) = self.paged.as_ref() {
+                arm_dfly2_engram_prefetch(&self.store, p, requests, &results);
+            }
+            return results;
+        }
+        if let Some(ref e) = batch_err_out {
+            tracing::warn!(
+                "hy_v4_flash DFly2 batch proposal failed across {} lanes ({}); retrying solo",
+                retry_list.len(),
+                e.reason
+            );
+        }
+        for (req_idx, seq, grant) in retry_list {
+            let req = &mut requests[req_idx];
+            results[req_idx] = self.propose_dfly2_one_inner(
+                seq,
+                req.anchor,
+                grant,
+                req.params,
+                &mut *req.rng,
+                false,
+            );
+        }
+        if let Some(p) = self.paged.as_ref() {
+            arm_dfly2_engram_prefetch(&self.store, p, requests, &results);
+        }
+        results
+    }
+
     /// One decode wave of `rows` (distinct owners) on settled drafts: every
     /// owner's trunk rows and the MTP rows they close. `hold_turn` is true for
     /// committed steps (`spec::Paged::forward_with_hidden`) and false for
@@ -2473,15 +3357,21 @@ impl Inner {
         }
         let wave: Vec<Rows<'_>> = rows
             .iter()
-            .map(|&(seq, ids)| Rows { seq, ids, logits })
+            .map(|&(seq, ids)| Rows {
+                seq,
+                ids,
+                logits,
+                hidden: false,
+                topk: false,
+            })
             .collect();
-        self.wave_rows(&wave, RowKind::Decode, true, hold_turn, None)
+        self.wave_rows(&wave, RowKind::Decode, true, hold_turn, None, None, false)
     }
 
     /// `seq`'s pool rows and cell cut to `len`; an owner that cannot go
     /// there is dropped.
     pub(super) fn cut_owner(&mut self, seq: SeqId, len: usize) -> Result<()> {
-        let mtp_loaded = self.mtp.is_some();
+        let mtp_loaded = self.drafter.is_mtp();
         let cut = self.paged_mut()?.cut_owner(seq, len, mtp_loaded)?;
         if cut > 0 {
             self.waves.cut(seq, cut);
@@ -2505,15 +3395,39 @@ impl Inner {
 
     /// The scheduled verify: every row in one wave, logits
     /// `[rows, 1, vocab]` in row order; each owner's rows stay open until
-    /// its commit.
-    fn verify_scheduled(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+    /// its commit. Synchronous on return (used by exclusive `Dfly2Paged::verify`).
+    pub(super) fn verify_scheduled(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+        self.verify_scheduled_inner(rows, false)
+    }
+
+    /// Scheduled verify with optional deferred head/pool sync (`async_head = true`
+    /// for DFly2 scheduled verify waves, collapsing verify + accept into one GPU sync).
+    pub(super) fn verify_scheduled_inner(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        async_head: bool,
+    ) -> Result<MxArray> {
+        let lanes = self.paged()?.lanes;
+        if rows.is_empty() {
+            return Err(bad("a verify of no rows"));
+        }
+        if rows.len() > lanes {
+            return Err(bad(format!(
+                "{} owners in a verify wave for {lanes} lanes",
+                rows.len()
+            )));
+        }
         let p = self.paged_mut()?;
         p.spec.budget.close();
         if !p.spec.open.is_empty() {
             return Err(bad("a verify while another is open"));
         }
+        let mut seen = HashSet::with_capacity(rows.len());
         let mut spans = Vec::with_capacity(rows.len());
         for r in rows {
+            if !seen.insert(r.seq_id) {
+                return Err(bad(format!("duplicate owner {} in verify wave", r.seq_id)));
+            }
             let start = self.owner_len(r.seq_id);
             if r.tokens.is_empty()
                 || r.tokens.len() > LOOKAHEAD_MAX
@@ -2527,6 +3441,93 @@ impl Inner {
                 )));
             }
             spans.push((r.seq_id, r.tokens.as_slice()));
+        }
+        if let Some(dfly2) = self.drafter.as_dfly2() {
+            let target_layers = dfly2.config().target_kv_layers.clone();
+            self.safe_point()?;
+            let any_spec = rows.iter().any(|r| r.speculative);
+            let wave: Vec<Rows<'_>> = rows
+                .iter()
+                .map(|r| Rows {
+                    seq: r.seq_id,
+                    ids: r.tokens.as_slice(),
+                    logits: if r.speculative || r.tokens.len() > 1 {
+                        Logits::All
+                    } else {
+                        Logits::Last
+                    },
+                    hidden: r.speculative,
+                    topk: r.speculative,
+                })
+                .collect();
+            let capture = any_spec.then_some(TopkCapture {
+                layers: &target_layers,
+                last_row_only: false,
+            });
+            let outs = self.wave_rows(
+                &wave,
+                RowKind::Decode,
+                false,
+                false,
+                None,
+                capture,
+                async_head,
+            )?;
+            {
+                let p = self.paged_mut()?;
+                for r in rows {
+                    p.spec.open.insert(
+                        r.seq_id,
+                        Open {
+                            start: r.first_position as usize,
+                            rows: r.tokens.len(),
+                        },
+                    );
+                }
+            }
+            let res = (|| -> Result<MxArray> {
+                let mut captures: Vec<(SeqId, Dfly2VerifyCapture)> = Vec::new();
+                for (o, r) in outs.iter().zip(rows) {
+                    if !r.speculative {
+                        continue;
+                    }
+                    let hidden = o
+                        .hidden
+                        .as_ref()
+                        .ok_or_else(|| {
+                            bad(format!(
+                                "owner {}: DFly2 verify returned no hidden",
+                                r.seq_id
+                            ))
+                        })?
+                        .clone();
+                    let topk_slots = extract_ordered_topk(&o.topk, &target_layers, r.tokens.len())?;
+                    captures.push((
+                        r.seq_id,
+                        Dfly2VerifyCapture {
+                            start: r.first_position as usize,
+                            rows: r.tokens.len(),
+                            hidden,
+                            topk_slots,
+                        },
+                    ));
+                }
+                let joined = join_logits(outs, rows)?;
+                let p = self.paged_mut()?;
+                for (seq, cap) in captures {
+                    p.spec.dfly2_lanes.entry(seq).or_default().pending_verify = Some(cap);
+                }
+                Ok(joined)
+            })();
+            if res.is_err() {
+                if async_head {
+                    crate::array::synchronize();
+                }
+                for r in rows {
+                    let _ = self.close_verify(r.seq_id, 0);
+                }
+            }
+            return res;
         }
         let outs = self.mtp_wave(&spans, Logits::All, false)?;
         let joined = join_logits(outs, rows);
@@ -2548,14 +3549,23 @@ impl Inner {
         joined
     }
 
-    /// Closes `seq`'s open verify keeping `keep` rows.
-    fn close_verify(&mut self, seq: SeqId, keep: usize) -> Result<()> {
-        let open = self
-            .paged_mut()?
-            .spec
-            .open
-            .remove(&seq)
-            .ok_or_else(|| bad(format!("owner {seq} commits with no open verify")))?;
+    /// Closes `seq`'s open verify keeping `keep` rows, returning an unevaluated
+    /// updated [`Dfly2Seed`] when `keep > 0` and a DFly2 verify capture was open.
+    fn close_verify_inner(&mut self, seq: SeqId, keep: usize) -> Result<Option<Dfly2Seed>> {
+        let (open, pending) = {
+            let p = self.paged_mut()?;
+            let open = p
+                .spec
+                .open
+                .remove(&seq)
+                .ok_or_else(|| bad(format!("owner {seq} commits with no open verify")))?;
+            let pending = p
+                .spec
+                .dfly2_lanes
+                .get_mut(&seq)
+                .and_then(|l| l.pending_verify.take());
+            (open, pending)
+        };
         let len = match commit_len(open, keep) {
             Ok(len) => len,
             Err(e) => {
@@ -2563,14 +3573,77 @@ impl Inner {
                 return Err(e);
             }
         };
-        self.cut_owner(seq, len)
+        self.cut_owner(seq, len)?;
+        if keep == 0 {
+            return Ok(None);
+        }
+        let Some(cap) = pending else {
+            return Ok(None);
+        };
+        if cap.start != open.start || cap.rows != open.rows {
+            return Err(bad(format!(
+                "owner {seq}: DFly2 verify capture ({}, {}) mismatches open ({}, {})",
+                cap.start, cap.rows, open.start, open.rows
+            )));
+        }
+        let row_idx = keep - 1;
+        let h_prev = row_slice(&cap.hidden, row_idx)?;
+        let mut topk_slots = Vec::with_capacity(cap.topk_slots.len());
+        for t in &cap.topk_slots {
+            topk_slots.push(row_slice(t, row_idx)?);
+        }
+        let p = self.paged()?;
+        let cell = p
+            .owners
+            .get(seq)
+            .ok_or_else(|| bad(format!("owner {seq} missing cell after commit")))?;
+        if cell.len() != len {
+            return Err(bad(format!(
+                "owner {seq}: cell len {} != expected commit len {len}",
+                cell.len()
+            )));
+        }
+        let table_identity = p
+            .adapter
+            .block_table_for(seq)
+            .ok_or_else(|| bad(format!("owner {seq} missing block table after commit")))?
+            .metadata_identity();
+        Ok(Some(Dfly2Seed {
+            pos: len,
+            block_table_gen: cell.block_table_gen(),
+            table_identity,
+            h_prev,
+            topk_slots,
+        }))
+    }
+
+    /// Closes `seq`'s open verify keeping `keep` rows.
+    pub(super) fn close_verify(&mut self, seq: SeqId, keep: usize) -> Result<()> {
+        if let Some(seed) = self.close_verify_inner(seq, keep)? {
+            self.paged_mut()?
+                .spec
+                .dfly2_lanes
+                .entry(seq)
+                .or_default()
+                .seed = Some(seed);
+        }
+        Ok(())
     }
 
     fn commit_scheduled(&mut self, rows: &[ScheduledVerifyCommit]) -> Vec<Result<()>> {
-        let out = rows
-            .iter()
-            .map(|c| self.close_verify(c.seq_id, c.keep))
-            .collect();
+        let mut out: Vec<Result<()>> = Vec::with_capacity(rows.len());
+        for c in rows {
+            match self.close_verify_inner(c.seq_id, c.keep) {
+                Ok(Some(seed)) => {
+                    if let Ok(p) = self.paged_mut() {
+                        p.spec.dfly2_lanes.entry(c.seq_id).or_default().seed = Some(seed);
+                    }
+                    out.push(Ok(()));
+                }
+                Ok(None) => out.push(Ok(())),
+                Err(e) => out.push(Err(e)),
+            }
+        }
         let left: Vec<SeqId> = self
             .paged
             .as_ref()
@@ -2580,6 +3653,166 @@ impl Inner {
             let _ = self.close_verify(seq, 0);
         }
         out
+    }
+}
+
+/// Stage-2 early Engram prefetch across all succeeding DFly2 proposal lanes in
+/// `requests` order (`[anchor, draft_ids...]`), arming `Model` for the upcoming
+/// verify wave.
+fn arm_dfly2_engram_prefetch(
+    store: &Store,
+    p: &Paged,
+    requests: &[ScheduledProposalRequest<'_>],
+    results: &[Result<DsparkProposal>],
+) {
+    let mut token_bufs: Vec<(SeqId, Vec<u32>)> = Vec::with_capacity(requests.len());
+    for (req, res) in requests.iter().zip(results) {
+        let Ok(prop) = res else {
+            continue;
+        };
+        let mut ids = Vec::with_capacity(1 + prop.draft_ids.len());
+        ids.push(req.anchor);
+        let mut ok = true;
+        for &d in &prop.draft_ids {
+            match u32::try_from(d) {
+                Ok(id) => ids.push(id),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            token_bufs.push((req.seq_id, ids));
+        }
+    }
+    if token_bufs.is_empty() {
+        return;
+    }
+    let owner_seqs: Vec<(&[u32], &[u32])> = token_bufs
+        .iter()
+        .map(|(seq, ids)| (p.live_tokens(*seq), ids.as_slice()))
+        .collect();
+    if let Ok(Some(prefetched)) = store.model.prefetch_engram_tokens(&owner_seqs) {
+        store.model.arm_decode_engram(prefetched);
+    }
+}
+
+/// Converts a DFly2 proposal into the engine's `DsparkProposal`.
+fn from_dfly2_proposal(prop: super::dfly2::Dfly2LaneProposal) -> DsparkProposal {
+    DsparkProposal {
+        draft_ids: prop.draft_ids,
+        device_draft_ids: None,
+        device_draft_sparse: prop.device_draft_sparse,
+        draft_dists: prop.draft_dists,
+        draft_sparse_dists: prop.draft_sparse_dists,
+        keep_probabilities: None,
+    }
+}
+
+/// Validates a paged lane's `(pos, block_table_gen, table_identity)` against
+/// its [`Dfly2Seed`] before entering a batched or solo DFly2 proposal.
+fn validate_dfly2_lane(
+    p: &Paged,
+    seq: SeqId,
+    n_layers: usize,
+) -> Result<(usize, Option<&Dfly2Seed>)> {
+    if p.spec.open.contains_key(&seq) {
+        return Err(bad(format!("owner {seq} has an open verify")));
+    }
+    let cell = p
+        .owners
+        .get(seq)
+        .ok_or_else(|| bad(format!("owner {seq} has no cell")))?;
+    let table = p
+        .adapter
+        .block_table_for(seq)
+        .ok_or_else(|| bad(format!("owner {seq} has no block table")))?;
+    let pos = cell.len();
+    if pos == 0 {
+        return Ok((0, None));
+    }
+    let seed = p
+        .spec
+        .dfly2_lanes
+        .get(&seq)
+        .and_then(|l| l.seed.as_ref())
+        .ok_or_else(|| bad(format!("owner {seq} has no DFly2 seed at pos {pos}")))?;
+    if seed.pos != pos {
+        return Err(bad(format!(
+            "owner {seq}: stale DFly2 seed at pos {} for cell len {pos}",
+            seed.pos
+        )));
+    }
+    if seed.block_table_gen != cell.block_table_gen() {
+        return Err(bad(format!(
+            "owner {seq}: DFly2 seed block_table_gen {} != cell {}",
+            seed.block_table_gen,
+            cell.block_table_gen()
+        )));
+    }
+    let table_id = table.metadata_identity();
+    if seed.table_identity != table_id {
+        return Err(bad(format!(
+            "owner {seq}: DFly2 seed table_identity {} != {}",
+            seed.table_identity, table_id
+        )));
+    }
+    if seed.topk_slots.len() != n_layers {
+        return Err(bad(format!(
+            "owner {seq}: DFly2 seed topk len {} != {n_layers}",
+            seed.topk_slots.len()
+        )));
+    }
+    Ok((pos, Some(seed)))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DFLY2_BATCH_FAULT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_DFLY2_SOLO_FAULT: std::cell::RefCell<Option<(SeqId, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn take_test_dfly2_batch_fault() -> Option<Error> {
+    TEST_DFLY2_BATCH_FAULT.with(|slot| slot.borrow_mut().take().map(Error::from_reason))
+}
+
+#[cfg(test)]
+fn take_test_dfly2_solo_fault(seq: SeqId) -> Option<Error> {
+    TEST_DFLY2_SOLO_FAULT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(s, _)| *s == seq) {
+            guard.take().map(|(_, msg)| Error::from_reason(msg))
+        } else {
+            None
+        }
+    })
+}
+
+/// Test-only RAII guard injecting a one-shot DFly2 batch (and optional solo)
+/// failure to verify batch -> solo fault isolation.
+#[cfg(test)]
+pub(crate) struct TestDfly2FaultGuard;
+
+#[cfg(test)]
+impl TestDfly2FaultGuard {
+    pub(crate) fn arm(batch_err: Option<&str>, solo_err: Option<(SeqId, &str)>) -> Self {
+        TEST_DFLY2_BATCH_FAULT.with(|slot| *slot.borrow_mut() = batch_err.map(str::to_owned));
+        TEST_DFLY2_SOLO_FAULT.with(|slot| {
+            *slot.borrow_mut() = solo_err.map(|(seq, msg)| (seq, msg.to_owned()));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDfly2FaultGuard {
+    fn drop(&mut self) {
+        TEST_DFLY2_BATCH_FAULT.with(|slot| *slot.borrow_mut() = None);
+        TEST_DFLY2_SOLO_FAULT.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
@@ -2665,7 +3898,12 @@ impl PagedBackend for Inner {
             .owners
             .active()
             .ok_or_else(|| bad("a prefill without an active owner"))?;
-        self.prefill_rows(seq, tokens, true)?
+        let capture_dfly2 = self.drafter.is_dfly2()
+            && self
+                .paged
+                .as_ref()
+                .is_some_and(|p| p.spec.dfly2_lanes.contains_key(&seq));
+        self.prefill_rows(seq, tokens, true, capture_dfly2)?
             .ok_or_else(|| bad("the prefill returned no logits"))
     }
 
@@ -2684,6 +3922,9 @@ impl PagedBackend for Inner {
         let kept = if reuse {
             p.adapter.finalize_turn_keep_live_no_prefix()
         } else {
+            if let Some(cell) = p.owners.active_cell_mut() {
+                cell.bump_block_table_gen();
+            }
             p.adapter.release_request().map(|_| ())
         };
         if kept.is_err() {
@@ -2708,7 +3949,7 @@ impl PagedBackend for Inner {
     /// An exclusive MTP turn on the active owner, its first cycle's rows
     /// reserved; false (AR) when they do not fit.
     fn admit_paged_speculative_decode(&mut self, params: &ChatParams) -> Result<bool> {
-        if self.mtp.is_none() {
+        if !self.drafter.is_mtp() {
             return Ok(false);
         }
         let seq = self
@@ -2775,7 +4016,7 @@ impl PagedBackend for Inner {
 
 impl HybridSchedulerBackend for Inner {
     type FamilyCommand = std::convert::Infallible;
-    type RestoreTicket = NoRestoreTicket;
+    type RestoreTicket = Hy4RestoreTicket;
     type OwnerState = Vec<u32>;
     type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
     const SCHEDULER_NAME: &'static str = "hy_v4_flash";
@@ -2793,18 +4034,54 @@ impl HybridSchedulerBackend for Inner {
     }
 
     fn supports_scheduled_speculation(&self) -> bool {
-        self.paged.is_some() && self.mtp.is_some()
+        self.paged.is_some() && self.drafter.is_spec()
+    }
+
+    fn scheduled_sampled_rows(&self) -> bool {
+        self.drafter.is_dfly2()
     }
 
     /// The owner speculates from its prefill when its draft stands settled
-    /// at `position` (a new cell at row 0, a live or resumed one at its end).
+    /// at `position` (for native MTP) or its paged cell matches `position`
+    /// (for DFly2, registering the lane so the final prefill slice captures
+    /// `Dfly2Seed`).
     fn begin_scheduled_speculation(&mut self, seq: SeqId, position: u32) -> Result<bool> {
         if !self.supports_scheduled_speculation() {
             return Ok(false);
         }
-        self.activate_row(seq)?;
-        self.settle(seq)?;
-        Ok(self.settled_at(seq, position as usize))
+        match &self.drafter {
+            SpecDrafter::None => Ok(false),
+            SpecDrafter::NativeMtp(_) => {
+                self.activate_row(seq)?;
+                self.settle(seq)?;
+                Ok(self.settled_at(seq, position as usize))
+            }
+            SpecDrafter::Dfly2(_) => {
+                self.activate_row(seq)?;
+                let pos = position as usize;
+                let p = self.paged_mut()?;
+                let Some(cell) = p.owners.get(seq) else {
+                    return Ok(false);
+                };
+                if cell.len() != pos {
+                    return Ok(false);
+                }
+                let table_gen = cell.block_table_gen();
+                let tid = p
+                    .adapter
+                    .block_table_for(seq)
+                    .map(|t| t.metadata_identity());
+                let entry = p.spec.dfly2_lanes.entry(seq).or_default();
+                entry.pending_verify = None;
+                let keep_seed = entry.seed.as_ref().is_some_and(|s| {
+                    s.pos == pos && s.block_table_gen == table_gen && tid == Some(s.table_identity)
+                });
+                if !keep_seed {
+                    entry.seed = None;
+                }
+                Ok(true)
+            }
+        }
     }
 
     fn reserve_scheduled_speculation(&mut self, seq: SeqId, queries: usize) -> Result<bool> {
@@ -2828,18 +4105,52 @@ impl HybridSchedulerBackend for Inner {
         let p = self.paged_mut()?;
         let row_cap = p.row_cap;
         let n = p.spec.budget.grant(seq, cap, row_cap);
-        self.propose(seq, anchor, n, params, rng)
+        match &self.drafter {
+            SpecDrafter::Dfly2(_) => self.propose_dfly2_one(seq, anchor, n, params, rng),
+            SpecDrafter::NativeMtp(_) => self.propose(seq, anchor, n, params, rng),
+            SpecDrafter::None => Err(no_mtp()),
+        }
     }
 
     fn propose_scheduled_batch(
         &mut self,
         requests: &mut [ScheduledProposalRequest<'_>],
     ) -> Vec<Result<DsparkProposal>> {
-        self.propose_batch(requests)
+        match &self.drafter {
+            SpecDrafter::Dfly2(_) => self.propose_dfly2_batch(requests),
+            SpecDrafter::NativeMtp(_) => self.propose_batch(requests),
+            SpecDrafter::None => requests.iter().map(|_| Err(no_mtp())).collect(),
+        }
+    }
+
+    fn validate_scheduled_verify_row(&mut self, row: &ScheduledVerifyRow) -> Result<()> {
+        let start = self.owner_len(row.seq_id);
+        if row.tokens.is_empty()
+            || row.tokens.len() > LOOKAHEAD_MAX
+            || row.first_position as usize != start
+        {
+            return Err(bad(format!(
+                "owner {}: {} verify rows at {} on a cell of {start}",
+                row.seq_id,
+                row.tokens.len(),
+                row.first_position
+            )));
+        }
+        let p = self.paged()?;
+        if p.spec.open.contains_key(&row.seq_id) {
+            return Err(bad(format!(
+                "owner {} already has an open verify",
+                row.seq_id
+            )));
+        }
+        if p.adapter.block_table_for(row.seq_id).is_none() {
+            return Err(bad(format!("owner {} has no block table", row.seq_id)));
+        }
+        Ok(())
     }
 
     fn run_scheduled_verify(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
-        self.verify_scheduled(rows)
+        self.verify_scheduled_inner(rows, self.drafter.is_dfly2())
     }
 
     fn commit_scheduled_verify(
@@ -2849,7 +4160,8 @@ impl HybridSchedulerBackend for Inner {
         Ok(self.commit_scheduled(rows))
     }
 
-    /// An open verify of `seq` goes back to its start.
+    /// An open verify of `seq` goes back to its start and any per-lane DFly2
+    /// state is cleared.
     fn release_scheduled_speculation(&mut self, seq: SeqId) {
         let open = self
             .paged
@@ -2857,6 +4169,9 @@ impl HybridSchedulerBackend for Inner {
             .is_some_and(|p| p.spec.open.contains_key(&seq));
         if open && let Err(e) = self.close_verify(seq, 0) {
             tracing::warn!("hy_v4_flash owner {seq}: {}", e.reason);
+        }
+        if let Some(p) = self.paged.as_mut() {
+            p.spec.dfly2_lanes.remove(&seq);
         }
     }
 
@@ -2887,8 +4202,13 @@ impl HybridSchedulerBackend for Inner {
             return Ok(());
         };
         p.turns.remove(&seq);
+        p.spec.open.remove(&seq);
+        p.spec.dfly2_lanes.remove(&seq);
         if let Some(disk) = p.disk.as_mut() {
             disk.close(seq);
+        }
+        if let Some(cell) = p.owners.get_mut(seq) {
+            cell.bump_block_table_gen();
         }
         if p.adapter.block_table_for(seq).is_some() {
             p.adapter.release_request_for(seq).map_err(bad)?;
@@ -2922,6 +4242,63 @@ impl HybridSchedulerBackend for Inner {
                 .map(|t| t.prompt.as_slice())
         });
         slice_breaks(&self.grid, prompt, prompt_tokens, cached_prefix)
+    }
+
+    fn extra_prefill_breaks_for(
+        &self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        cached_prefix: u32,
+    ) -> Vec<u32> {
+        let prompt = self
+            .paged
+            .as_ref()
+            .and_then(|p| p.turns.get(&seq_id))
+            .map(|t| t.prompt.as_slice());
+        slice_breaks(&self.grid, prompt, prompt_tokens, cached_prefix)
+    }
+
+    fn prepare_scheduled_prefix(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        _owner_history: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        _block_size: u32,
+    ) -> Result<ScheduledPrefixAdmission<Self::PrefixState, Self::RestoreTicket>> {
+        self.prepare_hy4_scheduled_prefix(seq_id, tokens, reuse_cache, cache_salt)
+    }
+
+    fn poll_scheduled_restore(
+        &mut self,
+        _seq_id: SeqId,
+        restore: &mut Self::RestoreTicket,
+        uploads: &mut RestoreUploadBudget,
+        _prompt_tokens: &[u32],
+        _owner_history: &[u32],
+        _is_preemption_replay: bool,
+    ) -> Result<Option<ScheduledRestoreResult<Self::PrefixState>>> {
+        self.poll_hy4_scheduled_restore(restore, uploads)
+    }
+
+    fn scheduled_restore_lands(restore: &Self::RestoreTicket) -> bool {
+        restore.lands()
+    }
+
+    fn restore_reserved_blocks(restore: &Self::RestoreTicket) -> u32 {
+        restore.reserved_blocks()
+    }
+
+    fn land_scheduled_restore(
+        &mut self,
+        seq_id: SeqId,
+        restore: &mut Self::RestoreTicket,
+        prompt_tokens: &[u32],
+        _owner_history: &[u32],
+        _is_preemption_replay: bool,
+    ) -> Result<Option<ScheduledRestoreResult<Self::PrefixState>>> {
+        self.land_hy4_scheduled_restore(seq_id, restore, prompt_tokens)
     }
 
     /// A step's rows open the next verify wave.
@@ -3003,7 +4380,7 @@ impl HybridSchedulerBackend for Inner {
         let floor = if p.owners.contains(seq) {
             0
         } else {
-            lane_bytes(cfg, self.mtp.is_some(), self.store.ctx)
+            lane_bytes(cfg, self.drafter.is_mtp(), self.store.ctx)
         };
         floor + self.draft_bytes(u64::from(tokens).saturating_sub(held))
     }
@@ -3026,6 +4403,9 @@ impl HybridSchedulerBackend for Inner {
         if p.adapter.block_table_for(seq).is_some() {
             p.adapter.activate_request(seq)
         } else {
+            if let Some(cell) = p.owners.get_mut(seq) {
+                cell.bump_block_table_gen();
+            }
             p.adapter.begin_request(seq)
         }
         .map_err(bad)
@@ -3045,8 +4425,13 @@ impl HybridSchedulerBackend for Inner {
             store.model.clear_prefill_engram_for_prompt(&t.prompt);
         }
         p.lines.remove(&seq);
+        p.spec.open.remove(&seq);
+        p.spec.dfly2_lanes.remove(&seq);
         if let Some(disk) = p.disk.as_mut() {
             disk.close(seq);
+        }
+        if let Some(cell) = p.owners.get_mut(seq) {
+            cell.bump_block_table_gen();
         }
         preempt(&mut p.adapter, seq)
     }
@@ -3060,6 +4445,8 @@ impl HybridSchedulerBackend for Inner {
             store.model.clear_prefill_engram_for_prompt(&t.prompt);
         }
         p.lines.remove(&seq);
+        p.spec.open.remove(&seq);
+        p.spec.dfly2_lanes.remove(&seq);
         if let Some(disk) = p.disk.as_mut() {
             disk.close(seq);
         }
@@ -3112,8 +4499,14 @@ impl HybridSchedulerBackend for Inner {
         }
         let _ctx = StreamContext::new(stream);
         let beside = self.paged()?.busy.others_open(seq);
+        let capture_dfly2 = end == source.len()
+            && self.drafter.is_dfly2()
+            && self
+                .paged
+                .as_ref()
+                .is_some_and(|p| p.spec.dfly2_lanes.contains_key(&seq));
         let t0 = Instant::now();
-        let out = self.prefill_rows(seq, &source[start..end], end == source.len());
+        let out = self.prefill_rows(seq, &source[start..end], end == source.len(), capture_dfly2);
         if out.is_err() || end == source.len() {
             self.store.model.clear_prefill_engram_for_prompt(source);
         }
@@ -3195,7 +4588,10 @@ impl HybridSchedulerBackend for Inner {
 /// disk back for [`serve`] once its warm-up ran.
 pub(crate) fn attach(inner: &mut Inner, serial: bool, disk: Option<Disk>) -> Result<Option<Disk>> {
     if paged_mode(serial, inner.store.row_cap) {
-        inner.paged = Some(Paged::open(&inner.store)?);
+        inner.paged = Some(Paged::open_with_lookahead(
+            &inner.store,
+            inner.drafter.max_lookahead(),
+        )?);
         return Ok(disk);
     }
     if let Some(disk) = disk {

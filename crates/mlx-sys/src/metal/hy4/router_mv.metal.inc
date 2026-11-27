@@ -21,13 +21,6 @@ const device float4* x_base = reinterpret_cast<const device float4*>(x);
 const device float4* w_f4 = reinterpret_cast<const device float4*>(w);
 const device half4* w_h4 = reinterpret_cast<const device half4*>(w);
 
-uint x_off[M_TILE];
-#pragma unroll
-for (int r = 0; r < M_TILE; ++r) {
-  const int mr = metal::min(row0 + r, M - 1);
-  x_off[r] = uint(size_t(mr) * size_t(n_f4));
-}
-
 float acc[M_TILE][RPS];
 #pragma unroll
 for (int r = 0; r < M_TILE; ++r) {
@@ -62,7 +55,7 @@ for (int base_f4 = 0; base_f4 < k_main_f4; base_f4 += 128) {
   }
 #pragma unroll
   for (int r = 0; r < M_TILE; ++r) {
-    const size_t xo = size_t(x_off[r]);
+    const size_t xo = size_t(metal::min(row0 + r, M - 1)) * size_t(n_f4);
     const float4 x0 = x_base[xo + i0];
     const float4 x1 = x_base[xo + i1];
     const float4 x2 = x_base[xo + i2];
@@ -94,7 +87,8 @@ if constexpr (!FAST_K) {
       }
 #pragma unroll
       for (int r = 0; r < M_TILE; ++r) {
-        const float4 xv = x_base[size_t(x_off[r]) + idx];
+        const size_t xo = size_t(metal::min(row0 + r, M - 1)) * size_t(n_f4);
+        const float4 xv = x_base[xo + idx];
 #pragma unroll
         for (int p = 0; p < RPS; ++p) {
           acc[r][p] += metal::dot(xv, wv[p]);

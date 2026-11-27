@@ -23,12 +23,14 @@ use napi::{Error, Result};
 
 use super::cache::{LatentBuf, WINDOW_SLACK};
 use super::config::{Attn, HyV4FlashConfig};
-use super::moe::{RowKind, per_row, qlinear};
-use super::ops::{fast_partial_rope_tail, rms_norm, rope_inv_freqs};
+use super::moe::{RowKind, per_row, qlinear_for};
+use super::ops::{
+    fast_partial_rope_tail, fast_partial_rope_tail_with_pos, rms_norm, rope_inv_freqs,
+};
 use super::weights::{Dense, IndexerWeights};
 use crate::array::{DType, MxArray};
 use crate::models::moe_common::{INDEX_CHUNK_BYTES, inv_freqs, linear};
-use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("Hy4 indexer: {msg}"))
@@ -251,9 +253,9 @@ pub fn scores(q: &MxArray, w: &MxArray, keys: &MxArray) -> Result<MxArray> {
 }
 
 /// Extra slots reserved in [`TokTail`]'s circular ring beyond `keep` so
-/// decode steps up to 4 rows write disjoint slots and roll back in O(1)
+/// decode steps up to 6 rows write disjoint slots and roll back in O(1)
 /// without cloning the ring buffer.
-pub(crate) const TAIL_ROLLBACK_SLACK: usize = 4;
+pub(crate) const TAIL_ROLLBACK_SLACK: usize = 6;
 
 fn linear_tail_range(
     buf: &MxArray,
@@ -404,6 +406,7 @@ impl TokTail {
 
     /// Evaluated detached linear oldest-first `[held, d]` snapshot so live ring
     /// buffers drop back to refcount 1.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Result<Self> {
         let snap = self.snapshot_lazy()?;
         if let Some(rows) = snap.rows()
@@ -1109,6 +1112,106 @@ pub struct PagedIndexing<'a> {
     pub kind: RowKind,
 }
 
+/// Wave-hoisted indexer projections computed once over all owners' rows
+/// (`tok_k` for every row, plus `iq` and `hw` when at least one owner has
+/// sparse rows) and sliced per owner in the attention core.
+#[derive(Clone)]
+pub struct PrecomputedIndexer {
+    pub tok_k: MxArray,
+    pub iq: Option<MxArray>,
+    pub hw: Option<MxArray>,
+}
+
+impl PrecomputedIndexer {
+    /// Owner `owner`'s rows of a wave's precomputed indexer projections.
+    pub fn owner(&self, wave: &super::batch::Wave, owner: usize) -> Result<Self> {
+        Ok(Self {
+            tok_k: wave.owner_rows(&self.tok_k, owner)?,
+            iq: self
+                .iq
+                .as_ref()
+                .map(|q| wave.owner_rows(q, owner))
+                .transpose()?,
+            hw: self
+                .hw
+                .as_ref()
+                .map(|w| wave.owner_rows(w, owner))
+                .transpose()?,
+        })
+    }
+}
+
+/// One lane's inputs and mutable indexer state for [`Indexer::select_paged_slots_batch`].
+pub struct PagedBatchLane<'a> {
+    pub seq: SeqId,
+    pub x: &'a MxArray,
+    pub qr: &'a MxArray,
+    pub start: usize,
+    pub pre: Option<&'a PrecomputedIndexer>,
+    pub state: &'a mut PagedIndexerState,
+    pub slots: &'a super::paged::SlotMap,
+}
+
+/// Pre-built wave-wide GPU metadata for multi-lane batched paged indexer
+/// scoring + top-k, hoisted once per wave and reused across all indexed
+/// layers (cutting 72 -> 6 host->GPU `from_int32` uploads and 48 -> 4 CPU
+/// `block_ids()` scans per 12-layer wave).
+pub struct WaveIndexerBatchMeta {
+    geometry: (usize, usize, bool, usize, usize),
+    lane_specs: Vec<(SeqId, usize, usize)>,
+    lane_tables: Vec<(u64, u64)>,
+    plans: Vec<CallPlan>,
+    sparse_indices: Vec<usize>,
+    sparse_page_counts: Vec<usize>,
+    sparse_starts: Vec<usize>,
+    sparse_counts: Vec<usize>,
+    pt_arr: MxArray,
+    meta_arr: MxArray,
+    vis_arr: MxArray,
+    ts_arr: MxArray,
+    tl_arr: MxArray,
+    rl_arr: MxArray,
+    n_g_max: usize,
+    max_s_per_lane: usize,
+    kmax: usize,
+}
+
+enum PagedRollback {
+    Fast {
+        prev_len: usize,
+        prev_held: usize,
+        prev_groups: usize,
+        had_buf: bool,
+    },
+    Mark(IndexerMark),
+}
+
+fn rollback_paged_lanes(lanes: &mut [PagedBatchLane<'_>], saved: Vec<PagedRollback>) {
+    for (lane, rb) in lanes.iter_mut().zip(saved) {
+        match rb {
+            PagedRollback::Fast {
+                prev_len,
+                prev_held,
+                prev_groups,
+                had_buf,
+            } => {
+                lane.state.groups = prev_groups;
+                if !had_buf {
+                    lane.state.tail.rows = None;
+                    lane.state.tail.ring_cap = 0;
+                    lane.state.tail.held = 0;
+                    lane.state.tail.len = 0;
+                } else {
+                    lane.state.tail.rollback_push(prev_len, prev_held);
+                }
+            }
+            PagedRollback::Mark(mark) => {
+                let _ = lane.state.restore(mark);
+            }
+        }
+    }
+}
+
 /// The rows of one call at positions `start..start + n`: `x [n, dim]`
 /// (`rms(h)·attn_norm`) and `qr [n, q_lora]`. Decode rows take the f32 head
 /// weights one row per call, so a row's picks do not depend on the others.
@@ -1179,8 +1282,17 @@ impl Indexer {
 
     /// `rms(attn_k·x)·k_norm` `[n, d]` f32.
     pub fn tok_k(&self, w: &IndexerWeights, x: &MxArray) -> Result<MxArray> {
+        self.tok_k_for(w, x, RowKind::Prefill)
+    }
+
+    pub(crate) fn tok_k_for(
+        &self,
+        w: &IndexerWeights,
+        x: &MxArray,
+        kind: RowKind,
+    ) -> Result<MxArray> {
         rms_norm(
-            &qlinear(&x.astype(DType::Float32)?, &w.attn_k)?,
+            &qlinear_for(&x.astype(DType::Float32)?, &w.attn_k, kind)?,
             &w.k_norm,
             self.g.eps,
         )
@@ -1229,8 +1341,18 @@ impl Indexer {
 
     /// Roped index queries `[r, H, d]` of `qr [r, q_lora]` at `positions`.
     pub fn queries(&self, w: &IndexerWeights, qr: &MxArray, positions: &[u64]) -> Result<MxArray> {
+        self.queries_for(w, qr, positions, RowKind::Prefill)
+    }
+
+    pub(crate) fn queries_for(
+        &self,
+        w: &IndexerWeights,
+        qr: &MxArray,
+        positions: &[u64],
+        kind: RowKind,
+    ) -> Result<MxArray> {
         let r = qr.shape_at(0)?;
-        let q = qlinear(&qr.astype(DType::Float32)?, &w.q_b)?.reshape(&[
+        let q = qlinear_for(&qr.astype(DType::Float32)?, &w.q_b, kind)?.reshape(&[
             r,
             self.g.n_heads as i64,
             self.g.head_dim as i64,
@@ -1238,17 +1360,34 @@ impl Indexer {
         self.rope(&q, positions)
     }
 
+    pub(crate) fn queries_for_with_pos(
+        &self,
+        w: &IndexerWeights,
+        qr: &MxArray,
+        pos_arr: &MxArray,
+        kind: RowKind,
+    ) -> Result<MxArray> {
+        let r = qr.shape_at(0)?;
+        let q = qlinear_for(&qr.astype(DType::Float32)?, &w.q_b, kind)?.reshape(&[
+            r,
+            self.g.n_heads as i64,
+            self.g.head_dim as i64,
+        ])?;
+        fast_partial_rope_tail_with_pos(&q, &self.inv_freqs, pos_arr)
+    }
+
     /// Head weights `proj·x · (H·d)^-½` `[r, H]`; single-dispatch row-invariant
-    /// for both f32 and quantized `proj` at decode widths (`M <= 16`).
+    /// for both f32 and quantized `proj` at decode widths (`M <= 32`).
     pub fn head_weights(&self, w: &IndexerWeights, x: &MxArray, kind: RowKind) -> Result<MxArray> {
         if let Some(hw) = super::ops::try_f32_head_weights(x, &w.proj, self.g.weight_scale)? {
             return Ok(hw);
         }
         let one = |r: &MxArray| {
-            qlinear(&r.astype(DType::Float32)?, &w.proj)?.mul_scalar(f64::from(self.g.weight_scale))
+            qlinear_for(&r.astype(DType::Float32)?, &w.proj, kind)?
+                .mul_scalar(f64::from(self.g.weight_scale))
         };
         match kind {
-            RowKind::Decode if !w.proj.is_qmm() || x.shape_at(0)? > 16 => per_row(x, one),
+            RowKind::Decode if !w.proj.is_qmm() || x.shape_at(0)? > 32 => per_row(x, one),
             _ => one(x),
         }
     }
@@ -1273,7 +1412,15 @@ impl Indexer {
                 st.pooled.groups(),
                 st.tail.rows.is_some(),
             );
-            let out = self.update_in(w, x, start, &mut st.pooled, &mut st.tail);
+            let out = self.update_in(
+                w,
+                x,
+                start,
+                &mut st.pooled,
+                &mut st.tail,
+                RowKind::Prefill,
+                None,
+            );
             if out.is_err() {
                 st.pooled.cut(prev_groups)?;
                 if !had_buf {
@@ -1288,13 +1435,22 @@ impl Indexer {
             return out;
         }
         let mark = st.mark();
-        let out = self.update_in(w, x, start, &mut st.pooled, &mut st.tail);
+        let out = self.update_in(
+            w,
+            x,
+            start,
+            &mut st.pooled,
+            &mut st.tail,
+            RowKind::Prefill,
+            None,
+        );
         if out.is_err() {
             st.restore(mark)?;
         }
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_in<P: PooledKeys>(
         &self,
         w: &IndexerWeights,
@@ -1302,6 +1458,8 @@ impl Indexer {
         start: usize,
         pooled: &mut P,
         tail: &mut TokTail,
+        kind: RowKind,
+        pre_tok_k: Option<&MxArray>,
     ) -> Result<()> {
         let n = x.shape_at(0)? as usize;
         if n == 0 || start != tail.len || tail.kpool != self.g.kpool {
@@ -1321,7 +1479,23 @@ impl Indexer {
                 plan.open_in
             )));
         }
-        let tok = self.tok_k(w, x)?;
+        let tok = match pre_tok_k {
+            Some(t) => {
+                let d = self.g.head_dim as i64;
+                if t.ndim()? != 2 || t.shape_at(0)? as usize != n || t.shape_at(1)? != d {
+                    return Err(bad(format!(
+                        "precomputed tok_k shape {:?}, need [{n}, {d}]",
+                        t.shape()?.as_ref()
+                    )));
+                }
+                if t.dtype()? == DType::Float32 {
+                    t.clone()
+                } else {
+                    t.astype(DType::Float32)?
+                }
+            }
+            None => self.tok_k_for(w, x, kind)?,
+        };
         if !plan.groups.is_empty() {
             let k = plan.groups.len();
             let open_len = plan.open_in.len();
@@ -1371,7 +1545,7 @@ impl Indexer {
     /// Index rows `[n, plan.kmax]` i32 (`-1` = no cell) of `call`, after
     /// `update` of the same call.
     pub fn cells(&self, w: &IndexerWeights, call: Call<'_>, st: &IndexerState) -> Result<MxArray> {
-        self.cells_in(w, call, &st.pooled, &st.tail, None)
+        self.cells_in(w, call, &st.pooled, &st.tail, None, None)
     }
 
     fn cells_in<P: PooledKeys>(
@@ -1381,6 +1555,7 @@ impl Indexer {
         pooled: &P,
         tail: &TokTail,
         map_pages: Option<&MxArray>,
+        pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
         let start = call.start;
         let n = call.x.shape_at(0)? as usize;
@@ -1408,12 +1583,78 @@ impl Indexer {
             parts.push(dense);
         }
         if !plan.sparse.is_empty() {
-            parts.push(self.sparse_cells(w, call, &plan, pooled, map_pages)?);
+            parts.push(self.sparse_cells(w, call, &plan, pooled, map_pages, pre)?);
         }
         match parts.len() {
             1 => Ok(parts.swap_remove(0)),
             _ => MxArray::concatenate_many(parts.iter().collect(), Some(0)),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_q_hw(
+        &self,
+        w: &IndexerWeights,
+        x: &MxArray,
+        qr: &MxArray,
+        start: usize,
+        sp: &Range<usize>,
+        kind: RowKind,
+        pre: Option<&PrecomputedIndexer>,
+    ) -> Result<(MxArray, MxArray)> {
+        let g = &self.g;
+        let n_call = x.shape_at(0)?;
+        let lo_r = (sp.start - start) as i64;
+        let hi_r = (sp.end - start) as i64;
+        let rows = |a: &MxArray| -> Result<MxArray> {
+            if lo_r == 0 && hi_r == n_call {
+                Ok(a.clone())
+            } else {
+                a.slice(&[lo_r, 0], &[hi_r, a.shape_at(1)?])
+            }
+        };
+        let (h, d) = (g.n_heads as i64, g.head_dim as i64);
+        let q = match pre.and_then(|p| p.iq.as_ref()) {
+            Some(iq) => {
+                if iq.ndim()? != 3
+                    || iq.shape_at(0)? != n_call
+                    || iq.shape_at(1)? != h
+                    || iq.shape_at(2)? != d
+                {
+                    return Err(bad(format!(
+                        "precomputed iq shape {:?}, need [{n_call}, {h}, {d}]",
+                        iq.shape()?.as_ref()
+                    )));
+                }
+                if lo_r == 0 && hi_r == n_call {
+                    iq.clone()
+                } else {
+                    iq.slice(&[lo_r, 0, 0], &[hi_r, h, d])?
+                }
+            }
+            None => {
+                let pos: Vec<u64> = sp.clone().map(|t| t as u64).collect();
+                self.queries_for(w, &rows(qr)?, &pos, kind)?
+            }
+        };
+        let hw = match pre.and_then(|p| p.hw.as_ref()) {
+            Some(hw_pre) => {
+                if hw_pre.ndim()? != 2 || hw_pre.shape_at(0)? != n_call || hw_pre.shape_at(1)? != h
+                {
+                    return Err(bad(format!(
+                        "precomputed hw shape {:?}, need [{n_call}, {h}]",
+                        hw_pre.shape()?.as_ref()
+                    )));
+                }
+                if lo_r == 0 && hi_r == n_call {
+                    hw_pre.clone()
+                } else {
+                    hw_pre.slice(&[lo_r, 0], &[hi_r, h])?
+                }
+            }
+            None => self.head_weights(w, &rows(x)?, kind)?,
+        };
+        Ok((q, hw))
     }
 
     /// The picks of the scored rows over `pooled` (logical cells when
@@ -1425,19 +1666,11 @@ impl Indexer {
         plan: &CallPlan,
         pooled: &P,
         map_pages: Option<&MxArray>,
+        pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
         let g = &self.g;
-        let start = call.start;
-        let rows = |a: &MxArray, r: &Range<usize>| -> Result<MxArray> {
-            a.slice(
-                &[(r.start - start) as i64, 0],
-                &[(r.end - start) as i64, a.shape_at(1)?],
-            )
-        };
         let sp = &plan.sparse;
-        let pos: Vec<u64> = sp.clone().map(|t| t as u64).collect();
-        let q = self.queries(w, &rows(call.qr, sp)?, &pos)?;
-        let hw = self.head_weights(w, &rows(call.x, sp)?, call.kind)?;
+        let (q, hw) = self.sparse_q_hw(w, call.x, call.qr, call.start, sp, call.kind, pre)?;
         let to_i32 = |v: usize| i32::try_from(v).map_err(|_| bad(format!("{v} exceeds i32")));
         let slots = g.tail_slots();
         let mut visible = Vec::with_capacity(sp.len());
@@ -1565,7 +1798,18 @@ impl Indexer {
         call: Call<'_>,
         st: &mut IndexerState,
     ) -> Result<MxArray> {
-        self.select_in(w, call, &mut st.pooled, &mut st.tail, None)
+        self.select_with_pre(w, call, None, st)
+    }
+
+    /// `select` reusing optional wave-hoisted indexer projections.
+    pub fn select_with_pre(
+        &self,
+        w: &IndexerWeights,
+        call: Call<'_>,
+        pre: Option<&PrecomputedIndexer>,
+        st: &mut IndexerState,
+    ) -> Result<MxArray> {
+        self.select_in(w, call, &mut st.pooled, &mut st.tail, None, pre)
     }
 
     /// Single-row read-only selection without mutating `st` when `select_tail`
@@ -1598,7 +1842,7 @@ impl Indexer {
                 &[1, plan.kmax as i64],
             );
         }
-        self.sparse_cells(w, call, &plan, &st.pooled, None)
+        self.sparse_cells(w, call, &plan, &st.pooled, None, None)
     }
 
     /// `select` for a paged sequence: the pooled keys go to and come from
@@ -1621,7 +1865,7 @@ impl Indexer {
             groups: &mut st.groups,
             pages,
         };
-        self.select_in(w, call, &mut keys, &mut st.tail, None)
+        self.select_in(w, call, &mut keys, &mut st.tail, None, None)
     }
 
     /// `select` for a paged sequence returning physical slot ids directly
@@ -1634,6 +1878,19 @@ impl Indexer {
         adapter: &mut PagedKVCacheAdapter,
         slots: &super::paged::SlotMap,
     ) -> Result<MxArray> {
+        self.select_paged_slots_with_pre(w, call, None, st, adapter, slots)
+    }
+
+    /// `select_paged_slots` reusing optional wave-hoisted indexer projections.
+    pub fn select_paged_slots_with_pre(
+        &self,
+        w: &IndexerWeights,
+        call: Call<'_>,
+        pre: Option<&PrecomputedIndexer>,
+        st: &mut PagedIndexerState,
+        adapter: &mut PagedKVCacheAdapter,
+        slots: &super::paged::SlotMap,
+    ) -> Result<MxArray> {
         let pages = slots.pages(adapter)?.clone();
         let mut keys = PlaneKeys {
             adapter,
@@ -1641,7 +1898,633 @@ impl Indexer {
             groups: &mut st.groups,
             pages: Some(pages.clone()),
         };
-        self.select_in(w, call, &mut keys, &mut st.tail, Some(&pages))
+        self.select_in(w, call, &mut keys, &mut st.tail, Some(&pages), pre)
+    }
+
+    /// Builds wave-hoisted GPU metadata for [`Self::select_paged_slots_batch_with_meta`]
+    /// once per wave so all indexed layers share the same 6 GPU index/page arrays
+    /// without per-layer `block_ids()` scans or `from_int32` uploads.
+    /// Returns `Ok(None)` when the wave is not eligible for the batched kernel
+    /// (`< 2` sparse lanes, `S_tot > 32`, `max_s_per_lane > 16`, unsupported
+    /// head geometry, or incomplete/missing block tables).
+    pub fn build_paged_batch_meta(
+        &self,
+        lane_specs: &[(SeqId, usize, usize)],
+        adapter: &PagedKVCacheAdapter,
+    ) -> Result<Option<WaveIndexerBatchMeta>> {
+        let g = &self.g;
+        if lane_specs.len() < 2
+            || g.head_dim != 128
+            || !(1..=16).contains(&g.n_heads)
+            || lane_specs.iter().any(|&(_, _, n)| n == 0)
+        {
+            return Ok(None);
+        }
+        let index_rows = adapter.layer_kv_pool().layout().index_rows as usize;
+        if index_rows == 0 {
+            return Ok(None);
+        }
+        let plans: Vec<CallPlan> = lane_specs
+            .iter()
+            .map(|&(_, start, n)| g.plan(start, n))
+            .collect();
+        let sparse_indices: Vec<usize> = plans
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!p.sparse.is_empty()).then_some(i))
+            .collect();
+        let total_sparse_rows: usize = sparse_indices.iter().map(|&i| plans[i].sparse.len()).sum();
+        let max_s_per_lane: usize = sparse_indices
+            .iter()
+            .map(|&i| plans[i].sparse.len())
+            .max()
+            .unwrap_or(0);
+        if sparse_indices.len() < 2
+            || !(1..=32).contains(&total_sparse_rows)
+            || !(1..=16).contains(&max_s_per_lane)
+        {
+            return Ok(None);
+        }
+
+        let mut lane_tables = Vec::with_capacity(lane_specs.len());
+        for &(seq, _, _) in lane_specs {
+            let Some(table) = adapter.block_table_for(seq) else {
+                return Ok(None);
+            };
+            lane_tables.push((table.metadata_identity(), table.physical_revision()));
+        }
+
+        let block_size = super::paged::BLOCK as usize;
+        let n_sparse = sparse_indices.len();
+        let mut sparse_bids: Vec<Vec<i32>> = Vec::with_capacity(n_sparse);
+        let mut sparse_page_counts: Vec<usize> = Vec::with_capacity(n_sparse);
+        for &lane_idx in &sparse_indices {
+            let seq = lane_specs[lane_idx].0;
+            let Some(table) = adapter.block_table_for(seq) else {
+                return Ok(None);
+            };
+            let bids = table
+                .block_ids()
+                .into_iter()
+                .map(|b| i32::try_from(b).map_err(|_| bad(format!("page {b} exceeds i32"))))
+                .collect::<Result<Vec<i32>>>()?;
+            let plan = &plans[lane_idx];
+            if bids.len().saturating_mul(index_rows) < plan.cols
+                || (plan.sparse.end - 1) / block_size >= bids.len()
+            {
+                return Ok(None);
+            }
+            sparse_page_counts.push(bids.len());
+            sparse_bids.push(bids);
+        }
+
+        let max_pages = sparse_page_counts.iter().copied().max().unwrap_or(0);
+        let n_g_max = sparse_indices
+            .iter()
+            .map(|&i| plans[i].cols)
+            .max()
+            .unwrap_or(0);
+        if max_pages == 0 || n_g_max == 0 {
+            return Ok(None);
+        }
+
+        let to_i32 = |v: usize| i32::try_from(v).map_err(|_| bad(format!("{v} exceeds i32")));
+        let slots_tail = g.tail_slots();
+        let kmax = g.kmax();
+
+        let mut lane_meta = Vec::with_capacity(n_sparse * 4);
+        let mut page_table = Vec::with_capacity(n_sparse * max_pages);
+        let mut visible_all = Vec::with_capacity(total_sparse_rows);
+        let mut tail_starts_all = Vec::with_capacity(total_sparse_rows);
+        let mut tail_lens_all = Vec::with_capacity(total_sparse_rows);
+        let mut row_lane = Vec::with_capacity(total_sparse_rows);
+        let mut sparse_starts = Vec::with_capacity(n_sparse);
+        let mut sparse_counts = Vec::with_capacity(n_sparse);
+
+        for (li, (&lane_idx, bids)) in sparse_indices.iter().zip(&sparse_bids).enumerate() {
+            let plan = &plans[lane_idx];
+            let sp = &plan.sparse;
+            let s_start = visible_all.len();
+            let s_count = sp.len();
+            lane_meta.extend_from_slice(&[
+                to_i32(s_start)?,
+                to_i32(s_count)?,
+                to_i32(plan.cols)?,
+                0,
+            ]);
+            page_table.extend_from_slice(bids);
+            page_table.extend(std::iter::repeat_n(0i32, max_pages - bids.len()));
+            for t in sp.clone() {
+                visible_all.push(to_i32(g.visible(t))?);
+                let cells = g.tail_cells(t);
+                let k = cells.len();
+                if k > slots_tail {
+                    return Err(bad(format!(
+                        "tail of {t} has {k} cells, {slots_tail} slots"
+                    )));
+                }
+                tail_starts_all.push(to_i32(cells.start)?);
+                tail_lens_all.push(to_i32(k)?);
+                row_lane.push(to_i32(li)?);
+            }
+            sparse_starts.push(s_start);
+            sparse_counts.push(s_count);
+        }
+
+        let s_tot_i64 = total_sparse_rows as i64;
+        let pt_arr = MxArray::from_int32(&page_table, &[n_sparse as i64, max_pages as i64])?;
+        let meta_arr = MxArray::from_int32(&lane_meta, &[n_sparse as i64, 4])?;
+        let vis_arr = MxArray::from_int32(&visible_all, &[s_tot_i64])?;
+        let ts_arr = MxArray::from_int32(&tail_starts_all, &[s_tot_i64])?;
+        let tl_arr = MxArray::from_int32(&tail_lens_all, &[s_tot_i64])?;
+        let rl_arr = MxArray::from_int32(&row_lane, &[s_tot_i64])?;
+
+        Ok(Some(WaveIndexerBatchMeta {
+            geometry: (g.kpool, g.n_top, g.select_tail, g.head_dim, g.n_heads),
+            lane_specs: lane_specs.to_vec(),
+            lane_tables,
+            plans,
+            sparse_indices,
+            sparse_page_counts,
+            sparse_starts,
+            sparse_counts,
+            pt_arr,
+            meta_arr,
+            vis_arr,
+            ts_arr,
+            tl_arr,
+            rl_arr,
+            n_g_max,
+            max_s_per_lane,
+            kmax,
+        }))
+    }
+
+    fn meta_matches(&self, m: &WaveIndexerBatchMeta, lanes: &[PagedBatchLane<'_>]) -> Result<bool> {
+        let g = &self.g;
+        if m.geometry != (g.kpool, g.n_top, g.select_tail, g.head_dim, g.n_heads)
+            || m.lane_specs.len() != lanes.len()
+            || m.lane_tables.len() != lanes.len()
+        {
+            return Ok(false);
+        }
+        for (i, lane) in lanes.iter().enumerate() {
+            let n = usize::try_from(lane.x.shape_at(0)?)
+                .map_err(|_| bad("negative batch row count"))?;
+            if m.lane_specs[i] != (lane.seq, lane.start, n)
+                || m.lane_tables[i] != lane.slots.table_key()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Multi-lane batched `select_paged_slots`: updates every lane's pooled
+    /// keys and `tok_k` tail, then runs a single batched Metal score + top-k
+    /// pass across all sparse lanes (`>= 2` sparse lanes, `S_tot <= 32`) with
+    /// 100% bitwise identical slot IDs to per-lane `select_paged_slots`.
+    /// On error, every lane's indexer state is rolled back cleanly.
+    pub fn select_paged_slots_batch(
+        &self,
+        w: &IndexerWeights,
+        lanes: &mut [PagedBatchLane<'_>],
+        adapter: &mut PagedKVCacheAdapter,
+        kind: RowKind,
+    ) -> Result<Vec<MxArray>> {
+        self.select_paged_slots_batch_with_meta(w, lanes, adapter, kind, None)
+    }
+
+    /// [`Self::select_paged_slots_batch`] reusing wave-hoisted
+    /// [`WaveIndexerBatchMeta`] when provided and matching this wave's
+    /// geometry and lane block tables.
+    pub fn select_paged_slots_batch_with_meta(
+        &self,
+        w: &IndexerWeights,
+        lanes: &mut [PagedBatchLane<'_>],
+        adapter: &mut PagedKVCacheAdapter,
+        kind: RowKind,
+        meta: Option<&WaveIndexerBatchMeta>,
+    ) -> Result<Vec<MxArray>> {
+        if lanes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut saved: Vec<PagedRollback> = Vec::with_capacity(lanes.len());
+        let res = self.select_paged_slots_batch_inner(w, lanes, adapter, kind, meta, &mut saved);
+        if res.is_err() {
+            rollback_paged_lanes(lanes, saved);
+        }
+        res
+    }
+
+    fn select_paged_slots_batch_inner(
+        &self,
+        w: &IndexerWeights,
+        lanes: &mut [PagedBatchLane<'_>],
+        adapter: &mut PagedKVCacheAdapter,
+        kind: RowKind,
+        meta: Option<&WaveIndexerBatchMeta>,
+        saved: &mut Vec<PagedRollback>,
+    ) -> Result<Vec<MxArray>> {
+        let reusable_meta = match meta {
+            Some(m) if self.meta_matches(m, lanes)? => Some(m),
+            _ => None,
+        };
+        let mut owned_plans = if reusable_meta.is_some() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(lanes.len())
+        };
+
+        // Step A: update every lane's pooled keys and tail, recording rollback state first.
+        // `update_in` never reads `PlaneKeys.pages`, so verify `SlotMap` on CPU without
+        // triggering an eager GPU page upload.
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let n = usize::try_from(lane.x.shape_at(0)?)
+                .map_err(|_| bad("negative batch row count"))?;
+            adapter.activate_request(lane.seq).map_err(bad)?;
+            lane.slots.verify(adapter)?;
+            let fast_rollback = (lane.state.tail.len == 0
+                && n <= lane.state.tail.target_ring_cap())
+                || (lane.state.tail.ring_cap > 0 && n <= lane.state.tail.rollback_slack());
+            if fast_rollback {
+                saved.push(PagedRollback::Fast {
+                    prev_len: lane.state.tail.len,
+                    prev_held: lane.state.tail.held,
+                    prev_groups: lane.state.groups,
+                    had_buf: lane.state.tail.rows.is_some(),
+                });
+            } else {
+                saved.push(PagedRollback::Mark(lane.state.mark()));
+            }
+            let mut keys = PlaneKeys {
+                adapter,
+                layer: lane.state.layer,
+                groups: &mut lane.state.groups,
+                pages: None,
+            };
+            let pre_tok_k = lane.pre.map(|p| &p.tok_k);
+            self.update_in(
+                w,
+                lane.x,
+                lane.start,
+                &mut keys,
+                &mut lane.state.tail,
+                kind,
+                pre_tok_k,
+            )?;
+            let expected_cols = if let Some(m) = reusable_meta {
+                m.plans[i].cols
+            } else {
+                let plan = self.g.plan(lane.start, n);
+                let cols = plan.cols;
+                owned_plans.push(plan);
+                cols
+            };
+            if lane.state.tail.len != lane.start + n || lane.state.groups != expected_cols {
+                return Err(bad(format!(
+                    "cells of [{}, {}) with {} positions and {} groups",
+                    lane.start,
+                    lane.start + n,
+                    lane.state.tail.len,
+                    lane.state.groups
+                )));
+            }
+        }
+
+        // Step B: try single batched Metal score + top-k across all sparse lanes.
+        if let Some(m) = reusable_meta {
+            let same_layer = m
+                .sparse_indices
+                .first()
+                .map(|&first| {
+                    let layer0 = lanes[first].state.layer;
+                    m.sparse_indices
+                        .iter()
+                        .all(|&i| lanes[i].state.layer == layer0)
+                })
+                .unwrap_or(false);
+            if same_layer
+                && let Some(outs) = self.try_batched_paged_cells(
+                    w,
+                    lanes,
+                    adapter,
+                    kind,
+                    &m.plans,
+                    &m.sparse_indices,
+                    0,
+                    m.max_s_per_lane,
+                    Some(m),
+                )?
+            {
+                return Ok(outs);
+            }
+        } else {
+            let sparse_lanes: Vec<usize> = owned_plans
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (!p.sparse.is_empty()).then_some(i))
+                .collect();
+            let total_sparse_rows: usize = sparse_lanes
+                .iter()
+                .map(|&i| owned_plans[i].sparse.len())
+                .sum();
+            let max_s_per_lane: usize = sparse_lanes
+                .iter()
+                .map(|&i| owned_plans[i].sparse.len())
+                .max()
+                .unwrap_or(0);
+            let same_layer = sparse_lanes
+                .first()
+                .map(|&first| {
+                    let layer0 = lanes[first].state.layer;
+                    sparse_lanes.iter().all(|&i| lanes[i].state.layer == layer0)
+                })
+                .unwrap_or(false);
+
+            if sparse_lanes.len() >= 2
+                && same_layer
+                && self.g.head_dim == 128
+                && (1..=16).contains(&self.g.n_heads)
+                && (1..=32).contains(&total_sparse_rows)
+                && (1..=16).contains(&max_s_per_lane)
+                && let Some(outs) = self.try_batched_paged_cells(
+                    w,
+                    lanes,
+                    adapter,
+                    kind,
+                    &owned_plans,
+                    &sparse_lanes,
+                    total_sparse_rows,
+                    max_s_per_lane,
+                    None,
+                )?
+            {
+                return Ok(outs);
+            }
+        }
+
+        // Per-lane fallback (dense-only waves, < 2 sparse lanes, > 32 rows, or non-Metal).
+        let mut outs = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter_mut() {
+            adapter.activate_request(lane.seq).map_err(bad)?;
+            let pages = lane.slots.pages(adapter)?.clone();
+            let keys = PlaneKeys {
+                adapter,
+                layer: lane.state.layer,
+                groups: &mut lane.state.groups,
+                pages: Some(pages.clone()),
+            };
+            let call = Call {
+                x: lane.x,
+                qr: lane.qr,
+                start: lane.start,
+                kind,
+            };
+            outs.push(self.cells_in(w, call, &keys, &lane.state.tail, Some(&pages), lane.pre)?);
+        }
+        Ok(outs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_batched_paged_cells(
+        &self,
+        w: &IndexerWeights,
+        lanes: &[PagedBatchLane<'_>],
+        adapter: &PagedKVCacheAdapter,
+        kind: RowKind,
+        plans: &[CallPlan],
+        sparse_lanes: &[usize],
+        total_sparse_rows: usize,
+        max_s_per_lane: usize,
+        cached_meta: Option<&WaveIndexerBatchMeta>,
+    ) -> Result<Option<Vec<MxArray>>> {
+        let g = &self.g;
+        let layer = lanes[sparse_lanes[0]].state.layer;
+        let k_pool = adapter.index_pool_array(layer).map_err(bad)?;
+        if k_pool.ndim()? != 3 || k_pool.dtype()? != DType::Float16 {
+            return Ok(None);
+        }
+        let index_rows = k_pool.shape_at(1)? as usize;
+        if index_rows == 0 {
+            return Ok(None);
+        }
+
+        let block_size = super::paged::BLOCK as usize;
+        let n_sparse = sparse_lanes.len();
+        let mut qs = Vec::with_capacity(n_sparse);
+        let mut ws = Vec::with_capacity(n_sparse);
+
+        let (kmax, slots_all, mut owned_starts, mut owned_counts);
+        let (sparse_starts, sparse_counts): (&[usize], &[usize]);
+
+        if let Some(m) = cached_meta {
+            for (&lane_idx, &page_count) in m.sparse_indices.iter().zip(&m.sparse_page_counts) {
+                let lane = &lanes[lane_idx];
+                let plan = &m.plans[lane_idx];
+                let sp = &plan.sparse;
+                if page_count.saturating_mul(index_rows) < plan.cols
+                    || (sp.end - 1) / block_size >= page_count
+                {
+                    return Err(bad(format!(
+                        "lane {lane_idx} has {page_count} pages, need groups {} / end {}",
+                        plan.cols, sp.end
+                    )));
+                }
+                let (q_l, hw_l) =
+                    self.sparse_q_hw(w, lane.x, lane.qr, lane.start, sp, kind, lane.pre)?;
+                qs.push(q_l);
+                ws.push(hw_l);
+            }
+            let q_all = MxArray::concatenate_many(qs.iter().collect(), Some(0))?;
+            let w_all = MxArray::concatenate_many(ws.iter().collect(), Some(0))?;
+            let Some(sc_all) = super::ops::try_indexer_score_decode_batched(
+                &q_all,
+                &w_all,
+                &k_pool,
+                Some(&m.pt_arr),
+                &m.meta_arr,
+                m.n_g_max,
+                m.max_s_per_lane,
+            )?
+            else {
+                return Ok(None);
+            };
+            let Some(s_all) = super::ops::try_indexer_topk_cells_batched(
+                &sc_all,
+                &m.vis_arr,
+                &m.ts_arr,
+                &m.tl_arr,
+                Some(&m.pt_arr),
+                &m.rl_arr,
+                g.n_top,
+                g.kpool,
+                m.kmax,
+                block_size,
+            )?
+            else {
+                return Ok(None);
+            };
+            kmax = m.kmax;
+            slots_all = s_all;
+            sparse_starts = &m.sparse_starts;
+            sparse_counts = &m.sparse_counts;
+        } else {
+            let mut sparse_bids = Vec::with_capacity(n_sparse);
+            for &lane_idx in sparse_lanes {
+                let bids = adapter
+                    .block_table_for(lanes[lane_idx].seq)
+                    .ok_or_else(|| bad("paged batch lane has no active block table"))?
+                    .block_ids()
+                    .into_iter()
+                    .map(|b| i32::try_from(b).map_err(|_| bad(format!("page {b} exceeds i32"))))
+                    .collect::<Result<Vec<i32>>>()?;
+                sparse_bids.push(bids);
+            }
+            let max_pages = sparse_bids.iter().map(Vec::len).max().unwrap_or(0);
+            let n_g_max = sparse_lanes
+                .iter()
+                .map(|&i| plans[i].cols)
+                .max()
+                .unwrap_or(0);
+            if max_pages == 0 || n_g_max == 0 {
+                return Ok(None);
+            }
+
+            let to_i32 = |v: usize| i32::try_from(v).map_err(|_| bad(format!("{v} exceeds i32")));
+            let slots_tail = g.tail_slots();
+            kmax = g.kmax();
+
+            let mut lane_meta = Vec::with_capacity(n_sparse * 4);
+            let mut page_table = Vec::with_capacity(n_sparse * max_pages);
+            let mut visible_all = Vec::with_capacity(total_sparse_rows);
+            let mut tail_starts_all = Vec::with_capacity(total_sparse_rows);
+            let mut tail_lens_all = Vec::with_capacity(total_sparse_rows);
+            let mut row_lane = Vec::with_capacity(total_sparse_rows);
+            owned_starts = Vec::with_capacity(n_sparse);
+            owned_counts = Vec::with_capacity(n_sparse);
+
+            for (li, (&lane_idx, bids)) in sparse_lanes.iter().zip(&sparse_bids).enumerate() {
+                let lane = &lanes[lane_idx];
+                let plan = &plans[lane_idx];
+                let sp = &plan.sparse;
+                if bids.len().saturating_mul(index_rows) < plan.cols
+                    || (sp.end - 1) / block_size >= bids.len()
+                {
+                    return Err(bad(format!(
+                        "lane {lane_idx} has {} pages, need groups {} / end {}",
+                        bids.len(),
+                        plan.cols,
+                        sp.end
+                    )));
+                }
+                let s_start = visible_all.len();
+                let s_count = sp.len();
+                let (q_l, hw_l) =
+                    self.sparse_q_hw(w, lane.x, lane.qr, lane.start, sp, kind, lane.pre)?;
+                qs.push(q_l);
+                ws.push(hw_l);
+                lane_meta.extend_from_slice(&[
+                    to_i32(s_start)?,
+                    to_i32(s_count)?,
+                    to_i32(plan.cols)?,
+                    0,
+                ]);
+                page_table.extend_from_slice(bids);
+                page_table.extend(std::iter::repeat_n(0i32, max_pages - bids.len()));
+                for t in sp.clone() {
+                    visible_all.push(to_i32(g.visible(t))?);
+                    let cells = g.tail_cells(t);
+                    let k = cells.len();
+                    if k > slots_tail {
+                        return Err(bad(format!(
+                            "tail of {t} has {k} cells, {slots_tail} slots"
+                        )));
+                    }
+                    tail_starts_all.push(to_i32(cells.start)?);
+                    tail_lens_all.push(to_i32(k)?);
+                    row_lane.push(to_i32(li)?);
+                }
+                owned_starts.push(s_start);
+                owned_counts.push(s_count);
+            }
+
+            let q_all = MxArray::concatenate_many(qs.iter().collect(), Some(0))?;
+            let w_all = MxArray::concatenate_many(ws.iter().collect(), Some(0))?;
+            let pt_arr = MxArray::from_int32(&page_table, &[n_sparse as i64, max_pages as i64])?;
+            let meta_arr = MxArray::from_int32(&lane_meta, &[n_sparse as i64, 4])?;
+            let Some(sc_all) = super::ops::try_indexer_score_decode_batched(
+                &q_all,
+                &w_all,
+                &k_pool,
+                Some(&pt_arr),
+                &meta_arr,
+                n_g_max,
+                max_s_per_lane,
+            )?
+            else {
+                return Ok(None);
+            };
+
+            let s_tot_i64 = total_sparse_rows as i64;
+            let vis_arr = MxArray::from_int32(&visible_all, &[s_tot_i64])?;
+            let ts_arr = MxArray::from_int32(&tail_starts_all, &[s_tot_i64])?;
+            let tl_arr = MxArray::from_int32(&tail_lens_all, &[s_tot_i64])?;
+            let rl_arr = MxArray::from_int32(&row_lane, &[s_tot_i64])?;
+            let Some(s_all) = super::ops::try_indexer_topk_cells_batched(
+                &sc_all,
+                &vis_arr,
+                &ts_arr,
+                &tl_arr,
+                Some(&pt_arr),
+                &rl_arr,
+                g.n_top,
+                g.kpool,
+                kmax,
+                block_size,
+            )?
+            else {
+                return Ok(None);
+            };
+            slots_all = s_all;
+            sparse_starts = &owned_starts;
+            sparse_counts = &owned_counts;
+        }
+
+        let mut outs = Vec::with_capacity(lanes.len());
+        let mut sp_pos = 0usize;
+        for (i, plan) in plans.iter().enumerate() {
+            if sp_pos < n_sparse && sparse_lanes[sp_pos] == i {
+                let s_start = sparse_starts[sp_pos];
+                let s_count = sparse_counts[sp_pos];
+                sp_pos += 1;
+                let sp_slots = slots_all.slice(
+                    &[s_start as i64, 0],
+                    &[(s_start + s_count) as i64, kmax as i64],
+                )?;
+                if !plan.dense.is_empty() {
+                    let rows = plan.dense.len();
+                    let dense = MxArray::from_int32(
+                        &dense_rows(plan.dense.start, rows, plan.kmax)?,
+                        &[rows as i64, plan.kmax as i64],
+                    )?;
+                    let pages = lanes[i].slots.pages_for(adapter, lanes[i].seq)?;
+                    let dense_slots = super::paged::slot_ids(pages, &dense)?;
+                    outs.push(MxArray::concatenate(&dense_slots, &sp_slots, 0)?);
+                } else {
+                    outs.push(sp_slots);
+                }
+            } else {
+                let rows = plan.dense.len();
+                let dense = MxArray::from_int32(
+                    &dense_rows(plan.dense.start, rows, plan.kmax)?,
+                    &[rows as i64, plan.kmax as i64],
+                )?;
+                let pages = lanes[i].slots.pages_for(adapter, lanes[i].seq)?;
+                outs.push(super::paged::slot_ids(pages, &dense)?);
+            }
+        }
+        Ok(Some(outs))
     }
 
     fn select_in<P: PooledKeys>(
@@ -1651,16 +2534,18 @@ impl Indexer {
         pooled: &mut P,
         tail: &mut TokTail,
         map_pages: Option<&MxArray>,
+        pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
         let n = call.x.shape_at(0)? as usize;
+        let pre_tok_k = pre.map(|p| &p.tok_k);
         let fast_rollback = (tail.len == 0 && n <= tail.target_ring_cap())
             || (tail.ring_cap > 0 && n <= tail.rollback_slack());
         if fast_rollback {
             let (prev_len, prev_held, prev_groups, had_buf) =
                 (tail.len, tail.held, pooled.groups(), tail.rows.is_some());
             let out = self
-                .update_in(w, call.x, call.start, pooled, tail)
-                .and_then(|()| self.cells_in(w, call, pooled, tail, map_pages));
+                .update_in(w, call.x, call.start, pooled, tail, call.kind, pre_tok_k)
+                .and_then(|()| self.cells_in(w, call, pooled, tail, map_pages, pre));
             if out.is_err() {
                 pooled.cut(prev_groups)?;
                 if !had_buf {
@@ -1678,8 +2563,8 @@ impl Indexer {
             tail: tail.snapshot_lazy().unwrap_or_else(|_| tail.clone()),
         };
         let out = self
-            .update_in(w, call.x, call.start, pooled, tail)
-            .and_then(|()| self.cells_in(w, call, pooled, tail, map_pages));
+            .update_in(w, call.x, call.start, pooled, tail, call.kind, pre_tok_k)
+            .and_then(|()| self.cells_in(w, call, pooled, tail, map_pages, pre));
         if out.is_err() {
             restore_in(pooled, tail, mark)?;
         }

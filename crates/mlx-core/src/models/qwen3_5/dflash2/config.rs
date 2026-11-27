@@ -501,14 +501,13 @@ impl DraftExecutionPolicy {
         }
     }
 
-    /// Capture environment overrides and auto-enable Inkling-2-Mini Metal
-    /// compiled draft + NAX attention when the checkpoint matches Inkling-2-Mini's
-    /// softcapped `32Q/8KV/128D`, 8-row block, 2048-window draft geometry.
+    /// Capture environment overrides and auto-enable Metal compiled draft + NAX
+    /// attention when the checkpoint matches the supported `32Q/8KV/128D`,
+    /// 8-row block, 2048-window draft geometry (both Inkling-2-Mini and dense
+    /// Qwen3.8 27B).
     pub(super) fn default_for_config(config: &DFlash2Config) -> Self {
         let policy = Self::capture();
-        if config.supports_inkling2_execution_defaults()
-            && config.post_edge_softcap().is_some()
-            && unsafe { sys::mlx_metal_is_available() }
+        if config.supports_inkling2_execution_defaults() && unsafe { sys::mlx_metal_is_available() }
         {
             let nax = unsafe { sys::mlx_metal_is_nax_available() };
             policy.with_inkling2_metal_profile(true, nax)
@@ -541,5 +540,50 @@ impl DraftExecutionPolicy {
     pub(super) fn tensor_attention(self) -> bool {
         self.attention_override
             .unwrap_or(self.supported_moe || self.inkling2_nax)
+    }
+}
+
+#[cfg(test)]
+mod default_policy_tests {
+    use super::*;
+
+    #[test]
+    fn dense_qwen38_geometry_auto_enables_metal_compile_and_nax_defaults() {
+        if std::env::var_os("MLX_DFLASH2_COMPILE_DRAFT").is_some()
+            || std::env::var_os("MLX_DFLASH2_ATTENTION_NAX").is_some()
+        {
+            return;
+        }
+        let qwen38 = DFlash2Config {
+            block_size: DFLASH2_DRAFT_PROPOSALS,
+            mask_token_id: 248_070,
+            target_layers: vec![1, 16, 31, 46, 61],
+            target_num_layers: 64,
+            hidden_size: 5120,
+            intermediate_size: 17_408,
+            num_hidden_layers: 5,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 248_320,
+            rms_norm_eps: 1e-6,
+            max_position_embeddings: 262_144,
+            sliding_window: 2048,
+            conv_group_size: 16,
+            conv_kernel_size: 2,
+            selector_rank: 256,
+            selector_top_k: 16,
+            rope_theta: 10_000_000.0,
+            final_logit_softcapping: None,
+            selector_softcap_mode: None,
+            valid_vocab_size: None,
+            capture_final_norm: None,
+            embedding_normalization: None,
+        };
+        let policy = DraftExecutionPolicy::default_for_config(&qwen38);
+        let metal = unsafe { sys::mlx_metal_is_available() };
+        let nax = metal && unsafe { sys::mlx_metal_is_nax_available() };
+        assert_eq!(policy.compile_draft(), metal);
+        assert_eq!(policy.tensor_attention(), nax);
     }
 }

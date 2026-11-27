@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use napi::{Error, Result};
@@ -103,6 +104,8 @@ struct CellMark {
     draft: Option<DraftMark>,
 }
 
+static NEXT_BLOCK_TABLE_GEN: AtomicU64 = AtomicU64::new(1);
+
 /// One paged sequence's cell.
 pub struct OwnerCell {
     layers: Vec<CellLayer>,
@@ -113,6 +116,7 @@ pub struct OwnerCell {
     len: usize,
     segments: Vec<Weak<Segment>>,
     mark: Option<CellMark>,
+    block_table_gen: u64,
 }
 
 impl OwnerCell {
@@ -136,6 +140,7 @@ impl OwnerCell {
             len: 0,
             segments: Vec::new(),
             mark: None,
+            block_table_gen: NEXT_BLOCK_TABLE_GEN.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -195,6 +200,17 @@ impl OwnerCell {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Monotonic generation bumped when this sequence's paged block table is
+    /// released, preempted, or re-created (unchanged across normal appends and
+    /// in-place truncations).
+    pub fn block_table_gen(&self) -> u64 {
+        self.block_table_gen
+    }
+
+    pub fn bump_block_table_gen(&mut self) {
+        self.block_table_gen = NEXT_BLOCK_TABLE_GEN.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn layers(&self) -> &[CellLayer] {
@@ -446,9 +462,9 @@ impl OwnerCell {
         if b == 0 || !b.is_multiple_of(BLOCK_ROWS) {
             return Ok(None);
         }
-        let draft = if self.draft.is_some() {
-            match self.draft_state(b)? {
-                Some(d) => Some(d),
+        let draft_parts = if self.draft.is_some() {
+            match self.draft_state_lazy(b)? {
+                Some(parts) => Some(parts),
                 None => return Ok(None),
             }
         } else {
@@ -462,16 +478,40 @@ impl OwnerCell {
                 CellLayer::Index(ix) => ix.tail().snapshot_lazy().map(StateLayer::Tail),
             })
             .collect::<Result<_>>()?;
-        let live: Vec<&MxArray> = layers
+        let mut live: Vec<&MxArray> = layers
             .iter()
             .filter_map(|sl| match sl {
                 StateLayer::Window(s) => s.rows(),
                 StateLayer::Tail(t) => t.rows(),
             })
             .collect();
+        if let Some((_, fresh, open, tail, seed)) = &draft_parts {
+            for s in fresh {
+                live.push(&s.kv);
+                live.push(&s.pooled);
+            }
+            if let Some(o) = open {
+                live.push(&o.kv);
+                live.extend(o.pooled.iter());
+            }
+            if let Some(r) = tail.rows() {
+                live.push(r);
+            }
+            live.push(seed);
+        }
         if !live.is_empty() {
             MxArray::eval_arrays_with_context(&live, "hy_v4_flash window state")?;
         }
+        let draft = draft_parts.map(|(mut segments, fresh, open, tail, seed)| {
+            segments.extend(fresh.into_iter().map(Arc::new));
+            self.segments = segments.iter().map(Arc::downgrade).collect();
+            DraftState {
+                segments,
+                open,
+                tail,
+                seed,
+            }
+        });
         Ok(Some(PrefixState {
             row: b,
             layers,
@@ -479,7 +519,18 @@ impl OwnerCell {
         }))
     }
 
-    fn draft_state(&mut self, b: usize) -> Result<Option<DraftState>> {
+    fn draft_state_lazy(
+        &self,
+        b: usize,
+    ) -> Result<
+        Option<(
+            Vec<Arc<Segment>>,
+            Vec<Segment>,
+            Option<OpenRows>,
+            TokTail,
+            MxArray,
+        )>,
+    > {
         let Some(d) = self.draft.as_ref() else {
             return Ok(None);
         };
@@ -490,24 +541,20 @@ impl OwnerCell {
         if d.len() != m || d.index().len() != m || d.index().pooled_len() != m / self.kpool {
             return Ok(None);
         }
-        let tail = d.index().tail().snapshot()?;
-        draft_state_at(d, m, self.kpool, &mut self.segments, tail, seed).map(Some)
+        let tail = d.index().tail().snapshot_lazy()?;
+        let (segments, fresh, open) =
+            build_draft_state_lazy(d, m, self.kpool, &self.segments, &tail)?;
+        Ok(Some((segments, fresh, open, tail, seed)))
     }
 }
 
-/// The MTP part of a state whose draft settled at `m` rows: segments of
-/// the whole 32-row blocks below `m` (the ones `shared` still holds are
-/// reused, the rest copied and recorded there), the open rows past them,
-/// `tail` and `seed`. `d` must hold at least `m` rows and their closed
-/// groups.
-pub fn draft_state_at(
+fn build_draft_state_lazy(
     d: &Draft,
     m: usize,
     kpool: usize,
-    shared: &mut Vec<Weak<Segment>>,
-    tail: TokTail,
-    seed: MxArray,
-) -> Result<DraftState> {
+    shared: &[Weak<Segment>],
+    tail: &TokTail,
+) -> Result<(Vec<Arc<Segment>>, Vec<Segment>, Option<OpenRows>)> {
     if d.len() < m || d.index().pooled_len() < m / kpool || tail.len() != m {
         return Err(bad(format!(
             "a draft of {} rows and {} groups for a state of {m} rows",
@@ -520,8 +567,7 @@ pub fn draft_state_at(
     let rows = |a: &MxArray, w: i64, lo: usize, hi: usize| -> Result<MxArray> {
         a.slice(&[lo as i64, 0], &[hi as i64, w])?.deep_copy()
     };
-    let mut segments: Vec<Arc<Segment>> =
-        shared.iter().take(full).map_while(Weak::upgrade).collect();
+    let segments: Vec<Arc<Segment>> = shared.iter().take(full).map_while(Weak::upgrade).collect();
     let mut fresh = Vec::new();
     let mut open = None;
     if m > 0 {
@@ -546,6 +592,23 @@ pub fn draft_state_at(
             });
         }
     }
+    Ok((segments, fresh, open))
+}
+
+/// The MTP part of a state whose draft settled at `m` rows: segments of
+/// the whole 32-row blocks below `m` (the ones `shared` still holds are
+/// reused, the rest copied and recorded there), the open rows past them,
+/// `tail` and `seed`. `d` must hold at least `m` rows and their closed
+/// groups.
+pub fn draft_state_at(
+    d: &Draft,
+    m: usize,
+    kpool: usize,
+    shared: &mut Vec<Weak<Segment>>,
+    tail: TokTail,
+    seed: MxArray,
+) -> Result<DraftState> {
+    let (mut segments, fresh, open) = build_draft_state_lazy(d, m, kpool, shared, &tail)?;
     let mut live: Vec<&MxArray> = fresh.iter().flat_map(|s| [&s.kv, &s.pooled]).collect();
     if let Some(o) = &open {
         live.push(&o.kv);

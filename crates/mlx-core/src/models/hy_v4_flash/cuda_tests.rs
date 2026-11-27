@@ -2752,6 +2752,7 @@ fn cuda_store_open_honors_reserve_override_and_turn_headroom() {
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
 
     // 1) CachePlan::AdmitWith(reserve = 8 GiB): admits on 16 GiB host, preserves 8 GiB
@@ -3717,6 +3718,7 @@ fn run_synthetic_e2e_trace(path: &PathBuf, cuda_fast: bool) -> E2eTrace {
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
     let store = Store::open(std::slice::from_ref(path), &opts).unwrap();
     assert!(
@@ -4024,6 +4026,7 @@ fn cuda_moe_prefill_releases_workspace_and_decode_rollback_recovers() {
             mmap: MmapMode::Off,
             mmap_prewarm: MmapMode::Off,
             mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+            extra_fixed_bytes: 0,
         };
         let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
         store.begin_turn(0).unwrap();
@@ -5028,6 +5031,7 @@ fn cuda_flat_final_deferred_commit_failure_surfaces_before_turn_success() {
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
     let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
     let mtp = MtpLayer::load(&store.scan, &store.shards, &store.model).unwrap();
@@ -5304,6 +5308,7 @@ fn cuda_trunk_cancel_after_indexed_layer_restores_materialized_tail() {
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
     let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
     let ctx = store.ctx;
@@ -5402,6 +5407,7 @@ fn cuda_lagged_step_linear_tail_failure_restores_and_retries() {
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
     let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
     let mtp = MtpLayer::load(&store.scan, &store.shards, &store.model).unwrap();
@@ -5536,6 +5542,7 @@ fn cuda_draft_mark_survives_in_place_ring_wrap() {
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
     let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
     let mtp = MtpLayer::load(&store.scan, &store.shards, &store.model).unwrap();
@@ -5634,6 +5641,7 @@ fn cuda_steady_state_decode_and_verify_single_host_wait_across_kpool_boundary() 
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
     let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
     let mtp = MtpLayer::load(&store.scan, &store.shards, &store.model).unwrap();
@@ -5683,6 +5691,7 @@ fn cuda_steady_state_decode_and_verify_single_host_wait_across_kpool_boundary() 
             Want {
                 logits: super::model::Logits::All,
                 hidden: true,
+                topk: false,
             },
             None,
             None,
@@ -5866,6 +5875,7 @@ fn cuda_flat_verify_deferred_write_failure_rolls_back() {
         mmap: MmapMode::Off,
         mmap_prewarm: MmapMode::Off,
         mmap_chunk_max: MMAP_PREFILL_CHUNK_MAX,
+        extra_fixed_bytes: 0,
     };
     let store = Store::open(std::slice::from_ref(&path), &opts).unwrap();
     let mtp = MtpLayer::load(&store.scan, &store.shards, &store.model).unwrap();

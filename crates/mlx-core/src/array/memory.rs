@@ -126,6 +126,32 @@ pub fn synchronize_and_clear_cache() {
     super::data::host_waits::end(watch);
 }
 
+/// [`synchronize`] that fails on a native error without clearing the caching
+/// allocator. MLX throws a failed GPU command's error (e.g. Metal OOM) once,
+/// at the next synchronize, so callers checking whether prior async GPU work
+/// succeeded must inspect this result.
+#[cfg_attr(test, track_caller)]
+pub fn synchronize_checked(context: &str) -> napi::Result<()> {
+    #[cfg(test)]
+    TEST_SYNCHRONIZE_CALLS.with(|c| c.set(c.get() + 1));
+    #[cfg(test)]
+    super::data::arm_native_failure_at(context);
+    #[cfg(test)]
+    let watch = super::data::host_waits::begin_always("synchronize_checked");
+    let synchronized = unsafe { sys::mlx_synchronize() };
+    #[cfg(test)]
+    super::data::host_waits::end(watch);
+    if synchronized {
+        Ok(())
+    } else {
+        let detail = super::data::take_native_error()
+            .unwrap_or_else(|| "unknown native MLX exception".to_owned());
+        Err(Error::from_reason(format!(
+            "MLX synchronize failed in {context}: {detail}"
+        )))
+    }
+}
+
 /// [`synchronize_and_clear_cache`] that fails on a native error. MLX throws a
 /// failed GPU command's error (e.g. Metal OOM) once, at the next
 /// synchronize, so a caller that drops it runs on what the command wrote

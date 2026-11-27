@@ -65,13 +65,29 @@ pub(crate) struct CompactPrefillInputsCache {
 
 /// Varlen-specific sequence metadata for the current prefill chunk.
 pub(crate) struct VarlenPrefillInputsCache {
+    pub table_identity: u64,
+    pub physical_revision: u64,
     pub token_count: u32,
     pub cached_prefix_len: u32,
     pub query_len: u32,
     pub block_count: u32,
+    pub pool_block_count: u32,
     pub block_table: MxArray,
     pub seq_lens: MxArray,
     pub cu_seqlens_q: MxArray,
+}
+
+/// Cached `[1, block_count]` physical block-table array for varlen prefill and
+/// verify launches, keyed on `(table_identity, physical_revision, block_count,
+/// pool_block_count)`. Survives `MetadataClear::PrefillInputs` so cursor moves
+/// that do not allocate or relayout a physical block (31/32 waves for 32-token
+/// pages) reuse the exact `MxArray` with zero host allocations or CPU→GPU uploads.
+pub(crate) struct VarlenBlockTableCache {
+    pub table_identity: u64,
+    pub physical_revision: u64,
+    pub block_count: u32,
+    pub pool_block_count: u32,
+    pub block_table: MxArray,
 }
 
 /// Split-lifetime decode metadata for the MLX `paged_attention` bridge.
@@ -126,6 +142,18 @@ pub(crate) struct WriteSlotMappingCache {
     pub slot_mapping: MxArray,
 }
 
+/// Cached exact index-plane destination slots for the current wave's pooled
+/// key store. Hy4 has 12 indexed layers that write the same group range for
+/// each owner, so this builds the int32 slot array once per owner on the
+/// first indexed layer and reuses it across all remaining indexed layers.
+pub(crate) struct CachedIndexWriteSlots {
+    pub physical_revision: u64,
+    pub start_group: u32,
+    pub num_groups: u32,
+    pub index_rows_per_block: u32,
+    pub slots: MxArray,
+}
+
 /// One process-memory sample per recorded prefill chunk. Every
 /// full-attention layer in that chunk must make the same routing decision;
 /// re-running the probes per layer is both wasteful and can produce a
@@ -161,8 +189,11 @@ pub(crate) struct RequestMetadataCaches {
     pub prefill_attention_inputs_cache: Option<PrefillPagedAttentionInputsCache>,
     pub compact_prefill_inputs_cache: Option<CompactPrefillInputsCache>,
     pub varlen_prefill_inputs_cache: Option<VarlenPrefillInputsCache>,
+    pub varlen_block_table_cache: Option<VarlenBlockTableCache>,
+    pub varlen_cu_seqlens_q_cache: Option<(u32, MxArray)>,
     pub decode_attention_inputs_cache: Option<DecodePagedAttentionInputsCache>,
     pub write_slot_mapping_cache: Option<WriteSlotMappingCache>,
+    pub index_write_slot_cache: Option<CachedIndexWriteSlots>,
     pub prefill_memory_snapshot_cache: Option<PrefillMemorySnapshotCache>,
     pub decode_planning_cache: Option<DecodePlanningCache>,
 }
@@ -239,7 +270,9 @@ impl PagedMetadataCache {
             }
             MetadataClear::AttentionInputs => {
                 self.invalidate(MetadataClear::PrefillInputs);
+                self.request.varlen_block_table_cache = None;
                 self.request.decode_attention_inputs_cache = None;
+                self.request.index_write_slot_cache = None;
             }
             MetadataClear::ActiveRequest => {
                 self.request = RequestMetadataCaches::default();
@@ -429,8 +462,9 @@ impl PagedMetadataCache {
             })
     }
 
-    /// Build, evaluate, and store the slot-mapping array for one write
-    /// chunk after [`Self::write_slot_mapping`] missed.
+    /// Build and store the slot-mapping array for one write chunk after
+    /// [`Self::write_slot_mapping`] missed. `MxArray::from_int64` creates an
+    /// already-available host-backed array so no `eval_arrays` call is needed.
     pub(crate) fn store_write_slot_mapping(
         &mut self,
         token_count: u32,
@@ -443,8 +477,6 @@ impl PagedMetadataCache {
         let last_slot = slot_mapping.last().copied().unwrap_or(-1);
         let slot_mapping_arr = MxArray::from_int64(&slot_mapping, &[num_tokens as i64])
             .map_err(|e| format!("update_keys_values_native slot_mapping: {e}"))?;
-        MxArray::eval_arrays(&[&slot_mapping_arr])
-            .map_err(|e| format!("update_keys_values_native slot_mapping eval: {e}"))?;
 
         self.request.write_slot_mapping_cache = Some(WriteSlotMappingCache {
             token_count,
@@ -465,6 +497,54 @@ impl PagedMetadataCache {
             cache.first_slot,
             cache.last_slot,
         ))
+    }
+
+    /// Cached int32 index-plane destination slot array for the active request
+    /// when `(physical_revision, start_group, num_groups,
+    /// index_rows_per_block)` still matches.
+    pub(crate) fn index_write_slots(
+        &self,
+        physical_revision: u64,
+        start_group: u32,
+        num_groups: u32,
+        index_rows_per_block: u32,
+    ) -> Option<MxArray> {
+        self.request
+            .index_write_slot_cache
+            .as_ref()
+            .filter(|cache| {
+                cache.physical_revision == physical_revision
+                    && cache.start_group == start_group
+                    && cache.num_groups == num_groups
+                    && cache.index_rows_per_block == index_rows_per_block
+            })
+            .map(|cache| cache.slots.clone())
+    }
+
+    /// Build and store the int32 index-plane destination slot array after
+    /// [`Self::index_write_slots`] missed.
+    pub(crate) fn store_index_write_slots(
+        &mut self,
+        physical_revision: u64,
+        start_group: u32,
+        num_groups: u32,
+        index_rows_per_block: u32,
+        slots: Vec<i32>,
+    ) -> Result<MxArray, String> {
+        let slots_arr =
+            MxArray::from_int32(&slots, &[i64::from(num_groups)]).map_err(|e| e.to_string())?;
+        self.request.index_write_slot_cache = Some(CachedIndexWriteSlots {
+            physical_revision,
+            start_group,
+            num_groups,
+            index_rows_per_block,
+            slots: slots_arr,
+        });
+        self.request
+            .index_write_slot_cache
+            .as_ref()
+            .map(|cache| cache.slots.clone())
+            .ok_or_else(|| "index_write_slot_cache was just populated".to_string())
     }
 
     /// Build and cache a compact one-dimensional physical block-ID array
@@ -534,6 +614,115 @@ impl PagedMetadataCache {
         Ok((cache.block_ids.clone(), cache.block_count))
     }
 
+    /// Resolve and cache ONLY the `[1, block_count]` physical block-table array
+    /// for a continuing prefill/verify sequence without allocating or uploading
+    /// `seq_lens` or `cu_seqlens_q`.
+    ///
+    /// Keyed on `(table_identity, physical_revision, block_count, pool_block_count)`
+    /// so waves that stay within the already-allocated pages reuse the cached
+    /// `MxArray` with zero host allocations or CPU→GPU uploads.
+    #[allow(dead_code)]
+    pub(crate) fn varlen_prefill_block_table(
+        &mut self,
+        block_table: Option<&SequenceBlockTable>,
+        cached_prefix_len: u32,
+        query_len: u32,
+        block_size: u32,
+        pool_block_count: u32,
+    ) -> Result<(MxArray, u32, u32), String> {
+        if query_len == 0 {
+            return Err("varlen prefill requires query_len > 0".to_string());
+        }
+        let total_context = cached_prefix_len
+            .checked_add(query_len)
+            .ok_or_else(|| "varlen prefill total context overflow".to_string())?;
+        if total_context > i32::MAX as u32 || query_len > i32::MAX as u32 {
+            return Err(format!(
+                "varlen prefill metadata exceeds int32 range \
+                 (query_len={query_len}, total_context={total_context})"
+            ));
+        }
+        let block_table_ref = block_table
+            .ok_or_else(|| "varlen prefill requested before reset_for_new_request".to_string())?;
+        let recorded = block_table_ref.num_tokens();
+        if recorded < total_context {
+            return Err(format!(
+                "varlen prefill: recorded token count {recorded} is less than \
+                 cached_prefix_len + query_len ({cached_prefix_len} + {query_len} = \
+                 {total_context}); call record_tokens for the whole chunk first"
+            ));
+        }
+        let (table_arr, block_count) = self.cached_varlen_block_table(
+            block_table_ref,
+            total_context,
+            block_size,
+            pool_block_count,
+        )?;
+        Ok((table_arr, block_count, total_context))
+    }
+
+    fn cached_varlen_block_table(
+        &mut self,
+        block_table: &SequenceBlockTable,
+        total_context: u32,
+        block_size: u32,
+        pool_block_count: u32,
+    ) -> Result<(MxArray, u32), String> {
+        #[cfg(test)]
+        let reshaped = RESHAPED_BLOCK_TABLE.with(Cell::get);
+        #[cfg(not(test))]
+        let reshaped = false;
+
+        let table_identity = block_table.metadata_identity();
+        let physical_revision = block_table.physical_revision();
+        let needed_blocks = total_context.div_ceil(block_size);
+
+        if !reshaped
+            && let Some(cache) = self.request.varlen_block_table_cache.as_ref()
+            && cache.table_identity == table_identity
+            && cache.physical_revision == physical_revision
+            && cache.block_count == needed_blocks
+            && cache.pool_block_count == pool_block_count
+        {
+            return Ok((cache.block_table.clone(), cache.block_count));
+        }
+
+        let (block_table_arr, block_count) = if reshaped {
+            let (block_ids, block_count) = self.compact_prefill_block_ids(
+                Some(block_table),
+                total_context,
+                0,
+                block_size,
+                pool_block_count,
+            )?;
+            let block_table_arr = block_ids
+                .reshape(&[1, block_count as i64])
+                .map_err(|e| format!("varlen prefill block_table reshape: {e}"))?;
+            MxArray::eval_arrays(&[&block_table_arr])
+                .map_err(|e| format!("varlen prefill metadata eval: {e}"))?;
+            (block_table_arr, block_count)
+        } else {
+            let (block_ids, block_count) = compact_prefill_block_id_list(
+                block_table,
+                total_context,
+                0,
+                block_size,
+                pool_block_count,
+            )?;
+            let block_table_arr = MxArray::from_int32(&block_ids, &[1, block_count as i64])
+                .map_err(|e| format!("varlen prefill block_table: {e}"))?;
+            self.request.varlen_block_table_cache = Some(VarlenBlockTableCache {
+                table_identity,
+                physical_revision,
+                block_count,
+                pool_block_count,
+                block_table: block_table_arr.clone(),
+            });
+            (block_table_arr, block_count)
+        };
+        Ok((block_table_arr, block_count))
+    }
+
     /// Build the compact metadata for a single continuing prefill
     /// sequence. The block table has shape `[1, block_count]`, `seq_lens`
     /// contains the complete context length after the chunk, and
@@ -561,9 +750,9 @@ impl PagedMetadataCache {
                  (query_len={query_len}, total_context={total_context})"
             ));
         }
-        let recorded = block_table
-            .ok_or_else(|| "varlen prefill requested before reset_for_new_request".to_string())?
-            .num_tokens();
+        let block_table_ref = block_table
+            .ok_or_else(|| "varlen prefill requested before reset_for_new_request".to_string())?;
+        let recorded = block_table_ref.num_tokens();
         if recorded < total_context {
             return Err(format!(
                 "varlen prefill: recorded token count {recorded} is less than \
@@ -571,11 +760,16 @@ impl PagedMetadataCache {
                  {total_context}); call record_tokens for the whole chunk first"
             ));
         }
+        let table_identity = block_table_ref.metadata_identity();
+        let physical_revision = block_table_ref.physical_revision();
 
         if let Some(cache) = self.request.varlen_prefill_inputs_cache.as_ref()
+            && cache.table_identity == table_identity
+            && cache.physical_revision == physical_revision
             && cache.token_count == recorded
             && cache.cached_prefix_len == cached_prefix_len
             && cache.query_len == query_len
+            && cache.pool_block_count == pool_block_count
         {
             return Ok((
                 cache.block_table.clone(),
@@ -586,50 +780,35 @@ impl PagedMetadataCache {
             ));
         }
 
-        #[cfg(test)]
-        let reshaped = RESHAPED_BLOCK_TABLE.with(Cell::get);
-        #[cfg(not(test))]
-        let reshaped = false;
-        let (block_table, block_count) = if reshaped {
-            let (block_ids, block_count) = self.compact_prefill_block_ids(
-                block_table,
-                total_context,
-                0,
-                block_size,
-                pool_block_count,
-            )?;
-            let block_table = block_ids
-                .reshape(&[1, block_count as i64])
-                .map_err(|e| format!("varlen prefill block_table reshape: {e}"))?;
-            MxArray::eval_arrays(&[&block_table])
-                .map_err(|e| format!("varlen prefill metadata eval: {e}"))?;
-            (block_table, block_count)
-        } else {
-            let block_table = block_table.ok_or_else(|| {
-                "varlen prefill requested before reset_for_new_request".to_string()
-            })?;
-            let (block_ids, block_count) = compact_prefill_block_id_list(
-                block_table,
-                total_context,
-                0,
-                block_size,
-                pool_block_count,
-            )?;
-            let block_table = MxArray::from_int32(&block_ids, &[1, block_count as i64])
-                .map_err(|e| format!("varlen prefill block_table: {e}"))?;
-            (block_table, block_count)
-        };
+        let (block_table_arr, block_count) = self.cached_varlen_block_table(
+            block_table_ref,
+            total_context,
+            block_size,
+            pool_block_count,
+        )?;
         let seq_lens = MxArray::from_int32(&[total_context as i32], &[1])
             .map_err(|e| format!("varlen prefill seq_lens: {e}"))?;
-        let cu_seqlens_q = MxArray::from_int32(&[0, query_len as i32], &[2])
-            .map_err(|e| format!("varlen prefill cu_seqlens_q: {e}"))?;
+        let cu_seqlens_q = if let Some((cached_qlen, cached_arr)) =
+            self.request.varlen_cu_seqlens_q_cache.as_ref()
+            && *cached_qlen == query_len
+        {
+            cached_arr.clone()
+        } else {
+            let arr = MxArray::from_int32(&[0, query_len as i32], &[2])
+                .map_err(|e| format!("varlen prefill cu_seqlens_q: {e}"))?;
+            self.request.varlen_cu_seqlens_q_cache = Some((query_len, arr.clone()));
+            arr
+        };
 
         self.request.varlen_prefill_inputs_cache = Some(VarlenPrefillInputsCache {
+            table_identity,
+            physical_revision,
             token_count: recorded,
             cached_prefix_len,
             query_len,
             block_count,
-            block_table,
+            pool_block_count,
+            block_table: block_table_arr,
             seq_lens,
             cu_seqlens_q,
         });
@@ -1109,5 +1288,216 @@ mod host_table_tests {
             error.contains("block_table[4]=12 out of range for pool block count 12"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn write_slot_mapping_is_already_available_without_eval() {
+        let mut cache = PagedMetadataCache::default();
+        let (arr, first, last) = cache
+            .store_write_slot_mapping(16, 10, 4, 7, vec![100, 101, 102, 103])
+            .expect("store write slot mapping");
+        assert_eq!((first, last), (100, 103));
+        assert!(
+            unsafe { mlx_sys::mlx_array_is_available(arr.as_raw_ptr()) },
+            "from_int64 write slot mapping must already be available without eval"
+        );
+        assert_eq!(
+            arr.astype(crate::array::DType::Int32)
+                .unwrap()
+                .to_int32()
+                .expect("slots")
+                .to_vec(),
+            vec![100, 101, 102, 103]
+        );
+        let (hit, h_first, h_last) = cache
+            .write_slot_mapping(16, 10, 4, 7)
+            .expect("write_slot_mapping cache hit");
+        assert_eq!((h_first, h_last), (100, 103));
+        assert_eq!(
+            hit.astype(crate::array::DType::Int32)
+                .unwrap()
+                .to_int32()
+                .expect("hit slots")
+                .to_vec(),
+            vec![100, 101, 102, 103]
+        );
+    }
+
+    #[test]
+    fn index_write_slot_cache_hits_and_invalidates_on_revision_and_clear() {
+        use super::MetadataClear;
+
+        let mut cache = PagedMetadataCache::default();
+        assert!(cache.index_write_slots(1, 8, 2, 8).is_none());
+
+        let stored = cache
+            .store_index_write_slots(1, 8, 2, 8, vec![24, 25])
+            .expect("store index write slots");
+        assert!(
+            unsafe { mlx_sys::mlx_array_is_available(stored.as_raw_ptr()) },
+            "from_int32 index write slots must already be available"
+        );
+        assert_eq!(stored.to_int32().expect("stored").to_vec(), vec![24, 25]);
+
+        // Exact key hits across layers.
+        let hit = cache
+            .index_write_slots(1, 8, 2, 8)
+            .expect("cache hit on matching key");
+        assert_eq!(hit.to_int32().expect("hit").to_vec(), vec![24, 25]);
+
+        // Any key dimension change misses (physical_revision, start_group,
+        // num_groups, index_rows_per_block).
+        assert!(cache.index_write_slots(2, 8, 2, 8).is_none());
+        assert!(cache.index_write_slots(1, 9, 2, 8).is_none());
+        assert!(cache.index_write_slots(1, 8, 3, 8).is_none());
+        assert!(cache.index_write_slots(1, 8, 2, 4).is_none());
+
+        // AttentionInputs invalidation clears index_write_slot_cache.
+        cache.invalidate(MetadataClear::AttentionInputs);
+        assert!(cache.index_write_slots(1, 8, 2, 8).is_none());
+
+        // ActiveRequest invalidation also clears index_write_slot_cache.
+        cache
+            .store_index_write_slots(3, 16, 1, 8, vec![40])
+            .expect("repopulate");
+        assert!(cache.index_write_slots(3, 16, 1, 8).is_some());
+        cache.invalidate(MetadataClear::ActiveRequest);
+        assert!(cache.index_write_slots(3, 16, 1, 8).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn adapter_store_index_rows_reuses_slots_across_layers_and_invalidates_on_growth() {
+        use crate::array::{DType, MxArray};
+        use crate::models::hy_v4_flash::paged::{PageGeometry, create};
+
+        let pg = PageGeometry {
+            layers: 3,
+            half: 288,
+            index_rows: 8,
+            index_dim: 128,
+        };
+        let mut adapter = match create(&pg, 256, 16, 16, u64::MAX) {
+            Ok(a) => a,
+            Err(e) if crate::test_support::metal_device_absent(&e.to_string()) => {
+                eprintln!("skipping adapter_store_index_rows test: {e}");
+                return;
+            }
+            Err(e) => panic!("Hy4 paged pool: {e}"),
+        };
+
+        // Interleave seq 2 between seq 1's pages so physical pages are non-contiguous.
+        adapter.record_tokens_for(1, &[1; 32]).unwrap();
+        adapter.record_tokens_for(2, &[2; 32]).unwrap();
+        adapter.record_tokens_for(1, &[1; 32]).unwrap();
+        adapter.activate_request(1).unwrap();
+        let rev0 = adapter.block_table().unwrap().physical_revision();
+
+        let rows_a = MxArray::ones(&[2, 128], Some(DType::Float16)).unwrap();
+        for layer in 0..3u32 {
+            let _ = adapter.store_index_rows(layer, &rows_a, 8).unwrap();
+            let cached = adapter
+                .meta_index_write_slots_for_test(rev0, 8, 2, 8)
+                .expect("index_write_slot_cache populated and reused across all 3 layers");
+            let page1 = adapter.block_table().unwrap().block_ids()[1] as i32;
+            assert_eq!(
+                cached.to_int32().unwrap().to_vec(),
+                vec![page1 * 8, page1 * 8 + 1]
+            );
+        }
+
+        // Allocating a third page bumps physical_revision and updates the cache.
+        adapter.record_tokens_for(1, &[1; 32]).unwrap();
+        let rev1 = adapter.block_table().unwrap().physical_revision();
+        assert_ne!(rev1, rev0);
+        assert!(
+            adapter
+                .meta_index_write_slots_for_test(rev1, 8, 2, 8)
+                .is_none()
+        );
+
+        let _ = adapter.store_index_rows(0, &rows_a, 16).unwrap();
+        let page2 = adapter.block_table().unwrap().block_ids()[2] as i32;
+        let cached1 = adapter
+            .meta_index_write_slots_for_test(rev1, 16, 2, 8)
+            .expect("updated cache after physical_revision bump");
+        assert_eq!(
+            cached1.to_int32().unwrap().to_vec(),
+            vec![page2 * 8, page2 * 8 + 1]
+        );
+    }
+
+    #[test]
+    fn varlen_block_table_cache_hits_across_unchanged_physical_revision_and_misses_on_growth() {
+        use super::MetadataClear;
+
+        // 5 blocks of 16 tokens = 80-token capacity; start with 66 recorded tokens.
+        let mut tbl = table();
+        tbl.set_num_tokens(66);
+        let mut cache = PagedMetadataCache::default();
+
+        // Wave 1: 58 committed + 8 verify = 66 tokens (5 blocks).
+        let (bt1, seq1, cu1, count1, total1) = cache
+            .varlen_prefill_attention_inputs(Some(&tbl), 58, 8, 16, 16)
+            .expect("wave 1");
+        assert_eq!((count1, total1), (5, 66));
+        assert_eq!(bt1.to_int32().unwrap().to_vec(), vec![7, 3, 9, 1, 12]);
+        assert_eq!(seq1.to_int32().unwrap().to_vec(), vec![66]);
+        assert_eq!(cu1.to_int32().unwrap().to_vec(), vec![0, 8]);
+        let bt1_ptr = bt1.as_raw_ptr();
+        let cu1_ptr = cu1.as_raw_ptr();
+
+        // Advance cursor within the SAME physical block (no new page allocated)
+        // and simulate `record_tokens` invalidating `MetadataClear::PrefillInputs`.
+        tbl.set_num_tokens(74);
+        cache.invalidate(MetadataClear::PrefillInputs);
+
+        // Wave 2: 66 committed + 8 verify = 74 tokens (still 5 blocks, same physical_revision!).
+        let (bt2, seq2, cu2, count2, total2) = cache
+            .varlen_prefill_attention_inputs(Some(&tbl), 66, 8, 16, 16)
+            .expect("wave 2");
+        assert_eq!((count2, total2), (5, 74));
+        assert_eq!(
+            bt2.as_raw_ptr(),
+            bt1_ptr,
+            "unchanged physical_revision must reuse exact cached block_table MxArray"
+        );
+        assert_eq!(
+            cu2.as_raw_ptr(),
+            cu1_ptr,
+            "same query_len must reuse cached cu_seqlens_q MxArray"
+        );
+        assert_eq!(seq2.to_int32().unwrap().to_vec(), vec![74]);
+
+        // Block-table-only helper hits the exact same cached MxArray with 0 uploads.
+        let (bt_only, count_only, total_only) = cache
+            .varlen_prefill_block_table(Some(&tbl), 68, 6, 16, 16)
+            .expect("block_table only");
+        assert_eq!((count_only, total_only), (5, 74));
+        assert_eq!(bt_only.as_raw_ptr(), bt1_ptr);
+
+        // Allocate a 6th physical block (bumps physical_revision) -> must miss and rebuild.
+        tbl.add_block(Arc::new(PhysicalBlock::new(15)));
+        tbl.set_num_tokens(82);
+        cache.invalidate(MetadataClear::PrefillInputs);
+        let (bt3, seq3, _, count3, total3) = cache
+            .varlen_prefill_attention_inputs(Some(&tbl), 74, 8, 16, 16)
+            .expect("wave 3 after growth");
+        assert_eq!((count3, total3), (6, 82));
+        assert_ne!(bt3.as_raw_ptr(), bt1_ptr);
+        assert_eq!(bt3.to_int32().unwrap().to_vec(), vec![7, 3, 9, 1, 12, 15]);
+        assert_eq!(seq3.to_int32().unwrap().to_vec(), vec![82]);
+
+        // AttentionInputs and ActiveRequest clears must drop varlen_block_table_cache.
+        let bt3_ptr = bt3.as_raw_ptr();
+        cache.invalidate(MetadataClear::AttentionInputs);
+        assert!(cache.request.varlen_block_table_cache.is_none());
+        let (bt4, _, _) = cache
+            .varlen_prefill_block_table(Some(&tbl), 74, 8, 16, 16)
+            .expect("rebuilt after AttentionInputs clear");
+        assert_ne!(bt4.as_raw_ptr(), bt3_ptr);
+        cache.invalidate(MetadataClear::ActiveRequest);
+        assert!(cache.request.varlen_block_table_cache.is_none());
+        assert!(cache.request.varlen_cu_seqlens_q_cache.is_none());
     }
 }

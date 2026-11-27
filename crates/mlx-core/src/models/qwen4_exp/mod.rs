@@ -571,6 +571,7 @@ impl ChatBackend for Inner {
             self.rows.clear();
             self.active_seq = None;
             self.mtp = mtp::State::default();
+            self.reset_all_draft_lanes();
             self.prefix_states.reset(self.disk.is_some());
             if let Some(disk) = &mut self.disk {
                 disk.reset();

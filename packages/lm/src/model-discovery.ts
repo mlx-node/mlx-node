@@ -4,6 +4,7 @@ import type { Dirent } from 'node:fs';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
+import { isDraftOnlyConfig, isDraftOnlyDirectory } from './draft-companion.js';
 import {
   launchPresetFor,
   familyTraitsFor,
@@ -291,7 +292,7 @@ async function readDiscoveryMetadata(
       : undefined;
     const supportsImages =
       familyDataFor(modelType)?.visionConfigKeys?.some((key) => nonEmptyRecord(config[key])) ?? false;
-    const draftOnly = Array.isArray(config.architectures) && config.architectures.includes('DFlash2DraftModel');
+    const draftOnly = isDraftOnlyConfig(config);
 
     return {
       contextWindow: root ?? nested ?? fallbackContextWindow,
@@ -609,6 +610,10 @@ export async function discoverLocalChatModels(
         if (inventory.hasGguf) continue;
         // Weights on a disk that is away: the root config.json alone must not list the folder as a model.
         if (inventory.hasDeadWeightLink || variants.deadLink) continue;
+      }
+      if (isDraftOnlyDirectory(full)) {
+        if (debug) console.warn(`[mlx] skip ${full}: companion draft checkpoint is not a chat model`);
+        continue;
       }
       const modelType = await detectModelType(full);
       await append(entry.name, full, full, modelType, entry.name, 'mlx', undefined, (config) =>

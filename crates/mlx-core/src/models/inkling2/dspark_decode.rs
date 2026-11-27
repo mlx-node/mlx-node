@@ -320,7 +320,7 @@ impl Inkling2DsparkStepper<'_> {
             let conv = rt.conv_states.get_mut(&self.seq_id).ok_or_else(|| {
                 Error::from_reason("Inkling2 speculative commit: missing ShortConv state")
             })?;
-            tape.commit_prefix(keep, conv)?;
+            tape.commit_prefix_after_linear_forward(keep, conv)?;
 
             let committed = rt
                 .coordinator
@@ -810,6 +810,8 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                     )));
                 }
                 Err(err) => {
+                    // Drain any in-flight Metal GPU work before retracting KV blocks.
+                    crate::array::synchronize();
                     if let Some(rt) = self.inner.paged.as_mut() {
                         let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
                         if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
@@ -1023,6 +1025,8 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                 )));
             }
             Err(err) => {
+                // Drain any in-flight Metal GPU work before retracting KV blocks.
+                crate::array::synchronize();
                 if let Some(rt) = self.inner.paged.as_mut() {
                     let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
                     if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
@@ -1544,7 +1548,6 @@ impl PagedDsparkBackend for Inkling2Inner {
                 prefix,
                 &mut draft_ctx,
             )?;
-            draft_ctx.eval_state()?;
             self.dspark_turn_contexts
                 .insert(seq_id, Inkling2DraftContext::Dflash2(draft_ctx));
             return logits_2d.squeeze(Some(&[0]));
@@ -1573,7 +1576,6 @@ impl PagedDsparkBackend for Inkling2Inner {
             Some(prefix),
             |draft, taps, chunk_len| draft_ctx.append_taps(draft, taps, chunk_len),
         )?;
-        draft_ctx.eval_state()?;
         self.dspark_turn_contexts
             .insert(seq_id, Inkling2DraftContext::Dspark(draft_ctx));
         logits_2d.squeeze(Some(&[0]))

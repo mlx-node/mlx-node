@@ -45,6 +45,7 @@ pub(super) fn kquant_rows_merge(packed: &QuantizedLinear, widths: &[i64]) -> boo
 /// write their slots in place (`mlx_kv_store_rows`), and the attention reads
 /// the buffers in place, so neither the commit nor the propose copies the
 /// window, and nothing ever grows.
+#[derive(Clone)]
 pub(crate) struct DraftKvWindow {
     pub(super) keys: Option<MxArray>,
     pub(super) values: Option<MxArray>,
@@ -397,6 +398,7 @@ pub(crate) struct ProjectedContext {
     kv: Vec<(MxArray, MxArray)>,
 }
 
+#[derive(Clone)]
 pub(crate) struct DFlash2ContextCache {
     pub(super) layers: Vec<DraftKvWindow>,
     /// The sliding mask depends only on the window/block geometry, which

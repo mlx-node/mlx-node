@@ -14,6 +14,7 @@
 //! sequence. A 32-row block holds whole groups, so a page depends only on
 //! its own tokens.
 
+use std::cell::OnceCell;
 use std::sync::{Arc, Mutex};
 
 use mlx_paged_attn::metal::MetalDtype;
@@ -24,7 +25,7 @@ use super::cache::ROW_DTYPE;
 use super::config::{Attn, HyV4FlashConfig};
 use super::store::LANES_MAX;
 use crate::array::{DType, MxArray};
-use crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter;
+use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 
 /// Rows per page.
 pub const BLOCK: u32 = 32;
@@ -278,36 +279,95 @@ pub fn slot_ids(pages: &MxArray, idx: &MxArray) -> Result<MxArray> {
         .where_(&slot, &MxArray::from_int32(&[-1], &[1])?)
 }
 
-/// The active request's pages on the GPU, to turn logical rows into slot
-/// ids.
+/// The active request's pages on the GPU, lazily uploaded on first use so
+/// batched paged decode waves that build a wave-wide page table never pay an
+/// unused per-owner upload.
 pub struct SlotMap {
-    pages: MxArray,
+    pages: OnceCell<MxArray>,
     table: (u64, u64),
 }
 
 impl SlotMap {
     /// The map of the active request's pages now; build it after the call's
-    /// rows are recorded.
+    /// rows are recorded. Validates page bounds on CPU without uploading to
+    /// the GPU until [`Self::pages`] or [`Self::pages_for`] is called.
     pub fn of(adapter: &PagedKVCacheAdapter) -> Result<Self> {
         let t = adapter
             .block_table()
             .ok_or_else(|| bad("slot map with no active request"))?;
+        let blocks = t.blocks();
+        let top = blocks
+            .iter()
+            .map(|b| b.block_id)
+            .max()
+            .map_or(0, |b| u64::from(b) + 1)
+            * u64::from(BLOCK);
+        if blocks.is_empty() || top > i32::MAX as u64 {
+            return Err(bad(format!(
+                "{} pages ending at slot {top} do not map to i32 slots",
+                blocks.len()
+            )));
+        }
         Ok(Self {
-            pages: page_ids(&t.block_ids())?,
+            pages: OnceCell::new(),
             table: (t.metadata_identity(), t.physical_revision()),
         })
     }
 
-    /// Validated `[pages]` i32 page table of the active request. Refused once
-    /// the active request's pages differ from the ones the map was built on.
-    pub fn pages(&self, adapter: &PagedKVCacheAdapter) -> Result<&MxArray> {
+    /// `(metadata_identity, physical_revision)` this map was built on.
+    pub(crate) fn table_key(&self) -> (u64, u64) {
+        self.table
+    }
+
+    /// Whether the GPU page array has been lazily uploaded yet.
+    #[cfg(test)]
+    pub(crate) fn is_materialized(&self) -> bool {
+        self.pages.get().is_some()
+    }
+
+    /// Checks that the active request still holds the same pages this map was
+    /// built on, without uploading the GPU page array.
+    pub fn verify(&self, adapter: &PagedKVCacheAdapter) -> Result<()> {
         let now = adapter
             .block_table()
             .map(|t| (t.metadata_identity(), t.physical_revision()));
         if now != Some(self.table) {
             return Err(bad("slot map of other pages than the active request's"));
         }
-        Ok(&self.pages)
+        Ok(())
+    }
+
+    /// Validated `[pages]` i32 page table of the active request, uploaded
+    /// lazily on first call. Refused once the active request's pages differ
+    /// from the ones the map was built on.
+    pub fn pages(&self, adapter: &PagedKVCacheAdapter) -> Result<&MxArray> {
+        let t = adapter.block_table();
+        let now = t.map(|t| (t.metadata_identity(), t.physical_revision()));
+        if now != Some(self.table) {
+            return Err(bad("slot map of other pages than the active request's"));
+        }
+        if let Some(pages) = self.pages.get() {
+            return Ok(pages);
+        }
+        let t = t.ok_or_else(|| bad("slot map with no active request"))?;
+        let built = page_ids(&t.block_ids())?;
+        Ok(self.pages.get_or_init(|| built))
+    }
+
+    /// Validated `[pages]` i32 page table of `seq`, uploaded lazily on first
+    /// call without switching the adapter's active request.
+    pub fn pages_for(&self, adapter: &PagedKVCacheAdapter, seq: SeqId) -> Result<&MxArray> {
+        let t = adapter.block_table_for(seq);
+        let now = t.map(|t| (t.metadata_identity(), t.physical_revision()));
+        if now != Some(self.table) {
+            return Err(bad("slot map of other pages than the active request's"));
+        }
+        if let Some(pages) = self.pages.get() {
+            return Ok(pages);
+        }
+        let t = t.ok_or_else(|| bad("slot map with no request block table"))?;
+        let built = page_ids(&t.block_ids())?;
+        Ok(self.pages.get_or_init(|| built))
     }
 
     /// `slot_ids` over this map's pages. Refused once the active request's

@@ -283,6 +283,18 @@ enum Hy4KernelId : int {
   kKernelKqPrefillIndirectDownM3 = 59,
   kKernelMlaPrefillM3 = 60,
   kKernelMlaPrefillSlidingM3 = 61,
+  kKernelBf16GateUp = 62,
+  kKernelBf16DownCombine = 63,
+  kKernelDfly2MlaSink = 64,
+  kKernelDfly2MlaSplitK = 65,
+  kKernelDfly2MlaDecodeV2 = 66,
+  kKernelDfly2MlaDecodeNax = 67,
+  kKernelBf16LmHeadNax = 68,
+  kKernelGgufDedupCsr = 69,
+  kKernelIndexerScoreDecodeBatchedNax = 70,
+  kKernelIndexerScoreDecodeBatchedM3 = 71,
+  kKernelIndexerTopkCellsBatched = 72,
+  kKernelDfly2AcorrMerge = 73,
 };
 
 struct CachedPrimKey {
@@ -489,7 +501,11 @@ bool prefill_nax_env_disabled() {
 bool mla_v2_env_disabled() {
   static const bool disabled = [] {
     const char *v = std::getenv("MLX_HY4_MLA_V2");
-    return v && std::strcmp(v, "0") == 0;
+    if (v && std::strcmp(v, "0") == 0) {
+      return true;
+    }
+    const char *v2 = std::getenv("MLX_HY4_MLA_DECODE_V2");
+    return v2 && std::strcmp(v2, "0") == 0;
   }();
   return disabled;
 }
@@ -1369,6 +1385,21 @@ const mlx::core::fast::CustomKernelFunction &hy4_bf16_lm_head_kernel() {
   return kernel;
 }
 
+const std::string &hy4_bf16_lm_head_nax_header() {
+  static const std::string header =
+      std::string(mlx::core::quantized_preamble::nax()) +
+      "\nusing namespace mlx::steel;\n";
+  return header;
+}
+
+const mlx::core::fast::CustomKernelFunction &hy4_bf16_lm_head_nax_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_bf16_lm_head_nax", {"x", "w", "w_meta"}, {"out"},
+#include "metal/hy4/bf16_lm_head_nax.metal.inc"
+      , hy4_bf16_lm_head_nax_header());
+  return kernel;
+}
+
 const mlx::core::fast::CustomKernelFunction &
 hy4_gguf_q8_0_embed_rows_kernel() {
   static auto kernel = mlx::core::fast::metal_kernel(
@@ -1385,16 +1416,41 @@ mlx_array *bf16_lm_head_dispatch(const array &xa, const array &wc,
   if (xa.size() < 8 || wc.size() < 8) {
     return nullptr;
   }
+  array xc = ensure_contiguous_aligned(xa, 4);
+  array w_meta = cached_u64_pair(byte_offset, uint64_t(v));
+  const auto stream = default_stream(Device::gpu);
+  const std::vector<array> inputs{xc, wc, w_meta};
+  const std::vector<Shape> out_shapes{{m, v}};
+  const std::vector<Dtype> out_dtypes{mlx::core::float32};
+
+  if (m >= 6 && (k % 32 == 0) && use_nax_path()) {
+    constexpr int bm = 32;
+    constexpr int bn = 64;
+    constexpr int num_sg = 4;
+    const bool aligned_n = (v % bn == 0);
+    const std::tuple<int, int, int> grid{
+        32 * ((v + bn - 1) / bn), num_sg * ((m + bm - 1) / bm), 1};
+    const std::tuple<int, int, int> tg{32, num_sg, 1};
+    const uint64_t tmpl_key = uint64_t(mmap_u8 ? 1 : 0) |
+                              (uint64_t(aligned_n ? 1 : 0) << 1);
+    auto out = dispatch_cached_kernel(
+        kKernelBf16LmHeadNax, stream, grid, tg, tmpl_key, inputs, out_shapes,
+        out_dtypes, [&] {
+          return hy4_bf16_lm_head_nax_kernel()(
+              inputs, out_shapes, out_dtypes, grid, tg,
+              {{"MMAP_U8", mmap_u8}, {"ALIGNED_N", aligned_n}}, std::nullopt,
+              false, stream);
+        });
+    return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
+  }
+
   const bool fast_k = (k % 256 == 0);
   constexpr int nsg = 4;
-  const int rps = (m == 1) ? 4 : 2;
+  const int rps = (m == 1) ? 4 : ((m <= 16) ? 2 : 1);
   const int r_tile = m;
   const bool stream_x = (m > 4);
   const int rows_per_tg = nsg * rps;
-  array xc = ensure_contiguous_aligned(xa, 4);
-  array w_meta = cached_u64_pair(byte_offset, uint64_t(v));
 
-  const auto stream = default_stream(Device::gpu);
   const std::tuple<int, int, int> grid{
       32, ((v + rows_per_tg - 1) / rows_per_tg) * nsg,
       (m + r_tile - 1) / r_tile};
@@ -1404,9 +1460,6 @@ mlx_array *bf16_lm_head_dispatch(const array &xa, const array &wc,
                             (uint64_t(mmap_u8 ? 1 : 0) << 2) |
                             (uint64_t(r_tile) << 4) | (uint64_t(rps) << 12) |
                             (uint64_t(nsg) << 20);
-  const std::vector<array> inputs{xc, wc, w_meta};
-  const std::vector<Shape> out_shapes{{m, v}};
-  const std::vector<Dtype> out_dtypes{mlx::core::float32};
   auto out = dispatch_cached_kernel(
       kKernelBf16LmHead, stream, grid, tg, tmpl_key, inputs, out_shapes,
       out_dtypes, [&] {
@@ -1638,13 +1691,67 @@ hy4_indexer_score_decode_nax_kernel() {
       "hy4_indexer_score_decode_nax",
       {"q", "w", "k_pool", "page_ids", "params"}, {"out"},
       R"METAL(
-      alignas(16) threadgroup half k_tile[32 * 136];
-      hy4_indexer_score_decode_nax_impl<PAGED, INDEX_ROWS, SHARE_S>(
+      alignas(16) threadgroup half k_tile[4096];
+      const uint tid = simdgroup_index_in_threadgroup * 32u +
+                       thread_index_in_simdgroup;
+      uint max_pages = 1u;
+      if constexpr (PAGED) {
+        max_pages = uint(page_ids_shape[0]);
+      }
+      hy4_indexer_score_decode_nax_impl<PAGED, INDEX_ROWS, SHARE_S, false, S_CHUNK>(
           q, w, k_pool, page_ids, params, out, k_tile,
-          q_shape[1], threadgroup_position_in_grid.z,
-          threadgroup_position_in_grid.y, thread_index_in_simdgroup);
+          q_shape[1], 1u, max_pages, uint(params[1]),
+          uint(q_shape[0]), uint(k_pool_shape[0]),
+          threadgroup_position_in_grid.z, threadgroup_position_in_grid.y,
+          tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
       )METAL",
       hy4_indexer_nax_header());
+  return kernel;
+}
+
+const mlx::core::fast::CustomKernelFunction &
+hy4_indexer_score_decode_batched_nax_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_indexer_score_decode_batched_nax",
+      {"q", "w", "k_pool", "page_table", "lane_meta", "params"}, {"out"},
+      R"METAL(
+      alignas(16) threadgroup half k_tile[4096];
+      const uint tid = simdgroup_index_in_threadgroup * 32u +
+                       thread_index_in_simdgroup;
+      uint max_pages = 1u;
+      if constexpr (PAGED) {
+        max_pages = uint(page_table_shape[1]);
+      }
+      hy4_indexer_score_decode_nax_impl<PAGED, INDEX_ROWS, SHARE_S, true, S_CHUNK>(
+          q, w, k_pool, page_table, lane_meta, out, k_tile,
+          q_shape[1], uint(lane_meta_shape[0]), max_pages, uint(params[0]),
+          uint(params[1]), uint(params[2]),
+          threadgroup_position_in_grid.z, threadgroup_position_in_grid.y,
+          tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+      )METAL",
+      hy4_indexer_nax_header());
+  return kernel;
+}
+
+const mlx::core::fast::CustomKernelFunction &
+hy4_indexer_score_decode_batched_m3_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_indexer_score_decode_batched_m3",
+      {"q", "w", "k_pool", "page_table", "lane_meta", "params"}, {"out"},
+      R"METAL(
+      alignas(16) threadgroup half k_tile[32 * 136];
+      uint max_pages = 1u;
+      if constexpr (PAGED) {
+        max_pages = uint(page_table_shape[1]);
+      }
+      hy4_indexer_score_decode_batched_m3_impl<PAGED, INDEX_ROWS>(
+          q, w, k_pool, page_table, lane_meta, out, k_tile,
+          q_shape[1], uint(lane_meta_shape[0]), max_pages, uint(params[0]),
+          uint(params[1]), uint(params[2]),
+          threadgroup_position_in_grid.z, threadgroup_position_in_grid.y,
+          thread_index_in_simdgroup);
+      )METAL",
+      hy4_indexer_fused_header());
   return kernel;
 }
 
@@ -1732,15 +1839,49 @@ hy4_indexer_topk_cells_kernel() {
        "params"},
       {"out"},
       R"METAL(
-      threadgroup atomic_uint hist[256];
-      threadgroup uint sg_eq[8];
-      threadgroup uint sg_keep[8];
+      threadgroup atomic_uint hist[2048];
+      threadgroup uint sg_gt[32];
+      threadgroup uint sg_eq[32];
       threadgroup uint sel_groups[512];
       threadgroup uint tg_state[3];
-      hy4_indexer_topk_cells_impl<PAGED>(
-          scores, visible_groups, tail_starts, tail_lens, page_ids, params, out,
-          hist, sg_eq, sg_keep, sel_groups, tg_state,
-          uint(scores_shape[0]), uint(scores_shape[1]),
+      uint max_pages = 1u;
+      if constexpr (PAGED) {
+        max_pages = uint(page_ids_shape[0]);
+      }
+      hy4_indexer_topk_cells_impl<PAGED, false>(
+          scores, visible_groups, tail_starts, tail_lens, page_ids, params,
+          params, out, hist, sg_gt, sg_eq, sel_groups, tg_state,
+          uint(scores_shape[0]), uint(scores_shape[1]), 1u, max_pages,
+          threadgroup_position_in_grid.y, thread_index_in_threadgroup,
+          thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
+      )METAL",
+      hy4_indexer_fused_header());
+  return kernel;
+}
+
+const mlx::core::fast::CustomKernelFunction &
+hy4_indexer_topk_cells_batched_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_indexer_topk_cells_batched",
+      {"scores", "visible_groups", "tail_starts", "tail_lens", "page_table",
+       "row_lane", "params"},
+      {"out"},
+      R"METAL(
+      threadgroup atomic_uint hist[2048];
+      threadgroup uint sg_gt[32];
+      threadgroup uint sg_eq[32];
+      threadgroup uint sel_groups[512];
+      threadgroup uint tg_state[3];
+      uint n_lanes = 1u;
+      uint max_pages = 1u;
+      if constexpr (PAGED) {
+        n_lanes = uint(page_table_shape[0]);
+        max_pages = uint(page_table_shape[1]);
+      }
+      hy4_indexer_topk_cells_impl<PAGED, true>(
+          scores, visible_groups, tail_starts, tail_lens, page_table, row_lane,
+          params, out, hist, sg_gt, sg_eq, sel_groups, tg_state,
+          uint(scores_shape[0]), uint(scores_shape[1]), n_lanes, max_pages,
           threadgroup_position_in_grid.y, thread_index_in_threadgroup,
           thread_index_in_simdgroup, simdgroup_index_in_threadgroup);
       )METAL",
@@ -1969,7 +2110,8 @@ const mlx::core::fast::CustomKernelFunction &hy4_q8_prefill_m3_kernel() {
 
 mlx_array *hy4_q8_prefill_impl(mlx_array *x, mlx_array *w, mlx_array *scales,
                                mlx_array *biases, bool grouped, mlx_array *aux,
-                               int epilogue, bool out_f16) {
+                               int epilogue, bool out_f16,
+                               bool force_hilo = false) {
   try {
     if (prefill_q8_nax_env_disabled() || !mlx::core::metal::is_available() ||
         !(default_device() == Device::gpu)) {
@@ -2064,8 +2206,8 @@ mlx_array *hy4_q8_prefill_impl(mlx_array *x, mlx_array *w, mlx_array *scales,
     array wc = ensure_contiguous_aligned(wa, 4);
     array sc = ensure_contiguous_aligned(sa, 1);
 
-    const bool fast_1mma =
-        sym_f16 && q8_prefill_1mma_env() && (!grouped || q8_grouped_1mma_env());
+    const bool fast_1mma = !force_hilo && sym_f16 && q8_prefill_1mma_env() &&
+                           (!grouped || q8_grouped_1mma_env());
     const int bm = (!sym_f16 || m <= 48 || (g == 1 && n <= 256)) ? 32 : 64;
     const int bn = (fast_1mma && bm == 64 && n >= 128) ? 128 : 64;
     const bool aligned_n = (n % bn == 0);
@@ -2527,19 +2669,37 @@ const mlx::core::fast::CustomKernelFunction &hy4_gguf_dedup_slots_kernel() {
   return kernel;
 }
 
+const mlx::core::fast::CustomKernelFunction &hy4_gguf_dedup_csr_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_gguf_dedup_csr", {"slots", "params"},
+      {"uniq_meta", "sorted_assigns"},
+      R"METAL(
+      threadgroup atomic_uint tg_counts[1025];
+      threadgroup uint tg_offsets[1025];
+      threadgroup uint sg_c[8];
+      threadgroup uint sg_u[8];
+      hy4_gguf_dedup_csr_impl(
+          slots, params, uniq_meta, sorted_assigns,
+          tg_counts, tg_offsets, sg_c, sg_u,
+          thread_index_in_threadgroup, simdgroup_index_in_threadgroup,
+          thread_index_in_simdgroup);
+      )METAL",
+      hy4_gguf_decode_header());
+  return kernel;
+}
+
 const mlx::core::fast::CustomKernelFunction &hy4_gguf_gate_up_kernel() {
   static auto kernel = mlx::core::fast::metal_kernel(
       "hy4_gguf_gate_up_swiglu",
-      {"x", "row_ids", "slots", "dedup", "gate_buf", "up_buf", "offsets",
-       "dims", "limit"},
+      {"x", "row_ids", "slots", "uniq_meta", "sorted_assigns", "gate_buf",
+       "up_buf", "offsets", "dims", "limit"},
       {"out"},
       R"METAL(
-      const uint assign = threadgroup_position_in_grid.z;
-      if (assign >= uint(slots_shape[0])) return;
-      hy4_gguf_gate_up_swiglu_impl<FAST, DEDUP, MAX_MATCH, NSG, RPS>(
-          x, row_ids, slots, dedup, gate_buf, offsets[0], up_buf, offsets[1],
-          limit[0], out, x_shape[0], slots_shape[0], x_shape[1],
-          size_t(x_strides[0]), dims[1], dims[0], assign,
+      hy4_gguf_gate_up_swiglu_impl<FAST, DEDUP, TILE_M, NSG, RPS>(
+          x, row_ids, slots, uniq_meta, sorted_assigns, gate_buf, offsets[0],
+          up_buf, offsets[1], limit[0], out, x_shape[0], slots_shape[0],
+          x_shape[1], size_t(x_strides[0]), dims[1], dims[0],
+          threadgroup_position_in_grid.z, threadgroups_per_grid.z,
           threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup,
           thread_index_in_simdgroup);
       )METAL",
@@ -2550,14 +2710,14 @@ const mlx::core::fast::CustomKernelFunction &hy4_gguf_gate_up_kernel() {
 const mlx::core::fast::CustomKernelFunction &hy4_gguf_down_proj_kernel() {
   static auto kernel = mlx::core::fast::metal_kernel(
       "hy4_gguf_down_proj",
-      {"hidden", "slots", "weights", "dedup", "down_buf", "down_off", "dims"},
+      {"hidden", "slots", "weights", "uniq_meta", "sorted_assigns", "down_buf",
+       "down_off", "dims"},
       {"partial"},
       R"METAL(
-      const uint assign = threadgroup_position_in_grid.z;
-      if (assign >= uint(slots_shape[0])) return;
-      hy4_gguf_down_proj_impl<BITS, FAST, DEDUP, MAX_MATCH, NSG, RPS>(
-          hidden, slots, weights, dedup, down_buf, down_off[0], partial,
-          slots_shape[0], hidden_shape[1], dims[1], dims[0], assign,
+      hy4_gguf_down_proj_impl<BITS, FAST, DEDUP, TILE_M, NSG, RPS>(
+          hidden, slots, weights, uniq_meta, sorted_assigns, down_buf,
+          down_off[0], partial, slots_shape[0], hidden_shape[1], dims[1],
+          dims[0], threadgroup_position_in_grid.z, threadgroups_per_grid.z,
           threadgroup_position_in_grid.y, simdgroup_index_in_threadgroup,
           thread_index_in_simdgroup);
       )METAL",
@@ -2611,7 +2771,6 @@ const mlx::core::fast::CustomKernelFunction &hy4_affine4_down_combine_kernel() {
       {"hidden", "slots", "weights", "dedup", "wd", "sd", "bd"},
       {"out"},
       R"METAL(
-      constexpr int PROD_CAP = DEDUP_ROWS ? 128 : 32;
       threadgroup float products[PROD_CAP * 4];
       hy4_affine4_down_combine_impl<TOP, FAST_M, FAST_H, DEDUP_ROWS, MAX_MATCH>(
           hidden, slots, weights, dedup, wd, sd, bd, out, products,
@@ -2620,6 +2779,49 @@ const mlx::core::fast::CustomKernelFunction &hy4_affine4_down_combine_kernel() {
           simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
       )METAL",
       hy4_affine4_decode_header());
+  return kernel;
+}
+
+const std::string &hy4_bf16_decode_header() {
+  static const std::string header =
+#include "metal/hy4/bf16_expert_decode.metal.inc"
+      ;
+  return header;
+}
+
+const mlx::core::fast::CustomKernelFunction &hy4_bf16_gate_up_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_bf16_gate_up_swiglu",
+      {"x", "row_ids", "slots", "dedup", "wg", "wu", "limit"},
+      {"out"},
+      R"METAL(
+      const uint assign = threadgroup_position_in_grid.z;
+      if (assign >= uint(slots_shape[0])) return;
+      const int M = FUSED_GU ? (wg_shape[1] / 2) : wg_shape[1];
+      hy4_bf16_gate_up_swiglu_impl<FAST_K, FAST_M, FUSED_GU, DEDUP, MAX_MATCH, NSG, RPS>(
+          x, row_ids, slots, dedup, wg, wu, limit[0], out,
+          x_shape[0], slots_shape[0], x_shape[1], size_t(x_strides[0]),
+          M, wg_shape[0], assign, threadgroup_position_in_grid.y,
+          simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+      )METAL",
+      hy4_bf16_decode_header(), /*ensure_row_contiguous=*/false);
+  return kernel;
+}
+
+const mlx::core::fast::CustomKernelFunction &hy4_bf16_down_combine_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_bf16_down_combine",
+      {"hidden", "slots", "weights", "dedup", "wd"},
+      {"out"},
+      R"METAL(
+      threadgroup float products[PROD_CAP * 4];
+      hy4_bf16_down_combine_impl<TOP, FAST_M, FAST_H, DEDUP_ROWS, MAX_MATCH>(
+          hidden, slots, weights, dedup, wd, out, products,
+          slots_shape[0], hidden_shape[1], wd_shape[1], wd_shape[0],
+          threadgroup_position_in_grid.z, threadgroup_position_in_grid.y,
+          simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+      )METAL",
+      hy4_bf16_decode_header());
   return kernel;
 }
 
@@ -3311,6 +3513,433 @@ void store_mla_config(int h, bool split, bool splitk, MlaConfig cfg) {
                        (uint64_t(splitk ? 1u : 0u) << 33);
   mla_config_cache().emplace(key, cfg);
 }
+
+const mlx::core::fast::CustomKernelFunction &hy4_dfly2_mla_sink_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_dfly2_mla_sink_attention",
+      {"q", "k0", "k1", "idx", "blk_kv", "sinks", "scale"}, {"out"},
+#include "metal/hy4/dfly2_mla_sink_attention.metal.inc"
+  );
+  return kernel;
+}
+
+const mlx::core::fast::CustomKernelFunction &hy4_dfly2_mla_splitk_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_dfly2_mla_decode_splitk",
+      {"q", "k0", "k1", "idx", "blk_kv", "scale", "split_cfg"},
+      {"o_part", "max_part", "sum_part"},
+#include "metal/hy4/dfly2_mla_decode_splitk.metal.inc"
+  );
+  return kernel;
+}
+
+const mlx::core::fast::CustomKernelFunction &hy4_dfly2_mla_decode_v2_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_dfly2_mla_decode_v2",
+      {"q", "k0", "k1", "idx", "blk_kv", "sinks", "scale", "split_cfg"},
+      {"o_part", "max_part", "sum_part"},
+#include "metal/hy4/dfly2_mla_decode_v2.metal.inc"
+      , "#include <metal_simdgroup_matrix>\n");
+  return kernel;
+}
+
+const mlx::core::fast::CustomKernelFunction &hy4_dfly2_mla_decode_nax_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_dfly2_mla_decode_nax",
+      {"q", "k0", "k1", "idx", "blk_kv", "sinks", "scale", "split_cfg"},
+      {"o_part", "max_part", "sum_part"},
+#include "metal/hy4/dfly2_mla_decode_nax.metal.inc"
+      , hy4_mla_prefill_nax_header());
+  return kernel;
+}
+
+array hy4_dfly2_mla_single_pass(const array &q, const array &k0,
+                                const array &k1, const array &idx,
+                                const array &blk_kv, const array &sinks,
+                                const array &scale, int d_v, int d_rope,
+                                bool split, bool has_target, bool idx_shared,
+                                bool blk_f16, bool causal, int heads, int bn,
+                                const Stream &stream) {
+  const int s = q.shape(0);
+  const int h = q.shape(1);
+  const int tg_threads = bn * 32;
+  const int head_groups = h / heads;
+  const std::tuple<int, int, int> grid{tg_threads, head_groups, s};
+  const std::tuple<int, int, int> tg{tg_threads, 1, 1};
+  const uint64_t tmpl_key = uint64_t(d_v) | (uint64_t(d_rope) << 16) |
+                            (uint64_t(split ? 1 : 0) << 32) |
+                            (uint64_t(has_target ? 1 : 0) << 33) |
+                            (uint64_t(idx_shared ? 1 : 0) << 34) |
+                            (uint64_t(blk_f16 ? 1 : 0) << 35) |
+                            (uint64_t(causal ? 1 : 0) << 36) |
+                            (uint64_t(heads) << 40) | (uint64_t(bn) << 48);
+  const std::vector<array> inputs{q, k0, k1, idx, blk_kv, sinks, scale};
+  const std::vector<Shape> out_shapes{{s, h, d_v}};
+  const std::vector<Dtype> out_dtypes{mlx::core::float32};
+  return dispatch_cached_kernel(
+      kKernelDfly2MlaSink, stream, grid, tg, tmpl_key, inputs, out_shapes,
+      out_dtypes, [&] {
+        return hy4_dfly2_mla_sink_kernel()(
+            inputs, out_shapes, out_dtypes, grid, tg,
+            {{"D_V", d_v},
+             {"D_ROPE", d_rope},
+             {"SPLIT", split},
+             {"HAS_TARGET", has_target},
+             {"IDX_SHARED", idx_shared},
+             {"BLK_F16", blk_f16},
+             {"CAUSAL", causal},
+             {"HEADS", heads},
+             {"BN", bn}},
+            std::nullopt, false, stream);
+      })[0];
+}
+
+std::vector<array> hy4_dfly2_mla_splitk_pass1(
+    const array &q, const array &k0, const array &k1, const array &idx,
+    const array &blk_kv, const array &scale, const array &split_cfg, int d_v,
+    int d_rope, bool split, bool idx_shared, bool blk_f16, bool causal,
+    int heads, int bn, int n_splits, const Stream &stream) {
+  const int s = q.shape(0);
+  const int h = q.shape(1);
+  const int tg_threads = bn * 32;
+  const int head_groups = h / heads;
+  const std::tuple<int, int, int> grid{tg_threads, head_groups * n_splits, s};
+  const std::tuple<int, int, int> tg{tg_threads, 1, 1};
+  const uint64_t tmpl_key = uint64_t(d_v) | (uint64_t(d_rope) << 16) |
+                            (uint64_t(split ? 1 : 0) << 32) |
+                            (uint64_t(idx_shared ? 1 : 0) << 33) |
+                            (uint64_t(blk_f16 ? 1 : 0) << 34) |
+                            (uint64_t(causal ? 1 : 0) << 35) |
+                            (uint64_t(heads) << 40) | (uint64_t(bn) << 48);
+  const std::vector<array> inputs{q, k0, k1, idx, blk_kv, scale, split_cfg};
+  const std::vector<Shape> out_shapes{
+      {s, h, n_splits, d_v}, {s, h, n_splits}, {s, h, n_splits}};
+  const std::vector<Dtype> out_dtypes{
+      mlx::core::float32, mlx::core::float32, mlx::core::float32};
+  return dispatch_cached_kernel(
+      kKernelDfly2MlaSplitK, stream, grid, tg, tmpl_key, inputs, out_shapes,
+      out_dtypes, [&] {
+        return hy4_dfly2_mla_splitk_kernel()(
+            inputs, out_shapes, out_dtypes, grid, tg,
+            {{"D_V", d_v},
+             {"D_ROPE", d_rope},
+             {"SPLIT", split},
+             {"IDX_SHARED", idx_shared},
+             {"BLK_F16", blk_f16},
+             {"CAUSAL", causal},
+             {"HEADS", heads},
+             {"BN", bn}},
+            std::nullopt, false, stream);
+      });
+}
+
+std::vector<array> hy4_dfly2_mla_decode_v2_pass1(
+    const array &q, const array &k0, const array &k1, const array &idx,
+    const array &blk_kv, const array &sinks, const array &scale,
+    const array &split_cfg, bool split, bool has_target, bool idx_shared,
+    bool blk_f16, bool causal, int n_splits, bool single_split,
+    const Stream &stream) {
+  const int s = q.shape(0);
+  const int h = q.shape(1);
+  constexpr int wn = 8;
+  const int head_groups = h / 16;
+  const std::tuple<int, int, int> grid{32, head_groups * n_splits * wn, s};
+  const std::tuple<int, int, int> tg{32, wn, 1};
+  const uint64_t tmpl_key = uint64_t(split ? 1 : 0) |
+                            (uint64_t(has_target ? 1 : 0) << 1) |
+                            (uint64_t(idx_shared ? 1 : 0) << 2) |
+                            (uint64_t(blk_f16 ? 1 : 0) << 3) |
+                            (uint64_t(causal ? 1 : 0) << 4) |
+                            (uint64_t(single_split ? 1 : 0) << 5);
+  const std::vector<array> inputs{q,      k0,    k1,    idx,
+                                  blk_kv, sinks, scale, split_cfg};
+  const std::vector<Shape> out_shapes =
+      single_split
+          ? std::vector<Shape>{{s, h, 512}, {1}, {1}}
+          : std::vector<Shape>{
+                {s, h, n_splits, 512}, {s, h, n_splits}, {s, h, n_splits}};
+  const std::vector<Dtype> out_dtypes{
+      mlx::core::float32, mlx::core::float32, mlx::core::float32};
+  return dispatch_cached_kernel(
+      kKernelDfly2MlaDecodeV2, stream, grid, tg, tmpl_key, inputs, out_shapes,
+      out_dtypes, [&] {
+        return hy4_dfly2_mla_decode_v2_kernel()(
+            inputs, out_shapes, out_dtypes, grid, tg,
+            {{"SPLIT", split},
+             {"HAS_TARGET", has_target},
+             {"IDX_SHARED", idx_shared},
+             {"BLK_F16", blk_f16},
+             {"CAUSAL", causal},
+             {"SINGLE_SPLIT", single_split}},
+            std::nullopt, false, stream);
+      });
+}
+
+std::vector<array> hy4_dfly2_mla_decode_nax_pass1(
+    const array &q, const array &k0, const array &k1, const array &idx,
+    const array &blk_kv, const array &sinks, const array &scale,
+    const array &split_cfg, bool split, bool has_target, bool idx_shared,
+    bool blk_f16, bool causal, int n_splits, bool single_split,
+    const Stream &stream) {
+  const int s = q.shape(0);
+  const int h = q.shape(1);
+  constexpr int wn = 8;
+  const int head_groups = h / 16;
+  const std::tuple<int, int, int> grid{32, head_groups * n_splits * wn, s};
+  const std::tuple<int, int, int> tg{32, wn, 1};
+  const uint64_t tmpl_key = uint64_t(split ? 1 : 0) |
+                            (uint64_t(has_target ? 1 : 0) << 1) |
+                            (uint64_t(idx_shared ? 1 : 0) << 2) |
+                            (uint64_t(blk_f16 ? 1 : 0) << 3) |
+                            (uint64_t(causal ? 1 : 0) << 4) |
+                            (uint64_t(single_split ? 1 : 0) << 5);
+  const std::vector<array> inputs{q,      k0,    k1,    idx,
+                                  blk_kv, sinks, scale, split_cfg};
+  const std::vector<Shape> out_shapes =
+      single_split
+          ? std::vector<Shape>{{s, h, 512}, {1}, {1}}
+          : std::vector<Shape>{
+                {s, h, n_splits, 512}, {s, h, n_splits}, {s, h, n_splits}};
+  const std::vector<Dtype> out_dtypes{
+      mlx::core::float32, mlx::core::float32, mlx::core::float32};
+  return dispatch_cached_kernel(
+      kKernelDfly2MlaDecodeNax, stream, grid, tg, tmpl_key, inputs, out_shapes,
+      out_dtypes, [&] {
+        return hy4_dfly2_mla_decode_nax_kernel()(
+            inputs, out_shapes, out_dtypes, grid, tg,
+            {{"SPLIT", split},
+             {"HAS_TARGET", has_target},
+             {"IDX_SHARED", idx_shared},
+             {"BLK_F16", blk_f16},
+             {"CAUSAL", causal},
+             {"SINGLE_SPLIT", single_split}},
+            std::nullopt, false, stream);
+      });
+}
+
+std::unordered_map<uint64_t, MlaConfig> &dfly2_mla_config_cache() {
+  thread_local std::unordered_map<uint64_t, MlaConfig> cache;
+  return cache;
+}
+
+uint64_t dfly2_mla_config_key(int h, bool split, bool has_target,
+                              bool idx_shared, bool blk_f16, bool causal,
+                              bool splitk) {
+  return uint64_t(uint32_t(h)) | (uint64_t(split ? 1u : 0u) << 32) |
+         (uint64_t(has_target ? 1u : 0u) << 33) |
+         (uint64_t(idx_shared ? 1u : 0u) << 34) |
+         (uint64_t(blk_f16 ? 1u : 0u) << 35) |
+         (uint64_t(causal ? 1u : 0u) << 36) |
+         (uint64_t(splitk ? 1u : 0u) << 37);
+}
+const std::string &hy4_dfly2_acorr_merge_header() {
+  static const std::string header =
+#include "metal/hy4/dfly2_acorr_merge.metal.inc"
+      ;
+  return header;
+}
+
+const mlx::core::fast::CustomKernelFunction &hy4_dfly2_acorr_merge_kernel() {
+  static auto kernel = mlx::core::fast::metal_kernel(
+      "hy4_dfly2_acorr_merge",
+      {"ctx_buf", "max_part", "sum_part", "ctx_sinks", "query", "block_kv",
+       "gate_lin", "block_rel_bias", "block_gate_bias", "block_sink", "params",
+       "scale"},
+      {"out"},
+      R"METAL(
+      threadgroup float tg_dots[S_LEN * 4];
+      hy4_dfly2_acorr_merge_impl<CTX_MODE, BLK_F16, S_LEN>(
+          ctx_buf, max_part, sum_part, ctx_sinks, query, block_kv, gate_lin,
+          block_rel_bias, block_gate_bias, block_sink, params, scale, out,
+          tg_dots, query_shape[0], query_shape[1], int(params[1]),
+          block_kv_shape[1], block_rel_bias_shape[1],
+          threadgroup_position_in_grid.z, threadgroup_position_in_grid.y,
+          thread_index_in_threadgroup, simdgroup_index_in_threadgroup,
+          thread_index_in_simdgroup);
+      )METAL",
+      hy4_dfly2_acorr_merge_header());
+  return kernel;
+}
+
+array hy4_dfly2_acorr_merge_dispatch(
+    const array &ctx_buf, const array &max_part, const array &sum_part,
+    const array &ctx_sinks, const array &query, const array &block_kv,
+    const array &gate_lin, const array &block_rel_bias,
+    const array &block_gate_bias, const array &block_sink, int slot_idx,
+    const array &scale_arr, int ctx_mode, bool blk_f16, const Stream &stream) {
+  const int n = query.shape(0);
+  const int h = query.shape(1);
+  const int s_len = slot_idx + 1;
+  const int n_splits = (ctx_mode == 2) ? ctx_buf.shape(2) : 1;
+  array params = cached_i32_pair(slot_idx, n_splits);
+  const std::tuple<int, int, int> grid{128, h, n};
+  const std::tuple<int, int, int> tg{128, 1, 1};
+  const uint64_t tmpl_key = uint64_t(ctx_mode) |
+                            (uint64_t(blk_f16 ? 1 : 0) << 4) |
+                            (uint64_t(s_len) << 8);
+  const std::vector<array> inputs{ctx_buf,         max_part,        sum_part,
+                                  ctx_sinks,       query,           block_kv,
+                                  gate_lin,        block_rel_bias,  block_gate_bias,
+                                  block_sink,      params,          scale_arr};
+  const std::vector<Shape> out_shapes{{n, h, 512}};
+  const std::vector<Dtype> out_dtypes{mlx::core::float32};
+  return dispatch_cached_kernel(
+      kKernelDfly2AcorrMerge, stream, grid, tg, tmpl_key, inputs, out_shapes,
+      out_dtypes, [&] {
+        return hy4_dfly2_acorr_merge_kernel()(
+            inputs, out_shapes, out_dtypes, grid, tg,
+            {{"CTX_MODE", ctx_mode},
+             {"BLK_F16", blk_f16},
+             {"S_LEN", s_len}},
+            std::nullopt, false, stream);
+      })[0];
+}
+
+mlx_array *hy4_q8_dual_down_add_impl(mlx_array *routed_latent,
+                                     mlx_array *shared_gu, mlx_array *w_up,
+                                     mlx_array *s_up, mlx_array *w_sd,
+                                     mlx_array *s_sd, float limit,
+                                     bool force_decode,
+                                     bool force_prefill_hilo) {
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (!routed_latent || !shared_gu || !w_up || !s_up || !w_sd || !s_sd ||
+        !std::isfinite(limit)) {
+      return nullptr;
+    }
+    const auto &rla = *reinterpret_cast<array *>(routed_latent);
+    const auto &sgua = *reinterpret_cast<array *>(shared_gu);
+    const auto &wupa = *reinterpret_cast<array *>(w_up);
+    const auto &supa = *reinterpret_cast<array *>(s_up);
+    const auto &wsda = *reinterpret_cast<array *>(w_sd);
+    const auto &ssda = *reinterpret_cast<array *>(s_sd);
+    if (rla.ndim() != 2 || sgua.ndim() != 2 || wupa.ndim() != 2 ||
+        supa.ndim() != 2 || wsda.ndim() != 2 || ssda.ndim() != 2) {
+      return nullptr;
+    }
+    if (rla.dtype() != mlx::core::float32 ||
+        sgua.dtype() != mlx::core::float32 ||
+        wupa.dtype() != mlx::core::uint32 ||
+        supa.dtype() != mlx::core::float16 ||
+        wsda.dtype() != mlx::core::uint32 ||
+        ssda.dtype() != mlx::core::float16) {
+      return nullptr;
+    }
+    const int m = rla.shape(0);
+    const int k = rla.shape(1);
+    const int n = wupa.shape(0);
+    if (m < 1 || k < 32 || k % 32 != 0 || n < 1 ||
+        sgua.shape() != Shape{m, 2 * k} || wupa.shape(1) != k / 4 ||
+        supa.shape() != Shape{n, k / 32} || wsda.shape(1) != k / 4 ||
+        ssda.shape() != Shape{n, k / 32}) {
+      return nullptr;
+    }
+    const bool use_decode =
+        !force_prefill_hilo && ((m <= 8) || (force_decode && m <= 32));
+    if (!use_decode &&
+        (prefill_q8_nax_env_disabled() || k < 64 || k % 64 != 0)) {
+      return nullptr;
+    }
+    array rlc = ensure_strided_aligned(rla, 4);
+    array sguc = ensure_strided_aligned(sgua, 4);
+    array wupc = ensure_contiguous_aligned(wupa, 4);
+    array supc = ensure_contiguous_aligned(supa, 1);
+    array wsdc = ensure_contiguous_aligned(wsda, 4);
+    array ssdc = ensure_contiguous_aligned(ssda, 1);
+    array limit_arr = cached_f32_scalar(limit);
+
+    const bool clamp_act = (limit > 0.0f);
+    const auto stream = default_stream(Device::gpu);
+    const std::vector<array> inputs{rlc,  sguc, wupc,     supc,
+                                    wsdc, ssdc, limit_arr};
+    const std::vector<Shape> out_shapes{{m, n}};
+    const std::vector<Dtype> out_dtypes{mlx::core::float32};
+    if (!use_decode) {
+      const bool fast_1mma = !force_prefill_hilo && q8_prefill_1mma_env();
+      const int bm = (m <= 48 || n <= 256) ? 32 : 64;
+      const int bn = (fast_1mma && bm == 64 && n >= 128) ? 128 : 64;
+      const bool aligned_n = (n % bn == 0);
+      const uint64_t tmpl_key = uint64_t(bm) | (uint64_t(bn) << 8) |
+                                (uint64_t(fast_1mma ? 1 : 0) << 16) |
+                                (uint64_t(aligned_n ? 1 : 0) << 17) |
+                                (uint64_t(clamp_act ? 1 : 0) << 18);
+      if (use_nax_path()) {
+        const int num_sg = (fast_1mma && bn == 128) ? 8 : 4;
+        const int grid_x = 32 * ((n + bn - 1) / bn);
+        const int grid_y = num_sg * ((m + bm - 1) / bm);
+        const std::tuple<int, int, int> grid{grid_x, grid_y, 1};
+        const std::tuple<int, int, int> tg{32, num_sg, 1};
+        auto out = dispatch_cached_kernel(
+            kKernelQ8DualDownPrefill, stream, grid, tg, tmpl_key, inputs,
+            out_shapes, out_dtypes, [&] {
+              return hy4_q8_dual_down_prefill_kernel()(
+                  inputs, out_shapes, out_dtypes, grid, tg,
+                  {{"M_TILE", bm},
+                   {"N_TILE", bn},
+                   {"FAST_1MMA", fast_1mma},
+                   {"ALIGNED_N", aligned_n},
+                   {"CLAMP", clamp_act}},
+                  std::nullopt, false, stream);
+            });
+        return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
+      }
+      const int num_sg = (bn == 128 || (!fast_1mma && bm == 64)) ? 8 : 4;
+      const int grid_x = 32 * ((n + bn - 1) / bn);
+      const int grid_y = num_sg * ((m + bm - 1) / bm);
+      const std::tuple<int, int, int> grid{grid_x, grid_y, 1};
+      const std::tuple<int, int, int> tg{32, num_sg, 1};
+      auto out = dispatch_cached_kernel(
+          kKernelQ8DualDownPrefillM3, stream, grid, tg, tmpl_key, inputs,
+          out_shapes, out_dtypes, [&] {
+            return hy4_q8_dual_down_prefill_m3_kernel()(
+                inputs, out_shapes, out_dtypes, grid, tg,
+                {{"M_TILE", bm},
+                 {"N_TILE", bn},
+                 {"FAST_1MMA", fast_1mma},
+                 {"ALIGNED_N", aligned_n},
+                 {"CLAMP", clamp_act}},
+                std::nullopt, false, stream);
+          });
+      return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
+    }
+
+    const int m_tile = hy4_q8_decode_m_tile(m);
+    const bool use_tg = (m_tile >= 2);
+    constexpr int rps = 4;
+    constexpr int rows_per_tg = 4 * rps;
+    const bool fast_k = (k % 512 == 0);
+    const int grid_y = 4 * ((n + rows_per_tg - 1) / rows_per_tg);
+    const int grid_z = (m + m_tile - 1) / m_tile;
+    const std::tuple<int, int, int> grid{32, grid_y, grid_z};
+    const std::tuple<int, int, int> tg{32, 4, 1};
+    const uint64_t tmpl_key = uint64_t(m_tile) |
+                              (uint64_t(fast_k ? 1 : 0) << 8) |
+                              (uint64_t(clamp_act ? 1 : 0) << 9) |
+                              (uint64_t(rps) << 10) |
+                              (uint64_t(use_tg ? 1 : 0) << 14);
+    auto out = dispatch_cached_kernel(
+        kKernelQ8DualDownAdd, stream, grid, tg, tmpl_key, inputs, out_shapes,
+        out_dtypes, [&] {
+          return hy4_q8_dual_down_kernel()(
+              inputs, out_shapes, out_dtypes, grid, tg,
+              {{"M_TILE", m_tile},
+               {"ROWS_PER_SG", rps},
+               {"USE_TG", use_tg},
+               {"FAST_K", fast_k},
+               {"CLAMP", clamp_act}},
+              std::nullopt, false, stream);
+        });
+    return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
+  } catch (const std::exception &e) {
+    std::cerr << (force_prefill_hilo ? "Hy4 q8_dual_down_prefill_hilo: "
+                                     : "Hy4 q8_dual_down_add: ")
+              << e.what() << std::endl;
+    return nullptr;
+  }
+}
 } // namespace
 #endif
 
@@ -3870,7 +4499,7 @@ mlx_array *mlx_hy4_bf16_lm_head(mlx_array *x, mlx_array *w) {
     const int m = xa.shape(0);
     const int k = xa.shape(1);
     const int v = wa.shape(0);
-    if (m < 1 || m > 16 || k <= 0 || k % 4 != 0 || v <= 0 || wa.shape(1) != k) {
+    if (m < 1 || m > 32 || k <= 0 || k % 4 != 0 || v <= 0 || wa.shape(1) != k) {
       return nullptr;
     }
     const bool fast_k = (k % 256 == 0);
@@ -3905,7 +4534,7 @@ mlx_array *mlx_hy4_bf16_lm_head_mmap(mlx_array *x, mlx_array *w_buf,
     }
     const int m = xa.shape(0);
     const int k = xa.shape(1);
-    if (m < 1 || m > 16 || k <= 0 || k % 4 != 0 || vocab <= 0) {
+    if (m < 1 || m > 32 || k <= 0 || k % 4 != 0 || vocab <= 0) {
       return nullptr;
     }
     const uint64_t row_bytes = uint64_t(k) * 2ULL;
@@ -4023,7 +4652,7 @@ mlx_array *mlx_hy4_q8_dense_decode(mlx_array *x, mlx_array *w,
     const int m = xa.shape(0);
     const int k = xa.shape(1);
     const int n = wa.shape(0);
-    if (m < 1 || m > 16 || k < 32 || k % 32 != 0 || n < 1 ||
+    if (m < 1 || m > 32 || k < 32 || k % 32 != 0 || n < 1 ||
         wa.shape(1) != k / 4 || sa.shape() != Shape{n, k / 32}) {
       return nullptr;
     }
@@ -4122,7 +4751,7 @@ mlx_array *mlx_hy4_affine4_dense_decode(mlx_array *x, mlx_array *w,
     const int m = xa.shape(0);
     const int k = xa.shape(1);
     const int n = wa.shape(0);
-    if (m < 1 || m > 8 || k < 64 || k % 64 != 0 || n < 1 ||
+    if (m < 1 || m > 32 || k < 64 || k % 64 != 0 || n < 1 ||
         wa.shape(1) != k / 8 || sa.shape() != Shape{n, k / 64} ||
         ba.shape() != Shape{n, k / 64}) {
       return nullptr;
@@ -4193,7 +4822,7 @@ mlx_array *mlx_hy4_q8_grouped_decode(mlx_array *x, mlx_array *w,
     const int m = xa.shape(0);
     const int g = xa.shape(1);
     const int k = xa.shape(2);
-    if (m < 1 || m > 16 || g < 1 || k < 32 || k % 32 != 0 ||
+    if (m < 1 || m > 32 || g < 1 || k < 32 || k % 32 != 0 ||
         wa.shape(0) < g || wa.shape(0) % g != 0 || wa.shape(1) != k / 4) {
       return nullptr;
     }
@@ -4394,6 +5023,57 @@ mlx_array *mlx_hy4_q8_grouped_prefill_gated(mlx_array *x, mlx_array *w,
                                             mlx_array *gate, bool out_f16) {
 #ifdef MLX_NODE_METAL_ENABLED
   return hy4_q8_prefill_impl(x, w, scales, biases, true, gate, 2, out_f16);
+#else
+  (void)x;
+  (void)w;
+  (void)scales;
+  (void)biases;
+  (void)gate;
+  (void)out_f16;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_q8_dense_prefill_hilo(mlx_array *x, mlx_array *w,
+                                         mlx_array *scales, mlx_array *biases,
+                                         bool out_f16) {
+#ifdef MLX_NODE_METAL_ENABLED
+  return hy4_q8_prefill_impl(x, w, scales, biases, false, nullptr, 0, out_f16,
+                             true);
+#else
+  (void)x;
+  (void)w;
+  (void)scales;
+  (void)biases;
+  (void)out_f16;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_q8_grouped_prefill_hilo(mlx_array *x, mlx_array *w,
+                                           mlx_array *scales, mlx_array *biases,
+                                           bool out_f16) {
+#ifdef MLX_NODE_METAL_ENABLED
+  return hy4_q8_prefill_impl(x, w, scales, biases, true, nullptr, 0, out_f16,
+                             true);
+#else
+  (void)x;
+  (void)w;
+  (void)scales;
+  (void)biases;
+  (void)out_f16;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_q8_grouped_prefill_gated_hilo(mlx_array *x, mlx_array *w,
+                                                 mlx_array *scales,
+                                                 mlx_array *biases,
+                                                 mlx_array *gate,
+                                                 bool out_f16) {
+#ifdef MLX_NODE_METAL_ENABLED
+  return hy4_q8_prefill_impl(x, w, scales, biases, true, gate, 2, out_f16,
+                             true);
 #else
   (void)x;
   (void)w;
@@ -4764,7 +5444,7 @@ mlx_array *mlx_hy4_mla_sink_attention(mlx_array *q, mlx_array *k0,
             return p;
           }
         }
-        return 64;
+        return 256;
       }();
       static const int k_split_h32 = [] {
         const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H32");
@@ -4873,7 +5553,7 @@ mlx_array *mlx_hy4_mla_sink_attention(mlx_array *q, mlx_array *k0,
             return p;
           }
         }
-        return 64;
+        return 256;
       }();
       static const int k_split_v2_h32 = [] {
         const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H32");
@@ -5810,13 +6490,13 @@ mlx_array *mlx_hy4_router_mv(mlx_array *x, mlx_array *w) {
     const int m = xa.shape(0);
     const int k = xa.shape(1);
     const int e = wa.shape(0);
-    if (m < 1 || m > 16 || k < 32 || k % 32 != 0 || e < 1 ||
+    if (m < 1 || m > 32 || k < 32 || k % 32 != 0 || e < 1 ||
         wa.shape(1) != k) {
       return nullptr;
     }
     array xc = ensure_contiguous_aligned(xa, 4);
     array wc = ensure_contiguous_aligned(wa, 4);
-    const int m_tile = hy4_q8_decode_m_tile(m);
+    const int m_tile = m;
     const bool fast_k = (k % 512 == 0);
     constexpr int num_sg = 2;
     constexpr int rps = 1;
@@ -5861,141 +6541,32 @@ mlx_array *mlx_hy4_router_mv(mlx_array *x, mlx_array *w) {
 mlx_array *mlx_hy4_q8_dual_down_add(mlx_array *routed_latent,
                                     mlx_array *shared_gu, mlx_array *w_up,
                                     mlx_array *s_up, mlx_array *w_sd,
-                                    mlx_array *s_sd, float limit) {
+                                    mlx_array *s_sd, float limit,
+                                    bool force_decode) {
 #ifdef MLX_NODE_METAL_ENABLED
-  try {
-    if (!mlx::core::metal::is_available() ||
-        !(default_device() == Device::gpu)) {
-      return nullptr;
-    }
-    if (!routed_latent || !shared_gu || !w_up || !s_up || !w_sd || !s_sd ||
-        !std::isfinite(limit)) {
-      return nullptr;
-    }
-    const auto &rla = *reinterpret_cast<array *>(routed_latent);
-    const auto &sgua = *reinterpret_cast<array *>(shared_gu);
-    const auto &wupa = *reinterpret_cast<array *>(w_up);
-    const auto &supa = *reinterpret_cast<array *>(s_up);
-    const auto &wsda = *reinterpret_cast<array *>(w_sd);
-    const auto &ssda = *reinterpret_cast<array *>(s_sd);
-    if (rla.ndim() != 2 || sgua.ndim() != 2 || wupa.ndim() != 2 ||
-        supa.ndim() != 2 || wsda.ndim() != 2 || ssda.ndim() != 2) {
-      return nullptr;
-    }
-    if (rla.dtype() != mlx::core::float32 ||
-        sgua.dtype() != mlx::core::float32 ||
-        wupa.dtype() != mlx::core::uint32 ||
-        supa.dtype() != mlx::core::float16 ||
-        wsda.dtype() != mlx::core::uint32 ||
-        ssda.dtype() != mlx::core::float16) {
-      return nullptr;
-    }
-    const int m = rla.shape(0);
-    const int k = rla.shape(1);
-    const int n = wupa.shape(0);
-    if (m < 1 || k < 32 || k % 32 != 0 || n < 1 ||
-        sgua.shape() != Shape{m, 2 * k} || wupa.shape(1) != k / 4 ||
-        supa.shape() != Shape{n, k / 32} || wsda.shape() != Shape{n, k / 4} ||
-        ssda.shape() != Shape{n, k / 32}) {
-      return nullptr;
-    }
-    if (m > 8 && (prefill_q8_nax_env_disabled() || k < 64 || k % 64 != 0)) {
-      return nullptr;
-    }
-    array rlc = ensure_strided_aligned(rla, 4);
-    array sguc = ensure_strided_aligned(sgua, 4);
-    array wupc = ensure_contiguous_aligned(wupa, 4);
-    array supc = ensure_contiguous_aligned(supa, 1);
-    array wsdc = ensure_contiguous_aligned(wsda, 4);
-    array ssdc = ensure_contiguous_aligned(ssda, 1);
-    array limit_arr = cached_f32_scalar(limit);
+  return hy4_q8_dual_down_add_impl(routed_latent, shared_gu, w_up, s_up, w_sd,
+                                   s_sd, limit, force_decode, false);
+#else
+  (void)routed_latent;
+  (void)shared_gu;
+  (void)w_up;
+  (void)s_up;
+  (void)w_sd;
+  (void)s_sd;
+  (void)limit;
+  (void)force_decode;
+  return nullptr;
+#endif
+}
 
-    const bool clamp_act = (limit > 0.0f);
-    const auto stream = default_stream(Device::gpu);
-    const std::vector<array> inputs{rlc,  sguc, wupc,     supc,
-                                    wsdc, ssdc, limit_arr};
-    const std::vector<Shape> out_shapes{{m, n}};
-    const std::vector<Dtype> out_dtypes{mlx::core::float32};
-    if (m > 8) {
-      const bool fast_1mma = q8_prefill_1mma_env();
-      const int bm = (m <= 48 || n <= 256) ? 32 : 64;
-      const int bn = (fast_1mma && bm == 64 && n >= 128) ? 128 : 64;
-      const bool aligned_n = (n % bn == 0);
-      const uint64_t tmpl_key = uint64_t(bm) | (uint64_t(bn) << 8) |
-                                (uint64_t(fast_1mma ? 1 : 0) << 16) |
-                                (uint64_t(aligned_n ? 1 : 0) << 17) |
-                                (uint64_t(clamp_act ? 1 : 0) << 18);
-      if (use_nax_path()) {
-        const int num_sg = (fast_1mma && bn == 128) ? 8 : 4;
-        const int grid_x = 32 * ((n + bn - 1) / bn);
-        const int grid_y = num_sg * ((m + bm - 1) / bm);
-        const std::tuple<int, int, int> grid{grid_x, grid_y, 1};
-        const std::tuple<int, int, int> tg{32, num_sg, 1};
-        auto out = dispatch_cached_kernel(
-            kKernelQ8DualDownPrefill, stream, grid, tg, tmpl_key, inputs,
-            out_shapes, out_dtypes, [&] {
-              return hy4_q8_dual_down_prefill_kernel()(
-                  inputs, out_shapes, out_dtypes, grid, tg,
-                  {{"M_TILE", bm},
-                   {"N_TILE", bn},
-                   {"FAST_1MMA", fast_1mma},
-                   {"ALIGNED_N", aligned_n},
-                   {"CLAMP", clamp_act}},
-                  std::nullopt, false, stream);
-            });
-        return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
-      }
-      const int num_sg = (bn == 128 || (!fast_1mma && bm == 64)) ? 8 : 4;
-      const int grid_x = 32 * ((n + bn - 1) / bn);
-      const int grid_y = num_sg * ((m + bm - 1) / bm);
-      const std::tuple<int, int, int> grid{grid_x, grid_y, 1};
-      const std::tuple<int, int, int> tg{32, num_sg, 1};
-      auto out = dispatch_cached_kernel(
-          kKernelQ8DualDownPrefillM3, stream, grid, tg, tmpl_key, inputs,
-          out_shapes, out_dtypes, [&] {
-            return hy4_q8_dual_down_prefill_m3_kernel()(
-                inputs, out_shapes, out_dtypes, grid, tg,
-                {{"M_TILE", bm},
-                 {"N_TILE", bn},
-                 {"FAST_1MMA", fast_1mma},
-                 {"ALIGNED_N", aligned_n},
-                 {"CLAMP", clamp_act}},
-                std::nullopt, false, stream);
-          });
-      return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
-    }
-
-    const int m_tile = hy4_q8_decode_m_tile(m);
-    const bool use_tg = (m_tile >= 2);
-    constexpr int rps = 4;
-    constexpr int rows_per_tg = 4 * rps;
-    const bool fast_k = (k % 512 == 0);
-    const int grid_y = 4 * ((n + rows_per_tg - 1) / rows_per_tg);
-    const int grid_z = (m + m_tile - 1) / m_tile;
-    const std::tuple<int, int, int> grid{32, grid_y, grid_z};
-    const std::tuple<int, int, int> tg{32, 4, 1};
-    const uint64_t tmpl_key = uint64_t(m_tile) |
-                              (uint64_t(fast_k ? 1 : 0) << 8) |
-                              (uint64_t(clamp_act ? 1 : 0) << 9) |
-                              (uint64_t(rps) << 10) |
-                              (uint64_t(use_tg ? 1 : 0) << 14);
-    auto out = dispatch_cached_kernel(
-        kKernelQ8DualDownAdd, stream, grid, tg, tmpl_key, inputs, out_shapes,
-        out_dtypes, [&] {
-          return hy4_q8_dual_down_kernel()(
-              inputs, out_shapes, out_dtypes, grid, tg,
-              {{"M_TILE", m_tile},
-               {"ROWS_PER_SG", rps},
-               {"USE_TG", use_tg},
-               {"FAST_K", fast_k},
-               {"CLAMP", clamp_act}},
-              std::nullopt, false, stream);
-        });
-    return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
-  } catch (const std::exception &e) {
-    std::cerr << "Hy4 q8_dual_down_add: " << e.what() << std::endl;
-    return nullptr;
-  }
+mlx_array *mlx_hy4_q8_dual_down_prefill_hilo(mlx_array *routed_latent,
+                                             mlx_array *shared_gu,
+                                             mlx_array *w_up, mlx_array *s_up,
+                                             mlx_array *w_sd, mlx_array *s_sd,
+                                             float limit) {
+#ifdef MLX_NODE_METAL_ENABLED
+  return hy4_q8_dual_down_add_impl(routed_latent, shared_gu, w_up, s_up, w_sd,
+                                   s_sd, limit, false, true);
 #else
   (void)routed_latent;
   (void)shared_gu;
@@ -6162,41 +6733,48 @@ mlx_array *mlx_hy4_gguf_routed_decode(mlx_array *x, mlx_array *slots,
 
     array slots_flat = reshape(slc, {n_assign});
     const auto stream = default_stream(Device::gpu);
-    const bool dedup = (rows >= 2) && (n_assign <= 512);
-    array dedup_table = cached_zero_u32();
+    const bool dedup =
+        (rows >= 2) && (n_experts <= 1024) && (n_assign <= 65535);
+    array uniq_meta = cached_zero_u32();
+    array sorted_assigns = cached_zero_u32();
+    const int max_uniq = std::min(n_assign, n_experts + 1);
     if (dedup) {
-      const int dd_tg_size = (n_assign <= 128) ? 128 : ((n_assign <= 256) ? 256 : 512);
-      const std::tuple<int, int, int> dd_grid{dd_tg_size, 1, 1};
-      const std::tuple<int, int, int> dd_tg{dd_tg_size, 1, 1};
-      const uint64_t dd_tmpl = uint64_t(top) | (uint64_t(dd_tg_size) << 16);
-      const std::vector<array> dd_inputs{slots_flat};
-      const std::vector<Shape> dd_shapes{{n_assign + 1, 4}};
-      const std::vector<Dtype> dd_dtypes{mlx::core::uint32};
-      dedup_table = dispatch_cached_kernel(
-          kKernelGgufDedupSlots, stream, dd_grid, dd_tg, dd_tmpl,
-          dd_inputs, dd_shapes, dd_dtypes, [&] {
-            return hy4_gguf_dedup_slots_kernel()(
-                dd_inputs, dd_shapes, dd_dtypes, dd_grid, dd_tg,
-                {{"TOP", top}, {"TG_SIZE", dd_tg_size}}, std::nullopt, false, stream);
-          })[0];
+      array dd_params = cached_u32_triple(uint32_t(n_assign), uint32_t(top),
+                                          uint32_t(n_experts));
+      const std::tuple<int, int, int> dd_grid{256, 1, 1};
+      const std::tuple<int, int, int> dd_tg{256, 1, 1};
+      const std::vector<array> dd_inputs{slots_flat, dd_params};
+      const std::vector<Shape> dd_shapes{{max_uniq + 1, 4}, {n_assign}};
+      const std::vector<Dtype> dd_dtypes{mlx::core::uint32, mlx::core::uint32};
+      auto dd_res = dispatch_cached_kernel(
+          kKernelGgufDedupCsr, stream, dd_grid, dd_tg, 0, dd_inputs, dd_shapes,
+          dd_dtypes, [&] {
+            return hy4_gguf_dedup_csr_kernel()(dd_inputs, dd_shapes, dd_dtypes,
+                                               dd_grid, dd_tg, {}, std::nullopt,
+                                               false, stream);
+          });
+      uniq_meta = std::move(dd_res[0]);
+      sorted_assigns = std::move(dd_res[1]);
     }
 
-    const int max_match = dedup ? 4 : 1;
+    const int tile_m = dedup ? 8 : 1;
+    const int grid_z = dedup ? std::min(max_uniq, 128) : n_assign;
     const int gu_rps = 4;
     const int gu_nsg = 4;
     const int gu_rows_per_tg = gu_nsg * gu_rps;
     const bool fast_gu = (m % gu_rows_per_tg == 0);
     const uint64_t gu_tmpl = uint64_t(fast_gu ? 1 : 0) |
                              (uint64_t(dedup ? 1 : 0) << 1) |
-                             (uint64_t(max_match) << 4) |
+                             (uint64_t(tile_m) << 4) |
                              (uint64_t(gu_rps) << 8) |
                              (uint64_t(gu_nsg) << 12);
     const std::tuple<int, int, int> gu_grid{
-        32, ((m + gu_rows_per_tg - 1) / gu_rows_per_tg) * gu_nsg, n_assign};
+        32, ((m + gu_rows_per_tg - 1) / gu_rows_per_tg) * gu_nsg, grid_z};
     const std::tuple<int, int, int> gu_tg{32, gu_nsg, 1};
-    const std::vector<array> gu_inputs{xc,          row_ids, slots_flat,
-                                       dedup_table, gbc,     ubc,
-                                       gu_offs,     gu_dims, limit_arr};
+    const std::vector<array> gu_inputs{xc,        row_ids,  slots_flat,
+                                       uniq_meta, sorted_assigns,
+                                       gbc,       ubc,      gu_offs,
+                                       gu_dims,   limit_arr};
     const std::vector<Shape> gu_out_shapes{{n_assign, m}};
     const std::vector<Dtype> out_dtypes{mlx::core::float32};
     auto hidden = dispatch_cached_kernel(
@@ -6206,7 +6784,7 @@ mlx_array *mlx_hy4_gguf_routed_decode(mlx_array *x, mlx_array *slots,
               gu_inputs, gu_out_shapes, out_dtypes, gu_grid, gu_tg,
               {{"FAST", fast_gu},
                {"DEDUP", dedup},
-               {"MAX_MATCH", max_match},
+               {"TILE_M", tile_m},
                {"NSG", gu_nsg},
                {"RPS", gu_rps}},
               std::nullopt, false, stream);
@@ -6218,19 +6796,19 @@ mlx_array *mlx_hy4_gguf_routed_decode(mlx_array *x, mlx_array *slots,
     constexpr int dp_nsg = 4;
     constexpr int dp_rows_per_tg = dp_nsg * dp_rps;
     const bool fast_dp = (h % dp_rows_per_tg == 0);
-    const int dp_max_match = dedup ? 4 : 1;
     array weights_flat = reshape(wc, {n_assign});
     const std::tuple<int, int, int> dp_grid{
-        32, ((h + dp_rows_per_tg - 1) / dp_rows_per_tg) * dp_nsg, n_assign};
+        32, ((h + dp_rows_per_tg - 1) / dp_rows_per_tg) * dp_nsg, grid_z};
     const std::tuple<int, int, int> dp_tg{32, dp_nsg, 1};
     const uint64_t dp_tmpl = uint64_t(down_bits) |
                              (uint64_t(fast_dp ? 1 : 0) << 8) |
                              (uint64_t(dedup ? 1 : 0) << 9) |
-                             (uint64_t(dp_max_match) << 12) |
+                             (uint64_t(tile_m) << 12) |
                              (uint64_t(dp_rps) << 16) |
                              (uint64_t(dp_nsg) << 20);
-    const std::vector<array> dp_inputs{hidden, slots_flat, weights_flat,
-                                       dedup_table, dbc, d_off_arr, d_dims};
+    const std::vector<array> dp_inputs{hidden,    slots_flat,     weights_flat,
+                                       uniq_meta, sorted_assigns, dbc,
+                                       d_off_arr, d_dims};
     const std::vector<Shape> dp_out_shapes{{n_assign, h}};
     auto partial = dispatch_cached_kernel(
         kKernelGgufDownProj, stream, dp_grid, dp_tg, dp_tmpl, dp_inputs,
@@ -6240,7 +6818,7 @@ mlx_array *mlx_hy4_gguf_routed_decode(mlx_array *x, mlx_array *slots,
               {{"BITS", down_bits},
                {"FAST", fast_dp},
                {"DEDUP", dedup},
-               {"MAX_MATCH", dp_max_match},
+               {"TILE_M", tile_m},
                {"NSG", dp_nsg},
                {"RPS", dp_rps}},
               std::nullopt, false, stream);
@@ -6597,26 +7175,35 @@ mlx_array *mlx_hy4_indexer_score(mlx_array *q, mlx_array *w, mlx_array *k_pool,
 
     std::vector<array> out;
     if (s <= 16) {
-      // Share each staged 32-key tile across all S query rows when N_g is
-      // large enough to saturate GPU cores without S on grid.z.
+      // Share each staged key tile across all S query rows when N_g is large
+      // enough to saturate GPU cores without S on grid.z.
       const bool share_s = (s > 1 && n_groups >= 1024);
-      const std::tuple<int, int, int> dec_tg{32, 1, 1};
-      const std::tuple<int, int, int> grid{
-          32, (n_groups + 31) / 32, share_s ? 1 : s};
-      const uint64_t dec_tmpl_key =
-          tmpl_key | (uint64_t(share_s ? 1 : 0) << 16);
       if (use_nax_path() && !indexer_decode_nax_env_disabled()) {
+        const int s_chunk = share_s ? std::clamp((s + 1) / 2, 1, 4) : 1;
+        const int bg = share_s ? 64 : 128;
+        const std::tuple<int, int, int> nax_dec_tg{32, 4, 1};
+        const std::tuple<int, int, int> nax_dec_grid{
+            32, ((n_groups + bg - 1) / bg) * 4, share_s ? 1 : s};
+        const uint64_t dec_tmpl_key = tmpl_key |
+                                      (uint64_t(share_s ? 1 : 0) << 16) |
+                                      (uint64_t(s_chunk) << 20);
         out = dispatch_cached_kernel(
-            kKernelIndexerScoreDecodeNax, stream, grid, dec_tg, dec_tmpl_key,
-            inputs, out_shapes, out_dtypes, [&] {
+            kKernelIndexerScoreDecodeNax, stream, nax_dec_grid, nax_dec_tg,
+            dec_tmpl_key, inputs, out_shapes, out_dtypes, [&] {
               return hy4_indexer_score_decode_nax_kernel()(
-                  inputs, out_shapes, out_dtypes, grid, dec_tg,
+                  inputs, out_shapes, out_dtypes, nax_dec_grid, nax_dec_tg,
                   {{"PAGED", paged},
                    {"INDEX_ROWS", index_rows},
-                   {"SHARE_S", share_s}},
+                   {"SHARE_S", share_s},
+                   {"S_CHUNK", s_chunk}},
                   std::nullopt, false, stream);
             });
       } else {
+        const std::tuple<int, int, int> dec_tg{32, 1, 1};
+        const std::tuple<int, int, int> grid{
+            32, (n_groups + 31) / 32, share_s ? 1 : s};
+        const uint64_t dec_tmpl_key =
+            tmpl_key | (uint64_t(share_s ? 1 : 0) << 16);
         out = dispatch_cached_kernel(
             kKernelIndexerScoreDecode, stream, grid, dec_tg, dec_tmpl_key,
             inputs, out_shapes, out_dtypes, [&] {
@@ -6738,8 +7325,8 @@ mlx_array *mlx_hy4_indexer_topk_cells(mlx_array *scores,
                                    uint32_t(kmax), uint32_t(bs));
 
     const auto stream = default_stream(Device::gpu);
-    const std::tuple<int, int, int> grid{256, s, 1};
-    const std::tuple<int, int, int> tg{256, 1, 1};
+    const std::tuple<int, int, int> grid{512, s, 1};
+    const std::tuple<int, int, int> tg{512, 1, 1};
     const uint64_t tmpl_key = uint64_t(paged ? 1 : 0);
     const std::vector<array> inputs{sc, vc, tsc, tlc, pc, params};
     const std::vector<Shape> out_shapes{{s, kmax}};
@@ -6762,6 +7349,224 @@ mlx_array *mlx_hy4_indexer_topk_cells(mlx_array *scores,
   (void)tail_starts;
   (void)tail_lens;
   (void)page_ids;
+  (void)n_top;
+  (void)kpool;
+  (void)kmax;
+  (void)block_size;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_indexer_score_decode_batched(
+    mlx_array *q, mlx_array *w, mlx_array *k_pool, mlx_array *page_table,
+    mlx_array *lane_meta, int n_g_max, int max_s_per_lane) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (!q || !w || !k_pool || !lane_meta || n_g_max < 1 ||
+        max_s_per_lane < 1 || max_s_per_lane > 16) {
+      return nullptr;
+    }
+    const auto &qa = *reinterpret_cast<array *>(q);
+    const auto &wa = *reinterpret_cast<array *>(w);
+    const auto &ka = *reinterpret_cast<array *>(k_pool);
+    const auto &lma = *reinterpret_cast<array *>(lane_meta);
+    const bool meta_is_i32 = (lma.dtype() == mlx::core::int32);
+    if (qa.ndim() != 3 || wa.ndim() != 2 || lma.ndim() != 2 ||
+        qa.dtype() != mlx::core::float32 || wa.dtype() != mlx::core::float32 ||
+        ka.dtype() != mlx::core::float16 ||
+        (!meta_is_i32 && lma.dtype() != mlx::core::uint32)) {
+      return nullptr;
+    }
+    const int s_tot = qa.shape(0);
+    const int h = qa.shape(1);
+    const int d = qa.shape(2);
+    const int n_lanes = lma.shape(0);
+    if (s_tot < 1 || h < 1 || h > 16 || d != 128 ||
+        wa.shape() != Shape{s_tot, h} || n_lanes < 1 || lma.shape(1) != 4) {
+      return nullptr;
+    }
+
+    const bool paged = (page_table != nullptr);
+    int index_rows = 1;
+    array pc = cached_zero_i32();
+    if (paged) {
+      const auto &pa = *reinterpret_cast<array *>(page_table);
+      if (ka.ndim() != 3 || ka.shape(2) != 128 || ka.shape(1) < 1 ||
+          ka.shape(1) > 32 || pa.ndim() != 2 || pa.dtype() != mlx::core::int32 ||
+          pa.shape(0) != n_lanes || pa.shape(1) < 1) {
+        return nullptr;
+      }
+      index_rows = ka.shape(1);
+      pc = ensure_contiguous_aligned(pa, 1);
+    } else {
+      if (ka.ndim() != 2 || ka.shape(1) != 128) {
+        return nullptr;
+      }
+    }
+
+    array qc = ensure_contiguous_aligned(qa, 16);
+    array wc = ensure_contiguous_aligned(wa, 1);
+    array kc = ensure_contiguous_aligned(ka, 8);
+    array lmc = ensure_contiguous_aligned(lma, 1);
+    array params = cached_u32_quad(uint32_t(n_g_max), uint32_t(s_tot),
+                                   uint32_t(ka.shape(0)), 0u);
+
+    const auto stream = default_stream(Device::gpu);
+    const std::vector<array> inputs{qc, wc, kc, pc, lmc, params};
+    const std::vector<Shape> out_shapes{{s_tot, n_g_max}};
+    const std::vector<Dtype> out_dtypes{mlx::core::float32};
+
+    std::vector<array> out;
+    if (use_nax_path() && !indexer_decode_nax_env_disabled()) {
+      const bool share_s = (max_s_per_lane > 1);
+      const int s_chunk =
+          share_s ? std::clamp((max_s_per_lane + 1) / 2, 1, 4) : 1;
+      const int bg = share_s ? 64 : 128;
+      const std::tuple<int, int, int> tg{32, 4, 1};
+      const std::tuple<int, int, int> grid{
+          32, ((n_g_max + bg - 1) / bg) * 4, n_lanes};
+      const uint64_t tmpl_key = uint64_t(paged ? 1 : 0) |
+                                (uint64_t(index_rows) << 8) |
+                                (uint64_t(share_s ? 1 : 0) << 16) |
+                                (uint64_t(s_chunk) << 20) |
+                                (uint64_t(meta_is_i32 ? 1 : 0) << 24);
+      out = dispatch_cached_kernel(
+          kKernelIndexerScoreDecodeBatchedNax, stream, grid, tg, tmpl_key,
+          inputs, out_shapes, out_dtypes, [&] {
+            return hy4_indexer_score_decode_batched_nax_kernel()(
+                inputs, out_shapes, out_dtypes, grid, tg,
+                {{"PAGED", paged},
+                 {"INDEX_ROWS", index_rows},
+                 {"SHARE_S", share_s},
+                 {"S_CHUNK", s_chunk}},
+                std::nullopt, false, stream);
+          });
+    } else {
+      const std::tuple<int, int, int> tg{32, 1, 1};
+      const std::tuple<int, int, int> grid{32, (n_g_max + 31) / 32, n_lanes};
+      const uint64_t tmpl_key = uint64_t(paged ? 1 : 0) |
+                                (uint64_t(index_rows) << 8) |
+                                (uint64_t(meta_is_i32 ? 1 : 0) << 24);
+      out = dispatch_cached_kernel(
+          kKernelIndexerScoreDecodeBatchedM3, stream, grid, tg, tmpl_key,
+          inputs, out_shapes, out_dtypes, [&] {
+            return hy4_indexer_score_decode_batched_m3_kernel()(
+                inputs, out_shapes, out_dtypes, grid, tg,
+                {{"PAGED", paged}, {"INDEX_ROWS", index_rows}}, std::nullopt,
+                false, stream);
+          });
+    }
+    return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
+  } catch (const std::exception &e) {
+    std::cerr << "Hy4 indexer_score_decode_batched: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)q;
+  (void)w;
+  (void)k_pool;
+  (void)page_table;
+  (void)lane_meta;
+  (void)n_g_max;
+  (void)max_s_per_lane;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_indexer_topk_cells_batched(
+    mlx_array *scores, mlx_array *visible_groups, mlx_array *tail_starts,
+    mlx_array *tail_lens, mlx_array *page_table, mlx_array *row_lane, int n_top,
+    int kpool, int kmax, int block_size) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (!scores || !visible_groups || !tail_starts || !tail_lens ||
+        n_top < 1 || n_top > 512 || kpool < 1 || kmax < 1 ||
+        int64_t(n_top) * int64_t(kpool) > int64_t(kmax)) {
+      return nullptr;
+    }
+    const auto &sa = *reinterpret_cast<array *>(scores);
+    const auto &va = *reinterpret_cast<array *>(visible_groups);
+    const auto &tsa = *reinterpret_cast<array *>(tail_starts);
+    const auto &tla = *reinterpret_cast<array *>(tail_lens);
+    if (sa.ndim() != 2 || sa.dtype() != mlx::core::float32 ||
+        va.ndim() != 1 || va.dtype() != mlx::core::int32 ||
+        tsa.ndim() != 1 || tsa.dtype() != mlx::core::int32 ||
+        tla.ndim() != 1 || tla.dtype() != mlx::core::int32) {
+      return nullptr;
+    }
+    const int s = sa.shape(0);
+    const int n_g = sa.shape(1);
+    if (s < 1 || n_g < 1 || va.shape(0) != s || tsa.shape(0) != s ||
+        tla.shape(0) != s) {
+      return nullptr;
+    }
+
+    const bool paged = (page_table != nullptr);
+    int bs = block_size;
+    array pc = cached_zero_i32();
+    array rlc = cached_zero_u32();
+    bool rl_is_i32 = false;
+    if (paged) {
+      if (bs < 1 || !row_lane) {
+        return nullptr;
+      }
+      const auto &pa = *reinterpret_cast<array *>(page_table);
+      const auto &rla = *reinterpret_cast<array *>(row_lane);
+      rl_is_i32 = (rla.dtype() == mlx::core::int32);
+      if (pa.ndim() != 2 || pa.dtype() != mlx::core::int32 || pa.shape(0) < 1 ||
+          pa.shape(1) < 1 || rla.ndim() != 1 ||
+          (!rl_is_i32 && rla.dtype() != mlx::core::uint32) ||
+          rla.shape(0) != s) {
+        return nullptr;
+      }
+      pc = ensure_contiguous_aligned(pa, 1);
+      rlc = ensure_contiguous_aligned(rla, 1);
+    } else {
+      bs = 32;
+    }
+
+    array sc = ensure_contiguous_aligned(sa, 1);
+    array vc = ensure_contiguous_aligned(va, 1);
+    array tsc = ensure_contiguous_aligned(tsa, 1);
+    array tlc = ensure_contiguous_aligned(tla, 1);
+    array params = cached_u32_quad(uint32_t(n_top), uint32_t(kpool),
+                                   uint32_t(kmax), uint32_t(bs));
+
+    const auto stream = default_stream(Device::gpu);
+    const std::tuple<int, int, int> grid{512, s, 1};
+    const std::tuple<int, int, int> tg{512, 1, 1};
+    const uint64_t tmpl_key =
+        uint64_t(paged ? 1 : 0) | (uint64_t(rl_is_i32 ? 1 : 0) << 1);
+    const std::vector<array> inputs{sc, vc, tsc, tlc, pc, rlc, params};
+    const std::vector<Shape> out_shapes{{s, kmax}};
+    const std::vector<Dtype> out_dtypes{mlx::core::int32};
+    auto out = dispatch_cached_kernel(
+        kKernelIndexerTopkCellsBatched, stream, grid, tg, tmpl_key, inputs,
+        out_shapes, out_dtypes, [&] {
+          return hy4_indexer_topk_cells_batched_kernel()(
+              inputs, out_shapes, out_dtypes, grid, tg, {{"PAGED", paged}},
+              std::nullopt, false, stream);
+        });
+    return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
+  } catch (const std::exception &e) {
+    std::cerr << "Hy4 indexer_topk_cells_batched: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)scores;
+  (void)visible_groups;
+  (void)tail_starts;
+  (void)tail_lens;
+  (void)page_table;
+  (void)row_lane;
   (void)n_top;
   (void)kpool;
   (void)kmax;
@@ -6948,7 +7753,7 @@ mlx_array *mlx_hy4_affine4_routed_decode(mlx_array *x, mlx_array *slots,
     const int rows = xa.shape(0);
     const int k = xa.shape(1);
     const int top = sla.shape(1);
-    if (rows < 1 || rows > 8 || top < 1 || top > 32 || sla.shape(0) != rows ||
+    if (rows < 1 || rows > 32 || top < 1 || top > 32 || sla.shape(0) != rows ||
         wa.shape() != Shape{rows, top}) {
       return nullptr;
     }
@@ -6980,12 +7785,14 @@ mlx_array *mlx_hy4_affine4_routed_decode(mlx_array *x, mlx_array *slots,
 
     array slots_flat = reshape(slc, {n_assign});
     const auto stream = default_stream(Device::gpu);
-    const bool dedup = (rows >= 2) && (n_assign <= 128);
+    const bool dedup = (rows >= 2) && (n_assign <= 512);
+    const int dd_tg_size =
+        (n_assign <= 128) ? 128 : ((n_assign <= 256) ? 256 : 512);
     array dedup_table = cached_zero_u32();
     if (dedup) {
-      const std::tuple<int, int, int> dd_grid{128, 1, 1};
-      const std::tuple<int, int, int> dd_tg{128, 1, 1};
-      const uint64_t dd_tmpl = uint64_t(top) | (uint64_t(128) << 16);
+      const std::tuple<int, int, int> dd_grid{dd_tg_size, 1, 1};
+      const std::tuple<int, int, int> dd_tg{dd_tg_size, 1, 1};
+      const uint64_t dd_tmpl = uint64_t(top) | (uint64_t(dd_tg_size) << 16);
       const std::vector<array> dd_inputs{slots_flat};
       const std::vector<Shape> dd_shapes{{n_assign + 1, 4}};
       const std::vector<Dtype> dd_dtypes{mlx::core::uint32};
@@ -6994,7 +7801,8 @@ mlx_array *mlx_hy4_affine4_routed_decode(mlx_array *x, mlx_array *slots,
           dd_inputs, dd_shapes, dd_dtypes, [&] {
             return hy4_gguf_dedup_slots_kernel()(
                 dd_inputs, dd_shapes, dd_dtypes, dd_grid, dd_tg,
-                {{"TOP", top}, {"TG_SIZE", 128}}, std::nullopt, false, stream);
+                {{"TOP", top}, {"TG_SIZE", dd_tg_size}}, std::nullopt, false,
+                stream);
           })[0];
     }
 
@@ -7034,6 +7842,7 @@ mlx_array *mlx_hy4_affine4_routed_decode(mlx_array *x, mlx_array *slots,
     const bool fast_h = (h % 4 == 0);
     const bool dc_dedup = dedup;
     const int dc_max_match = dc_dedup ? 4 : 1;
+    const int prod_cap = dc_dedup ? dd_tg_size : 32;
     constexpr int rps = 4;
     constexpr int ksg = 8;
     const std::tuple<int, int, int> dc_grid{
@@ -7043,7 +7852,8 @@ mlx_array *mlx_hy4_affine4_routed_decode(mlx_array *x, mlx_array *slots,
                              (uint64_t(fast_m_down ? 1 : 0) << 8) |
                              (uint64_t(fast_h ? 1 : 0) << 9) |
                              (uint64_t(dc_dedup ? 1 : 0) << 10) |
-                             (uint64_t(dc_max_match) << 12);
+                             (uint64_t(dc_max_match) << 12) |
+                             (uint64_t(prod_cap) << 16);
     const std::vector<array> dc_inputs{hidden, slc, wc, dedup_table,
                                        wdc,    sdc, bdc};
     const std::vector<Shape> dc_out_shapes{{rows, h}};
@@ -7056,7 +7866,8 @@ mlx_array *mlx_hy4_affine4_routed_decode(mlx_array *x, mlx_array *slots,
                {"FAST_M", fast_m_down},
                {"FAST_H", fast_h},
                {"DEDUP_ROWS", dc_dedup},
-               {"MAX_MATCH", dc_max_match}},
+               {"MAX_MATCH", dc_max_match},
+               {"PROD_CAP", prod_cap}},
               std::nullopt, false, stream);
         });
     return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
@@ -7234,7 +8045,7 @@ mlx_array *mlx_hy4_q8_grouped_k192_rope(mlx_array *x, mlx_array *w,
     const int qk = xa.shape(2);
     const int half_rd = inva.shape(0);
     const int rd = half_rd * 2;
-    if (m < 1 || m > 16 || g < 1 || half_rd < 1 || qk != 192 + rd ||
+    if (m < 1 || m > 32 || g < 1 || half_rd < 1 || qk != 192 + rd ||
         (qk % 4) != 0 || pa.shape(0) != m || wa.shape(0) < g ||
         (wa.shape(0) % g) != 0 || wa.shape(1) != 48) {
       return nullptr;
@@ -7684,14 +8495,14 @@ mlx_array *mlx_hy4_f32_head_weights(mlx_array *x, mlx_array *w, float scale) {
     const int m = xa.shape(0);
     const int k = xa.shape(1);
     const int h = wa.shape(0);
-    if (m < 1 || m > 16 || k < 8 || (k % 4) != 0 || h < 1 ||
+    if (m < 1 || m > 32 || k < 8 || (k % 4) != 0 || h < 1 ||
         wa.shape(1) != k || xa.size() < 8 || wa.size() < 8) {
       return nullptr;
     }
     array xc = ensure_contiguous_aligned(xa, 4);
     array wc = ensure_contiguous_aligned(wa, 4);
     array scale_arr = cached_f32_scalar(scale);
-    const int m_tile = (m <= 4) ? m : ((m <= 8) ? 8 : 8);
+    const int m_tile = (m <= 4) ? m : 8;
     const int n_mtiles = (m + m_tile - 1) / m_tile;
     const auto stream = default_stream(Device::gpu);
     const std::tuple<int, int, int> grid{128, h, n_mtiles};
@@ -7883,6 +8694,1179 @@ bool mlx_hy4_post_norm_add_rms_norm(mlx_array *res, mlx_array *y,
   (void)eps;
   (void)need_x_out;
   return false;
+#endif
+}
+
+mlx_array *mlx_hy4_bf16_routed_decode(mlx_array *x, mlx_array *slots,
+                                      mlx_array *weights, mlx_array *wg,
+                                      mlx_array *wu, mlx_array *wd,
+                                      float limit) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (!x || !slots || !weights || !wg || !wd || !std::isfinite(limit)) {
+      return nullptr;
+    }
+    const auto &xa = *reinterpret_cast<array *>(x);
+    const auto &sla = *reinterpret_cast<array *>(slots);
+    const auto &wa = *reinterpret_cast<array *>(weights);
+    const auto &wga = *reinterpret_cast<array *>(wg);
+    const auto &wda = *reinterpret_cast<array *>(wd);
+
+    if (xa.ndim() != 2 || sla.ndim() != 2 || wa.ndim() != 2 ||
+        wga.ndim() != 3 || wda.ndim() != 3 ||
+        xa.dtype() != mlx::core::float32 || sla.dtype() != mlx::core::uint32 ||
+        wa.dtype() != mlx::core::float32 || wga.dtype() != mlx::core::bfloat16 ||
+        wda.dtype() != mlx::core::bfloat16) {
+      return nullptr;
+    }
+    const int rows = xa.shape(0);
+    const int k = xa.shape(1);
+    const int top = sla.shape(1);
+    if (rows < 1 || rows > 32 || top < 1 || top > 32 || sla.shape(0) != rows ||
+        wa.shape() != Shape{rows, top} || k < 8 || (k % 4) != 0) {
+      return nullptr;
+    }
+    const int e = wga.shape(0);
+    const bool fused_gu = (wu == nullptr);
+    int m = 0;
+    if (fused_gu) {
+      if (wga.shape(1) < 16 || (wga.shape(1) % 2) != 0 || wga.shape(2) != k) {
+        return nullptr;
+      }
+      m = wga.shape(1) / 2;
+    } else {
+      const auto &wua = *reinterpret_cast<array *>(wu);
+      if (wua.ndim() != 3 || wua.dtype() != mlx::core::bfloat16) {
+        return nullptr;
+      }
+      m = wga.shape(1);
+      if (wga.shape() != Shape{e, m, k} || wua.shape() != Shape{e, m, k}) {
+        return nullptr;
+      }
+    }
+    const int h = wda.shape(1);
+    if (e < 1 || m < 8 || (m % 4) != 0 || h < 1 ||
+        wda.shape() != Shape{e, h, m}) {
+      return nullptr;
+    }
+
+    const int n_assign = rows * top;
+    const bool fast_k = (k % 256 == 0);
+    const bool fast_m_down = (m % 256 == 0);
+    array row_ids = cached_row_ids(rows, top);
+    array limit_arr = cached_f32_scalar(limit);
+
+    array xc = ensure_strided_aligned(xa, 4);
+    array slc = ensure_contiguous_aligned(sla, 1);
+    array wc = ensure_contiguous_aligned(wa, 1);
+    array wgc = ensure_contiguous_aligned(wga, fast_k ? 8 : 4);
+    array wuc = fused_gu ? wgc
+                         : ensure_contiguous_aligned(
+                               *reinterpret_cast<array *>(wu), fast_k ? 8 : 4);
+    array wdc = ensure_contiguous_aligned(wda, fast_m_down ? 8 : 4);
+
+    array slots_flat = reshape(slc, {n_assign});
+    const auto stream = default_stream(Device::gpu);
+    const bool dedup = (rows >= 2) && (n_assign <= 512);
+    const int dd_tg_size =
+        (n_assign <= 128) ? 128 : ((n_assign <= 256) ? 256 : 512);
+    array dedup_table = cached_zero_u32();
+    if (dedup) {
+      const std::tuple<int, int, int> dd_grid{dd_tg_size, 1, 1};
+      const std::tuple<int, int, int> dd_tg{dd_tg_size, 1, 1};
+      const uint64_t dd_tmpl = uint64_t(top) | (uint64_t(dd_tg_size) << 16);
+      const std::vector<array> dd_inputs{slots_flat};
+      const std::vector<Shape> dd_shapes{{n_assign + 1, 4}};
+      const std::vector<Dtype> dd_dtypes{mlx::core::uint32};
+      dedup_table = dispatch_cached_kernel(
+          kKernelGgufDedupSlots, stream, dd_grid, dd_tg, dd_tmpl,
+          dd_inputs, dd_shapes, dd_dtypes, [&] {
+            return hy4_gguf_dedup_slots_kernel()(
+                dd_inputs, dd_shapes, dd_dtypes, dd_grid, dd_tg,
+                {{"TOP", top}, {"TG_SIZE", dd_tg_size}}, std::nullopt, false,
+                stream);
+          })[0];
+    }
+
+    const int max_match = dedup ? 4 : 1;
+    const int gu_rps = dedup ? 2 : 4;
+    const int gu_nsg = 4;
+    const int gu_rows_per_tg = gu_nsg * gu_rps;
+    const bool fast_m = (m % gu_rows_per_tg == 0);
+    const uint64_t gu_tmpl = uint64_t(fast_k ? 1 : 0) |
+                             (uint64_t(fast_m ? 1 : 0) << 1) |
+                             (uint64_t(fused_gu ? 1 : 0) << 2) |
+                             (uint64_t(dedup ? 1 : 0) << 3) |
+                             (uint64_t(max_match) << 4) |
+                             (uint64_t(gu_rps) << 8) |
+                             (uint64_t(gu_nsg) << 12);
+    const std::tuple<int, int, int> gu_grid{
+        32, ((m + gu_rows_per_tg - 1) / gu_rows_per_tg) * gu_nsg, n_assign};
+    const std::tuple<int, int, int> gu_tg{32, gu_nsg, 1};
+    const std::vector<array> gu_inputs{xc,  row_ids, slots_flat, dedup_table,
+                                       wgc, wuc,     limit_arr};
+    const std::vector<Shape> gu_out_shapes{{n_assign, m}};
+    const std::vector<Dtype> out_dtypes{mlx::core::float32};
+    auto hidden = dispatch_cached_kernel(
+        kKernelBf16GateUp, stream, gu_grid, gu_tg, gu_tmpl, gu_inputs,
+        gu_out_shapes, out_dtypes, [&] {
+          return hy4_bf16_gate_up_kernel()(
+              gu_inputs, gu_out_shapes, out_dtypes, gu_grid, gu_tg,
+              {{"FAST_K", fast_k},
+               {"FAST_M", fast_m},
+               {"FUSED_GU", fused_gu},
+               {"DEDUP", dedup},
+               {"MAX_MATCH", max_match},
+               {"NSG", gu_nsg},
+               {"RPS", gu_rps}},
+              std::nullopt, false, stream);
+        })[0];
+
+    const bool fast_h = (h % 4 == 0);
+    const bool dc_dedup = dedup;
+    const int dc_max_match = dc_dedup ? 4 : 1;
+    const int prod_cap = dc_dedup ? dd_tg_size : 32;
+    constexpr int rps = 4;
+    constexpr int ksg = 8;
+    const std::tuple<int, int, int> dc_grid{
+        32, ((h + rps - 1) / rps) * ksg, dc_dedup ? 1 : rows};
+    const std::tuple<int, int, int> dc_tg{32, ksg, 1};
+    const uint64_t dc_tmpl = uint64_t(top) |
+                             (uint64_t(fast_m_down ? 1 : 0) << 8) |
+                             (uint64_t(fast_h ? 1 : 0) << 9) |
+                             (uint64_t(dc_dedup ? 1 : 0) << 10) |
+                             (uint64_t(dc_max_match) << 12) |
+                             (uint64_t(prod_cap) << 16);
+    const std::vector<array> dc_inputs{hidden, slc, wc, dedup_table, wdc};
+    const std::vector<Shape> dc_out_shapes{{rows, h}};
+    auto out = dispatch_cached_kernel(
+        kKernelBf16DownCombine, stream, dc_grid, dc_tg, dc_tmpl, dc_inputs,
+        dc_out_shapes, out_dtypes, [&] {
+          return hy4_bf16_down_combine_kernel()(
+              dc_inputs, dc_out_shapes, out_dtypes, dc_grid, dc_tg,
+              {{"TOP", top},
+               {"FAST_M", fast_m_down},
+               {"FAST_H", fast_h},
+               {"DEDUP_ROWS", dc_dedup},
+               {"MAX_MATCH", dc_max_match},
+               {"PROD_CAP", prod_cap}},
+              std::nullopt, false, stream);
+        });
+    return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
+  } catch (const std::exception &e) {
+    std::cerr << "Hy4 bf16_routed_decode: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)x;
+  (void)slots;
+  (void)weights;
+  (void)wg;
+  (void)wu;
+  (void)wd;
+  (void)limit;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_dfly2_mla_attention(mlx_array *q, mlx_array *k0,
+                                       mlx_array *k1, mlx_array *idx,
+                                       mlx_array *blk_kv, mlx_array *sinks,
+                                       int v_width, float scale, bool causal) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (!q || !blk_kv || !sinks || !std::isfinite(scale)) {
+      return nullptr;
+    }
+    const auto &qa = *reinterpret_cast<array *>(q);
+    const auto &blka = *reinterpret_cast<array *>(blk_kv);
+    const auto &sinksa = *reinterpret_cast<array *>(sinks);
+
+    if (qa.ndim() != 3 || blka.ndim() != 2 || sinksa.ndim() != 1) {
+      return nullptr;
+    }
+    const bool blk_f16 = (blka.dtype() == mlx::core::float16);
+    if (qa.dtype() != mlx::core::float32 ||
+        (!blk_f16 && blka.dtype() != mlx::core::float32) ||
+        sinksa.dtype() != mlx::core::float32) {
+      return nullptr;
+    }
+    const int s = qa.shape(0);
+    const int h = qa.shape(1);
+    const int d_k = qa.shape(2);
+    const int d_v = v_width;
+    const int d_rope = d_k - d_v;
+    const int blk_len = blka.shape(0);
+    if (s < 1 || h < 1 || d_v != 512 || d_rope != 64 || blk_len < 1 ||
+        blk_len > 16 || blka.shape(1) != d_k || sinksa.shape(0) != h) {
+      return nullptr;
+    }
+
+    bool has_target = false;
+    bool split = false;
+    bool idx_shared = false;
+    int kmax = 0;
+    if (k0 == nullptr) {
+      if (k1 != nullptr) {
+        return nullptr;
+      }
+    } else if (idx != nullptr) {
+      const auto &idxa = *reinterpret_cast<array *>(idx);
+      if (idxa.ndim() != 2 || idxa.dtype() != mlx::core::int32 ||
+          (idxa.shape(0) != 1 && idxa.shape(0) != s)) {
+        return nullptr;
+      }
+      kmax = idxa.shape(1);
+      if (kmax > 0) {
+        const auto &k0a = *reinterpret_cast<array *>(k0);
+        if (k0a.ndim() != 2 || k0a.dtype() != mlx::core::float16 ||
+            k0a.shape(0) < 1) {
+          return nullptr;
+        }
+        const int n_keys = k0a.shape(0);
+        split = (k1 != nullptr);
+        if (split) {
+          const auto &k1a = *reinterpret_cast<array *>(k1);
+          if (k1a.ndim() != 2 || k1a.dtype() != mlx::core::float16 ||
+              k0a.shape(1) != 288 || k1a.shape(0) != n_keys ||
+              k1a.shape(1) != 288) {
+            return nullptr;
+          }
+        } else if (k0a.shape(1) != d_k) {
+          return nullptr;
+        }
+        has_target = true;
+        idx_shared = (idxa.shape(0) == 1);
+      }
+    }
+
+    const bool try_nax = !mla_decode_nax_env_disabled() && use_nax_path() &&
+                         (h % 16 == 0) && (d_v == 512) && (d_rope == 64);
+    const bool try_v2 = !mla_v2_env_disabled() && (h % 16 == 0) &&
+                        (d_v == 512) && (d_rope == 64);
+    array qc = ensure_contiguous_aligned(qa, (try_nax || try_v2) ? 4 : 1);
+    array k0c = has_target
+                    ? ensure_contiguous_aligned(
+                          *reinterpret_cast<array *>(k0),
+                          (try_nax || try_v2) ? 8 : 4)
+                    : cached_zero_f16();
+    array k1c = (has_target && split)
+                    ? ensure_contiguous_aligned(
+                          *reinterpret_cast<array *>(k1),
+                          (try_nax || try_v2) ? 8 : 4)
+                    : cached_zero_f16();
+    array idxc = has_target ? ensure_contiguous_aligned(
+                                  *reinterpret_cast<array *>(idx), 1)
+                            : cached_zero_i32();
+    array blkc = ensure_contiguous_aligned(blka, blk_f16 ? 8 : 4);
+    array sinksc = ensure_contiguous_aligned(sinksa, 1);
+    array scale_arr = cached_f32_scalar(scale);
+    const auto stream = default_stream(Device::gpu);
+    constexpr int kSplitKMaxChunk = 64;
+
+    if (try_nax) {
+      static const int k_split_h64 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H64");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 32 && p <= 512 && (p % 32) == 0) {
+            return p;
+          }
+        }
+        return 64;
+      }();
+      static const int k_split_h32 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H32");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 32 && p <= 2048 && (p % 32) == 0) {
+            return p;
+          }
+        }
+        return 128;
+      }();
+      const int k_split_nax = (h >= 64) ? k_split_h64 : k_split_h32;
+      const int max_splits_nax =
+          std::min(32, std::max(8, 2048 / k_split_nax));
+      const int n_splits_nax =
+          has_target
+              ? std::min(max_splits_nax, (kmax + k_split_nax - 1) / k_split_nax)
+              : 1;
+      const bool single_split = (n_splits_nax == 1);
+      array split_cfg_nax = cached_i32_pair(n_splits_nax, k_split_nax);
+
+      // 0 = unprobed, 1 = ok, -1 = failed.
+      static std::atomic<int> dfly2_nax_ok[64]{};
+      const int cfg_idx = (split ? 1 : 0) | ((has_target ? 1 : 0) << 1) |
+                          ((idx_shared ? 1 : 0) << 2) |
+                          ((blk_f16 ? 1 : 0) << 3) | ((causal ? 1 : 0) << 4) |
+                          ((single_split ? 1 : 0) << 5);
+      const int cached_nax =
+          dfly2_nax_ok[cfg_idx].load(std::memory_order_acquire);
+
+      auto run_nax_chunked =
+          [&](std::optional<std::vector<array>> first_parts) -> array {
+        if (s <= kSplitKMaxChunk) {
+          auto parts =
+              first_parts.has_value()
+                  ? std::move(*first_parts)
+                  : hy4_dfly2_mla_decode_nax_pass1(
+                        qc, k0c, k1c, idxc, blkc, sinksc, scale_arr,
+                        split_cfg_nax, split, has_target, idx_shared, blk_f16,
+                        causal, n_splits_nax, single_split, stream);
+          if (single_split) {
+            return std::move(parts[0]);
+          }
+          return hy4_mla_splitk_merge(parts[0], parts[1], parts[2], sinksc, d_v,
+                                      stream);
+        }
+        std::vector<array> strips;
+        strips.reserve(size_t((s + kSplitKMaxChunk - 1) / kSplitKMaxChunk));
+        for (int row0 = 0; row0 < s; row0 += kSplitKMaxChunk) {
+          const int row1 = std::min(row0 + kSplitKMaxChunk, s);
+          std::vector<array> parts;
+          if (row0 == 0 && first_parts.has_value()) {
+            parts = std::move(*first_parts);
+          } else {
+            array q_sub = ensure_contiguous_aligned(
+                slice(qc, {row0, 0, 0}, {row1, h, d_k}, stream), 4);
+            array idx_sub =
+                (!has_target || idx_shared)
+                    ? idxc
+                    : ensure_contiguous_aligned(
+                          slice(idxc, {row0, 0}, {row1, kmax}, stream), 1);
+            const bool chunk_causal = causal && (row0 == 0);
+            parts = hy4_dfly2_mla_decode_nax_pass1(
+                q_sub, k0c, k1c, idx_sub, blkc, sinksc, scale_arr,
+                split_cfg_nax, split, has_target, idx_shared, blk_f16,
+                chunk_causal, n_splits_nax, single_split, stream);
+          }
+          if (single_split) {
+            strips.push_back(std::move(parts[0]));
+          } else {
+            strips.push_back(hy4_mla_splitk_merge(parts[0], parts[1], parts[2],
+                                                  sinksc, d_v, stream));
+          }
+        }
+        return concatenate(strips, 0, stream);
+      };
+
+      if (cached_nax == 1) {
+        auto result = run_nax_chunked(std::nullopt);
+        return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+      }
+      if (cached_nax == 0) {
+        array q_probe =
+            (s > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(qc, {0, 0, 0}, {kSplitKMaxChunk, h, d_k}, stream),
+                      4)
+                : qc;
+        array idx_probe =
+            (!has_target || idx_shared || s <= kSplitKMaxChunk)
+                ? idxc
+                : ensure_contiguous_aligned(
+                      slice(idxc, {0, 0}, {kSplitKMaxChunk, kmax}, stream), 1);
+        auto parts = hy4_dfly2_mla_decode_nax_pass1(
+            q_probe, k0c, k1c, idx_probe, blkc, sinksc, scale_arr,
+            split_cfg_nax, split, has_target, idx_shared, blk_f16, causal,
+            n_splits_nax, single_split, stream);
+        const bool ok = (hy4_mla_pipeline_threads(parts[0]) >= 256);
+        dfly2_nax_ok[cfg_idx].store(ok ? 1 : -1, std::memory_order_release);
+        if (ok) {
+          auto result = run_nax_chunked(std::move(parts));
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      }
+    }
+
+    if (try_v2) {
+      static const int k_split_v2_h64 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H64");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 16 && p <= 512 && (p % 16) == 0) {
+            return p;
+          }
+        }
+        return 64;
+      }();
+      static const int k_split_v2_h32 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H32");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 16 && p <= 2048 && (p % 16) == 0) {
+            return p;
+          }
+        }
+        return 128;
+      }();
+      const int k_split_v2 = (h >= 64) ? k_split_v2_h64 : k_split_v2_h32;
+      const int max_splits_v2 = std::min(32, std::max(8, 2048 / k_split_v2));
+      const int n_splits_v2 =
+          has_target
+              ? std::min(max_splits_v2, (kmax + k_split_v2 - 1) / k_split_v2)
+              : 1;
+      const bool single_split = (n_splits_v2 == 1);
+      array split_cfg_v2 = cached_i32_pair(n_splits_v2, k_split_v2);
+
+      // 0 = unprobed, 1 = ok, -1 = failed.
+      static std::atomic<int> dfly2_v2_ok[64]{};
+      const int cfg_idx = (split ? 1 : 0) | ((has_target ? 1 : 0) << 1) |
+                          ((idx_shared ? 1 : 0) << 2) |
+                          ((blk_f16 ? 1 : 0) << 3) | ((causal ? 1 : 0) << 4) |
+                          ((single_split ? 1 : 0) << 5);
+      const int cached_v2 =
+          dfly2_v2_ok[cfg_idx].load(std::memory_order_acquire);
+
+      auto run_v2_chunked =
+          [&](std::optional<std::vector<array>> first_parts) -> array {
+        if (s <= kSplitKMaxChunk) {
+          auto parts =
+              first_parts.has_value()
+                  ? std::move(*first_parts)
+                  : hy4_dfly2_mla_decode_v2_pass1(
+                        qc, k0c, k1c, idxc, blkc, sinksc, scale_arr,
+                        split_cfg_v2, split, has_target, idx_shared, blk_f16,
+                        causal, n_splits_v2, single_split, stream);
+          if (single_split) {
+            return std::move(parts[0]);
+          }
+          return hy4_mla_splitk_merge(parts[0], parts[1], parts[2], sinksc, d_v,
+                                      stream);
+        }
+        std::vector<array> strips;
+        strips.reserve(size_t((s + kSplitKMaxChunk - 1) / kSplitKMaxChunk));
+        for (int row0 = 0; row0 < s; row0 += kSplitKMaxChunk) {
+          const int row1 = std::min(row0 + kSplitKMaxChunk, s);
+          std::vector<array> parts;
+          if (row0 == 0 && first_parts.has_value()) {
+            parts = std::move(*first_parts);
+          } else {
+            array q_sub = ensure_contiguous_aligned(
+                slice(qc, {row0, 0, 0}, {row1, h, d_k}, stream), 4);
+            array idx_sub =
+                (!has_target || idx_shared)
+                    ? idxc
+                    : ensure_contiguous_aligned(
+                          slice(idxc, {row0, 0}, {row1, kmax}, stream), 1);
+            const bool chunk_causal = causal && (row0 == 0);
+            parts = hy4_dfly2_mla_decode_v2_pass1(
+                q_sub, k0c, k1c, idx_sub, blkc, sinksc, scale_arr,
+                split_cfg_v2, split, has_target, idx_shared, blk_f16,
+                chunk_causal, n_splits_v2, single_split, stream);
+          }
+          if (single_split) {
+            strips.push_back(std::move(parts[0]));
+          } else {
+            strips.push_back(hy4_mla_splitk_merge(parts[0], parts[1], parts[2],
+                                                  sinksc, d_v, stream));
+          }
+        }
+        return concatenate(strips, 0, stream);
+      };
+
+      if (cached_v2 == 1) {
+        auto result = run_v2_chunked(std::nullopt);
+        return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+      }
+      if (cached_v2 == 0) {
+        array q_probe =
+            (s > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(qc, {0, 0, 0}, {kSplitKMaxChunk, h, d_k}, stream),
+                      4)
+                : qc;
+        array idx_probe =
+            (!has_target || idx_shared || s <= kSplitKMaxChunk)
+                ? idxc
+                : ensure_contiguous_aligned(
+                      slice(idxc, {0, 0}, {kSplitKMaxChunk, kmax}, stream), 1);
+        auto parts = hy4_dfly2_mla_decode_v2_pass1(
+            q_probe, k0c, k1c, idx_probe, blkc, sinksc, scale_arr,
+            split_cfg_v2, split, has_target, idx_shared, blk_f16, causal,
+            n_splits_v2, single_split, stream);
+        const bool ok = (hy4_mla_pipeline_threads(parts[0]) >= 256);
+        dfly2_v2_ok[cfg_idx].store(ok ? 1 : -1, std::memory_order_release);
+        if (ok) {
+          auto result = run_v2_chunked(std::move(parts));
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      }
+    }
+
+    const int k_split = (h >= 64) ? 128 : 256;
+    const int n_splits =
+        has_target ? std::min(8, (kmax + k_split - 1) / k_split) : 1;
+    const bool use_splitk = (n_splits > 1);
+
+    auto run_splitk_chunked =
+        [&](const MlaConfig &c,
+            std::optional<std::vector<array>> first_parts) -> array {
+      array split_cfg = cached_i32_pair(n_splits, k_split);
+      if (s <= kSplitKMaxChunk) {
+        auto parts =
+            first_parts.has_value()
+                ? std::move(*first_parts)
+                : hy4_dfly2_mla_splitk_pass1(
+                      qc, k0c, k1c, idxc, blkc, scale_arr, split_cfg, d_v,
+                      d_rope, split, idx_shared, blk_f16, causal, c.heads, c.bn,
+                      n_splits, stream);
+        return hy4_mla_splitk_merge(parts[0], parts[1], parts[2], sinksc, d_v,
+                                    stream);
+      }
+      std::vector<array> strips;
+      strips.reserve(size_t((s + kSplitKMaxChunk - 1) / kSplitKMaxChunk));
+      for (int row0 = 0; row0 < s; row0 += kSplitKMaxChunk) {
+        const int row1 = std::min(row0 + kSplitKMaxChunk, s);
+        std::vector<array> parts;
+        if (row0 == 0 && first_parts.has_value()) {
+          parts = std::move(*first_parts);
+        } else {
+          array q_sub = ensure_contiguous_aligned(
+              slice(qc, {row0, 0, 0}, {row1, h, d_k}, stream), 1);
+          array idx_sub =
+              idx_shared ? idxc
+                         : ensure_contiguous_aligned(
+                               slice(idxc, {row0, 0}, {row1, kmax}, stream), 1);
+          const bool chunk_causal = causal && (row0 == 0);
+          parts = hy4_dfly2_mla_splitk_pass1(
+              q_sub, k0c, k1c, idx_sub, blkc, scale_arr, split_cfg, d_v, d_rope,
+              split, idx_shared, blk_f16, chunk_causal, c.heads, c.bn, n_splits,
+              stream);
+        }
+        strips.push_back(hy4_mla_splitk_merge(parts[0], parts[1], parts[2],
+                                              sinksc, d_v, stream));
+      }
+      return concatenate(strips, 0, stream);
+    };
+
+    const uint64_t cache_key = dfly2_mla_config_key(
+        h, split, has_target, idx_shared, blk_f16, causal, use_splitk);
+    auto &cfg_cache = dfly2_mla_config_cache();
+    if (auto it = cfg_cache.find(cache_key); it != cfg_cache.end()) {
+      const MlaConfig cfg = it->second;
+      if (!use_splitk) {
+        auto result = hy4_dfly2_mla_single_pass(
+            qc, k0c, k1c, idxc, blkc, sinksc, scale_arr, d_v, d_rope, split,
+            has_target, idx_shared, blk_f16, causal, cfg.heads, cfg.bn, stream);
+        return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+      }
+      auto result = run_splitk_chunked(cfg, std::nullopt);
+      return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+    }
+
+    constexpr MlaConfig kCandidates[] = {
+        {4, 8},
+        {2, 16},
+        {2, 8},
+        {1, 16},
+        {1, 8},
+    };
+    for (const auto &cand : kCandidates) {
+      if (h % cand.heads != 0) {
+        continue;
+      }
+      if (!use_splitk) {
+        auto result = hy4_dfly2_mla_single_pass(
+            qc, k0c, k1c, idxc, blkc, sinksc, scale_arr, d_v, d_rope, split,
+            has_target, idx_shared, blk_f16, causal, cand.heads, cand.bn,
+            stream);
+        if (hy4_mla_pipeline_threads(result) >= cand.bn * 32) {
+          cfg_cache.emplace(cache_key, cand);
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      } else {
+        array split_cfg = cached_i32_pair(n_splits, k_split);
+        array q_probe =
+            (s > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(qc, {0, 0, 0}, {kSplitKMaxChunk, h, d_k}, stream),
+                      1)
+                : qc;
+        array idx_probe =
+            (idx_shared || s <= kSplitKMaxChunk)
+                ? idxc
+                : ensure_contiguous_aligned(
+                      slice(idxc, {0, 0}, {kSplitKMaxChunk, kmax}, stream), 1);
+        auto parts = hy4_dfly2_mla_splitk_pass1(
+            q_probe, k0c, k1c, idx_probe, blkc, scale_arr, split_cfg, d_v,
+            d_rope, split, idx_shared, blk_f16, causal, cand.heads, cand.bn,
+            n_splits, stream);
+        if (hy4_mla_pipeline_threads(parts[0]) >= cand.bn * 32) {
+          cfg_cache.emplace(cache_key, cand);
+          auto result = run_splitk_chunked(cand, std::move(parts));
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      }
+    }
+    return nullptr;
+  } catch (const std::exception &e) {
+    std::cerr << "Hy4 dfly2_mla_attention: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)q;
+  (void)k0;
+  (void)k1;
+  (void)idx;
+  (void)blk_kv;
+  (void)sinks;
+  (void)v_width;
+  (void)scale;
+  (void)causal;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_dfly2_acorr_block_merge(
+    mlx_array *read_ctx, mlx_array *query, mlx_array *block_kv,
+    mlx_array *gate_lin, mlx_array *block_rel_bias, mlx_array *block_gate_bias,
+    mlx_array *block_sink, int slot_idx, float scale) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (!query || !block_kv || !gate_lin || !block_rel_bias ||
+        !block_gate_bias || !block_sink || slot_idx < 0 || slot_idx >= 16 ||
+        !std::isfinite(scale)) {
+      return nullptr;
+    }
+    const auto &qa = *reinterpret_cast<array *>(query);
+    const auto &bka = *reinterpret_cast<array *>(block_kv);
+    const auto &gla = *reinterpret_cast<array *>(gate_lin);
+    const auto &rba = *reinterpret_cast<array *>(block_rel_bias);
+    const auto &gba = *reinterpret_cast<array *>(block_gate_bias);
+    const auto &bsa = *reinterpret_cast<array *>(block_sink);
+
+    const bool blk_f16 = (bka.dtype() == mlx::core::float16);
+    if (qa.ndim() != 3 || bka.ndim() != 3 || gla.ndim() != 2 ||
+        rba.ndim() != 2 || gba.ndim() != 2 || bsa.ndim() != 1 ||
+        qa.dtype() != mlx::core::float32 ||
+        (!blk_f16 && bka.dtype() != mlx::core::float32) ||
+        gla.dtype() != mlx::core::float32 ||
+        rba.dtype() != mlx::core::float32 ||
+        gba.dtype() != mlx::core::float32 ||
+        bsa.dtype() != mlx::core::float32) {
+      return nullptr;
+    }
+    const int n = qa.shape(0);
+    const int h = qa.shape(1);
+    const int max_slots = rba.shape(1);
+    if (n < 1 || h < 1 || qa.shape(2) != 576 || bka.shape(0) != n ||
+        bka.shape(1) < slot_idx + 1 || bka.shape(2) != 576 ||
+        gla.shape() != Shape{n, h} || rba.shape(0) != h ||
+        max_slots < slot_idx + 1 || gba.shape() != Shape{h, max_slots} ||
+        bsa.shape(0) != h) {
+      return nullptr;
+    }
+
+    const bool has_read_ctx = (read_ctx != nullptr);
+    array ctx_c = cached_zero_f32();
+    if (has_read_ctx) {
+      const auto &rca = *reinterpret_cast<array *>(read_ctx);
+      if (rca.ndim() != 3 || rca.dtype() != mlx::core::float32 ||
+          rca.shape() != Shape{n, h, 512}) {
+        return nullptr;
+      }
+      ctx_c = ensure_contiguous_aligned(rca, 4);
+    }
+
+    array qc = ensure_contiguous_aligned(qa, 4);
+    array bkc = ensure_contiguous_aligned(bka, 4);
+    array glc = ensure_contiguous_aligned(gla, 1);
+    array rbc = ensure_contiguous_aligned(rba, 1);
+    array gbc = ensure_contiguous_aligned(gba, 1);
+    array bsc = ensure_contiguous_aligned(bsa, 1);
+    array scale_arr = cached_f32_scalar(scale);
+    const auto stream = default_stream(Device::gpu);
+    auto out = hy4_dfly2_acorr_merge_dispatch(
+        ctx_c, cached_zero_f32(), cached_zero_f32(), cached_zero_f32(), qc, bkc,
+        glc, rbc, gbc, bsc, slot_idx, scale_arr, has_read_ctx ? 1 : 0, blk_f16,
+        stream);
+    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+  } catch (const std::exception &e) {
+    std::cerr << "Hy4 dfly2_acorr_block_merge: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)read_ctx;
+  (void)query;
+  (void)block_kv;
+  (void)gate_lin;
+  (void)block_rel_bias;
+  (void)block_gate_bias;
+  (void)block_sink;
+  (void)slot_idx;
+  (void)scale;
+  return nullptr;
+#endif
+}
+
+mlx_array *mlx_hy4_dfly2_acorr_attend(
+    mlx_array *query, mlx_array *k0, mlx_array *k1, mlx_array *idx,
+    mlx_array *ctx_sinks, mlx_array *block_kv, mlx_array *gate_lin,
+    mlx_array *block_rel_bias, mlx_array *block_gate_bias,
+    mlx_array *block_sink, int slot_idx, float scale) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(default_device() == Device::gpu)) {
+      return nullptr;
+    }
+    if (!query || !block_kv || !gate_lin || !block_rel_bias ||
+        !block_gate_bias || !block_sink || slot_idx < 0 || slot_idx >= 16 ||
+        !std::isfinite(scale)) {
+      return nullptr;
+    }
+    const auto &qa = *reinterpret_cast<array *>(query);
+    const auto &bka = *reinterpret_cast<array *>(block_kv);
+    const auto &gla = *reinterpret_cast<array *>(gate_lin);
+    const auto &rba = *reinterpret_cast<array *>(block_rel_bias);
+    const auto &gba = *reinterpret_cast<array *>(block_gate_bias);
+    const auto &bsa = *reinterpret_cast<array *>(block_sink);
+
+    const bool blk_f16 = (bka.dtype() == mlx::core::float16);
+    if (qa.ndim() != 3 || bka.ndim() != 3 || gla.ndim() != 2 ||
+        rba.ndim() != 2 || gba.ndim() != 2 || bsa.ndim() != 1 ||
+        qa.dtype() != mlx::core::float32 ||
+        (!blk_f16 && bka.dtype() != mlx::core::float32) ||
+        gla.dtype() != mlx::core::float32 ||
+        rba.dtype() != mlx::core::float32 ||
+        gba.dtype() != mlx::core::float32 ||
+        bsa.dtype() != mlx::core::float32) {
+      return nullptr;
+    }
+    const int n = qa.shape(0);
+    const int h = qa.shape(1);
+    const int max_slots = rba.shape(1);
+    if (n < 1 || h < 1 || qa.shape(2) != 576 || bka.shape(0) != n ||
+        bka.shape(1) < slot_idx + 1 || bka.shape(2) != 576 ||
+        gla.shape() != Shape{n, h} || rba.shape(0) != h ||
+        max_slots < slot_idx + 1 || gba.shape() != Shape{h, max_slots} ||
+        bsa.shape(0) != h) {
+      return nullptr;
+    }
+
+    bool has_ctx = false;
+    bool split = false;
+    int kmax = 0;
+    if (k0 == nullptr || idx == nullptr) {
+      if (k0 == nullptr && k1 != nullptr) {
+        return nullptr;
+      }
+    } else {
+      const auto &idxa = *reinterpret_cast<array *>(idx);
+      if (idxa.ndim() != 2 || idxa.dtype() != mlx::core::int32 ||
+          idxa.shape(0) != n) {
+        return nullptr;
+      }
+      kmax = idxa.shape(1);
+      if (kmax > 0) {
+        if (!ctx_sinks) {
+          return nullptr;
+        }
+        const auto &k0a = *reinterpret_cast<array *>(k0);
+        const auto &csa = *reinterpret_cast<array *>(ctx_sinks);
+        if (k0a.ndim() != 2 || k0a.dtype() != mlx::core::float16 ||
+            k0a.shape(0) < 1 || csa.ndim() != 1 ||
+            csa.dtype() != mlx::core::float32 || csa.shape(0) != h) {
+          return nullptr;
+        }
+        const int n_keys = k0a.shape(0);
+        split = (k1 != nullptr);
+        if (split) {
+          const auto &k1a = *reinterpret_cast<array *>(k1);
+          if (k1a.ndim() != 2 || k1a.dtype() != mlx::core::float16 ||
+              k0a.shape(1) != 288 || k1a.shape(0) != n_keys ||
+              k1a.shape(1) != 288) {
+            return nullptr;
+          }
+        } else if (k0a.shape(1) != 576) {
+          return nullptr;
+        }
+        has_ctx = true;
+      }
+    }
+
+    array qc = ensure_contiguous_aligned(qa, 4);
+    array bkc = ensure_contiguous_aligned(bka, 4);
+    array glc = ensure_contiguous_aligned(gla, 1);
+    array rbc = ensure_contiguous_aligned(rba, 1);
+    array gbc = ensure_contiguous_aligned(gba, 1);
+    array bsc = ensure_contiguous_aligned(bsa, 1);
+    array scale_arr = cached_f32_scalar(scale);
+    const auto stream = default_stream(Device::gpu);
+
+    if (!has_ctx) {
+      auto out = hy4_dfly2_acorr_merge_dispatch(
+          cached_zero_f32(), cached_zero_f32(), cached_zero_f32(),
+          cached_zero_f32(), qc, bkc, glc, rbc, gbc, bsc, slot_idx, scale_arr,
+          0, blk_f16, stream);
+      return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+    }
+
+    const bool try_nax =
+        !mla_decode_nax_env_disabled() && use_nax_path() && (h % 16 == 0);
+    const bool try_v2 = !mla_v2_env_disabled() && (h % 16 == 0);
+    array k0c = ensure_contiguous_aligned(*reinterpret_cast<array *>(k0),
+                                          (try_nax || try_v2) ? 8 : 4);
+    array k1c = split ? ensure_contiguous_aligned(
+                            *reinterpret_cast<array *>(k1),
+                            (try_nax || try_v2) ? 8 : 4)
+                      : cached_zero_f16();
+    array idxc = ensure_contiguous_aligned(*reinterpret_cast<array *>(idx), 1);
+    array sinksc =
+        ensure_contiguous_aligned(*reinterpret_cast<array *>(ctx_sinks), 1);
+    constexpr int kSplitKMaxChunk = 64;
+
+    auto finish_strip = [&](const std::vector<array> &parts, bool single_split,
+                            const array &q_s, const array &bk_s,
+                            const array &gl_s) -> array {
+      if (single_split) {
+        return hy4_dfly2_acorr_merge_dispatch(
+            parts[0], cached_zero_f32(), cached_zero_f32(), cached_zero_f32(),
+            q_s, bk_s, gl_s, rbc, gbc, bsc, slot_idx, scale_arr, 1, blk_f16,
+            stream);
+      }
+      return hy4_dfly2_acorr_merge_dispatch(
+          parts[0], parts[1], parts[2], sinksc, q_s, bk_s, gl_s, rbc, gbc, bsc,
+          slot_idx, scale_arr, 2, blk_f16, stream);
+    };
+
+    if (try_nax) {
+      static const int k_split_h64 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H64");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 32 && p <= 512 && (p % 32) == 0) {
+            return p;
+          }
+        }
+        return 256;
+      }();
+      static const int k_split_h32 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H32");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 32 && p <= 2048 && (p % 32) == 0) {
+            return p;
+          }
+        }
+        return 128;
+      }();
+      const int k_split_nax = (h >= 64) ? k_split_h64 : k_split_h32;
+      const int max_splits_nax =
+          std::min(32, std::max(8, 2048 / k_split_nax));
+      const int n_splits_nax =
+          std::min(max_splits_nax, (kmax + k_split_nax - 1) / k_split_nax);
+      const bool single_split = (n_splits_nax == 1);
+      array split_cfg_nax = cached_i32_pair(n_splits_nax, k_split_nax);
+
+      static std::atomic<int> acorr_nax_ok[2][2]{{{-1}, {-1}}, {{-1}, {-1}}};
+      const int sp_idx = split ? 1 : 0;
+      const int ss_idx = single_split ? 1 : 0;
+      const int cached_nax =
+          acorr_nax_ok[sp_idx][ss_idx].load(std::memory_order_acquire);
+
+      auto run_nax_chunked =
+          [&](std::optional<std::vector<array>> first_parts) -> array {
+        if (n <= kSplitKMaxChunk) {
+          auto parts =
+              first_parts.has_value()
+                  ? std::move(*first_parts)
+                  : hy4_mla_decode_nax_pass1(qc, k0c, k1c, idxc, sinksc,
+                                             scale_arr, split_cfg_nax, split,
+                                             n_splits_nax, single_split,
+                                             stream);
+          return finish_strip(parts, single_split, qc, bkc, glc);
+        }
+        std::vector<array> strips;
+        strips.reserve(size_t((n + kSplitKMaxChunk - 1) / kSplitKMaxChunk));
+        for (int row0 = 0; row0 < n; row0 += kSplitKMaxChunk) {
+          const int row1 = std::min(row0 + kSplitKMaxChunk, n);
+          array q_sub = ensure_contiguous_aligned(
+              slice(qc, {row0, 0, 0}, {row1, h, 576}, stream), 4);
+          array bk_sub = ensure_contiguous_aligned(
+              slice(bkc, {row0, 0, 0}, {row1, bkc.shape(1), 576}, stream), 4);
+          array gl_sub = ensure_contiguous_aligned(
+              slice(glc, {row0, 0}, {row1, h}, stream), 1);
+          std::vector<array> parts;
+          if (row0 == 0 && first_parts.has_value()) {
+            parts = std::move(*first_parts);
+          } else {
+            array idx_sub = ensure_contiguous_aligned(
+                slice(idxc, {row0, 0}, {row1, kmax}, stream), 1);
+            parts = hy4_mla_decode_nax_pass1(q_sub, k0c, k1c, idx_sub, sinksc,
+                                             scale_arr, split_cfg_nax, split,
+                                             n_splits_nax, single_split,
+                                             stream);
+          }
+          strips.push_back(
+              finish_strip(parts, single_split, q_sub, bk_sub, gl_sub));
+        }
+        return concatenate(strips, 0, stream);
+      };
+
+      if (cached_nax == 1) {
+        auto result = run_nax_chunked(std::nullopt);
+        return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+      }
+      if (cached_nax == -1) {
+        array q_probe =
+            (n > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(qc, {0, 0, 0}, {kSplitKMaxChunk, h, 576}, stream),
+                      4)
+                : qc;
+        array idx_probe =
+            (n > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(idxc, {0, 0}, {kSplitKMaxChunk, kmax}, stream), 1)
+                : idxc;
+        auto parts = hy4_mla_decode_nax_pass1(q_probe, k0c, k1c, idx_probe,
+                                              sinksc, scale_arr, split_cfg_nax,
+                                              split, n_splits_nax, single_split,
+                                              stream);
+        const bool ok = (hy4_mla_pipeline_threads(parts[0]) >= 256);
+        acorr_nax_ok[sp_idx][ss_idx].store(ok ? 1 : 0,
+                                           std::memory_order_release);
+        if (ok) {
+          auto result = run_nax_chunked(std::move(parts));
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      }
+    }
+
+    if (try_v2) {
+      static const int k_split_v2_h64 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H64");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 16 && p <= 512 && (p % 16) == 0) {
+            return p;
+          }
+        }
+        return 256;
+      }();
+      static const int k_split_v2_h32 = [] {
+        const char *v = std::getenv("MLX_HY4_MLA_KSPLIT_H32");
+        if (v && *v) {
+          const int p = std::atoi(v);
+          if (p >= 16 && p <= 2048 && (p % 16) == 0) {
+            return p;
+          }
+        }
+        return 128;
+      }();
+      const int k_split_v2 = (h >= 64) ? k_split_v2_h64 : k_split_v2_h32;
+      const int max_splits_v2 = std::min(32, std::max(8, 2048 / k_split_v2));
+      const int n_splits_v2 =
+          std::min(max_splits_v2, (kmax + k_split_v2 - 1) / k_split_v2);
+      const bool single_split = (n_splits_v2 == 1);
+      array split_cfg_v2 = cached_i32_pair(n_splits_v2, k_split_v2);
+
+      static std::atomic<int> acorr_v2_ok[2][2]{{{-1}, {-1}}, {{-1}, {-1}}};
+      const int sp_idx = split ? 1 : 0;
+      const int ss_idx = single_split ? 1 : 0;
+      const int cached_v2 =
+          acorr_v2_ok[sp_idx][ss_idx].load(std::memory_order_acquire);
+
+      auto run_v2_chunked =
+          [&](std::optional<std::vector<array>> first_parts) -> array {
+        if (n <= kSplitKMaxChunk) {
+          auto parts =
+              first_parts.has_value()
+                  ? std::move(*first_parts)
+                  : hy4_mla_decode_v2_pass1(qc, k0c, k1c, idxc, sinksc,
+                                            scale_arr, split_cfg_v2, split,
+                                            n_splits_v2, single_split, stream);
+          return finish_strip(parts, single_split, qc, bkc, glc);
+        }
+        std::vector<array> strips;
+        strips.reserve(size_t((n + kSplitKMaxChunk - 1) / kSplitKMaxChunk));
+        for (int row0 = 0; row0 < n; row0 += kSplitKMaxChunk) {
+          const int row1 = std::min(row0 + kSplitKMaxChunk, n);
+          array q_sub = ensure_contiguous_aligned(
+              slice(qc, {row0, 0, 0}, {row1, h, 576}, stream), 4);
+          array bk_sub = ensure_contiguous_aligned(
+              slice(bkc, {row0, 0, 0}, {row1, bkc.shape(1), 576}, stream), 4);
+          array gl_sub = ensure_contiguous_aligned(
+              slice(glc, {row0, 0}, {row1, h}, stream), 1);
+          std::vector<array> parts;
+          if (row0 == 0 && first_parts.has_value()) {
+            parts = std::move(*first_parts);
+          } else {
+            array idx_sub = ensure_contiguous_aligned(
+                slice(idxc, {row0, 0}, {row1, kmax}, stream), 1);
+            parts = hy4_mla_decode_v2_pass1(q_sub, k0c, k1c, idx_sub, sinksc,
+                                            scale_arr, split_cfg_v2, split,
+                                            n_splits_v2, single_split, stream);
+          }
+          strips.push_back(
+              finish_strip(parts, single_split, q_sub, bk_sub, gl_sub));
+        }
+        return concatenate(strips, 0, stream);
+      };
+
+      if (cached_v2 == 1) {
+        auto result = run_v2_chunked(std::nullopt);
+        return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+      }
+      if (cached_v2 == -1) {
+        array q_probe =
+            (n > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(qc, {0, 0, 0}, {kSplitKMaxChunk, h, 576}, stream),
+                      4)
+                : qc;
+        array idx_probe =
+            (n > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(idxc, {0, 0}, {kSplitKMaxChunk, kmax}, stream), 1)
+                : idxc;
+        auto parts = hy4_mla_decode_v2_pass1(q_probe, k0c, k1c, idx_probe,
+                                             sinksc, scale_arr, split_cfg_v2,
+                                             split, n_splits_v2, single_split,
+                                             stream);
+        const bool ok = (hy4_mla_pipeline_threads(parts[0]) >= 256);
+        acorr_v2_ok[sp_idx][ss_idx].store(ok ? 1 : 0,
+                                          std::memory_order_release);
+        if (ok) {
+          auto result = run_v2_chunked(std::move(parts));
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      }
+    }
+
+    const int k_split = (h >= 64) ? 128 : 256;
+    const int n_splits = std::min(8, (kmax + k_split - 1) / k_split);
+    const bool use_splitk = (n_splits > 1);
+
+    auto run_splitk_chunked =
+        [&](const MlaConfig &c,
+            std::optional<std::vector<array>> first_parts) -> array {
+      array split_cfg = cached_i32_pair(n_splits, k_split);
+      if (n <= kSplitKMaxChunk) {
+        auto parts = first_parts.has_value()
+                         ? std::move(*first_parts)
+                         : hy4_mla_splitk_pass1(qc, k0c, k1c, idxc, scale_arr,
+                                                split_cfg, 512, 64, split,
+                                                c.heads, c.bn, n_splits,
+                                                stream);
+        return finish_strip(parts, false, qc, bkc, glc);
+      }
+      std::vector<array> strips;
+      strips.reserve(size_t((n + kSplitKMaxChunk - 1) / kSplitKMaxChunk));
+      for (int row0 = 0; row0 < n; row0 += kSplitKMaxChunk) {
+        const int row1 = std::min(row0 + kSplitKMaxChunk, n);
+        array q_sub = ensure_contiguous_aligned(
+            slice(qc, {row0, 0, 0}, {row1, h, 576}, stream), 4);
+        array bk_sub = ensure_contiguous_aligned(
+            slice(bkc, {row0, 0, 0}, {row1, bkc.shape(1), 576}, stream), 4);
+        array gl_sub = ensure_contiguous_aligned(
+            slice(glc, {row0, 0}, {row1, h}, stream), 1);
+        std::vector<array> parts;
+        if (row0 == 0 && first_parts.has_value()) {
+          parts = std::move(*first_parts);
+        } else {
+          array idx_sub = ensure_contiguous_aligned(
+              slice(idxc, {row0, 0}, {row1, kmax}, stream), 1);
+          parts = hy4_mla_splitk_pass1(q_sub, k0c, k1c, idx_sub, scale_arr,
+                                       split_cfg, 512, 64, split, c.heads, c.bn,
+                                       n_splits, stream);
+        }
+        strips.push_back(finish_strip(parts, false, q_sub, bk_sub, gl_sub));
+      }
+      return concatenate(strips, 0, stream);
+    };
+
+    MlaConfig cfg{};
+    if (lookup_mla_config(h, split, use_splitk, cfg)) {
+      if (!use_splitk) {
+        array ctx = hy4_mla_single_pass(qc, k0c, k1c, idxc, sinksc, scale_arr,
+                                        512, 64, split, cfg.heads, cfg.bn,
+                                        stream);
+        auto result = finish_strip({ctx}, true, qc, bkc, glc);
+        return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+      }
+      auto result = run_splitk_chunked(cfg, std::nullopt);
+      return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+    }
+
+    constexpr MlaConfig kCandidates[] = {
+        {4, 8},
+        {2, 16},
+        {2, 8},
+        {1, 16},
+        {1, 8},
+    };
+    for (const auto &cand : kCandidates) {
+      if (h % cand.heads != 0) {
+        continue;
+      }
+      if (!use_splitk) {
+        array ctx = hy4_mla_single_pass(qc, k0c, k1c, idxc, sinksc, scale_arr,
+                                        512, 64, split, cand.heads, cand.bn,
+                                        stream);
+        if (hy4_mla_pipeline_threads(ctx) >= cand.bn * 32) {
+          store_mla_config(h, split, false, cand);
+          auto result = finish_strip({ctx}, true, qc, bkc, glc);
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      } else {
+        array split_cfg = cached_i32_pair(n_splits, k_split);
+        array q_probe =
+            (n > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(qc, {0, 0, 0}, {kSplitKMaxChunk, h, 576}, stream),
+                      4)
+                : qc;
+        array idx_probe =
+            (n > kSplitKMaxChunk)
+                ? ensure_contiguous_aligned(
+                      slice(idxc, {0, 0}, {kSplitKMaxChunk, kmax}, stream), 1)
+                : idxc;
+        auto parts = hy4_mla_splitk_pass1(q_probe, k0c, k1c, idx_probe,
+                                          scale_arr, split_cfg, 512, 64, split,
+                                          cand.heads, cand.bn, n_splits,
+                                          stream);
+        if (hy4_mla_pipeline_threads(parts[0]) >= cand.bn * 32) {
+          store_mla_config(h, split, true, cand);
+          auto result = run_splitk_chunked(cand, std::move(parts));
+          return reinterpret_cast<mlx_array *>(new array(std::move(result)));
+        }
+      }
+    }
+    return nullptr;
+  } catch (const std::exception &e) {
+    std::cerr << "Hy4 dfly2_acorr_attend: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)query;
+  (void)k0;
+  (void)k1;
+  (void)idx;
+  (void)ctx_sinks;
+  (void)block_kv;
+  (void)gate_lin;
+  (void)block_rel_bias;
+  (void)block_gate_bias;
+  (void)block_sink;
+  (void)slot_idx;
+  (void)scale;
+  return nullptr;
 #endif
 }
 

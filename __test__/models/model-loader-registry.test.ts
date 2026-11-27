@@ -6,6 +6,7 @@ import {
   CHAT_FAMILY_IDS,
   detectModelType,
   Gemma4Model,
+  HyV4FlashModel,
   Inkling2Model,
   loadModel,
   loadSession,
@@ -202,7 +203,7 @@ describe('declarative model loader registry', () => {
   it('rejects draftModelPath for families without external draft support', async () => {
     await writeConfig({ model_type: 'qwen3' });
     await expect(loadModel(tempDir, { draftModelPath: '/tmp/draft' })).rejects.toThrow(
-      `draftModelPath (speculative-decoding draft) is only supported by gemma4, qwen3_5, qwen3_5_moe, qwen4_exp and inkling2 models; ${tempDir} has model_type "qwen3"`,
+      `draftModelPath (speculative-decoding draft) is only supported by gemma4, qwen3_5, qwen3_5_moe, qwen4_exp, hy_v4_flash and inkling2 models; ${tempDir} has model_type "qwen3"`,
     );
   });
 
@@ -250,6 +251,22 @@ describe('declarative model loader registry', () => {
 
     await expect(loadModel(tempDir)).resolves.toBe(loadedModel);
     expect(loadSpy).toHaveBeenCalledWith(tempDir);
+  });
+
+  it('forwards draftModelPath and load options through the Hy4-flash family descriptor', async () => {
+    await writeConfig({ model_type: 'hy_v4_flash' });
+    const loadedModel = { model: 'hy_v4_flash' };
+    const loadSpy = vi.spyOn(HyV4FlashModel, 'load').mockResolvedValue(loadedModel as never);
+
+    await expect(
+      loadModel(tempDir, { draftModelPath: '/tmp/hy4-flash-dfly2-b6', maxContextTokens: 131_072, cacheDisk: 'auto' }),
+    ).resolves.toBe(loadedModel);
+    expect(loadSpy).toHaveBeenCalledOnce();
+    expect(loadSpy).toHaveBeenCalledWith(tempDir, {
+      draftModelPath: '/tmp/hy4-flash-dfly2-b6',
+      maxContextTokens: 131_072,
+      cacheDisk: 'auto',
+    });
   });
 
   it('forwards draftModelPath and load options through the Inkling2 family descriptor', async () => {

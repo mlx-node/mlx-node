@@ -325,6 +325,17 @@ impl StreamShortConvTape {
     /// When `is_contiguous` is `true` (meaning `accepted_nodes == [0, 1, ..., keep - 1]`),
     /// delegates to the zero-gather [`Self::commit_prefix`] fast path.
     pub fn commit_tree(&self, accepted_nodes: &[u32], is_contiguous: bool) -> Result<MxArray> {
+        self.commit_tree_with_index(accepted_nodes, is_contiguous, None)
+    }
+
+    /// Variant of [`Self::commit_tree`] that reuses a pre-uploaded device index array
+    /// (`[min(keep, hist_len)]` Int32) hoisted outside the 192-stream loop.
+    pub(crate) fn commit_tree_with_index(
+        &self,
+        accepted_nodes: &[u32],
+        is_contiguous: bool,
+        hoisted_idx: Option<&MxArray>,
+    ) -> Result<MxArray> {
         if is_contiguous {
             return self.commit_prefix(accepted_nodes.len());
         }
@@ -343,31 +354,45 @@ impl StreamShortConvTape {
             }
         }
         if keep >= hist_len {
-            let tail = &accepted_nodes[keep - hist_len..keep];
-            let mut idx_i32 = Vec::with_capacity(hist_len);
-            for &node in tail {
-                idx_i32.push(i32::try_from(node).map_err(|_| {
-                    Error::from_reason(format!(
-                        "StreamShortConvTape::commit_tree: node index {node} exceeds i32::MAX"
-                    ))
-                })?);
-            }
-            let idx = MxArray::from_int32(&idx_i32, &[hist_len as i64])?;
-            return self.rows.take(&idx, 0);
+            let owned_idx;
+            let idx = match hoisted_idx {
+                Some(arr) if arr.shape_at(0)? as usize == hist_len => arr,
+                _ => {
+                    let tail = &accepted_nodes[keep - hist_len..keep];
+                    let mut idx_i32 = Vec::with_capacity(hist_len);
+                    for &node in tail {
+                        idx_i32.push(i32::try_from(node).map_err(|_| {
+                            Error::from_reason(format!(
+                                "StreamShortConvTape::commit_tree: node index {node} exceeds i32::MAX"
+                            ))
+                        })?);
+                    }
+                    owned_idx = MxArray::from_int32(&idx_i32, &[hist_len as i64])?;
+                    &owned_idx
+                }
+            };
+            return self.rows.take(idx, 0);
         }
         let hist_tail = self
             .hist_before
             .slice(&[keep as i64, 0], &[hist_len as i64, c])?;
-        let mut idx_i32 = Vec::with_capacity(keep);
-        for &node in accepted_nodes {
-            idx_i32.push(i32::try_from(node).map_err(|_| {
-                Error::from_reason(format!(
-                    "StreamShortConvTape::commit_tree: node index {node} exceeds i32::MAX"
-                ))
-            })?);
-        }
-        let idx = MxArray::from_int32(&idx_i32, &[keep as i64])?;
-        let rows_sel = self.rows.take(&idx, 0)?;
+        let owned_idx;
+        let idx = match hoisted_idx {
+            Some(arr) if arr.shape_at(0)? as usize == keep => arr,
+            _ => {
+                let mut idx_i32 = Vec::with_capacity(keep);
+                for &node in accepted_nodes {
+                    idx_i32.push(i32::try_from(node).map_err(|_| {
+                        Error::from_reason(format!(
+                            "StreamShortConvTape::commit_tree: node index {node} exceeds i32::MAX"
+                        ))
+                    })?);
+                }
+                owned_idx = MxArray::from_int32(&idx_i32, &[keep as i64])?;
+                &owned_idx
+            }
+        };
+        let rows_sel = self.rows.take(idx, 0)?;
         let hist_cast = if hist_tail.dtype()? != rows_sel.dtype()? {
             hist_tail.astype(rows_sel.dtype()?)?
         } else {
@@ -379,6 +404,16 @@ impl StreamShortConvTape {
     /// Compute the exact `[history_len, C]` rolling ShortConv history after committing a
     /// strictly-increasing speculative verify-tree path `accepted_rows` (root-to-accepted-node).
     pub fn commit_path(&self, accepted_rows: &[usize]) -> Result<MxArray> {
+        self.commit_path_with_index(accepted_rows, None)
+    }
+
+    /// Variant of [`Self::commit_path`] that reuses a pre-uploaded device index array
+    /// (`[min(keep, hist_len)]` Int32) hoisted outside the 192-stream loop.
+    pub(crate) fn commit_path_with_index(
+        &self,
+        accepted_rows: &[usize],
+        hoisted_idx: Option<&MxArray>,
+    ) -> Result<MxArray> {
         let hist_len = self.hist_before.shape_at(0)? as usize;
         let total_rows = self.rows.shape_at(0)? as usize;
         let c = self.rows.shape_at(1)?;
@@ -403,19 +438,33 @@ impl StreamShortConvTape {
             return self.commit_prefix(keep);
         }
         if keep >= hist_len {
-            let tail: Vec<i32> = accepted_rows[keep - hist_len..]
-                .iter()
-                .map(|&r| r as i32)
-                .collect();
-            let idx = MxArray::from_int32(&tail, &[hist_len as i64])?;
-            return self.rows.take(&idx, 0);
+            let owned_idx;
+            let idx = match hoisted_idx {
+                Some(arr) if arr.shape_at(0)? as usize == hist_len => arr,
+                _ => {
+                    let tail: Vec<i32> = accepted_rows[keep - hist_len..]
+                        .iter()
+                        .map(|&r| r as i32)
+                        .collect();
+                    owned_idx = MxArray::from_int32(&tail, &[hist_len as i64])?;
+                    &owned_idx
+                }
+            };
+            return self.rows.take(idx, 0);
         }
         let hist_tail = self
             .hist_before
             .slice(&[keep as i64, 0], &[hist_len as i64, c])?;
-        let indices: Vec<i32> = accepted_rows.iter().map(|&r| r as i32).collect();
-        let idx = MxArray::from_int32(&indices, &[keep as i64])?;
-        let rows_path = self.rows.take(&idx, 0)?;
+        let owned_idx;
+        let idx = match hoisted_idx {
+            Some(arr) if arr.shape_at(0)? as usize == keep => arr,
+            _ => {
+                let indices: Vec<i32> = accepted_rows.iter().map(|&r| r as i32).collect();
+                owned_idx = MxArray::from_int32(&indices, &[keep as i64])?;
+                &owned_idx
+            }
+        };
+        let rows_path = self.rows.take(idx, 0)?;
         let hist_cast = if hist_tail.dtype()? != rows_path.dtype()? {
             hist_tail.astype(rows_path.dtype()?)?
         } else {
@@ -466,17 +515,27 @@ impl VisitShortConvTape {
         is_contiguous: bool,
         dst: &mut VisitShortConvState,
     ) -> Result<()> {
+        self.commit_tree_with_index(accepted_nodes, is_contiguous, None, dst)
+    }
+
+    pub(crate) fn commit_tree_with_index(
+        &self,
+        accepted_nodes: &[u32],
+        is_contiguous: bool,
+        hoisted_idx: Option<&MxArray>,
+        dst: &mut VisitShortConvState,
+    ) -> Result<()> {
         if let Some(ref t) = self.k {
-            dst.k = t.commit_tree(accepted_nodes, is_contiguous)?;
+            dst.k = t.commit_tree_with_index(accepted_nodes, is_contiguous, hoisted_idx)?;
         }
         if let Some(ref t) = self.v {
-            dst.v = t.commit_tree(accepted_nodes, is_contiguous)?;
+            dst.v = t.commit_tree_with_index(accepted_nodes, is_contiguous, hoisted_idx)?;
         }
         if let Some(ref t) = self.attn_post {
-            dst.attn_post = t.commit_tree(accepted_nodes, is_contiguous)?;
+            dst.attn_post = t.commit_tree_with_index(accepted_nodes, is_contiguous, hoisted_idx)?;
         }
         if let Some(ref t) = self.mlp_post {
-            dst.mlp_post = t.commit_tree(accepted_nodes, is_contiguous)?;
+            dst.mlp_post = t.commit_tree_with_index(accepted_nodes, is_contiguous, hoisted_idx)?;
         }
         Ok(())
     }
@@ -486,17 +545,26 @@ impl VisitShortConvTape {
         accepted_rows: &[usize],
         dst: &mut VisitShortConvState,
     ) -> Result<()> {
+        self.commit_path_with_index(accepted_rows, None, dst)
+    }
+
+    pub(crate) fn commit_path_with_index(
+        &self,
+        accepted_rows: &[usize],
+        hoisted_idx: Option<&MxArray>,
+        dst: &mut VisitShortConvState,
+    ) -> Result<()> {
         if let Some(ref t) = self.k {
-            dst.k = t.commit_path(accepted_rows)?;
+            dst.k = t.commit_path_with_index(accepted_rows, hoisted_idx)?;
         }
         if let Some(ref t) = self.v {
-            dst.v = t.commit_path(accepted_rows)?;
+            dst.v = t.commit_path_with_index(accepted_rows, hoisted_idx)?;
         }
         if let Some(ref t) = self.attn_post {
-            dst.attn_post = t.commit_path(accepted_rows)?;
+            dst.attn_post = t.commit_path_with_index(accepted_rows, hoisted_idx)?;
         }
         if let Some(ref t) = self.mlp_post {
-            dst.mlp_post = t.commit_path(accepted_rows)?;
+            dst.mlp_post = t.commit_path_with_index(accepted_rows, hoisted_idx)?;
         }
         Ok(())
     }
@@ -656,6 +724,64 @@ impl Inkling2ShortConvTape {
         Ok(())
     }
 
+    /// Fast-path variant of [`Self::commit_prefix`] for callers whose `state` was JUST updated
+    /// in-place by a linear (non-tree) forward pass that recorded `self`.
+    ///
+    /// When `keep > 0` equals every recorded stream's `total_rows` AND every stream in `state`
+    /// already has the exact expected `[hist_len, C]` shape & dtype produced by the linear
+    /// forward pass (e.g. full-accept speculative cycles and 1-row AR peers), skips all `192`
+    /// redundant slice/concat ops with bit-identical state.
+    pub fn commit_prefix_after_linear_forward(
+        &self,
+        keep: usize,
+        state: &mut Inkling2ShortConvState,
+    ) -> Result<()> {
+        if self.visits.len() != state.visits.len() {
+            return Err(Error::from_reason(format!(
+                "Inkling2ShortConvTape visit count mismatch: tape={} state={}",
+                self.visits.len(),
+                state.visits.len()
+            )));
+        }
+        if keep > 0 {
+            let mut all_exact_full = true;
+            for (tape_v, state_v) in self.visits.iter().zip(state.visits.iter()) {
+                for (tape_opt, dst) in [
+                    (&tape_v.k, &state_v.k),
+                    (&tape_v.v, &state_v.v),
+                    (&tape_v.attn_post, &state_v.attn_post),
+                    (&tape_v.mlp_post, &state_v.mlp_post),
+                ] {
+                    let Some(t) = tape_opt else {
+                        continue;
+                    };
+                    let total_rows = t.rows.shape_at(0)? as usize;
+                    if keep > total_rows {
+                        return Err(Error::from_reason(format!(
+                            "StreamShortConvTape::commit_prefix: keep={keep} exceeds verified rows={total_rows}"
+                        )));
+                    }
+                    if keep != total_rows
+                        || dst.ndim()? != 2
+                        || dst.shape_at(0)? != t.hist_before.shape_at(0)?
+                        || dst.shape_at(1)? != t.rows.shape_at(1)?
+                        || dst.dtype()? != t.rows.dtype()?
+                    {
+                        all_exact_full = false;
+                        break;
+                    }
+                }
+                if !all_exact_full {
+                    break;
+                }
+            }
+            if all_exact_full {
+                return Ok(());
+            }
+        }
+        self.commit_prefix(keep, state)
+    }
+
     /// Commit an arbitrary accepted tree path `accepted_nodes` into `state` across all 48 visits.
     ///
     /// On CUDA (`kernel_size == 4`), batches all 96 `k`/`v` streams into 1 launch and all 96
@@ -731,8 +857,34 @@ impl Inkling2ShortConvTape {
             }
             return Ok(());
         }
+        // Hoist the index tensor upload ONCE outside the 192-stream loop.
+        let hist_len = state.kernel_size.saturating_sub(1);
+        let keep = accepted_nodes.len();
+        let hoisted_idx = if hist_len > 0 {
+            let slice = if keep >= hist_len {
+                &accepted_nodes[keep - hist_len..keep]
+            } else {
+                accepted_nodes
+            };
+            let mut idx_i32 = Vec::with_capacity(slice.len());
+            for &node in slice {
+                idx_i32.push(i32::try_from(node).map_err(|_| {
+                    Error::from_reason(format!(
+                        "StreamShortConvTape::commit_tree: node index {node} exceeds i32::MAX"
+                    ))
+                })?);
+            }
+            Some(MxArray::from_int32(&idx_i32, &[idx_i32.len() as i64])?)
+        } else {
+            None
+        };
         for (tape_v, state_v) in self.visits.iter().zip(state.visits.iter_mut()) {
-            tape_v.commit_tree(accepted_nodes, is_contiguous, state_v)?;
+            tape_v.commit_tree_with_index(
+                accepted_nodes,
+                is_contiguous,
+                hoisted_idx.as_ref(),
+                state_v,
+            )?;
         }
         Ok(())
     }
@@ -751,8 +903,33 @@ impl Inkling2ShortConvTape {
                 state.visits.len()
             )));
         }
+        for (d, &row) in accepted_rows.iter().enumerate() {
+            if d > 0 && row <= accepted_rows[d - 1] {
+                return Err(Error::from_reason(format!(
+                    "StreamShortConvTape::commit_path: accepted_rows must be strictly increasing (got {} then {row})",
+                    accepted_rows[d - 1]
+                )));
+            }
+        }
+        if accepted_rows.is_empty() || accepted_rows.iter().enumerate().all(|(d, &row)| row == d) {
+            return self.commit_prefix(accepted_rows.len(), state);
+        }
+        // Hoist the index tensor upload ONCE outside the 192-stream loop.
+        let hist_len = state.kernel_size.saturating_sub(1);
+        let keep = accepted_rows.len();
+        let hoisted_idx = if hist_len > 0 {
+            let slice = if keep >= hist_len {
+                &accepted_rows[keep - hist_len..]
+            } else {
+                accepted_rows
+            };
+            let idx_i32: Vec<i32> = slice.iter().map(|&r| r as i32).collect();
+            Some(MxArray::from_int32(&idx_i32, &[idx_i32.len() as i64])?)
+        } else {
+            None
+        };
         for (tape_v, state_v) in self.visits.iter().zip(state.visits.iter_mut()) {
-            tape_v.commit_path(accepted_rows, state_v)?;
+            tape_v.commit_path_with_index(accepted_rows, hoisted_idx.as_ref(), state_v)?;
         }
         Ok(())
     }
@@ -1680,5 +1857,284 @@ mod tests {
             tape.commit_tree(&[0, verify_rows as u32], false, &mut err_state)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn short_conv_commit_prefix_full_keep_and_hoisted_commit_path_match_reference_bit_for_bit() {
+        let num_visits = 48usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 8usize;
+        let kv_dim = num_kv_heads * head_dim;
+        let hidden = 32usize;
+
+        let mut seed = 0x5C01_CAFEu64;
+        let mut next_vals = |count: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                v.push(((seed >> 40) as f32) / 16777216.0 - 0.5);
+            }
+            v
+        };
+
+        let w_kv = MxArray::from_float32(&next_vals(kv_dim * 4), &[kv_dim as i64, 4]).unwrap();
+        let w_hid = MxArray::from_float32(&next_vals(hidden * 4), &[hidden as i64, 4]).unwrap();
+
+        // 1. Exercise `commit_prefix_after_linear_forward` after real linear ragged forwards
+        //    covering 1-lane (1, 2, 8 rows) and 3-lane ragged waves (`keep < hist_len` and `keep >= hist_len`).
+        for lane_lens in [
+            &[1usize][..],
+            &[2usize][..],
+            &[8usize][..],
+            &[1usize, 3, 8][..],
+        ] {
+            let num_lanes = lane_lens.len();
+            let total_rows: usize = lane_lens.iter().sum();
+            let mut cu = Vec::with_capacity(num_lanes + 1);
+            cu.push(0usize);
+            for &l in lane_lens {
+                cu.push(cu.last().copied().unwrap() + l);
+            }
+
+            let mut states: Vec<Inkling2ShortConvState> = (0..num_lanes)
+                .map(|_| {
+                    let mut st =
+                        Inkling2ShortConvState::new(num_visits, 4, kv_dim, hidden, DType::BFloat16)
+                            .unwrap();
+                    for v in &mut st.visits {
+                        v.k = MxArray::from_float32(&next_vals(3 * kv_dim), &[3, kv_dim as i64])
+                            .unwrap()
+                            .astype(DType::BFloat16)
+                            .unwrap();
+                        v.v = MxArray::from_float32(&next_vals(3 * kv_dim), &[3, kv_dim as i64])
+                            .unwrap()
+                            .astype(DType::BFloat16)
+                            .unwrap();
+                        v.attn_post =
+                            MxArray::from_float32(&next_vals(3 * hidden), &[3, hidden as i64])
+                                .unwrap()
+                                .astype(DType::BFloat16)
+                                .unwrap();
+                        v.mlp_post =
+                            MxArray::from_float32(&next_vals(3 * hidden), &[3, hidden as i64])
+                                .unwrap()
+                                .astype(DType::BFloat16)
+                                .unwrap();
+                    }
+                    st
+                })
+                .collect();
+            let mut tapes: Vec<Inkling2ShortConvTape> = (0..num_lanes)
+                .map(|_| Inkling2ShortConvTape::new(num_visits))
+                .collect();
+
+            let k_in = MxArray::from_float32(
+                &next_vals(total_rows * kv_dim),
+                &[total_rows as i64, kv_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let v_in = MxArray::from_float32(
+                &next_vals(total_rows * kv_dim),
+                &[total_rows as i64, kv_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let a_in = MxArray::from_float32(
+                &next_vals(total_rows * hidden),
+                &[total_rows as i64, hidden as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let m_in = MxArray::from_float32(
+                &next_vals(total_rows * hidden),
+                &[total_rows as i64, hidden as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+            for visit_idx in 0..num_visits {
+                let mut kh: Vec<&mut MxArray> = states
+                    .iter_mut()
+                    .map(|s| &mut s.visits[visit_idx].k)
+                    .collect();
+                let mut vh: Vec<&mut MxArray> = Vec::with_capacity(num_lanes);
+                // Split borrows cleanly via index slice trick (collect raw slices per stream).
+                let mut kt: Vec<&mut Option<StreamShortConvTape>> = tapes
+                    .iter_mut()
+                    .map(|t| &mut t.visits[visit_idx].k)
+                    .collect();
+                let _ =
+                    fused_short_conv_ragged_taped(&k_in, &w_kv, None, &mut kh, &cu, Some(&mut kt))
+                        .unwrap();
+                for s in &mut states {
+                    vh.push(&mut s.visits[visit_idx].v);
+                }
+                let mut vt: Vec<&mut Option<StreamShortConvTape>> = tapes
+                    .iter_mut()
+                    .map(|t| &mut t.visits[visit_idx].v)
+                    .collect();
+                let _ =
+                    fused_short_conv_ragged_taped(&v_in, &w_kv, None, &mut vh, &cu, Some(&mut vt))
+                        .unwrap();
+                let mut ah: Vec<&mut MxArray> = states
+                    .iter_mut()
+                    .map(|s| &mut s.visits[visit_idx].attn_post)
+                    .collect();
+                let mut at: Vec<&mut Option<StreamShortConvTape>> = tapes
+                    .iter_mut()
+                    .map(|t| &mut t.visits[visit_idx].attn_post)
+                    .collect();
+                let _ = fused_short_conv_ragged_residual_taped(
+                    &a_in,
+                    &w_hid,
+                    None,
+                    None,
+                    None,
+                    &mut ah,
+                    &cu,
+                    None,
+                    Some(&mut at),
+                )
+                .unwrap();
+                let mut mh: Vec<&mut MxArray> = states
+                    .iter_mut()
+                    .map(|s| &mut s.visits[visit_idx].mlp_post)
+                    .collect();
+                let mut mt: Vec<&mut Option<StreamShortConvTape>> = tapes
+                    .iter_mut()
+                    .map(|t| &mut t.visits[visit_idx].mlp_post)
+                    .collect();
+                let _ = fused_short_conv_ragged_residual_taped(
+                    &m_in,
+                    &w_hid,
+                    None,
+                    None,
+                    None,
+                    &mut mh,
+                    &cu,
+                    None,
+                    Some(&mut mt),
+                )
+                .unwrap();
+            }
+
+            for lane_idx in 0..num_lanes {
+                let len = lane_lens[lane_idx];
+                let post_state = &states[lane_idx];
+                let tape = &tapes[lane_idx];
+
+                // Full keep (`keep == total_rows`): zero-op fast path must preserve exact handles
+                // AND match reference `commit_prefix(len)` bit-for-bit across all 192 streams!
+                let mut fast_full = post_state.clone();
+                let ptr_before = fast_full.visits[0].k.as_raw_ptr();
+                tape.commit_prefix_after_linear_forward(len, &mut fast_full)
+                    .unwrap();
+                assert_eq!(
+                    fast_full.visits[0].k.as_raw_ptr(),
+                    ptr_before,
+                    "full-keep fast path must reuse existing post-forward ShortConv handles"
+                );
+                let mut ref_full = post_state.clone();
+                tape.commit_prefix(len, &mut ref_full).unwrap();
+
+                for v in 0..num_visits {
+                    for (name, a, b) in [
+                        ("k", &fast_full.visits[v].k, &ref_full.visits[v].k),
+                        ("v", &fast_full.visits[v].v, &ref_full.visits[v].v),
+                        (
+                            "attn_post",
+                            &fast_full.visits[v].attn_post,
+                            &ref_full.visits[v].attn_post,
+                        ),
+                        (
+                            "mlp_post",
+                            &fast_full.visits[v].mlp_post,
+                            &ref_full.visits[v].mlp_post,
+                        ),
+                    ] {
+                        let av = a.astype(DType::Float32).unwrap().to_float32().unwrap();
+                        let bv = b.astype(DType::Float32).unwrap().to_float32().unwrap();
+                        assert_eq!(
+                            av.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            bv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            "lane_lens={lane_lens:?} lane={lane_idx} visit={v} stream={name}"
+                        );
+                    }
+                }
+
+                // Partial keep (`0` and `len / 2`) & overflow error check.
+                for partial_keep in [0usize, len / 2] {
+                    let mut fast_p = post_state.clone();
+                    let mut ref_p = post_state.clone();
+                    tape.commit_prefix_after_linear_forward(partial_keep, &mut fast_p)
+                        .unwrap();
+                    tape.commit_prefix(partial_keep, &mut ref_p).unwrap();
+                    let av = fast_p.visits[0]
+                        .attn_post
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    let bv = ref_p.visits[0]
+                        .attn_post
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    assert_eq!(
+                        av.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        bv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    );
+                }
+                let mut err_st = post_state.clone();
+                assert!(
+                    tape.commit_prefix_after_linear_forward(len + 1, &mut err_st)
+                        .is_err()
+                );
+
+                // 2. Hoisted 48-visit `commit_path` vs per-stream unhoisted `StreamShortConvTape::commit_path`!
+                if len == 8 {
+                    for path in [
+                        &[][..],
+                        &[0, 1][..],
+                        &[0, 2][..],
+                        &[0, 3, 6][..],
+                        &[0, 1, 4, 5, 7][..],
+                    ] {
+                        let mut got = post_state.clone();
+                        tape.commit_path(path, &mut got).unwrap();
+                        for (v, (tv, sv)) in tape.visits.iter().zip(got.visits.iter()).enumerate() {
+                            for (name, stream_tape, got_arr) in [
+                                ("k", tv.k.as_ref().unwrap(), &sv.k),
+                                ("v", tv.v.as_ref().unwrap(), &sv.v),
+                                ("attn_post", tv.attn_post.as_ref().unwrap(), &sv.attn_post),
+                                ("mlp_post", tv.mlp_post.as_ref().unwrap(), &sv.mlp_post),
+                            ] {
+                                let want = stream_tape.commit_path(path).unwrap();
+                                let gv = got_arr
+                                    .astype(DType::Float32)
+                                    .unwrap()
+                                    .to_float32()
+                                    .unwrap();
+                                let wv = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+                                assert_eq!(
+                                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                    wv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                    "commit_path={path:?} visit={v} stream={name}"
+                                );
+                            }
+                        }
+                    }
+                    let mut bad = post_state.clone();
+                    assert!(tape.commit_path(&[0, 3, 3], &mut bad).is_err());
+                    assert!(tape.commit_path(&[0, 8], &mut bad).is_err());
+                }
+            }
+        }
     }
 }

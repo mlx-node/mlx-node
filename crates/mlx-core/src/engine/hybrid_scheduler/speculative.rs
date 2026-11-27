@@ -5,8 +5,8 @@ use engine::backend::ThinkingSetup;
 use engine::backend::{DsparkProposal, ThinkEndResolution};
 use engine::dspark_timeline::{self as timeline, Mark};
 use engine::dspark_turn::{
-    CycleStop, SampledRows, accept_dspark_proposal, clamp_dspark_cycle, submit_sampled_rows,
-    thinking_budget_wave_limit,
+    CycleStop, DenseSampledLane, GreedyLane, SampledRows, clamp_dspark_cycle,
+    submit_dense_sampled_lane, submit_greedy_lane, submit_sampled_rows, thinking_budget_wave_limit,
 };
 use engine::penalties::ThinkingCut;
 #[cfg(test)]
@@ -39,19 +39,41 @@ thread_local! {
     static TEST_DRAFT_EVAL_OVERRIDE: std::cell::RefCell<
         Option<Box<dyn FnMut(&[&MxArray], &'static str) -> Option<Result<()>>>>,
     > = const { std::cell::RefCell::new(None) };
+    static TEST_DRAFT_EVAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_VERIFY_EVAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn eval_scheduled_verify_arrays(arrays: &[&MxArray], context: &'static str) -> Result<()> {
+    #[cfg(test)]
+    TEST_VERIFY_EVAL_COUNT.with(|c| c.set(c.get() + 1));
+    MxArray::eval_arrays_with_context(arrays, context)
+}
+
+enum PreparedAccept {
+    Greedy(GreedyLane),
+    SampledRows(SampledRows),
+    DenseSampled(DenseSampledLane),
 }
 
 fn collect_proposal_device_arrays<'a>(prop: &'a DsparkProposal, out: &mut Vec<&'a MxArray>) {
-    if let Some(ref ids) = prop.device_draft_ids {
+    if let Some(ref ids) = prop.device_draft_ids
+        && !ids.is_available()
+    {
         out.push(ids);
     }
     if let Some(ref sparse) = prop.device_draft_sparse {
-        out.push(&sparse.ids);
-        out.push(&sparse.probs);
+        if !sparse.ids.is_available() {
+            out.push(&sparse.ids);
+        }
+        if !sparse.probs.is_available() {
+            out.push(&sparse.probs);
+        }
     }
 }
 
 fn eval_scheduled_draft_arrays(arrays: &[&MxArray], context: &'static str) -> Result<()> {
+    #[cfg(test)]
+    TEST_DRAFT_EVAL_COUNT.with(|c| c.set(c.get() + 1));
     #[cfg(test)]
     if let Some(override_res) = TEST_DRAFT_EVAL_OVERRIDE
         .with(|slot| slot.borrow_mut().as_mut().and_then(|f| f(arrays, context)))
@@ -85,6 +107,41 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             generated_tokens: Vec::new(),
         });
         result
+    }
+
+    fn solo_retry_proposal(
+        &mut self,
+        seq_id: SeqId,
+        anchor: u32,
+        cap: usize,
+        turn_index: usize,
+        running: &mut [TurnState<ScheduledTurn<B::PrefixState>>],
+        profiling: bool,
+    ) -> Result<DsparkProposal> {
+        let payload = &mut running[turn_index].payload;
+        let rng = payload.scheduled_speculation.as_mut().ok_or_else(|| {
+            Error::from_reason("scheduled speculation state missing for capped row")
+        })?;
+        self.inner.restore_scheduled_draft_handles(seq_id);
+        let solo =
+            self.inner
+                .propose_scheduled(seq_id, anchor, cap, &payload.params, rng, profiling);
+        #[cfg(test)]
+        let solo = TEST_SOLO_PROPOSAL_HOOK.with(|slot| {
+            if let Some(f) = slot.borrow_mut().as_mut() {
+                f(seq_id, solo)
+            } else {
+                solo
+            }
+        });
+        solo.and_then(|prop| {
+            let mut lane_refs: Vec<&MxArray> = Vec::new();
+            collect_proposal_device_arrays(&prop, &mut lane_refs);
+            if !lane_refs.is_empty() {
+                eval_scheduled_draft_arrays(&lane_refs, "scheduled_draft_proposal_solo_retry")?;
+            }
+            Ok(prop)
+        })
     }
 
     /// Target rows for `queries` and the draft state the step grows
@@ -415,132 +472,184 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             });
         }
         let mut proposed = Vec::with_capacity(work.len());
-        // Materialize ALL device-resident draft proposals in ONE single GPU sync instead of N.
-        // If that batched eval fails, NEVER re-evaluate outputs from the failed Metal command
-        // buffer (MLX may already have marked those arrays evaluated): preserve the original
-        // error, discard all affected batch handles, restore each eligible lane's committed
-        // draft-ring handles, and rebuild fresh solo proposals so healthy peers survive cleanly.
-        let batch_eval_err = {
-            let mut eval_refs: Vec<&MxArray> = Vec::new();
-            for prop in proposals.iter().flatten() {
-                collect_proposal_device_arrays(prop, &mut eval_refs);
-            }
-            if eval_refs.is_empty() {
-                None
-            } else {
-                eval_scheduled_draft_arrays(&eval_refs, "scheduled_draft_proposals").err()
-            }
-        };
-        if let Some(batch_err) = batch_eval_err {
-            let mut solo_retry_indices = Vec::new();
-            for (wi, res) in proposals.iter_mut().enumerate() {
-                let has_device_arrays = res.as_ref().is_ok_and(|prop| {
-                    let mut lane_refs: Vec<&MxArray> = Vec::new();
-                    collect_proposal_device_arrays(prop, &mut lane_refs);
-                    !lane_refs.is_empty()
-                });
-                if !has_device_arrays {
-                    continue;
-                }
-                *res = Err(Error::from_reason(batch_err.reason.clone()));
-                if eligible_work_indices.len() > 1 && eligible_work_indices.contains(&wi) {
-                    solo_retry_indices.push(wi);
-                }
-            }
-            for wi in solo_retry_indices {
-                let item = &work[wi];
-                let row = &plan.rows[item.plan_index];
-                let payload = &mut running[item.turn_index].payload;
-                let Some(rng) = payload.scheduled_speculation.as_mut() else {
-                    continue;
-                };
-                self.inner.restore_scheduled_draft_handles(row.seq_id);
-                let solo = self.inner.propose_scheduled(
-                    row.seq_id,
-                    item.anchor,
-                    item.cap,
-                    &payload.params,
-                    rng,
-                    profiling,
+        #[cfg(test)]
+        let has_test_draft_override = TEST_DRAFT_OVERRIDE.with(|slot| slot.borrow().is_some());
+        #[cfg(not(test))]
+        let has_test_draft_override = false;
+        let has_any_device_draft = proposals
+            .iter()
+            .any(|p| p.as_ref().is_ok_and(|pr| pr.device_draft_ids.is_some()));
+        let use_device_verify = self.inner.supports_device_scheduled_verify()
+            && has_any_device_draft
+            && !profiling
+            && !has_test_draft_override
+            && work.iter().zip(&proposals).all(|(item, p)| {
+                let params = &running[item.turn_index].payload.params;
+                let penalties_no_op = params.repetition_penalty == 1.0
+                    && params.presence_penalty == 0.0
+                    && params.frequency_penalty == 0.0;
+                let greedy = crate::sampling::is_greedy_temperature(
+                    params
+                        .sampling_config
+                        .and_then(|c| c.temperature)
+                        .unwrap_or(1.0),
                 );
-                #[cfg(test)]
-                let solo = TEST_SOLO_PROPOSAL_HOOK.with(|slot| {
-                    if let Some(f) = slot.borrow_mut().as_mut() {
-                        f(row.seq_id, solo)
-                    } else {
-                        solo
-                    }
-                });
-                let solo = solo.and_then(|prop| {
-                    let mut lane_refs: Vec<&MxArray> = Vec::new();
-                    collect_proposal_device_arrays(&prop, &mut lane_refs);
-                    if !lane_refs.is_empty() {
-                        eval_scheduled_draft_arrays(
-                            &lane_refs,
-                            "scheduled_draft_proposal_solo_retry",
-                        )?;
-                    }
-                    Ok(prop)
-                });
-                proposals[wi] = solo;
-            }
-        }
-        for (mut item, proposal) in work.into_iter().zip(proposals) {
-            let turn = &mut running[item.turn_index];
-            let row = &plan.rows[item.plan_index];
-            // The scheduled verify wave is host-batched (`ScheduledVerifyRow`
-            // tokens), so a device-resident proposal is normalized to host
-            // ids here at the boundary rather than carried deeper.
-            match proposal.and_then(|mut proposal| {
-                proposal.materialize_draft_ids()?;
-                Ok(proposal)
-            }) {
-                Ok(proposal)
-                    if proposal
-                        .draft_len()
-                        .map(|len| len <= item.cap)
-                        .unwrap_or(false)
-                        && proposal.draft_ids.iter().all(|&token| token >= 0) =>
-                {
-                    item.proposal = proposal;
-                    #[cfg(test)]
-                    if let Some(override_ids) = TEST_DRAFT_OVERRIDE.with(|slot| {
-                        slot.borrow_mut()
-                            .as_mut()
-                            .and_then(|f| f(row.seq_id, item.anchor, item.cap))
-                    }) {
-                        let len = override_ids.len().min(item.cap);
-                        item.proposal.draft_ids = override_ids[..len].to_vec();
-                        item.proposal.draft_dists.clear();
-                        item.proposal.draft_sparse_dists.clear();
-                        item.proposal.keep_probabilities = None;
-                    }
-                    // At row 0 the end tokens are the first proposals; their
-                    // keep probability is 1 before the wave's budget reads it.
-                    let replaced = match &item.cut {
-                        Some(cut) => {
-                            let len = item.proposal.draft_ids.len();
-                            item.proposal.replace_prefix(cut.proposals(len))
+                item.cut.is_none()
+                    && p.as_ref().is_ok_and(|pr| {
+                        let Ok(len) = pr.draft_len() else {
+                            return false;
+                        };
+                        if len > item.cap {
+                            return false;
                         }
-                        None => Ok(()),
-                    };
-                    match replaced {
-                        Ok(()) => proposed.push(item),
-                        Err(error) => {
-                            self.inner.release_scheduled_speculation(turn.seq_id);
-                            results.push((
-                                item.plan_index,
-                                Self::speculative_failure(turn, row, error),
-                            ));
+                        if pr.device_draft_ids.is_some() {
+                            penalties_no_op
+                                && (greedy
+                                    || len == 0
+                                    || pr.device_draft_sparse.is_some()
+                                    || (pr.draft_dists.len() == len
+                                        && pr.draft_sparse_dists.is_empty()))
+                        } else {
+                            pr.draft_ids.len() == len && pr.draft_ids.iter().all(|&tok| tok >= 0)
                         }
+                    })
+            });
+        if use_device_verify {
+            for (mut item, proposal) in work.into_iter().zip(proposals) {
+                let turn = &mut running[item.turn_index];
+                let row = &plan.rows[item.plan_index];
+                match proposal {
+                    Ok(proposal)
+                        if proposal
+                            .draft_len()
+                            .map(|len| len <= item.cap)
+                            .unwrap_or(false) =>
+                    {
+                        item.proposal = proposal;
+                        proposed.push(item);
+                    }
+                    outcome => {
+                        let error = outcome.err().unwrap_or_else(|| {
+                            Error::from_reason("invalid scheduled draft proposal")
+                        });
+                        self.inner.release_scheduled_speculation(turn.seq_id);
+                        results
+                            .push((item.plan_index, Self::speculative_failure(turn, row, error)));
                     }
                 }
-                outcome => {
-                    let error = outcome
-                        .err()
-                        .unwrap_or_else(|| Error::from_reason("invalid scheduled draft proposal"));
-                    self.inner.release_scheduled_speculation(turn.seq_id);
-                    results.push((item.plan_index, Self::speculative_failure(turn, row, error)));
+            }
+        } else {
+            // Materialize ALL device-resident draft proposals in ONE single GPU sync instead of N.
+            // If that batched eval fails, NEVER re-evaluate outputs from the failed Metal command
+            // buffer (MLX may already have marked those arrays evaluated): preserve the original
+            // error, discard all affected batch handles, restore each eligible lane's committed
+            // draft-ring handles, and rebuild fresh solo proposals so healthy peers survive cleanly.
+            let mut evaluated_in_batch = vec![false; proposals.len()];
+            let batch_eval_err = {
+                let mut eval_refs: Vec<&MxArray> = Vec::new();
+                for (wi, prop) in proposals.iter().enumerate() {
+                    if let Ok(prop) = prop {
+                        let before = eval_refs.len();
+                        collect_proposal_device_arrays(prop, &mut eval_refs);
+                        evaluated_in_batch[wi] = eval_refs.len() > before;
+                    }
+                }
+                if eval_refs.is_empty() {
+                    None
+                } else {
+                    eval_scheduled_draft_arrays(&eval_refs, "scheduled_draft_proposals").err()
+                }
+            };
+            if let Some(batch_err) = batch_eval_err {
+                let mut solo_retry_indices = Vec::new();
+                for (wi, res) in proposals.iter_mut().enumerate() {
+                    if !evaluated_in_batch[wi] {
+                        continue;
+                    }
+                    *res = Err(Error::from_reason(batch_err.reason.clone()));
+                    if eligible_work_indices.len() > 1 && eligible_work_indices.contains(&wi) {
+                        solo_retry_indices.push(wi);
+                    }
+                }
+                for wi in solo_retry_indices {
+                    let item = &work[wi];
+                    if running[item.turn_index]
+                        .payload
+                        .scheduled_speculation
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let row = &plan.rows[item.plan_index];
+                    proposals[wi] = self.solo_retry_proposal(
+                        row.seq_id,
+                        item.anchor,
+                        item.cap,
+                        item.turn_index,
+                        running,
+                        profiling,
+                    );
+                }
+            }
+            for (mut item, proposal) in work.into_iter().zip(proposals) {
+                let turn = &mut running[item.turn_index];
+                let row = &plan.rows[item.plan_index];
+                // Normalize device draft IDs to host while keeping `device_draft_sparse`
+                // resident on GPU for zero-bounce acceptance (`submit_sampled_rows` /
+                // `submit_dense_sampled_lane`).
+                match proposal.and_then(|mut proposal| {
+                    proposal.materialize_draft_ids_only()?;
+                    Ok(proposal)
+                }) {
+                    Ok(proposal)
+                        if proposal
+                            .draft_len()
+                            .map(|len| len <= item.cap)
+                            .unwrap_or(false)
+                            && proposal.draft_ids.iter().all(|&token| token >= 0) =>
+                    {
+                        item.proposal = proposal;
+                        #[cfg(test)]
+                        if let Some(override_ids) = TEST_DRAFT_OVERRIDE.with(|slot| {
+                            slot.borrow_mut()
+                                .as_mut()
+                                .and_then(|f| f(row.seq_id, item.anchor, item.cap))
+                        }) {
+                            let len = override_ids.len().min(item.cap);
+                            item.proposal.draft_ids = override_ids[..len].to_vec();
+                            item.proposal.device_draft_sparse = None;
+                            item.proposal.draft_dists.clear();
+                            item.proposal.draft_sparse_dists.clear();
+                            item.proposal.keep_probabilities = None;
+                        }
+                        // At row 0 the end tokens are the first proposals; their
+                        // keep probability is 1 before the wave's budget reads it.
+                        let replaced = match &item.cut {
+                            Some(cut) => {
+                                let len = item.proposal.draft_ids.len();
+                                item.proposal.replace_prefix(cut.proposals(len))
+                            }
+                            None => Ok(()),
+                        };
+                        match replaced {
+                            Ok(()) => proposed.push(item),
+                            Err(error) => {
+                                self.inner.release_scheduled_speculation(turn.seq_id);
+                                results.push((
+                                    item.plan_index,
+                                    Self::speculative_failure(turn, row, error),
+                                ));
+                            }
+                        }
+                    }
+                    outcome => {
+                        let error = outcome.err().unwrap_or_else(|| {
+                            Error::from_reason("invalid scheduled draft proposal")
+                        });
+                        self.inner.release_scheduled_speculation(turn.seq_id);
+                        results
+                            .push((item.plan_index, Self::speculative_failure(turn, row, error)));
+                    }
                 }
             }
         }
@@ -590,15 +699,29 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 }
             }
         }
+        // Note: a failed verify wave (forward or eval) always fails every lane
+        // of the wave cleanly rather than solo-retrying (MLX throws a failed GPU
+        // command's error once, so retrying a failed verify step violates the
+        // one-shot fault contract tested by `a_failed_wave_fails_its_sessions_*`
+        // and `a_failed_sampled_rows_eval_fails_the_greedy_lane_of_the_step`).
+        // Draft-stage batch errors still solo-retry above via `solo_retry_proposal`.
         let mut seen_verify_seqs = std::collections::HashSet::with_capacity(work.len());
         let mut valid_work = Vec::with_capacity(work.len());
         let mut valid_verify_rows = Vec::with_capacity(work.len());
         for item in work {
             let row = &plan.rows[item.plan_index];
             timeline::lane_mark(row.seq_id, Mark::DraftPost);
-            let mut tokens = Vec::with_capacity(item.proposal.draft_ids.len() + 1);
-            tokens.push(item.anchor);
-            tokens.extend(item.proposal.draft_ids.iter().map(|&token| token as u32));
+            let tokens = if item.proposal.device_draft_ids.is_some() {
+                let draft_len = item.proposal.draft_len().unwrap_or(0);
+                let mut placeholders = vec![0u32; draft_len + 1];
+                placeholders[0] = item.anchor;
+                placeholders
+            } else {
+                let mut host = Vec::with_capacity(item.proposal.draft_ids.len() + 1);
+                host.push(item.anchor);
+                host.extend(item.proposal.draft_ids.iter().map(|&token| token as u32));
+                host
+            };
             let verify_row = ScheduledVerifyRow {
                 seq_id: row.seq_id,
                 first_position: row.token_start,
@@ -626,26 +749,59 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 }
             }
         }
-        let mut work = valid_work;
+        let mut active_work = valid_work;
         let verify_rows = valid_verify_rows;
-        if profiling && work.len() != profile_rows.len() {
+        if profiling && active_work.len() != profile_rows.len() {
             profiling = false;
             if let Some(budget) = self.inner.scheduled_verification_budget() {
                 budget.clear();
             }
         }
-        if work.is_empty() {
+        if active_work.is_empty() {
             return Ok((results, 0, 0));
         }
+        let all_unpenalized_greedy = active_work.iter().all(|item| {
+            let params = &running[item.turn_index].payload.params;
+            crate::sampling::is_greedy_temperature(
+                params
+                    .sampling_config
+                    .and_then(|config| config.temperature)
+                    .unwrap_or(1.0),
+            ) && params.repetition_penalty == 1.0
+                && params.presence_penalty == 0.0
+                && params.frequency_penalty == 0.0
+        });
+        let total_rows: usize = verify_rows.iter().map(|row| row.tokens.len()).sum();
+        let use_greedy_argmax = all_unpenalized_greedy
+            && self.inner.supports_greedy_scheduled_verify()
+            && total_rows <= 32;
+        let any_device_row = active_work
+            .iter()
+            .any(|item| item.proposal.device_draft_ids.is_some());
         crate::array::maybe_clear_cache_for_paged_step(plan.global_step as i32);
         let logits = {
             let _stream_context = StreamContext::new(Stream::default(DeviceType::Gpu));
-            self.inner.run_scheduled_verify(&verify_rows)
+            if any_device_row || use_greedy_argmax {
+                let device_draft_ids: Vec<Option<&MxArray>> = active_work
+                    .iter()
+                    .map(|item| item.proposal.device_draft_ids.as_ref())
+                    .collect();
+                self.inner.run_scheduled_verify_device(
+                    &verify_rows,
+                    &device_draft_ids,
+                    use_greedy_argmax,
+                )
+            } else {
+                self.inner.run_scheduled_verify(&verify_rows)
+            }
         };
         let logits = match logits {
             Ok(logits) => logits,
             Err(error) => {
-                for item in work {
+                // Always drain any in-flight GPU work (host or device verify) before
+                // turn cleanup retracts tickets and returns KV pages to the allocator.
+                crate::array::synchronize();
+                for item in active_work {
                     let turn = &mut running[item.turn_index];
                     results.push((
                         item.plan_index,
@@ -659,132 +815,227 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 return Ok((results, 0, 0));
             }
         };
-        let greedy = work.iter().all(|item| {
-            let params = &running[item.turn_index].payload.params;
-            crate::sampling::is_greedy_temperature(
-                params
-                    .sampling_config
-                    .and_then(|config| config.temperature)
-                    .unwrap_or(1.0),
-            ) && params.repetition_penalty == 1.0
-                && params.presence_penalty == 0.0
-                && params.frequency_penalty == 0.0
-        });
         // A failed eval or read fails every row: MLX throws a failed GPU
         // command's error once, so a per-row fallback would read what it wrote.
-        let greedy_tokens = if greedy {
-            logits.argmax(-1, None).ok().map(|tokens| {
-                MxArray::eval_arrays_with_context(&[&tokens], "scheduled_verify_greedy")?;
-                for row in &verify_rows {
-                    timeline::lane_mark(row.seq_id, Mark::VerifyWait);
+        let greedy_tokens: Option<Result<Vec<i32>>> = if all_unpenalized_greedy {
+            let tokens_res = if use_greedy_argmax {
+                if logits.dtype().ok() == Some(crate::array::DType::Int32) {
+                    Ok(logits.clone())
+                } else {
+                    logits.astype(crate::array::DType::Int32)
                 }
-                (0..verify_rows.iter().map(|row| row.tokens.len()).sum())
-                    .map(|i| tokens.item_at_int32(i))
-                    .collect::<Result<Vec<_>>>()
-            })
+            } else {
+                logits
+                    .argmax(-1, None)
+                    .and_then(|t| t.astype(crate::array::DType::Int32))
+            };
+            let res = match tokens_res {
+                Ok(tokens) => {
+                    let mut eval_refs: Vec<&MxArray> = Vec::with_capacity(1 + active_work.len());
+                    eval_refs.push(&tokens);
+                    for item in &active_work {
+                        if let Some(ref ids) = item.proposal.device_draft_ids
+                            && !ids.is_available()
+                        {
+                            eval_refs.push(ids);
+                        }
+                    }
+                    match eval_scheduled_verify_arrays(&eval_refs, "scheduled_verify_greedy") {
+                        Ok(()) => {
+                            for row in &verify_rows {
+                                timeline::lane_mark(row.seq_id, Mark::VerifyWait);
+                            }
+                            tokens.to_int32().and_then(|arr| {
+                                let slice = arr.as_ref();
+                                if slice.len() != total_rows {
+                                    Err(Error::from_reason(format!(
+                                        "scheduled greedy verify token count {} != expected {total_rows}",
+                                        slice.len()
+                                    )))
+                                } else {
+                                    Ok(slice.to_vec())
+                                }
+                            })
+                        }
+                        Err(err) => {
+                            // Drain any in-flight async verify GPU work before commit rollback.
+                            crate::array::synchronize();
+                            Err(err)
+                        }
+                    }
+                }
+                Err(err) => {
+                    // Drain any in-flight async verify GPU work before commit rollback.
+                    crate::array::synchronize();
+                    Err(err)
+                }
+            };
+            Some(res)
         } else {
             None
         };
         let greedy_occupancy = if matches!(greedy_tokens, Some(Ok(_))) {
-            work.len()
+            active_work.len()
         } else {
             0
         };
-        // The wave's sampled lanes queue their target rows, each with its
-        // own rng, and one eval forces them all.
-        let mut sampled: Vec<Option<Result<SampledRows>>> = work.iter().map(|_| None).collect();
-        let rows_route = self.inner.scheduled_sampled_rows();
-        if greedy_tokens.is_none() && rows_route {
+        // Unified single-eval pass for every non-all-greedy wave: prepare every
+        // lane lazily (Greedy, SampledRows, or DenseSampled), collect all roots,
+        // and execute ONE GPU eval across the entire wave.
+        let mut prepared: Vec<Result<PreparedAccept>> = Vec::with_capacity(active_work.len());
+        if greedy_tokens.is_none() {
+            let rows_route = self.inner.scheduled_sampled_rows();
             let mut offset = 0i64;
-            for ((item, verify), slot) in work.iter().zip(&verify_rows).zip(&mut sampled) {
+            for (item, verify) in active_work.iter().zip(&verify_rows) {
                 let end = offset + verify.tokens.len() as i64;
-                let payload = &mut running[item.turn_index].payload;
-                let rng = payload.scheduled_speculation.as_mut();
-                if let Some(rng) = rng {
-                    *slot = logits
-                        .slice_axis(0, offset, end)
-                        .and_then(|rows| {
-                            submit_sampled_rows(&rows, &item.proposal, &payload.params, rng)
-                        })
-                        .transpose();
-                }
-                offset = end;
-            }
-            let queued = sampled
-                .iter()
-                .filter_map(|slot| slot.as_ref()?.as_ref().ok())
-                .map(SampledRows::records)
-                .collect::<Vec<_>>();
-            // A failed eval fails every lane of the step, as above.
-            if !queued.is_empty()
-                && let Err(error) =
-                    MxArray::eval_arrays_with_context(&queued, "scheduled_verify_sampled_rows")
-            {
-                for slot in &mut sampled {
-                    *slot = Some(Err(Error::from_reason(error.reason.clone())));
-                }
-            }
-            for (verify, slot) in verify_rows.iter().zip(&sampled) {
-                if slot.is_some() {
-                    timeline::lane_mark(verify.seq_id, Mark::VerifyWait);
-                }
-            }
-        }
-        let mut decisions = Vec::with_capacity(work.len());
-        let mut commits = Vec::with_capacity(work.len());
-        let mut offset = 0i64;
-        for ((item, verify), rows) in work.iter_mut().zip(&verify_rows).zip(sampled) {
-            let turn = &mut running[item.turn_index];
-            let end = offset + verify.tokens.len() as i64;
-            let focus = timeline::focus_lane(verify.seq_id);
-            let accepted = if let Some(rows) = rows {
-                rows.and_then(|rows| rows.accept(&mut item.proposal, item.cut.as_ref()))
-            } else {
-                logits
-                    .slice_axis(0, offset, end)
-                    .and_then(|row| row.transpose(Some(&[1, 0, 2])))
-                    .and_then(|row| {
-                        if let Some(tokens) = greedy_tokens.as_ref() {
-                            let tokens = tokens
-                                .as_ref()
-                                .map_err(|error| Error::from_reason(error.reason.clone()))?;
-                            let mut target = tokens[offset as usize..end as usize].to_vec();
-                            if let Some(forced) = item
-                                .cut
-                                .as_ref()
-                                .map(|c| c.targets(&item.proposal.draft_ids))
-                            {
-                                for (row, token) in target.iter_mut().enumerate() {
-                                    if let Some(end) = forced.at(row) {
-                                        *token = end as i32;
-                                    }
-                                }
-                            }
-                            let mut count = 0;
-                            while count < item.proposal.draft_ids.len()
-                                && target[count] == item.proposal.draft_ids[count]
-                            {
-                                count += 1;
-                            }
-                            Ok((count, target[count] as u32))
-                        } else if let Some(rng) = turn.payload.scheduled_speculation.as_mut() {
-                            accept_dspark_proposal(
-                                &row,
-                                &mut item.proposal,
+                let turn = &mut running[item.turn_index];
+                let params = &turn.payload.params;
+                let temperature = params
+                    .sampling_config
+                    .and_then(|config| config.temperature)
+                    .unwrap_or(1.0);
+                let lane = logits.slice_axis(0, offset, end).and_then(|rows_slice| {
+                    if crate::sampling::is_greedy_temperature(temperature) {
+                        let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
+                        submit_greedy_lane(&row_1bv, &item.proposal, &turn.token_history, params)
+                            .map(PreparedAccept::Greedy)
+                    } else {
+                        if rows_route
+                            && let Some(rng) = turn.payload.scheduled_speculation.as_mut()
+                            && let Some(rows) =
+                                submit_sampled_rows(&rows_slice, &item.proposal, params, rng)?
+                        {
+                            return Ok(PreparedAccept::SampledRows(rows));
+                        }
+                        let row_1bv = rows_slice.transpose(Some(&[1, 0, 2]))?;
+                        if let Some(rng) = turn.payload.scheduled_speculation.as_mut() {
+                            submit_dense_sampled_lane(
+                                &row_1bv,
+                                &item.proposal,
                                 &turn.token_history,
-                                &turn.payload.params,
+                                params,
                                 rng,
                                 item.cut.as_ref(),
                             )
+                            .map(PreparedAccept::DenseSampled)
                         } else {
-                            accept_dspark_proposal(
-                                &row,
-                                &mut item.proposal,
+                            let mut fallback_rng = rand::rng();
+                            submit_dense_sampled_lane(
+                                &row_1bv,
+                                &item.proposal,
                                 &turn.token_history,
-                                &turn.payload.params,
-                                &mut rand::rng(),
+                                params,
+                                &mut fallback_rng,
                                 item.cut.as_ref(),
                             )
+                            .map(PreparedAccept::DenseSampled)
+                        }
+                    }
+                });
+                prepared.push(lane);
+                offset = end;
+            }
+            let mut eval_refs: Vec<&MxArray> = Vec::new();
+            let mut has_sampled_rows = false;
+            for (item, prep_res) in active_work.iter().zip(&prepared) {
+                if let Ok(prep) = prep_res {
+                    match prep {
+                        PreparedAccept::Greedy(lane) => lane.push_eval_arrays(&mut eval_refs),
+                        PreparedAccept::SampledRows(rows) => {
+                            has_sampled_rows = true;
+                            eval_refs.push(rows.records());
+                        }
+                        PreparedAccept::DenseSampled(lane) => lane.push_eval_arrays(&mut eval_refs),
+                    }
+                    if let Some(ref ids) = item.proposal.device_draft_ids
+                        && !ids.is_available()
+                    {
+                        eval_refs.push(ids);
+                    }
+                }
+            }
+            let eval_context = if has_sampled_rows {
+                "scheduled_verify_sampled_rows"
+            } else {
+                "scheduled_verify_accept"
+            };
+            // A failed eval fails every lane of the step, as above.
+            // If every lane errored during graph build before submitting any
+            // eval root (or if eval failed), drain any in-flight async verify
+            // GPU work before commit rolls back KV blocks.
+            if eval_refs.is_empty() {
+                crate::array::synchronize();
+            } else if let Err(error) = eval_scheduled_verify_arrays(&eval_refs, eval_context) {
+                crate::array::synchronize();
+                for slot in &mut prepared {
+                    *slot = Err(Error::from_reason(error.reason.clone()));
+                }
+            }
+            for verify in &verify_rows {
+                timeline::lane_mark(verify.seq_id, Mark::VerifyWait);
+            }
+        }
+        let mut decisions = Vec::with_capacity(active_work.len());
+        let mut commits = Vec::with_capacity(active_work.len());
+        let mut offset = 0i64;
+        let mut prepared_iter = prepared.into_iter();
+        for (item, verify) in active_work.iter_mut().zip(&verify_rows) {
+            let turn = &mut running[item.turn_index];
+            let end = offset + verify.tokens.len() as i64;
+            let was_device_row = item.proposal.device_draft_ids.is_some();
+            let focus = timeline::focus_lane(verify.seq_id);
+            let accepted = if let Some(tokens) = greedy_tokens.as_ref() {
+                tokens
+                    .as_ref()
+                    .map_err(|error| Error::from_reason(error.reason.clone()))
+                    .and_then(|tokens| {
+                        item.proposal.materialize_draft_ids_only()?;
+                        if item.proposal.draft_ids.len() + 1 != verify.tokens.len() {
+                            return Err(Error::from_reason(
+                                "device draft proposal width mismatch after verify",
+                            ));
+                        }
+                        let mut target = tokens[offset as usize..end as usize].to_vec();
+                        if let Some(forced) = item
+                            .cut
+                            .as_ref()
+                            .map(|c| c.targets(&item.proposal.draft_ids))
+                        {
+                            for (row, token) in target.iter_mut().enumerate() {
+                                if let Some(end_tok) = forced.at(row) {
+                                    *token = end_tok as i32;
+                                }
+                            }
+                        }
+                        let mut count = 0;
+                        while count < item.proposal.draft_ids.len()
+                            && target[count] == item.proposal.draft_ids[count]
+                        {
+                            count += 1;
+                        }
+                        Ok((count, target[count] as u32))
+                    })
+            } else {
+                prepared_iter
+                    .next()
+                    .unwrap_or_else(|| {
+                        Err(Error::from_reason("prepared lane missing for work item"))
+                    })
+                    .and_then(|prep| {
+                        item.proposal.materialize_draft_ids_only()?;
+                        if item.proposal.draft_ids.len() + 1 != verify.tokens.len() {
+                            return Err(Error::from_reason(
+                                "device draft proposal width mismatch after verify",
+                            ));
+                        }
+                        match prep {
+                            PreparedAccept::Greedy(lane) => {
+                                lane.accept(&mut item.proposal, item.cut.as_ref())
+                            }
+                            PreparedAccept::SampledRows(rows) => {
+                                rows.accept(&mut item.proposal, item.cut.as_ref())
+                            }
+                            PreparedAccept::DenseSampled(lane) => lane.accept(&mut item.proposal),
                         }
                     })
             };
@@ -835,6 +1086,18 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 timeline::lane_mark(verify.seq_id, Mark::StopClamp);
                 (tokens, clamp, effective_count)
             });
+            let decision = if was_device_row {
+                decision.and_then(|dec| {
+                    let mut real_tokens = Vec::with_capacity(item.proposal.draft_ids.len() + 1);
+                    real_tokens.push(item.anchor);
+                    real_tokens.extend(item.proposal.draft_ids.iter().map(|&tok| tok as u32));
+                    self.inner
+                        .patch_scheduled_verify_tokens(verify.seq_id, &real_tokens)?;
+                    Ok(dec)
+                })
+            } else {
+                decision
+            };
             commits.push(ScheduledVerifyCommit {
                 seq_id: verify.seq_id,
                 keep: decision.as_ref().map_or(0, |(_, clamp, _)| clamp.keep),
@@ -858,13 +1121,14 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         };
         let committed = self.inner.commit_scheduled_verify(&commits);
         let mut committed = match committed {
-            Ok(results) if results.len() == work.len() => results,
+            Ok(results) if results.len() == active_work.len() => results,
             outcome => {
                 let reason = outcome.err().map_or_else(
                     || "scheduled commit result width mismatch".into(),
                     |error| error.reason,
                 );
-                work.iter()
+                active_work
+                    .iter()
                     .map(|_| Err(Error::from_reason(reason.clone())))
                     .collect()
             }
@@ -903,8 +1167,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 }
             }
         }
-        let occupancy = work.len();
-        for (((item, verify), decision), commit) in work
+        let occupancy = active_work.len();
+        for (((item, verify), decision), commit) in active_work
             .into_iter()
             .zip(verify_rows)
             .zip(decisions)
@@ -2629,7 +2893,10 @@ pub(super) mod tests {
                                 std::mem::take(&mut prop.draft_ids)
                             };
                             let dev = MxArray::from_int32(&host_ids, &[host_ids.len() as i64])
-                                .expect("device draft ids");
+                                .expect("device draft ids")
+                                .add(&MxArray::scalar_int(0).expect("zero"))
+                                .expect("deferred device draft ids");
+                            assert!(!dev.is_available());
                             if seq == 41 || shared_graph_poison {
                                 bad_ptrs.lock().unwrap().insert(dev.as_raw_ptr() as usize);
                             }
@@ -2651,7 +2918,10 @@ pub(super) mod tests {
                             std::mem::take(&mut prop.draft_ids)
                         };
                         let dev = MxArray::from_int32(&host_ids, &[host_ids.len() as i64])
-                            .expect("solo device draft ids");
+                            .expect("solo device draft ids")
+                            .add(&MxArray::scalar_int(0).expect("zero"))
+                            .expect("deferred solo device draft ids");
+                        assert!(!dev.is_available());
                         let ptr = dev.as_raw_ptr() as usize;
                         if seq == 41 {
                             bad_ptrs.lock().unwrap().insert(ptr);
@@ -2759,6 +3029,995 @@ pub(super) mod tests {
             assert!(
                 retried.contains(&42),
                 "shared_graph_poison={shared_graph_poison}: healthy lane 42 must rebuild solo rather than re-evaluating handles from a failed batch command"
+            );
+        }
+    }
+
+    /// Unified single-eval acceptance across 4 concurrent lanes in mixed greedy,
+    /// penalized greedy, dense stochastic (`top_k = 0 / None`), sparse stochastic
+    /// (`top_k = 20`), and penalized stochastic modes executes EXACTLY 1 GPU eval
+    /// per decode verify wave (zero host-walk serial fallbacks), preserves
+    /// per-lane RNG/cancellation isolation, and commits exact KV histories.
+    #[test]
+    fn unified_single_eval_handles_four_lane_mixed_and_dense_stochastic_waves() {
+        use crate::engine::dspark_turn::TEST_SAMPLED_ACCEPTS;
+
+        fn drive_four_lanes<B: HybridSchedulerBackend>(
+            mut inner: B,
+            configure: impl Fn(usize, &mut TurnState<ScheduledTurn<B::PrefixState>>),
+            cancel_first: bool,
+        ) -> (Vec<(u32, Vec<u32>)>, usize, usize) {
+            let mut scheduler = Scheduler::<_, (), ()>::new(4, 32).unwrap();
+            let cancel0 = Arc::new(AtomicBool::new(false));
+            let prompts = [
+                vec![0, 1, 2, 3, 4, 5, 6],
+                vec![4, 5, 6, 7, 8, 9, 10],
+                vec![1, 3, 5, 7, 9, 11, 13],
+                vec![2, 4, 6, 8, 10, 12, 14],
+            ];
+            for (lane, prompt) in prompts.into_iter().enumerate() {
+                let cancel = if lane == 0 {
+                    Arc::clone(&cancel0)
+                } else {
+                    Arc::new(AtomicBool::new(false))
+                };
+                let mut turn = request(&mut inner, 51 + lane as u32, prompt, true, cancel);
+                turn.payload.params.max_new_tokens = 12;
+                configure(lane, &mut turn);
+                scheduler.enqueue_turn(turn).unwrap();
+            }
+
+            TEST_SAMPLED_ACCEPTS.with(|c| c.set((0, 0)));
+            let mut completed = Vec::new();
+            let mut decode_verify_steps = 0usize;
+            for step in 0..120 {
+                if cancel_first && step == 5 {
+                    cancel0.store(true, Ordering::Relaxed);
+                }
+                let evals_before = TEST_VERIFY_EVAL_COUNT.with(|c| c.get());
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut inner))
+                    .unwrap();
+                let evals_delta = TEST_VERIFY_EVAL_COUNT.with(|c| c.get()) - evals_before;
+                if let SchedulerAction::Stepped {
+                    plan,
+                    completed: turns,
+                    ..
+                } = action
+                {
+                    let decode_rows = plan
+                        .rows
+                        .iter()
+                        .filter(|row| row.kind == StepKind::Decode)
+                        .count();
+                    if decode_rows > 0 && evals_delta > 0 {
+                        assert_eq!(
+                            evals_delta, 1,
+                            "step {step} ({decode_rows} decode lanes) must run in 1 verify eval, got {evals_delta}"
+                        );
+                        decode_verify_steps += 1;
+                    }
+                    for turn in turns {
+                        assert!(
+                            turn.payload.failure.is_none(),
+                            "owner {} failed: {:?}",
+                            turn.seq_id,
+                            turn.payload.failure
+                        );
+                        let generated = turn.payload.generated_tokens;
+                        let mut expected = turn.payload.prompt_tokens;
+                        expected.extend_from_slice(&generated[..generated.len().saturating_sub(1)]);
+                        assert_eq!(
+                            inner
+                                .paged_adapter()
+                                .unwrap()
+                                .request_tokens_for(turn.seq_id)
+                                .unwrap(),
+                            expected,
+                            "owner {} committed a rejected/final token",
+                            turn.seq_id
+                        );
+                        inner.release_scheduled_speculation(turn.seq_id);
+                        completed.push((turn.seq_id, generated));
+                    }
+                }
+                if completed.len() == 4 {
+                    break;
+                }
+            }
+            assert_eq!(completed.len(), 4, "all 4 lanes must complete");
+            assert_eq!(
+                TEST_SAMPLED_ACCEPTS.with(|c| c.get()).1,
+                0,
+                "unified single-eval path must never fall back to host-walk accept_dspark_proposal"
+            );
+            completed.sort_by_key(|(seq, _)| *seq);
+            (
+                completed,
+                scheduler.stats().max_batch_occupancy,
+                decode_verify_steps,
+            )
+        }
+
+        // 1. Mixed 4-lane wave on Gemma4 dense DSpark:
+        //    lane 0: unpenalized greedy
+        //    lane 1: penalized greedy
+        //    lane 2: unpenalized dense stochastic (top_k = None)
+        //    lane 3: penalized dense stochastic (top_k = 0, rep/pres/freq)
+        fn mixed_cfg<P>(lane: usize, turn: &mut TurnState<ScheduledTurn<P>>) {
+            let cfg = turn.payload.params.sampling_config.as_mut().unwrap();
+            match lane {
+                0 => {
+                    cfg.temperature = Some(0.0);
+                }
+                1 => {
+                    cfg.temperature = Some(0.0);
+                    turn.payload.params.repetition_penalty = 1.15;
+                    turn.payload.params.presence_penalty = 0.2;
+                }
+                2 => {
+                    cfg.temperature = Some(0.8);
+                    cfg.top_k = None;
+                    cfg.top_p = Some(1.0);
+                }
+                3 => {
+                    cfg.temperature = Some(0.8);
+                    cfg.top_k = Some(0);
+                    turn.payload.params.repetition_penalty = 1.1;
+                    turn.payload.params.presence_penalty = 0.2;
+                    turn.payload.params.frequency_penalty = 0.1;
+                }
+                _ => unreachable!(),
+            }
+        }
+        let (complete, occ, steps) = drive_four_lanes(
+            seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+            mixed_cfg,
+            false,
+        );
+        assert_eq!(occ, 4, "all 4 mixed lanes must share packed waves");
+        assert!(steps > 0);
+        let (cancelled, _, _) = drive_four_lanes(
+            seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+            mixed_cfg,
+            true,
+        );
+        assert!(cancelled[0].1.len() < complete[0].1.len());
+        for peer in 1..4 {
+            assert_eq!(
+                cancelled[peer], complete[peer],
+                "cancelling lane 0 changed mixed peer {peer}"
+            );
+        }
+
+        // 2. All-stochastic 4-lane dense wave (top_k = None) on Gemma4.
+        let (_, occ_dense, steps_dense) = drive_four_lanes(
+            seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+            |_, turn| {
+                let cfg = turn.payload.params.sampling_config.as_mut().unwrap();
+                cfg.temperature = Some(0.85);
+                cfg.top_k = None;
+                cfg.top_p = Some(0.95);
+            },
+            false,
+        );
+        assert_eq!(occ_dense, 4);
+        assert!(steps_dense > 0);
+
+        // 3. Mixed 4-lane sparse/dense/penalized/greedy wave on MuseGlimmer DFlash.
+        let (_, occ_dflash, steps_dflash) = drive_four_lanes(
+            crate::models::muse_glimmer::model::scheduled_dflash::tests::seeded_inner(1908)
+                .unwrap(),
+            |lane, turn| {
+                let cfg = turn.payload.params.sampling_config.as_mut().unwrap();
+                match lane {
+                    0 => {
+                        cfg.temperature = Some(0.7);
+                        cfg.top_k = Some(8);
+                        cfg.top_p = Some(0.95);
+                    }
+                    1 => {
+                        cfg.temperature = Some(0.7);
+                        cfg.top_k = Some(0);
+                    }
+                    2 => {
+                        cfg.temperature = Some(0.8);
+                        cfg.top_k = Some(8);
+                        turn.payload.params.repetition_penalty = 1.1;
+                        turn.payload.params.presence_penalty = 0.15;
+                    }
+                    3 => {
+                        cfg.temperature = Some(0.0);
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            false,
+        );
+        assert_eq!(occ_dflash, 4);
+        assert!(steps_dflash > 0);
+    }
+
+    #[test]
+    fn collect_proposal_device_arrays_skips_already_available_arrays() {
+        use crate::engine::backend::DeviceSparseRows;
+
+        let ready_ids = MxArray::from_int32(&[0, 1, 2, 3], &[2, 2]).unwrap();
+        let ready_probs = MxArray::from_float32(&[0.6, 0.4, 0.7, 0.3], &[2, 2]).unwrap();
+        ready_ids.eval();
+        ready_probs.eval();
+        assert!(ready_ids.is_available() && ready_probs.is_available());
+
+        let ready_prop = DsparkProposal {
+            draft_ids: vec![0, 2],
+            device_draft_ids: None,
+            device_draft_sparse: Some(DeviceSparseRows {
+                ids: ready_ids.clone(),
+                probs: ready_probs.clone(),
+                vocab_size: 16,
+            }),
+            draft_dists: Vec::new(),
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        let mut refs = Vec::new();
+        collect_proposal_device_arrays(&ready_prop, &mut refs);
+        assert!(
+            refs.is_empty(),
+            "already-evaluated device_draft_sparse must not schedule a redundant draft eval"
+        );
+
+        let lazy_ids = ready_ids.add(&MxArray::scalar_int(0).unwrap()).unwrap();
+        let lazy_probs = ready_probs
+            .add(&MxArray::scalar_float(0.0).unwrap())
+            .unwrap();
+        let lazy_draft_ids = MxArray::from_int32(&[0, 2], &[2])
+            .unwrap()
+            .add(&MxArray::scalar_int(0).unwrap())
+            .unwrap();
+        assert!(
+            !lazy_ids.is_available()
+                && !lazy_probs.is_available()
+                && !lazy_draft_ids.is_available()
+        );
+        let lazy_prop = DsparkProposal {
+            draft_ids: Vec::new(),
+            device_draft_ids: Some(lazy_draft_ids),
+            device_draft_sparse: Some(DeviceSparseRows {
+                ids: lazy_ids,
+                probs: lazy_probs,
+                vocab_size: 16,
+            }),
+            draft_dists: Vec::new(),
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        collect_proposal_device_arrays(&lazy_prop, &mut refs);
+        assert_eq!(
+            refs.len(),
+            3,
+            "unevaluated device_draft_ids and device_draft_sparse must be collected"
+        );
+    }
+
+    struct DeviceVerifyTestBackend<B> {
+        inner: B,
+        greedy_argmax_enabled: bool,
+        device_verify_calls: usize,
+        greedy_argmax_calls: usize,
+        patched_seqs: Vec<(SeqId, Vec<u32>)>,
+        restored_seqs: Vec<SeqId>,
+        open_unpatched: std::collections::HashSet<SeqId>,
+        pending_host_ids: HashMap<usize, Vec<i32>>,
+        inject_negative_for_seq: Option<SeqId>,
+        injected_negative_once: bool,
+        fail_verify_on_wave: Option<usize>,
+        fail_verify_on_multi_lane_once: bool,
+        verify_wave_counter: usize,
+    }
+
+    impl<B> DeviceVerifyTestBackend<B> {
+        fn new(inner: B, greedy_argmax_enabled: bool) -> Self {
+            Self {
+                inner,
+                greedy_argmax_enabled,
+                device_verify_calls: 0,
+                greedy_argmax_calls: 0,
+                patched_seqs: Vec::new(),
+                restored_seqs: Vec::new(),
+                open_unpatched: std::collections::HashSet::new(),
+                pending_host_ids: HashMap::new(),
+                inject_negative_for_seq: None,
+                injected_negative_once: false,
+                fail_verify_on_wave: None,
+                fail_verify_on_multi_lane_once: false,
+                verify_wave_counter: 0,
+            }
+        }
+    }
+
+    impl<B: engine::backend::ChatBackend> engine::backend::ChatBackend for DeviceVerifyTestBackend<B> {
+        type Decode<'a>
+            = B::Decode<'a>
+        where
+            Self: 'a;
+
+        fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+            self.inner.tokenizer()
+        }
+        fn family_name(&self) -> &'static str {
+            self.inner.family_name()
+        }
+        fn session_eos_id(&self, tok: &Qwen3Tokenizer) -> Result<u32> {
+            self.inner.session_eos_id(tok)
+        }
+        fn cached_token_history(&self) -> &[u32] {
+            self.inner.cached_token_history()
+        }
+        fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
+            self.inner.reset_caches(scope)
+        }
+        fn verify_cache_prefix(&self, tokens: &[u32], reuse_cache: bool) -> usize {
+            self.inner.verify_cache_prefix(tokens, reuse_cache)
+        }
+        fn save_cache_state(&mut self, args: engine::backend::SaveStateArgs<'_>) {
+            self.inner.save_cache_state(args)
+        }
+        fn eval_caches(&self) -> Result<()> {
+            self.inner.eval_caches()
+        }
+        fn prefill(&mut self, prompt_tokens: &[u32], stream: Stream) -> Result<MxArray> {
+            self.inner.prefill(prompt_tokens, stream)
+        }
+        fn begin_decode(
+            &mut self,
+            turn: &engine::backend::TurnSetup<'_>,
+        ) -> Result<Self::Decode<'_>> {
+            self.inner.begin_decode(turn)
+        }
+        fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
+            self.inner.execution_plan()
+        }
+        fn resolve_params(&self, config: &ChatConfig) -> engine::params::ChatParams {
+            self.inner.resolve_params(config)
+        }
+        fn thinking_setup(&self, config: &ChatConfig) -> ThinkingSetup {
+            self.inner.thinking_setup(config)
+        }
+        fn think_end_for_turn(
+            &self,
+            config: &ChatConfig,
+            tokenizer: &Qwen3Tokenizer,
+        ) -> ThinkEndResolution {
+            self.inner.think_end_for_turn(config, tokenizer)
+        }
+        fn set_turn_cancel_flag(&mut self, cancel: Option<Arc<AtomicBool>>) {
+            self.inner.set_turn_cancel_flag(cancel)
+        }
+    }
+
+    impl<B: PagedBackend> PagedBackend for DeviceVerifyTestBackend<B> {
+        type PagedDecode<'a>
+            = B::PagedDecode<'a>
+        where
+            Self: 'a;
+        type PrefixState = B::PrefixState;
+
+        fn prime_prefix_state(
+            &mut self,
+            plan: &[u32],
+            reuse_cache: bool,
+            block_size: usize,
+            extra_keys: &[u64],
+            cache_salt: u64,
+        ) -> Result<Self::PrefixState> {
+            self.inner
+                .prime_prefix_state(plan, reuse_cache, block_size, extra_keys, cache_salt)
+        }
+        fn paged_prefill(
+            &mut self,
+            suffix_tokens: &[u32],
+            prefix: &Self::PrefixState,
+            stream: Stream,
+        ) -> Result<MxArray> {
+            self.inner.paged_prefill(suffix_tokens, prefix, stream)
+        }
+        fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+            self.inner.begin_paged_decode()
+        }
+        fn finalize_paged_turn(&mut self, reuse_cache: bool, cache_salt: u64) {
+            self.inner.finalize_paged_turn(reuse_cache, cache_salt)
+        }
+        fn abort_paged_turn(&mut self) {
+            self.inner.abort_paged_turn()
+        }
+        fn save_paged_history(
+            &mut self,
+            save_tokens: &[u32],
+            generated: &[u32],
+            keep_all: bool,
+            reuse_cache: bool,
+        ) -> Result<()> {
+            self.inner
+                .save_paged_history(save_tokens, generated, keep_all, reuse_cache)
+        }
+    }
+
+    impl<B: HybridSchedulerBackend> HybridSchedulerBackend for DeviceVerifyTestBackend<B> {
+        type FamilyCommand = std::convert::Infallible;
+        type RestoreTicket = B::RestoreTicket;
+        type OwnerState = B::OwnerState;
+        type StepExecutor<'a>
+            = HybridStepExecutor<'a, Self>
+        where
+            Self: 'a;
+
+        const SCHEDULER_NAME: &'static str = "DeviceVerifyTest";
+
+        fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+            self.inner.paged_adapter()
+        }
+        fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+            self.inner.paged_adapter_mut()
+        }
+        fn max_position_embeddings(&self) -> i32 {
+            self.inner.max_position_embeddings()
+        }
+        fn activate_paged_seq(&mut self, seq_id: SeqId) -> Result<()> {
+            self.inner.activate_paged_seq(seq_id)
+        }
+        fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
+            self.inner.run_paged_decode_step_batched(rows)
+        }
+        fn supports_scheduled_speculation(&self) -> bool {
+            self.inner.supports_scheduled_speculation()
+        }
+        fn begin_scheduled_speculation(&mut self, seq_id: SeqId, position: u32) -> Result<bool> {
+            self.inner.begin_scheduled_speculation(seq_id, position)
+        }
+        fn reserve_scheduled_speculation(&mut self, seq_id: SeqId, queries: usize) -> Result<bool> {
+            self.inner.reserve_scheduled_speculation(seq_id, queries)
+        }
+        fn propose_scheduled(
+            &mut self,
+            seq_id: SeqId,
+            anchor: u32,
+            max_drafts: usize,
+            params: &engine::params::ChatParams,
+            rng: &mut dyn rand::Rng,
+            confidence: bool,
+        ) -> Result<DsparkProposal> {
+            let mut prop = self
+                .inner
+                .propose_scheduled(seq_id, anchor, max_drafts, params, rng, confidence)?;
+            if !prop.draft_ids.is_empty() {
+                let mut host_ids = std::mem::take(&mut prop.draft_ids);
+                if self.inject_negative_for_seq == Some(seq_id) && !self.injected_negative_once {
+                    self.injected_negative_once = true;
+                    host_ids[0] = -1;
+                }
+                let dev = MxArray::from_int32(&host_ids, &[host_ids.len() as i64])?
+                    .add(&MxArray::scalar_int(0)?)?;
+                assert!(!dev.is_available());
+                self.pending_host_ids
+                    .insert(dev.as_raw_ptr() as usize, host_ids);
+                prop.device_draft_ids = Some(dev);
+            }
+            Ok(prop)
+        }
+        fn restore_scheduled_draft_handles(&mut self, seq_id: SeqId) {
+            self.restored_seqs.push(seq_id);
+            self.inner.restore_scheduled_draft_handles(seq_id);
+        }
+        fn supports_device_scheduled_verify(&self) -> bool {
+            true
+        }
+        fn supports_greedy_scheduled_verify(&self) -> bool {
+            self.greedy_argmax_enabled
+        }
+        fn validate_scheduled_verify_row(&mut self, row: &ScheduledVerifyRow) -> Result<()> {
+            self.inner.validate_scheduled_verify_row(row)
+        }
+        fn run_scheduled_verify(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
+            self.inner.run_scheduled_verify(rows)
+        }
+        fn run_scheduled_verify_device(
+            &mut self,
+            rows: &[ScheduledVerifyRow],
+            device_draft_ids: &[Option<&MxArray>],
+            greedy_argmax: bool,
+        ) -> Result<MxArray> {
+            self.device_verify_calls += 1;
+            self.verify_wave_counter += 1;
+            if self.fail_verify_on_wave == Some(self.verify_wave_counter) {
+                return Err(Error::from_reason("injected device verify forward error"));
+            }
+            if self.fail_verify_on_multi_lane_once && rows.len() >= 2 {
+                self.fail_verify_on_multi_lane_once = false;
+                return Err(Error::from_reason("injected device verify forward error"));
+            }
+            if greedy_argmax {
+                self.greedy_argmax_calls += 1;
+            }
+            self.open_unpatched.clear();
+            let mut materialized_rows = Vec::with_capacity(rows.len());
+            for (row, dev) in rows.iter().zip(device_draft_ids) {
+                if let Some(dev_ids) = dev {
+                    // Verify executor passed `[anchor, 0, ..., 0]` placeholders without syncing!
+                    assert!(
+                        row.tokens[1..].iter().all(|&t| t == 0),
+                        "device verify row must pass placeholder zeros for unmaterialized drafts"
+                    );
+                    assert!(
+                        !dev_ids.is_available(),
+                        "device_draft_ids must reach run_scheduled_verify_device without a pre-verify sync"
+                    );
+                    self.open_unpatched.insert(row.seq_id);
+                    // Read the test's recorded host IDs without evaluating `dev_ids`, so
+                    // `dev_ids` stays unevaluated until the single post-verify eval!
+                    let raw = self
+                        .pending_host_ids
+                        .remove(&(dev_ids.as_raw_ptr() as usize))
+                        .expect("pending host IDs for unevaluated device_draft_ids");
+                    assert!(
+                        !dev_ids.is_available(),
+                        "dev_ids must remain lazy through run_scheduled_verify_device"
+                    );
+                    let mut real = Vec::with_capacity(row.tokens.len());
+                    real.push(row.tokens[0]);
+                    real.extend(raw.iter().map(|&id| id.max(0) as u32));
+                    materialized_rows.push(ScheduledVerifyRow {
+                        seq_id: row.seq_id,
+                        first_position: row.first_position,
+                        tokens: real,
+                        speculative: row.speculative,
+                    });
+                } else {
+                    materialized_rows.push(ScheduledVerifyRow {
+                        seq_id: row.seq_id,
+                        first_position: row.first_position,
+                        tokens: row.tokens.clone(),
+                        speculative: row.speculative,
+                    });
+                }
+            }
+            let logits = self.inner.run_scheduled_verify(&materialized_rows)?;
+            if greedy_argmax {
+                logits.argmax(-1, None)?.astype(crate::array::DType::Int32)
+            } else {
+                Ok(logits)
+            }
+        }
+        fn patch_scheduled_verify_tokens(&mut self, seq_id: SeqId, tokens: &[u32]) -> Result<()> {
+            assert!(
+                self.open_unpatched.remove(&seq_id),
+                "patch_scheduled_verify_tokens must only be called once per open device row"
+            );
+            self.patched_seqs.push((seq_id, tokens.to_vec()));
+            Ok(())
+        }
+        fn commit_scheduled_verify(
+            &mut self,
+            rows: &[ScheduledVerifyCommit],
+        ) -> Result<Vec<Result<()>>> {
+            // Every healthy device row (`keep > 0`) MUST already have been patched BEFORE commit!
+            for row in rows {
+                if row.keep > 0 {
+                    assert!(
+                        !self.open_unpatched.contains(&row.seq_id),
+                        "seq {} reached commit_scheduled_verify with keep={} before patching!",
+                        row.seq_id,
+                        row.keep
+                    );
+                }
+            }
+            self.open_unpatched.clear();
+            self.inner.commit_scheduled_verify(rows)
+        }
+        fn release_scheduled_speculation(&mut self, seq_id: SeqId) {
+            self.inner.release_scheduled_speculation(seq_id)
+        }
+        fn replace_cached_token_history(&mut self, history: Vec<u32>) {
+            self.inner.replace_cached_token_history(history)
+        }
+        fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+            B::owner_tokens(state)
+        }
+        fn install_owner_state(&mut self, seq_id: SeqId, state: &Self::OwnerState) {
+            self.inner.install_owner_state(seq_id, state)
+        }
+        fn capture_owner_state(&mut self, seq_id: SeqId) -> Self::OwnerState {
+            self.inner.capture_owner_state(seq_id)
+        }
+        fn build_scheduled_prefix(
+            &self,
+            base: &Self::PrefixState,
+            effective_cached_prefix_len: usize,
+            suffix_len: usize,
+            full_tokens: Vec<u32>,
+            first_chunk: bool,
+        ) -> Self::PrefixState {
+            self.inner.build_scheduled_prefix(
+                base,
+                effective_cached_prefix_len,
+                suffix_len,
+                full_tokens,
+                first_chunk,
+            )
+        }
+        fn run_scheduled_prefill_slice(
+            &mut self,
+            seq_id: SeqId,
+            source: &[u32],
+            base: &Self::PrefixState,
+            start: usize,
+            end: usize,
+            generation_stream: Stream,
+            first_chunk: bool,
+        ) -> Result<Option<MxArray>> {
+            self.inner.run_scheduled_prefill_slice(
+                seq_id,
+                source,
+                base,
+                start,
+                end,
+                generation_stream,
+                first_chunk,
+            )
+        }
+        fn finish_scheduled_decode_batch(&mut self, rows: &[(SeqId, u32)]) -> Result<()> {
+            self.inner.finish_scheduled_decode_batch(rows)
+        }
+        fn prepare_scheduled_prefix(
+            &mut self,
+            seq_id: SeqId,
+            tokens: &[u32],
+            owner_history: &[u32],
+            reuse_cache: bool,
+            cache_salt: u64,
+            block_size: u32,
+        ) -> Result<ScheduledPrefixAdmission<Self::PrefixState, Self::RestoreTicket>> {
+            self.inner.prepare_scheduled_prefix(
+                seq_id,
+                tokens,
+                owner_history,
+                reuse_cache,
+                cache_salt,
+                block_size,
+            )
+        }
+        fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+            HybridStepExecutor::new(self)
+        }
+    }
+
+    #[test]
+    fn device_verify_and_greedy_argmax_single_sync_patching_and_rollbacks() {
+        let (baseline, _) = run(true, false);
+
+        // 1. Happy path: 2 greedy speculative lanes with device-verify + greedy-argmax:
+        //    0 draft syncs, 1 verify sync per wave, every device row patched before commit,
+        //    and final generated tokens match baseline bit-for-bit!
+        {
+            let mut wrapped = DeviceVerifyTestBackend::new(
+                seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+                true,
+            );
+            let mut scheduler = Scheduler::<_, (), ()>::new(2, 12).unwrap();
+            let first = request(
+                &mut wrapped,
+                41,
+                vec![0, 1, 2, 3, 4, 5, 6],
+                true,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let second = request(
+                &mut wrapped,
+                42,
+                vec![4, 5, 6, 7, 8, 9, 10, 11, 12],
+                true,
+                Arc::new(AtomicBool::new(false)),
+            );
+            scheduler.enqueue_turn(first).unwrap();
+            scheduler.enqueue_turn(second).unwrap();
+
+            let mut completed = Vec::new();
+            let mut decode_waves = 0usize;
+            for _ in 0..100 {
+                let draft_before = TEST_DRAFT_EVAL_COUNT.with(|c| c.get());
+                let verify_before = TEST_VERIFY_EVAL_COUNT.with(|c| c.get());
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                let draft_delta = TEST_DRAFT_EVAL_COUNT.with(|c| c.get()) - draft_before;
+                let verify_delta = TEST_VERIFY_EVAL_COUNT.with(|c| c.get()) - verify_before;
+                if let SchedulerAction::Stepped {
+                    plan,
+                    completed: turns,
+                    ..
+                } = action
+                {
+                    let decode_rows = plan
+                        .rows
+                        .iter()
+                        .filter(|row| row.kind == StepKind::Decode)
+                        .count();
+                    if decode_rows > 0 && verify_delta > 0 {
+                        assert_eq!(
+                            draft_delta, 0,
+                            "device-verify wave must eliminate SYNC #1 (0 draft evals)"
+                        );
+                        assert_eq!(
+                            verify_delta, 1,
+                            "device-verify wave must execute exactly 1 blocking verify sync"
+                        );
+                        decode_waves += 1;
+                    }
+                    for turn in turns {
+                        assert!(turn.payload.failure.is_none(), "{:?}", turn.payload.failure);
+                        wrapped.release_scheduled_speculation(turn.seq_id);
+                        completed.push((turn.seq_id, turn.payload.generated_tokens));
+                    }
+                }
+                if completed.len() == 2 {
+                    break;
+                }
+            }
+            completed.sort_by_key(|(seq, _)| *seq);
+            assert_eq!(completed, baseline);
+            assert!(decode_waves > 0);
+            assert!(wrapped.device_verify_calls > 0);
+            assert_eq!(wrapped.greedy_argmax_calls, wrapped.device_verify_calls);
+            assert!(!wrapped.patched_seqs.is_empty());
+        }
+
+        // 2. Invalid negative draft ID (`id < 0`): lane 41 fails & rolls back (`keep = 0`,
+        //    never patched) while healthy peer lane 42 patches, commits, and matches baseline!
+        {
+            let mut wrapped = DeviceVerifyTestBackend::new(
+                seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+                true,
+            );
+            wrapped.inject_negative_for_seq = Some(41);
+            let mut scheduler = Scheduler::<_, (), ()>::new(2, 12).unwrap();
+            scheduler
+                .enqueue_turn(request(
+                    &mut wrapped,
+                    41,
+                    vec![0, 1, 2, 3, 4, 5, 6],
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                ))
+                .unwrap();
+            scheduler
+                .enqueue_turn(request(
+                    &mut wrapped,
+                    42,
+                    vec![4, 5, 6, 7, 8, 9, 10, 11, 12],
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                ))
+                .unwrap();
+
+            let mut lane_41_err = None;
+            let mut lane_42_tokens = None;
+            for _ in 0..100 {
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                if let SchedulerAction::Stepped { completed, .. } = action {
+                    for turn in completed {
+                        wrapped.release_scheduled_speculation(turn.seq_id);
+                        if turn.seq_id == 41 {
+                            lane_41_err = turn.payload.failure;
+                        } else if turn.seq_id == 42 {
+                            assert!(turn.payload.failure.is_none(), "{:?}", turn.payload.failure);
+                            lane_42_tokens = Some(turn.payload.generated_tokens);
+                        }
+                    }
+                }
+                if lane_41_err.is_some() && lane_42_tokens.is_some() {
+                    break;
+                }
+            }
+            let err = lane_41_err.expect("negative device draft ID must fail lane 41");
+            assert!(
+                err.reason
+                    .contains("device draft has no positive probability mass"),
+                "unexpected error: {}",
+                err.reason
+            );
+            assert!(
+                !wrapped.patched_seqs.iter().any(|(seq, _)| *seq == 41),
+                "invalid lane 41 must never be patched before rollback"
+            );
+            assert_eq!(
+                lane_42_tokens.expect("healthy peer lane 42 must finish"),
+                baseline[1].1
+            );
+        }
+
+        // 3. Error path during `run_scheduled_verify_device`: drains cleanly and fails turns
+        //    without leaving open unpatched state.
+        {
+            let mut wrapped = DeviceVerifyTestBackend::new(
+                seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+                true,
+            );
+            wrapped.fail_verify_on_wave = Some(1);
+            let mut scheduler = Scheduler::<_, (), ()>::new(2, 12).unwrap();
+            scheduler
+                .enqueue_turn(request(
+                    &mut wrapped,
+                    41,
+                    vec![0, 1, 2, 3, 4, 5, 6],
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                ))
+                .unwrap();
+            let mut failed_err = None;
+            for _ in 0..50 {
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                if let SchedulerAction::Stepped { completed, .. } = action {
+                    for turn in completed {
+                        wrapped.release_scheduled_speculation(turn.seq_id);
+                        failed_err = turn.payload.failure;
+                    }
+                }
+                if failed_err.is_some() {
+                    break;
+                }
+            }
+            let err = failed_err.expect("injected verify error must fail turn");
+            assert!(err.reason.contains("injected device verify forward error"));
+            assert!(wrapped.open_unpatched.is_empty());
+        }
+    }
+
+    /// Regression: when `use_device_verify == true` on a 2-lane wave skips SYNC #1
+    /// and a broken lane's device draft causes either `eval_scheduled_verify_arrays`
+    /// or `run_scheduled_verify_device` to fail, the scheduler must drain GPU work,
+    /// retract any open verify wave without discarding draft owners, restore
+    /// pre-propose draft handles, retry solo per lane, and commit the healthy peer
+    /// A failed multi-lane `use_device_verify` verify wave (forward or eval) must
+    /// fail every lane of the wave cleanly, drain GPU work, and leave no open
+    /// unpatched rows (preserving MLX's one-shot verify fault contract), while a
+    /// subsequent session on the same backend completes bit-exact.
+    #[test]
+    fn device_verify_multi_lane_verify_error_fails_whole_wave_cleanly() {
+        let (baseline, _) = run(true, false);
+
+        for fail_during_eval in [true, false] {
+            let _guards = DeviceEvalTestGuards;
+            let mut wrapped = DeviceVerifyTestBackend::new(
+                seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+                true,
+            );
+            let eval_fail_guard = Arc::new(std::sync::Mutex::new(None));
+            let injected_two_lane = Arc::new(AtomicBool::new(false));
+            if fail_during_eval {
+                let eval_fail_guard = Arc::clone(&eval_fail_guard);
+                let injected_two_lane = Arc::clone(&injected_two_lane);
+                TEST_POST_BATCH_PROPOSAL_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |wave_seqs, _proposals| {
+                        if injected_two_lane.load(Ordering::Relaxed)
+                            || wave_seqs.len() != 2
+                            || !wave_seqs.contains(&41)
+                            || !wave_seqs.contains(&42)
+                        {
+                            return;
+                        }
+                        injected_two_lane.store(true, Ordering::Relaxed);
+                        *eval_fail_guard.lock().unwrap() = Some(crate::array::fail_native_call_at(
+                            "scheduled_verify_greedy",
+                            "injected 2-lane device verify eval failure",
+                        ));
+                    }));
+                });
+            } else {
+                wrapped.fail_verify_on_multi_lane_once = true;
+            }
+            let mut scheduler = Scheduler::<_, (), ()>::new(2, 12).unwrap();
+            scheduler
+                .enqueue_turn(request(
+                    &mut wrapped,
+                    41,
+                    vec![0, 1, 2, 3, 4, 5, 6],
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                ))
+                .unwrap();
+            scheduler
+                .enqueue_turn(request(
+                    &mut wrapped,
+                    42,
+                    vec![4, 5, 6, 7, 8, 9, 10, 11, 12],
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                ))
+                .unwrap();
+
+            let mut lane_41_err = None;
+            let mut lane_42_err = None;
+
+            for _ in 0..100 {
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                if let SchedulerAction::Stepped { completed, .. } = action {
+                    for turn in completed {
+                        wrapped.release_scheduled_speculation(turn.seq_id);
+                        if turn.seq_id == 41 {
+                            lane_41_err = turn.payload.failure;
+                        } else if turn.seq_id == 42 {
+                            lane_42_err = turn.payload.failure;
+                        }
+                    }
+                }
+                if lane_41_err.is_some() && lane_42_err.is_some() {
+                    break;
+                }
+            }
+            eval_fail_guard.lock().unwrap().take();
+            if fail_during_eval {
+                assert!(
+                    injected_two_lane.load(Ordering::Relaxed),
+                    "2-lane wave must trigger verify eval failure injection"
+                );
+            } else {
+                assert!(
+                    !wrapped.fail_verify_on_multi_lane_once,
+                    "2-lane wave must trigger run_scheduled_verify_device failure injection"
+                );
+            }
+
+            assert!(
+                lane_41_err.is_some() && lane_42_err.is_some(),
+                "fail_during_eval={fail_during_eval}: verify wave fault must fail both lanes cleanly (41={lane_41_err:?}, 42={lane_42_err:?})"
+            );
+            assert!(
+                wrapped.device_verify_calls >= 1,
+                "fail_during_eval={fail_during_eval}: initial 2-lane wave must take use_device_verify"
+            );
+            assert!(
+                wrapped.open_unpatched.is_empty(),
+                "fail_during_eval={fail_during_eval}: retracted verify batch must leave no open unpatched rows"
+            );
+
+            // A subsequent turn on the same backend must still run bit-exact!
+            scheduler
+                .enqueue_turn(request(
+                    &mut wrapped,
+                    43,
+                    vec![0, 1, 2, 3, 4, 5, 6],
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                ))
+                .unwrap();
+            let mut lane_43_tokens = None;
+            for _ in 0..100 {
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                if let SchedulerAction::Stepped { completed, .. } = action {
+                    for turn in completed {
+                        wrapped.release_scheduled_speculation(turn.seq_id);
+                        if turn.seq_id == 43 {
+                            assert!(turn.payload.failure.is_none());
+                            lane_43_tokens = Some(turn.payload.generated_tokens);
+                        }
+                    }
+                }
+                if lane_43_tokens.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                lane_43_tokens.expect("subsequent turn must complete"),
+                baseline[0].1,
+                "fail_during_eval={fail_during_eval}: subsequent turn must match baseline bit-for-bit"
             );
         }
     }

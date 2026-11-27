@@ -1,19 +1,25 @@
 //! The wave's op table, its row checks, owner rows of a wave with Q8
 //! attention projections, router_mv, and dual_down_add parity.
 
+use std::sync::Arc;
+
 use super::attention::{Geometry, Mla};
+use super::bank::KqBank;
 use super::batch::{Group, MIN_Q8_ROWS, OPS, Op, Span, Wave, decode_group, group};
 use super::cache::{WINDOW_SLACK, WindowRing};
 use super::config::Attn;
-use super::moe::{FFN_CHUNK_ROWS, RowKind, qlinear};
+use super::model::{Logits, Model, OwnerRows, Session, Want};
+use super::moe::{ExpertSource, FFN_CHUNK_ROWS, RowKind};
 use super::ops::{router_logits, try_q8_dual_down_add};
 use super::test_support::{
-    Rng, arr, assert_row_invariant, error_stats, make_qmm, make_sym_q8, max_abs_err, read_bits,
-    read_f32,
+    DenseKind, Rng, TINY_CLASSES, TINY_CTX, TINY_V, Temp, TinyWeightsOpts, arr,
+    assert_row_invariant, error_stats, kquant_layer, make_qmm, make_sym_q8, max_abs_err, read_bits,
+    read_f32, tiny_engram_table, tiny_q8_cfg, tiny_weights_opts,
 };
-use super::weights::{AttnWeights, Dense};
+use super::weights::{AttnWeights, Dense, Ffn};
 use crate::array::{DType, MxArray};
 use crate::models::deepseek_v41::store::Weight;
+use crate::moe_stream::io::{IoPool, ShardSet};
 use crate::nn::Activations;
 
 #[test]
@@ -249,8 +255,15 @@ fn swiglu_sgu(sgu: &MxArray, m: usize, k: usize, lim: f32) -> MxArray {
     }
 }
 
-fn run_dual(rl: &MxArray, sgu: &MxArray, w_up: &Dense, w_sd: &Dense, lim: f32) -> MxArray {
-    try_q8_dual_down_add(rl, sgu, w_up, w_sd, lim)
+fn run_dual(
+    rl: &MxArray,
+    sgu: &MxArray,
+    w_up: &Dense,
+    w_sd: &Dense,
+    lim: f32,
+    force_decode: bool,
+) -> MxArray {
+    try_q8_dual_down_add(rl, sgu, w_up, w_sd, lim, force_decode)
         .unwrap()
         .expect("SymQ8 dual_down_add Metal")
 }
@@ -260,37 +273,74 @@ fn q8_dual_down_add_decode_and_prefill_parity() {
     crate::models::hy_v4_flash::exact_f32();
     let mut r = Rng::new(2029);
 
-    // 1. Decode M=1,2,4: clamp boundaries + bit-exact row invariance.
+    // 1. Decode M=1,2,4,5 (scalar) and M=6,12,18,24 (2-MMA hi+lo NAX):
+    //    clamp boundaries + bit-exact row invariance within each regime.
     for (k, n) in [(512usize, 1024usize), (192, 71)] {
-        let (w_up, w_sd, rl_all, sgu_all) = dual_setup(&mut r, 4, k, n, 1.5);
+        let (w_up, w_sd, rl_all, sgu_all) = dual_setup(&mut r, 24, k, n, 1.5);
         for lim in [0.0f32, 10.0f32] {
+            let check_parity = |m: usize| {
+                let (rl, sgu) = (
+                    arr(&rl_all[..m * k], &[m, k]),
+                    arr(&sgu_all[..m * 2 * k], &[m, 2 * k]),
+                );
+                let fused = run_dual(&rl, &sgu, &w_up, &w_sd, lim, true);
+                let act = swiglu_sgu(&sgu, m, k, lim);
+                let want =
+                    crate::models::hy_v4_flash::moe::qlinear_for(&rl, &w_up, RowKind::Decode)
+                        .unwrap()
+                        .add(
+                            &crate::models::hy_v4_flash::moe::qlinear_for(
+                                &act,
+                                &w_sd,
+                                RowKind::Decode,
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                let err = max_abs_err(&read_f32(&fused), &read_f32(&want));
+                assert!(
+                    err <= 1e-4,
+                    "dual_down_add ({k},{n}) M={m} lim={lim}: {err:e}"
+                );
+                fused
+            };
+            // Scalar regime M = 1..=5: 100% bitwise invariant vs M = 1.
             assert_row_invariant(
                 |row| {
                     let rl = arr(&rl_all[row * k..(row + 1) * k], &[1, k]);
                     let sgu = arr(&sgu_all[row * 2 * k..(row + 1) * 2 * k], &[1, 2 * k]);
-                    run_dual(&rl, &sgu, &w_up, &w_sd, lim)
+                    run_dual(&rl, &sgu, &w_up, &w_sd, lim, true)
                 },
-                |m| {
-                    let (rl, sgu) = (
-                        arr(&rl_all[..m * k], &[m, k]),
-                        arr(&sgu_all[..m * 2 * k], &[m, 2 * k]),
-                    );
-                    let fused = run_dual(&rl, &sgu, &w_up, &w_sd, lim);
-                    let act = swiglu_sgu(&sgu, m, k, lim);
-                    let want = qlinear(&rl, &w_up)
-                        .unwrap()
-                        .add(&qlinear(&act, &w_sd).unwrap())
-                        .unwrap();
-                    let err = max_abs_err(&read_f32(&fused), &read_f32(&want));
-                    assert!(
-                        err <= 1e-5,
-                        "dual_down_add ({k},{n}) M={m} lim={lim}: {err:e}"
-                    );
-                    fused
-                },
-                &[1, 2, 4],
-                &format!("dual_down_add ({k},{n}) lim={lim}"),
+                check_parity,
+                &[1, 2, 4, 5],
+                &format!("dual_down_add scalar ({k},{n}) lim={lim}"),
             );
+            // 2-MMA hi+lo NAX regime M = 6..=24: 100% bitwise invariant across 6, 12, 18, 24
+            // and tightly matching M = 1 scalar.
+            let y24 = check_parity(24);
+            let bits24 = read_bits(&y24);
+            let f32_24 = read_f32(&y24);
+            let y1_0 = run_dual(
+                &arr(&rl_all[..k], &[1, k]),
+                &arr(&sgu_all[..2 * k], &[1, 2 * k]),
+                &w_up,
+                &w_sd,
+                lim,
+                true,
+            );
+            let err_s = max_abs_err(&f32_24[..n], &read_f32(&y1_0));
+            assert!(
+                err_s <= 1e-4,
+                "dual_down_add ({k},{n}) lim={lim} M=24 vs M=1: {err_s:e}"
+            );
+            for &m in &[6usize, 12, 18, 24] {
+                let ym = check_parity(m);
+                assert_eq!(
+                    read_bits(&ym),
+                    &bits24[..m * n],
+                    "dual_down_add hilo ({k},{n}) lim={lim} M={m} vs M=24"
+                );
+            }
         }
     }
 
@@ -332,8 +382,8 @@ fn q8_dual_down_add_decode_and_prefill_parity() {
 
         for lim in [0.0f32, 10.0f32] {
             let (fs, fc) = (
-                run_dual(&rl_s, &sgu_s, &w_up, &w_sd, lim),
-                run_dual(&rl_c, &sgu_c, &w_up, &w_sd, lim),
+                run_dual(&rl_s, &sgu_s, &w_up, &w_sd, lim, false),
+                run_dual(&rl_c, &sgu_c, &w_up, &w_sd, lim, false),
             );
             assert_eq!(
                 read_bits(&fs),
@@ -353,4 +403,249 @@ fn q8_dual_down_add_decode_and_prefill_parity() {
             );
         }
     }
+}
+
+/// Full Hy4 `Model` (`Block` = Engram + HC + sliding & indexed MLA + fused
+/// SymQ8 `q8_dense_decode` + MoE `gguf_routed_decode` + `q8_dual_down_add` +
+/// BF16 LM head) `RowKind::Decode` MUST be 100% bitwise row-invariant across
+/// `M = 1, 6, 12, 18, 24` (matching solo `M = 1` / `M = 6` vs 4-lane DFly2-B6
+/// `M = 24` verify waves!).
+#[test]
+fn full_block_decode_bitwise_row_invariant_m1_to_m24() {
+    crate::models::hy_v4_flash::exact_f32();
+    let cfg = tiny_q8_cfg();
+    let mut r = Rng::new(2031);
+    let mut file = r.bytes(1024);
+    let experts = TINY_CLASSES
+        .iter()
+        .enumerate()
+        .map(|(il, c)| c.map(|c| kquant_layer(&mut r, &cfg.moe, il, c, 32, &mut file)))
+        .collect::<Vec<_>>();
+    let dir = Temp::new("block-row-inv");
+    let exp_path = dir.write("experts.bin", &file);
+    let shards = Arc::new(ShardSet::open(&[exp_path]).unwrap());
+    let pool = IoPool::new(shards, 2).unwrap();
+    // Direct bank exercises `try_q8_dual_down_add` directly (non-split path).
+    let bank = Arc::new(KqBank::new_direct(pool, &cfg.moe, &experts).unwrap());
+
+    // Set `shared_ff == cfg.moe.latent` (256) and fuse both `AttnWeights` and
+    // `MoeWeights` so the exact production SymQ8 decode kernels (`mla_prep_q_kv`,
+    // `q8_dense_decode`, `q8_dual_down_add`, `engram`, `hc_mix`, `bf16_lm_head`)
+    // run on every layer!
+    let mut trunk = tiny_weights_opts(
+        &cfg,
+        TinyWeightsOpts {
+            seed: 47,
+            dense: DenseKind::SymQ8,
+            shared_ff: cfg.moe.latent,
+            router_bias: true,
+        },
+    );
+    for layer in &mut trunk.layers {
+        layer.attn.fuse().unwrap();
+        if let Ffn::Moe(m) = &mut layer.ffn {
+            m.fuse().unwrap();
+        }
+    }
+    let b = Arc::clone(&bank);
+    let model = Model::new(
+        cfg.clone(),
+        Box::new(trunk),
+        move |_| Ok(ExpertSource::Bank(Arc::clone(&b))),
+        Box::new(tiny_engram_table(&cfg.engram, 53)),
+    )
+    .unwrap();
+
+    // Part 1: 24 independent sessions (1 decode row each) compared across
+    // M = 1 (solo), 6, 12, 18, 24.
+    let prompts_24: Vec<Vec<u32>> = (0..24).map(|i| r.ids(5 + (i % 13), TINY_V)).collect();
+    let decode_tok_24: Vec<u32> = r.ids(24, TINY_V);
+
+    let make_prefilled = |prompts: &[Vec<u32>]| -> Vec<Session> {
+        prompts
+            .iter()
+            .map(|p| {
+                let mut s = model.new_session(TINY_CTX).unwrap();
+                model
+                    .forward(&mut s, p, RowKind::Prefill, Want::LAST, None, None)
+                    .unwrap();
+                s
+            })
+            .collect()
+    };
+
+    let want_all = Want {
+        logits: Logits::All,
+        hidden: true,
+        topk: false,
+    };
+
+    // Solo M = 1 ground truth for all 24 sessions.
+    let mut solo_1_sessions = make_prefilled(&prompts_24);
+    let mut solo_1_logits: Vec<(Vec<f32>, Vec<u32>)> = Vec::with_capacity(24);
+    let mut solo_1_hidden: Vec<(Vec<f32>, Vec<u32>)> = Vec::with_capacity(24);
+    for i in 0..24 {
+        let mut owners = [OwnerRows {
+            sess: &mut solo_1_sessions[i],
+            ids: &decode_tok_24[i..i + 1],
+            want: want_all,
+        }];
+        let outs = model
+            .step(&mut owners, RowKind::Decode, None, None)
+            .unwrap();
+        let l = outs[0].logits.as_ref().unwrap();
+        let h = outs[0].hidden.as_ref().unwrap();
+        solo_1_logits.push((read_f32(l), read_bits(l)));
+        solo_1_hidden.push((read_f32(h), read_bits(h)));
+    }
+
+    // M = 1..=5 stay on scalar decode: 100% bitwise identical to M = 1 solo.
+    for &m in &[2usize, 4, 5] {
+        let mut batch_sessions = make_prefilled(&prompts_24[..m]);
+        let mut owners: Vec<OwnerRows<'_>> = batch_sessions
+            .iter_mut()
+            .enumerate()
+            .map(|(i, sess)| OwnerRows {
+                sess,
+                ids: &decode_tok_24[i..i + 1],
+                want: want_all,
+            })
+            .collect();
+        let outs = model
+            .step(&mut owners, RowKind::Decode, None, None)
+            .unwrap();
+        for i in 0..m {
+            assert_eq!(
+                read_bits(outs[i].hidden.as_ref().unwrap()),
+                solo_1_hidden[i].1,
+                "full Block Decode scalar hidden mismatch at M={m} owner={i} vs M=1 solo"
+            );
+            assert_eq!(
+                read_bits(outs[i].logits.as_ref().unwrap()),
+                solo_1_logits[i].1,
+                "full Block Decode scalar logits mismatch at M={m} owner={i} vs M=1 solo"
+            );
+        }
+    }
+
+    // M = 6..=24 stay on 2-MMA hi+lo NAX: 100% bitwise identical across M = 6, 12, 18, 24
+    // and tightly matching M = 1 scalar (<= 1e-3).
+    let mut batch_24_sessions = make_prefilled(&prompts_24);
+    let mut owners_24: Vec<OwnerRows<'_>> = batch_24_sessions
+        .iter_mut()
+        .enumerate()
+        .map(|(i, sess)| OwnerRows {
+            sess,
+            ids: &decode_tok_24[i..i + 1],
+            want: want_all,
+        })
+        .collect();
+    let outs_24 = model
+        .step(&mut owners_24, RowKind::Decode, None, None)
+        .unwrap();
+    let ref_24_hidden: Vec<Vec<u32>> = outs_24
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let h = o.hidden.as_ref().unwrap();
+            let err = max_abs_err(&read_f32(h), &solo_1_hidden[i].0);
+            assert!(
+                err <= 1e-3,
+                "full Block Decode M=24 vs M=1 hidden owner={i}: max_abs={err:e}"
+            );
+            read_bits(h)
+        })
+        .collect();
+    let ref_24_logits: Vec<Vec<u32>> = outs_24
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let l = o.logits.as_ref().unwrap();
+            let err = max_abs_err(&read_f32(l), &solo_1_logits[i].0);
+            assert!(
+                err <= 1e-3,
+                "full Block Decode M=24 vs M=1 logits owner={i}: max_abs={err:e}"
+            );
+            read_bits(l)
+        })
+        .collect();
+
+    for &m in &[6usize, 12, 18] {
+        let mut batch_sessions = make_prefilled(&prompts_24[..m]);
+        let mut owners: Vec<OwnerRows<'_>> = batch_sessions
+            .iter_mut()
+            .enumerate()
+            .map(|(i, sess)| OwnerRows {
+                sess,
+                ids: &decode_tok_24[i..i + 1],
+                want: want_all,
+            })
+            .collect();
+        let outs = model
+            .step(&mut owners, RowKind::Decode, None, None)
+            .unwrap();
+        for i in 0..m {
+            assert_eq!(
+                read_bits(outs[i].hidden.as_ref().unwrap()),
+                ref_24_hidden[i],
+                "full Block Decode hilo hidden mismatch at M={m} owner={i} vs M=24"
+            );
+            assert_eq!(
+                read_bits(outs[i].logits.as_ref().unwrap()),
+                ref_24_logits[i],
+                "full Block Decode hilo logits mismatch at M={m} owner={i} vs M=24"
+            );
+        }
+    }
+
+    // Part 2: 4 DFly2-B6 owners (6 verify rows each) compared across
+    // M = 6 (1 owner solo), 12 (2 owners), 18 (3 owners), 24 (4 owners).
+    let prompts_4: Vec<Vec<u32>> = (0..4).map(|i| r.ids(10 + i * 7, TINY_V)).collect();
+    let verify_6: Vec<Vec<u32>> = (0..4).map(|_| r.ids(6, TINY_V)).collect();
+
+    let mut solo_6_sessions = make_prefilled(&prompts_4);
+    let mut solo_6_logits: Vec<Vec<u32>> = Vec::with_capacity(4);
+    let mut solo_6_hidden: Vec<Vec<u32>> = Vec::with_capacity(4);
+    for i in 0..4 {
+        let mut owners = [OwnerRows {
+            sess: &mut solo_6_sessions[i],
+            ids: &verify_6[i],
+            want: want_all,
+        }];
+        let outs = model
+            .step(&mut owners, RowKind::Decode, None, None)
+            .unwrap();
+        solo_6_logits.push(read_bits(outs[0].logits.as_ref().unwrap()));
+        solo_6_hidden.push(read_bits(outs[0].hidden.as_ref().unwrap()));
+    }
+
+    for n_owners in [2usize, 3, 4] {
+        let total_m = n_owners * 6;
+        let mut batch_sessions = make_prefilled(&prompts_4[..n_owners]);
+        let mut owners: Vec<OwnerRows<'_>> = batch_sessions
+            .iter_mut()
+            .enumerate()
+            .map(|(i, sess)| OwnerRows {
+                sess,
+                ids: &verify_6[i],
+                want: want_all,
+            })
+            .collect();
+        let outs = model
+            .step(&mut owners, RowKind::Decode, None, None)
+            .unwrap();
+        for i in 0..n_owners {
+            assert_eq!(
+                read_bits(outs[i].hidden.as_ref().unwrap()),
+                solo_6_hidden[i],
+                "full Block 6-row verify hidden mismatch at M={total_m} owner={i} vs M=6 solo"
+            );
+            assert_eq!(
+                read_bits(outs[i].logits.as_ref().unwrap()),
+                solo_6_logits[i],
+                "full Block 6-row verify logits mismatch at M={total_m} owner={i} vs M=6 solo"
+            );
+        }
+    }
+    let _ = bank.end_turn();
 }

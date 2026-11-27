@@ -13,7 +13,7 @@ pub(in super::super) struct TargetView<'a> {
 }
 
 impl DFlash2TargetView for TargetView<'_> {
-    fn embed(&mut self, _block: &MxArray, ids: &[i32]) -> Result<MxArray> {
+    fn embed(&mut self, block: &MxArray, ids: &[i32]) -> Result<MxArray> {
         let rows = ids
             .iter()
             .map(|&id| {
@@ -22,9 +22,16 @@ impl DFlash2TargetView for TargetView<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let key = self.decoder.key("embed_tokens.weight", "token_embd.weight");
+        let block_shape = block.shape()?;
+        let (batch, seq_len) =
+            if block_shape.len() == 2 && (block_shape[0] * block_shape[1]) as usize == rows.len() {
+                (block_shape[0], block_shape[1])
+            } else {
+                (1, rows.len() as i64)
+            };
         let embedded = self.decoder.weights.lookup_rows(&key, &rows)?.reshape(&[
-            1,
-            rows.len() as i64,
+            batch,
+            seq_len,
             self.decoder.config.hidden_size as i64,
         ])?;
         if embedded.dtype()? == DType::BFloat16 {
@@ -35,8 +42,18 @@ impl DFlash2TargetView for TargetView<'_> {
     }
 
     fn logits(&mut self, hidden: &MxArray) -> Result<MxArray> {
-        self.decoder
-            .linear(hidden, "lm_head.weight", "output.weight")
+        let shape = hidden.shape()?;
+        if shape.len() == 3 && shape[0] == 1 && (1..=4).contains(&shape[1]) {
+            let key = self.decoder.key("lm_head.weight", "output.weight");
+            self.decoder.weights.linear_rows(&key, hidden)
+        } else {
+            self.decoder
+                .linear(hidden, "lm_head.weight", "output.weight")
+        }
+    }
+
+    fn project_proposals_only(&self) -> bool {
+        true
     }
 
     fn traced(&self) -> Option<(&Embedding, Option<&LinearProj>)> {

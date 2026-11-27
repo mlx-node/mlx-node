@@ -1859,6 +1859,7 @@ fn forward_trunk_cuda_inner(
         return Ok(Output {
             logits: None,
             hidden: None,
+            topk: Vec::new(),
         });
     }
 
@@ -1927,7 +1928,11 @@ fn forward_trunk_cuda_inner(
     if want.logits != Logits::None {
         maybe_clear_cuda_cache_after_prefill(kind);
     }
-    Ok(Output { logits, hidden })
+    Ok(Output {
+        logits,
+        hidden,
+        topk: Vec::new(),
+    })
 }
 
 fn maybe_clear_cuda_cache_after_prefill(kind: RowKind) {

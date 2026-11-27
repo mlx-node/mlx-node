@@ -232,6 +232,12 @@ pub struct Core<'a> {
     pub p: &'a Projected,
     pub start: usize,
     pub kind: RowKind,
+    /// Optional sink for this owner's selected top-k key indices on indexed layers.
+    pub topk_out: Option<&'a mut Option<MxArray>>,
+    /// When true and `topk_out` is `Some`, keep only the last query row `[1, kmax]`.
+    pub topk_last_row_only: bool,
+    /// Optional wave-hoisted indexer projections sliced to this owner's rows.
+    pub indexer_pre: Option<&'a super::indexer::PrecomputedIndexer>,
 }
 
 /// The owners of a wave, in row order: their calls and their states.
@@ -245,6 +251,20 @@ pub trait Owners {
     /// Whether attention cores write into the paged KV pool.
     fn is_paged(&self) -> bool {
         false
+    }
+    /// Optional wave-batched attention core for indexed paged layers.
+    /// Returns `Ok(Some(outs))` when handled as a wave, or `Ok(None)` to
+    /// fall back to the per-owner `core` loop.
+    fn core_indexed_wave(
+        &mut self,
+        _wave: &Wave,
+        _blk: &Block,
+        _w: &LayerWeights,
+        _p: &Projected,
+        _pre: &super::indexer::PrecomputedIndexer,
+        _topk_sink: Option<(&mut [Option<MxArray>], bool)>,
+    ) -> Result<Option<Vec<MxArray>>> {
+        Ok(None)
     }
     /// Writes the owner's rows of `call.blk`'s layer to its state and
     /// returns `o_lat [rows, H, kv_lora]`. On error the caller puts the

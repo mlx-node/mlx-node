@@ -2673,6 +2673,13 @@ impl Store {
         })
     }
 
+    /// True only when direct residency is active and every layer `0..layers`
+    /// has finished its direct fill into identity order (`0..num_experts`).
+    /// Partial-slot streaming always returns `false`.
+    pub(in super::super) fn direct_identity_ready(&self, layers: usize) -> bool {
+        self.plan.direct && self.device_slots_ready(layers)
+    }
+
     /// Every one of `layers` holds every expert in a slot: no route of a
     /// prefill window can miss.
     pub(in super::super) fn slots_hold_every_expert(&self, layers: usize) -> bool {

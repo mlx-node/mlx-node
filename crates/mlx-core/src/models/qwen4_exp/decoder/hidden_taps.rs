@@ -128,15 +128,10 @@ impl HiddenTaps {
             }
             self.passes.drain(..dropped);
         }
-        // A lazy tap holds its layer's whole output until evaluated. On CUDA
-        // fast mode, `prefill_group_inner` / `decode_layers` / `verify_chunk`
-        // already include `last_pass_arrays()` in their pass-end flush/eval, so
-        // skipping a duplicate `mlx_async_eval` avoids an extra graph split.
-        if !super::super::cuda_qwen4_fast_enabled()
-            && let Some(pass) = self.passes.last().filter(|pass| pass.first == first)
-        {
-            MxArray::async_eval_arrays(&pass.hidden.iter().collect::<Vec<_>>());
-        }
+        // Every pass-end flush/eval (`prefill_group_inner`, `decode_layers`,
+        // `verify_chunk`, `verify_lanes`, `check_device_pass`, and direct-mode
+        // device routes) includes `last_pass_arrays()`, so no extra submit is
+        // needed here (avoids a duplicate `async_eval` graph split).
         Ok(())
     }
 
@@ -177,7 +172,7 @@ impl HiddenTaps {
 /// `[1, rows, hidden]` bf16: the mean of the `hc` streams of `x`
 /// (`[1, rows, hc * hidden]`, stream `s` at columns `s * hidden..`), its
 /// fp32 sum taken in stream order.
-fn stream_mean(x: &MxArray, hc: usize, hidden: usize) -> Result<MxArray> {
+pub(super) fn stream_mean(x: &MxArray, hc: usize, hidden: usize) -> Result<MxArray> {
     #[cfg(test)]
     STREAM_MEANS.with(|n| n.set(n.get() + 1));
     if super::super::cuda_qwen4_fast_enabled()

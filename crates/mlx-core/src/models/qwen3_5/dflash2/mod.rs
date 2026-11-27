@@ -247,7 +247,28 @@ impl DFlash2TargetView for DenseTargetView<'_> {
 
     fn logits(&mut self, hidden: &MxArray) -> Result<MxArray> {
         match self.lm_head {
-            Some(head) => head.forward_logits(hidden),
+            Some(head) => {
+                // Route batched 2..=4 lanes of 8 rows (`[N, 8, K]` or `[1, 8*N, K]`)
+                // through `forward_lanes` NAX instead of `forward_logits` (`qmm_splitk`)
+                // when the head supports the lane tier and the explicit FP32 override is off.
+                let shape = hidden.shape()?;
+                let fp32_override = std::env::var("MLX_DFLASH2_HEAD_FP32").is_ok_and(|v| v == "1");
+                if !fp32_override
+                    && shape.len() == 3
+                    && hidden.dtype()? == DType::BFloat16
+                    && head.lane_tier_holds(shape[2])?
+                {
+                    if (2..=4).contains(&shape[0]) && shape[1] == 8 {
+                        return head.forward_lanes(hidden);
+                    }
+                    if shape[0] == 1 && shape[1] % 8 == 0 && (2..=4).contains(&(shape[1] / 8)) {
+                        let lanes = shape[1] / 8;
+                        let reshaped = hidden.reshape(&[lanes, 8, shape[2]])?;
+                        return head.forward_lanes(&reshaped)?.reshape(&[1, shape[1], -1]);
+                    }
+                }
+                head.forward_logits(hidden)
+            }
             None => self.embedding.as_linear(hidden),
         }
     }
@@ -922,13 +943,21 @@ impl DFlash2Model {
             )?,
             None => None,
         };
+        // Hoist RoPE offsets ONCE before the draft layer loop (1 upload instead of N_layers).
+        let batch = embedded.shape_at(0)?;
+        let offsets = MxArray::from_int32(&vec![query_base; batch as usize], &[batch])?;
         for (layer, window) in self.layers.iter().zip(windows.iter_mut()) {
             let input = match &pending {
                 Some(output) => output.as_input(),
                 None => DraftResidual::Hidden(embedded),
             };
-            let next =
-                layer.forward(input, window, query_base, mask.as_ref(), self.merged_rows())?;
+            let next = layer.forward_with_offsets(
+                input,
+                window,
+                &offsets,
+                mask.as_ref(),
+                self.merged_rows(),
+            )?;
             pending = Some(next);
         }
         match &pending {
@@ -1311,7 +1340,7 @@ impl DFlash2Model {
         // Observe the current anchor (prefill first token or previous boundary
         // token) before deciding narrow vs full draft head.
         context.observe_token(anchor);
-        context.clear_pre_propose_handles();
+        context.save_pre_propose_handles();
         let ids = parallel_query_ids(anchor, self.config.mask_token_id, max_len);
         let phase_time = std::env::var("MLX_DFLASH2_PHASE_TIME").is_ok();
         let t0 = std::time::Instant::now();
@@ -1674,27 +1703,22 @@ impl DFlash2Model {
             }
         };
 
-        let mut out = Vec::with_capacity(lanes.len());
-        for (i, (lane, rng)) in lanes.iter().zip(rngs.iter_mut()).enumerate() {
-            let bi = i as i64;
-            let lane_res = (|| {
-                let hidden_i = draft_hidden.slice_axis(0, bi, bi + 1)?;
-                let logits_i = draft_logits.slice_axis(0, bi, bi + 1)?;
-                let mut conf = None;
-                let (path, sparse) = self.selector.select_spanned(
-                    &hidden_i,
-                    &logits_i,
-                    lane.anchor,
-                    lane.temperature,
-                    lane.device_path,
-                    spanned_layout,
-                    lane.want_confidence.then_some(&mut conf),
-                    *rng,
-                )?;
-                Ok((path, sparse, conf))
-            })();
-            out.push(lane_res);
-        }
+        let out = match self.selector.select_batched_spanned(
+            &draft_hidden,
+            &draft_logits,
+            lanes,
+            spanned_layout,
+            rngs,
+        ) {
+            Ok(out) => out,
+            Err(_) => {
+                drop((draft_hidden, draft_logits));
+                for lane in lanes.iter_mut() {
+                    lane.context.restore_pre_propose_handles();
+                }
+                return run_per_lane(target, lanes, rngs);
+            }
+        };
         if lanes.len() > 1 && out.iter().all(Result::is_err) {
             drop(out);
             drop((draft_hidden, draft_logits));
@@ -2426,5 +2450,104 @@ mod batched_tests {
         assert!(cache.pre_propose_handles.is_some());
         cache.reset();
         assert!(cache.pre_propose_handles.is_none());
+    }
+
+    #[test]
+    fn batched_dflash2_sampled_selector_matches_sequential_rng_and_probs_exact() {
+        use rand::SeedableRng;
+
+        let (model, target_embed) = build_two_layer_dense_dflash2(true);
+        let h = model.config.hidden_size as i64;
+        let block_len = model.config.block_size;
+        let n_lanes = 3usize;
+        let init_lens = [2usize, 6, 13];
+        let anchors = [3u32, 11, 25];
+        let temps = [0.75f64, 0.9, 0.6];
+
+        let mut seq_caches = Vec::with_capacity(n_lanes);
+        let mut bat_caches = Vec::with_capacity(n_lanes);
+        for (lane_idx, &init_len) in init_lens.iter().enumerate() {
+            let mut sc = DFlash2ContextCache::new(&model.config);
+            let mut bc = DFlash2ContextCache::new(&model.config);
+            let tokens: Vec<u32> = (0..init_len)
+                .map(|t| ((lane_idx * 5 + t + 1) % model.config.vocab_size) as u32)
+                .collect();
+            let t0 = det_bf16(&[1, init_len as i64, h], 7100 + lane_idx as u64 * 10, 0.3);
+            let t1 = det_bf16(&[1, init_len as i64, h], 7101 + lane_idx as u64 * 10, 0.3);
+            let fused = model.fuse_context(&[t0, t1]).unwrap();
+            sc.append(&model, &fused, 0, &tokens).unwrap();
+            bc.append(&model, &fused, 0, &tokens).unwrap();
+            seq_caches.push(sc);
+            bat_caches.push(bc);
+        }
+
+        let mut view = DenseTargetView {
+            embedding: &target_embed,
+            lm_head: None,
+        };
+
+        // Test both host-walk (`device_path = false`, single batched eval instead of N!)
+        // and device-path (`device_path = true`) sampled proposals with identical seeds.
+        for device_path in [false, true] {
+            let mut seq_results = Vec::with_capacity(n_lanes);
+            for i in 0..n_lanes {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(0x9000 + i as u64);
+                let (path, sparse) = model
+                    .propose_with(
+                        &mut view,
+                        &mut seq_caches[i],
+                        anchors[i],
+                        block_len,
+                        temps[i],
+                        device_path,
+                        None,
+                        &mut rng,
+                    )
+                    .unwrap();
+                seq_results.push((path_to_ids(path), sparse));
+            }
+
+            let mut rngs_owned: Vec<_> = (0..n_lanes)
+                .map(|i| rand::rngs::StdRng::seed_from_u64(0x9000 + i as u64))
+                .collect();
+            let mut rng_refs: Vec<&mut dyn Rng> =
+                rngs_owned.iter_mut().map(|r| r as &mut dyn Rng).collect();
+            let mut batch_lanes: Vec<DFlash2BatchProposalLane<'_>> = bat_caches
+                .iter_mut()
+                .enumerate()
+                .map(|(i, ctx)| DFlash2BatchProposalLane {
+                    context: ctx,
+                    anchor: anchors[i],
+                    temperature: temps[i],
+                    device_path,
+                    want_confidence: false,
+                })
+                .collect();
+            let bat_out =
+                model.propose_with_batched(&mut view, &mut batch_lanes, &mut rng_refs, block_len);
+            assert_eq!(bat_out.len(), n_lanes);
+            for (i, res) in bat_out.into_iter().enumerate() {
+                let (path, sparse, _) = res.unwrap();
+                assert_eq!(
+                    path_to_ids(path),
+                    seq_results[i].0,
+                    "sampled batched selector ids mismatch for device_path={device_path} lane={i}"
+                );
+                assert_eq!(sparse.len(), seq_results[i].1.len());
+                for (row_idx, (bs, ss)) in sparse.iter().zip(&seq_results[i].1).enumerate() {
+                    assert_eq!(
+                        bs.candidates().0,
+                        ss.candidates().0,
+                        "lane={i} row={row_idx} sparse candidate ids mismatch"
+                    );
+                    for (&bp, &sp) in bs.candidates().1.iter().zip(ss.candidates().1.iter()) {
+                        assert!(
+                            (bp - sp).abs() < 1e-4,
+                            "lane={i} row={row_idx} sparse prob diff: {bp} vs {sp}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

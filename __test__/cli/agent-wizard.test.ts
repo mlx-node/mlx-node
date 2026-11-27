@@ -299,6 +299,7 @@ describe('runFirstRunWizard', () => {
         '-o',
         '/other/models/hy4-flash-gguf',
       ],
+      ['-m', 'AngelSlim/Hy4-flash-DFly2-B6', '--complete', '-o', '/other/models/hy4-flash-dfly2-b6'],
     ]);
   });
 

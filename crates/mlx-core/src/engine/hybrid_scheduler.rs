@@ -518,11 +518,27 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     fn supports_adaptive_scheduled_speculation(&self) -> bool {
         false
     }
+    /// Whether adaptive scheduled speculation also supports non-greedy (sampled)
+    /// turns (e.g. Inkling-2-Mini's `AdaptiveDraftDepth` EMA), rather than being
+    /// limited to greedy-only `ScheduledVerificationBudget` calibration.
+    fn supports_sampled_adaptive_scheduled_speculation(&self) -> bool {
+        false
+    }
     /// Whether a scheduled-eligible speculative chat turn with these resolved
     /// parameters must use the exclusive whole-turn speculative lane instead of
     /// the multi-lane scheduled verifier (e.g. Inkling-2-Mini DFlash2 greedy
     /// verify-tree / SAM turns, which run in the whole-turn stepper).
     fn speculative_turn_requires_exclusive_lane(
+        &self,
+        _params: &engine::params::ChatParams,
+    ) -> bool {
+        false
+    }
+    /// Whether a turn where [`Self::speculative_turn_requires_exclusive_lane`]
+    /// returns `true` can safely fall back to the multi-lane scheduled verifier
+    /// when concurrent turns are active or pending (e.g. Inkling-2-Mini DFlash2
+    /// `Auto` mode falls back under concurrency while `Always` stays exclusive).
+    fn speculative_turn_exclusive_allows_concurrent_fallback(
         &self,
         _params: &engine::params::ChatParams,
     ) -> bool {
@@ -649,6 +665,38 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     fn run_scheduled_verify(&mut self, _rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
         Err(Error::from_reason("scheduled verification is unavailable"))
     }
+    /// Whether [`Self::run_scheduled_verify_device`] can consume device-resident
+    /// draft token IDs (`[L]` Int32 per speculative lane) without a pre-verify
+    /// GPU→CPU draft sync, booking placeholder KV records that
+    /// [`Self::patch_scheduled_verify_tokens`] overwrites after the single verify sync.
+    fn supports_device_scheduled_verify(&self) -> bool {
+        false
+    }
+    /// Whether [`Self::run_scheduled_verify_device`] supports `greedy_argmax = true`,
+    /// returning `[total_rows]` Int32 argmax token IDs directly instead of full
+    /// `[total_rows, vocab]` logits.
+    fn supports_greedy_scheduled_verify(&self) -> bool {
+        false
+    }
+    /// Execute a packed verify wave, optionally consuming per-lane device-resident
+    /// draft IDs (`device_draft_ids[i]`: `Some(&[L_i] Int32)` for device lanes whose
+    /// `rows[i].tokens` carry `[anchor, 0, ...]` placeholders of length `1 + L_i`, or
+    /// `None` for host-token rows) and optionally returning `[total_rows]` Int32 argmax
+    /// IDs directly when `greedy_argmax` is `true`.
+    fn run_scheduled_verify_device(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        _device_draft_ids: &[Option<&MxArray>],
+        _greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        self.run_scheduled_verify(rows)
+    }
+    /// Patch the trailing placeholder verify token records of `seq_id` with real
+    /// host token IDs (`[anchor, draft_0, ...]`) after the single verify sync and
+    /// before [`Self::commit_scheduled_verify`].
+    fn patch_scheduled_verify_tokens(&mut self, _seq_id: SeqId, _tokens: &[u32]) -> Result<()> {
+        Ok(())
+    }
     fn commit_scheduled_verify(
         &mut self,
         _rows: &[ScheduledVerifyCommit],
@@ -704,6 +752,13 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
         );
         self.paged_prefill(&source[start..end], &prefix, generation_stream)
             .map(Some)
+    }
+    /// Whether [`Self::run_scheduled_prefill_pass`] / [`Self::run_scheduled_prefill_slice`]
+    /// already synchronizes the GPU stream and clears the MLX cache before returning a
+    /// completed prefill slice (e.g. `qwen3_5`'s `paged_forward.rs`). Backends that return
+    /// `true` skip the duplicate `synchronize_and_clear_cache_checked` in the scheduler loop.
+    fn prefill_slice_already_synchronized(&self) -> bool {
+        false
     }
     /// Whether `seq_id`'s contended prefill units run in passes of a few
     /// layers (Splash `PassCommand`), decode steps between them.
@@ -803,7 +858,9 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
         )
     }
     /// One poll of a parked restore; `uploads` is the pass's upload budget,
-    /// shared by every restore the pass polls.
+    /// shared by every restore the pass polls. `prompt_tokens` is the turn's
+    /// active prefill/replay token sequence (`preemption_replay.tokens` when
+    /// `is_preemption_replay` is true, else the original prompt).
     fn poll_scheduled_restore(
         &mut self,
         _seq_id: SeqId,
@@ -822,7 +879,9 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     }
     /// The landing of a restore whose data is in place, run with the
     /// turn's sequence active and its admission context installed;
-    /// `Ok(None)` leaves it parked.
+    /// `Ok(None)` leaves it parked. `prompt_tokens` is the turn's active
+    /// prefill/replay token sequence (`preemption_replay.tokens` when
+    /// `is_preemption_replay` is true, else the original prompt).
     fn land_scheduled_restore(
         &mut self,
         _seq_id: SeqId,
@@ -1828,6 +1887,7 @@ struct TurnRoute {
     newly_assigned: bool,
     arrival: Arrival,
     extra_breaks: Vec<u32>,
+    allow_concurrent_speculative: bool,
 }
 
 struct PreparedDecodeRow {
@@ -2107,8 +2167,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         };
         turn.payload.profiler.end_prefill();
         if end < source_len {
-            if let Err(error) =
-                crate::array::memory::synchronize_and_clear_cache_checked("scheduled_prefill_slice")
+            if !self.inner.prefill_slice_already_synchronized()
+                && let Err(error) = crate::array::memory::synchronize_and_clear_cache_checked(
+                    "scheduled_prefill_slice",
+                )
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -2137,8 +2199,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .as_ref()
             .is_some_and(|replay| replay.suppress_sample)
         {
-            if let Err(error) =
-                crate::array::memory::synchronize_and_clear_cache_checked("scheduled_replay_slice")
+            if !self.inner.prefill_slice_already_synchronized()
+                && let Err(error) = crate::array::memory::synchronize_and_clear_cache_checked(
+                    "scheduled_replay_slice",
+                )
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -3335,34 +3399,62 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .is_some_and(|speculative| speculative.admits_streaming(streaming))
             && params.mtp_adaptive_depth
             && (!self.inner.supports_adaptive_scheduled_speculation()
-                || !crate::sampling::is_greedy_temperature(
-                    params
-                        .sampling_config
-                        .and_then(|config| config.temperature)
-                        .unwrap_or(1.0),
-                ))
+                || (!self.inner.supports_sampled_adaptive_scheduled_speculation()
+                    && !crate::sampling::is_greedy_temperature(
+                        params
+                            .sampling_config
+                            .and_then(|config| config.temperature)
+                            .unwrap_or(1.0),
+                    )))
     }
 
+    #[cfg(test)]
     fn speculative_turn_requires_exclusive_lane(
         &self,
         params: &engine::params::ChatParams,
         streaming: bool,
+    ) -> bool {
+        self.speculative_turn_requires_exclusive_lane_with_concurrency(params, streaming, false)
+    }
+
+    fn speculative_turn_requires_exclusive_lane_with_concurrency(
+        &self,
+        params: &engine::params::ChatParams,
+        streaming: bool,
+        concurrent_demand: bool,
     ) -> bool {
         self.inner
             .execution_plan()
             .speculative
             .is_some_and(|speculative| speculative.admits_streaming(streaming))
             && self.inner.speculative_turn_requires_exclusive_lane(params)
+            && !(concurrent_demand
+                && self
+                    .inner
+                    .speculative_turn_exclusive_allows_concurrent_fallback(params))
     }
 
+    #[cfg(test)]
     fn chat_requires_barrier(&self, command: &ChatCmd) -> bool {
+        self.chat_requires_barrier_with_concurrency(command, false)
+    }
+
+    fn chat_requires_barrier_with_concurrency(
+        &self,
+        command: &ChatCmd,
+        concurrent_demand: bool,
+    ) -> bool {
         if Self::chat_config(command).is_some_and(|config| {
             let streaming = Self::chat_is_streaming(command);
             config.enable_mtp == Some(true)
                 && (self.speculation_requires_exclusive_lane(streaming) || {
                     let params = self.inner.resolve_params(config);
                     self.adaptive_requires_exclusive_lane(&params, streaming)
-                        || self.speculative_turn_requires_exclusive_lane(&params, streaming)
+                        || self.speculative_turn_requires_exclusive_lane_with_concurrency(
+                            &params,
+                            streaming,
+                            concurrent_demand,
+                        )
                 })
         }) {
             return true;
@@ -3483,7 +3575,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
     }
 
-    fn prepare_chat(&mut self, command: ChatCmd, arrival: Arrival) -> Option<Box<PreparedTurn>> {
+    fn prepare_chat(
+        &mut self,
+        command: ChatCmd,
+        arrival: Arrival,
+        allow_concurrent_speculative: bool,
+    ) -> Option<Box<PreparedTurn>> {
         let (messages, config, response, cancelled, kind, guard) = match command {
             ChatCmd::SessionStart {
                 messages,
@@ -3647,6 +3744,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 newly_assigned,
                 arrival,
                 extra_breaks: Vec::new(),
+                allow_concurrent_speculative,
             },
         )
     }
@@ -3666,6 +3764,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             newly_assigned,
             arrival,
             extra_breaks,
+            allow_concurrent_speculative,
         } = route;
         let streaming = matches!(response, ScheduledReply::Stream(_));
         // `chat_requires_barrier` already routes Barrier-lane speculation to
@@ -3682,7 +3781,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 engine::plan::DecoderPlan::Speculative(_)
             ) && (self.speculation_requires_exclusive_lane(streaming)
                 || self.adaptive_requires_exclusive_lane(&admitted.params, streaming)
-                || self.speculative_turn_requires_exclusive_lane(&admitted.params, streaming)))
+                || self.speculative_turn_requires_exclusive_lane_with_concurrency(
+                    &admitted.params,
+                    streaming,
+                    allow_concurrent_speculative,
+                )))
         {
             if newly_assigned {
                 self.owner_sequences.remove(&owner_id);
@@ -6963,11 +7066,18 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 let Some(restore) = self.pending_restores.get_mut(&seq_id) else {
                     continue;
                 };
+                let effective_tokens = turn
+                    .payload
+                    .preemption_replay
+                    .as_ref()
+                    .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
+                        replay.tokens.as_slice()
+                    });
                 self.inner.poll_scheduled_restore(
                     seq_id,
                     restore,
                     &mut self.restore_uploads,
-                    &turn.payload.prompt_tokens,
+                    effective_tokens,
                     self.owner_states
                         .get(&turn.payload.owner_id)
                         .map(B::owner_tokens)
@@ -7181,9 +7291,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .get(&turn.payload.owner_id)
             .map(B::owner_tokens)
             .unwrap_or_default();
+        let effective_tokens = turn
+            .payload
+            .preemption_replay
+            .as_ref()
+            .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
+                replay.tokens.as_slice()
+            });
         let landed = land(
             inner,
-            &turn.payload.prompt_tokens,
+            effective_tokens,
             history,
             turn.payload.preemption_replay.is_some(),
         );
@@ -7794,7 +7911,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     || !self.inner.scheduler_cache_available()
                     || !(Self::chat_has_explicit_owner(chat)
                         || self.ownerless_speculation_is_scheduled(chat))
-                    || self.chat_requires_barrier(chat)
+                    || self.chat_requires_barrier_with_concurrency(chat, true)
                     || self.held.iter().any(|prepared| prepared.owner_id == owner)
             }
         }
@@ -7844,6 +7961,226 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.charge_prefix(started);
         }
         deferred
+    }
+
+    /// Whether admitting `chat` at `self.pending[pending_idx]` faces concurrent
+    /// chat demand (work already active/waiting/held, or another distinct-owner
+    /// chat queued in `self.pending`). Non-chat commands (e.g. `ReleaseCacheOwner`,
+    /// `ResetCaches`) and duplicate same-owner turns do not trigger fallback.
+    fn has_concurrent_chat_demand(&self, pending_idx: usize, chat: &ChatCmd) -> bool {
+        if self.scheduler.has_work() || self.prepared_waiting.is_some() || !self.held.is_empty() {
+            return true;
+        }
+        let my_owner = Self::chat_config(chat)
+            .and_then(|config| config.cache_owner_id.as_deref())
+            .unwrap_or_default();
+        self.pending.iter().enumerate().any(|(j, queued)| {
+            j != pending_idx
+                && queued.as_chat().is_some_and(|other| {
+                    Self::chat_config(other).is_some_and(|cfg| {
+                        let other_owner = cfg.cache_owner_id.as_deref().unwrap_or_default();
+                        !other_owner.is_empty() && other_owner != my_owner
+                    })
+                })
+        })
+    }
+
+    /// Admit ready commands from `self.pending` into scheduled lanes or
+    /// exclusive/barrier control slots. Returns `true` when any command was
+    /// blocked on lane capacity, same-owner ordering, or held starts.
+    fn admit_pending(
+        &mut self,
+        deferred: &mut bool,
+        mut wired: Option<&mut crate::stream::WiredUse>,
+    ) -> bool {
+        let mut lanes_or_held = false;
+        let mut blocked_owners: HashSet<String> = HashSet::new();
+        let mut idx = 0usize;
+        while !*deferred && !self.scheduler.has_pending_control() && idx < self.pending.len() {
+            let Some(command) = self.pending.get(idx) else {
+                break;
+            };
+            match command.as_chat() {
+                Some(ChatCmd::ReleaseCacheOwner { owner_id, .. }) => {
+                    if blocked_owners.contains(owner_id)
+                        || self.cache_owner_release_blocked(owner_id)
+                    {
+                        blocked_owners.insert(owner_id.clone());
+                        idx += 1;
+                        continue;
+                    }
+                    let Some(Queued { command, .. }) = self.pending.remove(idx) else {
+                        break;
+                    };
+                    if let Ok(ChatCmd::ReleaseCacheOwner { owner_id, reply }) = command.into_chat()
+                    {
+                        let _ = reply.send(self.release_cache_owner_now(&owner_id));
+                    }
+                }
+                Some(ChatCmd::ResetCaches { .. }) => {
+                    if idx > 0 {
+                        break;
+                    }
+                    let must_wait_for_legacy_owner = self.scheduler.has_work();
+                    if must_wait_for_legacy_owner || self.waits_behind_held(command) {
+                        lanes_or_held = true;
+                        break;
+                    }
+                    if self.scheduler.waiting_len() + self.scheduler.running_len()
+                        >= self.scheduler.max_num_seqs()
+                    {
+                        lanes_or_held = true;
+                        break;
+                    }
+                    if !self.prefix_unit_allowed() {
+                        break;
+                    }
+                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                        break;
+                    };
+                    if self.scheduler.has_work() {
+                        mark(command_progress(&command), Waiting::Slot);
+                    }
+                    self.scheduler
+                        .enqueue_exclusive(Queued { command, arrival });
+                    break;
+                }
+                Some(chat) => {
+                    let concurrent_demand = self.has_concurrent_chat_demand(idx, chat);
+                    let is_explicit_scheduled = !Self::force_serial()
+                        && self.enabled
+                        && self.inner.scheduler_cache_available()
+                        && Self::chat_has_explicit_owner(chat)
+                        && !self.chat_requires_barrier_with_concurrency(chat, concurrent_demand);
+                    if is_explicit_scheduled {
+                        let owner = Self::chat_config(chat)
+                            .and_then(|config| config.cache_owner_id.as_deref())
+                            .unwrap_or_default();
+                        if blocked_owners.contains(owner)
+                            || self.held.iter().any(|prepared| prepared.owner_id == owner)
+                        {
+                            blocked_owners.insert(owner.to_owned());
+                            lanes_or_held = true;
+                            idx += 1;
+                            continue;
+                        }
+                        if self.scheduler.waiting_len() + self.scheduler.running_len()
+                            >= self.scheduler.max_num_seqs()
+                        {
+                            lanes_or_held = true;
+                            break;
+                        }
+                        // Before its render: a start the pass's prefix budget defers
+                        // stays queued, never tokenized and never refused.
+                        if !self.prefix_unit_allowed() {
+                            break;
+                        }
+                        let Some(Queued { command, arrival }) = self.pending.remove(idx) else {
+                            break;
+                        };
+                        if let Ok(chat) = command.into_chat() {
+                            if let Some(wired) = wired.as_mut() {
+                                wired.mark();
+                            }
+                            let started = self.prefix_clock();
+                            if let Some(prepared) =
+                                self.prepare_chat(chat, arrival, concurrent_demand)
+                            {
+                                *deferred = self.start_prepared(prepared);
+                            }
+                            self.charge_prefix(started);
+                        }
+                    } else {
+                        // Serial, ownerless/legacy-drain, or exclusive-lane barrier chat:
+                        // must not overtake any earlier skipped per-owner command.
+                        if idx > 0 {
+                            break;
+                        }
+                        let must_wait_for_legacy_owner =
+                            Self::chat_requires_legacy_owner_drain(chat)
+                                && self.scheduler.has_work();
+                        if must_wait_for_legacy_owner || self.waits_behind_held(command) {
+                            lanes_or_held = true;
+                            break;
+                        }
+                        if self.scheduler.waiting_len() + self.scheduler.running_len()
+                            >= self.scheduler.max_num_seqs()
+                        {
+                            lanes_or_held = true;
+                            break;
+                        }
+                        // Before its render: a start the pass's prefix budget defers
+                        // stays queued, never tokenized and never refused.
+                        if !self.prefix_unit_allowed() {
+                            break;
+                        }
+                        let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                            break;
+                        };
+                        if Self::force_serial() || !self.enabled {
+                            if self.scheduler.has_work() {
+                                mark(command_progress(&command), Waiting::Slot);
+                            }
+                            self.scheduler
+                                .enqueue_exclusive(Queued { command, arrival });
+                            break;
+                        }
+                        if let Ok(chat) = command.into_chat() {
+                            if !self.inner.scheduler_cache_available()
+                                || !(Self::chat_has_explicit_owner(&chat)
+                                    || self.ownerless_speculation_is_scheduled(&chat))
+                                || self.chat_requires_barrier_with_concurrency(
+                                    &chat,
+                                    concurrent_demand,
+                                )
+                            {
+                                if self.scheduler.has_work() {
+                                    mark(chat.progress(), Waiting::Slot);
+                                }
+                                self.scheduler.enqueue_exclusive(Queued {
+                                    command: ModelCommand::from_chat(chat),
+                                    arrival,
+                                });
+                                break;
+                            }
+                            if let Some(wired) = wired.as_mut() {
+                                wired.mark();
+                            }
+                            let started = self.prefix_clock();
+                            if let Some(prepared) =
+                                self.prepare_chat(chat, arrival, concurrent_demand)
+                            {
+                                *deferred = self.start_prepared(prepared);
+                            }
+                            self.charge_prefix(started);
+                        }
+                    }
+                }
+                None => {
+                    if idx > 0 {
+                        break;
+                    }
+                    if self.waits_behind_held(command) {
+                        lanes_or_held = true;
+                        break;
+                    }
+                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                        break;
+                    };
+                    if Self::force_serial() || !self.enabled {
+                        if self.scheduler.has_work() {
+                            mark(command_progress(&command), Waiting::Slot);
+                        }
+                        self.scheduler
+                            .enqueue_exclusive(Queued { command, arrival });
+                        break;
+                    }
+                    self.scheduler.enqueue_barrier(command);
+                    break;
+                }
+            }
+        }
+        lanes_or_held
     }
 
     pub(crate) fn drive(
@@ -7940,185 +8277,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         {
             self.process_deferred_cleanup(&blocked_owner_id);
         }
-        let mut lanes_or_held = false;
-        let mut blocked_owners: HashSet<String> = HashSet::new();
-        let mut idx = 0usize;
-        while !deferred && !self.scheduler.has_pending_control() && idx < self.pending.len() {
-            let Some(command) = self.pending.get(idx) else {
-                break;
-            };
-            match command.as_chat() {
-                Some(ChatCmd::ReleaseCacheOwner { owner_id, .. }) => {
-                    if blocked_owners.contains(owner_id)
-                        || self.cache_owner_release_blocked(owner_id)
-                    {
-                        blocked_owners.insert(owner_id.clone());
-                        idx += 1;
-                        continue;
-                    }
-                    let Some(Queued { command, .. }) = self.pending.remove(idx) else {
-                        break;
-                    };
-                    if let Ok(ChatCmd::ReleaseCacheOwner { owner_id, reply }) = command.into_chat()
-                    {
-                        let _ = reply.send(self.release_cache_owner_now(&owner_id));
-                    }
-                }
-                Some(ChatCmd::ResetCaches { .. }) => {
-                    if idx > 0 {
-                        break;
-                    }
-                    let must_wait_for_legacy_owner = self.scheduler.has_work();
-                    if must_wait_for_legacy_owner || self.waits_behind_held(command) {
-                        lanes_or_held = true;
-                        break;
-                    }
-                    if self.scheduler.waiting_len() + self.scheduler.running_len()
-                        >= self.scheduler.max_num_seqs()
-                    {
-                        lanes_or_held = true;
-                        break;
-                    }
-                    if !self.prefix_unit_allowed() {
-                        break;
-                    }
-                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
-                        break;
-                    };
-                    if self.scheduler.has_work() {
-                        mark(command_progress(&command), Waiting::Slot);
-                    }
-                    self.scheduler
-                        .enqueue_exclusive(Queued { command, arrival });
-                    break;
-                }
-                Some(chat) => {
-                    let is_explicit_scheduled = !Self::force_serial()
-                        && self.enabled
-                        && self.inner.scheduler_cache_available()
-                        && Self::chat_has_explicit_owner(chat)
-                        && !self.chat_requires_barrier(chat);
-                    if is_explicit_scheduled {
-                        let owner = Self::chat_config(chat)
-                            .and_then(|config| config.cache_owner_id.as_deref())
-                            .unwrap_or_default();
-                        if blocked_owners.contains(owner)
-                            || self.held.iter().any(|prepared| prepared.owner_id == owner)
-                        {
-                            blocked_owners.insert(owner.to_owned());
-                            lanes_or_held = true;
-                            idx += 1;
-                            continue;
-                        }
-                        if self.scheduler.waiting_len() + self.scheduler.running_len()
-                            >= self.scheduler.max_num_seqs()
-                        {
-                            lanes_or_held = true;
-                            break;
-                        }
-                        // Before its render: a start the pass's prefix budget defers
-                        // stays queued, never tokenized and never refused.
-                        if !self.prefix_unit_allowed() {
-                            break;
-                        }
-                        let Some(Queued { command, arrival }) = self.pending.remove(idx) else {
-                            break;
-                        };
-                        if let Ok(chat) = command.into_chat() {
-                            if let Some(wired) = wired.as_mut() {
-                                wired.mark();
-                            }
-                            let started = self.prefix_clock();
-                            if let Some(prepared) = self.prepare_chat(chat, arrival) {
-                                deferred = self.start_prepared(prepared);
-                            }
-                            self.charge_prefix(started);
-                        }
-                    } else {
-                        // Serial, ownerless/legacy-drain, or exclusive-lane barrier chat:
-                        // must not overtake any earlier skipped per-owner command.
-                        if idx > 0 {
-                            break;
-                        }
-                        let must_wait_for_legacy_owner =
-                            Self::chat_requires_legacy_owner_drain(chat)
-                                && self.scheduler.has_work();
-                        if must_wait_for_legacy_owner || self.waits_behind_held(command) {
-                            lanes_or_held = true;
-                            break;
-                        }
-                        if self.scheduler.waiting_len() + self.scheduler.running_len()
-                            >= self.scheduler.max_num_seqs()
-                        {
-                            lanes_or_held = true;
-                            break;
-                        }
-                        // Before its render: a start the pass's prefix budget defers
-                        // stays queued, never tokenized and never refused.
-                        if !self.prefix_unit_allowed() {
-                            break;
-                        }
-                        let Some(Queued { command, arrival }) = self.pending.pop_front() else {
-                            break;
-                        };
-                        if Self::force_serial() || !self.enabled {
-                            if self.scheduler.has_work() {
-                                mark(command_progress(&command), Waiting::Slot);
-                            }
-                            self.scheduler
-                                .enqueue_exclusive(Queued { command, arrival });
-                            break;
-                        }
-                        if let Ok(chat) = command.into_chat() {
-                            if !self.inner.scheduler_cache_available()
-                                || !(Self::chat_has_explicit_owner(&chat)
-                                    || self.ownerless_speculation_is_scheduled(&chat))
-                                || self.chat_requires_barrier(&chat)
-                            {
-                                if self.scheduler.has_work() {
-                                    mark(chat.progress(), Waiting::Slot);
-                                }
-                                self.scheduler.enqueue_exclusive(Queued {
-                                    command: ModelCommand::from_chat(chat),
-                                    arrival,
-                                });
-                                break;
-                            }
-                            if let Some(wired) = wired.as_mut() {
-                                wired.mark();
-                            }
-                            let started = self.prefix_clock();
-                            if let Some(prepared) = self.prepare_chat(chat, arrival) {
-                                deferred = self.start_prepared(prepared);
-                            }
-                            self.charge_prefix(started);
-                        }
-                    }
-                }
-                None => {
-                    if idx > 0 {
-                        break;
-                    }
-                    if self.waits_behind_held(command) {
-                        lanes_or_held = true;
-                        break;
-                    }
-                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
-                        break;
-                    };
-                    if Self::force_serial() || !self.enabled {
-                        if self.scheduler.has_work() {
-                            mark(command_progress(&command), Waiting::Slot);
-                        }
-                        self.scheduler
-                            .enqueue_exclusive(Queued { command, arrival });
-                        break;
-                    }
-                    self.scheduler.enqueue_barrier(command);
-                    break;
-                }
-            }
-        }
+        let lanes_or_held = self.admit_pending(&mut deferred, wired.as_mut());
 
         let waiting = if lanes_or_held || deferred {
             Waiting::Slot
@@ -8340,6 +8499,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 newly_assigned: true,
                 arrival,
                 extra_breaks: breaks,
+                allow_concurrent_speculative: false,
             },
         ) {
             self.start_prepared(prepared);
@@ -9448,6 +9608,7 @@ pub(crate) mod tests {
                         mark: state.timeline,
                     },
                     extra_breaks: Vec::new(),
+                    allow_concurrent_speculative: false,
                 },
             );
             if expect_barrier {
@@ -9631,6 +9792,537 @@ pub(crate) mod tests {
                 false,
                 "dspark-only-greedy-default-adaptive",
             );
+            check_turn(
+                &mut dspark_state,
+                ChatConfig {
+                    temperature: Some(0.8),
+                    ..base_greedy.clone()
+                },
+                streaming,
+                false,
+                "dspark-only-sampled-default-adaptive",
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn inkling2_dflash2_auto_verify_tree_concurrency_fallback_and_always_exclusive() {
+        use crate::models::inkling2::dflash2::{
+            Inkling2VerifyTreeMode, TEST_VERIFY_TREE_MODE_OVERRIDE,
+        };
+        use crate::models::inkling2::scheduler::tests::build_synthetic_dflash2_inner_with_window;
+
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+
+        struct ModeGuard(Option<Inkling2VerifyTreeMode>);
+        impl ModeGuard {
+            fn set(mode: Inkling2VerifyTreeMode) -> Self {
+                let prev = TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.replace(Some(mode)));
+                Self(prev)
+            }
+        }
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
+        let make_state = || {
+            let inner = build_synthetic_dflash2_inner_with_window(256, None, 64, 4);
+            HybridSchedulerState::new(inner).expect("dflash2 scheduler")
+        };
+        let greedy_cfg = |owner: &str| ChatConfig {
+            enable_mtp: Some(true),
+            max_new_tokens: Some(16),
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            top_k: Some(0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            cache_owner_id: Some(owner.to_string()),
+            ..ChatConfig::default()
+        };
+
+        // 1. Solo Auto greedy DFlash2 still takes the exclusive lane.
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let (cmd, _rx) = sync_start(greedy_cfg("solo-auto"));
+            assert!(state.chat_requires_barrier(&cmd));
+            state.receive(ModelCommand::from_chat(cmd));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "solo Auto greedy DFlash2 must take exclusive control lane"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                0,
+                "solo Auto turn must not enter scheduled multi-lane queue"
+            );
+        }
+
+        // 2. Solo Auto greedy DFlash2 followed by non-chat ReleaseCacheOwner does NOT
+        //    falsely trigger concurrent fallback.
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let (cmd, _rx) = sync_start(greedy_cfg("solo-with-release"));
+            let (rel_tx, _rel_rx) = tokio::sync::oneshot::channel();
+            state.receive(ModelCommand::from_chat(cmd));
+            state.receive(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "idle-other".to_string(),
+                reply: rel_tx,
+            }));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "non-chat command behind solo Auto must not trigger concurrent fallback"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                0
+            );
+        }
+
+        // 3. 2+ pending distinct-owner Auto greedy DFlash2 turns fall back to scheduled
+        //    multi-lane admission (NOT exclusive!).
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let (cmd1, _rx1) = sync_start(greedy_cfg("auto-lane-1"));
+            let (cmd2, _rx2) = sync_start(greedy_cfg("auto-lane-2"));
+            let (cmd3, _rx3) = streaming_start(greedy_cfg("auto-lane-3"));
+            state.receive(ModelCommand::from_chat(cmd1));
+            state.receive(ModelCommand::from_chat(cmd2));
+            state.receive(ModelCommand::from_chat(cmd3));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                !state.scheduler.has_pending_control(),
+                "concurrent Auto greedy DFlash2 turns must not enqueue exclusive barrier"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                3,
+                "all 3 concurrent Auto greedy DFlash2 turns must be admitted onto scheduled lanes"
+            );
+        }
+
+        // 4. Always mode STILL forces exclusive lane even with 2+ pending turns.
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Always);
+            let mut state = make_state();
+            let (cmd1, _rx1) = sync_start(greedy_cfg("always-lane-1"));
+            let (cmd2, _rx2) = sync_start(greedy_cfg("always-lane-2"));
+            assert!(
+                state.chat_requires_barrier_with_concurrency(&cmd1, true),
+                "Always mode must ignore concurrent fallback"
+            );
+            state.receive(ModelCommand::from_chat(cmd1));
+            state.receive(ModelCommand::from_chat(cmd2));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "Always mode must stay on exclusive lane even with 2+ pending turns"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                0
+            );
+            assert_eq!(
+                state.pending.len(),
+                1,
+                "second Always turn must remain queued behind the first exclusive turn"
+            );
+
+            // 5. Direct `prepare_chat` / `prepare_admitted` guard:
+            //    - Auto with `allow_concurrent_speculative=false` MUST still reject.
+            //    - Auto with `allow_concurrent_speculative=true` MUST accept.
+            //    - Always with `allow_concurrent_speculative=true` MUST still reject.
+            let arrival = Arrival {
+                at: Instant::now(),
+                mark: state.timeline,
+            };
+            let (always_cmd, mut always_rx) = sync_start(greedy_cfg("always-direct"));
+            assert!(
+                state.prepare_chat(always_cmd, arrival, true).is_none(),
+                "prepare_admitted must reject Always even if allow_concurrent_speculative=true"
+            );
+            assert!(matches!(always_rx.try_recv(), Ok(Err(_))));
+        }
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let arrival = Arrival {
+                at: Instant::now(),
+                mark: state.timeline,
+            };
+            let (solo_cmd, mut solo_rx) = sync_start(greedy_cfg("auto-direct-solo"));
+            assert!(
+                state.prepare_chat(solo_cmd, arrival, false).is_none(),
+                "prepare_admitted must reject leaked solo Auto turn when allow_concurrent_speculative=false"
+            );
+            assert!(matches!(solo_rx.try_recv(), Ok(Err(_))));
+
+            let (conc_cmd, _conc_rx) = sync_start(greedy_cfg("auto-direct-concurrent"));
+            assert!(
+                state.prepare_chat(conc_cmd, arrival, true).is_some(),
+                "prepare_admitted must admit concurrently routed Auto turn when allow_concurrent_speculative=true"
+            );
+        }
+    }
+
+    #[test]
+    fn inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive() {
+        use std::collections::HashMap;
+
+        use crate::array::DType;
+        use crate::disk_tier::DiskTierOptions;
+        use crate::models::gemma4::dspark_decode::tests::tiny_qwen_tokenizer;
+        use crate::models::inkling2::config::Inkling2Config;
+        use crate::models::inkling2::dspark::{
+            Inkling2DsparkDraftConfig, Inkling2DsparkModel, Inkling2MarkovHead,
+        };
+        use crate::models::inkling2::kv_cache::{Inkling2PagedConfig, default_inkling2_kv_format};
+        use crate::models::inkling2::model::{
+            Inkling2Inner, default_decode_share, next_inkling2_model_id,
+        };
+        use crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkStates;
+        use crate::models::quantized_linear::LinearProj;
+        use crate::nn::{Embedding, Linear, RoPE};
+        use crate::transformer::Activations;
+        use mlx_paged_attn::CacheRecency;
+
+        if crate::test_support::paged_prefill_unsupported(
+            "inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive",
+        ) {
+            return;
+        }
+
+        // 1. Inkling2 (Bundled DSpark): `mtp_adaptive_depth=true` + sampled temperature
+        //    must stay on multi-lane scheduled verifier (`adaptive_requires_exclusive_lane == false`).
+        let d = 256usize;
+        let vocab = 64usize;
+        let unpadded_vocab = 60usize;
+        let rank = 16usize;
+        let emb_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
+        let lm_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
+        let out_q = MxArray::zeros(&[1, d as i64], Some(DType::Float32)).unwrap();
+        let mut inkling2 = Inkling2Inner {
+            config: Inkling2Config {
+                model_type: "inkling2".to_string(),
+                hidden_size: d,
+                num_hidden_layers: 2,
+                num_physical_layers: Some(2),
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                head_dim: 128,
+                value_head_dim: None,
+                vocab_size: vocab,
+                padded_vocab_size: Some(vocab),
+                unpadded_vocab_size: Some(unpadded_vocab),
+                rms_norm_eps: 1e-6,
+                max_position_embeddings: 256,
+                sliding_window: 64,
+                sliding_window_pattern: vec![true, false],
+                local_layer_ids: vec![0],
+                sconv_kernel_size: 4,
+                n_layers_per_attn_res_block: 2,
+                d_rel: 16,
+                rel_extent: 64,
+                qk_l2_clip_threshold: 16.0,
+                rel_l2_clip_threshold: 8.0,
+                log_scaling_n_floor: 4,
+                log_scaling_alpha: 0.25,
+                num_experts: 4,
+                num_experts_per_tok: 2,
+                moe_intermediate_size: Some(64),
+                intermediate_size: Some(64),
+                route_scale: 1.0,
+                mlp_gate_softcap: 15.0,
+                mlp_up_softcap: 15.0,
+                final_logit_softcapping: 30.0,
+                loop_config: None,
+                vision_config: None,
+                dspark_config: None,
+                eos_token_id: 2,
+                pad_token_id: 0,
+                gate_up_interleaved: false,
+            },
+            embed_tokens: Embedding::from_weight(&emb_w).unwrap(),
+            embed_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+            layers: Vec::new(),
+            output_res_query_t: out_q.transpose(None).unwrap(),
+            output_res_query: out_q,
+            output_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+            lm_head: LinearProj::Standard(Linear::from_weights(&lm_w, None).unwrap()),
+            lm_head_bf16_unpadded: None,
+            vision_encoder: None,
+            tokenizer: Some(tiny_qwen_tokenizer()),
+            dspark: Some(Inkling2DsparkModel {
+                config: Inkling2DsparkDraftConfig {
+                    hidden_size: d,
+                    intermediate_size: d,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: 1,
+                    head_dim: 128,
+                    rope_theta: 1_000_000.0,
+                    rms_norm_eps: 1e-6,
+                    vocab_size: vocab,
+                    unpadded_vocab_size: unpadded_vocab,
+                    block_size: 8,
+                    target_layer_ids: vec![0, 1],
+                    markov_rank: rank,
+                    sliding_window: 64,
+                    sliding_window_pattern: vec![true],
+                    final_logit_softcapping: 30.0,
+                    max_position_embeddings: 256,
+                },
+                layers: Vec::new(),
+                output_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                mask_embd: MxArray::zeros(&[1, d as i64], Some(DType::BFloat16)).unwrap(),
+                fuse_alpha: vec![vec![0.5, 0.5], vec![0.5, 0.5]],
+                markov_head: Inkling2MarkovHead {
+                    markov_rank: rank,
+                    dflare_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                    markov_w1: MxArray::zeros(&[vocab as i64, rank as i64], Some(DType::BFloat16))
+                        .unwrap(),
+                    rnn_bias_f32: MxArray::zeros(&[1, (3 * rank) as i64], Some(DType::Float32))
+                        .unwrap(),
+                    rnn_proj_rec_w_t: MxArray::zeros(
+                        &[(2 * rank) as i64, (3 * rank) as i64],
+                        Some(DType::BFloat16),
+                    )
+                    .unwrap(),
+                    rnn_proj_ctx_w_t: MxArray::zeros(
+                        &[(2 * d) as i64, (3 * rank) as i64],
+                        Some(DType::BFloat16),
+                    )
+                    .unwrap(),
+                    fold_weight_q8: None,
+                    fold_weight_t: None,
+                    fold_bias: MxArray::zeros(&[1, vocab as i64], Some(DType::BFloat16)).unwrap(),
+                    one_scalar: MxArray::scalar_float(1.0).unwrap(),
+                },
+                rope: RoPE::new(128, Some(false), Some(1_000_000.0), Some(1.0)),
+            }),
+            dflash2: None,
+            dflash2_identity: None,
+            dspark_turn_contexts: HashMap::new(),
+            cuda_dflash2_ctx: None,
+            cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
+            cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(),
+            cuda_dspark_ctx: None,
+            scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
+            paged: None,
+            flat_cache: None,
+            cuda_cache: None,
+            cuda_kv_format: crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat::Bf16,
+            cached_token_history: Vec::new(),
+            cached_image_key: None,
+            turn_cancel: None,
+            model_id: next_inkling2_model_id(),
+            memory_plan: None,
+            memory_registration: None,
+            wired: None,
+            cache_recency: Arc::new(CacheRecency::new()),
+            decode_share: default_decode_share(),
+            max_context: None,
+            activations: Activations::Auto,
+            disk_options: DiskTierOptions::default(),
+            prefill_runs: HashMap::new(),
+        };
+        inkling2
+            .enable_paged(Inkling2PagedConfig {
+                kv_format: default_inkling2_kv_format(),
+                block_size: 32,
+                max_model_len: 128,
+                max_chunk: 64,
+                max_concurrent_sequences: 4,
+                gpu_memory_mb: None,
+            })
+            .expect("enable_paged");
+        assert!(inkling2.supports_adaptive_scheduled_speculation());
+        assert!(inkling2.supports_sampled_adaptive_scheduled_speculation());
+        let mut inkling_state = HybridSchedulerState::new(inkling2).expect("inkling2 scheduler");
+
+        // 2. Qwen3.5 (DFlash2): `supports_sampled_adaptive_scheduled_speculation() == false`,
+        //    so sampled + `mtp_adaptive_depth=true` MUST remain on the exclusive lane.
+        let qwen35 = crate::models::qwen3_5::dflash2_decode::paged_dflash2_tests::tiny_paged_int8_dflash_inner(
+            0xDFA5_3506,
+        );
+        assert!(!qwen35.supports_sampled_adaptive_scheduled_speculation());
+        let mut qwen_state = HybridSchedulerState::new(qwen35).expect("qwen35 scheduler");
+
+        let make_admitted =
+            |plan: TurnPlan,
+             config: ChatConfig,
+             params: crate::engine::params::ChatParams,
+             thinking: crate::engine::backend::ThinkingSetup| {
+                engine::session::AdmittedPagedTurn {
+                    tokenizer: tiny_qwen_tokenizer(),
+                    eos_id: 2,
+                    close: engine::backend::ThinkEndResolution {
+                        think_end_id: None,
+                        think_end_str: None,
+                        thinking_end: Arc::from(Vec::new()),
+                        think_end_extra_ids: Vec::new(),
+                        think_open_id: None,
+                    },
+                    config,
+                    params,
+                    thinking,
+                    template_thinking_enabled: false,
+                    tokens: vec![1, 2, 3, 4],
+                    prefix_breakpoints: Vec::new(),
+                    images: Vec::new(),
+                    audio: Vec::new(),
+                    plan,
+                }
+            };
+
+        for temperature in [Some(0.8), Some(1.0), None] {
+            // Bundled DSpark resolves `mtp_adaptive_depth = true` by default when `mtp_depth` is None.
+            let cfg = ChatConfig {
+                enable_mtp: Some(true),
+                temperature,
+                max_new_tokens: Some(16),
+                cache_owner_id: Some("sampled-adaptive".to_string()),
+                ..ChatConfig::default()
+            };
+            let inkling_params = inkling_state.inner.resolve_params(&cfg);
+            assert!(
+                inkling_params.mtp_adaptive_depth,
+                "Bundled DSpark with mtp_depth=None must resolve mtp_adaptive_depth=true"
+            );
+            let mut qwen_params = qwen_state.inner.resolve_params(&cfg);
+            qwen_params.mtp_adaptive_depth = true;
+
+            for streaming in [false, true] {
+                let (cmd, _keep): (ChatCmd, Box<dyn std::any::Any>) = if streaming {
+                    let (c, rx) = streaming_start(cfg.clone());
+                    (c, Box::new(rx))
+                } else {
+                    let (c, rx) = sync_start(cfg.clone());
+                    (c, Box::new(rx))
+                };
+                assert!(
+                    !inkling_state.adaptive_requires_exclusive_lane(&inkling_params, streaming),
+                    "Inkling2 sampled adaptive (temp={temperature:?}, streaming={streaming}) must stay scheduled"
+                );
+                assert!(
+                    !inkling_state.chat_requires_barrier(&cmd),
+                    "Inkling2 sampled adaptive (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                );
+                let inkling_plan = TurnPlan::resolve(
+                    inkling_state.inner.execution_plan(),
+                    TurnRequest {
+                        is_delta: false,
+                        input_media: MediaCapabilities::NONE,
+                        context_media: MediaCapabilities::NONE,
+                        speculative_requested: true,
+                        streaming,
+                    },
+                );
+                let inkling_thinking = inkling_state.inner.thinking_setup(&cfg);
+                let inkling_admitted = make_admitted(
+                    inkling_plan,
+                    cfg.clone(),
+                    inkling_params.clone(),
+                    inkling_thinking,
+                );
+                let (ink_tx, _ink_rx) = tokio::sync::oneshot::channel();
+                let (ink_stx, _ink_srx) = crate::model_thread::stream_channel(4);
+                let ink_seq = inkling_state.next_seq_id;
+                inkling_state.next_seq_id = inkling_state.next_seq_id.saturating_add(1);
+                let ink_owner = format!("ink-{temperature:?}-{streaming}");
+                inkling_state
+                    .owner_sequences
+                    .insert(ink_owner.clone(), ink_seq);
+                let ink_prepared = inkling_state.prepare_admitted(
+                    inkling_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(ink_stx)
+                        } else {
+                            ScheduledReply::Sync(ink_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: ink_owner.clone(),
+                        seq_id: ink_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: inkling_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    ink_prepared.is_some(),
+                    "Inkling2 sampled adaptive (temp={temperature:?}, streaming={streaming}) must be admitted by prepare_admitted"
+                );
+                inkling_state.owner_sequences.remove(&ink_owner);
+                inkling_state.owner_states.remove(&ink_owner);
+
+                assert!(
+                    qwen_state.adaptive_requires_exclusive_lane(&qwen_params, streaming),
+                    "Qwen3.5 sampled adaptive (temp={temperature:?}, streaming={streaming}) must remain exclusive"
+                );
+                let qwen_plan = TurnPlan::resolve(
+                    qwen_state.inner.execution_plan(),
+                    TurnRequest {
+                        is_delta: false,
+                        input_media: MediaCapabilities::NONE,
+                        context_media: MediaCapabilities::NONE,
+                        speculative_requested: true,
+                        streaming,
+                    },
+                );
+                let qwen_thinking = qwen_state.inner.thinking_setup(&cfg);
+                let qwen_admitted =
+                    make_admitted(qwen_plan, cfg.clone(), qwen_params.clone(), qwen_thinking);
+                let (q_tx, _q_rx) = tokio::sync::oneshot::channel();
+                let (q_stx, _q_srx) = crate::model_thread::stream_channel(4);
+                let q_seq = qwen_state.next_seq_id;
+                qwen_state.next_seq_id = qwen_state.next_seq_id.saturating_add(1);
+                let q_owner = format!("qwen-{temperature:?}-{streaming}");
+                qwen_state.owner_sequences.insert(q_owner.clone(), q_seq);
+                let qwen_prepared = qwen_state.prepare_admitted(
+                    qwen_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(q_stx)
+                        } else {
+                            ScheduledReply::Sync(q_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: q_owner.clone(),
+                        seq_id: q_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: qwen_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    qwen_prepared.is_none(),
+                    "Qwen3.5 sampled adaptive (temp={temperature:?}, streaming={streaming}) must be rejected by prepare_admitted"
+                );
+            }
         }
     }
 
@@ -16356,6 +17048,7 @@ mod coalesce_tests {
                         mark: state.timeline,
                     },
                     extra_breaks: Vec::new(),
+                    allow_concurrent_speculative: false,
                 },
             )
             .expect("prepare_admitted");

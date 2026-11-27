@@ -31,7 +31,17 @@ export const INKLING2_DFLASH2 = {
   sizeGb: 1.0,
 } as const;
 
-export type DraftCompanion = typeof QWEN38_DFLASH2 | typeof QWEN36_MOE_DFLASH2 | typeof INKLING2_DFLASH2;
+export const HY4_FLASH_DFLY2_B6 = {
+  label: 'Hy4-flash DFly2-B6',
+  hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
+  sizeGb: 6.24,
+} as const;
+
+export type DraftCompanion =
+  | typeof QWEN38_DFLASH2
+  | typeof QWEN36_MOE_DFLASH2
+  | typeof INKLING2_DFLASH2
+  | typeof HY4_FLASH_DFLY2_B6;
 
 const GGUF_SCALAR_BYTES = new Map<number, number>([
   [0, 1],
@@ -336,21 +346,76 @@ function direntKind(dir: string, entry: Dirent): 'file' | 'dir' | 'other' {
   }
 }
 
+function readDraftConfigSync(dirPath: string): unknown {
+  const configPath = join(dirPath, 'config.json');
+  if (!regularFile(configPath)) return undefined;
+  try {
+    return JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function isHy4Dfly2Config(config: unknown): boolean {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) return false;
+  const record = config as { architectures?: unknown; model_type?: unknown };
+  return (
+    (Array.isArray(record.architectures) && record.architectures.includes('HY4DFlyDraftModel')) ||
+    record.model_type === 'hy4_angelspec_draft'
+  );
+}
+
+/** True when a parsed `config.json` belongs to a standalone speculative draft checkpoint, never a chat model. */
+export function isDraftOnlyConfig(config: unknown): boolean {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) return false;
+  const record = config as { architectures?: unknown };
+  return (
+    (Array.isArray(record.architectures) && record.architectures.includes('DFlash2DraftModel')) ||
+    isHy4Dfly2Config(config)
+  );
+}
+
+/**
+ * True when `dirPath` holds a readable `config.json` for a draft-only checkpoint.
+ * Returns `false` on missing files or I/O errors so `EACCES` still reaches
+ * `detectModelType` and discovery's `onEntryFailure` reporting.
+ */
+export function isDraftOnlyDirectory(dirPath: string): boolean {
+  return isDraftOnlyConfig(readDraftConfigSync(dirPath));
+}
+
 /** Draft-only directories must never appear in a chat-model picker. */
 export function isDFlash2DraftDirectory(path: string): boolean {
-  const configPath = join(path, 'config.json');
-  if (!regularFile(configPath)) return false;
-  try {
-    const config = JSON.parse(readFileSync(configPath, 'utf8')) as { architectures?: unknown } | null;
-    return Array.isArray(config?.architectures) && config.architectures.includes('DFlash2DraftModel');
-  } catch {
-    return false;
-  }
+  const config = readDraftConfigSync(path) as { architectures?: unknown } | undefined;
+  return Array.isArray(config?.architectures) && config.architectures.includes('DFlash2DraftModel');
 }
 
 /** Cheap completeness check; the native loader validates tensor shapes and target compatibility. */
 export function isDFlash2Companion(path: string): boolean {
   return isDFlash2DraftDirectory(path) && regularFile(join(path, 'model.safetensors'));
+}
+
+/** True when `dirPath` holds a Hy4-flash DFly2 draft `config.json` (`HY4DFlyDraftModel` / `hy4_angelspec_draft`). */
+export function isHy4Dfly2DraftDirectory(dirPath: string): boolean {
+  return isHy4Dfly2Config(readDraftConfigSync(dirPath));
+}
+
+/** Cheap completeness check for a Hy4-flash DFly2 companion; the native loader validates tensor shapes and target compatibility. */
+export function isHy4Dfly2Companion(dirPath: string): boolean {
+  return isHy4Dfly2DraftDirectory(dirPath) && regularFile(join(dirPath, 'model.safetensors'));
+}
+
+/**
+ * Whether `dirPath` is a complete speculative draft companion for `modelType`
+ * (or any supported companion family when `modelType` is omitted).
+ */
+export function isDraftCompanion(dirPath: string, modelType?: string): boolean {
+  if (modelType === 'hy_v4_flash') return isHy4Dfly2Companion(dirPath);
+  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2') {
+    return isDFlash2Companion(dirPath);
+  }
+  if (modelType === undefined) return isDFlash2Companion(dirPath) || isHy4Dfly2Companion(dirPath);
+  return false;
 }
 
 function hasMoeDFlash2Geometry(path: string): boolean {
@@ -404,6 +469,81 @@ export function draftCompanionForModel(modelPath: string, modelType: string): Dr
   if (modelType === 'inkling2') {
     return matchesTarget(/(?:^|[-_.])inkling[-_.]?2[-_.]mini(?:[-_.]|$)/i) ? INKLING2_DFLASH2 : undefined;
   }
+  if (modelType === 'hy_v4_flash') {
+    return matchesTarget(/(?:^|[-_.])hy(?:_?v)?4[-_.]?flash(?:[-_.]|$)/i) ? HY4_FLASH_DFLY2_B6 : undefined;
+  }
+  return undefined;
+}
+
+function findHy4Dfly2InRoot(root: string, slug: string): string | undefined {
+  try {
+    const candidates = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => direntKind(root, entry) === 'dir' && entry.name.toLowerCase() === slug)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const candidate of candidates) {
+      const path = join(root, candidate.name);
+      if (isHy4Dfly2Companion(path)) return path;
+    }
+  } catch {
+    // An absent/unreadable companion leaves ordinary target loading available.
+  }
+  return undefined;
+}
+
+/**
+ * Discover a Hy4-flash DFly2-B6 companion (`HY4DFlyDraftModel` /
+ * `hy4_angelspec_draft`).
+ *
+ * Precedence:
+ *   1. Colocated `<modelDir>/draft/` (and `<resolvedDir>/draft/` via `realpathSync`),
+ *   2. Case-insensitive `hy4-flash-dfly2-b6` directory (following symlinks) when
+ *      `modelPath` names a Hy4-flash target, across deduplicated roots
+ *      (`modelsDir`, `modelDir`, `dirname(modelDir)`, `resolvedDir`,
+ *      `dirname(resolvedDir)`). Does NOT gate sibling search on `config.json`
+ *      because Hy4-flash GGUF directories are configless and may be symlinked.
+ */
+export function findHy4Dfly2Draft(modelPath: string, modelsDir?: string): string | undefined {
+  const isGguf = modelPath.toLowerCase().endsWith('.gguf');
+  let resolved = modelPath;
+  try {
+    resolved = realpathSync(modelPath);
+  } catch {
+    // Unresolvable path: fall back to lexical-only lookup.
+  }
+  const modelDir = isGguf ? dirname(modelPath) : modelPath;
+  const resolvedDir = isGguf ? dirname(resolved) : resolved;
+
+  const embedded = join(modelDir, 'draft');
+  if (isHy4Dfly2Companion(embedded)) return embedded;
+  if (resolvedDir !== modelDir) {
+    const resolvedEmbedded = join(resolvedDir, 'draft');
+    if (isHy4Dfly2Companion(resolvedEmbedded)) return resolvedEmbedded;
+  }
+
+  const companion = draftCompanionForModel(modelPath, 'hy_v4_flash');
+  if (companion === undefined) return undefined;
+  const slug = companion.hfRepo.split('/')[1].toLowerCase();
+
+  const rawRoots = [
+    ...(modelsDir !== undefined ? [modelsDir] : []),
+    modelDir,
+    dirname(modelDir),
+    resolvedDir,
+    dirname(resolvedDir),
+  ];
+  const seenRoots = new Set<string>();
+  for (const root of rawRoots) {
+    let key = root;
+    try {
+      key = realpathSync(root);
+    } catch {
+      // Keep lexical key when realpath is unavailable.
+    }
+    if (seenRoots.has(key)) continue;
+    seenRoots.add(key);
+    const found = findHy4Dfly2InRoot(root, slug);
+    if (found !== undefined) return found;
+  }
   return undefined;
 }
 
@@ -415,6 +555,7 @@ export function draftCompanionForModel(modelPath: string, modelType: string): Dr
  * geometry compatibility alone does not establish a trained companion pairing.
  */
 export function findDFlash2Draft(modelPath: string, modelType: string, modelsDir?: string): string | undefined {
+  if (modelType === 'hy_v4_flash') return findHy4Dfly2Draft(modelPath, modelsDir);
   if (modelType !== 'qwen3_5' && modelType !== 'qwen3_5_moe' && modelType !== 'inkling2') return undefined;
   const isGguf = modelPath.toLowerCase().endsWith('.gguf');
   // Discovery records the lexical symlink path, and the recorded model path
@@ -534,4 +675,46 @@ export function findExternalInkling2DFlash2Draft(modelPath: string, modelsDir?: 
     }
   }
   return nativeRoots.has(discoveredParent) ? undefined : discovered;
+}
+
+/**
+ * Returns an auto-discovered external shared Hy4-flash DFly2-B6 companion in
+ * `modelsDir` when `modelsDir` lies outside the model's native discovery roots
+ * (`modelDir`, `dirname(modelDir)`, `resolvedDir`, `dirname(resolvedDir)`),
+ * independently of whether a colocated `<modelDir>/draft/` exists.
+ *
+ * Native `HyV4FlashModel::load` tries colocated `<modelDir>/draft/` first and
+ * soft-falls back to `autoDraftModelPath` if native validation rejects the
+ * colocated draft (e.g. corrupt or target-incompatible weights).
+ */
+export function findExternalHy4Dfly2Draft(modelPath: string, modelsDir?: string): string | undefined {
+  if (modelsDir === undefined) return undefined;
+  const companion = draftCompanionForModel(modelPath, 'hy_v4_flash');
+  if (companion === undefined) return undefined;
+  const isGguf = modelPath.toLowerCase().endsWith('.gguf');
+  const modelDir = isGguf ? dirname(modelPath) : modelPath;
+  let resolved = modelPath;
+  try {
+    resolved = realpathSync(modelPath);
+  } catch {
+    // Keep lexical comparison when realpath is unavailable.
+  }
+  const resolvedDir = isGguf ? dirname(resolved) : resolved;
+  let resolvedModelsDir = modelsDir;
+  try {
+    resolvedModelsDir = realpathSync(modelsDir);
+  } catch {
+    // Keep lexical modelsDir when realpath is unavailable.
+  }
+  const nativeRoots = new Set<string>([modelDir, dirname(modelDir), resolvedDir, dirname(resolvedDir)]);
+  for (const dir of Array.from(nativeRoots)) {
+    try {
+      nativeRoots.add(realpathSync(dir));
+    } catch {
+      // Ignore unresolvable paths.
+    }
+  }
+  if (nativeRoots.has(modelsDir) || nativeRoots.has(resolvedModelsDir)) return undefined;
+  const slug = companion.hfRepo.split('/')[1].toLowerCase();
+  return findHy4Dfly2InRoot(modelsDir, slug);
 }

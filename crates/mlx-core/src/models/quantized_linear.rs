@@ -637,26 +637,135 @@ impl LinearProj {
         }
     }
 
-    pub(crate) fn forward_logits(&self, x: &MxArray) -> Result<MxArray> {
-        if let Self::Quantized(q) = self
-            && let Some(logits) = q.try_head_f32(x)?
+    /// Route a standard BF16 LM-head projection through Metal's 2-MMA hi+lo NAX
+    /// kernel (`mlx_hy4_bf16_lm_head`) when `6 <= M <= 32`, `K % 32 == 0`, and
+    /// `V >= 256`, computing Float32 logits in one batched dispatch. Callers
+    /// that must match `Linear::forward` BF16 rounding cast BF16 inputs' outputs
+    /// back to BFloat16; `forward_logits_keep_f32` keeps Float32 directly.
+    #[cfg(target_os = "macos")]
+    fn try_bf16_lm_head_nax(lin: &Linear, x: &MxArray) -> Result<Option<MxArray>> {
+        use crate::array::DType;
+        if lin.get_bias().is_some()
+            || !unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() }
         {
-            return Ok(logits);
+            return Ok(None);
         }
-        self.forward(x)
+        let w = lin.get_weight();
+        if w.ndim()? != 2 || w.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let x_shape = x.shape()?;
+        if x_shape.len() < 2 {
+            return Ok(None);
+        }
+        let Some(&k) = x_shape.last() else {
+            return Ok(None);
+        };
+        let v = w.shape_at(0)?;
+        if w.shape_at(1)? != k || k <= 0 || k % 32 != 0 || v < 256 {
+            return Ok(None);
+        }
+        let mut m = 1i64;
+        for &dim in &x_shape[..x_shape.len() - 1] {
+            let Some(next) = m.checked_mul(dim) else {
+                return Ok(None);
+            };
+            m = next;
+        }
+        if !(6..=32).contains(&m) || m.saturating_mul(k) < 8 || v.saturating_mul(k) < 8 {
+            return Ok(None);
+        }
+        let x2d = if x_shape.len() == 2 {
+            x.clone()
+        } else {
+            x.reshape(&[m, k])?
+        };
+        let xf = if x2d.dtype()? == DType::Float32 {
+            x2d
+        } else {
+            x2d.astype(DType::Float32)?
+        };
+        let ptr = unsafe { sys::mlx_hy4_bf16_lm_head(xf.as_raw_ptr(), w.as_raw_ptr()) };
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let out = MxArray::from_handle(ptr, "hy4_bf16_lm_head_nax")?;
+        if x_shape.len() == 2 {
+            Ok(Some(out))
+        } else {
+            let mut out_shape = x_shape.to_vec();
+            if let Some(last) = out_shape.last_mut() {
+                *last = v;
+            }
+            out.reshape(&out_shape).map(Some)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn try_bf16_lm_head_nax(_lin: &Linear, _x: &MxArray) -> Result<Option<MxArray>> {
+        Ok(None)
+    }
+
+    pub(crate) fn forward_logits(&self, x: &MxArray) -> Result<MxArray> {
+        match self {
+            Self::Quantized(q) => {
+                if let Some(logits) = q.try_head_f32(x)? {
+                    return Ok(logits);
+                }
+                q.forward(x)
+            }
+            Self::Standard(lin) => {
+                if let Some(logits) = Self::try_bf16_lm_head_nax(lin, x)? {
+                    if x.dtype()? == crate::array::DType::BFloat16 {
+                        return logits.astype(crate::array::DType::BFloat16);
+                    }
+                    return Ok(logits);
+                }
+                lin.forward(x)
+            }
+        }
     }
 
     /// Logits projection that avoids casting an FP32 affine quantized_matmul
     /// output down to BF16 when the caller immediately consumes FP32 logits
-    /// (e.g., for softcap / argmax). Native BF16 projections still return BF16.
+    /// (e.g., for softcap / argmax). On Metal NAX, standard BF16 LM heads with
+    /// `6 <= M <= 32`, `K % 32 == 0`, and `V >= 256` also route directly to
+    /// Float32 via `mlx_hy4_bf16_lm_head`.
     pub(crate) fn forward_logits_keep_f32(&self, x: &MxArray) -> Result<MxArray> {
-        if let Self::Quantized(q) = self {
-            if let Some(logits) = q.try_head_f32(x)? {
-                return Ok(logits);
+        match self {
+            Self::Quantized(q) => {
+                if let Some(logits) = q.try_head_f32(x)? {
+                    return Ok(logits);
+                }
+                q.forward_keep_f32(x)
             }
-            return q.forward_keep_f32(x);
+            Self::Standard(lin) => {
+                if let Some(logits) = Self::try_bf16_lm_head_nax(lin, x)? {
+                    return Ok(logits);
+                }
+                lin.forward(x)
+            }
         }
-        self.forward(x)
+    }
+
+    /// Batched multi-lane LM-head logits projection for `[lanes, rows, K]`:
+    /// quantized heads take the 16/32-row lane tier (`forward_lanes`), while
+    /// standard BF16 heads take one batched Metal `mlx_hy4_bf16_lm_head` NAX
+    /// dispatch when eligible, casting back to BFloat16 for BF16 inputs to
+    /// preserve exact BF16 tie-breaking parity with `Linear::forward`.
+    pub(crate) fn forward_logits_lanes(&self, x: &MxArray) -> Result<MxArray> {
+        match self {
+            Self::Quantized(q) => q.forward_lanes(x),
+            Self::Standard(lin) => {
+                if let Some(logits) = Self::try_bf16_lm_head_nax(lin, x)? {
+                    if x.dtype()? == crate::array::DType::BFloat16 {
+                        return logits.astype(crate::array::DType::BFloat16);
+                    }
+                    return Ok(logits);
+                }
+                forward_per_lane(x, |lane| lin.forward(lane))
+            }
+        }
     }
 
     /// Compact exact symmetric GGUF Q8_0 (`bits=8, group_size=32`, native Float16 `scales`,
@@ -11532,6 +11641,117 @@ mod clef_row_gather_tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn standard_bf16_lm_head_nax_matches_standard_linear_and_is_row_invariant() -> Result<()> {
+        use crate::array::DType;
+        let metal_nax =
+            unsafe { sys::mlx_metal_is_available() && sys::mlx_metal_is_nax_available() };
+        let (v, k) = (256i64, 256i64);
+        unsafe { sys::mlx_seed(0xBF16_1001) };
+        let w = MxArray::random_normal(&[v, k], 0.0, 0.05, Some(DType::BFloat16))?;
+        w.eval();
+        let lin = Linear::from_weights(&w, None)?;
+        let proj = LinearProj::Standard(lin);
+
+        let x32 = MxArray::random_normal(&[4, 8, k], 0.0, 0.5, Some(DType::BFloat16))?;
+        x32.eval();
+        let x8 = x32.slice_axis(0, 0, 1)?;
+        let x16 = x32.slice_axis(0, 0, 2)?;
+        let x1 = x8.slice_axis(1, 0, 1)?;
+
+        // M=1 falls back to standard BF16 forward.
+        let y1 = proj.forward_logits(&x1)?;
+        assert_eq!(y1.dtype()?, DType::BFloat16);
+
+        // Reference: standard BF16 Linear::forward and FP32 matmul of BF16 input against BF16 weight.
+        let std_bf16_32 = proj.forward(&x32)?;
+        assert_eq!(std_bf16_32.dtype()?, DType::BFloat16);
+        let ref32 = x32
+            .reshape(&[32, k])?
+            .astype(DType::Float32)?
+            .matmul(&w.astype(DType::Float32)?.transpose(None)?)?;
+        let ref32_vals = ref32.to_float32()?;
+
+        for (lanes, x) in [(1i64, &x8), (2, &x16), (4, &x32)] {
+            let got_logits = proj.forward_logits(x)?;
+            let got_keep = proj.forward_logits_keep_f32(x)?;
+            let got_lanes = proj.forward_logits_lanes(x)?;
+            let expected_shape = [lanes, 8, v];
+            assert_eq!(got_logits.shape()?.as_ref(), &expected_shape);
+            assert_eq!(got_keep.shape()?.as_ref(), &expected_shape);
+            assert_eq!(got_lanes.shape()?.as_ref(), &expected_shape);
+            assert_eq!(got_logits.dtype()?, DType::BFloat16);
+            assert_eq!(got_lanes.dtype()?, DType::BFloat16);
+            if metal_nax {
+                assert_eq!(got_keep.dtype()?, DType::Float32);
+            } else {
+                assert_eq!(got_keep.dtype()?, DType::BFloat16);
+            }
+            let got_bf16 = got_logits.to_uint16_native()?;
+            let lanes_bf16 = got_lanes.to_uint16_native()?;
+            assert_eq!(
+                got_bf16, lanes_bf16,
+                "lanes={lanes}: forward_logits vs forward_logits_lanes BF16 bits"
+            );
+            let got_vals = got_logits.astype(DType::Float32)?.to_float32()?;
+            let keep_vals = got_keep.astype(DType::Float32)?.to_float32()?;
+            assert_eq!(got_vals.len(), (lanes * 8 * v) as usize);
+            let mut max_abs_bf16 = 0.0f32;
+            let mut max_abs_f32 = 0.0f32;
+            for (idx, (&g, &f)) in got_vals.iter().zip(keep_vals.iter()).enumerate() {
+                max_abs_bf16 = max_abs_bf16.max((g - ref32_vals[idx]).abs());
+                max_abs_f32 = max_abs_f32.max((f - ref32_vals[idx]).abs());
+            }
+            assert!(
+                max_abs_bf16 < 2e-2,
+                "lanes={lanes}: BF16 max abs error vs f32 reference {max_abs_bf16} too large"
+            );
+            assert!(
+                max_abs_f32 < 5e-3,
+                "lanes={lanes}: keep_f32 max abs error vs f32 reference {max_abs_f32} too large"
+            );
+        }
+
+        // Lane 0 rows must be bit-identical across M=8, M=16, and M=32 for both BF16 and F32!
+        if metal_nax {
+            let b8 = proj.forward_logits(&x8)?.to_uint16_native()?;
+            let b16 = proj
+                .forward_logits_lanes(&x16)?
+                .slice_axis(0, 0, 1)?
+                .to_uint16_native()?;
+            let b32 = proj
+                .forward_logits_lanes(&x32)?
+                .slice_axis(0, 0, 1)?
+                .to_uint16_native()?;
+            assert_eq!(b8, b16, "M=8 vs M=16 lane-0 BF16 bit invariance");
+            assert_eq!(b8, b32, "M=8 vs M=32 lane-0 BF16 bit invariance");
+
+            let f8: Vec<u32> = proj
+                .forward_logits_keep_f32(&x8)?
+                .to_float32()?
+                .iter()
+                .map(|f| f.to_bits())
+                .collect();
+            let f16: Vec<u32> = proj
+                .forward_logits_keep_f32(&x16)?
+                .slice_axis(0, 0, 1)?
+                .to_float32()?
+                .iter()
+                .map(|f| f.to_bits())
+                .collect();
+            let f32_l0: Vec<u32> = proj
+                .forward_logits_keep_f32(&x32)?
+                .slice_axis(0, 0, 1)?
+                .to_float32()?
+                .iter()
+                .map(|f| f.to_bits())
+                .collect();
+            assert_eq!(f8, f16, "M=8 vs M=16 lane-0 F32 bit invariance");
+            assert_eq!(f8, f32_l0, "M=8 vs M=32 lane-0 F32 bit invariance");
+        }
+        Ok(())
     }
 }
 

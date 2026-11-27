@@ -108,7 +108,9 @@ static mlx_array *qwen4_dense_prefill_impl(mlx_array *input, mlx_array *weight,
     if (x.ndim() < 2 || x.dtype() != mlx::core::bfloat16 || x.shape(-1) <= 0)
       return nullptr;
     int k = x.shape(-1);
-    if (x.size() / k < 256 || x.size() / k > 65536 ||
+    int rows = x.size() / k;
+    int min_rows = activate ? 256 : 5;
+    if (rows < min_rows || rows > 65536 ||
         !mlx::core::metal::is_nax_available() || !mlx::core::env::enable_tf32())
       return nullptr;
     const auto &w = *reinterpret_cast<array *>(weight);
@@ -119,24 +121,26 @@ static mlx_array *qwen4_dense_prefill_impl(mlx_array *input, mlx_array *weight,
         s.shape() != b.shape())
       return nullptr;
     int n = w.shape(0);
-    if (k % 64 || n <= 0 || n % 64)
+    if (k % 64 || n <= 0 || n % 64 || w.shape(1) != k / 4 ||
+        s.shape(0) != n || s.shape(1) != k / 32)
       return nullptr;
-    int rows = x.size() / k;
-    // The reference's paired shared projection also uses plain NAX. Its
-    // 640/1280 output columns have the same independent 64-column tiles.
-    bool shared_shape = !activate && rows >= 512 && rows <= 1024 && k == 2560 &&
-                        (n == 640 || n == 1280);
-    if ((n < 2048 && (rows < 1024 || k < 8192) && !shared_shape) ||
-        w.shape(1) != k / 4 || s.shape(0) != n || s.shape(1) != k / 32)
-      return nullptr;
-    // Same selection as QuantizedMatmul::qmm_splitk; it falls through to NAX
-    // only when there is one partition. Shape tails remain bounds checked.
-    int partitions = std::max(1, 512 / (((n + 31) / 32) * ((rows + 31) / 32)));
-    partitions = std::min(partitions, k / 32);
-    while (partitions > 1 && k % (partitions * 32))
-      --partitions;
-    if (partitions > 1)
-      return nullptr;
+    if (rows >= 256) {
+      // The reference's paired shared projection also uses plain NAX. Its
+      // 640/1280 output columns have the same independent 64-column tiles.
+      bool shared_shape = !activate && rows >= 512 && rows <= 1024 &&
+                          k == 2560 && (n == 640 || n == 1280);
+      if (n < 2048 && (rows < 1024 || k < 8192) && !shared_shape)
+        return nullptr;
+      // Same selection as QuantizedMatmul::qmm_splitk; it falls through to NAX
+      // only when there is one partition. Shape tails remain bounds checked.
+      int partitions =
+          std::max(1, 512 / (((n + 31) / 32) * ((rows + 31) / 32)));
+      partitions = std::min(partitions, k / 32);
+      while (partitions > 1 && k % (partitions * 32))
+        --partitions;
+      if (partitions > 1)
+        return nullptr;
+    }
     if (activate) {
       if (n != 320 || k != 10240)
         return nullptr;
@@ -144,8 +148,9 @@ static mlx_array *qwen4_dense_prefill_impl(mlx_array *input, mlx_array *weight,
           {x, w, s, b, native_bf16_silu_table()});
       return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
     }
-    // The 320-column mixer projection fills the GPU only with 32-row tiles.
-    const bool bm32 = n == 320 && k == 10240;
+    // Use 32-row tiles for short windows (< 64 rows) and the 320-column mixer
+    // projection so small batches avoid wasted NAX tile rows and fill the GPU.
+    const bool bm32 = rows < 64 || (n == 320 && k == 10240);
     auto result = bm32 ? qwen4_dense_prefill_dispatch<32>({x, w, s, b})
                        : qwen4_dense_prefill_dispatch<64>({x, w, s, b});
     return reinterpret_cast<mlx_array *>(new array(std::move(result[0])));

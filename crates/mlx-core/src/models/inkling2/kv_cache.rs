@@ -1122,6 +1122,14 @@ impl SpecPagedCache for Inkling2KVCacheCoordinator {
         PruneOnlySpecPagedCache::new(&mut self.inner).record_rows(seq_id, tokens)
     }
 
+    fn patch_recorded_tokens(
+        &mut self,
+        seq_id: u32,
+        tokens: &[u32],
+    ) -> std::result::Result<(), String> {
+        self.patch_last_recorded_tokens_all(seq_id, tokens)
+    }
+
     fn rollback_rows(&mut self, seq_id: u32, rows: usize) -> std::result::Result<(), String> {
         PruneOnlySpecPagedCache::new(&mut self.inner).rollback_rows(seq_id, rows)
     }

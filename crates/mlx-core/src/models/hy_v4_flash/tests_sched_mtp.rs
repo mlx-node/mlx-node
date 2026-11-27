@@ -47,17 +47,19 @@ fn drafts_fill_the_row_cap_after_the_decode_rows() {
 
 #[test]
 fn mtp_wave_row_cap_accommodates_multi_lane_depth_two_and_three() {
+    let mtp_lookahead = MTP_DEPTH_MAX + 1;
     for base in [11usize, 12] {
-        let cap = mtp_wave_row_cap(base, 4, true, false);
+        let cap = mtp_wave_row_cap(base, 4, mtp_lookahead, false);
         assert_eq!(cap, 16);
         assert_eq!(grants(4, 1, cap), vec![1, 1, 1, 1]);
         assert_eq!(grants(4, 2, cap), vec![2, 2, 2, 2]);
         assert_eq!(grants(4, 3, cap), vec![3, 3, 3, 3]);
-        assert_eq!(mtp_wave_row_cap(base, 4, false, false), base);
-        assert_eq!(mtp_wave_row_cap(base, 4, true, true), base);
+        assert_eq!(mtp_wave_row_cap(base, 4, 1, false), base);
+        assert_eq!(mtp_wave_row_cap(base, 4, mtp_lookahead, true), base);
+        assert_eq!(mtp_wave_row_cap(base, 4, 6, false), 24);
     }
-    assert_eq!(mtp_wave_row_cap(12, 2, true, false), 12);
-    assert_eq!(mtp_wave_row_cap(11, 3, true, false), 12);
+    assert_eq!(mtp_wave_row_cap(12, 2, mtp_lookahead, false), 12);
+    assert_eq!(mtp_wave_row_cap(11, 3, mtp_lookahead, false), 12);
 }
 
 /// Every lane keeps its decode row; a lane is cut only after every lane
@@ -249,7 +251,7 @@ fn the_paged_plan_takes_the_scheduled_lane() {
         },
         &generation_defaults(),
     );
-    assert_eq!(turn_lookahead_rows(PAGED_PLAN, &p), LOOKAHEAD_MAX);
+    assert_eq!(turn_lookahead_rows(PAGED_PLAN, &p), MTP_DEPTH_MAX + 1);
 }
 
 /// Real tiny `Inner` + `Paged::open` + `MtpLayer` verifying:

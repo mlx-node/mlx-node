@@ -756,8 +756,7 @@ impl Decoder {
         #[cfg(test)]
         self.submit_log.borrow_mut().push(context.to_owned());
         if crate::engine::persistence::compiled_forward_backend_available() {
-            MxArray::async_eval_arrays(arrays);
-            Ok(())
+            MxArray::flush_graph_barrier_with_context(arrays, context)
         } else if super::super::cuda_qwen4_fast_enabled() {
             Self::cuda_async_eval(arrays);
             Ok(())

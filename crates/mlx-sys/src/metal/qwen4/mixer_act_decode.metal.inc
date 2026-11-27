@@ -14,27 +14,33 @@ constexpr int NB = K / BLOCK;
 constexpr int SPLIT = 8;
 constexpr int PER = NB / SPLIT;
 static_assert(NB % SPLIT == 0, "whole blocks per simdgroup");
+constexpr int TILE = ROWS < 4 ? ROWS : 4;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint first = threadgroup_position_in_grid.y;
-threadgroup float terms[ROWS * NB * 32];
+const int row_base = int(threadgroup_position_in_grid.z) * TILE;
+const int active = min(TILE, ROWS - row_base);
+if (active <= 0) return;
+threadgroup float terms[TILE * NB * 32];
 for (int j = 0; j < PER; ++j) {
   const int blk = int(sg) * PER + j;
   const int col = blk * BLOCK + lane * VP;
-  float values[ROWS][VP];
-  float sum[ROWS];
-  for (int row = 0; row < ROWS; ++row) sum[row] = load_vector<T,float,VP,8>(x + row * K + col, values[row]);
+  float values[TILE][VP];
+  float sum[TILE];
+  for (int r = 0; r < active; ++r)
+    sum[r] = load_vector<T,float,VP,8>(x + (row_base + r) * K + col, values[r]);
   const auto codes = reinterpret_cast<const device uchar*>(w) + first * K + col;
   const size_t side = first * (K / 32) + col / 32;
   const float scale = float(scales[side]), bias = float(biases[side]);
-  for (int row = 0; row < ROWS; ++row)
-    terms[(row * NB + blk) * 32 + lane] = qdot<float,VP,8,false>(codes, values[row], scale, bias, sum[row]);
+  for (int r = 0; r < active; ++r)
+    terms[(r * NB + blk) * 32 + lane] = qdot<float,VP,8,false>(codes, values[r], scale, bias, sum[r]);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sg != 0) return;
-for (int row = 0; row < ROWS; ++row) {
+for (int r = 0; r < active; ++r) {
+  const int row = row_base + r;
   float result = 0;
-  for (int blk = 0; blk < NB; ++blk) result += terms[(row * NB + blk) * 32 + lane];
+  for (int blk = 0; blk < NB; ++blk) result += terms[(r * NB + blk) * 32 + lane];
   const float value = simd_sum(result);
   if (lane == 0) {
     using O = metal::remove_cv_t<metal::remove_reference_t<decltype(out[0])>>;

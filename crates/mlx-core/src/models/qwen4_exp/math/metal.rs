@@ -419,7 +419,7 @@ pub(in crate::models::qwen4_exp) mod rows {
     use napi::{Error, Result};
     use std::sync::Arc;
 
-    pub(crate) const MAX_ROWS: i64 = 4;
+    pub(crate) const MAX_ROWS: i64 = 16;
 
     fn backend() -> bool {
         crate::engine::persistence::compiled_forward_backend_available()

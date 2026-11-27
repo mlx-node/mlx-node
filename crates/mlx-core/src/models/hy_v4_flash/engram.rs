@@ -8,7 +8,7 @@
 
 use napi::{Error, Result};
 
-use super::moe::qlinear;
+use super::moe::{RowKind, qlinear, qlinear_for};
 use super::weights::EngramWeights;
 use crate::array::{DType, MxArray};
 use crate::models::engram_hash::{EngramConfig, EngramHasher};
@@ -111,6 +111,18 @@ pub fn keeps(ids: &[u32], pad: usize) -> Vec<bool> {
 /// `[n, cols, head_dim]` on the rows `keep` marks (the others stay x);
 /// in x's dtype.
 pub fn forward(x: &MxArray, rows: &[f32], keep: &[bool], w: &EngramWeights) -> Result<MxArray> {
+    forward_for(x, rows, keep, w, RowKind::Prefill)
+}
+
+/// [`forward`] with explicit [`RowKind`] so `RowKind::Decode` stays on the
+/// row-invariant Q8 decode kernel across `1..=32` rows.
+pub fn forward_for(
+    x: &MxArray,
+    rows: &[f32],
+    keep: &[bool],
+    w: &EngramWeights,
+    kind: RowKind,
+) -> Result<MxArray> {
     let &[n, hc, d] = dims(x)?.as_slice() else {
         return Err(bad(format!(
             "streams must be [n, hc, d], got {:?}",
@@ -146,7 +158,7 @@ pub fn forward(x: &MxArray, rows: &[f32], keep: &[bool], w: &EngramWeights) -> R
             w.kv.shape_at(0)?
         )));
     }
-    let kv_raw = qlinear(&nr, &w.kv)?;
+    let kv_raw = qlinear_for(&nr, &w.kv, kind)?;
     let xf = if x.dtype()? == DType::Float32 {
         x.clone()
     } else {

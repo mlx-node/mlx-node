@@ -1990,7 +1990,15 @@ impl Inkling2Inner {
             }
             // Drain any in-flight `async_eval_arrays` command buffer from the just-closed turn so
             // dropping `ctx` immediately releases its MLX GPU ring buffers back to active memory.
-            crate::array::memory::synchronize();
+            if let Err(err) = crate::array::memory::synchronize_checked("inkling2_take_victim") {
+                tracing::warn!(
+                    target: "mlx_core::inkling2::scheduler",
+                    seq_id,
+                    error = %err,
+                    "Inkling2 draft-context victim eviction aborted: GPU synchronize failed"
+                );
+                return LedgerTaken::default();
+            }
             let active_before = crate::array::memory::active_memory_bytes();
             let Some(ctx) = self.dspark_turn_contexts.remove(&seq_id) else {
                 return LedgerTaken::default();
@@ -2838,6 +2846,10 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.has_speculative_draft() && self.paged.is_some()
     }
 
+    fn supports_sampled_adaptive_scheduled_speculation(&self) -> bool {
+        true
+    }
+
     fn speculative_turn_requires_exclusive_lane(
         &self,
         params: &crate::engine::params::ChatParams,
@@ -2848,6 +2860,19 @@ impl HybridSchedulerBackend for Inkling2Inner {
             params,
             policy.mode,
         )
+    }
+
+    fn speculative_turn_exclusive_allows_concurrent_fallback(
+        &self,
+        params: &crate::engine::params::ChatParams,
+    ) -> bool {
+        let policy = super::dflash2::Inkling2VerifyTreePolicy::from_env();
+        policy.mode == super::dflash2::Inkling2VerifyTreeMode::Auto
+            && should_use_exclusive_verify_tree_lane(
+                self.dflash2.as_ref().map(|d| d.config.block_size),
+                params,
+                policy.mode,
+            )
     }
 
     fn scheduled_sampled_rows(&self) -> bool {
@@ -2930,6 +2955,45 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.verify_scheduled_dspark(rows)
     }
 
+    fn supports_device_scheduled_verify(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.paged.is_some()
+                && self.has_speculative_draft()
+                && unsafe { mlx_sys::mlx_metal_is_available() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn supports_greedy_scheduled_verify(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.paged.is_some()
+                && self.has_speculative_draft()
+                && unsafe { mlx_sys::mlx_metal_is_available() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn run_scheduled_verify_device(
+        &mut self,
+        rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        self.verify_scheduled_dspark_device(rows, device_draft_ids, greedy_argmax)
+    }
+
+    fn patch_scheduled_verify_tokens(&mut self, seq_id: SeqId, tokens: &[u32]) -> Result<()> {
+        self.patch_scheduled_dspark_verify_tokens(seq_id, tokens)
+    }
+
     fn commit_scheduled_verify(
         &mut self,
         rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyCommit],
@@ -2949,9 +3013,9 @@ impl HybridSchedulerBackend for Inkling2Inner {
         rt.coordinator
             .eval_pending_pool_writes_all()
             .map_err(Error::from_reason)?;
-        // Queue async evaluation of all updated ShortConv + DraftContextWindow states in ONE
-        // non-blocking batch (same MLX stream guarantees materialization before the next step
-        // reads them; durable StateDisk capture explicitly syncs via `eval_conv_state_arrays`).
+        // Queue checked async evaluation of any unevaluated ShortConv + DraftContextWindow states
+        // in ONE non-blocking batch (same MLX stream guarantees materialization before the next
+        // step reads them; durable StateDisk capture explicitly syncs via `eval_conv_state_arrays`).
         let mut conv_arrays: Vec<&MxArray> = Vec::with_capacity(rows.len() * (48 * 4 + 1));
         for &(seq_id, _) in rows {
             if let Some(conv) = rt.conv_states.get(&seq_id) {
@@ -2966,8 +3030,12 @@ impl HybridSchedulerBackend for Inkling2Inner {
                 dw.collect_arrays(&mut conv_arrays);
             }
         }
+        conv_arrays.retain(|arr| !arr.is_available());
         if !conv_arrays.is_empty() {
-            MxArray::async_eval_arrays(&conv_arrays);
+            MxArray::flush_graph_barrier_with_context(
+                &conv_arrays,
+                "inkling2_finish_decode_batch",
+            )?;
         }
         for &(seq_id, _) in rows {
             rt.coordinator
@@ -3470,7 +3538,7 @@ mod verify_tree_routing_tests {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -16411,6 +16479,373 @@ pub(super) mod tests {
                 rt.state_store.host_resident_bytes(),
                 "HostBudgetAccount must stay byte-exact after releasing all 4 sequences"
             );
+        }
+    }
+
+    #[test]
+    fn scheduled_device_id_and_greedy_argmax_verify_parity_patching_and_rollback() {
+        use crate::array::{DType, MxArray};
+        use crate::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
+        };
+        use crate::stream::{DeviceType, Stream};
+
+        let make_prefilled = |seqs: &[(u32, &[u32], bool)]| {
+            let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+            let stream = Stream::default(DeviceType::Gpu);
+            for &(seq_id, prompt, spec) in seqs {
+                let prefix = inner
+                    .prepare_prefix_sync(seq_id, prompt, true, 0)
+                    .expect("prepare_prefix_sync");
+                if spec {
+                    assert!(
+                        inner
+                            .begin_scheduled_speculation(seq_id, 0)
+                            .expect("begin_scheduled_speculation")
+                    );
+                }
+                let _ = inner
+                    .run_scheduled_prefill_slice(
+                        seq_id,
+                        prompt,
+                        &prefix,
+                        0,
+                        prompt.len(),
+                        stream,
+                        true,
+                    )
+                    .expect("prefill slice");
+                inner
+                    .reserve_scheduled_speculation(seq_id, 8)
+                    .expect("reserve lookahead");
+            }
+            inner
+        };
+
+        // 1. Capability flags active on Metal paged runtime.
+        let probe = make_prefilled(&[(1, &[11, 12, 13, 14, 15, 16], true)]);
+        assert!(probe.supports_device_scheduled_verify());
+        assert!(probe.supports_greedy_scheduled_verify());
+
+        // 2. 1-lane wave: Device-ID + GreedyArgmax vs Host-ID FullSoftcap + argmax.
+        {
+            let prompt: &[u32] = &[11, 12, 13, 14, 15, 16];
+            let mut host_m = make_prefilled(&[(1, prompt, true)]);
+            let mut dev_m = make_prefilled(&[(1, prompt, true)]);
+
+            let real_toks = vec![20u32, 21, 22, 23, 24];
+            let host_logits = host_m
+                .run_scheduled_verify(&[ScheduledVerifyRow {
+                    seq_id: 1,
+                    first_position: prompt.len() as u32,
+                    tokens: real_toks.clone(),
+                    speculative: true,
+                }])
+                .expect("host verify");
+            let host_argmax = host_logits
+                .argmax(-1, None)
+                .unwrap()
+                .astype(DType::Int32)
+                .unwrap()
+                .reshape(&[real_toks.len() as i64])
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            host_m
+                .retract_open_dspark_wave()
+                .expect("close host ticket");
+
+            let dev_drafts = MxArray::from_int32(&[21, 22, 23, 24], &[4])
+                .unwrap()
+                .add(&MxArray::scalar_int(0).unwrap())
+                .unwrap();
+            assert!(!dev_drafts.is_available());
+            let dev_argmax_arr = dev_m
+                .run_scheduled_verify_device(
+                    &[ScheduledVerifyRow {
+                        seq_id: 1,
+                        first_position: prompt.len() as u32,
+                        tokens: vec![20, 0, 0, 0, 0],
+                        speculative: true,
+                    }],
+                    &[Some(&dev_drafts)],
+                    true,
+                )
+                .expect("device greedy verify");
+            assert_eq!(dev_argmax_arr.dtype().unwrap(), DType::Int32);
+            assert_eq!(dev_argmax_arr.shape().unwrap().as_ref(), &[5]);
+            let dev_argmax = dev_argmax_arr.to_int32().unwrap().to_vec();
+            assert_eq!(
+                dev_argmax, host_argmax,
+                "1-lane device-ID GreedyArgmax must match host FullSoftcap + argmax bit-for-bit"
+            );
+
+            // Placeholder records must exist across BOTH Global and SWA before patching.
+            {
+                let rt = dev_m.paged.as_ref().unwrap();
+                for gid in 0..rt.coordinator.groups().len() {
+                    let rec = rt
+                        .coordinator
+                        .adapter(gid)
+                        .unwrap()
+                        .request_tokens_for(1)
+                        .unwrap();
+                    assert_eq!(&rec[prompt.len()..], &[u32::MAX; 5]);
+                }
+            }
+
+            // Patch placeholders with real host tokens and commit `keep = 3`.
+            dev_m
+                .patch_scheduled_verify_tokens(1, &real_toks)
+                .expect("patch seq 1");
+            let commit_res = dev_m
+                .commit_scheduled_verify(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+                .expect("commit seq 1");
+            assert!(commit_res[0].is_ok());
+
+            // Both Global & SWA recorded histories AND DFlash2 draft context provenance must hold
+            // exact real tokens (zero `u32::MAX` or placeholder `0`s).
+            let mut expected = prompt.to_vec();
+            expected.extend_from_slice(&real_toks[..3]);
+            {
+                let rt = dev_m.paged.as_ref().unwrap();
+                for gid in 0..rt.coordinator.groups().len() {
+                    let rec = rt
+                        .coordinator
+                        .adapter(gid)
+                        .unwrap()
+                        .request_tokens_for(1)
+                        .unwrap();
+                    assert_eq!(
+                        rec,
+                        expected.as_slice(),
+                        "group {gid} recorded tokens mismatch"
+                    );
+                }
+            }
+            if let Some(lane) = dev_m.scheduled_dspark.seq_lanes.get(&1)
+                && let crate::models::inkling2::dflash2::Inkling2DraftContext::Dflash2(ref dctx) =
+                    lane.ctx
+            {
+                assert_eq!(
+                    dctx.cache.token_history(),
+                    expected.as_slice(),
+                    "on_patch_verify_tokens must update DFlash2 token provenance"
+                );
+            }
+        }
+
+        // 3. Multi-lane wave (2 ragged speculative lanes + 1 AR peer):
+        //    (a) device-ID + GreedyArgmax, (b) host-ID + GreedyArgmax, (c) device-ID + FullSoftcap
+        //    must all match host-ID FullSoftcap bit-for-bit!
+        {
+            let p1: &[u32] = &[10, 11, 12, 13, 14, 15];
+            let p2: &[u32] = &[30, 31, 32, 33, 34, 35, 36, 37];
+            let p3: &[u32] = &[50, 51, 52, 53, 54];
+            let setup = [(1u32, p1, true), (2u32, p2, true), (3u32, p3, false)];
+
+            let mut host_m = make_prefilled(&setup);
+            let mut dev_greedy_m = make_prefilled(&setup);
+            let mut host_greedy_m = make_prefilled(&setup);
+            let mut dev_logits_m = make_prefilled(&setup);
+
+            let r1 = vec![20u32, 21, 22, 23, 24]; // 5 rows (full accept test)
+            let r2 = vec![40u32, 41, 42, 43]; // 4 rows (partial accept test)
+            let r3 = vec![60u32]; // 1 row AR peer
+            let total_rows = r1.len() + r2.len() + r3.len();
+
+            let host_rows = vec![
+                ScheduledVerifyRow {
+                    seq_id: 1,
+                    first_position: p1.len() as u32,
+                    tokens: r1.clone(),
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 2,
+                    first_position: p2.len() as u32,
+                    tokens: r2.clone(),
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 3,
+                    first_position: p3.len() as u32,
+                    tokens: r3.clone(),
+                    speculative: false,
+                },
+            ];
+            let host_logits = host_m.run_scheduled_verify(&host_rows).expect("host wave");
+            let host_logits_f32 = host_logits.to_float32().unwrap().to_vec();
+            let host_argmax = host_logits
+                .argmax(-1, None)
+                .unwrap()
+                .astype(DType::Int32)
+                .unwrap()
+                .reshape(&[total_rows as i64])
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            host_m
+                .retract_open_dspark_wave()
+                .expect("close host multi-lane ticket");
+
+            let d1 = MxArray::from_int32(&[21, 22, 23, 24], &[4]).unwrap();
+            let d2 = MxArray::from_int32(&[41, 42, 43], &[3]).unwrap();
+            let dev_rows = vec![
+                ScheduledVerifyRow {
+                    seq_id: 1,
+                    first_position: p1.len() as u32,
+                    tokens: vec![20, 0, 0, 0, 0],
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 2,
+                    first_position: p2.len() as u32,
+                    tokens: vec![40, 0, 0, 0],
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 3,
+                    first_position: p3.len() as u32,
+                    tokens: r3.clone(),
+                    speculative: false,
+                },
+            ];
+
+            // (a) Device-ID + GreedyArgmax
+            let dev_greedy = dev_greedy_m
+                .run_scheduled_verify_device(&dev_rows, &[Some(&d1), Some(&d2), None], true)
+                .expect("device greedy multi-lane wave");
+            assert_eq!(dev_greedy.shape().unwrap().as_ref(), &[total_rows as i64]);
+            assert_eq!(
+                dev_greedy.to_int32().unwrap().as_ref(),
+                host_argmax.as_slice(),
+                "multi-lane device-ID GreedyArgmax mismatch"
+            );
+            dev_greedy_m
+                .patch_scheduled_verify_tokens(1, &r1)
+                .expect("patch 1");
+            dev_greedy_m
+                .patch_scheduled_verify_tokens(2, &r2)
+                .expect("patch 2");
+            let commits = dev_greedy_m
+                .commit_scheduled_verify(&[
+                    ScheduledVerifyCommit { seq_id: 1, keep: 5 },
+                    ScheduledVerifyCommit { seq_id: 2, keep: 2 },
+                    ScheduledVerifyCommit { seq_id: 3, keep: 1 },
+                ])
+                .expect("commit wave");
+            assert!(commits.iter().all(Result::is_ok));
+            assert_eq!(dev_greedy_m.scheduled_dspark.multi_lane_verify_waves, 1);
+
+            // (b) Host-ID + GreedyArgmax
+            let host_greedy = host_greedy_m
+                .run_scheduled_verify_device(&host_rows, &[None, None, None], true)
+                .expect("host greedy multi-lane wave");
+            assert_eq!(
+                host_greedy.to_int32().unwrap().as_ref(),
+                host_argmax.as_slice(),
+                "multi-lane host-ID GreedyArgmax mismatch"
+            );
+            host_greedy_m
+                .retract_open_dspark_wave()
+                .expect("close host_greedy ticket");
+
+            // (c) Device-ID + FullSoftcap logits parity
+            let dev_full = dev_logits_m
+                .run_scheduled_verify_device(&dev_rows, &[Some(&d1), Some(&d2), None], false)
+                .expect("device full logits multi-lane wave");
+            let dev_full_f32 = dev_full.to_float32().unwrap().to_vec();
+            dev_logits_m
+                .retract_open_dspark_wave()
+                .expect("close dev_logits ticket");
+            assert_eq!(
+                dev_full_f32.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                host_logits_f32
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                "multi-lane device-ID FullSoftcap logits must be bit-identical to host-ID"
+            );
+        }
+
+        // 4. Clean error rollback: unpatched device lane fails commit without harming patched peer,
+        //    and invalid device_draft_ids shape retracts cleanly with zero placeholder leakage.
+        {
+            let p1: &[u32] = &[10, 11, 12, 13, 14, 15];
+            let p2: &[u32] = &[30, 31, 32, 33, 34, 35];
+            let mut m = make_prefilled(&[(1, p1, true), (2, p2, true)]);
+
+            let bad_shape = MxArray::from_int32(&[21, 22], &[2]).unwrap();
+            assert!(
+                m.run_scheduled_verify_device(
+                    &[ScheduledVerifyRow {
+                        seq_id: 1,
+                        first_position: p1.len() as u32,
+                        tokens: vec![20, 0, 0, 0, 0],
+                        speculative: true,
+                    }],
+                    &[Some(&bad_shape)],
+                    true,
+                )
+                .is_err()
+            );
+            assert!(m.scheduled_dspark.lane_batch.is_none());
+
+            let d1 = MxArray::from_int32(&[21, 22, 23], &[3]).unwrap();
+            let d2 = MxArray::from_int32(&[41, 42, 43], &[3]).unwrap();
+            let out = m
+                .run_scheduled_verify_device(
+                    &[
+                        ScheduledVerifyRow {
+                            seq_id: 1,
+                            first_position: p1.len() as u32,
+                            tokens: vec![20, 0, 0, 0],
+                            speculative: true,
+                        },
+                        ScheduledVerifyRow {
+                            seq_id: 2,
+                            first_position: p2.len() as u32,
+                            tokens: vec![40, 0, 0, 0],
+                            speculative: true,
+                        },
+                    ],
+                    &[Some(&d1), Some(&d2)],
+                    true,
+                )
+                .expect("open wave");
+            out.eval();
+
+            // Patch ONLY seq 2, leave seq 1 unpatched -> seq 1 must fail & retract to p1.len(),
+            // while seq 2 commits cleanly!
+            m.patch_scheduled_verify_tokens(2, &[40, 41, 42, 43])
+                .expect("patch seq 2");
+            let res = m
+                .commit_scheduled_verify(&[
+                    ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                    ScheduledVerifyCommit { seq_id: 2, keep: 3 },
+                ])
+                .expect("commit");
+            assert!(
+                res[0]
+                    .as_ref()
+                    .unwrap_err()
+                    .reason
+                    .contains("not patched before commit")
+            );
+            assert!(res[1].is_ok());
+
+            let rt = m.paged.as_ref().unwrap();
+            for gid in 0..rt.coordinator.groups().len() {
+                let a = rt.coordinator.adapter(gid).unwrap();
+                assert_eq!(a.request_tokens_for(1).unwrap(), p1);
+                assert_eq!(
+                    a.request_tokens_for(2).unwrap(),
+                    &[30, 31, 32, 33, 34, 35, 40, 41, 42]
+                );
+            }
         }
     }
 }

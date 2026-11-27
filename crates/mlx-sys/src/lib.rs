@@ -5289,6 +5289,31 @@ unsafe extern "C" {
         out_f16: bool,
     ) -> *mut mlx_array;
 
+    pub fn mlx_hy4_q8_dense_prefill_hilo(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        out_f16: bool,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_q8_grouped_prefill_hilo(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        out_f16: bool,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_q8_grouped_prefill_gated_hilo(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+        gate: *mut mlx_array,
+        out_f16: bool,
+    ) -> *mut mlx_array;
+
     pub fn mlx_hy4_kq_routed_decode(
         x: *mut mlx_array,
         slots: *mut mlx_array,
@@ -5392,6 +5417,17 @@ unsafe extern "C" {
     pub fn mlx_hy4_router_mv(x: *mut mlx_array, w: *mut mlx_array) -> *mut mlx_array;
 
     pub fn mlx_hy4_q8_dual_down_add(
+        routed_latent: *mut mlx_array,
+        shared_gu: *mut mlx_array,
+        w_up: *mut mlx_array,
+        s_up: *mut mlx_array,
+        w_sd: *mut mlx_array,
+        s_sd: *mut mlx_array,
+        limit: f32,
+        force_decode: bool,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_q8_dual_down_prefill_hilo(
         routed_latent: *mut mlx_array,
         shared_gu: *mut mlx_array,
         w_up: *mut mlx_array,
@@ -5598,6 +5634,78 @@ unsafe extern "C" {
         out_x: *mut *mut mlx_array,
         out_h: *mut *mut mlx_array,
     ) -> bool;
+
+    pub fn mlx_hy4_bf16_routed_decode(
+        x: *mut mlx_array,
+        slots: *mut mlx_array,
+        weights: *mut mlx_array,
+        wg: *mut mlx_array,
+        wu: *mut mlx_array,
+        wd: *mut mlx_array,
+        limit: f32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_dfly2_mla_attention(
+        q: *mut mlx_array,
+        k0: *mut mlx_array,
+        k1: *mut mlx_array,
+        idx: *mut mlx_array,
+        blk_kv: *mut mlx_array,
+        sinks: *mut mlx_array,
+        v_width: i32,
+        scale: f32,
+        causal: bool,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_indexer_score_decode_batched(
+        q: *mut mlx_array,
+        w: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        page_table: *mut mlx_array,
+        lane_meta: *mut mlx_array,
+        n_g_max: i32,
+        max_s_per_lane: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_indexer_topk_cells_batched(
+        scores: *mut mlx_array,
+        visible_groups: *mut mlx_array,
+        tail_starts: *mut mlx_array,
+        tail_lens: *mut mlx_array,
+        page_table: *mut mlx_array,
+        row_lane: *mut mlx_array,
+        n_top: i32,
+        kpool: i32,
+        kmax: i32,
+        block_size: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_dfly2_acorr_attend(
+        query: *mut mlx_array,
+        k0: *mut mlx_array,
+        k1: *mut mlx_array,
+        idx: *mut mlx_array,
+        ctx_sinks: *mut mlx_array,
+        block_kv: *mut mlx_array,
+        gate_lin: *mut mlx_array,
+        block_rel_bias: *mut mlx_array,
+        block_gate_bias: *mut mlx_array,
+        block_sink: *mut mlx_array,
+        slot_idx: i32,
+        scale: f32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_hy4_dfly2_acorr_block_merge(
+        read_ctx: *mut mlx_array,
+        query: *mut mlx_array,
+        block_kv: *mut mlx_array,
+        gate_lin: *mut mlx_array,
+        block_rel_bias: *mut mlx_array,
+        block_gate_bias: *mut mlx_array,
+        block_sink: *mut mlx_array,
+        slot_idx: i32,
+        scale: f32,
+    ) -> *mut mlx_array;
 }
 
 unsafe extern "C-unwind" {

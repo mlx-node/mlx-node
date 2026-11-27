@@ -403,6 +403,50 @@ pub(crate) trait SpecPagedCache {
         Ok(VerifyTicket::open(seq_id, pre_attn_tokens, rows))
     }
 
+    /// Overwrite the trailing `tokens.len()` placeholder (`u32::MAX`) entries
+    /// recorded for `seq_id` with real verified host token IDs. Families that
+    /// opt into device-resident scheduled verification override this (e.g.,
+    /// delegating to `PagedKVCacheAdapter::patch_last_recorded_tokens` or
+    /// `Inkling2KVCacheCoordinator::patch_last_recorded_tokens_all`).
+    fn patch_recorded_tokens(&mut self, seq_id: u32, _tokens: &[u32]) -> Result<(), String> {
+        Err(format!(
+            "patch_recorded_tokens(seq={seq_id}): cache does not support patching placeholder verify tokens"
+        ))
+    }
+
+    /// Patch the open verify cycle `ticket`'s trailing placeholder records for
+    /// `seq_id` with real host token IDs before [`Self::commit_cycle`].
+    fn patch_verify_tokens(
+        &mut self,
+        seq_id: u32,
+        ticket: &VerifyTicket,
+        tokens: &[u32],
+    ) -> Result<(), String> {
+        if ticket.seq_id != seq_id {
+            return Err(format!(
+                "patch_verify_tokens(seq={seq_id}) was handed sequence {}'s verify ticket",
+                ticket.seq_id
+            ));
+        }
+        if tokens.len() != ticket.rows {
+            return Err(format!(
+                "patch_verify_tokens(seq={seq_id}): token count {} != open ticket rows {}",
+                tokens.len(),
+                ticket.rows
+            ));
+        }
+        let open_at = committed_attn_tokens(self, seq_id)?;
+        let expected_open = ticket.pre_attn_tokens + ticket.rows as u64;
+        if open_at != expected_open {
+            return Err(format!(
+                "patch_verify_tokens(seq={seq_id}): the cache sits at {open_at} attention tokens \
+                 but the ticket describes a cycle of {} rows opened at {} (expected {expected_open})",
+                ticket.rows, ticket.pre_attn_tokens
+            ));
+        }
+        self.patch_recorded_tokens(seq_id, tokens)
+    }
+
     /// Close the cycle `ticket` opened: of the rows the verify wrote, keep
     /// the accepted prefix of `keep` and roll back the rest.
     ///
@@ -562,6 +606,10 @@ impl<C: SpecPagedCache> SpecPagedCache for NoSettleInCycle<C> {
         self.inner.frontier(seq_id)
     }
 
+    fn patch_recorded_tokens(&mut self, seq_id: u32, tokens: &[u32]) -> Result<(), String> {
+        self.inner.patch_recorded_tokens(seq_id, tokens)
+    }
+
     fn record_verify(&mut self, seq_id: u32, tokens: &[u32]) -> Result<VerifyTicket, String> {
         let ticket = self.inner.record_verify(seq_id, tokens)?;
         self.open_cycles.insert(seq_id);
@@ -670,6 +718,10 @@ impl<C: SpecPagedCache> SpecPagedCache for NoDurableSettleInCycle<C> {
 
     fn frontier(&self, seq_id: u32) -> Option<SpecFrontier> {
         self.inner.frontier(seq_id)
+    }
+
+    fn patch_recorded_tokens(&mut self, seq_id: u32, tokens: &[u32]) -> Result<(), String> {
+        self.inner.patch_recorded_tokens(seq_id, tokens)
     }
 
     fn record_verify(&mut self, seq_id: u32, tokens: &[u32]) -> Result<VerifyTicket, String> {

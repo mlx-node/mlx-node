@@ -19,7 +19,7 @@ import {
   catalogSupportedOnPlatform,
   MODEL_CATALOG,
 } from '@mlx-node/agent/catalog';
-import { findDFlash2Draft, isDFlash2Companion } from '@mlx-node/lm/draft-companion';
+import { findDFlash2Draft, isDraftCompanion } from '@mlx-node/lm/draft-companion';
 
 import {
   catalogFolderModel,
@@ -412,7 +412,7 @@ function draftWithState(
   entry: CatalogEntry,
   platform: NodeJS.Platform = process.platform,
 ): CatalogDraftItem | undefined {
-  if (entry.draft === undefined) return undefined;
+  if (entry.draft === undefined || !catalogSupportedOnPlatform(entry.draft, platform)) return undefined;
   const draftSlug = catalogDraftSlug(entry.draft);
   const canonicalDraftDir = join(modelsDir, draftSlug);
   let found: string | undefined;
@@ -424,22 +424,25 @@ function draftWithState(
         entry.ggufFamily,
         modelsDir,
       );
-      // `findDFlash2Draft` falls back to bundled DSpark files for `inkling2`; only a real DFlash2 companion counts here.
-      if (candidate !== undefined && isDFlash2Companion(candidate)) {
+      // `findDFlash2Draft` falls back to bundled DSpark files for `inkling2`; only a real companion counts here.
+      if (candidate !== undefined && isDraftCompanion(candidate, entry.ggufFamily)) {
         found = candidate;
         break;
       }
     }
   }
   const draftDir = found ?? canonicalDraftDir;
-  const draftPresent = isModelPresent(draftDir) && isDFlash2Companion(draftDir);
+  const draftPresent = isModelPresent(draftDir) && isDraftCompanion(draftDir, entry.ggufFamily);
   const draftInstalled = draftPresent && draftDir === canonicalDraftDir && isModelInstalled(draftDir);
   const draftBlocker = blockerAt(
     canonicalDraftDir,
     !draftPresent && isPathOccupied(canonicalDraftDir) && !isDownloaderOwned(canonicalDraftDir),
   );
   return {
-    ...entry.draft,
+    label: entry.draft.label,
+    hfRepo: entry.draft.hfRepo,
+    sizeGb: entry.draft.sizeGb,
+    ...(entry.draft.autoInstall !== undefined ? { autoInstall: entry.draft.autoInstall } : {}),
     slug: draftSlug,
     present: draftPresent,
     installed: draftInstalled,

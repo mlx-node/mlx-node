@@ -7,11 +7,19 @@ import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 import {
   draftCompanionForModel,
   findDFlash2Draft,
+  findExternalHy4Dfly2Draft,
   findExternalInkling2DFlash2Draft,
+  findHy4Dfly2Draft,
   findInkling2DSparkDraft,
+  HY4_FLASH_DFLY2_B6,
   INKLING2_DFLASH2,
   isDFlash2Companion,
   isDFlash2DraftDirectory,
+  isDraftCompanion,
+  isDraftOnlyConfig,
+  isDraftOnlyDirectory,
+  isHy4Dfly2Companion,
+  isHy4Dfly2DraftDirectory,
   isInkling2DSparkGguf,
   isInkling2MtpSafetensors,
 } from '../src/draft-companion.js';
@@ -553,5 +561,209 @@ describe('Inkling-2-Mini DFlash2 companion discovery and precedence', () => {
     const realTargetDir = join(modelsRoot, 'inkling-2-mini');
     if (!isDFlash2Companion(realDflash2) || !existsSync(realTargetDir)) return;
     expect(findDFlash2Draft(realTargetDir, 'inkling2', modelsRoot)).toBe(realDflash2);
+  });
+});
+
+describe('Hy4-flash DFly2-B6 companion discovery and precedence', () => {
+  let root: string;
+  let modelsStore: string;
+  let targetDir: string;
+  let targetGguf: string;
+  let siblingDfly2: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'mlx-hy4-dfly2-'));
+    modelsStore = join(root, 'models');
+    targetDir = join(modelsStore, 'hy4-flash-gguf');
+    targetGguf = join(targetDir, 'Hy4-flash-Q4_K_M-00001-of-00002.gguf');
+    siblingDfly2 = join(modelsStore, 'hy4-flash-dfly2-b6');
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(targetGguf, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+  });
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  function writeHy4Dfly2(path: string, config: Record<string, unknown> = {}): void {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(
+      join(path, 'config.json'),
+      JSON.stringify({
+        model_type: 'hy4_angelspec_draft',
+        architectures: ['HY4DFlyDraftModel'],
+        block_size: 6,
+        ...config,
+      }),
+    );
+    writeFileSync(join(path, 'model.safetensors'), 'dfly2-weights');
+  }
+
+  function writeDFlash2(path: string): void {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
+    writeFileSync(join(path, 'model.safetensors'), 'dflash2-weights');
+  }
+
+  it('exposes HY4_FLASH_DFLY2_B6 metadata and matches Hy4-flash targets via draftCompanionForModel', () => {
+    expect(HY4_FLASH_DFLY2_B6).toEqual({
+      label: 'Hy4-flash DFly2-B6',
+      hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
+      sizeGb: 6.24,
+    });
+
+    expect(draftCompanionForModel(targetDir, 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+    expect(draftCompanionForModel(targetGguf, 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+    expect(draftCompanionForModel(join(modelsStore, 'hy_v4_flash'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+    expect(draftCompanionForModel(join(modelsStore, 'hyv4-flash-q4_k_m'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+    expect(draftCompanionForModel(join(modelsStore, 'hy4flash-gguf'), 'hy_v4_flash')).toBe(HY4_FLASH_DFLY2_B6);
+
+    // Must never pair non-Hy4-flash names or wrong families.
+    expect(draftCompanionForModel(targetDir, 'qwen3_5')).toBeUndefined();
+    expect(draftCompanionForModel(targetDir, 'inkling2')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy4-large'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy3-flash'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'hy4-flash2'), 'hy_v4_flash')).toBeUndefined();
+    expect(draftCompanionForModel(join(modelsStore, 'other-model'), 'hy_v4_flash')).toBeUndefined();
+  });
+
+  it('classifies draft-only configs/directories and enforces cross-family isDraftCompanion isolation', () => {
+    expect(isDraftOnlyConfig({ architectures: ['DFlash2DraftModel'] })).toBe(true);
+    expect(isDraftOnlyConfig({ architectures: ['HY4DFlyDraftModel'] })).toBe(true);
+    expect(isDraftOnlyConfig({ model_type: 'hy4_angelspec_draft' })).toBe(true);
+    expect(isDraftOnlyConfig({ model_type: 'hy_v4_flash' })).toBe(false);
+    expect(isDraftOnlyConfig({ model_type: 'qwen3_5' })).toBe(false);
+    expect(isDraftOnlyConfig(null)).toBe(false);
+    expect(isDraftOnlyConfig([])).toBe(false);
+
+    writeHy4Dfly2(siblingDfly2);
+    const dflashDir = join(modelsStore, 'qwen3.8-27b-dflash2');
+    writeDFlash2(dflashDir);
+    const modelTypeOnlyDfly = join(modelsStore, 'hy4-model-type-only');
+    mkdirSync(modelTypeOnlyDfly, { recursive: true });
+    writeFileSync(join(modelTypeOnlyDfly, 'config.json'), JSON.stringify({ model_type: 'hy4_angelspec_draft' }));
+    writeFileSync(join(modelTypeOnlyDfly, 'model.safetensors'), 'dfly2-weights');
+
+    expect(isDraftOnlyDirectory(siblingDfly2)).toBe(true);
+    expect(isDraftOnlyDirectory(modelTypeOnlyDfly)).toBe(true);
+    expect(isDraftOnlyDirectory(dflashDir)).toBe(true);
+    expect(isDraftOnlyDirectory(targetDir)).toBe(false);
+    expect(isDraftOnlyDirectory(join(modelsStore, 'does-not-exist'))).toBe(false);
+
+    expect(isHy4Dfly2DraftDirectory(siblingDfly2)).toBe(true);
+    expect(isHy4Dfly2DraftDirectory(modelTypeOnlyDfly)).toBe(true);
+    expect(isHy4Dfly2DraftDirectory(dflashDir)).toBe(false);
+
+    expect(isHy4Dfly2Companion(siblingDfly2)).toBe(true);
+    expect(isHy4Dfly2Companion(modelTypeOnlyDfly)).toBe(true);
+    expect(isHy4Dfly2Companion(dflashDir)).toBe(false);
+
+    // Cross-family isolation on isDraftCompanion.
+    expect(isDraftCompanion(siblingDfly2, 'hy_v4_flash')).toBe(true);
+    expect(isDraftCompanion(siblingDfly2, 'qwen3_5')).toBe(false);
+    expect(isDraftCompanion(siblingDfly2, 'qwen3_5_moe')).toBe(false);
+    expect(isDraftCompanion(siblingDfly2, 'inkling2')).toBe(false);
+    expect(isDraftCompanion(siblingDfly2, 'qwen3')).toBe(false);
+    expect(isDraftCompanion(siblingDfly2)).toBe(true);
+
+    expect(isDraftCompanion(dflashDir, 'hy_v4_flash')).toBe(false);
+    expect(isDraftCompanion(dflashDir, 'qwen3_5')).toBe(true);
+    expect(isDraftCompanion(dflashDir, 'qwen3_5_moe')).toBe(true);
+    expect(isDraftCompanion(dflashDir, 'inkling2')).toBe(true);
+    expect(isDraftCompanion(dflashDir)).toBe(true);
+
+    // Incomplete or empty weights fail companion completeness while staying draft-only directories.
+    rmSync(join(siblingDfly2, 'model.safetensors'));
+    expect(isHy4Dfly2DraftDirectory(siblingDfly2)).toBe(true);
+    expect(isHy4Dfly2Companion(siblingDfly2)).toBe(false);
+    expect(isDraftCompanion(siblingDfly2, 'hy_v4_flash')).toBe(false);
+    writeFileSync(join(siblingDfly2, 'model.safetensors'), '');
+    expect(isHy4Dfly2Companion(siblingDfly2)).toBe(false);
+  });
+
+  it('enforces <modelDir>/draft/ > sibling hy4-flash-dfly2-b6/ precedence and delegates via findDFlash2Draft', () => {
+    // Nothing present yet.
+    expect(findHy4Dfly2Draft(targetGguf)).toBeUndefined();
+    expect(findDFlash2Draft(targetGguf, 'hy_v4_flash')).toBeUndefined();
+
+    // Case-insensitive sibling directory (configless Hy4 GGUF directory).
+    const mixedCaseSibling = join(modelsStore, 'Hy4-Flash-DFly2-B6');
+    writeHy4Dfly2(mixedCaseSibling);
+    expect(findHy4Dfly2Draft(targetGguf)).toBe(mixedCaseSibling);
+    expect(findDFlash2Draft(targetGguf, 'hy_v4_flash')).toBe(mixedCaseSibling);
+    expect(findHy4Dfly2Draft(targetGguf, modelsStore)).toBe(mixedCaseSibling);
+
+    // A DFlash2DraftModel directory named `draft/` must NOT hijack Hy4-flash.
+    const wrongEmbedded = join(targetDir, 'draft');
+    writeDFlash2(wrongEmbedded);
+    expect(findHy4Dfly2Draft(targetGguf)).toBe(mixedCaseSibling);
+
+    // Colocated HY4DFlyDraftModel `draft/` overrides sibling companion.
+    writeHy4Dfly2(wrongEmbedded);
+    expect(findHy4Dfly2Draft(targetGguf)).toBe(wrongEmbedded);
+    expect(findDFlash2Draft(targetGguf, 'hy_v4_flash', modelsStore)).toBe(wrongEmbedded);
+  });
+
+  it('discovers a configless symlinked GGUF layout and symlinked companion directories', () => {
+    const external = mkdtempSync(join(tmpdir(), 'mlx-hy4-external-'));
+    try {
+      // Mirrors `/Users/brooklyn/models/hy4-flash-gguf` (configless) +
+      // `/Users/brooklyn/models/hy4-flash-dfly2-b6` linked into `~/.mlx-node/models/hy4-flash-gguf`.
+      const realModelDir = join(external, 'hy4-flash-gguf');
+      mkdirSync(realModelDir);
+      const realGguf = join(realModelDir, 'Hy4-flash-Q4_K_M-00001-of-00002.gguf');
+      writeFileSync(realGguf, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+      const realDfly2 = join(external, 'hy4-flash-dfly2-b6');
+      writeHy4Dfly2(realDfly2);
+
+      const store = join(root, 'linked-store');
+      mkdirSync(store);
+      const linkedModelDir = join(store, 'hy4-flash-gguf');
+      symlinkSync(realModelDir, linkedModelDir);
+      const linkedGguf = join(linkedModelDir, 'Hy4-flash-Q4_K_M-00001-of-00002.gguf');
+
+      expect(findHy4Dfly2Draft(linkedGguf)).toBe(realpathSync(realDfly2));
+      expect(findHy4Dfly2Draft(linkedGguf, store)).toBe(realpathSync(realDfly2));
+      // Native Rust already searches dirname(resolvedDir), so findExternalHy4Dfly2Draft returns undefined.
+      expect(findExternalHy4Dfly2Draft(linkedGguf, store)).toBeUndefined();
+
+      // Companion linked into store via symlink is also followed (while dangling links are ignored).
+      const otherStore = join(root, 'symlink-companion-store');
+      mkdirSync(otherStore);
+      symlinkSync(join(otherStore, 'missing-target'), join(otherStore, 'hy4-flash-dfly2-b6'));
+      expect(findHy4Dfly2Draft(targetGguf, otherStore)).toBeUndefined();
+      rmSync(join(otherStore, 'hy4-flash-dfly2-b6'));
+      symlinkSync(realDfly2, join(otherStore, 'hy4-flash-dfly2-b6'));
+      expect(findHy4Dfly2Draft(targetGguf, otherStore)).toBe(join(otherStore, 'hy4-flash-dfly2-b6'));
+    } finally {
+      rmSync(external, { recursive: true, force: true });
+    }
+  });
+
+  it('returns external DFly2 path from findExternalHy4Dfly2Draft only when outside native roots', () => {
+    // Without modelsDir, native discovery owns everything.
+    expect(findExternalHy4Dfly2Draft(targetGguf)).toBeUndefined();
+
+    // Variant-folder layout (`<modelsDir>/hy4-flash-gguf/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf`):
+    // `<modelsDir>/hy4-flash-dfly2-b6` is outside `dirname(modelDir)`, so external helper returns it.
+    const variantDir = join(targetDir, 'Q4_K_M');
+    mkdirSync(variantDir, { recursive: true });
+    const variantGguf = join(variantDir, 'Hy4-flash-Q4_K_M-00001-of-00002.gguf');
+    writeFileSync(variantGguf, ggufStringKv([['general.architecture', 'hy_v4_flash']]));
+
+    writeHy4Dfly2(siblingDfly2);
+    expect(findExternalHy4Dfly2Draft(variantGguf, modelsStore)).toBe(siblingDfly2);
+
+    // Direct repo GGUF (`<modelsDir>/hy4-flash-gguf/Hy4-flash-Q4_K_M-00001-of-00002.gguf`):
+    // companion in `dirname(modelDir)` is discovered natively -> returns undefined.
+    expect(findExternalHy4Dfly2Draft(targetGguf, modelsStore)).toBeUndefined();
+
+    // Colocated `<variantDir>/draft/` MUST NOT hide the external shared companion in `modelsDir`:
+    // native Rust tries colocated `draft/` first and soft-falls back to `autoDraftModelPath`
+    // if colocated validation fails (e.g. valid config label + non-empty invalid/corrupt weights).
+    const colocatedDraft = join(variantDir, 'draft');
+    writeHy4Dfly2(colocatedDraft);
+    writeFileSync(join(colocatedDraft, 'model.safetensors'), 'corrupt-not-a-valid-safetensors-header');
+    expect(findExternalHy4Dfly2Draft(variantGguf, modelsStore)).toBe(siblingDfly2);
+    // `findHy4Dfly2Draft` preserves colocated `<modelDir>/draft/` > `modelsDir` > sibling precedence.
+    expect(findHy4Dfly2Draft(variantGguf, modelsStore)).toBe(colocatedDraft);
   });
 });

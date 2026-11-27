@@ -1728,6 +1728,9 @@ pub struct Options {
     pub max_context: Option<usize>,
     /// Charge the MTP layer (when the file has one).
     pub mtp: bool,
+    /// Additional fixed resident bytes charged before admission / residency
+    /// planning (e.g. external DFly2 draft model + draft LM head).
+    pub extra_fixed_bytes: u64,
     pub chunk_cap: Option<usize>,
     /// Lanes wanted; the admission may give fewer.
     pub lanes: usize,
@@ -1754,6 +1757,7 @@ impl Options {
         Ok(Self {
             max_context,
             mtp,
+            extra_fixed_bytes: 0,
             chunk_cap: chunk_cap(std::env::var(CHUNK_ENV).ok().as_deref())?,
             lanes,
             plan: CachePlan::Admit,
@@ -1763,6 +1767,107 @@ impl Options {
             mmap_prewarm: mmap_prewarm_mode(std::env::var(MMAP_PREWARM_ENV).ok().as_deref())?,
             mmap_chunk_max: mmap_prefill_chunk_max(std::env::var(MMAP_CHUNK_ENV).ok().as_deref())?,
         })
+    }
+}
+
+/// Result of checking whether an auto-discovered external DFly2 drafter fits
+/// without breaking admission or dropping a `>= MMAP_MIN_PHYSICAL` Metal host
+/// from `Mmap` into `Streamed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoDfly2Fit {
+    Fits,
+    WouldDropMmap { reason: String },
+    AdmissionFailed { reason: String },
+}
+
+/// Pure, unit-testable preflight check for auto-discovered DFly2 residency fit.
+#[allow(clippy::too_many_arguments)]
+pub fn check_auto_dfly2_fit(
+    cfg: &HyV4FlashConfig,
+    sizes: &Sizes,
+    base_mtp: bool,
+    dfly2_bytes: u64,
+    mmap_dense_saved: u64,
+    mapped_bytes: u64,
+    max_ctx: usize,
+    opts: &Options,
+    limits: &Limits,
+    reserve_override: Option<u64>,
+    metal_available: bool,
+    host: &HostMemory,
+    ws: u64,
+) -> AutoDfly2Fit {
+    let own = Own::default();
+    let direct_expert_bytes = sizes.direct_expert_bytes();
+
+    let one_base = profile(kv_per_token(cfg, base_mtp));
+    let base_model = sizes.model(base_mtp, max_ctx);
+    let base_mmap_dense = base_model.dense.saturating_sub(mmap_dense_saved);
+
+    let one_dfly2 = profile(kv_per_token(cfg, false));
+    let mut dfly2_model = sizes.model(false, max_ctx);
+    dfly2_model.dense = dfly2_model.dense.saturating_add(dfly2_bytes);
+    let dfly2_mmap_dense = dfly2_model.dense.saturating_sub(mmap_dense_saved);
+
+    let res_base = select_expert_mode_for(
+        opts.mmap,
+        opts.direct,
+        metal_available,
+        &one_base,
+        max_ctx,
+        host,
+        &own,
+        base_model.dense,
+        base_mmap_dense,
+        direct_expert_bytes,
+        mapped_bytes,
+        opts.mmap_chunk_max,
+        reserve_override,
+        opts.max_memory,
+        limits.cache_cap,
+    );
+    let res_dfly2 = select_expert_mode_for(
+        opts.mmap,
+        opts.direct,
+        metal_available,
+        &one_dfly2,
+        max_ctx,
+        host,
+        &own,
+        dfly2_model.dense,
+        dfly2_mmap_dense,
+        direct_expert_bytes,
+        mapped_bytes,
+        opts.mmap_chunk_max,
+        reserve_override,
+        opts.max_memory,
+        limits.cache_cap,
+    );
+
+    if opts.mmap == MmapMode::Auto
+        && metal_available
+        && host.physical >= MMAP_MIN_PHYSICAL
+        && matches!(res_base, Ok(ExpertResidency::Mmap { .. }))
+        && !matches!(res_dfly2, Ok(ExpertResidency::Mmap { .. }))
+    {
+        return AutoDfly2Fit::WouldDropMmap {
+            reason: format!(
+                "adding {:.2} GiB DFly2 draft would drop MmapMode::Auto from Mmap residency on {:.1} GiB host",
+                dfly2_bytes as f64 / GIB as f64,
+                host.physical as f64 / GIB as f64,
+            ),
+        };
+    }
+
+    match res_dfly2 {
+        Ok(ExpertResidency::Mmap { .. } | ExpertResidency::Direct { .. }) => AutoDfly2Fit::Fits,
+        Ok(ExpertResidency::Streamed { .. }) => {
+            match pick(&one_dfly2, &dfly2_model, max_ctx, limits, host, &own, ws) {
+                Ok(_) => AutoDfly2Fit::Fits,
+                Err(e) => AutoDfly2Fit::AdmissionFailed { reason: e.reason },
+            }
+        }
+        Err(e) => AutoDfly2Fit::AdmissionFailed { reason: e.reason },
     }
 }
 
@@ -2495,6 +2600,10 @@ impl EngramRows for TableRows {
     fn take_prefetched(&self, handle: PrefetchHandle) -> Result<Vec<f32>> {
         self.0.take_prefetched(handle)
     }
+
+    fn cache_enabled(&self) -> bool {
+        self.0.cache_enabled()
+    }
 }
 
 pub struct Store {
@@ -2538,7 +2647,79 @@ pub struct Store {
 impl Store {
     /// `paths` are the shards in order (shard 0 holds the metadata).
     pub fn open(paths: &[std::path::PathBuf], opts: &Options) -> Result<Self> {
-        let scan = Scan::open(paths)?;
+        Self::open_with_scan(Scan::open(paths)?, opts)
+    }
+
+    /// Preflights whether adding an auto-discovered DFly2 drafter (`dfly2_bytes`)
+    /// fits under `opts` without failing admission or dropping `MmapMode::Auto`
+    /// out of `Mmap` residency on `>= MMAP_MIN_PHYSICAL` Metal hosts.
+    pub fn auto_dfly2_fits(scan: &Scan, opts: &Options, dfly2_bytes: u64) -> Result<AutoDfly2Fit> {
+        let sizes = Sizes::of(scan)?;
+        let base_mtp = opts.mtp && scan.mtp.is_some();
+        let max_ctx = scan.cfg.max_context(opts.max_context)?;
+        let one_base = profile(kv_per_token(&scan.cfg, base_mtp));
+        let (limits, reserve_override) = match &opts.plan {
+            CachePlan::Admit => {
+                let l = Limits::from_env_with(&one_base)?;
+                let ov =
+                    parse_reserve_override(std::env::var(one_base.reserve_env).ok().as_deref());
+                (Some(l), ov)
+            }
+            #[cfg(test)]
+            CachePlan::AdmitWith(l) => {
+                let ov = (l.reserve != crate::moe_stream::budget::RESERVE).then_some(l.reserve);
+                (Some(*l), ov)
+            }
+            #[cfg(test)]
+            CachePlan::Off | CachePlan::Slots { .. } => (None, None),
+        };
+        let Some(limits) = limits else {
+            return Ok(AutoDfly2Fit::Fits);
+        };
+        let (mmap_dense_saved, mmap_dense_file) = mmap_dense_saved_bytes(scan)?;
+        let mapped_bytes = mmap_expert_bytes(scan)?.saturating_add(mmap_dense_file);
+        // SAFETY: pure process-wide Metal availability probe.
+        let metal_available = unsafe { mlx_sys::mlx_metal_is_available() };
+        let (h, ws) = host_reading(opts.max_memory)?;
+        let first = check_auto_dfly2_fit(
+            &scan.cfg,
+            &sizes,
+            base_mtp,
+            dfly2_bytes,
+            mmap_dense_saved,
+            mapped_bytes,
+            max_ctx,
+            opts,
+            &limits,
+            reserve_override,
+            metal_available,
+            &h,
+            ws,
+        );
+        if !matches!(first, AutoDfly2Fit::Fits) && free_pool() > 0 {
+            crate::array::clear_cache();
+            let (h2, ws2) = host_reading(opts.max_memory)?;
+            return Ok(check_auto_dfly2_fit(
+                &scan.cfg,
+                &sizes,
+                base_mtp,
+                dfly2_bytes,
+                mmap_dense_saved,
+                mapped_bytes,
+                max_ctx,
+                opts,
+                &limits,
+                reserve_override,
+                metal_available,
+                &h2,
+                ws2,
+            ));
+        }
+        Ok(first)
+    }
+
+    /// Opens a store from a pre-scanned GGUF shard header set.
+    pub fn open_with_scan(scan: Scan, opts: &Options) -> Result<Self> {
         let sizes = Sizes::of(&scan)?;
         let mtp = opts.mtp && scan.mtp.is_some();
         let max_ctx = scan.cfg.max_context(opts.max_context)?;
@@ -2567,7 +2748,8 @@ impl Store {
             1
         };
         let one_lane = profile(kv_per_token(&scan.cfg, mtp));
-        let base = sizes.model(mtp, max_ctx);
+        let mut base = sizes.model(mtp, max_ctx);
+        base.dense = base.dense.saturating_add(opts.extra_fixed_bytes);
         let (limits, reserve_override) = match &opts.plan {
             CachePlan::Admit => {
                 let l = Limits::from_env_with(&one_lane)?;

@@ -146,25 +146,74 @@ impl Weight {
             && self.bits == 8
             && self.group == 32
             && let (Some(scales), Some(biases)) = (&self.scales, &self.biases)
-            && let Some(compact) =
+        {
+            if let Some(compact) =
                 crate::kernels::qwen4::metal::dense_decode(x, &self.values, scales, biases)?
-        {
-            return Ok(compact);
+            {
+                return Ok(compact);
+            }
+            let shape = x.shape()?;
+            let k = shape.last().copied().unwrap_or(0);
+            let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
+            if (2..=4).contains(&rows) && x.dtype()? == DType::BFloat16 {
+                let flat = x.reshape(&[1, rows, k])?;
+                if let Some(compact) = crate::kernels::qwen4::metal::dense_decode_rows(
+                    &flat,
+                    &self.values,
+                    scales,
+                    biases,
+                )? {
+                    let mut out_shape = shape.to_vec();
+                    if let Some(last) = out_shape.last_mut() {
+                        *last = self.values.shape_at(0)?;
+                    }
+                    return compact.reshape(&out_shape);
+                }
+            }
+            if let Some(compact) =
+                crate::kernels::qwen4::metal::dense_prefill(x, &self.values, scales, biases)?
+            {
+                return Ok(compact);
+            }
+            // Non-NAX or non-64-aligned small-batch fallback: tile through
+            // `dense_decode_rows` so `QuantizedLinear` FP32 sidecar promotion
+            // (159 MB on `output.weight`) is avoided for small batches.
+            if (2..=64).contains(&rows) && x.dtype()? == DType::BFloat16 {
+                let flat = x.reshape(&[1, rows, k])?;
+                let step = super::super::math::rows::MAX_ROWS;
+                let mut parts = Vec::with_capacity(((rows + step - 1) / step) as usize);
+                let mut ok = true;
+                for start in (0..rows).step_by(step as usize) {
+                    let slice = flat.slice_axis(1, start, (start + step).min(rows))?;
+                    match crate::kernels::qwen4::metal::dense_decode_rows(
+                        &slice,
+                        &self.values,
+                        scales,
+                        biases,
+                    )? {
+                        Some(out) => parts.push(out),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !parts.is_empty() {
+                    let mut out_shape = shape.to_vec();
+                    if let Some(last) = out_shape.last_mut() {
+                        *last = self.values.shape_at(0)?;
+                    }
+                    let combined = if parts.len() == 1 {
+                        parts.remove(0)
+                    } else {
+                        MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                    };
+                    return combined.reshape(&out_shape);
+                }
+            }
         }
-        let compact = if !on_cuda
-            && self.mode == "affine"
-            && self.bits == 8
-            && self.group == 32
-            && let (Some(scales), Some(biases)) = (&self.scales, &self.biases)
-        {
-            crate::kernels::qwen4::metal::dense_prefill(x, &self.values, scales, biases)?
-        } else {
-            None
-        };
         // --- Common quantized / dense fallback ---
-        let y = if let Some(compact) = compact {
-            compact
-        } else if let Some(qlinear) = &self.qlinear {
+        let y = if let Some(qlinear) = &self.qlinear {
             qlinear.forward(x)?
         } else if let Some(scales) = &self.scales {
             QuantizedLinear::new(
