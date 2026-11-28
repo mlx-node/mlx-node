@@ -14,7 +14,51 @@ use crate::models::quantized_linear::LinearProj;
 use crate::nn::Embedding;
 
 const COMPILED_DRAFT_TAG: u64 = 0xDFA2_0000_0000_0000;
+const COMPILED_DRAFT_BATCHED_TAG: u64 = 0xDFA3_0000_0000_0000;
+/// Bit 15 in non-embedded `COMPILED_DRAFT_TAG` graph IDs: distinguishes
+/// attention key views that exceed Metal NAX draft attention's 2,056-row
+/// contract (`mlx_dflash2_attention.cpp::supported`) from `<= 2056`-row views
+/// so a pre-wrap NAX tape is never replayed on a wrapped guarded ring.
+const COMPILED_OVER_NAX_BIT: u64 = 1u64 << 15;
+/// Erase mask covering `COMPILED_DRAFT_BATCHED_TAG` (bits 48..64) and the
+/// 21-bit model id (bits 27..48), leaving bits 0..27 for `(n_lanes, nax_bitmask,
+/// mask_bitmask, rows)`.
+const COMPILED_DRAFT_BATCHED_ERASE_MASK: u64 = 0xffff_ffff_f800_0000;
+/// Upper bound on attention key rows admitted by Metal NAX draft attention
+/// (`crates/mlx-sys/src/metal/mlx_dflash2_attention.cpp::supported`).
+const METAL_DRAFT_NAX_MAX_KEY_ROWS: i64 = 2056;
 static NEXT_COMPILED_DRAFT: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn compiled_body_fn_id(model_id: u64, has_mask: bool, over_nax_limit: bool, rows: i64) -> u64 {
+    const COMPILED_BODY_BITS: u64 = (1u64 << 10) | (1u64 << 8);
+    COMPILED_DRAFT_TAG
+        | ((model_id & 0xffff_ffff) << 16)
+        | (if over_nax_limit {
+            COMPILED_OVER_NAX_BIT
+        } else {
+            0
+        })
+        | COMPILED_BODY_BITS
+        | ((has_mask as u64) << 9)
+        | ((rows - 1) as u64 & 0xff)
+}
+
+#[inline]
+fn compiled_batched_fn_id(
+    model_id: u64,
+    n_lanes: usize,
+    mask_bitmask: u8,
+    nax_bitmask: u8,
+    rows: i64,
+) -> u64 {
+    COMPILED_DRAFT_BATCHED_TAG
+        | ((model_id & 0x001f_ffff) << 27)
+        | (((n_lanes - 1) as u64 & 0x7) << 24)
+        | (u64::from(nax_bitmask) << 16)
+        | (u64::from(mask_bitmask) << 8)
+        | ((rows - 1) as u64 & 0xff)
+}
 
 pub(super) struct CompiledDraft {
     id: u64,
@@ -45,6 +89,10 @@ impl Drop for CompiledDraft {
         crate::compiled_graph::erase_compiled_graphs_matching(
             0xffff_ffff_ffff_0000,
             COMPILED_DRAFT_TAG | ((self.id & 0xffff_ffff) << 16),
+        );
+        crate::compiled_graph::erase_compiled_graphs_matching(
+            COMPILED_DRAFT_BATCHED_ERASE_MASK,
+            COMPILED_DRAFT_BATCHED_TAG | ((self.id & 0x001f_ffff) << 27),
         );
     }
 }
@@ -132,6 +180,10 @@ impl DFlash2Model {
             0xffff_ffff_ffff_0000,
             COMPILED_DRAFT_TAG | ((self.compiled.id & 0xffff_ffff) << 16),
         );
+        crate::compiled_graph::erase_compiled_graphs_matching(
+            COMPILED_DRAFT_BATCHED_ERASE_MASK,
+            COMPILED_DRAFT_BATCHED_TAG | ((self.compiled.id & 0x001f_ffff) << 27),
+        );
         self.compiled.prepared.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.compiled.spanned_heads.lock() {
             *guard = None;
@@ -141,27 +193,84 @@ impl DFlash2Model {
         }
     }
 
+    /// True when every transformer body weight captured by
+    /// [`Self::forward_embedded_compiled_batched`] is already materialized
+    /// (O(1) host metadata checks, zero GPU evals or syncs).
+    pub(super) fn body_weights_materialized(&self) -> bool {
+        fn arr_ready(arr: &MxArray) -> bool {
+            unsafe { sys::mlx_array_is_available(arr.as_raw_ptr()) }
+        }
+        fn proj_ready(proj: &LinearProj) -> bool {
+            match proj {
+                LinearProj::Quantized(q) => {
+                    arr_ready(q.get_weight())
+                        && arr_ready(q.get_scales())
+                        && q.get_biases().is_none_or(arr_ready)
+                }
+                LinearProj::Standard(lin) => {
+                    arr_ready(&lin.get_weight()) && lin.get_bias().as_ref().is_none_or(arr_ready)
+                }
+            }
+        }
+        if !arr_ready(self.norm.weight()) {
+            return false;
+        }
+        for layer in &self.layers {
+            let attn = &layer.attention;
+            let attn_projs_ready = match attn.qkv_proj.as_ref() {
+                Some(qkv) => proj_ready(qkv),
+                None => {
+                    proj_ready(&attn.q_proj) && proj_ready(&attn.k_proj) && proj_ready(&attn.v_proj)
+                }
+            };
+            let mlp_projs_ready = match layer.mlp.gate_up.as_ref() {
+                Some((gu, _)) => proj_ready(gu),
+                None => proj_ready(&layer.mlp.gate_proj) && proj_ready(&layer.mlp.up_proj),
+            };
+            if !arr_ready(layer.input_norm.weight())
+                || !arr_ready(layer.post_attention_norm.weight())
+                || !arr_ready(&layer.attention_conv.base_kernel)
+                || !proj_ready(&layer.attention_conv.kernel_projection)
+                || !arr_ready(&layer.mlp_conv.base_kernel)
+                || !proj_ready(&layer.mlp_conv.kernel_projection)
+                || !attn_projs_ready
+                || !arr_ready(attn.q_norm.weight())
+                || !arr_ready(attn.k_norm.weight())
+                || !proj_ready(&attn.o_proj)
+                || !mlp_projs_ready
+                || !proj_ready(&layer.mlp.down_proj)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Append optional `(mask, broadcast_mask)` and per-layer
     /// `[keys, values, keys_view, values_view]` inputs for a compiled draft call.
-    /// Returns `Ok(Some((has_mask, windows_at)))` or `Ok(None)` when the context
-    /// must fall back to the eager path.
+    /// Returns `Ok(Some((has_mask, over_nax_limit, windows_at)))` or `Ok(None)`
+    /// when the context must fall back to the eager path.
     fn prepare_compiled_window_inputs(
         &self,
         context: &mut DFlash2ContextCache,
         rows: i64,
         inputs: &mut Vec<MxArray>,
-    ) -> Result<Option<(bool, usize)>> {
-        let (start, end) = (context.layers[0].start, context.layers[0].end);
+    ) -> Result<Option<(bool, bool, usize)>> {
+        let (start, end, ring_slots) = (
+            context.layers[0].start,
+            context.layers[0].end,
+            context.layers[0].slots(),
+        );
         // An empty window has no full buffer owner; keep the eager path.
         if start == end
             || context
                 .layers
                 .iter()
-                .any(|w| (w.start, w.end) != (start, end))
+                .any(|w| (w.start, w.end, w.slots()) != (start, end, ring_slots))
         {
             return Ok(None);
         }
-        let slots = self.config.sliding_window as i64;
+        let window_size = self.config.sliding_window as i64;
         let mut min_cap = i64::MAX;
         for window in &context.layers {
             let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
@@ -181,7 +290,7 @@ impl DFlash2Model {
         }
 
         let bucket_ctx = if !context.layers[0].wrapped() {
-            cuda_bucketed_ctx_len(start, end, slots, rows, min_cap)
+            cuda_bucketed_ctx_len(start, end, ring_slots, rows, min_cap)
         } else {
             None
         };
@@ -193,14 +302,14 @@ impl DFlash2Model {
                 start,
                 end,
                 bctx,
-                slots,
+                window_size,
             )?)
         } else {
             context.layers[0].block_mask(
                 &mut context.mask_memo,
                 context.logical_len,
                 rows,
-                slots,
+                window_size,
             )?
         };
         let has_mask = mask.is_some();
@@ -217,6 +326,7 @@ impl DFlash2Model {
             inputs.extend([mask, broadcast_mask]);
         }
         let windows_at = inputs.len();
+        let mut over_nax_limit = false;
         for window in &context.layers {
             let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
                 return Ok(None);
@@ -229,6 +339,7 @@ impl DFlash2Model {
                 };
                 range
             };
+            over_nax_limit |= (to - from) > METAL_DRAFT_NAX_MAX_KEY_ROWS;
             inputs.extend([
                 keys.clone(),
                 values.clone(),
@@ -236,7 +347,7 @@ impl DFlash2Model {
                 values.slice_axis(2, from, to)?,
             ]);
         }
-        Ok(Some((has_mask, windows_at)))
+        Ok(Some((has_mask, over_nax_limit, windows_at)))
     }
 
     /// Compile the complete greedy proposal, including the target head and
@@ -268,7 +379,7 @@ impl DFlash2Model {
             block.clone(),
             MxArray::from_int32(&[context.logical_len], &[1])?,
         ];
-        let Some((has_mask, windows_at)) =
+        let Some((has_mask, over_nax_limit, windows_at)) =
             self.prepare_compiled_window_inputs(context, rows, &mut inputs)?
         else {
             return Ok(None);
@@ -277,6 +388,11 @@ impl DFlash2Model {
         let is_spanned = spanned_layout.is_some();
         let fn_id = COMPILED_DRAFT_TAG
             | ((self.compiled.id & 0xffff_ffff) << 16)
+            | (if over_nax_limit {
+                COMPILED_OVER_NAX_BIT
+            } else {
+                0
+            })
             | ((is_spanned as u64) << 11)
             | ((has_mask as u64) << 9)
             | ((with_confidence as u64) << 8)
@@ -438,11 +554,14 @@ impl DFlash2Model {
             MxArray::from_int32(&[context.logical_len], &[1])?,
             MxArray::from_int32(&[anchor as i32], &[1])?,
         ];
-        let Some((has_mask, windows_at)) =
+        let Some((has_mask, over_nax_limit, windows_at)) =
             self.prepare_compiled_window_inputs(context, rows, &mut inputs)?
         else {
             return Ok(None);
         };
+        if over_nax_limit && !crate::accelerator::cuda_ops_available() {
+            return Ok(None);
+        }
         const COMPILED_EMBEDDED_BIT: u64 = 1u64 << 12;
         let head_tag = if head_rows == rows - 1 {
             0u64
@@ -595,7 +714,7 @@ impl DFlash2Model {
             block.clone(),
             MxArray::from_int32(&[context.logical_len], &[1])?,
         ];
-        let Some((has_mask, windows_at)) =
+        let Some((has_mask, over_nax_limit, windows_at)) =
             self.prepare_compiled_window_inputs(context, rows, &mut inputs)?
         else {
             return Ok(None);
@@ -605,6 +724,11 @@ impl DFlash2Model {
         let is_spanned = spanned_layout.is_some();
         let fn_id = COMPILED_DRAFT_TAG
             | ((self.compiled.id & 0xffff_ffff) << 16)
+            | (if over_nax_limit {
+                COMPILED_OVER_NAX_BIT
+            } else {
+                0
+            })
             | ((is_spanned as u64) << 11)
             | COMPILED_LATTICE_BIT
             | ((has_mask as u64) << 9)
@@ -745,11 +869,14 @@ impl DFlash2Model {
             MxArray::from_int32(&[context.logical_len], &[1])?,
             MxArray::from_int32(&[anchor as i32], &[1])?,
         ];
-        let Some((has_mask, windows_at)) =
+        let Some((has_mask, over_nax_limit, windows_at)) =
             self.prepare_compiled_window_inputs(context, rows, &mut inputs)?
         else {
             return Ok(None);
         };
+        if over_nax_limit && !crate::accelerator::cuda_ops_available() {
+            return Ok(None);
+        }
         const COMPILED_LATTICE_BIT: u64 = 1u64 << 10;
         const COMPILED_EMBEDDED_BIT: u64 = 1u64 << 12;
         let spanned_layout = draft_head.and_then(ResolvedDraftHead::spanned_layout);
@@ -884,17 +1011,12 @@ impl DFlash2Model {
             embedded.clone(),
             MxArray::from_int32(&[context.logical_len], &[1])?,
         ];
-        let Some((has_mask, windows_at)) =
+        let Some((has_mask, over_nax_limit, windows_at)) =
             self.prepare_compiled_window_inputs(context, rows, &mut inputs)?
         else {
             return Ok(None);
         };
-        const COMPILED_BODY_BITS: u64 = (1u64 << 10) | (1u64 << 8);
-        let fn_id = COMPILED_DRAFT_TAG
-            | ((self.compiled.id & 0xffff_ffff) << 16)
-            | COMPILED_BODY_BITS
-            | ((has_mask as u64) << 9)
-            | (rows - 1) as u64;
+        let fn_id = compiled_body_fn_id(self.compiled.id, has_mask, over_nax_limit, rows);
         let cache_output_at = 1;
         let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
             #[cfg(test)]
@@ -964,6 +1086,241 @@ impl DFlash2Model {
         }
         Ok(Some(outputs[0].clone()))
     }
+
+    /// Compiled multi-lane draft transformer body taking pre-embedded
+    /// `[N, rows, hidden]` BF16 blocks (`N in 2..=8`) and independent per-lane
+    /// [`DFlash2ContextCache`]s, returning final-normed `[N, rows, hidden]` BF16
+    /// rows while updating every layer and lane's KV window tail in ONE
+    /// `mlx::core::compile(..., shapeless = true)` invocation.
+    ///
+    /// Cache key `(n_lanes, mask_bitmask, nax_bitmask, rows)` under
+    /// `COMPILED_DRAFT_BATCHED_TAG` allows varying per-lane context lengths
+    /// `end_i` to reuse the exact same compiled graph with zero recompilation
+    /// and zero extra `eval` barriers while separating lanes `<= 2056` key rows
+    /// (Metal NAX draft attention) from `> 2056` key rows (generic SDPA).
+    pub(super) fn forward_embedded_compiled_batched(
+        &self,
+        embedded: &MxArray,
+        contexts: &mut [&mut DFlash2ContextCache],
+    ) -> Result<Option<MxArray>> {
+        let n = contexts.len();
+        if self.compiled.disabled.load(Ordering::Relaxed)
+            || unsafe { sys::mlx_default_device() } != 1
+            || self.layers.is_empty()
+            || !(2..=8).contains(&n)
+            || embedded.dtype()? != DType::BFloat16
+            || embedded.shape_at(0)? as usize != n
+        {
+            return Ok(None);
+        }
+        let rows = embedded.shape_at(1)?;
+        if !(2..=256).contains(&rows) {
+            return Ok(None);
+        }
+        let num_layers = self.layers.len();
+        let window_size = self.config.sliding_window as i64;
+        let heads = self.layers[0].attention.num_heads;
+        let uniform_heads = self
+            .layers
+            .iter()
+            .all(|layer| layer.attention.num_heads == heads);
+
+        let mut query_bases = Vec::with_capacity(n);
+        let mut lane_masks: Vec<Option<MxArray>> = Vec::with_capacity(n);
+        let mut lane_ranges: Vec<Vec<(i64, i64)>> = Vec::with_capacity(n);
+        let mut mask_bitmask: u8 = 0;
+        let mut nax_bitmask: u8 = 0;
+
+        for (lane_idx, ctx) in contexts.iter_mut().enumerate() {
+            if ctx.layers.len() != num_layers {
+                return Ok(None);
+            }
+            let (start, end, ring_slots) = (
+                ctx.layers[0].start,
+                ctx.layers[0].end,
+                ctx.layers[0].slots(),
+            );
+            if start == end
+                || ctx
+                    .layers
+                    .iter()
+                    .any(|w| (w.start, w.end, w.slots()) != (start, end, ring_slots))
+            {
+                return Ok(None);
+            }
+            let mut min_cap = i64::MAX;
+            for window in &ctx.layers {
+                let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
+                    return Ok(None);
+                };
+                if keys.dtype()? != DType::BFloat16
+                    || values.dtype()? != DType::BFloat16
+                    || keys.shape_at(0)? != 1
+                {
+                    return Ok(None);
+                }
+                let k_cap = keys.shape_at(2)?;
+                if values.shape_at(2)? != k_cap {
+                    return Ok(None);
+                }
+                min_cap = min_cap.min(k_cap);
+            }
+            let bucket_ctx = if !ctx.layers[0].wrapped() {
+                cuda_bucketed_ctx_len(start, end, ring_slots, rows, min_cap)
+            } else {
+                None
+            };
+            let mask = if let Some(bctx) = bucket_ctx {
+                Some(build_bucketed_linear_mask(
+                    i64::from(ctx.logical_len),
+                    rows,
+                    start,
+                    end,
+                    bctx,
+                    window_size,
+                )?)
+            } else {
+                ctx.layers[0].block_mask(&mut ctx.mask_memo, ctx.logical_len, rows, window_size)?
+            };
+            if mask.is_some() {
+                if !uniform_heads {
+                    return Ok(None);
+                }
+                mask_bitmask |= 1u8 << lane_idx;
+            }
+            let mut ranges = Vec::with_capacity(num_layers);
+            let mut within_nax_limit = true;
+            for window in &ctx.layers {
+                let range = if let Some(bctx) = bucket_ctx {
+                    (0, bctx + rows)
+                } else {
+                    let Some(range) = window.block_range(rows)? else {
+                        return Ok(None);
+                    };
+                    range
+                };
+                within_nax_limit &= (range.1 - range.0) <= METAL_DRAFT_NAX_MAX_KEY_ROWS;
+                ranges.push(range);
+            }
+            if within_nax_limit {
+                nax_bitmask |= 1u8 << lane_idx;
+            }
+            query_bases.push(ctx.logical_len);
+            lane_masks.push(mask);
+            lane_ranges.push(ranges);
+        }
+
+        let offsets = MxArray::from_int32(&query_bases, &[n as i64])?;
+        let mut inputs = Vec::with_capacity(2 + n * 2 + num_layers * n * 4);
+        inputs.push(embedded.clone());
+        inputs.push(offsets);
+        let mut mask_slots: Vec<Option<usize>> = Vec::with_capacity(n);
+        for mask in lane_masks {
+            if let Some(mask) = mask {
+                let slot = inputs.len();
+                let broadcast_mask = mask.broadcast_to(&[1, heads, rows, mask.shape_at(3)?])?;
+                inputs.push(mask);
+                inputs.push(broadcast_mask);
+                mask_slots.push(Some(slot));
+            } else {
+                mask_slots.push(None);
+            }
+        }
+        let windows_at = inputs.len();
+        for layer_idx in 0..num_layers {
+            for lane_idx in 0..n {
+                let window = &contexts[lane_idx].layers[layer_idx];
+                let (Some(keys), Some(values)) = (&window.keys, &window.values) else {
+                    return Ok(None);
+                };
+                let (from, to) = lane_ranges[lane_idx][layer_idx];
+                inputs.extend([
+                    keys.clone(),
+                    values.clone(),
+                    keys.slice_axis(2, from, to)?,
+                    values.slice_axis(2, from, to)?,
+                ]);
+            }
+        }
+
+        let fn_id = compiled_batched_fn_id(self.compiled.id, n, mask_bitmask, nax_bitmask, rows);
+        let cache_output_at = 1;
+        let total_outputs = cache_output_at + num_layers * n * 2;
+
+        let mut builder = |args: &[MxArray]| -> Result<Vec<MxArray>> {
+            #[cfg(test)]
+            self.compiled.traces.fetch_add(1, Ordering::Relaxed);
+            let layer_masks: Vec<(Option<&MxArray>, Option<&MxArray>)> = mask_slots
+                .iter()
+                .map(|slot| slot.map_or((None, None), |s| (Some(&args[s]), Some(&args[s + 1]))))
+                .collect();
+            let mut pending: Option<DraftLayerOutput> = None;
+            let mut buffers = Vec::with_capacity(num_layers * n * 2);
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let input = match &pending {
+                    Some(output) => output.as_input(),
+                    None => DraftResidual::Hidden(&args[0]),
+                };
+                let at = windows_at + layer_idx * n * 4;
+                let (output, layer_bufs) = layer.forward_compiled_batched(
+                    input,
+                    &args[at..at + n * 4],
+                    &args[1],
+                    &layer_masks,
+                    self.merged_rows(),
+                )?;
+                pending = Some(output);
+                buffers.extend(layer_bufs);
+            }
+            let output = pending
+                .ok_or_else(|| Error::from_reason("compiled batched draft body has no layers"))?;
+            let hidden = output.hidden_and_normalized(&self.norm)?.1;
+            let mut outputs = Vec::with_capacity(total_outputs);
+            outputs.push(hidden);
+            outputs.extend(buffers);
+            Ok(outputs)
+        };
+
+        let outputs = crate::compiled_graph::invoke_compiled_graph_with_mode(
+            fn_id,
+            &inputs.iter().collect::<Vec<_>>(),
+            total_outputs,
+            true,
+            crate::accelerator::cuda_draft_no_fuse(),
+            &mut builder,
+        )?
+        .ok_or_else(|| Error::from_reason("compiled batched draft body invocation failed"))?;
+
+        for layer_idx in 0..num_layers {
+            for (lane_idx, ctx) in contexts.iter().enumerate() {
+                let base = cache_output_at + (layer_idx * n + lane_idx) * 2;
+                let (Some(keys), Some(values)) =
+                    (&ctx.layers[layer_idx].keys, &ctx.layers[layer_idx].values)
+                else {
+                    return Err(Error::from_reason(
+                        "compiled batched draft body returned incompatible cache buffers",
+                    ));
+                };
+                if outputs[base].shape()?.as_ref() != keys.shape()?.as_ref()
+                    || outputs[base + 1].shape()?.as_ref() != values.shape()?.as_ref()
+                    || outputs[base].dtype()? != DType::BFloat16
+                    || outputs[base + 1].dtype()? != DType::BFloat16
+                {
+                    return Err(Error::from_reason(
+                        "compiled batched draft body returned incompatible cache buffers",
+                    ));
+                }
+            }
+        }
+        for layer_idx in 0..num_layers {
+            for (lane_idx, ctx) in contexts.iter_mut().enumerate() {
+                let base = cache_output_at + (layer_idx * n + lane_idx) * 2;
+                ctx.layers[layer_idx].keys = Some(outputs[base].clone());
+                ctx.layers[layer_idx].values = Some(outputs[base + 1].clone());
+            }
+        }
+        Ok(Some(outputs[0].clone()))
+    }
 }
 
 #[cfg(test)]
@@ -1028,6 +1385,40 @@ mod tests {
             assert!(row[..100].iter().all(|&v| v == 1));
             assert!(row[100..256].iter().all(|&v| v == 0));
             assert!(row[256..264].iter().all(|&v| v == 1));
+        }
+    }
+
+    #[test]
+    fn compiled_fn_ids_separate_metal_nax_admission_tier_and_match_erase_masks() {
+        let model_id = 0x1_2345u64;
+        // Solo body IDs separate `<= 2056` vs `> 2056` key rows and remain under
+        // `COMPILED_DRAFT_TAG` erase mask `0xffff_ffff_ffff_0000`.
+        let solo_nax = compiled_body_fn_id(model_id, true, false, 8);
+        let solo_sdpa = compiled_body_fn_id(model_id, true, true, 8);
+        assert_ne!(solo_nax, solo_sdpa);
+        let solo_erase_val = COMPILED_DRAFT_TAG | ((model_id & 0xffff_ffff) << 16);
+        assert_eq!(solo_nax & 0xffff_ffff_ffff_0000, solo_erase_val);
+        assert_eq!(solo_sdpa & 0xffff_ffff_ffff_0000, solo_erase_val);
+        // Must never collide with embedded graphs (bit 12 is always 0 for body).
+        assert_eq!(solo_sdpa & (1u64 << 12), 0);
+
+        // Batched body IDs encode `(n_lanes, mask_bitmask, nax_bitmask, rows)`
+        // disjointly without overlapping the erase mask `COMPILED_DRAFT_BATCHED_ERASE_MASK`.
+        let batch_erase_val = COMPILED_DRAFT_BATCHED_TAG | ((model_id & 0x001f_ffff) << 27);
+        let mut seen = std::collections::HashSet::new();
+        for n in [2usize, 4, 8] {
+            for mask_bits in [0x00u8, 0x03, 0x0f, 0xff] {
+                for nax_bits in [0x00u8, 0x01, 0x0e, 0xff] {
+                    for rows in [2i64, 8, 256] {
+                        let id = compiled_batched_fn_id(model_id, n, mask_bits, nax_bits, rows);
+                        assert_eq!(id & COMPILED_DRAFT_BATCHED_ERASE_MASK, batch_erase_val);
+                        assert!(
+                            seen.insert(id),
+                            "batched fn_id collision for n={n} mask={mask_bits:#x} nax={nax_bits:#x} rows={rows}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

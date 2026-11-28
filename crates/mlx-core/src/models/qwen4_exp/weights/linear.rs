@@ -170,6 +170,13 @@ impl Weight {
                     return compact.reshape(&out_shape);
                 }
             }
+            if (5..=16).contains(&rows)
+                && x.dtype()? == DType::BFloat16
+                && let Some(compact) =
+                    crate::kernels::qwen4::metal::dense_nax(x, &self.values, scales, biases)?
+            {
+                return Ok(compact);
+            }
             if let Some(compact) =
                 crate::kernels::qwen4::metal::dense_prefill(x, &self.values, scales, biases)?
             {
@@ -415,6 +422,18 @@ impl Store {
         #[cfg(test)]
         let single_rows = std::cell::Cell::new(0u64);
         let project = |w: &Weight| -> Result<MxArray> {
+            if (5..=16).contains(&count)
+                && !crate::accelerator::cuda_ops_available()
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && w.mode == "affine"
+                && w.bits == 8
+                && w.group == 32
+                && let (Some(scales), Some(biases)) = (&w.scales, &w.biases)
+                && let Some(out) =
+                    crate::kernels::qwen4::metal::dense_nax(x, &w.values, scales, biases)?
+            {
+                return Ok(out);
+            }
             if let Some(out) = super::super::math::rows::dense_decode(w, x)? {
                 return Ok(out);
             }
@@ -467,7 +486,18 @@ impl Store {
         }
         let key = (first.to_owned(), second.to_owned());
         if let Some(bank) = self.paired_banks.get(&key) {
-            let output = if let Some(output) = super::super::math::rows::dense_decode(bank, x)? {
+            let output = if (5..=16).contains(&count)
+                && !crate::accelerator::cuda_ops_available()
+                && crate::engine::persistence::compiled_forward_backend_available()
+                && bank.mode == "affine"
+                && bank.bits == 8
+                && bank.group == 32
+                && let (Some(scales), Some(biases)) = (&bank.scales, &bank.biases)
+                && let Some(output) =
+                    crate::kernels::qwen4::metal::dense_nax(x, &bank.values, scales, biases)?
+            {
+                Some(output)
+            } else if let Some(output) = super::super::math::rows::dense_decode(bank, x)? {
                 Some(output)
             } else if crate::accelerator::cuda_ops_available()
                 && (2..=16).contains(&count)

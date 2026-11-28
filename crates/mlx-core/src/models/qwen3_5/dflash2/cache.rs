@@ -38,11 +38,17 @@ pub(super) fn kquant_rows_merge(packed: &QuantizedLinear, widths: &[i64]) -> boo
         && packed.group_size() == 64
 }
 
+/// Spare physical ring slots beyond `sliding_window + block_size + 1` so normal
+/// decode appends (`<= block_size + 1`) stay strictly in the dead gap ahead of
+/// `start % slots` even after wraparound, turning `materialize_append_rollbacks`
+/// into a 0-sync no-op.
+pub(crate) const DRAFT_RING_GUARD_SLOTS: usize = 16;
+
 /// One draft layer's attention context (Splash `draft_attention_split_phase`):
 /// a ring of `slots` K and V rows, row p at slot p % slots, whose live rows
-/// are the newest `slots - 1`, logical rows `[start, end)`. The buffers hold
-/// `reserve` rows past the ring, where a proposal's block lands. Appends
-/// write their slots in place (`mlx_kv_store_rows`), and the attention reads
+/// are the newest `window_rows` (`sliding_window - 1`), logical rows `[start, end)`.
+/// The buffers hold `reserve` rows past the ring, where a proposal's block lands.
+/// Appends write their slots in place (`mlx_kv_store_rows`), and the attention reads
 /// the buffers in place, so neither the commit nor the propose copies the
 /// window, and nothing ever grows.
 pub(crate) struct DraftKvWindow {
@@ -51,6 +57,7 @@ pub(crate) struct DraftKvWindow {
     pub(super) start: i64,
     pub(super) end: i64,
     slots: i64,
+    window_rows: i64,
     reserve: i64,
 }
 
@@ -97,6 +104,7 @@ impl Clone for DraftKvWindow {
             start: self.start,
             end: self.end,
             slots: self.slots,
+            window_rows: self.window_rows,
             reserve: self.reserve,
         }
     }
@@ -129,15 +137,28 @@ enum BlockKeys {
 }
 
 impl DraftKvWindow {
+    #[cfg(test)]
     pub(super) fn new(slots: i64, reserve: i64) -> Self {
+        Self::new_with_guard(slots, reserve, 0)
+    }
+
+    pub(super) fn new_with_guard(sliding_window: i64, reserve: i64, extra_ring_slots: i64) -> Self {
+        let window = sliding_window.max(2);
+        let extra = extra_ring_slots.max(0);
         Self {
             keys: None,
             values: None,
             start: 0,
             end: 0,
-            slots: slots.max(2),
+            slots: window + extra,
+            window_rows: window - 1,
             reserve: reserve.max(0),
         }
+    }
+
+    /// Physical ring slot count (`>= sliding_window`).
+    pub(super) fn slots(&self) -> i64 {
+        self.slots
     }
 
     /// Live rows.
@@ -146,7 +167,7 @@ impl DraftKvWindow {
     }
 
     fn window(&self) -> i64 {
-        self.slots - 1
+        self.window_rows
     }
 
     fn capacity(&self) -> Result<i64> {
@@ -584,10 +605,26 @@ impl Clone for DFlash2ContextCache {
 
 impl DFlash2ContextCache {
     pub(crate) fn new(config: &DFlash2Config) -> Self {
+        Self::new_with_guard_slots(config, 0)
+    }
+
+    /// Create a draft context cache whose physical ring allocates
+    /// `sliding_window + block_size + 1 + guard_slots` slots when
+    /// `guard_slots > 0` (retaining at most `sliding_window - 1` live rows).
+    /// Leaving at least `block_size + 1 + guard_slots + 1` dead slots ahead of
+    /// `start % slots` ensures normal decode appends never overwrite live slots
+    /// across wraparound, eliminating the pre-append rollback GPU sync.
+    pub(crate) fn new_with_guard_slots(config: &DFlash2Config, guard_slots: usize) -> Self {
+        let reserve = config.block_size as i64 + 1;
+        let extra = if guard_slots > 0 {
+            reserve + guard_slots as i64
+        } else {
+            0
+        };
         Self {
             layers: (0..config.num_hidden_layers)
                 .map(|_| {
-                    DraftKvWindow::new(config.sliding_window as i64, config.block_size as i64 + 1)
+                    DraftKvWindow::new_with_guard(config.sliding_window as i64, reserve, extra)
                 })
                 .collect(),
             mask_memo: None,
@@ -1665,5 +1702,128 @@ mod rollback_tests {
                 );
             }
         }
+    }
+
+    /// With `DRAFT_RING_GUARD_SLOTS` (+16 spare slots past `sliding_window + block_size + 1`),
+    /// a wrapped ring (`end > slots > sliding_window`) has ZERO overwritten live
+    /// slots for normal decode appends (`<= block_size + 1`), turning
+    /// `materialize_append_rollbacks` into a 0-sync no-op, while an oversized
+    /// append that exceeds the guard margin still snapshots and restores
+    /// bit-for-bit identically to an untouched oracle.
+    #[test]
+    fn wrapped_guard_slot_ring_has_zero_sync_normal_appends_and_exact_oversized_rollback() {
+        let model = build_two_layer_wrap_model(32);
+        let hidden = model.config.hidden_size as i64;
+        // sliding_window = 32, block_size = 7 -> reserve = 8, guard = 16 -> slots = 56,
+        // window_rows = 31 -> 25 spare dead slots ahead of `start % slots`.
+        let mut cache =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+        let mut oracle =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+        assert_eq!(
+            cache.layers[0].slots(),
+            32 + 8 + DRAFT_RING_GUARD_SLOTS as i64
+        );
+
+        // Advance past physical `slots` (56) so the ring is genuinely wrapped.
+        let mut pos = 0i32;
+        for step in 0..10u64 {
+            let chunk = 7usize;
+            let fused = det_bf16(&[1, chunk as i64, hidden], 70_000 + step, 0.5);
+            let toks: Vec<u32> = (0..chunk)
+                .map(|i| 1 + ((pos as usize + i) % 15) as u32)
+                .collect();
+            cache.append(&model, &fused, pos, &toks).unwrap();
+            oracle.append(&model, &fused, pos, &toks).unwrap();
+            pos += chunk as i32;
+        }
+        cache.eval().unwrap();
+        oracle.eval().unwrap();
+        assert!(
+            cache.layers[0].wrapped(),
+            "guard-slot ring must be wrapped (end={} > slots={})",
+            cache.layers[0].end,
+            cache.layers[0].slots()
+        );
+        assert_eq!(
+            cache.layers[0].len(),
+            model.config.sliding_window as i64 - 1,
+            "live window length must remain sliding_window - 1"
+        );
+        assert_caches_bit_exact(&cache, &oracle, "wrapped guard-slot baseline");
+
+        // 1. Normal decode appends across multiple wrap steps (4, 7, 8 rows)
+        //    must have EMPTY overwritten live ranges and trigger ZERO waited evals!
+        for (wave, &append_rows) in [4usize, 7, 8, 4].iter().enumerate() {
+            let _ = crate::array::take_waited_evals();
+            let rb = cache.snapshot_for_append_lazy(append_rows).unwrap();
+            for (l, layer_rb) in rb.layers.iter().enumerate() {
+                assert!(
+                    layer_rb.saved_segments.is_empty(),
+                    "wave {wave} layer {l}: normal append_rows={append_rows} on wrapped guard ring must overwrite 0 live slots"
+                );
+            }
+            DFlash2ContextCache::materialize_append_rollbacks(
+                &[&rb],
+                "dflash2::snapshot_for_append_batch",
+            )
+            .unwrap();
+            assert!(
+                crate::array::take_waited_evals().is_empty(),
+                "wave {wave}: materialize_append_rollbacks must be a 0-sync no-op on wrapped guard ring"
+            );
+
+            // Rollback on a normal append still restores pre-append state bit-exact!
+            let base = cache.logical_len();
+            let fused = det_bf16(&[1, append_rows as i64, hidden], 71_000 + wave as u64, 1.5);
+            let toks: Vec<u32> = (0..append_rows).map(|i| 5 + (i as u32)).collect();
+            cache.append(&model, &fused, base, &toks).unwrap();
+            cache.eval().unwrap();
+            cache.restore_append_rollback(rb).unwrap();
+            assert_caches_bit_exact(&cache, &oracle, &format!("normal wave {wave} rollback"));
+
+            // Advance both caches across wraparound so subsequent waves test fresh offsets.
+            cache.append(&model, &fused, base, &toks).unwrap();
+            oracle.append(&model, &fused, base, &toks).unwrap();
+            cache.eval().unwrap();
+            oracle.eval().unwrap();
+        }
+
+        // 2. Oversized append (> reserve + GUARD_SLOTS + 1 = 25 rows, e.g. 29 rows)
+        //    overwrites 4 live slots, materializes in 1 sync, and restores bit-exact!
+        let oversized = 29usize;
+        let _ = crate::array::take_waited_evals();
+        let rb_big = cache.snapshot_for_append_lazy(oversized).unwrap();
+        let total_saved: i64 = rb_big.layers[0]
+            .saved_segments
+            .iter()
+            .map(|(_, k, _)| k.shape_at(2).unwrap())
+            .sum();
+        assert_eq!(
+            total_saved, 4,
+            "oversized append of 29 rows past 25 spare slots must save exactly 4 overwritten live rows"
+        );
+        DFlash2ContextCache::materialize_append_rollbacks(
+            &[&rb_big],
+            "dflash2::snapshot_for_append_batch",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::array::take_waited_evals(),
+            vec!["dflash2::snapshot_for_append_batch".to_string()],
+            "oversized append must materialize saved live segments in one barrier"
+        );
+
+        let base = cache.logical_len();
+        let big_fused = det_bf16(&[1, oversized as i64, hidden], 72_000, 2.5);
+        let big_toks: Vec<u32> = (0..oversized).map(|i| 1 + (i % 15) as u32).collect();
+        cache.append(&model, &big_fused, base, &big_toks).unwrap();
+        cache.eval().unwrap();
+        let mutated_k = bf16_bits(&cache.window_views()[0].as_ref().unwrap().0);
+        let oracle_k = bf16_bits(&oracle.window_views()[0].as_ref().unwrap().0);
+        assert_ne!(mutated_k, oracle_k);
+
+        cache.restore_append_rollback(rb_big).unwrap();
+        assert_caches_bit_exact(&cache, &oracle, "oversized wrapped guard-slot rollback");
     }
 }

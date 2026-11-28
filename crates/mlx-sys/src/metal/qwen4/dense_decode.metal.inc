@@ -8,16 +8,17 @@ R"metal(
 // R-row call carries the bits of a one-row call on row j.
 constexpr int VP = FAST ? 8 : 4;
 constexpr int BLOCK = VP * 32;
+int R = 1;
+for (int a = 0; a + 1 < x_ndim; ++a) R *= x_shape[a];
 const uint lane = thread_index_in_simdgroup;
 const uint first = MIX
     ? threadgroup_position_in_grid.y * 2 + simdgroup_index_in_threadgroup
     : threadgroup_position_in_grid.y * (2 * RPS) + simdgroup_index_in_threadgroup * RPS;
 if (first >= N) return;
+const int row_base = int(threadgroup_position_in_grid.z) * TILE;
+const int active = min(TILE, R - row_base);
+if (active <= 0) return;
 if constexpr (MIX) {
-  constexpr int TILE = ROWS < 4 ? ROWS : 4;
-  const int row_base = int(threadgroup_position_in_grid.z) * TILE;
-  const int active = min(TILE, ROWS - row_base);
-  if (active <= 0) return;
   float result[TILE][RPS] = {};
   int base = 0;
   for (; base < (FAST ? K : K - BLOCK); base += BLOCK) {
@@ -25,7 +26,7 @@ if constexpr (MIX) {
     float sum[TILE];
     const int col = base + lane * VP;
     for (int row = 0; row < active; ++row)
-      sum[row] = load_vector<T,float,VP,8>(x + (row_base + row) * K + col, values[row]);
+      sum[row] = load_vector<T,float,VP,8>(x + size_t(row_base + row) * K + col, values[row]);
     for (int r = 0; r < RPS; ++r) {
       const size_t wrow = first + r * (N / 4);
       const auto codes = reinterpret_cast<const device uchar*>(w) + wrow * K + col;
@@ -42,7 +43,7 @@ if constexpr (MIX) {
       float values[TILE][VP];
       float sum[TILE];
       for (int row = 0; row < active; ++row)
-        sum[row] = load_vector<T,float,VP,8>(x + (row_base + row) * K + col, values[row]);
+        sum[row] = load_vector<T,float,VP,8>(x + size_t(row_base + row) * K + col, values[row]);
       for (int r = 0; r < RPS; ++r) {
         const size_t wrow = first + r * (N / 4);
         const auto codes = reinterpret_cast<const device uchar*>(w) + wrow * K + col;
@@ -67,32 +68,33 @@ if constexpr (MIX) {
         const float low = metal::select(reduced[0], reduced[1], (lane & 1u) != 0);
         const float high = metal::select(reduced[2], reduced[3], (lane & 1u) != 0);
         const T value = T(metal::select(low, high, (lane & 2u) != 0));
-        product = float(T(sigmoid_table[as_type<ushort>(value)] * normed[g_row * N + first + lane * (N / 4)]));
+        product = float(T(sigmoid_table[as_type<ushort>(value)] * normed[size_t(g_row) * N + first + lane * (N / 4)]));
       }
       for (int r = 0; r < RPS; ++r) total = T(total + T(simd_shuffle(product, r)));
     } else {
       for (int r = 0; r < RPS; ++r) {
         const T value = T(simd_sum(result[row][r]));
-        const T product = T(sigmoid_table[as_type<ushort>(value)] * normed[g_row * N + first + r * (N / 4)]);
+        const T product = T(sigmoid_table[as_type<ushort>(value)] * normed[size_t(g_row) * N + first + r * (N / 4)]);
         total = T(total + product);
       }
     }
-    if (lane == 0) out[g_row * (N / 4) + first] = T(total * T(0.25f));
+    if (lane == 0) out[size_t(g_row) * (N / 4) + first] = T(total * T(0.25f));
   }
-} else if constexpr (ROWS <= 4) {
-  float result[ROWS][RPS] = {};
+} else {
+  float result[TILE][RPS] = {};
   int base = 0;
   for (; base < (FAST ? K : K - BLOCK); base += BLOCK) {
-    float values[ROWS][VP];
-    float sum[ROWS];
+    float values[TILE][VP];
+    float sum[TILE];
     const int col = base + lane * VP;
-    for (int row = 0; row < ROWS; ++row) sum[row] = load_vector<T,float,VP,8>(x + row * K + col, values[row]);
+    for (int row = 0; row < active; ++row)
+      sum[row] = load_vector<T,float,VP,8>(x + size_t(row_base + row) * K + col, values[row]);
     for (int r = 0; r < RPS; ++r) {
       const size_t wrow = first + r;
       const auto codes = reinterpret_cast<const device uchar*>(w) + wrow * K + col;
       const size_t side = wrow * (K / 32) + col / 32;
       const float scale = float(scales[side]), bias = float(biases[side]);
-      for (int row = 0; row < ROWS; ++row)
+      for (int row = 0; row < active; ++row)
         result[row][r] += qdot<float,VP,8,false>(codes, values[row], scale, bias, sum[row]);
     }
   }
@@ -103,73 +105,25 @@ if constexpr (MIX) {
     static_assert(K % VP == 0, "dense tail lanes must own complete packs");
     const int col = base + lane * VP;
     if (col < K) {
-      float values[ROWS][VP];
-      float sum[ROWS];
-      for (int row = 0; row < ROWS; ++row) sum[row] = load_vector<T,float,VP,8>(x + row * K + col, values[row]);
+      float values[TILE][VP];
+      float sum[TILE];
+      for (int row = 0; row < active; ++row)
+        sum[row] = load_vector<T,float,VP,8>(x + size_t(row_base + row) * K + col, values[row]);
       for (int r = 0; r < RPS; ++r) {
         const size_t wrow = first + r;
         const auto codes = reinterpret_cast<const device uchar*>(w) + wrow * K + col;
         const size_t side = wrow * (K / 32) + col / 32;
         const float scale = float(scales[side]), bias = float(biases[side]);
-        for (int row = 0; row < ROWS; ++row)
+        for (int row = 0; row < active; ++row)
           result[row][r] += qdot<float,VP,8,false>(codes, values[row], scale, bias, sum[row]);
       }
     }
   }
-  for (int row = 0; row < ROWS; ++row) {
+  for (int row = 0; row < active; ++row) {
+    const int g_row = row_base + row;
     for (int r = 0; r < RPS; ++r) {
       const float value = simd_sum(result[row][r]);
-      if (lane == 0) out[row * N + first + r] = T(value);
-    }
-  }
-} else {
-  // 5..=16 rows: read each weight pack once into registers and reuse values[VP]
-  // across activation rows so register pressure stays low while weights stream once.
-  float result[ROWS][RPS] = {};
-  int base = 0;
-  for (; base < (FAST ? K : K - BLOCK); base += BLOCK) {
-    const int col = base + lane * VP;
-    for (int r = 0; r < RPS; ++r) {
-      const size_t wrow = first + r;
-      const auto codes = reinterpret_cast<const device uchar*>(w) + wrow * K + col;
-      const size_t side = wrow * (K / 32) + col / 32;
-      const float scale = float(scales[side]), bias = float(biases[side]);
-      uchar w_reg[VP];
-      for (int i = 0; i < VP; ++i) w_reg[i] = codes[i];
-      for (int row = 0; row < ROWS; ++row) {
-        float values[VP];
-        const float sum = load_vector<T,float,VP,8>(x + row * K + col, values);
-        float accum = 0;
-        for (int i = 0; i < VP; ++i) accum += values[i] * w_reg[i];
-        result[row][r] += scale * accum + sum * bias;
-      }
-    }
-  }
-  if constexpr (!FAST) {
-    static_assert(K % VP == 0, "dense tail lanes must own complete packs");
-    const int col = base + lane * VP;
-    if (col < K) {
-      for (int r = 0; r < RPS; ++r) {
-        const size_t wrow = first + r;
-        const auto codes = reinterpret_cast<const device uchar*>(w) + wrow * K + col;
-        const size_t side = wrow * (K / 32) + col / 32;
-        const float scale = float(scales[side]), bias = float(biases[side]);
-        uchar w_reg[VP];
-        for (int i = 0; i < VP; ++i) w_reg[i] = codes[i];
-        for (int row = 0; row < ROWS; ++row) {
-          float values[VP];
-          const float sum = load_vector<T,float,VP,8>(x + row * K + col, values);
-          float accum = 0;
-          for (int i = 0; i < VP; ++i) accum += values[i] * w_reg[i];
-          result[row][r] += scale * accum + sum * bias;
-        }
-      }
-    }
-  }
-  for (int row = 0; row < ROWS; ++row) {
-    for (int r = 0; r < RPS; ++r) {
-      const float value = simd_sum(result[row][r]);
-      if (lane == 0) out[row * N + first + r] = T(value);
+      if (lane == 0) out[size_t(g_row) * N + first + r] = T(value);
     }
   }
 }

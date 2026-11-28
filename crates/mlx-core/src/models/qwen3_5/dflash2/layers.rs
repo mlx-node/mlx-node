@@ -761,6 +761,74 @@ impl DFlash2Layer {
             &hidden,
         )
     }
+
+    /// Compiled multi-lane forward over `[N, L, H]` with per-lane RoPE `offsets`
+    /// (`Int32 [N]`), per-lane `[full_k, full_v, view_k, view_v]` window slices
+    /// (`windows.len() == n * 4`), and per-lane optional `(mask, broadcast_mask)`.
+    ///
+    /// Fuses `input_norm` -> `attention_conv` -> `project_block_offsets` ->
+    /// `N`×(`store_window_tail` + `attend_masked_pre_oproj`) -> `concat` ->
+    /// `o_proj` -> `post_attention_norm` -> `mlp_conv` -> `mlp` inside one
+    /// `mlx::core::compile` trace, returning `(output, updated_buffers)` with
+    /// `2 * N` updated `[full_k, full_v]` handles in lane order.
+    pub(super) fn forward_compiled_batched(
+        &self,
+        input: DraftResidual<'_>,
+        windows: &[MxArray],
+        offsets: &MxArray,
+        masks: &[(Option<&MxArray>, Option<&MxArray>)],
+        merged_rows: i64,
+    ) -> Result<(DraftLayerOutput, Vec<MxArray>)> {
+        let n = masks.len();
+        if windows.len() != n * 4 {
+            return Err(Error::from_reason(format!(
+                "DFlash2Layer::forward_compiled_batched windows len {} != 4 * n ({})",
+                windows.len(),
+                n * 4
+            )));
+        }
+        let (residual, normed) = match input {
+            DraftResidual::Hidden(hidden) => (hidden.clone(), self.input_norm.forward(hidden)?),
+            DraftResidual::Pending(hidden, delta) => {
+                DecoderLayer::add_residual_norm(&self.input_norm, hidden, delta)?
+            }
+        };
+        let (prepared, dynamic) = self.attention_conv.prepare(&normed)?;
+        let (queries, block_keys, block_values) =
+            self.attention
+                .project_block_offsets(&prepared, offsets, merged_rows)?;
+        let mut per_lane_attended = Vec::with_capacity(n);
+        let mut updated_buffers = Vec::with_capacity(n * 2);
+        for (i, &(mask, broadcast_mask)) in masks.iter().enumerate() {
+            let bi = i as i64;
+            let q_i = queries.slice_axis(0, bi, bi + 1)?;
+            let k_i = block_keys.slice_axis(0, bi, bi + 1)?;
+            let v_i = block_values.slice_axis(0, bi, bi + 1)?;
+            let stored = store_window_tail(&windows[i * 4..(i + 1) * 4], &k_i, &v_i)?;
+            per_lane_attended.push(self.attention.attend_masked_pre_oproj(
+                &q_i,
+                &stored[2],
+                &stored[3],
+                mask,
+                broadcast_mask,
+            )?);
+            updated_buffers.push(stored[0].clone());
+            updated_buffers.push(stored[1].clone());
+        }
+        let attended = MxArray::concatenate_many(per_lane_attended.iter().collect(), Some(0))?;
+        let attention = self.attention.o_proj.forward(&attended)?;
+        let (hidden, normed) = self
+            .attention_conv
+            .finish_output(&attention, &dynamic, &residual)?
+            .hidden_and_normalized(&self.post_attention_norm)?;
+        let (prepared, dynamic) = self.mlp_conv.prepare(&normed)?;
+        let output = self.mlp_conv.finish_output(
+            &self.mlp.forward(&prepared, merged_rows)?,
+            &dynamic,
+            &hidden,
+        )?;
+        Ok((output, updated_buffers))
+    }
 }
 
 #[cfg(test)]

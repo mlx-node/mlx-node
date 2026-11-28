@@ -441,6 +441,83 @@ impl Decoder {
         if fuse_residual { x.add(&ple) } else { Ok(ple) }
     }
 
+    /// Token-independent PLE pre-conv stage across `[1, T_tot, 4H]`: runs
+    /// `norm_key` -> `norm_query` -> `score` -> `sigmoid * value` -> `norm_conv`
+    /// ONCE across all rows of a batched wave, returning
+    /// `(gated_value [1, T_tot, 4H], conv_in [1, T_tot, 4H])`.
+    pub(super) fn ple_pre_conv(
+        &mut self,
+        x: &MxArray,
+        key: &MxArray,
+        value: &MxArray,
+        i: usize,
+    ) -> Result<(MxArray, MxArray)> {
+        let c = self.config.clone();
+        let t = x.shape_at(1)?;
+        let p = format!("layers.{i}.ple");
+        let g = format!("blk.{i}");
+        let key = self
+            .norm(
+                key,
+                &format!("{p}.norm_key.weight"),
+                &format!("{g}.ple_norm_key.weight"),
+                c.hidden_size,
+                true,
+            )?
+            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+        let query = self
+            .norm(
+                x,
+                &format!("{p}.norm_query.weight"),
+                &format!("{g}.ple_norm_query.weight"),
+                c.hidden_size,
+                true,
+            )?
+            .reshape(&[1, t, c.hc_count as i64, c.hidden_size as i64])?;
+        let score = key
+            .mul(&query)?
+            .sum(Some(&[-1]), Some(true))?
+            .div_scalar((c.hidden_size as f64).sqrt())?;
+        let score = score
+            .sign()?
+            .mul(&score.abs()?.clip(Some(1e-6), None)?.sqrt()?)?;
+        let gated_value = Activations::sigmoid(&score)?
+            .mul(&value.expand_dims(-2)?)?
+            .reshape(&x.shape()?)?;
+        let conv_in = self.norm(
+            &gated_value,
+            &format!("{p}.norm_conv.weight"),
+            &format!("{g}.ple_norm_conv.weight"),
+            c.hidden_size,
+            true,
+        )?;
+        Ok((gated_value, conv_in))
+    }
+
+    /// Dilated causal PLE conv (`k=4, d=3`) over one lane's `[1, r_l, 4H]`
+    /// slice without mutating `cache.ple_conv`.
+    pub(super) fn ple_conv_stateless(
+        &mut self,
+        conv_in: &MxArray,
+        pre_conv: Option<&MxArray>,
+        i: usize,
+    ) -> Result<MxArray> {
+        let c = self.config.clone();
+        let p = format!("layers.{i}.ple");
+        let g = format!("blk.{i}");
+        let weight = self.dense(
+            &format!("{p}.conv1d.weight"),
+            &format!("{g}.ple_conv1d.weight"),
+        )?;
+        math::conv_window_stateless(
+            conv_in,
+            &weight,
+            pre_conv,
+            c.ple_conv_kernel_size,
+            c.ngram_size,
+        )
+    }
+
     /// Tree-aware Layer-1 PLE gate + dilated depthwise conv (`k=4, d=3`) with
     /// fused residual add (`x + ple`). Returns `(out_x [1, T, 10240], conv_in [T, 10240])`
     /// without mutating `cache.ple_conv` so `commit_tree_deferred` can rebuild

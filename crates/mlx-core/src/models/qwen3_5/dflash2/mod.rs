@@ -29,7 +29,7 @@ use rand::Rng;
 use cache::kquant_rows_merge;
 #[cfg(test)]
 use cache::store_window_tail;
-pub(crate) use cache::{DFlash2AppendRollback, DFlash2ContextCache};
+pub(crate) use cache::{DFlash2AppendRollback, DFlash2ContextCache, DRAFT_RING_GUARD_SLOTS};
 #[cfg(test)]
 pub(crate) use cache::{DraftKvWindow, RING_ALLOCATIONS};
 use compiled::CompiledDraft;
@@ -1676,7 +1676,26 @@ impl DFlash2Model {
                     .iter_mut()
                     .map(|lane| &mut *lane.context)
                     .collect::<Vec<_>>();
-                let hidden = self.forward_embedded_batched(&embedded, &mut contexts)?;
+                let compile_batched = block_len == self.config.block_size
+                    && unsafe { sys::mlx_default_device() } == 1
+                    && self.execution_policy.compile_draft()
+                    && (self.compiled.prepared.load(Ordering::Relaxed)
+                        || self.body_weights_materialized());
+                let compiled_hidden = if compile_batched {
+                    match self.forward_embedded_compiled_batched(&embedded, &mut contexts) {
+                        Ok(h) => h,
+                        Err(error) => {
+                            self.compiled.disabled.store(true, Ordering::Relaxed);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    None
+                };
+                let hidden = match compiled_hidden {
+                    Some(h) => h,
+                    None => self.forward_embedded_batched(&embedded, &mut contexts)?,
+                };
 
                 let rows = head_len as i64 + 1;
                 let draft_hidden = hidden.slice_axis(1, 1, rows)?;
@@ -2549,5 +2568,534 @@ mod batched_tests {
                 }
             }
         }
+    }
+
+    /// Compiled batched DFlash2 forward (`forward_embedded_compiled_batched`)
+    /// matches eager `forward_embedded_batched` across varying per-lane context
+    /// lengths (both unwrapped and wrapped past `sliding_window`, including
+    /// guard-slot rings) AND reuses the same shapeless compiled graph across
+    /// waves with zero recompilation.
+    #[test]
+    fn compiled_batched_forward_matches_eager_across_unwrapped_wrapped_and_guard_rings() {
+        if unsafe { sys::mlx_default_device() } != 1 {
+            return;
+        }
+        let (mut model, _target_embed) = build_two_layer_dense_dflash2(true);
+        model.execution_policy = DraftExecutionPolicy::from_values(Some("1"), None);
+        let h = model.config.hidden_size as i64;
+        let rows = model.config.block_size as i64 + 1;
+
+        for use_guard_slots in [false, true] {
+            let guard = if use_guard_slots {
+                DRAFT_RING_GUARD_SLOTS
+            } else {
+                0
+            };
+            let label = if use_guard_slots { "guard16" } else { "tight" };
+
+            // 3 lanes (sliding_window = 12, rows = 8):
+            // - lane 0: unwrapped & unmasked (`len = 1`, `1 + 7 = 8 < 12`), grows `1 -> 2 -> 3`
+            //   while staying unmasked (`mask_bitmask = 0b110`), then jumps to `6` (`6 + 7 = 13 >= 12`,
+            //   flipping `mask_bitmask` to `0b111`) and grows `6 -> 7`.
+            // - lane 1: unwrapped & masked (`len = 9`, `9 + 7 = 16 >= 12`).
+            // - lane 2: wrapped past physical ring `slots` (`len = 42 > 12 + 8 + 16 = 36`).
+            let init_lens = [1usize, 9, 42];
+            let n = init_lens.len();
+            let mut eager_caches: Vec<DFlash2ContextCache> = (0..n)
+                .map(|_| DFlash2ContextCache::new_with_guard_slots(&model.config, guard))
+                .collect();
+            let mut comp_caches: Vec<DFlash2ContextCache> = (0..n)
+                .map(|_| DFlash2ContextCache::new_with_guard_slots(&model.config, guard))
+                .collect();
+
+            for (lane_idx, &init_len) in init_lens.iter().enumerate() {
+                let mut pos = 0i32;
+                let mut rem = init_len;
+                let mut chunk_idx = 0u64;
+                while rem > 0 {
+                    let take = rem.min(7);
+                    let tokens: Vec<u32> = (0..take)
+                        .map(|t| {
+                            ((lane_idx * 5 + pos as usize + t + 1) % model.config.vocab_size) as u32
+                        })
+                        .collect();
+                    let t0 = det_bf16(
+                        &[1, take as i64, h],
+                        8000 + lane_idx as u64 * 100 + chunk_idx * 2,
+                        0.3,
+                    );
+                    let t1 = det_bf16(
+                        &[1, take as i64, h],
+                        8001 + lane_idx as u64 * 100 + chunk_idx * 2,
+                        0.3,
+                    );
+                    let fused = model.fuse_context(&[t0, t1]).unwrap();
+                    eager_caches[lane_idx]
+                        .append(&model, &fused, pos, &tokens)
+                        .unwrap();
+                    comp_caches[lane_idx]
+                        .append(&model, &fused, pos, &tokens)
+                        .unwrap();
+                    pos += take as i32;
+                    rem -= take;
+                    chunk_idx += 1;
+                }
+                eager_caches[lane_idx].eval().unwrap();
+                comp_caches[lane_idx].eval().unwrap();
+            }
+            assert!(
+                !comp_caches[0].layers[0].wrapped(),
+                "{label}: lane 0 should be unwrapped"
+            );
+            assert!(
+                comp_caches[2].layers[0].wrapped(),
+                "{label}: lane 2 must be wrapped past physical slots"
+            );
+
+            // Wave 1 (eager) materializes all synthetic body weights so wave 2+
+            // trace only constant materialized weights (exact production contract).
+            let emb0 = det_bf16(&[n as i64, rows, h], 9000, 0.35);
+            let warmup = {
+                let mut e_refs: Vec<&mut DFlash2ContextCache> = eager_caches.iter_mut().collect();
+                model.forward_embedded_batched(&emb0, &mut e_refs).unwrap()
+            };
+            warmup.eval();
+            assert!(
+                model.body_weights_materialized(),
+                "{label}: body weights must be materialized after first wave eval"
+            );
+
+            // Reset trace counter and run 5 waves:
+            // - waves 0, 1, 2: lane 0 len = 1, 2, 3 (`mask_bitmask = 0b110`) -> 1 trace total!
+            // - wave 3: lane 0 jumps to len = 6 (`mask_bitmask = 0b111`) -> 2nd trace!
+            // - wave 4: lane 0 grows to len = 7 (`mask_bitmask = 0b111`) -> still 2 traces!
+            model.invalidate_compiled();
+            model.compiled.traces.store(0, Ordering::Relaxed);
+            let wave_plan: &[(usize, usize, u64)] = &[
+                // (lane0_add_after, lane2_add_after, expected_traces)
+                (1, 2, 1),
+                (1, 2, 1),
+                (3, 2, 1),
+                (1, 2, 2),
+                (0, 0, 2),
+            ];
+            for (wave, &(lane0_add, lane2_add, expected_traces)) in wave_plan.iter().enumerate() {
+                let emb = det_bf16(&[n as i64, rows, h], 9100 + wave as u64, 0.35);
+                let eager_out = {
+                    let mut e_refs: Vec<&mut DFlash2ContextCache> =
+                        eager_caches.iter_mut().collect();
+                    model.forward_embedded_batched(&emb, &mut e_refs).unwrap()
+                };
+                let comp_out = {
+                    let mut c_refs: Vec<&mut DFlash2ContextCache> =
+                        comp_caches.iter_mut().collect();
+                    model
+                        .forward_embedded_compiled_batched(&emb, &mut c_refs)
+                        .unwrap()
+                        .expect("compiled batched forward must engage")
+                };
+                eager_out.eval();
+                comp_out.eval();
+                assert_close_f32(
+                    &eager_out,
+                    &comp_out,
+                    2e-2,
+                    &format!("{label} wave {wave} compiled vs eager batched hidden"),
+                );
+
+                // Verify live KV window contents remain identical between eager & compiled.
+                for lane_idx in 0..n {
+                    for (l, (ev, cv)) in eager_caches[lane_idx]
+                        .window_views()
+                        .into_iter()
+                        .zip(comp_caches[lane_idx].window_views())
+                        .enumerate()
+                    {
+                        let (ek, ev_arr) = ev.unwrap();
+                        let (ck, cv_arr) = cv.unwrap();
+                        assert_close_f32(
+                            &ek,
+                            &ck,
+                            1e-3,
+                            &format!("{label} wave {wave} lane {lane_idx} layer {l} K"),
+                        );
+                        assert_close_f32(
+                            &ev_arr,
+                            &cv_arr,
+                            1e-3,
+                            &format!("{label} wave {wave} lane {lane_idx} layer {l} V"),
+                        );
+                    }
+                }
+
+                let traces = model.compiled.traces.load(Ordering::Relaxed);
+                assert_eq!(
+                    traces, expected_traces,
+                    "{label}: wave {wave} trace count mismatch (shapeless reuse check)"
+                );
+
+                for &(lane_idx, add) in &[(0usize, lane0_add), (2usize, lane2_add)] {
+                    if add == 0 {
+                        continue;
+                    }
+                    let base = eager_caches[lane_idx].logical_len();
+                    let t0 = det_bf16(
+                        &[1, add as i64, h],
+                        9500 + wave as u64 * 10 + lane_idx as u64,
+                        0.3,
+                    );
+                    let t1 = det_bf16(
+                        &[1, add as i64, h],
+                        9501 + wave as u64 * 10 + lane_idx as u64,
+                        0.3,
+                    );
+                    let fused = model.fuse_context(&[t0, t1]).unwrap();
+                    let toks: Vec<u32> = (0..add)
+                        .map(|k| ((k + 3) % model.config.vocab_size) as u32)
+                        .collect();
+                    eager_caches[lane_idx]
+                        .append(&model, &fused, base, &toks)
+                        .unwrap();
+                    comp_caches[lane_idx]
+                        .append(&model, &fused, base, &toks)
+                        .unwrap();
+                    eager_caches[lane_idx].eval().unwrap();
+                    comp_caches[lane_idx].eval().unwrap();
+                }
+            }
+        }
+    }
+
+    fn build_one_layer_nax_geometry_dflash2() -> DFlash2Model {
+        let config = DFlash2Config {
+            block_size: 7,
+            mask_token_id: 0,
+            target_layers: vec![0, 1],
+            target_num_layers: 2,
+            hidden_size: 256,
+            intermediate_size: 256,
+            num_hidden_layers: 1,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            vocab_size: 32,
+            rms_norm_eps: 1e-5,
+            max_position_embeddings: 4096,
+            sliding_window: 2048,
+            conv_group_size: 16,
+            conv_kernel_size: 2,
+            selector_rank: 8,
+            selector_top_k: 4,
+            rope_theta: 10_000.0,
+            final_logit_softcapping: None,
+            selector_softcap_mode: None,
+            valid_vocab_size: None,
+            capture_final_norm: None,
+            embedding_normalization: None,
+        };
+        let seed = std::cell::Cell::new(500u64);
+        let next_seed = || {
+            let next = seed.get() + 1;
+            seed.set(next);
+            next
+        };
+        let mk_linear = |in_f: usize, out_f: usize| -> LinearProj {
+            let w = det_bf16(&[out_f as i64, in_f as i64], next_seed(), 0.08);
+            LinearProj::Standard(Linear::from_weights(&w, None).unwrap())
+        };
+        let mk_norm = |size: usize| -> RMSNorm {
+            let w = MxArray::ones(&[size as i64], Some(DType::BFloat16)).unwrap();
+            RMSNorm::from_weight(&w, Some(config.rms_norm_eps)).unwrap()
+        };
+        let mk_embed = |rows: usize, width: usize| -> Embedding {
+            let w = det_bf16(&[rows as i64, width as i64], next_seed(), 0.25);
+            Embedding::from_weight(&w).unwrap()
+        };
+        let mk_conv = || -> GroupedDynamicCausalConv {
+            let groups = config.hidden_size / config.conv_group_size;
+            GroupedDynamicCausalConv {
+                base_kernel: det_bf16(
+                    &[2, config.conv_kernel_size as i64, config.hidden_size as i64],
+                    next_seed(),
+                    0.15,
+                ),
+                kernel_projection: mk_linear(
+                    config.hidden_size,
+                    2 * config.conv_kernel_size * groups,
+                ),
+                kernel_size: config.conv_kernel_size,
+                group_size: config.conv_group_size,
+            }
+        };
+        let attention = DFlash2Attention {
+            tensor_attention_enabled: true,
+            q_proj: mk_linear(
+                config.hidden_size,
+                config.num_attention_heads * config.head_dim,
+            ),
+            k_proj: mk_linear(
+                config.hidden_size,
+                config.num_key_value_heads * config.head_dim,
+            ),
+            v_proj: mk_linear(
+                config.hidden_size,
+                config.num_key_value_heads * config.head_dim,
+            ),
+            o_proj: mk_linear(
+                config.num_attention_heads * config.head_dim,
+                config.hidden_size,
+            ),
+            qkv_proj: None,
+            q_norm: mk_norm(config.head_dim),
+            k_norm: mk_norm(config.head_dim),
+            rope: crate::nn::RoPE::new(
+                config.head_dim as i32,
+                Some(false),
+                Some(config.rope_theta),
+                None,
+            ),
+            num_heads: config.num_attention_heads as i64,
+            num_kv_heads: config.num_key_value_heads as i64,
+            head_dim: config.head_dim as i64,
+        };
+        let layer = DFlash2Layer {
+            attention,
+            mlp: DFlash2Mlp {
+                gate_proj: mk_linear(config.hidden_size, config.intermediate_size),
+                up_proj: mk_linear(config.hidden_size, config.intermediate_size),
+                down_proj: mk_linear(config.intermediate_size, config.hidden_size),
+                gate_up: None,
+            },
+            input_norm: mk_norm(config.hidden_size),
+            post_attention_norm: mk_norm(config.hidden_size),
+            attention_conv: mk_conv(),
+            mlp_conv: mk_conv(),
+        };
+        DFlash2Model {
+            execution_policy: DraftExecutionPolicy::from_values(Some("1"), Some("1")),
+            compiled: CompiledDraft::default(),
+            fc: mk_linear(
+                config.hidden_size * config.target_layers.len(),
+                config.hidden_size,
+            ),
+            hidden_norm: mk_norm(config.hidden_size),
+            layers: vec![layer],
+            norm: mk_norm(config.hidden_size),
+            selector: CandidateSelector {
+                predecessor_codebook: mk_embed(config.vocab_size, config.selector_rank),
+                successor_codebook: mk_embed(config.vocab_size, config.selector_rank),
+                hidden_projection: mk_linear(config.hidden_size, config.selector_rank),
+                top_k: config.selector_top_k,
+                rank: config.selector_rank,
+                vocab_size: config.vocab_size,
+                valid_vocab_size: None,
+                post_softcap: None,
+            },
+            mask_embedding: None,
+            context_kv: None,
+            config,
+            weight_bytes: 0,
+        }
+    }
+
+    /// Regression test for guard-ring wraparound crossing Metal NAX draft
+    /// attention's 2,056-row limit (`key_len = 2055 <= 2056` pre-wrap ->
+    /// `key_len = 2080 > 2056` post-wrap on a `2048 + 8 + 16 = 2072`-slot ring):
+    /// both solo `forward_embedded_compiled` and batched
+    /// `forward_embedded_compiled_batched` must switch compiled keys cleanly
+    /// without replaying a Metal NAX tape past 2,056 rows, preserve eager parity,
+    /// and reuse the post-wrap tape on subsequent waves.
+    #[test]
+    fn compiled_solo_and_batched_guarded_ring_crosses_2056_nax_limit_without_replay_error() {
+        if unsafe { sys::mlx_default_device() } != 1 {
+            return;
+        }
+        let model = build_one_layer_nax_geometry_dflash2();
+        let h = model.config.hidden_size as i64;
+        let rows = model.config.block_size as i64 + 1;
+
+        let append_rows = |cache: &mut DFlash2ContextCache, count: usize, seed: u64| {
+            let base = cache.logical_len();
+            let fused = det_bf16(&[1, count as i64, h], seed, 0.2);
+            let toks: Vec<u32> = (0..count)
+                .map(|i| ((base as usize + i + 1) % model.config.vocab_size) as u32)
+                .collect();
+            cache.append(&model, &fused, base, &toks).unwrap();
+            cache.eval().unwrap();
+        };
+
+        // Materialize all synthetic body weights via one tiny eager forward.
+        {
+            let mut warm =
+                DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+            append_rows(&mut warm, 8, 10_000);
+            let emb = det_bf16(&[1, rows, h], 10_001, 0.25);
+            let out = model
+                .forward_embedded(&emb, warm.logical_len(), &mut warm)
+                .unwrap();
+            out.eval();
+        }
+        assert!(model.body_weights_materialized());
+
+        // --- Part 1: Solo `forward_embedded_compiled` crossing 2055 -> 2080 rows ---
+        model.invalidate_compiled();
+        model.compiled.traces.store(0, Ordering::Relaxed);
+        let mut eager_solo =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+        let mut comp_solo =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+        assert_eq!(
+            comp_solo.layers[0].slots(),
+            2048 + 8 + DRAFT_RING_GUARD_SLOTS as i64
+        );
+
+        // Pre-wrap masked state (`start=1, end=2048`, `key_len = 2055 <= 2056`).
+        append_rows(&mut eager_solo, 2048, 11_000);
+        append_rows(&mut comp_solo, 2048, 11_000);
+        assert!(!comp_solo.layers[0].wrapped());
+        let (from0, to0) = comp_solo.layers[0].block_range(rows).unwrap().unwrap();
+        assert_eq!(to0 - from0, 2055, "pre-wrap masked key_len must be <= 2056");
+
+        let emb_s0 = det_bf16(&[1, rows, h], 11_100, 0.25);
+        let e_s0 = model
+            .forward_embedded(&emb_s0, eager_solo.logical_len(), &mut eager_solo)
+            .unwrap();
+        let c_s0 = model
+            .forward_embedded_compiled(&emb_s0, &mut comp_solo)
+            .unwrap()
+            .expect("solo pre-wrap compiled body must engage");
+        e_s0.eval();
+        c_s0.eval();
+        assert_close_f32(&e_s0, &c_s0, 5e-2, "solo pre-wrap (<=2056) parity");
+        assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 1);
+
+        // Cross physical wraparound (`end = 2076 > slots = 2072`, `key_len = 2080 > 2056`).
+        append_rows(&mut eager_solo, 28, 11_200);
+        append_rows(&mut comp_solo, 28, 11_200);
+        assert!(comp_solo.layers[0].wrapped());
+        let (from1, to1) = comp_solo.layers[0].block_range(rows).unwrap().unwrap();
+        assert_eq!(
+            to1 - from1,
+            2080,
+            "post-wrap guarded key_len must be > 2056"
+        );
+
+        let emb_s1 = det_bf16(&[1, rows, h], 11_300, 0.25);
+        let e_s1 = model
+            .forward_embedded(&emb_s1, eager_solo.logical_len(), &mut eager_solo)
+            .unwrap();
+        let c_s1 = model
+            .forward_embedded_compiled(&emb_s1, &mut comp_solo)
+            .unwrap()
+            .expect("solo post-wrap compiled body must engage on distinct key");
+        e_s1.eval();
+        c_s1.eval();
+        assert_close_f32(&e_s1, &c_s1, 5e-2, "solo post-wrap (>2056) parity");
+        assert_eq!(
+            model.compiled.traces.load(Ordering::Relaxed),
+            2,
+            "crossing 2056 key rows must trace a distinct SDPA graph instead of replaying NAX"
+        );
+
+        // Subsequent wrapped wave reuses the post-wrap graph with zero recompilation.
+        append_rows(&mut eager_solo, 4, 11_400);
+        append_rows(&mut comp_solo, 4, 11_400);
+        let emb_s2 = det_bf16(&[1, rows, h], 11_500, 0.25);
+        let e_s2 = model
+            .forward_embedded(&emb_s2, eager_solo.logical_len(), &mut eager_solo)
+            .unwrap();
+        let c_s2 = model
+            .forward_embedded_compiled(&emb_s2, &mut comp_solo)
+            .unwrap()
+            .expect("solo wrapped replay must engage");
+        e_s2.eval();
+        c_s2.eval();
+        assert_close_f32(&e_s2, &c_s2, 5e-2, "solo post-wrap replay parity");
+        assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 2);
+
+        // --- Part 2: Batched `forward_embedded_compiled_batched` (N=2) crossing 2055 -> 2080 ---
+        model.invalidate_compiled();
+        model.compiled.traces.store(0, Ordering::Relaxed);
+        let mut eager_bat = [
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
+        ];
+        let mut comp_bat = [
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS),
+        ];
+        // Lane 0 stays short & unmasked (`key_len = 24 <= 2056`); lane 1 sits at
+        // pre-wrap masked boundary (`key_len = 2055 <= 2056`, `mask_bitmask = 0b10`).
+        append_rows(&mut eager_bat[0], 16, 12_000);
+        append_rows(&mut comp_bat[0], 16, 12_000);
+        append_rows(&mut eager_bat[1], 2048, 12_001);
+        append_rows(&mut comp_bat[1], 2048, 12_001);
+
+        let emb_b0 = det_bf16(&[2, rows, h], 12_100, 0.25);
+        let e_b0 = {
+            let mut refs: Vec<&mut DFlash2ContextCache> = eager_bat.iter_mut().collect();
+            model.forward_embedded_batched(&emb_b0, &mut refs).unwrap()
+        };
+        let c_b0 = {
+            let mut refs: Vec<&mut DFlash2ContextCache> = comp_bat.iter_mut().collect();
+            model
+                .forward_embedded_compiled_batched(&emb_b0, &mut refs)
+                .unwrap()
+                .expect("batched pre-wrap compiled body must engage")
+        };
+        e_b0.eval();
+        c_b0.eval();
+        assert_close_f32(&e_b0, &c_b0, 5e-2, "batched pre-wrap (<=2056) parity");
+        assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 1);
+
+        // Wrap lane 1 past 2072 (`key_len = 2080 > 2056`): `mask_bitmask` stays
+        // `0b10` while `nax_bitmask` changes `0b11 -> 0b01`.
+        append_rows(&mut eager_bat[1], 28, 12_200);
+        append_rows(&mut comp_bat[1], 28, 12_200);
+        assert!(comp_bat[1].layers[0].wrapped());
+
+        let emb_b1 = det_bf16(&[2, rows, h], 12_300, 0.25);
+        let e_b1 = {
+            let mut refs: Vec<&mut DFlash2ContextCache> = eager_bat.iter_mut().collect();
+            model.forward_embedded_batched(&emb_b1, &mut refs).unwrap()
+        };
+        let c_b1 = {
+            let mut refs: Vec<&mut DFlash2ContextCache> = comp_bat.iter_mut().collect();
+            model
+                .forward_embedded_compiled_batched(&emb_b1, &mut refs)
+                .unwrap()
+                .expect("batched post-wrap compiled body must engage on distinct nax_bitmask")
+        };
+        e_b1.eval();
+        c_b1.eval();
+        assert_close_f32(&e_b1, &c_b1, 5e-2, "batched post-wrap (>2056) parity");
+        assert_eq!(
+            model.compiled.traces.load(Ordering::Relaxed),
+            2,
+            "lane 1 crossing 2056 key rows must trace a distinct graph even with identical mask_bitmask"
+        );
+
+        // Grow both lanes while preserving `(mask_bitmask = 0b10, nax_bitmask = 0b01)`:
+        // shapeless reuse must trigger zero additional traces.
+        append_rows(&mut eager_bat[0], 4, 12_400);
+        append_rows(&mut comp_bat[0], 4, 12_400);
+        append_rows(&mut eager_bat[1], 4, 12_401);
+        append_rows(&mut comp_bat[1], 4, 12_401);
+        let emb_b2 = det_bf16(&[2, rows, h], 12_500, 0.25);
+        let e_b2 = {
+            let mut refs: Vec<&mut DFlash2ContextCache> = eager_bat.iter_mut().collect();
+            model.forward_embedded_batched(&emb_b2, &mut refs).unwrap()
+        };
+        let c_b2 = {
+            let mut refs: Vec<&mut DFlash2ContextCache> = comp_bat.iter_mut().collect();
+            model
+                .forward_embedded_compiled_batched(&emb_b2, &mut refs)
+                .unwrap()
+                .expect("batched wrapped replay must engage")
+        };
+        e_b2.eval();
+        c_b2.eval();
+        assert_close_f32(&e_b2, &c_b2, 5e-2, "batched post-wrap replay parity");
+        assert_eq!(model.compiled.traces.load(Ordering::Relaxed), 2);
     }
 }

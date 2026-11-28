@@ -1,4 +1,16 @@
 #include "mlx_common.h"
+#include "mlx/allocator.h"
+#include "mlx/primitives.h"
+
+#ifdef MLX_NODE_METAL_ENABLED
+#include "mlx/backend/gpu/copy.h"
+#include "mlx/backend/metal/device.h"
+#include "mlx/fast_primitives.h"
+#include "mlx_paged_metallib.h"
+#endif
+
+#include <cstdint>
+#include <unordered_map>
 
 extern "C" int mlx_gpu_architecture_gen();
 extern "C" bool mlx_qwen4_gated_delta_kernel(mlx_array *, mlx_array *,
@@ -266,4 +278,534 @@ mlx_qwen4_complete_gdn(mlx_array *qkv, mlx_array *z, mlx_array *a, mlx_array *b,
     std::cerr << "Qwen4 complete GDN: " << e.what() << std::endl;
     return false;
   }
+}
+
+namespace {
+
+#ifdef MLX_NODE_METAL_ENABLED
+struct GdnVerifyBatchParams {
+  uint32_t num_lanes;
+  uint32_t total_rows;
+  uint32_t prev_total_rows;
+  uint32_t kc;
+  uint32_t tiled_heads;
+  float eps;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+static_assert(sizeof(GdnVerifyBatchParams) == 32, "GdnVerifyBatchParams ABI");
+
+struct GdnReplaySettleParams {
+  uint32_t num_lanes;
+  uint32_t prev_total_rows;
+  uint32_t kc;
+  uint32_t tiled_heads;
+};
+static_assert(sizeof(GdnReplaySettleParams) == 16, "GdnReplaySettleParams ABI");
+
+inline array ensure_gdn_contiguous(const array &input,
+                                   mlx::core::Stream s,
+                                   mlx::core::metal::CommandEncoder &enc) {
+  if (input.flags().row_contiguous) {
+    return input;
+  }
+  array copy(input.shape(), input.dtype(), nullptr, {});
+  copy.set_data(mlx::core::allocator::malloc(copy.nbytes()));
+  mlx::core::copy_gpu(
+      input, copy,
+      input.ndim() == 0 ? mlx::core::CopyType::Scalar
+                        : mlx::core::CopyType::General,
+      s);
+  enc.add_temporary(copy);
+  return copy;
+}
+
+MTL::ComputePipelineState *
+get_cached_gdn_verify_pipe(mlx::core::metal::Device &d,
+                           const std::string &name) {
+  thread_local const void *cached_dev = nullptr;
+  thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
+      cache;
+  const void *cur_dev = static_cast<const void *>(d.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache.clear();
+    cached_dev = cur_dev;
+  }
+  auto it = cache.find(name);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
+      d, "qwen4_gdn_verify", "gdn_verify_batch", name);
+  cache.emplace(name, pipe);
+  return pipe;
+}
+
+class Qwen4GdnVerifyBatchDeferred final : public mlx::core::fast::Custom {
+public:
+  Qwen4GdnVerifyBatchDeferred(mlx::core::Stream s, float eps, bool tiled_heads)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error(
+                     "Qwen4GdnVerifyBatchDeferred has no fallback");
+               }),
+        eps_(eps), tiled_heads_(tiled_heads) {}
+
+  DEFINE_NAME(Qwen4GdnVerifyBatchDeferred)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) {
+      return false;
+    }
+    const auto &o = static_cast<const Qwen4GdnVerifyBatchDeferred &>(other);
+    return eps_ == o.eps_ && tiled_heads_ == o.tiled_heads_;
+  }
+
+  std::vector<Shape>
+  output_shapes(const std::vector<array> &inputs) override {
+    const int t_tot = inputs[0].shape(0);
+    const int lanes = inputs[8].shape(0);
+    const int hist_len = inputs[9].shape(1);
+    return {Shape{1, t_tot, 6144},   Shape{lanes, 48, 128, 128},
+            Shape{lanes, hist_len, 10240}, Shape{t_tot, 16, 128},
+            Shape{t_tot, 48, 128},   Shape{t_tot, 48},
+            Shape{t_tot, 48}};
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4GdnVerifyBatchDeferred requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error(
+        "Qwen4GdnVerifyBatchDeferred is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    // Normalize all 18 inputs BEFORE binding pipeline/buffers.
+    std::vector<array> bound;
+    bound.reserve(inputs.size());
+    for (const auto &in : inputs) {
+      bound.push_back(ensure_gdn_contiguous(in, s, enc));
+    }
+
+    for (auto &o : outputs) {
+      o.set_data(mlx::core::allocator::malloc(o.nbytes()));
+    }
+
+    const uint32_t num_lanes = static_cast<uint32_t>(bound[8].shape(0));
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(0));
+    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[10].shape(0));
+    const uint32_t kc = static_cast<uint32_t>(bound[9].shape(1) + 1);
+    const GdnVerifyBatchParams params{
+        num_lanes,
+        total_rows,
+        prev_total_rows,
+        kc,
+        tiled_heads_ ? 1u : 0u,
+        eps_,
+        0u,
+        0u,
+    };
+
+    auto *pipe =
+        get_cached_gdn_verify_pipe(d, "qwen4_gdn_verify_batch_deferred");
+    enc.set_compute_pipeline_state(pipe);
+    for (int i = 0; i < 18; ++i) {
+      enc.set_input_array(bound[i], i);
+    }
+    for (int i = 0; i < 7; ++i) {
+      enc.set_output_array(outputs[i], 18 + i);
+    }
+    enc.set_bytes(params, 25);
+    enc.dispatch_threadgroups(MTL::Size(1u, 1u, size_t(num_lanes) * 48u),
+                              MTL::Size(32u, 32u, 1u));
+  }
+
+private:
+  float eps_;
+  bool tiled_heads_;
+};
+
+class Qwen4GdnReplaySettle final : public mlx::core::fast::Custom {
+public:
+  Qwen4GdnReplaySettle(mlx::core::Stream s, bool tiled_heads)
+      : Custom(s,
+               [](std::vector<array>) -> std::vector<array> {
+                 throw std::runtime_error(
+                     "Qwen4GdnReplaySettle has no fallback");
+               }),
+        tiled_heads_(tiled_heads) {}
+
+  DEFINE_NAME(Qwen4GdnReplaySettle)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) {
+      return false;
+    }
+    const auto &o = static_cast<const Qwen4GdnReplaySettle &>(other);
+    return tiled_heads_ == o.tiled_heads_;
+  }
+
+  std::vector<Shape>
+  output_shapes(const std::vector<array> &inputs) override {
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
+
+  void eval_cpu(const std::vector<array> &, std::vector<array> &) override {
+    throw std::runtime_error("Qwen4GdnReplaySettle requires Metal");
+  }
+
+  std::vector<array> vjp(const std::vector<array> &, const std::vector<array> &,
+                         const std::vector<int> &,
+                         const std::vector<array> &) override {
+    throw std::runtime_error("Qwen4GdnReplaySettle is inference-only");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    std::vector<array> bound;
+    bound.reserve(inputs.size());
+    for (const auto &in : inputs) {
+      bound.push_back(ensure_gdn_contiguous(in, s, enc));
+    }
+
+    for (auto &o : outputs) {
+      o.set_data(mlx::core::allocator::malloc(o.nbytes()));
+    }
+
+    const uint32_t num_lanes = static_cast<uint32_t>(bound[0].shape(0));
+    const uint32_t prev_total_rows = static_cast<uint32_t>(bound[2].shape(0));
+    const uint32_t kc = static_cast<uint32_t>(bound[1].shape(1) + 1);
+    const GdnReplaySettleParams params{
+        num_lanes,
+        prev_total_rows,
+        kc,
+        tiled_heads_ ? 1u : 0u,
+    };
+
+    auto *pipe = get_cached_gdn_verify_pipe(d, "qwen4_gdn_replay_settle");
+    enc.set_compute_pipeline_state(pipe);
+    for (int i = 0; i < 9; ++i) {
+      enc.set_input_array(bound[i], i);
+    }
+    enc.set_output_array(outputs[0], 9);
+    enc.set_output_array(outputs[1], 10);
+    enc.set_bytes(params, 11);
+    enc.dispatch_threadgroups(MTL::Size(1u, 1u, size_t(num_lanes) * 48u),
+                              MTL::Size(32u, 32u, 1u));
+  }
+
+private:
+  bool tiled_heads_;
+};
+#endif
+
+} // namespace
+
+extern "C" bool mlx_qwen4_gdn_verify_batch_deferred(
+    mlx_array *qkv, mlx_array *z, mlx_array *a, mlx_array *b,
+    mlx_array *conv_w, mlx_array *scale, mlx_array *dt, mlx_array *norm_w,
+    mlx_array *state_in, mlx_array *conv_in, mlx_array *prev_qkv,
+    mlx_array *prev_k, mlx_array *prev_v, mlx_array *prev_g,
+    mlx_array *prev_beta, mlx_array *row_offsets, mlx_array *prev_row_offsets,
+    mlx_array *prev_keep, double eps, bool tiled_heads, mlx_array **outputs) {
+  if (!outputs)
+    return false;
+  for (int i = 0; i < 7; ++i)
+    outputs[i] = nullptr;
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu) ||
+        !std::isfinite(eps) || eps <= 0.0) {
+      return false;
+    }
+    if (!qkv || !z || !a || !b || !conv_w || !scale || !dt || !norm_w ||
+        !state_in || !conv_in || !prev_qkv || !prev_k || !prev_v || !prev_g ||
+        !prev_beta || !row_offsets || !prev_row_offsets || !prev_keep) {
+      return false;
+    }
+    auto qkv_a = *reinterpret_cast<array *>(qkv);
+    auto z_a = *reinterpret_cast<array *>(z);
+    auto a_a = *reinterpret_cast<array *>(a);
+    auto b_a = *reinterpret_cast<array *>(b);
+    auto conv_a = *reinterpret_cast<array *>(conv_w);
+    auto scale_a = *reinterpret_cast<array *>(scale);
+    auto dt_a = *reinterpret_cast<array *>(dt);
+    auto norm_a = *reinterpret_cast<array *>(norm_w);
+    auto state_a = *reinterpret_cast<array *>(state_in);
+    auto cin_a = *reinterpret_cast<array *>(conv_in);
+    auto pqkv_a = *reinterpret_cast<array *>(prev_qkv);
+    auto pk_a = *reinterpret_cast<array *>(prev_k);
+    auto pv_a = *reinterpret_cast<array *>(prev_v);
+    auto pg_a = *reinterpret_cast<array *>(prev_g);
+    auto pb_a = *reinterpret_cast<array *>(prev_beta);
+    auto roff_a = *reinterpret_cast<array *>(row_offsets);
+    auto proff_a = *reinterpret_cast<array *>(prev_row_offsets);
+    auto pkeep_a = *reinterpret_cast<array *>(prev_keep);
+
+    if (qkv_a.dtype() != mlx::core::bfloat16 ||
+        z_a.dtype() != mlx::core::bfloat16 ||
+        (a_a.dtype() != mlx::core::float32 &&
+         a_a.dtype() != mlx::core::bfloat16) ||
+        (b_a.dtype() != mlx::core::float32 &&
+         b_a.dtype() != mlx::core::bfloat16) ||
+        conv_a.dtype() != mlx::core::float32 ||
+        scale_a.dtype() != mlx::core::float32 ||
+        dt_a.dtype() != mlx::core::float32 ||
+        norm_a.dtype() != mlx::core::float32 ||
+        state_a.dtype() != mlx::core::float32 ||
+        cin_a.dtype() != mlx::core::bfloat16 ||
+        pqkv_a.dtype() != mlx::core::bfloat16 ||
+        pk_a.dtype() != mlx::core::bfloat16 ||
+        pv_a.dtype() != mlx::core::bfloat16 ||
+        pg_a.dtype() != mlx::core::float32 ||
+        pb_a.dtype() != mlx::core::float32 ||
+        roff_a.dtype() != mlx::core::int32 ||
+        proff_a.dtype() != mlx::core::int32 ||
+        pkeep_a.dtype() != mlx::core::int32) {
+      return false;
+    }
+
+    int t_tot = 0;
+    if (qkv_a.ndim() == 3 && qkv_a.shape(0) == 1 && qkv_a.shape(2) == 10240) {
+      t_tot = qkv_a.shape(1);
+    } else if (qkv_a.ndim() == 2 && qkv_a.shape(1) == 10240) {
+      t_tot = qkv_a.shape(0);
+    } else {
+      return false;
+    }
+    if (t_tot < 1 || z_a.size() != size_t(t_tot) * 6144u ||
+        a_a.size() != size_t(t_tot) * 48u ||
+        b_a.size() != size_t(t_tot) * 48u) {
+      return false;
+    }
+    if (state_a.ndim() != 4 || state_a.shape(0) < 1 ||
+        state_a.shape(1) != 48 || state_a.shape(2) != 128 ||
+        state_a.shape(3) != 128) {
+      return false;
+    }
+    const int num_lanes = state_a.shape(0);
+    if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+      return false;
+    }
+    const int hist_len = cin_a.shape(1);
+    const int kc = hist_len + 1;
+    if (conv_a.size() != size_t(10240) * size_t(kc) || scale_a.size() != 48 ||
+        dt_a.size() != 48 || norm_a.size() != 128) {
+      return false;
+    }
+    if (pqkv_a.ndim() != 2 || pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+      return false;
+    }
+    const int p_tot = pqkv_a.shape(0);
+    if (pk_a.shape() != Shape{p_tot, 16, 128} ||
+        pv_a.shape() != Shape{p_tot, 48, 128} ||
+        pg_a.shape() != Shape{p_tot, 48} ||
+        pb_a.shape() != Shape{p_tot, 48} ||
+        roff_a.shape() != Shape{num_lanes + 1} ||
+        proff_a.shape() != Shape{num_lanes + 1} ||
+        pkeep_a.shape() != Shape{num_lanes}) {
+      return false;
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto &dev = mlx::core::metal::device(stream.device);
+    auto *pipe =
+        get_cached_gdn_verify_pipe(dev, "qwen4_gdn_verify_batch_deferred");
+    if (!pipe || pipe->threadExecutionWidth() != 32 ||
+        pipe->maxTotalThreadsPerThreadgroup() < 1024) {
+      return false;
+    }
+
+    qkv_a = mlx::core::reshape(qkv_a, {t_tot, 10240});
+    z_a = mlx::core::reshape(z_a, {t_tot, 6144});
+    a_a = mlx::core::reshape(
+        a_a.dtype() == mlx::core::float32
+            ? a_a
+            : mlx::core::astype(a_a, mlx::core::float32),
+        {t_tot, 48});
+    b_a = mlx::core::reshape(
+        b_a.dtype() == mlx::core::float32
+            ? b_a
+            : mlx::core::astype(b_a, mlx::core::float32),
+        {t_tot, 48});
+    conv_a = mlx::core::reshape(conv_a, {10240, kc});
+    scale_a = mlx::core::reshape(scale_a, {48});
+    dt_a = mlx::core::reshape(dt_a, {48});
+    norm_a = mlx::core::reshape(norm_a, {128});
+
+    std::vector<array> inputs{
+        std::move(qkv_a),  std::move(z_a),     std::move(a_a),
+        std::move(b_a),    std::move(conv_a),  std::move(scale_a),
+        std::move(dt_a),   std::move(norm_a),  std::move(state_a),
+        std::move(cin_a),  std::move(pqkv_a),  std::move(pk_a),
+        std::move(pv_a),   std::move(pg_a),    std::move(pb_a),
+        std::move(roff_a), std::move(proff_a), std::move(pkeep_a),
+    };
+    auto prim = std::make_shared<Qwen4GdnVerifyBatchDeferred>(
+        stream, static_cast<float>(eps), tiled_heads);
+    auto res = array::make_arrays(
+        {Shape{1, t_tot, 6144}, Shape{num_lanes, 48, 128, 128},
+         Shape{num_lanes, hist_len, 10240}, Shape{t_tot, 16, 128},
+         Shape{t_tot, 48, 128}, Shape{t_tot, 48}, Shape{t_tot, 48}},
+        {mlx::core::bfloat16, mlx::core::float32, mlx::core::bfloat16,
+         mlx::core::bfloat16, mlx::core::bfloat16, mlx::core::float32,
+         mlx::core::float32},
+        prim, std::move(inputs));
+    std::vector<std::unique_ptr<array>> owned;
+    owned.reserve(7);
+    for (auto &v : res) {
+      owned.push_back(std::make_unique<array>(std::move(v)));
+    }
+    for (int i = 0; i < 7; ++i) {
+      outputs[i] = reinterpret_cast<mlx_array *>(owned[i].release());
+    }
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 GDN verify batch deferred: " << e.what() << std::endl;
+    return false;
+  }
+#else
+  (void)qkv;
+  (void)z;
+  (void)a;
+  (void)b;
+  (void)conv_w;
+  (void)scale;
+  (void)dt;
+  (void)norm_w;
+  (void)state_in;
+  (void)conv_in;
+  (void)prev_qkv;
+  (void)prev_k;
+  (void)prev_v;
+  (void)prev_g;
+  (void)prev_beta;
+  (void)row_offsets;
+  (void)prev_row_offsets;
+  (void)prev_keep;
+  (void)eps;
+  (void)tiled_heads;
+  return false;
+#endif
+}
+
+extern "C" bool mlx_qwen4_gdn_replay_settle(
+    mlx_array *state_in, mlx_array *conv_in, mlx_array *prev_qkv,
+    mlx_array *prev_k, mlx_array *prev_v, mlx_array *prev_g,
+    mlx_array *prev_beta, mlx_array *prev_row_offsets, mlx_array *prev_keep,
+    bool tiled_heads, mlx_array **outputs) {
+  if (!outputs)
+    return false;
+  outputs[0] = nullptr;
+  outputs[1] = nullptr;
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return false;
+    }
+    if (!state_in || !conv_in || !prev_qkv || !prev_k || !prev_v || !prev_g ||
+        !prev_beta || !prev_row_offsets || !prev_keep) {
+      return false;
+    }
+    auto state_a = *reinterpret_cast<array *>(state_in);
+    auto cin_a = *reinterpret_cast<array *>(conv_in);
+    auto pqkv_a = *reinterpret_cast<array *>(prev_qkv);
+    auto pk_a = *reinterpret_cast<array *>(prev_k);
+    auto pv_a = *reinterpret_cast<array *>(prev_v);
+    auto pg_a = *reinterpret_cast<array *>(prev_g);
+    auto pb_a = *reinterpret_cast<array *>(prev_beta);
+    auto proff_a = *reinterpret_cast<array *>(prev_row_offsets);
+    auto pkeep_a = *reinterpret_cast<array *>(prev_keep);
+
+    if (state_a.dtype() != mlx::core::float32 ||
+        cin_a.dtype() != mlx::core::bfloat16 ||
+        pqkv_a.dtype() != mlx::core::bfloat16 ||
+        pk_a.dtype() != mlx::core::bfloat16 ||
+        pv_a.dtype() != mlx::core::bfloat16 ||
+        pg_a.dtype() != mlx::core::float32 ||
+        pb_a.dtype() != mlx::core::float32 ||
+        proff_a.dtype() != mlx::core::int32 ||
+        pkeep_a.dtype() != mlx::core::int32) {
+      return false;
+    }
+    if (state_a.ndim() != 4 || state_a.shape(0) < 1 ||
+        state_a.shape(1) != 48 || state_a.shape(2) != 128 ||
+        state_a.shape(3) != 128) {
+      return false;
+    }
+    const int num_lanes = state_a.shape(0);
+    if (cin_a.ndim() != 3 || cin_a.shape(0) != num_lanes ||
+        cin_a.shape(1) < 1 || cin_a.shape(1) > 7 || cin_a.shape(2) != 10240) {
+      return false;
+    }
+    if (pqkv_a.ndim() != 2 || pqkv_a.shape(0) < 1 || pqkv_a.shape(1) != 10240) {
+      return false;
+    }
+    const int p_tot = pqkv_a.shape(0);
+    if (pk_a.shape() != Shape{p_tot, 16, 128} ||
+        pv_a.shape() != Shape{p_tot, 48, 128} ||
+        pg_a.shape() != Shape{p_tot, 48} ||
+        pb_a.shape() != Shape{p_tot, 48} ||
+        proff_a.shape() != Shape{num_lanes + 1} ||
+        pkeep_a.shape() != Shape{num_lanes}) {
+      return false;
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto &dev = mlx::core::metal::device(stream.device);
+    auto *pipe = get_cached_gdn_verify_pipe(dev, "qwen4_gdn_replay_settle");
+    if (!pipe || pipe->threadExecutionWidth() != 32 ||
+        pipe->maxTotalThreadsPerThreadgroup() < 1024) {
+      return false;
+    }
+
+    const Shape state_shape = state_a.shape();
+    const Shape conv_shape = cin_a.shape();
+    std::vector<array> inputs{
+        std::move(state_a), std::move(cin_a),  std::move(pqkv_a),
+        std::move(pk_a),    std::move(pv_a),   std::move(pg_a),
+        std::move(pb_a),    std::move(proff_a), std::move(pkeep_a),
+    };
+    auto prim = std::make_shared<Qwen4GdnReplaySettle>(stream, tiled_heads);
+    auto res = array::make_arrays(
+        {state_shape, conv_shape},
+        {mlx::core::float32, mlx::core::bfloat16}, prim, std::move(inputs));
+    auto s_out = std::make_unique<array>(std::move(res[0]));
+    auto c_out = std::make_unique<array>(std::move(res[1]));
+    outputs[0] = reinterpret_cast<mlx_array *>(s_out.release());
+    outputs[1] = reinterpret_cast<mlx_array *>(c_out.release());
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 GDN replay settle: " << e.what() << std::endl;
+    return false;
+  }
+#else
+  (void)state_in;
+  (void)conv_in;
+  (void)prev_qkv;
+  (void)prev_k;
+  (void)prev_v;
+  (void)prev_g;
+  (void)prev_beta;
+  (void)prev_row_offsets;
+  (void)prev_keep;
+  (void)tiled_heads;
+  return false;
+#endif
 }

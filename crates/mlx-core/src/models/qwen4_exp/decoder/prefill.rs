@@ -668,6 +668,7 @@ impl Decoder {
         }
         if self.verification.is_none() {
             self.settle_cuda_pending_gdn()?;
+            self.settle_metal_pending_gdn()?;
         }
         let base = self.history.len();
         let started = std::time::Instant::now();
@@ -801,6 +802,7 @@ impl Decoder {
                         last_chunk_hidden: Vec::new(),
                         cancelled: self.cancelled.clone(),
                         route_guard: self.route_guard.clone(),
+                        metal_pending_gdn: vec![None; self.config.num_hidden_layers],
                     })
                     .collect(),
             );

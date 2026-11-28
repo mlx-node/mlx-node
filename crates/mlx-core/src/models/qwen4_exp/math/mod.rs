@@ -957,6 +957,80 @@ pub(super) fn conv_window(
     Activations::silu(&out)
 }
 
+/// Stateless dilated causal convolution over a `[1, T, W]` PLE slice against
+/// `pre_state` (`[keep, W]`), without mutating or deep-copying the post-`T`
+/// state tail. Used by batched speculative verify (`verify_lanes`) so
+/// `commit_mtp(keep)` can rebuild the exact post-`keep` tail once.
+pub(super) fn conv_window_stateless(
+    x: &MxArray,
+    weight: &MxArray,
+    pre_state: Option<&MxArray>,
+    kernel: usize,
+    dilation: usize,
+) -> Result<MxArray> {
+    let shape = x.shape()?;
+    let (tokens, width) = (shape[1], shape[2]);
+    let keep = ((kernel - 1) * dilation) as i64;
+    let old = match pre_state {
+        Some(s) => s.clone(),
+        None => MxArray::zeros(&[keep, width], Some(x.dtype()?))?,
+    };
+    let input = MxArray::concatenate(&old, &x.reshape(&[tokens, width])?, 0)?;
+    let weights = weight
+        .reshape(&[width, kernel as i64])?
+        .transpose(None)?
+        .astype(DType::Float32)?;
+    let out = if tokens == 1 {
+        let indices = conv_tap_indices(kernel, dilation)?;
+        let selected = input.take(&indices, 0)?.astype(DType::Float32)?;
+        selected
+            .mul(&weights)?
+            .sum(Some(&[0]), Some(false))?
+            .astype(x.dtype()?)?
+            .reshape(&[1, 1, width])?
+    } else {
+        let indices = (0..tokens)
+            .flat_map(|t| (0..kernel).map(move |k| t as i32 + (k * dilation) as i32))
+            .collect::<Vec<_>>();
+        let selected = input
+            .take(&MxArray::from_int32(&indices, &[indices.len() as i64])?, 0)?
+            .reshape(&[tokens, kernel as i64, width])?
+            .astype(DType::Float32)?;
+        selected
+            .mul(&weights)?
+            .sum(Some(&[1]), Some(false))?
+            .astype(x.dtype()?)?
+            .reshape(&shape)?
+    };
+    Activations::silu(&out)
+}
+
+/// Rebuild exact `[keep_len, W]` dilated-conv history after committing `keep`
+/// rows (`0..=rows`) from `conv_in` (`[rows, W]`) onto `pre_state`.
+pub(super) fn advance_conv_history(
+    pre_state: Option<&MxArray>,
+    conv_in: &MxArray,
+    keep: usize,
+    kernel: usize,
+    dilation: usize,
+) -> Result<Option<MxArray>> {
+    if keep == 0 {
+        return Ok(pre_state.cloned());
+    }
+    let keep_len = ((kernel - 1) * dilation) as i64;
+    let width = conv_in.shape_at(1)?;
+    let old = match pre_state {
+        Some(s) => s.clone(),
+        None => MxArray::zeros(&[keep_len, width], Some(conv_in.dtype()?))?,
+    };
+    let accepted = conv_in.slice_axis(0, 0, keep as i64)?;
+    let combined = MxArray::concatenate(&old, &accepted, 0)?;
+    let next = combined
+        .slice_axis(0, keep as i64, keep as i64 + keep_len)?
+        .deep_copy()?;
+    Ok(Some(next))
+}
+
 pub fn hash_ids(
     token: u32,
     previous: &[u32],

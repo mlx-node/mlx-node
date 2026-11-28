@@ -21,8 +21,11 @@ mod hyper;
 mod lanes;
 mod ple;
 mod prefill;
+mod qsa_batch;
 mod scheduled_batch;
 
+#[cfg(test)]
+pub(super) use common::trip_cancel_after_checks;
 use common::{AttentionProjections, GdnProjections};
 pub(super) use cuda_deferred::{
     CudaPendingGdn, DeferredVerifyTicket, TreeVerifyTicket, VerifyAttnLayerTape,
@@ -39,8 +42,12 @@ pub(super) use draft_view::{draft_target_shape_of, tapped_rows, tapped_tree_rows
 pub(super) use hidden_taps::TappedRows;
 #[cfg(test)]
 pub(super) use hidden_taps::stream_means;
+#[cfg(test)]
+pub(super) use lanes::fail_lane_start_after_record;
 pub(super) use lanes::{LANE_ROWS, Lane, VerifyLane};
 pub(super) use prefill::GroupLimit;
+use qsa_batch::WaveQsaLayout;
+pub(super) use qsa_batch::{MetalPendingGdn, PleVerifyTape, VerifyLaneTicket};
 
 /// Slot banks for a window's expert groups: a lease per group, then the
 /// release of that group's output before the slots serve the next group.
@@ -224,6 +231,9 @@ pub struct DecoderState {
     last_chunk_hidden: Vec<MxArray>,
     cancelled: Option<Arc<AtomicBool>>,
     route_guard: RouteGuard,
+    /// Per-layer pending Metal deferred GDN updates carried across speculative
+    /// verify waves so Wave `t+1` folds Wave `t`'s accepted prefix in registers.
+    metal_pending_gdn: Vec<Option<MetalPendingGdn>>,
 }
 impl DecoderState {
     pub(super) fn last_chunk_hidden(&self) -> &[MxArray] {
@@ -234,9 +244,23 @@ impl DecoderState {
             .iter()
             .flat_map(LayerCache::arrays)
             .chain(self.last_chunk_hidden.iter())
+            .chain(
+                self.metal_pending_gdn
+                    .iter()
+                    .flatten()
+                    .flat_map(MetalPendingGdn::arrays),
+            )
     }
     pub(super) fn history(&self) -> &[u32] {
         &self.history
+    }
+    #[cfg(test)]
+    pub(super) fn caches(&self) -> &[LayerCache] {
+        &self.caches
+    }
+    #[cfg(test)]
+    pub(super) fn set_cancelled(&mut self, cancelled: Option<Arc<AtomicBool>>) {
+        self.cancelled = cancelled;
     }
 }
 pub struct Decoder {
@@ -288,6 +312,8 @@ pub struct Decoder {
     cuda_gdn_scale_dt: std::collections::HashMap<usize, (MxArray, MxArray)>,
     /// Per-layer pending CUDA deferred GDN recurrent updates (flat speculative verify).
     cuda_pending_gdn: Vec<Option<CudaPendingGdn>>,
+    /// Per-layer pending Metal deferred GDN recurrent + conv updates (batched speculative verify).
+    metal_pending_gdn: Vec<Option<MetalPendingGdn>>,
     /// Armed during `verify_chunk_deferred`; populated by `verify_layer`.
     cuda_verify_gdn_tape: Option<Vec<Option<VerifyGdnLayerTape>>>,
     /// Armed during `verify_chunk_deferred`; populated by `prefill_group_inner`.
@@ -501,6 +527,7 @@ impl Decoder {
                 .map(|_| LayerCache::default())
                 .collect(),
             cuda_pending_gdn: vec![None; config.num_hidden_layers],
+            metal_pending_gdn: vec![None; config.num_hidden_layers],
             cuda_verify_gdn_tape: None,
             cuda_verify_row_caches: None,
             cuda_gdn_scale_dt: Default::default(),
@@ -602,6 +629,7 @@ impl Decoder {
             last_chunk_hidden: self.last_chunk_hidden.clone(),
             cancelled: self.cancelled.clone(),
             route_guard: self.route_guard.clone(),
+            metal_pending_gdn: self.metal_pending_gdn.clone(),
         }
     }
     #[cfg(test)]
@@ -612,6 +640,45 @@ impl Decoder {
     #[cfg(test)]
     pub(super) fn off_pool_index_keys(&self, layer: usize) -> Option<&MxArray> {
         self.caches[layer].index_keys.as_ref()
+    }
+    /// Number of page-table CPU->GPU builds performed by `gather_block_cache`.
+    #[cfg(test)]
+    pub(super) fn gather_block_table_builds(&self) -> u64 {
+        self.gather_block_cache.borrow().builds()
+    }
+    /// Number of live cached entries in `gather_block_cache`.
+    #[cfg(test)]
+    pub(super) fn gather_block_cache_len(&self) -> usize {
+        self.gather_block_cache.borrow().len()
+    }
+    /// Whether layer `layer` currently holds an unsettled Metal deferred GDN entry.
+    #[cfg(test)]
+    pub(super) fn has_metal_pending_gdn(&self, layer: usize) -> bool {
+        self.metal_pending_gdn
+            .get(layer)
+            .is_some_and(Option::is_some)
+    }
+    /// Test-only helper to arm a pending Metal GDN entry on `layer` so tests can
+    /// verify `commit_mtp` failure preservation and `keep == 0` clearing.
+    #[cfg(test)]
+    pub(super) fn set_metal_pending_gdn_for_test(
+        &mut self,
+        layer: usize,
+        entry: Option<MetalPendingGdn>,
+    ) {
+        if self.metal_pending_gdn.len() != self.config.num_hidden_layers {
+            self.metal_pending_gdn
+                .resize(self.config.num_hidden_layers, None);
+        }
+        self.metal_pending_gdn[layer] = entry;
+    }
+    /// Test-only helper: replace `caches[layer].conv` with a bit-exact lazy
+    /// `deep_copy()` so `keep == 0` exercises `qwen4::mtp::commit_frontier`.
+    #[cfg(test)]
+    pub(super) fn make_cache_conv_lazy_for_test(&mut self, layer: usize) {
+        if let Some(conv) = self.caches[layer].conv.as_ref() {
+            self.caches[layer].conv = Some(conv.deep_copy().unwrap());
+        }
     }
     /// The pool layer of full-attention layer `i`.
     fn pool_layer(&self, i: usize) -> u32 {
@@ -666,8 +733,13 @@ impl Decoder {
             last_chunk_hidden: std::mem::take(&mut self.last_chunk_hidden),
             cancelled: self.cancelled.take(),
             route_guard: std::mem::take(&mut self.route_guard),
+            metal_pending_gdn: std::mem::take(&mut self.metal_pending_gdn),
         };
-        self.reset();
+        // Preserve `gather_block_cache` across state parking / lane extraction
+        // so consecutive solo `verify_mtp` waves (and row switches within a
+        // 32-token page) reuse cached GPU page tables keyed on
+        // `(metadata_identity, physical_revision, num_blocks)`.
+        self.reset_sequence_fields();
         state
     }
     pub fn restore_state(&mut self, state: DecoderState) {
@@ -682,6 +754,11 @@ impl Decoder {
         self.last_chunk_hidden = state.last_chunk_hidden;
         self.cancelled = state.cancelled;
         self.route_guard = state.route_guard;
+        self.metal_pending_gdn = if state.metal_pending_gdn.len() == self.config.num_hidden_layers {
+            state.metal_pending_gdn
+        } else {
+            vec![None; self.config.num_hidden_layers]
+        };
     }
 
     /// Whether this sequence uses M-RoPE positions or a non-zero M-RoPE delta
@@ -738,10 +815,11 @@ impl Decoder {
     /// of its own; `None` where an indexer key still waits for a block or a
     /// cache holds rows the pool does not (no pages, media M-RoPE, draft
     /// history).
-    pub(super) fn cell(&self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
+    pub(super) fn cell(&mut self, grid: usize) -> Result<Option<super::prefix_state::Cell>> {
         if self.paged.is_none() || self.has_media_rope() || !self.media_digests.is_empty() {
             return Ok(None);
         }
+        self.settle_metal_pending_gdn()?;
         Self::cell_from_caches(&self.caches, grid, false, 0, Vec::new(), 0)
     }
 
@@ -749,7 +827,7 @@ impl Decoder {
     /// (`rope_delta`, completed `media_digests`, and `media_prompt_len` at
     /// `self.history.len()`).
     pub(super) fn cell_with_media(
-        &self,
+        &mut self,
         grid: usize,
         rope_delta: i64,
         media_digests: Vec<super::media::MediaDigest>,
@@ -758,6 +836,7 @@ impl Decoder {
         if self.paged.is_none() {
             return Ok(None);
         }
+        self.settle_metal_pending_gdn()?;
         Self::cell_from_caches(
             &self.caches,
             grid,
@@ -802,10 +881,16 @@ impl Decoder {
         Ok(())
     }
 
-    pub fn reset(&mut self) {
-        self.rotary_tables.get_mut().clear();
+    /// Drop cached per-sequence GPU page tables (called on sequence release,
+    /// preemption, or full decoder reset).
+    pub(super) fn clear_gather_block_cache(&mut self) {
         self.gather_block_cache.get_mut().clear();
+    }
+
+    fn reset_sequence_fields(&mut self) {
+        self.rotary_tables.get_mut().clear();
         self.clear_cuda_deferred_gdn();
+        self.metal_pending_gdn = vec![None; self.config.num_hidden_layers];
         self.verification = None;
         self.device_routes = DeviceRouteMode::Off;
         self.layer_inputs = None;
@@ -823,6 +908,11 @@ impl Decoder {
         self.caches = (0..self.config.num_hidden_layers)
             .map(|_| LayerCache::default())
             .collect();
+    }
+
+    pub fn reset(&mut self) {
+        self.clear_gather_block_cache();
+        self.reset_sequence_fields();
     }
 
     /// Taps the outputs of `layers` on every pass from here on; `None`
@@ -1310,7 +1400,7 @@ impl Decoder {
         } else {
             None
         };
-        let selected = if let Some(index_keys) = index_keys.as_ref() {
+        let selected_blocks = if let Some(index_keys) = index_keys.as_ref() {
             let iq = iq.reshape(&[ih, id])?;
             let iq = self.norm(
                 &iq,
@@ -1337,48 +1427,64 @@ impl Decoder {
                 .reshape(&[-1])?
                 .astype(DType::Int32)?
                 .sort(Some(0))?;
-            let offsets = MxArray::arange(
-                0.,
-                c.indexer_compress_ratio as f64,
-                None,
-                Some(DType::Int32),
-            )?;
-            let ids = indices
-                .expand_dims(-1)?
-                .mul_scalar(c.indexer_compress_ratio as f64)?
-                .astype(DType::Int32)?
-                .add(&offsets)?
-                .reshape(&[-1])?;
-            let tail = MxArray::arange(
-                (nb * c.indexer_compress_ratio) as f64,
-                (pos + 1) as f64,
-                None,
-                Some(DType::Int32),
-            )?;
-            MxArray::concatenate(&ids, &tail, 0)?
+            Some(indices)
         } else {
-            MxArray::arange(0., (pos + 1) as f64, None, Some(DType::Int32))?
+            None
         };
-        let (keys, values) = if let Some(adapter) = &self.paged {
-            let base = if stored {
-                pos + 1
-            } else {
-                self.paged_chunk_start
-            };
-            super::paged::gather_window_cached(
-                adapter,
+        let out = if stored
+            && self.can_use_paged_qsa_batch(x.dtype()?)
+            && let Some(direct) = self.qsa_paged_attention_single(
+                &q,
                 layer,
-                &selected,
-                &keys,
-                &values,
-                base,
-                &mut self.gather_block_cache.borrow_mut(),
-            )?
+                pos,
+                selected_blocks.as_ref(),
+                (c.head_dim as f32).powf(-0.5),
+            )? {
+            direct
         } else {
-            (keys.take(&selected, 2)?, values.take(&selected, 2)?)
+            let selected = if let Some(indices) = selected_blocks.as_ref() {
+                let offsets = MxArray::arange(
+                    0.,
+                    c.indexer_compress_ratio as f64,
+                    None,
+                    Some(DType::Int32),
+                )?;
+                let ids = indices
+                    .expand_dims(-1)?
+                    .mul_scalar(c.indexer_compress_ratio as f64)?
+                    .astype(DType::Int32)?
+                    .add(&offsets)?
+                    .reshape(&[-1])?;
+                let tail = MxArray::arange(
+                    (nb * c.indexer_compress_ratio) as f64,
+                    (pos + 1) as f64,
+                    None,
+                    Some(DType::Int32),
+                )?;
+                MxArray::concatenate(&ids, &tail, 0)?
+            } else {
+                MxArray::arange(0., (pos + 1) as f64, None, Some(DType::Int32))?
+            };
+            let (keys, values) = if let Some(adapter) = &self.paged {
+                let base = if stored {
+                    pos + 1
+                } else {
+                    self.paged_chunk_start
+                };
+                super::paged::gather_window_cached(
+                    adapter,
+                    layer,
+                    &selected,
+                    &keys,
+                    &values,
+                    base,
+                    &mut self.gather_block_cache.borrow_mut(),
+                )?
+            } else {
+                (keys.take(&selected, 2)?, values.take(&selected, 2)?)
+            };
+            scaled_dot_product_attention(&q, &keys, &values, (c.head_dim as f64).powf(-0.5), None)?
         };
-        let out =
-            scaled_dot_product_attention(&q, &keys, &values, (c.head_dim as f64).powf(-0.5), None)?;
         let out = math::attention_output(&out, &qg)?;
         if project_output {
             self.linear(
@@ -1614,6 +1720,7 @@ impl Decoder {
     /// call (12 writes/verify instead of 48, avoiding `WriteSlotMappingCache`
     /// thrashing), then runs causal per-row indexer + cached `gather_window` +
     /// SDPA so every row `j` sees the exact same int8 page rows as 1-row decode.
+    #[allow(clippy::too_many_arguments)]
     fn verify_qsa_rows(
         &mut self,
         mixed: &MxArray,
@@ -1622,34 +1729,39 @@ impl Decoder {
         cache: &mut LayerCache,
         projections: &AttentionProjections,
         saved: &mut [LayerCache],
+        allow_batch_kernel: bool,
     ) -> Result<MxArray> {
         let base = self.history.len();
         let rows = tokens.len();
         let row = |a: &MxArray, j: usize| a.slice_axis(1, j as i64, j as i64 + 1);
         if self.paged.is_none() || rows <= 1 || self.position_override.is_some() {
             let mut outputs = Vec::with_capacity(rows);
-            for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
-                self.check_cancelled()?;
-                outputs.push(self.attention_projected(
-                    &row(mixed, j)?,
-                    i,
-                    cache,
-                    &projections.row(j)?,
-                    false,
-                    true,
-                )?);
-                self.history.push(token);
-                if self.paged.is_none() {
-                    saved_j.keys = cache.keys.clone();
-                    saved_j.values = cache.values.clone();
-                    saved_j.flat_kv_rows = cache.flat_kv_rows;
+            let res: Result<()> = (|| {
+                for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
+                    self.check_cancelled()?;
+                    outputs.push(self.attention_projected(
+                        &row(mixed, j)?,
+                        i,
+                        cache,
+                        &projections.row(j)?,
+                        false,
+                        true,
+                    )?);
+                    self.history.push(token);
+                    if self.paged.is_none() {
+                        saved_j.keys = cache.keys.clone();
+                        saved_j.values = cache.values.clone();
+                        saved_j.flat_kv_rows = cache.flat_kv_rows;
+                    }
+                    saved_j.index_tail = cache.index_tail.clone();
+                    saved_j.index_keys = cache.index_keys.clone();
+                    saved_j.flat_index_blocks = cache.flat_index_blocks;
+                    saved_j.index_blocks = cache.index_blocks;
                 }
-                saved_j.index_tail = cache.index_tail.clone();
-                saved_j.index_keys = cache.index_keys.clone();
-                saved_j.flat_index_blocks = cache.flat_index_blocks;
-                saved_j.index_blocks = cache.index_blocks;
-            }
+                Ok(())
+            })();
             self.history.truncate(base);
+            res?;
             return MxArray::concatenate_many(outputs.iter().collect(), Some(1));
         }
         let c = self.config.clone();
@@ -1709,110 +1821,262 @@ impl Decoder {
         }
         let topk = c.indexer_budget / c.indexer_compress_ratio;
         let scale = (c.head_dim as f64).powf(-0.5);
-        let mut outputs = Vec::with_capacity(rows);
-        for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
-            self.check_cancelled()?;
-            let pos = base + j;
-            let jj = j as i64;
-            let q = q_all.slice_axis(2, jj, jj + 1)?;
-            let k = k_all.slice_axis(2, jj, jj + 1)?;
-            let v = v_all.slice_axis(2, jj, jj + 1)?;
-            let qg = qg_all.slice_axis(1, jj, jj + 1)?;
-            let iq = projections.iq.slice_axis(1, jj, jj + 1)?;
-            let ik = projections.ik.slice_axis(1, jj, jj + 1)?;
-            cache.index_tail.push(ik.reshape(&[1, id])?);
-            if cache.index_tail.len() == c.indexer_compress_ratio {
-                let raw = MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?
-                    .astype(DType::Float32)?
-                    .mean(Some(&[0]), Some(true))?
-                    .astype(dtype)?;
-                let raw = self.norm(
-                    &raw,
-                    &format!("{p}.indexer.k_layernorm.weight"),
-                    &format!("{g}.indexer.k_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
+        if allow_batch_kernel && self.can_use_paged_qsa_batch(dtype) {
+            let pre_index_blocks = cache.index_blocks;
+            let pre_index_tail = cache.index_tail.clone();
+            let pre_index_keys = cache.index_keys.clone();
+            let pre_flat_index_blocks = cache.flat_index_blocks;
+            let batch_res: Result<Option<MxArray>> = (|| {
+                let mut dense_mode = vec![1i32; rows];
+                let mut query_ends = Vec::with_capacity(rows);
+                let mut per_row_selected: Vec<Option<MxArray>> = (0..rows).map(|_| None).collect();
+                let mut any_sparse = false;
+                for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
+                    self.check_cancelled()?;
+                    let pos = base + j;
+                    query_ends.push((pos + 1) as i32);
+                    let jj = j as i64;
+                    let iq = projections.iq.slice_axis(1, jj, jj + 1)?;
+                    let ik = projections.ik.slice_axis(1, jj, jj + 1)?;
+                    cache.index_tail.push(ik.reshape(&[1, id])?);
+                    if cache.index_tail.len() == c.indexer_compress_ratio {
+                        let raw =
+                            MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?
+                                .astype(DType::Float32)?
+                                .mean(Some(&[0]), Some(true))?
+                                .astype(dtype)?;
+                        let raw = self.norm(
+                            &raw,
+                            &format!("{p}.indexer.k_layernorm.weight"),
+                            &format!("{g}.indexer.k_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        let block = self.rope(&raw, pos + 1 - c.indexer_compress_ratio)?;
+                        let keys = self.append_index_blocks(i, cache, block)?;
+                        self.submit_state(&[&keys], "qwen4::decoder::block")?;
+                        cache.index_tail.clear();
+                    }
+                    let nb = cache.index_block_count()?;
+                    if nb > topk
+                        && let Some(index_keys) = self.index_blocks(i, cache)?
+                    {
+                        any_sparse = true;
+                        dense_mode[j] = 0;
+                        let iq = iq.reshape(&[ih, id])?;
+                        let iq = self.norm(
+                            &iq,
+                            &format!("{p}.indexer.q_layernorm.weight"),
+                            &format!("{g}.indexer.q_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
+                        let blocks = index_keys.astype(DType::Float32)?;
+                        let scores = iq
+                            .matmul(&blocks.transpose(None)?)?
+                            .clip(Some(0.0), None)?
+                            .sum(Some(&[0]), Some(false))?
+                            .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                            .reshape(&[1, -1])?;
+                        let n = nb as i64;
+                        let indices = scores
+                            .argpartition(-(topk as i32), Some(-1))?
+                            .slice_axis(1, n - topk as i64, n)?
+                            .astype(DType::Int32)?
+                            .sort(Some(1))?;
+                        per_row_selected[j] = Some(indices);
+                    }
+                    self.history.push(token);
+                    saved_j.index_tail = cache.index_tail.clone();
+                    saved_j.index_keys = cache.index_keys.clone();
+                    saved_j.flat_index_blocks = cache.flat_index_blocks;
+                    saved_j.index_blocks = cache.index_blocks;
+                }
+                self.history.truncate(base);
+                let adapter = self
+                    .paged
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Qwen4 verify QSA lost its paged cache"))?;
+                let page_size = adapter.block_size() as usize;
+                let table = adapter
+                    .block_table()
+                    .ok_or_else(|| Error::from_reason("Qwen4 verify QSA missing block table"))?;
+                let bt = self.gather_block_cache.borrow_mut().get_or_build_row(
+                    table,
+                    page_size,
+                    base + rows,
                 )?;
-                let block = self.rope(&raw, pos + 1 - c.indexer_compress_ratio)?;
-                let keys = self.append_index_blocks(i, cache, block)?;
-                self.submit_state(&[&keys], "qwen4::decoder::block")?;
-                cache.index_tail.clear();
+                let r2l = MxArray::zeros(&[rows as i64], Some(DType::Int32))?;
+                let qends = MxArray::from_int32(&query_ends, &[rows as i64])?;
+                let dense = MxArray::from_int32(&dense_mode, &[rows as i64])?;
+                let sel = if any_sparse {
+                    let pad = MxArray::full(
+                        &[1, topk as i64],
+                        napi::Either::A(-1.0),
+                        Some(DType::Int32),
+                    )?;
+                    let sel_rows: Vec<MxArray> = per_row_selected
+                        .into_iter()
+                        .map(|opt| opt.unwrap_or_else(|| pad.clone()))
+                        .collect();
+                    MxArray::concatenate_many(sel_rows.iter().collect(), Some(0))?
+                } else {
+                    MxArray::zeros(&[rows as i64, 1], Some(DType::Int32))?
+                };
+                let kp = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
+                let vp = adapter
+                    .value_pool_array(layer)
+                    .map_err(Error::from_reason)?;
+                let (ks, vs) = adapter
+                    .scale_pool_arrays(layer)
+                    .map_err(Error::from_reason)?;
+                if let Some(attn_all) = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+                    &q_all,
+                    &kp,
+                    &vp,
+                    &ks,
+                    &vs,
+                    &bt,
+                    &r2l,
+                    &qends,
+                    &sel,
+                    &dense,
+                    scale as f32,
+                    page_size,
+                    c.indexer_compress_ratio,
+                )? {
+                    return math::attention_output(&attn_all, &qg_all).map(Some);
+                }
+                Ok(None)
+            })();
+            self.history.truncate(base);
+            match batch_res {
+                Ok(Some(out)) => return Ok(out),
+                Ok(None) => {
+                    cache.index_blocks = pre_index_blocks;
+                    cache.index_tail = pre_index_tail;
+                    cache.index_keys = pre_index_keys;
+                    cache.flat_index_blocks = pre_flat_index_blocks;
+                }
+                Err(err) => {
+                    cache.index_blocks = pre_index_blocks;
+                    cache.index_tail = pre_index_tail;
+                    cache.index_keys = pre_index_keys;
+                    cache.flat_index_blocks = pre_flat_index_blocks;
+                    return Err(err);
+                }
             }
-            let nb = cache.index_block_count()?;
-            let index_keys = if nb > topk {
-                self.index_blocks(i, cache)?
-            } else {
-                None
-            };
-            let selected = if let Some(index_keys) = index_keys.as_ref() {
-                let iq = iq.reshape(&[ih, id])?;
-                let iq = self.norm(
-                    &iq,
-                    &format!("{p}.indexer.q_layernorm.weight"),
-                    &format!("{g}.indexer.q_norm.weight"),
-                    c.indexer_head_dim,
-                    true,
-                )?;
-                let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
-                let blocks = index_keys.astype(DType::Float32)?;
-                let scores = iq
-                    .matmul(&blocks.transpose(None)?)?
-                    .clip(Some(0.0), None)?
-                    .sum(Some(&[0]), Some(false))?;
-                let scores = scores
-                    .div_scalar((c.indexer_head_dim as f64).sqrt())?
-                    .reshape(&[1, 1, -1])?;
-                let n = nb as i64;
-                let indices = scores
-                    .argpartition(-(topk as i32), Some(-1))?
-                    .slice_axis(2, n - topk as i64, n)?
-                    .reshape(&[-1])?
-                    .astype(DType::Int32)?
-                    .sort(Some(0))?;
-                let offsets = MxArray::arange(
-                    0.,
-                    c.indexer_compress_ratio as f64,
-                    None,
-                    Some(DType::Int32),
-                )?;
-                let ids = indices
-                    .expand_dims(-1)?
-                    .mul_scalar(c.indexer_compress_ratio as f64)?
-                    .astype(DType::Int32)?
-                    .add(&offsets)?
-                    .reshape(&[-1])?;
-                let tail = MxArray::arange(
-                    (nb * c.indexer_compress_ratio) as f64,
-                    (pos + 1) as f64,
-                    None,
-                    Some(DType::Int32),
-                )?;
-                MxArray::concatenate(&ids, &tail, 0)?
-            } else {
-                MxArray::arange(0., (pos + 1) as f64, None, Some(DType::Int32))?
-            };
-            let adapter = self
-                .paged
-                .as_ref()
-                .ok_or_else(|| Error::from_reason("Qwen4 verify QSA lost its paged cache"))?;
-            let (keys, values) = super::paged::gather_window_cached(
-                adapter,
-                layer,
-                &selected,
-                &k,
-                &v,
-                pos + 1,
-                &mut self.gather_block_cache.borrow_mut(),
-            )?;
-            let out = scaled_dot_product_attention(&q, &keys, &values, scale, None)?;
-            outputs.push(math::attention_output(&out, &qg)?);
-            self.history.push(token);
-            saved_j.index_tail = cache.index_tail.clone();
-            saved_j.index_keys = cache.index_keys.clone();
-            saved_j.flat_index_blocks = cache.flat_index_blocks;
-            saved_j.index_blocks = cache.index_blocks;
         }
+        let mut outputs = Vec::with_capacity(rows);
+        let res: Result<()> = (|| {
+            for (j, (&token, saved_j)) in tokens.iter().zip(saved.iter_mut()).enumerate() {
+                self.check_cancelled()?;
+                let pos = base + j;
+                let jj = j as i64;
+                let q = q_all.slice_axis(2, jj, jj + 1)?;
+                let k = k_all.slice_axis(2, jj, jj + 1)?;
+                let v = v_all.slice_axis(2, jj, jj + 1)?;
+                let qg = qg_all.slice_axis(1, jj, jj + 1)?;
+                let iq = projections.iq.slice_axis(1, jj, jj + 1)?;
+                let ik = projections.ik.slice_axis(1, jj, jj + 1)?;
+                cache.index_tail.push(ik.reshape(&[1, id])?);
+                if cache.index_tail.len() == c.indexer_compress_ratio {
+                    let raw =
+                        MxArray::concatenate_many(cache.index_tail.iter().collect(), Some(0))?
+                            .astype(DType::Float32)?
+                            .mean(Some(&[0]), Some(true))?
+                            .astype(dtype)?;
+                    let raw = self.norm(
+                        &raw,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    let block = self.rope(&raw, pos + 1 - c.indexer_compress_ratio)?;
+                    let keys = self.append_index_blocks(i, cache, block)?;
+                    self.submit_state(&[&keys], "qwen4::decoder::block")?;
+                    cache.index_tail.clear();
+                }
+                let nb = cache.index_block_count()?;
+                let index_keys = if nb > topk {
+                    self.index_blocks(i, cache)?
+                } else {
+                    None
+                };
+                let selected = if let Some(index_keys) = index_keys.as_ref() {
+                    let iq = iq.reshape(&[ih, id])?;
+                    let iq = self.norm(
+                        &iq,
+                        &format!("{p}.indexer.q_layernorm.weight"),
+                        &format!("{g}.indexer.q_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    let iq = self.rope(&iq, pos)?.astype(DType::Float32)?;
+                    let blocks = index_keys.astype(DType::Float32)?;
+                    let scores = iq
+                        .matmul(&blocks.transpose(None)?)?
+                        .clip(Some(0.0), None)?
+                        .sum(Some(&[0]), Some(false))?;
+                    let scores = scores
+                        .div_scalar((c.indexer_head_dim as f64).sqrt())?
+                        .reshape(&[1, 1, -1])?;
+                    let n = nb as i64;
+                    let indices = scores
+                        .argpartition(-(topk as i32), Some(-1))?
+                        .slice_axis(2, n - topk as i64, n)?
+                        .reshape(&[-1])?
+                        .astype(DType::Int32)?
+                        .sort(Some(0))?;
+                    let offsets = MxArray::arange(
+                        0.,
+                        c.indexer_compress_ratio as f64,
+                        None,
+                        Some(DType::Int32),
+                    )?;
+                    let ids = indices
+                        .expand_dims(-1)?
+                        .mul_scalar(c.indexer_compress_ratio as f64)?
+                        .astype(DType::Int32)?
+                        .add(&offsets)?
+                        .reshape(&[-1])?;
+                    let tail = MxArray::arange(
+                        (nb * c.indexer_compress_ratio) as f64,
+                        (pos + 1) as f64,
+                        None,
+                        Some(DType::Int32),
+                    )?;
+                    MxArray::concatenate(&ids, &tail, 0)?
+                } else {
+                    MxArray::arange(0., (pos + 1) as f64, None, Some(DType::Int32))?
+                };
+                let adapter = self
+                    .paged
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Qwen4 verify QSA lost its paged cache"))?;
+                let (keys, values) = super::paged::gather_window_cached(
+                    adapter,
+                    layer,
+                    &selected,
+                    &k,
+                    &v,
+                    pos + 1,
+                    &mut self.gather_block_cache.borrow_mut(),
+                )?;
+                let out = scaled_dot_product_attention(&q, &keys, &values, scale, None)?;
+                outputs.push(math::attention_output(&out, &qg)?);
+                self.history.push(token);
+                saved_j.index_tail = cache.index_tail.clone();
+                saved_j.index_keys = cache.index_keys.clone();
+                saved_j.flat_index_blocks = cache.flat_index_blocks;
+                saved_j.index_blocks = cache.index_blocks;
+            }
+            Ok(())
+        })();
         self.history.truncate(base);
+        res?;
         MxArray::concatenate_many(outputs.iter().collect(), Some(1))
     }
 
@@ -1898,7 +2162,7 @@ impl Decoder {
             {
                 out
             } else {
-                self.verify_qsa_rows(&mixed, tokens, i, cache, &projections, &mut saved)?
+                self.verify_qsa_rows(&mixed, tokens, i, cache, &projections, &mut saved, true)?
             };
             self.linear_rows(
                 &out,
@@ -1952,6 +2216,7 @@ impl Decoder {
 
     pub fn step(&mut self, token: u32) -> Result<MxArray> {
         self.settle_cuda_pending_gdn()?;
+        self.settle_metal_pending_gdn()?;
         self.rotary_tables.get_mut().clear();
         let started = std::time::Instant::now();
         let pass = std::mem::replace(&mut self.decode_pass, true);
@@ -2115,6 +2380,7 @@ impl Decoder {
             return Err(Error::from_reason("Qwen4 verification width must be 1-4"));
         }
         self.settle_cuda_pending_gdn()?;
+        self.settle_metal_pending_gdn()?;
         self.rotary_tables.get_mut().clear();
         self.cuda_verify_final_window = None;
         self.cuda_verify_final_normed = None;

@@ -14,12 +14,13 @@ constexpr int NB = K / BLOCK;
 constexpr int SPLIT = 8;
 constexpr int PER = NB / SPLIT;
 static_assert(NB % SPLIT == 0, "whole blocks per simdgroup");
-constexpr int TILE = ROWS < 4 ? ROWS : 4;
+int R = 1;
+for (int a = 0; a + 1 < x_ndim; ++a) R *= x_shape[a];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint first = threadgroup_position_in_grid.y;
 const int row_base = int(threadgroup_position_in_grid.z) * TILE;
-const int active = min(TILE, ROWS - row_base);
+const int active = min(TILE, R - row_base);
 if (active <= 0) return;
 threadgroup float terms[TILE * NB * 32];
 for (int j = 0; j < PER; ++j) {

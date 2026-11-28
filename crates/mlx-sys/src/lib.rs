@@ -4117,6 +4117,23 @@ unsafe extern "C" {
     /// miss the cache throw as a failed Metal compile would; returns the count
     /// armed before the call.
     pub fn mlx_test_qwen4_qsa_fail_probes(count: i32) -> i32;
+    /// AOT batched paged QSA attention reading directly from token-major KV pools
+    /// (`int8` with scales or `bf16`), unifying dense and sparse rows across lanes.
+    pub fn mlx_qwen4_paged_qsa_attention_batch(
+        queries: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        selected_blocks: *mut mlx_array,
+        dense_mode: *mut mlx_array,
+        scale: f32,
+        page_size: i32,
+        block_size: i32,
+    ) -> *mut mlx_array;
 }
 
 unsafe extern "C" {
@@ -4154,8 +4171,14 @@ unsafe extern "C" {
         scales: *mut mlx_array,
         biases: *mut mlx_array,
     ) -> *mut mlx_array;
+    pub fn mlx_qwen4_dense_nax(
+        x: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        biases: *mut mlx_array,
+    ) -> *mut mlx_array;
     /// Row-batched twins of the single-row decode kernels: `x` is `[1, R, K]`
-    /// with `R` in `1..=4`, every row's weight read is shared, and row `j`
+    /// with `R` in `1..=16`, every row's weight read is shared, and row `j`
     /// carries the bits of the single-row entry on row `j` alone.
     pub fn mlx_qwen4_dense_decode_rows(
         x: *mut mlx_array,
@@ -4187,6 +4210,7 @@ unsafe extern "C" {
         inputs: *const *mut mlx_array,
         count: usize,
     ) -> *mut mlx_array;
+    pub fn mlx_qwen4_grouped_moe(inputs: *const *mut mlx_array, count: usize) -> *mut mlx_array;
     pub fn mlx_qwen4_prefill_mixer_act(
         input: *mut mlx_array,
         weight: *mut mlx_array,
@@ -4412,6 +4436,50 @@ unsafe extern "C" {
         out: *mut *mut mlx_array,
         next: *mut *mut mlx_array,
         next_history: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT batched multi-lane deferred-fold GDN kernel: folds prior accepted
+    /// `0..prev_keep[l]` steps in registers (writing settled state_out/conv_out
+    /// once), then speculates current wave's rows in registers only (emitting
+    /// tiny tape without writing speculative states to DRAM).
+    pub fn mlx_qwen4_gdn_verify_batch_deferred(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_in: *mut mlx_array,
+        conv_in: *mut mlx_array,
+        prev_qkv: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        row_offsets: *mut mlx_array,
+        prev_row_offsets: *mut mlx_array,
+        prev_keep: *mut mlx_array,
+        eps: f64,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// AOT deferred GDN settle kernel: replays exact Phase-1 fold for
+    /// `0..prev_keep[l]` rows and writes settled `(state_out, conv_out)`.
+    pub fn mlx_qwen4_gdn_replay_settle(
+        state_in: *mut mlx_array,
+        conv_in: *mut mlx_array,
+        prev_qkv: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        prev_row_offsets: *mut mlx_array,
+        prev_keep: *mut mlx_array,
+        tiled_heads: bool,
+        outputs: *mut *mut mlx_array,
     ) -> bool;
 
     pub fn mlx_qwen4_gated_delta_kernel(

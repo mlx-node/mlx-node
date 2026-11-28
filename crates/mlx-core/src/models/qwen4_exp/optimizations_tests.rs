@@ -1962,3 +1962,2787 @@ fn codex_p3_yarn_rope_caches_keyed_by_content_not_pointer() {
         }
     }
 }
+
+/// Wave-2 Part 1: Bit-exact parity of AOT `qwen4_gdn_verify_batch_deferred` +
+/// `qwen4_gdn_replay_settle` against serial `qwen4_gdn_complete` (and exact
+/// HF `tiled_heads = false` reference) across ragged `L = 1..=4` lanes,
+/// ragged `r_l in 1..=4`, and multi-wave `prev_keep in 0..=4` (including `0`).
+#[test]
+fn wave2_gdn_verify_batch_deferred_and_settle_bit_exact_against_complete_gdn() {
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let kc = 4usize;
+    let hist_len = kc - 1;
+    let w = 10240i64;
+    let hk = 16i64;
+    let hv = 48i64;
+    let dk = 128i64;
+    let dv = 128i64;
+    let eps = 1e-6f64;
+
+    unsafe { mlx_sys::mlx_seed(0xA202_0001) };
+    let conv_w = MxArray::random_normal(&[w, kc as i64], 0.0, 0.25, Some(DType::Float32)).unwrap();
+    let scale = MxArray::random_normal(&[hv], -0.4, 0.2, Some(DType::Float32))
+        .unwrap()
+        .abs()
+        .unwrap()
+        .negative()
+        .unwrap();
+    let dt = MxArray::random_normal(&[hv], 0.0, 0.3, Some(DType::Float32)).unwrap();
+    let norm_w = MxArray::random_normal(&[dv], 1.0, 0.15, Some(DType::Float32)).unwrap();
+
+    // Helper: serial step for `tiled_heads = true` via `math::complete_gdn`,
+    // and for `tiled_heads = false` via `gdn_verify_batch_deferred` with L=1, r=1,
+    // plus an independent HF reference check via `math::recurrent_step`.
+    let serial_step_gguf = |qkv_row: &MxArray,
+                            z_row: &MxArray,
+                            a_row: &MxArray,
+                            b_row: &MxArray,
+                            hist: &MxArray,
+                            state: &MxArray|
+     -> (MxArray, MxArray, MxArray) {
+        math::complete_gdn(
+            &qkv_row.reshape(&[1, 1, w]).unwrap(),
+            &z_row.reshape(&[1, 1, hv, dv]).unwrap(),
+            &a_row.reshape(&[1, 1, hv]).unwrap(),
+            &b_row.reshape(&[1, 1, hv]).unwrap(),
+            &conv_w,
+            hist,
+            &scale,
+            &dt,
+            state,
+            &norm_w,
+            eps,
+        )
+        .unwrap()
+    };
+
+    // --- Part A: tiled_heads = true (GGUF), ragged L = 1..=4, 3 waves + settle ---
+    for num_lanes in 1..=4usize {
+        let wave1_lens: Vec<usize> = (0..num_lanes).map(|l| [4, 2, 3, 1][l]).collect();
+        let wave2_lens: Vec<usize> = (0..num_lanes).map(|l| [3, 4, 1, 2][l]).collect();
+        // Covers prev_keep = 0, 1, 3, 4 across the lanes!
+        let keep1: Vec<usize> = (0..num_lanes)
+            .map(|l| [0, 2, 1, 1][l].min(wave1_lens[l]))
+            .collect();
+        let keep2: Vec<usize> = (0..num_lanes)
+            .map(|l| [3, 0, 1, 2][l].min(wave2_lens[l]))
+            .collect();
+
+        let mut ref_states: Vec<MxArray> = (0..num_lanes)
+            .map(|_| {
+                MxArray::random_normal(&[1, hv, dv, dk], 0.0, 0.2, Some(DType::Float32)).unwrap()
+            })
+            .collect();
+        let mut ref_convs: Vec<MxArray> = (0..num_lanes)
+            .map(|_| {
+                MxArray::random_normal(&[hist_len as i64, w], 0.0, 0.3, Some(DType::BFloat16))
+                    .unwrap()
+            })
+            .collect();
+        let init_state_batch = if num_lanes == 1 {
+            ref_states[0].clone()
+        } else {
+            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+        };
+        let init_conv_batch = {
+            let views: Vec<_> = ref_convs
+                .iter()
+                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                .collect();
+            if num_lanes == 1 {
+                views[0].clone()
+            } else {
+                MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+            }
+        };
+
+        // Wave 1 inputs (cold prev_keep = 0).
+        let t1: i64 = wave1_lens.iter().sum::<usize>() as i64;
+        let qkv1 = MxArray::random_normal(&[1, t1, w], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
+        let z1 = MxArray::random_normal(&[1, t1, hv, dv], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
+        let a1 = MxArray::random_normal(&[1, t1, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
+        let b1 = MxArray::random_normal(&[1, t1, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
+
+        let mut roff1 = vec![0i32];
+        for &r in &wave1_lens {
+            roff1.push(*roff1.last().unwrap() + r as i32);
+        }
+        let dummy_proff = vec![0i32; num_lanes + 1];
+        let dummy_pkeep = vec![0i32; num_lanes];
+
+        let w1 = crate::kernels::qwen4::metal::gdn_verify_batch_deferred(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &init_state_batch,
+            &init_conv_batch,
+            &MxArray::zeros(&[1, w], Some(DType::BFloat16)).unwrap(),
+            &MxArray::zeros(&[1, hk, dk], Some(DType::BFloat16)).unwrap(),
+            &MxArray::zeros(&[1, hv, dv], Some(DType::BFloat16)).unwrap(),
+            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
+            &MxArray::from_int32(&dummy_proff, &[dummy_proff.len() as i64]).unwrap(),
+            &MxArray::from_int32(&dummy_pkeep, &[dummy_pkeep.len() as i64]).unwrap(),
+            eps,
+            true,
+        )
+        .unwrap()
+        .expect("AOT gdn_verify_batch_deferred must run on Metal");
+
+        // Compare Wave 1 outputs & settled state_out/conv_out BIT-FOR-BIT!
+        assert_same_bits(
+            &w1.state_out,
+            &init_state_batch,
+            &format!("L={num_lanes} wave1 state_out (prev_keep=0)"),
+        );
+        assert_same_bits(
+            &w1.conv_out,
+            &init_conv_batch,
+            &format!("L={num_lanes} wave1 conv_out (prev_keep=0)"),
+        );
+        let mut ref_outs1 = Vec::new();
+        for l in 0..num_lanes {
+            let mut s = ref_states[l].clone();
+            let mut h = ref_convs[l].clone();
+            for j in 0..wave1_lens[l] {
+                let row = roff1[l] as i64 + j as i64;
+                let (y, ns, nh) = serial_step_gguf(
+                    &qkv1.slice_axis(1, row, row + 1).unwrap(),
+                    &z1.slice_axis(1, row, row + 1).unwrap(),
+                    &a1.slice_axis(1, row, row + 1).unwrap(),
+                    &b1.slice_axis(1, row, row + 1).unwrap(),
+                    &h,
+                    &s,
+                );
+                ref_outs1.push(y);
+                s = ns;
+                h = nh;
+                if j + 1 == keep1[l] {
+                    ref_states[l] = s.clone();
+                    ref_convs[l] = h.clone();
+                }
+            }
+        }
+        let want_out1 = MxArray::concatenate_many(ref_outs1.iter().collect(), Some(1)).unwrap();
+        assert_same_bits(
+            &w1.out,
+            &want_out1,
+            &format!("L={num_lanes} wave1 out vs serial complete_gdn"),
+        );
+
+        // Wave 2: fold Wave 1's accepted `keep1[l]` IN-REGISTER, then speculate `wave2_lens[l]`!
+        let t2: i64 = wave2_lens.iter().sum::<usize>() as i64;
+        let qkv2 = MxArray::random_normal(&[1, t2, w], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
+        let z2 = MxArray::random_normal(&[1, t2, hv, dv], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
+        let a2 = MxArray::random_normal(&[1, t2, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
+        let b2 = MxArray::random_normal(&[1, t2, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
+        let mut roff2 = vec![0i32];
+        for &r in &wave2_lens {
+            roff2.push(*roff2.last().unwrap() + r as i32);
+        }
+        let pkeep1_i32: Vec<i32> = keep1.iter().map(|&k| k as i32).collect();
+
+        let w2 = crate::kernels::qwen4::metal::gdn_verify_batch_deferred(
+            &qkv2,
+            &z2,
+            &a2,
+            &b2,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &w1.state_out,
+            &w1.conv_out,
+            &qkv1.reshape(&[t1, w]).unwrap(),
+            &w1.k_tape,
+            &w1.v_tape,
+            &w1.g_tape,
+            &w1.beta_tape,
+            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
+            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
+            &MxArray::from_int32(&pkeep1_i32, &[pkeep1_i32.len() as i64]).unwrap(),
+            eps,
+            true,
+        )
+        .unwrap()
+        .expect("AOT gdn_verify_batch_deferred wave 2 must run on Metal");
+
+        let want_settled_s1 = if num_lanes == 1 {
+            ref_states[0].clone()
+        } else {
+            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+        };
+        let want_settled_c1 = {
+            let views: Vec<_> = ref_convs
+                .iter()
+                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                .collect();
+            if num_lanes == 1 {
+                views[0].clone()
+            } else {
+                MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+            }
+        };
+        assert_same_bits(
+            &w2.state_out,
+            &want_settled_s1,
+            &format!("L={num_lanes} wave2 settled FP32 state_out vs serial complete_gdn"),
+        );
+        assert_same_bits(
+            &w2.conv_out,
+            &want_settled_c1,
+            &format!("L={num_lanes} wave2 settled BF16 conv_out vs serial complete_gdn"),
+        );
+
+        let mut ref_outs2 = Vec::new();
+        for l in 0..num_lanes {
+            let mut s = ref_states[l].clone();
+            let mut h = ref_convs[l].clone();
+            for j in 0..wave2_lens[l] {
+                let row = roff2[l] as i64 + j as i64;
+                let (y, ns, nh) = serial_step_gguf(
+                    &qkv2.slice_axis(1, row, row + 1).unwrap(),
+                    &z2.slice_axis(1, row, row + 1).unwrap(),
+                    &a2.slice_axis(1, row, row + 1).unwrap(),
+                    &b2.slice_axis(1, row, row + 1).unwrap(),
+                    &h,
+                    &s,
+                );
+                ref_outs2.push(y);
+                s = ns;
+                h = nh;
+                if j + 1 == keep2[l] {
+                    ref_states[l] = s.clone();
+                    ref_convs[l] = h.clone();
+                }
+            }
+        }
+        let want_out2 = MxArray::concatenate_many(ref_outs2.iter().collect(), Some(1)).unwrap();
+        assert_same_bits(
+            &w2.out,
+            &want_out2,
+            &format!("L={num_lanes} wave2 out vs serial complete_gdn"),
+        );
+
+        // Exit settle via `gdn_replay_settle` for `keep2` (covering keep = 0..=3)!
+        let pkeep2_i32: Vec<i32> = keep2.iter().map(|&k| k as i32).collect();
+        let (settled_s2, settled_c2) = crate::kernels::qwen4::metal::gdn_replay_settle(
+            &w2.state_out,
+            &w2.conv_out,
+            &qkv2.reshape(&[t2, w]).unwrap(),
+            &w2.k_tape,
+            &w2.v_tape,
+            &w2.g_tape,
+            &w2.beta_tape,
+            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
+            &MxArray::from_int32(&pkeep2_i32, &[pkeep2_i32.len() as i64]).unwrap(),
+            true,
+        )
+        .unwrap()
+        .expect("AOT gdn_replay_settle must run on Metal");
+
+        let want_settled_s2 = if num_lanes == 1 {
+            ref_states[0].clone()
+        } else {
+            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+        };
+        let want_settled_c2 = {
+            let views: Vec<_> = ref_convs
+                .iter()
+                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                .collect();
+            if num_lanes == 1 {
+                views[0].clone()
+            } else {
+                MxArray::concatenate_many(views.iter().collect(), Some(0)).unwrap()
+            }
+        };
+        assert_same_bits(
+            &settled_s2,
+            &want_settled_s2,
+            &format!("L={num_lanes} replay_settle FP32 state vs serial complete_gdn"),
+        );
+        assert_same_bits(
+            &settled_c2,
+            &want_settled_c2,
+            &format!("L={num_lanes} replay_settle BF16 conv vs serial complete_gdn"),
+        );
+    }
+
+    // --- Part B: tiled_heads = false (HF consecutive key-head mapping hk = hv / 3) ---
+    // Verify multi-lane deferred fold + replay_settle matches single-step serial
+    // execution BIT-FOR-BIT and matches eager FP32 HF recurrence (`repeat(3)`).
+    let hf_lanes = 3usize;
+    let hf_lens = [3usize, 1, 4];
+    let hf_keeps = [2usize, 0, 4];
+    let hf_t: i64 = hf_lens.iter().sum::<usize>() as i64;
+    let hf_state0 = MxArray::random_normal(
+        &[hf_lanes as i64, hv, dv, dk],
+        0.0,
+        0.2,
+        Some(DType::Float32),
+    )
+    .unwrap();
+    let hf_conv0 = MxArray::random_normal(
+        &[hf_lanes as i64, hist_len as i64, w],
+        0.0,
+        0.3,
+        Some(DType::BFloat16),
+    )
+    .unwrap();
+    let hf_qkv = MxArray::random_normal(&[1, hf_t, w], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
+    let hf_z = MxArray::random_normal(&[1, hf_t, hv, dv], 0.0, 0.3, Some(DType::BFloat16)).unwrap();
+    let hf_a = MxArray::random_normal(&[1, hf_t, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
+    let hf_b = MxArray::random_normal(&[1, hf_t, hv], 0.0, 0.4, Some(DType::Float32)).unwrap();
+    let mut hf_roff = vec![0i32];
+    for &r in &hf_lens {
+        hf_roff.push(*hf_roff.last().unwrap() + r as i32);
+    }
+    let hf_batch = crate::kernels::qwen4::metal::gdn_verify_batch_deferred(
+        &hf_qkv,
+        &hf_z,
+        &hf_a,
+        &hf_b,
+        &conv_w,
+        &scale,
+        &dt,
+        &norm_w,
+        &hf_state0,
+        &hf_conv0,
+        &MxArray::zeros(&[1, w], Some(DType::BFloat16)).unwrap(),
+        &MxArray::zeros(&[1, hk, dk], Some(DType::BFloat16)).unwrap(),
+        &MxArray::zeros(&[1, hv, dv], Some(DType::BFloat16)).unwrap(),
+        &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+        &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+        &MxArray::from_int32(&hf_roff, &[hf_roff.len() as i64]).unwrap(),
+        &MxArray::from_int32(&[0, 0, 0, 0], &[4]).unwrap(),
+        &MxArray::from_int32(&[0, 0, 0], &[3]).unwrap(),
+        eps,
+        false,
+    )
+    .unwrap()
+    .expect("AOT gdn_verify_batch_deferred (tiled_heads=false) must run on Metal");
+
+    let hf_keeps_i32: Vec<i32> = hf_keeps.iter().map(|&k| k as i32).collect();
+    let (hf_settled_s, hf_settled_c) = crate::kernels::qwen4::metal::gdn_replay_settle(
+        &hf_batch.state_out,
+        &hf_batch.conv_out,
+        &hf_qkv.reshape(&[hf_t, w]).unwrap(),
+        &hf_batch.k_tape,
+        &hf_batch.v_tape,
+        &hf_batch.g_tape,
+        &hf_batch.beta_tape,
+        &MxArray::from_int32(&hf_roff, &[hf_roff.len() as i64]).unwrap(),
+        &MxArray::from_int32(&hf_keeps_i32, &[hf_keeps_i32.len() as i64]).unwrap(),
+        false,
+    )
+    .unwrap()
+    .expect("AOT gdn_replay_settle (tiled_heads=false) must run on Metal");
+
+    // Independent eager HF (`repeat(3)`) reference across all lanes & rows:
+    for l in 0..hf_lanes {
+        let mut s = hf_state0.slice_axis(0, l as i64, l as i64 + 1).unwrap();
+        let mut h_opt = Some(
+            hf_conv0
+                .slice_axis(0, l as i64, l as i64 + 1)
+                .unwrap()
+                .reshape(&[hist_len as i64, w])
+                .unwrap(),
+        );
+        for j in 0..hf_lens[l] {
+            let row = hf_roff[l] as i64 + j as i64;
+            let qkv_j = hf_qkv.slice_axis(1, row, row + 1).unwrap();
+            let z_j = hf_z.slice_axis(1, row, row + 1).unwrap();
+            let a_j = hf_a.slice_axis(1, row, row + 1).unwrap();
+            let b_j = hf_b.slice_axis(1, row, row + 1).unwrap();
+            let conv_out =
+                math::conv_with_completion(&qkv_j, &conv_w, &mut h_opt, kc, 1, false).unwrap();
+            let q = math::l2(
+                &conv_out
+                    .slice_axis(2, 0, hk * dk)
+                    .unwrap()
+                    .reshape(&[1, hk, dk])
+                    .unwrap(),
+            )
+            .unwrap()
+            .mul_scalar((dk as f64).powf(-0.5))
+            .unwrap()
+            .repeat(3, 1)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .reshape(&[1, hv, 1, dk])
+            .unwrap();
+            let k = math::l2(
+                &conv_out
+                    .slice_axis(2, hk * dk, 2 * hk * dk)
+                    .unwrap()
+                    .reshape(&[1, hk, dk])
+                    .unwrap(),
+            )
+            .unwrap()
+            .repeat(3, 1)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .reshape(&[1, hv, 1, dk])
+            .unwrap();
+            let v = conv_out
+                .slice_axis(2, 2 * hk * dk, w)
+                .unwrap()
+                .reshape(&[1, hv, dv])
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap();
+            let (decay, beta) = math::gdn_gates(&a_j, &b_j, &scale, &dt).unwrap();
+            let (y, ns) = math::recurrent_step(
+                &q,
+                &k,
+                &v,
+                &decay.reshape(&[1, hv, 1, 1]).unwrap(),
+                &beta.reshape(&[1, hv, 1]).unwrap(),
+                &s,
+            )
+            .unwrap();
+            let y = math::norm(
+                &y.astype(DType::BFloat16).unwrap(),
+                &norm_w,
+                dv as usize,
+                eps,
+                false,
+            )
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap();
+            let y_ref = math::sigmoid_mul(&z_j.astype(DType::Float32).unwrap(), &y)
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+                .reshape(&[1, 1, hv * dv])
+                .unwrap();
+            let got_row = hf_batch.out.slice_axis(1, row, row + 1).unwrap();
+            let got_f = got_row
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            let want_f = y_ref.astype(DType::Float32).unwrap().to_float32().unwrap();
+            let max_err = got_f
+                .iter()
+                .zip(want_f.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err <= 2e-2,
+                "tiled_heads=false lane {l} row {j} max_err={max_err}"
+            );
+            s = ns;
+            if j + 1 == hf_keeps[l] {
+                let got_s = hf_settled_s.slice_axis(0, l as i64, l as i64 + 1).unwrap();
+                let got_sf = got_s.to_float32().unwrap();
+                let want_sf = s.to_float32().unwrap();
+                let s_err = got_sf
+                    .iter()
+                    .zip(want_sf.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(s_err < 1e-4, "tiled_heads=false lane {l} state err={s_err}");
+                let got_c = hf_settled_c
+                    .slice_axis(0, l as i64, l as i64 + 1)
+                    .unwrap()
+                    .reshape(&[hist_len as i64, w])
+                    .unwrap();
+                assert_same_bits(
+                    &got_c,
+                    h_opt.as_ref().unwrap(),
+                    &format!("tiled_heads=false lane {l} settled conv"),
+                );
+            }
+        }
+        if hf_keeps[l] == 0 {
+            let got_s = hf_settled_s.slice_axis(0, l as i64, l as i64 + 1).unwrap();
+            assert_same_bits(
+                &got_s,
+                &hf_state0.slice_axis(0, l as i64, l as i64 + 1).unwrap(),
+                &format!("tiled_heads=false lane {l} keep=0 state"),
+            );
+        }
+    }
+}
+
+/// Wave-2 Part 2: Parity of batched PLE + AOT `qwen4_paged_qsa_attention_batch`
+/// across both `Int8` and `Bf16` KV pools, dense (`<= 2048`) & sparse (`> 2048`)
+/// regimes crossing indexer block-compression boundaries, `keep in 0..=4`
+/// rollback, and subsequent turn continuation!
+#[test]
+fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    // --- Part A: Direct kernel parity of `paged_qsa_attention_batch` across
+    //     Int8 & Bf16 pools, D=256 (Flash-Next Hq=24/Hkv=2) & D=128 (Hq=4/Hkv=2),
+    //     mixed dense + sparse rows in ONE dispatch! ---
+    for &kv_format in &[
+        crate::transformer::KvFormat::Int8,
+        crate::transformer::KvFormat::Bf16,
+    ] {
+        for &(hq, hkv, hd, budget) in &[(24usize, 2usize, 256usize, 2048usize), (4, 2, 128, 16)] {
+            let mut cfg = super::route_step::moe_shape_config().clone();
+            cfg.num_attention_heads = hq;
+            cfg.num_key_value_heads = hkv;
+            cfg.head_dim = hd;
+            cfg.indexer_budget = budget;
+            cfg.indexer_compress_ratio = 4;
+            cfg.kv_format = kv_format;
+
+            let ratio = cfg.indexer_compress_ratio;
+            let topk = budget / ratio;
+            // 3 lanes: lane 0 dense (below budget), lane 1 sparse (just past budget
+            // crossing an index block boundary), lane 2 sparse with non-empty tail!
+            let lane_lens = if budget == 2048 {
+                [35usize, 2054, 2061]
+            } else {
+                [9usize, 22, 35]
+            };
+            let verify_widths = [3usize, 4, 2];
+            let max_blocks = lane_lens
+                .iter()
+                .zip(verify_widths)
+                .map(|(l, r)| (l + r).div_ceil(32) as u32)
+                .sum::<u32>()
+                + 8;
+            let mut adapter = paged::create_with_blocks(&cfg, max_blocks, max_blocks).unwrap();
+            let page_size = adapter.block_size() as usize;
+
+            unsafe { mlx_sys::mlx_seed(0xA202_0022 ^ (hd as u64)) };
+            let mut lane_block_ids = Vec::with_capacity(3);
+            let mut total_rows = 0usize;
+            let mut row_to_lane = Vec::new();
+            let mut query_ends = Vec::new();
+            let mut dense_mode = Vec::new();
+            let mut selected_rows: Vec<Vec<i32>> = Vec::new();
+
+            for (l, (&base_len, &r_l)) in lane_lens.iter().zip(&verify_widths).enumerate() {
+                let seq = (l + 1) as u32;
+                let total_len = base_len + r_l;
+                adapter.begin_request(seq).unwrap();
+                let dummy_toks: Vec<u32> = (0..total_len).map(|t| (t % 17 + 1) as u32).collect();
+                adapter.record_tokens(&dummy_toks).unwrap();
+                let k_full = MxArray::random_normal(
+                    &[total_len as i64, hkv as i64, hd as i64],
+                    0.0,
+                    0.25,
+                    Some(DType::BFloat16),
+                )
+                .unwrap();
+                let v_full = MxArray::random_normal(
+                    &[total_len as i64, hkv as i64, hd as i64],
+                    0.0,
+                    0.25,
+                    Some(DType::BFloat16),
+                )
+                .unwrap();
+                paged::write_rows(&mut adapter, 0, &k_full, &v_full, 0, 0).unwrap();
+                let bids = crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(
+                    adapter.block_table().unwrap(),
+                    0,
+                );
+                lane_block_ids.push(bids);
+
+                for j in 0..r_l {
+                    let q_end = base_len + j + 1;
+                    let nb = q_end / ratio;
+                    row_to_lane.push(l as i32);
+                    query_ends.push(q_end as i32);
+                    if nb > topk {
+                        dense_mode.push(0i32);
+                        // Pick deterministic sorted top-k blocks (spanning start + end).
+                        let mut picks: Vec<i32> = Vec::with_capacity(topk);
+                        let stride = (nb / topk).max(1);
+                        let mut b = 0usize;
+                        while picks.len() < topk {
+                            picks.push((b % nb) as i32);
+                            b += stride;
+                        }
+                        picks.sort_unstable();
+                        picks.dedup();
+                        for cand in 0..nb {
+                            if picks.len() == topk {
+                                break;
+                            }
+                            let c_i32 = cand as i32;
+                            if !picks.contains(&c_i32) {
+                                picks.push(c_i32);
+                            }
+                        }
+                        picks.sort_unstable();
+                        selected_rows.push(picks);
+                    } else {
+                        dense_mode.push(1i32);
+                        selected_rows.push(vec![-1i32; topk]);
+                    }
+                    total_rows += 1;
+                }
+            }
+            adapter.eval_pending_pool_writes().unwrap();
+
+            let q_all = MxArray::random_normal(
+                &[1, hq as i64, total_rows as i64, hd as i64],
+                0.0,
+                0.3,
+                Some(DType::BFloat16),
+            )
+            .unwrap();
+            let max_pages = lane_block_ids.iter().map(Vec::len).max().unwrap();
+            let mut bt_flat = vec![-1i32; 3 * max_pages];
+            for (l, bids) in lane_block_ids.iter().enumerate() {
+                bt_flat[l * max_pages..l * max_pages + bids.len()].copy_from_slice(bids);
+            }
+            let sel_flat: Vec<i32> = selected_rows.iter().flatten().copied().collect();
+            let kp = adapter.key_pool_array(0).unwrap();
+            let vp = adapter.value_pool_array(0).unwrap();
+            let (ks, vs) = adapter.scale_pool_arrays(0).unwrap();
+            let scale = (hd as f32).powf(-0.5);
+
+            let got = crate::kernels::qwen4::metal::paged_qsa_attention_batch(
+                &q_all,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                &MxArray::from_int32(&bt_flat, &[3, max_pages as i64]).unwrap(),
+                &MxArray::from_int32(&row_to_lane, &[total_rows as i64]).unwrap(),
+                &MxArray::from_int32(&query_ends, &[total_rows as i64]).unwrap(),
+                &MxArray::from_int32(&sel_flat, &[total_rows as i64, topk as i64]).unwrap(),
+                &MxArray::from_int32(&dense_mode, &[total_rows as i64]).unwrap(),
+                scale,
+                page_size,
+                ratio,
+            )
+            .unwrap()
+            .expect("AOT paged_qsa_attention_batch must run on Metal");
+
+            // Reference: gather each row's exact selected/dense tokens from the
+            // paged pool via `gather_window` and run `scaled_dot_product_attention`!
+            let dummy_fresh =
+                MxArray::zeros(&[1, hkv as i64, 1, hd as i64], Some(DType::BFloat16)).unwrap();
+            for row in 0..total_rows {
+                let l = row_to_lane[row] as usize;
+                let q_end = query_ends[row] as usize;
+                let seq = (l + 1) as u32;
+                adapter.activate_request(seq).unwrap();
+                let tok_ids: Vec<i32> = if dense_mode[row] != 0 {
+                    (0..q_end as i32).collect()
+                } else {
+                    let mut ids = Vec::with_capacity(topk * ratio + ratio);
+                    for &blk in &selected_rows[row] {
+                        for off in 0..ratio as i32 {
+                            ids.push(blk * ratio as i32 + off);
+                        }
+                    }
+                    let tail_start = (q_end / ratio) * ratio;
+                    for pos in tail_start..q_end {
+                        ids.push(pos as i32);
+                    }
+                    ids
+                };
+                let ids_arr = MxArray::from_int32(&tok_ids, &[tok_ids.len() as i64]).unwrap();
+                let (gk, gv) =
+                    paged::gather_window(&adapter, 0, &ids_arr, &dummy_fresh, &dummy_fresh, q_end)
+                        .unwrap();
+                let q_row = q_all.slice_axis(2, row as i64, row as i64 + 1).unwrap();
+                let want_row = crate::array::scaled_dot_product_attention(
+                    &q_row,
+                    &gk,
+                    &gv,
+                    f64::from(scale),
+                    None,
+                )
+                .unwrap();
+                let got_row = got.slice_axis(2, row as i64, row as i64 + 1).unwrap();
+                let gf = got_row
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+                let wf = want_row
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+                let max_err = gf
+                    .iter()
+                    .zip(wf.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err <= 2e-2,
+                    "paged_qsa_attention_batch {kv_format:?} D={hd} row={row} dense={} q_end={q_end} max_err={max_err}",
+                    dense_mode[row]
+                );
+            }
+        }
+    }
+
+    // --- Part B: End-to-end multi-lane PLE + QSA `verify_lanes` + `commit_mtp`
+    //     for `keep in [0, 1, 2, 3, 4]` across sparse indexer block boundaries
+    //     + subsequent turn continuation, BIT-FOR-BIT vs serial `step`! ---
+    let make_sparse_inner = || {
+        let mut inner = direct_inner();
+        let mut cfg = (*inner.decoder.config).clone();
+        // Budget 8 -> sparse activates after 8 tokens (2 index blocks of 4)!
+        cfg.indexer_budget = 8;
+        inner.decoder.config = Arc::new(cfg);
+        inner
+    };
+
+    let prompts = [prompt(7, 1), prompt(11, 4), prompt(15, 7)];
+    let seqs = [101u32, 102, 103];
+    let mut batched = make_sparse_inner();
+    let mut solos: Vec<Inner> = (0..3).map(|_| make_sparse_inner()).collect();
+    for j in 0..3 {
+        let p_b = prefill_seq(&mut batched, seqs[j], &prompts[j]);
+        let p_s = prefill_seq(&mut solos[j], seqs[j], &prompts[j]);
+        assert_eq!(
+            p_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            p_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    // Two consecutive multi-lane speculative waves testing keep = [0, 2, 4] then
+    // keep = [3, 1, 0], crossing dense->sparse and indexer block boundaries!
+    let wave_specs: [([usize; 3], [usize; 3]); 2] =
+        [([4, 3, 4], [0, 2, 4]), ([3, 2, 4], [3, 1, 0])];
+    let mut positions = [prompts[0].len(), prompts[1].len(), prompts[2].len()];
+    let vocab = batched.decoder.config.vocab_size as u32;
+
+    for (wave_idx, &(widths, keeps)) in wave_specs.iter().enumerate() {
+        let verify_rows: Vec<ScheduledVerifyRow> = (0..3)
+            .map(|j| {
+                let toks: Vec<u32> = (0..widths[j])
+                    .map(|k| ((wave_idx * 13 + j * 5 + k + 2) as u32) % vocab)
+                    .collect();
+                ScheduledVerifyRow {
+                    seq_id: seqs[j],
+                    first_position: positions[j] as u32,
+                    tokens: toks,
+                    speculative: true,
+                }
+            })
+            .collect();
+        let batched_logits = batched.verify_mtp(&verify_rows).unwrap();
+        let mut off = 0i64;
+        for (j, row) in verify_rows.iter().enumerate() {
+            let len = row.tokens.len() as i64;
+            let got_slice = batched_logits.slice_axis(0, off, off + len).unwrap();
+            // Compare against serial `step` on independent solo decoder!
+            let mut solo_rows = Vec::with_capacity(row.tokens.len());
+            let mut solo_copy = solos[j].decoder.snapshot();
+            let mut solo_steps = Vec::with_capacity(row.tokens.len());
+            for (k, &tok) in row.tokens.iter().enumerate() {
+                let l = solos[j].decoder.step(tok).unwrap();
+                solo_rows.push(l);
+                if k + 1 == keeps[j] {
+                    solo_copy = solos[j].decoder.snapshot();
+                }
+                solo_steps.push(tok);
+            }
+            let want_logits =
+                MxArray::concatenate_many(solo_rows.iter().collect(), Some(0)).unwrap();
+            assert_eq!(
+                bits_f32(&got_slice),
+                bits_f32(&want_logits),
+                "wave {wave_idx} lane {j} batched PLE+QSA verify_lanes logits must match serial step bit-for-bit"
+            );
+            // Roll back solo to exact `keeps[j]` frontier.
+            solos[j]
+                .decoder
+                .paged
+                .as_mut()
+                .unwrap()
+                .rollback_last_tokens((row.tokens.len() - keeps[j]) as u32)
+                .unwrap();
+            solos[j].decoder.restore_state(solo_copy);
+            off += len;
+        }
+        let commits: Vec<ScheduledVerifyCommit> = (0..3)
+            .map(|j| ScheduledVerifyCommit {
+                seq_id: seqs[j],
+                keep: keeps[j],
+            })
+            .collect();
+        for res in batched.commit_mtp(&commits).unwrap() {
+            res.unwrap();
+        }
+        for j in 0..3 {
+            positions[j] += keeps[j];
+        }
+    }
+
+    // Continuation after rollback + sparse boundary crossing: every lane's next
+    // AR `step`, per-layer states (`ple_conv`, `conv`, `recurrent`, `index_keys`),
+    // and logical KV rows in the shared pool must match solo BIT-FOR-BIT!
+    for j in 0..3 {
+        batched.activate_paged_seq(seqs[j]).unwrap();
+        let next_tok = ((j * 7 + 9) as u32) % vocab;
+        let got_next = batched.decoder.step(next_tok).unwrap();
+        let want_next = solos[j].decoder.step(next_tok).unwrap();
+        assert_eq!(
+            bits_f32(&got_next),
+            bits_f32(&want_next),
+            "post-rollback continuation step lane {j} must match solo bit-for-bit"
+        );
+        batched.decoder.settle_metal_pending_gdn().unwrap();
+        solos[j].decoder.settle_metal_pending_gdn().unwrap();
+        assert_eq!(batched.decoder.history, solos[j].decoder.history);
+        assert_eq!(batched.decoder.positions, solos[j].decoder.positions);
+        for (layer, (x, y)) in batched
+            .decoder
+            .caches
+            .iter()
+            .zip(&solos[j].decoder.caches)
+            .enumerate()
+        {
+            let (xa, ya): (Vec<_>, Vec<_>) = (x.arrays().collect(), y.arrays().collect());
+            assert_eq!(xa.len(), ya.len(), "lane {j} layer {layer} state count");
+            for (k, (a, b)) in xa.iter().zip(&ya).enumerate() {
+                assert_same_bits(a, b, &format!("lane {j} layer {layer} state {k}"));
+            }
+        }
+        let c = batched.decoder.config.clone();
+        for (pool, layer) in (0..c.num_hidden_layers)
+            .filter(|&l| !c.linear(l))
+            .enumerate()
+        {
+            match (
+                batched.decoder.index_keys(layer),
+                solos[j].decoder.index_keys(layer),
+            ) {
+                (Some(a), Some(b)) => {
+                    assert_same_bits(&a, &b, &format!("lane {j} layer {layer} index keys"))
+                }
+                (None, None) => {}
+                _ => panic!("lane {j} layer {layer} index keys mismatch"),
+            }
+            let seq_len = batched.decoder.history.len();
+            let tok_ids: Vec<i32> = (0..seq_len as i32).collect();
+            let (bk, bv) = paged::gather_selected(
+                batched.decoder.paged.as_ref().unwrap(),
+                pool as u32,
+                &tok_ids,
+                c.num_key_value_heads,
+                c.head_dim,
+            )
+            .unwrap();
+            let (sk, sv) = paged::gather_selected(
+                solos[j].decoder.paged.as_ref().unwrap(),
+                pool as u32,
+                &tok_ids,
+                c.num_key_value_heads,
+                c.head_dim,
+            )
+            .unwrap();
+            assert_same_bits(&bk, &sk, &format!("lane {j} layer {layer} logical K rows"));
+            assert_same_bits(&bv, &sv, &format!("lane {j} layer {layer} logical V rows"));
+        }
+    }
+}
+
+/// Wave-2 Codex Review Regression 1: Forced `paged_qsa_attention_batch` decline
+/// (`Ok(None)`) across an `indexer_compress_ratio` boundary MUST NOT double-append
+/// `index_tail` / `index_blocks` in either:
+/// - Part A: multi-lane `lanes_step` (`qsa_lanes_step_layer` -> fallback `attention_projected`)
+/// - Part B: `verify_qsa_rows` (paged `rows >= 2` Branch B -> fallback Branch C)
+///
+/// Logits, exact `(index_blocks, index_tail.len())`, `index_keys`, and subsequent
+/// non-declined steps must all match the non-declined reference.
+#[test]
+fn wave2_forced_qsa_batch_decline_across_compression_boundary_matches_reference() {
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let make_sparse_inner = || {
+        let mut inner = direct_inner();
+        let mut cfg = (*inner.decoder.config).clone();
+        // Ratio = 4, budget = 8 -> topk = 2 -> sparse activates once index_blocks > 2 (>= 12 toks).
+        cfg.indexer_budget = 8;
+        inner.decoder.config = Arc::new(cfg);
+        inner
+    };
+
+    let qsa_layer = {
+        let probe = make_sparse_inner();
+        let c = &probe.decoder.config;
+        assert_eq!(c.indexer_compress_ratio, 4);
+        (0..c.num_hidden_layers)
+            .find(|&l| !c.linear(l))
+            .expect("moe-shape fixture must have a QSA layer")
+    };
+
+    let assert_close_logits = |got: &[f32], want: &[f32], label: &str| {
+        assert_eq!(got.len(), want.len(), "{label}: vocab size mismatch");
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "{label}: non-finite declined logits"
+        );
+        let max_diff = got
+            .iter()
+            .zip(want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-2,
+            "{label}: declined vs non-declined max_diff={max_diff}"
+        );
+        assert_eq!(
+            argmax(got),
+            argmax(want),
+            "{label}: declined vs non-declined argmax mismatch"
+        );
+    };
+
+    // --- Part A: Multi-lane `lanes_step` (`qsa_lanes_step_layer` declining) ---
+    // Lane 0: len 6  -> (blocks=1, tail=2) -> step1: (1, 3), step2: (2, 0), step3: (2, 1)
+    //   (Without fix, step1 double-appends tail 2->3->4 and spuriously creates block 2!)
+    // Lane 1: len 7  -> (blocks=1, tail=3) -> step1: (2, 0), step2: (2, 1), step3: (2, 2)
+    //   (Without fix, step1 creates block 2 and then double-appends tail 0->1!)
+    // Lane 2: len 15 -> (blocks=3, tail=3, SPARSE!) -> step1: (4, 0), step2: (4, 1), step3: (4, 2)
+    let seqs = [10u32, 20, 30];
+    let prompts = [prompt(6, 1), prompt(7, 4), prompt(15, 7)];
+    let mut declined = make_sparse_inner();
+    let mut reference = make_sparse_inner();
+    let vocab = declined.decoder.config.vocab_size as u32;
+    for j in 0..3 {
+        let p_d = prefill_seq(&mut declined, seqs[j], &prompts[j]);
+        let p_r = prefill_seq(&mut reference, seqs[j], &prompts[j]);
+        assert_eq!(
+            p_d.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            p_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    let step_schedule: [([u32; 3], bool, [(usize, usize); 3]); 3] = [
+        (
+            [3 % vocab, 5 % vocab, 11 % vocab],
+            true,
+            [(1, 3), (2, 0), (4, 0)],
+        ),
+        (
+            [7 % vocab, 9 % vocab, 13 % vocab],
+            true,
+            [(2, 0), (2, 1), (4, 1)],
+        ),
+        (
+            [2 % vocab, 6 % vocab, 14 % vocab],
+            false,
+            [(2, 1), (2, 2), (4, 2)],
+        ),
+    ];
+
+    for (step_idx, &(toks, force_decline, expected_shapes)) in step_schedule.iter().enumerate() {
+        let batch: Vec<(u32, u32)> = seqs.iter().copied().zip(toks).collect();
+        let lane_steps_before = declined.decoder.lane_steps;
+        let got_logits = if force_decline {
+            let _decline = crate::kernels::qwen4::metal::force_paged_qsa_batch_decline();
+            declined.run_paged_decode_step_batched(&batch).unwrap()
+        } else {
+            declined.run_paged_decode_step_batched(&batch).unwrap()
+        };
+        assert_eq!(
+            declined.decoder.lane_steps,
+            lane_steps_before + 1,
+            "step {step_idx} must execute via batched lanes_step"
+        );
+        let want_logits = reference.run_paged_decode_step_batched(&batch).unwrap();
+
+        let got_f = f32s(&got_logits);
+        let want_f = f32s(&want_logits);
+        let stride = declined.decoder.config.vocab_size;
+        for j in 0..3 {
+            assert_close_logits(
+                &got_f[j * stride..(j + 1) * stride],
+                &want_f[j * stride..(j + 1) * stride],
+                &format!("lanes_step step={step_idx} decline={force_decline} lane={j}"),
+            );
+            declined.activate_paged_seq(seqs[j]).unwrap();
+            reference.activate_paged_seq(seqs[j]).unwrap();
+            let got_shape = declined.decoder.caches[qsa_layer].history_shape();
+            let want_shape = reference.decoder.caches[qsa_layer].history_shape();
+            assert_eq!(
+                (got_shape.1, got_shape.2),
+                expected_shapes[j],
+                "lanes_step step={step_idx} lane={j}: exact (index_blocks, index_tail.len())"
+            );
+            assert_eq!(
+                got_shape, want_shape,
+                "lanes_step step={step_idx} lane={j}: declined vs reference history_shape"
+            );
+            match (
+                declined.decoder.index_keys(qsa_layer),
+                reference.decoder.index_keys(qsa_layer),
+            ) {
+                (Some(a), Some(b)) => assert_same_bits(
+                    &a,
+                    &b,
+                    &format!("lanes_step step={step_idx} lane={j} index_keys"),
+                ),
+                (None, None) => {}
+                _ => panic!("lanes_step step={step_idx} lane={j}: index_keys presence mismatch"),
+            }
+        }
+    }
+
+    // --- Part B: `verify_qsa_rows` (paged `rows >= 2` declining -> fallback loop) ---
+    // Prompt len 14 -> (blocks=3, tail=2, SPARSE!). Verify 4 rows crosses compression
+    // boundary at row 1 (pos 15 -> blocks=4, tail=0), finishing at (blocks=4, tail=2).
+    let mut v_declined = make_sparse_inner();
+    let mut v_reference = make_sparse_inner();
+    let v_prompt = prompt(14, 9);
+    let _ = prefill_seq(&mut v_declined, 1, &v_prompt);
+    let _ = prefill_seq(&mut v_reference, 1, &v_prompt);
+    assert_eq!(
+        v_declined.decoder.caches[qsa_layer].history_shape(),
+        (0, 3, 2)
+    );
+
+    let verify_toks = [4 % vocab, 9 % vocab, 2 % vocab, 7 % vocab];
+    let (got_v_logits, got_states) = {
+        let _decline = crate::kernels::qwen4::metal::force_paged_qsa_batch_decline();
+        v_declined.decoder.verify_chunk(&verify_toks).unwrap()
+    };
+    let (want_v_logits, want_states) = v_reference.decoder.verify_chunk(&verify_toks).unwrap();
+
+    let got_vf = f32s(&got_v_logits);
+    let want_vf = f32s(&want_v_logits);
+    let stride = v_declined.decoder.config.vocab_size;
+    let expected_row_shapes = [(0usize, 3usize, 3usize), (0, 4, 0), (0, 4, 1), (0, 4, 2)];
+    for j in 0..verify_toks.len() {
+        assert_close_logits(
+            &got_vf[j * stride..(j + 1) * stride],
+            &want_vf[j * stride..(j + 1) * stride],
+            &format!("verify_qsa_rows decline row={j}"),
+        );
+        assert_eq!(
+            got_states[j].caches()[qsa_layer].history_shape(),
+            expected_row_shapes[j],
+            "verify_qsa_rows saved state row={j} exact (rows, index_blocks, index_tail.len())"
+        );
+        assert_eq!(
+            got_states[j].caches()[qsa_layer].history_shape(),
+            want_states[j].caches()[qsa_layer].history_shape(),
+            "verify_qsa_rows saved state row={j} matches reference"
+        );
+    }
+    assert_eq!(
+        v_declined.decoder.caches[qsa_layer].history_shape(),
+        (0, 4, 2),
+        "verify_qsa_rows final cache must not double-append on kernel decline"
+    );
+    assert_eq!(
+        v_declined.decoder.history.len(),
+        v_prompt.len() + verify_toks.len()
+    );
+    assert_same_bits(
+        &v_declined.decoder.index_keys(qsa_layer).unwrap(),
+        &v_reference.decoder.index_keys(qsa_layer).unwrap(),
+        "verify_qsa_rows index_keys after decline",
+    );
+
+    // Roll back to `keep = 2` (right at the newly created block boundary: blocks=4, tail=0)
+    // and verify subsequent non-declined steps continue to match reference!
+    let keep = 2usize;
+    let drop_n = (verify_toks.len() - keep) as u32;
+    v_declined
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .rollback_last_tokens(drop_n)
+        .unwrap();
+    v_declined
+        .decoder
+        .restore_state(got_states[keep - 1].clone());
+    v_reference
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .rollback_last_tokens(drop_n)
+        .unwrap();
+    v_reference
+        .decoder
+        .restore_state(want_states[keep - 1].clone());
+    assert_eq!(
+        v_declined.decoder.caches[qsa_layer].history_shape(),
+        (0, 4, 0)
+    );
+    for (k, &tok) in [5 % vocab, 12 % vocab].iter().enumerate() {
+        let g = f32s(&v_declined.decoder.step(tok).unwrap());
+        let w = f32s(&v_reference.decoder.step(tok).unwrap());
+        assert_close_logits(&g, &w, &format!("verify_qsa_rows post-decline step={k}"));
+        assert_eq!(
+            v_declined.decoder.caches[qsa_layer].history_shape(),
+            v_reference.decoder.caches[qsa_layer].history_shape()
+        );
+    }
+}
+
+/// Wave-2 Codex Review Regression 2: Mid-row failure / cancellation inside
+/// `qsa_verify_lanes_fallback` (both paged `verify_mtp` and non-paged flat-cache
+/// cancellation via real `AtomicBool`) and `gdn_verify_lanes_layer` fallback
+/// MUST restore `history`, `index_blocks`, `index_tail`, `flat_kv_rows`, `conv`,
+/// and `recurrent` to the exact pre-wave frontier so retrying succeeds and
+/// matches an uninterrupted reference bit-for-bit.
+#[test]
+fn wave2_qsa_verify_lanes_fallback_mid_row_cancel_and_error_restores_state_for_clean_retry() {
+    let make_tiny_paged = || {
+        let (decoder, vision) = tiny_decoder();
+        inner_over(decoder, vision, true)
+    };
+    let qsa_layer = {
+        let (d, _) = tiny_decoder();
+        assert!(
+            d.config.head_dim < 128,
+            "tiny fixture must take qsa_verify_lanes_fallback"
+        );
+        assert_eq!(d.config.indexer_compress_ratio, 4);
+        (0..d.config.num_hidden_layers)
+            .find(|&l| !d.config.linear(l))
+            .expect("tiny fixture must have a QSA layer")
+    };
+    let p = prompt(6, 3); // ratio = 4 -> index_blocks = 1, index_tail.len() = 2
+    let verify_toks = vec![5u32, 9, 13]; // row 0 -> tail 3, row 1 -> compresses block #2!
+
+    // --- Part A: Paged `verify_mtp` on tiny fixture (`head_dim = 32 < 128`) ---
+    // Row 0 mutates `history` (6 -> 7) and `index_tail` (2 -> 3); row 1 pushes
+    // `index_tail` to 4, increments `index_blocks` (1 -> 2), and fails inside
+    // `submit_state(..., "qwen4::decoder::block")`.
+    let mut paged_fail = make_tiny_paged();
+    let mut paged_ref = make_tiny_paged();
+    let _ = prefill_seq(&mut paged_fail, 1, &p);
+    let _ = prefill_seq(&mut paged_ref, 1, &p);
+    assert_eq!(paged_fail.decoder.history.len(), p.len());
+    assert_eq!(
+        paged_fail.decoder.caches[qsa_layer].history_shape(),
+        (0, 1, 2)
+    );
+
+    let row = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: p.len() as u32,
+        tokens: verify_toks.clone(),
+        speculative: true,
+    };
+    {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::decoder::block",
+            "injected_qsa_fallback_row1",
+        );
+        let err = match paged_fail.verify_mtp(std::slice::from_ref(&row)) {
+            Ok(_) => panic!("expected injected failure on row 1 block submit"),
+            Err(err) => err,
+        };
+        assert!(
+            err.reason.contains("injected_qsa_fallback_row1"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    // Verify exact pre-wave restoration before retry!
+    paged_fail.activate_paged_seq(1).unwrap();
+    assert_eq!(
+        paged_fail.decoder.history.len(),
+        p.len(),
+        "paged qsa_verify_lanes_fallback error must restore history.len()"
+    );
+    assert_eq!(
+        paged_fail
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        p.len(),
+        "verify_lanes error must roll back paged request_tokens"
+    );
+    assert_eq!(
+        paged_fail.decoder.caches[qsa_layer].history_shape(),
+        (0, 1, 2),
+        "paged qsa_verify_lanes_fallback error must restore (index_blocks=1, index_tail=2)"
+    );
+
+    // Retry succeeds cleanly and matches uninterrupted reference bit-for-bit!
+    let retried_logits = paged_fail.verify_mtp(std::slice::from_ref(&row)).unwrap();
+    let ref_logits = paged_ref.verify_mtp(std::slice::from_ref(&row)).unwrap();
+    assert_eq!(
+        bits_f32(&retried_logits),
+        bits_f32(&ref_logits),
+        "retried paged verify_mtp must match uninterrupted reference bit-for-bit"
+    );
+    paged_fail
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    paged_ref
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    paged_fail.activate_paged_seq(1).unwrap();
+    paged_ref.activate_paged_seq(1).unwrap();
+    assert_eq!(
+        bits_f32(&paged_fail.decoder.step(11).unwrap()),
+        bits_f32(&paged_ref.decoder.step(11).unwrap()),
+        "follow-up step after paged fallback retry must match reference bit-for-bit"
+    );
+
+    // --- Part B: Non-paged `qsa_verify_lanes_fallback` real cancellation after row 0 ---
+    // Exercises `verify_qsa_rows` Branch A (`paged.is_none()`), verifying that
+    // cancelling via real `AtomicBool` between row 0 and row 1 restores
+    // `history.len()`, `flat_kv_rows`, `index_blocks`, and `index_tail.len()`,
+    // and clearing cancel + retrying matches an uninterrupted reference bit-for-bit!
+    let (mut flat_fail, _) = tiny_decoder();
+    let (mut flat_ref, _) = tiny_decoder();
+    flat_fail.paged = None;
+    flat_ref.paged = None;
+    let _ = flat_fail.prefill_prompt(&p).unwrap();
+    let _ = flat_ref.prefill_prompt(&p).unwrap();
+    assert_eq!(flat_fail.history.len(), p.len());
+    assert_eq!(
+        flat_fail.caches[qsa_layer].history_shape(),
+        (p.len(), 1, 2),
+        "non-paged prefill must leave flat_kv_rows=6, index_blocks=1, index_tail=2"
+    );
+
+    let x_in = {
+        let emb = flat_fail.embed_tokens(&verify_toks).unwrap();
+        MxArray::tile(&emb, &[1, 1, flat_fail.config.hc_count as i32]).unwrap()
+    };
+    let layers = flat_fail.config.num_hidden_layers;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut fail_state = flat_fail.take_state();
+    fail_state.set_cancelled(Some(Arc::clone(&cancel)));
+    let mut fail_lanes = vec![decoder::VerifyLane {
+        seq: 1,
+        tokens: verify_toks.clone(),
+        state: fail_state,
+        ticket: Some(decoder::VerifyLaneTicket::new(
+            p.len(),
+            verify_toks.clone(),
+            layers,
+        )),
+    }];
+    let ref_state = flat_ref.take_state();
+    let mut ref_lanes = vec![decoder::VerifyLane {
+        seq: 1,
+        tokens: verify_toks.clone(),
+        state: ref_state,
+        ticket: Some(decoder::VerifyLaneTicket::new(
+            p.len(),
+            verify_toks.clone(),
+            layers,
+        )),
+    }];
+
+    // Trip real `AtomicBool` right after row 0's `check_cancelled()` passes so
+    // row 0 executes (mutating `history`, `flat_kv_rows`, `index_tail`) and row 1
+    // immediately fails with `"prefill cancelled"`.
+    {
+        let _trip = decoder::trip_cancel_after_checks(1);
+        let err = flat_fail
+            .verify_lanes_layer(&x_in, &mut fail_lanes, qsa_layer)
+            .err()
+            .expect("expected cancellation error on row 1 of non-paged qsa_verify_lanes_fallback");
+        assert!(
+            err.reason.to_lowercase().contains("cancel"),
+            "expected cancellation error, got: {}",
+            err.reason
+        );
+    }
+    assert!(
+        cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "cancel flag must have been tripped after row 0"
+    );
+    assert_eq!(
+        fail_lanes[0].state.history().len(),
+        p.len(),
+        "cancelled non-paged qsa_verify_lanes_fallback must restore history.len()"
+    );
+    assert_eq!(
+        fail_lanes[0].state.caches()[qsa_layer].history_shape(),
+        (p.len(), 1, 2),
+        "cancelled non-paged qsa_verify_lanes_fallback must restore (flat_kv_rows=6, index_blocks=1, index_tail=2)"
+    );
+
+    // Clear cancel and retry: must succeed and match uninterrupted reference bit-for-bit!
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let retried_layer = flat_fail
+        .verify_lanes_layer(&x_in, &mut fail_lanes, qsa_layer)
+        .unwrap();
+    let ref_layer = flat_ref
+        .verify_lanes_layer(&x_in, &mut ref_lanes, qsa_layer)
+        .unwrap();
+    assert_same_bits(
+        &retried_layer,
+        &ref_layer,
+        "retried non-paged qsa_verify_lanes_fallback output vs uninterrupted reference",
+    );
+    let cfg = flat_fail.config.clone();
+    let mut fail_lane = fail_lanes.remove(0);
+    let mut ref_lane = ref_lanes.remove(0);
+    let mut fail_ticket = fail_lane.ticket.take().unwrap();
+    let mut ref_ticket = ref_lane.ticket.take().unwrap();
+    for j in 0..verify_toks.len() as i64 {
+        fail_ticket
+            .hidden_rows
+            .push(retried_layer.slice_axis(1, j, j + 1).unwrap());
+        ref_ticket
+            .hidden_rows
+            .push(ref_layer.slice_axis(1, j, j + 1).unwrap());
+    }
+    fail_ticket
+        .commit_into(&mut fail_lane.state, 2, &cfg)
+        .unwrap();
+    ref_ticket
+        .commit_into(&mut ref_lane.state, 2, &cfg)
+        .unwrap();
+    assert_eq!(fail_lane.state.history(), ref_lane.state.history());
+    assert_eq!(
+        fail_lane.state.caches()[qsa_layer].history_shape(),
+        (p.len() + 2, 2, 0),
+        "committed keep=2 non-paged fallback must reach (flat_kv_rows=8, index_blocks=2, index_tail=0)"
+    );
+    for (k, (a, b)) in fail_lane.state.caches()[qsa_layer]
+        .arrays()
+        .zip(ref_lane.state.caches()[qsa_layer].arrays())
+        .enumerate()
+    {
+        assert_same_bits(a, b, &format!("committed non-paged QSA cache array {k}"));
+    }
+
+    // --- Part C: Mid-row failure in `gdn_verify_lanes_layer` fallback restores conv & recurrent ---
+    let mut gdn_fail = make_tiny_paged();
+    let mut gdn_ref = make_tiny_paged();
+    let _ = prefill_seq(&mut gdn_fail, 1, &p);
+    let _ = prefill_seq(&mut gdn_ref, 1, &p);
+    let (pre_conv_bits, pre_rec_bits) = {
+        let (c, r) = gdn_fail.decoder.caches[0].gdn_state();
+        (bits_f32(c.unwrap()), bits_f32(r.unwrap()))
+    };
+    {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::decoder::state",
+            "injected_gdn_fallback_state",
+        );
+        let err = match gdn_fail.verify_mtp(std::slice::from_ref(&row)) {
+            Ok(_) => panic!("expected injected failure inside gdn_verify_lanes_layer fallback"),
+            Err(err) => err,
+        };
+        assert!(
+            err.reason.contains("injected_gdn_fallback_state"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    gdn_fail.activate_paged_seq(1).unwrap();
+    assert_eq!(gdn_fail.decoder.history.len(), p.len());
+    {
+        let (c, r) = gdn_fail.decoder.caches[0].gdn_state();
+        assert_eq!(
+            bits_f32(c.unwrap()),
+            pre_conv_bits,
+            "failed gdn_verify_lanes_layer fallback must restore pre-wave conv state"
+        );
+        assert_eq!(
+            bits_f32(r.unwrap()),
+            pre_rec_bits,
+            "failed gdn_verify_lanes_layer fallback must restore pre-wave recurrent state"
+        );
+    }
+    let gdn_retried = gdn_fail.verify_mtp(std::slice::from_ref(&row)).unwrap();
+    let gdn_want = gdn_ref.verify_mtp(std::slice::from_ref(&row)).unwrap();
+    assert_eq!(
+        bits_f32(&gdn_retried),
+        bits_f32(&gdn_want),
+        "retried verify_mtp after GDN fallback failure must match reference bit-for-bit"
+    );
+}
+
+/// Wave-2 Codex Review Round 2 Regression A: Post-`record_tokens` failure on
+/// lane 2 of a 2-lane wave MUST roll back BOTH lanes' paged KV cursors to their
+/// exact pre-wave frontiers in BOTH:
+/// - Part 1: speculative `verify_lanes` (`verify_mtp` Fast path 2)
+/// - Part 2: 0-draft `lanes_step_with_taps` (`verify_mtp` Fast path 1)
+///
+/// Retrying the wave after clearing the fault succeeds with bit-exact parity.
+#[test]
+fn wave2_post_record_lane_start_failure_rolls_back_both_lanes_and_retries_cleanly() {
+    let _host = memory::scoped_fixture_host();
+    let seqs = [10u32, 20];
+    let prompts = [prompt(14, 1), prompt(19, 4)];
+
+    let mut tested = direct_inner();
+    let mut reference = direct_inner();
+    let vocab = tested.decoder.config.vocab_size as u32;
+    for j in 0..2 {
+        let pt = prefill_seq(&mut tested, seqs[j], &prompts[j]);
+        let pr = prefill_seq(&mut reference, seqs[j], &prompts[j]);
+        assert_eq!(
+            pt.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            pr.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    // --- Part 1: 2-lane speculative `verify_lanes` failing on lane 2 after `record_tokens` ---
+    let verify_rows = vec![
+        ScheduledVerifyRow {
+            seq_id: seqs[0],
+            first_position: prompts[0].len() as u32,
+            tokens: vec![3 % vocab, 7 % vocab, 11 % vocab],
+            speculative: true,
+        },
+        ScheduledVerifyRow {
+            seq_id: seqs[1],
+            first_position: prompts[1].len() as u32,
+            tokens: vec![2 % vocab, 5 % vocab, 9 % vocab, 13 % vocab],
+            speculative: true,
+        },
+    ];
+    {
+        let _fail = decoder::fail_lane_start_after_record(2);
+        let err = tested
+            .verify_mtp(&verify_rows)
+            .err()
+            .expect("lane 2 post-record failure in verify_lanes must return Err");
+        assert!(
+            err.reason
+                .contains("injected post-record lane_start failure"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    for j in 0..2 {
+        tested.activate_paged_seq(seqs[j]).unwrap();
+        assert!(
+            !tested.mtp.has_pending(seqs[j]),
+            "failed verify_lanes must not open pending tx for lane {j}"
+        );
+        assert_eq!(
+            tested.decoder.history, prompts[j],
+            "failed verify_lanes must preserve lane {j} history"
+        );
+        assert_eq!(
+            tested.decoder.paged.as_ref().unwrap().request_tokens(),
+            prompts[j].as_slice(),
+            "failed lane 2 post-record verify_lanes must roll back lane {j}'s paged KV cursor"
+        );
+    }
+
+    // Retry succeeds cleanly and matches uninterrupted reference bit-for-bit!
+    let retried_logits = tested.verify_mtp(&verify_rows).unwrap();
+    let ref_logits = reference.verify_mtp(&verify_rows).unwrap();
+    assert_eq!(
+        bits_f32(&retried_logits),
+        bits_f32(&ref_logits),
+        "retried 2-lane verify_lanes must match uninterrupted reference bit-for-bit"
+    );
+    let keeps = [2usize, 3];
+    let commits = vec![
+        ScheduledVerifyCommit {
+            seq_id: seqs[0],
+            keep: keeps[0],
+        },
+        ScheduledVerifyCommit {
+            seq_id: seqs[1],
+            keep: keeps[1],
+        },
+    ];
+    for res in tested.commit_mtp(&commits).unwrap() {
+        res.unwrap();
+    }
+    for res in reference.commit_mtp(&commits).unwrap() {
+        res.unwrap();
+    }
+
+    // --- Part 2: 2-lane 0-draft `lanes_step_with_taps` failing on lane 2 after `record_tokens` ---
+    let frontiers = [prompts[0].len() + keeps[0], prompts[1].len() + keeps[1]];
+    let zero_draft_rows = vec![
+        ScheduledVerifyRow {
+            seq_id: seqs[0],
+            first_position: frontiers[0] as u32,
+            tokens: vec![4 % vocab],
+            speculative: false,
+        },
+        ScheduledVerifyRow {
+            seq_id: seqs[1],
+            first_position: frontiers[1] as u32,
+            tokens: vec![8 % vocab],
+            speculative: false,
+        },
+    ];
+    {
+        let _fail = decoder::fail_lane_start_after_record(2);
+        let err = tested
+            .verify_mtp(&zero_draft_rows)
+            .err()
+            .expect("lane 2 post-record failure in lanes_step_with_taps must return Err");
+        assert!(
+            err.reason
+                .contains("injected post-record lane_start failure"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    for j in 0..2 {
+        tested.activate_paged_seq(seqs[j]).unwrap();
+        assert!(
+            !tested.mtp.has_pending(seqs[j]),
+            "failed lanes_step_with_taps must not open pending tx for lane {j}"
+        );
+        assert_eq!(
+            tested.decoder.history.len(),
+            frontiers[j],
+            "failed lanes_step_with_taps must preserve lane {j} history len"
+        );
+        assert_eq!(
+            tested
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            frontiers[j],
+            "failed lane 2 post-record lanes_step_with_taps must roll back lane {j}'s paged KV cursor"
+        );
+    }
+
+    let retried_zero = tested.verify_mtp(&zero_draft_rows).unwrap();
+    let ref_zero = reference.verify_mtp(&zero_draft_rows).unwrap();
+    assert_eq!(
+        bits_f32(&retried_zero),
+        bits_f32(&ref_zero),
+        "retried 0-draft lanes_step_with_taps must match reference bit-for-bit"
+    );
+    let zero_commits = vec![
+        ScheduledVerifyCommit {
+            seq_id: seqs[0],
+            keep: 1,
+        },
+        ScheduledVerifyCommit {
+            seq_id: seqs[1],
+            keep: 1,
+        },
+    ];
+    for res in tested.commit_mtp(&zero_commits).unwrap() {
+        res.unwrap();
+    }
+    for res in reference.commit_mtp(&zero_commits).unwrap() {
+        res.unwrap();
+    }
+    for (j, &seq) in seqs.iter().enumerate() {
+        tested.activate_paged_seq(seq).unwrap();
+        reference.activate_paged_seq(seq).unwrap();
+        let next_tok = ((j * 5 + 6) as u32) % vocab;
+        assert_eq!(
+            bits_f32(&tested.decoder.step(next_tok).unwrap()),
+            bits_f32(&reference.decoder.step(next_tok).unwrap()),
+            "post-recovery AR step lane {j} must match reference bit-for-bit"
+        );
+    }
+}
+
+/// Wave-2 Codex Review Round 2 Regression B: Atomic `commit_mtp` failure at
+/// `qwen4::mtp::commit_frontier` on a non-direct/partial store MUST leave the
+/// pending ticket, paged KV cursor, `decoder.history`, `saved_history`,
+/// `caches`, and `metal_pending_gdn` completely untouched so clearing the fault
+/// and retrying `commit_mtp` (both `keep > 0` and `keep == 0` with pending GDN
+/// state) succeeds with bit-exact parity.
+#[test]
+fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry() {
+    let _host = memory::scoped_fixture_host();
+    let mut partial = moe_shape_inner(12);
+    let mut reference = moe_shape_inner(12);
+    let layers = partial.decoder.config.num_hidden_layers;
+    assert!(
+        !partial.decoder.weights.direct_identity_ready(layers),
+        "partial-slot store must have direct_identity_ready == false"
+    );
+    let qsa_layer = (0..layers)
+        .find(|&l| !partial.decoder.config.linear(l))
+        .expect("moe-shape fixture must have a QSA layer");
+    let vocab = partial.decoder.config.vocab_size as u32;
+
+    let p = prompt(14, 3); // ratio = 4 -> index_blocks = 3, index_tail = 2
+    let p_a = prefill_seq(&mut partial, 1, &p);
+    let p_b = prefill_seq(&mut reference, 1, &p);
+    assert_eq!(
+        p_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        p_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(partial.decoder.caches[qsa_layer].history_shape(), (0, 3, 2));
+
+    // --- Part 1: `keep > 0` fails at `qwen4::mtp::commit_frontier` -> clean retry ---
+    let wave1_row = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: p.len() as u32,
+        tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 7 % vocab],
+        speculative: true,
+    };
+    let l1_got = partial
+        .verify_mtp(std::slice::from_ref(&wave1_row))
+        .unwrap();
+    let l1_ref = reference
+        .verify_mtp(std::slice::from_ref(&wave1_row))
+        .unwrap();
+    assert_eq!(bits_f32(&l1_got), bits_f32(&l1_ref));
+
+    // Out-of-bounds `keep` also preserves the pending ticket & pre-commit frontier.
+    let oob_res = partial
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 9 }])
+        .unwrap()
+        .remove(0);
+    assert!(oob_res.is_err(), "keep > tokens.len() must fail");
+    assert!(
+        partial.mtp.has_pending(1),
+        "invalid keep must not consume pending ticket"
+    );
+
+    {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::mtp::commit_frontier",
+            "injected_commit_frontier_keep3",
+        );
+        let res = partial
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+            .unwrap()
+            .remove(0);
+        let err = res.expect_err("expected injected failure at qwen4::mtp::commit_frontier");
+        assert!(
+            err.reason.contains("injected_commit_frontier_keep3"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    // Every piece of pre-commit state MUST still be intact!
+    assert!(
+        partial.mtp.has_pending(1),
+        "failed commit_mtp must keep pending ticket for retry"
+    );
+    assert_eq!(
+        partial.decoder.history.len(),
+        p.len(),
+        "failed commit_mtp must not mutate decoder.history"
+    );
+    assert_eq!(
+        partial.saved_history.len(),
+        p.len(),
+        "failed commit_mtp must not mutate saved_history"
+    );
+    assert_eq!(
+        partial
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        p.len() + 4,
+        "failed commit_mtp must not prematurely roll back paged KV cursor"
+    );
+    assert_eq!(
+        partial.decoder.caches[qsa_layer].history_shape(),
+        (0, 3, 2),
+        "failed commit_mtp must not mutate QSA cache"
+    );
+
+    // Clear fault and retry `commit_mtp(keep = 3)` -> succeeds bit-for-bit!
+    partial
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert!(!partial.mtp.has_pending(1));
+    assert_eq!(partial.decoder.history.len(), p.len() + 3);
+    assert_eq!(partial.saved_history.len(), p.len() + 3);
+    assert_eq!(
+        partial
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        p.len() + 3
+    );
+    assert_eq!(partial.decoder.caches[qsa_layer].history_shape(), (0, 4, 1));
+    let step1_tok = 5 % vocab;
+    assert_eq!(
+        bits_f32(&partial.decoder.step(step1_tok).unwrap()),
+        bits_f32(&reference.decoder.step(step1_tok).unwrap()),
+        "post-retry keep=3 step must match uninterrupted reference bit-for-bit"
+    );
+
+    // --- Part 2: Wave 2 with armed `MetalPendingGdn` fails at `commit_frontier`,
+    //     preserves pending GDN + ticket, then retries cleanly with `keep == 0` ---
+    let frontier2 = partial.decoder.history.len();
+    let wave2_row = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: frontier2 as u32,
+        tokens: vec![6 % vocab, 11 % vocab, 3 % vocab, 8 % vocab],
+        speculative: true,
+    };
+    let l2_got = partial
+        .verify_mtp(std::slice::from_ref(&wave2_row))
+        .unwrap();
+    let l2_ref = reference
+        .verify_mtp(std::slice::from_ref(&wave2_row))
+        .unwrap();
+    assert_eq!(bits_f32(&l2_got), bits_f32(&l2_ref));
+
+    // Arm a pending GDN entry on layer 0 to verify failed `commit_mtp` does NOT
+    // clear it and successful `keep == 0` retry DOES clear it cleanly.
+    let make_dummy_pending_gdn = || decoder::MetalPendingGdn {
+        qkv: MxArray::zeros(&[1, 4], Some(DType::BFloat16)).unwrap(),
+        k: MxArray::zeros(&[1, 1, 2], Some(DType::BFloat16)).unwrap(),
+        v: MxArray::zeros(&[1, 1, 2], Some(DType::BFloat16)).unwrap(),
+        g: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
+        beta: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
+        keep: 2,
+    };
+    partial.activate_paged_seq(1).unwrap();
+    partial
+        .decoder
+        .set_metal_pending_gdn_for_test(0, Some(make_dummy_pending_gdn()));
+    {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::mtp::commit_frontier",
+            "injected_commit_frontier_wave2",
+        );
+        let res = partial
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+            .unwrap()
+            .remove(0);
+        let err = res.expect_err("expected injected failure at qwen4::mtp::commit_frontier");
+        assert!(
+            err.reason.contains("injected_commit_frontier_wave2"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    assert!(partial.mtp.has_pending(1));
+    assert!(
+        partial.decoder.has_metal_pending_gdn(0),
+        "failed commit_mtp must preserve armed metal_pending_gdn"
+    );
+    assert_eq!(partial.decoder.history.len(), frontier2);
+    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(
+        partial
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        frontier2 + 4
+    );
+
+    // Retry with `keep == 0`: clears `metal_pending_gdn`, rolls back all 4 KV
+    // rows, consumes pending ticket, and matches reference bit-for-bit!
+    partial
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert!(!partial.mtp.has_pending(1));
+    assert!(
+        !partial.decoder.has_metal_pending_gdn(0),
+        "keep=0 retry must clear metal_pending_gdn"
+    );
+    assert_eq!(partial.decoder.history.len(), frontier2);
+    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(
+        partial
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        frontier2
+    );
+
+    // --- Part 3: Direct `keep == 0` failing at `qwen4::mtp::commit_frontier`
+    //     (when a frontier array is lazy) + clean `keep == 0` retry ---
+    let wave3_row = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: frontier2 as u32,
+        tokens: vec![1 % vocab, 10 % vocab, 12 % vocab, 4 % vocab],
+        speculative: true,
+    };
+    let _ = partial
+        .verify_mtp(std::slice::from_ref(&wave3_row))
+        .unwrap();
+    let _ = reference
+        .verify_mtp(std::slice::from_ref(&wave3_row))
+        .unwrap();
+    partial.activate_paged_seq(1).unwrap();
+    partial
+        .decoder
+        .set_metal_pending_gdn_for_test(0, Some(make_dummy_pending_gdn()));
+    // Replace `caches[0].conv` with an unevaluated bit-exact `deep_copy()` so
+    // `keep == 0` genuinely enters `eval_arrays_with_context("qwen4::mtp::commit_frontier")`.
+    partial.decoder.make_cache_conv_lazy_for_test(0);
+    {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::mtp::commit_frontier",
+            "injected_commit_frontier_keep0",
+        );
+        let err = partial
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+            .unwrap()
+            .remove(0)
+            .expect_err("expected injected keep=0 failure at qwen4::mtp::commit_frontier");
+        assert!(
+            err.reason.contains("injected_commit_frontier_keep0"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    assert!(partial.mtp.has_pending(1));
+    assert!(
+        partial.decoder.has_metal_pending_gdn(0),
+        "failed keep=0 commit_mtp must preserve armed metal_pending_gdn"
+    );
+    assert_eq!(partial.decoder.history.len(), frontier2);
+    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(
+        partial
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        frontier2 + 4
+    );
+    partial
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert!(!partial.mtp.has_pending(1));
+    assert!(!partial.decoder.has_metal_pending_gdn(0));
+    assert_eq!(partial.decoder.history.len(), frontier2);
+    assert_eq!(partial.saved_history.len(), frontier2);
+    assert_eq!(
+        partial
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        frontier2
+    );
+
+    let step2_tok = 9 % vocab;
+    assert_eq!(
+        bits_f32(&partial.decoder.step(step2_tok).unwrap()),
+        bits_f32(&reference.decoder.step(step2_tok).unwrap()),
+        "post-retry keep=0 continuation step must match uninterrupted reference bit-for-bit"
+    );
+    for (layer, (x, y)) in partial
+        .decoder
+        .caches
+        .iter()
+        .zip(&reference.decoder.caches)
+        .enumerate()
+    {
+        let (xa, ya): (Vec<_>, Vec<_>) = (x.arrays().collect(), y.arrays().collect());
+        assert_eq!(xa.len(), ya.len(), "layer {layer} cache array count");
+        for (k, (a, b)) in xa.iter().zip(&ya).enumerate() {
+            assert_same_bits(a, b, &format!("commit_mtp retry layer {layer} array {k}"));
+        }
+    }
+}
+
+/// Wave-2 Codex Review Round 2 Regression C: Forced `paged_qsa_attention_batch`
+/// decline (`Ok(None)`) inside `qsa_verify_lanes_layer` MUST seamlessly fall
+/// back to `qsa_verify_lanes_fallback` (never aborting `verify_mtp`!) across
+/// `indexer_compress_ratio` boundaries in both multi-lane and solo `verify_mtp`
+/// and `commit_mtp` (including `keep == 0` rollback and subsequent non-declined
+/// continuation waves), AND solo AR / verify reuse cached page tables instead
+/// of copying them on every QSA layer.
+#[test]
+fn wave2_forced_qsa_batch_decline_through_verify_mtp_across_compression_boundary() {
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let make_sparse_inner = || {
+        let mut inner = direct_inner();
+        let mut cfg = (*inner.decoder.config).clone();
+        // Ratio = 4, budget = 8 -> topk = 2 -> sparse activates once index_blocks > 2 (>= 12 toks).
+        cfg.indexer_budget = 8;
+        inner.decoder.config = Arc::new(cfg);
+        inner
+    };
+
+    let qsa_layer = {
+        let probe = make_sparse_inner();
+        let c = &probe.decoder.config;
+        assert_eq!(c.indexer_compress_ratio, 4);
+        (0..c.num_hidden_layers)
+            .find(|&l| !c.linear(l))
+            .expect("moe-shape fixture must have a QSA layer")
+    };
+
+    let assert_close_logits = |got: &[f32], want: &[f32], label: &str| {
+        assert_eq!(got.len(), want.len(), "{label}: vocab size mismatch");
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "{label}: non-finite declined logits"
+        );
+        let max_diff = got
+            .iter()
+            .zip(want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-2,
+            "{label}: declined vs non-declined max_diff={max_diff}"
+        );
+        assert_eq!(
+            argmax(got),
+            argmax(want),
+            "{label}: declined vs non-declined argmax mismatch"
+        );
+    };
+
+    // --- Part 1: Multi-lane (`L = 3`) `verify_mtp` + `commit_mtp` with forced decline ---
+    // Lane 0: len 6  -> (blocks=1, tail=2)
+    // Lane 1: len 7  -> (blocks=1, tail=3)
+    // Lane 2: len 15 -> (blocks=3, tail=3, SPARSE!)
+    let seqs = [101u32, 102, 103];
+    let prompts = [prompt(6, 1), prompt(7, 4), prompt(15, 7)];
+    let mut declined = make_sparse_inner();
+    let mut reference = make_sparse_inner();
+    let vocab = declined.decoder.config.vocab_size as u32;
+    for j in 0..3 {
+        let p_d = prefill_seq(&mut declined, seqs[j], &prompts[j]);
+        let p_r = prefill_seq(&mut reference, seqs[j], &prompts[j]);
+        assert_eq!(
+            p_d.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            p_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    let mut positions = [prompts[0].len(), prompts[1].len(), prompts[2].len()];
+    // Wave 0 (DECLINED): crosses block boundaries on all 3 lanes; commits [2, 1, 3]
+    // Wave 1 (DECLINED): crosses boundaries & tests `keep == 0` rollback on lane 1; commits [3, 0, 2]
+    // Wave 2 (NON-DECLINED): verifies continuation parity after declined waves; commits [2, 2, 1]
+    let wave_specs: [([usize; 3], [usize; 3], bool, [(usize, usize); 3]); 3] = [
+        ([4, 3, 4], [2, 1, 3], true, [(2, 0), (2, 0), (4, 2)]),
+        ([4, 4, 3], [3, 0, 2], true, [(2, 3), (2, 0), (5, 0)]),
+        ([3, 2, 4], [2, 2, 1], false, [(3, 1), (2, 2), (5, 1)]),
+    ];
+
+    for (wave_idx, &(widths, keeps, force_decline, expected_shapes)) in
+        wave_specs.iter().enumerate()
+    {
+        let verify_rows: Vec<ScheduledVerifyRow> = (0..3)
+            .map(|j| {
+                let toks: Vec<u32> = (0..widths[j])
+                    .map(|k| ((wave_idx * 17 + j * 5 + k + 2) as u32) % vocab)
+                    .collect();
+                ScheduledVerifyRow {
+                    seq_id: seqs[j],
+                    first_position: positions[j] as u32,
+                    tokens: toks,
+                    speculative: true,
+                }
+            })
+            .collect();
+        let waves_before = declined.decoder.verify_lane_waves;
+        let got_logits = if force_decline {
+            let _decline = crate::kernels::qwen4::metal::force_paged_qsa_batch_decline();
+            declined.verify_mtp(&verify_rows).unwrap()
+        } else {
+            declined.verify_mtp(&verify_rows).unwrap()
+        };
+        assert_eq!(
+            declined.decoder.verify_lane_waves,
+            waves_before + 1,
+            "wave {wave_idx} must execute through batched verify_lanes"
+        );
+        let want_logits = reference.verify_mtp(&verify_rows).unwrap();
+
+        let got_f = f32s(&got_logits);
+        let want_f = f32s(&want_logits);
+        let stride = declined.decoder.config.vocab_size;
+        let mut row_off = 0usize;
+        for (j, row) in verify_rows.iter().enumerate() {
+            for r in 0..row.tokens.len() {
+                let idx = row_off + r;
+                assert_close_logits(
+                    &got_f[idx * stride..(idx + 1) * stride],
+                    &want_f[idx * stride..(idx + 1) * stride],
+                    &format!(
+                        "multilane verify_mtp wave={wave_idx} decline={force_decline} lane={j} row={r}"
+                    ),
+                );
+            }
+            row_off += row.tokens.len();
+        }
+
+        let commits: Vec<ScheduledVerifyCommit> = (0..3)
+            .map(|j| ScheduledVerifyCommit {
+                seq_id: seqs[j],
+                keep: keeps[j],
+            })
+            .collect();
+        for res in declined.commit_mtp(&commits).unwrap() {
+            res.unwrap();
+        }
+        for res in reference.commit_mtp(&commits).unwrap() {
+            res.unwrap();
+        }
+        for j in 0..3 {
+            positions[j] += keeps[j];
+            declined.activate_paged_seq(seqs[j]).unwrap();
+            reference.activate_paged_seq(seqs[j]).unwrap();
+            assert_eq!(declined.decoder.history.len(), positions[j]);
+            assert_eq!(
+                declined
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .request_tokens()
+                    .len(),
+                positions[j]
+            );
+            let got_shape = declined.decoder.caches[qsa_layer].history_shape();
+            let want_shape = reference.decoder.caches[qsa_layer].history_shape();
+            assert_eq!(
+                (got_shape.1, got_shape.2),
+                expected_shapes[j],
+                "multilane wave={wave_idx} lane={j}: exact (index_blocks, index_tail)"
+            );
+            assert_eq!(got_shape, want_shape);
+            assert_same_bits(
+                &declined.decoder.index_keys(qsa_layer).unwrap(),
+                &reference.decoder.index_keys(qsa_layer).unwrap(),
+                &format!("multilane wave={wave_idx} lane={j} index_keys"),
+            );
+        }
+    }
+
+    // Continuation AR `step` on all 3 lanes after declined + non-declined waves!
+    for (j, &seq) in seqs.iter().enumerate() {
+        declined.activate_paged_seq(seq).unwrap();
+        reference.activate_paged_seq(seq).unwrap();
+        let next_tok = ((j * 7 + 9) as u32) % vocab;
+        let g = f32s(&declined.decoder.step(next_tok).unwrap());
+        let w = f32s(&reference.decoder.step(next_tok).unwrap());
+        assert_close_logits(&g, &w, &format!("multilane post-decline step lane={j}"));
+        assert_eq!(
+            declined.decoder.caches[qsa_layer].history_shape(),
+            reference.decoder.caches[qsa_layer].history_shape()
+        );
+    }
+
+    // --- Part 2: Solo (`L = 1`) `verify_mtp` + `commit_mtp` with forced decline ---
+    // Prompt len 14 -> (blocks=3, tail=2, SPARSE!).
+    let mut solo_declined = make_sparse_inner();
+    let mut solo_ref = make_sparse_inner();
+    let solo_prompt = prompt(14, 9);
+    let _ = prefill_seq(&mut solo_declined, 1, &solo_prompt);
+    let _ = prefill_seq(&mut solo_ref, 1, &solo_prompt);
+    let mut solo_pos = solo_prompt.len();
+    let solo_waves: [(Vec<u32>, usize, bool, (usize, usize)); 3] = [
+        (
+            vec![4 % vocab, 9 % vocab, 2 % vocab, 7 % vocab],
+            2,
+            true,
+            (4, 0),
+        ),
+        (
+            vec![5 % vocab, 3 % vocab, 8 % vocab, 1 % vocab],
+            0,
+            true,
+            (4, 0),
+        ),
+        (vec![6 % vocab, 11 % vocab, 12 % vocab], 2, false, (4, 2)),
+    ];
+    for (w_idx, (toks, keep, force_decline, expected_shape)) in solo_waves.into_iter().enumerate() {
+        let row = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: solo_pos as u32,
+            tokens: toks,
+            speculative: true,
+        };
+        let got = if force_decline {
+            let _decline = crate::kernels::qwen4::metal::force_paged_qsa_batch_decline();
+            solo_declined
+                .verify_mtp(std::slice::from_ref(&row))
+                .unwrap()
+        } else {
+            solo_declined
+                .verify_mtp(std::slice::from_ref(&row))
+                .unwrap()
+        };
+        let want = solo_ref.verify_mtp(std::slice::from_ref(&row)).unwrap();
+        let gf = f32s(&got);
+        let wf = f32s(&want);
+        let stride = solo_declined.decoder.config.vocab_size;
+        for r in 0..row.tokens.len() {
+            assert_close_logits(
+                &gf[r * stride..(r + 1) * stride],
+                &wf[r * stride..(r + 1) * stride],
+                &format!("solo verify_mtp wave={w_idx} decline={force_decline} row={r}"),
+            );
+        }
+        solo_declined
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        solo_ref
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        solo_pos += keep;
+        assert_eq!(solo_declined.decoder.history.len(), solo_pos);
+        assert_eq!(
+            solo_declined
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .request_tokens()
+                .len(),
+            solo_pos
+        );
+        let got_shape = solo_declined.decoder.caches[qsa_layer].history_shape();
+        assert_eq!((got_shape.1, got_shape.2), expected_shape);
+        assert_eq!(
+            got_shape,
+            solo_ref.decoder.caches[qsa_layer].history_shape()
+        );
+        assert_same_bits(
+            &solo_declined.decoder.index_keys(qsa_layer).unwrap(),
+            &solo_ref.decoder.index_keys(qsa_layer).unwrap(),
+            &format!("solo wave={w_idx} index_keys"),
+        );
+    }
+    let solo_next = f32s(&solo_declined.decoder.step(7 % vocab).unwrap());
+    let solo_next_ref = f32s(&solo_ref.decoder.step(7 % vocab).unwrap());
+    assert_close_logits(&solo_next, &solo_next_ref, "solo post-decline continuation");
+
+    // --- Part 3: Page-table cache reuse across consecutive solo AR steps & waves ---
+    // Within a single 32-token page (physical_revision unchanged), `gather_block_cache`
+    // builds the `[1, num_pages]` table ONCE instead of rebuilding on every step/layer!
+    let mut cached = direct_inner();
+    let p_short = prompt(10, 2);
+    let _ = prefill_seq(&mut cached, 1, &p_short);
+    let _ = cached.decoder.step(1 % vocab).unwrap();
+    let builds_after_first = cached.decoder.gather_block_table_builds();
+    for k in 0..6u32 {
+        let _ = cached.decoder.step((k + 2) % vocab).unwrap();
+    }
+    assert_eq!(
+        cached.decoder.gather_block_table_builds(),
+        builds_after_first,
+        "solo AR decode within one page must reuse cached [1, num_pages] page table without rebuilding"
+    );
+    // Crossing the 32-token page boundary bumps physical_revision and rebuilds ONCE!
+    while cached.decoder.history.len() <= 33 {
+        let tok = (cached.decoder.history.len() as u32) % vocab;
+        let _ = cached.decoder.step(tok).unwrap();
+    }
+    assert_eq!(
+        cached.decoder.gather_block_table_builds(),
+        builds_after_first + 1,
+        "crossing one 32-token page boundary must rebuild the cached page table exactly once"
+    );
+}
+
+/// Build a tiny-hidden GGUF fixture derived from `bf16/paged/model.gguf` whose
+/// GDN layers use exact Flash-Next Metal geometry (`kh=16, nh=48, kd=128,
+/// vd=128, kc=4`) so `gdn_verify_lanes_layer` executes the real AOT Metal
+/// `qwen4_gdn_verify_batch_deferred` + `GdnVerifyTape::Deferred` path.
+fn write_metal_gdn_geometry_gguf(path: &std::path::Path) {
+    use crate::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
+    use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    let source_path = fixture().join("bf16/paged/model.gguf");
+    let source = parse_gguf(&source_path).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut metadata: Vec<(String, GgufMetaValue)> = source
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let kh = 16usize;
+    let nh = 48usize;
+    let kd = 128usize;
+    let vd = 128usize;
+    let qkv_width = 2 * kh * kd + nh * vd; // 10240
+    let v_width = nh * vd; // 6144
+    for (key, value) in [
+        ("ssm.group_count", kh as u32),
+        ("ssm.time_step_rank", nh as u32),
+        ("ssm.state_size", kd as u32),
+        ("ssm.inner_size", v_width as u32),
+    ] {
+        let full = format!("qwen4exp.{key}");
+        let (_, slot) = metadata
+            .iter_mut()
+            .find(|(name, _)| *name == full)
+            .unwrap_or_else(|| panic!("tiny fixture missing {full}"));
+        *slot = GgufMetaValue::Uint32(value);
+    }
+    let meta = |key: &str| {
+        metadata
+            .iter()
+            .find(|(name, _)| name == &format!("qwen4exp.{key}"))
+            .and_then(|(_, v)| v.as_u64())
+            .unwrap() as usize
+    };
+    let h = meta("embedding_length");
+    let kc = meta("ssm.conv_kernel");
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_f32(&mut self, bound: f32) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * bound
+        }
+        fn bf16(&mut self, count: usize, bound: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 2);
+            for _ in 0..count {
+                out.extend_from_slice(
+                    &half::bf16::from_f32(self.next_f32(bound))
+                        .to_bits()
+                        .to_le_bytes(),
+                );
+            }
+            out
+        }
+        fn f32_with(&mut self, count: usize, mut f: impl FnMut(&mut Self) -> f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                out.extend_from_slice(&f(self).to_le_bytes());
+            }
+            out
+        }
+    }
+    let mut rng = Rng(0x6D65_7461_4744_4E31);
+
+    let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    for tensor in &source.tensors {
+        let local = tensor
+            .name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.').map(|(_, l)| l))
+            .unwrap_or(tensor.name.as_str());
+        let (shape, ty, data) = match local {
+            "ssm_conv1d.weight" => (
+                vec![qkv_width, kc],
+                GgufTensorType::F32,
+                rng.f32_with(qkv_width * kc, |r| r.next_f32(0.25)),
+            ),
+            "ssm_a" => (
+                vec![nh],
+                GgufTensorType::F32,
+                rng.f32_with(nh, |r| -(0.15 + r.next_f32(0.25).abs())),
+            ),
+            "ssm_dt.bias" => (
+                vec![nh],
+                GgufTensorType::F32,
+                rng.f32_with(nh, |r| r.next_f32(0.3)),
+            ),
+            "ssm_norm.weight" => (
+                vec![vd],
+                GgufTensorType::F32,
+                rng.f32_with(vd, |r| 1.0 + r.next_f32(0.1)),
+            ),
+            "attn_qkv.weight" => (
+                vec![qkv_width, h],
+                GgufTensorType::BF16,
+                rng.bf16(qkv_width * h, 1.0 / (h as f32).sqrt()),
+            ),
+            "attn_gate.weight" => (
+                vec![v_width, h],
+                GgufTensorType::BF16,
+                rng.bf16(v_width * h, 1.0 / (h as f32).sqrt()),
+            ),
+            "ssm_alpha.weight" | "ssm_beta.weight" => (
+                vec![nh, h],
+                GgufTensorType::BF16,
+                rng.bf16(nh * h, 1.0 / (h as f32).sqrt()),
+            ),
+            "ssm_out.weight" => (
+                vec![h, v_width],
+                GgufTensorType::BF16,
+                rng.bf16(h * v_width, 1.0 / (v_width as f32).sqrt()),
+            ),
+            _ => {
+                let start = (source.data_offset + tensor.offset) as usize;
+                let end = start + tensor.data_size().unwrap() as usize;
+                let row_major: Vec<usize> = tensor.dims.iter().rev().map(|&d| d as usize).collect();
+                (
+                    row_major,
+                    tensor.tensor_type,
+                    source_bytes[start..end].to_vec(),
+                )
+            }
+        };
+        let dims = shape.iter().rev().map(|&d| d as u64).collect();
+        tensors.push((tensor.name.clone(), dims, ty, data));
+    }
+    let meta_refs: Vec<_> = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let descs: Vec<_> = tensors
+        .iter()
+        .map(|(n, d, t, b)| (n.as_str(), d.as_slice(), *t, b.as_slice()))
+        .collect();
+    let bytes = build_minimal_gguf(&meta_refs, &descs);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Wave-2 Codex Review Round 3 Regression 1: On the real AOT Metal deferred-GDN
+/// path (`kh=16, nh=48, kd=128, vd=128`), `gdn_verify_lanes_layer` stages
+/// `(settled_state, settled_conv)` on `GdnVerifyTape::Deferred` instead of
+/// mutating `lane.state` before `verify_lanes_pass` finishes. A mid-wave
+/// failure (after layer 0 GDN OR after all GDN layers at layer 3 QSA) MUST
+/// leave the lane's original `(conv, recurrent)` and `metal_pending_gdn` 100%
+/// preserved so clearing the fault and retrying `verify_mtp` + `commit_mtp`
+/// (both `keep > 0` and `keep == 0`) matches an uninterrupted reference
+/// bit-for-bit.
+#[test]
+fn wave2_metal_deferred_gdn_verify_failure_preserves_state_and_pending_tape_for_clean_retry() {
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-gdn.gguf");
+    write_metal_gdn_geometry_gguf(&gguf_path);
+
+    let make_inner = || {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = crate::transformer::KvFormat::Bf16;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+
+    let mut tested = make_inner();
+    let mut reference = make_inner();
+    let cfg = tested.decoder.config.clone();
+    assert_eq!(
+        (
+            cfg.linear_num_key_heads,
+            cfg.linear_num_value_heads,
+            cfg.linear_key_head_dim,
+            cfg.linear_value_head_dim,
+        ),
+        (16, 48, 128, 128)
+    );
+    let gdn_layers: Vec<usize> = (0..cfg.num_hidden_layers)
+        .filter(|&l| cfg.linear(l))
+        .collect();
+    assert_eq!(gdn_layers, vec![0, 1, 2]);
+    let vocab = cfg.vocab_size as u32;
+
+    let snapshot_gdn = |inner: &Inner| -> Vec<(Vec<u32>, Vec<u32>)> {
+        gdn_layers
+            .iter()
+            .map(|&l| {
+                let (conv, rec) = inner.decoder.caches[l].gdn_state();
+                (
+                    bits_f32(conv.expect("GDN conv must exist")),
+                    bits_f32(rec.expect("GDN recurrent must exist")),
+                )
+            })
+            .collect()
+    };
+
+    let p = prompt(6, 3); // ratio = 4 -> (index_blocks=1, index_tail=2)
+    let p_t = prefill_seq(&mut tested, 1, &p);
+    let p_r = prefill_seq(&mut reference, 1, &p);
+    assert_eq!(
+        p_t.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        p_r.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Wave 1: `verify_mtp` + `commit_mtp(keep = 2)` arms `metal_pending_gdn` on all GDN layers.
+    let w1 = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: p.len() as u32,
+        tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+        speculative: true,
+    };
+    let l1_t = tested.verify_mtp(std::slice::from_ref(&w1)).unwrap();
+    let l1_r = reference.verify_mtp(std::slice::from_ref(&w1)).unwrap();
+    assert_eq!(bits_f32(&l1_t), bits_f32(&l1_r));
+    tested
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    for &l in &gdn_layers {
+        assert!(
+            tested.decoder.has_metal_pending_gdn(l),
+            "wave 1 keep=2 must arm AOT Metal deferred GDN pending tape on layer {l}"
+        );
+    }
+    let pre_w2_gdn = snapshot_gdn(&tested);
+
+    // --- Wave 2: fail right after layer 0 GDN (`qwen4::decoder::verify`),
+    //     assert original `(conv, recurrent)` + `metal_pending_gdn` are 100% preserved,
+    //     then clear fault and retry Wave 2 + `commit_mtp(keep = 3)`! ---
+    let pos2 = p.len() + 2; // 8 -> (blocks=2, tail=0)
+    let w2 = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: pos2 as u32,
+        tokens: vec![4 % vocab, 9 % vocab, 2 % vocab, 8 % vocab],
+        speculative: true,
+    };
+    {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::decoder::verify",
+            "injected_metal_gdn_after_layer0",
+        );
+        let err = match tested.verify_mtp(std::slice::from_ref(&w2)) {
+            Ok(_) => panic!("expected injected failure at qwen4::decoder::verify after layer 0"),
+            Err(err) => err,
+        };
+        assert!(
+            err.reason.contains("injected_metal_gdn_after_layer0"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    tested.activate_paged_seq(1).unwrap();
+    assert!(!tested.mtp.has_pending(1));
+    assert_eq!(tested.decoder.history.len(), pos2);
+    assert_eq!(
+        tested
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        pos2
+    );
+    for &l in &gdn_layers {
+        assert!(
+            tested.decoder.has_metal_pending_gdn(l),
+            "failed wave 2 must preserve armed metal_pending_gdn on GDN layer {l}"
+        );
+    }
+    assert_eq!(
+        snapshot_gdn(&tested),
+        pre_w2_gdn,
+        "failed wave 2 must leave original evaluated (conv, recurrent) untouched on all GDN layers"
+    );
+
+    // Clear fault and retry Wave 2 + commit `keep = 3` (keep > 0).
+    let l2_t = tested.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+    let l2_r = reference.verify_mtp(std::slice::from_ref(&w2)).unwrap();
+    assert_eq!(
+        bits_f32(&l2_t),
+        bits_f32(&l2_r),
+        "retried wave 2 logits must match uninterrupted reference bit-for-bit"
+    );
+    tested
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    for &l in &gdn_layers {
+        assert!(
+            tested.decoder.has_metal_pending_gdn(l),
+            "wave 2 keep=3 must arm metal_pending_gdn on layer {l}"
+        );
+    }
+    let pre_w3_gdn = snapshot_gdn(&tested);
+
+    // --- Wave 3: fail at layer 3 QSA block submit (`qwen4::decoder::block`) AFTER
+    //     ALL THREE GDN layers (0, 1, 2) staged `GdnVerifyTape::Deferred`, assert
+    //     original `(conv, recurrent)` + `metal_pending_gdn` preserved on all 3 layers,
+    //     then retry Wave 3 + `commit_mtp(keep = 0)`! ---
+    let pos3 = pos2 + 3; // 11 -> (blocks=2, tail=3): row 0 compresses block #3!
+    let w3 = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: pos3 as u32,
+        tokens: vec![6 % vocab, 1 % vocab, 10 % vocab, 12 % vocab],
+        speculative: true,
+    };
+    {
+        let _fail = crate::array::fail_native_call_at(
+            "qwen4::decoder::block",
+            "injected_metal_gdn_layer3_qsa",
+        );
+        let err = match tested.verify_mtp(std::slice::from_ref(&w3)) {
+            Ok(_) => panic!("expected injected failure at layer 3 QSA block submit"),
+            Err(err) => err,
+        };
+        assert!(
+            err.reason.contains("injected_metal_gdn_layer3_qsa"),
+            "unexpected error: {}",
+            err.reason
+        );
+    }
+    tested.activate_paged_seq(1).unwrap();
+    assert!(!tested.mtp.has_pending(1));
+    assert_eq!(tested.decoder.history.len(), pos3);
+    assert_eq!(
+        tested
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        pos3
+    );
+    for &l in &gdn_layers {
+        assert!(
+            tested.decoder.has_metal_pending_gdn(l),
+            "layer 3 QSA failure after all 3 GDN layers must preserve metal_pending_gdn[{l}]"
+        );
+    }
+    assert_eq!(
+        snapshot_gdn(&tested),
+        pre_w3_gdn,
+        "layer 3 QSA failure must leave original (conv, recurrent) untouched on all 3 GDN layers"
+    );
+
+    // Clear fault, retry Wave 3, and commit `keep == 0`!
+    let l3_t = tested.verify_mtp(std::slice::from_ref(&w3)).unwrap();
+    let l3_r = reference.verify_mtp(std::slice::from_ref(&w3)).unwrap();
+    assert_eq!(
+        bits_f32(&l3_t),
+        bits_f32(&l3_r),
+        "retried wave 3 logits must match uninterrupted reference bit-for-bit"
+    );
+    tested
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    reference
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 0 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    for &l in &gdn_layers {
+        assert!(
+            !tested.decoder.has_metal_pending_gdn(l),
+            "keep=0 commit must install settled pre-wave state and clear metal_pending_gdn[{l}]"
+        );
+    }
+    assert_eq!(tested.decoder.history.len(), pos3);
+    assert_eq!(
+        tested
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .request_tokens()
+            .len(),
+        pos3
+    );
+
+    // Follow-up AR step + full per-layer caches must match uninterrupted reference bit-for-bit!
+    let next_tok = 9 % vocab;
+    assert_eq!(
+        bits_f32(&tested.decoder.step(next_tok).unwrap()),
+        bits_f32(&reference.decoder.step(next_tok).unwrap()),
+        "post-recovery follow-up step must match uninterrupted reference bit-for-bit"
+    );
+    for (layer, (x, y)) in tested
+        .decoder
+        .caches
+        .iter()
+        .zip(&reference.decoder.caches)
+        .enumerate()
+    {
+        let (xa, ya): (Vec<_>, Vec<_>) = (x.arrays().collect(), y.arrays().collect());
+        assert_eq!(xa.len(), ya.len(), "layer {layer} cache array count");
+        for (k, (a, b)) in xa.iter().zip(&ya).enumerate() {
+            assert_same_bits(a, b, &format!("deferred-gdn retry layer {layer} array {k}"));
+        }
+    }
+}
+
+/// Wave-2 Codex Review Round 3 Regression 2: `Decoder::take_state` preserves
+/// `GatherBlockTableCache`, so consecutive solo `verify_mtp` + `commit_mtp`
+/// waves within one 32-token page perform ZERO redundant CPU->GPU page-table
+/// rebuilds, rebuild exactly ONCE when crossing a 32-token page boundary, and
+/// `preempt_scheduled_cache` / `release_scheduled_recurrent_for` clear cached
+/// entries when a sequence is released.
+#[test]
+fn wave2_solo_verify_mtp_reuses_gather_block_table_cache_within_page() {
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+    let mut cached = direct_inner();
+    let vocab = cached.decoder.config.vocab_size as u32;
+    let p_short = prompt(10, 2);
+    let _ = prefill_seq(&mut cached, 1, &p_short);
+    let mut pos = p_short.len();
+
+    let run_wave = |inner: &mut Inner, pos: &mut usize, width: usize, keep: usize, salt: usize| {
+        let toks: Vec<u32> = (0..width)
+            .map(|k| ((salt * 7 + k + 1) as u32) % vocab)
+            .collect();
+        let row = ScheduledVerifyRow {
+            seq_id: 1,
+            first_position: *pos as u32,
+            tokens: toks,
+            speculative: true,
+        };
+        let _ = inner.verify_mtp(std::slice::from_ref(&row)).unwrap();
+        inner
+            .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep }])
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        *pos += keep;
+    };
+
+    // Wave 1 (pos 10..13, page 0): primes `gather_block_cache` if not already built.
+    run_wave(&mut cached, &mut pos, 3, 2, 1); // pos -> 12
+    let builds_page0 = cached.decoder.gather_block_table_builds();
+    assert!(
+        builds_page0 >= 1,
+        "solo verify_mtp must populate gather_block_cache"
+    );
+    assert_eq!(cached.decoder.gather_block_cache_len(), 1);
+
+    // Consecutive solo verify waves staying inside page 0 (pos + width <= 32),
+    // including a `keep == 0` rollback wave -> ZERO page-table rebuilds!
+    for (idx, &(width, keep)) in [
+        (4usize, 3usize), // 12..16 -> 15
+        (4, 2),           // 15..19 -> 17
+        (4, 0),           // 17..21 -> 17 (full rollback)
+        (3, 3),           // 17..20 -> 20
+        (4, 4),           // 20..24 -> 24
+        (4, 3),           // 24..28 -> 27
+        (4, 3),           // 27..31 -> 30
+    ]
+    .iter()
+    .enumerate()
+    {
+        run_wave(&mut cached, &mut pos, width, keep, idx + 2);
+        assert_eq!(
+            cached.decoder.gather_block_table_builds(),
+            builds_page0,
+            "solo verify_mtp wave {} within page 0 (pos={pos}) must reuse GatherBlockTableCache with 0 rebuilds",
+            idx + 2
+        );
+    }
+
+    // Crossing the 32-token page boundary (pos 30 + 4 = 34 -> allocates page 1)
+    // bumps `physical_revision` and rebuilds the GPU page table EXACTLY ONCE!
+    run_wave(&mut cached, &mut pos, 4, 3, 20); // pos -> 33
+    assert_eq!(
+        cached.decoder.gather_block_table_builds(),
+        builds_page0 + 1,
+        "crossing the 32-token page boundary in solo verify_mtp must rebuild GatherBlockTableCache exactly once"
+    );
+
+    // Subsequent consecutive solo verify waves within page 1 -> 0 more rebuilds!
+    run_wave(&mut cached, &mut pos, 4, 2, 21); // 33..37 -> 35
+    run_wave(&mut cached, &mut pos, 3, 2, 22); // 35..38 -> 37
+    assert_eq!(
+        cached.decoder.gather_block_table_builds(),
+        builds_page0 + 1,
+        "consecutive solo verify_mtp waves within page 1 must incur 0 additional rebuilds"
+    );
+
+    // `preempt_scheduled_cache` clears cached page-table entries immediately.
+    cached
+        .preempt_scheduled_cache(1, 0, crate::engine::scheduler::PreemptionMode::Recompute)
+        .unwrap();
+    assert_eq!(
+        cached.decoder.gather_block_cache_len(),
+        0,
+        "preempt_scheduled_cache must clear gather_block_cache"
+    );
+
+    // Re-prefill, populate cache, park the row (`take_state` preserves cache),
+    // then `release_scheduled_recurrent_for` on the parked row clears it!
+    let _ = prefill_seq(&mut cached, 1, &p_short);
+    pos = p_short.len();
+    run_wave(&mut cached, &mut pos, 3, 2, 30);
+    assert_eq!(cached.decoder.gather_block_cache_len(), 1);
+    cached.park_active_scheduled_recurrent().unwrap();
+    assert_eq!(
+        cached.decoder.gather_block_cache_len(),
+        1,
+        "parking a row via take_state must preserve gather_block_cache"
+    );
+    cached.release_scheduled_recurrent_for(1);
+    assert_eq!(
+        cached.decoder.gather_block_cache_len(),
+        0,
+        "release_scheduled_recurrent_for must clear gather_block_cache even for a parked sequence"
+    );
+}

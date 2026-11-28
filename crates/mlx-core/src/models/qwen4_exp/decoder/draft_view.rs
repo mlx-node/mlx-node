@@ -45,11 +45,23 @@ impl DFlash2TargetView for TargetView<'_> {
         let shape = hidden.shape()?;
         if shape.len() == 3 && shape[0] == 1 && (1..=4).contains(&shape[1]) {
             let key = self.decoder.key("lm_head.weight", "output.weight");
-            self.decoder.weights.linear_rows(&key, hidden)
-        } else {
-            self.decoder
-                .linear(hidden, "lm_head.weight", "output.weight")
+            return self.decoder.weights.linear_rows(&key, hidden);
         }
+        if shape.len() == 3 && shape[0] > 1 {
+            let rows = shape[0] * shape[1];
+            let flat = hidden.reshape(&[1, rows, shape[2]])?;
+            let out = if (1..=4).contains(&rows) {
+                let key = self.decoder.key("lm_head.weight", "output.weight");
+                self.decoder.weights.linear_rows(&key, &flat)?
+            } else {
+                self.decoder
+                    .linear(&flat, "lm_head.weight", "output.weight")?
+            };
+            let vocab = out.shape_at(2)?;
+            return out.reshape(&[shape[0], shape[1], vocab]);
+        }
+        self.decoder
+            .linear(hidden, "lm_head.weight", "output.weight")
     }
 
     fn project_proposals_only(&self) -> bool {

@@ -31,12 +31,12 @@ METAL_FUNC void q4_shared_gu(const device T* x,
 // threadgroup returns. A missing slot (id >= E) owns itself. Each simdgroup
 // runs the single-row walk unchanged (same lane assignment, ascending K order,
 // own F32 accumulator), so row j carries a one-row call's bits.
-template <typename T, int BITS, int H, int M, int E, int TOP, int ROWS, int SG_ROWS>
+template <typename T, int BITS, int H, int M, int E, int TOP, int SG_ROWS>
 METAL_FUNC void routed_gu_rows(
     const device T* x, const device uint* ids,
     const device uint* wg, const device uchar* sg, const device half* bg,
     const device uint* wu, const device uchar* su, const device half* bu,
-    device float* out, uint assignment, uint tile, uint simd, uint lane) {
+    device float* out, uint rows, uint assignment, uint tile, uint simd, uint lane) {
   constexpr int VP = 2 * get_pack_factor<BITS,32>();
   constexpr int BP = get_bytes_per_pack<BITS,32>();
   constexpr int PACK = get_pack_factor<BITS,32>();
@@ -46,7 +46,7 @@ METAL_FUNC void routed_gu_rows(
     for (uint b = 0; b < assignment; ++b) if (ids[b] == expert) return;
   }
   const uint first = tile * 8 + (simd / SG_ROWS) * 4;
-  for (uint row = simd % SG_ROWS; row < uint(ROWS); row += uint(SG_ROWS)) {
+  for (uint row = simd % SG_ROWS; row < rows; row += uint(SG_ROWS)) {
     uint slots = 0;
     if (expert < E) {
       for (int slot = 0; slot < TOP; ++slot)
@@ -114,21 +114,21 @@ METAL_FUNC void q4_shared_down(const device float* x,const device uint* w,
 // shared and hot routed weights stay cached in L1/L2 across all ROWS. Each
 // simdgroup runs the single-row math unchanged and each row folds its own ten
 // products in slot order.
-template <typename T, typename P, int BITS, int H, int M, int E, int TOP, int RPS, int KSG, int ROWS, int SG_ROWS, typename GateT>
+template <typename T, typename P, int BITS, int H, int M, int E, int TOP, int RPS, int KSG, int SG_ROWS, typename GateT>
 METAL_FUNC void q4_down_combine_shared(
     const device float* x, const device uint* ids, const device P* scores,
     const device uint* w, const device half* scales, const device half* biases,
     const device uint* sw,const device half* ss,const device half* sb,GateT shared_gate,const device T* sigmoid_table,
     device T* out, threadgroup P* products, threadgroup T* shared_products,
-    uint tile, uint simd, uint lane) {
+    uint rows, uint tile, uint simd, uint lane) {
   constexpr int VP = get_pack_factor<BITS,32>();
   constexpr int BP = get_bytes_per_pack<BITS,32>();
   constexpr int BLOCK = VP * 32;
   const uint first = tile * RPS;
   const uint role = simd / SG_ROWS, local_token = simd % SG_ROWS;
-  for (uint row_base = 0; row_base < uint(ROWS); row_base += uint(SG_ROWS)) {
+  for (uint row_base = 0; row_base < rows; row_base += uint(SG_ROWS)) {
     const uint token = row_base + local_token;
-    if (token < uint(ROWS)) {
+    if (token < rows) {
       if (role < KSG) for (int slot = role; slot < TOP; slot += KSG) {
         uint assignment = token * TOP + slot, expert = ids[assignment];
         float result[RPS] = {0};
@@ -157,10 +157,10 @@ METAL_FUNC void q4_down_combine_shared(
           }
         }
       }
-      if (role == KSG) q4_shared_down<T,RPS>(x + size_t(TOP * ROWS + token) * M, sw, ss, sb, shared_gate[token], sigmoid_table, shared_products + local_token * RPS, first, lane);
+      if (role == KSG) q4_shared_down<T,RPS>(x + size_t(TOP * rows + token) * M, sw, ss, sb, shared_gate[token], sigmoid_table, shared_products + local_token * RPS, first, lane);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd < uint(SG_ROWS) && (row_base + simd) < uint(ROWS) && lane < RPS) {
+    if (simd < uint(SG_ROWS) && (row_base + simd) < rows && lane < RPS) {
       const uint row = row_base + simd;
       P totals[8] = {0};
       for (int slot = 0; slot < TOP; ++slot)
@@ -169,7 +169,7 @@ METAL_FUNC void q4_down_combine_shared(
       for (int i = 1; i < 8; ++i) total = P(totals[i] + total);
       out[size_t(row) * H + first + lane] = T(T(total) + shared_products[simd * RPS + lane]);
     }
-    if (row_base + uint(SG_ROWS) < uint(ROWS)) {
+    if (row_base + uint(SG_ROWS) < rows) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }

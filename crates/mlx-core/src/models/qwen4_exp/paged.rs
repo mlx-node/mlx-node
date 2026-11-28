@@ -806,6 +806,9 @@ impl PagedBackend for Inner {
             self.end_draft_turn(seq);
         }
         self.close_prefix_turn(seq);
+        if reuse {
+            let _ = self.decoder.settle_metal_pending_gdn();
+        }
         if let Some(adapter) = &mut self.decoder.paged {
             let result = if reuse {
                 adapter.finalize_turn_keep_live_no_prefix()
@@ -818,6 +821,7 @@ impl PagedBackend for Inner {
             }
         }
         if !reuse {
+            self.decoder.clear_gather_block_cache();
             self.reset_draft_lane(seq);
         }
     }
@@ -2113,6 +2117,7 @@ impl HybridSchedulerBackend for Inner {
                 .release_request_for(seq)
                 .map_err(Error::from_reason)?;
         }
+        self.decoder.clear_gather_block_cache();
         Ok(())
     }
     fn release_scheduled_recurrent_for(&mut self, seq: SeqId) {
@@ -2121,6 +2126,7 @@ impl HybridSchedulerBackend for Inner {
         self.rows.remove(&seq);
         self.row_last_used.remove(&seq);
         self.mtp.release(seq);
+        self.decoder.clear_gather_block_cache();
         if self.active_seq == Some(seq) {
             self.decoder.reset();
             self.active_seq = None;
@@ -2202,18 +2208,91 @@ impl HybridSchedulerBackend for Inner {
     }
 }
 
-/// Per-sequence cache of the `[num_blocks]` Int32 page-table `MxArray` used by
-/// `gather_window`, keyed on `(metadata_identity, physical_revision, num_blocks)`
-/// so 12 QSA layers × 4 verify rows × 4 lanes avoid rebuilding and uploading the
-/// same page table on every gather.
+struct CachedBlockTable {
+    revision: u64,
+    num_blocks: usize,
+    /// `[num_blocks]` Int32 page table for `gather_window`.
+    blocks_1d: MxArray,
+    /// `[1, num_blocks]` Int32 zero-copy view for single-lane `paged_qsa_attention_batch`.
+    blocks_2d: MxArray,
+}
+
+/// Per-sequence cache of the Int32 page-table `MxArray` (`[num_blocks]` and
+/// zero-copy `[1, num_blocks]` view) used by `gather_window`,
+/// `qsa_paged_attention_single`, and solo `verify_lanes` / `verify_qsa_rows`,
+/// keyed on `(metadata_identity, physical_revision, num_blocks)` so 12 QSA
+/// layers (and every token within a page) avoid rebuilding and copying the
+/// same page table on every call.
 #[derive(Default)]
 pub(super) struct GatherBlockTableCache {
-    entries: std::collections::HashMap<u64, (u64, usize, MxArray)>,
+    entries: std::collections::HashMap<u64, CachedBlockTable>,
+    #[cfg(test)]
+    builds: u64,
 }
 
 impl GatherBlockTableCache {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn builds(&self) -> u64 {
+        self.builds
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_or_build_entry(
+        &mut self,
+        table: &mlx_paged_attn::SequenceBlockTable,
+        block_size: usize,
+        min_tokens: usize,
+    ) -> Result<&CachedBlockTable> {
+        let identity = table.metadata_identity();
+        let revision = table.physical_revision();
+        let num_blocks = table.num_blocks();
+        if num_blocks * block_size < min_tokens {
+            return Err(Error::from_reason(
+                "Qwen4 page table does not cover its retained prefix",
+            ));
+        }
+        let hit = self
+            .entries
+            .get(&identity)
+            .is_some_and(|e| e.revision == revision && e.num_blocks == num_blocks);
+        if !hit {
+            let blocks =
+                crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
+            if blocks.len() * block_size < min_tokens {
+                return Err(Error::from_reason(
+                    "Qwen4 page table does not cover its retained prefix",
+                ));
+            }
+            let blocks_1d = MxArray::from_int32(&blocks, &[blocks.len() as i64])?;
+            let blocks_2d = blocks_1d.reshape(&[1, blocks.len() as i64])?;
+            if self.entries.len() >= 16 {
+                self.entries.clear();
+            }
+            self.entries.insert(
+                identity,
+                CachedBlockTable {
+                    revision,
+                    num_blocks,
+                    blocks_1d,
+                    blocks_2d,
+                },
+            );
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
+        self.entries
+            .get(&identity)
+            .ok_or_else(|| Error::from_reason("Qwen4 page table cache lost inserted entry"))
     }
 
     fn get_or_build(
@@ -2222,33 +2301,24 @@ impl GatherBlockTableCache {
         block_size: usize,
         base: usize,
     ) -> Result<MxArray> {
-        let identity = table.metadata_identity();
-        let revision = table.physical_revision();
-        let num_blocks = table.num_blocks();
-        if num_blocks * block_size < base {
-            return Err(Error::from_reason(
-                "Qwen4 page table does not cover its retained prefix",
-            ));
-        }
-        if let Some((cached_rev, cached_blocks, cached_arr)) = self.entries.get(&identity)
-            && *cached_rev == revision
-            && *cached_blocks == num_blocks
-        {
-            return Ok(cached_arr.clone());
-        }
-        let blocks = crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
-        if blocks.len() * block_size < base {
-            return Err(Error::from_reason(
-                "Qwen4 page table does not cover its retained prefix",
-            ));
-        }
-        let arr = MxArray::from_int32(&blocks, &[blocks.len() as i64])?;
-        if self.entries.len() >= 16 {
-            self.entries.clear();
-        }
-        self.entries
-            .insert(identity, (revision, num_blocks, arr.clone()));
-        Ok(arr)
+        Ok(self
+            .get_or_build_entry(table, block_size, base)?
+            .blocks_1d
+            .clone())
+    }
+
+    /// Return cached `[1, num_blocks]` Int32 block table for single-lane
+    /// `paged_qsa_attention_batch`, sharing the underlying buffer with `gather_window`.
+    pub(super) fn get_or_build_row(
+        &mut self,
+        table: &mlx_paged_attn::SequenceBlockTable,
+        block_size: usize,
+        min_tokens: usize,
+    ) -> Result<MxArray> {
+        Ok(self
+            .get_or_build_entry(table, block_size, min_tokens)?
+            .blocks_2d
+            .clone())
     }
 }
 
