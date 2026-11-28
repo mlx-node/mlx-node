@@ -38,6 +38,15 @@ fn cuda_q8_prefill_mode() -> CudaQ8PrefillMode {
     })
 }
 
+/// Whether AOT `qwen4_q8_nax_m16` outperforms register-promoted
+/// `dense_decode_rows` for an `(N, rows)` affine Q8_0 projection:
+/// skip `N < 1024` (e.g. `gate_inp` `N=512`) and `N <= 1024 && rows <= 8`
+/// (e.g. `attn_kv` `N=1024` at `R <= 8`).
+#[inline]
+fn dense_nax_worthwhile(n: i64, rows: i64) -> bool {
+    (5..=16).contains(&rows) && (n > 1024 || (n == 1024 && rows > 8))
+}
+
 impl Weight {
     pub(in crate::models::qwen4_exp) fn with_cached_qlinear(mut self) -> Self {
         if crate::accelerator::host_has_cuda()
@@ -155,7 +164,11 @@ impl Weight {
             let shape = x.shape()?;
             let k = shape.last().copied().unwrap_or(0);
             let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-            if (2..=4).contains(&rows) && x.dtype()? == DType::BFloat16 {
+            let n = self.values.shape_at(0)?;
+            let use_nax = dense_nax_worthwhile(n, rows);
+            if ((2..=4).contains(&rows) || ((5..=16).contains(&rows) && !use_nax))
+                && x.dtype()? == DType::BFloat16
+            {
                 let flat = x.reshape(&[1, rows, k])?;
                 if let Some(compact) = crate::kernels::qwen4::metal::dense_decode_rows(
                     &flat,
@@ -165,12 +178,12 @@ impl Weight {
                 )? {
                     let mut out_shape = shape.to_vec();
                     if let Some(last) = out_shape.last_mut() {
-                        *last = self.values.shape_at(0)?;
+                        *last = n;
                     }
                     return compact.reshape(&out_shape);
                 }
             }
-            if (5..=16).contains(&rows)
+            if use_nax
                 && x.dtype()? == DType::BFloat16
                 && let Some(compact) =
                     crate::kernels::qwen4::metal::dense_nax(x, &self.values, scales, biases)?
@@ -422,7 +435,7 @@ impl Store {
         #[cfg(test)]
         let single_rows = std::cell::Cell::new(0u64);
         let project = |w: &Weight| -> Result<MxArray> {
-            if (5..=16).contains(&count)
+            if dense_nax_worthwhile(w.values.shape_at(0)?, count)
                 && !crate::accelerator::cuda_ops_available()
                 && crate::engine::persistence::compiled_forward_backend_available()
                 && w.mode == "affine"
@@ -436,6 +449,13 @@ impl Store {
             }
             if let Some(out) = super::super::math::rows::dense_decode(w, x)? {
                 return Ok(out);
+            }
+            // For multi-lane verify (`count >= 5`), batch unquantized small
+            // projections (`hc_inject`, `ssm_alpha/beta`, `shared_gate`,
+            // `indexer_wq/wk`) in one matmul instead of `count` serial slices;
+            // keep `count <= 4` (`1L SPEC`) row-exact.
+            if count >= 5 && w.scales.is_none() {
+                return w.linear(x);
             }
             if crate::accelerator::cuda_ops_available()
                 && (2..=16).contains(&count)
@@ -486,7 +506,7 @@ impl Store {
         }
         let key = (first.to_owned(), second.to_owned());
         if let Some(bank) = self.paired_banks.get(&key) {
-            let output = if (5..=16).contains(&count)
+            let output = if dense_nax_worthwhile(bank.values.shape_at(0)?, count)
                 && !crate::accelerator::cuda_ops_available()
                 && crate::engine::persistence::compiled_forward_backend_available()
                 && bank.mode == "affine"
@@ -499,9 +519,10 @@ impl Store {
                 Some(output)
             } else if let Some(output) = super::super::math::rows::dense_decode(bank, x)? {
                 Some(output)
-            } else if crate::accelerator::cuda_ops_available()
-                && (2..=16).contains(&count)
-                && (bank.scales.is_some() || x.dtype()? == DType::BFloat16)
+            } else if (count >= 5 && bank.scales.is_none())
+                || (crate::accelerator::cuda_ops_available()
+                    && (2..=16).contains(&count)
+                    && (bank.scales.is_some() || x.dtype()? == DType::BFloat16))
             {
                 Some(bank.linear(x)?)
             } else {

@@ -71,7 +71,10 @@ inline float qwen4_precise_sigmoid_f32(float x) {
   return (x < 0.0f) ? y : (1.0f - y);
 }
 
-// Matches MLX `utils.h::log1p(float)` bit-for-bit.
+// Matches MLX `utils.h::log1p(float)` bit-for-bit under MLX JIT's
+// `MTLMathModeSafe` + default `MTLMathFloatingPointFunctionsFast` (where
+// unqualified `metal::log` lowers to `air.fast_log.f32`, whereas AOT
+// `-fno-fast-math` would otherwise lower it to `air.log.f32`).
 inline float qwen4_log1p(float x) {
   float xp1 = 1.0f + x;
   if (xp1 == metal::numeric_limits<float>::infinity()) {
@@ -80,7 +83,7 @@ inline float qwen4_log1p(float x) {
   if (xp1 == 1.0f) {
     return x;
   }
-  return x * (metal::log(xp1) / (xp1 - 1.0f));
+  return x * (metal::fast::log(xp1) / (xp1 - 1.0f));
 }
 
 [[kernel]] void qwen4_gdn_verify_batch_deferred(

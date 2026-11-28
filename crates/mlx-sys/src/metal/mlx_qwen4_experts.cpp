@@ -1,6 +1,9 @@
 #include "mlx_common.h"
 #include <optional>
+#include <stdexcept>
 #ifdef MLX_NODE_METAL_ENABLED
+#include "mlx/backend/gpu/copy.h"
+#include "mlx/primitives.h"
 #include "metal/common/native_activations.h"
 #include "metal/common/quantized.h"
 
@@ -95,18 +98,48 @@ const std::string &shared_expert_header() {
   return header;
 }
 
+// Guarantees 4-byte buffer alignment for `constant` address-space bindings
+// (`size < max_constant_array_size = 8`, e.g. BF16 `shared_gate` for R = 1..4)
+// at `eval_gpu` time — catching BOTH evaluated and lazy odd-offset slices —
+// with zero GPU dispatches / copies / mallocs on the aligned hot path.
+class AlignConstant4 final : public mlx::core::UnaryPrimitive {
+public:
+  explicit AlignConstant4(mlx::core::Stream s) : UnaryPrimitive(s) {}
+
+  DEFINE_NAME(AlignConstant4)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    return typeid(*this) == typeid(other);
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("AlignConstant4 requires GPU");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    const auto &in = inputs[0];
+    if (in.flags().row_contiguous && (in.offset() % 4) == 0) {
+      out.copy_shared_buffer(in);
+    } else {
+      mlx::core::copy_gpu(in, out, mlx::core::CopyType::General, stream());
+    }
+  }
+};
+
 std::vector<array> routed_shared_experts(const std::vector<array> &a) {
   constexpr int RPS = 4;
   const int rows = a[0].shape(1);
   const int experts = a[3].shape(0) / 640;
   const int gate_bits = a[3].shape(1) * 32 / 2560;
   const int down_bits = a[9].shape(1) * 32 / 640;
-  const int sg_rows = rows == 1 ? 1 : 4;
+  // Specialize SG_ROWS = min(rows, 4) so R = 1, 2, 3, 4 never leave half their
+  // simdgroups idle (R >= 5 routes to AOT Qwen4GroupedMoe on NAX and uses
+  // SG_ROWS = 4 on non-NAX fallback -> 0 new JIT pipelines for R = 5..16).
+  const int sg_rows = std::min(rows, 4);
   // Threadgroup z < 10 * R is the routed assignment row * 10 + slot; the
   // last z serves the shared expert. A threadgroup holds 2 * SG_ROWS
-  // simdgroups (SG_ROWS = 1 for R = 1, SG_ROWS = 4 for R >= 2 -> only two
-  // pipelines per (BITS, E)), looping over runtime R so weights stay cached
-  // in L1/L2 across all rows with zero per-R JIT.
+  // simdgroups, looping over runtime R when R > 4 so weights stay cached in
+  // L1/L2 across all rows with zero per-R JIT for R >= 5.
   static auto gu = mlx::core::fast::metal_kernel(
       "qwen4_routed_shared_gu",
       {"x", "ids", "wg", "sg", "bg", "wu", "su", "bu", "swg", "ssg", "sbg",
@@ -139,18 +172,27 @@ std::vector<array> routed_shared_experts(const std::vector<array> &a) {
           {"SG_ROWS", sg_rows}},
          std::nullopt, false, mlx::core::Device::gpu)[0];
   // One threadgroup per RPS-column output tile serves every row in chunks of
-  // SG_ROWS (1 for R = 1, 4 for R >= 2 -> at most 24 simdgroups = 768 threads)
-  // so hot routed and shared expert weights stay cached across all rows.
-  // Pad `gate` to >= 8 elements (`max_constant_array_size`) when rows < 8 so
-  // MLX always binds it in the `device` address space across R = 1..16 (never
-  // compiling a second Metal pipeline at R = 8), and read runtime R from `ids`.
+  // SG_ROWS = min(rows, 4) (at most 24 simdgroups = 768 threads) so hot routed
+  // and shared expert weights stay cached across all rows.
+  // - For R = 1..4 (hot path): wrap `a[21]` in `AlignConstant4`, which shares
+  //   the buffer with ZERO GPU dispatches when 4-byte aligned (100% of real
+  //   inference) and copies only if a caller passes an odd-offset BF16 slice
+  //   (lazy or evaluated) that would violate Metal's 4-byte `constant` binding
+  //   alignment.
+  // - For non-NAX fallback R = 5..7: pad `a[21]` to 8 elements so R = 5..16
+  //   stays uniformly in `device` address space (zero extra pipeline at R=7->8).
   const array gate =
-      rows < 8
+      (rows >= 5 && rows < 8)
           ? mlx::core::pad(a[21],
                            std::vector<std::pair<int, int>>{
                                {0, 0}, {0, 8 - rows}, {0, 0}},
                            array(0.0f, mlx::core::bfloat16))
-          : a[21];
+          : (rows < 8
+                 ? array(a[21].shape(), a[21].dtype(),
+                         std::make_shared<AlignConstant4>(
+                             mlx::core::to_stream(mlx::core::Device::gpu)),
+                         {a[21]})
+                 : a[21]);
   static auto down = mlx::core::fast::metal_kernel(
       "qwen4_routed_shared_down",
       {"x", "ids", "scores", "w", "scales", "biases", "sw", "ss", "sb", "gate",

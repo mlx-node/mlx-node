@@ -24,15 +24,24 @@ const MOE_NUM_EXPERTS: f64 = 512.0;
 const MOE_TOP_K: f64 = 10.0;
 
 /// Analytical prior coefficients calibrated against measured `L = 1` timings
-/// (`VERIFY_COST[1..=4] = [19.293, 25.046, 30.894, 37.861]`):
+/// (`VERIFY_COST[1..=4] = [19.293, 25.046, 30.894, 37.861]`) and Wave 1+2
+/// multi-lane timings (`L=4, T=4` ~52 ms, `L=4, T=16` ~93 ms):
 /// `prior_verify_ms(1, 1..=4) = [19.350, 25.576, 31.680, 37.665]`.
 const C_FIXED_MS: f64 = 12.6;
 const C_LANE_MS: f64 = 0.4;
+const C_EXTRA_LANE_FIXED_MS: f64 = 7.4;
 const C_EXPERT_MS: f64 = 0.635;
+const C_EXTRA_LANE_EXPERT_DISCOUNT_MS: f64 = 0.075;
 const PROPOSE_PER_EXTRA_LANE_MS: f64 = 0.55;
 
 /// Online EMA update weight (`alpha = 0.15`).
 const EMA_ALPHA: f64 = 0.15;
+/// Bounds for cross-width host-load propagation relative to each entry's cold
+/// prior (`base_prior(L, T)`): absorbs transient host-contention spikes for
+/// unvisited widths without erasing directly observed widths or inflating the
+/// unvisited AR baseline arbitrarily far above its prior.
+const PROPAGATE_MIN_RATIO: f64 = 0.75;
+const PROPAGATE_MAX_RATIO: f64 = 1.35;
 /// Sanity bounds for wall-clock EMA samples (rejects clock glitches / stalls).
 const MIN_SAMPLE_MS: f64 = 0.05;
 const MAX_SAMPLE_MS: f64 = 60_000.0;
@@ -53,7 +62,10 @@ pub(super) fn prior_verify_ms(lanes: usize, total_rows: usize) -> f64 {
     if total_rows == 0 || lanes == 0 {
         return 0.0;
     }
-    C_FIXED_MS + C_LANE_MS * (lanes as f64) + C_EXPERT_MS * expected_unique_experts(total_rows)
+    let extra_lanes = lanes.saturating_sub(1).min(MAX_LANES - 1) as f64;
+    let fixed = C_FIXED_MS + C_LANE_MS * (lanes as f64) + C_EXTRA_LANE_FIXED_MS * extra_lanes;
+    let slope = (C_EXPERT_MS - C_EXTRA_LANE_EXPERT_DISCOUNT_MS * extra_lanes).max(0.2);
+    fixed + slope * expected_unique_experts(total_rows)
 }
 
 /// Cold-start proposal cost estimate (ms) for `lanes` batched DFlash2 lanes.
@@ -111,6 +123,9 @@ struct PendingVerifyWave {
 pub(super) struct WaveCostModel {
     /// `verify_ms[L][T]` for `L in 1..=MAX_LANES`, `T in 1..=MAX_WAVE_ROWS`.
     verify_ms: [[f64; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
+    /// Whether `(L, T)` has ever been directly observed (`false` = unvisited,
+    /// tracks bounded multiplicative load scaling; `true` = keeps its own EMA).
+    observed: [[bool; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
     /// `propose_ms[L]` for `L in 1..=MAX_LANES`.
     propose_ms: [f64; MAX_LANES + 1],
     pending_verify: Option<PendingVerifyWave>,
@@ -138,6 +153,7 @@ impl WaveCostModel {
         }
         Self {
             verify_ms,
+            observed: [[false; MAX_WAVE_ROWS + 1]; MAX_LANES + 1],
             propose_ms,
             pending_verify: None,
         }
@@ -169,8 +185,20 @@ impl WaveCostModel {
         *slot = (1.0 - EMA_ALPHA) * *slot + EMA_ALPHA * elapsed_ms;
     }
 
+    /// Cold prior for `(lanes, total_rows)` (`VERIFY_COST[T]` at `L = 1`).
+    fn base_prior(lanes: usize, total_rows: usize) -> f64 {
+        if lanes == 1 && total_rows <= DRAFT_VERIFY_ROWS {
+            VERIFY_COST[total_rows]
+        } else {
+            prior_verify_ms(lanes, total_rows)
+        }
+    }
+
     /// Record an observed verify wall time (ms) for `(lanes, total_rows)` with
-    /// EMA (`alpha = 0.15`) and enforce monotonic `verify_ms[L][T] >= verify_ms[L][T - 1]`.
+    /// EMA (`alpha = 0.15`), propagate a bounded host-load ratio (`[0.75, 1.35]`
+    /// relative to `base_prior`) to unvisited entries in the same row `L`
+    /// (without overwriting previously measured widths), and enforce monotonic
+    /// `verify_ms[L][T] >= verify_ms[L][T - 1]`.
     pub(super) fn observe_verify(&mut self, lanes: usize, total_rows: usize, elapsed_ms: f64) {
         if !(1..=MAX_LANES).contains(&lanes)
             || !elapsed_ms.is_finite()
@@ -183,8 +211,23 @@ impl WaveCostModel {
             return;
         }
         let row = &mut self.verify_ms[lanes];
-        let updated = (1.0 - EMA_ALPHA) * row[total_rows] + EMA_ALPHA * elapsed_ms;
+        let obs = &mut self.observed[lanes];
+        let before = row[total_rows];
+        let updated = (1.0 - EMA_ALPHA) * before + EMA_ALPHA * elapsed_ms;
+        let prior_obs = Self::base_prior(lanes, total_rows);
+        let load_ratio = if prior_obs > MIN_SAMPLE_MS {
+            (updated / prior_obs).clamp(PROPAGATE_MIN_RATIO, PROPAGATE_MAX_RATIO)
+        } else {
+            1.0
+        };
         row[total_rows] = updated;
+        obs[total_rows] = true;
+        for t in 1..=max_rows {
+            if t == total_rows || obs[t] {
+                continue;
+            }
+            row[t] = (Self::base_prior(lanes, t) * load_ratio).clamp(MIN_SAMPLE_MS, MAX_SAMPLE_MS);
+        }
         for t in (total_rows + 1)..=max_rows {
             if row[t] < row[t - 1] {
                 row[t] = row[t - 1];
@@ -723,6 +766,148 @@ mod tests {
             model.select_wave_rows(&mixed_fixed),
             vec![4, 3, 1, 4],
             "fixed lane stays pinned at 4, capped hot lane at 3, dead adaptive at 1, uncapped hot at 4"
+        );
+    }
+
+    #[test]
+    fn host_contention_spike_scales_unvisited_ar_baseline_symmetrically() {
+        let mut model = WaveCostModel::new();
+        let base_ar = model.verify_cost(4, 4);
+        let base_full = model.verify_cost(4, 16);
+        // Anchored close to measured Wave 1+2 timings (L=4 T=4 ~50-55 ms, T=16 ~90-95 ms).
+        assert!(
+            (48.0..=56.0).contains(&base_ar),
+            "L=4 AR baseline prior out of measured range: {base_ar:.2} ms"
+        );
+        assert!(
+            (88.0..=98.0).contains(&base_full),
+            "L=4 T=16 prior out of measured range: {base_full:.2} ms"
+        );
+
+        let hot = [0.95, 0.92, 0.90];
+        let four_hot = [
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: hot,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+        ];
+
+        // 2x host-contention spike on (L=4, T=16) without ever visiting
+        // (L=4, T=4): unvisited AR baseline absorbs the transient spike up to
+        // `PROPAGATE_MAX_RATIO` (1.35x prior) so high-acceptance lanes stay
+        // drafting and NEVER falsely collapse to 1-row [1, 1, 1, 1].
+        let spiked_full = base_full * 2.0;
+        let spiked_propose = model.propose_cost(4) * 2.0;
+        for step in 0..25 {
+            model.observe_verify(4, 16, spiked_full);
+            model.observe_propose(4, spiked_propose);
+            let chosen = model.select_wave_rows(&four_hot);
+            assert!(
+                chosen.iter().all(|&r| r >= 2) && chosen.iter().sum::<usize>() >= 12,
+                "2x host contention at step {step} must NOT collapse 4 hot lanes to 1-row: got {chosen:?}"
+            );
+            assert!(
+                model.verify_cost(4, 4) <= base_ar * PROPAGATE_MAX_RATIO + 1e-9,
+                "unvisited AR baseline must stay bounded at <= 1.35x prior: got {:.2} vs {:.2}",
+                model.verify_cost(4, 4),
+                base_ar * PROPAGATE_MAX_RATIO
+            );
+        }
+        assert!(
+            (model.verify_cost(4, 4) - base_ar * PROPAGATE_MAX_RATIO).abs() < 1e-6,
+            "unvisited AR baseline must saturate cleanly at 1.35x prior under 2x spike: got {:.2} vs {:.2}",
+            model.verify_cost(4, 4),
+            base_ar * PROPAGATE_MAX_RATIO
+        );
+
+        // Once host contention subsides back to 1x, both (L=4, T=16) and
+        // unvisited (L=4, T=4) relax cleanly back to ~1.0x prior with zero undershoot.
+        for _ in 0..30 {
+            model.observe_verify(4, 16, base_full);
+            model.observe_propose(4, prior_propose_ms(4));
+        }
+        assert!(
+            (model.verify_cost(4, 4) - base_ar).abs() < 1.0,
+            "AR baseline must recover cleanly to prior after contention ends: got {:.2} vs {:.2}",
+            model.verify_cost(4, 4),
+            base_ar
+        );
+        assert_eq!(model.select_wave_rows(&four_hot), vec![4, 4, 4, 4]);
+    }
+
+    #[test]
+    fn sustained_wide_only_slowdown_bounds_ar_inflation_and_reduces_verify_width() {
+        let mut model = WaveCostModel::new();
+        let base_ar = model.verify_cost(4, 4);
+        let moderate = [0.75, 0.75, 0.75];
+        let four_moderate = [
+            WaveLaneSpec {
+                kept: moderate,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: moderate,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: moderate,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+            WaveLaneSpec {
+                kept: moderate,
+                confidence: None,
+                cap: 3,
+                adaptive: true,
+            },
+        ];
+
+        // Baseline: under the cold prior, 4 lanes with 0.75 keep rates pick full 16 rows.
+        assert_eq!(model.select_wave_rows(&four_moderate), vec![4, 4, 4, 4]);
+
+        // Sustained wide-only slowdown (`160 ms` at L=4, T=16): unvisited
+        // `verify_ms[4][4]` MUST NOT inflate past `1.35 * prior`, and the
+        // selector MUST reduce total verify width below 16 rows instead of
+        // staying stuck at slow 16-row verify!
+        for _ in 0..25 {
+            model.observe_verify(4, 16, 160.0);
+        }
+        assert!(
+            model.verify_cost(4, 4) <= base_ar * PROPAGATE_MAX_RATIO + 1e-9,
+            "wide-only 160ms slowdown must cap verify_ms[4][4] at <= 1.35x prior ({:.2} ms), got {:.2} ms",
+            base_ar * PROPAGATE_MAX_RATIO,
+            model.verify_cost(4, 4)
+        );
+        let chosen = model.select_wave_rows(&four_moderate);
+        let total_rows: usize = chosen.iter().sum();
+        assert!(
+            total_rows < 16,
+            "sustained 160ms wide-only slowdown on 0.75 keep-rate lanes must reduce width below 16, got {chosen:?}"
         );
     }
 }

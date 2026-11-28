@@ -1178,9 +1178,12 @@ mod splash_kernel_upgrade_tests {
             MxArray::eval_arrays(&[&o]).unwrap();
         };
 
-        // Warm R=1 & R=2 across all four kernels.
+        // Warm R=1 & R=2 for dense_decode/mixer_act/hyper_up (TILE in {1, 4}),
+        // and R=1..=4 for routed_shared_experts (SG_ROWS = min(R, 4)).
         for p in &passes[..2] {
             run_dense_mix_hu(p);
+        }
+        for p in &passes[..4] {
             run_moe(p);
         }
 
@@ -1203,13 +1206,13 @@ mod splash_kernel_upgrade_tests {
             "dense_decode/mixer_act/hyper_up built pipelines for R=3..16: {created_dmh:?}"
         );
 
-        // Part 2: routed_shared_experts_rows builds ZERO new JIT pipelines for R=3..16,
-        // and ZERO pipelines at all for R={3,4} (reusing SG_ROWS=4) and R={7,8,9,11,16}
-        // (reusing AOT Qwen4GroupedMoe pipelines initialized once at R=5).
+        // Part 2: routed_shared_experts_rows warms once at R=5 (AOT Qwen4GroupedMoe
+        // on NAX, or the device-space gate down variant on non-NAX), then builds
+        // ZERO new pipelines (JIT or AOT) across R={7,8,9,11,16}.
         let _ = mlx_metal::pipeline_counter::drain_serving();
-        let mut created_moe = Vec::new();
+        let mut created_after_r5 = Vec::new();
         let mut after_r5_count = 0u32;
-        for p in &passes[2..] {
+        for p in &passes[4..] {
             let before_step = crate::engine::pipeline_counter::read().expect("installed");
             run_moe(p);
             let after_step = crate::engine::pipeline_counter::read().expect("installed");
@@ -1217,32 +1220,97 @@ mod splash_kernel_upgrade_tests {
                 .into_iter()
                 .map(|c| c.name)
                 .collect();
-            if p.r == 3 || p.r == 4 {
-                assert_eq!(
-                    after_step.created_serving - before_step.created_serving,
-                    0,
-                    "routed_shared_experts_rows built pipelines at R={}: {step_names:?}",
-                    p.r
-                );
-            }
             if p.r >= 7 {
                 after_r5_count += after_step.created_serving - before_step.created_serving;
+                created_after_r5.extend(step_names);
             }
-            created_moe.extend(step_names);
         }
-        let jit_moe: Vec<&String> = created_moe
-            .iter()
-            .filter(|n| n.contains("qwen4_routed_shared_"))
-            .collect();
-        assert!(
-            jit_moe.is_empty(),
-            "routed_shared_experts_rows built JIT pipelines for R=3..16: {jit_moe:?}"
+        assert_eq!(
+            after_r5_count, 0,
+            "routed_shared_experts_rows built extra pipelines after R=5 (R=7..16): {created_after_r5:?}"
         );
-        if unsafe { mlx_sys::mlx_metal_is_nax_available() } {
+    }
+
+    /// Regression for odd-offset BF16 `shared_gate` slices (`offset() % 4 == 2`)
+    /// bound in Metal `constant` address space for `R = 1..=4`: both lazy and
+    /// already-evaluated `slice_axis(1, 1, 1 + r)` views must match a 0-offset
+    /// contiguous `shared_gate` bit-for-bit across `routed_shared_experts` and
+    /// `routed_shared_experts_rows`.
+    #[test]
+    fn routed_shared_experts_handles_odd_offset_bf16_shared_gate_slices() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        let mut next = xorshift(0x0dd0_f5e7);
+        let experts = 12usize;
+        let (banks, shared) = expert_banks_dims(experts, 2560, 640, 4, 8, &mut next);
+
+        let wide_vals = [0.25f32, -6.84375, 1.75, -2.5, 3.125, -0.5, 0.875];
+        let wide_gate = MxArray::from_float32(&wide_vals, &[1, wide_vals.len() as i64, 1])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        MxArray::eval_arrays(&[&wide_gate]).unwrap();
+
+        for r in 1i64..=4 {
+            let x = bf16_rows(r, 2560, 1. / 256., 2., &mut next);
+            let raw_ids: Vec<u32> = (0..r * 10).map(|i| (i as u32) % experts as u32).collect();
+            let ids = MxArray::from_uint32(&raw_ids, &[r * 10]).unwrap();
+            let raw_scores: Vec<f32> = (0..r * 10)
+                .map(|_| (next() % 19 + 1) as f32 / 100.)
+                .collect();
+            let scores = MxArray::from_float32(&raw_scores, &[1, r, 10])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            // Reference: 0-offset contiguous gate holding `wide_vals[1..1+r]`.
+            let aligned_gate = MxArray::from_float32(&wide_vals[1..(1 + r as usize)], &[1, r, 1])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let want =
+                rows::routed_shared_experts(&x, &ids, &scores, &banks, &shared, &aligned_gate)
+                    .unwrap()
+                    .expect("aligned reference routed_shared_experts_rows");
+
+            // 1. Lazy odd-offset slice (offset is 0 before Slice::eval_gpu, 2 bytes after).
+            let lazy_odd_gate = wide_gate.slice_axis(1, 1, 1 + r).unwrap();
+            let got_lazy =
+                rows::routed_shared_experts(&x, &ids, &scores, &banks, &shared, &lazy_odd_gate)
+                    .unwrap()
+                    .expect("lazy odd-offset routed_shared_experts_rows");
             assert_eq!(
-                after_r5_count, 0,
-                "AOT Qwen4GroupedMoe built extra pipelines after R=5: {created_moe:?}"
+                f32_bits(&got_lazy),
+                f32_bits(&want),
+                "lazy odd-offset BF16 shared_gate slice R={r} must match aligned reference bit-for-bit"
             );
+
+            // 2. Already-evaluated odd-offset slice (`offset() == 2`).
+            let eval_odd_gate = wide_gate.slice_axis(1, 1, 1 + r).unwrap();
+            MxArray::eval_arrays(&[&eval_odd_gate]).unwrap();
+            let got_eval =
+                rows::routed_shared_experts(&x, &ids, &scores, &banks, &shared, &eval_odd_gate)
+                    .unwrap()
+                    .expect("evaluated odd-offset routed_shared_experts_rows");
+            assert_eq!(
+                f32_bits(&got_eval),
+                f32_bits(&want),
+                "evaluated odd-offset BF16 shared_gate slice R={r} must match aligned reference bit-for-bit"
+            );
+
+            // Also verify the R=1 single-row entrypoint directly.
+            if r == 1 {
+                let got_single =
+                    routed_shared_experts(&x, &ids, &scores, &banks, &shared, &eval_odd_gate)
+                        .unwrap()
+                        .expect("evaluated odd-offset single-row routed_shared_experts");
+                assert_eq!(
+                    f32_bits(&got_single),
+                    f32_bits(&want),
+                    "single-row odd-offset BF16 shared_gate slice must match aligned reference bit-for-bit"
+                );
+            }
         }
     }
 

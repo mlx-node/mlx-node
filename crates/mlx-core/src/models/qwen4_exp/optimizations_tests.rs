@@ -2694,9 +2694,28 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
         }
     }
 
-    // --- Part B: End-to-end multi-lane PLE + QSA `verify_lanes` + `commit_mtp`
-    //     for `keep in [0, 1, 2, 3, 4]` across sparse indexer block boundaries
-    //     + subsequent turn continuation, BIT-FOR-BIT vs serial `step`! ---
+    // --- Part B: End-to-end multi-lane (`count >= 5`) PLE + QSA `verify_lanes`
+    //     + `commit_mtp` for `keep in [0, 1, 2, 3, 4]` across sparse indexer
+    //     block boundaries + subsequent turn continuation vs serial `step`!
+    //     At `count >= 5`, multi-lane verify batches unquantized projections
+    //     (`w.scales.is_none()`) in one GEMM alongside NAX / grouped MoE, so
+    //     outputs match serial M=1 `step` within BF16 GEMM rounding (`<= 1e-2`
+    //     and identical argmax). Part C below verifies strict 0-ULP bit-exact
+    //     parity for `count <= 4` (1L SPEC). ---
+    let assert_close = |got: &MxArray, want: &MxArray, tol: f32, what: &str| {
+        let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let w = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert_eq!(g.len(), w.len(), "{what}: length");
+        let mut max_err = 0.0f32;
+        for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
+            assert!(
+                gv.is_finite() && wv.is_finite(),
+                "{what}: non-finite value at index {i}: got={gv} want={wv}"
+            );
+            max_err = max_err.max((gv - wv).abs());
+        }
+        assert!(max_err <= tol, "{what}: max_err={max_err} > {tol}");
+    };
     let make_sparse_inner = || {
         let mut inner = direct_inner();
         let mut cfg = (*inner.decoder.config).clone();
@@ -2759,11 +2778,33 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
             }
             let want_logits =
                 MxArray::concatenate_many(solo_rows.iter().collect(), Some(0)).unwrap();
-            assert_eq!(
-                bits_f32(&got_slice),
-                bits_f32(&want_logits),
-                "wave {wave_idx} lane {j} batched PLE+QSA verify_lanes logits must match serial step bit-for-bit"
+            assert_close(
+                &got_slice,
+                &want_logits,
+                1e-2,
+                &format!("wave {wave_idx} lane {j} batched PLE+QSA verify_lanes logits"),
             );
+            for r in 0..len {
+                let g_row = got_slice
+                    .slice_axis(0, r, r + 1)
+                    .unwrap()
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+                let w_row = want_logits
+                    .slice_axis(0, r, r + 1)
+                    .unwrap()
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap();
+                assert_eq!(
+                    argmax(&g_row),
+                    argmax(&w_row),
+                    "wave {wave_idx} lane {j} row {r} argmax must match serial step"
+                );
+            }
             // Roll back solo to exact `keeps[j]` frontier.
             solos[j]
                 .decoder
@@ -2791,16 +2832,34 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
 
     // Continuation after rollback + sparse boundary crossing: every lane's next
     // AR `step`, per-layer states (`ple_conv`, `conv`, `recurrent`, `index_keys`),
-    // and logical KV rows in the shared pool must match solo BIT-FOR-BIT!
+    // and logical KV rows in the shared pool must match solo within BF16 GEMM tolerance!
     for j in 0..3 {
         batched.activate_paged_seq(seqs[j]).unwrap();
         let next_tok = ((j * 7 + 9) as u32) % vocab;
         let got_next = batched.decoder.step(next_tok).unwrap();
         let want_next = solos[j].decoder.step(next_tok).unwrap();
+        assert_close(
+            &got_next,
+            &want_next,
+            1e-2,
+            &format!("post-rollback continuation step lane {j}"),
+        );
         assert_eq!(
-            bits_f32(&got_next),
-            bits_f32(&want_next),
-            "post-rollback continuation step lane {j} must match solo bit-for-bit"
+            argmax(
+                &got_next
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap()
+            ),
+            argmax(
+                &want_next
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap()
+            ),
+            "post-rollback continuation step lane {j} argmax must match solo"
         );
         batched.decoder.settle_metal_pending_gdn().unwrap();
         solos[j].decoder.settle_metal_pending_gdn().unwrap();
@@ -2816,7 +2875,7 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
             let (xa, ya): (Vec<_>, Vec<_>) = (x.arrays().collect(), y.arrays().collect());
             assert_eq!(xa.len(), ya.len(), "lane {j} layer {layer} state count");
             for (k, (a, b)) in xa.iter().zip(&ya).enumerate() {
-                assert_same_bits(a, b, &format!("lane {j} layer {layer} state {k}"));
+                assert_close(a, b, 1e-2, &format!("lane {j} layer {layer} state {k}"));
             }
         }
         let c = batched.decoder.config.clone();
@@ -2829,7 +2888,7 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
                 solos[j].decoder.index_keys(layer),
             ) {
                 (Some(a), Some(b)) => {
-                    assert_same_bits(&a, &b, &format!("lane {j} layer {layer} index keys"))
+                    assert_close(&a, &b, 1e-2, &format!("lane {j} layer {layer} index keys"))
                 }
                 (None, None) => {}
                 _ => panic!("lane {j} layer {layer} index keys mismatch"),
@@ -2852,10 +2911,69 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
                 c.head_dim,
             )
             .unwrap();
-            assert_same_bits(&bk, &sk, &format!("lane {j} layer {layer} logical K rows"));
-            assert_same_bits(&bv, &sv, &format!("lane {j} layer {layer} logical V rows"));
+            assert_close(
+                &bk,
+                &sk,
+                1e-2,
+                &format!("lane {j} layer {layer} logical K rows"),
+            );
+            assert_close(
+                &bv,
+                &sv,
+                1e-2,
+                &format!("lane {j} layer {layer} logical V rows"),
+            );
         }
     }
+
+    // --- Part C: 1L SPEC (`count <= 4`) crossing sparse indexer boundary
+    //     MUST remain strictly 0-ULP BIT-EXACT against serial `step`! ---
+    let mut spec_1l = make_sparse_inner();
+    let mut ar_1l = make_sparse_inner();
+    let p_1l = prompt(11, 4);
+    let _ = prefill_seq(&mut spec_1l, 1, &p_1l);
+    let _ = prefill_seq(&mut ar_1l, 1, &p_1l);
+    let row_1l = ScheduledVerifyRow {
+        seq_id: 1,
+        first_position: p_1l.len() as u32,
+        tokens: vec![3 % vocab, 7 % vocab, 11 % vocab, 5 % vocab],
+        speculative: true,
+    };
+    let spec_logits = spec_1l.verify_mtp(std::slice::from_ref(&row_1l)).unwrap();
+    let mut ar_rows = Vec::with_capacity(4);
+    let mut ar_keep2 = ar_1l.decoder.snapshot();
+    for (k, &tok) in row_1l.tokens.iter().enumerate() {
+        ar_rows.push(ar_1l.decoder.step(tok).unwrap());
+        if k + 1 == 2 {
+            ar_keep2 = ar_1l.decoder.snapshot();
+        }
+    }
+    let ar_logits = MxArray::concatenate_many(ar_rows.iter().collect(), Some(0)).unwrap();
+    assert_eq!(
+        bits_f32(&spec_logits),
+        bits_f32(&ar_logits),
+        "1L SPEC (count=4) crossing sparse indexer boundary must match 1L AR bit-for-bit"
+    );
+    spec_1l
+        .commit_mtp(&[ScheduledVerifyCommit { seq_id: 1, keep: 2 }])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    ar_1l
+        .decoder
+        .paged
+        .as_mut()
+        .unwrap()
+        .rollback_last_tokens(2)
+        .unwrap();
+    ar_1l.decoder.restore_state(ar_keep2);
+    spec_1l.activate_paged_seq(1).unwrap();
+    let next_1l = 9 % vocab;
+    assert_eq!(
+        bits_f32(&spec_1l.decoder.step(next_1l).unwrap()),
+        bits_f32(&ar_1l.decoder.step(next_1l).unwrap()),
+        "1L SPEC post-rollback continuation must match 1L AR bit-for-bit"
+    );
 }
 
 /// Wave-2 Codex Review Regression 1: Forced `paged_qsa_attention_batch` decline
@@ -4745,4 +4863,350 @@ fn wave2_solo_verify_mtp_reuses_gather_block_table_cache_within_page() {
         0,
         "release_scheduled_recurrent_for must clear gather_block_cache even for a parked sequence"
     );
+}
+
+/// Bit-exact `0.0`-ULP regression test comparing AOT `gdn_verify_batch_deferred`
+/// (+ `gdn_replay_settle`) across 2 consecutive waves with `prev_keep > 0`
+/// against chained `complete_gdn` (`mlx_qwen4_complete_gdn` -> `complete_gdn_metal`)
+/// on real Flash-Next `(16, 48, 128, 128)` geometry with wide realistic
+/// activations spanning BF16 sigmoid boundaries, negative/positive gate inputs,
+/// and non-trivial recurrent state magnitudes.
+#[test]
+fn gdn_verify_batch_deferred_bit_exact_zero_ulp_vs_complete_gdn_metal() {
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let arch = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
+    let kc = 4usize;
+    let hist_len = kc - 1;
+    let w = 10240i64;
+    let hk = 16i64;
+    let hv = 48i64;
+    let dk = 128i64;
+    let dv = 128i64;
+    let eps = 1e-6f64;
+
+    unsafe { mlx_sys::mlx_seed(0xD6E8_7777) };
+    let conv_w = MxArray::random_normal(&[w, kc as i64], 0.0, 0.85, Some(DType::Float32)).unwrap();
+    let scale = MxArray::random_normal(&[hv], -0.6, 0.5, Some(DType::Float32))
+        .unwrap()
+        .abs()
+        .unwrap()
+        .negative()
+        .unwrap();
+    let dt = MxArray::random_normal(&[hv], 0.0, 1.5, Some(DType::Float32)).unwrap();
+    let norm_w = MxArray::random_normal(&[dv], 1.0, 0.35, Some(DType::Float32)).unwrap();
+
+    let serial_step = |qkv_row: &MxArray,
+                       z_row: &MxArray,
+                       a_row: &MxArray,
+                       b_row: &MxArray,
+                       hist: &MxArray,
+                       state: &MxArray|
+     -> (MxArray, MxArray, MxArray) {
+        math::complete_gdn(
+            &qkv_row.reshape(&[1, 1, w]).unwrap(),
+            &z_row.reshape(&[1, 1, hv, dv]).unwrap(),
+            &a_row.reshape(&[1, 1, hv]).unwrap(),
+            &b_row.reshape(&[1, 1, hv]).unwrap(),
+            &conv_w,
+            hist,
+            &scale,
+            &dt,
+            state,
+            &norm_w,
+            eps,
+        )
+        .unwrap()
+    };
+
+    let diff_stats = |got: &MxArray, want: &MxArray| -> (usize, f32) {
+        let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let r = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert_eq!(g.len(), r.len());
+        let mut diffs = 0usize;
+        let mut max_abs = 0.0f32;
+        for (&a, &b) in g.iter().zip(r.iter()) {
+            if a.to_bits() != b.to_bits() {
+                diffs += 1;
+                max_abs = max_abs.max((a - b).abs());
+            }
+        }
+        (diffs, max_abs)
+    };
+
+    // Exercise both L=1 (1L SPEC) and L=4 (4L ragged) across 2 consecutive waves
+    // with `prev_keep > 0`, covering wide activations (`std=2.5`) and gate values
+    // (`std=3.0`) that hit BF16 halfway/exp boundaries and `log1p` across [-10, +10].
+    let mut global_max_abs = 0.0f32;
+    for &(num_lanes, wave1_lens, keep1, wave2_lens, keep2) in &[
+        (
+            1usize,
+            &[4usize][..],
+            &[3usize][..],
+            &[4usize][..],
+            &[2usize][..],
+        ),
+        (
+            4usize,
+            &[4usize, 3, 2, 4][..],
+            &[3usize, 2, 1, 4][..],
+            &[3usize, 4, 2, 3][..],
+            &[2usize, 3, 2, 1][..],
+        ),
+    ] {
+        let mut ref_states: Vec<MxArray> = (0..num_lanes)
+            .map(|_| {
+                MxArray::random_normal(&[1, hv, dv, dk], 0.0, 0.8, Some(DType::Float32)).unwrap()
+            })
+            .collect();
+        let mut ref_convs: Vec<MxArray> = (0..num_lanes)
+            .map(|_| {
+                MxArray::random_normal(&[hist_len as i64, w], 0.0, 2.5, Some(DType::BFloat16))
+                    .unwrap()
+            })
+            .collect();
+        let init_state = if num_lanes == 1 {
+            ref_states[0].clone()
+        } else {
+            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+        };
+        let init_conv = {
+            let vs: Vec<_> = ref_convs
+                .iter()
+                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                .collect();
+            if num_lanes == 1 {
+                vs[0].clone()
+            } else {
+                MxArray::concatenate_many(vs.iter().collect(), Some(0)).unwrap()
+            }
+        };
+
+        let t1: i64 = wave1_lens.iter().sum::<usize>() as i64;
+        let qkv1 = MxArray::random_normal(&[1, t1, w], 0.0, 2.5, Some(DType::BFloat16)).unwrap();
+        let z1 = MxArray::random_normal(&[1, t1, hv, dv], 0.0, 3.0, Some(DType::BFloat16)).unwrap();
+        let a1 = MxArray::random_normal(&[1, t1, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
+        let b1 = MxArray::random_normal(&[1, t1, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
+        let mut roff1 = vec![0i32];
+        for &r in wave1_lens {
+            roff1.push(*roff1.last().unwrap() + r as i32);
+        }
+
+        let w1 = crate::kernels::qwen4::metal::gdn_verify_batch_deferred(
+            &qkv1,
+            &z1,
+            &a1,
+            &b1,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &init_state,
+            &init_conv,
+            &MxArray::zeros(&[1, w], Some(DType::BFloat16)).unwrap(),
+            &MxArray::zeros(&[1, hk, dk], Some(DType::BFloat16)).unwrap(),
+            &MxArray::zeros(&[1, hv, dv], Some(DType::BFloat16)).unwrap(),
+            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+            &MxArray::zeros(&[1, hv], Some(DType::Float32)).unwrap(),
+            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
+            &MxArray::from_int32(&vec![0i32; num_lanes + 1], &[(num_lanes + 1) as i64]).unwrap(),
+            &MxArray::from_int32(&vec![0i32; num_lanes], &[num_lanes as i64]).unwrap(),
+            eps,
+            true,
+        )
+        .unwrap()
+        .expect("AOT gdn_verify_batch_deferred must run on Metal");
+
+        let mut ref_outs1 = Vec::new();
+        for l in 0..num_lanes {
+            let mut s = ref_states[l].clone();
+            let mut h = ref_convs[l].clone();
+            for j in 0..wave1_lens[l] {
+                let row = roff1[l] as i64 + j as i64;
+                let (y, ns, nh) = serial_step(
+                    &qkv1.slice_axis(1, row, row + 1).unwrap(),
+                    &z1.slice_axis(1, row, row + 1).unwrap(),
+                    &a1.slice_axis(1, row, row + 1).unwrap(),
+                    &b1.slice_axis(1, row, row + 1).unwrap(),
+                    &h,
+                    &s,
+                );
+                ref_outs1.push(y);
+                s = ns;
+                h = nh;
+                if j + 1 == keep1[l] {
+                    ref_states[l] = s.clone();
+                    ref_convs[l] = h.clone();
+                }
+            }
+        }
+        let want_out1 = MxArray::concatenate_many(ref_outs1.iter().collect(), Some(1)).unwrap();
+        let (d1, m1) = diff_stats(&w1.out, &want_out1);
+        global_max_abs = global_max_abs.max(m1);
+        assert_eq!(
+            (d1, m1),
+            (0, 0.0),
+            "arch={arch} L={num_lanes} wave1 out diverged"
+        );
+        assert_same_bits(&w1.out, &want_out1, &format!("L={num_lanes} wave1 out"));
+
+        // Wave 2 with prev_keep > 0 on every lane!
+        let t2: i64 = wave2_lens.iter().sum::<usize>() as i64;
+        let qkv2 = MxArray::random_normal(&[1, t2, w], 0.0, 2.5, Some(DType::BFloat16)).unwrap();
+        let z2 = MxArray::random_normal(&[1, t2, hv, dv], 0.0, 3.0, Some(DType::BFloat16)).unwrap();
+        let a2 = MxArray::random_normal(&[1, t2, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
+        let b2 = MxArray::random_normal(&[1, t2, hv], 0.0, 3.0, Some(DType::Float32)).unwrap();
+        let mut roff2 = vec![0i32];
+        for &r in wave2_lens {
+            roff2.push(*roff2.last().unwrap() + r as i32);
+        }
+        let pkeep1: Vec<i32> = keep1.iter().map(|&k| k as i32).collect();
+
+        let w2 = crate::kernels::qwen4::metal::gdn_verify_batch_deferred(
+            &qkv2,
+            &z2,
+            &a2,
+            &b2,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &w1.state_out,
+            &w1.conv_out,
+            &qkv1.reshape(&[t1, w]).unwrap(),
+            &w1.k_tape,
+            &w1.v_tape,
+            &w1.g_tape,
+            &w1.beta_tape,
+            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
+            &MxArray::from_int32(&roff1, &[roff1.len() as i64]).unwrap(),
+            &MxArray::from_int32(&pkeep1, &[pkeep1.len() as i64]).unwrap(),
+            eps,
+            true,
+        )
+        .unwrap()
+        .expect("AOT gdn_verify_batch_deferred wave 2 must run on Metal");
+
+        let want_s1 = if num_lanes == 1 {
+            ref_states[0].clone()
+        } else {
+            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+        };
+        let want_c1 = {
+            let vs: Vec<_> = ref_convs
+                .iter()
+                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                .collect();
+            if num_lanes == 1 {
+                vs[0].clone()
+            } else {
+                MxArray::concatenate_many(vs.iter().collect(), Some(0)).unwrap()
+            }
+        };
+        let (ds1, ms1) = diff_stats(&w2.state_out, &want_s1);
+        let (dc1, mc1) = diff_stats(&w2.conv_out, &want_c1);
+        global_max_abs = global_max_abs.max(ms1).max(mc1);
+        assert_eq!(
+            (ds1, ms1, dc1, mc1),
+            (0, 0.0, 0, 0.0),
+            "arch={arch} L={num_lanes} wave2 settled diverged"
+        );
+        assert_same_bits(
+            &w2.state_out,
+            &want_s1,
+            &format!("L={num_lanes} wave2 state_out"),
+        );
+        assert_same_bits(
+            &w2.conv_out,
+            &want_c1,
+            &format!("L={num_lanes} wave2 conv_out"),
+        );
+
+        let mut ref_outs2 = Vec::new();
+        for l in 0..num_lanes {
+            let mut s = ref_states[l].clone();
+            let mut h = ref_convs[l].clone();
+            for j in 0..wave2_lens[l] {
+                let row = roff2[l] as i64 + j as i64;
+                let (y, ns, nh) = serial_step(
+                    &qkv2.slice_axis(1, row, row + 1).unwrap(),
+                    &z2.slice_axis(1, row, row + 1).unwrap(),
+                    &a2.slice_axis(1, row, row + 1).unwrap(),
+                    &b2.slice_axis(1, row, row + 1).unwrap(),
+                    &h,
+                    &s,
+                );
+                ref_outs2.push(y);
+                s = ns;
+                h = nh;
+                if j + 1 == keep2[l] {
+                    ref_states[l] = s.clone();
+                    ref_convs[l] = h.clone();
+                }
+            }
+        }
+        let want_out2 = MxArray::concatenate_many(ref_outs2.iter().collect(), Some(1)).unwrap();
+        let (d2, m2) = diff_stats(&w2.out, &want_out2);
+        global_max_abs = global_max_abs.max(m2);
+        assert_eq!(
+            (d2, m2),
+            (0, 0.0),
+            "arch={arch} L={num_lanes} wave2 out diverged"
+        );
+        assert_same_bits(&w2.out, &want_out2, &format!("L={num_lanes} wave2 out"));
+
+        // Replay settle after Wave 2 (`keep2 > 0` on every lane).
+        let pkeep2: Vec<i32> = keep2.iter().map(|&k| k as i32).collect();
+        let (set_s2, set_c2) = crate::kernels::qwen4::metal::gdn_replay_settle(
+            &w2.state_out,
+            &w2.conv_out,
+            &qkv2.reshape(&[t2, w]).unwrap(),
+            &w2.k_tape,
+            &w2.v_tape,
+            &w2.g_tape,
+            &w2.beta_tape,
+            &MxArray::from_int32(&roff2, &[roff2.len() as i64]).unwrap(),
+            &MxArray::from_int32(&pkeep2, &[pkeep2.len() as i64]).unwrap(),
+            true,
+        )
+        .unwrap()
+        .expect("AOT gdn_replay_settle must run on Metal");
+
+        let want_s2 = if num_lanes == 1 {
+            ref_states[0].clone()
+        } else {
+            MxArray::concatenate_many(ref_states.iter().collect(), Some(0)).unwrap()
+        };
+        let want_c2 = {
+            let vs: Vec<_> = ref_convs
+                .iter()
+                .map(|c| c.reshape(&[1, hist_len as i64, w]).unwrap())
+                .collect();
+            if num_lanes == 1 {
+                vs[0].clone()
+            } else {
+                MxArray::concatenate_many(vs.iter().collect(), Some(0)).unwrap()
+            }
+        };
+        let (ds2, ms2) = diff_stats(&set_s2, &want_s2);
+        let (dc2, mc2) = diff_stats(&set_c2, &want_c2);
+        global_max_abs = global_max_abs.max(ms2).max(mc2);
+        assert_eq!(
+            (ds2, ms2, dc2, mc2),
+            (0, 0.0, 0, 0.0),
+            "arch={arch} L={num_lanes} replay_settle diverged"
+        );
+        assert_same_bits(
+            &set_s2,
+            &want_s2,
+            &format!("L={num_lanes} replay_settle state"),
+        );
+        assert_same_bits(
+            &set_c2,
+            &want_c2,
+            &format!("L={num_lanes} replay_settle conv"),
+        );
+    }
+    assert_eq!(global_max_abs, 0.0);
 }

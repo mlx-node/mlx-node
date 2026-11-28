@@ -1169,6 +1169,31 @@ std::string paged_qsa_kernel_name(int head_dim, bool is_int8,
          (is_int8 ? "_int8_h" : "_bf16_h") + std::to_string(heads_per_group);
 }
 
+inline void bind_paged_qsa_pool_plane(
+    mlx::core::metal::CommandEncoder &enc,
+    const array &plane,
+    int idx,
+    uint32_t pool_blocks,
+    size_t active_blocks) {
+  // Charge only the active-block upper bound reachable via `block_tables`
+  // (`min(pool_blocks, num_lanes * max_pages)`) to MLX's command-buffer memory
+  // budget instead of the entire KV pool (up to 3 GiB at long context).
+  const bool bounded = active_blocks < pool_blocks &&
+      plane.ndim() >= 2 &&
+      plane.shape(0) == static_cast<int>(pool_blocks) &&
+      plane.flags().row_contiguous &&
+      plane.offset() == 0 &&
+      plane.data_size() == plane.size() &&
+      (plane.data_size() % pool_blocks) == 0;
+  if (bounded) {
+    const size_t units_per_block = plane.data_size() / pool_blocks;
+    enc.set_input_array_with_budget(
+        plane, idx, units_per_block * active_blocks);
+  } else {
+    enc.set_input_array(plane, idx);
+  }
+}
+
 class Qwen4PagedQsaAttentionBatch final : public mlx::core::UnaryPrimitive {
 public:
   Qwen4PagedQsaAttentionBatch(mlx::core::Stream s, float scale, int page_size,
@@ -1240,11 +1265,24 @@ public:
         0u,
     };
 
+    const uint32_t num_lanes = static_cast<uint32_t>(bound[5].shape(0));
+    const size_t active_blocks = std::min<size_t>(
+        pool_blocks, size_t(num_lanes) * size_t(max_pages));
     const std::string kname =
         paged_qsa_kernel_name(head_dim_, is_int8_, heads_per_group_);
     auto *pipe = get_cached_paged_qsa_pipe(d, kname);
     enc.set_compute_pipeline_state(pipe);
-    for (int i = 0; i < 10; ++i) {
+    enc.set_input_array(bound[0], 0);
+    bind_paged_qsa_pool_plane(enc, bound[1], 1, pool_blocks, active_blocks);
+    bind_paged_qsa_pool_plane(enc, bound[2], 2, pool_blocks, active_blocks);
+    if (is_int8_) {
+      bind_paged_qsa_pool_plane(enc, bound[3], 3, pool_blocks, active_blocks);
+      bind_paged_qsa_pool_plane(enc, bound[4], 4, pool_blocks, active_blocks);
+    } else {
+      enc.set_input_array(bound[3], 3);
+      enc.set_input_array(bound[4], 4);
+    }
+    for (int i = 5; i < 10; ++i) {
       enc.set_input_array(bound[i], i);
     }
     enc.set_output_array(out, 10);

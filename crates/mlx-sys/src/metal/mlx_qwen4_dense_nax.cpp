@@ -136,7 +136,11 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   const uint32_t splits = choose_splits(n, k);
   const Qwen4DenseNaxParams params{m, n, k, splits};
-  const std::string kname = (m <= 8u) ? "qwen4_q8_nax_m8" : "qwen4_q8_nax_m16";
+  // Always route M in 1..=16 to `qwen4_q8_nax_m16`: native `matmul2d(16, 32, 32)`
+  // is 30-45% faster than `matmul2d(8, 32, 32)` on M5 Max and already bounds-
+  // checks `a_row < M` and `r < M` (keeping `qwen4_q8_nax_m8` exported in the
+  // metallib for any direct references).
+  const std::string kname = "qwen4_q8_nax_m16";
   const float dummy_f32 = 0.0f;
 
   if (splits == 1u) {
