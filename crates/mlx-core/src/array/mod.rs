@@ -124,6 +124,8 @@ pub struct MxArray {
 
 impl MxArray {
     pub(crate) fn from_handle(handle: *mut sys::mlx_array, context: &str) -> Result<Self> {
+        #[cfg(all(test, windows))]
+        windows_test_thread_cleanup::arm();
         Ok(Self {
             handle: Arc::new(MxHandle(check_handle(handle, context)?)),
         })
@@ -153,3 +155,67 @@ impl Clone for MxArray {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod array_ops_tests;
+
+/// On Windows CUDA, MLX caches thread-local cuDNN handles and graphs whose C++
+/// TLS destructors run under the Windows Loader Lock (`DllMain` / PE TLS
+/// callbacks), where `cudnnDestroy` fails with `cudaErrorDevicesUnavailable`
+/// and aborts (`0xc0000409`). Production `ModelThread`s call
+/// `mlx_clear_streams()` before exit; libtest worker threads do not.
+///
+/// Windows invokes FLS (`FlsAlloc`) callbacks from `RtlExitUserThread` *before*
+/// `LdrShutdownThread` acquires the Loader Lock, so arming a test-only FLS slot
+/// releases per-thread cuDNN/CUDA stream state cleanly for every `#[test]`.
+#[cfg(all(test, windows))]
+mod windows_test_thread_cleanup {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FlsAlloc(lp_callback: Option<unsafe extern "system" fn(*mut c_void)>) -> u32;
+        fn FlsSetValue(dw_fls_index: u32, lp_fls_data: *const c_void) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlDllShutdownInProgress() -> u8;
+    }
+
+    unsafe extern "system" fn on_thread_exit(data: *mut c_void) {
+        if data.is_null() {
+            return;
+        }
+        // Skip during ExitProcess (LdrShutdownProcess holds the Loader Lock).
+        if unsafe { RtlDllShutdownInProgress() } != 0 {
+            return;
+        }
+        unsafe {
+            mlx_sys::mlx_clear_streams();
+        }
+    }
+
+    static FLS_INDEX: OnceLock<u32> = OnceLock::new();
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[inline]
+    pub(super) fn arm() {
+        ARMED.with(|armed| {
+            if armed.get() {
+                return;
+            }
+            armed.set(true);
+            let idx = *FLS_INDEX.get_or_init(|| unsafe { FlsAlloc(Some(on_thread_exit)) });
+            if idx != FLS_OUT_OF_INDEXES {
+                unsafe {
+                    FlsSetValue(idx, std::ptr::dangling::<c_void>());
+                }
+            }
+        });
+    }
+}

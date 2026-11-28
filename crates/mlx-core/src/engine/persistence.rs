@@ -28,6 +28,16 @@ pub(crate) fn compiled_forward_backend_available() -> bool {
     crate::accelerator::host_has_metal()
 }
 
+/// Whether the GPU block-paged KV backend can run on this host (Metal or CUDA).
+///
+/// Used by generic paged KV pools, schedulers, and cold-tier caches that run on
+/// both Metal and CUDA, while [`compiled_forward_backend_available`] remains
+/// Metal-only for genuinely Metal-specific kernels and async-overlap paths.
+#[inline]
+pub(crate) fn paged_kv_backend_available() -> bool {
+    crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available()
+}
+
 /// Strip the known Qwen3.5 vision-tower wrappers from a checkpoint key.
 ///
 /// Converted mlx-vlm artifacts commonly use `visual.*` or

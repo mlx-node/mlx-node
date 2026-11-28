@@ -475,10 +475,13 @@ impl LoopController {
         kept.add(&added)
     }
 
-    /// Fused Metal path: for `T <= 32` with FP32 weights, runs coalesced exact-FP32
-    /// `inkling2_loop_ctrl_down` + `inkling2_loop_ctrl_up_blend_norm` (zero `[T, 2D]` DRAM
-    /// intermediates and zero 64x64-padded FP32 `steel_matmul`!). Falls back to MLX matmul
-    /// for large prefill (`T > 32`) or BF16 weights, and cleanly on non-Metal.
+    /// Fused GPU path:
+    /// - Metal: for `T <= 32` with FP32/BF16 weights, runs coalesced `inkling2_loop_ctrl_fused_single`.
+    /// - CUDA: runs `run_cuda_loop_ctrl_norm` (single-launch fused `loop_ctrl_norm_cuda` for
+    ///   `T <= 16` and Tensor Core `loop_up_blend_rms_norm_cuda` for `T > 16` when `out_dtype == BF16`).
+    /// - Shared GPU fallback (large prefill / tiny test dims / FP32 `out_dtype`): runs
+    ///   `inkling2_pair_rms_norm` + MLX matmuls + `inkling2_loop_blend_rms_norm`.
+    /// - CPU fallback: delegates to `forward_fused_rms_norm_with_hats`.
     pub fn forward_fused_rms_norm(
         &self,
         dest: &MxArray,
@@ -487,11 +490,11 @@ impl LoopController {
         eps: f32,
         out_dtype: DType,
     ) -> Result<MxArray> {
+        let t = msg.shape_at(0)?;
+        let d = self.dim;
         #[cfg(target_os = "macos")]
         {
             if unsafe { mlx_sys::mlx_metal_is_available() } {
-                let t = msg.shape_at(0)?;
-                let d = self.dim;
                 let rank = self.down_proj_w.shape_at(0)?;
                 let w_dtype = self.down_proj_w.dtype()?;
                 let (min_t, max_t) = fused_loop_ctrl_range();
@@ -513,22 +516,43 @@ impl LoopController {
                         out_dtype,
                     );
                 }
-                let pair =
-                    super::kernels::inkling2_pair_rms_norm(dest, msg, ATTN_RES_EPS, w_dtype)?;
-                let h = pair.matmul(&self.down_proj_t)?;
-                let gf = h.matmul(&self.gain_forget_proj_t)?;
-                let gain_raw = gf.slice(&[0, 0], &[t, d])?;
-                let forget_raw = gf.slice(&[0, d], &[t, 2 * d])?;
-                return super::kernels::inkling2_loop_blend_rms_norm(
-                    dest,
-                    msg,
-                    &gain_raw,
-                    &forget_raw,
-                    norm_weight,
-                    eps,
-                    out_dtype,
-                );
             }
+        }
+        if crate::kernels::inkling2::available()
+            && out_dtype == DType::BFloat16
+            && let Ok(t_usize) = usize::try_from(t)
+            && let Some(out) = super::cuda_forward::run_cuda_loop_ctrl_norm(
+                dest,
+                msg,
+                &self.down_proj_w,
+                &self.down_proj_t,
+                &self.gain_forget_w,
+                &self.gain_forget_proj_t,
+                norm_weight,
+                eps,
+                1,
+                true,
+                t_usize,
+            )?
+        {
+            return Ok(out);
+        }
+        if crate::engine::persistence::paged_kv_backend_available() {
+            let w_dtype = self.down_proj_w.dtype()?;
+            let pair = super::kernels::inkling2_pair_rms_norm(dest, msg, ATTN_RES_EPS, w_dtype)?;
+            let h = pair.matmul(&self.down_proj_t)?;
+            let gf = h.matmul(&self.gain_forget_proj_t)?;
+            let gain_raw = gf.slice(&[0, 0], &[t, d])?;
+            let forget_raw = gf.slice(&[0, d], &[t, 2 * d])?;
+            return super::kernels::inkling2_loop_blend_rms_norm(
+                dest,
+                msg,
+                &gain_raw,
+                &forget_raw,
+                norm_weight,
+                eps,
+                out_dtype,
+            );
         }
         self.forward_fused_rms_norm_with_hats(dest, msg, None, None, norm_weight, eps, out_dtype)
     }
@@ -547,19 +571,16 @@ impl LoopController {
     ) -> Result<MxArray> {
         let (gain_raw, forget_raw) =
             self.compute_raw_gates_with_hats(dest, msg, d_hat_opt, m_hat_opt)?;
-        #[cfg(target_os = "macos")]
-        {
-            if unsafe { mlx_sys::mlx_metal_is_available() } {
-                return super::kernels::inkling2_loop_blend_rms_norm(
-                    dest,
-                    msg,
-                    &gain_raw,
-                    &forget_raw,
-                    norm_weight,
-                    eps,
-                    out_dtype,
-                );
-            }
+        if crate::engine::persistence::paged_kv_backend_available() {
+            return super::kernels::inkling2_loop_blend_rms_norm(
+                dest,
+                msg,
+                &gain_raw,
+                &forget_raw,
+                norm_weight,
+                eps,
+                out_dtype,
+            );
         }
         let dest_f32 = if dest.dtype()? == DType::Float32 {
             dest.clone()
@@ -761,26 +782,51 @@ impl LoopLayerControllers {
                         out_dtype,
                     );
                 }
-                let pair_3 =
-                    super::kernels::inkling2_pair_rms_norm(dest, msgs_qkv, ATTN_RES_EPS, w_dtype)?;
-                let h_3 = pair_3.matmul(&self.qkv_down_proj_t)?;
-                let gf_3 = h_3.matmul(&self.qkv_gain_forget_proj_t)?;
-                let gain_3 = gf_3.slice(&[0, 0, 0], &[3, t, d])?;
-                let forget_3 = gf_3.slice(&[0, 0, d], &[3, t, 2 * d])?;
-                let out_3 = super::kernels::inkling2_loop_blend_rms_norm(
-                    dest,
-                    msgs_qkv,
-                    &gain_3,
-                    &forget_3,
-                    norm_weight,
-                    eps,
-                    out_dtype,
-                )?;
-                let x_q = out_3.slice(&[0, 0, 0], &[1, t, d])?.squeeze(Some(&[0]))?;
-                let x_k = out_3.slice(&[1, 0, 0], &[2, t, d])?.squeeze(Some(&[0]))?;
-                let x_v = out_3.slice(&[2, 0, 0], &[3, t, d])?.squeeze(Some(&[0]))?;
-                return Ok((x_q, x_k, x_v));
             }
+        }
+        if crate::kernels::inkling2::available()
+            && out_dtype == DType::BFloat16
+            && let Ok(t_usize) = usize::try_from(t)
+            && let Some(out_3) = super::cuda_forward::run_cuda_loop_ctrl_norm(
+                dest,
+                msgs_qkv,
+                &self.qkv_down_w,
+                &self.qkv_down_proj_t,
+                &self.qkv_gain_forget_w,
+                &self.qkv_gain_forget_proj_t,
+                norm_weight,
+                eps,
+                3,
+                false,
+                t_usize,
+            )?
+        {
+            let x_q = out_3.slice(&[0, 0, 0], &[1, t, d])?.squeeze(Some(&[0]))?;
+            let x_k = out_3.slice(&[1, 0, 0], &[2, t, d])?.squeeze(Some(&[0]))?;
+            let x_v = out_3.slice(&[2, 0, 0], &[3, t, d])?.squeeze(Some(&[0]))?;
+            return Ok((x_q, x_k, x_v));
+        }
+        if crate::engine::persistence::paged_kv_backend_available() {
+            let w_dtype = self.qkv_down_w.dtype()?;
+            let pair_3 =
+                super::kernels::inkling2_pair_rms_norm(dest, msgs_qkv, ATTN_RES_EPS, w_dtype)?;
+            let h_3 = pair_3.matmul(&self.qkv_down_proj_t)?;
+            let gf_3 = h_3.matmul(&self.qkv_gain_forget_proj_t)?;
+            let gain_3 = gf_3.slice(&[0, 0, 0], &[3, t, d])?;
+            let forget_3 = gf_3.slice(&[0, 0, d], &[3, t, 2 * d])?;
+            let out_3 = super::kernels::inkling2_loop_blend_rms_norm(
+                dest,
+                msgs_qkv,
+                &gain_3,
+                &forget_3,
+                norm_weight,
+                eps,
+                out_dtype,
+            )?;
+            let x_q = out_3.slice(&[0, 0, 0], &[1, t, d])?.squeeze(Some(&[0]))?;
+            let x_k = out_3.slice(&[1, 0, 0], &[2, t, d])?.squeeze(Some(&[0]))?;
+            let x_v = out_3.slice(&[2, 0, 0], &[3, t, d])?.squeeze(Some(&[0]))?;
+            return Ok((x_q, x_k, x_v));
         }
         let msg_q = msgs_qkv
             .slice(&[0, 0, 0], &[1, t, d])?
@@ -1159,10 +1205,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_loop_ctrl_mixed_bf16_f32_fused_matches_f32_reference() {
-        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let d = 16i64;

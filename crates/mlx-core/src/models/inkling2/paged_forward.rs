@@ -57,15 +57,13 @@ use super::attn_res::{ATTN_RES_EPS, apply_sublayer_rms_norm};
 use super::config::Inkling2Config;
 use super::dflash2::Inkling2DraftContext;
 use super::dspark::Inkling2DsparkContext;
+#[cfg(target_os = "macos")]
+use super::kernels::inkling2_oproj_sconv_k4_ragged_tree;
 use super::kernels::{
     Inkling2KvDtype, inkling2_block_attn_res, inkling2_lm_head_softcap,
     inkling2_lm_head_softcap_argmax, inkling2_paged_attention_ex_tree,
     inkling2_paged_prefill_attention_ex_tree, inkling2_paged_prefill_mpp_supported,
-    inkling2_qr_clip,
-};
-#[cfg(target_os = "macos")]
-use super::kernels::{
-    inkling2_oproj_sconv_k4_ragged_tree, inkling2_qr_clip_sconv_k4_kv_prep_paged_tree,
+    inkling2_qr_clip, inkling2_qr_clip_sconv_k4_kv_prep_paged_tree,
 };
 use super::kv_cache::{
     INKLING2_PAGED_PREFILL_MAX_CHUNK, Inkling2KVCacheCoordinator, Inkling2PagedConfig,
@@ -794,7 +792,6 @@ struct GroupAttentionMeta {
     per_seq_live_blocks: Vec<i32>,
     /// Prebuilt `int64` write slot mapping (`(slot_mapping, total_queries)`) computed ONCE
     /// per KV group before the 48-visit loop for fused `sconv_k4_kv_prep_paged` writes.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     write_slot_mapping: Option<(MxArray, u32)>,
 }
 
@@ -2722,13 +2719,23 @@ impl Inkling2Inner {
         let build_res: Result<Inkling2PrefillRun> = (|| {
             let ids_i32: Vec<i32> = chunk.iter().map(|&id| id as i32).collect();
             let ids_arr = MxArray::from_int32(&ids_i32, &[rows as i64])?;
-            let raw_emb = self.embed_tokens.forward(&ids_arr)?;
-            let partial = apply_sublayer_rms_norm(
-                &raw_emb,
-                &self.embed_norm,
-                self.config.rms_norm_eps as f32,
-                act_dtype,
-            )?;
+            let partial = if act_dtype == DType::BFloat16
+                && let Some(fused) = super::cuda_forward::try_embed_rmsnorm_cuda(
+                    &self.embed_tokens,
+                    &ids_arr,
+                    &self.embed_norm,
+                    self.config.rms_norm_eps as f32,
+                )? {
+                fused
+            } else {
+                let raw_emb = self.embed_tokens.forward(&ids_arr)?;
+                apply_sublayer_rms_norm(
+                    &raw_emb,
+                    &self.embed_norm,
+                    self.config.rms_norm_eps as f32,
+                    act_dtype,
+                )?
+            };
 
             let use_mpp_prefill = rows > 1 && inkling2_paged_prefill_mpp_supported();
             let mpp_pass = if rows <= prefill_plan::INKLING2_VERIFY_ROWS {
@@ -2756,7 +2763,6 @@ impl Inkling2Inner {
                         .coordinator
                         .adapter_mut(gid)
                         .map_err(Error::from_reason)?;
-                    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                     let mut meta = build_group_attention_meta_for_mode(
                         adapter,
                         &seq_q_lens,
@@ -2764,8 +2770,7 @@ impl Inkling2Inner {
                         false,
                         None,
                     )?;
-                    #[cfg(target_os = "macos")]
-                    {
+                    if crate::engine::persistence::paged_kv_backend_available() {
                         meta.write_slot_mapping = Some(
                             adapter
                                 .build_single_write_slot_mapping(seq_id, first_pos, rows, first_pos)
@@ -3353,8 +3358,81 @@ impl Inkling2Inner {
             }
         }
 
+        // Fast CUDA single-pass LM head + unpadded vocab slice + softcap (or zero-DRAM argmax)
+        // for M <= 16 (SymQ8 / AffineQ8 / dense BF16); returns `Ok(None)` cleanly on M > 16 or
+        // off-contract shapes/quant formats so we fall through to `forward_logits_keep_f32`.
+        if crate::kernels::inkling2::sm80_available()
+            && lm_in.dtype()? == DType::BFloat16
+            && lm_in.ndim()? == 2
+        {
+            let m = lm_in.shape_at(0)?;
+            if (1..=16).contains(&m) {
+                let out_mode = match logits_output {
+                    LogitsOutput::FullSoftcap => crate::kernels::inkling2::LmHeadOutMode::LogitsF32,
+                    LogitsOutput::GreedyArgmax => {
+                        crate::kernels::inkling2::LmHeadOutMode::GreedyArgmax
+                    }
+                };
+                let fast = match &self.lm_head {
+                    crate::models::quantized_linear::LinearProj::Quantized(ql)
+                        if ql.grouped_moe_plain_projection()
+                            && ql.mode() == crate::models::quantized_linear::DEFAULT_QUANT_MODE
+                            && ql.bits() == 8
+                            && ql.group_size() == 32 =>
+                    {
+                        let vocab_cols = ql.get_weight().shape_at(0)? as usize;
+                        let out_cols = unpadded.min(vocab_cols);
+                        let biases = if ql.is_symmetric_q8() {
+                            Some(None)
+                        } else {
+                            ql.get_biases().map(Some)
+                        };
+                        if let (Some(biases), Ok(unpadded_i32)) = (biases, i32::try_from(out_cols))
+                        {
+                            crate::kernels::inkling2::lm_head_softcap_cuda(
+                                &lm_in,
+                                ql.get_weight(),
+                                Some(ql.get_scales()),
+                                biases,
+                                unpadded_i32,
+                                cap,
+                                out_mode,
+                            )?
+                        } else {
+                            None
+                        }
+                    }
+                    crate::models::quantized_linear::LinearProj::Standard(lin)
+                        if lin.get_bias().is_none()
+                            && lin.get_weight().dtype()? == DType::BFloat16 =>
+                    {
+                        let w = lin.get_weight();
+                        let vocab_cols = w.shape_at(0)? as usize;
+                        let out_cols = unpadded.min(vocab_cols);
+                        if let Ok(unpadded_i32) = i32::try_from(out_cols) {
+                            crate::kernels::inkling2::lm_head_softcap_cuda(
+                                &lm_in,
+                                &w,
+                                None,
+                                None,
+                                unpadded_i32,
+                                cap,
+                                out_mode,
+                            )?
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(out) = fast {
+                    return Ok((Some(out), captured_norm));
+                }
+            }
+        }
+
         // Keep FP32 logits directly when `lm_head` already outputs FP32, then fuse vocab slice +
-        // `30.0 * tanh(x / 30.0)` softcap in 1 Metal dispatch!
+        // `30.0 * tanh(x / 30.0)` softcap in 1 GPU dispatch!
         let logits_full = self.lm_head.forward_logits_keep_f32(&lm_in)?;
         let vocab_cols = logits_full.shape_at(1)? as usize;
         let out_cols = unpadded.min(vocab_cols);
@@ -3363,17 +3441,7 @@ impl Inkling2Inner {
                 inkling2_lm_head_softcap(&logits_full, None, out_cols, cap, false)?
             }
             LogitsOutput::GreedyArgmax => {
-                let use_metal = {
-                    #[cfg(target_os = "macos")]
-                    {
-                        unsafe { mlx_sys::mlx_metal_is_available() }
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        false
-                    }
-                };
-                if use_metal {
+                if crate::engine::persistence::paged_kv_backend_available() {
                     inkling2_lm_head_softcap_argmax(&logits_full, None, out_cols, cap, false)?
                 } else {
                     inkling2_lm_head_softcap(&logits_full, None, out_cols, cap, false)?
@@ -4403,13 +4471,23 @@ impl Inkling2Inner {
         };
 
         // 1. Token embeddings -> `embed_norm` -> BF16
-        let raw_emb = self.embed_tokens.forward(ids_arr)?;
-        let mut hidden = apply_sublayer_rms_norm(
-            &raw_emb,
-            &self.embed_norm,
-            self.config.rms_norm_eps as f32,
-            act_dtype,
-        )?;
+        let mut hidden = if act_dtype == DType::BFloat16
+            && let Some(fused) = super::cuda_forward::try_embed_rmsnorm_cuda(
+                &self.embed_tokens,
+                ids_arr,
+                &self.embed_norm,
+                self.config.rms_norm_eps as f32,
+            )? {
+            fused
+        } else {
+            let raw_emb = self.embed_tokens.forward(ids_arr)?;
+            apply_sublayer_rms_norm(
+                &raw_emb,
+                &self.embed_norm,
+                self.config.rms_norm_eps as f32,
+                act_dtype,
+            )?
+        };
 
         // 2. Overwrite IMAGE_PAD_ID positions AFTER `embed_norm`
         if let Some(img_emb) = image_embeddings {
@@ -4485,7 +4563,6 @@ impl Inkling2Inner {
                         }
                     }
                 };
-                #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
                 let mut meta = build_group_attention_meta_for_mode(
                     adapter,
                     seq_q_lens,
@@ -4493,8 +4570,7 @@ impl Inkling2Inner {
                     need_per_seq_1d,
                     fallback_specs.as_deref(),
                 )?;
-                #[cfg(target_os = "macos")]
-                {
+                if crate::engine::persistence::paged_kv_backend_available() {
                     meta.write_slot_mapping = Some(match mode {
                         PagedWaveMode::Single {
                             seq_id,
@@ -5470,7 +5546,7 @@ fn dispatch_paged_attention_kernel_ex(
 
 /// Legacy wrapper returning `(attn_o, lse)` without fused gate/sink or on-the-fly rel_bias
 /// (used by unit parity tests).
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_paged_attention_kernel(
     q_cur: &MxArray,
@@ -5557,9 +5633,7 @@ fn forward_attention_paged(
     let tau_opt = if !attn.is_local { global_tau } else { None };
     let cu_arr = Some(&group_meta.cu_seqlens_q);
     let tree_rows = mode.tree_rows();
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut fused_qr_kv: Option<(MxArray, MxArray)> = None;
-    #[cfg(target_os = "macos")]
     {
         let num_seqs = visit_convs.len();
         let all_non_empty = num_seqs > 0
@@ -5567,7 +5641,7 @@ fn forward_attention_paged(
             && (0..num_seqs).all(|s| cu_seqlens_q[s + 1] > cu_seqlens_q[s]);
         if act_dtype == DType::BFloat16
             && all_non_empty
-            && unsafe { mlx_sys::mlx_metal_is_available() }
+            && crate::engine::persistence::paged_kv_backend_available()
             && k_raw.dtype()? == DType::BFloat16
             && v_raw.dtype()? == DType::BFloat16
             && attn.k_conv.shape_at(1)? == 4
@@ -5856,7 +5930,6 @@ fn forward_attention_paged(
                     .map_err(Error::from_reason)?;
             }
             PagedWaveMode::RaggedVerify { ragged_rows, .. } => {
-                #[cfg(target_os = "macos")]
                 if let Some((ref slot_mapping, total_queries)) = group_meta.write_slot_mapping {
                     adapter
                         .update_keys_values_native_with_slot_mapping(
@@ -5877,10 +5950,6 @@ fn forward_attention_paged(
                         )
                         .map_err(Error::from_reason)?;
                 }
-                #[cfg(not(target_os = "macos"))]
-                adapter
-                    .update_keys_values_native_ragged(phys_layer_ord, &k_cur, &v_cur, ragged_rows)
-                    .map_err(Error::from_reason)?;
             }
         }
         (q_cur, r_for_rel)
@@ -7098,22 +7167,46 @@ impl ChatBackend for Inkling2Inner {
             }
             return 0;
         }
-        if self.flat_cache.is_some() || self.cuda_cache.is_some() {
-            cached.len()
-        } else {
-            0
+        if self.cached_image_key.is_some() {
+            return 0;
         }
+        let cache_matches = if self.use_cuda_fast() {
+            self.cuda_cache
+                .as_ref()
+                .is_some_and(|c| c.pos_offset == cached.len())
+        } else if let Some(ref cache) = self.flat_cache {
+            cache.pos_offset == cached.len()
+        } else {
+            self.cuda_cache
+                .as_ref()
+                .is_some_and(|c| c.pos_offset == cached.len())
+        };
+        if cache_matches { cached.len() } else { 0 }
     }
 
     fn save_cache_state(&mut self, args: SaveStateArgs<'_>) {
-        crate::models::forward::save_flat_token_history(
+        if self.paged.is_none() {
+            if let Some(ref mut ctx) = self.cuda_dflash2_ctx {
+                ctx.reset();
+            }
+            self.cuda_dspark_ctx = None;
+            if !args.is_delta {
+                self.cached_image_key = None;
+            }
+        }
+        if !crate::models::forward::save_flat_token_history(
             args.save_tokens,
             args.generated_tokens,
             args.finish_reason == "length",
-            true,
+            args.reuse_cache,
             FinalTokenPolicy::KeepAllOnLength,
             &mut self.cached_token_history,
-        );
+        ) && self.paged.is_none()
+        {
+            self.flat_cache = None;
+            self.cuda_cache = None;
+            self.cached_image_key = None;
+        }
     }
 
     fn eval_caches(&self) -> Result<()> {
@@ -8016,7 +8109,7 @@ impl PagedBackend for Inkling2Inner {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use std::path::Path;
 
@@ -9875,7 +9968,6 @@ mod mpp_verify_tests {
         ));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn mixed_context_ragged_verify_matches_solo_bit_exact() {
         use std::sync::{Arc, Mutex};
@@ -9883,7 +9975,8 @@ mod mpp_verify_tests {
         use mlx_paged_attn::metal::MetalDtype;
         use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
 
-        if !unsafe { mlx_sys::mlx_metal_is_available() } || !inkling2_paged_prefill_mpp_supported()
+        if !crate::engine::persistence::paged_kv_backend_available()
+            || !inkling2_paged_prefill_mpp_supported()
         {
             return;
         }
@@ -10770,9 +10863,8 @@ mod dflash2_plan_tests {
                     }
                 }
 
-                if metal_available {
+                if crate::engine::persistence::paged_kv_backend_available() {
                     // Publish via `capture_boundary_with_window` and confirm exact persisted PackedDraftWindow.
-                    // (`LayerKVPool::read_block_all_layers_into` is Metal-only on macOS.)
                     rt.coordinator
                         .reset_scheduled_request(seq_id)
                         .expect("reset seq");
@@ -10828,7 +10920,7 @@ mod dflash2_plan_tests {
 
     #[test]
     fn rollback_across_block_boundary_rewinds_conv_and_captures_prior_boundary() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::PagedBackend;
@@ -10976,10 +11068,9 @@ mod dflash2_plan_tests {
     /// post-frontier checkpoint (`128` or `160`), WITHOUT retiring the prior checkpoint at `64`,
     /// and WITHOUT modifying Group 0 marked blocks — across BOTH fast (`budget_ms = None`) and
     /// resumable (`budget_ms = Some(0.0)`) paths.
-    #[cfg(target_os = "macos")]
     #[test]
     fn failed_prefill_draft_append_leaves_statestore_checkpoints_and_marks_untouched() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::ScheduledPrefillPass;
@@ -11223,10 +11314,9 @@ mod dflash2_plan_tests {
     /// capturing every extra boundary as `StateClass::Ordinary` with `is_head = true` and complete
     /// `PackedDraftWindow`. Also verifies that when `aligned == junction`, `is_extra_head` wins so
     /// the captured anchor preserves `is_head = true` and `keep_prev_checkpoint = true`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn extra_capture_boundaries_split_measured_unit_and_prefer_extra_head_on_junction_tie() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::ScheduledPrefillPass;
@@ -11382,10 +11472,9 @@ mod dflash2_plan_tests {
     /// structural prefix breakpoints, publishes `StateClass::Ordinary` prompt heads (`is_head = true`)
     /// with complete `PackedDraftWindow`s, cleans up per-seq boundaries on finalize and abort, and
     /// lets a later diverged prompt restore that anchor with exact greedy parity.
-    #[cfg(target_os = "macos")]
     #[test]
     fn exclusive_ar_paged_prefill_honors_structural_prefix_anchors_and_matches_greedy_parity() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::{ChatBackend, PagedBackend};
@@ -11541,10 +11630,9 @@ mod dflash2_plan_tests {
     /// sequentially to `Inkling2DsparkContext`, publishes `StateClass::Ordinary` prompt heads
     /// (`is_head = true`), and enables a subsequent diverged turn to restore the anchor with exact
     /// greedy parity.
-    #[cfg(target_os = "macos")]
     #[test]
     fn exclusive_dspark_paged_prefill_honors_structural_prefix_anchors() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::{ChatBackend, PagedBackend};
@@ -11918,10 +12006,9 @@ mod dflash2_plan_tests {
     /// (`abs_sub_end < abs_chunk_end`), while still flushing lazy draft state cleanly at full
     /// non-final outer chunk boundaries (`abs_sub_end == abs_chunk_end && !is_final_chunk`),
     /// matching the unsplit baseline logits.
-    #[cfg(target_os = "macos")]
     #[test]
     fn bundled_dspark_prefill_skips_clear_cache_at_interior_splits_and_matches_unsplit_logits() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::{ChatBackend, PagedBackend};
@@ -12169,5 +12256,267 @@ mod dflash2_plan_tests {
             );
             inner.finalize_paged_turn(true, 0xD504);
         }
+    }
+}
+
+#[cfg(test)]
+mod flat_prefix_cache_tests {
+    use super::*;
+    use crate::disk_tier::DiskTierOptions;
+    use crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat;
+    use crate::models::inkling2::dspark::Inkling2DsparkContext;
+    use crate::models::inkling2::model::{default_decode_share, next_inkling2_model_id};
+    use crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkStates;
+    use crate::models::quantized_linear::LinearProj;
+    use crate::models::qwen3_5::config::Qwen3_5Config;
+    use crate::models::qwen3_5::dflash2::{
+        DFLASH2_DRAFT_PROPOSALS, DFlash2ContextCache, tiny_dflash2_model_with_block,
+    };
+    use crate::nn::{Embedding, Linear};
+    use crate::transformer::Activations;
+
+    fn build_flat_test_inner() -> Inkling2Inner {
+        let hidden = 16usize;
+        let vocab = 32usize;
+        let cfg_raw = serde_json::json!({
+            "model_type": "inkling2",
+            "hidden_size": hidden,
+            "num_hidden_layers": 1,
+            "num_physical_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "vocab_size": vocab,
+            "sliding_window": 16,
+            "n_layers_per_attn_res_block": 1
+        })
+        .to_string();
+        let config = Inkling2Config::from_json_str(&cfg_raw, true).expect("minimal Inkling2Config");
+
+        let emb_w =
+            MxArray::zeros(&[vocab as i64, hidden as i64], Some(DType::BFloat16)).expect("emb_w");
+        let embed_tokens = Embedding::from_weight(&emb_w).expect("embed_tokens");
+        let embed_norm = MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("embed_norm");
+        let output_res_query =
+            MxArray::zeros(&[1, hidden as i64], Some(DType::Float32)).expect("out_res_q");
+        let output_res_query_t = output_res_query.transpose(None).expect("out_res_q_t");
+        let output_norm =
+            MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("output_norm");
+        let lm_head = LinearProj::Standard(Linear::from_weights(&emb_w, None).expect("lm_head"));
+
+        let draft_target = Qwen3_5Config {
+            rope_scaling: None,
+            qwen35_gguf_gdn_layout: None,
+            kv_format: None,
+            vocab_size: vocab as i32,
+            hidden_size: 256,
+            num_layers: 4,
+            num_heads: 2,
+            num_kv_heads: 1,
+            intermediate_size: 512,
+            rms_norm_eps: 1e-6,
+            head_dim: 128,
+            tie_word_embeddings: false,
+            attention_bias: false,
+            max_position_embeddings: 64,
+            pad_token_id: 0,
+            eos_token_id: 2,
+            bos_token_id: 1,
+            linear_num_value_heads: 2,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 8,
+            linear_value_head_dim: 8,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 4,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000.0,
+            paged_cache_memory_mb: None,
+            paged_block_size: None,
+            n_mtp_layers: 0,
+        };
+        let draft = tiny_dflash2_model_with_block(&draft_target, DFLASH2_DRAFT_PROPOSALS)
+            .expect("tiny DFlash2 draft");
+
+        Inkling2Inner {
+            config,
+            embed_tokens,
+            embed_norm,
+            layers: Vec::new(),
+            output_res_query,
+            output_res_query_t,
+            output_norm,
+            lm_head,
+            lm_head_bf16_unpadded: None,
+            vision_encoder: None,
+            tokenizer: None,
+            dspark: None,
+            dflash2: Some(draft),
+            dflash2_identity: None,
+            dspark_turn_contexts: HashMap::new(),
+            cuda_dflash2_ctx: None,
+            cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
+            cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(),
+            cuda_dspark_ctx: None,
+            scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
+            paged: None,
+            flat_cache: None,
+            cuda_cache: None,
+            cuda_kv_format: Inkling2CudaKvFormat::Bf16,
+            cached_token_history: Vec::new(),
+            cached_image_key: None,
+            turn_cancel: None,
+            model_id: next_inkling2_model_id(),
+            memory_plan: None,
+            memory_registration: None,
+            wired: None,
+            cache_recency: Arc::new(CacheRecency::new()),
+            decode_share: default_decode_share(),
+            max_context: None,
+            activations: Activations::Auto,
+            disk_options: DiskTierOptions::default(),
+            prefill_runs: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn flat_verify_cache_prefix_requires_no_image_key_and_matching_pos_offset() {
+        let mut inner = build_flat_test_inner();
+        inner.cached_token_history = vec![1, 2, 3];
+        let extended = [1u32, 2, 3, 4];
+
+        // No cache installed -> miss.
+        assert_eq!(inner.verify_cache_prefix(&extended, true), 0);
+
+        // `flat_cache` with matching `pos_offset` -> hit; desynced `pos_offset` -> miss.
+        let mut flat = inner.new_cache().expect("flat_cache");
+        flat.pos_offset = 3;
+        inner.flat_cache = Some(flat);
+        assert_eq!(inner.verify_cache_prefix(&extended, true), 3);
+        assert_eq!(inner.verify_cache_prefix(&extended, false), 0);
+        assert_eq!(inner.verify_cache_prefix(&[1, 2, 3], true), 0);
+
+        inner.cached_image_key = Some(0xCAFE);
+        assert_eq!(
+            inner.verify_cache_prefix(&extended, true),
+            0,
+            "cached_image_key must force a prefix miss on flat lane"
+        );
+        inner.cached_image_key = None;
+
+        inner.flat_cache.as_mut().unwrap().pos_offset = 2;
+        assert_eq!(
+            inner.verify_cache_prefix(&extended, true),
+            0,
+            "desynced flat_cache.pos_offset must force a prefix miss"
+        );
+
+        // `cuda_cache` with matching `pos_offset` -> hit; desynced or image key -> miss.
+        inner.flat_cache = None;
+        let mut cuda = inner.new_cuda_cache().expect("cuda_cache");
+        cuda.commit_linear(3);
+        inner.cuda_cache = Some(cuda);
+        assert_eq!(inner.verify_cache_prefix(&extended, true), 3);
+
+        inner.cached_image_key = Some(0xBEEF);
+        assert_eq!(inner.verify_cache_prefix(&extended, true), 0);
+        inner.cached_image_key = None;
+
+        inner.cuda_cache.as_mut().unwrap().commit_linear(1);
+        assert_eq!(
+            inner.verify_cache_prefix(&extended, true),
+            0,
+            "desynced cuda_cache.pos_offset must force a prefix miss"
+        );
+    }
+
+    #[test]
+    fn flat_save_cache_state_clears_stale_draft_contexts_and_non_delta_image_key() {
+        let mut inner = build_flat_test_inner();
+        let dflash2_cfg = inner.dflash2.as_ref().expect("dflash2").config.clone();
+
+        let seed_stale = |inner: &mut Inkling2Inner| {
+            let mut ctx = DFlash2ContextCache::new(&dflash2_cfg);
+            ctx.record_only(&[10, 11, 12]).expect("record_only");
+            inner.cuda_dflash2_ctx = Some(ctx);
+            let mut dspark_ctx = Inkling2DsparkContext::new(1);
+            dspark_ctx.committed_len = 3;
+            inner.cuda_dspark_ctx = Some(dspark_ctx);
+            inner.cached_image_key = Some(77);
+            inner.cuda_cache = Some(inner.new_cuda_cache().expect("cuda_cache"));
+        };
+
+        // 1. Delta flat AR turn (`is_delta = true`, `finish_reason = "stop"`): clears stale draft
+        //    contexts, drops trailing stop token, and preserves `cached_image_key`.
+        seed_stale(&mut inner);
+        inner.save_cache_state(SaveStateArgs {
+            reuse_cache: true,
+            is_delta: true,
+            has_images: false,
+            generated_tokens: &[4, 5],
+            finish_reason: "stop",
+            save_tokens: &[1, 2, 3],
+            save_expanded_tokens: None,
+            image_cache_key: 0,
+        });
+        assert_eq!(inner.cached_token_history, vec![1, 2, 3, 4]);
+        assert!(
+            inner
+                .cuda_dflash2_ctx
+                .as_ref()
+                .is_some_and(|c| c.token_history().is_empty()),
+            "stale cuda_dflash2_ctx must be reset after flat AR save"
+        );
+        assert!(inner.cuda_dspark_ctx.is_none());
+        assert_eq!(inner.cached_image_key, Some(77));
+        assert!(inner.cuda_cache.is_some());
+
+        // 2. Fresh text-only flat AR turn (`is_delta = false`, `finish_reason = "length"`): clears
+        //    stale draft contexts AND `cached_image_key`, and keeps all generated tokens on length.
+        seed_stale(&mut inner);
+        inner.save_cache_state(SaveStateArgs {
+            reuse_cache: true,
+            is_delta: false,
+            has_images: false,
+            generated_tokens: &[4, 5],
+            finish_reason: "length",
+            save_tokens: &[1, 2, 3],
+            save_expanded_tokens: None,
+            image_cache_key: 0,
+        });
+        assert_eq!(inner.cached_token_history, vec![1, 2, 3, 4, 5]);
+        assert!(
+            inner
+                .cuda_dflash2_ctx
+                .as_ref()
+                .is_some_and(|c| c.token_history().is_empty())
+        );
+        assert!(inner.cuda_dspark_ctx.is_none());
+        assert!(inner.cached_image_key.is_none());
+        assert!(inner.cuda_cache.is_some());
+
+        // 3. `reuse_cache = false`: clears history, caches, draft contexts, and image key.
+        seed_stale(&mut inner);
+        inner.flat_cache = Some(inner.new_cache().expect("flat_cache"));
+        inner.save_cache_state(SaveStateArgs {
+            reuse_cache: false,
+            is_delta: true,
+            has_images: false,
+            generated_tokens: &[4],
+            finish_reason: "stop",
+            save_tokens: &[1, 2, 3],
+            save_expanded_tokens: None,
+            image_cache_key: 0,
+        });
+        assert!(inner.cached_token_history.is_empty());
+        assert!(inner.cuda_cache.is_none());
+        assert!(inner.flat_cache.is_none());
+        assert!(inner.cached_image_key.is_none());
+        assert!(inner.cuda_dspark_ctx.is_none());
+        assert!(
+            inner
+                .cuda_dflash2_ctx
+                .as_ref()
+                .is_some_and(|c| c.token_history().is_empty())
+        );
     }
 }

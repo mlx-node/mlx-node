@@ -41,13 +41,15 @@ const EMPTY = {
 };
 const HELD_REASON = 'In use by a running engine. Unload the model or stop the engine first.';
 const UNKNOWN_REASON = 'The lock cannot be checked on this system.';
+const DELETE_UNAVAILABLE_REASON = 'Deleting caches from the dashboard is not available on this system.';
 
 function plural(n: number, one: string, many: string): string {
   return n === 1 ? one : many;
 }
 
 function folderOf(root: string, namespace: string): string {
-  return `${root.endsWith('/') ? root.slice(0, -1) : root}/${namespace}`;
+  const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+  return `${root.endsWith('/') || root.endsWith('\\') ? root.slice(0, -1) : root}${sep}${namespace}`;
 }
 
 function shortName(namespace: string): string {
@@ -246,7 +248,13 @@ function RootPanel(props: RootPanelProps): ReactElement {
           align="end"
           disabled={ns.lock !== 'free' || !props.canLock}
           disabledReason={
-            ns.lock === 'held' ? HELD_REASON : ns.lock === 'unknown' || !props.canLock ? UNKNOWN_REASON : undefined
+            ns.lock === 'held'
+              ? HELD_REASON
+              : ns.lock === 'unknown'
+                ? UNKNOWN_REASON
+                : !props.canLock
+                  ? DELETE_UNAVAILABLE_REASON
+                  : undefined
           }
           {...deleteContent(root?.root ?? '', ns, props)}
         />

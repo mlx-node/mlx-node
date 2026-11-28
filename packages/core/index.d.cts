@@ -7024,7 +7024,7 @@ export interface RuntimeCapabilities {
   isUnifiedMemory: boolean;
   /** Total usable device memory in bytes (or host RAM on CPU-only hosts). */
   totalMemoryBytes: number;
-  /** Whether Metal paged KV attention is available on this host. */
+  /** Whether block-paged KV attention is available on this host (Metal or CUDA). */
   supportsPagedAttention: boolean;
   /** Whether fused Gated Delta Net (GDN) kernels are available on this host. */
   supportsFusedGdn: boolean;

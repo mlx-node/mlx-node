@@ -274,19 +274,27 @@ impl DraftContextWindow {
         if bytes.len() as u64 != self.nbytes() || begin > end || end - begin > self.slots {
             return Ok(false);
         }
-        self.eval()?;
-        let ptr = self.buffer.storage_ptr() as *mut u8;
-        if ptr.is_null() {
-            self.buffer = MxArray::zeros(&[0], Some(DType::Uint8))?;
-            let buffer = MxArray::from_uint8(bytes, &[bytes.len() as i64])?;
-            MxArray::eval_arrays_with_context(&[&buffer], "draft_context_read")?;
-            self.buffer = buffer;
-        } else {
-            // SAFETY: Splash `stateSpans` reads into the lane's own window:
-            // the settled buffer holds exactly `nbytes` unified-memory bytes
-            // and no GPU work is in flight on it after the eval.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        if crate::accelerator::host_has_metal() {
+            self.eval()?;
+            let ptr = self.buffer.storage_ptr() as *mut u8;
+            if !ptr.is_null() && self.buffer.nbytes() == bytes.len() {
+                // SAFETY: Splash `stateSpans` reads into the lane's own window:
+                // the settled buffer holds exactly `nbytes` Metal unified-memory
+                // bytes and no GPU work is in flight on it after the eval.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+                self.begin = begin;
+                self.end = end;
+                return Ok(true);
+            }
         }
+        // Non-Metal (CUDA / CPU) or unavailable Metal backing storage: never
+        // dereference `storage_ptr()` (on CUDA it can be a device pointer).
+        // Release the prior buffer first to bound peak memory, then upload
+        // through MLX's host copy path.
+        self.buffer = MxArray::zeros(&[0], Some(DType::Uint8))?;
+        let buffer = MxArray::from_uint8(bytes, &[bytes.len() as i64])?;
+        MxArray::eval_arrays_with_context(&[&buffer], "draft_context_read")?;
+        self.buffer = buffer;
         self.begin = begin;
         self.end = end;
         Ok(true)
@@ -575,6 +583,76 @@ mod tests {
         let mut narrow = DraftContextWindow::new(64, 8)?;
         narrow.store_rows(&rows.astype(DType::BFloat16)?, 0)?;
         assert_eq!(wide.host_bytes()?, narrow.host_bytes()?);
+        Ok(())
+    }
+
+    /// Cross-platform roundtrip (`store_rows` -> `write_bytes` -> `read_bytes` ->
+    /// `load_rows`, plus `snapshot` and `copy_from`): runs on CUDA/Windows, Linux,
+    /// and macOS without dereferencing a GPU device pointer in `read_bytes`.
+    #[test]
+    fn window_roundtrip_store_write_read_load_works_on_all_backends() -> Result<()> {
+        const WIDTH: u32 = 128;
+        const SLOTS: u32 = 8;
+        const FIRST: u32 = 5;
+        const ROWS: u32 = 11; // wraps past SLOTS so only newest 8 rows [8, 16) survive
+
+        let raw: Vec<u16> = (0..(ROWS * WIDTH) as usize)
+            .map(|i| {
+                let v = ((i % 97) as f32 - 48.0) * 0.125;
+                half::bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let rows = MxArray::from_bfloat16(&raw, &[i64::from(ROWS), i64::from(WIDTH)])?;
+
+        let mut src = DraftContextWindow::new(WIDTH, SLOTS)?;
+        src.restart(FIRST);
+        src.store_rows(&rows, FIRST)?;
+        assert_eq!((src.begin(), src.end()), (8, 16));
+
+        let mut serialized = vec![0u8; src.nbytes() as usize];
+        assert!(src.write_bytes(&mut serialized)?);
+        assert!(!src.write_bytes(&mut serialized[1..])?);
+
+        let mut expected_bytes = vec![0u8; DraftContextWindow::bytes(WIDTH, SLOTS) as usize];
+        store_rows_host(&mut expected_bytes, &raw, WIDTH, FIRST, SLOTS);
+        assert_eq!(serialized, expected_bytes);
+
+        let expected_loaded = load_rows_host(&expected_bytes, WIDTH, 8, 8, SLOTS);
+        assert_eq!(src.load_rows(8, 8)?.to_uint16_native()?, expected_loaded);
+
+        // 1. Restore into a fresh (lazy) window via read_bytes.
+        let mut fresh = DraftContextWindow::new(WIDTH, SLOTS)?;
+        assert!(fresh.read_bytes(&serialized, 8, 16)?);
+        assert_eq!((fresh.begin(), fresh.end()), (8, 16));
+        assert_eq!(fresh.host_bytes()?, serialized);
+        assert_eq!(fresh.load_rows(8, 8)?.to_uint16_native()?, expected_loaded);
+
+        // 2. Restore into an already-evaluated window (the CUDA crash case when
+        //    `storage_ptr()` pointed at a GPU buffer).
+        let mut evaluated = DraftContextWindow::new(WIDTH, SLOTS)?;
+        evaluated.eval()?;
+        assert!(evaluated.read_bytes(&serialized, 8, 16)?);
+        assert_eq!((evaluated.begin(), evaluated.end()), (8, 16));
+        assert_eq!(evaluated.host_bytes()?, serialized);
+        assert_eq!(
+            evaluated.load_rows(8, 8)?.to_uint16_native()?,
+            expected_loaded
+        );
+
+        // 3. Invalid inputs are rejected cleanly without mutating bounds/bytes.
+        assert!(!evaluated.read_bytes(&serialized[1..], 0, 1)?);
+        assert!(!evaluated.read_bytes(&serialized, 10, 9)?);
+        assert!(!evaluated.read_bytes(&serialized, 0, SLOTS + 1)?);
+        assert_eq!((evaluated.begin(), evaluated.end()), (8, 16));
+        assert_eq!(evaluated.host_bytes()?, serialized);
+
+        // 4. Snapshot and copy_from preserve exact bytes and dequantized rows.
+        let snap = evaluated.snapshot()?;
+        assert_eq!(snap.host_bytes()?, serialized);
+        let mut copy = DraftContextWindow::new(WIDTH, SLOTS)?;
+        copy.copy_from(&snap)?;
+        assert_eq!((copy.begin(), copy.end()), (8, 16));
+        assert_eq!(copy.load_rows(8, 8)?.to_uint16_native()?, expected_loaded);
         Ok(())
     }
 }

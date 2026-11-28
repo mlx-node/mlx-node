@@ -82,13 +82,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(any(target_os = "macos", test))]
 use mlx_paged_attn::PagedAttentionConfig;
 use mlx_paged_attn::{
     BlockAllocator, CacheRecency, LayerKVPool, PhysicalBlock, PrefixKeys, SequenceBlockTable,
 };
 
-#[cfg(target_os = "macos")]
 use super::paged_metadata_cache::{
     MetadataClear, PagedMetadataCache, RaggedPagedInputsCache, RaggedRowIdentity,
     RequestMetadataCaches,
@@ -108,7 +106,6 @@ pub use super::cold_tier::{
 pub use mlx_paged_attn::RestoreUploadBudget;
 
 use crate::array::{DType, MxArray};
-#[cfg(target_os = "macos")]
 use crate::inference_trace::elapsed_ms;
 use crate::inference_trace::{enabled as inference_trace_enabled, write as write_inference_trace};
 
@@ -134,7 +131,6 @@ const PAGED_ATTENTION_V2_PARTITION_SIZE: u64 = 512;
 const PAGED_ATTENTION_V2_AUX_ELEM_LIMIT: u128 = i32::MAX as u128;
 /// Row-partitions the varlen dispatch tiles an int8 prefill's partials to
 /// (`kVarlenWorkspaceRows` in `mlx_paged_dispatch.cpp`).
-#[cfg(target_os = "macos")]
 const PAGED_ATTENTION_VARLEN_WORKSPACE_ROWS: u64 = 2048;
 
 /// The `[start, end)` row pieces a bf16 portable prefill of `rows` rows at
@@ -142,7 +138,6 @@ const PAGED_ATTENTION_VARLEN_WORKSPACE_ROWS: u64 = 2048;
 /// `PAGED_ATTENTION_VARLEN_WORKSPACE_ROWS` row-partitions. A piece is never
 /// 2 rows unless `rows` is: a 2-row varlen launch takes the grouped kernel,
 /// whose partitions differ from one launch of the chunk.
-#[cfg(target_os = "macos")]
 pub(crate) fn portable_prefill_pieces(committed: u32, rows: u32) -> Vec<(u32, u32)> {
     let partitions =
         (u64::from(committed) + u64::from(rows)).div_ceil(PAGED_ATTENTION_V2_PARTITION_SIZE);
@@ -280,7 +275,6 @@ pub(crate) fn paged_attention_v2_partition_upper_bound(
 /// needs after a successful validation. Splitting validation off
 /// `update_keys_values_native` lets us assert all shape/dtype rejection paths
 /// in pure-CPU unit tests (no `LayerKVPool`, no `MetalState::get()`).
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvInputInfo {
     pub num_tokens: u32,
@@ -292,7 +286,6 @@ pub(crate) struct KvInputInfo {
 /// cannot link against the MLX C++ runtime (constructing an `MxArray` via
 /// `MxArray::zeros` calls into MLX, which aborts inside sandboxes that
 /// disallow foreign exceptions before any assertion can run).
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct KvTensorMeta {
     pub ndim: u32,
@@ -300,7 +293,6 @@ pub(crate) struct KvTensorMeta {
     pub dtype: DType,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl KvTensorMeta {
     /// Extract metadata from a live `MxArray`. Only called from the
     /// production `update_keys_values` path; tests construct `KvTensorMeta`
@@ -351,7 +343,6 @@ fn metal_io_dtype(cache_dtype: mlx_paged_attn::metal::MetalDtype) -> Result<DTyp
 ///    rows, Splash io is always bf16).
 ///
 /// Returns `KvInputInfo { num_tokens }` on success.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_kv_input(
     keys: &KvTensorMeta,
     values: &KvTensorMeta,
@@ -474,7 +465,6 @@ pub(crate) fn validate_kv_input(
 /// shape: returns the primitives the caller needs after a successful
 /// validation. `num_query_heads` is `queries.shape[1]` extracted once so
 /// `gather_kv_for_decode` doesn't redo the lookup.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QueryInputInfo {
     pub num_query_heads: u32,
@@ -497,7 +487,6 @@ pub(crate) struct QueryInputInfo {
 /// 6. `layer_idx < num_layers`.
 ///
 /// Returns `QueryInputInfo { num_query_heads }` on success.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_query_input(
     queries: &KvTensorMeta,
     config: &PagedAttentionConfig,
@@ -634,14 +623,31 @@ fn step_down_extent_target(
     }
 }
 
+/// Verify that a GPU paged-KV backend (Metal or CUDA) is active before
+/// crossing into paged GPU FFI kernels.
+#[inline]
+fn require_paged_gpu_backend(op: &str) -> Result<(), String> {
+    if crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available() {
+        Ok(())
+    } else {
+        Err(format!("{op} requires a Metal or CUDA GPU backend"))
+    }
+}
+
 /// Pages per split of this device's prefill launches (Splash
 /// `KernelCalibration::of` over the planned GPU cores).
-#[cfg(target_os = "macos")]
 fn device_pages_per_split() -> u32 {
     static PAGES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PAGES.get_or_init(|| {
-        let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
-        let cores = u32::try_from(unsafe { mlx_sys::mlx_gpu_reported_core_count() }).unwrap_or(0);
+        #[cfg(target_os = "macos")]
+        let (gpu_gen, cores) = {
+            let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
+            let cores =
+                u32::try_from(unsafe { mlx_sys::mlx_gpu_reported_core_count() }).unwrap_or(0);
+            (gpu_gen, cores)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (gpu_gen, cores) = (0, 0);
         mlx_paged_attn::prefill_plan::pages_per_split(gpu_gen, cores)
     })
 }
@@ -649,22 +655,30 @@ fn device_pages_per_split() -> u32 {
 /// The position from which a query row of this device scores INT8 codes
 /// over INT8 pages (`prefill_plan::int8_query_from`); `None` where it never
 /// does.
-#[cfg(target_os = "macos")]
 fn device_int8_query_from() -> Option<u32> {
     static FROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *FROM.get_or_init(|| {
-        // SAFETY: nullary FFI query.
-        let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
-        mlx_paged_attn::prefill_plan::int8_query_from(gpu_gen)
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: nullary FFI query.
+            let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
+            mlx_paged_attn::prefill_plan::int8_query_from(gpu_gen)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     })
 }
 
 /// Whether this GPU builds the in-place prefill attention pipelines, asked
 /// once per process.
-#[cfg(target_os = "macos")]
 pub(crate) fn device_prefill_mpp_builds() -> bool {
     static BUILDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *BUILDS.get_or_init(|| {
+        if !(crate::accelerator::host_has_metal() || crate::accelerator::host_has_cuda()) {
+            return false;
+        }
         // SAFETY: nullary probe that catches internally.
         let builds = unsafe { mlx_sys::mlx_paged_prefill_mpp_builds() };
         if !builds {
@@ -688,7 +702,6 @@ pub(crate) fn device_prefill_mpp_builds() -> bool {
 /// context length from here. The paged kernels partition by that context
 /// length, so a route that saw the full table plus a mask would reduce the
 /// same keys over different partitions and round to different bf16 bits.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn decode_read_span(context: u32, sliding_window: u32, block_size: u32) -> (u32, u32) {
     let first_block = if sliding_window == 0 {
         0
@@ -717,7 +730,6 @@ pub(crate) fn build_decode_block_ids(table: &SequenceBlockTable, first_block: u3
 /// table. Normal suffix prefill records exactly through the current chunk; a
 /// cached-prefix replay can have `block_table.num_tokens()` already advanced to
 /// the full cached prefix while each replay chunk attends over a subrange.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn build_prefill_block_ids_for_total(
     table: &SequenceBlockTable,
     required_tokens: u32,
@@ -972,7 +984,6 @@ pub struct PagedRequestState {
     /// Swapped wholesale into `PagedMetadataCache::request` on
     /// re-activation, so a parked request resumes with exactly the
     /// metadata wave it left.
-    #[cfg(target_os = "macos")]
     meta: RequestMetadataCaches,
 }
 
@@ -988,7 +999,6 @@ impl PagedRequestState {
             restored_sidecar: None,
             aux_prefix_unbacked: false,
             cold_capture: ColdCaptureOutcome::default(),
-            #[cfg(target_os = "macos")]
             meta: RequestMetadataCaches::default(),
         }
     }
@@ -1161,7 +1171,6 @@ pub struct PagedKVCacheAdapter {
     /// scale planes. The decode write path requests a K and a V scale per
     /// layer per token, so allocating a fresh constant array at each call
     /// produced ~2×num_layers node creations per step.
-    #[cfg(target_os = "macos")]
     unit_kv_scale_array: MxArray,
 
     /// The attention-metadata cache cluster: every array/snapshot/probe
@@ -1177,7 +1186,6 @@ pub struct PagedKVCacheAdapter {
     /// graph outputs tied to native-write ordering (a write dependency
     /// chain, not pure metadata), and `unit_kv_scale_array` is an eager
     /// constant.
-    #[cfg(target_os = "macos")]
     meta: PagedMetadataCache,
 
     /// Per-layer MLX views of the K/V pool (and an int8 pool's scale
@@ -1185,14 +1193,12 @@ pub struct PagedKVCacheAdapter {
     /// native write returns `(k_pool', v_pool', k_scale', v_scale')`, later
     /// MLX paged-attention calls must consume those arrays instead of fresh
     /// raw pool views, otherwise MLX has no write-before-read graph edge.
-    #[cfg(target_os = "macos")]
     native_pool_arrays: Vec<Option<NativePoolArrays>>,
 
     /// The one f32 workspace every in-place prefill / verify attention
     /// launch of this adapter writes, chained through each launch's second
     /// output so the full-attention layers take it in turn (Splash
     /// `RuntimeArenas` `AttentionPartials` / `AttentionStatistics`).
-    #[cfg(target_os = "macos")]
     prefill_workspace: Option<MxArray>,
 
     /// The load's int8 activations (Splash `--activations`): with `Auto`,
@@ -1281,17 +1287,17 @@ pub struct PagedKVCacheAdapter {
 
     /// Test-only: prefill and verify take the varlen route on a GPU that
     /// builds the tensor-op pipelines.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     portable_prefill_forced: bool,
     /// Test-only: (rows, context) of every bf16 portable prefill launch.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) portable_prefill_launches: Vec<(u32, u32)>,
 }
 
 /// One layer's pool arrays as a native write consumes and returns them.
 /// The scales are the int8 pool's `[num_blocks, num_kv_heads, block_size]`
 /// f32 planes (Splash `splash_q8_scale_index`), else the unit `[1]` array.
-#[cfg(target_os = "macos")]
 struct PoolLayerArrays {
     key: MxArray,
     value: MxArray,
@@ -1299,7 +1305,6 @@ struct PoolLayerArrays {
     v_scale: MxArray,
 }
 
-#[cfg(target_os = "macos")]
 struct NativePoolArrays {
     key: MxArray,
     value: MxArray,
@@ -1310,16 +1315,15 @@ struct NativePoolArrays {
     index: Option<MxArray>,
     dirty: bool,
     /// [`LayerKVPool::generation`] the views were built against. A grow
-    /// swaps the pool's Metal buffers, so any consumer must rebuild when
+    /// swaps the pool's GPU buffers, so any consumer must rebuild when
     /// this no longer matches the live pool.
     generation: u64,
 }
 
 impl PagedKVCacheAdapter {
     /// Drop every cached per-layer pool view plus the whole request-scoped
-    /// metadata wave. Pool growth swaps the underlying Metal buffers, so
+    /// metadata wave. Pool growth swaps the underlying GPU buffers, so
     /// both halves must rebuild before the next dispatch.
-    #[cfg(target_os = "macos")]
     fn clear_native_graph_state(&mut self) {
         self.native_pool_arrays
             .iter_mut()
@@ -1465,9 +1469,7 @@ impl PagedKVCacheAdapter {
                 "sliding-window adapter requires one reserved null block".to_string()
             })?)
         };
-        #[cfg(target_os = "macos")]
         let num_layers = layer_kv_pool.num_layers();
-        #[cfg(target_os = "macos")]
         let unit_kv_scale_array = MxArray::from_float32(&[1.0], &[1])
             .map_err(|e| format!("unit K/V scale array: {e}"))?;
         Ok(Self {
@@ -1494,13 +1496,9 @@ impl PagedKVCacheAdapter {
             aux_prefix_unbacked: false,
             cold_capture: ColdCaptureOutcome::default(),
             cold_capture_budget: ColdCaptureBudget::default(),
-            #[cfg(target_os = "macos")]
             unit_kv_scale_array,
-            #[cfg(target_os = "macos")]
             meta: PagedMetadataCache::default(),
-            #[cfg(target_os = "macos")]
             native_pool_arrays: (0..num_layers).map(|_| None).collect(),
-            #[cfg(target_os = "macos")]
             prefill_workspace: None,
             activations: crate::transformer::Activations::Bf16,
             planes_route: None,
@@ -1523,9 +1521,9 @@ impl PagedKVCacheAdapter {
             grow_headroom_probe_override: None,
             #[cfg(test)]
             grow_to_override: None,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(test)]
             portable_prefill_forced: false,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(test)]
             portable_prefill_launches: Vec::new(),
         })
     }
@@ -1575,7 +1573,6 @@ impl PagedKVCacheAdapter {
     /// activations `Auto` over an INT8 pool of a head dimension the tile
     /// compiles, on a device that scores them. `None` keeps every query
     /// bf16.
-    #[cfg(target_os = "macos")]
     pub(crate) fn int8_queries_from(&self) -> Option<u32> {
         if self.activations != crate::transformer::Activations::Auto
             || self.layer_kv_pool.cache_dtype() != mlx_paged_attn::metal::MetalDtype::Int8
@@ -1583,17 +1580,14 @@ impl PagedKVCacheAdapter {
         {
             return None;
         }
-        let from = device_int8_query_from()?;
+        let device_from = device_int8_query_from();
         #[cfg(test)]
-        if let Some(threshold) = self.int8_query_threshold {
+        if let Some(threshold) = self.int8_query_threshold
+            && (device_from.is_some() || crate::accelerator::cuda_ops_available())
+        {
             return Some(threshold);
         }
-        Some(from)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn int8_queries_from(&self) -> Option<u32> {
-        None
+        device_from
     }
 
     pub(crate) fn int8_queries_active(&self) -> bool {
@@ -1649,7 +1643,6 @@ impl PagedKVCacheAdapter {
     /// others keep their queries and `scale`. Returns the queries to read
     /// and the rows' score scales, `None` when no row reaches the
     /// threshold (no code kernel; the read is the bf16-query one).
-    #[cfg(target_os = "macos")]
     fn decode_queries(
         &mut self,
         queries: &MxArray,
@@ -1667,6 +1660,7 @@ impl PagedKVCacheAdapter {
         if coded == 0 {
             return Ok((queries.clone(), None));
         }
+        require_paged_gpu_backend("decode_queries")?;
         let positions = positions
             .iter()
             .map(|&p| i32::try_from(p).map_err(|_| format!("query position {p} exceeds i32")))
@@ -1721,7 +1715,6 @@ impl PagedKVCacheAdapter {
     }
 
     /// The budget a growth probe sizes against.
-    #[cfg(target_os = "macos")]
     fn grow_probe_budget(&self) -> Result<u64, String> {
         match self.memory_ceiling {
             Some(ceiling) => Ok(ceiling),
@@ -1957,7 +1950,6 @@ impl PagedKVCacheAdapter {
             restored_sidecar: self.restored_sidecar.take(),
             aux_prefix_unbacked: std::mem::take(&mut self.aux_prefix_unbacked),
             cold_capture: std::mem::take(&mut self.cold_capture),
-            #[cfg(target_os = "macos")]
             meta: self.meta.take_request(),
         })
     }
@@ -1973,7 +1965,6 @@ impl PagedKVCacheAdapter {
         self.restored_sidecar = state.restored_sidecar;
         self.aux_prefix_unbacked = state.aux_prefix_unbacked;
         self.cold_capture = state.cold_capture;
-        #[cfg(target_os = "macos")]
         self.meta.install_request(state.meta);
         self.active_seq = Some(seq_id);
     }
@@ -3768,7 +3759,6 @@ impl PagedKVCacheAdapter {
         let _growth_guard = crate::cache_limit::pool_growth_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        #[cfg(target_os = "macos")]
         if let Err(e) = self.eval_pending_pool_writes() {
             tracing::warn!(
                 target: "mlx_core::paged_kv",
@@ -3777,7 +3767,7 @@ impl PagedKVCacheAdapter {
             return false;
         }
         // Wait for all queued GPU work before the pool's blit reallocates
-        // the underlying Metal buffers.
+        // the underlying GPU buffers.
         crate::array::memory::synchronize();
 
         let allocator = Arc::clone(&self.allocator);
@@ -3826,7 +3816,6 @@ impl PagedKVCacheAdapter {
                 None,
             ),
         };
-        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut new_num_blocks = target;
         if let Some(admission) = self.admission.clone() {
             if new_num_blocks <= current {
@@ -3855,7 +3844,7 @@ impl PagedKVCacheAdapter {
                 }
                 match grow_result {
                     None => {
-                        // Governor declined before attempting Metal grow: step down.
+                        // Governor declined before attempting GPU grow: step down.
                     }
                     Some(Ok(_)) => {
                         // Nothing allocatable (`Ok(false)`) or wrapper declined after `Ok(true)`.
@@ -3888,7 +3877,6 @@ impl PagedKVCacheAdapter {
                 new_num_blocks = next;
             }
         }
-        #[cfg(target_os = "macos")]
         loop {
             match self.grow_headroom_probe(new_num_blocks) {
                 Ok(selected) if selected < new_num_blocks => {
@@ -3960,14 +3948,6 @@ impl PagedKVCacheAdapter {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        match self.grow_pool_to(&mut guard, current, new_num_blocks, started) {
-            Ok(grew) => grew,
-            Err(e) => {
-                tracing::warn!(target: "mlx_core::paged_kv", "{e}");
-                false
-            }
-        }
     }
 
     /// Bytes a grow to `new_num_blocks` asks the governor for: the pool's
@@ -3999,7 +3979,6 @@ impl PagedKVCacheAdapter {
         // dropped after the grow, each old layer would outlive its swap and
         // the peak would be the whole old pool plus the new one. Other
         // adapters sharing the pool rebuild lazily via the generation guard.
-        #[cfg(target_os = "macos")]
         self.clear_native_graph_state();
         #[cfg(test)]
         let grow_outcome = if let Some(override_fn) = self.grow_to_override.as_ref() {
@@ -4180,7 +4159,6 @@ impl PagedKVCacheAdapter {
         let _growth_guard = crate::cache_limit::pool_growth_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        #[cfg(target_os = "macos")]
         if let Err(e) = self.eval_pending_pool_writes() {
             tracing::warn!(
                 target: "mlx_core::paged_kv",
@@ -4210,7 +4188,6 @@ impl PagedKVCacheAdapter {
             return self.finish_pending_shrink();
         };
         let old_total_bytes = self.layer_kv_pool.total_bytes();
-        #[cfg(target_os = "macos")]
         self.clear_native_graph_state();
         if let Err(e) = self.layer_kv_pool.move_blocks(&plan.moves) {
             tracing::warn!(
@@ -4264,7 +4241,6 @@ impl PagedKVCacheAdapter {
         if !self.layer_kv_pool.shrink_pending() {
             return 0;
         }
-        #[cfg(target_os = "macos")]
         self.clear_native_graph_state();
         let old_total_bytes = self.layer_kv_pool.total_bytes();
         let num_blocks = self.layer_kv_pool.num_blocks();
@@ -4296,7 +4272,6 @@ impl PagedKVCacheAdapter {
     /// grow's transient ([`Self::grow_transient_bytes`]), and every sibling
     /// pool registered with the coordinator counts against the same budget.
     /// Read-only (no allocations); `Err` must fail the grow closed.
-    #[cfg(target_os = "macos")]
     fn grow_headroom_probe(&self, new_num_blocks: u32) -> Result<u32, String> {
         #[cfg(test)]
         if let Some(probe) = self.grow_headroom_probe_override.as_ref() {
@@ -4329,7 +4304,6 @@ impl PagedKVCacheAdapter {
     /// Bytes a grow to `new_num_blocks` holds beside the new pool: the peak
     /// of its layer swaps over the real layer sizes
     /// ([`pool_grow_reserved_bytes`]).
-    #[cfg(target_os = "macos")]
     fn grow_transient_bytes(&self, new_num_blocks: u32) -> Result<u64, String> {
         Ok(pool_grow_reserved_bytes(
             &self.layer_kv_pool.layer_bytes(),
@@ -4408,7 +4382,6 @@ impl PagedKVCacheAdapter {
             return Ok(0);
         }
         self.activate_request(seq_id)?;
-        #[cfg(target_os = "macos")]
         self.eval_pending_pool_writes()?;
 
         let null_block = self
@@ -4463,7 +4436,6 @@ impl PagedKVCacheAdapter {
             guard.free(block);
         }
         drop(guard);
-        #[cfg(target_os = "macos")]
         self.meta.invalidate(MetadataClear::AttentionInputs);
         Ok(released_count)
     }
@@ -4855,7 +4827,6 @@ impl PagedKVCacheAdapter {
         self.already_registered = false;
         self.restored_sidecar = None;
         self.aux_prefix_unbacked = false;
-        #[cfg(target_os = "macos")]
         self.meta.invalidate(MetadataClear::AttentionInputs);
         Ok(())
     }
@@ -5037,7 +5008,6 @@ impl PagedKVCacheAdapter {
             .ok_or_else(|| "record_tokens: block_table disappeared mid-call".to_string())?;
         self.request_tokens.extend_from_slice(tokens);
         block_table.set_num_tokens(new_total);
-        #[cfg(target_os = "macos")]
         self.meta.invalidate(MetadataClear::PrefillInputs);
         Ok(())
     }
@@ -5210,7 +5180,6 @@ impl PagedKVCacheAdapter {
         let new_len = prior_len - n;
         self.request_tokens.truncate(new_len as usize);
         block_table.set_num_tokens(new_len);
-        #[cfg(target_os = "macos")]
         self.meta.invalidate(MetadataClear::PrefillInputs);
         Ok(())
     }
@@ -5342,13 +5311,11 @@ impl PagedKVCacheAdapter {
         Ok(slot_mapping)
     }
 
-    #[cfg(target_os = "macos")]
     fn raw_key_pool_array(&self, layer_idx: u32) -> Result<MxArray, String> {
         let raw = self.layer_kv_pool.key_cache_array_raw(layer_idx)?;
         MxArray::from_handle(raw, "key_pool_array").map_err(|e| format!("key_pool_array: {e}"))
     }
 
-    #[cfg(target_os = "macos")]
     fn raw_value_pool_array(&self, layer_idx: u32) -> Result<MxArray, String> {
         let raw = self.layer_kv_pool.value_cache_array_raw(layer_idx)?;
         MxArray::from_handle(raw, "value_pool_array").map_err(|e| format!("value_pool_array: {e}"))
@@ -5356,7 +5323,6 @@ impl PagedKVCacheAdapter {
 
     /// The K and V scale planes of `layer_idx` as fresh f32 views, or the
     /// unit `[1]` array for a pool without scale planes.
-    #[cfg(target_os = "macos")]
     fn raw_scale_arrays(&self, layer_idx: u32) -> Result<(MxArray, MxArray), String> {
         if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
             return Ok((
@@ -5375,7 +5341,6 @@ impl PagedKVCacheAdapter {
 
     /// The index plane of `layer_idx` as a fresh view in the pool's index
     /// dtype, `None` for a pool without one.
-    #[cfg(target_os = "macos")]
     fn raw_index_array(&self, layer_idx: u32) -> Result<Option<MxArray>, String> {
         if self.layer_kv_pool.layout().index_rows == 0 {
             return Ok(None);
@@ -5386,7 +5351,6 @@ impl PagedKVCacheAdapter {
             .map_err(|e| format!("index_pool_array: {e}"))
     }
 
-    #[cfg(target_os = "macos")]
     fn native_pool_arrays_for_layer(&mut self, layer_idx: u32) -> Result<PoolLayerArrays, String> {
         let idx = layer_idx as usize;
         if idx >= self.layer_kv_pool.num_layers() {
@@ -5430,7 +5394,6 @@ impl PagedKVCacheAdapter {
         })
     }
 
-    #[cfg(target_os = "macos")]
     fn replace_native_pool_arrays(
         &mut self,
         layer_idx: u32,
@@ -5465,7 +5428,6 @@ impl PagedKVCacheAdapter {
     /// layer's pool arrays. `Ok(false)` (outputs freed) when the call
     /// failed. A pool without scale planes keeps the unit scale array: its
     /// scale outputs alias that `[1]` input.
-    #[cfg(target_os = "macos")]
     fn adopt_native_write(
         &mut self,
         layer_idx: u32,
@@ -5511,7 +5473,6 @@ impl PagedKVCacheAdapter {
         Ok(true)
     }
 
-    #[cfg(target_os = "macos")]
     fn write_slot_mapping_array(
         &mut self,
         first_logical_position: u32,
@@ -5545,7 +5506,6 @@ impl PagedKVCacheAdapter {
         )
     }
 
-    #[cfg(target_os = "macos")]
     fn collect_pending_pool_write_arrays(&mut self) -> (Vec<usize>, Vec<MxArray>) {
         let mut dirty_layers = Vec::new();
         let mut arrays: Vec<MxArray> = Vec::new();
@@ -5592,7 +5552,6 @@ impl PagedKVCacheAdapter {
         (dirty_layers, arrays)
     }
 
-    #[cfg(target_os = "macos")]
     pub fn eval_pending_pool_writes(&mut self) -> Result<(), String> {
         let (dirty_layers, arrays) = self.collect_pending_pool_write_arrays();
         if dirty_layers.is_empty() {
@@ -5629,7 +5588,6 @@ impl PagedKVCacheAdapter {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     pub fn async_eval_pending_pool_writes(&mut self) -> Result<(), String> {
         let (dirty_layers, arrays) = self.collect_pending_pool_write_arrays();
         if dirty_layers.is_empty() {
@@ -5667,7 +5625,6 @@ impl PagedKVCacheAdapter {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn discard_pending_pool_writes(&mut self) {
         for slot in &mut self.native_pool_arrays {
             if slot.as_ref().is_some_and(|s| s.dirty) {
@@ -5676,7 +5633,6 @@ impl PagedKVCacheAdapter {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn eval_pending_pool_write_for_layer(&mut self, layer_idx: u32) -> Result<(), String> {
         let idx = layer_idx as usize;
         let Some(Some(state)) = self.native_pool_arrays.get(idx) else {
@@ -5740,7 +5696,6 @@ impl PagedKVCacheAdapter {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     fn kv_dtype_raw(&self) -> Result<u8, String> {
         match self.layer_kv_pool.cache_dtype() {
             mlx_paged_attn::metal::MetalDtype::Float16 => Ok(0),
@@ -5752,22 +5707,8 @@ impl PagedKVCacheAdapter {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn eval_pending_pool_writes(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn async_eval_pending_pool_writes(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn discard_pending_pool_writes(&mut self) {}
-
     /// The lazy pool arrays of `layer_idx`'s unevaluated native writes on the
     /// live pool, as eval roots; empty when it has none.
-    #[cfg(target_os = "macos")]
     pub(crate) fn pending_pool_write_arrays(&self, layer_idx: u32) -> Vec<MxArray> {
         let generation = self.layer_kv_pool.generation();
         match self.native_pool_arrays.get(layer_idx as usize) {
@@ -5785,13 +5726,9 @@ impl PagedKVCacheAdapter {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn pending_pool_write_arrays(&self, _layer_idx: u32) -> Vec<MxArray> {
-        Vec::new()
-    }
-
     /// Whether every pool array `layer_idx` holds is evaluated.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn pool_writes_evaluated(&self, layer_idx: u32) -> bool {
         let ready =
             |array: &MxArray| unsafe { mlx_sys::mlx_array_is_available(array.as_raw_ptr()) };
@@ -5806,7 +5743,7 @@ impl PagedKVCacheAdapter {
         }
     }
 
-    /// Write a chunk of K/V tokens into the layer's paged Metal buffers by
+    /// Write a chunk of K/V tokens into the layer's paged GPU buffers by
     /// emitting the C++ `paged_kv_write` custom primitive and storing the
     /// returned pool arrays so later MLX paged-attention reads depend on the
     /// write in the same graph.
@@ -5815,7 +5752,6 @@ impl PagedKVCacheAdapter {
     /// head_size]` matching the pool's config. `first_logical_position`
     /// is the logical-token index in the active request where this chunk
     /// starts; it must equal `current_token_count - num_tokens`.
-    #[cfg(target_os = "macos")]
     pub fn update_keys_values_native(
         &mut self,
         layer_idx: u32,
@@ -5849,7 +5785,6 @@ impl PagedKVCacheAdapter {
     /// every window of a prompt before any layer runs and writes window `w`
     /// of layer `L` at its own base. `floor` is the token count recorded
     /// before that prompt, so no write can reach the committed prefix.
-    #[cfg(target_os = "macos")]
     pub fn update_keys_values_native_recorded(
         &mut self,
         layer_idx: u32,
@@ -5873,7 +5808,6 @@ impl PagedKVCacheAdapter {
     }
 
     /// The token count of a native K/V write, `None` for an empty chunk.
-    #[cfg(target_os = "macos")]
     fn native_write_tokens(
         &self,
         layer_idx: u32,
@@ -5907,7 +5841,6 @@ impl PagedKVCacheAdapter {
         Ok((info.num_tokens > 0).then_some(info.num_tokens))
     }
 
-    #[cfg(target_os = "macos")]
     fn native_write(
         &mut self,
         layer_idx: u32,
@@ -5916,6 +5849,7 @@ impl PagedKVCacheAdapter {
         first_logical_position: u32,
         num_tokens: u32,
     ) -> Result<(), String> {
+        require_paged_gpu_backend("update_keys_values_native")?;
         let trace_enabled = inference_trace_enabled();
         let inference_debug_enabled =
             tracing::enabled!(target: "mlx_core::inference", tracing::Level::DEBUG);
@@ -6021,7 +5955,6 @@ impl PagedKVCacheAdapter {
     /// One graph-native K/V write for a uniform one-token decode batch.
     /// `rows[i]` owns `keys[i]` / `values[i]` and supplies that request's
     /// logical write position.
-    #[cfg(target_os = "macos")]
     pub fn update_keys_values_native_batched(
         &mut self,
         layer_idx: u32,
@@ -6042,7 +5975,6 @@ impl PagedKVCacheAdapter {
 
     /// One graph-native K/V write for packed ragged prefill/decode slices.
     /// Query tokens are laid out as the concatenation of `rows`, in order.
-    #[cfg(target_os = "macos")]
     pub(crate) fn update_keys_values_native_ragged(
         &mut self,
         layer_idx: u32,
@@ -6144,6 +6076,7 @@ impl PagedKVCacheAdapter {
             slot_mapping
         };
 
+        require_paged_gpu_backend("update_keys_values_native_ragged")?;
         let pool = self.native_pool_arrays_for_layer(layer_idx)?;
         let mut out_k_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
         let mut out_v_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
@@ -6182,7 +6115,6 @@ impl PagedKVCacheAdapter {
     /// ONCE per KV cache group (before entering the layer loop) so every layer in the group
     /// writes via [`Self::update_keys_values_native_with_slot_mapping`] with zero mid-wave
     /// `eval_arrays` command-buffer stalls.
-    #[cfg(target_os = "macos")]
     pub(crate) fn build_ragged_slot_mapping(
         &mut self,
         rows: &[PagedRaggedRow],
@@ -6241,7 +6173,6 @@ impl PagedKVCacheAdapter {
 
     /// Graph-native K/V write using a prebuilt `slot_mapping` from
     /// [`Self::build_ragged_slot_mapping`] (zero per-layer `eval_arrays` syncs).
-    #[cfg(target_os = "macos")]
     pub(crate) fn update_keys_values_native_with_slot_mapping(
         &mut self,
         layer_idx: u32,
@@ -6270,6 +6201,7 @@ impl PagedKVCacheAdapter {
                 info.num_tokens
             ));
         }
+        require_paged_gpu_backend("update_keys_values_native_with_slot_mapping")?;
         let pool = self.native_pool_arrays_for_layer(layer_idx)?;
         let mut out_k_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
         let mut out_v_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
@@ -6306,7 +6238,6 @@ impl PagedKVCacheAdapter {
 
     /// Prebuild and validate the `int64` write slot mapping for a single-sequence wave
     /// (`first_pos..first_pos + num_tokens` within `floor..current`) ONCE per KV group.
-    #[cfg(target_os = "macos")]
     pub(crate) fn build_single_write_slot_mapping(
         &mut self,
         seq_id: SeqId,
@@ -6335,7 +6266,6 @@ impl PagedKVCacheAdapter {
 
     /// Prebuild and validate the `int64` write slot mapping for a uniform 1-token batched decode
     /// wave ONCE per KV group (reuses `ragged_inputs_cache`).
-    #[cfg(target_os = "macos")]
     pub(crate) fn build_batched_decode_slot_mapping(
         &mut self,
         planned_rows: &[(SeqId, u32)],
@@ -6368,7 +6298,6 @@ impl PagedKVCacheAdapter {
     /// Return the current dependency-carrying pool arrays and layout mode for a fused native KV
     /// write on `layer_idx`: `(k_pool, v_pool, k_scale, v_scale, kv_mode)` where
     /// `kv_mode`: `0` = INT8-KTM, `1` = BF16 vLLM (x=8), `2` = BF16 values_token_major.
-    #[cfg(target_os = "macos")]
     pub(crate) fn native_fused_write_pool_arrays(
         &mut self,
         layer_idx: u32,
@@ -6402,7 +6331,6 @@ impl PagedKVCacheAdapter {
     }
 
     /// Adopt the four dependency-carrying pool arrays produced by a fused native KV write kernel.
-    #[cfg(target_os = "macos")]
     pub(crate) fn commit_native_fused_write(
         &mut self,
         layer_idx: u32,
@@ -6491,158 +6419,58 @@ impl PagedKVCacheAdapter {
         if src_slots.is_empty() {
             return Ok(());
         }
-        #[cfg(target_os = "macos")]
-        {
-            let n_copies = src_slots.len() as i64;
-            let src_arr = MxArray::from_int64(&src_slots, &[n_copies])
-                .map_err(|e| format!("compact_kv_path_for src_slots: {e}"))?;
-            let dst_arr = MxArray::from_int64(&dst_slots, &[n_copies])
-                .map_err(|e| format!("compact_kv_path_for dst_slots: {e}"))?;
-            let num_layers = self.layer_kv_pool.num_layers();
-            let num_kv_heads = self.layer_kv_pool.config().num_kv_heads;
-            let head_size = self.layer_kv_pool.config().head_size;
-            let block_size = self.block_size;
-            for layer_idx in 0..num_layers as u32 {
-                let (k_pool, v_pool, k_scale, v_scale, kv_mode) =
-                    self.native_fused_write_pool_arrays(layer_idx)?;
-                let mut out_kp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
-                let mut out_vp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
-                let mut out_ks: *mut mlx_sys::mlx_array = std::ptr::null_mut();
-                let mut out_vs: *mut mlx_sys::mlx_array = std::ptr::null_mut();
-                // SAFETY: all handles remain live for the duration of the FFI call.
-                let ok = unsafe {
-                    mlx_sys::mlx_inkling2_paged_kv_path_commit(
-                        k_pool.as_raw_ptr(),
-                        v_pool.as_raw_ptr(),
-                        k_scale.as_raw_ptr(),
-                        v_scale.as_raw_ptr(),
-                        src_arr.as_raw_ptr(),
-                        dst_arr.as_raw_ptr(),
-                        num_kv_heads,
-                        head_size,
-                        block_size,
-                        kv_mode,
-                        &mut out_kp,
-                        &mut out_vp,
-                        &mut out_ks,
-                        &mut out_vs,
-                    )
-                };
-                if !ok {
-                    return Err(format!(
-                        "compact_kv_path_for: mlx_inkling2_paged_kv_path_commit failed (layer={layer_idx})"
-                    ));
-                }
-                let kp = MxArray::from_handle(out_kp, "compact_kv_path.k_pool")
-                    .map_err(|e| format!("compact_kv_path_for k_pool: {e}"))?;
-                let vp = MxArray::from_handle(out_vp, "compact_kv_path.v_pool")
-                    .map_err(|e| format!("compact_kv_path_for v_pool: {e}"))?;
-                let ks = MxArray::from_handle(out_ks, "compact_kv_path.k_scale")
-                    .map_err(|e| format!("compact_kv_path_for k_scale: {e}"))?;
-                let vs = MxArray::from_handle(out_vs, "compact_kv_path.v_scale")
-                    .map_err(|e| format!("compact_kv_path_for v_scale: {e}"))?;
-                self.commit_native_fused_write(layer_idx, kp, vp, ks, vs)?;
+        require_paged_gpu_backend("compact_kv_path_for")?;
+        let n_copies = src_slots.len() as i64;
+        let src_arr = MxArray::from_int64(&src_slots, &[n_copies])
+            .map_err(|e| format!("compact_kv_path_for src_slots: {e}"))?;
+        let dst_arr = MxArray::from_int64(&dst_slots, &[n_copies])
+            .map_err(|e| format!("compact_kv_path_for dst_slots: {e}"))?;
+        let num_layers = self.layer_kv_pool.num_layers();
+        let num_kv_heads = self.layer_kv_pool.config().num_kv_heads;
+        let head_size = self.layer_kv_pool.config().head_size;
+        let block_size = self.block_size;
+        for layer_idx in 0..num_layers as u32 {
+            let (k_pool, v_pool, k_scale, v_scale, kv_mode) =
+                self.native_fused_write_pool_arrays(layer_idx)?;
+            let mut out_kp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_vp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_ks: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            let mut out_vs: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+            // SAFETY: all handles remain live for the duration of the FFI call.
+            let ok = unsafe {
+                mlx_sys::mlx_inkling2_paged_kv_path_commit(
+                    k_pool.as_raw_ptr(),
+                    v_pool.as_raw_ptr(),
+                    k_scale.as_raw_ptr(),
+                    v_scale.as_raw_ptr(),
+                    src_arr.as_raw_ptr(),
+                    dst_arr.as_raw_ptr(),
+                    num_kv_heads,
+                    head_size,
+                    block_size,
+                    kv_mode,
+                    &mut out_kp,
+                    &mut out_vp,
+                    &mut out_ks,
+                    &mut out_vs,
+                )
+            };
+            if !ok {
+                return Err(format!(
+                    "compact_kv_path_for: mlx_inkling2_paged_kv_path_commit failed (layer={layer_idx})"
+                ));
             }
-            Ok(())
+            let kp = MxArray::from_handle(out_kp, "compact_kv_path.k_pool")
+                .map_err(|e| format!("compact_kv_path_for k_pool: {e}"))?;
+            let vp = MxArray::from_handle(out_vp, "compact_kv_path.v_pool")
+                .map_err(|e| format!("compact_kv_path_for v_pool: {e}"))?;
+            let ks = MxArray::from_handle(out_ks, "compact_kv_path.k_scale")
+                .map_err(|e| format!("compact_kv_path_for k_scale: {e}"))?;
+            let vs = MxArray::from_handle(out_vs, "compact_kv_path.v_scale")
+                .map_err(|e| format!("compact_kv_path_for v_scale: {e}"))?;
+            self.commit_native_fused_write(layer_idx, kp, vp, ks, vs)?;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (src_slots, dst_slots);
-            Err("compact_kv_path_for is only supported on macOS (Metal backend)".to_string())
-        }
-    }
-
-    /// Non-macOS stub: the underlying Metal kernel is macOS-only. Calling
-    /// this on another platform is a programming error rather than a
-    /// runtime fallback.
-    #[cfg(not(target_os = "macos"))]
-    pub fn update_keys_values_native(
-        &mut self,
-        _layer_idx: u32,
-        _keys: &MxArray,
-        _values: &MxArray,
-        _first_logical_position: u32,
-    ) -> Result<(), String> {
-        Err("update_keys_values_native is only supported on macOS (Metal backend)".to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn update_keys_values_native_recorded(
-        &mut self,
-        _layer_idx: u32,
-        _keys: &MxArray,
-        _values: &MxArray,
-        _first_logical_position: u32,
-        _floor: u32,
-    ) -> Result<(), String> {
-        Err(
-            "update_keys_values_native_recorded is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn update_keys_values_native_batched(
-        &mut self,
-        _layer_idx: u32,
-        _keys: &MxArray,
-        _values: &MxArray,
-        _rows: &[(SeqId, u32)],
-    ) -> Result<(), String> {
-        Err(
-            "update_keys_values_native_batched is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn update_keys_values_native_ragged(
-        &mut self,
-        _layer_idx: u32,
-        _keys: &MxArray,
-        _values: &MxArray,
-        _rows: &[PagedRaggedRow],
-    ) -> Result<(), String> {
-        Err(
-            "update_keys_values_native_ragged is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn build_ragged_slot_mapping(
-        &mut self,
-        _rows: &[PagedRaggedRow],
-    ) -> Result<(MxArray, u32), String> {
-        Err("build_ragged_slot_mapping is only supported on macOS (Metal backend)".to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn update_keys_values_native_with_slot_mapping(
-        &mut self,
-        _layer_idx: u32,
-        _keys: &MxArray,
-        _values: &MxArray,
-        _slot_mapping: &MxArray,
-        _total_queries: u32,
-    ) -> Result<(), String> {
-        Err(
-            "update_keys_values_native_with_slot_mapping is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn decode_attention_inputs_batched(
-        &mut self,
-        _seq_ids: &[SeqId],
-    ) -> Result<(MxArray, MxArray, u32), String> {
-        Err(
-            "decode_attention_inputs_batched is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
+        Ok(())
     }
 
     /// Build and cache the small metadata arrays used by graph-native decode
@@ -6654,7 +6482,6 @@ impl PagedKVCacheAdapter {
     ///
     /// The cache and its compute live in [`PagedMetadataCache`]; this
     /// wrapper only gathers the adapter-side inputs.
-    #[cfg(target_os = "macos")]
     fn decode_attention_inputs(&mut self) -> Result<(MxArray, MxArray, u32), String> {
         self.meta.decode_attention_inputs(
             self.block_table.as_ref(),
@@ -6669,7 +6496,6 @@ impl PagedKVCacheAdapter {
     /// Each row is sourced from that request's own `(physical_revision,
     /// token_count)` cache. Rows are zero-padded to the longest block table;
     /// `seq_lens` is authoritative, so kernels never read the padding.
-    #[cfg(target_os = "macos")]
     pub fn decode_attention_inputs_batched(
         &mut self,
         seq_ids: &[SeqId],
@@ -6703,7 +6529,6 @@ impl PagedKVCacheAdapter {
         ))
     }
 
-    #[cfg(target_os = "macos")]
     fn build_batched_attention_inputs(
         &mut self,
         query_rows: &[PagedRaggedRow],
@@ -6803,7 +6628,6 @@ impl PagedKVCacheAdapter {
     /// Materialize the real cumulative-query metadata for one packed ragged
     /// step. Block tables and context lengths remain request-local rows;
     /// `cu_seqlens_q` maps the packed query stream back to those rows.
-    #[cfg(target_os = "macos")]
     fn ragged_attention_inputs(
         &mut self,
         rows: &[PagedRaggedRow],
@@ -6860,7 +6684,6 @@ impl PagedKVCacheAdapter {
         ))
     }
 
-    #[cfg(target_os = "macos")]
     fn ensure_ragged_inputs(&mut self, rows: &[PagedRaggedRow]) -> Result<(), String> {
         if rows.is_empty() {
             return Err("ragged metadata requires at least one row".into());
@@ -6944,7 +6767,6 @@ impl PagedKVCacheAdapter {
     /// in `native_pool_arrays`, so a lazy native `paged_kv_write` can feed the
     /// attention read through normal graph dependencies without a per-layer
     /// synchronization point.
-    #[cfg(target_os = "macos")]
     pub fn gather_kv_for_decode_graph(
         &mut self,
         layer_idx: u32,
@@ -6967,7 +6789,6 @@ impl PagedKVCacheAdapter {
     /// `queries` is `[N, num_query_heads, head_size]`; `seq_ids` defines the
     /// exact row order used to build `[N,max_blocks]` block tables and `[N]`
     /// context lengths. No serial fallback is hidden inside this method.
-    #[cfg(target_os = "macos")]
     pub fn gather_kv_for_decode_graph_batched(
         &mut self,
         layer_idx: u32,
@@ -6992,7 +6813,6 @@ impl PagedKVCacheAdapter {
     /// context, the query heads and the GPU core count, under the live
     /// device/memory cap. 0 means "unavailable" — the C++ dispatch requires
     /// nonzero planned stripes for D128, so it keeps generic V2.
-    #[cfg(target_os = "macos")]
     fn resolve_grouped_d128_stripes(
         &self,
         route_hint: PagedDecodeRouteHint,
@@ -7011,7 +6831,6 @@ impl PagedKVCacheAdapter {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gather_kv_for_decode_graph_batched_with_plan(
         &mut self,
@@ -7077,6 +6896,7 @@ impl PagedKVCacheAdapter {
             ));
         }
 
+        require_paged_gpu_backend("gather_kv_for_decode_graph_batched")?;
         let (block_tables, seq_lens, max_context_len) =
             self.decode_attention_inputs_batched(seq_ids)?;
         let grouped_stripes = self.resolve_grouped_d128_stripes(
@@ -7144,7 +6964,6 @@ impl PagedKVCacheAdapter {
     /// the exact row order in `rows`. The kernel derives each query's causal
     /// logical position from the request's final `seq_len` and the real
     /// `cu_seqlens_q` boundaries.
-    #[cfg(target_os = "macos")]
     pub(crate) fn gather_kv_for_ragged_graph(
         &mut self,
         layer_idx: u32,
@@ -7215,6 +7034,7 @@ impl PagedKVCacheAdapter {
             ));
         }
 
+        require_paged_gpu_backend("gather_kv_for_ragged_graph")?;
         let positions: Vec<u32> = rows
             .iter()
             .flat_map(|row| {
@@ -7263,53 +7083,10 @@ impl PagedKVCacheAdapter {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn gather_kv_for_decode_graph_batched(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _seq_ids: &[SeqId],
-        _scale: f32,
-        _softcap: f32,
-    ) -> Result<MxArray, String> {
-        Err(
-            "gather_kv_for_decode_graph_batched is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gather_kv_for_decode_graph_batched_with_plan(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _seq_ids: &[SeqId],
-        _scale: f32,
-        _softcap: f32,
-        _route_hint: PagedDecodeRouteHint,
-        _grouped_stripes: u32,
-    ) -> Result<MxArray, String> {
-        Err("graph-native paged attention requires Metal".to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn gather_kv_for_ragged_graph(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _rows: &[PagedRaggedRow],
-        _scale: f32,
-        _softcap: f32,
-    ) -> Result<MxArray, String> {
-        Err("gather_kv_for_ragged_graph is only supported on macOS (Metal backend)".to_string())
-    }
-
     /// Route-hinted graph-native decode attention with a grouped partition
     /// plan (`grouped_stripes`, 0 = unplanned). The hint and plan are
     /// captured in the lazy MLX primitive; they never change pool ownership,
     /// block tables, or sequence length.
-    #[cfg(target_os = "macos")]
     pub(crate) fn gather_kv_for_decode_graph_with_plan(
         &mut self,
         layer_idx: u32,
@@ -7351,6 +7128,7 @@ impl PagedKVCacheAdapter {
             ));
         }
 
+        require_paged_gpu_backend("gather_kv_for_decode_graph")?;
         let (block_table, seq_lens, block_count) = self.decode_attention_inputs()?;
         let grouped_stripes = self.resolve_grouped_d128_stripes(
             route_hint,
@@ -7416,7 +7194,6 @@ impl PagedKVCacheAdapter {
     ///
     /// The cache and its compute live in [`PagedMetadataCache`]; this
     /// wrapper only gathers the adapter-side inputs.
-    #[cfg(target_os = "macos")]
     fn compact_prefill_block_ids_from(
         &mut self,
         required_tokens: u32,
@@ -7438,7 +7215,6 @@ impl PagedKVCacheAdapter {
     ///
     /// The cache and its compute live in [`PagedMetadataCache`]; this
     /// wrapper only gathers the adapter-side inputs.
-    #[cfg(target_os = "macos")]
     fn varlen_prefill_attention_inputs(
         &mut self,
         cached_prefix_len: u32,
@@ -7458,7 +7234,6 @@ impl PagedKVCacheAdapter {
     /// This keeps the active paged K/V pool authoritative but represents the
     /// suffix as one continuing sequence. It therefore uploads one physical
     /// block-table row instead of duplicating that row for every query token.
-    #[cfg(target_os = "macos")]
     pub fn gather_kv_for_prefill_chunk_varlen(
         &mut self,
         layer_idx: u32,
@@ -7553,6 +7328,7 @@ impl PagedKVCacheAdapter {
             ));
         }
         let kv_dtype_raw = self.kv_dtype_raw()?;
+        require_paged_gpu_backend("gather_kv_for_prefill_chunk_varlen")?;
 
         let (block_table, seq_lens, cu_seqlens_q, block_count, _) =
             self.varlen_prefill_attention_inputs(cached_prefix_len, query_len)?;
@@ -7581,7 +7357,7 @@ impl PagedKVCacheAdapter {
                 // adapter that owns it rather than taken as a parameter, so
                 // this slot has no literal for a caller to get wrong -- the
                 // shape every other paged dispatch in this file uses. A `0`
-                // here is not "inert": the Metal kernel treats 0 as the
+                // here is not "inert": the GPU kernel treats 0 as the
                 // no-mask sentinel and attends the full causal range,
                 // including positions `prune_sliding_window_for` has retired
                 // onto the never-written null block.
@@ -7610,12 +7386,12 @@ impl PagedKVCacheAdapter {
         })
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn force_portable_prefill(&mut self) {
         self.portable_prefill_forced = true;
     }
 
-    #[cfg(target_os = "macos")]
     fn portable_prefill(&self) -> bool {
         #[cfg(test)]
         if self.portable_prefill_forced {
@@ -7627,7 +7403,6 @@ impl PagedKVCacheAdapter {
     /// The varlen dispatch tiles only an int8 pool's rows; a bf16 pool's rows
     /// run in pieces of the same bound, or their partials outgrow the
     /// workspace the memory plan prices.
-    #[cfg(target_os = "macos")]
     fn portable_prefill_attention(
         &mut self,
         layer_idx: u32,
@@ -7683,7 +7458,6 @@ impl PagedKVCacheAdapter {
     /// launch writes the adapter's one workspace, sized by the pass's bound.
     /// Rows at or past `int8_queries_from` score INT8 codes: a chunk that
     /// holds rows on both sides runs as two launches, one per side.
-    #[cfg(target_os = "macos")]
     pub(crate) fn paged_prefill_attention(
         &mut self,
         layer_idx: u32,
@@ -7708,7 +7482,7 @@ impl PagedKVCacheAdapter {
         // Splash has no fallback: its prefill reads pages only through the
         // tensor-op tile (kernels/prefill/paged_attention.metal,
         // paged_attention_tile.h). A GPU that cannot build these pipelines
-        // (a hosted VM GPU) attends through the plain-Metal varlen kernel.
+        // (a hosted VM GPU) attends through the varlen kernel.
         if self.portable_prefill() {
             return self.portable_prefill_attention(layer_idx, queries, committed, scale);
         }
@@ -7749,7 +7523,6 @@ impl PagedKVCacheAdapter {
     }
 
     /// One tile launch of rows on one side of the position rule.
-    #[cfg(target_os = "macos")]
     fn paged_prefill_launch(
         &mut self,
         layer_idx: u32,
@@ -7794,6 +7567,7 @@ impl PagedKVCacheAdapter {
                 ));
             }
         };
+        require_paged_gpu_backend("paged_prefill_attention")?;
         let (block_table, _, _, _, _) = self.varlen_prefill_attention_inputs(committed, rows)?;
         let PoolLayerArrays {
             key: k_pool,
@@ -7864,7 +7638,6 @@ impl PagedKVCacheAdapter {
     /// fix: `transformer/block.rs`, `qwen3_5` and `lfm2` all consume this
     /// gather window-blind, so a future sliding group in any of them fails
     /// closed instead of silently over-attending.
-    #[cfg(target_os = "macos")]
     pub fn gather_kv_for_prefill_sdpa(
         &mut self,
         layer_idx: u32,
@@ -7893,7 +7666,6 @@ impl PagedKVCacheAdapter {
     /// the window travels with the data rather than through a per-route
     /// argument list -- which is exactly where vLLM's design note says a
     /// window gets lost.
-    #[cfg(target_os = "macos")]
     pub fn gather_kv_for_dense_cache_hit_prefill(
         &mut self,
         layer_idx: u32,
@@ -7904,21 +7676,10 @@ impl PagedKVCacheAdapter {
         Ok((keys, values, window))
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn gather_kv_for_windowed_prefill(
-        &mut self,
-        _layer_idx: u32,
-        _total_context: u32,
-        _query_len: u32,
-    ) -> Result<(MxArray, MxArray, DenseAttentionWindow, u32), String> {
-        Err("windowed paged prefill requires Metal".to_string())
-    }
-
     /// Gather a window-plus-chunk span, retaining one masked boundary key so
     /// the usual 1024-token window plus 512-token chunk stays tile-aligned.
     /// The existing mask excludes that extra key. Subtract the returned origin
     /// from the causal-mask offset, never from RoPE or the cache cursor.
-    #[cfg(target_os = "macos")]
     pub(crate) fn gather_kv_for_windowed_prefill(
         &mut self,
         layer_idx: u32,
@@ -7942,7 +7703,6 @@ impl PagedKVCacheAdapter {
         ))
     }
 
-    #[cfg(target_os = "macos")]
     fn gather_kv_dense_unchecked(
         &mut self,
         layer_idx: u32,
@@ -7952,7 +7712,6 @@ impl PagedKVCacheAdapter {
     }
 
     /// Gather a bounded logical range while retaining graph-native pool writes.
-    #[cfg(target_os = "macos")]
     fn gather_kv_dense_range(
         &mut self,
         layer_idx: u32,
@@ -8054,53 +7813,6 @@ impl PagedKVCacheAdapter {
         Ok((k, v))
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn paged_prefill_attention(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _committed: u32,
-        _pass: mlx_paged_attn::prefill_plan::Pass,
-        _scale: f32,
-    ) -> Result<MxArray, String> {
-        Err("paged_prefill_attention is only supported on macOS (Metal backend)".to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn gather_kv_for_prefill_chunk_varlen(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _cached_prefix_len: u32,
-        _scale: f32,
-    ) -> Result<MxArray, String> {
-        Err(
-            "gather_kv_for_prefill_chunk_varlen is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn gather_kv_for_prefill_sdpa(
-        &mut self,
-        _layer_idx: u32,
-        _total_context: u32,
-    ) -> Result<(MxArray, MxArray), String> {
-        Err("gather_kv_for_prefill_sdpa is only supported on macOS (Metal backend)".to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn gather_kv_for_dense_cache_hit_prefill(
-        &mut self,
-        _layer_idx: u32,
-        _total_context: u32,
-    ) -> Result<(MxArray, MxArray, DenseAttentionWindow), String> {
-        Err(
-            "gather_kv_for_dense_cache_hit_prefill is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
     /// Run MLX-graph paged attention for a multi-token prefill suffix chunk.
     ///
     /// `queries` must be `[num_new_tokens, num_query_heads, head_size]`.
@@ -8113,7 +7825,6 @@ impl PagedKVCacheAdapter {
     /// with a different `seq_len`, which gives token `i` access to
     /// `[0, cached_prefix_len + i]` and preserves causal prefill semantics
     /// without reading full K/V back through host memory.
-    #[cfg(target_os = "macos")]
     pub fn gather_kv_for_prefill_chunk(
         &mut self,
         layer_idx: u32,
@@ -8202,6 +7913,7 @@ impl PagedKVCacheAdapter {
             ));
         }
         let kv_dtype_raw = self.kv_dtype_raw()?;
+        require_paged_gpu_backend("gather_kv_for_prefill_chunk")?;
 
         let (block_table, seq_lens, block_count) =
             self.prefill_attention_inputs(cached_prefix_len, num_new_tokens)?;
@@ -8242,7 +7954,6 @@ impl PagedKVCacheAdapter {
 
     /// The cache and its compute live in [`PagedMetadataCache`]; this
     /// wrapper only gathers the adapter-side inputs.
-    #[cfg(target_os = "macos")]
     fn prefill_attention_inputs(
         &mut self,
         cached_prefix_len: u32,
@@ -8255,42 +7966,6 @@ impl PagedKVCacheAdapter {
             self.block_size,
             self.layer_kv_pool.num_blocks(),
         )
-    }
-
-    /// Non-macOS stub.
-    #[cfg(not(target_os = "macos"))]
-    pub fn gather_kv_for_decode_graph(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _scale: f32,
-        _softcap: f32,
-    ) -> Result<MxArray, String> {
-        Err("gather_kv_for_decode_graph is only supported on macOS (Metal backend)".to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn gather_kv_for_decode_graph_with_plan(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _scale: f32,
-        _softcap: f32,
-        _route_hint: PagedDecodeRouteHint,
-        _grouped_stripes: u32,
-    ) -> Result<MxArray, String> {
-        Err("gather_kv_for_decode_graph is only supported on macOS (Metal backend)".to_string())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn gather_kv_for_prefill_chunk(
-        &mut self,
-        _layer_idx: u32,
-        _queries: &MxArray,
-        _cached_prefix_len: u32,
-        _scale: f32,
-    ) -> Result<MxArray, String> {
-        Err("gather_kv_for_prefill_chunk is only supported on macOS (Metal backend)".to_string())
     }
 
     /// Read K/V back from the pool for a contiguous range of logical
@@ -8362,7 +8037,6 @@ impl PagedKVCacheAdapter {
     /// shape is a separate reader that checks each covered block id against the
     /// reserved null id and errs when a block is gone — never one that hands
     /// undefined bytes back as data.
-    #[cfg(target_os = "macos")]
     pub fn read_kv_range(
         &mut self,
         layer_idx: u32,
@@ -8419,7 +8093,6 @@ impl PagedKVCacheAdapter {
     /// The only way to host-read past a windowed group's live window. Same
     /// contract as [`Self::gather_kv_for_dense_cache_hit_prefill`]: the window
     /// travels with the data.
-    #[cfg(target_os = "macos")]
     pub fn read_kv_range_for_dense_attention(
         &mut self,
         layer_idx: u32,
@@ -8430,7 +8103,6 @@ impl PagedKVCacheAdapter {
         Ok((keys, values, window))
     }
 
-    #[cfg(target_os = "macos")]
     fn read_kv_range_unchecked(
         &mut self,
         layer_idx: u32,
@@ -8531,6 +8203,7 @@ impl PagedKVCacheAdapter {
                 cache_dtype
             ));
         }
+        require_paged_gpu_backend("read_kv_range")?;
         let (key_bytes, value_bytes) = self
             .layer_kv_pool
             .read_blocks_to_host(layer_idx, &block_ids)?;
@@ -8711,30 +8384,6 @@ impl PagedKVCacheAdapter {
         Ok((k_arr, v_arr))
     }
 
-    /// Non-macOS stub.
-    #[cfg(not(target_os = "macos"))]
-    pub fn read_kv_range(
-        &mut self,
-        _layer_idx: u32,
-        _start_pos: u32,
-        _num_tokens: u32,
-    ) -> Result<(MxArray, MxArray), String> {
-        Err("read_kv_range is only supported on macOS (Metal backend)".to_string())
-    }
-
-    /// Non-macOS stub.
-    #[cfg(not(target_os = "macos"))]
-    pub fn read_kv_range_for_dense_attention(
-        &mut self,
-        _layer_idx: u32,
-        _total_context: u32,
-    ) -> Result<(MxArray, MxArray, DenseAttentionWindow), String> {
-        Err(
-            "read_kv_range_for_dense_attention is only supported on macOS (Metal backend)"
-                .to_string(),
-        )
-    }
-
     /// Register the request's FULL blocks in the prefix cache so future
     /// requests with the same prompt prefix can reuse them. Call once
     /// per request, after generation finishes (success path only — do
@@ -8840,7 +8489,6 @@ impl PagedKVCacheAdapter {
             return Ok(0);
         }
 
-        #[cfg(target_os = "macos")]
         self.eval_pending_pool_writes()?;
 
         let block_table = self
@@ -9028,7 +8676,6 @@ impl PagedKVCacheAdapter {
         const OP: &str = "register_committed_blocks";
         self.bind_request_cache_salt(cache_salt, OP)?;
         self.ensure_aux_prefix_primed(OP)?;
-        #[cfg(target_os = "macos")]
         self.eval_pending_pool_writes()?;
         let block_table = self
             .block_table
@@ -9089,10 +8736,7 @@ impl PagedKVCacheAdapter {
         // A failed turn leaves the workspace lazy on its abandoned attention
         // graph and pool writes; the next launch would evaluate that graph.
         // Splash `AttentionPartials` is plain scratch with no graph.
-        #[cfg(target_os = "macos")]
-        {
-            self.prefill_workspace = None;
-        }
+        self.prefill_workspace = None;
         if let Some(seq_id) = self.active_seq {
             self.clear_refusal(seq_id);
         }
@@ -9100,7 +8744,6 @@ impl PagedKVCacheAdapter {
             // Idempotent release is also the last-resort cleanup path after a
             // partially failed lifecycle transition. Never let graph arrays or
             // request-shaped metadata outlive the request table they describe.
-            #[cfg(target_os = "macos")]
             self.meta.invalidate(MetadataClear::ActiveRequest);
             return Ok(0);
         };
@@ -9122,7 +8765,6 @@ impl PagedKVCacheAdapter {
         let mut guard = match allocator.lock() {
             Ok(guard) => guard,
             Err(error) => {
-                #[cfg(target_os = "macos")]
                 self.meta.invalidate(MetadataClear::ActiveRequest);
                 return Err(format!("BlockAllocator mutex poisoned: {error}"));
             }
@@ -9145,11 +8787,8 @@ impl PagedKVCacheAdapter {
         // The request that carried the obligation is gone.
         self.aux_prefix_unbacked = false;
         self.cold_capture = ColdCaptureOutcome::default();
-        #[cfg(target_os = "macos")]
-        {
-            self.meta.request.prefill_attention_inputs_cache = None;
-            self.meta.invalidate(MetadataClear::ActiveRequest);
-        }
+        self.meta.request.prefill_attention_inputs_cache = None;
+        self.meta.invalidate(MetadataClear::ActiveRequest);
         // Defense-in-depth: clear the registration flag so a subsequent
         // reset_for_new_request → register flow on this adapter works
         // even if the caller skips the explicit reset.
@@ -9170,10 +8809,7 @@ impl PagedKVCacheAdapter {
 
     /// Release every logical request owned by this adapter.
     pub fn release_all_requests(&mut self) -> Result<u32, String> {
-        #[cfg(target_os = "macos")]
-        {
-            self.meta.invalidate(MetadataClear::RaggedInputs);
-        }
+        self.meta.invalidate(MetadataClear::RaggedInputs);
         let mut released = 0u32;
         if self.active_seq.is_some() {
             released = released
@@ -9227,7 +8863,6 @@ impl PagedKVCacheAdapter {
         // arm a one-shot suppressor: the next lookup must NOT restore the
         // just-cleared prefix from disk (see `suppress_cold_restore_once`).
         self.suppress_cold_restore_once = true;
-        #[cfg(target_os = "macos")]
         self.clear_native_graph_state();
         Ok(released)
     }
@@ -9301,7 +8936,6 @@ impl PagedKVCacheAdapter {
         // failure (the caller flow becomes: forward → finalize_turn_keep_live;
         // a duplicate finalize after an error path doesn't double-register).
         if self.already_registered {
-            #[cfg(target_os = "macos")]
             self.meta.invalidate(MetadataClear::AttentionInputs);
             return Ok(0);
         }
@@ -9309,7 +8943,6 @@ impl PagedKVCacheAdapter {
         // registration half; the only difference is that we do NOT call
         // `release_request` after it.
         let result = self.register_full_blocks_for_reuse(extra_keys, cache_salt);
-        #[cfg(target_os = "macos")]
         self.meta.invalidate(MetadataClear::AttentionInputs);
         if result.is_ok() {
             self.stamp_turn_end();
@@ -9346,13 +8979,11 @@ impl PagedKVCacheAdapter {
     ) -> Result<u32, String> {
         self.ensure_aux_prefix_primed("finalize_turn_keep_live_per_block")?;
         if self.already_registered {
-            #[cfg(target_os = "macos")]
             self.meta.invalidate(MetadataClear::AttentionInputs);
             return Ok(0);
         }
         let result =
             self.register_full_blocks_for_reuse_per_block(extra_keys_per_block, cache_salt);
-        #[cfg(target_os = "macos")]
         self.meta.invalidate(MetadataClear::AttentionInputs);
         if result.is_ok() {
             self.stamp_turn_end();
@@ -9453,7 +9084,6 @@ impl PagedKVCacheAdapter {
             self.aux_prefix_unbacked = false;
             self.restored_sidecar = None;
             self.clear_turn_end();
-            #[cfg(target_os = "macos")]
             self.meta.invalidate(MetadataClear::ActiveRequest);
             return Ok((prior_token_count, 0));
         }
@@ -9521,11 +9151,8 @@ impl PagedKVCacheAdapter {
         // honour the field's own "cleared at the start of every request"
         // contract rather than leaning on two unrelated invariants.
         self.restored_sidecar = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.meta.invalidate(MetadataClear::AttentionInputs);
-            self.meta.invalidate(MetadataClear::DecodePlanning);
-        }
+        self.meta.invalidate(MetadataClear::AttentionInputs);
+        self.meta.invalidate(MetadataClear::DecodePlanning);
 
         Ok((prior_token_count, newly_allocated))
     }
@@ -9552,12 +9179,10 @@ impl PagedKVCacheAdapter {
                 "finalize_turn_keep_live_no_prefix called before begin_request".to_string(),
             );
         }
-        #[cfg(target_os = "macos")]
         self.eval_pending_pool_writes()?;
         self.already_registered = true;
         self.prefix_lookup_done = true;
         self.stamp_turn_end();
-        #[cfg(target_os = "macos")]
         self.meta.invalidate(MetadataClear::ActiveRequest);
         Ok(())
     }
@@ -9828,19 +9453,10 @@ impl PagedKVCacheAdapter {
             return Ok(false);
         }
 
-        #[cfg(target_os = "macos")]
-        {
-            self.meta.grouped_d512_capability(
-                num_query_heads,
-                self.layer_kv_pool.config().num_kv_heads as i32,
-            )
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = num_query_heads;
-            Ok(false)
-        }
+        self.meta.grouped_d512_capability(
+            num_query_heads,
+            self.layer_kv_pool.config().num_kv_heads as i32,
+        )
     }
 
     /// Capture the process-local memory bounds used by cache-hit prefill.
@@ -9851,15 +9467,7 @@ impl PagedKVCacheAdapter {
     /// and therefore includes the private buffers backing `LayerKVPool`, which
     /// MLX's active/cache counters intentionally do not own or report.
     pub fn prefill_memory_snapshot(&mut self) -> PagedPrefillMemorySnapshot {
-        #[cfg(target_os = "macos")]
-        {
-            self.prefill_memory_snapshot_with(Self::probe_prefill_memory_snapshot)
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            PagedPrefillMemorySnapshot::default()
-        }
+        self.prefill_memory_snapshot_with(Self::probe_prefill_memory_snapshot)
     }
 
     /// Capture one process-memory sample for a coarse decode context bucket.
@@ -9871,76 +9479,35 @@ impl PagedKVCacheAdapter {
         &mut self,
         context_bucket_end: u32,
     ) -> PagedPrefillMemorySnapshot {
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(snapshot) = self.meta.decode_planning_snapshot(context_bucket_end) {
-                return snapshot;
-            }
-            let snapshot = Self::probe_prefill_memory_snapshot(self);
-            self.meta.init_decode_planning(context_bucket_end, snapshot);
-            snapshot
+        if let Some(snapshot) = self.meta.decode_planning_snapshot(context_bucket_end) {
+            return snapshot;
         }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = context_bucket_end;
-            PagedPrefillMemorySnapshot::default()
-        }
+        let snapshot = Self::probe_prefill_memory_snapshot(self);
+        self.meta.init_decode_planning(context_bucket_end, snapshot);
+        snapshot
     }
 
     /// Whether graph-native SDPA already failed in this context bucket.
     pub fn decode_sdpa_failed(&self, context_bucket_end: u32) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.meta.decode_sdpa_failed(context_bucket_end)
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = context_bucket_end;
-            false
-        }
+        self.meta.decode_sdpa_failed(context_bucket_end)
     }
 
     /// Latch an SDPA construction/gather failure for the rest of this bucket.
     pub fn mark_decode_sdpa_failed(&mut self, context_bucket_end: u32) {
-        #[cfg(target_os = "macos")]
         self.meta.mark_decode_sdpa_failed(context_bucket_end);
-
-        #[cfg(not(target_os = "macos"))]
-        let _ = context_bucket_end;
     }
 
     /// Return true once for each distinct route signature in a decode bucket.
     pub fn should_report_decode_route(&mut self, context_bucket_end: u32, signature: u64) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.meta
-                .should_report_decode_route(context_bucket_end, signature)
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (context_bucket_end, signature);
-            true
-        }
+        self.meta
+            .should_report_decode_route(context_bucket_end, signature)
     }
 
     /// Return true once when SDPA falls back in a decode bucket.
     pub fn should_report_decode_fallback(&mut self, context_bucket_end: u32) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.meta.should_report_decode_fallback(context_bucket_end)
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = context_bucket_end;
-            true
-        }
+        self.meta.should_report_decode_fallback(context_bucket_end)
     }
 
-    #[cfg(target_os = "macos")]
     fn prefill_memory_snapshot_with(
         &mut self,
         probe: impl FnOnce(&Self) -> PagedPrefillMemorySnapshot,
@@ -9956,7 +9523,6 @@ impl PagedKVCacheAdapter {
         snapshot
     }
 
-    #[cfg(target_os = "macos")]
     fn probe_prefill_memory_snapshot(&self) -> PagedPrefillMemorySnapshot {
         super::paged_metadata_cache::probe_prefill_memory_snapshot(&self.layer_kv_pool)
     }
@@ -10209,7 +9775,6 @@ impl PagedKVCacheAdapter {
     /// internally so cross-request adapter reuse stays sound, but
     /// the lifetime guarantee no longer depends on that Arc — it's
     /// the buffer refcount that keeps the GPU memory alive.
-    #[cfg(target_os = "macos")]
     pub fn key_pool_array(&self, layer_idx: u32) -> Result<MxArray, String> {
         if let Some(Some(state)) = self.native_pool_arrays.get(layer_idx as usize)
             && state.generation == self.layer_kv_pool.generation()
@@ -10221,7 +9786,6 @@ impl PagedKVCacheAdapter {
 
     /// Wrap the V cache buffer for `layer_idx` as a zero-copy MxArray view.
     /// See [`Self::key_pool_array`] for ownership semantics.
-    #[cfg(target_os = "macos")]
     pub fn value_pool_array(&self, layer_idx: u32) -> Result<MxArray, String> {
         if let Some(Some(state)) = self.native_pool_arrays.get(layer_idx as usize)
             && state.generation == self.layer_kv_pool.generation()
@@ -10234,7 +9798,6 @@ impl PagedKVCacheAdapter {
     /// Wrap the index plane buffer for `layer_idx` (`[num_blocks, index_rows,
     /// index_dim]`) as a zero-copy MxArray view, returning the last native
     /// write's output while the pool generation matches.
-    #[cfg(target_os = "macos")]
     pub fn index_pool_array(&self, layer_idx: u32) -> Result<MxArray, String> {
         if let Some(Some(state)) = self.native_pool_arrays.get(layer_idx as usize)
             && state.generation == self.layer_kv_pool.generation()
@@ -10250,7 +9813,6 @@ impl PagedKVCacheAdapter {
     /// [`Self::key_pool_array`]: the last native write's outputs while the
     /// pool generation matches, else fresh views; the unit `[1]` array for a
     /// pool without scale planes.
-    #[cfg(target_os = "macos")]
     pub fn scale_pool_arrays(&self, layer_idx: u32) -> Result<(MxArray, MxArray), String> {
         if self.layer_kv_pool.cache_dtype().scale_bytes() != 0
             && let Some(Some(state)) = self.native_pool_arrays.get(layer_idx as usize)
@@ -10264,7 +9826,6 @@ impl PagedKVCacheAdapter {
     /// The index-plane row of complete index block `block` of the active
     /// request (Splash `indexer_index_keys`: the block's page, then its
     /// place in the page).
-    #[cfg(target_os = "macos")]
     fn index_plane_row(&self, block: u32) -> Result<i32, String> {
         let rows = self.layer_kv_pool.layout().index_rows;
         if rows == 0 {
@@ -10289,7 +9850,6 @@ impl PagedKVCacheAdapter {
     /// index blocks `first_block..first_block + n` of the active request,
     /// into `layer_idx`'s index plane (Splash `block_indexer_pool`). Returns
     /// the plane as written, lazily; readers of this adapter see the write.
-    #[cfg(target_os = "macos")]
     pub fn store_index_rows(
         &mut self,
         layer_idx: u32,
@@ -10306,6 +9866,7 @@ impl PagedKVCacheAdapter {
             .ok_or_else(|| "index plane access with no active request".to_string())?
             .physical_revision();
         let count = rows.shape_at(0).map_err(|e| e.to_string())? as u32;
+        require_paged_gpu_backend("store_index_rows")?;
         let slots = match self.meta.index_write_slots(
             physical_revision,
             first_block,
@@ -10363,7 +9924,6 @@ impl PagedKVCacheAdapter {
     /// The pooled keys of the active request's first `blocks` complete index
     /// blocks of `layer_idx`, `[blocks, index_dimension]` in the pool's index
     /// dtype, from the index plane as last written.
-    #[cfg(target_os = "macos")]
     pub fn index_rows(&self, layer_idx: u32, blocks: u32) -> Result<MxArray, String> {
         let layout = self.layer_kv_pool.layout();
         let plane = match self.native_pool_arrays.get(layer_idx as usize) {
@@ -10393,17 +9953,6 @@ impl PagedKVCacheAdapter {
             .map_err(|e| e.to_string())
     }
 
-    /// Non-macOS stub for `store_index_rows`.
-    #[cfg(not(target_os = "macos"))]
-    pub fn store_index_rows(
-        &mut self,
-        _layer_idx: u32,
-        _rows: &MxArray,
-        _first_block: u32,
-    ) -> Result<MxArray, String> {
-        Err("store_index_rows is only supported on macOS (Metal backend)".to_string())
-    }
-
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn meta_index_write_slots_for_test(
         &self,
@@ -10420,36 +9969,6 @@ impl PagedKVCacheAdapter {
         )
     }
 
-    /// Non-macOS stub for `index_rows`.
-    #[cfg(not(target_os = "macos"))]
-    pub fn index_rows(&self, _layer_idx: u32, _blocks: u32) -> Result<MxArray, String> {
-        Err("index_rows is only supported on macOS (Metal backend)".to_string())
-    }
-
-    /// Non-macOS stub for `scale_pool_arrays`.
-    #[cfg(not(target_os = "macos"))]
-    pub fn scale_pool_arrays(&self, _layer_idx: u32) -> Result<(MxArray, MxArray), String> {
-        Err("scale_pool_arrays is only supported on macOS (Metal backend)".to_string())
-    }
-
-    /// Non-macOS stub for `key_pool_array`.
-    #[cfg(not(target_os = "macos"))]
-    pub fn key_pool_array(&self, _layer_idx: u32) -> Result<MxArray, String> {
-        Err("key_pool_array is only supported on macOS (Metal backend)".to_string())
-    }
-
-    /// Non-macOS stub for `index_pool_array`.
-    #[cfg(not(target_os = "macos"))]
-    pub fn index_pool_array(&self, _layer_idx: u32) -> Result<MxArray, String> {
-        Err("index_pool_array is only supported on macOS (Metal backend)".to_string())
-    }
-
-    /// Non-macOS stub for `value_pool_array`.
-    #[cfg(not(target_os = "macos"))]
-    pub fn value_pool_array(&self, _layer_idx: u32) -> Result<MxArray, String> {
-        Err("value_pool_array is only supported on macOS (Metal backend)".to_string())
-    }
-
     /// The K scale array of `layer_idx` that the paged write and reads take.
     ///
     /// An int8 pool: the `[num_blocks, num_kv_heads, block_size]` f32 plane,
@@ -10458,7 +9977,6 @@ impl PagedKVCacheAdapter {
     /// [`Self::key_pool_array`]), else a view built for this generation.
     /// Any other pool: the shared `[1]` fp32 `1.0`, a no-op for the kernel
     /// templates.
-    #[cfg(target_os = "macos")]
     pub fn k_scale_array(&mut self, layer_idx: u32) -> Result<MxArray, String> {
         if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
             return Ok(self.unit_kv_scale_array.clone());
@@ -10467,28 +9985,11 @@ impl PagedKVCacheAdapter {
     }
 
     /// The V twin of [`Self::k_scale_array`].
-    #[cfg(target_os = "macos")]
     pub fn v_scale_array(&mut self, layer_idx: u32) -> Result<MxArray, String> {
         if self.layer_kv_pool.cache_dtype().scale_bytes() == 0 {
             return Ok(self.unit_kv_scale_array.clone());
         }
         Ok(self.native_pool_arrays_for_layer(layer_idx)?.v_scale)
-    }
-
-    /// Non-macOS `k_scale_array`: the callers live behind
-    /// `#[cfg(target_os = "macos")]`; this keeps the non-macOS surface
-    /// compiling for tooling cross-checks.
-    #[cfg(not(target_os = "macos"))]
-    pub fn k_scale_array(&mut self, _layer_idx: u32) -> Result<MxArray, String> {
-        MxArray::from_float32(&[1.0], &[1])
-            .map_err(|e| format!("scale_array: failed to build scale array: {e}"))
-    }
-
-    /// Non-macOS `v_scale_array`. See the non-macOS `k_scale_array`.
-    #[cfg(not(target_os = "macos"))]
-    pub fn v_scale_array(&mut self, _layer_idx: u32) -> Result<MxArray, String> {
-        MxArray::from_float32(&[1.0], &[1])
-            .map_err(|e| format!("scale_array: failed to build scale array: {e}"))
     }
 }
 
@@ -22842,5 +22343,1312 @@ mod compute_per_block_image_extra_keys_tests {
             "text-only path must hash identically whether extra_keys came from this \
              helper or was passed as &[] directly"
         );
+    }
+}
+
+#[cfg(test)]
+mod gpu_paged_parity_tests {
+    use super::*;
+    use mlx_paged_attn::PageLayout;
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::prefill_plan::Pass;
+
+    fn gpu_available() -> bool {
+        crate::accelerator::host_has_metal() || crate::accelerator::cuda_ops_available()
+    }
+
+    fn splitmix_values(count: usize, seed: u64, amplitude: f32) -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                let u = ((z >> 40) as f32) / ((1u64 << 24) as f32);
+                (u * 2.0 - 1.0) * amplitude
+            })
+            .collect()
+    }
+
+    fn read_f32(array: &MxArray) -> Vec<f32> {
+        array
+            .astype(DType::Float32)
+            .and_then(|a| a.to_float32())
+            .expect("read_f32")
+            .to_vec()
+    }
+
+    fn to_io_array_and_host(values: &[f32], shape: &[i64], io_dtype: DType) -> (MxArray, Vec<f32>) {
+        let arr = MxArray::from_float32(values, shape)
+            .and_then(|a| a.astype(io_dtype))
+            .expect("to_io_array");
+        let host = read_f32(&arr);
+        (arr, host)
+    }
+
+    fn quantize_row_sym_int8(row: &[f32]) -> (Vec<f32>, f32) {
+        let max_abs = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        if max_abs <= f32::from_bits(0x0d80_0000) {
+            return (vec![0.0f32; row.len()], 0.0f32);
+        }
+        let scale = max_abs / 127.0f32;
+        let codes = row
+            .iter()
+            .map(|&v| (v / scale).round_ties_even().clamp(-127.0f32, 127.0f32))
+            .collect();
+        (codes, scale)
+    }
+
+    fn quantize_dequantize_int8_rows(rows: &[f32], num_rows: usize, head_size: usize) -> Vec<f32> {
+        assert_eq!(rows.len(), num_rows * head_size);
+        let mut out = vec![0.0f32; rows.len()];
+        for r in 0..num_rows {
+            let base = r * head_size;
+            let (codes, scale) = quantize_row_sym_int8(&rows[base..base + head_size]);
+            for d in 0..head_size {
+                out[base + d] = codes[d] * scale;
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_attention_row(
+        q_row: &[f32],
+        k_data: &[f32],
+        v_data: &[f32],
+        kv_head: usize,
+        num_kv_heads: usize,
+        head_size: usize,
+        start_pos: usize,
+        end_pos_exclusive: usize,
+        scale: f32,
+        softcap: f32,
+    ) -> Vec<f32> {
+        assert!(start_pos < end_pos_exclusive);
+        let mut scores = Vec::with_capacity(end_pos_exclusive - start_pos);
+        for pos in start_pos..end_pos_exclusive {
+            let k_base = (pos * num_kv_heads + kv_head) * head_size;
+            let mut dot = 0.0f64;
+            for d in 0..head_size {
+                dot += f64::from(q_row[d]) * f64::from(k_data[k_base + d]);
+            }
+            let mut s = dot * f64::from(scale);
+            if softcap > 0.0 {
+                let cap = f64::from(softcap);
+                s = cap * (s / cap).tanh();
+            }
+            scores.push(s);
+        }
+        let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+        let denom: f64 = weights.iter().sum();
+        let mut out = vec![0.0f32; head_size];
+        for (idx, &w) in weights.iter().enumerate() {
+            let p = w / denom;
+            let v_base = ((start_pos + idx) * num_kv_heads + kv_head) * head_size;
+            for d in 0..head_size {
+                out[d] += (p * f64::from(v_data[v_base + d])) as f32;
+            }
+        }
+        out
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
+        assert_eq!(a.len(), b.len());
+        let mut worst = 0.0f32;
+        let mut worst_idx = 0usize;
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(x.is_finite(), "non-finite GPU output at index {i}: {x}");
+            let diff = (x - y).abs();
+            if diff > worst {
+                worst = diff;
+                worst_idx = i;
+            }
+        }
+        (worst, worst_idx)
+    }
+
+    fn assert_close(label: &str, got: &[f32], expected: &[f32], tol: f32) {
+        let (worst, idx) = max_abs_diff(got, expected);
+        assert!(
+            worst <= tol,
+            "{label}: max_abs_diff {worst:.6} > tol {tol:.6} at idx {idx} (got={}, expected={})",
+            got[idx],
+            expected[idx]
+        );
+    }
+
+    fn make_gpu_adapter(
+        block_size: u32,
+        num_kv_heads: u32,
+        head_size: u32,
+        num_blocks: u32,
+        dtype: MetalDtype,
+        layout: PageLayout,
+        sliding_window: u32,
+    ) -> PagedKVCacheAdapter {
+        let cfg = PagedAttentionConfig {
+            block_size,
+            num_kv_heads,
+            head_size,
+            num_layers: 1,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(num_blocks * block_size),
+            max_batch_size: Some(4),
+        };
+        let pool = Arc::new(
+            LayerKVPool::new_with_layout(cfg, num_blocks, num_blocks, dtype, layout)
+                .expect("LayerKVPool::new_with_layout"),
+        );
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+            num_blocks, num_blocks, block_size,
+        )));
+        if sliding_window == 0 {
+            PagedKVCacheAdapter::new(allocator, pool, block_size).expect("PagedKVCacheAdapter::new")
+        } else {
+            PagedKVCacheAdapter::new_sliding(
+                allocator,
+                pool,
+                block_size,
+                sliding_window,
+                num_blocks * block_size * 2,
+            )
+            .expect("PagedKVCacheAdapter::new_sliding")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_decode_case(
+        label: &str,
+        dtype: MetalDtype,
+        layout: PageLayout,
+        block_size: u32,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_size: usize,
+        ctx_len: u32,
+        seed: u64,
+    ) {
+        let io_dtype = metal_io_dtype(dtype).expect("io_dtype");
+        let num_blocks = ctx_len.div_ceil(block_size) + 4;
+        let mut adapter = make_gpu_adapter(
+            block_size,
+            num_kv_heads as u32,
+            head_size as u32,
+            num_blocks,
+            dtype,
+            layout,
+            0,
+        );
+        adapter.reset_for_new_request(1).unwrap();
+        let tokens: Vec<u32> = (0..ctx_len).map(|t| t + 10).collect();
+        adapter.allocate_suffix_blocks(ctx_len).unwrap();
+        adapter.record_tokens(&tokens).unwrap();
+
+        let k_raw = splitmix_values(ctx_len as usize * num_kv_heads * head_size, seed + 1, 1.0);
+        let v_raw = splitmix_values(ctx_len as usize * num_kv_heads * head_size, seed + 2, 1.0);
+        let q_raw = splitmix_values(num_q_heads * head_size, seed + 3, 1.0);
+
+        let (k_arr, k_host) = to_io_array_and_host(
+            &k_raw,
+            &[ctx_len as i64, num_kv_heads as i64, head_size as i64],
+            io_dtype,
+        );
+        let (v_arr, v_host) = to_io_array_and_host(
+            &v_raw,
+            &[ctx_len as i64, num_kv_heads as i64, head_size as i64],
+            io_dtype,
+        );
+        let (q_arr, q_host) =
+            to_io_array_and_host(&q_raw, &[1, num_q_heads as i64, head_size as i64], io_dtype);
+
+        adapter
+            .update_keys_values_native(0, &k_arr, &v_arr, 0)
+            .unwrap();
+        let scale = 1.0f32 / (head_size as f32).sqrt();
+        let out = adapter
+            .gather_kv_for_decode_graph(0, &q_arr, scale, 0.0)
+            .unwrap();
+        assert_eq!(out.dtype().unwrap(), io_dtype);
+        let got = read_f32(&out);
+
+        let (k_ref, v_ref) = if dtype == MetalDtype::Int8 {
+            (
+                quantize_dequantize_int8_rows(&k_host, ctx_len as usize * num_kv_heads, head_size),
+                quantize_dequantize_int8_rows(&v_host, ctx_len as usize * num_kv_heads, head_size),
+            )
+        } else {
+            (k_host.clone(), v_host.clone())
+        };
+
+        let group = num_q_heads / num_kv_heads;
+        let mut expected = Vec::with_capacity(num_q_heads * head_size);
+        let mut expected_raw = Vec::with_capacity(num_q_heads * head_size);
+        for h in 0..num_q_heads {
+            let kv_h = h / group;
+            let q_slice = &q_host[h * head_size..(h + 1) * head_size];
+            expected.extend(reference_attention_row(
+                q_slice,
+                &k_ref,
+                &v_ref,
+                kv_h,
+                num_kv_heads,
+                head_size,
+                0,
+                ctx_len as usize,
+                scale,
+                0.0,
+            ));
+            if dtype == MetalDtype::Int8 {
+                expected_raw.extend(reference_attention_row(
+                    q_slice,
+                    &k_host,
+                    &v_host,
+                    kv_h,
+                    num_kv_heads,
+                    head_size,
+                    0,
+                    ctx_len as usize,
+                    scale,
+                    0.0,
+                ));
+            }
+        }
+        let tol = match dtype {
+            MetalDtype::Float16 => 2.5e-3,
+            MetalDtype::BFloat16 => 4.0e-3,
+            MetalDtype::Int8 => 8.0e-3,
+            MetalDtype::Float32 => unreachable!(),
+        };
+        assert_close(label, &got, &expected, tol);
+        if dtype == MetalDtype::Int8 {
+            assert_close(
+                &format!("{label} (vs raw fp32)"),
+                &got,
+                &expected_raw,
+                3.5e-2,
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_paged_decode_v1_and_v2_all_formats_and_geometries_match_fp32_reference() {
+        if !gpu_available() {
+            return;
+        }
+        // V1 (ctx <= 512) and V2 split-K (ctx > 512) across BF16, FP16, INT8 vLLM, and INT8 KTM.
+        for &ctx_len in &[97u32, 640u32] {
+            for &head_size in &[64usize, 128, 256, 512] {
+                run_decode_case(
+                    &format!("bf16_vllm_d{head_size}_ctx{ctx_len}"),
+                    MetalDtype::BFloat16,
+                    PageLayout::default(),
+                    16,
+                    8,
+                    2,
+                    head_size,
+                    ctx_len,
+                    100 + head_size as u64 + u64::from(ctx_len),
+                );
+                run_decode_case(
+                    &format!("fp16_vllm_d{head_size}_ctx{ctx_len}"),
+                    MetalDtype::Float16,
+                    PageLayout::default(),
+                    16,
+                    8,
+                    2,
+                    head_size,
+                    ctx_len,
+                    200 + head_size as u64 + u64::from(ctx_len),
+                );
+            }
+            for &head_size in &[128usize, 256] {
+                run_decode_case(
+                    &format!("int8_vllm_d{head_size}_ctx{ctx_len}"),
+                    MetalDtype::Int8,
+                    PageLayout::default(),
+                    16,
+                    8,
+                    2,
+                    head_size,
+                    ctx_len,
+                    300 + head_size as u64 + u64::from(ctx_len),
+                );
+            }
+            let ktm = PageLayout {
+                keys_token_major: true,
+                ..PageLayout::default()
+            };
+            // INT8 KTM D=256 (group=6 works on both Metal and CUDA).
+            run_decode_case(
+                &format!("int8_ktm_d256_ctx{ctx_len}"),
+                MetalDtype::Int8,
+                ktm,
+                32,
+                12,
+                2,
+                256,
+                ctx_len,
+                400 + u64::from(ctx_len),
+            );
+            // INT8 KTM D=128 is supported on CUDA (Metal KTM validator fixes group=6, D=256).
+            if crate::accelerator::cuda_ops_available() {
+                run_decode_case(
+                    &format!("int8_ktm_d128_ctx{ctx_len}"),
+                    MetalDtype::Int8,
+                    ktm,
+                    32,
+                    8,
+                    2,
+                    128,
+                    ctx_len,
+                    500 + u64::from(ctx_len),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_paged_decode_sliding_window_strict_cutoff_and_softcap_match_fp32_reference() {
+        if !gpu_available() {
+            return;
+        }
+        // 1. Sliding window = 64 with seq_len = 200: strict `<` cutoff means
+        //    query at pos 199 attends [136, 200) and MUST exclude pos 135 (199 - 135 == 64).
+        {
+            const CTX: u32 = 200;
+            const WINDOW: u32 = 64;
+            const BS: u32 = 16;
+            const HQ: usize = 8;
+            const HKV: usize = 2;
+            const D: usize = 128;
+            let mut adapter = make_gpu_adapter(
+                BS,
+                HKV as u32,
+                D as u32,
+                24,
+                MetalDtype::BFloat16,
+                PageLayout::default(),
+                WINDOW,
+            );
+            adapter.reset_for_new_request(1).unwrap();
+            let tokens: Vec<u32> = (0..CTX).map(|t| t + 1).collect();
+            adapter.allocate_suffix_blocks(CTX).unwrap();
+            adapter.record_tokens(&tokens).unwrap();
+
+            let mut k_raw = splitmix_values(CTX as usize * HKV * D, 701, 0.5);
+            let mut v_raw = splitmix_values(CTX as usize * HKV * D, 702, 0.5);
+            let q_raw = splitmix_values(HQ * D, 703, 0.8);
+            // Plant a strong spike right at pos = 135 (just outside the strict `< 64` window)
+            // and a distinct value at pos = 136 (the oldest in-window token).
+            let excluded_pos = (CTX - WINDOW - 1) as usize; // 135
+            let oldest_included_pos = (CTX - WINDOW) as usize; // 136
+            for h in 0..HKV {
+                let q_head = h * (HQ / HKV);
+                let ex_base = (excluded_pos * HKV + h) * D;
+                let in_base = (oldest_included_pos * HKV + h) * D;
+                for d in 0..D {
+                    // Align K with Q so pos 135 would dominate softmax if wrongly included.
+                    k_raw[ex_base + d] = q_raw[q_head * D + d] * 6.0;
+                    v_raw[ex_base + d] = 12.0;
+                    k_raw[in_base + d] = q_raw[q_head * D + d] * 3.0;
+                    v_raw[in_base + d] = -4.0;
+                }
+            }
+            let (k_arr, k_host) =
+                to_io_array_and_host(&k_raw, &[CTX as i64, HKV as i64, D as i64], DType::BFloat16);
+            let (v_arr, v_host) =
+                to_io_array_and_host(&v_raw, &[CTX as i64, HKV as i64, D as i64], DType::BFloat16);
+            let (q_arr, q_host) =
+                to_io_array_and_host(&q_raw, &[1, HQ as i64, D as i64], DType::BFloat16);
+
+            adapter
+                .update_keys_values_native(0, &k_arr, &v_arr, 0)
+                .unwrap();
+            adapter.prune_sliding_window_for(1).unwrap();
+
+            let scale = 1.0f32 / (D as f32).sqrt();
+            let out = adapter
+                .gather_kv_for_decode_graph(0, &q_arr, scale, 0.0)
+                .unwrap();
+            let got = read_f32(&out);
+
+            let mut expected = Vec::with_capacity(HQ * D);
+            let mut wrong_inclusive = Vec::with_capacity(HQ * D);
+            let mut wrong_narrow = Vec::with_capacity(HQ * D);
+            for h in 0..HQ {
+                let kv_h = h / (HQ / HKV);
+                let q_slice = &q_host[h * D..(h + 1) * D];
+                expected.extend(reference_attention_row(
+                    q_slice,
+                    &k_host,
+                    &v_host,
+                    kv_h,
+                    HKV,
+                    D,
+                    oldest_included_pos,
+                    CTX as usize,
+                    scale,
+                    0.0,
+                ));
+                wrong_inclusive.extend(reference_attention_row(
+                    q_slice,
+                    &k_host,
+                    &v_host,
+                    kv_h,
+                    HKV,
+                    D,
+                    excluded_pos,
+                    CTX as usize,
+                    scale,
+                    0.0,
+                ));
+                wrong_narrow.extend(reference_attention_row(
+                    q_slice,
+                    &k_host,
+                    &v_host,
+                    kv_h,
+                    HKV,
+                    D,
+                    oldest_included_pos + 1,
+                    CTX as usize,
+                    scale,
+                    0.0,
+                ));
+            }
+            // `v = -4.0` sits in BF16 binade [2, 4) where 1 ULP is 2^-6 = 0.015625
+            // (0.5 ULP = 0.0078125); 2.0e-2 (~1.3 ULP) stays >10x tighter than
+            // the wrong_narrow (>0.2) and wrong_inclusive (>1.0) guards below.
+            assert_close("sliding_window_strict_lt_64", &got, &expected, 2.0e-2);
+            let (diff_inc, _) = max_abs_diff(&got, &wrong_inclusive);
+            assert!(
+                diff_inc > 1.0,
+                "sliding window test did not distinguish <= from < (diff={diff_inc})"
+            );
+            let (diff_nar, _) = max_abs_diff(&got, &wrong_narrow);
+            assert!(
+                diff_nar > 0.2,
+                "sliding window test did not distinguish oldest live token (diff={diff_nar})"
+            );
+        }
+
+        // 2. Logit softcap = 30.0 across both V1 (ctx=97) and V2 (ctx=640).
+        for &ctx_len in &[97u32, 640u32] {
+            const BS: u32 = 16;
+            const HQ: usize = 8;
+            const HKV: usize = 2;
+            const D: usize = 128;
+            const SOFTCAP: f32 = 30.0;
+            let num_blocks = ctx_len.div_ceil(BS) + 4;
+            let mut adapter = make_gpu_adapter(
+                BS,
+                HKV as u32,
+                D as u32,
+                num_blocks,
+                MetalDtype::BFloat16,
+                PageLayout::default(),
+                0,
+            );
+            adapter.reset_for_new_request(1).unwrap();
+            let tokens: Vec<u32> = (0..ctx_len).map(|t| t + 1).collect();
+            adapter.allocate_suffix_blocks(ctx_len).unwrap();
+            adapter.record_tokens(&tokens).unwrap();
+
+            // Large amplitudes so pre-cap scores frequently exceed +/-30.
+            let k_raw = splitmix_values(ctx_len as usize * HKV * D, 801 + u64::from(ctx_len), 3.5);
+            let v_raw = splitmix_values(ctx_len as usize * HKV * D, 802 + u64::from(ctx_len), 1.0);
+            let q_raw = splitmix_values(HQ * D, 803 + u64::from(ctx_len), 3.5);
+            let (k_arr, k_host) = to_io_array_and_host(
+                &k_raw,
+                &[ctx_len as i64, HKV as i64, D as i64],
+                DType::BFloat16,
+            );
+            let (v_arr, v_host) = to_io_array_and_host(
+                &v_raw,
+                &[ctx_len as i64, HKV as i64, D as i64],
+                DType::BFloat16,
+            );
+            let (q_arr, q_host) =
+                to_io_array_and_host(&q_raw, &[1, HQ as i64, D as i64], DType::BFloat16);
+
+            adapter
+                .update_keys_values_native(0, &k_arr, &v_arr, 0)
+                .unwrap();
+            let scale = 1.0f32 / (D as f32).sqrt();
+            let out = adapter
+                .gather_kv_for_decode_graph(0, &q_arr, scale, SOFTCAP)
+                .unwrap();
+            let got = read_f32(&out);
+
+            let mut expected = Vec::with_capacity(HQ * D);
+            let mut uncapped = Vec::with_capacity(HQ * D);
+            for h in 0..HQ {
+                let kv_h = h / (HQ / HKV);
+                let q_slice = &q_host[h * D..(h + 1) * D];
+                expected.extend(reference_attention_row(
+                    q_slice,
+                    &k_host,
+                    &v_host,
+                    kv_h,
+                    HKV,
+                    D,
+                    0,
+                    ctx_len as usize,
+                    scale,
+                    SOFTCAP,
+                ));
+                uncapped.extend(reference_attention_row(
+                    q_slice,
+                    &k_host,
+                    &v_host,
+                    kv_h,
+                    HKV,
+                    D,
+                    0,
+                    ctx_len as usize,
+                    scale,
+                    0.0,
+                ));
+            }
+            assert_close(&format!("softcap30_ctx{ctx_len}"), &got, &expected, 6.0e-3);
+            let (diff_uncapped, _) = max_abs_diff(&got, &uncapped);
+            assert!(
+                diff_uncapped > 0.05,
+                "softcap30_ctx{ctx_len} did not diverge from uncapped reference (diff={diff_uncapped})"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_paged_attention_varlen_ragged_multiseq_matches_causal_fp32_reference() {
+        if !gpu_available() {
+            return;
+        }
+        const BS: u32 = 16;
+        const HQ: usize = 8;
+        const HKV: usize = 2;
+        const D: usize = 128;
+        // 3 sequences with distinct q_len and seq_len, including ctx > 512 (V2 split-K).
+        let seq_specs: &[(SeqId, u32, u32)] = &[
+            (11, 72, 1),  // seq_len = 73, q_len = 1
+            (22, 135, 5), // seq_len = 140, q_len = 5
+            (33, 596, 4), // seq_len = 600 (> 512), q_len = 4
+        ];
+        for &(label, dtype) in &[
+            ("varlen_bf16_vllm", MetalDtype::BFloat16),
+            ("varlen_int8_vllm", MetalDtype::Int8),
+        ] {
+            let io_dtype = metal_io_dtype(dtype).unwrap();
+            let mut adapter = make_gpu_adapter(
+                BS,
+                HKV as u32,
+                D as u32,
+                96,
+                dtype,
+                PageLayout::default(),
+                0,
+            );
+            let mut seq_k_all: Vec<Vec<f32>> = Vec::new();
+            let mut seq_v_all: Vec<Vec<f32>> = Vec::new();
+            let mut ragged_k_raw: Vec<f32> = Vec::new();
+            let mut ragged_v_raw: Vec<f32> = Vec::new();
+            let mut ragged_q_raw: Vec<f32> = Vec::new();
+            let mut rows: Vec<PagedRaggedRow> = Vec::new();
+
+            for (idx, &(seq_id, committed, q_len)) in seq_specs.iter().enumerate() {
+                let total = committed + q_len;
+                adapter.begin_request(seq_id).unwrap();
+                adapter.allocate_suffix_blocks_for(seq_id, total).unwrap();
+                let prefix_tokens: Vec<u32> = (0..committed).map(|t| (seq_id * 1000) + t).collect();
+                adapter.record_tokens_for(seq_id, &prefix_tokens).unwrap();
+
+                let seed_base = 1000 + (idx as u64) * 100 + u64::from(dtype as u8);
+                let k_full = splitmix_values(total as usize * HKV * D, seed_base + 1, 1.0);
+                let v_full = splitmix_values(total as usize * HKV * D, seed_base + 2, 1.0);
+                let q_suffix = splitmix_values(q_len as usize * HQ * D, seed_base + 3, 1.0);
+
+                let prefix_elems = committed as usize * HKV * D;
+                let (k_pre_arr, k_pre_host) = to_io_array_and_host(
+                    &k_full[..prefix_elems],
+                    &[committed as i64, HKV as i64, D as i64],
+                    io_dtype,
+                );
+                let (v_pre_arr, v_pre_host) = to_io_array_and_host(
+                    &v_full[..prefix_elems],
+                    &[committed as i64, HKV as i64, D as i64],
+                    io_dtype,
+                );
+                adapter.activate_request(seq_id).unwrap();
+                adapter
+                    .update_keys_values_native(0, &k_pre_arr, &v_pre_arr, 0)
+                    .unwrap();
+
+                let suffix_tokens: Vec<u32> =
+                    (committed..total).map(|t| (seq_id * 1000) + t).collect();
+                adapter.record_tokens_for(seq_id, &suffix_tokens).unwrap();
+
+                let k_suf_slice = &k_full[prefix_elems..];
+                let v_suf_slice = &v_full[prefix_elems..];
+                let (_, k_suf_host) = to_io_array_and_host(
+                    k_suf_slice,
+                    &[q_len as i64, HKV as i64, D as i64],
+                    io_dtype,
+                );
+                let (_, v_suf_host) = to_io_array_and_host(
+                    v_suf_slice,
+                    &[q_len as i64, HKV as i64, D as i64],
+                    io_dtype,
+                );
+
+                let mut k_combined = k_pre_host;
+                k_combined.extend_from_slice(&k_suf_host);
+                let mut v_combined = v_pre_host;
+                v_combined.extend_from_slice(&v_suf_host);
+                seq_k_all.push(k_combined);
+                seq_v_all.push(v_combined);
+
+                ragged_k_raw.extend_from_slice(k_suf_slice);
+                ragged_v_raw.extend_from_slice(v_suf_slice);
+                ragged_q_raw.extend_from_slice(&q_suffix);
+                rows.push(PagedRaggedRow {
+                    seq_id,
+                    first_logical_position: committed,
+                    query_len: q_len,
+                });
+            }
+
+            let total_q: u32 = seq_specs.iter().map(|&(_, _, q)| q).sum();
+            let (k_rag_arr, _) = to_io_array_and_host(
+                &ragged_k_raw,
+                &[total_q as i64, HKV as i64, D as i64],
+                io_dtype,
+            );
+            let (v_rag_arr, _) = to_io_array_and_host(
+                &ragged_v_raw,
+                &[total_q as i64, HKV as i64, D as i64],
+                io_dtype,
+            );
+            let (q_rag_arr, q_rag_host) = to_io_array_and_host(
+                &ragged_q_raw,
+                &[total_q as i64, HQ as i64, D as i64],
+                io_dtype,
+            );
+
+            adapter
+                .update_keys_values_native_ragged(0, &k_rag_arr, &v_rag_arr, &rows)
+                .unwrap();
+            let scale = 1.0f32 / (D as f32).sqrt();
+            let out = adapter
+                .gather_kv_for_ragged_graph(0, &q_rag_arr, &rows, scale, 0.0)
+                .unwrap();
+            let got = read_f32(&out);
+
+            let mut expected = Vec::with_capacity(total_q as usize * HQ * D);
+            let mut expected_raw = Vec::with_capacity(total_q as usize * HQ * D);
+            let mut q_cursor = 0usize;
+            for (idx, &(_, committed, q_len)) in seq_specs.iter().enumerate() {
+                let total = (committed + q_len) as usize;
+                let (k_ref, v_ref) = if dtype == MetalDtype::Int8 {
+                    (
+                        quantize_dequantize_int8_rows(&seq_k_all[idx], total * HKV, D),
+                        quantize_dequantize_int8_rows(&seq_v_all[idx], total * HKV, D),
+                    )
+                } else {
+                    (seq_k_all[idx].clone(), seq_v_all[idx].clone())
+                };
+                for r in 0..q_len as usize {
+                    let causal_end = committed as usize + r + 1;
+                    for h in 0..HQ {
+                        let kv_h = h / (HQ / HKV);
+                        let q_base = ((q_cursor + r) * HQ + h) * D;
+                        let q_slice = &q_rag_host[q_base..q_base + D];
+                        expected.extend(reference_attention_row(
+                            q_slice, &k_ref, &v_ref, kv_h, HKV, D, 0, causal_end, scale, 0.0,
+                        ));
+                        if dtype == MetalDtype::Int8 {
+                            expected_raw.extend(reference_attention_row(
+                                q_slice,
+                                &seq_k_all[idx],
+                                &seq_v_all[idx],
+                                kv_h,
+                                HKV,
+                                D,
+                                0,
+                                causal_end,
+                                scale,
+                                0.0,
+                            ));
+                        }
+                    }
+                }
+                q_cursor += q_len as usize;
+            }
+            let tol = if dtype == MetalDtype::Int8 {
+                8.0e-3
+            } else {
+                4.0e-3
+            };
+            assert_close(label, &got, &expected, tol);
+            if dtype == MetalDtype::Int8 {
+                assert_close(
+                    &format!("{label} (vs raw fp32)"),
+                    &got,
+                    &expected_raw,
+                    3.5e-2,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_case(
+        label: &str,
+        dtype: MetalDtype,
+        layout: PageLayout,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_size: usize,
+        enable_int8_queries: bool,
+        seed: u64,
+    ) {
+        const BS: u32 = 32;
+        const COMMITTED: u32 = 48;
+        const PREFILL_ROWS: u32 = 37;
+        const VERIFY_ROWS: u32 = 6;
+        let total_tokens = COMMITTED + PREFILL_ROWS + VERIFY_ROWS;
+
+        let mut adapter = make_gpu_adapter(
+            BS,
+            num_kv_heads as u32,
+            head_size as u32,
+            total_tokens.div_ceil(BS) + 4,
+            dtype,
+            layout,
+            0,
+        );
+        if enable_int8_queries {
+            adapter.set_activations(crate::transformer::Activations::Auto);
+            adapter.set_int8_query_threshold(0);
+        }
+        let int8_q_active = adapter.int8_queries_active();
+        if enable_int8_queries && !int8_q_active {
+            // Apple9 GPUs do not support INT8 query scoring; skip only that variant there.
+            return;
+        }
+
+        adapter.reset_for_new_request(1).unwrap();
+        let prefix_tokens: Vec<u32> = (0..COMMITTED).map(|t| t + 1).collect();
+        let suffix_tokens: Vec<u32> = (COMMITTED..COMMITTED + PREFILL_ROWS)
+            .map(|t| t + 1)
+            .collect();
+        let verify_tokens: Vec<u32> = (COMMITTED + PREFILL_ROWS..total_tokens)
+            .map(|t| t + 1)
+            .collect();
+        adapter.allocate_suffix_blocks(total_tokens).unwrap();
+
+        let k_raw = splitmix_values(
+            total_tokens as usize * num_kv_heads * head_size,
+            seed + 1,
+            1.0,
+        );
+        let v_raw = splitmix_values(
+            total_tokens as usize * num_kv_heads * head_size,
+            seed + 2,
+            1.0,
+        );
+        let q_pre_raw = splitmix_values(
+            PREFILL_ROWS as usize * num_q_heads * head_size,
+            seed + 3,
+            1.0,
+        );
+        let q_ver_raw = splitmix_values(
+            VERIFY_ROWS as usize * num_q_heads * head_size,
+            seed + 4,
+            1.0,
+        );
+
+        // 1. Seed committed prefix into KV pool (simulating a prefix cache hit).
+        adapter.record_tokens(&prefix_tokens).unwrap();
+        let pre_elems = COMMITTED as usize * num_kv_heads * head_size;
+        let (k_pre_arr, k_pre_host) = to_io_array_and_host(
+            &k_raw[..pre_elems],
+            &[COMMITTED as i64, num_kv_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        let (v_pre_arr, v_pre_host) = to_io_array_and_host(
+            &v_raw[..pre_elems],
+            &[COMMITTED as i64, num_kv_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        adapter
+            .update_keys_values_native(0, &k_pre_arr, &v_pre_arr, 0)
+            .unwrap();
+        adapter.eval_pending_pool_writes().unwrap();
+
+        // 2. Suffix prefill (committed = 48 > 0, rows = 37).
+        adapter.record_tokens(&suffix_tokens).unwrap();
+        let suf_end = (COMMITTED + PREFILL_ROWS) as usize * num_kv_heads * head_size;
+        let (k_suf_arr, k_suf_host) = to_io_array_and_host(
+            &k_raw[pre_elems..suf_end],
+            &[PREFILL_ROWS as i64, num_kv_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        let (v_suf_arr, v_suf_host) = to_io_array_and_host(
+            &v_raw[pre_elems..suf_end],
+            &[PREFILL_ROWS as i64, num_kv_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        adapter
+            .update_keys_values_native(0, &k_suf_arr, &v_suf_arr, COMMITTED)
+            .unwrap();
+        let (q_pre_arr, q_pre_host) = to_io_array_and_host(
+            &q_pre_raw,
+            &[PREFILL_ROWS as i64, num_q_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        let scale = 1.0f32 / (head_size as f32).sqrt();
+        let out_pre = adapter
+            .paged_prefill_attention(0, &q_pre_arr, COMMITTED, Pass::Prefill, scale)
+            .unwrap();
+        let got_pre = read_f32(&out_pre);
+
+        // 3. Verify pass on top (committed = 85, rows = 6).
+        adapter.record_tokens(&verify_tokens).unwrap();
+        let (k_ver_arr, k_ver_host) = to_io_array_and_host(
+            &k_raw[suf_end..],
+            &[VERIFY_ROWS as i64, num_kv_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        let (v_ver_arr, v_ver_host) = to_io_array_and_host(
+            &v_raw[suf_end..],
+            &[VERIFY_ROWS as i64, num_kv_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        adapter
+            .update_keys_values_native(0, &k_ver_arr, &v_ver_arr, COMMITTED + PREFILL_ROWS)
+            .unwrap();
+        let (q_ver_arr, q_ver_host) = to_io_array_and_host(
+            &q_ver_raw,
+            &[VERIFY_ROWS as i64, num_q_heads as i64, head_size as i64],
+            DType::BFloat16,
+        );
+        let out_ver = adapter
+            .paged_prefill_attention(0, &q_ver_arr, COMMITTED + PREFILL_ROWS, Pass::Verify, scale)
+            .unwrap();
+        let got_ver = read_f32(&out_ver);
+
+        if device_prefill_mpp_builds() {
+            let launches = adapter.tile_query_launches();
+            if int8_q_active {
+                assert_eq!(
+                    launches[1], 2,
+                    "{label}: expected 2 int8-query tile launches"
+                );
+            } else {
+                assert_eq!(
+                    launches[0], 2,
+                    "{label}: expected 2 bf16-query tile launches"
+                );
+            }
+        }
+
+        let mut k_all = k_pre_host;
+        k_all.extend_from_slice(&k_suf_host);
+        k_all.extend_from_slice(&k_ver_host);
+        let mut v_all = v_pre_host;
+        v_all.extend_from_slice(&v_suf_host);
+        v_all.extend_from_slice(&v_ver_host);
+
+        let (k_ref, v_ref) = if dtype == MetalDtype::Int8 {
+            (
+                quantize_dequantize_int8_rows(
+                    &k_all,
+                    total_tokens as usize * num_kv_heads,
+                    head_size,
+                ),
+                quantize_dequantize_int8_rows(
+                    &v_all,
+                    total_tokens as usize * num_kv_heads,
+                    head_size,
+                ),
+            )
+        } else {
+            (k_all.clone(), v_all.clone())
+        };
+        let q_pre_ref = if int8_q_active {
+            quantize_dequantize_int8_rows(
+                &q_pre_host,
+                PREFILL_ROWS as usize * num_q_heads,
+                head_size,
+            )
+        } else {
+            q_pre_host.clone()
+        };
+        let q_ver_ref = if int8_q_active {
+            quantize_dequantize_int8_rows(
+                &q_ver_host,
+                VERIFY_ROWS as usize * num_q_heads,
+                head_size,
+            )
+        } else {
+            q_ver_host.clone()
+        };
+
+        let group = num_q_heads / num_kv_heads;
+        let check_pass = |pass_label: &str,
+                          got: &[f32],
+                          q_ref: &[f32],
+                          q_raw_host: &[f32],
+                          committed: u32,
+                          rows: u32| {
+            let mut expected = Vec::with_capacity(rows as usize * num_q_heads * head_size);
+            let mut expected_raw = Vec::with_capacity(rows as usize * num_q_heads * head_size);
+            for r in 0..rows as usize {
+                let causal_end = committed as usize + r + 1;
+                for h in 0..num_q_heads {
+                    let kv_h = h / group;
+                    let base = (r * num_q_heads + h) * head_size;
+                    expected.extend(reference_attention_row(
+                        &q_ref[base..base + head_size],
+                        &k_ref,
+                        &v_ref,
+                        kv_h,
+                        num_kv_heads,
+                        head_size,
+                        0,
+                        causal_end,
+                        scale,
+                        0.0,
+                    ));
+                    if dtype == MetalDtype::Int8 {
+                        expected_raw.extend(reference_attention_row(
+                            &q_raw_host[base..base + head_size],
+                            &k_all,
+                            &v_all,
+                            kv_h,
+                            num_kv_heads,
+                            head_size,
+                            0,
+                            causal_end,
+                            scale,
+                            0.0,
+                        ));
+                    }
+                }
+            }
+            let tol = match (dtype, int8_q_active) {
+                (MetalDtype::BFloat16, _) => 5.0e-3,
+                (MetalDtype::Int8, false) => 9.0e-3,
+                (MetalDtype::Int8, true) => 1.2e-2,
+                _ => unreachable!(),
+            };
+            assert_close(pass_label, got, &expected, tol);
+            if dtype == MetalDtype::Int8 {
+                assert_close(
+                    &format!("{pass_label} (vs raw fp32)"),
+                    got,
+                    &expected_raw,
+                    4.5e-2,
+                );
+            }
+        };
+
+        check_pass(
+            &format!("{label}_prefill"),
+            &got_pre,
+            &q_pre_ref,
+            &q_pre_host,
+            COMMITTED,
+            PREFILL_ROWS,
+        );
+        check_pass(
+            &format!("{label}_verify"),
+            &got_ver,
+            &q_ver_ref,
+            &q_ver_host,
+            COMMITTED + PREFILL_ROWS,
+            VERIFY_ROWS,
+        );
+    }
+
+    #[test]
+    fn gpu_paged_prefill_attention_formats_prefix_hit_and_int8_queries_match_causal_fp32_reference()
+    {
+        if !gpu_available() {
+            return;
+        }
+        run_prefill_case(
+            "prefill_bf16_vllm_d128",
+            MetalDtype::BFloat16,
+            PageLayout::default(),
+            8,
+            2,
+            128,
+            false,
+            2000,
+        );
+        for &int8_q in &[false, true] {
+            run_prefill_case(
+                &format!("prefill_int8_vllm_d128_q8={int8_q}"),
+                MetalDtype::Int8,
+                PageLayout::default(),
+                8,
+                2,
+                128,
+                int8_q,
+                2100 + u64::from(int8_q),
+            );
+            let ktm = PageLayout {
+                keys_token_major: true,
+                ..PageLayout::default()
+            };
+            // INT8 KTM D=256 (group=6 works on both Metal and CUDA).
+            run_prefill_case(
+                &format!("prefill_int8_ktm_d256_q8={int8_q}"),
+                MetalDtype::Int8,
+                ktm,
+                12,
+                2,
+                256,
+                int8_q,
+                2200 + u64::from(int8_q),
+            );
+            if crate::accelerator::cuda_ops_available() {
+                run_prefill_case(
+                    &format!("prefill_int8_ktm_d128_q8={int8_q}"),
+                    MetalDtype::Int8,
+                    ktm,
+                    8,
+                    2,
+                    128,
+                    int8_q,
+                    2300 + u64::from(int8_q),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_paged_index_store_and_query_codes_parity() {
+        if !gpu_available() {
+            return;
+        }
+        // 1. paged_index_store + index_rows round-trip across multiple pages and two writes.
+        {
+            const BS: u32 = 32;
+            const INDEX_ROWS: u32 = 2;
+            const INDEX_DIM: u32 = 64;
+            let layout = PageLayout {
+                values_token_major: true,
+                keys_token_major: false,
+                index_rows: INDEX_ROWS,
+                index_dimension: INDEX_DIM,
+            };
+            let cfg = PagedAttentionConfig {
+                block_size: BS,
+                num_kv_heads: 2,
+                head_size: 128,
+                num_layers: 1,
+                gpu_memory_mb: 256,
+                max_seq_len: Some(BS * 8),
+                max_batch_size: Some(2),
+            };
+            let pool = Arc::new(
+                LayerKVPool::new_with_index_dtype(
+                    cfg,
+                    8,
+                    8,
+                    MetalDtype::BFloat16,
+                    layout,
+                    MetalDtype::BFloat16,
+                )
+                .expect("LayerKVPool::new_with_index_dtype"),
+            );
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(8, 8, BS)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, BS).unwrap();
+            adapter.reset_for_new_request(1).unwrap();
+            // 5 index blocks at 16 tokens each = 80 tokens -> spans 3 physical pages.
+            let tokens: Vec<u32> = (0..80).map(|t| t + 1).collect();
+            adapter.allocate_suffix_blocks(80).unwrap();
+            adapter.record_tokens(&tokens).unwrap();
+
+            let raw_rows = splitmix_values(5 * INDEX_DIM as usize, 3001, 2.0);
+            let (first_batch, first_host) = to_io_array_and_host(
+                &raw_rows[..3 * INDEX_DIM as usize],
+                &[3, i64::from(INDEX_DIM)],
+                DType::BFloat16,
+            );
+            let (second_batch, second_host) = to_io_array_and_host(
+                &raw_rows[3 * INDEX_DIM as usize..],
+                &[2, i64::from(INDEX_DIM)],
+                DType::BFloat16,
+            );
+
+            let _ = adapter.store_index_rows(0, &first_batch, 0).unwrap();
+            let _ = adapter.store_index_rows(0, &second_batch, 3).unwrap();
+            let read_back = adapter.index_rows(0, 5).unwrap();
+            assert_eq!(
+                read_back.shape().unwrap().to_vec(),
+                vec![5, i64::from(INDEX_DIM)]
+            );
+            let got = read_f32(&read_back);
+            let mut expected = first_host;
+            expected.extend_from_slice(&second_host);
+            assert_eq!(got.len(), expected.len());
+            for (i, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    e.to_bits(),
+                    "paged_index_store mismatch at elem {i}: got {g} != expected {e}"
+                );
+            }
+        }
+
+        // 2. paged_query_codes direct op parity + end-to-end coded decode parity.
+        if device_int8_query_from().is_some() || crate::accelerator::cuda_ops_available() {
+            const ROWS: usize = 5;
+            const HQ: usize = 4;
+            let positions: [i32; ROWS] = [4, 15, 16, 48, 128];
+            let from: u32 = 16;
+            let caller_scale: f32 = 0.125;
+            for &d in &[128usize, 256usize] {
+                let mut raw = splitmix_values(ROWS * HQ * d, 3100 + d as u64, 3.0);
+                // Zero one coded head to exercise the zero-row edge case.
+                let zero_base = (3 * HQ + 1) * d;
+                raw[zero_base..zero_base + d].fill(0.0);
+                let (q_arr, q_host) = to_io_array_and_host(
+                    &raw,
+                    &[ROWS as i64, HQ as i64, d as i64],
+                    DType::BFloat16,
+                );
+                let pos_arr = MxArray::from_int32(&positions, &[ROWS as i64]).unwrap();
+                let mut codes_ptr = std::ptr::null_mut();
+                let mut scales_ptr = std::ptr::null_mut();
+                let ok = unsafe {
+                    mlx_sys::mlx_paged_query_codes_forward(
+                        q_arr.as_raw_ptr(),
+                        pos_arr.as_raw_ptr(),
+                        from,
+                        caller_scale,
+                        &mut codes_ptr,
+                        &mut scales_ptr,
+                    )
+                };
+                assert!(ok && !codes_ptr.is_null() && !scales_ptr.is_null());
+                let codes = MxArray::from_handle(codes_ptr, "test_query_codes").unwrap();
+                let scales = MxArray::from_handle(scales_ptr, "test_query_scales").unwrap();
+                let got_codes = read_f32(&codes);
+                let got_scales = read_f32(&scales);
+                let inv_sqrt_d = 1.0f32 / (d as f32).sqrt();
+
+                for row in 0..ROWS {
+                    for head in 0..HQ {
+                        let base = (row * HQ + head) * d;
+                        let input = &q_host[base..base + d];
+                        let out_row = &got_codes[base..base + d];
+                        let out_scale = got_scales[row * HQ + head];
+                        if positions[row] < from as i32 {
+                            for i in 0..d {
+                                assert_eq!(
+                                    out_row[i].to_bits(),
+                                    input[i].to_bits(),
+                                    "D{d} uncoded row {row} head {head} dim {i} altered"
+                                );
+                            }
+                            assert_eq!(
+                                out_scale.to_bits(),
+                                caller_scale.to_bits(),
+                                "D{d} uncoded row {row} head {head} scale altered"
+                            );
+                        } else {
+                            let (want_codes, row_scale) = quantize_row_sym_int8(input);
+                            let want_scale = inv_sqrt_d * row_scale;
+                            for i in 0..d {
+                                assert!(
+                                    (out_row[i] - want_codes[i]).abs() <= 1.0,
+                                    "D{d} coded row {row} head {head} dim {i}: got {} want {}",
+                                    out_row[i],
+                                    want_codes[i]
+                                );
+                            }
+                            assert!(
+                                (out_scale - want_scale).abs() <= 1e-6 * want_scale.abs().max(1.0),
+                                "D{d} coded row {row} head {head} scale: got {out_scale} want {want_scale}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // End-to-end coded decode through `decode_queries` -> `gather_kv_for_decode_graph`.
+            const CTX: u32 = 96;
+            const HQ_DEC: usize = 8;
+            const HKV_DEC: usize = 2;
+            const D_DEC: usize = 128;
+            let mut adapter = make_gpu_adapter(
+                16,
+                HKV_DEC as u32,
+                D_DEC as u32,
+                12,
+                MetalDtype::Int8,
+                PageLayout::default(),
+                0,
+            );
+            adapter.set_activations(crate::transformer::Activations::Auto);
+            adapter.set_int8_query_threshold(0);
+            assert!(adapter.int8_queries_active());
+            adapter.reset_for_new_request(1).unwrap();
+            let tokens: Vec<u32> = (0..CTX).map(|t| t + 1).collect();
+            adapter.allocate_suffix_blocks(CTX).unwrap();
+            adapter.record_tokens(&tokens).unwrap();
+
+            let k_raw = splitmix_values(CTX as usize * HKV_DEC * D_DEC, 3201, 1.0);
+            let v_raw = splitmix_values(CTX as usize * HKV_DEC * D_DEC, 3202, 1.0);
+            let q_raw = splitmix_values(HQ_DEC * D_DEC, 3203, 1.0);
+            let (k_arr, k_host) = to_io_array_and_host(
+                &k_raw,
+                &[CTX as i64, HKV_DEC as i64, D_DEC as i64],
+                DType::BFloat16,
+            );
+            let (v_arr, v_host) = to_io_array_and_host(
+                &v_raw,
+                &[CTX as i64, HKV_DEC as i64, D_DEC as i64],
+                DType::BFloat16,
+            );
+            let (q_arr, q_host) =
+                to_io_array_and_host(&q_raw, &[1, HQ_DEC as i64, D_DEC as i64], DType::BFloat16);
+            adapter
+                .update_keys_values_native(0, &k_arr, &v_arr, 0)
+                .unwrap();
+            let scale = 1.0f32 / (D_DEC as f32).sqrt();
+            let out = adapter
+                .gather_kv_for_decode_graph(0, &q_arr, scale, 0.0)
+                .unwrap();
+            assert_eq!(adapter.decode_query_rows()[1], 1);
+            let got = read_f32(&out);
+            let k_ref = quantize_dequantize_int8_rows(&k_host, CTX as usize * HKV_DEC, D_DEC);
+            let v_ref = quantize_dequantize_int8_rows(&v_host, CTX as usize * HKV_DEC, D_DEC);
+            let q_ref = quantize_dequantize_int8_rows(&q_host, HQ_DEC, D_DEC);
+            let mut expected = Vec::with_capacity(HQ_DEC * D_DEC);
+            for h in 0..HQ_DEC {
+                let kv_h = h / (HQ_DEC / HKV_DEC);
+                expected.extend(reference_attention_row(
+                    &q_ref[h * D_DEC..(h + 1) * D_DEC],
+                    &k_ref,
+                    &v_ref,
+                    kv_h,
+                    HKV_DEC,
+                    D_DEC,
+                    0,
+                    CTX as usize,
+                    scale,
+                    0.0,
+                ));
+            }
+            assert_close("coded_decode_int8_vllm_d128", &got, &expected, 1.0e-2);
+        }
     }
 }

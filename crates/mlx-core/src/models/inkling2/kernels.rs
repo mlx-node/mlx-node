@@ -2077,7 +2077,7 @@ pub fn inkling2_grouped_moe_fused(
     )
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::inkling2::attn_res::apply_sublayer_rms_norm;
@@ -2112,13 +2112,18 @@ mod tests {
             .fold(0.0_f32, |m, (x, y)| m.max((x - y).abs()))
     }
 
+    fn gpu_paged_available() -> bool {
+        crate::engine::persistence::paged_kv_backend_available()
+    }
+
+    #[cfg(target_os = "macos")]
     fn metal_available() -> bool {
         unsafe { mlx_sys::mlx_metal_is_available() }
     }
 
     #[test]
     fn inkling2_gate_sink_matches_mlx_reference() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0x101);
@@ -2166,7 +2171,7 @@ mod tests {
 
     #[test]
     fn inkling2_situ_matches_mlx_reference_split_interleaved_and_scaled() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0x202);
@@ -2250,7 +2255,7 @@ mod tests {
 
     #[test]
     fn inkling2_loop_blend_rms_norm_matches_mlx_reference() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0x303);
@@ -2295,7 +2300,7 @@ mod tests {
 
     #[test]
     fn inkling2_sconv_k4_static_and_dynamic_match_mlx_reference() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0x404);
@@ -2568,7 +2573,7 @@ mod tests {
 
     #[test]
     fn inkling2_paged_decode_varlen_bf16_and_int8_ktm_parity() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let num_q_heads = 6usize;
@@ -2786,7 +2791,7 @@ mod tests {
 
     #[test]
     fn inkling2_paged_prefill_mpp_ktm_q8_q8q_bf16_swa_and_global_parity() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let num_q_heads = 6usize;
@@ -3026,7 +3031,7 @@ mod tests {
 
     #[test]
     fn inkling2_qr_clip_and_strided_gate_sink_match_reference() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         use crate::models::inkling2::attention::l2_clip;
@@ -3133,7 +3138,7 @@ mod tests {
 
     #[test]
     fn inkling2_sconv_k4_kv_prep_and_ragged_match_reference() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         use crate::models::inkling2::attention::l2_clip;
@@ -3380,7 +3385,7 @@ mod tests {
 
     #[test]
     fn inkling2_block_attn_res_and_pair_rms_norm_match_reference() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         use crate::models::inkling2::attn_res::ATTN_RES_EPS;
@@ -3549,27 +3554,30 @@ mod tests {
         );
 
         // Test coalesced exact-FP32 inkling2_moe_router_proj across M=1, 4, 8, 32 against exact FP32 CPU dot
-        let w_vals = rng.vec(128 * 256, 0.4);
-        let w_router = MxArray::from_float32(&w_vals, &[128, 256]).unwrap();
-        for &m in &[1i64, 4, 8, 32] {
-            let x_r = MxArray::from_float32(&rng.vec(m as usize * 256, 0.8), &[m, 256])
-                .unwrap()
-                .astype(DType::BFloat16)
-                .unwrap();
-            let got_r = inkling2_moe_router_proj(&x_r, &w_router).unwrap();
-            let x_f32 = x_r.to_float32().unwrap();
-            let mut ref_cpu = vec![0.0_f32; m as usize * 128];
-            for r in 0..m as usize {
-                for e in 0..128 {
-                    let mut sum = 0.0_f64;
-                    for c in 0..256 {
-                        sum += f64::from(x_f32[r * 256 + c]) * f64::from(w_vals[e * 256 + c]);
+        // (Metal-only kernel; CUDA uses fused `moe_forward_cuda`).
+        if crate::engine::persistence::compiled_forward_backend_available() {
+            let w_vals = rng.vec(128 * 256, 0.4);
+            let w_router = MxArray::from_float32(&w_vals, &[128, 256]).unwrap();
+            for &m in &[1i64, 4, 8, 32] {
+                let x_r = MxArray::from_float32(&rng.vec(m as usize * 256, 0.8), &[m, 256])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let got_r = inkling2_moe_router_proj(&x_r, &w_router).unwrap();
+                let x_f32 = x_r.to_float32().unwrap();
+                let mut ref_cpu = vec![0.0_f32; m as usize * 128];
+                for r in 0..m as usize {
+                    for e in 0..128 {
+                        let mut sum = 0.0_f64;
+                        for c in 0..256 {
+                            sum += f64::from(x_f32[r * 256 + c]) * f64::from(w_vals[e * 256 + c]);
+                        }
+                        ref_cpu[r * 128 + e] = sum as f32;
                     }
-                    ref_cpu[r * 128 + e] = sum as f32;
                 }
+                let r_diff = max_abs_diff(&got_r.to_float32().unwrap(), &ref_cpu);
+                assert!(r_diff <= 1e-4, "moe_router_proj M={m} diff={r_diff}");
             }
-            let r_diff = max_abs_diff(&got_r.to_float32().unwrap(), &ref_cpu);
-            assert!(r_diff <= 1e-4, "moe_router_proj M={m} diff={r_diff}");
         }
         assert_eq!(
             pair_3.shape().unwrap().as_ref(),
@@ -3653,6 +3661,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_moe_route_and_combine_match_reference_including_ties_and_sort() {
         if !metal_available() {
@@ -3767,7 +3776,7 @@ mod tests {
 
     #[test]
     fn inkling2_lm_head_softcap_and_argmax_match_reference() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0xa0a0);
@@ -3851,7 +3860,7 @@ mod tests {
 
     #[test]
     fn inkling2_stage2_kernels_handle_non_contiguous_inputs_without_clobber() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0xc10b);
@@ -4013,6 +4022,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_markov_gate_matches_reference() {
         if !metal_available() {
@@ -4109,6 +4119,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_grouped_moe_nvfp4_and_q8_match_reference() {
         if !metal_available() {
@@ -4462,6 +4473,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_grouped_moe_fused_matches_unfused_bit_exact() {
         if !inkling2_grouped_moe_available(1) {
@@ -4780,6 +4792,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_loop_ctrl_down_and_up_blend_norm_match_exact_cpu_reference() {
         if !metal_available() {
@@ -5173,6 +5186,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_markov_fold_softcap_and_argmax_match_dequant_ref() {
         if !metal_available() {
@@ -5435,6 +5449,7 @@ mod tests {
         assert_eq!(tie_am.as_ref(), &[17, 64]);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_bf16_linear_and_lm_head_argmax_match_ref_and_batch_invariant() {
         if !metal_available() {
@@ -5532,6 +5547,7 @@ mod tests {
         assert_eq!(&yt8.as_ref()[..64], yt1.as_ref());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_q8_sym_kernels_match_mlx_ref_0ulp_and_batch_invariant() {
         if !metal_available() {
@@ -5907,6 +5923,7 @@ mod tests {
         assert_eq!(am_tie.as_ref(), &[0i32; 20]);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_grouped_moe_fused_rejects_mismatched_history_slice() {
         let dummy = MxArray::zeros(&[1, 64], Some(DType::BFloat16)).unwrap();
@@ -6088,10 +6105,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_sconv_k4_kv_prep_paged_matches_unfused_bit_exact() {
-        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0x5C0B_9A6E_D123_4567);
@@ -6424,10 +6440,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_paged_attention_fused_gate_sink_and_otf_rel_bias_parity() {
-        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        if !gpu_paged_available() {
             return;
         }
         let mut rng = Rng(0xA77E_514C_BEEF_CAFE);
@@ -6743,6 +6758,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_inkling2_grouped_moe_repeated_expert_ids_over_32_routes() {
         if !unsafe { mlx_sys::mlx_metal_is_available() } {
@@ -6942,6 +6958,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn inkling2_grouped_moe_q5k_gate_up_q8_down_matches_reference() {
         if !inkling2_grouped_moe_available(1) {
@@ -7343,6 +7360,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_inkling2_q8_sym_chunk_boundary_fp16_scale_parity() {
         if !unsafe { mlx_sys::mlx_metal_is_available() } {
@@ -7472,7 +7490,7 @@ mod tests {
 
     #[test]
     fn test_inkling2_paged_kv_path_commit_strided_and_lazy_bounds() {
-        if !metal_available() {
+        if !gpu_paged_available() {
             return;
         }
 

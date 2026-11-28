@@ -120,12 +120,59 @@ export class AddressLedger {
   }
 }
 
+const WIN_RENAME_RETRY_DELAYS_MS = [2, 4, 8, 12, 20] as const;
+let winSleepBuf: Int32Array | undefined;
+
+function isTransientWinRenameError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+function sleepSync(ms: number): void {
+  try {
+    winSleepBuf ??= new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(winSleepBuf, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback when Atomics.wait is disallowed.
+    }
+  }
+}
+
+/**
+ * Synchronous rename with bounded Windows backoff on transient `EPERM`/`EACCES`/`EBUSY`.
+ * Zero overhead off win32.
+ */
+export function renameSyncWithWinRetry(
+  from: string,
+  to: string,
+  renameFn: (src: string, dst: string) => void = renameSync,
+  platform: NodeJS.Platform = process.platform,
+  wait: (ms: number) => void = sleepSync,
+): void {
+  if (platform !== 'win32') {
+    renameFn(from, to);
+    return;
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameFn(from, to);
+      return;
+    } catch (error) {
+      const delayMs = WIN_RENAME_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined || !isTransientWinRenameError(error)) throw error;
+      wait(delayMs);
+    }
+  }
+}
+
 /** Temp file and rename in the same folder, mode 0600, synchronous: the next `web_fetch` may read it right after. */
 export function writeLedgerFile(path: string, members: Iterable<string>): void {
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, ledgerFileText(members), { mode: 0o600, flag: 'wx' });
-    renameSync(temp, path);
+    renameSyncWithWinRetry(temp, path);
   } finally {
     try {
       unlinkSync(temp);

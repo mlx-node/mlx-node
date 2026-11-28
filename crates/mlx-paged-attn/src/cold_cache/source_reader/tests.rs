@@ -195,3 +195,47 @@ fn reading_a_source_changes_nothing_in_it() {
         "names, sizes and times are unchanged after every read"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_open_rejects_directory_junction_and_foreign_owner() {
+    use std::process::Command;
+
+    let base = Dir::new("junction");
+    let target = base.0.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let link = base.0.join("link");
+    let status = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .status()
+        .expect("spawn cmd mklink /J");
+    assert!(status.success(), "mklink /J failed: {status}");
+
+    let err = match ColdSourceReader::open(&link) {
+        Ok(_) => panic!("ColdSourceReader::open must refuse a Windows junction"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("not a plain directory"),
+        "unexpected junction error: {err}"
+    );
+    fs::remove_dir(&link).unwrap();
+
+    let win_dir = Path::new(r"C:\Windows");
+    if win_dir.exists() {
+        let err = match ColdSourceReader::open(win_dir) {
+            Ok(_) => panic!("ColdSourceReader::open must refuse C:\\Windows"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("not owned by the current user"),
+            "unexpected foreign-owner error: {err}"
+        );
+    }
+}

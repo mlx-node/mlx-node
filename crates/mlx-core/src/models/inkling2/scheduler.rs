@@ -124,7 +124,10 @@ impl DualLaneChatBarrier for Inkling2Inner {
         self.paged.is_none()
     }
 
-    fn prepare_ownerless_barrier(&mut self, _flat_lane: bool) {
+    fn prepare_ownerless_barrier(&mut self, flat_lane: bool) {
+        if flat_lane {
+            return;
+        }
         if let Some(rt) = self.paged.as_mut() {
             let switched_from_named = rt.active_seq != 0;
             rt.active_seq = 0;
@@ -172,8 +175,8 @@ impl DualLaneChatBarrier for Inkling2Inner {
 
     fn capture_flat_owner_state(&mut self) -> Self::OwnerState {
         Inkling2OwnerState {
-            cached_token_history: self.cached_token_history.clone(),
-            cached_image_key: self.cached_image_key,
+            cached_token_history: std::mem::take(&mut self.cached_token_history),
+            cached_image_key: self.cached_image_key.take(),
             cached_paged_image_token_positions: Vec::new(),
             flat_cache: self.flat_cache.take(),
             cuda_cache: self.cuda_cache.take(),
@@ -3142,29 +3145,15 @@ impl HybridSchedulerBackend for Inkling2Inner {
     }
 
     fn supports_device_scheduled_verify(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.paged.is_some()
-                && self.has_speculative_draft()
-                && unsafe { mlx_sys::mlx_metal_is_available() }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        self.paged.is_some()
+            && self.has_speculative_draft()
+            && crate::engine::persistence::paged_kv_backend_available()
     }
 
     fn supports_greedy_scheduled_verify(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            self.paged.is_some()
-                && self.has_speculative_draft()
-                && unsafe { mlx_sys::mlx_metal_is_available() }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        self.paged.is_some()
+            && self.has_speculative_draft()
+            && crate::engine::persistence::paged_kv_backend_available()
     }
 
     fn run_scheduled_verify_device(
@@ -3723,7 +3712,7 @@ mod verify_tree_routing_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) mod tests {
     use std::path::Path;
     use std::sync::Arc;
@@ -4511,7 +4500,7 @@ pub(crate) mod tests {
     /// live table AND Owner A's `StateStore` mark so decode + verify-tree finish cleanly.
     #[test]
     fn exclusive_reclaim_capped_pool_and_statestore_marks_end_to_end() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let inner = build_synthetic_dflash2_inner(64, None);
@@ -4586,7 +4575,7 @@ pub(crate) mod tests {
     /// while Owner C is preserved live with its original KV block intact.
     #[test]
     fn exclusive_reclaim_respects_unified_cache_recency_order() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let inner = build_synthetic_dflash2_inner(128, None);
@@ -4664,7 +4653,7 @@ pub(crate) mod tests {
     /// itself, must keep its live prefix (identical block 0 ID), and must reclaim only Owner C.
     #[test]
     fn exclusive_reclaim_preserves_active_owner_on_session_continue() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         // Bias lm_head to emit `<|message_user|>` so Turn 2 `[user(msg1), user(msg2)]` strictly
@@ -4769,7 +4758,7 @@ pub(crate) mod tests {
     /// with `"requires an initialized session"`.
     #[test]
     fn exclusive_reclaim_post_reclaim_session_continue_cold_rebuilds() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let inner = build_synthetic_dflash2_inner(64, None);
@@ -4838,7 +4827,7 @@ pub(crate) mod tests {
     /// context + `StateStore` mark) completely untouched.
     #[test]
     fn exclusive_reclaim_over_context_fails_fast_without_evicting_idle_owner() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let inner = build_synthetic_dflash2_inner(64, None);
@@ -4915,7 +4904,7 @@ pub(crate) mod tests {
     /// cleanly without failing with `"requires an initialized session"`.
     #[test]
     fn exclusive_reclaim_preserves_ownerless_seq_zero_across_named_pressure() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let inner = build_synthetic_dflash2_inner(128, None);
@@ -5025,7 +5014,7 @@ pub(crate) mod tests {
     ///    SSD entries into `skipped` without blocking.
     #[test]
     fn exclusive_reclaim_waits_for_pending_ssd_chain_write() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct TempDirGuard(std::path::PathBuf);
@@ -5186,7 +5175,7 @@ pub(crate) mod tests {
     /// and borrows `&Inkling2StateAnchor` across SWA restore retries without deep-copying.
     #[test]
     fn exclusive_reclaim_sliding_pressure_preserves_global_checkpoints() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         // 8 Global blocks (256 tokens), while SWA (window=64, block_size=32, max_chunk=32) has a
@@ -5433,7 +5422,7 @@ pub(crate) mod tests {
     /// `PackedDraftWindow` and keeps DFlash2 speculation ON (no AR fallback!).
     #[test]
     fn dflash2_scheduled_session_start_ram_hit_keeps_speculation_on() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         // `draft_sliding_window = 128` > Turn 2 `suffix_len` so restore MUST project from
@@ -5555,7 +5544,7 @@ pub(crate) mod tests {
     /// hitting `StateStore` or cold-rebuilding.
     #[test]
     fn dflash2_scheduled_session_continue_live_continuation_keeps_speculation_on() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let tok = build_synthetic_inkling2_tokenizer();
@@ -5651,7 +5640,7 @@ pub(crate) mod tests {
     /// Global KV chain and Span 2 4-bit `PackedDraftWindow` from SSD and keeps DFlash2 ON!
     #[test]
     fn dflash2_scheduled_ssd_statestore_hit_keeps_speculation_on() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct TempDirGuard(std::path::PathBuf);
@@ -5776,7 +5765,7 @@ pub(crate) mod tests {
     /// cold greedy output token-for-token!
     #[test]
     fn dflash2_exclusive_greedy_session_start_ram_and_ssd_hits_avoid_cold_reprefill() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct TempDirGuard(std::path::PathBuf);
@@ -5980,7 +5969,7 @@ pub(crate) mod tests {
     /// prefix with zero cold re-prefill!
     #[test]
     fn dflash2_exclusive_greedy_length_exit_session_continue_syncs_draft_ctx() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let tok = build_synthetic_inkling2_tokenizer();
@@ -6086,7 +6075,7 @@ pub(crate) mod tests {
     /// `SessionStart` follow-ups hit the cached prefix AND speculate with DFlash2!
     #[test]
     fn dflash2_ar_turn_captures_draft_window_for_dflash2_followup() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let inner = build_synthetic_dflash2_inner_with_window(256, None, 128, 2);
@@ -6156,7 +6145,7 @@ pub(crate) mod tests {
     /// `draft_window == None` (legacy anchor without draft window).
     #[test]
     fn dflash2_suffix_ge_sliding_window_skips_window_on_both_lanes() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         // Tiny `draft_sliding_window = 16` so a ~40-token suffix satisfies `suffix >= 16`.
@@ -6307,7 +6296,7 @@ pub(crate) mod tests {
     /// `rt.state_store`, and a follow-up turn with the same salt must not reuse the opted-out prefix.
     #[test]
     fn dflash2_exclusive_reuse_cache_false_does_not_publish_state_store() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct CheckpointOverrideGuard;
@@ -6439,7 +6428,7 @@ pub(crate) mod tests {
     /// `SessionContinue` via its retained live `draft_windows`.
     #[test]
     fn dflash2_parked_contexts_bounded_and_accounted_with_window_restore() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let tok = build_synthetic_inkling2_tokenizer();
@@ -6587,7 +6576,7 @@ pub(crate) mod tests {
     /// intact!
     #[test]
     fn dflash2_ar_batched_decode_draft_window_error_is_best_effort() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct FailSeqGuard;
@@ -6699,7 +6688,7 @@ pub(crate) mod tests {
     /// `block_boundary_draft_window` are invalidated (leaving healthy peers intact).
     #[test]
     fn dflash2_scheduled_verify_commit_draft_window_error_is_best_effort() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct FailSeqGuard;
@@ -6858,7 +6847,7 @@ pub(crate) mod tests {
     ///   `draft_resident_bytes()` and `memory_accounts().states`.
     #[test]
     fn dflash2_lookup_freed_on_park_and_host_capacities_accounted() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 64, 2);
@@ -6977,7 +6966,7 @@ pub(crate) mod tests {
     /// salt must get `cached_tokens == 0`.
     #[test]
     fn dflash2_scheduled_preempt_and_replay_reuse_cache_false_does_not_publish() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let tok = build_synthetic_inkling2_tokenizer();
@@ -7169,7 +7158,7 @@ pub(crate) mod tests {
     ///    reclaim another eligible anchor without double-crediting `later_bytes`.
     #[test]
     fn governor_ledger_does_not_double_credit_pending_or_chain_owed_anchor() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -7790,7 +7779,7 @@ pub(crate) mod tests {
     /// prefix (`cached_tokens > 0`) with bit-identical output!
     #[test]
     fn dflash2_cached_prefix_ar_followup_succeeds_when_draft_window_restore_fails() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct RestoreFailGuard;
@@ -7906,7 +7895,7 @@ pub(crate) mod tests {
     ///    back cleanly to cold prefill (`cached_tokens == 0`), and produces bit-identical output!
     #[test]
     fn dflash2_draft_kv_restore_failure_falls_back_cleanly_on_scheduled_and_exclusive() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         struct KvRestoreFailGuard;
@@ -8078,7 +8067,7 @@ pub(crate) mod tests {
     ///   survives at `first_pos`.
     #[test]
     fn materialize_final_token_survives_draft_update_failure_and_invalidates_draft_state() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::paged_stepper::PagedStepModel;
@@ -8224,7 +8213,7 @@ pub(crate) mod tests {
     ///    blocks, and returns `FreeOutcome::Met` with `pages == 2`.
     #[test]
     fn page_only_reclaim_demotes_under_cap_chain_owed_anchor_and_excludes_shared_blocks() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -8651,7 +8640,7 @@ pub(crate) mod tests {
     /// bit-identical final logits and an intact live `Inkling2Dflash2Context` ready for drafting!
     #[test]
     fn exclusive_dflash2_prefill_survives_checkpoint_capture_failure() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::models::inkling2::dflash2::Inkling2Dflash2Context;
@@ -8799,10 +8788,10 @@ pub(crate) mod tests {
     /// reclaimable, any RAM-backed `chain_owed` entry keeps its RAM copy while shedding its
     /// incomplete disk copy, and every already-durable (`landed && !chain_owed`) SSD entry is
     /// preserved and remains restorable from SSD.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn unwritable_disk_retires_disk_only_chain_owed_entry_and_preserves_durable_entry() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
@@ -9257,7 +9246,7 @@ pub(crate) mod tests {
     ///    against a fresh RAM-only anchor still immediately spills to SSD and drops RAM.
     #[test]
     fn urgent_page_only_claim_erases_ram_only_anchor_while_byte_claim_spills() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -9493,7 +9482,7 @@ pub(crate) mod tests {
     /// produce bit-identical final logits compared to the healthy capture run.
     #[test]
     fn scheduled_prefill_paths_survive_checkpoint_capture_failure() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::ScheduledPrefillPass;
@@ -9674,7 +9663,7 @@ pub(crate) mod tests {
     /// reclaims pool extent bytes when shrinkable extents exist.
     #[test]
     fn governor_multi_victim_page_claim_skips_dead_leaves_and_frees_both_anchors() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -10022,7 +10011,7 @@ pub(crate) mod tests {
     ///   and reclaims `Store(entry_a)` in place without shrinking the pool.
     #[test]
     fn governor_byte_claim_reclaims_empty_global_kv_extents_before_states() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -10321,7 +10310,7 @@ pub(crate) mod tests {
     /// the requested pages succeeds in place.
     #[test]
     fn governor_mixed_claim_never_reclaims_global_kv_extents() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -10560,7 +10549,7 @@ pub(crate) mod tests {
     /// 4. Exclusive AR prefill and single decode on an opted-out sequence.
     #[test]
     fn cache_opted_out_ar_turn_skips_draft_window_snapshots() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::{DecodeStep, PagedBackend};
@@ -10790,7 +10779,7 @@ pub(crate) mod tests {
 
     #[test]
     fn governor_mixed_claim_credits_host_anchor_reclaim_in_registered_pools() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -11065,7 +11054,7 @@ pub(crate) mod tests {
     /// `Ordinary` when requested, and restore `DFlash2` speculation cleanly on short-suffix replay.
     #[test]
     fn dflash2_preempt_and_finalize_preserve_complete_checkpoint_on_draft_pack_error() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::models::inkling2::state_disk::BoundaryDraftWindow;
@@ -11351,7 +11340,7 @@ pub(crate) mod tests {
     /// it immediately with zero readback/packing/refusal even under a tight budget.
     #[test]
     fn capture_boundary_governor_admission_and_early_reuse() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -11546,7 +11535,7 @@ pub(crate) mod tests {
     /// page-only claim skips `UnitKey::DraftContext`.
     #[test]
     fn governor_byte_claim_reclaims_parked_draft_rings_preserving_window() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -11686,7 +11675,7 @@ pub(crate) mod tests {
     /// (`Stage::FreeNow`) ahead of an older parked ring WITHOUT a covering window (`Stage::NeedsWrite`).
     #[test]
     fn governor_byte_claim_prefers_parked_draft_ring_with_covering_window() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -11827,7 +11816,7 @@ pub(crate) mod tests {
 
     #[test]
     fn multimodal_extra_keys_isolate_prefix_registry_and_survive_live_continuation() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::PagedBackend;
@@ -12033,7 +12022,7 @@ pub(crate) mod tests {
 
     #[test]
     fn sticky_cached_image_key_clears_on_cold_fallback_state_hit_and_guards_preemption() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::PagedBackend;
@@ -12268,7 +12257,7 @@ pub(crate) mod tests {
     /// returns the exact `takeable_blocks` delta > 0.
     #[test]
     fn victim_units_reports_freed_by_marks_pages_and_reclaims_global_kv_on_page_only_need() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::{
@@ -12394,7 +12383,7 @@ pub(crate) mod tests {
     /// `capacity_exhausted`.
     #[test]
     fn take_victim_reports_real_governor_byte_delta_no_phantom_exhaustion() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::Mutex;
@@ -12686,7 +12675,7 @@ pub(crate) mod tests {
     /// `later` serialization.
     #[test]
     fn victim_units_respects_kept_wanted_certain_reuse_host_refused_and_later() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::disk_tier::{CacheDisk, DiskTierOptions};
@@ -12885,7 +12874,7 @@ pub(crate) mod tests {
     /// scheduled lanes untouched, and restores the `StateStore` hit instead of falling back cold.
     #[test]
     fn scheduled_install_state_hit_reclaims_idle_swa_owner_not_active_lane() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
@@ -13078,7 +13067,7 @@ pub(crate) mod tests {
     /// (`prompt_replay + 512`) publishes a disposable `StateClass::Checkpoint`.
     #[test]
     fn preempt_long_reply_keeps_ordinary_short_reply_keeps_checkpoint() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::disk_tier::{CacheDisk, DiskTierOptions};
@@ -13227,7 +13216,7 @@ pub(crate) mod tests {
     /// `monitor::set_next_wakeup(model_id, wakeup)` in `tick_state_disk(Tick::Full)`.
     #[test]
     fn inkling2_write_behind_skips_superseded_keeps_head_survives_busy_and_sets_wakeup() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -13508,7 +13497,7 @@ pub(crate) mod tests {
     ///   bit-identical final logits to an uninterrupted baseline!
     #[test]
     fn multi_sub_slice_swa_exhaustion_rolls_back_atomically_and_guards_frontier() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefillPass};
@@ -13742,7 +13731,7 @@ pub(crate) mod tests {
     /// unit commits sub-slice 0 so an idle owner never causes spurious `allocation_blocked`.
     #[test]
     fn proactive_swa_reclaim_evicts_idle_owner_before_multi_sub_slice_prefill() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefillPass};
@@ -13808,7 +13797,7 @@ pub(crate) mod tests {
     /// `seq_cache_salt` and respecting `seq_reuse_cache` opt-out BEFORE SWA pruning.
     #[test]
     fn decode_rolling_checkpoint_captures_at_interval_for_single_and_batched() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
@@ -13950,7 +13939,7 @@ pub(crate) mod tests {
     /// `active_scheduled_seqs` and becomes reclaimable.
     #[test]
     fn swa_reclaim_protects_newly_admitted_lane_after_stale_active_snapshot() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::{
@@ -14116,7 +14105,7 @@ pub(crate) mod tests {
     /// DFlash2 lanes while respecting `reuse_cache = false` opt-out.
     #[test]
     fn scheduled_speculative_verify_captures_decode_rolling_checkpoint_before_swa_prune() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::{ScheduledVerifyCommit, ScheduledVerifyRow};
@@ -14325,7 +14314,7 @@ pub(crate) mod tests {
     /// the wave succeeds and continues speculating cleanly.
     #[test]
     fn batched_dflash2_propose_and_tap_append_fault_isolation_preserves_healthy_peer() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::array::{DType, MxArray};
@@ -14645,7 +14634,7 @@ pub(crate) mod tests {
     /// and exclusive DFlash2 cold fallback.
     #[test]
     fn preemption_replay_at_write_behind_depth_does_not_mark_prompt_head_and_releases_pins() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::disk_tier::store::StateClass;
@@ -15041,7 +15030,7 @@ pub(crate) mod tests {
     /// and `ResetScope::Command`.
     #[test]
     fn set_seq_prefix_breakpoints_normalizes_survives_cold_prepare_and_clears_on_exit() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::{ChatBackend, PagedBackend, ResetScope};
@@ -15178,7 +15167,7 @@ pub(crate) mod tests {
     /// junction and rolling checkpoints are `>= sliding_window` away.
     #[test]
     fn install_state_hit_sync_eagerly_materializes_draft_window_for_nearby_extra_breakpoint() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefillPass};
@@ -15256,7 +15245,7 @@ pub(crate) mod tests {
     /// SSD restore and a cold fallback, keeping installed `seq_extra_capture_boundaries` intact.
     #[test]
     fn land_parked_restore_impl_preserves_extra_prefill_breaks_for() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::disk_tier::{CacheDisk, DiskTierOptions};
@@ -15439,7 +15428,7 @@ pub(crate) mod tests {
     #[test]
     fn inkling2_register_shared_prefill_break_handles_future_unpublished_subslice_mid_slice_and_guards()
      {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefillPass};
@@ -15664,7 +15653,7 @@ pub(crate) mod tests {
     #[test]
     fn inkling2_unregister_shared_prefill_break_frees_cap_suppresses_capture_and_preserves_structural()
      {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledPrefillPass};
@@ -15816,7 +15805,7 @@ pub(crate) mod tests {
     ///   `seq_extra_capture_boundaries`, and byte-exact `HostBudgetAccount`.
     #[test]
     fn ws4_multi_phase_recon_verify_synthesize_and_parent_tip_ssd_durability() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -16388,7 +16377,7 @@ pub(crate) mod tests {
     ///   `HostBudgetAccount`.
     #[test]
     fn ws4_four_way_concurrent_cold_start_coalescing_restores_exact_state_and_host_budget() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -16773,6 +16762,9 @@ pub(crate) mod tests {
 
     #[test]
     fn scheduled_device_id_and_greedy_argmax_verify_parity_patching_and_rollback() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
         use crate::array::{DType, MxArray};
         use crate::engine::hybrid_scheduler::{
             HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
@@ -17373,7 +17365,7 @@ pub(crate) mod tests {
     #[test]
     fn multimodal_turn1_dispose_turn2_new_owner_hits_state_store_skips_vit_runs_dflash2_bit_exact()
     {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
@@ -17500,7 +17492,7 @@ pub(crate) mod tests {
     /// image-keyed `StateStore` anchor.
     #[test]
     fn multimodal_state_store_isolates_cross_image_and_image_vs_text() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::ChatBackend;
@@ -17637,7 +17629,7 @@ pub(crate) mod tests {
     /// `vision_encode_calls == 0`, `mtp_cycles > 0`, bit-exact with cold Turn 2).
     #[test]
     fn multimodal_state_store_survives_interleaved_text_subagent() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
@@ -17765,7 +17757,7 @@ pub(crate) mod tests {
     /// `StateStore` anchor under the new salt.
     #[test]
     fn multimodal_same_owner_changed_cache_salt_isolates_live_cache_and_succeeds() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
@@ -17914,7 +17906,7 @@ pub(crate) mod tests {
     /// subsequent valid continuation succeeds without a fresh start!
     #[test]
     fn multimodal_corrupt_suffix_image_preserves_established_live_session() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::ChatBackend;
@@ -18075,7 +18067,7 @@ pub(crate) mod tests {
     #[test]
     fn multimodal_missing_or_failed_draft_window_preserves_target_prefix_skips_vit_and_decodes_ar()
     {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
@@ -18251,7 +18243,7 @@ pub(crate) mod tests {
     /// - Supplying a new image on the pending continuation message is rejected cleanly.
     #[test]
     fn multimodal_session_continue_e2e_skips_vit_and_replays_on_divergence() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
@@ -18411,7 +18403,7 @@ pub(crate) mod tests {
     /// matching fresh cold image B.
     #[test]
     fn multimodal_state_store_switch_same_size_image_never_mixes_global_kv_with_shortconv() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::array::MxArray;
@@ -18696,7 +18688,7 @@ pub(crate) mod tests {
     /// unrelated idle owners under tight pool capacity.
     #[test]
     fn dspark_ar_fallback_reserve_cycle_lookahead_does_not_evict_idle_owner() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::backend::{DsparkBackend, DsparkStepper};
@@ -18784,5 +18776,385 @@ pub(crate) mod tests {
                 .is_live_all(seq_idle),
             "speculative lookahead on tight 2-block pool must reclaim idle seq 1"
         );
+    }
+}
+
+#[cfg(test)]
+mod flat_dual_lane_barrier_tests {
+    use std::collections::HashMap;
+
+    use mlx_paged_attn::CacheRecency;
+
+    use super::*;
+    use crate::array::DType;
+    use crate::disk_tier::DiskTierOptions;
+    use crate::engine::napi_glue::chat_stream_plumbing;
+    use crate::engine::types::ChatConfig;
+    use crate::models::inkling2::config::Inkling2Config;
+    use crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat;
+    use crate::models::inkling2::dspark::Inkling2DsparkContext;
+    use crate::models::inkling2::model::{default_decode_share, next_inkling2_model_id};
+    use crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkStates;
+    use crate::models::quantized_linear::LinearProj;
+    use crate::models::qwen3_5::config::Qwen3_5Config;
+    use crate::models::qwen3_5::dflash2::{
+        DFLASH2_DRAFT_PROPOSALS, DFlash2ContextCache, tiny_dflash2_model_with_block,
+    };
+    use crate::nn::{Embedding, Linear};
+    use crate::transformer::Activations;
+
+    fn build_minimal_flat_inner() -> Inkling2Inner {
+        let hidden = 16usize;
+        let vocab = 32usize;
+        let cfg_raw = serde_json::json!({
+            "model_type": "inkling2",
+            "hidden_size": hidden,
+            "num_hidden_layers": 1,
+            "num_physical_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "vocab_size": vocab,
+            "sliding_window": 16,
+            "n_layers_per_attn_res_block": 1
+        })
+        .to_string();
+        let config = Inkling2Config::from_json_str(&cfg_raw, true).expect("minimal Inkling2Config");
+
+        let emb_w =
+            MxArray::zeros(&[vocab as i64, hidden as i64], Some(DType::BFloat16)).expect("emb_w");
+        let embed_tokens = Embedding::from_weight(&emb_w).expect("embed_tokens");
+        let embed_norm = MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("embed_norm");
+        let output_res_query =
+            MxArray::zeros(&[1, hidden as i64], Some(DType::Float32)).expect("out_res_q");
+        let output_res_query_t = output_res_query.transpose(None).expect("out_res_q_t");
+        let output_norm =
+            MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("output_norm");
+        let lm_head = LinearProj::Standard(Linear::from_weights(&emb_w, None).expect("lm_head"));
+
+        let draft_target = Qwen3_5Config {
+            rope_scaling: None,
+            qwen35_gguf_gdn_layout: None,
+            kv_format: None,
+            vocab_size: vocab as i32,
+            hidden_size: 256,
+            num_layers: 4,
+            num_heads: 2,
+            num_kv_heads: 1,
+            intermediate_size: 512,
+            rms_norm_eps: 1e-6,
+            head_dim: 128,
+            tie_word_embeddings: false,
+            attention_bias: false,
+            max_position_embeddings: 64,
+            pad_token_id: 0,
+            eos_token_id: 2,
+            bos_token_id: 1,
+            linear_num_value_heads: 2,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 8,
+            linear_value_head_dim: 8,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 4,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000.0,
+            paged_cache_memory_mb: None,
+            paged_block_size: None,
+            n_mtp_layers: 0,
+        };
+        let draft = tiny_dflash2_model_with_block(&draft_target, DFLASH2_DRAFT_PROPOSALS)
+            .expect("tiny DFlash2 draft");
+
+        Inkling2Inner {
+            config,
+            embed_tokens,
+            embed_norm,
+            layers: Vec::new(),
+            output_res_query,
+            output_res_query_t,
+            output_norm,
+            lm_head,
+            lm_head_bf16_unpadded: None,
+            vision_encoder: None,
+            tokenizer: None,
+            dspark: None,
+            dflash2: Some(draft),
+            dflash2_identity: None,
+            dspark_turn_contexts: HashMap::new(),
+            cuda_dflash2_ctx: None,
+            cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
+            cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(),
+            cuda_dspark_ctx: None,
+            scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
+            paged: None,
+            flat_cache: None,
+            cuda_cache: None,
+            cuda_kv_format: Inkling2CudaKvFormat::Bf16,
+            cached_token_history: Vec::new(),
+            cached_image_key: None,
+            turn_cancel: None,
+            model_id: next_inkling2_model_id(),
+            memory_plan: None,
+            memory_registration: None,
+            wired: None,
+            cache_recency: Arc::new(CacheRecency::new()),
+            decode_share: default_decode_share(),
+            max_context: None,
+            activations: Activations::Auto,
+            disk_options: DiskTierOptions::default(),
+            prefill_runs: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn named_flat_to_flat_session_start_preserves_cuda_cache_and_history_into_next_turn() {
+        let mut inner = build_minimal_flat_inner();
+        assert!(inner.paged.is_none());
+
+        let mut owner_sequences = HashMap::new();
+        let mut owner_states = HashMap::new();
+        let mut next_seq_id = 1u32;
+
+        let history = vec![10u32, 11, 12, 13];
+        let mut cuda_cache = inner.new_cuda_cache().expect("cuda_cache");
+        cuda_cache.commit_linear(history.len());
+        let mut dflash2_ctx =
+            DFlash2ContextCache::new(&inner.dflash2.as_ref().expect("dflash2").config);
+        dflash2_ctx.record_only(&history).expect("record_only");
+        let mut dspark_ctx = Inkling2DsparkContext::new(1);
+        dspark_ctx.committed_len = history.len() as i32;
+
+        owner_states.insert(
+            "alice".to_string(),
+            Inkling2OwnerState {
+                cached_token_history: history.clone(),
+                cached_image_key: None,
+                cached_paged_image_token_positions: Vec::new(),
+                flat_cache: None,
+                cuda_cache: Some(cuda_cache),
+                cuda_dflash2_ctx: Some(dflash2_ctx),
+                cuda_dspark_ctx: Some(dspark_ctx),
+            },
+        );
+
+        // 1. Sync `SessionStart` for named flat owner "alice": `execute_dual_lane_chat_barrier`
+        //    must preserve `owner_states["alice"]`, install it onto `inner`, and capture it back
+        //    without wiping (tested with pre-turn cancel so `session_start` does not mutate state).
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        execute_dual_lane_chat_barrier(
+            &mut inner,
+            ChatCmd::SessionStart {
+                messages: Vec::new(),
+                config: ChatConfig {
+                    cache_owner_id: Some("alice".to_string()),
+                    ..ChatConfig::default()
+                },
+                reply,
+                cancelled: Arc::new(AtomicBool::new(true)),
+            },
+            SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        );
+        let _ = rx.blocking_recv().expect("sync reply");
+
+        assert!(
+            !owner_sequences.contains_key("alice"),
+            "flat owner must stay out of paged owner_sequences"
+        );
+        let saved = owner_states
+            .get("alice")
+            .expect("flat->flat SessionStart must preserve owner state");
+        assert_eq!(saved.cached_token_history, history);
+        assert_eq!(
+            saved.cuda_cache.as_ref().map(|c| c.pos_offset),
+            Some(history.len())
+        );
+        assert_eq!(
+            saved
+                .cuda_dflash2_ctx
+                .as_ref()
+                .map(DFlash2ContextCache::token_history),
+            Some(history.as_slice())
+        );
+        assert_eq!(
+            saved.cuda_dspark_ctx.as_ref().map(|c| c.committed_len),
+            Some(history.len() as i32)
+        );
+        // `capture_flat_owner_state` must drain `inner` completely.
+        assert!(inner.cuda_cache.is_none());
+        assert!(inner.flat_cache.is_none());
+        assert!(inner.cached_token_history.is_empty());
+        assert!(inner.cached_image_key.is_none());
+        assert!(inner.cuda_dflash2_ctx.is_none());
+        assert!(inner.cuda_dspark_ctx.is_none());
+
+        // 2. Streaming `StreamSessionStart` for the same named flat owner also preserves state.
+        let (plumbing, mut stream_rx) = chat_stream_plumbing();
+        plumbing
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        execute_dual_lane_chat_barrier(
+            &mut inner,
+            ChatCmd::StreamSessionStart {
+                messages: Vec::new(),
+                config: ChatConfig {
+                    cache_owner_id: Some("alice".to_string()),
+                    ..ChatConfig::default()
+                },
+                stream_tx: plumbing.stream_tx,
+                cancelled: plumbing.cancelled,
+            },
+            SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        );
+        let _ = stream_rx.try_recv();
+
+        let saved_after_stream = owner_states
+            .get("alice")
+            .expect("flat->flat StreamSessionStart must preserve owner state");
+        assert_eq!(saved_after_stream.cached_token_history, history);
+        assert_eq!(
+            saved_after_stream.cuda_cache.as_ref().map(|c| c.pos_offset),
+            Some(history.len())
+        );
+        assert!(inner.cached_token_history.is_empty());
+        assert!(inner.cuda_cache.is_none());
+    }
+
+    #[test]
+    fn named_flat_drains_metadata_and_ownerless_flat_preserves_cache() {
+        let mut inner = build_minimal_flat_inner();
+        let mut owner_sequences = HashMap::new();
+        let mut owner_states = HashMap::new();
+        let mut next_seq_id = 1u32;
+
+        // 1. Named flat owner with history + image key runs and is captured back into owner_states.
+        let mut named_cache = inner.new_cuda_cache().expect("named cuda_cache");
+        named_cache.commit_linear(3);
+        owner_states.insert(
+            "named-owner".to_string(),
+            Inkling2OwnerState {
+                cached_token_history: vec![1, 2, 3],
+                cached_image_key: Some(0xDEAD_BEEF),
+                cached_paged_image_token_positions: Vec::new(),
+                flat_cache: None,
+                cuda_cache: Some(named_cache),
+                cuda_dflash2_ctx: None,
+                cuda_dspark_ctx: None,
+            },
+        );
+
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        execute_dual_lane_chat_barrier(
+            &mut inner,
+            ChatCmd::SessionStart {
+                messages: Vec::new(),
+                config: ChatConfig {
+                    cache_owner_id: Some("named-owner".to_string()),
+                    ..ChatConfig::default()
+                },
+                reply,
+                cancelled: Arc::new(AtomicBool::new(true)),
+            },
+            SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        );
+        let _ = rx.blocking_recv().expect("named reply");
+
+        // Named owner retained its metadata, while `inner` has ZERO leftover metadata.
+        let saved = owner_states.get("named-owner").expect("named owner saved");
+        assert_eq!(saved.cached_token_history, vec![1, 2, 3]);
+        assert_eq!(saved.cached_image_key, Some(0xDEAD_BEEF));
+        assert!(inner.cached_token_history.is_empty());
+        assert!(inner.cached_image_key.is_none());
+        assert!(inner.cuda_cache.is_none());
+
+        // 2. Subsequent ownerless flat turn sees clean state (no metadata leaked from named owner).
+        let (reply2, rx2) = tokio::sync::oneshot::channel();
+        execute_dual_lane_chat_barrier(
+            &mut inner,
+            ChatCmd::SessionStart {
+                messages: Vec::new(),
+                config: ChatConfig::default(),
+                reply: reply2,
+                cancelled: Arc::new(AtomicBool::new(true)),
+            },
+            SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        );
+        let _ = rx2.blocking_recv().expect("ownerless reply");
+        assert!(inner.cached_token_history.is_empty());
+        assert!(inner.cached_image_key.is_none());
+        assert!(inner.cuda_cache.is_none());
+
+        // 3. Consecutive ownerless flat turns preserve `cuda_cache` + history + draft context.
+        let mut ownerless_cache = inner.new_cuda_cache().expect("ownerless cuda_cache");
+        ownerless_cache.commit_linear(5);
+        inner.cuda_cache = Some(ownerless_cache);
+        inner.cached_token_history = vec![20, 21, 22, 23, 24];
+        let mut dflash2_ctx =
+            DFlash2ContextCache::new(&inner.dflash2.as_ref().expect("dflash2").config);
+        dflash2_ctx
+            .record_only(&inner.cached_token_history)
+            .expect("record_only");
+        inner.cuda_dflash2_ctx = Some(dflash2_ctx);
+        let mut dspark_ctx = Inkling2DsparkContext::new(1);
+        dspark_ctx.committed_len = 5;
+        inner.cuda_dspark_ctx = Some(dspark_ctx);
+
+        let (reply3, rx3) = tokio::sync::oneshot::channel();
+        execute_dual_lane_chat_barrier(
+            &mut inner,
+            ChatCmd::SessionStart {
+                messages: Vec::new(),
+                config: ChatConfig::default(),
+                reply: reply3,
+                cancelled: Arc::new(AtomicBool::new(true)),
+            },
+            SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        );
+        let _ = rx3.blocking_recv().expect("ownerless reuse reply");
+        assert_eq!(inner.cuda_cache.as_ref().map(|c| c.pos_offset), Some(5));
+        assert_eq!(inner.cached_token_history, vec![20, 21, 22, 23, 24]);
+        assert_eq!(
+            inner
+                .cuda_dflash2_ctx
+                .as_ref()
+                .map(DFlash2ContextCache::token_history),
+            Some([20u32, 21, 22, 23, 24].as_slice())
+        );
+        assert_eq!(
+            inner.cuda_dspark_ctx.as_ref().map(|c| c.committed_len),
+            Some(5)
+        );
+
+        // 4. `prepare_ownerless_barrier(false)` (paged lane) STILL clears history, image key, and draft ctx.
+        inner.cached_image_key = Some(42);
+        inner.prepare_ownerless_barrier(false);
+        assert!(inner.cached_token_history.is_empty());
+        assert!(inner.cached_image_key.is_none());
+        assert!(
+            inner
+                .cuda_dflash2_ctx
+                .as_ref()
+                .is_some_and(|c| c.token_history().is_empty())
+        );
+        assert!(inner.cuda_dspark_ctx.is_none());
     }
 }

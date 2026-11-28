@@ -20,9 +20,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  canLockNamespaces,
+  canProbeLocks,
   closePrefixCacheWalks,
   OPEN_WALKS_MAX,
   PrefixCacheError,
+  probeLock,
   removePrefixNamespaceStep,
   scanPrefixCaches,
   takeNamespaceLock,
@@ -35,8 +38,32 @@ const NS_B = 'fedcba9876543210fedcba9876543210';
 const NS_C = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const PERL = '/usr/bin/perl';
 const DARWIN = process.platform === 'darwin';
+const WIN32 = process.platform === 'win32';
 const PERL_FLOCK =
   '$| = 1; use Fcntl ":flock"; open F, "+<", $ARGV[0] or exit 4; flock(F, LOCK_EX|LOCK_NB) or exit 3; print "ok\\n"; <STDIN>';
+const WIN_LOCKFILEEX_PS = [
+  'Add-Type -TypeDefinition @"',
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'using Microsoft.Win32.SafeHandles;',
+  'public static class TestWinLock {',
+  '  [StructLayout(LayoutKind.Sequential)]',
+  '  public struct OVERLAPPED { public IntPtr a; public IntPtr b; public uint c; public uint d; public IntPtr e; }',
+  '  [DllImport("kernel32.dll", SetLastError = true)]',
+  '  public static extern bool LockFileEx(SafeFileHandle h, uint flags, uint reserved, uint lo, uint hi, ref OVERLAPPED ov);',
+  '  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
+  '  public static extern SafeFileHandle CreateFileW(string p, uint access, uint share, IntPtr sa, uint disp, uint attrs, IntPtr tmpl);',
+  '}',
+  '"@',
+  '$h = [TestWinLock]::CreateFileW($args[0], [uint32]0xC0000000L, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x80, [IntPtr]::Zero)',
+  'if ($h.IsInvalid) { exit 4 }',
+  '$ov = New-Object TestWinLock+OVERLAPPED',
+  'if (-not [TestWinLock]::LockFileEx($h, [uint32]3, [uint32]0, [uint32]1, [uint32]0, [ref]$ov)) { $h.Dispose(); exit 3 }',
+  '[Console]::Out.WriteLine("ok")',
+  '[Console]::Out.Flush()',
+  '[Console]::In.ReadLine() | Out-Null',
+  '$h.Dispose()',
+].join('\n');
 
 let tmp: string;
 let root: string;
@@ -97,6 +124,28 @@ function release(fd: number): void {
 /** `flock(LOCK_EX | LOCK_NB)` in another process: 'ok' while it holds the lock, else its exit code. */
 function perlLock(path: string): Promise<{ result: 'ok' | number; release: () => Promise<void> }> {
   const child = spawn(PERL, ['-e', PERL_FLOCK, path], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = new Promise<number>((resolve) => child.once('exit', (code) => resolve(code ?? -1)));
+  const release = async (): Promise<void> => {
+    child.stdin.end();
+    await exited;
+  };
+  return new Promise((resolve) => {
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString();
+      if (out.includes('ok')) resolve({ result: 'ok', release });
+    });
+    void exited.then((code) => resolve({ result: code, release }));
+  });
+}
+
+/** `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)` in another process on Windows. */
+function winLockFileEx(path: string): Promise<{ result: 'ok' | number; release: () => Promise<void> }> {
+  const script = join(tmp, `win-lock-${String(Math.random()).slice(2)}.ps1`);
+  writeFileSync(script, WIN_LOCKFILEEX_PS);
+  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, path], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
   const exited = new Promise<number>((resolve) => child.once('exit', (code) => resolve(code ?? -1)));
   const release = async (): Promise<void> => {
     child.stdin.end();
@@ -184,6 +233,8 @@ describe('scanPrefixCaches', () => {
   });
 
   it.runIf(DARWIN)('reads the lock of each namespace', () => {
+    expect(canLockNamespaces()).toBe(true);
+    expect(canProbeLocks()).toBe(true);
     const a = namespace(NS_A, { one: 1 });
     namespace(NS_B, { one: 1 });
     namespace(NS_C, { one: 1 }, null);
@@ -205,6 +256,40 @@ describe('scanPrefixCaches', () => {
     }
     expect(row(scan(), NS_A).lock).toBe('free');
   });
+
+  it.runIf(WIN32)(
+    'probes a 0-byte LockFileEx lock without altering mtime while keeping deletion disabled on Windows',
+    { timeout: 15_000 },
+    async () => {
+      expect(canLockNamespaces()).toBe(false);
+      expect(canProbeLocks()).toBe(true);
+      const a = namespace(NS_A, { one: 12 }, 0);
+      const lockPath = join(a, 'lock');
+      const opened = setTime(lockPath, Date.now() - 60_000);
+      const winLock = await winLockFileEx(lockPath);
+      try {
+        expect(winLock.result).toBe('ok');
+        expect(row(scan(), NS_A)).toMatchObject({ lock: 'held', openedMs: opened });
+        expect(row(scan({ canLock: false }), NS_A).lock).toBe('unknown');
+        expect(openedOf(a)).toBe(opened);
+        expect(caught(() => removePrefixNamespaceStep(root, NS_A, opened)).kind).toBe('no-lock-check');
+        expect(readdirSync(a).sort()).toEqual(['lock', 'one']);
+      } finally {
+        await winLock.release();
+      }
+      expect(row(scan(), NS_A)).toMatchObject({ lock: 'free', openedMs: opened });
+      expect(openedOf(a)).toBe(opened);
+      expect(caught(() => takeNamespaceLock(a)).kind).toBe('no-lock-check');
+      expect(caught(() => removePrefixNamespaceStep(root, NS_A, opened)).kind).toBe('no-lock-check');
+      expect(readdirSync(a).sort()).toEqual(['lock', 'one']);
+
+      // Symlinked lock files are rejected by probeLock on Windows.
+      const b = namespace(NS_B, { two: 4 }, null);
+      writeFileSync(join(tmp, 'elsewhere-lock'), '');
+      symlinkSync(join(tmp, 'elsewhere-lock'), join(b, 'lock'));
+      expect(probeLock(b)).toBe('unknown');
+    },
+  );
 
   it('a walk stops at its budget and the next scan continues it', () => {
     const files: Record<string, number> = {};
@@ -269,13 +354,15 @@ describe('scanPrefixCaches', () => {
     namespace(NS_A, { one: 1 });
     writeFileSync(join(tmp, 'a-file'), 'x');
     expect(scan({}, join(tmp, 'a-file')).roots[0]).toMatchObject({ exists: true, readError: 'ENOTDIR' });
-    chmodSync(root, 0o000);
-    try {
-      expect(scan().roots[0]).toMatchObject({ exists: true, readError: 'EACCES', namespaces: [] });
-    } finally {
-      chmodSync(root, 0o755);
+    if (!WIN32) {
+      chmodSync(root, 0o000);
+      try {
+        expect(scan().roots[0]).toMatchObject({ exists: true, readError: 'EACCES', namespaces: [] });
+      } finally {
+        chmodSync(root, 0o755);
+      }
+      expect(scan().roots[0]!.readError).toBeNull();
     }
-    expect(scan().roots[0]!.readError).toBeNull();
   });
 
   it('reads at most the cap of root entries per call and says more exist', () => {

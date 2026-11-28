@@ -1465,6 +1465,50 @@ impl GatedDeltaNet {
             );
         }
 
+        // CUDA deferred-fold complete path (for paged/scheduled DFlash2 verify
+        // cells carrying slots 4..10 without Metal's in-place shader).
+        if cuda_deferred.is_none()
+            && tree.is_none()
+            && valid_lengths.is_none()
+            && cache.as_deref().and_then(|c| c.get(4)).is_some()
+            && crate::accelerator::cuda_ops_available()
+            && let Some(complete) = self.complete_cuda_deferred_run(
+                &qkv,
+                &z,
+                &a,
+                &b,
+                conv_state.as_ref(),
+                cache.as_deref(),
+                mask,
+                use_kernel,
+                batch,
+                seq_len,
+                rows,
+                tape_sink.is_some(),
+            )?
+        {
+            if let Some(cache) = cache {
+                cache.set(0, complete.history)?;
+                cache.set(1, complete.state)?;
+            }
+            #[cfg(test)]
+            note_route(GdnRoute::FusedTail);
+            if let (Some(sink), Some(qkv), Some(kernel)) =
+                (tape_sink.take(), complete.raw.or(tape_qkv), complete.tape)
+            {
+                *sink = Some(GdnLayerTape {
+                    kernel,
+                    qkv,
+                    conv_kernel_dim: self.conv_kernel_dim,
+                });
+            }
+            return self.out_proj.forward_mixer_output_int8_prefill(
+                &complete.out,
+                residual,
+                int8_act,
+            );
+        }
+
         // A deferred cache holds a state behind its logical frontier by the
         // pending rows; no other route folds them. Fail closed (Splash
         // `compiledGdn`).
@@ -2450,14 +2494,17 @@ impl GatedDeltaNet {
         for (i, lane) in lanes.iter().enumerate() {
             let row = |x: &MxArray| x.slice_axis(0, i as i64, i as i64 + 1);
             let qkv = row(qkv)?;
+            let z_row = row(z)?;
+            let a_row = row(a)?;
+            let b_row = row(b)?;
             let run = {
                 let cell: &ArraysCache = &*lane.cell;
                 let conv_state = cell.get(0).cloned();
-                self.forward_complete(
+                let metal = self.forward_complete(
                     &qkv,
-                    &row(z)?,
-                    &row(a)?,
-                    &row(b)?,
+                    &z_row,
+                    &a_row,
+                    &b_row,
                     conv_state.as_ref(),
                     Some(cell),
                     None,
@@ -2466,7 +2513,27 @@ impl GatedDeltaNet {
                     seq_len,
                     true,
                     None,
-                )?
+                )?;
+                if metal.is_some() {
+                    metal
+                } else if cell.get(4).is_some() && crate::accelerator::cuda_ops_available() {
+                    self.complete_cuda_deferred_run(
+                        &qkv,
+                        &z_row,
+                        &a_row,
+                        &b_row,
+                        conv_state.as_ref(),
+                        Some(cell),
+                        None,
+                        true,
+                        1,
+                        seq_len,
+                        None,
+                        true,
+                    )?
+                } else {
+                    None
+                }
             };
             let run = run.ok_or_else(|| {
                 Error::from_reason(format!("GDN wave: the complete kernel declined lane {i}"))
@@ -2657,6 +2724,168 @@ impl GatedDeltaNet {
                     .map(whole),
             )
         }
+    }
+
+    /// CUDA deferred-fold counterpart to [`Self::forward_complete`] for a
+    /// paged/scheduled DFlash2 verify cell (`cache[4..10]` = pending tape +
+    /// keep). Folds the pending conv history via [`replay_conv_state`], runs
+    /// `prepare_batched` over the current verify rows, and folds the pending
+    /// recurrent rows in registers inside [`gated_delta_update_fused_deferred`].
+    ///
+    /// Pure with respect to `cache`: returns a [`CompleteRun`] carrying
+    /// `(out, history = folded_conv, state = S_folded, tape)` so both single-lane
+    /// verify and multi-lane [`Self::wave_core`] adopt atomically. Returns
+    /// `Ok(None)` if any contract check fails so callers fail closed.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_cuda_deferred_run(
+        &self,
+        qkv: &MxArray,
+        z: &MxArray,
+        a: &MxArray,
+        b: &MxArray,
+        conv_state: Option<&MxArray>,
+        cache: Option<&ArraysCache>,
+        mask: Option<&MxArray>,
+        use_kernel: bool,
+        batch: i64,
+        seq_len: i64,
+        rows: Option<&[usize]>,
+        record_tape: bool,
+    ) -> Result<Option<CompleteRun>> {
+        use crate::array::DType;
+        let Some(cache) = cache else {
+            return Ok(None);
+        };
+        if batch != 1
+            || !(1..=16).contains(&seq_len)
+            || mask.is_some()
+            || !use_kernel
+            || rows.is_some()
+            || self.conv_kernel_dim != 4
+            || self.key_head_dim != 128
+            || self.value_head_dim != 128
+            || self.num_k_heads <= 0
+            || self.num_v_heads <= 0
+            || self.num_v_heads % self.num_k_heads != 0
+            || self.conv_dim != (2 * self.num_k_heads + self.num_v_heads) * 128
+        {
+            return Ok(None);
+        }
+        let (Some(conv_w), Some(scale), Some(dt)) = (
+            self.conv1d_w4_f32.as_ref(),
+            self.gdn_scale_f32.as_ref(),
+            self.dt_bias_f32.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        let recurrent_state = cache.get(1).cloned();
+        if [qkv, z, self.norm.weight()]
+            .iter()
+            .any(|x| x.dtype().ok() != Some(DType::BFloat16))
+            || a.dtype().ok() == Some(DType::Float16)
+            || b.dtype().ok() == Some(DType::Float16)
+            || conv_state.is_some_and(|s| s.dtype().ok() != Some(DType::BFloat16))
+            || recurrent_state
+                .as_ref()
+                .is_some_and(|s| s.dtype().ok() != Some(DType::Float32))
+        {
+            return Ok(None);
+        }
+        let [
+            Some(p_k),
+            Some(p_v),
+            Some(p_g),
+            Some(p_beta),
+            Some(p_raw),
+            Some(p_keep),
+        ] = [
+            cache.get(4).cloned(),
+            cache.get(5).cloned(),
+            cache.get(6).cloned(),
+            cache.get(7).cloned(),
+            cache.get(8).cloned(),
+            cache.get(9).cloned(),
+        ]
+        else {
+            return Ok(None);
+        };
+        let keep_vals = p_keep.to_int32()?;
+        let keep = keep_vals.as_ref().first().copied().unwrap_or(0);
+        if keep < 0 {
+            return Ok(None);
+        }
+        let keep_conv = (self.conv_kernel_dim - 1) as i64;
+        let base_conv = match conv_state {
+            Some(s) => s.clone(),
+            None => MxArray::zeros(&[1, keep_conv, self.conv_dim as i64], Some(DType::BFloat16))?,
+        };
+        let folded_conv = if keep == 0 {
+            base_conv
+        } else {
+            replay_conv_state(&p_raw, Some(&base_conv), keep_conv, keep as usize)?
+        };
+        let Some([pq, pk, pv, decay, beta, _post_conv]) = crate::kernels::gdn::prepare_batched(
+            qkv,
+            a,
+            b,
+            conv_w,
+            &folded_conv,
+            scale,
+            dt,
+            None,
+            true,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        let pending_cuda = (keep > 0).then(|| super::layer_cache::CudaPendingGdn {
+            kernel: GdnKernelTape {
+                q: p_k.clone(),
+                k: p_k,
+                v: p_v,
+                g: p_g,
+                beta: p_beta,
+                tiled_heads: self.tiled_gguf_layout,
+            },
+            keep: keep as usize,
+            prev_indices: None,
+        });
+        let mut kernel_sink: Option<GdnKernelTape> = None;
+        let Some((gated, committed_state)) = gated_delta_update_fused_deferred(
+            &pq,
+            &pk,
+            &pv,
+            a,
+            b,
+            &self.a_log,
+            &self.dt_bias,
+            recurrent_state.as_ref(),
+            pending_cuda.as_ref(),
+            None,
+            use_kernel,
+            self.tiled_gguf_layout,
+            Some((&decay, &beta)),
+            GdnTail {
+                z,
+                norm_weight: self.norm.weight(),
+                eps: self.norm.eps(),
+                state_dst: None,
+            },
+            record_tape.then_some(&mut kernel_sink),
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CompleteRun {
+            out: gated,
+            prepared_sg8: None,
+            state: committed_state,
+            history: folded_conv,
+            tape: kernel_sink,
+            raw: None,
+            captured: Vec::new(),
+        }))
     }
 
     /// [`Self::forward_complete`] split at `rows`: the complete kernel on each
@@ -3426,8 +3655,14 @@ impl GatedDeltaNet {
         if self.conv_kernel_dim != 4 || self.key_head_dim != 128 || self.value_head_dim != 128 {
             return Some("4 conv taps and 128-wide key and value heads");
         }
-        if self.num_k_heads <= 0 || self.num_v_heads % self.num_k_heads != 0 {
+        if self.num_k_heads <= 0
+            || self.num_v_heads <= 0
+            || self.num_v_heads % self.num_k_heads != 0
+        {
             return Some("value heads a multiple of key heads");
+        }
+        if self.conv_dim != (2 * self.num_k_heads + self.num_v_heads) * 128 {
+            return Some("conv width matching 2*Hk*128 + Hv*128");
         }
         if self.conv1d_w4_f32.is_none()
             || self.gdn_scale_f32.is_none()
@@ -3438,8 +3673,8 @@ impl GatedDeltaNet {
         if self.norm.weight().dtype().ok() != Some(DType::BFloat16) {
             return Some("bf16 activations");
         }
-        if !crate::engine::persistence::compiled_forward_backend_available() {
-            return Some("Metal");
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return Some("Metal or CUDA");
         }
         None
     }

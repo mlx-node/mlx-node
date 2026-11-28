@@ -1150,17 +1150,12 @@ impl Qwen3Inner {
         // Cache dtype: BFloat16 (Qwen3's production dtype). FP16 is also
         // supported by `LayerKVPool` for non-Qwen3 callers, but Qwen3 weights
         // ship as BF16 so we hard-code that here.
-        // Default to ON: paged-vs-flat parity verified via
-        // `qwen3_paged_vs_flat_parity` integration test (greedy byte-equal +
-        // prefix-reuse byte-equal at BF16 against real Qwen3-0.6B weights).
-        // Callers can still opt out with `use_block_paged_cache: Some(false)`.
-        // The block-paged KV path uses Metal-only kernels; on a non-Metal
-        // backend (the CUDA/Linux build) its write/gather methods are throwing
-        // stubs. Force flat eager there by leaving the adapter None, so the
-        // `paged_adapter.is_some()` routing falls through to the flat path.
-        // macOS is unaffected — the probe is always true, so the default wins.
+        // Default to ON on Metal and CUDA GPU backends; on CPU-only builds
+        // leave the adapter None so `paged_adapter.is_some()` falls through to
+        // the flat path. Callers can still opt out with
+        // `use_block_paged_cache: Some(false)`.
         let paged_adapter = if config.use_block_paged_cache.unwrap_or(true)
-            && crate::engine::persistence::compiled_forward_backend_available()
+            && crate::engine::persistence::paged_kv_backend_available()
         {
             let block_size = config.paged_block_size.unwrap_or(16);
             let gpu_memory_mb = config.paged_cache_memory_mb.unwrap_or(2048);
@@ -5477,7 +5472,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     fn scheduled_thinking_budget_turn(
         inner: &mut super::Qwen3Inner,
         seq: u32,
@@ -5558,12 +5552,11 @@ mod tests {
         TurnState::new(seq, prompt, 0, vec![3, 7], None, payload).unwrap()
     }
 
-    #[cfg(target_os = "macos")]
     fn assert_scheduled_thinking_budgets(ragged_step: bool) {
         use crate::array::DType;
         use crate::engine::scheduler::{Scheduler, SchedulerAction};
 
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             assert!(!crate::test_support::metal_required());
             return;
         }
@@ -5656,13 +5649,12 @@ mod tests {
     /// guard. The guarded lane hits at 512 thinking tokens and ends thinking
     /// with `[3, 1]` 64 tokens later; the other lane's tokens are its solo run.
     #[test]
-    #[cfg(target_os = "macos")]
     fn a_scheduled_cycle_cut_leaves_the_other_lane_alone() {
         use crate::array::DType;
         use crate::engine::penalties::{ReasoningClose, ReasoningTracker};
         use crate::engine::scheduler::{Scheduler, SchedulerAction};
 
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             assert!(!crate::test_support::metal_required());
             return;
         }
@@ -5739,13 +5731,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn scheduled_thinking_budgets_apply_before_prefill_and_decode_tokens() {
         assert_scheduled_thinking_budgets(false);
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn ragged_scheduled_thinking_budgets_apply_before_prefill_and_decode_tokens() {
         assert_scheduled_thinking_budgets(true);
     }
@@ -5757,11 +5747,10 @@ mod tests {
     ///
     /// Mutation: the ragged prefill row ignores the stop; the turn fails.
     #[test]
-    #[cfg(target_os = "macos")]
     fn a_stop_on_a_ragged_prefill_row_ends_as_a_completion() {
         use crate::engine::scheduler::{Scheduler, SchedulerAction};
 
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             assert!(!crate::test_support::metal_required());
             return;
         }
@@ -5844,7 +5833,7 @@ mod tests {
 
     #[test]
     fn scheduler_cache_owner_release_frees_paged_row_but_preserves_prefix() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping owner-release paged test (paged backend unavailable)");
             return;
         }
@@ -5907,7 +5896,7 @@ mod tests {
     fn test_qwen3_inner_paged_adapter_when_flag_is_none_default_on_macos() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -5939,7 +5928,7 @@ mod tests {
     fn test_qwen3_inner_constructs_paged_adapter_when_flag_is_true() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -5991,7 +5980,7 @@ mod tests {
     fn test_paged_turn_sync_core_smoke_via_helpers() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -6138,7 +6127,7 @@ mod tests {
 
     #[test]
     fn uniform_batched_decode_matches_two_serial_request_rows() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -6316,7 +6305,7 @@ mod tests {
 
     #[test]
     fn ragged_mixed_prefill_and_decode_matches_serial_row_tokens() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -6548,7 +6537,7 @@ mod tests {
     fn test_paged_turn_stream_core_smoke_via_helpers() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -6994,7 +6983,7 @@ mod tests {
     fn test_chunked_prefill_matches_single_shot_logits() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -7133,7 +7122,7 @@ mod tests {
     fn test_chunked_prefill_advances_adapter_state() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -7302,7 +7291,7 @@ mod tests {
     fn test_chunked_prefill_uneven_tail_matches_single_shot() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -7446,7 +7435,7 @@ mod tests {
     fn test_chunked_prefill_with_cached_prefix_matches_single_shot() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -7643,7 +7632,7 @@ mod tests {
     fn test_run_paged_prefill_chunk_default_matches_single_shot() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }

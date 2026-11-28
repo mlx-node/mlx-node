@@ -255,7 +255,7 @@ const DEFAULT_PAGED_MAX_SEQUENCES: u32 = 8;
 
 fn build_paged_runtime(config: &MuseGlimmerConfig) -> Result<Option<MusePagedRuntime>> {
     if config.use_block_paged_cache == Some(false)
-        || !crate::engine::persistence::compiled_forward_backend_available()
+        || !crate::engine::persistence::paged_kv_backend_available()
     {
         return Ok(None);
     }

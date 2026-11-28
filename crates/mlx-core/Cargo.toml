@@ -75,7 +75,7 @@ tokenizers = { workspace = true, features = ["esaxx_fast"] }
 [target.'cfg(windows)'.dependencies]
 # esaxx_fast forces the static MSVC CRT. The pure Rust trainer works with Node's DLL CRT.
 tokenizers = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [[bench]]
 name = "attention_vjp_bench"

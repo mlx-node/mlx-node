@@ -1,0 +1,1837 @@
+// Inkling-2-Mini CUDA NVRTC Paged-Attention & Paged-Prefill custom primitives
+// and C ABI bridge for `crates/mlx-sys`.
+//
+// Compiles cleanly as an empty translation unit when `MLX_NODE_CUDA_ENABLED` is
+// not defined (e.g. macOS Metal and CPU-only builds).
+
+#include "mlx_common.h"
+
+#ifdef MLX_NODE_CUDA_ENABLED
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "mlx/backend/cuda/allocator.h"
+#include "mlx/backend/cuda/cuda.h"
+#include "mlx/backend/cuda/device.h"
+#include "mlx/backend/cuda/utils.h"
+#include "mlx/primitives.h"
+#include "mlx/transforms_impl.h"
+#include "mlx_cuda_ops.h"
+#include "mlx_paged_ops.h"
+
+namespace {
+
+using namespace mlx::core;
+using mlx::core::fast::KvDtype;
+using mlx::core::fast::require_known_kv_dtype;
+
+constexpr char kInk2PagedAttnCudaSrc[] =
+#include "cuda/inkling2_paged_attn.cu.inc"
+    ;
+
+constexpr int kInk2PartitionSize = 512;
+constexpr int kInk2AttnThreads = 256;
+constexpr int64_t kInk2VarlenWorkspaceRows = 2048;
+constexpr int kInk2PrefillTileRows = 8;
+constexpr int kInk2PrefillMaxRows = 2048;
+constexpr int kInk2PrefillMaxSplits = 32;
+constexpr int kInk2VerifyMaxSplits = 128;
+constexpr int kInk2VerifyRows = 16;
+
+inline CUdeviceptr ptr_with_byte_offset(const array& arr, int64_t byte_offset) {
+  return reinterpret_cast<CUdeviceptr>(
+      static_cast<char*>(gpu_ptr<void>(arr)) + static_cast<size_t>(byte_offset));
+}
+
+struct Ink2AttnExtra {
+  uint32_t has_gate_sink;
+  uint32_t gate_row_stride;
+  uint32_t gate_is_f32;
+  uint32_t sink_row_stride;
+  uint32_t sink_is_f32;
+  uint32_t write_lse;
+  uint32_t rel_mode;
+  uint32_t rel_bias_is_f32;
+};
+static_assert(sizeof(Ink2AttnExtra) == 32, "Ink2AttnExtra layout mismatch");
+
+constexpr int64_t ceil_div_nonnegative_i32(int32_t value, int32_t divisor) {
+  const int64_t wide_value = static_cast<int64_t>(value);
+  const int64_t wide_divisor = static_cast<int64_t>(divisor);
+  return wide_value / wide_divisor + (wide_value % wide_divisor != 0);
+}
+
+int64_t ink2_paged_prefill_workspace_floats(
+    int rows, int splits, int num_q_heads, int head_size) {
+  const int64_t tiles =
+      (static_cast<int64_t>(rows) + kInk2PrefillTileRows - 1) /
+      kInk2PrefillTileRows;
+  return tiles * static_cast<int64_t>(splits) *
+      static_cast<int64_t>(kInk2PrefillTileRows) *
+      static_cast<int64_t>(num_q_heads) *
+      (static_cast<int64_t>(head_size) + 2);
+}
+
+Dtype cache_dtype_for_kv_dtype(KvDtype kv_dtype) {
+  switch (kv_dtype) {
+    case KvDtype::Fp16:
+      return float16;
+    case KvDtype::Bf16:
+      return bfloat16;
+    case KvDtype::Int8:
+      return int8;
+  }
+  return bfloat16;
+}
+
+// Safely copy small contiguous metadata arrays to host without ever calling
+// `arr.data<T>()` (which would migrate CUDA buffers to managed memory).
+template <typename T>
+void read_metadata_host(
+    const array& arr, cu::CommandEncoder& encoder, std::vector<T>& out) {
+  const size_t n = arr.size();
+  out.resize(n);
+  if (n == 0) {
+    return;
+  }
+  const auto* cbuf = static_cast<const cu::CudaBuffer*>(arr.buffer().ptr());
+  if (cbuf == nullptr || cbuf->data == nullptr) {
+    throw std::runtime_error("read_metadata_host: null backing CudaBuffer");
+  }
+  const char* src = static_cast<const char*>(cbuf->data) + arr.offset();
+  if (arr.status() == array::Status::available && cbuf->device == -1) {
+    std::memcpy(out.data(), src, n * sizeof(T));
+    return;
+  }
+  encoder.device().make_current();
+  encoder.commit();
+  if (cbuf->device >= 0) {
+    CHECK_CUDA_ERROR(cudaMemcpyAsync(
+        out.data(), src, n * sizeof(T), cudaMemcpyDeviceToHost,
+        encoder.stream()));
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(encoder.stream()));
+  } else {
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(encoder.stream()));
+    std::memcpy(out.data(), src, n * sizeof(T));
+  }
+}
+
+[[noreturn]] void ink2_reject(const char* op_name, const char* detail) {
+  std::ostringstream msg;
+  msg << "[validator] [" << op_name << "] " << detail;
+  throw std::invalid_argument(msg.str());
+}
+
+void require_row_contiguous(
+    const array& arr, const char* op_name, const char* input_name) {
+  if (!arr.flags().row_contiguous) {
+    std::ostringstream msg;
+    msg << "[validator] [" << op_name << "] " << input_name
+        << " must be row-contiguous";
+    throw std::invalid_argument(msg.str());
+  }
+}
+
+void require_row_contiguous_head_offset(
+    const array& arr, const char* op_name, const char* input_name) {
+  require_row_contiguous(arr, op_name, input_name);
+  if (arr.offset() == 0) {
+    return;
+  }
+  const int64_t head_bytes = arr.ndim() == 0
+      ? 0
+      : static_cast<int64_t>(arr.shape(-1)) *
+          static_cast<int64_t>(arr.itemsize());
+  if (head_bytes == 0 || arr.offset() % head_bytes != 0) {
+    std::ostringstream msg;
+    msg << "[validator] [" << op_name << "] " << input_name
+        << " offset must be a multiple of one head (" << head_bytes
+        << " bytes); got offset " << arr.offset();
+    throw std::invalid_argument(msg.str());
+  }
+}
+
+void require_row_contiguous_zero_offset(
+    const array& arr, const char* op_name, const char* input_name) {
+  require_row_contiguous(arr, op_name, input_name);
+  if (arr.offset() != 0) {
+    std::ostringstream msg;
+    msg << "[validator] [" << op_name << "] " << input_name
+        << " must have offset 0; got offset " << arr.offset();
+    throw std::invalid_argument(msg.str());
+  }
+}
+
+void validate_kv_scales(
+    const array& k_pool,
+    const array& k_scale,
+    const array& v_scale,
+    int num_kv_heads,
+    int block_size,
+    KvDtype kv_dtype,
+    const char* op_name) {
+  if (k_scale.dtype() != float32 || v_scale.dtype() != float32) {
+    ink2_reject(op_name, "k_scale / v_scale must be float32");
+  }
+  if (kv_dtype != KvDtype::Int8) {
+    if (k_scale.size() != 1 || v_scale.size() != 1) {
+      ink2_reject(op_name, "k_scale / v_scale must be 1-element arrays");
+    }
+    return;
+  }
+  const Shape expected{
+      k_pool.ndim() > 0 ? k_pool.shape(0) : 0, num_kv_heads, block_size};
+  if (k_scale.shape() != expected || v_scale.shape() != expected) {
+    ink2_reject(
+        op_name,
+        "int8 k_scale / v_scale must be float32 [num_blocks, num_kv_heads, block_size]");
+  }
+}
+
+void validate_score_scales(
+    const array& score_scales,
+    int rows,
+    int num_q_heads,
+    KvDtype kv_dtype,
+    const char* op_name) {
+  require_row_contiguous_zero_offset(score_scales, op_name, "score_scales");
+  if (kv_dtype != KvDtype::Int8 || score_scales.dtype() != float32 ||
+      score_scales.shape() != Shape{rows, num_q_heads}) {
+    ink2_reject(
+        op_name,
+        "score_scales must be float32 [query rows, query heads] over INT8 pages");
+  }
+}
+
+void validate_inkling2_pool_planes(
+    const array& k_pool,
+    const array& v_pool,
+    const array& k_scale,
+    const array& v_scale,
+    int block_size,
+    int num_kv_heads,
+    int head_size,
+    KvDtype kv_dtype,
+    const char* op_name) {
+  require_row_contiguous_zero_offset(k_pool, op_name, "k_pool");
+  require_row_contiguous_zero_offset(v_pool, op_name, "v_pool");
+  require_row_contiguous_zero_offset(k_scale, op_name, "k_scale");
+  require_row_contiguous_zero_offset(v_scale, op_name, "v_scale");
+  if (head_size != 128) {
+    ink2_reject(op_name, "inkling2 paged attention requires head_size == 128");
+  }
+  if (kv_dtype != KvDtype::Int8 && kv_dtype != KvDtype::Bf16) {
+    ink2_reject(op_name, "kv_dtype must be Int8 (32-token KTM) or Bf16");
+  }
+  const auto expected_cache_dtype = cache_dtype_for_kv_dtype(kv_dtype);
+  if (k_pool.dtype() != expected_cache_dtype ||
+      v_pool.dtype() != expected_cache_dtype) {
+    ink2_reject(op_name, "k_pool / v_pool dtype disagrees with kv_dtype");
+  }
+  if (kv_dtype == KvDtype::Int8) {
+    if (block_size != 32) {
+      ink2_reject(
+          op_name, "INT8 Inkling2 pool must use 32-token KTM (block_size == 32)");
+    }
+    if (k_pool.ndim() != 4 || v_pool.ndim() != 4) {
+      ink2_reject(
+          op_name, "INT8 KTM requires rank-4 k_pool and rank-4 v_pool");
+    }
+    const int nb = k_pool.shape(0);
+    if (k_pool.shape() != Shape{nb, num_kv_heads, 32, 128} ||
+        v_pool.shape() != Shape{nb, num_kv_heads, 128, 32}) {
+      ink2_reject(
+          op_name,
+          "INT8 KTM expects K [nb, H_kv, 32, 128] and V [nb, H_kv, 128, 32]");
+    }
+  } else {
+    if (block_size != 16 && block_size != 32) {
+      ink2_reject(op_name, "BF16 Inkling2 pool requires block_size 16 or 32");
+    }
+    if (k_pool.ndim() != 5 || v_pool.ndim() != 4) {
+      ink2_reject(
+          op_name, "BF16 pool requires rank-5 k_pool and rank-4 v_pool");
+    }
+    const int nb = k_pool.shape(0);
+    if (k_pool.shape() != Shape{nb, num_kv_heads, 16, block_size, 8} ||
+        v_pool.shape() != Shape{nb, num_kv_heads, 128, block_size}) {
+      ink2_reject(
+          op_name,
+          "BF16 pool expects K [nb, H_kv, 16, bs, 8] and V [nb, H_kv, 128, bs]");
+    }
+  }
+  validate_kv_scales(
+      k_pool, k_scale, v_scale, num_kv_heads, block_size, kv_dtype, op_name);
+}
+
+void validate_inkling2_rel_bias_ex(
+    const array* rel_bias,
+    const array* rel_bias_w,
+    int rows,
+    int num_q_heads,
+    int rel_extent,
+    const char* op_name) {
+  if (rel_bias_w != nullptr) {
+    if (rel_bias == nullptr || rel_extent <= 0) {
+      ink2_reject(
+          op_name,
+          "rel_bias (r_for_rel) and rel_extent > 0 are required when rel_bias_w is provided");
+    }
+    require_row_contiguous_head_offset(*rel_bias, op_name, "r_for_rel");
+    require_row_contiguous_zero_offset(*rel_bias_w, op_name, "rel_bias_w");
+    if (rel_bias->dtype() != float32 || rel_bias_w->dtype() != float32) {
+      ink2_reject(op_name, "r_for_rel and rel_bias_w must be float32");
+    }
+    if (rel_bias->ndim() != 3 ||
+        rel_bias->shape() != Shape{rows, num_q_heads, 16}) {
+      ink2_reject(
+          op_name, "r_for_rel must have shape [total_q, num_q_heads, 16]");
+    }
+    if (rel_bias_w->ndim() != 2 ||
+        rel_bias_w->shape() != Shape{rel_extent, 16}) {
+      ink2_reject(op_name, "rel_bias_w must have shape [rel_extent, 16]");
+    }
+    return;
+  }
+  if (rel_bias != nullptr) {
+    if (rel_extent <= 0) {
+      ink2_reject(op_name, "rel_extent must be > 0 when rel_bias is provided");
+    }
+    require_row_contiguous_head_offset(*rel_bias, op_name, "rel_bias");
+    if (rel_bias->dtype() != bfloat16 && rel_bias->dtype() != float32) {
+      ink2_reject(op_name, "rel_bias must be bfloat16 or float32");
+    }
+    if (rel_bias->ndim() != 3 ||
+        rel_bias->shape() != Shape{rows, num_q_heads, rel_extent}) {
+      ink2_reject(
+          op_name,
+          "rel_bias must have shape [total_q, num_q_heads, rel_extent]");
+    }
+  } else if (rel_extent > 0) {
+    ink2_reject(op_name, "rel_bias must be provided when rel_extent > 0");
+  }
+}
+
+std::pair<uint32_t, uint32_t> validate_inkling2_gate_sink(
+    const array* gate,
+    const array* sink,
+    int rows,
+    int num_q_heads,
+    int head_size,
+    const char* op_name) {
+  if ((gate == nullptr) != (sink == nullptr)) {
+    ink2_reject(op_name, "gate and sink must both be provided or both null");
+  }
+  if (gate == nullptr) {
+    return {0u, 0u};
+  }
+  if ((gate->dtype() != bfloat16 && gate->dtype() != float32) ||
+      (sink->dtype() != bfloat16 && sink->dtype() != float32)) {
+    ink2_reject(op_name, "gate and sink must be bfloat16 or float32");
+  }
+  const int gate_cols = num_q_heads * head_size;
+  uint32_t gate_row_stride = static_cast<uint32_t>(gate_cols);
+  if (gate->ndim() == 3 &&
+      gate->shape() == Shape{rows, num_q_heads, head_size} &&
+      gate->flags().row_contiguous) {
+    gate_row_stride = static_cast<uint32_t>(gate_cols);
+  } else if (
+      gate->ndim() == 2 && gate->shape() == Shape{rows, gate_cols} &&
+      (gate->flags().row_contiguous ||
+       (gate->strides(1) == 1 && gate->strides(0) >= 0))) {
+    gate_row_stride = gate->flags().row_contiguous
+        ? static_cast<uint32_t>(gate_cols)
+        : static_cast<uint32_t>(gate->strides(0));
+  } else {
+    ink2_reject(
+        op_name,
+        "gate must be row-contiguous [rows, H, D] or 2D strided [rows, H*D]");
+  }
+  uint32_t sink_row_stride = static_cast<uint32_t>(num_q_heads);
+  if (sink->ndim() == 2 && sink->shape() == Shape{rows, num_q_heads} &&
+      (sink->flags().row_contiguous ||
+       (sink->strides(1) == 1 && sink->strides(0) >= 0))) {
+    sink_row_stride = sink->flags().row_contiguous
+        ? static_cast<uint32_t>(num_q_heads)
+        : static_cast<uint32_t>(sink->strides(0));
+  } else {
+    ink2_reject(
+        op_name, "sink must be row-contiguous or 2D strided [rows, H]");
+  }
+  return {gate_row_stride, sink_row_stride};
+}
+
+array prepare_inkling2_gate_input(
+    const array& gate, int rows, int num_q_heads, int head_size, Stream s) {
+  const int gate_cols = num_q_heads * head_size;
+  if (gate.ndim() == 3 &&
+      gate.shape() == Shape{rows, num_q_heads, head_size} &&
+      gate.flags().row_contiguous) {
+    return gate;
+  }
+  if (gate.ndim() == 2 && gate.shape() == Shape{rows, gate_cols} &&
+      (gate.flags().row_contiguous ||
+       (gate.strides(1) == 1 && gate.strides(0) >= 0))) {
+    return gate;
+  }
+  return contiguous(gate, false, s);
+}
+
+array prepare_inkling2_sink_input(
+    const array& sink, int rows, int num_q_heads, Stream s) {
+  if (sink.ndim() == 2 && sink.shape() == Shape{rows, num_q_heads} &&
+      (sink.flags().row_contiguous ||
+       (sink.strides(1) == 1 && sink.strides(0) >= 0))) {
+    return sink;
+  }
+  return contiguous(sink, false, s);
+}
+
+void validate_inkling2_tree_rows(
+    const array* tree_rows, int rows, const char* op_name) {
+  if (tree_rows == nullptr) {
+    return;
+  }
+  require_row_contiguous_zero_offset(*tree_rows, op_name, "tree_rows");
+  if (tree_rows->ndim() != 2 || tree_rows->dtype() != uint32 ||
+      tree_rows->shape(0) != rows || tree_rows->shape(1) != 2) {
+    ink2_reject(op_name, "tree_rows must be uint32 [rows, 2]");
+  }
+}
+
+void validate_inkling2_paged_attention_inputs(
+    const array& q,
+    const array& k_pool,
+    const array& v_pool,
+    const array& block_table,
+    const array& seq_lens,
+    const array& cu_seqlens_q,
+    const array& k_scale,
+    const array& v_scale,
+    const array* rel_bias,
+    const array* rel_bias_w,
+    const array* gate,
+    const array* sink,
+    const array* score_scales,
+    const array* tree_rows,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    int rel_extent,
+    KvDtype kv_dtype,
+    const char* op_name) {
+  require_row_contiguous_head_offset(q, op_name, "q");
+  require_row_contiguous_zero_offset(block_table, op_name, "block_table");
+  require_row_contiguous_zero_offset(seq_lens, op_name, "seq_lens");
+  require_row_contiguous_zero_offset(cu_seqlens_q, op_name, "cu_seqlens_q");
+  if (sliding_window < 0 || rel_extent < 0) {
+    ink2_reject(op_name, "sliding_window and rel_extent must be >= 0");
+  }
+  if (num_kv_heads <= 0 || num_q_heads <= 0 || num_q_heads > 65535 ||
+      num_q_heads % num_kv_heads != 0) {
+    ink2_reject(
+        op_name, "num_q_heads must be a positive multiple of num_kv_heads");
+  }
+  if (q.ndim() != 3 || q.dtype() != bfloat16 || q.shape(0) <= 0 ||
+      q.shape(1) != num_q_heads || q.shape(2) != head_size) {
+    ink2_reject(op_name, "q must be bfloat16 [total_q, num_q_heads, 128]");
+  }
+  validate_inkling2_pool_planes(
+      k_pool, v_pool, k_scale, v_scale, block_size, num_kv_heads, head_size,
+      kv_dtype, op_name);
+  if (block_table.ndim() != 2 || block_table.dtype() != int32 ||
+      seq_lens.ndim() != 1 || seq_lens.dtype() != int32 ||
+      cu_seqlens_q.ndim() != 1 || cu_seqlens_q.dtype() != int32 ||
+      block_table.shape(0) != seq_lens.shape(0) ||
+      cu_seqlens_q.shape(0) != seq_lens.shape(0) + 1) {
+    ink2_reject(
+        op_name, "invalid block_table / seq_lens / cu_seqlens_q shape or dtype");
+  }
+  validate_inkling2_rel_bias_ex(
+      rel_bias, rel_bias_w, q.shape(0), num_q_heads, rel_extent, op_name);
+  validate_inkling2_gate_sink(
+      gate, sink, q.shape(0), num_q_heads, head_size, op_name);
+  if (score_scales != nullptr) {
+    validate_score_scales(
+        *score_scales, q.shape(0), num_q_heads, kv_dtype, op_name);
+  }
+  validate_inkling2_tree_rows(tree_rows, q.shape(0), op_name);
+}
+
+void validate_inkling2_paged_prefill_inputs(
+    const array& q_staged,
+    const array& k_pool,
+    const array& v_pool,
+    const array& k_scale,
+    const array& v_scale,
+    const array& block_table,
+    const array& workspace,
+    const array* rel_bias,
+    const array* rel_bias_w,
+    const array* gate,
+    const array* sink,
+    const array* tree_rows,
+    int committed_tokens,
+    int rows,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    int rel_extent,
+    KvDtype kv_dtype,
+    bool int8_queries,
+    const char* op_name) {
+  require_row_contiguous_head_offset(q_staged, op_name, "q_staged");
+  require_row_contiguous_zero_offset(block_table, op_name, "block_table");
+  require_row_contiguous_zero_offset(workspace, op_name, "workspace");
+  if (sliding_window < 0 || rel_extent < 0 || committed_tokens < 0) {
+    ink2_reject(
+        op_name, "sliding_window, rel_extent, and committed_tokens must be >= 0");
+  }
+  if (int8_queries && kv_dtype != KvDtype::Int8) {
+    ink2_reject(op_name, "INT8 queries require INT8 pages");
+  }
+  if (num_kv_heads <= 0 || num_q_heads > 65535 ||
+      num_q_heads != num_kv_heads * 3) {
+    ink2_reject(
+        op_name,
+        "Inkling2 prefill requires GQA group == 3 (num_q_heads == 3 * num_kv_heads)");
+  }
+  if (max_splits != kInk2PrefillMaxSplits &&
+      max_splits != kInk2VerifyMaxSplits) {
+    ink2_reject(op_name, "max_splits must be 32 (prefill) or 128 (verify)");
+  }
+  const int max_rows = (max_splits == kInk2VerifyMaxSplits)
+      ? kInk2VerifyRows
+      : kInk2PrefillMaxRows;
+  if (rows <= 0 || rows > max_rows) {
+    ink2_reject(op_name, "rows out of range");
+  }
+  if (splits <= 0 || splits > max_splits) {
+    ink2_reject(op_name, "splits out of range");
+  }
+  if (q_staged.dtype() != bfloat16 ||
+      q_staged.shape() != Shape{rows, num_q_heads, head_size}) {
+    ink2_reject(op_name, "q must be bf16 [rows, num_q_heads, 128]");
+  }
+  validate_inkling2_pool_planes(
+      k_pool, v_pool, k_scale, v_scale, block_size, num_kv_heads, head_size,
+      kv_dtype, op_name);
+  if (block_table.dtype() != int32) {
+    ink2_reject(op_name, "block_table must be int32");
+  }
+  const int64_t needed =
+      (static_cast<int64_t>(committed_tokens) + rows + block_size - 1) /
+      block_size;
+  if (static_cast<int64_t>(block_table.size()) < needed) {
+    ink2_reject(op_name, "block_table too short for committed_tokens + rows");
+  }
+  if (workspace.dtype() != float32 ||
+      static_cast<int64_t>(workspace.size()) <
+          ink2_paged_prefill_workspace_floats(
+              rows, splits, num_q_heads, head_size)) {
+    ink2_reject(op_name, "workspace too small");
+  }
+  validate_inkling2_rel_bias_ex(
+      rel_bias, rel_bias_w, rows, num_q_heads, rel_extent, op_name);
+  validate_inkling2_gate_sink(
+      gate, sink, rows, num_q_heads, head_size, op_name);
+  validate_inkling2_tree_rows(tree_rows, rows, op_name);
+}
+
+// =============================================================================
+// Primitive 1: Inkling2PagedAttentionCuda
+// =============================================================================
+class Inkling2PagedAttentionCuda final : public Primitive {
+ public:
+  Inkling2PagedAttentionCuda(
+      Stream stream,
+      float scale,
+      int block_size,
+      int num_q_heads,
+      int num_kv_heads,
+      int head_size,
+      int sliding_window,
+      int rel_extent,
+      KvDtype kv_dtype,
+      bool has_rel_bias,
+      bool has_rel_bias_w,
+      bool has_gate_sink,
+      bool write_lse,
+      bool has_score_scales,
+      bool has_tree,
+      int live_blocks_override)
+      : Primitive(stream),
+        scale_(scale),
+        block_size_(block_size),
+        num_q_heads_(num_q_heads),
+        num_kv_heads_(num_kv_heads),
+        head_size_(head_size),
+        sliding_window_(sliding_window),
+        rel_extent_(rel_extent),
+        kv_dtype_(kv_dtype),
+        has_rel_bias_(has_rel_bias),
+        has_rel_bias_w_(has_rel_bias_w),
+        has_gate_sink_(has_gate_sink),
+        write_lse_(write_lse),
+        has_score_scales_(has_score_scales),
+        has_tree_(has_tree),
+        live_blocks_override_(live_blocks_override) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Inkling2PagedAttentionCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    const size_t expected_in = 8 + (has_rel_bias_ ? 1 : 0) +
+        (has_rel_bias_w_ ? 1 : 0) + (has_gate_sink_ ? 2 : 0) +
+        (has_score_scales_ ? 1 : 0) + (has_tree_ ? 1 : 0);
+    const size_t expected_out = write_lse_ ? 2 : 1;
+    if (inputs.size() != expected_in || outputs.size() != expected_out) {
+      throw std::runtime_error(
+          "Inkling2PagedAttentionCuda: input/output count mismatch");
+    }
+
+    const array& q = inputs[0];
+    const array& k_pool = inputs[1];
+    const array& v_pool = inputs[2];
+    const array& block_table = inputs[3];
+    const array& seq_lens = inputs[4];
+    const array& cu_seqlens_q = inputs[5];
+    const array& k_scale = inputs[6];
+    const array& v_scale = inputs[7];
+    size_t next_idx = 8;
+    const array* rel_bias = has_rel_bias_ ? &inputs[next_idx++] : nullptr;
+    const array* rel_bias_w = has_rel_bias_w_ ? &inputs[next_idx++] : nullptr;
+    const array* gate = has_gate_sink_ ? &inputs[next_idx++] : nullptr;
+    const array* sink = has_gate_sink_ ? &inputs[next_idx++] : nullptr;
+    const array* score_scales =
+        has_score_scales_ ? &inputs[next_idx++] : nullptr;
+    const array* tree_rows = has_tree_ ? &inputs[next_idx++] : nullptr;
+
+    validate_inkling2_paged_attention_inputs(
+        q, k_pool, v_pool, block_table, seq_lens, cu_seqlens_q, k_scale,
+        v_scale, rel_bias, rel_bias_w, gate, sink, score_scales, tree_rows,
+        block_size_, num_q_heads_, num_kv_heads_, head_size_, sliding_window_,
+        rel_extent_, kv_dtype_, "Inkling2PagedAttentionCuda::eval_gpu");
+    const auto [gate_row_stride, sink_row_stride] =
+        validate_inkling2_gate_sink(
+            gate, sink, q.shape(0), num_q_heads_, head_size_,
+            "Inkling2PagedAttentionCuda::eval_gpu");
+
+    auto& encoder = cu::get_command_encoder(stream());
+
+    const int num_seqs = static_cast<int>(seq_lens.shape(0));
+    const int total_queries = static_cast<int>(q.shape(0));
+    const int max_blocks_per_seq = static_cast<int>(block_table.shape(1));
+    const int num_blocks = static_cast<int>(k_pool.shape(0));
+    const int64_t max_seq_len_bound =
+        static_cast<int64_t>(max_blocks_per_seq) * block_size_;
+
+    std::vector<int32_t> host_seq_lens;
+    std::vector<int32_t> host_block_table;
+    std::vector<int32_t> host_cu;
+    read_metadata_host<int32_t>(seq_lens, encoder, host_seq_lens);
+    read_metadata_host<int32_t>(block_table, encoder, host_block_table);
+    read_metadata_host<int32_t>(cu_seqlens_q, encoder, host_cu);
+
+    int32_t max_context_len = 0;
+    for (int i = 0; i < num_seqs; ++i) {
+      const int32_t s = host_seq_lens[static_cast<size_t>(i)];
+      if (s < 0 || static_cast<int64_t>(s) > max_seq_len_bound) {
+        throw std::invalid_argument(
+            "[runtime] Inkling2PagedAttentionCuda::eval_gpu: seq_lens out of range");
+      }
+      const int64_t used = ceil_div_nonnegative_i32(s, block_size_);
+      const size_t row_off =
+          static_cast<size_t>(i) * static_cast<size_t>(max_blocks_per_seq);
+      for (int64_t j = 0; j < used; ++j) {
+        const int32_t blk = host_block_table[row_off + static_cast<size_t>(j)];
+        if (blk < 0 || blk >= num_blocks) {
+          throw std::invalid_argument(
+              "[runtime] Inkling2PagedAttentionCuda::eval_gpu: block_table entry out of range");
+        }
+      }
+      if (s > max_context_len) {
+        max_context_len = s;
+      }
+    }
+    if (host_cu[0] != 0 ||
+        host_cu[static_cast<size_t>(num_seqs)] != total_queries) {
+      throw std::invalid_argument(
+          "[runtime] Inkling2PagedAttentionCuda::eval_gpu: invalid cu_seqlens_q endpoints");
+    }
+    for (int i = 0; i < num_seqs; ++i) {
+      const int32_t span =
+          host_cu[static_cast<size_t>(i + 1)] - host_cu[static_cast<size_t>(i)];
+      if (span < 0 || span > host_seq_lens[static_cast<size_t>(i)]) {
+        throw std::invalid_argument(
+            "[runtime] Inkling2PagedAttentionCuda::eval_gpu: invalid query span");
+      }
+    }
+    if (max_context_len <= 0) {
+      throw std::runtime_error(
+          "Inkling2PagedAttentionCuda: max_context_len must be > 0");
+    }
+
+    outputs[0].set_data(cu::malloc_async(outputs[0].nbytes(), encoder));
+    array* lse_out = nullptr;
+    if (write_lse_) {
+      outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
+      lse_out = &outputs[1];
+    }
+
+    const uint32_t rel_mode = (rel_extent_ <= 0 || rel_bias == nullptr)
+        ? 0u
+        : (rel_bias_w != nullptr ? 2u : 1u);
+    const Ink2AttnExtra extra{
+        has_gate_sink_ ? 1u : 0u,
+        gate_row_stride,
+        (gate != nullptr && gate->dtype() == float32) ? 1u : 0u,
+        sink_row_stride,
+        (sink != nullptr && sink->dtype() == float32) ? 1u : 0u,
+        write_lse_ ? 1u : 0u,
+        rel_mode,
+        (rel_bias != nullptr && rel_bias->dtype() == float32) ? 1u : 0u};
+
+    const bool is_int8_ktm = (kv_dtype_ == KvDtype::Int8);
+    const bool use_v1 = (max_context_len <= kInk2PartitionSize);
+    static constexpr const char* kStage1Entries[2][2][2] = {
+        {{"ink2_paged_attention_cuda<false,false,false>",
+          "ink2_paged_attention_cuda<false,false,true>"},
+         {"ink2_paged_attention_cuda<false,true,false>",
+          "ink2_paged_attention_cuda<false,true,true>"}},
+        {{"ink2_paged_attention_cuda<true,false,false>",
+          "ink2_paged_attention_cuda<true,false,true>"},
+         {"ink2_paged_attention_cuda<true,true,false>",
+          "ink2_paged_attention_cuda<true,true,true>"}},
+    };
+
+    if (use_v1) {
+      encoder.set_input_array(q);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(k_scale);
+      encoder.set_input_array(v_scale);
+      encoder.set_input_array(block_table);
+      encoder.set_input_array(seq_lens);
+      encoder.set_input_array(cu_seqlens_q);
+      if (rel_bias != nullptr) encoder.set_input_array(*rel_bias);
+      if (rel_bias_w != nullptr) encoder.set_input_array(*rel_bias_w);
+      if (score_scales != nullptr) encoder.set_input_array(*score_scales);
+      if (gate != nullptr) encoder.set_input_array(*gate);
+      if (sink != nullptr) encoder.set_input_array(*sink);
+      if (tree_rows != nullptr) encoder.set_input_array(*tree_rows);
+      encoder.set_output_array(outputs[0]);
+      if (lse_out != nullptr) encoder.set_output_array(*lse_out);
+
+      auto kernel = cu::jit_kernel(
+          encoder.device(), kInk2PagedAttnCudaSrc,
+          kStage1Entries[is_int8_ktm ? 1 : 0][0][has_tree_ ? 1 : 0]);
+      cu::KernelArgs args;
+      args.append<CUdeviceptr>(0);
+      args.append<CUdeviceptr>(0);
+      args.append<CUdeviceptr>(0);
+      args.append(outputs[0]);
+      if (lse_out != nullptr) args.append(*lse_out);
+      else args.append<CUdeviceptr>(0);
+      args.append(q);
+      args.append(k_pool);
+      args.append(v_pool);
+      args.append(k_scale);
+      args.append(v_scale);
+      args.append(block_table);
+      args.append(seq_lens);
+      args.append(cu_seqlens_q);
+      if (rel_bias != nullptr) args.append(*rel_bias);
+      else args.append<CUdeviceptr>(0);
+      if (rel_bias_w != nullptr) args.append(*rel_bias_w);
+      else args.append<CUdeviceptr>(0);
+      if (score_scales != nullptr) args.append(*score_scales);
+      else args.append<CUdeviceptr>(0);
+      if (gate != nullptr) args.append(*gate);
+      else args.append<CUdeviceptr>(0);
+      if (sink != nullptr) args.append(*sink);
+      else args.append<CUdeviceptr>(0);
+      if (tree_rows != nullptr) args.append(*tree_rows);
+      else args.append<CUdeviceptr>(0);
+      args.append<int32_t>(num_seqs);
+      args.append<int32_t>(num_q_heads_);
+      args.append<int32_t>(num_kv_heads_);
+      args.append<int32_t>(block_size_);
+      args.append<int32_t>(max_blocks_per_seq);
+      args.append<int32_t>(1);
+      args.append<int32_t>(sliding_window_);
+      args.append<int32_t>(rel_extent_);
+      args.append<float>(scale_);
+      args.append_ptr(&extra);
+
+      encoder.add_kernel_node_raw(
+          kernel, dim3(total_queries, num_q_heads_, 1),
+          dim3(kInk2AttnThreads, 1, 1), {}, 0, args.args());
+      return;
+    }
+
+    const int max_num_partitions =
+        (max_context_len + kInk2PartitionSize - 1) / kInk2PartitionSize;
+    if (max_num_partitions > 65535) {
+      throw std::runtime_error(
+          "Inkling2PagedAttentionCuda: max_num_partitions exceeds CUDA grid.z limit (65535)");
+    }
+
+    // Tile single-sequence non-tree V2 queries so scratch buffers stay bounded
+    // at <= kInk2VarlenWorkspaceRows row-partitions even at 1M+ context (mirroring Metal).
+    const bool can_tile = (num_seqs == 1) && !has_tree_;
+    const int tile_rows = can_tile
+        ? static_cast<int>(std::clamp<int64_t>(
+              kInk2VarlenWorkspaceRows / static_cast<int64_t>(max_num_partitions),
+              1,
+              total_queries))
+        : total_queries;
+    const int num_tiles = (total_queries + tile_rows - 1) / tile_rows;
+    const bool tiled = can_tile && (num_tiles > 1);
+
+    const int64_t exp_sums_elems = static_cast<int64_t>(tile_rows) *
+        static_cast<int64_t>(num_q_heads_) *
+        static_cast<int64_t>(max_num_partitions);
+    const int64_t tmp_out_elems =
+        exp_sums_elems * static_cast<int64_t>(head_size_);
+    if (exp_sums_elems > std::numeric_limits<int>::max() ||
+        tmp_out_elems > std::numeric_limits<int>::max()) {
+      throw std::runtime_error(
+          "Inkling2PagedAttentionCuda: V2 workspace size exceeds INT_MAX");
+    }
+
+    array exp_sums(
+        Shape{static_cast<int>(exp_sums_elems)}, float32, nullptr, {});
+    exp_sums.set_data(cu::malloc_async(exp_sums.nbytes(), encoder));
+    encoder.add_temporary(exp_sums);
+
+    array max_logits(
+        Shape{static_cast<int>(exp_sums_elems)}, float32, nullptr, {});
+    max_logits.set_data(cu::malloc_async(max_logits.nbytes(), encoder));
+    encoder.add_temporary(max_logits);
+
+    array tmp_out(
+        Shape{static_cast<int>(tmp_out_elems)}, float32, nullptr, {});
+    tmp_out.set_data(cu::malloc_async(tmp_out.nbytes(), encoder));
+    encoder.add_temporary(tmp_out);
+
+    std::optional<array> tile_meta;
+    if (tiled) {
+      std::vector<int32_t> host_meta(static_cast<size_t>(num_tiles) * 3u);
+      for (int t = 0; t < num_tiles; ++t) {
+        const int first = t * tile_rows;
+        const int end = std::min(total_queries, first + tile_rows);
+        host_meta[static_cast<size_t>(t) * 3u + 0u] =
+            max_context_len - (total_queries - end);
+        host_meta[static_cast<size_t>(t) * 3u + 1u] = 0;
+        host_meta[static_cast<size_t>(t) * 3u + 2u] = end - first;
+      }
+      tile_meta.emplace(host_meta.data(), Shape{3 * num_tiles}, int32);
+      encoder.add_temporary(*tile_meta);
+    }
+
+    Ink2AttnExtra stage1_extra = extra;
+    stage1_extra.has_gate_sink = 0u;
+    stage1_extra.write_lse = 0u;
+
+    auto stage1_kernel = cu::jit_kernel(
+        encoder.device(), kInk2PagedAttnCudaSrc,
+        kStage1Entries[is_int8_ktm ? 1 : 0][1][has_tree_ ? 1 : 0]);
+    auto stage2_kernel = cu::jit_kernel(
+        encoder.device(), kInk2PagedAttnCudaSrc,
+        "ink2_paged_attention_v2_reduce_cuda");
+
+    const int64_t q_row_bytes = static_cast<int64_t>(num_q_heads_) *
+        static_cast<int64_t>(head_size_) * static_cast<int64_t>(q.itemsize());
+    const int64_t out_row_bytes = static_cast<int64_t>(num_q_heads_) *
+        static_cast<int64_t>(head_size_) *
+        static_cast<int64_t>(outputs[0].itemsize());
+    const int64_t lse_row_bytes =
+        static_cast<int64_t>(num_q_heads_) * static_cast<int64_t>(sizeof(float));
+    const int64_t rel_cols =
+        (extra.rel_mode == 2u) ? int64_t{16} : static_cast<int64_t>(rel_extent_);
+    const int64_t bias_row_bytes = (rel_bias != nullptr && rel_extent_ > 0)
+        ? (static_cast<int64_t>(num_q_heads_) * rel_cols *
+           static_cast<int64_t>(rel_bias->itemsize()))
+        : int64_t{0};
+    const int64_t ss_row_bytes =
+        static_cast<int64_t>(num_q_heads_) * static_cast<int64_t>(sizeof(float));
+    const int64_t gate_row_bytes = (extra.has_gate_sink != 0u && gate != nullptr)
+        ? (static_cast<int64_t>(extra.gate_row_stride) *
+           static_cast<int64_t>(gate->itemsize()))
+        : int64_t{0};
+    const int64_t sink_row_bytes = (extra.has_gate_sink != 0u && sink != nullptr)
+        ? (static_cast<int64_t>(extra.sink_row_stride) *
+           static_cast<int64_t>(sink->itemsize()))
+        : int64_t{0};
+
+    for (int t = 0; t < num_tiles; ++t) {
+      const int first = t * tile_rows;
+      const int rows = std::min(tile_rows, total_queries - first);
+      const int64_t q_off = static_cast<int64_t>(first) * q_row_bytes;
+      const int64_t out_off = static_cast<int64_t>(first) * out_row_bytes;
+      const int64_t lse_off = static_cast<int64_t>(first) * lse_row_bytes;
+      const int64_t bias_off = static_cast<int64_t>(first) * bias_row_bytes;
+      const int64_t ss_off = static_cast<int64_t>(first) * ss_row_bytes;
+      const int64_t gate_off = static_cast<int64_t>(first) * gate_row_bytes;
+      const int64_t sink_off = static_cast<int64_t>(first) * sink_row_bytes;
+      const array& seq_arr = tiled ? *tile_meta : seq_lens;
+      const int64_t seq_off = tiled ? static_cast<int64_t>(t) * 12 : int64_t{0};
+      const array& cu_arr = tiled ? *tile_meta : cu_seqlens_q;
+      const int64_t cu_off = tiled ? static_cast<int64_t>(t) * 12 + 4 : int64_t{0};
+
+      // Stage 1: partitioned attention into FP32 scratch buffers.
+      encoder.set_input_array(q);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(k_scale);
+      encoder.set_input_array(v_scale);
+      encoder.set_input_array(block_table);
+      encoder.set_input_array(seq_arr);
+      if (!tiled) {
+        encoder.set_input_array(cu_arr);
+      }
+      if (rel_bias != nullptr) encoder.set_input_array(*rel_bias);
+      if (rel_bias_w != nullptr) encoder.set_input_array(*rel_bias_w);
+      if (score_scales != nullptr) encoder.set_input_array(*score_scales);
+      if (tree_rows != nullptr) encoder.set_input_array(*tree_rows);
+      encoder.set_output_array(exp_sums);
+      encoder.set_output_array(max_logits);
+      encoder.set_output_array(tmp_out);
+
+      cu::KernelArgs stage1_args;
+      stage1_args.append(exp_sums);
+      stage1_args.append(max_logits);
+      stage1_args.append(tmp_out);
+      stage1_args.append<CUdeviceptr>(0);
+      stage1_args.append<CUdeviceptr>(0);
+      stage1_args.append<CUdeviceptr>(ptr_with_byte_offset(q, q_off));
+      stage1_args.append(k_pool);
+      stage1_args.append(v_pool);
+      stage1_args.append(k_scale);
+      stage1_args.append(v_scale);
+      stage1_args.append(block_table);
+      stage1_args.append<CUdeviceptr>(ptr_with_byte_offset(seq_arr, seq_off));
+      stage1_args.append<CUdeviceptr>(ptr_with_byte_offset(cu_arr, cu_off));
+      if (rel_bias != nullptr) {
+        stage1_args.append<CUdeviceptr>(ptr_with_byte_offset(*rel_bias, bias_off));
+      } else {
+        stage1_args.append<CUdeviceptr>(0);
+      }
+      if (rel_bias_w != nullptr) stage1_args.append(*rel_bias_w);
+      else stage1_args.append<CUdeviceptr>(0);
+      if (score_scales != nullptr) {
+        stage1_args.append<CUdeviceptr>(ptr_with_byte_offset(*score_scales, ss_off));
+      } else {
+        stage1_args.append<CUdeviceptr>(0);
+      }
+      stage1_args.append<CUdeviceptr>(0);
+      stage1_args.append<CUdeviceptr>(0);
+      if (tree_rows != nullptr) stage1_args.append(*tree_rows);
+      else stage1_args.append<CUdeviceptr>(0);
+      stage1_args.append<int32_t>(num_seqs);
+      stage1_args.append<int32_t>(num_q_heads_);
+      stage1_args.append<int32_t>(num_kv_heads_);
+      stage1_args.append<int32_t>(block_size_);
+      stage1_args.append<int32_t>(max_blocks_per_seq);
+      stage1_args.append<int32_t>(max_num_partitions);
+      stage1_args.append<int32_t>(sliding_window_);
+      stage1_args.append<int32_t>(rel_extent_);
+      stage1_args.append<float>(scale_);
+      stage1_args.append_ptr(&stage1_extra);
+
+      encoder.add_kernel_node_raw(
+          stage1_kernel, dim3(rows, num_q_heads_, max_num_partitions),
+          dim3(kInk2AttnThreads, 1, 1), {}, 0, stage1_args.args());
+
+      // Stage 2: FP32 partition reduction -> BF16 out (+ gate/sink) + optional LSE.
+      // Register scratch buffers with set_output_array (not set_input_array) so
+      // CUDA-graph node_map_ advances to Stage 2, enforcing WAR before tile t+1
+      // Stage 1 reuses exp_sums / max_logits / tmp_out.
+      encoder.set_output_array(exp_sums);
+      encoder.set_output_array(max_logits);
+      encoder.set_output_array(tmp_out);
+      encoder.set_input_array(seq_arr);
+      if (!tiled) {
+        encoder.set_input_array(cu_arr);
+      }
+      if (gate != nullptr) encoder.set_input_array(*gate);
+      if (sink != nullptr) encoder.set_input_array(*sink);
+      encoder.set_output_array(outputs[0]);
+      if (lse_out != nullptr) encoder.set_output_array(*lse_out);
+
+      cu::KernelArgs stage2_args;
+      stage2_args.append<CUdeviceptr>(ptr_with_byte_offset(outputs[0], out_off));
+      if (lse_out != nullptr) {
+        stage2_args.append<CUdeviceptr>(ptr_with_byte_offset(*lse_out, lse_off));
+      } else {
+        stage2_args.append<CUdeviceptr>(0);
+      }
+      stage2_args.append(exp_sums);
+      stage2_args.append(max_logits);
+      stage2_args.append(tmp_out);
+      stage2_args.append<CUdeviceptr>(ptr_with_byte_offset(seq_arr, seq_off));
+      stage2_args.append<CUdeviceptr>(ptr_with_byte_offset(cu_arr, cu_off));
+      if (gate != nullptr) {
+        stage2_args.append<CUdeviceptr>(ptr_with_byte_offset(*gate, gate_off));
+      } else {
+        stage2_args.append<CUdeviceptr>(0);
+      }
+      if (sink != nullptr) {
+        stage2_args.append<CUdeviceptr>(ptr_with_byte_offset(*sink, sink_off));
+      } else {
+        stage2_args.append<CUdeviceptr>(0);
+      }
+      stage2_args.append<int32_t>(num_seqs);
+      stage2_args.append<int32_t>(num_q_heads_);
+      stage2_args.append<int32_t>(max_num_partitions);
+      stage2_args.append_ptr(&extra);
+
+      encoder.add_kernel_node_raw(
+          stage2_kernel, dim3(rows, num_q_heads_, 1),
+          dim3(kInk2AttnThreads, 1, 1), {}, 0, stage2_args.args());
+    }
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error("Inkling2PagedAttentionCuda is inference-only");
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const auto& q = inputs[0];
+    if (write_lse_) {
+      return {Shape{q.shape(0), num_q_heads_, head_size_},
+              Shape{q.shape(0), num_q_heads_}};
+    }
+    return {Shape{q.shape(0), num_q_heads_, head_size_}};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Inkling2PagedAttentionCuda*>(&other);
+    return rhs && scale_ == rhs->scale_ && block_size_ == rhs->block_size_ &&
+        num_q_heads_ == rhs->num_q_heads_ &&
+        num_kv_heads_ == rhs->num_kv_heads_ && head_size_ == rhs->head_size_ &&
+        sliding_window_ == rhs->sliding_window_ &&
+        rel_extent_ == rhs->rel_extent_ && kv_dtype_ == rhs->kv_dtype_ &&
+        has_rel_bias_ == rhs->has_rel_bias_ &&
+        has_rel_bias_w_ == rhs->has_rel_bias_w_ &&
+        has_gate_sink_ == rhs->has_gate_sink_ &&
+        write_lse_ == rhs->write_lse_ &&
+        has_score_scales_ == rhs->has_score_scales_ &&
+        has_tree_ == rhs->has_tree_ &&
+        live_blocks_override_ == rhs->live_blocks_override_;
+  }
+
+  DEFINE_NAME(Inkling2PagedAttentionCuda);
+
+ private:
+  float scale_;
+  int block_size_;
+  int num_q_heads_;
+  int num_kv_heads_;
+  int head_size_;
+  int sliding_window_;
+  int rel_extent_;
+  KvDtype kv_dtype_;
+  bool has_rel_bias_;
+  bool has_rel_bias_w_;
+  bool has_gate_sink_;
+  bool write_lse_;
+  bool has_score_scales_;
+  bool has_tree_;
+  int live_blocks_override_;
+};
+
+// =============================================================================
+// Primitive 2: Inkling2PagedPrefillAttentionCuda
+// =============================================================================
+class Inkling2PagedPrefillAttentionCuda final : public Primitive {
+ public:
+  Inkling2PagedPrefillAttentionCuda(
+      Stream stream,
+      int committed_tokens,
+      int rows,
+      int splits,
+      int max_splits,
+      int block_size,
+      int num_q_heads,
+      int num_kv_heads,
+      int head_size,
+      int sliding_window,
+      int rel_extent,
+      KvDtype kv_dtype,
+      bool int8_queries,
+      float scale,
+      bool has_rel_bias,
+      bool has_rel_bias_w,
+      bool has_gate_sink,
+      bool write_lse,
+      bool has_tree,
+      int live_blocks_override)
+      : Primitive(stream),
+        committed_tokens_(committed_tokens),
+        rows_(rows),
+        splits_(splits),
+        max_splits_(max_splits),
+        block_size_(block_size),
+        num_q_heads_(num_q_heads),
+        num_kv_heads_(num_kv_heads),
+        head_size_(head_size),
+        sliding_window_(sliding_window),
+        rel_extent_(rel_extent),
+        kv_dtype_(kv_dtype),
+        int8_queries_(int8_queries),
+        scale_(scale),
+        has_rel_bias_(has_rel_bias),
+        has_rel_bias_w_(has_rel_bias_w),
+        has_gate_sink_(has_gate_sink),
+        write_lse_(write_lse),
+        has_tree_(has_tree),
+        live_blocks_override_(live_blocks_override) {}
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Inkling2PagedPrefillAttentionCuda requires CUDA");
+  }
+
+  void eval_gpu(
+      const std::vector<array>& inputs,
+      std::vector<array>& outputs) override {
+    const size_t expected_in = 7 + (has_rel_bias_ ? 1 : 0) +
+        (has_rel_bias_w_ ? 1 : 0) + (has_gate_sink_ ? 2 : 0) +
+        (has_tree_ ? 1 : 0);
+    const size_t expected_out = write_lse_ ? 3 : 2;
+    if (inputs.size() != expected_in || outputs.size() != expected_out) {
+      throw std::runtime_error(
+          "Inkling2PagedPrefillAttentionCuda: input/output count mismatch");
+    }
+
+    const array& q_staged = inputs[0];
+    const array& k_pool = inputs[1];
+    const array& v_pool = inputs[2];
+    const array& k_scale = inputs[3];
+    const array& v_scale = inputs[4];
+    const array& block_table = inputs[5];
+    const array& workspace = inputs[6];
+    size_t next_idx = 7;
+    const array* rel_bias = has_rel_bias_ ? &inputs[next_idx++] : nullptr;
+    const array* rel_bias_w = has_rel_bias_w_ ? &inputs[next_idx++] : nullptr;
+    const array* gate = has_gate_sink_ ? &inputs[next_idx++] : nullptr;
+    const array* sink = has_gate_sink_ ? &inputs[next_idx++] : nullptr;
+    const array* tree_rows = has_tree_ ? &inputs[next_idx++] : nullptr;
+
+    validate_inkling2_paged_prefill_inputs(
+        q_staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
+        rel_bias, rel_bias_w, gate, sink, tree_rows, committed_tokens_, rows_,
+        splits_, max_splits_, block_size_, num_q_heads_, num_kv_heads_,
+        head_size_, sliding_window_, rel_extent_, kv_dtype_, int8_queries_,
+        "Inkling2PagedPrefillAttentionCuda::eval_gpu");
+    const auto [gate_row_stride, sink_row_stride] =
+        validate_inkling2_gate_sink(
+            gate, sink, rows_, num_q_heads_, head_size_,
+            "Inkling2PagedPrefillAttentionCuda::eval_gpu");
+
+    auto& encoder = cu::get_command_encoder(stream());
+
+    std::vector<int32_t> host_table;
+    read_metadata_host<int32_t>(block_table, encoder, host_table);
+    const int32_t num_blocks = static_cast<int32_t>(k_pool.shape(0));
+    const int64_t used =
+        (static_cast<int64_t>(committed_tokens_) + rows_ + block_size_ - 1) /
+        block_size_;
+    for (int64_t j = 0; j < used; ++j) {
+      const int32_t blk = host_table[static_cast<size_t>(j)];
+      if (blk < 0 || blk >= num_blocks) {
+        throw std::invalid_argument(
+            "[runtime] Inkling2PagedPrefillAttentionCuda::eval_gpu: block_table out of range");
+      }
+    }
+
+    array& out_attn = outputs[0];
+    out_attn.set_data(cu::malloc_async(out_attn.nbytes(), encoder));
+    array* lse_out = nullptr;
+    size_t ws_idx = 1;
+    if (write_lse_) {
+      outputs[1].set_data(cu::malloc_async(outputs[1].nbytes(), encoder));
+      lse_out = &outputs[1];
+      ws_idx = 2;
+    }
+    array& out_ws = outputs[ws_idx];
+    out_ws.copy_shared_buffer(workspace);
+
+    const uint32_t rel_mode = (rel_extent_ <= 0 || rel_bias == nullptr)
+        ? 0u
+        : (rel_bias_w != nullptr ? 2u : 1u);
+    const Ink2AttnExtra extra{
+        has_gate_sink_ ? 1u : 0u,
+        gate_row_stride,
+        (gate != nullptr && gate->dtype() == float32) ? 1u : 0u,
+        sink_row_stride,
+        (sink != nullptr && sink->dtype() == float32) ? 1u : 0u,
+        write_lse_ ? 1u : 0u,
+        rel_mode,
+        (rel_bias != nullptr && rel_bias->dtype() == float32) ? 1u : 0u};
+
+    const bool is_int8_ktm = (kv_dtype_ == KvDtype::Int8);
+    static constexpr const char* kSplitEntries[2][2][2] = {
+        {{"ink2_paged_prefill_split_cuda<false,false,false>",
+          "ink2_paged_prefill_split_cuda<false,false,true>"},
+         {nullptr, nullptr}},
+        {{"ink2_paged_prefill_split_cuda<true,false,false>",
+          "ink2_paged_prefill_split_cuda<true,false,true>"},
+         {"ink2_paged_prefill_split_cuda<true,true,false>",
+          "ink2_paged_prefill_split_cuda<true,true,true>"}},
+    };
+    const char* split_entry =
+        kSplitEntries[is_int8_ktm ? 1 : 0][int8_queries_ ? 1 : 0]
+                     [has_tree_ ? 1 : 0];
+
+    const int group = num_q_heads_ / num_kv_heads_;
+    const int num_fused = rows_ * group;
+    const int num_fused_tiles = (num_fused + 7) / 8;
+    const int64_t stats_offset = static_cast<int64_t>(rows_) *
+        static_cast<int64_t>(num_q_heads_) * static_cast<int64_t>(splits_) *
+        static_cast<int64_t>(head_size_);
+    const uint32_t elem_bytes = is_int8_ktm ? 1u : 2u;
+    const uint32_t smem_bytes = static_cast<uint32_t>(block_size_) *
+        static_cast<uint32_t>(head_size_) * elem_bytes;
+
+    // Stage 1: Split kernel (writes directly to out_attn/lse_out when splits == 1).
+    encoder.set_input_array(q_staged);
+    encoder.set_input_array(k_pool);
+    encoder.set_input_array(v_pool);
+    encoder.set_input_array(k_scale);
+    encoder.set_input_array(v_scale);
+    encoder.set_input_array(block_table);
+    if (rel_bias != nullptr) encoder.set_input_array(*rel_bias);
+    if (rel_bias_w != nullptr) encoder.set_input_array(*rel_bias_w);
+    if (tree_rows != nullptr) encoder.set_input_array(*tree_rows);
+    if (splits_ == 1) {
+      if (gate != nullptr) encoder.set_input_array(*gate);
+      if (sink != nullptr) encoder.set_input_array(*sink);
+      encoder.set_output_array(out_attn);
+      if (lse_out != nullptr) encoder.set_output_array(*lse_out);
+    }
+    // Never call set_input_array(workspace): out_ws aliases workspace.
+    encoder.set_output_array(out_ws);
+
+    auto split_kernel =
+        cu::jit_kernel(encoder.device(), kInk2PagedAttnCudaSrc, split_entry);
+    cu::KernelArgs split_args;
+    split_args.append(q_staged);
+    split_args.append(k_pool);
+    split_args.append(v_pool);
+    split_args.append(k_scale);
+    split_args.append(v_scale);
+    split_args.append(block_table);
+    if (rel_bias != nullptr) split_args.append(*rel_bias);
+    else split_args.append<CUdeviceptr>(0);
+    if (rel_bias_w != nullptr) split_args.append(*rel_bias_w);
+    else split_args.append<CUdeviceptr>(0);
+    if (splits_ == 1 && gate != nullptr) split_args.append(*gate);
+    else split_args.append<CUdeviceptr>(0);
+    if (splits_ == 1 && sink != nullptr) split_args.append(*sink);
+    else split_args.append<CUdeviceptr>(0);
+    if (tree_rows != nullptr) split_args.append(*tree_rows);
+    else split_args.append<CUdeviceptr>(0);
+    split_args.append(out_ws);
+    split_args.append(out_attn);
+    if (splits_ == 1 && lse_out != nullptr) split_args.append(*lse_out);
+    else split_args.append<CUdeviceptr>(0);
+    split_args.append<int64_t>(stats_offset);
+    split_args.append<int32_t>(committed_tokens_);
+    split_args.append<int32_t>(rows_);
+    split_args.append<int32_t>(splits_);
+    split_args.append<int32_t>(block_size_);
+    split_args.append<int32_t>(num_q_heads_);
+    split_args.append<int32_t>(num_kv_heads_);
+    split_args.append<int32_t>(sliding_window_);
+    split_args.append<int32_t>(rel_extent_);
+    split_args.append<float>(scale_);
+    split_args.append_ptr(&extra);
+
+    encoder.add_kernel_node_raw(
+        split_kernel, dim3(num_fused_tiles, num_kv_heads_, splits_),
+        dim3(kInk2AttnThreads, 1, 1), {}, smem_bytes, split_args.args());
+
+    if (splits_ > 1) {
+      // Stage 2: Reduce splits from out_ws into BF16 out_attn (+ gate/sink) + LSE.
+      // Use set_output_array (not set_input_array) on out_ws so CommandEncoder
+      // advances node_map_[ws_buf] to Stage 2, preventing a CUDA-graph WAR race
+      // if a subsequent prefill call reuses out_ws in the same graph.
+      encoder.set_output_array(out_ws);
+      if (gate != nullptr) encoder.set_input_array(*gate);
+      if (sink != nullptr) encoder.set_input_array(*sink);
+      encoder.set_output_array(out_attn);
+      if (lse_out != nullptr) encoder.set_output_array(*lse_out);
+
+      auto reduce_kernel = cu::jit_kernel(
+          encoder.device(), kInk2PagedAttnCudaSrc,
+          "ink2_paged_prefill_reduce_cuda");
+      cu::KernelArgs reduce_args;
+      reduce_args.append(out_ws);
+      reduce_args.append(out_attn);
+      if (lse_out != nullptr) reduce_args.append(*lse_out);
+      else reduce_args.append<CUdeviceptr>(0);
+      if (gate != nullptr) reduce_args.append(*gate);
+      else reduce_args.append<CUdeviceptr>(0);
+      if (sink != nullptr) reduce_args.append(*sink);
+      else reduce_args.append<CUdeviceptr>(0);
+      reduce_args.append<int64_t>(stats_offset);
+      reduce_args.append<int32_t>(rows_);
+      reduce_args.append<int32_t>(splits_);
+      reduce_args.append<int32_t>(num_q_heads_);
+      reduce_args.append_ptr(&extra);
+
+      encoder.add_kernel_node_raw(
+          reduce_kernel, dim3(rows_, num_q_heads_, 1),
+          dim3(kInk2AttnThreads, 1, 1), {}, 0, reduce_args.args());
+    }
+  }
+
+  std::vector<array> vjp(
+      const std::vector<array>&,
+      const std::vector<array>&,
+      const std::vector<int>&,
+      const std::vector<array>&) override {
+    throw std::runtime_error(
+        "Inkling2PagedPrefillAttentionCuda is inference-only");
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    if (write_lse_) {
+      return {Shape{rows_, num_q_heads_, head_size_},
+              Shape{rows_, num_q_heads_},
+              inputs[6].shape()};
+    }
+    return {Shape{rows_, num_q_heads_, head_size_}, inputs[6].shape()};
+  }
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Inkling2PagedPrefillAttentionCuda*>(&other);
+    return rhs && committed_tokens_ == rhs->committed_tokens_ &&
+        rows_ == rhs->rows_ && splits_ == rhs->splits_ &&
+        max_splits_ == rhs->max_splits_ && block_size_ == rhs->block_size_ &&
+        num_q_heads_ == rhs->num_q_heads_ &&
+        num_kv_heads_ == rhs->num_kv_heads_ && head_size_ == rhs->head_size_ &&
+        sliding_window_ == rhs->sliding_window_ &&
+        rel_extent_ == rhs->rel_extent_ && kv_dtype_ == rhs->kv_dtype_ &&
+        int8_queries_ == rhs->int8_queries_ && scale_ == rhs->scale_ &&
+        has_rel_bias_ == rhs->has_rel_bias_ &&
+        has_rel_bias_w_ == rhs->has_rel_bias_w_ &&
+        has_gate_sink_ == rhs->has_gate_sink_ &&
+        write_lse_ == rhs->write_lse_ && has_tree_ == rhs->has_tree_ &&
+        live_blocks_override_ == rhs->live_blocks_override_;
+  }
+
+  DEFINE_NAME(Inkling2PagedPrefillAttentionCuda);
+
+ private:
+  int committed_tokens_;
+  int rows_;
+  int splits_;
+  int max_splits_;
+  int block_size_;
+  int num_q_heads_;
+  int num_kv_heads_;
+  int head_size_;
+  int sliding_window_;
+  int rel_extent_;
+  KvDtype kv_dtype_;
+  bool int8_queries_;
+  float scale_;
+  bool has_rel_bias_;
+  bool has_rel_bias_w_;
+  bool has_gate_sink_;
+  bool write_lse_;
+  bool has_tree_;
+  int live_blocks_override_;
+};
+
+std::vector<array> inkling2_paged_attention_cuda_impl(
+    const array& q,
+    const array& k_pool,
+    const array& v_pool,
+    const array& block_table,
+    const array& seq_lens,
+    const array& cu_seqlens_q,
+    const array& k_scale,
+    const array& v_scale,
+    const std::optional<array>& rel_bias,
+    float scale,
+    int sliding_window,
+    int rel_extent,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    KvDtype kv_dtype,
+    Stream s,
+    const std::optional<array>& score_scales,
+    const std::optional<array>& rel_bias_w,
+    const std::optional<array>& gate,
+    const std::optional<array>& sink,
+    bool write_lse,
+    const std::optional<array>& tree_rows,
+    int live_blocks_override) {
+  const int rows = q.shape(0);
+  std::optional<array> gate_prep = gate
+      ? std::optional<array>(
+            prepare_inkling2_gate_input(*gate, rows, num_q_heads, head_size, s))
+      : std::nullopt;
+  std::optional<array> sink_prep = sink
+      ? std::optional<array>(
+            prepare_inkling2_sink_input(*sink, rows, num_q_heads, s))
+      : std::nullopt;
+  std::optional<array> tree_prep;
+  if (tree_rows) {
+    tree_prep = (tree_rows->flags().row_contiguous && tree_rows->offset() == 0)
+        ? *tree_rows
+        : contiguous(*tree_rows, false, s);
+  }
+  const array* rel_ptr = rel_bias ? &(*rel_bias) : nullptr;
+  const array* rel_w_ptr = rel_bias_w ? &(*rel_bias_w) : nullptr;
+  const array* gate_ptr = gate_prep ? &(*gate_prep) : nullptr;
+  const array* sink_ptr = sink_prep ? &(*sink_prep) : nullptr;
+  const array* ss_ptr = score_scales ? &(*score_scales) : nullptr;
+  const array* tree_ptr = tree_prep ? &(*tree_prep) : nullptr;
+  validate_inkling2_paged_attention_inputs(
+      q, k_pool, v_pool, block_table, seq_lens, cu_seqlens_q, k_scale, v_scale,
+      rel_ptr, rel_w_ptr, gate_ptr, sink_ptr, ss_ptr, tree_ptr, block_size,
+      num_q_heads, num_kv_heads, head_size, sliding_window, rel_extent,
+      kv_dtype, "inkling2_paged_attention_cuda");
+
+  std::vector<array> inputs = {
+      q, k_pool, v_pool, block_table, seq_lens, cu_seqlens_q, k_scale, v_scale};
+  if (rel_bias) inputs.push_back(*rel_bias);
+  if (rel_bias_w) inputs.push_back(*rel_bias_w);
+  if (gate_prep && sink_prep) {
+    inputs.push_back(*gate_prep);
+    inputs.push_back(*sink_prep);
+  }
+  if (score_scales) inputs.push_back(*score_scales);
+  if (tree_prep) inputs.push_back(*tree_prep);
+
+  const bool has_gate_sink = gate_prep.has_value() && sink_prep.has_value();
+  auto prim = std::make_shared<Inkling2PagedAttentionCuda>(
+      s, scale, block_size, num_q_heads, num_kv_heads, head_size,
+      sliding_window, rel_extent, kv_dtype, rel_bias.has_value(),
+      rel_bias_w.has_value(), has_gate_sink, write_lse,
+      score_scales.has_value(), tree_prep.has_value(), live_blocks_override);
+  std::vector<Shape> out_shapes = {Shape{rows, num_q_heads, head_size}};
+  std::vector<Dtype> out_dtypes = {bfloat16};
+  if (write_lse) {
+    out_shapes.push_back(Shape{rows, num_q_heads});
+    out_dtypes.push_back(float32);
+  }
+  return array::make_arrays(
+      std::move(out_shapes), std::move(out_dtypes), std::move(prim),
+      std::move(inputs));
+}
+
+std::vector<array> inkling2_paged_prefill_attention_cuda_impl(
+    const array& q,
+    const array& k_pool,
+    const array& v_pool,
+    const array& k_scale,
+    const array& v_scale,
+    const array& block_table,
+    const array& workspace,
+    const std::optional<array>& rel_bias,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    int rel_extent,
+    KvDtype kv_dtype,
+    bool int8_queries,
+    float scale,
+    Stream s,
+    const std::optional<array>& rel_bias_w,
+    const std::optional<array>& gate,
+    const std::optional<array>& sink,
+    bool write_lse,
+    const std::optional<array>& tree_rows,
+    int live_blocks_override) {
+  const char* op_name = "inkling2_paged_prefill_attention_cuda";
+  if (q.ndim() != 3 || q.shape(1) != num_q_heads || q.shape(2) != head_size) {
+    ink2_reject(op_name, "q must be [rows, num_q_heads, head_size]");
+  }
+  if (num_kv_heads <= 0 || num_q_heads <= 0 ||
+      num_q_heads % num_kv_heads != 0) {
+    ink2_reject(
+        op_name, "num_q_heads must be a positive multiple of num_kv_heads");
+  }
+  const int rows = q.shape(0);
+  const int group = num_q_heads / num_kv_heads;
+  const bool scale_is_default =
+      std::abs(scale * std::sqrt(static_cast<float>(head_size)) - 1.0f) <= 1e-6f;
+  const bool use_fast_prefill =
+      (group == 3 && head_size == 128 && scale_is_default);
+
+  // Portable fallback for non-G3 or non-default-scale shapes (mirrors Metal).
+  if (!use_fast_prefill) {
+    const int32_t seq_len_val = committed_tokens + rows;
+    const int32_t cu_vals[2] = {0, rows};
+    array seq_lens_arr(&seq_len_val, Shape{1}, int32);
+    array cu_arr(cu_vals, Shape{2}, int32);
+    array bt_2d = (block_table.ndim() == 2)
+        ? block_table
+        : reshape(block_table, {1, static_cast<int>(block_table.size())}, s);
+    array q_bf16 = (q.dtype() == bfloat16 && q.flags().row_contiguous &&
+                    q.offset() == 0)
+        ? q
+        : contiguous(astype(q, bfloat16, s), false, s);
+    auto out_vec = inkling2_paged_attention_cuda_impl(
+        q_bf16, k_pool, v_pool, bt_2d, seq_lens_arr, cu_arr, k_scale, v_scale,
+        rel_bias, scale, sliding_window, rel_extent, block_size, num_q_heads,
+        num_kv_heads, head_size, kv_dtype, s, std::nullopt, rel_bias_w, gate,
+        sink, write_lse, tree_rows, live_blocks_override);
+    out_vec.push_back(workspace);
+    return out_vec;
+  }
+
+  array staged = (q.dtype() == bfloat16 && q.flags().row_contiguous &&
+                  q.offset() == 0)
+      ? q
+      : contiguous(astype(q, bfloat16, s), false, s);
+
+  std::optional<array> gate_prep = gate
+      ? std::optional<array>(
+            prepare_inkling2_gate_input(*gate, rows, num_q_heads, head_size, s))
+      : std::nullopt;
+  std::optional<array> sink_prep = sink
+      ? std::optional<array>(
+            prepare_inkling2_sink_input(*sink, rows, num_q_heads, s))
+      : std::nullopt;
+  std::optional<array> tree_prep;
+  if (tree_rows) {
+    tree_prep = (tree_rows->flags().row_contiguous && tree_rows->offset() == 0)
+        ? *tree_rows
+        : contiguous(*tree_rows, false, s);
+  }
+  const array* rel_ptr = rel_bias ? &(*rel_bias) : nullptr;
+  const array* rel_w_ptr = rel_bias_w ? &(*rel_bias_w) : nullptr;
+  const array* gate_ptr = gate_prep ? &(*gate_prep) : nullptr;
+  const array* sink_ptr = sink_prep ? &(*sink_prep) : nullptr;
+  const array* tree_ptr = tree_prep ? &(*tree_prep) : nullptr;
+  validate_inkling2_paged_prefill_inputs(
+      staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
+      rel_ptr, rel_w_ptr, gate_ptr, sink_ptr, tree_ptr, committed_tokens, rows,
+      splits, max_splits, block_size, num_q_heads, num_kv_heads, head_size,
+      sliding_window, rel_extent, kv_dtype, int8_queries, op_name);
+
+  std::vector<array> inputs = {
+      staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace};
+  if (rel_bias) inputs.push_back(*rel_bias);
+  if (rel_bias_w) inputs.push_back(*rel_bias_w);
+  if (gate_prep && sink_prep) {
+    inputs.push_back(*gate_prep);
+    inputs.push_back(*sink_prep);
+  }
+  if (tree_prep) inputs.push_back(*tree_prep);
+
+  const bool has_gate_sink = gate_prep.has_value() && sink_prep.has_value();
+  auto prim = std::make_shared<Inkling2PagedPrefillAttentionCuda>(
+      s, committed_tokens, rows, splits, max_splits, block_size, num_q_heads,
+      num_kv_heads, head_size, sliding_window, rel_extent, kv_dtype,
+      int8_queries, scale, rel_bias.has_value(), rel_bias_w.has_value(),
+      has_gate_sink, write_lse, tree_prep.has_value(), live_blocks_override);
+  std::vector<Shape> out_shapes = {Shape{rows, num_q_heads, head_size}};
+  std::vector<Dtype> out_dtypes = {bfloat16};
+  if (write_lse) {
+    out_shapes.push_back(Shape{rows, num_q_heads});
+    out_dtypes.push_back(float32);
+  }
+  out_shapes.push_back(workspace.shape());
+  out_dtypes.push_back(float32);
+  return array::make_arrays(
+      std::move(out_shapes), std::move(out_dtypes), std::move(prim),
+      std::move(inputs));
+}
+
+} // namespace
+
+// =============================================================================
+// C ABI exports (3 symbols replacing the non-Metal stubs on CUDA builds)
+// =============================================================================
+extern "C" {
+
+bool mlx_inkling2_paged_attention_forward(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* seq_lens_ptr,
+    mlx_array* cu_seqlens_q_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* rel_bias_ptr,
+    mlx_array* rel_bias_w_ptr,
+    mlx_array* gate_ptr,
+    mlx_array* sink_ptr,
+    float scale,
+    int sliding_window,
+    int rel_extent,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    uint8_t kv_dtype_raw,
+    mlx_array* score_scales_ptr,
+    mlx_array* tree_rows_ptr,
+    int live_blocks,
+    mlx_array** out_attention,
+    mlx_array** out_lse) {
+  if (out_attention) *out_attention = nullptr;
+  if (out_lse) *out_lse = nullptr;
+  if (!q_ptr || !k_pool_ptr || !v_pool_ptr || !block_table_ptr ||
+      !seq_lens_ptr || !cu_seqlens_q_ptr || !k_scale_ptr || !v_scale_ptr ||
+      !out_attention) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::fast;
+    if (!cu::is_available()) {
+      throw std::runtime_error("inkling2_paged_attention_forward requires CUDA");
+    }
+    require_known_kv_dtype(kv_dtype_raw);
+    auto s = to_stream(StreamOrDevice{});
+    const auto& q_raw = *reinterpret_cast<array*>(q_ptr);
+    array q = (q_raw.dtype() == bfloat16 && q_raw.flags().row_contiguous)
+        ? q_raw
+        : contiguous(astype(q_raw, bfloat16, s), false, s);
+    std::optional<array> rel_bias;
+    if (rel_bias_ptr != nullptr) {
+      const auto& rb_raw = *reinterpret_cast<array*>(rel_bias_ptr);
+      rel_bias =
+          rb_raw.flags().row_contiguous ? rb_raw : contiguous(rb_raw, false, s);
+    }
+    std::optional<array> rel_bias_w;
+    if (rel_bias_w_ptr != nullptr) {
+      const auto& rw_raw = *reinterpret_cast<array*>(rel_bias_w_ptr);
+      rel_bias_w = (rw_raw.flags().row_contiguous && rw_raw.offset() == 0)
+          ? rw_raw
+          : contiguous(rw_raw, false, s);
+    }
+    std::optional<array> gate = gate_ptr != nullptr
+        ? std::optional<array>(*reinterpret_cast<array*>(gate_ptr))
+        : std::nullopt;
+    std::optional<array> sink = sink_ptr != nullptr
+        ? std::optional<array>(*reinterpret_cast<array*>(sink_ptr))
+        : std::nullopt;
+    std::optional<array> score_scales;
+    if (score_scales_ptr != nullptr) {
+      const auto& ss_raw = *reinterpret_cast<array*>(score_scales_ptr);
+      score_scales = (ss_raw.flags().row_contiguous && ss_raw.offset() == 0)
+          ? ss_raw
+          : contiguous(ss_raw, false, s);
+    }
+    std::optional<array> tree_rows;
+    if (tree_rows_ptr != nullptr) {
+      const auto& tr_raw = *reinterpret_cast<array*>(tree_rows_ptr);
+      tree_rows = (tr_raw.flags().row_contiguous && tr_raw.offset() == 0)
+          ? tr_raw
+          : contiguous(tr_raw, false, s);
+    }
+    const bool write_lse = (out_lse != nullptr);
+    auto results = inkling2_paged_attention_cuda_impl(
+        q,
+        *reinterpret_cast<array*>(k_pool_ptr),
+        *reinterpret_cast<array*>(v_pool_ptr),
+        *reinterpret_cast<array*>(block_table_ptr),
+        *reinterpret_cast<array*>(seq_lens_ptr),
+        *reinterpret_cast<array*>(cu_seqlens_q_ptr),
+        *reinterpret_cast<array*>(k_scale_ptr),
+        *reinterpret_cast<array*>(v_scale_ptr),
+        rel_bias,
+        scale,
+        sliding_window,
+        rel_extent,
+        block_size,
+        num_q_heads,
+        num_kv_heads,
+        head_size,
+        static_cast<KvDtype>(kv_dtype_raw),
+        s,
+        score_scales,
+        rel_bias_w,
+        gate,
+        sink,
+        write_lse,
+        tree_rows,
+        live_blocks);
+    *out_attention =
+        reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
+    if (write_lse) {
+      *out_lse = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_paged_attention_forward", e.what());
+    return false;
+  } catch (...) {
+    mlx_trace_native_error(
+        "inkling2_paged_attention_forward", "unknown exception");
+    return false;
+  }
+}
+
+bool mlx_inkling2_paged_prefill_attention_forward(
+    mlx_array* q_ptr,
+    mlx_array* k_pool_ptr,
+    mlx_array* v_pool_ptr,
+    mlx_array* k_scale_ptr,
+    mlx_array* v_scale_ptr,
+    mlx_array* block_table_ptr,
+    mlx_array* workspace_ptr,
+    mlx_array* rel_bias_ptr,
+    mlx_array* rel_bias_w_ptr,
+    mlx_array* gate_ptr,
+    mlx_array* sink_ptr,
+    int committed_tokens,
+    int splits,
+    int max_splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int sliding_window,
+    int rel_extent,
+    uint8_t kv_dtype_raw,
+    bool int8_queries,
+    float scale,
+    mlx_array* tree_rows_ptr,
+    int live_blocks,
+    mlx_array** out_attention,
+    mlx_array** out_lse,
+    mlx_array** out_workspace) {
+  if (out_attention) *out_attention = nullptr;
+  if (out_lse) *out_lse = nullptr;
+  if (out_workspace) *out_workspace = nullptr;
+  if (!q_ptr || !k_pool_ptr || !v_pool_ptr || !k_scale_ptr || !v_scale_ptr ||
+      !block_table_ptr || !workspace_ptr || !out_attention || !out_workspace) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::fast;
+    if (!cu::is_available()) {
+      throw std::runtime_error(
+          "inkling2_paged_prefill_attention_forward requires CUDA");
+    }
+    require_known_kv_dtype(kv_dtype_raw);
+    auto s = to_stream(StreamOrDevice{});
+    std::optional<array> rel_bias;
+    if (rel_bias_ptr != nullptr) {
+      const auto& rb_raw = *reinterpret_cast<array*>(rel_bias_ptr);
+      rel_bias =
+          rb_raw.flags().row_contiguous ? rb_raw : contiguous(rb_raw, false, s);
+    }
+    std::optional<array> rel_bias_w;
+    if (rel_bias_w_ptr != nullptr) {
+      const auto& rw_raw = *reinterpret_cast<array*>(rel_bias_w_ptr);
+      rel_bias_w = (rw_raw.flags().row_contiguous && rw_raw.offset() == 0)
+          ? rw_raw
+          : contiguous(rw_raw, false, s);
+    }
+    std::optional<array> gate = gate_ptr != nullptr
+        ? std::optional<array>(*reinterpret_cast<array*>(gate_ptr))
+        : std::nullopt;
+    std::optional<array> sink = sink_ptr != nullptr
+        ? std::optional<array>(*reinterpret_cast<array*>(sink_ptr))
+        : std::nullopt;
+    std::optional<array> tree_rows;
+    if (tree_rows_ptr != nullptr) {
+      const auto& tr_raw = *reinterpret_cast<array*>(tree_rows_ptr);
+      tree_rows = (tr_raw.flags().row_contiguous && tr_raw.offset() == 0)
+          ? tr_raw
+          : contiguous(tr_raw, false, s);
+    }
+    const bool write_lse = (out_lse != nullptr);
+    auto results = inkling2_paged_prefill_attention_cuda_impl(
+        *reinterpret_cast<array*>(q_ptr),
+        *reinterpret_cast<array*>(k_pool_ptr),
+        *reinterpret_cast<array*>(v_pool_ptr),
+        *reinterpret_cast<array*>(k_scale_ptr),
+        *reinterpret_cast<array*>(v_scale_ptr),
+        *reinterpret_cast<array*>(block_table_ptr),
+        *reinterpret_cast<array*>(workspace_ptr),
+        rel_bias,
+        committed_tokens,
+        splits,
+        max_splits,
+        block_size,
+        num_q_heads,
+        num_kv_heads,
+        head_size,
+        sliding_window,
+        rel_extent,
+        static_cast<KvDtype>(kv_dtype_raw),
+        int8_queries,
+        scale,
+        s,
+        rel_bias_w,
+        gate,
+        sink,
+        write_lse,
+        tree_rows,
+        live_blocks);
+    *out_attention =
+        reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
+    if (write_lse) {
+      *out_lse = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+      *out_workspace =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[2])));
+    } else {
+      *out_workspace =
+          reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_paged_prefill_attention_forward", e.what());
+    return false;
+  } catch (...) {
+    mlx_trace_native_error(
+        "inkling2_paged_prefill_attention_forward", "unknown exception");
+    return false;
+  }
+}
+
+bool mlx_inkling2_paged_prefill_mpp_supported() {
+  return mlx::core::cu::is_available();
+}
+
+} // extern "C"
+
+#endif // MLX_NODE_CUDA_ENABLED

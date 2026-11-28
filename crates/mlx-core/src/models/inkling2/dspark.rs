@@ -2180,7 +2180,7 @@ impl Inkling2DsparkContext {
                     (nst, ch)
                 } else {
                     let (nst, bias) = markov_rnn_step(head, &state, &prev_tok, &ctx_i)?;
-                    let ch = if use_metal {
+                    let ch = if crate::engine::persistence::paged_kv_backend_available() {
                         super::kernels::inkling2_lm_head_softcap_argmax(
                             &base_i,
                             Some(&bias),
@@ -2721,7 +2721,7 @@ impl Inkling2DsparkModel {
                     (nst, ch)
                 } else {
                     let (nst, bias) = markov_rnn_step(head, &state, &prev_tok, &ctx_i)?;
-                    let ch = if use_metal {
+                    let ch = if crate::engine::persistence::paged_kv_backend_available() {
                         super::kernels::inkling2_lm_head_softcap_argmax(
                             &base_i,
                             Some(&bias),
@@ -3162,8 +3162,7 @@ pub(crate) fn markov_add_softcap_slice(
     let base_cols = base_logits.shape()?[1];
     let bias_cols = bias.shape()?[1];
     let cols = unpadded_vocab.min(base_cols).min(bias_cols);
-    #[cfg(target_os = "macos")]
-    if unsafe { mlx_sys::mlx_metal_is_available() } {
+    if crate::engine::persistence::paged_kv_backend_available() {
         let base_m = if base_cols != bias_cols && cols < base_cols {
             base_logits.slice(&[0, 0], &[n, cols])?
         } else {

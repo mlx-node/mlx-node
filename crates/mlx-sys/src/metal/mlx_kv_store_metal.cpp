@@ -20,6 +20,8 @@
 #include "mlx/backend/metal/jit/includes.h"
 #include "mlx/fast_primitives.h"
 #include "mlx_test_counters.h"
+#elif defined(MLX_NODE_CUDA_ENABLED)
+#include "mlx/backend/cuda/cuda.h"
 #endif
 
 namespace {
@@ -432,14 +434,22 @@ bool kv_store_rows_metal(int32_t tensors, mlx_array* const* dst,
 #endif
 }
 
+#ifdef MLX_NODE_CUDA_ENABLED
+bool paged_index_store_cuda(mlx_array* plane, mlx_array* rows,
+                            mlx_array* slots, mlx_array** out);
+#endif
+
 }  // namespace mlx_node_internal
 
 // Whether the table path (more than one layer's tensors in one dispatch) is
-// available: the Metal device with residency sets.
+// available: the Metal device with residency sets, or CUDA GPU.
 extern "C" bool mlx_kv_store_batched_available() {
 #ifdef MLX_NODE_METAL_ENABLED
   return metal::is_available() && default_device() == Device::gpu &&
       metal::device(Device::gpu).residency_sets().enabled();
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx::core::cu::is_available() &&
+      mlx::core::default_device() == mlx::core::Device::gpu;
 #else
   return false;
 #endif
@@ -523,6 +533,8 @@ extern "C" bool mlx_paged_index_store(mlx_array* plane, mlx_array* rows,
     std::fprintf(stderr, "mlx_paged_index_store: %s\n", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node_internal::paged_index_store_cuda(plane, rows, slots, out);
 #else
   (void)plane;
   (void)rows;

@@ -174,7 +174,32 @@ fn open_read_only(dir: &Path) -> Result<RootDir, String> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_read_only(dir: &Path) -> Result<RootDir, String> {
+    use crate::win_security::{OwnerCheck, check_dir_owner, is_plain_dir};
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("open cold-cache source {}: {e}", dir.display()))?;
+    if !is_plain_dir(&meta) {
+        return Err(format!(
+            "cold-cache source {} is not a plain directory",
+            dir.display()
+        ));
+    }
+    match check_dir_owner(dir, &meta) {
+        OwnerCheck::Mine => Ok(RootDir {
+            path: dir.to_path_buf(),
+        }),
+        OwnerCheck::NotFound => Err(format!(
+            "open cold-cache source {}: not found",
+            dir.display()
+        )),
+        OwnerCheck::AccessDenied | OwnerCheck::Other => {
+            Err("cold-cache source is not owned by the current user".to_string())
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn open_read_only(dir: &Path) -> Result<RootDir, String> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(RootDir {

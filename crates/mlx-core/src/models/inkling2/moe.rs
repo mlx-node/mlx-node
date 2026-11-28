@@ -545,6 +545,70 @@ impl Inkling2MoE {
         let k = self.top_k as i64;
         let inter = self.intermediate_size as i64;
         let act_dtype = x.dtype()?;
+
+        // 0. Fast CUDA SM >= 8.0 Tensor Core MoE (`moe_forward_cuda`): runs router + top-8 +
+        //    grouped `gate_up` + SiTU(4, 25) + grouped `down` + combine in CUDA, returning `[T, D]`
+        //    BF16 directly into the ragged/tree `ffn_post_conv` + residual + tape epilogue below
+        //    (`post_conv_w: None` handles N=1, N>1 ragged batches, and verify trees uniformly).
+        if crate::kernels::inkling2::sm80_available()
+            && act_dtype == DType::BFloat16
+            && (1..=65535).contains(&t)
+            && d == 2304
+            && self.num_experts == 128
+            && self.top_k == 8
+            && self.intermediate_size == 1152
+            && (self.mlp_gate_softcap - 4.0).abs() <= 1e-4
+            && (self.mlp_up_softcap - 25.0).abs() <= 1e-4
+        {
+            let gu_classified = match &self.gate_up_proj {
+                ExpertGateUp::Fused(proj) => {
+                    super::cuda_forward::classify_cuda_moe_proj(proj, true)?
+                }
+                ExpertGateUp::Split { .. } => None,
+            };
+            if let (Some((gu, gu_mode)), Some((dn, dn_mode))) = (
+                gu_classified,
+                super::cuda_forward::classify_cuda_moe_proj(&self.down_proj, false)?,
+            ) && let Some(moe_res) = crate::kernels::inkling2::moe_forward_cuda(
+                &crate::kernels::inkling2::MoeForwardParams {
+                    x,
+                    router_w: &self.router_weight_f32,
+                    router_bias: self.router_bias_f32.as_ref(),
+                    gu_w: gu.get_weight(),
+                    gu_scales: gu.get_scales(),
+                    gu_biases: gu.get_biases(),
+                    gu_outer_scale: gu.outer_scale(),
+                    gu_mode,
+                    gu_interleaved: self.gate_up_interleaved,
+                    dn_w: dn.get_weight(),
+                    dn_scales: dn.get_scales(),
+                    dn_biases: dn.get_biases(),
+                    dn_outer_scale: dn.outer_scale(),
+                    dn_mode,
+                    route_scale: self.route_scale as f32,
+                    post_conv_w: None,
+                    hist_in: None,
+                    residual: None,
+                    conv_taps: None,
+                    update_hist: false,
+                    emit_pre_conv: false,
+                },
+            )? {
+                return super::short_conv::fused_short_conv_ragged_residual_taped_tree(
+                    &moe_res.y,
+                    &self.post_conv,
+                    None,
+                    residual,
+                    None,
+                    mlp_post_histories,
+                    cu_seqlens_q,
+                    cu_seqlens_arr,
+                    mlp_post_tapes,
+                    tree_rows,
+                );
+            }
+        }
+
         let use_metal = {
             #[cfg(target_os = "macos")]
             {
@@ -651,7 +715,7 @@ impl Inkling2MoE {
                 ExpertGateUp::Fused(proj) => {
                     let gate_up =
                         proj.forward_without_outer_scale(&x_for_gather, &idx_for_gather, do_sort)?;
-                    if use_metal {
+                    if crate::engine::persistence::paged_kv_backend_available() {
                         let gu_in = if gate_up.dtype()? == act_dtype {
                             gate_up
                         } else {

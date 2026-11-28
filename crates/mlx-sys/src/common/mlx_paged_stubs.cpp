@@ -24,13 +24,25 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
+
+#include "mlx_paged_ops.h"
+#include "mlx_stream.h"
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
-
-#include "mlx_paged_ops.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace mlx::core::fast {
 
@@ -110,6 +122,7 @@ array paged_attention_varlen(
 // instead of leaving the final binary with undefined symbols.
 extern "C" {
 
+#if !defined(MLX_NODE_CUDA_ENABLED)
 mlx_array* mlx_paged_attention_forward(
     mlx_array*,
     mlx_array*,
@@ -149,6 +162,7 @@ mlx_array* mlx_paged_attention_forward_with_plan(
   (void)grouped_stripes;
   return nullptr;
 }
+#endif // !defined(MLX_NODE_CUDA_ENABLED)
 
 uint32_t mlx_paged_grouped_d128_max_stripes(uint32_t, uint32_t) { return 0; }
 
@@ -156,6 +170,7 @@ int mlx_paged_grouped_d512_capability(int, int) {
   return 0;
 }
 
+#if !defined(MLX_NODE_CUDA_ENABLED)
 mlx_array* mlx_paged_attention_varlen_forward(
     mlx_array*,
     mlx_array*,
@@ -308,6 +323,7 @@ bool mlx_inkling2_paged_prefill_attention_forward(
 }
 
 bool mlx_inkling2_paged_prefill_mpp_supported() { return false; }
+#endif // !defined(MLX_NODE_CUDA_ENABLED)
 
 void mlx_paged_prefill_test_probe_reset() {}
 
@@ -325,15 +341,52 @@ uint32_t mlx_paged_prefill_test_last_max_splits() { return 0; }
 // non-Metal builds can link.
 int32_t mlx_total_system_memory(uint64_t* out_value) {
 #if defined(__APPLE__)
-  size_t memsize = 0;
-  size_t length = sizeof(memsize);
-  if (sysctlbyname("hw.memsize", &memsize, &length, nullptr, 0) != 0) {
+  try {
+    size_t memsize = 0;
+    size_t length = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &length, nullptr, 0) != 0) {
+      return -1;
+    }
+    if (out_value != nullptr) {
+      *out_value = static_cast<uint64_t>(memsize);
+    }
+    return 0;
+  } catch (...) {
     return -1;
   }
-  if (out_value != nullptr) {
-    *out_value = static_cast<uint64_t>(memsize);
+#elif defined(_WIN32)
+  try {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status) || status.ullTotalPhys == 0) {
+      return -1;
+    }
+    if (out_value != nullptr) {
+      *out_value = static_cast<uint64_t>(status.ullTotalPhys);
+    }
+    return 0;
+  } catch (...) {
+    return -1;
   }
-  return 0;
+#elif defined(__linux__)
+  try {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages <= 0 || page_size <= 0) {
+      return -1;
+    }
+    uint64_t u_pages = static_cast<uint64_t>(pages);
+    uint64_t u_page_size = static_cast<uint64_t>(page_size);
+    if (u_pages > std::numeric_limits<uint64_t>::max() / u_page_size) {
+      return -1;
+    }
+    if (out_value != nullptr) {
+      *out_value = u_pages * u_page_size;
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
 #else
   (void)out_value;
   return -1;
@@ -341,10 +394,26 @@ int32_t mlx_total_system_memory(uint64_t* out_value) {
 }
 
 int32_t mlx_max_recommended_working_set_size(uint64_t* out_value) {
+#ifdef MLX_NODE_CUDA_ENABLED
+  try {
+    uint64_t total = 0;
+    int32_t rc = mlx_node::cuda_device_static_memory_info(&total, nullptr);
+    if (rc < 0) {
+      return -1;
+    }
+    if (out_value != nullptr) {
+      *out_value = (rc > 0) ? total : 0;
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+#else
   if (out_value != nullptr) {
     *out_value = 0;
   }
   return 0;
+#endif
 }
 
 mlx_array* mlx_array_from_metal_buffer_view(

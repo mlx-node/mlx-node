@@ -453,6 +453,64 @@ impl DFlash2TargetView for Inkling2TargetView<'_> {
             }
         }
 
+        if crate::kernels::inkling2::sm80_available() && (1..=16).contains(&total_rows) {
+            let fast = match self.lm_head {
+                LinearProj::Quantized(ql)
+                    if ql.grouped_moe_plain_projection()
+                        && ql.mode() == crate::models::quantized_linear::DEFAULT_QUANT_MODE
+                        && ql.bits() == 8
+                        && ql.group_size() == 32 =>
+                {
+                    let vocab_cols = ql.get_weight().shape_at(0)? as usize;
+                    let out_cols = self.unpadded_vocab_size.min(vocab_cols);
+                    let biases = if ql.is_symmetric_q8() {
+                        Some(None)
+                    } else {
+                        ql.get_biases().map(Some)
+                    };
+                    if let (Some(biases), Ok(unpadded_i32)) = (biases, i32::try_from(out_cols)) {
+                        crate::kernels::inkling2::lm_head_softcap_cuda(
+                            &x2d,
+                            ql.get_weight(),
+                            Some(ql.get_scales()),
+                            biases,
+                            unpadded_i32,
+                            0.0,
+                            crate::kernels::inkling2::LmHeadOutMode::LogitsF32,
+                        )?
+                        .map(|logits_2d| (logits_2d, out_cols))
+                    } else {
+                        None
+                    }
+                }
+                LinearProj::Standard(lin)
+                    if lin.get_bias().is_none() && lin.get_weight().dtype()? == DType::BFloat16 =>
+                {
+                    let w = lin.get_weight();
+                    let vocab_cols = w.shape_at(0)? as usize;
+                    let out_cols = self.unpadded_vocab_size.min(vocab_cols);
+                    if let Ok(unpadded_i32) = i32::try_from(out_cols) {
+                        crate::kernels::inkling2::lm_head_softcap_cuda(
+                            &x2d,
+                            &w,
+                            None,
+                            None,
+                            unpadded_i32,
+                            0.0,
+                            crate::kernels::inkling2::LmHeadOutMode::LogitsF32,
+                        )?
+                        .map(|logits_2d| (logits_2d, out_cols))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((logits_2d, out_cols)) = fast {
+                return logits_2d.reshape(&[batch, rows, out_cols as i64]);
+            }
+        }
+
         let raw_2d = super::attention::forward_linear_proj_fast(self.lm_head, &x2d)?;
         let vocab_cols = raw_2d.shape_at(1)? as usize;
         let out_cols = self.unpadded_vocab_size.min(vocab_cols);
@@ -2327,9 +2385,8 @@ mod unit_tests {
     /// at `B` across both small chunks (`chunk_limit = 32`, skipping `[0..32)` taps) and large
     /// chunks (`chunk_limit = 128`, splitting `[0..128)` at `B = 96`).
     #[test]
-    #[cfg(target_os = "macos")]
     fn paged_prefill_dflash2_with_taps_captures_complete_draft_window_at_extra_breakpoint() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let prompt: Vec<u32> = (0u32..256u32).map(|i| 10 + (i % 70)).collect();
@@ -2436,13 +2493,12 @@ mod unit_tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn paged_prefill_with_draft_state_defers_draft_eval_past_ttft_and_matches_eager() {
         use crate::engine::backend::PagedBackend;
         use crate::engine::dspark_turn::PagedDsparkBackend;
         use crate::stream::Stream;
 
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
 

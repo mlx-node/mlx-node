@@ -96,7 +96,7 @@ export function prefixCacheRoots(
 
 export function handlePrefixCacheGet(ctx: ApiPaths): PrefixCacheResponse {
   const canLock = canLockNamespaces();
-  const scan = scanPrefixCaches(prefixCacheRoots(ctx, Date.now()), { canLock });
+  const scan = scanPrefixCaches(prefixCacheRoots(ctx, Date.now()));
   return { roots: scan.roots, counting: scan.counting, canLock };
 }
 

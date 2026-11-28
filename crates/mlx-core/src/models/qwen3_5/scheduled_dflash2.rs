@@ -1438,6 +1438,17 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             }
             return restore_views(self.0, seq);
         }
+        let needs_caches = self
+            .0
+            .dflash2_states
+            .seq_lanes
+            .get(&seq)
+            .and_then(|lane| lane.gdn.as_ref())
+            .is_some_and(GdnStateBlobs::uses_cuda_cells);
+        if needs_caches {
+            HybridSchedulerBackend::activate_paged_seq(self.0, seq)?;
+        }
+        let caches = self.0.caches.as_deref();
         let lane = self
             .0
             .dflash2_states
@@ -1449,10 +1460,17 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             .as_mut()
             .map(|open| std::mem::take(&mut open.tape))
             .ok_or_else(|| Error::from_reason("scheduled DFlash2 commit has no GDN tape"))?;
-        lane.gdn
+        let gdn = lane
+            .gdn
             .as_mut()
-            .ok_or_else(super::dflash2_decode::missing_cells)?
-            .retain(&tape, keep)?;
+            .ok_or_else(super::dflash2_decode::missing_cells)?;
+        if needs_caches {
+            let caches = caches
+                .ok_or_else(|| Error::from_reason("scheduled DFlash2 target caches are absent"))?;
+            gdn.retain_from_caches(&tape, keep, caches)?;
+        } else {
+            gdn.retain(&tape, keep)?;
+        }
         timeline::lane_mark(seq, Mark::CommitGdn);
         Ok(())
     }

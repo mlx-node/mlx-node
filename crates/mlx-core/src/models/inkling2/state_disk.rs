@@ -5256,8 +5256,8 @@ fn query_precision_tag(int8_query_from: Option<u32>) -> String {
     }
 }
 
-/// Snapshot of runtime Metal/precision toggles resolved once and shared between forward dispatch
-/// and SSD prefix fingerprinting so changing any toggle isolates the SSD namespace.
+/// Snapshot of runtime Metal/CUDA/precision toggles resolved once and shared between forward
+/// dispatch and SSD prefix fingerprinting so changing any toggle isolates the SSD namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ForwardArithmeticSettings {
     nax: u8,
@@ -5271,6 +5271,10 @@ struct ForwardArithmeticSettings {
     moe_mode: u32,
     moe_max_rows: u32,
     moe_col_cutoff_override: i32,
+    cuda_active: bool,
+    cuda_sm: Option<(i32, i32)>,
+    bf16_proj_q8_cuda: bool,
+    cuda_fast: bool,
 }
 
 impl ForwardArithmeticSettings {
@@ -5284,6 +5288,26 @@ impl ForwardArithmeticSettings {
             {
                 0u8
             }
+        };
+        let cuda_active = crate::accelerator::cuda_ops_available();
+        let (cuda_sm, bf16_proj_q8_cuda, cuda_fast) = if cuda_active {
+            let mut major = 0i32;
+            let mut minor = 0i32;
+            // SAFETY: probe writes two i32 scalars through valid pointers.
+            let sm = if unsafe { mlx_sys::mlx_cuda_compute_capability(&mut major, &mut minor) }
+                && major > 0
+            {
+                Some((major, minor))
+            } else {
+                None
+            };
+            (
+                sm,
+                super::persistence::bf16_proj_q8_cuda_enabled(),
+                super::cuda_forward::cuda_fast_enabled(),
+            )
+        } else {
+            (None, false, false)
         };
         let (lctrl_min, lctrl_max) = super::attn_res::fused_loop_ctrl_range();
         let (rtr_min, rtr_max) = super::moe::moe_router_proj_range();
@@ -5309,11 +5333,15 @@ impl ForwardArithmeticSettings {
             moe_mode,
             moe_max_rows,
             moe_col_cutoff_override,
+            cuda_active,
+            cuda_sm,
+            bf16_proj_q8_cuda,
+            cuda_fast,
         }
     }
 
     fn tag(&self) -> String {
-        format!(
+        let mut tag = format!(
             "{INKLING2_FORWARD_ARITH_VERSION}:nax={}:lbf16={}:lctrl={}-{}:rtr={}-{}:moef={}:arvec4={}:moem={}:moer={}:moec={}",
             self.nax,
             self.loop_bf16,
@@ -5326,7 +5354,23 @@ impl ForwardArithmeticSettings {
             self.moe_mode,
             self.moe_max_rows,
             self.moe_col_cutoff_override,
-        )
+        );
+        if self.cuda_active {
+            match self.cuda_sm {
+                Some((maj, min)) => {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut tag, ":cuda=sm{maj}{min}");
+                }
+                None => tag.push_str(":cuda=unknown"),
+            }
+            if self.bf16_proj_q8_cuda {
+                tag.push_str(":projq8=1");
+            }
+            if !self.cuda_fast {
+                tag.push_str(":lcfast=0");
+            }
+        }
+        tag
     }
 }
 
@@ -5666,10 +5710,9 @@ mod tests {
         CHECKPOINT_INTERVAL_OVERRIDE.with(|c| c.set(None));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_blob_encode_decode_roundtrip_int8_and_bf16() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let cfg = tiny_inkling2_config();
@@ -5856,10 +5899,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_disk_flush_spill_restore_and_adopt_roundtrip() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::disk_tier::{CacheDisk, DiskTierOptions};
@@ -6175,12 +6217,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
-    #[cfg(target_os = "macos")]
     fn test_deadline(secs: u64) -> Instant {
         Instant::now() + Duration::from_secs(secs)
     }
 
-    #[cfg(target_os = "macos")]
     fn make_short_conv(cfg: &Inkling2Config) -> Inkling2ShortConvState {
         Inkling2ShortConvState::new(
             cfg.num_layer_visits(),
@@ -6192,7 +6232,6 @@ mod tests {
         .expect("conv")
     }
 
-    #[cfg(target_os = "macos")]
     fn make_draft_window(width: u32, slots: u32, rows: u32) -> DraftContextWindow {
         let mut dw = DraftContextWindow::new(width, slots).expect("dw");
         let data = MxArray::random_normal(
@@ -6206,7 +6245,6 @@ mod tests {
         dw
     }
 
-    #[cfg(target_os = "macos")]
     fn patient_victim_query() -> crate::engine::governor::ledger::VictimQuery {
         use crate::engine::governor::ledger::{Need, TakeRights, VictimQuery};
         VictimQuery {
@@ -6220,7 +6258,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn store_victim(
         id: EntryId,
         stamp: u64,
@@ -6237,7 +6274,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn attach_synthetic_disk(
         fx: &StateDiskTestFixture,
         inner: &mut crate::models::inkling2::model::Inkling2Inner,
@@ -6274,7 +6310,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     struct StateDiskTestFixture {
         temp_root: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
@@ -6283,24 +6318,24 @@ mod tests {
         paged_cfg: Inkling2PagedConfig,
         conv: Inkling2ShortConvState,
         draft_id: &'static [u8],
+        #[cfg(unix)]
         chmod_dir: Option<std::path::PathBuf>,
     }
 
-    #[cfg(target_os = "macos")]
     impl Drop for StateDiskTestFixture {
         fn drop(&mut self) {
-            use std::os::unix::fs::PermissionsExt;
             WRITE_BEHIND_MIN_TOKENS_OVERRIDE.with(|c| c.set(None));
             WRITE_BEHIND_DELAY_OVERRIDE.with(|c| c.set(None));
             crate::disk_tier::TEST_WRITER.with(|w| w.set(None));
+            #[cfg(unix)]
             if let Some(ref dir) = self.chmod_dir {
+                use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
             }
             let _ = std::fs::remove_dir_all(&self.temp_root);
         }
     }
 
-    #[cfg(target_os = "macos")]
     impl StateDiskTestFixture {
         fn new(tag: &str, draft_id: &'static [u8], wb_delay: Option<f64>) -> Self {
             if let Some(delay) = wb_delay {
@@ -6327,6 +6362,7 @@ mod tests {
                 paged_cfg,
                 conv,
                 draft_id,
+                #[cfg(unix)]
                 chmod_dir: None,
             }
         }
@@ -6458,6 +6494,7 @@ mod tests {
             (total_bytes, first_disk_bytes)
         }
 
+        #[cfg(unix)]
         fn chmod_readonly(&mut self, dir: &Path) {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
@@ -6465,6 +6502,7 @@ mod tests {
             self.chmod_dir = Some(dir.to_path_buf());
         }
 
+        #[cfg(unix)]
         fn restore_chmod(&mut self) {
             use std::os::unix::fs::PermissionsExt;
             if let Some(dir) = self.chmod_dir.take() {
@@ -6474,14 +6512,12 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     struct TestSession {
         coord: Inkling2KVCacheCoordinator,
         store: Inkling2StateStore,
         geom: Inkling2StateGeometry,
     }
 
-    #[cfg(target_os = "macos")]
     impl TestSession {
         fn disk(&self) -> &Inkling2StateDisk {
             self.store.disk.as_ref().unwrap()
@@ -6790,10 +6826,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_ram_cap_evicts_and_keeps_landed_ssd_restorable() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("ram-cap-unit", b"ram-cap-draft-v1", Some(0.0));
@@ -6924,10 +6959,9 @@ mod tests {
 
     /// Finding 3 regression: RAM must NOT be dropped while a state blob has landed
     /// (`copy.landed == true`) but its Global KV chain is still owed (`copy.chain_owed == true`).
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_keeps_ram_until_blob_and_chain_both_land() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("chain-owed-ram", b"chain-owed-ram-v1", Some(0.0));
@@ -6971,10 +7005,9 @@ mod tests {
 
     /// Finding 4 regression: an SSD-only v2 anchor adopted on restart with `draft_window == None`
     /// upgrades cleanly when a subsequent DFlash2 turn captures a complete `PackedDraftWindow`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_upgrades_adopted_ssd_only_anchor_missing_draft_window() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx =
@@ -7039,10 +7072,9 @@ mod tests {
 
     /// Round-2 Finding 1 regression #1: under a tight SSD quota fitting only 1 state blob + its
     /// Global KV chain, upgrading an adopted v2-without-window anchor succeeds with ZERO evictions.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_quota_constrained_upgrade_preserves_kv_chain_and_blob() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx =
@@ -7085,10 +7117,10 @@ mod tests {
     /// Round-2 Finding 1 regression #2: if a replacement SSD write during an anchor upgrade
     /// fails (`Staged::Busy` or read-only dir), the old durable `DiskCopy` survives immediately
     /// and across restart.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn state_store_failed_upgrade_write_preserves_old_ssd_copy_immediately_and_after_restart() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let mut fx = StateDiskTestFixture::new("failed-upgrade", b"failed-upgrade-v1", Some(0.0));
@@ -7156,10 +7188,10 @@ mod tests {
     /// Round-2 Finding 3 regression: while `chain_owed == true`, `reclaim_entry` returns `Pending`
     /// and keeps RAM intact; if the Global KV chain write fails, only the broken `DiskCopy` is
     /// cleared while the RAM anchor stays restorable.
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn reclaim_entry_keeps_ram_while_chain_owed_and_survives_chain_failure() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let mut fx =
@@ -7215,10 +7247,9 @@ mod tests {
 
     /// Round-3 Finding 2 regression: when volume free space above reserve < `new_state`,
     /// `stage_entry` defers cleanly without evicting KV blocks or losing `old_copy`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_in_place_upgrade_defers_without_eviction_when_reserve_headroom_low() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx =
@@ -7261,10 +7292,9 @@ mod tests {
     /// Round-3 Finding 4 regression: recoverable upgrade staging refusals and failed replacement
     /// writes keep the upgrade queued in `write_behind`, let `flush_to_disk` exit promptly, and
     /// retry automatically once the failure clears.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_recoverable_upgrade_stays_queued_and_retries_until_landed() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx =
@@ -7316,10 +7346,9 @@ mod tests {
     /// Round-4 Finding 1 regression: even if volume headroom drops between staging pre-check and
     /// writer execution, in-place upgrades use `MakeRoom::Refuse`, evict ZERO objects, and restore
     /// `old_copy`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_in_place_upgrade_refuses_without_eviction_on_writer_headroom_drop() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7390,10 +7419,9 @@ mod tests {
     /// Round-4 Finding 2 regression (part 1): a shallow adopted SSD anchor updates
     /// `entry.state_bytes()` and `total_ram_bytes()` to exact live RAM bytes on `promote` and
     /// in-place `capture_boundary` upgrade.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_shallow_adopted_upgrade_updates_exact_ram_bytes() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("shallow-ram-bytes", b"shallow-ram-bytes-v1", Some(0.0))
@@ -7444,10 +7472,9 @@ mod tests {
     /// Round-4 Finding 2 regression (part 2): upgrading a RAM-resident anchor in-place with a
     /// `PackedDraftWindow` increases `state_bytes()`/`total_ram_bytes()` by exact `dw_len`, and
     /// `inkling2_take_victim` credits only the exact bytes actually freed from RAM.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_ram_upgrade_updates_bytes_and_take_victim_credits_exact_freed() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::FreeOutcome;
@@ -7588,10 +7615,9 @@ mod tests {
     /// Round-4 Finding 3 regression: above `ram_cap` with a writer-side refusal on an in-place
     /// upgrade, `poll_offload` does NOT immediately re-stage via `trim_ram_to_cap`, and
     /// `flush_to_disk` exits promptly without spinning.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_failed_upgrade_backs_off_from_ram_trim_and_flush_exits_promptly() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7667,10 +7693,9 @@ mod tests {
     /// Round-5 Finding 1 regression: writer-side space refusal on an ordinary spill records
     /// `spill_backoff` without re-staging, and `load_anchor` holds `ReadWait` so `trim_ram_to_cap`
     /// cannot steal the staging buffer.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_refused_ordinary_spill_backs_off_and_does_not_starve_load_anchor() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7756,10 +7781,9 @@ mod tests {
 
     /// Round-5 Finding 3 regression: when a queued SSD upgrade's old Global KV chain was evicted,
     /// `flush_to_disk` detects it, rewrites the blob + repairs the KV chain, and survives restart.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_upgrade_repairs_evicted_global_kv_chain_and_survives_restart() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -7803,10 +7827,9 @@ mod tests {
 
     /// Round-5 Finding 4 regression: shared `PackedDraftWindow` `Arc<[u8]>` between live sequence
     /// and `state_store` is never double-counted or double-credited by `inkling2_take_victim`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_take_victim_never_double_credits_shared_draft_window_arc() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::engine::governor::ledger::FreeOutcome;
@@ -8021,10 +8044,9 @@ mod tests {
     /// Round-13 Finding 2 regression: reclaiming an anchor from `StateStore` while a live sequence
     /// still holds a cloned `PackedDraftWindow` in `block_boundary_draft_window` keeps those host
     /// bytes charged in `CacheLimitCoordinator::registered_pool_bytes()` until the sequence drops it.
-    #[cfg(target_os = "macos")]
     #[test]
     fn host_budget_keeps_live_packed_draft_window_charged_after_anchor_reclaim() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -8142,10 +8164,9 @@ mod tests {
     /// Round-6 Finding 1 (part A) regression: when a queued SSD upgrade's old Global KV chain was
     /// evicted AND staging refuses due to low room, `PendingDiskUpgrade::Repair` and `write_behind`
     /// survive until room returns and repair finishes cleanly.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_repair_survives_stage_refusal_and_completes_when_room_returns() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -8197,10 +8218,9 @@ mod tests {
     /// Round-6 Finding 1 (part B) regression: when a repair replacement blob lands with
     /// `chain_owed == true` and Global KV chain capture fails, `PendingDiskUpgrade::Repair` and
     /// `spill_backoff` stay active without re-staging until space recovers.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_repair_survives_chain_capture_failure_and_backs_off() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -8269,11 +8289,10 @@ mod tests {
     /// Round-6 Finding 3 regression: a first-attempt Global KV chain failure (`chain_before == None`)
     /// inside `tick` or `chain_step` identifies the failed `EntryId`, records `spill_backoff`, and
     /// prevents immediate re-staging.
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_first_block_chain_failure_records_spill_backoff_and_prevents_immediate_restage()
     {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -8333,10 +8352,9 @@ mod tests {
     /// Round-7 Finding 2 regression: urgent reclaim (`allow_wait = false`) during an in-flight
     /// in-place SSD upgrade drops ONLY RAM and preserves a durable SSD prefix on both success
     /// (upgraded blob) and failure (restored `old_copy`).
-    #[cfg(target_os = "macos")]
     #[test]
     fn urgent_reclaim_during_in_place_upgrade_preserves_durable_prefix_on_success_and_failure() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -8440,10 +8458,9 @@ mod tests {
     /// - When a `Repair` is still backed off (or SSD refuses synchronously) with `!disk.writing()`,
     ///   patient Governor reclaim erases it immediately (`ReclaimOutcome::Erased`) instead of
     ///   stalling on the 10-second backoff timer.
-    #[cfg(target_os = "macos")]
     #[test]
     fn patient_reclaim_respects_repair_backoff_and_keeps_ram_across_second_failure() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -8561,10 +8578,9 @@ mod tests {
     /// Round-13 Finding 3 regression: a full SSD placing an ordinary RAM anchor into 10-second
     /// `spill_backoff` with `!disk.writing()` must NOT stall a patient Governor claim (`ledger::free`
     /// with `waits_for_writes: true`) — it erases the anchor immediately (`FreeOutcome::Met`).
-    #[cfg(target_os = "macos")]
     #[test]
     fn patient_governor_claim_erases_backed_off_anchor_instead_of_stalling() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -8689,10 +8705,9 @@ mod tests {
 
     /// Round-8 Finding 3 regression: ordinary write-behind retries after transient sync/async
     /// refusals and drops permanently oversized entries cleanly without spinning.
-    #[cfg(target_os = "macos")]
     #[test]
     fn ordinary_write_behind_retries_after_transient_refusal_and_drops_oversized_entry() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8793,10 +8808,9 @@ mod tests {
 
     /// Round-9 Finding 2 regression: while an in-place SSD upgrade is in flight, its `ColdKeyHold`
     /// pins both `old_copy.key` and its Global KV chain against competing `MakeRoom::Evict` writes.
-    #[cfg(target_os = "macos")]
     #[test]
     fn in_place_upgrade_holds_old_blob_and_kv_chain_against_competing_eviction() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use mlx_paged_attn::Landed;
@@ -8895,10 +8909,9 @@ mod tests {
     /// Round-10 Finding 2 companion regression: a competing `MakeRoom::Evict` write that cannot fit
     /// quota due to an active `ColdKeyHold` refuses with ZERO evictions, preserving unrelated
     /// unheld prefixes and keeping the writer healthy.
-    #[cfg(target_os = "macos")]
     #[test]
     fn in_place_upgrade_hold_quota_blocked_write_preserves_unrelated_prefix() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use mlx_paged_attn::{
@@ -9012,10 +9025,9 @@ mod tests {
     /// `offload_failures == 0` (`gone` in `chain_step`, `lost` in `chain_step`, `take_evicted`
     /// in `poll_offload`) are properly reconciled, retried when recoverable, and surfaced to
     /// `flush_to_disk`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn ordinary_write_behind_recovers_gone_blob_and_surfaces_lost_chain() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use mlx_paged_attn::Landed;
@@ -9133,7 +9145,6 @@ mod tests {
         let _ = st.close();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "Requires real Inkling-2-Mini GGUF on disk (~18 GB)"]
     fn inkling2_cold_tier_parity() {
@@ -9712,15 +9723,218 @@ mod tests {
         );
     }
 
+    #[test]
+    fn forward_arithmetic_settings_tag_isolates_cuda_sm_from_metal() {
+        let base_settings = ForwardArithmeticSettings {
+            nax: 0,
+            loop_bf16: "auto",
+            lctrl_min: 1,
+            lctrl_max: 32,
+            rtr_min: 1,
+            rtr_max: 1024,
+            moe_fused: 1,
+            attn_res_vec4_max_t: 32,
+            moe_mode: 0,
+            moe_max_rows: 8192,
+            moe_col_cutoff_override: -1,
+            cuda_active: false,
+            cuda_sm: None,
+            bf16_proj_q8_cuda: false,
+            cuda_fast: false,
+        };
+        let metal_tag = base_settings.tag();
+        let expected_metal_tag = format!(
+            "{INKLING2_FORWARD_ARITH_VERSION}:nax=0:lbf16=auto:lctrl=1-32:rtr=1-1024:moef=1:arvec4=32:moem=0:moer=8192:moec=-1"
+        );
+        assert_eq!(
+            metal_tag, expected_metal_tag,
+            "Metal/CPU tag must stay byte-identical without any CUDA suffix"
+        );
+        // When `cuda_active == false`, CUDA fields must never leak into the Metal/CPU tag.
+        let metal_with_stale_cuda_fields = ForwardArithmeticSettings {
+            cuda_active: false,
+            cuda_sm: Some((12, 1)),
+            bf16_proj_q8_cuda: true,
+            cuda_fast: false,
+            ..base_settings
+        };
+        assert_eq!(metal_with_stale_cuda_fields.tag(), expected_metal_tag);
+
+        // `cuda_active == true` with `cuda_sm == None` must fail closed to `:cuda=unknown`
+        // (never collapsing back to the bare Metal tag!).
+        let cuda_unknown = ForwardArithmeticSettings {
+            cuda_active: true,
+            cuda_sm: None,
+            bf16_proj_q8_cuda: false,
+            cuda_fast: true,
+            ..base_settings
+        };
+        let tag_unknown = cuda_unknown.tag();
+        assert_eq!(tag_unknown, format!("{metal_tag}:cuda=unknown"));
+        assert_ne!(tag_unknown, metal_tag);
+
+        let cuda_sm121 = ForwardArithmeticSettings {
+            cuda_active: true,
+            cuda_sm: Some((12, 1)),
+            bf16_proj_q8_cuda: false,
+            cuda_fast: true,
+            ..base_settings
+        };
+        let cuda_sm89 = ForwardArithmeticSettings {
+            cuda_active: true,
+            cuda_sm: Some((8, 9)),
+            bf16_proj_q8_cuda: false,
+            cuda_fast: true,
+            ..base_settings
+        };
+        let cuda_sm121_projq8 = ForwardArithmeticSettings {
+            bf16_proj_q8_cuda: true,
+            ..cuda_sm121
+        };
+        let cuda_sm121_lcfast0 = ForwardArithmeticSettings {
+            cuda_fast: false,
+            ..cuda_sm121
+        };
+        let cuda_sm121_both = ForwardArithmeticSettings {
+            bf16_proj_q8_cuda: true,
+            cuda_fast: false,
+            ..cuda_sm121
+        };
+
+        let tag_121 = cuda_sm121.tag();
+        let tag_89 = cuda_sm89.tag();
+        let tag_projq8 = cuda_sm121_projq8.tag();
+        let tag_lcfast0 = cuda_sm121_lcfast0.tag();
+        let tag_both = cuda_sm121_both.tag();
+        assert_eq!(tag_121, format!("{metal_tag}:cuda=sm121"));
+        assert_eq!(tag_89, format!("{metal_tag}:cuda=sm89"));
+        assert_eq!(tag_projq8, format!("{metal_tag}:cuda=sm121:projq8=1"));
+        assert_eq!(tag_lcfast0, format!("{metal_tag}:cuda=sm121:lcfast=0"));
+        assert_eq!(
+            tag_both,
+            format!("{metal_tag}:cuda=sm121:projq8=1:lcfast=0")
+        );
+
+        // Verify all 7 distinct arithmetic modes isolate their persistent KV fingerprint,
+        // state fingerprint, and 32-hex persistent identity namespace (runs unconditionally
+        // without requiring a GPU coordinator).
+        let cfg = tiny_inkling2_config();
+        let cfg_json = serde_json::to_vec(&cfg).unwrap();
+        let dir = Path::new("/tmp/inkling2-cuda-arith-ns-test");
+        let block_size = 32u32;
+        let all_modes = [
+            ("metal", base_settings, &metal_tag),
+            ("cuda_unknown", cuda_unknown, &tag_unknown),
+            ("cuda_sm121", cuda_sm121, &tag_121),
+            ("cuda_sm89", cuda_sm89, &tag_89),
+            ("cuda_sm121_projq8", cuda_sm121_projq8, &tag_projq8),
+            ("cuda_sm121_lcfast0", cuda_sm121_lcfast0, &tag_lcfast0),
+            ("cuda_sm121_both", cuda_sm121_both, &tag_both),
+        ];
+        let derived: Vec<(ColdCacheFingerprint, ColdCacheFingerprint, String)> = all_modes
+            .iter()
+            .map(|(_, _, t)| {
+                let kv_fp = ColdCacheFingerprint::from_components([
+                    b"inkling2-path-kv:v2".as_slice(),
+                    dir.to_string_lossy().as_bytes(),
+                    cfg_json.as_slice(),
+                    b"int8",
+                    b"bf16",
+                    t.as_bytes(),
+                    &block_size.to_le_bytes(),
+                ]);
+                let state_fp = ColdCacheFingerprint::from_components([
+                    b"inkling2-path-state:v2".as_slice(),
+                    kv_fp.as_bytes().as_slice(),
+                    b"inkling2-state-geom-test".as_slice(),
+                ]);
+                let namespace = state_fp.to_hex()[..32].to_string();
+                (kv_fp, state_fp, namespace)
+            })
+            .collect();
+        for i in 0..derived.len() {
+            for j in (i + 1)..derived.len() {
+                assert_ne!(
+                    derived[i].0, derived[j].0,
+                    "persistent KV fingerprints must not collide between '{}' and '{}'",
+                    all_modes[i].2, all_modes[j].2
+                );
+                assert_ne!(
+                    derived[i].1, derived[j].1,
+                    "persistent state fingerprints must not collide between '{}' and '{}'",
+                    all_modes[i].2, all_modes[j].2
+                );
+                assert_ne!(
+                    derived[i].2, derived[j].2,
+                    "persistent identity namespaces must not collide between '{}' and '{}'",
+                    all_modes[i].2, all_modes[j].2
+                );
+            }
+        }
+
+        // Also exercise `compute_path_identity_with_arith` directly when a GPU paged backend
+        // is available so the real PersistentIdentity builder is covered end-to-end.
+        if crate::engine::persistence::paged_kv_backend_available() {
+            let paged_cfg = Inkling2PagedConfig::default_for_config(&cfg)
+                .with_kv_format(KvFormat::Int8)
+                .with_max_model_len(512)
+                .with_max_concurrent_sequences(2);
+            let coord = Inkling2KVCacheCoordinator::new_for_config(&cfg, paged_cfg).expect("coord");
+            let geom = Inkling2StateGeometry::from_coordinator(&cfg, &coord).expect("geom");
+            let ids: Vec<PersistentIdentity> = all_modes
+                .iter()
+                .map(|(label, arith, _)| {
+                    compute_path_identity_with_arith(dir, &cfg, &coord, &geom, None, *arith, None)
+                        .unwrap_or_else(|| panic!("persistent identity for {label}"))
+                })
+                .collect();
+            for i in 0..ids.len() {
+                for j in (i + 1)..ids.len() {
+                    assert_ne!(
+                        ids[i].namespace, ids[j].namespace,
+                        "compute_path_identity_with_arith namespaces must differ between {} and {}",
+                        all_modes[i].0, all_modes[j].0
+                    );
+                    assert_ne!(ids[i].kv, ids[j].kv);
+                    assert_ne!(ids[i].state, ids[j].state);
+                }
+            }
+        }
+
+        let current_tag = ForwardArithmeticSettings::current().tag();
+        if crate::accelerator::cuda_ops_available() {
+            assert!(
+                current_tag.contains(":cuda=sm") || current_tag.contains(":cuda=unknown"),
+                "CUDA host tag must include :cuda=sm{{maj}}{{min}} or :cuda=unknown, got {current_tag}"
+            );
+            assert_eq!(
+                current_tag.contains(":projq8=1"),
+                super::super::persistence::bf16_proj_q8_cuda_enabled(),
+                "CUDA host tag :projq8=1 mismatch: {current_tag}"
+            );
+            assert_eq!(
+                current_tag.contains(":lcfast=0"),
+                !super::super::cuda_forward::cuda_fast_enabled(),
+                "CUDA host tag :lcfast=0 mismatch: {current_tag}"
+            );
+        } else {
+            assert!(
+                !current_tag.contains(":cuda=")
+                    && !current_tag.contains(":projq8=")
+                    && !current_tag.contains(":lcfast="),
+                "Non-CUDA host tag must not include CUDA suffixes, got {current_tag}"
+            );
+        }
+    }
+
     /// Round-11 Finding 2 regression:
     /// A deferred `PackedDraftWindow::from_window` failure inside `capture_boundary_with_window`
     /// must NOT discard the valid target SWA + ShortConv checkpoint; it logs a warning and
     /// publishes the target anchor with `draft_window == None`, restoring bit-exact SWA +
     /// ShortConv state.
-    #[cfg(target_os = "macos")]
     #[test]
     fn capture_boundary_with_window_preserves_target_checkpoint_on_draft_pack_error() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("r11-dw-pack-err", b"r11-dw-pack-err-v1", Some(10.0));
@@ -9817,10 +10031,9 @@ mod tests {
     }
 
     /// R14-1: zero-copy `Arc<Vec<u8>>`/`TrackedPackedBytes` fits within exact `1 * peak` (< 2*SWA).
-    #[cfg(target_os = "macos")]
     #[test]
     fn capture_boundary_zero_copy_swa_and_exact_peak_budget() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -9927,10 +10140,9 @@ mod tests {
     }
 
     /// R14-2: recapturing a disk-only complete entry with a stale SSD copy installs fresh RAM and repairs SSD.
-    #[cfg(target_os = "macos")]
     #[test]
     fn recapture_installs_fresh_ram_and_repairs_stale_ssd_entry() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("r14-stale-ssd", b"r14-stale-ssd-v1", Some(0.0));
@@ -9990,10 +10202,9 @@ mod tests {
 
     /// R15-1: temporary (non-persistent) tier normal `Tick::Full` runs queued `Repair` upgrades
     /// below `ram_cap` while keeping ordinary copy-ahead disabled.
-    #[cfg(target_os = "macos")]
     #[test]
     fn temp_tier_normal_ticks_complete_queued_repair_without_copy_ahead() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("r15-temp-repair", b"r15-temp-repair-v1", Some(0.0));
@@ -10062,10 +10273,9 @@ mod tests {
         assert!(s.close());
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn state_store_host_budget_excludes_mlx_conv_and_trims_to_ram_cap() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -10305,11 +10515,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn keep_prev_checkpoint_preserves_rolling_checkpoint_below_junction_and_retires_on_deeper_checkpoint()
      {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::disk_tier::{CacheDisk, DiskTierOptions};
@@ -10478,10 +10687,9 @@ mod tests {
     /// persists it durably to SSD even after deeper turns supersede it. Conversely, restoring a
     /// `Checkpoint` below `write_behind_min_tokens()` or restoring an `Ordinary` entry does NOT
     /// mark `prompt_heads` or enqueue `head = true`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn hit_checkpoint_promotes_to_prompt_head_and_persists_despite_superseded() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("ws1-hit-cp-head", b"ws1-hit-cp-head-v1", Some(0.0))
@@ -10650,10 +10858,9 @@ mod tests {
     /// WS1: Both transient writer refusals (`reconcile_spill_outcome`) and RAM-only draft-window
     /// replacement (`old_id` -> `inserted.id`) preserve `prompt_heads` membership and `head = true`
     /// so superseded heads still persist durably to SSD.
-    #[cfg(target_os = "macos")]
     #[test]
     fn reconcile_spill_outcome_and_ram_only_dw_upgrade_preserve_prompt_head() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10845,10 +11052,9 @@ mod tests {
     /// WS1: `trim_ram_to_cap_inner` Priority 2b drops RAM-only superseded non-head intermediates
     /// directly in RAM instead of spilling ~2 dead blobs/turn to SSD, keeping SSD usage tiny,
     /// `HostBudgetAccount` exact, and both the persistent head and older unrelated tips restorable.
-    #[cfg(target_os = "macos")]
     #[test]
     fn trim_ram_to_cap_drops_superseded_non_head_intermediates_without_ssd_bloat() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::cache_limit::CacheLimitCoordinator;
@@ -10998,10 +11204,9 @@ mod tests {
 
     /// WS1: `adopt_all()` restores `prompt_heads` membership for newly adopted Ordinary entries
     /// BOTH in DFlash2 mode (`has_dw_span == true`) AND in AR-only mode (`has_dw_span == false`).
-    #[cfg(target_os = "macos")]
     #[test]
     fn adopt_all_restores_prompt_head_membership_with_and_without_draft_window() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use crate::disk_tier::{CacheDisk, DiskTierOptions};
@@ -11102,10 +11307,9 @@ mod tests {
 
     /// WS1: `reuse_existing_entry` bumps `store.generation()` via `mark_changed()` whenever a
     /// previously cold Global KV chain is re-registered hot, and preserves `prompt_heads`.
-    #[cfg(target_os = "macos")]
     #[test]
     fn reuse_existing_entry_bumps_generation_when_cold_chain_re_registered() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("ws1-reuse-gen", b"ws1-reuse-gen-v1", Some(0.0));
@@ -11189,10 +11393,9 @@ mod tests {
     /// `PendingDiskUpgrade::LabelPromote` rewrites the on-disk header (`checkpoint: false`) directly
     /// via the staging buffer without repopulating RAM, so reopening and calling `adopt_all()`
     /// adopts it as `Ordinary` in `prompt_heads` and it survives `ram_cap` Priority 1/2b trimming.
-    #[cfg(target_os = "macos")]
     #[test]
     fn ssd_backed_checkpoint_promotion_persists_across_restart() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new("c1-cp-promote", b"c1-cp-promote-v1", Some(0.0))
@@ -11442,10 +11645,9 @@ mod tests {
     /// `note_state_hit` and (b) promoting an SSD-backed checkpoint via `reuse_existing_entry`
     /// queue `PendingDiskUpgrade::LabelPromote`, rewrite `checkpoint: false` once the initial copy
     /// lands, and adopt as `Ordinary` in `prompt_heads` on restart.
-    #[cfg(target_os = "macos")]
     #[test]
     fn ssd_backed_checkpoint_promotion_in_flight_and_reuse_survive_restart() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -11614,10 +11816,9 @@ mod tests {
     /// stays pinned and intact (`preserve_entry_on_state_failure`), `entries_missing_draft_window`
     /// is NEVER corrupted, `LabelPromote` reschedules with backoff without tight-spinning
     /// `flush_to_disk`, and completes cleanly once room returns.
-    #[cfg(target_os = "macos")]
     #[test]
     fn label_promote_failure_preserves_old_ssd_copy_and_draft_window_tracking() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11760,10 +11961,9 @@ mod tests {
     /// and `load_anchor`) to succeed immediately without waiting for the writer, preserving
     /// restorability throughout AND after `MakeRoom::Refuse` refusal, and adopting as `Ordinary`
     /// in `prompt_heads` after unpausing and landing (for both SSD-only and RAM-backed entries).
-    #[cfg(target_os = "macos")]
     #[test]
     fn label_promote_keeps_landed_ssd_copy_restorable_while_writer_paused() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx =
@@ -11985,10 +12185,9 @@ mod tests {
     /// `LabelPromote` is in flight, a subsequent `poll_relabel` completion — whether `Ok` or
     /// `MakeRoom::Refuse` failure — must be a clean bookkeeping no-op that preserves the committed
     /// durable SSD anchor on disk (never calling `tier.manager.remove(&landing.key)`).
-    #[cfg(target_os = "macos")]
     #[test]
     fn label_promote_landing_after_reset_preserves_durable_ssd_anchor() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(
@@ -12235,10 +12434,9 @@ mod tests {
     /// tight quota, a competing `MakeRoom::Evict` KV write must evict only an unpinned control
     /// block instead of the held anchor or its Global KV chain, and the hold is released cleanly
     /// once `poll_relabel()` completes.
-    #[cfg(target_os = "macos")]
     #[test]
     fn label_promote_hold_survives_reset_against_competing_eviction() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use mlx_paged_attn::Landed;
@@ -12484,10 +12682,9 @@ mod tests {
     /// control block, the hold releases cleanly on landing, and reopening + `adopt_all()` adopts
     /// the anchor as `Ordinary` (`!checkpoint`) in `prompt_heads` with the upgraded
     /// `PackedDraftWindow` intact.
-    #[cfg(target_os = "macos")]
     #[test]
     fn in_place_upgrade_hold_and_commit_survive_reset_against_competing_eviction() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         use mlx_paged_attn::Landed;
@@ -12784,10 +12981,9 @@ mod tests {
     /// the write under `MakeRoom::Refuse`, `StateDiskEngine::poll_offload()` cleanly releases the
     /// hold, leaves the original durable SSD anchor intact on disk, and reopening + `adopt_all()`
     /// adopts the preserved original `Checkpoint` anchor.
-    #[cfg(target_os = "macos")]
     #[test]
     fn in_place_upgrade_refusal_after_reset_preserves_old_ssd_anchor() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let fx = StateDiskTestFixture::new(

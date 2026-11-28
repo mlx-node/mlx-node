@@ -38,6 +38,8 @@
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx_paged_metallib.h"
+#elif defined(MLX_NODE_CUDA_ENABLED)
+#include "../cuda/inkling2/common.h"
 #endif
 
 namespace mlx::core::inkling2_ops {
@@ -4908,6 +4910,9 @@ mlx_array* mlx_inkling2_gate_sink(
     mlx_trace_native_error("inkling2_gate_sink", e.what());
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::gate_sink_cuda(
+      o_ptr, gate_ptr, lse_ptr, sink_ptr);
 #else
   (void)o_ptr;
   (void)gate_ptr;
@@ -4967,6 +4972,10 @@ mlx_array* mlx_inkling2_situ(
     mlx_trace_native_error("inkling2_situ", e.what());
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::situ_cuda(
+      gate_up_ptr, outer_scale_ptr, expert_indices_ptr,
+      gate_softcap, up_softcap, interleaved);
 #else
   (void)gate_up_ptr;
   (void)outer_scale_ptr;
@@ -5040,6 +5049,10 @@ mlx_array* mlx_inkling2_loop_blend_rms_norm(
     mlx_trace_native_error("inkling2_loop_blend_rms_norm", e.what());
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::loop_blend_rms_norm_cuda(
+      dest_ptr, msg_ptr, gain_raw_ptr, forget_raw_ptr, norm_weight_ptr,
+      eps, output_f32);
 #else
   (void)dest_ptr;
   (void)msg_ptr;
@@ -5119,6 +5132,10 @@ bool mlx_inkling2_sconv_k4(
     mlx_trace_native_error("inkling2_sconv_k4", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::sconv_k4_cuda(
+      x_ptr, weight_ptr, history_in_ptr, dyn_taps_ptr, tree_rows_ptr,
+      out_y, out_history);
 #else
   (void)x_ptr;
   (void)weight_ptr;
@@ -5200,6 +5217,11 @@ bool mlx_inkling2_qr_clip(
     mlx_trace_native_error("inkling2_qr_clip", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::qr_clip_cuda(
+      q_in_ptr, r_in_ptr, q_clip_ptr, rel_clip_ptr, tau_ptr,
+      num_heads, head_dim, d_rel, qk_thresh, rel_thresh, eps,
+      output_f32, r_round_bf16, out_q, out_r);
 #else
   (void)q_in_ptr; (void)r_in_ptr; (void)q_clip_ptr; (void)rel_clip_ptr; (void)tau_ptr;
   (void)num_heads; (void)head_dim; (void)d_rel; (void)qk_thresh; (void)rel_thresh;
@@ -5345,6 +5367,13 @@ bool mlx_inkling2_sconv_k4_kv_prep(
     mlx_trace_native_error("inkling2_sconv_k4_kv_prep", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::sconv_k4_kv_prep_cuda(
+      k_in_ptr, v_in_ptr, k_weight_ptr, v_weight_ptr,
+      dyn_k_ptr, dyn_v_ptr, cu_seqlens_ptr, k_hists_ptr, v_hists_ptr,
+      num_seqs, packed_hist, num_kv_heads, head_dim,
+      qk_thresh, v_eps, l2_eps, tree_rows_ptr,
+      out_k, out_v, out_k_hist, out_v_hist);
 #else
   (void)k_in_ptr; (void)v_in_ptr; (void)k_weight_ptr; (void)v_weight_ptr;
   (void)dyn_k_ptr; (void)dyn_v_ptr; (void)cu_seqlens_ptr; (void)k_hists_ptr; (void)v_hists_ptr;
@@ -5550,6 +5579,15 @@ bool mlx_inkling2_sconv_k4_kv_prep_paged(
     mlx_trace_native_error("inkling2_sconv_k4_kv_prep_paged", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::sconv_k4_kv_prep_paged_cuda(
+      k_in_ptr, v_in_ptr, k_weight_ptr, v_weight_ptr,
+      dyn_k_ptr, dyn_v_ptr, cu_seqlens_ptr, k_hists_ptr, v_hists_ptr,
+      k_pool_ptr, v_pool_ptr, k_scale_ptr, v_scale_ptr, slot_mapping_ptr,
+      num_seqs, packed_hist, num_kv_heads, head_dim, block_size, kv_mode,
+      qk_thresh, v_eps, l2_eps, tree_rows_ptr,
+      out_k_pool, out_v_pool, out_k_scale, out_v_scale,
+      out_k_hist, out_v_hist);
 #else
   (void)k_in_ptr; (void)v_in_ptr; (void)k_weight_ptr; (void)v_weight_ptr;
   (void)dyn_k_ptr; (void)dyn_v_ptr; (void)cu_seqlens_ptr; (void)k_hists_ptr; (void)v_hists_ptr;
@@ -5799,6 +5837,17 @@ bool mlx_inkling2_qr_clip_sconv_k4_kv_prep_paged(
     mlx_trace_native_error("inkling2_qr_clip_sconv_k4_kv_prep_paged", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::qr_clip_sconv_k4_kv_prep_paged_cuda(
+      q_in_ptr, r_in_ptr, q_clip_ptr, rel_clip_ptr, tau_ptr,
+      k_in_ptr, v_in_ptr, k_weight_ptr, v_weight_ptr,
+      dyn_k_ptr, dyn_v_ptr, cu_seqlens_ptr, k_hists_ptr, v_hists_ptr,
+      k_pool_ptr, v_pool_ptr, k_scale_ptr, v_scale_ptr, slot_mapping_ptr,
+      num_seqs, packed_hist, num_q_heads, num_kv_heads, head_dim, d_rel,
+      block_size, kv_mode, qk_thresh, rel_thresh, v_eps, l2_eps,
+      r_round_bf16, tree_rows_ptr,
+      out_q, out_r, out_k_pool, out_v_pool, out_k_scale, out_v_scale,
+      out_k_hist, out_v_hist);
 #else
   (void)q_in_ptr; (void)r_in_ptr; (void)q_clip_ptr; (void)rel_clip_ptr; (void)tau_ptr;
   (void)k_in_ptr; (void)v_in_ptr; (void)k_weight_ptr; (void)v_weight_ptr;
@@ -5922,6 +5971,12 @@ bool mlx_inkling2_paged_kv_path_commit(
     mlx_trace_native_error("inkling2_paged_kv_path_commit", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::paged_kv_path_commit_cuda(
+      k_pool_ptr, v_pool_ptr, k_scale_ptr, v_scale_ptr,
+      src_slots_ptr, dst_slots_ptr,
+      num_kv_heads, head_dim, block_size, kv_mode,
+      out_k_pool, out_v_pool, out_k_scale, out_v_scale);
 #else
   (void)k_pool_ptr; (void)v_pool_ptr; (void)k_scale_ptr; (void)v_scale_ptr;
   (void)src_slots_ptr; (void)dst_slots_ptr;
@@ -6007,6 +6062,10 @@ mlx_array* mlx_inkling2_block_attn_res(
     mlx_trace_native_error("inkling2_block_attn_res", e.what());
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::block_attn_res_cuda(
+      sources_ptr, num_sources, addend_ptr, queries_ptr, norm_weight_ptr,
+      attn_res_eps, norm_eps, squeeze_q1, output_f32);
 #else
   (void)sources_ptr; (void)num_sources; (void)addend_ptr; (void)queries_ptr;
   (void)norm_weight_ptr; (void)attn_res_eps; (void)norm_eps; (void)squeeze_q1; (void)output_f32;
@@ -6065,6 +6124,9 @@ mlx_array* mlx_inkling2_pair_rms_norm(
     mlx_trace_native_error("inkling2_pair_rms_norm", e.what());
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::pair_rms_norm_cuda(
+      dest_ptr, msg_ptr, eps, output_f32);
 #else
   (void)dest_ptr; (void)msg_ptr; (void)eps; (void)output_f32;
   return nullptr;
@@ -6372,6 +6434,11 @@ bool mlx_inkling2_sconv_k4_ragged(
     mlx_trace_native_error("inkling2_sconv_k4_ragged", e.what());
     return false;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::sconv_k4_ragged_cuda(
+      x_ptr, weight_ptr, dyn_taps_ptr, cu_seqlens_ptr,
+      res_a_ptr, res_b_ptr, hists_ptr, num_seqs, packed_hist, tree_rows_ptr,
+      out_y, out_history);
 #else
   (void)x_ptr; (void)weight_ptr; (void)dyn_taps_ptr; (void)cu_seqlens_ptr;
   (void)res_a_ptr; (void)res_b_ptr; (void)hists_ptr; (void)num_seqs; (void)packed_hist; (void)tree_rows_ptr;
@@ -6549,6 +6616,9 @@ mlx_array* mlx_inkling2_lm_head_softcap(
     mlx_trace_native_error("inkling2_lm_head_softcap", e.what());
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::lm_head_softcap_cuda_generic(
+      logits_ptr, bias_ptr, out_cols, softcap, bias_round_bf16);
 #else
   (void)logits_ptr; (void)bias_ptr; (void)out_cols; (void)softcap; (void)bias_round_bf16;
   return nullptr;
@@ -6600,6 +6670,9 @@ mlx_array* mlx_inkling2_lm_head_softcap_argmax(
     mlx_trace_native_error("inkling2_lm_head_softcap_argmax", e.what());
     return nullptr;
   }
+#elif defined(MLX_NODE_CUDA_ENABLED)
+  return mlx_node::inkling2_cuda::lm_head_softcap_argmax_cuda_generic(
+      logits_ptr, bias_ptr, out_cols, softcap, bias_round_bf16);
 #else
   (void)logits_ptr; (void)bias_ptr; (void)out_cols; (void)softcap; (void)bias_round_bf16;
   return nullptr;
@@ -6871,6 +6944,8 @@ mlx_array* mlx_inkling2_bf16_lm_head_softcap_argmax(
 
 uint32_t mlx_inkling2_attn_res_vec4_max_t() {
 #ifdef MLX_NODE_METAL_ENABLED
+  return mlx::core::inkling2_ops::resolved_attn_res_vec4_max_t();
+#elif defined(MLX_NODE_CUDA_ENABLED)
   return mlx::core::inkling2_ops::resolved_attn_res_vec4_max_t();
 #else
   return 0u;

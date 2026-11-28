@@ -1406,29 +1406,74 @@ fn mtime_nanos_of(stat: &rustix::fs::Stat) -> u128 {
 #[cfg(not(unix))]
 impl RootDir {
     fn open_at_path(root: PathBuf) -> Result<Self, String> {
-        match fs::symlink_metadata(&root) {
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err("cold-cache root exists but is not a plain directory".to_string());
+        #[cfg(windows)]
+        {
+            match fs::symlink_metadata(&root) {
+                Ok(meta) if !crate::win_security::is_plain_dir(&meta) => {
+                    return Err("cold-cache root exists but is not a plain directory".to_string());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    crate::win_security::create_private_dir_all(&root)
+                        .map_err(|e| format!("create cold-cache root: {e}"))?;
+                }
+                Err(err) => {
+                    return Err(format!("inspect cold-cache root: {err}"));
+                }
+                Ok(_) => {}
             }
-            _ => {}
+            crate::win_security::verify_and_tighten_managed_dir(&root)
+                .map_err(|e| format!("verify cold-cache root: {e}"))?;
+            Ok(Self { path: root })
         }
-        fs::create_dir_all(&root).map_err(|e| format!("create cold-cache root: {e}"))?;
-        Ok(Self { path: root })
+        #[cfg(not(windows))]
+        {
+            match fs::symlink_metadata(&root) {
+                Ok(meta) if !is_plain_dir_non_unix(&meta) => {
+                    return Err("cold-cache root exists but is not a plain directory".to_string());
+                }
+                _ => {}
+            }
+            fs::create_dir_all(&root).map_err(|e| format!("create cold-cache root: {e}"))?;
+            Ok(Self { path: root })
+        }
     }
 
     fn set_root_permissions(&self) -> Result<(), String> {
-        Ok(())
+        #[cfg(windows)]
+        {
+            crate::win_security::verify_and_tighten_managed_dir(&self.path)
+                .map_err(|e| format!("set cold-cache directory permissions: {e}"))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
     }
 
     fn open_existing(&self, name: &str) -> std::io::Result<File> {
-        File::open(self.path.join(name))
+        let path = self.path.join(name);
+        #[cfg(windows)]
+        {
+            open_existing_windows(&path)
+        }
+        #[cfg(not(windows))]
+        {
+            File::open(path)
+        }
     }
 
     fn create_exclusive(&self, name: &str) -> std::io::Result<File> {
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(self.path.join(name))
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        }
+        opts.open(self.path.join(name))
     }
 
     fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
@@ -1436,15 +1481,24 @@ impl RootDir {
         let dst = self.path.join(to);
         #[cfg(windows)]
         {
-            if dst.exists() {
-                let _ = fs::remove_file(&dst);
-            }
+            rename_replace_windows(&src, &dst)
         }
-        fs::rename(src, dst)
+        #[cfg(not(windows))]
+        {
+            fs::rename(src, dst)
+        }
     }
 
     fn unlink(&self, name: &str) -> std::io::Result<()> {
-        fs::remove_file(self.path.join(name))
+        let path = self.path.join(name);
+        #[cfg(windows)]
+        {
+            unlink_posix_windows(&path)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(path)
+        }
     }
 
     fn sync(&self) -> std::io::Result<()> {
@@ -1452,7 +1506,14 @@ impl RootDir {
     }
 
     fn space(&self) -> Result<(u64, u64), String> {
-        Err("automatic cold-cache quota requires a Unix statvfs implementation".to_string())
+        #[cfg(windows)]
+        {
+            space_windows(&self.path)
+        }
+        #[cfg(not(windows))]
+        {
+            Err("automatic cold-cache quota requires a Unix statvfs implementation".to_string())
+        }
     }
 
     fn entry_names(&self) -> Result<Vec<String>, String> {
@@ -1468,6 +1529,14 @@ impl RootDir {
 
     fn stat_file(&self, name: &str) -> Option<(u64, u128)> {
         let meta = fs::symlink_metadata(self.path.join(name)).ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+        }
         if !meta.is_file() {
             return None;
         }
@@ -1479,13 +1548,441 @@ impl RootDir {
         Some((meta.len(), mtime))
     }
 
-    fn stat_identity(&self, _name: &str) -> Option<(FileIdentity, EntryKind)> {
-        None
+    fn stat_identity(&self, name: &str) -> Option<(FileIdentity, EntryKind)> {
+        #[cfg(windows)]
+        {
+            stat_identity_windows(&self.path.join(name))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            None
+        }
     }
 
     fn remove_dir_entry(&self, name: &str) -> std::io::Result<()> {
         fs::remove_dir(self.path.join(name))
     }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn is_plain_dir_non_unix(meta: &fs::Metadata) -> bool {
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn resolve_home_dir(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    home.filter(|value| !value.is_empty())
+        .or_else(|| userprofile.filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "neither HOME nor USERPROFILE is set; cannot locate the paged cache".to_string()
+        })
+}
+
+#[cfg(windows)]
+fn file_info_by_handle(
+    file: &File,
+) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `file` owns a valid Windows handle for the duration of the call,
+    // and `info` points to writable `BY_HANDLE_FILE_INFORMATION` storage.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `GetFileInformationByHandle` succeeded and initialized `info`.
+    Some(unsafe { info.assume_init() })
+}
+
+#[cfg(windows)]
+fn identity_from_win_info(
+    info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> FileIdentity {
+    FileIdentity {
+        device: u64::from(info.dwVolumeSerialNumber),
+        inode: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    }
+}
+
+#[cfg(windows)]
+fn stat_identity_windows(path: &Path) -> Option<(FileIdentity, EntryKind)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(share)
+        .custom_flags(flags)
+        .open(path)
+        .or_else(|_| {
+            OpenOptions::new()
+                .access_mode(0)
+                .share_mode(share)
+                .custom_flags(flags)
+                .open(path)
+        })
+        .ok()?;
+    let info = file_info_by_handle(&file)?;
+    let attrs = info.dwFileAttributes;
+    let kind = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        EntryKind::Other
+    } else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        EntryKind::Directory
+    } else {
+        EntryKind::Regular
+    };
+    Some((identity_from_win_info(&info), kind))
+}
+
+#[cfg(windows)]
+fn open_existing_windows(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES,
+    };
+
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // Request `FILE_WRITE_ATTRIBUTES` alongside read access so `File::set_times`
+    // succeeds on the opened handle for LRU touch and `set_modified`. Fall back
+    // to read-only when an ACL denies `FILE_WRITE_ATTRIBUTES`.
+    let file = OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES)
+        .share_mode(share)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .or_else(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                OpenOptions::new()
+                    .access_mode(FILE_GENERIC_READ)
+                    .share_mode(share)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+            } else {
+                Err(err)
+            }
+        })?;
+    let info = file_info_by_handle(&file).ok_or_else(std::io::Error::last_os_error)?;
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cold-cache entry is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+const WINDOWS_SHARING_RETRY_DELAYS_MS: [u64; 5] = [2, 4, 8, 12, 20];
+
+#[cfg(windows)]
+fn is_transient_windows_sharing_error(err: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    err.raw_os_error()
+        .and_then(|raw| u32::try_from(raw).ok())
+        .is_some_and(|code| {
+            matches!(
+                code,
+                ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+            )
+        })
+}
+
+#[cfg(windows)]
+fn retry_windows_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut delays = WINDOWS_SHARING_RETRY_DELAYS_MS.into_iter();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_windows_sharing_error(&err) => {
+                if let Some(delay_ms) = delays.next() {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(windows)]
+use crate::win_security::to_verbatim_windows_path;
+
+#[cfg(windows)]
+fn space_windows(path: &Path) -> Result<(u64, u64), String> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut wide =
+        to_verbatim_windows_path(path).map_err(|err| format!("statvfs cold-cache root: {err}"))?;
+    wide.push(0);
+    let mut available = 0u64;
+    let mut total = 0u64;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `available`/`total` are valid
+    // writable `u64` storage.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            &mut total,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetDiskFreeSpaceExW cold-cache root: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok((total, available))
+}
+
+#[cfg(windows)]
+fn rename_replace_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileRenameInfoEx, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+        SetFileInformationByHandle,
+    };
+
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 1;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 2;
+
+    let dst_wide = to_verbatim_windows_path(dst)?;
+    let src_is_dir = fs::symlink_metadata(src)
+        .map(|meta| {
+            let attrs = meta.file_attributes();
+            attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        })
+        .unwrap_or(false);
+
+    // Pre-build the `FILE_RENAME_INFO` payload once when `src` is a file so
+    // retries on transient AV/indexer sharing violations reuse the buffer.
+    let rename_payload = if !src_is_dir {
+        let header_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let name_bytes = dst_wide
+            .len()
+            .checked_mul(size_of::<u16>())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination path too long",
+                )
+            })?;
+        let total_bytes = header_size
+            .checked_add(name_bytes)
+            .and_then(|n| n.checked_add(size_of::<u16>()))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "destination path too long",
+                )
+            })?
+            .max(size_of::<FILE_RENAME_INFO>());
+        let words = total_bytes.div_ceil(size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        let base = buffer.as_mut_ptr().cast::<u8>();
+        let file_name_len = u32::try_from(name_bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path exceeds Win32 limit",
+            )
+        })?;
+        let buf_len = u32::try_from(total_bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "rename buffer exceeds Win32 limit",
+            )
+        })?;
+        // SAFETY: `buffer` is aligned to `align_of::<usize>()` (>= `align_of::<FILE_RENAME_INFO>()`)
+        // and holds at least `total_bytes` zeroed bytes, covering the `FILE_RENAME_INFO`
+        // header, `dst_wide` UTF-16 code units, and a trailing NUL `u16`.
+        unsafe {
+            let info = base.cast::<FILE_RENAME_INFO>();
+            (*info).Anonymous.Flags =
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            (*info).RootDirectory = std::ptr::null_mut();
+            (*info).FileNameLength = file_name_len;
+            std::ptr::copy_nonoverlapping(
+                dst_wide.as_ptr(),
+                base.add(header_size).cast::<u16>(),
+                dst_wide.len(),
+            );
+        }
+        Some((buffer, buf_len))
+    } else {
+        None
+    };
+
+    let mut src_wide_nul: Option<Vec<u16>> = None;
+    let mut dst_wide_nul: Option<Vec<u16>> = None;
+    let mut try_posix = !src_is_dir;
+
+    retry_windows_sharing(|| {
+        if try_posix && let Some((buffer, buf_len)) = rename_payload.as_ref() {
+            // Prefer NTFS atomic POSIX replace (`FileRenameInfoEx` with
+            // `REPLACE_IF_EXISTS | POSIX_SEMANTICS`), which replaces `dst` even
+            // while concurrent readers hold open handles to `dst` (`FILE_SHARE_DELETE`).
+            match OpenOptions::new()
+                .access_mode(DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(src)
+            {
+                Ok(handle) => {
+                    // SAFETY: `handle` is an open handle with `DELETE` access and `buffer` holds
+                    // a valid `FILE_RENAME_INFO` payload of `buf_len` bytes.
+                    let ok = unsafe {
+                        SetFileInformationByHandle(
+                            handle.as_raw_handle(),
+                            FileRenameInfoEx,
+                            buffer.as_ptr().cast(),
+                            *buf_len,
+                        )
+                    };
+                    if ok != 0 {
+                        return Ok(());
+                    }
+                    let err = std::io::Error::last_os_error();
+                    drop(handle);
+                    // Fall back to `MoveFileExW` immediately only when the filesystem
+                    // does not support `FileRenameInfoEx` / POSIX rename semantics
+                    // (e.g. FAT32/exFAT/SMB). Transient sharing errors retry POSIX.
+                    if matches!(err.raw_os_error(), Some(1 | 50 | 87 | 120)) {
+                        try_posix = false;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) if is_transient_windows_sharing_error(&err) => return Err(err),
+                Err(_) => {
+                    try_posix = false;
+                }
+            }
+        }
+
+        let src_nul = match &mut src_wide_nul {
+            Some(buf) => buf.as_slice(),
+            slot @ None => {
+                let mut wide = to_verbatim_windows_path(src)?;
+                wide.push(0);
+                slot.insert(wide).as_slice()
+            }
+        };
+        let dst_nul = dst_wide_nul.get_or_insert_with(|| {
+            let mut wide = dst_wide.clone();
+            wide.push(0);
+            wide
+        });
+        // `MoveFileExW` refuses `MOVEFILE_REPLACE_EXISTING` on directories.
+        let flags = if src_is_dir {
+            0
+        } else {
+            MOVEFILE_REPLACE_EXISTING
+        };
+        // SAFETY: both paths are NUL-terminated verbatim UTF-16 strings.
+        let ok = unsafe { MoveFileExW(src_nul.as_ptr(), dst_nul.as_ptr(), flags) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+#[cfg(windows)]
+fn unlink_posix_windows(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+
+    let mut try_posix = true;
+    retry_windows_sharing(|| {
+        if try_posix {
+            match OpenOptions::new()
+                .access_mode(DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+            {
+                Ok(handle) => {
+                    let info = FILE_DISPOSITION_INFO_EX {
+                        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                    };
+                    // SAFETY: `handle` is an open handle with `DELETE` access and `info` is
+                    // a valid `FILE_DISPOSITION_INFO_EX`.
+                    let ok = unsafe {
+                        SetFileInformationByHandle(
+                            handle.as_raw_handle(),
+                            FileDispositionInfoEx,
+                            (&raw const info).cast(),
+                            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+                        )
+                    };
+                    if ok != 0 {
+                        drop(handle);
+                        return Ok(());
+                    }
+                    let err = std::io::Error::last_os_error();
+                    drop(handle);
+                    if matches!(err.raw_os_error(), Some(1 | 50 | 87 | 120)) {
+                        try_posix = false;
+                        return fs::remove_file(path);
+                    }
+                    return Err(err);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(err),
+                Err(err) if is_transient_windows_sharing_error(&err) => {
+                    if let Ok(meta) = fs::symlink_metadata(path)
+                        && meta.file_attributes()
+                            & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                            == (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                    {
+                        try_posix = false;
+                        return fs::remove_dir(path);
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    try_posix = false;
+                }
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                == (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+        {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
+    })
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -1751,9 +2248,19 @@ impl ColdCacheManager {
     /// quota of 10% of filesystem capacity, capped at 100 GiB. At least 5%
     /// or 5 GiB (whichever is larger) remains reserved for the filesystem.
     pub fn open_default() -> Result<Self, String> {
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| "HOME is not set; cannot locate the paged cache".to_string())?;
-        Self::open_default_at(PathBuf::from(home).join(".mlx-node/cache/paged/v1"))
+        #[cfg(windows)]
+        let home = resolve_home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))?;
+        #[cfg(not(windows))]
+        let home = PathBuf::from(
+            std::env::var_os("HOME")
+                .ok_or_else(|| "HOME is not set; cannot locate the paged cache".to_string())?,
+        );
+        Self::open_default_at(
+            home.join(".mlx-node")
+                .join("cache")
+                .join("paged")
+                .join("v1"),
+        )
     }
 
     /// Open a custom root with the same automatic quota policy as
@@ -2876,12 +3383,13 @@ impl ColdCacheManager {
             }
             // Permanently unreadable regular file (e.g. mode 000): clear the
             // unopenable entry and de-index so future writes can recover.
-            // On unix, require `observed_entry.is_some()` so an unreadable
-            // root directory (where `stat_identity` also fails with EACCES)
-            // stays non-pruning rather than looking missing.
+            // On unix and windows, require `observed_entry.is_some()` so an
+            // unreadable root directory (where `stat_identity` also fails with
+            // EACCES / ERROR_ACCESS_DENIED) stays non-pruning rather than
+            // looking missing.
             Err(err)
                 if err.kind() == std::io::ErrorKind::PermissionDenied
-                    && (cfg!(not(unix)) || observed_entry.is_some()) =>
+                    && (cfg!(not(any(unix, windows))) || observed_entry.is_some()) =>
             {
                 ObjectRead::Corrupt
             }
@@ -2929,7 +3437,11 @@ impl ColdCacheManager {
             }
             ObjectRead::Corrupt => {
                 self.shared.stats.misses.fetch_add(1, Ordering::Relaxed);
-                if opened_file.is_some() {
+                // Close the opened handle before running cleanup hooks or
+                // unlinking on disk so Windows never holds a self-inflicted
+                // open handle to the corrupt entry being replaced or pruned.
+                let was_opened = opened_file.take().is_some();
+                if was_opened {
                     self.shared
                         .stats
                         .corruptions
@@ -3572,10 +4084,11 @@ fn relabel_state(
     };
     let observed_identity = open_identity(&old_file);
     let header_res = {
+        let source = &mut old_file;
         #[cfg(test)]
         {
             let mut reader = FaultingSourceReader {
-                inner: &mut old_file,
+                inner: source,
                 shared,
                 stage: RelabelSourceFaultStage::Header,
             };
@@ -3583,7 +4096,7 @@ fn relabel_state(
         }
         #[cfg(not(test))]
         {
-            read_state_header(&mut old_file, relabel.key, relabel.fingerprint, cap)
+            read_state_header(source, relabel.key, relabel.fingerprint, cap)
         }
     };
     let header = match header_res {
@@ -3619,6 +4132,7 @@ fn relabel_state(
     );
     let new_size = state_object_bytes(&relabel.layout, &relabel.label);
     let mut source_failure = None;
+    let mut old_file = Some(old_file);
     let persist_res = persist_with(
         shared,
         relabel.key,
@@ -3626,6 +4140,14 @@ fn relabel_state(
         new_size,
         room,
         |out_file| {
+            // Take ownership of `old_file` so its handle is always closed once
+            // streaming finishes (or errors) and BEFORE `persist_with` renames
+            // `&temp` over `&destination` (critical on Windows).
+            let Some(mut source) = old_file.take() else {
+                return Err(std::io::Error::other(
+                    "relabel source handle already consumed",
+                ));
+            };
             out_file.write_all(&placeholder_header)?;
             let mut old_hasher = state_checksum_prefix(&header.layout, &header.label);
             let mut new_hasher = state_checksum_prefix(&relabel.layout, &relabel.label);
@@ -3639,7 +4161,7 @@ fn relabel_state(
                     #[cfg(test)]
                     {
                         let mut reader = FaultingSourceReader {
-                            inner: &mut old_file,
+                            inner: &mut source,
                             shared,
                             stage: RelabelSourceFaultStage::Payload,
                         };
@@ -3647,7 +4169,7 @@ fn relabel_state(
                     }
                     #[cfg(not(test))]
                     {
-                        old_file.read_exact(slice)
+                        source.read_exact(slice)
                     }
                 };
                 if let Err(err) = read_res {
@@ -3669,7 +4191,7 @@ fn relabel_state(
                     #[cfg(test)]
                     {
                         let mut reader = FaultingSourceReader {
-                            inner: &mut old_file,
+                            inner: &mut source,
                             shared,
                             stage: RelabelSourceFaultStage::Tail,
                         };
@@ -3677,7 +4199,7 @@ fn relabel_state(
                     }
                     #[cfg(not(test))]
                     {
-                        old_file.read(&mut tail)
+                        source.read(&mut tail)
                     }
                 };
                 match tail_res {
@@ -3696,6 +4218,7 @@ fn relabel_state(
                     }
                 }
             }
+            drop(source);
             if hex_encode(&old_hasher.finalize()) != header.checksum {
                 source_failure = Some(RelabelSourceFailure::Corrupt);
                 return Err(std::io::Error::new(
@@ -3725,7 +4248,7 @@ fn relabel_state(
         Ok(()) => Ok(new_size),
         Err(error) => match source_failure {
             Some(RelabelSourceFailure::Corrupt) => {
-                drop(old_file);
+                drop(old_file.take());
                 shared.stats.misses.fetch_add(1, Ordering::Relaxed);
                 shared.stats.corruptions.fetch_add(1, Ordering::Relaxed);
                 prune_failed_load(shared, relabel.key, &name, observed_identity);
@@ -3750,18 +4273,33 @@ fn persist_encoded(
 }
 
 fn is_space_io_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
     #[cfg(unix)]
     {
-        if error.kind() == std::io::ErrorKind::StorageFull {
-            return true;
-        }
         let raw = error.raw_os_error();
         raw == Some(rustix::io::Errno::NOSPC.raw_os_error())
             || raw == Some(rustix::io::Errno::DQUOT.raw_os_error())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        error.kind() == std::io::ErrorKind::StorageFull
+        use windows_sys::Win32::Foundation::{
+            ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED, ERROR_HANDLE_DISK_FULL,
+        };
+        error
+            .raw_os_error()
+            .and_then(|raw| u32::try_from(raw).ok())
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    ERROR_HANDLE_DISK_FULL | ERROR_DISK_FULL | ERROR_DISK_QUOTA_EXCEEDED
+                )
+            })
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        false
     }
 }
 
@@ -3831,7 +4369,7 @@ fn persist_with(
         std::process::id(),
         now_tick()
     );
-    let mut file = {
+    let file = {
         #[cfg(test)]
         let injected = shared.maybe_fail_persist(PersistFaultStage::CreateTemp);
         #[cfg(not(test))]
@@ -3841,22 +4379,29 @@ fn persist_with(
             .map_err(|e| PersistError::io("create cold-cache temp file", e))?
     };
     if let Err(error) = (|| -> Result<(), PersistError> {
-        write(&mut file).map_err(|e| PersistError::io("write cold-cache file", e))?;
-        let written = file
-            .metadata()
-            .map_err(|e| PersistError::io("stat cold-cache file", e))?
-            .len();
-        if written != size {
-            return Err(format!("cold-cache object is {written} bytes, charged {size}").into());
-        }
         {
-            #[cfg(test)]
-            let injected = shared.maybe_fail_persist(PersistFaultStage::SyncPayload);
-            #[cfg(not(test))]
-            let injected: std::io::Result<()> = Ok(());
-            injected
-                .and_then(|()| sync_payload(&file))
-                .map_err(|e| PersistError::io("sync cold-cache file", e))?;
+            // Scope `file` so its OS handle is always closed after `sync_payload`
+            // (and on any write/stat/sync error) BEFORE `rename(&temp, &destination)`
+            // or error-path `unlink(&temp)` runs — preventing Windows sharing errors
+            // or delete-pending temp leftovers.
+            let mut file = file;
+            write(&mut file).map_err(|e| PersistError::io("write cold-cache file", e))?;
+            let written = file
+                .metadata()
+                .map_err(|e| PersistError::io("stat cold-cache file", e))?
+                .len();
+            if written != size {
+                return Err(format!("cold-cache object is {written} bytes, charged {size}").into());
+            }
+            {
+                #[cfg(test)]
+                let injected = shared.maybe_fail_persist(PersistFaultStage::SyncPayload);
+                #[cfg(not(test))]
+                let injected: std::io::Result<()> = Ok(());
+                injected
+                    .and_then(|()| sync_payload(&file))
+                    .map_err(|e| PersistError::io("sync cold-cache file", e))?;
+            }
         }
         // The index lock spans [rename + index publish] so a concurrent
         // failed-load cleanup can never observe the renamed file without
@@ -4760,15 +5305,15 @@ fn quarantine_name(name: &str) -> String {
     format!(".blocked.{name}.{}.{}", std::process::id(), now_tick())
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum EntryKind {
     Regular,
     Directory,
     Other,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct FileIdentity {
     device: u64,
     inode: u64,
@@ -4783,7 +5328,12 @@ fn open_identity(file: &File) -> Option<FileIdentity> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_identity(file: &File) -> Option<FileIdentity> {
+    file_info_by_handle(file).map(|info| identity_from_win_info(&info))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_identity(_file: &File) -> Option<FileIdentity> {
     None
 }
@@ -12844,7 +13394,13 @@ mod tests {
             {
                 std::io::Error::from_raw_os_error(libc::ENOSPC)
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                std::io::Error::from_raw_os_error(
+                    windows_sys::Win32::Foundation::ERROR_DISK_FULL as i32,
+                )
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 std::io::Error::from(std::io::ErrorKind::StorageFull)
             }
@@ -12860,6 +13416,18 @@ mod tests {
         ];
         #[cfg(unix)]
         space_errors.push(("EDQUOT", || std::io::Error::from_raw_os_error(libc::EDQUOT)));
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::{
+                ERROR_DISK_QUOTA_EXCEEDED, ERROR_HANDLE_DISK_FULL,
+            };
+            space_errors.push(("ERROR_HANDLE_DISK_FULL", || {
+                std::io::Error::from_raw_os_error(ERROR_HANDLE_DISK_FULL as i32)
+            }));
+            space_errors.push(("ERROR_DISK_QUOTA_EXCEEDED", || {
+                std::io::Error::from_raw_os_error(ERROR_DISK_QUOTA_EXCEEDED as i32)
+            }));
+        }
 
         let relabel_req = ColdStateRelabel {
             key,
@@ -13094,5 +13662,420 @@ mod tests {
 
         drop(manager);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolve_home_dir_falls_back_to_userprofile() {
+        use std::ffi::OsString;
+        assert_eq!(
+            resolve_home_dir(
+                Some(OsString::from(r"C:\home\alice")),
+                Some(OsString::from(r"C:\Users\alice")),
+            )
+            .unwrap(),
+            PathBuf::from(r"C:\home\alice")
+        );
+        assert_eq!(
+            resolve_home_dir(None, Some(OsString::from(r"C:\Users\alice"))).unwrap(),
+            PathBuf::from(r"C:\Users\alice")
+        );
+        assert_eq!(
+            resolve_home_dir(
+                Some(OsString::new()),
+                Some(OsString::from(r"C:\Users\alice")),
+            )
+            .unwrap(),
+            PathBuf::from(r"C:\Users\alice")
+        );
+        assert!(resolve_home_dir(None, None).is_err());
+        assert!(resolve_home_dir(Some(OsString::new()), Some(OsString::new())).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_root_space_and_open_default_at() {
+        let root = temp_root("win-space");
+        let dir = RootDir::open_at_path(root.clone()).unwrap();
+        let (total, available) = dir.space().expect("GetDiskFreeSpaceExW must succeed");
+        assert!(total > 0, "volume total bytes must be positive");
+        assert!(
+            available <= total,
+            "available ({available}) must not exceed total ({total})"
+        );
+        drop(dir);
+
+        let manager = ColdCacheManager::open_default_at(root.clone()).unwrap();
+        assert_eq!(manager.root(), root.as_path());
+        assert!(manager.quota_bytes() > 0);
+        assert!(manager.quota_bytes() <= MAX_DEFAULT_QUOTA);
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stat_identity_matches_open_identity_and_detects_replacement() {
+        let root = temp_root("win-identity");
+        let dir = RootDir::open_at_path(root.clone()).unwrap();
+        let file_name = "sample.safetensors";
+        fs::write(root.join(file_name), b"generation-1").unwrap();
+
+        // `stat_identity` must succeed even while another handle is open and
+        // must match `open_identity` from that handle.
+        let handle = dir.open_existing(file_name).unwrap();
+        let opened_id = open_identity(&handle).expect("open_identity on Windows");
+        let (stated_id, kind) = dir
+            .stat_identity(file_name)
+            .expect("stat_identity while handle open");
+        assert_eq!(kind, EntryKind::Regular);
+        assert_eq!(stated_id, opened_id);
+
+        // Replacing the file via temp + rename while `handle` stays open must
+        // yield a distinct `(device, inode)` identity on disk.
+        let tmp_name = ".replace.tmp";
+        {
+            let mut tmp = dir.create_exclusive(tmp_name).unwrap();
+            tmp.write_all(b"generation-2").unwrap();
+            tmp.sync_all().unwrap();
+        }
+        dir.rename(tmp_name, file_name).unwrap();
+        let (new_id, new_kind) = dir.stat_identity(file_name).unwrap();
+        assert_eq!(new_kind, EntryKind::Regular);
+        assert_ne!(new_id, opened_id);
+        drop(handle);
+
+        // Plain directories report `EntryKind::Directory`.
+        let sub = "subdir";
+        fs::create_dir(root.join(sub)).unwrap();
+        let (_, sub_kind) = dir.stat_identity(sub).unwrap();
+        assert_eq!(sub_kind, EntryKind::Directory);
+        assert!(dir.stat_identity("does-not-exist").is_none());
+
+        drop(dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_existing_supports_set_times_and_lru_touch() {
+        let root = temp_root("win-set-times");
+        let dir = RootDir::open_at_path(root.clone()).unwrap();
+        let file_name = "touch.safetensors";
+        fs::write(root.join(file_name), b"payload").unwrap();
+
+        // 100ns-aligned timestamp (exact NTFS FILETIME precision).
+        let target_nanos = 1_700_000_000_123_456_700u64;
+        let target_time = UNIX_EPOCH + Duration::from_nanos(target_nanos);
+        let file = dir.open_existing(file_name).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(target_time))
+            .expect("open_existing handle must grant FILE_WRITE_ATTRIBUTES");
+        drop(file);
+
+        let (_, mtime) = dir.stat_file(file_name).unwrap();
+        assert_eq!(mtime, u128::from(target_nanos));
+
+        // Read-only attribute still opens for reading cleanly.
+        let mut perms = fs::metadata(root.join(file_name)).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(root.join(file_name), perms).unwrap();
+        let mut ro_file = dir.open_existing(file_name).unwrap();
+        let mut contents = Vec::new();
+        ro_file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"payload");
+        drop(ro_file);
+
+        let mut perms = fs::metadata(root.join(file_name)).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(root.join(file_name), perms).unwrap();
+        drop(dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_persist_with_overwrites_while_reader_handle_is_open() {
+        let root = temp_root("win-overwrite-open-reader");
+        let fp = fingerprint();
+        let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[1, 2, 3, 4], &[], 0, 0);
+        let mut first = block(key);
+        first.layers[0].keys = vec![11, 12, 13, 14];
+        let mut second = block(key);
+        second.layers[0].keys = vec![91, 92, 93, 94];
+
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 2).unwrap();
+        persist_block_in(&manager.shared, &first, MakeRoom::Evict).unwrap();
+
+        // Hold an open read handle to the committed block while overwriting it.
+        let name = object_file_name(&key, ColdGroup::Kv);
+        let mut reader = manager.shared.root.open_existing(&name).unwrap();
+
+        assert!(
+            persist_tracked(&manager.shared, || {
+                persist_block_in(&manager.shared, &second, MakeRoom::Evict)
+            }),
+            "atomic replace over an open reader handle must succeed on Windows"
+        );
+        assert!(
+            manager.takes_tracked_writes(),
+            "overwrite with open reader must not poison tracked_failed"
+        );
+
+        // The already-open handle still reads the first generation cleanly.
+        let mut old_bytes = Vec::new();
+        reader.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(decode_block(&old_bytes, key, fp).unwrap(), first);
+        drop(reader);
+
+        // Fresh loads see the replacement generation.
+        assert_eq!(manager.load(key, fp), Some(second));
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_relabel_and_corrupt_pruning_and_dir_obstruction() {
+        let root = temp_root("win-relabel-corrupt");
+        let fp = fingerprint();
+        let manager = ColdCacheManager::open_at(root.clone(), 8 << 20, 0, 4).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+
+        // 1. State write + off-thread relabel succeeds cleanly on Windows.
+        let key = state_key(201);
+        let mut original = state_object(key, vec![4096, 2048]);
+        original.label.checkpoint = true;
+        original.label.last_used = 7;
+        let layout = original.layout.clone();
+        let payload = original.payload.clone();
+        let relabeled_label = ColdStateLabel {
+            checkpoint: false,
+            last_used: 42,
+            ..original.label.clone()
+        };
+        manager
+            .enqueue_state(original, MakeRoom::Evict, tx)
+            .unwrap();
+        assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+
+        manager
+            .enqueue_state_relabel(
+                ColdStateRelabel {
+                    key,
+                    fingerprint: fp,
+                    layout: layout.clone(),
+                    label: relabeled_label.clone(),
+                },
+                MakeRoom::Refuse,
+                rtx,
+            )
+            .unwrap();
+        let res = rrx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(res.ok);
+        assert!(manager.takes_tracked_writes());
+        let mut loaded = vec![0u8; payload.len()];
+        assert_eq!(
+            manager.load_state(key, fp, &layout, &[], &mut loaded),
+            Some(relabeled_label)
+        );
+        assert_eq!(loaded, payload);
+
+        // 2. Corrupt `.safetensors` file is unlinked and de-indexed.
+        let bad_key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[9, 8, 7, 6], &[], 0, 0);
+        let bad_path = root.join(object_file_name(&bad_key, ColdGroup::Kv));
+        fs::write(&bad_path, b"corrupt safetensors bytes").unwrap();
+        assert!(manager.load(bad_key, fp).is_none());
+        assert!(
+            !bad_path.exists(),
+            "corrupt file must be unlinked on Windows"
+        );
+        assert!(!manager.contains(&bad_key));
+        assert_eq!(manager.stats().corruptions, 1);
+
+        // 3. Non-empty obstructing directory is quarantined without deleting contents.
+        let dir_key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[5, 5, 5, 5], &[], 0, 0);
+        let dir_path = root.join(object_file_name(&dir_key, ColdGroup::Kv));
+        fs::create_dir(&dir_path).unwrap();
+        fs::write(dir_path.join("keep.txt"), b"precious").unwrap();
+        assert!(manager.load(dir_key, fp).is_none());
+        assert!(
+            !dir_path.exists(),
+            "obstructing directory must be moved aside"
+        );
+        let quarantined: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".blocked."))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(
+            fs::read(quarantined[0].path().join("keep.txt")).unwrap(),
+            b"precious"
+        );
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_is_space_io_error_classifies_win32_codes() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_DISK_QUOTA_EXCEEDED,
+            ERROR_HANDLE_DISK_FULL, ERROR_NOT_ENOUGH_QUOTA, ERROR_SHARING_VIOLATION,
+        };
+        for code in [
+            ERROR_HANDLE_DISK_FULL,
+            ERROR_DISK_FULL,
+            ERROR_DISK_QUOTA_EXCEEDED,
+        ] {
+            let err = std::io::Error::from_raw_os_error(code as i32);
+            assert!(
+                is_space_io_error(&err),
+                "Win32 code {code} must be classified as a space error"
+            );
+        }
+        // `ERROR_NOT_ENOUGH_QUOTA` (1816) is memory/pagefile quota, not disk space.
+        for code in [
+            ERROR_ACCESS_DENIED,
+            ERROR_SHARING_VIOLATION,
+            ERROR_NOT_ENOUGH_QUOTA,
+        ] {
+            let err = std::io::Error::from_raw_os_error(code as i32);
+            assert!(
+                !is_space_io_error(&err),
+                "Win32 code {code} must not be classified as a space error"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_to_verbatim_windows_path_handles_drive_unc_prefixed_and_long_paths() {
+        let drive = to_verbatim_windows_path(Path::new(r"C:\cache\entry.safetensors")).unwrap();
+        assert_eq!(
+            String::from_utf16(&drive).unwrap(),
+            r"\\?\C:\cache\entry.safetensors"
+        );
+
+        let forward = to_verbatim_windows_path(Path::new("C:/cache/entry.safetensors")).unwrap();
+        assert_eq!(
+            String::from_utf16(&forward).unwrap(),
+            r"\\?\C:\cache\entry.safetensors"
+        );
+
+        let unc =
+            to_verbatim_windows_path(Path::new(r"\\server\share\cache\entry.safetensors")).unwrap();
+        assert_eq!(
+            String::from_utf16(&unc).unwrap(),
+            r"\\?\UNC\server\share\cache\entry.safetensors"
+        );
+
+        let verbatim =
+            to_verbatim_windows_path(Path::new(r"\\?\C:\already\prefixed\file.bin")).unwrap();
+        assert_eq!(
+            String::from_utf16(&verbatim).unwrap(),
+            r"\\?\C:\already\prefixed\file.bin"
+        );
+
+        let device = to_verbatim_windows_path(Path::new(r"\\.\C:\device\path")).unwrap();
+        assert_eq!(String::from_utf16(&device).unwrap(), r"\\.\C:\device\path");
+
+        let long_input = format!(r"C:\{}\entry.safetensors", "a".repeat(280));
+        let long_wide = to_verbatim_windows_path(Path::new(&long_input)).unwrap();
+        let long_str = String::from_utf16(&long_wide).unwrap();
+        assert!(long_str.len() > 260, "expected > MAX_PATH, got {long_str}");
+        assert_eq!(long_str, format!(r"\\?\{long_input}"));
+
+        assert_eq!(
+            to_verbatim_windows_path(Path::new("")).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_transient_sharing_error_classification_and_retry() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_DISK_FULL,
+            ERROR_DISK_QUOTA_EXCEEDED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
+            ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
+            ERROR_SHARING_VIOLATION,
+        };
+
+        for code in [
+            ERROR_ACCESS_DENIED,
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+        ] {
+            let err = std::io::Error::from_raw_os_error(code as i32);
+            assert!(
+                is_transient_windows_sharing_error(&err),
+                "Win32 code {code} must be classified as transient sharing error"
+            );
+        }
+        // Fallback-triggering unsupported codes (1, 50, 87, 120) and non-sharing errors
+        // must not trigger sharing-violation retry delays.
+        for code in [
+            ERROR_INVALID_FUNCTION,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_PARAMETER,
+            ERROR_CALL_NOT_IMPLEMENTED,
+            ERROR_FILE_NOT_FOUND,
+            ERROR_DISK_FULL,
+            ERROR_DISK_QUOTA_EXCEEDED,
+        ] {
+            let err = std::io::Error::from_raw_os_error(code as i32);
+            assert!(
+                !is_transient_windows_sharing_error(&err),
+                "Win32 code {code} must not be classified as transient sharing error"
+            );
+        }
+
+        // Transient sharing/lock errors recover within the retry budget.
+        let mut attempts = 0usize;
+        let recovered = retry_windows_sharing(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(std::io::Error::from_raw_os_error(
+                    ERROR_SHARING_VIOLATION as i32,
+                )),
+                2 => Err(std::io::Error::from_raw_os_error(
+                    ERROR_LOCK_VIOLATION as i32,
+                )),
+                _ => Ok(42usize),
+            }
+        });
+        assert_eq!(recovered.unwrap(), 42);
+        assert_eq!(attempts, 3);
+
+        // Unsupported codes do not retry.
+        let mut unsupported_attempts = 0usize;
+        let err = retry_windows_sharing::<()>(|| {
+            unsupported_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(
+                ERROR_NOT_SUPPORTED as i32,
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_NOT_SUPPORTED as i32));
+        assert_eq!(unsupported_attempts, 1);
+
+        // Persistent sharing violation stops after initial + 5 retries (6 total).
+        let mut exhausted_attempts = 0usize;
+        let err = retry_windows_sharing::<()>(|| {
+            exhausted_attempts += 1;
+            Err(std::io::Error::from_raw_os_error(
+                ERROR_SHARING_VIOLATION as i32,
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        assert_eq!(
+            exhausted_attempts,
+            1 + WINDOWS_SHARING_RETRY_DELAYS_MS.len()
+        );
     }
 }

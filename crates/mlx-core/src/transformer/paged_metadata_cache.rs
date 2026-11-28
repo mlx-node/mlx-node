@@ -1201,7 +1201,8 @@ pub(crate) fn probe_prefill_memory_snapshot(pool: &LayerKVPool) -> PagedPrefillM
             && limit > 0
     };
 
-    let metal = mlx_paged_attn::metal::MetalState::get()
+    #[cfg(target_os = "macos")]
+    let (recommended_working_set, current_allocated) = mlx_paged_attn::metal::MetalState::get()
         .ok()
         .map(|state| {
             (
@@ -1209,7 +1210,37 @@ pub(crate) fn probe_prefill_memory_snapshot(pool: &LayerKVPool) -> PagedPrefillM
                 state.device.current_allocated_size(),
             )
         })
-        .filter(|(recommended, _)| *recommended > 0);
+        .filter(|(recommended, _)| *recommended > 0)
+        .map_or((None, None), |(recommended, current)| {
+            (Some(recommended), Some(current))
+        });
+
+    #[cfg(not(target_os = "macos"))]
+    let (recommended_working_set, current_allocated) = {
+        let mut recommended = 0u64;
+        let recommended =
+            (unsafe { mlx_sys::mlx_max_recommended_working_set_size(&mut recommended) } == 0
+                && recommended > 0)
+                .then_some(recommended);
+        // On discrete CUDA GPUs, NVML `mlx_device_free_memory` bounds live VRAM
+        // usage across MLX + external pool + co-resident processes. On unified
+        // memory GPUs (e.g. Windows WDDM Spark N1X), NVML reports only the tiny
+        // dedicated carveout, so leave `current_allocated` as `None` and let
+        // `live_headroom` apply the allocator + `paged_pool_allocated_bytes`
+        // fallback against the full working set.
+        let current = if !crate::accelerator::caps().is_unified_memory {
+            recommended.and_then(|rec| {
+                let mut free = 0u64;
+                (unsafe { mlx_sys::mlx_device_free_memory(&mut free) } == 0
+                    && free > 0
+                    && free <= rec)
+                    .then(|| rec.saturating_sub(free))
+            })
+        } else {
+            None
+        };
+        (recommended, current)
+    };
     let pool_cfg = pool.config();
     let paged_pool_allocated_bytes = mlx_paged_attn::profile::bytes_per_block(
         pool.num_layers() as u32,
@@ -1225,8 +1256,8 @@ pub(crate) fn probe_prefill_memory_snapshot(pool: &LayerKVPool) -> PagedPrefillM
         allocator_active_bytes: allocator_ok.then_some(active),
         allocator_cached_bytes: allocator_ok.then_some(cached),
         allocator_limit_bytes: allocator_ok.then_some(limit),
-        metal_recommended_working_set_bytes: metal.map(|(recommended, _)| recommended),
-        metal_current_allocated_bytes: metal.map(|(_, current)| current),
+        metal_recommended_working_set_bytes: recommended_working_set,
+        metal_current_allocated_bytes: current_allocated,
         paged_pool_allocated_bytes,
     }
 }

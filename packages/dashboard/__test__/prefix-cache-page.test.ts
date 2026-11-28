@@ -152,6 +152,26 @@ describe('Cache page model caches', () => {
     expect(idle?.getAttribute('aria-disabled')).toBeNull();
   });
 
+  it('shows Idle with delete disabled when canLock is false and a row is free', async () => {
+    const page = await mountCache(
+      prefixCacheResponse({
+        canLock: false,
+        roots: [
+          prefixRoot({
+            namespaces: [prefixNamespace({ namespace: IDLE, lock: 'free', lastUsedMs: lastUsed, openedMs: lastUsed })],
+          }),
+        ],
+      }),
+    );
+    await waitFor(() => row(page.container, IDLE) !== null);
+    const idleRow = row(page.container, IDLE)!;
+    expect(idleRow.textContent).toContain('Idle');
+    const trigger = byRole(idleRow, 'button', `Delete cache ${IDLE.slice(0, 8)}…`);
+    expect(trigger?.getAttribute('aria-disabled')).toBe('true');
+    click(trigger);
+    expect(dialog()).toBeNull();
+  });
+
   it('deletes in steps after the confirm', async () => {
     const success = vi.spyOn(toast, 'success');
     const calls: ApiCall[] = [];

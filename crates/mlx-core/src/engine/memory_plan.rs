@@ -196,6 +196,34 @@ pub(crate) fn resolve_kv_format(
     Ok(format)
 }
 
+/// Resolve the GPU working-set bound from the backend's recommended working
+/// set, falling back to `cuda_total_bytes` on non-Metal CUDA hosts when the
+/// recommended working set query reports `None`/0.
+fn resolve_working_set(
+    recommended: Option<u64>,
+    has_metal: bool,
+    has_cuda: bool,
+    cuda_total_bytes: u64,
+) -> Option<u64> {
+    recommended.or(if !has_metal && has_cuda {
+        match cuda_total_bytes {
+            0 => None,
+            bytes => Some(bytes),
+        }
+    } else {
+        None
+    })
+}
+
+fn effective_working_set() -> Option<u64> {
+    resolve_working_set(
+        recommended_working_set(),
+        crate::accelerator::host_has_metal(),
+        crate::accelerator::host_has_cuda(),
+        crate::accelerator::caps().total_device_bytes,
+    )
+}
+
 /// The device now; `None` when the working set (Metal recommended working set,
 /// or CUDA `total_device_bytes` on non-Metal CUDA hosts) or MLX's active bytes
 /// are unreadable.
@@ -208,16 +236,7 @@ pub(crate) fn live_memory() -> Option<LiveMemory> {
     if let Some(live) = LIVE_MEMORY_OVERRIDE.with(std::cell::Cell::get) {
         return Some(live);
     }
-    let working_set_bytes = recommended_working_set().or_else(|| {
-        if !crate::accelerator::host_has_metal() && crate::accelerator::host_has_cuda() {
-            match crate::accelerator::caps().total_device_bytes {
-                0 => None,
-                bytes => Some(bytes),
-            }
-        } else {
-            None
-        }
-    })?;
+    let working_set_bytes = effective_working_set()?;
     let mut active_bytes = 0u64;
     // SAFETY: the probe writes one u64 through a valid pointer and reports
     // failure through its return code.
@@ -233,9 +252,15 @@ pub(crate) fn live_memory() -> Option<LiveMemory> {
 
 /// The hard budget with no `--max-memory`, for a load without a plan.
 pub(crate) fn automatic_hard_budget() -> Result<u64, String> {
-    recommended_working_set()
+    effective_working_set()
         .map(|working_set| hard_budget_bytes(working_set, None, Margin::Unguarded))
-        .ok_or_else(|| "Metal recommended working set unavailable".to_string())
+        .ok_or_else(|| {
+            if !crate::accelerator::host_has_metal() && crate::accelerator::host_has_cuda() {
+                "CUDA device memory budget unavailable".to_string()
+            } else {
+                "Metal recommended working set unavailable".to_string()
+            }
+        })
 }
 
 /// What set the hard budget (Splash `memoryBound`): a `--max-memory` equal to
@@ -1355,3 +1380,53 @@ pub(crate) fn plan_streamed_store(inputs: &StreamedInputs) -> Result<StorePlan, 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod working_set_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_working_set_uses_cuda_fallback_only_off_metal() {
+        // Metal uses recommended working set directly and never falls back to CUDA total.
+        assert_eq!(
+            resolve_working_set(Some(96 * GIB), true, false, 128 * GIB),
+            Some(96 * GIB)
+        );
+        assert_eq!(resolve_working_set(None, true, false, 128 * GIB), None);
+
+        // Non-Metal CUDA prefers recommended working set, and falls back to total_device_bytes.
+        assert_eq!(
+            resolve_working_set(Some(120 * GIB), false, true, 128 * GIB),
+            Some(120 * GIB)
+        );
+        assert_eq!(
+            resolve_working_set(None, false, true, 128 * GIB),
+            Some(128 * GIB)
+        );
+        assert_eq!(resolve_working_set(None, false, true, 0), None);
+
+        // CPU-only host has no GPU working set.
+        assert_eq!(resolve_working_set(None, false, false, 64 * GIB), None);
+    }
+
+    #[test]
+    fn automatic_hard_budget_succeeds_on_gpu_hosts() {
+        let has_metal = crate::accelerator::host_has_metal();
+        let has_cuda = crate::accelerator::host_has_cuda();
+        if has_metal || has_cuda {
+            let ws = effective_working_set().expect("GPU host should expose a working set");
+            assert!(ws > 0);
+            let budget = automatic_hard_budget().expect("automatic_hard_budget should succeed");
+            assert_eq!(budget, hard_budget_bytes(ws, None, Margin::Unguarded));
+            assert!(budget > 0);
+            if has_cuda && !has_metal {
+                assert!(
+                    recommended_working_set().is_some_and(|v| v > 0),
+                    "CUDA mlx_max_recommended_working_set_size should report device memory"
+                );
+            }
+        } else {
+            assert!(automatic_hard_budget().is_err());
+        }
+    }
+}

@@ -26,8 +26,7 @@ use crate::transformer::{Activations, KvFormat};
 
 use super::config::Inkling2Config;
 use super::kv_cache::{
-    INKLING2_PAGED_BLOCK_SIZE, INKLING2_PAGED_PREFILL_MAX_CHUNK, default_inkling2_kv_format,
-    kv_format_metal_layout,
+    INKLING2_PAGED_BLOCK_SIZE, INKLING2_PAGED_PREFILL_MAX_CHUNK, kv_format_metal_layout,
 };
 
 /// Concurrent decode lane cap at or above 256 GB physical RAM.
@@ -334,15 +333,15 @@ pub(crate) fn decode_transient_bytes(config: &Inkling2Config, lanes: u32) -> u64
     .max(16 << 20)
 }
 
-/// Parse and validate `kvFormat` load option (defaults to INT8 on Metal paged, BF16 on CUDA and
-/// CPU; explicit `'int8'` remains supported on both Metal paged and the CUDA Inkling2 fast backend).
+/// Parse and validate `kvFormat` load option (defaults to INT8 on GPU paged Metal/CUDA, BF16 on
+/// flat CUDA and CPU; explicit `'int8'` remains supported on GPU paged and flat CUDA fast).
 pub(crate) fn resolve_kv_format(label: &str, requested: Option<&str>) -> Result<KvFormat> {
-    let metal_paged = crate::engine::persistence::compiled_forward_backend_available();
-    let int8_supported = metal_paged || super::cuda_forward::cuda_fast_enabled();
-    let default_fmt = if metal_paged {
+    let paged = super::persistence::inkling2_paged_backend_enabled();
+    let int8_supported = paged || super::cuda_forward::cuda_fast_enabled();
+    let default_fmt = if paged {
         KvFormat::Int8
     } else {
-        default_inkling2_kv_format()
+        KvFormat::Bf16
     };
     resolve_kv_format_shared(
         &format!("{label} load"),
@@ -350,7 +349,7 @@ pub(crate) fn resolve_kv_format(label: &str, requested: Option<&str>) -> Result<
         default_fmt,
         int8_supported,
         || {
-            "int8 K/V requires the Metal paged or CUDA Inkling2 fast backend; load with kvFormat 'bf16'"
+            "int8 K/V requires the GPU paged or CUDA Inkling2 fast backend; load with kvFormat 'bf16'"
                 .to_string()
         },
     )
@@ -395,7 +394,7 @@ pub(crate) fn resolve_effective_kv_format_with_env(
         default_fmt,
         int8_supported,
         || {
-            "int8 K/V requires the Metal paged or CUDA Inkling2 fast backend; load with kvFormat 'bf16'"
+            "int8 K/V requires the GPU paged or CUDA Inkling2 fast backend; load with kvFormat 'bf16'"
                 .to_string()
         },
     )?;

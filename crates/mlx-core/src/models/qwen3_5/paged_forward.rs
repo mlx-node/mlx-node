@@ -2914,9 +2914,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn note_tail_writes(adapter: &PagedKVCacheAdapter, layer_kinds: &[Qwen3_5LayerKind]) {
-    #[cfg(target_os = "macos")]
     if let Some(Qwen3_5LayerKind::FullAttentionPaged { paged_idx }) = layer_kinds.last() {
         let ready = adapter.pool_writes_evaluated(*paged_idx);
         PREFILL_TAIL_WRITES_READY.with(|log| log.borrow_mut().push(ready));
@@ -3469,11 +3467,10 @@ fn paged_verify_core(
     if let Some(gdn) = gdn {
         #[cfg(test)]
         DFLASH2_VERIFY_FORWARDS.with(|forwards| forwards.set(forwards.get() + 1));
-        let dst = gdn.destinations();
-        if dst.state.len() != n_linear || dst.conv.len() != n_linear {
+        if !gdn.has_verify_cells(n_linear) {
             return Err(Error::from_reason(format!(
                 "DFlash2 paged verify: {} GDN cells for {n_linear} linear layers",
-                dst.state.len()
+                gdn.verify_cell_count()
             )));
         }
     }
@@ -3748,11 +3745,10 @@ pub(crate) fn paged_verify_wave_input(
     let mut attn_lanes = Vec::with_capacity(lanes.len());
     let mut any_device = false;
     for (i, lane) in lanes.iter().enumerate() {
-        let dst = lane.gdn.destinations();
-        if dst.state.len() != n_linear || dst.conv.len() != n_linear {
+        if !lane.gdn.has_verify_cells(n_linear) {
             return Err(Error::from_reason(format!(
                 "DFlash2 verify wave: lane {i} has {} GDN cells for {n_linear} linear layers",
-                dst.state.len()
+                lane.gdn.verify_cell_count()
             )));
         }
         if lane.caches.len() != num_layers {
@@ -4439,3 +4435,706 @@ mod paged_prefill_layer_submit_tests {
 #[cfg(test)]
 #[path = "paged_forward_moe_tests.rs"]
 mod paged_forward_moe_tests;
+
+#[cfg(test)]
+mod cuda_dflash2_verify_tests {
+    use std::sync::{Arc, Mutex};
+
+    use mlx_paged_attn::metal::MetalDtype;
+    use mlx_paged_attn::{BlockAllocator, LayerKVPool, PageLayout, PagedAttentionConfig};
+
+    use super::*;
+    use crate::array::DType;
+    use crate::models::qwen3_5::config::Qwen3_5Config;
+    use crate::models::qwen3_5::decoder_layer::AttentionType;
+    use crate::models::qwen3_5::gated_delta_net::GdnLayerTape;
+    use crate::models::qwen3_5::gdn_blob::GdnStateBlobs;
+    use crate::models::qwen3_5::model::Qwen35Inner;
+
+    const BLOCK_SIZE: u32 = 16;
+    const CONTEXT_WINDOW: u32 = 128;
+    const VOCAB_SIZE: i32 = 64;
+    const VERIFY_ROWS: usize = 8;
+    const TAPS: [usize; 2] = [1, 3];
+
+    fn cuda_only_host() -> bool {
+        crate::accelerator::cuda_ops_available()
+            && !crate::engine::persistence::compiled_forward_backend_available()
+    }
+
+    fn tiny_bf16_model(seed: u64, tiled: bool) -> Result<Qwen35Inner> {
+        // SAFETY: deterministic seed for test weight construction.
+        unsafe { mlx_sys::mlx_seed(seed) };
+        let cfg = Qwen3_5Config {
+            vocab_size: VOCAB_SIZE,
+            hidden_size: 128,
+            num_layers: 4,
+            num_heads: 4,
+            num_kv_heads: 2,
+            intermediate_size: 256,
+            rms_norm_eps: 1e-6,
+            head_dim: 128,
+            tie_word_embeddings: true,
+            attention_bias: false,
+            max_position_embeddings: 512,
+            pad_token_id: 0,
+            eos_token_id: 1,
+            bos_token_id: 2,
+            linear_num_value_heads: 4,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 128,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 4,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000.0,
+            paged_cache_memory_mb: None,
+            paged_block_size: Some(BLOCK_SIZE),
+            n_mtp_layers: 0,
+            qwen35_gguf_gdn_layout: tiled.then(|| "tiled".to_string()),
+            kv_format: Some("bf16".to_string()),
+            rope_scaling: None,
+        };
+        let mut inner = Qwen35Inner::new(cfg)?;
+        let cast = |a: &MxArray| a.astype(DType::BFloat16);
+        let w = inner.embedding.get_weight();
+        inner.embedding.set_weight(&cast(&w)?)?;
+        let w = inner.final_norm.get_weight();
+        inner.final_norm.set_weight(&cast(&w)?)?;
+        if let Some(head) = inner.lm_head.as_mut() {
+            let w = head.get_weight();
+            head.set_weight(&cast(&w)?, "lm_head")?;
+        }
+        for layer in inner.layers.iter_mut() {
+            let w = layer.get_input_layernorm_weight();
+            layer.set_input_layernorm_weight(&cast(&w)?, DType::BFloat16)?;
+            let w = layer.get_post_attention_layernorm_weight();
+            layer.set_post_attention_layernorm_weight(&cast(&w)?, DType::BFloat16)?;
+            match &mut layer.attn {
+                AttentionType::Linear(gdn) => {
+                    let w = gdn.get_dt_bias();
+                    gdn.set_dt_bias(&cast(&w)?);
+                    let w = gdn.get_a_log();
+                    gdn.set_a_log(&cast(&w)?)?;
+                    let w = gdn.get_in_proj_qkvz_weight();
+                    gdn.set_in_proj_qkvz_weight(&cast(&w)?)?;
+                    let w = gdn.get_in_proj_ba_weight();
+                    gdn.set_in_proj_ba_weight(&cast(&w)?)?;
+                    let w = gdn.get_conv1d_weight();
+                    gdn.set_conv1d_weight(&cast(&w)?, DType::BFloat16)?;
+                    let w = gdn.get_norm_weight();
+                    gdn.set_norm_weight(&cast(&w)?, DType::BFloat16)?;
+                    let w = gdn.get_out_proj_weight();
+                    gdn.set_out_proj_weight(&cast(&w)?)?;
+                    assert_eq!(
+                        gdn.deferred_verify_refusal(),
+                        None,
+                        "tiny BF16 CUDA GDN layer must satisfy deferred verify contract"
+                    );
+                }
+                AttentionType::Full(attn) => {
+                    let w = attn.get_q_proj_weight();
+                    attn.set_q_proj_weight(&cast(&w)?)?;
+                    let w = attn.get_k_proj_weight();
+                    attn.set_k_proj_weight(&cast(&w)?)?;
+                    let w = attn.get_v_proj_weight();
+                    attn.set_v_proj_weight(&cast(&w)?)?;
+                    let w = attn.get_o_proj_weight();
+                    attn.set_o_proj_weight(&cast(&w)?)?;
+                    let w = attn.get_q_norm_weight();
+                    attn.set_q_norm_weight(&cast(&w)?, DType::BFloat16)?;
+                    let w = attn.get_k_norm_weight();
+                    attn.set_k_norm_weight(&cast(&w)?, DType::BFloat16)?;
+                }
+            }
+            if let Some(mlp) = layer.mlp.as_dense_mut() {
+                let w = mlp.get_gate_proj_weight();
+                mlp.set_gate_proj_weight(&cast(&w)?)?;
+                let w = mlp.get_up_proj_weight();
+                mlp.set_up_proj_weight(&cast(&w)?)?;
+                let w = mlp.get_down_proj_weight();
+                mlp.set_down_proj_weight(&cast(&w)?)?;
+            }
+        }
+        Ok(inner)
+    }
+
+    fn make_adapter(num_blocks: u32) -> Result<PagedKVCacheAdapter> {
+        let cfg = PagedAttentionConfig {
+            block_size: BLOCK_SIZE,
+            num_kv_heads: 2,
+            head_size: 128,
+            num_layers: 1,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(num_blocks * BLOCK_SIZE),
+            max_batch_size: Some(4),
+        };
+        let pool = Arc::new(
+            LayerKVPool::new_with_layout(
+                cfg,
+                num_blocks,
+                num_blocks,
+                MetalDtype::BFloat16,
+                PageLayout::default(),
+            )
+            .map_err(Error::from_reason)?,
+        );
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(
+            num_blocks, num_blocks, BLOCK_SIZE,
+        )));
+        PagedKVCacheAdapter::new(allocator, pool, BLOCK_SIZE).map_err(Error::from_reason)
+    }
+
+    fn fresh_caches(kinds: &[Qwen3_5LayerKind]) -> Vec<Qwen3_5LayerCache> {
+        kinds
+            .iter()
+            .map(|kind| match kind {
+                Qwen3_5LayerKind::Linear => Qwen3_5LayerCache::new_linear(),
+                Qwen3_5LayerKind::FullAttentionPaged { .. } => {
+                    Qwen3_5LayerCache::new_full_attention()
+                }
+            })
+            .collect()
+    }
+
+    fn prefill_seq(
+        model: &mut Qwen35Inner,
+        adapter: &mut PagedKVCacheAdapter,
+        seq: u32,
+        tokens: &[u32],
+    ) -> Result<Vec<Qwen3_5LayerCache>> {
+        let mut caches = fresh_caches(&model.layer_kinds);
+        adapter.begin_request(seq).map_err(Error::from_reason)?;
+        adapter
+            .allocate_suffix_blocks(tokens.len() as u32)
+            .map_err(Error::from_reason)?;
+        adapter.record_tokens(tokens).map_err(Error::from_reason)?;
+        let chunk = run_paged_prefill_one_chunk_tapped(
+            tokens,
+            0,
+            &model.embedding,
+            &mut model.layers,
+            &mut caches,
+            &model.layer_kinds,
+            adapter,
+            None,
+            None,
+            0,
+            &[],
+            ChunkOutput::Read,
+        )?;
+        chunk.eval_roots("cuda_dflash2_prefill")?;
+        adapter
+            .eval_pending_pool_writes()
+            .map_err(Error::from_reason)?;
+        Ok(caches)
+    }
+
+    fn to_f32_vec(arr: &MxArray) -> Result<Vec<f32>> {
+        let f = arr.astype(DType::Float32)?;
+        f.eval();
+        let vals = f.to_float32()?.to_vec();
+        for (i, &v) in vals.iter().enumerate() {
+            assert!(v.is_finite(), "non-finite value at index {i}: {v}");
+        }
+        Ok(vals)
+    }
+
+    fn assert_arrays_close(tag: &str, got: &MxArray, want: &MxArray, tol: f32) -> Result<()> {
+        assert_eq!(
+            got.shape()?.as_ref(),
+            want.shape()?.as_ref(),
+            "{tag}: shape mismatch"
+        );
+        let g = to_f32_vec(got)?;
+        let w = to_f32_vec(want)?;
+        let mut worst = 0.0f32;
+        let mut worst_idx = 0usize;
+        for (i, (&x, &y)) in g.iter().zip(&w).enumerate() {
+            let d = (x - y).abs();
+            if d > worst {
+                worst = d;
+                worst_idx = i;
+            }
+        }
+        assert!(
+            worst <= tol,
+            "{tag}: max_abs_diff={worst:.6} > tol={tol:.6} at idx {worst_idx} (got={}, want={})",
+            g[worst_idx],
+            w[worst_idx]
+        );
+        Ok(())
+    }
+
+    fn assert_linear_states_close(
+        tag: &str,
+        got: &[Qwen3_5LayerCache],
+        want: &[Qwen3_5LayerCache],
+        tol: f32,
+    ) -> Result<()> {
+        assert_eq!(got.len(), want.len());
+        for (layer, (gc, wc)) in got.iter().zip(want).enumerate() {
+            let (Qwen3_5LayerCache::Linear(ga), Qwen3_5LayerCache::Linear(wa)) = (gc, wc) else {
+                continue;
+            };
+            assert_arrays_close(
+                &format!("{tag} layer {layer} conv"),
+                ga.get(0).expect("got conv"),
+                wa.get(0).expect("want conv"),
+                tol,
+            )?;
+            assert_arrays_close(
+                &format!("{tag} layer {layer} recurrent"),
+                ga.get(1).expect("got recurrent"),
+                wa.get(1).expect("want recurrent"),
+                tol,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reference causal prefill over `prefix + verify_ids`, returning the final
+    /// `verify_ids.len()` logits, taps, and post-prefix caches over `prefix`.
+    fn reference_verify_logits_and_taps(
+        model: &mut Qwen35Inner,
+        prefix: &[u32],
+        verify_ids: &[u32],
+    ) -> Result<(MxArray, Vec<MxArray>)> {
+        let mut adapter = make_adapter(16)?;
+        let mut caches = prefill_seq(model, &mut adapter, 1, prefix)?;
+        adapter
+            .reserve_rows(verify_ids.len() as u32)
+            .map_err(Error::from_reason)?;
+        let mut tape = Vec::new();
+        let (out, taps) = paged_verify_core(
+            VerifyInput::Host(verify_ids),
+            &model.embedding,
+            &mut model.layers,
+            &mut caches,
+            &model.final_norm,
+            &model.lm_head,
+            &model.layer_kinds,
+            &mut adapter,
+            &mut tape,
+            0,
+            &TAPS,
+            None,
+            None,
+            false,
+            true,
+            VerifySubmit::Decode,
+        )?;
+        Ok((out.logits, taps))
+    }
+
+    fn run_cuda_paged_verify_core_two_cycle(tiled: bool) -> Result<()> {
+        let layout = if tiled { "tiled" } else { "hf_grouped" };
+        let mut model = tiny_bf16_model(4201 + u64::from(!tiled) * 100, tiled)?;
+        let prompt: [u32; 6] = [1, 2, 3, 4, 5, 6];
+        let cycle1: [u32; VERIFY_ROWS] = [7, 8, 9, 10, 11, 12, 13, 14];
+        let retracted: [u32; VERIFY_ROWS] = [30, 31, 32, 33, 34, 35, 36, 37];
+        let cycle2: [u32; VERIFY_ROWS] = [15, 16, 17, 18, 19, 20, 21, 22];
+        let keep1 = 5usize;
+        let keep2 = 3usize;
+
+        let mut adapter = make_adapter(16)?;
+        let mut caches = prefill_seq(&mut model, &mut adapter, 1, &prompt)?;
+        let mut blobs = GdnStateBlobs::pack(&caches, tiled)?
+            .ok_or_else(|| Error::from_reason("CUDA GdnStateBlobs::pack returned None"))?;
+        assert!(blobs.uses_cuda_cells());
+        assert!(blobs.destinations().state.is_empty());
+        assert!(blobs.destinations().conv.is_empty());
+        assert!(blobs.has_verify_cells(3));
+        assert_eq!(blobs.verify_cell_count(), 3);
+        blobs.apply_views(&mut caches)?;
+
+        // Negative validation: mismatched linear-layer count must still fail cleanly.
+        let short_kinds = vec![
+            Qwen3_5LayerKind::Linear,
+            Qwen3_5LayerKind::Linear,
+            Qwen3_5LayerKind::Linear,
+            Qwen3_5LayerKind::Linear,
+        ];
+        let mut bad_tape = Vec::new();
+        let bad = paged_verify_core(
+            VerifyInput::Host(&cycle1),
+            &model.embedding,
+            &mut model.layers,
+            &mut caches,
+            &model.final_norm,
+            &model.lm_head,
+            &short_kinds,
+            &mut adapter,
+            &mut bad_tape,
+            0,
+            &TAPS,
+            Some(&blobs),
+            None,
+            false,
+            true,
+            VerifySubmit::Decode,
+        );
+        let bad_err = bad.err().expect("mismatched linear count must fail");
+        assert!(
+            bad_err.reason.contains("3 GDN cells for 4 linear layers"),
+            "{layout}: unexpected error: {}",
+            bad_err.reason
+        );
+
+        // Cycle 1: first verify with `pending == None`.
+        adapter
+            .reserve_rows(VERIFY_ROWS as u32)
+            .map_err(Error::from_reason)?;
+        let mut tape1 = Vec::new();
+        let (logits1, taps1) = run_paged_dflash2_verify_step(
+            VerifyInput::Host(&cycle1),
+            &model.embedding,
+            &mut model.layers,
+            &mut caches,
+            &model.final_norm,
+            &model.lm_head,
+            &model.layer_kinds,
+            &mut adapter,
+            &mut tape1,
+            0,
+            &TAPS,
+            &blobs,
+            None,
+            CONTEXT_WINDOW,
+        )?;
+        let layer0_tape = tape1[0].as_ref().expect("linear layer 0 tape");
+        assert_eq!(
+            layer0_tape.kernel.tiled_heads, tiled,
+            "{layout}: tape layout"
+        );
+        assert_eq!(
+            layer0_tape.kernel.k.shape_at(2)?,
+            2,
+            "{layout}: compact Hk pending keys"
+        );
+        let (ref_logits1, ref_taps1) =
+            reference_verify_logits_and_taps(&mut model, &prompt, &cycle1)?;
+        assert_arrays_close(
+            &format!("{layout} cycle1 logits"),
+            &logits1,
+            &ref_logits1,
+            3e-2,
+        )?;
+        for (idx, (g, w)) in taps1.iter().zip(&ref_taps1).enumerate() {
+            assert_arrays_close(&format!("{layout} cycle1 tap {idx}"), g, w, 3e-2)?;
+        }
+
+        // Commit `keep1 = 5` rows via `retain_from_caches` + KV rollback.
+        adapter
+            .rollback_last_tokens((VERIFY_ROWS - keep1) as u32)
+            .map_err(Error::from_reason)?;
+        blobs.retain_from_caches(&tape1, keep1, &caches)?;
+
+        // Mid-turn retracted verify (`keep == 0`) must leave pending state intact.
+        adapter
+            .reserve_rows(VERIFY_ROWS as u32)
+            .map_err(Error::from_reason)?;
+        let mut retracted_tape = Vec::new();
+        let _ = run_paged_dflash2_verify_step(
+            VerifyInput::Host(&retracted),
+            &model.embedding,
+            &mut model.layers,
+            &mut caches,
+            &model.final_norm,
+            &model.lm_head,
+            &model.layer_kinds,
+            &mut adapter,
+            &mut retracted_tape,
+            0,
+            &TAPS,
+            &blobs,
+            None,
+            CONTEXT_WINDOW,
+        )?;
+        adapter
+            .rollback_last_tokens(VERIFY_ROWS as u32)
+            .map_err(Error::from_reason)?;
+        blobs.apply_views(&mut caches)?;
+
+        // Cycle 2: verify with `pending == Some((tape1, keep1))`.
+        adapter
+            .reserve_rows(VERIFY_ROWS as u32)
+            .map_err(Error::from_reason)?;
+        let mut tape2 = Vec::new();
+        let (logits2, taps2) = run_paged_dflash2_verify_step(
+            VerifyInput::Host(&cycle2),
+            &model.embedding,
+            &mut model.layers,
+            &mut caches,
+            &model.final_norm,
+            &model.lm_head,
+            &model.layer_kinds,
+            &mut adapter,
+            &mut tape2,
+            0,
+            &TAPS,
+            &blobs,
+            None,
+            CONTEXT_WINDOW,
+        )?;
+        let mut prefix2 = prompt.to_vec();
+        prefix2.extend_from_slice(&cycle1[..keep1]);
+        let (ref_logits2, ref_taps2) =
+            reference_verify_logits_and_taps(&mut model, &prefix2, &cycle2)?;
+        assert_arrays_close(
+            &format!("{layout} cycle2 logits"),
+            &logits2,
+            &ref_logits2,
+            4e-2,
+        )?;
+        for (idx, (g, w)) in taps2.iter().zip(&ref_taps2).enumerate() {
+            assert_arrays_close(&format!("{layout} cycle2 tap {idx}"), g, w, 4e-2)?;
+        }
+
+        // Commit `keep2 = 3` and settle; verify settled GDN states match eager prefill.
+        adapter
+            .rollback_last_tokens((VERIFY_ROWS - keep2) as u32)
+            .map_err(Error::from_reason)?;
+        blobs.retain_from_caches(&tape2, keep2, &caches)?;
+        blobs.settle(&mut caches)?;
+
+        let mut final_tokens = prefix2;
+        final_tokens.extend_from_slice(&cycle2[..keep2]);
+        let mut ref_adapter = make_adapter(16)?;
+        let ref_caches = prefill_seq(&mut model, &mut ref_adapter, 1, &final_tokens)?;
+        assert_linear_states_close(
+            &format!("{layout} settled after 2 cycles"),
+            &caches,
+            &ref_caches,
+            2e-2,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_paged_verify_core_two_cycle_matches_non_deferred_reference() -> Result<()> {
+        if !cuda_only_host() {
+            return Ok(());
+        }
+        for tiled in [true, false] {
+            run_cuda_paged_verify_core_two_cycle(tiled)?;
+        }
+        Ok(())
+    }
+
+    fn run_cuda_paged_verify_wave_two_cycle(tiled: bool) -> Result<()> {
+        let layout = if tiled { "tiled" } else { "hf_grouped" };
+        let mut model = tiny_bf16_model(4202 + u64::from(!tiled) * 100, tiled)?;
+        let prompt_a: [u32; 6] = [2, 4, 6, 8, 10, 12];
+        let prompt_b: [u32; 11] = [3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23];
+        let c1_a: [u32; VERIFY_ROWS] = [14, 16, 18, 20, 22, 24, 26, 28];
+        let c1_b: [u32; VERIFY_ROWS] = [25, 27, 29, 31, 33, 35, 37, 39];
+        let c2_a: [u32; VERIFY_ROWS] = [30, 32, 34, 36, 38, 40, 42, 44];
+        let c2_b: [u32; VERIFY_ROWS] = [41, 43, 45, 47, 49, 51, 53, 55];
+        let keep1 = [5usize, 2usize];
+        let keep2 = [3usize, 6usize];
+
+        // Wave rig (2 lanes in one adapter) and independent single-lane reference rig.
+        let mut wave_adapter = make_adapter(24)?;
+        let mut wave_caches_a = prefill_seq(&mut model, &mut wave_adapter, 10, &prompt_a)?;
+        let mut wave_caches_b = prefill_seq(&mut model, &mut wave_adapter, 20, &prompt_b)?;
+        let mut wave_gdn_a = GdnStateBlobs::pack(&wave_caches_a, tiled)?
+            .ok_or_else(|| Error::from_reason("wave lane A pack failed"))?;
+        let mut wave_gdn_b = GdnStateBlobs::pack(&wave_caches_b, tiled)?
+            .ok_or_else(|| Error::from_reason("wave lane B pack failed"))?;
+        wave_gdn_a.apply_views(&mut wave_caches_a)?;
+        wave_gdn_b.apply_views(&mut wave_caches_b)?;
+
+        let mut single_adapter = make_adapter(24)?;
+        let mut single_caches_a = prefill_seq(&mut model, &mut single_adapter, 10, &prompt_a)?;
+        let mut single_caches_b = prefill_seq(&mut model, &mut single_adapter, 20, &prompt_b)?;
+        let mut single_gdn_a = GdnStateBlobs::pack(&single_caches_a, tiled)?
+            .ok_or_else(|| Error::from_reason("single lane A pack failed"))?;
+        let mut single_gdn_b = GdnStateBlobs::pack(&single_caches_b, tiled)?
+            .ok_or_else(|| Error::from_reason("single lane B pack failed"))?;
+        single_gdn_a.apply_views(&mut single_caches_a)?;
+        single_gdn_b.apply_views(&mut single_caches_b)?;
+
+        let cycles: [(&str, &[u32; VERIFY_ROWS], &[u32; VERIFY_ROWS], [usize; 2]); 2] = [
+            ("wave_cycle1", &c1_a, &c1_b, keep1),
+            ("wave_cycle2", &c2_a, &c2_b, keep2),
+        ];
+
+        for (tag, ids_a, ids_b, keeps) in cycles {
+            for adapter in [&mut wave_adapter, &mut single_adapter] {
+                for (seq, ids) in [(10u32, ids_a.as_slice()), (20u32, ids_b.as_slice())] {
+                    adapter.activate_request(seq).map_err(Error::from_reason)?;
+                    adapter
+                        .reserve_rows(VERIFY_ROWS as u32)
+                        .map_err(Error::from_reason)?;
+                    adapter.record_tokens(ids).map_err(Error::from_reason)?;
+                }
+            }
+
+            if tag == "wave_cycle1" {
+                let bad_kinds = vec![Qwen3_5LayerKind::Linear; 4];
+                let mut bad_tape_a: Vec<Option<GdnLayerTape>> = Vec::new();
+                let mut bad_lanes = [VerifyWaveLane {
+                    seq: 10,
+                    ids: ids_a,
+                    caches: &mut wave_caches_a,
+                    gdn: &wave_gdn_a,
+                    tape: &mut bad_tape_a,
+                    rope_deltas: 0,
+                }];
+                let bad_err = paged_verify_wave(
+                    &mut bad_lanes,
+                    &model.embedding,
+                    &model.layers,
+                    &model.final_norm,
+                    &model.lm_head,
+                    &bad_kinds,
+                    &mut wave_adapter,
+                    &TAPS,
+                )
+                .err()
+                .expect("wave with mismatched linear count must fail");
+                assert!(
+                    bad_err
+                        .reason
+                        .contains("lane 0 has 3 GDN cells for 4 linear layers"),
+                    "{layout}: unexpected wave error: {}",
+                    bad_err.reason
+                );
+            }
+
+            let mut wave_tape_a: Vec<Option<GdnLayerTape>> = Vec::new();
+            let mut wave_tape_b: Vec<Option<GdnLayerTape>> = Vec::new();
+            let wave_outs = {
+                let mut lanes = [
+                    VerifyWaveLane {
+                        seq: 10,
+                        ids: ids_a,
+                        caches: &mut wave_caches_a,
+                        gdn: &wave_gdn_a,
+                        tape: &mut wave_tape_a,
+                        rope_deltas: 0,
+                    },
+                    VerifyWaveLane {
+                        seq: 20,
+                        ids: ids_b,
+                        caches: &mut wave_caches_b,
+                        gdn: &wave_gdn_b,
+                        tape: &mut wave_tape_b,
+                        rope_deltas: 0,
+                    },
+                ];
+                paged_verify_wave(
+                    &mut lanes,
+                    &model.embedding,
+                    &model.layers,
+                    &model.final_norm,
+                    &model.lm_head,
+                    &model.layer_kinds,
+                    &mut wave_adapter,
+                    &TAPS,
+                )?
+            };
+
+            let mut single_tape_a = Vec::new();
+            single_adapter
+                .activate_request(10)
+                .map_err(Error::from_reason)?;
+            let single_out_a = run_recorded_dflash2_verify_step(
+                ids_a,
+                &model.embedding,
+                &mut model.layers,
+                &mut single_caches_a,
+                &model.final_norm,
+                &model.lm_head,
+                &model.layer_kinds,
+                &mut single_adapter,
+                &mut single_tape_a,
+                0,
+                &TAPS,
+                &single_gdn_a,
+            )?;
+
+            let mut single_tape_b = Vec::new();
+            single_adapter
+                .activate_request(20)
+                .map_err(Error::from_reason)?;
+            let single_out_b = run_recorded_dflash2_verify_step(
+                ids_b,
+                &model.embedding,
+                &mut model.layers,
+                &mut single_caches_b,
+                &model.final_norm,
+                &model.lm_head,
+                &model.layer_kinds,
+                &mut single_adapter,
+                &mut single_tape_b,
+                0,
+                &TAPS,
+                &single_gdn_b,
+            )?;
+
+            assert_arrays_close(
+                &format!("{layout} {tag} lane A logits"),
+                &wave_outs[0].0,
+                &single_out_a.0,
+                2e-2,
+            )?;
+            assert_arrays_close(
+                &format!("{layout} {tag} lane B logits"),
+                &wave_outs[1].0,
+                &single_out_b.0,
+                2e-2,
+            )?;
+            for (t, (g, w)) in wave_outs[0].1.iter().zip(&single_out_a.1).enumerate() {
+                assert_arrays_close(&format!("{layout} {tag} lane A tap {t}"), g, w, 2e-2)?;
+            }
+            for (t, (g, w)) in wave_outs[1].1.iter().zip(&single_out_b.1).enumerate() {
+                assert_arrays_close(&format!("{layout} {tag} lane B tap {t}"), g, w, 2e-2)?;
+            }
+
+            // Commit unequal keeps on both rigs via `retain_from_caches`.
+            wave_gdn_a.retain_from_caches(&wave_tape_a, keeps[0], &wave_caches_a)?;
+            wave_gdn_b.retain_from_caches(&wave_tape_b, keeps[1], &wave_caches_b)?;
+            single_gdn_a.retain_from_caches(&single_tape_a, keeps[0], &single_caches_a)?;
+            single_gdn_b.retain_from_caches(&single_tape_b, keeps[1], &single_caches_b)?;
+            for adapter in [&mut wave_adapter, &mut single_adapter] {
+                adapter
+                    .rollback_last_tokens_for(10, (VERIFY_ROWS - keeps[0]) as u32)
+                    .map_err(Error::from_reason)?;
+                adapter
+                    .rollback_last_tokens_for(20, (VERIFY_ROWS - keeps[1]) as u32)
+                    .map_err(Error::from_reason)?;
+            }
+        }
+
+        wave_gdn_a.settle(&mut wave_caches_a)?;
+        wave_gdn_b.settle(&mut wave_caches_b)?;
+        single_gdn_a.settle(&mut single_caches_a)?;
+        single_gdn_b.settle(&mut single_caches_b)?;
+        assert_linear_states_close(
+            &format!("{layout} wave lane A settled"),
+            &wave_caches_a,
+            &single_caches_a,
+            2e-2,
+        )?;
+        assert_linear_states_close(
+            &format!("{layout} wave lane B settled"),
+            &wave_caches_b,
+            &single_caches_b,
+            2e-2,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_paged_verify_wave_two_cycle_matches_single_lane_verify() -> Result<()> {
+        if !cuda_only_host() {
+            return Ok(());
+        }
+        for tiled in [true, false] {
+            run_cuda_paged_verify_wave_two_cycle(tiled)?;
+        }
+        Ok(())
+    }
+}

@@ -189,6 +189,53 @@ function fsyncDir(dir: string): void {
   }
 }
 
+const WIN_RENAME_RETRY_DELAYS_MS = [2, 4, 8, 12, 20] as const;
+let winSleepBuf: Int32Array | undefined;
+
+function isTransientWinRenameError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+function sleepSync(ms: number): void {
+  try {
+    winSleepBuf ??= new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(winSleepBuf, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback when Atomics.wait is disallowed.
+    }
+  }
+}
+
+/**
+ * Synchronous rename with bounded Windows backoff on transient `EPERM`/`EACCES`/`EBUSY`.
+ * Zero overhead off win32.
+ */
+export function renameSyncWithWinRetry(
+  from: string,
+  to: string,
+  renameFn: (src: string, dst: string) => void = renameSync,
+  platform: NodeJS.Platform = process.platform,
+  wait: (ms: number) => void = sleepSync,
+): void {
+  if (platform !== 'win32') {
+    renameFn(from, to);
+    return;
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameFn(from, to);
+      return;
+    } catch (err) {
+      const delayMs = WIN_RENAME_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined || !isTransientWinRenameError(err)) throw err;
+      wait(delayMs);
+    }
+  }
+}
+
 /** grok `write_bytes_atomic`: unique sibling temp, fsync, rename over, fsync the dir. */
 export function writeFileAtomic(path: string, data: string): void {
   const tmp = `${path}.${randomUUID()}.tmp`;
@@ -203,7 +250,7 @@ export function writeFileAtomic(path: string, data: string): void {
   }
   closeSync(fd);
   try {
-    renameSync(tmp, path);
+    renameSyncWithWinRetry(tmp, path);
   } catch (err) {
     try {
       unlinkSync(tmp);
@@ -387,7 +434,7 @@ export function deleteSession(reader: AgentSessionsReader, id: string): SessionD
       const dir = dirs[i]!;
       const tombstone = join(dirname(dir), `${TOMBSTONE_PREFIX}${randomUUID()}`);
       try {
-        renameSync(dir, tombstone);
+        renameSyncWithWinRetry(dir, tombstone);
       } catch (err) {
         const done = ids.slice(i + 1);
         throw new Error(
