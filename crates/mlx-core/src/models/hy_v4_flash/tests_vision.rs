@@ -4484,3 +4484,834 @@ fn paged_restore_media_checkpoint_does_not_charge_mtp_budget_sync_and_async() {
         assert_eq!(inner.vision_for_test().encoder_forward_calls(), 0);
     }
 }
+
+// ============================================================================
+// Exclusive-Barrier Idle-Owner KV Eviction Regression Tests (Live E2E Turn 27)
+// ============================================================================
+
+/// Helper: run a pure-text turn for `owner` through `Inner::execute_chat_barrier`
+/// (the real exclusive barrier entrypoint that updates `owner_sequences` / `owner_states`).
+fn run_text_barrier_turn(
+    inner: &mut Inner,
+    owner: &str,
+    content: String,
+    max_new_tokens: i32,
+    owner_sequences: &mut HashMap<String, u32>,
+    owner_states: &mut HashMap<String, Vec<u32>>,
+    next_seq_id: &mut u32,
+) -> napi::Result<crate::engine::types::ChatResult> {
+    use crate::engine::cmd::ChatCmd;
+    use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, SchedulerOwnerContext};
+    use crate::tokenizer::ChatMessage;
+    use std::sync::atomic::AtomicBool;
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let cmd = ChatCmd::SessionStart {
+        messages: vec![ChatMessage {
+            role: "user".into(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: None,
+            audio: None,
+        }],
+        config: ChatConfig {
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            cache_owner_id: Some(owner.to_owned()),
+            ..Default::default()
+        },
+        reply: tx,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    inner.execute_chat_barrier(
+        cmd,
+        SchedulerOwnerContext {
+            owner_sequences,
+            owner_states,
+            next_seq_id,
+        },
+    );
+    rx.try_recv().expect("barrier command must resolve reply")
+}
+
+/// Helper: execute a plain-text `ChatCmd::SessionContinue` through
+/// `Inner::execute_chat_barrier` (verifying history-only owner survival after
+/// idle KV eviction!).
+fn run_text_barrier_continue_turn(
+    inner: &mut Inner,
+    owner: &str,
+    messages: Vec<crate::tokenizer::ChatMessage>,
+    max_new_tokens: i32,
+    owner_sequences: &mut HashMap<String, u32>,
+    owner_states: &mut HashMap<String, Vec<u32>>,
+    next_seq_id: &mut u32,
+) -> napi::Result<crate::engine::types::ChatResult> {
+    use crate::engine::cmd::ChatCmd;
+    use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, SchedulerOwnerContext};
+    use std::sync::atomic::AtomicBool;
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let cmd = ChatCmd::SessionContinue {
+        messages,
+        config: ChatConfig {
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            reuse_cache: Some(true),
+            cache_owner_id: Some(owner.to_owned()),
+            ..Default::default()
+        },
+        reply: tx,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    inner.execute_chat_barrier(
+        cmd,
+        SchedulerOwnerContext {
+            owner_sequences,
+            owner_states,
+            next_seq_id,
+        },
+    );
+    rx.try_recv().expect("barrier command must resolve reply")
+}
+
+/// Distinct whitespace-separated vocab tokens (`t{base}..`) of length `n` that
+/// avoid `<think>`/`</think>`/unk tokens in `build_vision_test_inner`'s 256-vocab tokenizer.
+fn distinct_text_prompt(base: usize, n: usize) -> String {
+    (0..n)
+        .map(|i| format!("t{}", 10 + ((base + i) % 180)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Case 1 (Live E2E Turn 27 warm-continuation path + history-only `SessionContinue` survival):
+/// Main multimodal owner holds a warm live prefix, then two idle subagents fill
+/// the remaining KV blocks (`free + evictable == 0`). When the main multimodal
+/// turn continues warmly on the exclusive barrier, it MUST evict the oldest LRU
+/// idle subagent BEFORE `continue_turn` so:
+/// - the main session keeps its ENTIRE live warm KV prefix (0 cold re-prefill, 0 ViT re-encode!)
+/// - the evicted subagent's live `OwnerCell`, `BlockTable`, and `turn_end_stamp` are released
+///   while `owner_sequences`/`owner_states` remain preserved as a history-only owner
+/// - the evicted subagent's published prefix checkpoint in `p.states` survives
+/// - the newer idle subagent remains intact
+/// - the evicted subagent's subsequent `SessionContinue` turn SUCCEEDS cleanly and restores
+///   from its published prefix checkpoint!
+#[test]
+fn exclusive_barrier_warm_multimodal_continuation_evicts_lru_idle_subagents_preserving_warm_prefix()
+{
+    if !super::tests_dfly2_integration::metal_available() {
+        return;
+    }
+    super::exact_f32();
+    let vcfg = tiny_vision_cfg(32);
+    let enc = synthetic_vision_encoder(vcfg, 701, 2.0);
+    let (mut inner, _reads, _total_ids, _tmp) =
+        build_vision_test_inner(VisionTestDrafter::None, true, enc);
+    // Pool has 11 blocks (`ctx = 256` -> 8 + 2 + 1 = 11); allow 4 parked owners so
+    // idle subagents can saturate 100% of the physical KV pool!
+    inner.paged_mut().unwrap().lanes = 4;
+
+    let mut owner_sequences: HashMap<String, u32> = HashMap::new();
+    let mut owner_states: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut next_seq_id = 1u32;
+
+    let tok = inner.tokenizer().unwrap();
+    let cfg = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        cache_owner_id: Some("main".into()),
+        ..Default::default()
+    };
+    let params = inner.resolve_params(&cfg);
+    let thinking = inner.thinking_setup(&cfg);
+    let media_plan = TurnPlan {
+        input_media: MediaCapabilities::IMAGES,
+        context_media: MediaCapabilities::NONE,
+        is_delta: false,
+        use_paged_attention: true,
+        decoder: DecoderPlan::Autoregressive,
+    };
+
+    // 1. Main multimodal Turn 1: 2 text + IMAGE(6) + 58 text = 66 expanded tokens -> 3 live blocks!
+    let img = encode_solid_png(16, 16, [20, 140, 220]);
+    let images = vec![img];
+    let mut main_p1 = vec![5u32, 6, IMAGE_TOKEN];
+    main_p1.extend((0..58u32).map(|i| 10 + (i % 40)));
+    let mut args1 = WholeTurnArgs {
+        tokens: &main_p1,
+        tokenizer: &tok,
+        eos_id: EOS,
+        config: &cfg,
+        params: &params,
+        thinking,
+        plan: media_plan,
+        sink: None,
+        cancelled: None,
+        media: MediaInputs {
+            images: &images,
+            audio: &[],
+        },
+    };
+    let out1 = inner
+        .run_media_barrier_for_test(
+            "main",
+            &mut args1,
+            crate::engine::hybrid_scheduler::SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        )
+        .unwrap();
+    let res1 = match out1 {
+        crate::engine::backend::TurnOutput::Complete(r) => r,
+        _ => panic!("expected Complete"),
+    };
+    assert_eq!(res1.cached_tokens, 0);
+    assert_eq!(inner.vision_for_test().encoder_forward_calls(), 1);
+    let main_seq = owner_sequences["main"];
+    let main_h1 = owner_states["main"].clone();
+    assert!(main_h1.len() >= 66);
+
+    // 2. Two idle subagents finish their turns and park, filling ALL remaining 8 blocks (3 + 4 + 4 = 11)!
+    let sub1_prompt = distinct_text_prompt(0, 96);
+    let sub1_res1 = run_text_barrier_turn(
+        &mut inner,
+        "sub-1",
+        sub1_prompt.clone(),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-2",
+        distinct_text_prompt(90, 96),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+
+    let sub1_seq = owner_sequences["sub-1"];
+    let sub2_seq = owner_sequences["sub-2"];
+    let sub1_h = owner_states["sub-1"].clone();
+    {
+        let p = inner.paged().unwrap();
+        let telem = p.adapter.block_telemetry().unwrap();
+        assert_eq!(
+            telem.free_blocks + telem.evictable_blocks,
+            0,
+            "pool must be 100% pinned by main + sub-1 + sub-2 before warm continuation, got {telem:?}"
+        );
+        assert!(p.owners.contains(main_seq));
+        assert!(p.owners.contains(sub1_seq));
+        assert!(p.owners.contains(sub2_seq));
+        // Confirm sub-1 published at least one prefix checkpoint in `p.states`.
+        assert!(
+            p.states
+                .store()
+                .entries()
+                .any(|e| sub1_h.starts_with(e.tokens()) && e.depth() >= BLOCK_ROWS),
+            "sub-1 must have a published prefix checkpoint in p.states"
+        );
+    }
+
+    // 3. Main multimodal Turn 2 (WARM continuation): extends main_h1 by 60 new tokens
+    //    (needs +2 new blocks while free + evictable == 0!).
+    let mut main_p2 = Vec::new();
+    let mut i = 0usize;
+    while i < main_h1.len() {
+        if main_h1[i] == IMAGE_TOKEN {
+            main_p2.push(IMAGE_TOKEN);
+            while i < main_h1.len() && main_h1[i] == IMAGE_TOKEN {
+                i += 1;
+            }
+        } else {
+            main_p2.push(main_h1[i]);
+            i += 1;
+        }
+    }
+    main_p2.extend((0..60u32).map(|k| 100 + (k % 50)));
+    let mut args2 = WholeTurnArgs {
+        tokens: &main_p2,
+        tokenizer: &tok,
+        eos_id: EOS,
+        config: &cfg,
+        params: &params,
+        thinking,
+        plan: media_plan,
+        sink: None,
+        cancelled: None,
+        media: MediaInputs {
+            images: &images,
+            audio: &[],
+        },
+    };
+    let out2 = inner
+        .run_media_barrier_for_test(
+            "main",
+            &mut args2,
+            crate::engine::hybrid_scheduler::SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        )
+        .expect("warm multimodal continuation MUST succeed by evicting LRU idle subagent");
+    let res2 = match out2 {
+        crate::engine::backend::TurnOutput::Complete(r) => r,
+        _ => panic!("expected Complete"),
+    };
+    assert_eq!(
+        res2.cached_tokens as usize,
+        main_h1.len(),
+        "warm continuation MUST keep its entire live warm KV prefix (0 cold re-prefill!)"
+    );
+    assert_eq!(
+        inner.vision_for_test().encoder_forward_calls(),
+        1,
+        "warm continuation MUST skip ViT (0 re-encode!)"
+    );
+
+    // 4. Verify LRU eviction order & history-only owner preservation:
+    //    - oldest idle `sub-1` evicted from live `p.owners`, `p.adapter`, and `turn_end_stamp`,
+    //      while kept in `owner_sequences`/`owner_states` as a history-only owner!
+    //    - newer idle `sub-2` stayed intact
+    //    - `sub-1`'s published prefix checkpoint in `p.states` survived!
+    assert_eq!(
+        owner_sequences.get("sub-1"),
+        Some(&sub1_seq),
+        "evicted sub-1 must stay in owner_sequences as a history-only owner"
+    );
+    assert_eq!(
+        owner_states.get("sub-1"),
+        Some(&sub1_h),
+        "evicted sub-1 must stay in owner_states so SessionContinue survives"
+    );
+    assert!(
+        owner_sequences.contains_key("sub-2") && owner_states.contains_key("sub-2"),
+        "newer idle sub-2 must stay intact"
+    );
+    {
+        let p = inner.paged().unwrap();
+        assert!(!p.owners.contains(sub1_seq));
+        assert!(p.adapter.block_table_for(sub1_seq).is_none());
+        assert!(
+            p.adapter.turn_end_stamp(sub1_seq).is_none(),
+            "release_request_for must clear turn_end_stamp so HybridSchedulerState drops owner_last_used"
+        );
+        assert!(p.owners.contains(sub2_seq));
+        assert!(p.adapter.block_table_for(sub2_seq).is_some());
+        assert!(
+            p.states
+                .store()
+                .entries()
+                .any(|e| sub1_h.starts_with(e.tokens()) && e.depth() >= BLOCK_ROWS),
+            "evicting idle sub-1 MUST preserve its published prefix checkpoint in p.states"
+        );
+    }
+
+    // 5. Evicted history-only `sub-1` runs a subsequent `SessionContinue` turn:
+    //    MUST succeed (never fail with "requires an initialized session") AND
+    //    transparently restore from its published prefix checkpoint!
+    let msg = |role: &str, content: String| crate::tokenizer::ChatMessage {
+        role: role.into(),
+        content,
+        tool_calls: None,
+        tool_call_id: None,
+        is_error: None,
+        reasoning_content: None,
+        thinking_enabled: None,
+        images: None,
+        audio: None,
+    };
+    let sub1_continue_res = run_text_barrier_continue_turn(
+        &mut inner,
+        "sub-1",
+        vec![
+            msg("user", sub1_prompt),
+            msg("assistant", sub1_res1.text),
+            msg("user", distinct_text_prompt(150, 8)),
+        ],
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .expect("evicted history-only sub-1 SessionContinue MUST succeed cleanly");
+    assert!(
+        sub1_continue_res.cached_tokens >= BLOCK_ROWS as u32,
+        "sub-1 SessionContinue MUST restore from its published prefix checkpoint (>= {BLOCK_ROWS}), got {}",
+        sub1_continue_res.cached_tokens
+    );
+    assert!(
+        inner.paged().unwrap().owners.contains(sub1_seq),
+        "sub-1 must be live again after SessionContinue"
+    );
+}
+
+/// Case 2 (Live E2E Turn 27 cold + checkpoint-restore + decode-boundary path):
+/// Idle subagents saturate all 11 blocks (`free + evictable == 0`).
+/// - (a) A cold multimodal turn needing 5 blocks evicts the 2 oldest LRU idle
+///   subagents (`sub-1`, `sub-2`), keeps `sub-3` intact, preserves published
+///   prefix states, and completes cleanly (including decode crossing a block boundary!).
+/// - (b) A checkpoint-restore multimodal turn (`warm == false`, `hit == Some`)
+///   under `free + evictable == 0` retries `prepare_turn` after evicting an idle
+///   peer, re-arms `arm_state_restore`, hits its cached row-128 media checkpoint
+///   with 0 ViT calls, and succeeds!
+#[test]
+fn exclusive_barrier_cold_and_checkpoint_multimodal_turn_evicts_idle_subagents_and_preserves_checkpoints()
+ {
+    if !super::tests_dfly2_integration::metal_available() {
+        return;
+    }
+    super::exact_f32();
+    let vcfg = tiny_vision_cfg(32);
+    let enc = synthetic_vision_encoder(vcfg, 702, 2.0);
+    let (mut inner, _reads, _total_ids, _tmp) =
+        build_vision_test_inner(VisionTestDrafter::None, true, enc);
+    inner.paged_mut().unwrap().lanes = 4;
+
+    let mut owner_sequences: HashMap<String, u32> = HashMap::new();
+    let mut owner_states: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut next_seq_id = 1u32;
+
+    // 1. Saturate all 11 blocks with 3 idle subagents: 4 + 4 + 3 = 11 blocks!
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-1",
+        distinct_text_prompt(0, 96),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-2",
+        distinct_text_prompt(60, 96),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-3",
+        distinct_text_prompt(120, 66),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+
+    let sub1_seq = owner_sequences["sub-1"];
+    let sub2_seq = owner_sequences["sub-2"];
+    let sub3_seq = owner_sequences["sub-3"];
+    let sub1_h = owner_states["sub-1"].clone();
+    {
+        let telem = inner.paged().unwrap().adapter.block_telemetry().unwrap();
+        assert_eq!(
+            telem.free_blocks + telem.evictable_blocks,
+            0,
+            "3 idle subagents must saturate all 11 blocks"
+        );
+    }
+
+    // 2. Part (a): Cold multimodal turn needing 5 blocks (127 expanded prompt tokens +
+    //    4 decode tokens -> crosses row 128 into 5th block during decode too!).
+    let tok = inner.tokenizer().unwrap();
+    let cfg = ChatConfig {
+        max_new_tokens: Some(4),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        cache_owner_id: Some("main".into()),
+        ..Default::default()
+    };
+    let params = inner.resolve_params(&cfg);
+    let thinking = inner.thinking_setup(&cfg);
+    let media_plan = TurnPlan {
+        input_media: MediaCapabilities::IMAGES,
+        context_media: MediaCapabilities::NONE,
+        is_delta: false,
+        use_paged_attention: true,
+        decoder: DecoderPlan::Autoregressive,
+    };
+    let img = encode_solid_png(16, 16, [180, 90, 40]);
+    let images = vec![img];
+    // 2 + 6(IMAGE) + 122 = 130 expanded tokens -> 5 prompt blocks!
+    let mut main_p1 = vec![7u32, 8, IMAGE_TOKEN];
+    main_p1.extend((0..122u32).map(|i| 10 + (i % 50)));
+    let mut args1 = WholeTurnArgs {
+        tokens: &main_p1,
+        tokenizer: &tok,
+        eos_id: EOS,
+        config: &cfg,
+        params: &params,
+        thinking,
+        plan: media_plan,
+        sink: None,
+        cancelled: None,
+        media: MediaInputs {
+            images: &images,
+            audio: &[],
+        },
+    };
+    let out1 = inner
+        .run_media_barrier_for_test(
+            "main",
+            &mut args1,
+            crate::engine::hybrid_scheduler::SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        )
+        .expect("cold multimodal turn MUST succeed by evicting idle subagents");
+    let res1 = match out1 {
+        crate::engine::backend::TurnOutput::Complete(r) => r,
+        _ => panic!("expected Complete"),
+    };
+    assert_eq!(res1.cached_tokens, 0);
+    assert_eq!(inner.vision_for_test().encoder_forward_calls(), 1);
+    // Evicted sub-1 & sub-2 remain history-only in owner_sequences/owner_states,
+    // while their live cells/block tables are freed and sub-3 stays live!
+    assert_eq!(owner_sequences.get("sub-1"), Some(&sub1_seq));
+    assert_eq!(owner_sequences.get("sub-2"), Some(&sub2_seq));
+    assert_eq!(owner_sequences.get("sub-3"), Some(&sub3_seq));
+    {
+        let p = inner.paged().unwrap();
+        assert!(!p.owners.contains(sub1_seq) && !p.owners.contains(sub2_seq));
+        assert!(
+            p.adapter.block_table_for(sub1_seq).is_none()
+                && p.adapter.block_table_for(sub2_seq).is_none()
+        );
+        assert!(p.owners.contains(sub3_seq));
+        assert!(p.adapter.block_table_for(sub3_seq).is_some());
+        assert!(
+            p.states
+                .store()
+                .entries()
+                .any(|e| sub1_h.starts_with(e.tokens()) && e.depth() >= BLOCK_ROWS),
+            "evicted subagent's published checkpoint must remain in p.states"
+        );
+    }
+
+    // 3. Part (b): Checkpoint-restore (`warm == false`, `hit == Some(128)`) under full KV pool!
+    //    Release `main`'s live table (simulating prior eviction/release while its row-128
+    //    media checkpoint stays in `p.states` + prefix cache), then park a fresh subagent
+    //    to saturate all remaining non-cached blocks (`available < suffix`).
+    let main_seq = owner_sequences.remove("main").unwrap();
+    owner_states.remove("main");
+    {
+        let p = inner.paged_mut().unwrap();
+        let _ = p.adapter.release_request_for(main_seq);
+        p.owners.release(main_seq);
+        p.saved.clear();
+        p.lines.remove(&main_seq);
+    }
+    // `sub-3` holds 3 blocks; add `sub-4` (3 blocks) so 6 blocks are pinned, leaving 5
+    // blocks (4 of which are `main`'s cached row-128 prefix blocks + 1 free -> short for a
+    // 2-block suffix without evicting an idle peer!).
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-4",
+        distinct_text_prompt(150, 66),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let sub4_seq = owner_sequences["sub-4"];
+    // Extend `main_p1` past row 128 by +38 tokens (needs 4 cached prefix blocks + 2 suffix blocks = 6 total!).
+    let mut main_p2 = main_p1;
+    main_p2.extend((0..38u32).map(|i| 130 + (i % 40)));
+    let mut args2 = WholeTurnArgs {
+        tokens: &main_p2,
+        tokenizer: &tok,
+        eos_id: EOS,
+        config: &cfg,
+        params: &params,
+        thinking,
+        plan: media_plan,
+        sink: None,
+        cancelled: None,
+        media: MediaInputs {
+            images: &images,
+            audio: &[],
+        },
+    };
+    let out2 = inner
+        .run_media_barrier_for_test(
+            "main",
+            &mut args2,
+            crate::engine::hybrid_scheduler::SchedulerOwnerContext {
+                owner_sequences: &mut owner_sequences,
+                owner_states: &mut owner_states,
+                next_seq_id: &mut next_seq_id,
+            },
+        )
+        .expect("checkpoint-restore multimodal turn MUST evict idle subagent, re-arm restore, and succeed");
+    let res2 = match out2 {
+        crate::engine::backend::TurnOutput::Complete(r) => r,
+        _ => panic!("expected Complete"),
+    };
+    assert!(
+        res2.cached_tokens >= 128,
+        "retrying prepare_turn after idle eviction MUST preserve row-128 media checkpoint hit, got {}",
+        res2.cached_tokens
+    );
+    assert_eq!(
+        inner.vision_for_test().encoder_forward_calls(),
+        1,
+        "checkpoint-restore retry MUST skip ViT (0 re-encode!)"
+    );
+    // Oldest remaining live idle peer (`sub-3`) had its live cell/KV table evicted
+    // (staying history-only), while newer `sub-4` stayed live!
+    assert_eq!(owner_sequences.get("sub-3"), Some(&sub3_seq));
+    assert_eq!(owner_sequences.get("sub-4"), Some(&sub4_seq));
+    let p = inner.paged().unwrap();
+    assert!(!p.owners.contains(sub3_seq) && p.adapter.block_table_for(sub3_seq).is_none());
+    assert!(p.owners.contains(sub4_seq) && p.adapter.block_table_for(sub4_seq).is_some());
+}
+
+/// Case 3: A genuine oversize prompt exceeding context / pool capacity MUST fail
+/// cleanly with `context_length_exceeded` WITHOUT evicting any healthy idle owner!
+#[test]
+fn exclusive_barrier_oversize_prompt_fails_without_evicting_healthy_idle_owners() {
+    if !super::tests_dfly2_integration::metal_available() {
+        return;
+    }
+    super::exact_f32();
+    let vcfg = tiny_vision_cfg(32);
+    let enc = synthetic_vision_encoder(vcfg, 703, 2.0);
+    let (mut inner, _reads, _total_ids, _tmp) =
+        build_vision_test_inner(VisionTestDrafter::None, true, enc);
+    inner.paged_mut().unwrap().lanes = 4;
+
+    let mut owner_sequences: HashMap<String, u32> = HashMap::new();
+    let mut owner_states: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut next_seq_id = 1u32;
+
+    // Park 2 healthy idle subagents filling 8 of 11 blocks.
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-1",
+        distinct_text_prompt(0, 96),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-2",
+        distinct_text_prompt(90, 96),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let sub1_seq = owner_sequences["sub-1"];
+    let sub2_seq = owner_sequences["sub-2"];
+
+    // (a) Oversize prompt through `execute_chat_barrier` (`300 > ctx = 256`).
+    let err1 = run_text_barrier_turn(
+        &mut inner,
+        "oversize-a",
+        distinct_text_prompt(5, 300),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .expect_err("oversize prompt exceeding ctx=256 must fail");
+    assert!(
+        err1.reason.contains("context_length_exceeded") || err1.reason.contains("context"),
+        "expected context_length_exceeded error, got: {}",
+        err1.reason
+    );
+
+    // (b) Direct `prime_with_disk` inside `in_chat_barrier` with `400 > max_capacity_tokens (352)`.
+    {
+        let p = inner.paged_mut().unwrap();
+        p.in_chat_barrier = true;
+    }
+    let big_tokens: Vec<u32> = (0..400u32).map(|i| 10 + (i % 100)).collect();
+    let err2 = inner
+        .prime_with_disk(&big_tokens, true, 0, true)
+        .err()
+        .expect("oversize prompt exceeding pool capacity must fail");
+    assert!(
+        err2.reason.contains("context_length_exceeded"),
+        "expected context_length_exceeded from prime_with_disk, got: {}",
+        err2.reason
+    );
+    inner.paged_mut().unwrap().in_chat_barrier = false;
+
+    // Both healthy idle subagents MUST remain 100% intact!
+    assert!(owner_sequences.contains_key("sub-1") && owner_states.contains_key("sub-1"));
+    assert!(owner_sequences.contains_key("sub-2") && owner_states.contains_key("sub-2"));
+    let p = inner.paged().unwrap();
+    assert!(p.owners.contains(sub1_seq) && p.adapter.block_table_for(sub1_seq).is_some());
+    assert!(p.owners.contains(sub2_seq) && p.adapter.block_table_for(sub2_seq).is_some());
+}
+
+/// Case 4: Dynamic pool (`total_blocks < max_total_blocks`) under host-headroom
+/// constraints:
+/// - (a) Unfulfillable prompt when host headroom caps `total_blocks = 6 < 7`
+///   blocks fails cleanly WITHOUT wiping healthy idle peers (`sub-1`, `sub-2`).
+/// - (b) Partial eviction + partial grow: when host headroom caps growth at 7
+///   blocks, a 4-block turn evicts ONLY oldest idle `sub-1` (3 blocks, shrinking
+///   shortfall 4 -> 1), then grows the pool `6 -> 7` and SUCCEEDS keeping newer
+///   idle `sub-2` 100% intact!
+/// - (c) Failing `Owners::activate` (`make()?` error) never inserts a stale
+///   `last_used` entry.
+#[test]
+fn exclusive_barrier_dynamic_pool_headroom_cap_and_partial_grow_after_eviction() {
+    if !super::tests_dfly2_integration::metal_available() {
+        return;
+    }
+    super::exact_f32();
+    let vcfg = tiny_vision_cfg(32);
+    let enc = synthetic_vision_encoder(vcfg, 704, 2.0);
+    let (mut inner, _reads, _total_ids, _tmp) =
+        build_vision_test_inner(VisionTestDrafter::None, true, enc);
+
+    // Swap in a dynamic 6 -> 11 block pool (extent = 1) with controllable headroom probe.
+    let headroom_cap = Arc::new(std::sync::atomic::AtomicU32::new(6));
+    {
+        let geom = super::paged::PageGeometry::of(inner.store.model.cfg()).unwrap();
+        let mut dyn_adapter = super::paged::create(&geom, inner.store.ctx, 6, 11, u64::MAX)
+            .expect("dynamic 6->11 adapter");
+        dyn_adapter.set_extent_growth(1);
+        let cap = Arc::clone(&headroom_cap);
+        dyn_adapter.set_grow_headroom_probe_override(Some(Arc::new(move |req| {
+            Ok(req.min(cap.load(Ordering::Relaxed)))
+        })));
+        let p = inner.paged_mut().unwrap();
+        p.adapter = dyn_adapter;
+        p.lanes = 4;
+    }
+
+    let mut owner_sequences: HashMap<String, u32> = HashMap::new();
+    let mut owner_states: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut next_seq_id = 1u32;
+
+    // Park 2 healthy idle subagents filling all 6 active blocks (3 + 3 = 6).
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-1",
+        distinct_text_prompt(0, 66),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "sub-2",
+        distinct_text_prompt(70, 66),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .unwrap();
+    let sub1_seq = owner_sequences["sub-1"];
+    let sub2_seq = owner_sequences["sub-2"];
+    {
+        let telem = inner.paged().unwrap().adapter.block_telemetry().unwrap();
+        assert_eq!(telem.total_blocks, 6);
+        assert_eq!(telem.max_total_blocks, 11);
+        assert_eq!(telem.free_blocks + telem.evictable_blocks, 0);
+    }
+
+    // (a) Unfulfillable prompt needing 7 blocks (200 tokens <= ctx=256) while
+    //     host headroom caps pool at 6 blocks: MUST fail cleanly WITHOUT wiping
+    //     either healthy idle peer!
+    let err = run_text_barrier_turn(
+        &mut inner,
+        "too-big-for-headroom",
+        distinct_text_prompt(10, 200),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .expect_err("7-block prompt on a headroom-capped 6-block pool must fail");
+    assert!(
+        err.reason.contains("context_length_exceeded"),
+        "expected context_length_exceeded, got: {}",
+        err.reason
+    );
+    {
+        let p = inner.paged().unwrap();
+        assert!(
+            p.owners.contains(sub1_seq) && p.adapter.block_table_for(sub1_seq).is_some(),
+            "unfulfillable prompt under host headroom cap MUST NOT evict sub-1"
+        );
+        assert!(
+            p.owners.contains(sub2_seq) && p.adapter.block_table_for(sub2_seq).is_some(),
+            "unfulfillable prompt under host headroom cap MUST NOT evict sub-2"
+        );
+    }
+
+    // (b) Raise host headroom cap to 7 blocks (can grow +1, NOT +4!).
+    //     A 4-block turn (100 tokens) tries grow +4 (declined: 6+4=10 > 7),
+    //     evicts ONLY oldest idle sub-1 (3 blocks, shrinking shortfall 4 -> 1),
+    //     then grows 6 -> 7 and SUCCEEDS keeping newer idle sub-2 100% intact!
+    headroom_cap.store(7, Ordering::Relaxed);
+    let _ = run_text_barrier_turn(
+        &mut inner,
+        "partial-grow-turn",
+        distinct_text_prompt(130, 100),
+        2,
+        &mut owner_sequences,
+        &mut owner_states,
+        &mut next_seq_id,
+    )
+    .expect("4-block turn must evict only sub-1, grow 6->7 for remaining shortfall 1, and succeed");
+    {
+        let p = inner.paged().unwrap();
+        let telem = p.adapter.block_telemetry().unwrap();
+        assert_eq!(
+            telem.total_blocks, 7,
+            "pool must grow 6 -> 7 after partial eviction shrinks shortfall to 1"
+        );
+        assert!(
+            !p.owners.contains(sub1_seq) && p.adapter.block_table_for(sub1_seq).is_none(),
+            "oldest idle sub-1 should be evicted"
+        );
+        assert!(
+            p.owners.contains(sub2_seq) && p.adapter.block_table_for(sub2_seq).is_some(),
+            "newer idle sub-2 MUST remain intact thanks to partial grow after partial eviction"
+        );
+    }
+
+    // (c) `Owners::activate` failing `make()` must not insert a stale `last_used` entry.
+    let mut owners = super::owner::Owners::new();
+    assert!(
+        owners
+            .activate(42, || Err(napi::Error::from_reason("boom")))
+            .is_err()
+    );
+    assert!(!owners.contains(42));
+    assert_eq!(owners.last_used(42), 0);
+}

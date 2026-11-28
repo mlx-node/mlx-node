@@ -764,6 +764,8 @@ pub fn fill_draft(d: &mut Draft, ds: &DraftState) -> Result<()> {
 pub struct Owners {
     cells: HashMap<SeqId, OwnerCell>,
     active: Option<SeqId>,
+    access_seq: u64,
+    last_used: HashMap<SeqId, u64>,
 }
 
 impl Owners {
@@ -788,6 +790,19 @@ impl Owners {
         self.active
     }
 
+    pub fn seq_ids(&self) -> impl Iterator<Item = SeqId> + '_ {
+        self.cells.keys().copied()
+    }
+
+    pub fn last_used(&self, seq: SeqId) -> u64 {
+        self.last_used.get(&seq).copied().unwrap_or(0)
+    }
+
+    pub fn touch(&mut self, seq: SeqId) {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.last_used.insert(seq, self.access_seq);
+    }
+
     /// Makes `seq` the active owner, parking the one before; a new owner
     /// gets `make()`.
     pub fn activate(
@@ -799,6 +814,8 @@ impl Owners {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(make()?),
         };
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.last_used.insert(seq, self.access_seq);
         self.active = Some(seq);
         Ok(cell)
     }
@@ -836,12 +853,14 @@ impl Owners {
         if self.cells.contains_key(&seq) {
             return Err(bad(format!("owner {seq} already holds a cell")));
         }
+        self.touch(seq);
         self.cells.insert(seq, cell);
         Ok(())
     }
 
     /// Drops `seq`'s cell.
     pub fn release(&mut self, seq: SeqId) -> Option<OwnerCell> {
+        self.last_used.remove(&seq);
         self.take(seq)
     }
 
@@ -855,6 +874,7 @@ impl Owners {
 
     pub fn clear(&mut self) {
         self.cells.clear();
+        self.last_used.clear();
         self.active = None;
     }
 }
