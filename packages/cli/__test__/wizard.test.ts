@@ -310,11 +310,7 @@ describe('runFirstRunWizard', () => {
           platform,
           gpu,
         });
-        expect(seenChoices, `${platform} ${label}`).toEqual([
-          'Qwen3.8-27B',
-          'Inkling-2-Mini',
-          'Qwen3.8-Flash-Next',
-        ]);
+        expect(seenChoices, `${platform} ${label}`).toEqual(['Qwen3.8-27B', 'Inkling-2-Mini', 'Qwen3.8-Flash-Next']);
 
         const err = await runFirstRunWizard({
           io: { select: vi.fn(), isTTY: false, log: () => {} },

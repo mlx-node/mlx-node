@@ -596,12 +596,7 @@ describe('the files each build installs', () => {
         ['Hy4-flash-Q4_K_M-00001-of-00002.gguf', 'Hy4-flash-Q4_K_M-00002-of-00002.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
         169_391_531_072,
       ],
-      [
-        'Hy4-flash',
-        'SPARK-4Bit',
-        ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
-        163_554_174_688,
-      ],
+      ['Hy4-flash', 'SPARK-4Bit', ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'], 163_554_174_688],
       [
         'Hy4-flash',
         'SPARK-4Bit-Fast',
@@ -635,7 +630,8 @@ describe('the files each build installs', () => {
         ...visibleSystemOneCatalog(BIG_MAC, platform, gpu),
       ]) {
         if (entry.label.startsWith('Clairic')) continue;
-        for (const build of entry.builds) expect(covered.has(build), `${platform} ${entry.label} ${build.id}`).toBe(true);
+        for (const build of entry.builds)
+          expect(covered.has(build), `${platform} ${entry.label} ${build.id}`).toBe(true);
       }
     }
   });

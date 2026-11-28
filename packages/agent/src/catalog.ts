@@ -667,9 +667,7 @@ export function catalogSharesRepo(build: CatalogBuild, platform: NodeJS.Platform
   return MODEL_CATALOG.some((entry) =>
     entry.builds.some(
       (other) =>
-        other !== build &&
-        catalogSupportedOnPlatform(other, platform) &&
-        catalogBuildRepo(other, platform) === repo,
+        other !== build && catalogSupportedOnPlatform(other, platform) && catalogBuildRepo(other, platform) === repo,
     ),
   );
 }
