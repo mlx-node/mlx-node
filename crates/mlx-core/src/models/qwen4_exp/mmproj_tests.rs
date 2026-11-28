@@ -1020,17 +1020,36 @@ fn sole_truncated_mmproj_falls_back_cleanly_to_text_only_and_context_estimate() 
     );
 
     // 2. Load-free context estimation also succeeds cleanly without failing on the truncated mmproj.
-    let est = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(estimate_qwen4_exp_context_window(
-            model_path.to_string_lossy().into_owned(),
-            None,
-        ))
-        .expect("estimate_qwen4_exp_context_window must not fail on a truncated optional mmproj");
-    if let Some(estimate) = est {
-        assert!(estimate.window_tokens > 0);
+    // Use a deterministic fixture working-set budget so low-RAM CI VMs (~3 GiB
+    // Metal working set) don't fail the memory-plan floor check before exercising
+    // the truncated-mmproj fallback.
+    let fixture_live = crate::engine::memory_plan::LiveMemory {
+        working_set_bytes: 16 << 30,
+        active_bytes: 0,
+        registered_pool_bytes: 0,
+    };
+    let est = load_plan::estimate_context_window_with_live(
+        &model_path,
+        &Qwen4ExpLoadOptions::default(),
+        fixture_live,
+    )
+    .expect("estimate_context_window_with_live must not fail on a truncated optional mmproj");
+    assert!(est.window_tokens > 0);
+    if memory::live_memory().is_some_and(|live| live.working_set_bytes >= 8 << 30) {
+        let async_est = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(estimate_qwen4_exp_context_window(
+                model_path.to_string_lossy().into_owned(),
+                None,
+            ))
+            .expect(
+                "estimate_qwen4_exp_context_window must not fail on a truncated optional mmproj",
+            );
+        if let Some(estimate) = async_est {
+            assert!(estimate.window_tokens > 0);
+        }
     }
 }
 

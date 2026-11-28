@@ -1,4 +1,5 @@
 #include "mlx_common.h"
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #ifdef MLX_NODE_METAL_ENABLED
@@ -6,6 +7,8 @@
 #include "mlx/primitives.h"
 #include "metal/common/native_activations.h"
 #include "metal/common/quantized.h"
+
+extern "C" int mlx_gpu_architecture_gen();
 
 namespace mlx::core::qwen4_moe {
 bool available();
@@ -126,16 +129,41 @@ public:
   }
 };
 
+int routed_shared_down_max_sg_rows() {
+  static const int max_rows = [] {
+    if (const char *env = std::getenv("MLX_QWEN4_DOWN_MAX_SG_ROWS")) {
+      const int forced = std::atoi(env);
+      if (forced >= 1 && forced <= 4) {
+        return forced;
+      }
+    }
+    if (const char *v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+        v && v[0] != '\0' && v[0] != '0') {
+      return 2;
+    }
+    // `qwen4_routed_shared_down` uses `6 * SG_ROWS` simdgroups per threadgroup.
+    // Apple10+ (M5, arch >= 17) holds 24 simdgroups (768 threads) with full
+    // register capacity; Apple7-9 (M1-M4, arch < 17) can cap this kernel at 640
+    // threads/TG, so cap at 2 row chunks (12 SGs = 384 threads <= 512) for
+    // guaranteed fit and higher multi-TG occupancy on M1-M4.
+    return mlx_gpu_architecture_gen() >= 17 ? 4 : 2;
+  }();
+  return max_rows;
+}
+
 std::vector<array> routed_shared_experts(const std::vector<array> &a) {
   constexpr int RPS = 4;
   const int rows = a[0].shape(1);
   const int experts = a[3].shape(0) / 640;
   const int gate_bits = a[3].shape(1) * 32 / 2560;
   const int down_bits = a[9].shape(1) * 32 / 640;
-  // Specialize SG_ROWS = min(rows, 4) so R = 1, 2, 3, 4 never leave half their
-  // simdgroups idle (R >= 5 routes to AOT Qwen4GroupedMoe on NAX and uses
-  // SG_ROWS = 4 on non-NAX fallback -> 0 new JIT pipelines for R = 5..16).
-  const int sg_rows = std::min(rows, 4);
+  // Specialize `gu_sg_rows = min(rows, 4)` (at most 8 SGs = 256 threads/TG)
+  // so R = 1, 2, 3, 4 never leave half their simdgroups idle (R >= 5 routes to
+  // AOT Qwen4GroupedMoe on NAX and uses SG_ROWS = 4 on non-NAX fallback -> 0
+  // new JIT pipelines for R = 5..16).
+  const int gu_sg_rows = std::min(rows, 4);
+  const int down_sg_rows = std::min(rows, routed_shared_down_max_sg_rows());
+  const bool down_single_chunk = (rows == down_sg_rows);
   // Threadgroup z < 10 * R is the routed assignment row * 10 + slot; the
   // last z serves the shared expert. A threadgroup holds 2 * SG_ROWS
   // simdgroups, looping over runtime R when R > 4 so weights stay cached in
@@ -165,15 +193,16 @@ std::vector<array> routed_shared_experts(const std::vector<array> &a) {
       gu({a[0], a[1], a[3], a[4], a[5], a[6], a[7], a[8], a[12], a[13], a[14],
           a[15], a[16], a[17], a[22]},
          {{11 * rows, 1, 640}}, {mlx::core::float32},
-         {32, 160 * sg_rows, 10 * rows + 1}, {32, 2 * sg_rows, 1},
+         {32, 160 * gu_sg_rows, 10 * rows + 1}, {32, 2 * gu_sg_rows, 1},
          {{"T", mlx::core::bfloat16},
           {"BITS", gate_bits},
           {"E", experts},
-          {"SG_ROWS", sg_rows}},
+          {"SG_ROWS", gu_sg_rows}},
          std::nullopt, false, mlx::core::Device::gpu)[0];
   // One threadgroup per RPS-column output tile serves every row in chunks of
-  // SG_ROWS = min(rows, 4) (at most 24 simdgroups = 768 threads) so hot routed
-  // and shared expert weights stay cached across all rows.
+  // `down_sg_rows` (at most 24 SGs = 768 threads on M5+, at most 12 SGs = 384
+  // threads on M1-M4) so hot routed and shared expert weights stay cached
+  // across all rows.
   // - For R = 1..4 (hot path): wrap `a[21]` in `AlignConstant4`, which shares
   //   the buffer with ZERO GPU dispatches when 4-byte aligned (100% of real
   //   inference) and copies only if a caller passes an odd-offset BF16 slice
@@ -201,7 +230,7 @@ std::vector<array> routed_shared_experts(const std::vector<array> &a) {
     const uint R = uint(ids_shape[0]) / 10u;
     threadgroup P products[10*RPS*SG_ROWS];
     threadgroup T shared_products[RPS*SG_ROWS];
-    q4_down_combine_shared<T,P,BITS,2560,640,E,10,RPS,5,SG_ROWS>(
+    q4_down_combine_shared<T,P,BITS,2560,640,E,10,RPS,5,SG_ROWS,SINGLE_CHUNK>(
       x,ids,scores,w,scales,biases,sw,ss,sb,gate,sigmoid_table,out,products,shared_products,
       R,threadgroup_position_in_grid.y,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
   )",
@@ -209,13 +238,14 @@ std::vector<array> routed_shared_experts(const std::vector<array> &a) {
   return down({hidden, a[1], a[2], a[9], a[10], a[11], a[18], a[19], a[20],
                gate, a[22]},
               {{1, rows, 2560}}, {mlx::core::bfloat16},
-              {32, (2560 / RPS) * 6 * sg_rows, 1}, {32, 6 * sg_rows, 1},
+              {32, (2560 / RPS) * 6 * down_sg_rows, 1}, {32, 6 * down_sg_rows, 1},
               {{"T", mlx::core::bfloat16},
                {"P", a[2].dtype()},
                {"RPS", RPS},
                {"BITS", down_bits},
                {"E", experts},
-               {"SG_ROWS", sg_rows}},
+               {"SG_ROWS", down_sg_rows},
+               {"SINGLE_CHUNK", down_single_chunk}},
               std::nullopt, false, mlx::core::Device::gpu);
 }
 

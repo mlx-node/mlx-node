@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -432,7 +433,12 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>&, array&) {
 
 bool available() {
 #ifdef MLX_NODE_METAL_ENABLED
-  return !detail::in_grad_tracing() &&
+  static const bool force_non_nax = [] {
+    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return !force_non_nax &&
+      !detail::in_grad_tracing() &&
       default_device() == Device::gpu &&
       is_available(Device::gpu) &&
       metal::is_nax_available() &&

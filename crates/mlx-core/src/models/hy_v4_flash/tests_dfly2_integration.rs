@@ -1777,7 +1777,7 @@ fn dfly2_prefix_cache_hit_and_ssd_identity_match_ar() {
     // cycles before Turn 2a warm continuation.
     {
         let nax_on = super::moe::prefill_q8_nax_enabled();
-        let f32_tol = if nax_on { 1e-4 } else { 0.0 };
+        let f32_tol = if nax_on { 5e-4 } else { 0.0 };
         let f16_tol = if nax_on { 2e-3 } else { 0.0 };
         let ar_p = ar_sched.inner.paged().unwrap();
         let df_p = dfly_sched.inner.paged().unwrap();

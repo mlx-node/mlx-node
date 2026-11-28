@@ -114,7 +114,7 @@ METAL_FUNC void q4_shared_down(const device float* x,const device uint* w,
 // shared and hot routed weights stay cached in L1/L2 across all ROWS. Each
 // simdgroup runs the single-row math unchanged and each row folds its own ten
 // products in slot order.
-template <typename T, typename P, int BITS, int H, int M, int E, int TOP, int RPS, int KSG, int SG_ROWS, typename GateT>
+template <typename T, typename P, int BITS, int H, int M, int E, int TOP, int RPS, int KSG, int SG_ROWS, bool SINGLE_CHUNK, typename GateT>
 METAL_FUNC void q4_down_combine_shared(
     const device float* x, const device uint* ids, const device P* scores,
     const device uint* w, const device half* scales, const device half* biases,
@@ -126,10 +126,11 @@ METAL_FUNC void q4_down_combine_shared(
   constexpr int BLOCK = VP * 32;
   const uint first = tile * RPS;
   const uint role = simd / SG_ROWS, local_token = simd % SG_ROWS;
-  // Single-chunk fast path (always taken for R = 1..4 since SG_ROWS = min(R, 4)):
-  // avoids the multi-chunk loop induction variable, bounds checks, and trailing
-  // barrier while preserving bit-exact slot accumulation order.
-  if (rows == uint(SG_ROWS)) {
+  // Compile-time specialization (`SINGLE_CHUNK = (rows == SG_ROWS)`) keeps
+  // only ONE copy of the heavy qdot + combine body per pipeline, halving
+  // register pressure vs runtime branching while preserving the zero-loop
+  // fast path for 1L SPEC (`R = 1..4`) and bit-exact slot accumulation order.
+  if constexpr (SINGLE_CHUNK) {
     const uint token = local_token;
     if (role < KSG) for (int slot = role; slot < TOP; slot += KSG) {
       uint assignment = token * TOP + slot, expert = ids[assignment];
@@ -167,53 +168,53 @@ METAL_FUNC void q4_down_combine_shared(
       for (int i = 1; i < 8; ++i) total = P(totals[i] + total);
       out[size_t(simd) * H + first + lane] = T(T(total) + shared_products[simd * RPS + lane]);
     }
-    return;
-  }
-  for (uint row_base = 0; row_base < rows; row_base += uint(SG_ROWS)) {
-    const uint token = row_base + local_token;
-    if (token < rows) {
-      if (role < KSG) for (int slot = role; slot < TOP; slot += KSG) {
-        uint assignment = token * TOP + slot, expert = ids[assignment];
-        float result[RPS] = {0};
-        if (expert < E) {
-          for (int base = 0; base < M; base += BLOCK) {
-            int col = base + lane * VP;
-            if (col < M) {
-              float values[VP];
-              // Gate/up writes the BF16-rounded activation directly as F32,
-              // matching the old affine activation promotion and vector sums.
-              float sum = load_vector<float,float,VP,BITS>(x + size_t(assignment) * M + col, values);
-              for (int r = 0; r < RPS; ++r) {
-                size_t row = size_t(expert) * H + first + r;
-                auto codes = (const device uchar*)w + row * (M * BP / VP) + col * BP / VP;
-                size_t side = row * (M / 32) + col / 32;
-                result[r] += qdot<float,VP,BITS,false>(codes, values, float(scales[side]), float(biases[side]), sum);
+  } else {
+    for (uint row_base = 0; row_base < rows; row_base += uint(SG_ROWS)) {
+      const uint token = row_base + local_token;
+      if (token < rows) {
+        if (role < KSG) for (int slot = role; slot < TOP; slot += KSG) {
+          uint assignment = token * TOP + slot, expert = ids[assignment];
+          float result[RPS] = {0};
+          if (expert < E) {
+            for (int base = 0; base < M; base += BLOCK) {
+              int col = base + lane * VP;
+              if (col < M) {
+                float values[VP];
+                // Gate/up writes the BF16-rounded activation directly as F32,
+                // matching the old affine activation promotion and vector sums.
+                float sum = load_vector<float,float,VP,BITS>(x + size_t(assignment) * M + col, values);
+                for (int r = 0; r < RPS; ++r) {
+                  size_t row = size_t(expert) * H + first + r;
+                  auto codes = (const device uchar*)w + row * (M * BP / VP) + col * BP / VP;
+                  size_t side = row * (M / 32) + col / 32;
+                  result[r] += qdot<float,VP,BITS,false>(codes, values, float(scales[side]), float(biases[side]), sum);
+                }
               }
             }
           }
-        }
-        for (int r = 0; r < RPS; ++r) {
-          T value = T(simd_sum(result[r]));
-          if (lane == 0) {
-            volatile float product = float(P(value)) * float(scores[assignment]);
-            products[(local_token * TOP + slot) * RPS + r] = P(product);
+          for (int r = 0; r < RPS; ++r) {
+            T value = T(simd_sum(result[r]));
+            if (lane == 0) {
+              volatile float product = float(P(value)) * float(scores[assignment]);
+              products[(local_token * TOP + slot) * RPS + r] = P(product);
+            }
           }
         }
+        if (role == KSG) q4_shared_down<T,RPS>(x + size_t(TOP * rows + token) * M, sw, ss, sb, shared_gate[token], sigmoid_table, shared_products + local_token * RPS, first, lane);
       }
-      if (role == KSG) q4_shared_down<T,RPS>(x + size_t(TOP * rows + token) * M, sw, ss, sb, shared_gate[token], sigmoid_table, shared_products + local_token * RPS, first, lane);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd < uint(SG_ROWS) && (row_base + simd) < rows && lane < RPS) {
-      const uint row = row_base + simd;
-      P totals[8] = {0};
-      for (int slot = 0; slot < TOP; ++slot)
-        totals[slot % 8] = P(products[(simd * TOP + slot) * RPS + lane] + totals[slot % 8]);
-      P total = totals[0];
-      for (int i = 1; i < 8; ++i) total = P(totals[i] + total);
-      out[size_t(row) * H + first + lane] = T(T(total) + shared_products[simd * RPS + lane]);
-    }
-    if (row_base + uint(SG_ROWS) < rows) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (simd < uint(SG_ROWS) && (row_base + simd) < rows && lane < RPS) {
+        const uint row = row_base + simd;
+        P totals[8] = {0};
+        for (int slot = 0; slot < TOP; ++slot)
+          totals[slot % 8] = P(products[(simd * TOP + slot) * RPS + lane] + totals[slot % 8]);
+        P total = totals[0];
+        for (int i = 1; i < 8; ++i) total = P(totals[i] + total);
+        out[size_t(row) * H + first + lane] = T(T(total) + shared_products[simd * RPS + lane]);
+      }
+      if (row_base + uint(SG_ROWS) < rows) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
     }
   }
 }

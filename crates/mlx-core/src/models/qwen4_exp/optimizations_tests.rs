@@ -353,7 +353,42 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
         });
     }
 
-    // Part B: Batched multi-lane verify (`verify_lanes`) matches solo `verify_chunk` BIT-FOR-BIT!
+    // Part B: Batched multi-lane verify (`verify_lanes`, `count = 11 >= 5`)
+    // matches solo `verify_chunk`. At `count >= 5`, `linear_rows` batches
+    // unquantized BF16 projections in one matmul: on M3+ (`arch >= 15`), MLX's
+    // `gemv_wide` keeps `M <= 15` bit-exact against M=1 GEMV; on pre-M3
+    // (`arch < 15`, where `gemv_wide` is disabled) MLX dispatches split-K BF16
+    // GEMM, matching within BF16 GEMM rounding (`<= 2 BF16 ULPs`) and exact
+    // argmax.
+    let assert_logits_close = |got: &MxArray, want: &MxArray, what: &str| {
+        let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let w = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert_eq!(g.len(), w.len(), "{what}: length");
+        let mut max_err = 0.0f32;
+        for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
+            assert!(
+                gv.is_finite() && wv.is_finite(),
+                "{what}: non-finite value at index {i}: got={gv} want={wv}"
+            );
+            let err = (gv - wv).abs();
+            max_err = max_err.max(err);
+            // Allow up to max(1e-2, 2 BF16 ULPs) for split-K BF16 GEMM rounding.
+            let limit = 1e-2f32.max(gv.abs().max(wv.abs()) * 0.016);
+            assert!(
+                err <= limit,
+                "{what}: index {i} got={gv} want={wv} err={err} > limit={limit} (max_err={max_err})"
+            );
+        }
+        let cols = want.shape_at(want.ndim().unwrap() - 1).unwrap() as usize;
+        let rows_n = g.len() / cols;
+        for r in 0..rows_n {
+            assert_eq!(
+                argmax(&g[r * cols..(r + 1) * cols]),
+                argmax(&w[r * cols..(r + 1) * cols]),
+                "{what}: row {r} argmax must match solo"
+            );
+        }
+    };
     for row in &verify_rows {
         batched.validate_scheduled_verify_row(row).unwrap();
     }
@@ -369,10 +404,10 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
             .unwrap();
         let len = row.tokens.len() as i64;
         let got_slice = batched_logits.slice_axis(0, offset, offset + len).unwrap();
-        assert_eq!(
-            bits_f32(&got_slice),
-            bits_f32(&solo_logits),
-            "lane {j} batched verify_lanes logits must match solo verify_chunk bit-for-bit"
+        assert_logits_close(
+            &got_slice,
+            &solo_logits,
+            &format!("lane {j} batched verify_lanes logits vs solo verify_chunk"),
         );
         offset += len;
     }
@@ -478,10 +513,10 @@ fn p0_3_multilane_dflash2_batched_propose_and_verify_matches_solo_bit_for_bit() 
             .run_scheduled_verify(std::slice::from_ref(row))
             .unwrap();
         let got_slice = zero_logits.slice_axis(0, j as i64, j as i64 + 1).unwrap();
-        assert_eq!(
-            bits_f32(&got_slice),
-            bits_f32(&solo_logits),
-            "0-draft lane {j} logits must match solo verify_chunk bit-for-bit"
+        assert_logits_close(
+            &got_slice,
+            &solo_logits,
+            &format!("0-draft lane {j} logits vs solo verify_chunk"),
         );
     }
     let zero_commits: Vec<_> = seqs
@@ -2712,9 +2747,17 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
                 gv.is_finite() && wv.is_finite(),
                 "{what}: non-finite value at index {i}: got={gv} want={wv}"
             );
-            max_err = max_err.max((gv - wv).abs());
+            let err = (gv - wv).abs();
+            max_err = max_err.max(err);
+            // Allow up to max(tol, 2 BF16 ULPs): e.g. 1 BF16 ULP in [2.0, 4.0)
+            // is 0.015625 (2^-6), which exceeds fixed 1e-2 on pre-M3 split-K
+            // BF16 GEMMs (where MLX's `gemv_wide` is disabled).
+            let limit = tol.max(gv.abs().max(wv.abs()) * 0.016);
+            assert!(
+                err <= limit,
+                "{what}: index {i} got={gv} want={wv} err={err} > limit={limit} (max_err={max_err})"
+            );
         }
-        assert!(max_err <= tol, "{what}: max_err={max_err} > {tol}");
     };
     let make_sparse_inner = || {
         let mut inner = direct_inner();
