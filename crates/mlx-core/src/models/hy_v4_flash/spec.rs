@@ -68,8 +68,8 @@ pub(crate) const PAGED_PLAN: SpeculativePlan = SpeculativePlan {
 /// The flat DFly2 plan: external draft model, no paged pool, streaming arm.
 pub(crate) const DFLY2_FLAT_PLAN: SpeculativePlan = SpeculativePlan {
     kind: SpeculativeKind::DraftModel,
-    supported_input_media: MediaCapabilities::NONE,
-    supported_context_media: MediaCapabilities::NONE,
+    supported_input_media: MediaCapabilities::IMAGES,
+    supported_context_media: MediaCapabilities::IMAGES,
     supports_paged_attention: false,
     supports_streaming: true,
 };
@@ -1294,9 +1294,16 @@ impl DsparkStepper for Dfly2Flat<'_> {
                 sparse_top_k: dfly2_sparse_top_k(params, greedy),
             }
         };
+        let rope_pos = u64::try_from(
+            (pos as i64)
+                .checked_add(trunk.rope_delta())
+                .ok_or_else(|| dfly2_bad("flat DFly2 rope_pos overflow"))?,
+        )
+        .map_err(|_| dfly2_bad("flat DFly2 negative rope_pos"))?;
         let mut lane = Dfly2LaneInput {
             anchor: anchor_id,
-            position: pos,
+            cache_len: pos,
+            rope_pos,
             h_prev,
             target_kv: &target_kv,
             max_drafts: max_len.min(dfly2.max_drafts()),

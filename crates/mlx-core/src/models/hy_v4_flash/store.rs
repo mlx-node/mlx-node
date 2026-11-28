@@ -1801,12 +1801,16 @@ pub fn check_auto_dfly2_fit(
     let direct_expert_bytes = sizes.direct_expert_bytes();
 
     let one_base = profile(kv_per_token(cfg, base_mtp));
-    let base_model = sizes.model(base_mtp, max_ctx);
+    let mut base_model = sizes.model(base_mtp, max_ctx);
+    base_model.dense = base_model.dense.saturating_add(opts.extra_fixed_bytes);
     let base_mmap_dense = base_model.dense.saturating_sub(mmap_dense_saved);
 
     let one_dfly2 = profile(kv_per_token(cfg, false));
     let mut dfly2_model = sizes.model(false, max_ctx);
-    dfly2_model.dense = dfly2_model.dense.saturating_add(dfly2_bytes);
+    dfly2_model.dense = dfly2_model
+        .dense
+        .saturating_add(opts.extra_fixed_bytes)
+        .saturating_add(dfly2_bytes);
     let dfly2_mmap_dense = dfly2_model.dense.saturating_sub(mmap_dense_saved);
 
     let res_base = select_expert_mode_for(

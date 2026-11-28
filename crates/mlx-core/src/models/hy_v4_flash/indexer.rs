@@ -25,7 +25,8 @@ use super::cache::{LatentBuf, WINDOW_SLACK};
 use super::config::{Attn, HyV4FlashConfig};
 use super::moe::{RowKind, per_row, qlinear_for};
 use super::ops::{
-    fast_partial_rope_tail, fast_partial_rope_tail_with_pos, rms_norm, rope_inv_freqs,
+    RopePos, fast_partial_mrope_tail_with_pos, fast_partial_rope_tail,
+    fast_partial_rope_tail_with_rope_pos, rms_norm, rope_inv_freqs, rope_positions_3d_f32,
 };
 use super::weights::{Dense, IndexerWeights};
 use crate::array::{DType, MxArray};
@@ -276,6 +277,37 @@ fn linear_tail_range(
     }
 }
 
+/// RoPE position mode for indexer key compression and query rotation:
+/// - `OneD { rope_delta }`: text-only (`rope_delta == 0`, keeping `try_kpool_compress`
+///   100% active) or post-image decode (`rope_delta <= 0`, shifted 1D positions).
+/// - `ThreeD { positions, sections }`: multimodal prefill overlapping image tokens,
+///   rotating each pooled group at the 3D position `[t, h, w]` of its FIRST member.
+#[derive(Clone, Copy, Debug)]
+pub enum IndexerPos<'a> {
+    OneD {
+        rope_delta: i64,
+    },
+    ThreeD {
+        positions: &'a [[i64; 3]],
+        sections: [usize; 3],
+    },
+}
+
+impl Default for IndexerPos<'_> {
+    fn default() -> Self {
+        Self::OneD { rope_delta: 0 }
+    }
+}
+
+fn shifted_u64(cell: usize, rope_delta: i64) -> Result<u64> {
+    let v = (cell as i64).checked_add(rope_delta).ok_or_else(|| {
+        bad(format!(
+            "shifted position overflow at {cell} + {rope_delta}"
+        ))
+    })?;
+    u64::try_from(v).map_err(|_| bad(format!("negative shifted position {v}")))
+}
+
 /// `tok_k` rows of positions `len - held .. len` (the open group and up to
 /// `WINDOW_SLACK` positions before it), f32. Live tails use a fixed circular
 /// ring buffer (`ring_cap > 0`) updated in place via `Hy4RingWrite`; snapshots
@@ -289,6 +321,15 @@ pub struct TokTail {
     ring_cap: usize,
     held: usize,
     len: usize,
+    /// First-member 3D M-RoPE position `[t, h, w]` of the currently open group
+    /// (`len % kpool != 0`) whenever opened during a 3D multimodal chunk or a
+    /// shifted 1D step (`rope_delta != 0`).
+    open_pos: Option<[i64; 3]>,
+    /// Tiny CPU history `(group_id, [t, h, w])` of recently closed non-plain
+    /// groups within `keep` rows so truncation / DFly2 rollback can reopen a
+    /// closed group with its exact original first-member M-RoPE coordinate.
+    /// Stays empty (zero allocations) on plain 1D text-only paths.
+    recent_group_pos: Vec<(usize, [i64; 3])>,
 }
 
 impl TokTail {
@@ -301,9 +342,70 @@ impl TokTail {
             ring_cap: 0,
             held: 0,
             len: 0,
+            open_pos: None,
+            recent_group_pos: Vec::new(),
         }
     }
 
+    /// 3D M-RoPE position of the currently open group's first member, if opened
+    /// during a 3D multimodal chunk or shifted 1D step.
+    pub fn open_pos(&self) -> Option<[i64; 3]> {
+        self.open_pos
+    }
+
+    pub fn set_open_pos(&mut self, open_pos: Option<[i64; 3]>) {
+        self.open_pos = open_pos;
+    }
+
+    pub fn kpool(&self) -> usize {
+        self.kpool
+    }
+
+    /// Recently closed non-plain groups `(group_id, [t, h, w])` retained within
+    /// the tail rollback window so truncation/rewind restores `open_pos`.
+    pub fn recent_group_pos(&self) -> &[(usize, [i64; 3])] {
+        &self.recent_group_pos
+    }
+
+    pub fn set_recent_group_pos(&mut self, entries: Vec<(usize, [i64; 3])>) {
+        self.recent_group_pos = entries;
+        self.prune_recent_group_pos();
+    }
+
+    fn record_closed_group_pos(&mut self, group_id: usize, pos: [i64; 3]) {
+        if let Some(entry) = self
+            .recent_group_pos
+            .iter_mut()
+            .rev()
+            .find(|(g, _)| *g == group_id)
+        {
+            entry.1 = pos;
+        } else {
+            self.recent_group_pos.push((group_id, pos));
+        }
+    }
+
+    fn prune_recent_group_pos(&mut self) {
+        if self.recent_group_pos.is_empty() {
+            return;
+        }
+        let min_group = self.len.saturating_sub(self.keep) / self.kpool;
+        self.recent_group_pos.retain(|&(g, _)| g >= min_group);
+    }
+}
+
+/// Upper bound on `TokTail::recent_group_pos` entries for a given `(kpool, keep)`.
+pub(crate) fn max_recent_group_pos_for(kpool: usize, keep: usize) -> usize {
+    keep / kpool.max(1) + 2
+}
+
+/// Upper bound on `TokTail::recent_group_pos` entries for `g`.
+pub(crate) fn max_recent_group_pos(g: &IndexerGeometry) -> usize {
+    let keep = g.kpool.saturating_sub(1) + WINDOW_SLACK;
+    max_recent_group_pos_for(g.kpool, keep)
+}
+
+impl TokTail {
     pub(crate) fn target_ring_cap(&self) -> usize {
         self.keep + TAIL_ROLLBACK_SLACK
     }
@@ -381,6 +483,8 @@ impl TokTail {
                 ring_cap: 0,
                 held: 0,
                 len: self.len,
+                open_pos: self.open_pos,
+                recent_group_pos: self.recent_group_pos.clone(),
             });
         }
         let buf = self
@@ -401,6 +505,8 @@ impl TokTail {
             ring_cap: 0,
             held: self.held,
             len: self.len,
+            open_pos: self.open_pos,
+            recent_group_pos: self.recent_group_pos.clone(),
         })
     }
 
@@ -547,9 +653,22 @@ impl TokTail {
             )));
         }
         let rem = len.saturating_sub(first);
+        let next_open_pos = if len.is_multiple_of(self.kpool) {
+            None
+        } else if closed < now / self.kpool {
+            self.recent_group_pos
+                .iter()
+                .rev()
+                .find(|&&(g, _)| g == closed)
+                .map(|&(_, p)| p)
+        } else {
+            self.open_pos
+        };
         if self.ring_cap > 0 {
             self.held = rem;
             self.len = len;
+            self.open_pos = next_open_pos;
+            self.recent_group_pos.retain(|&(g, _)| g < closed);
             return Ok(());
         }
         let rows = match (&self.rows, rem) {
@@ -564,6 +683,8 @@ impl TokTail {
         self.rows = rows;
         self.held = rem;
         self.len = len;
+        self.open_pos = next_open_pos;
+        self.recent_group_pos.retain(|&(g, _)| g < closed);
         Ok(())
     }
 
@@ -572,6 +693,21 @@ impl TokTail {
     fn rollback_push(&mut self, prev_len: usize, prev_held: usize) {
         self.len = prev_len;
         self.held = prev_held;
+        let closed = prev_len / self.kpool;
+        self.recent_group_pos.retain(|&(g, _)| g < closed);
+    }
+
+    fn rollback_push_with_pos(
+        &mut self,
+        prev_len: usize,
+        prev_held: usize,
+        prev_open_pos: Option<[i64; 3]>,
+        prev_recent_group_pos: Vec<(usize, [i64; 3])>,
+    ) {
+        self.len = prev_len;
+        self.held = prev_held;
+        self.open_pos = prev_open_pos;
+        self.recent_group_pos = prev_recent_group_pos;
     }
 
     /// GPU-resident circular ring push on CUDA `device == 0` via `kernels::hy4::ring_write`.
@@ -921,6 +1057,19 @@ impl IndexerState {
         Ok(())
     }
 
+    pub(crate) fn rollback_push_with_pos(
+        &mut self,
+        prev_len: usize,
+        prev_held: usize,
+        prev_open_pos: Option<[i64; 3]>,
+        prev_recent_group_pos: Vec<(usize, [i64; 3])>,
+    ) -> Result<()> {
+        self.pooled.cut(prev_len / self.tail.kpool)?;
+        self.tail
+            .rollback_push_with_pos(prev_len, prev_held, prev_open_pos, prev_recent_group_pos);
+        Ok(())
+    }
+
     /// Reverts a failed first write on a previously empty indexer state.
     pub(crate) fn reset_empty(&mut self) -> Result<()> {
         self.pooled.cut(0)?;
@@ -928,6 +1077,8 @@ impl IndexerState {
         self.tail.ring_cap = 0;
         self.tail.held = 0;
         self.tail.len = 0;
+        self.tail.open_pos = None;
+        self.tail.recent_group_pos.clear();
         Ok(())
     }
 
@@ -1182,6 +1333,8 @@ enum PagedRollback {
         prev_held: usize,
         prev_groups: usize,
         had_buf: bool,
+        prev_open_pos: Option<[i64; 3]>,
+        prev_recent_group_pos: Vec<(usize, [i64; 3])>,
     },
     Mark(IndexerMark),
 }
@@ -1194,6 +1347,8 @@ fn rollback_paged_lanes(lanes: &mut [PagedBatchLane<'_>], saved: Vec<PagedRollba
                 prev_held,
                 prev_groups,
                 had_buf,
+                prev_open_pos,
+                prev_recent_group_pos,
             } => {
                 lane.state.groups = prev_groups;
                 if !had_buf {
@@ -1201,8 +1356,15 @@ fn rollback_paged_lanes(lanes: &mut [PagedBatchLane<'_>], saved: Vec<PagedRollba
                     lane.state.tail.ring_cap = 0;
                     lane.state.tail.held = 0;
                     lane.state.tail.len = 0;
+                    lane.state.tail.open_pos = prev_open_pos;
+                    lane.state.tail.recent_group_pos = prev_recent_group_pos;
                 } else {
-                    lane.state.tail.rollback_push(prev_len, prev_held);
+                    lane.state.tail.rollback_push_with_pos(
+                        prev_len,
+                        prev_held,
+                        prev_open_pos,
+                        prev_recent_group_pos,
+                    );
                 }
             }
             PagedRollback::Mark(mark) => {
@@ -1227,6 +1389,7 @@ pub struct Call<'a> {
 pub struct Indexer {
     g: IndexerGeometry,
     inv_freqs: MxArray,
+    rope_sections: [usize; 3],
 }
 
 fn want(d: &Dense, axis: u32, n: usize, what: &str) -> Result<()> {
@@ -1268,7 +1431,17 @@ impl Indexer {
         want_shape(&w.compressor_ape, &[g.kpool, d], "indexer_compressor_ape")?;
         want_shape(&w.compressor_norm, &[d], "indexer_compressor_norm")?;
         let inv_freqs = rope_inv_freqs(&inv_freqs(g.rope_dim, g.rope_theta, None))?;
-        Ok(Self { g, inv_freqs })
+        let rope_sections = super::config::default_rope_sections(g.rope_dim);
+        Ok(Self {
+            g,
+            inv_freqs,
+            rope_sections,
+        })
+    }
+
+    pub fn with_rope_sections(mut self, rope_sections: [usize; 3]) -> Self {
+        self.rope_sections = rope_sections;
+        self
     }
 
     pub fn geometry(&self) -> &IndexerGeometry {
@@ -1360,11 +1533,60 @@ impl Indexer {
         self.rope(&q, positions)
     }
 
+    /// Pooled keys `[k, d]` f32 of groups `first..first + k` from their
+    /// members `grp [k, kpool, d]`, rotating with either 1D shifted positions
+    /// or explicit per-group 3D M-RoPE positions.
+    pub fn pool_with_pos(
+        &self,
+        w: &IndexerWeights,
+        grp: &MxArray,
+        first: usize,
+        group_pos_3d: Option<(&[[i64; 3]], [usize; 3])>,
+        rope_delta: i64,
+    ) -> Result<MxArray> {
+        if group_pos_3d.is_none() && rope_delta == 0 {
+            return self.pool(w, grp, first);
+        }
+        let k = grp.shape_at(0)? as usize;
+        let grp = grp.astype(DType::Float32)?;
+        let v = linear(&grp, &w.compressor_value)?;
+        let gt =
+            linear(&grp, &w.compressor_gate)?.add(&w.compressor_ape.astype(DType::Float32)?)?;
+        let m = gt.max(Some(&[1]), Some(true))?;
+        let e = gt.sub(&m)?.exp()?;
+        let p = e.div(&e.sum(Some(&[1]), Some(true))?)?;
+        let pooled = v.mul(&p)?.sum(Some(&[1]), Some(false))?;
+        let normed = rms_norm(&pooled, &w.compressor_norm, self.g.eps)?;
+        match group_pos_3d {
+            Some((pos3d, sections)) => {
+                let pos_arr = rope_positions_3d_f32(pos3d)?;
+                fast_partial_mrope_tail_with_pos(&normed, &self.inv_freqs, &pos_arr, sections)
+            }
+            None => {
+                let pos: Vec<u64> = (first..first + k)
+                    .map(|g| shifted_u64(g * self.g.kpool, rope_delta))
+                    .collect::<Result<_>>()?;
+                self.rope(&normed, &pos)
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn queries_for_with_pos(
         &self,
         w: &IndexerWeights,
         qr: &MxArray,
         pos_arr: &MxArray,
+        kind: RowKind,
+    ) -> Result<MxArray> {
+        self.queries_for_with_rope_pos(w, qr, RopePos::OneD(pos_arr), kind)
+    }
+
+    pub(crate) fn queries_for_with_rope_pos(
+        &self,
+        w: &IndexerWeights,
+        qr: &MxArray,
+        pos: RopePos<'_>,
         kind: RowKind,
     ) -> Result<MxArray> {
         let r = qr.shape_at(0)?;
@@ -1373,7 +1595,7 @@ impl Indexer {
             self.g.n_heads as i64,
             self.g.head_dim as i64,
         ])?;
-        fast_partial_rope_tail_with_pos(&q, &self.inv_freqs, pos_arr)
+        fast_partial_rope_tail_with_rope_pos(&q, &self.inv_freqs, pos)
     }
 
     /// Head weights `proj·x · (H·d)^-½` `[r, H]`; single-dispatch row-invariant
@@ -1461,11 +1683,43 @@ impl Indexer {
         kind: RowKind,
         pre_tok_k: Option<&MxArray>,
     ) -> Result<()> {
+        self.update_in_with_pos(
+            w,
+            x,
+            start,
+            pooled,
+            tail,
+            kind,
+            pre_tok_k,
+            IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_in_with_pos<P: PooledKeys>(
+        &self,
+        w: &IndexerWeights,
+        x: &MxArray,
+        start: usize,
+        pooled: &mut P,
+        tail: &mut TokTail,
+        kind: RowKind,
+        pre_tok_k: Option<&MxArray>,
+        pos: IndexerPos<'_>,
+    ) -> Result<()> {
         let n = x.shape_at(0)? as usize;
         if n == 0 || start != tail.len || tail.kpool != self.g.kpool {
             return Err(bad(format!(
                 "update of {n} rows at {start}, {} positions held",
                 tail.len
+            )));
+        }
+        if let IndexerPos::ThreeD { positions, .. } = pos
+            && positions.len() != n
+        {
+            return Err(bad(format!(
+                "3D indexer update got {} positions for {n} rows",
+                positions.len()
             )));
         }
         let kp = self.g.kpool;
@@ -1478,6 +1732,17 @@ impl Indexer {
                 plan.groups,
                 plan.open_in
             )));
+        }
+        // If a group opened in unshifted plain 1D (`open_pos == None`) and a 3D
+        // image chunk (or shifted 1D chunk) now enters that SAME group, freeze
+        // the group's original unshifted first-member coordinate BEFORE applying
+        // the new tokens so a later shifted 1D close never retroactively shifts it!
+        if !plan.open_in.is_empty()
+            && tail.open_pos.is_none()
+            && !matches!(pos, IndexerPos::OneD { rope_delta: 0 })
+        {
+            let open_cell = plan.open_in.start as i64;
+            tail.open_pos = Some([open_cell, open_cell, open_cell]);
         }
         let tok = match pre_tok_k {
             Some(t) => {
@@ -1496,10 +1761,13 @@ impl Indexer {
             }
             None => self.tok_k_for(w, x, kind)?,
         };
+        let mut closed_non_plain: Vec<(usize, [i64; 3])> = Vec::new();
         if !plan.groups.is_empty() {
             let k = plan.groups.len();
             let open_len = plan.open_in.len();
-            let fused = if self.g.head_dim == 128 && kp == 4 {
+            let plain_1d =
+                matches!(pos, IndexerPos::OneD { rope_delta: 0 }) && tail.open_pos.is_none();
+            let fused = if plain_1d && self.g.head_dim == 128 && kp == 4 {
                 let (tail_buf, tail_start, tail_cap) = match tail.open_ring_args(open_len)? {
                     Some((buf, s, c)) => (Some(buf), s, c),
                     None => (None, 0, 1),
@@ -1534,12 +1802,91 @@ impl Indexer {
                     let grp = all
                         .slice(&[0, 0], &[(k * kp) as i64, d])?
                         .reshape(&[k as i64, kp as i64, d])?;
-                    self.pool(w, &grp, plan.groups.start)?
+                    match pos {
+                        IndexerPos::ThreeD {
+                            positions,
+                            sections,
+                        } => {
+                            let mut group_pos = Vec::with_capacity(k);
+                            for g in plan.groups.clone() {
+                                let cell = g * kp;
+                                let p3 = if cell < start {
+                                    tail.open_pos
+                                        .unwrap_or([cell as i64, cell as i64, cell as i64])
+                                } else {
+                                    positions[cell - start]
+                                };
+                                group_pos.push(p3);
+                                closed_non_plain.push((g, p3));
+                            }
+                            self.pool_with_pos(
+                                w,
+                                &grp,
+                                plan.groups.start,
+                                Some((&group_pos, sections)),
+                                0,
+                            )?
+                        }
+                        IndexerPos::OneD { rope_delta } => {
+                            if let Some(open_p3) = tail.open_pos {
+                                let mut group_pos = Vec::with_capacity(k);
+                                for g in plan.groups.clone() {
+                                    let cell = g * kp;
+                                    let p3 = if cell < start {
+                                        open_p3
+                                    } else {
+                                        let p = shifted_u64(cell, rope_delta)? as i64;
+                                        [p, p, p]
+                                    };
+                                    group_pos.push(p3);
+                                    closed_non_plain.push((g, p3));
+                                }
+                                self.pool_with_pos(
+                                    w,
+                                    &grp,
+                                    plan.groups.start,
+                                    Some((&group_pos, self.rope_sections)),
+                                    0,
+                                )?
+                            } else {
+                                if rope_delta != 0 {
+                                    for g in plan.groups.clone() {
+                                        let cell = g * kp;
+                                        let p = shifted_u64(cell, rope_delta)? as i64;
+                                        closed_non_plain.push((g, [p, p, p]));
+                                    }
+                                }
+                                self.pool_with_pos(w, &grp, plan.groups.start, None, rope_delta)?
+                            }
+                        }
+                    }
                 }
             };
             pooled.store(&keys, plan.groups.start)?;
         }
-        tail.push(&tok)
+        tail.push(&tok)?;
+        for (g, p3) in closed_non_plain {
+            tail.record_closed_group_pos(g, p3);
+        }
+        tail.prune_recent_group_pos();
+        if plan.tail_out.is_empty() {
+            tail.open_pos = None;
+        } else if plan.tail_out.start >= start {
+            tail.open_pos = match pos {
+                IndexerPos::ThreeD { positions, .. } => {
+                    Some(positions[plan.tail_out.start - start])
+                }
+                IndexerPos::OneD { rope_delta } => {
+                    if rope_delta != 0 {
+                        let p = shifted_u64(plan.tail_out.start, rope_delta)? as i64;
+                        Some([p, p, p])
+                    } else {
+                        None
+                    }
+                }
+            };
+        }
+        Ok(())
     }
 
     /// Index rows `[n, plan.kmax]` i32 (`-1` = no cell) of `call`, after
@@ -1556,6 +1903,20 @@ impl Indexer {
         tail: &TokTail,
         map_pages: Option<&MxArray>,
         pre: Option<&PrecomputedIndexer>,
+    ) -> Result<MxArray> {
+        self.cells_in_with_pos(w, call, pooled, tail, map_pages, pre, IndexerPos::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cells_in_with_pos<P: PooledKeys>(
+        &self,
+        w: &IndexerWeights,
+        call: Call<'_>,
+        pooled: &P,
+        tail: &TokTail,
+        map_pages: Option<&MxArray>,
+        pre: Option<&PrecomputedIndexer>,
+        pos: IndexerPos<'_>,
     ) -> Result<MxArray> {
         let start = call.start;
         let n = call.x.shape_at(0)? as usize;
@@ -1583,7 +1944,7 @@ impl Indexer {
             parts.push(dense);
         }
         if !plan.sparse.is_empty() {
-            parts.push(self.sparse_cells(w, call, &plan, pooled, map_pages, pre)?);
+            parts.push(self.sparse_cells_with_pos(w, call, &plan, pooled, map_pages, pre, pos)?);
         }
         match parts.len() {
             1 => Ok(parts.swap_remove(0)),
@@ -1592,7 +1953,7 @@ impl Indexer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sparse_q_hw(
+    fn sparse_q_hw_pos(
         &self,
         w: &IndexerWeights,
         x: &MxArray,
@@ -1601,6 +1962,7 @@ impl Indexer {
         sp: &Range<usize>,
         kind: RowKind,
         pre: Option<&PrecomputedIndexer>,
+        pos: IndexerPos<'_>,
     ) -> Result<(MxArray, MxArray)> {
         let g = &self.g;
         let n_call = x.shape_at(0)?;
@@ -1632,10 +1994,33 @@ impl Indexer {
                     iq.slice(&[lo_r, 0, 0], &[hi_r, h, d])?
                 }
             }
-            None => {
-                let pos: Vec<u64> = sp.clone().map(|t| t as u64).collect();
-                self.queries_for(w, &rows(qr)?, &pos, kind)?
-            }
+            None => match pos {
+                IndexerPos::OneD { rope_delta } => {
+                    let pos_1d: Vec<u64> = sp
+                        .clone()
+                        .map(|t| shifted_u64(t, rope_delta))
+                        .collect::<Result<_>>()?;
+                    self.queries_for(w, &rows(qr)?, &pos_1d, kind)?
+                }
+                IndexerPos::ThreeD {
+                    positions,
+                    sections,
+                } => {
+                    let sp_3d = positions
+                        .get((sp.start - start)..(sp.end - start))
+                        .ok_or_else(|| bad("3D indexer query positions out of bounds"))?;
+                    let pos_arr = rope_positions_3d_f32(sp_3d)?;
+                    self.queries_for_with_rope_pos(
+                        w,
+                        &rows(qr)?,
+                        RopePos::ThreeD {
+                            pos: &pos_arr,
+                            sections,
+                        },
+                        kind,
+                    )?
+                }
+            },
         };
         let hw = match pre.and_then(|p| p.hw.as_ref()) {
             Some(hw_pre) => {
@@ -1659,7 +2044,8 @@ impl Indexer {
 
     /// The picks of the scored rows over `pooled` (logical cells when
     /// `map_pages` is `None`, physical slots when `Some`).
-    fn sparse_cells<P: PooledKeys>(
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_cells_with_pos<P: PooledKeys>(
         &self,
         w: &IndexerWeights,
         call: Call<'_>,
@@ -1667,10 +2053,12 @@ impl Indexer {
         pooled: &P,
         map_pages: Option<&MxArray>,
         pre: Option<&PrecomputedIndexer>,
+        pos: IndexerPos<'_>,
     ) -> Result<MxArray> {
         let g = &self.g;
         let sp = &plan.sparse;
-        let (q, hw) = self.sparse_q_hw(w, call.x, call.qr, call.start, sp, call.kind, pre)?;
+        let (q, hw) =
+            self.sparse_q_hw_pos(w, call.x, call.qr, call.start, sp, call.kind, pre, pos)?;
         let to_i32 = |v: usize| i32::try_from(v).map_err(|_| bad(format!("{v} exceeds i32")));
         let slots = g.tail_slots();
         let mut visible = Vec::with_capacity(sp.len());
@@ -1809,7 +2197,19 @@ impl Indexer {
         pre: Option<&PrecomputedIndexer>,
         st: &mut IndexerState,
     ) -> Result<MxArray> {
-        self.select_in(w, call, &mut st.pooled, &mut st.tail, None, pre)
+        self.select_with_pre_pos(w, call, pre, st, IndexerPos::default())
+    }
+
+    /// `select_with_pre` with explicit 1D shifted or 3D M-RoPE positions.
+    pub fn select_with_pre_pos(
+        &self,
+        w: &IndexerWeights,
+        call: Call<'_>,
+        pre: Option<&PrecomputedIndexer>,
+        st: &mut IndexerState,
+        pos: IndexerPos<'_>,
+    ) -> Result<MxArray> {
+        self.select_in_with_pos(w, call, &mut st.pooled, &mut st.tail, None, pre, pos)
     }
 
     /// Single-row read-only selection without mutating `st` when `select_tail`
@@ -1842,7 +2242,15 @@ impl Indexer {
                 &[1, plan.kmax as i64],
             );
         }
-        self.sparse_cells(w, call, &plan, &st.pooled, None, None)
+        self.sparse_cells_with_pos(
+            w,
+            call,
+            &plan,
+            &st.pooled,
+            None,
+            None,
+            IndexerPos::default(),
+        )
     }
 
     /// `select` for a paged sequence: the pooled keys go to and come from
@@ -1891,6 +2299,29 @@ impl Indexer {
         adapter: &mut PagedKVCacheAdapter,
         slots: &super::paged::SlotMap,
     ) -> Result<MxArray> {
+        self.select_paged_slots_with_pre_pos(
+            w,
+            call,
+            pre,
+            st,
+            adapter,
+            slots,
+            IndexerPos::default(),
+        )
+    }
+
+    /// `select_paged_slots_with_pre` with explicit 1D shifted or 3D M-RoPE positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_paged_slots_with_pre_pos(
+        &self,
+        w: &IndexerWeights,
+        call: Call<'_>,
+        pre: Option<&PrecomputedIndexer>,
+        st: &mut PagedIndexerState,
+        adapter: &mut PagedKVCacheAdapter,
+        slots: &super::paged::SlotMap,
+        pos: IndexerPos<'_>,
+    ) -> Result<MxArray> {
         let pages = slots.pages(adapter)?.clone();
         let mut keys = PlaneKeys {
             adapter,
@@ -1898,7 +2329,7 @@ impl Indexer {
             groups: &mut st.groups,
             pages: Some(pages.clone()),
         };
-        self.select_in(w, call, &mut keys, &mut st.tail, Some(&pages), pre)
+        self.select_in_with_pos(w, call, &mut keys, &mut st.tail, Some(&pages), pre, pos)
     }
 
     /// Builds wave-hoisted GPU metadata for [`Self::select_paged_slots_batch_with_meta`]
@@ -2106,17 +2537,40 @@ impl Indexer {
         kind: RowKind,
         meta: Option<&WaveIndexerBatchMeta>,
     ) -> Result<Vec<MxArray>> {
+        self.select_paged_slots_batch_with_meta_deltas(w, lanes, adapter, kind, meta, None)
+    }
+
+    /// [`Self::select_paged_slots_batch_with_meta`] with per-lane 1D `rope_delta`s
+    /// (for mixed text + post-image decode waves).
+    pub fn select_paged_slots_batch_with_meta_deltas(
+        &self,
+        w: &IndexerWeights,
+        lanes: &mut [PagedBatchLane<'_>],
+        adapter: &mut PagedKVCacheAdapter,
+        kind: RowKind,
+        meta: Option<&WaveIndexerBatchMeta>,
+        rope_deltas: Option<&[i64]>,
+    ) -> Result<Vec<MxArray>> {
         if lanes.is_empty() {
             return Ok(Vec::new());
         }
         let mut saved: Vec<PagedRollback> = Vec::with_capacity(lanes.len());
-        let res = self.select_paged_slots_batch_inner(w, lanes, adapter, kind, meta, &mut saved);
+        let res = self.select_paged_slots_batch_inner(
+            w,
+            lanes,
+            adapter,
+            kind,
+            meta,
+            rope_deltas,
+            &mut saved,
+        );
         if res.is_err() {
             rollback_paged_lanes(lanes, saved);
         }
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_paged_slots_batch_inner(
         &self,
         w: &IndexerWeights,
@@ -2124,8 +2578,10 @@ impl Indexer {
         adapter: &mut PagedKVCacheAdapter,
         kind: RowKind,
         meta: Option<&WaveIndexerBatchMeta>,
+        rope_deltas: Option<&[i64]>,
         saved: &mut Vec<PagedRollback>,
     ) -> Result<Vec<MxArray>> {
+        let delta_of = |i: usize| rope_deltas.and_then(|d| d.get(i).copied()).unwrap_or(0);
         let reusable_meta = match meta {
             Some(m) if self.meta_matches(m, lanes)? => Some(m),
             _ => None,
@@ -2153,6 +2609,8 @@ impl Indexer {
                     prev_held: lane.state.tail.held,
                     prev_groups: lane.state.groups,
                     had_buf: lane.state.tail.rows.is_some(),
+                    prev_open_pos: lane.state.tail.open_pos,
+                    prev_recent_group_pos: lane.state.tail.recent_group_pos.clone(),
                 });
             } else {
                 saved.push(PagedRollback::Mark(lane.state.mark()));
@@ -2164,7 +2622,7 @@ impl Indexer {
                 pages: None,
             };
             let pre_tok_k = lane.pre.map(|p| &p.tok_k);
-            self.update_in(
+            self.update_in_with_pos(
                 w,
                 lane.x,
                 lane.start,
@@ -2172,6 +2630,9 @@ impl Indexer {
                 &mut lane.state.tail,
                 kind,
                 pre_tok_k,
+                IndexerPos::OneD {
+                    rope_delta: delta_of(i),
+                },
             )?;
             let expected_cols = if let Some(m) = reusable_meta {
                 m.plans[i].cols
@@ -2215,6 +2676,7 @@ impl Indexer {
                     0,
                     m.max_s_per_lane,
                     Some(m),
+                    rope_deltas,
                 )?
             {
                 return Ok(outs);
@@ -2258,6 +2720,7 @@ impl Indexer {
                     total_sparse_rows,
                     max_s_per_lane,
                     None,
+                    rope_deltas,
                 )?
             {
                 return Ok(outs);
@@ -2266,7 +2729,7 @@ impl Indexer {
 
         // Per-lane fallback (dense-only waves, < 2 sparse lanes, > 32 rows, or non-Metal).
         let mut outs = Vec::with_capacity(lanes.len());
-        for lane in lanes.iter_mut() {
+        for (i, lane) in lanes.iter_mut().enumerate() {
             adapter.activate_request(lane.seq).map_err(bad)?;
             let pages = lane.slots.pages(adapter)?.clone();
             let keys = PlaneKeys {
@@ -2281,7 +2744,17 @@ impl Indexer {
                 start: lane.start,
                 kind,
             };
-            outs.push(self.cells_in(w, call, &keys, &lane.state.tail, Some(&pages), lane.pre)?);
+            outs.push(self.cells_in_with_pos(
+                w,
+                call,
+                &keys,
+                &lane.state.tail,
+                Some(&pages),
+                lane.pre,
+                IndexerPos::OneD {
+                    rope_delta: delta_of(i),
+                },
+            )?);
         }
         Ok(outs)
     }
@@ -2298,7 +2771,9 @@ impl Indexer {
         total_sparse_rows: usize,
         max_s_per_lane: usize,
         cached_meta: Option<&WaveIndexerBatchMeta>,
+        rope_deltas: Option<&[i64]>,
     ) -> Result<Option<Vec<MxArray>>> {
+        let delta_of = |i: usize| rope_deltas.and_then(|d| d.get(i).copied()).unwrap_or(0);
         let g = &self.g;
         let layer = lanes[sparse_lanes[0]].state.layer;
         let k_pool = adapter.index_pool_array(layer).map_err(bad)?;
@@ -2331,8 +2806,18 @@ impl Indexer {
                         plan.cols, sp.end
                     )));
                 }
-                let (q_l, hw_l) =
-                    self.sparse_q_hw(w, lane.x, lane.qr, lane.start, sp, kind, lane.pre)?;
+                let (q_l, hw_l) = self.sparse_q_hw_pos(
+                    w,
+                    lane.x,
+                    lane.qr,
+                    lane.start,
+                    sp,
+                    kind,
+                    lane.pre,
+                    IndexerPos::OneD {
+                        rope_delta: delta_of(lane_idx),
+                    },
+                )?;
                 qs.push(q_l);
                 ws.push(hw_l);
             }
@@ -2420,8 +2905,18 @@ impl Indexer {
                 }
                 let s_start = visible_all.len();
                 let s_count = sp.len();
-                let (q_l, hw_l) =
-                    self.sparse_q_hw(w, lane.x, lane.qr, lane.start, sp, kind, lane.pre)?;
+                let (q_l, hw_l) = self.sparse_q_hw_pos(
+                    w,
+                    lane.x,
+                    lane.qr,
+                    lane.start,
+                    sp,
+                    kind,
+                    lane.pre,
+                    IndexerPos::OneD {
+                        rope_delta: delta_of(lane_idx),
+                    },
+                )?;
                 qs.push(q_l);
                 ws.push(hw_l);
                 lane_meta.extend_from_slice(&[
@@ -2536,16 +3031,38 @@ impl Indexer {
         map_pages: Option<&MxArray>,
         pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
+        self.select_in_with_pos(w, call, pooled, tail, map_pages, pre, IndexerPos::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_in_with_pos<P: PooledKeys>(
+        &self,
+        w: &IndexerWeights,
+        call: Call<'_>,
+        pooled: &mut P,
+        tail: &mut TokTail,
+        map_pages: Option<&MxArray>,
+        pre: Option<&PrecomputedIndexer>,
+        pos: IndexerPos<'_>,
+    ) -> Result<MxArray> {
         let n = call.x.shape_at(0)? as usize;
         let pre_tok_k = pre.map(|p| &p.tok_k);
         let fast_rollback = (tail.len == 0 && n <= tail.target_ring_cap())
             || (tail.ring_cap > 0 && n <= tail.rollback_slack());
         if fast_rollback {
-            let (prev_len, prev_held, prev_groups, had_buf) =
-                (tail.len, tail.held, pooled.groups(), tail.rows.is_some());
+            let (prev_len, prev_held, prev_groups, had_buf, prev_open_pos, prev_recent_group_pos) = (
+                tail.len,
+                tail.held,
+                pooled.groups(),
+                tail.rows.is_some(),
+                tail.open_pos,
+                tail.recent_group_pos.clone(),
+            );
             let out = self
-                .update_in(w, call.x, call.start, pooled, tail, call.kind, pre_tok_k)
-                .and_then(|()| self.cells_in(w, call, pooled, tail, map_pages, pre));
+                .update_in_with_pos(
+                    w, call.x, call.start, pooled, tail, call.kind, pre_tok_k, pos,
+                )
+                .and_then(|()| self.cells_in_with_pos(w, call, pooled, tail, map_pages, pre, pos));
             if out.is_err() {
                 pooled.cut(prev_groups)?;
                 if !had_buf {
@@ -2553,8 +3070,15 @@ impl Indexer {
                     tail.ring_cap = 0;
                     tail.held = 0;
                     tail.len = 0;
+                    tail.open_pos = prev_open_pos;
+                    tail.recent_group_pos = prev_recent_group_pos;
                 } else {
-                    tail.rollback_push(prev_len, prev_held);
+                    tail.rollback_push_with_pos(
+                        prev_len,
+                        prev_held,
+                        prev_open_pos,
+                        prev_recent_group_pos,
+                    );
                 }
             }
             return out;
@@ -2563,8 +3087,10 @@ impl Indexer {
             tail: tail.snapshot_lazy().unwrap_or_else(|_| tail.clone()),
         };
         let out = self
-            .update_in(w, call.x, call.start, pooled, tail, call.kind, pre_tok_k)
-            .and_then(|()| self.cells_in(w, call, pooled, tail, map_pages, pre));
+            .update_in_with_pos(
+                w, call.x, call.start, pooled, tail, call.kind, pre_tok_k, pos,
+            )
+            .and_then(|()| self.cells_in_with_pos(w, call, pooled, tail, map_pages, pre, pos));
         if out.is_err() {
             restore_in(pooled, tail, mark)?;
         }

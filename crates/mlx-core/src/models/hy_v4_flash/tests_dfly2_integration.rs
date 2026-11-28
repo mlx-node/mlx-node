@@ -95,6 +95,7 @@ fn tiny_6layer_cfg() -> HyV4FlashConfig {
         head_dim_v: 32,
         scale: (64.0f32).sqrt().recip(),
     };
+    cfg.rope_sections = super::config::default_rope_sections(cfg.mla.rope_dim);
     cfg.indexer.head_dim = 64;
     cfg.engram.head_dim = 16;
     let kinds = [
@@ -183,7 +184,7 @@ fn symq8_or_bf16(rng: &mut Rng, rows: usize, cols: usize, scale: f32) -> Dense {
     }
 }
 
-fn synthetic_dfly2_weights(cfg: &Dfly2Config, seed: u64) -> Dfly2Weights {
+pub(super) fn synthetic_dfly2_weights(cfg: &Dfly2Config, seed: u64) -> Dfly2Weights {
     let mut rng = Rng::new(seed);
     let d = cfg.hidden_size;
     let h = cfg.num_attention_heads;
@@ -1713,6 +1714,7 @@ fn dfly2_prefix_cache_hit_and_ssd_identity_match_ar() {
         window: cfg.window,
         mtp: ar_inner.drafter.is_mtp(),
         gpu: 0,
+        vision_identity: None,
     });
     let dfly_id = identity_text(&Identity {
         shards: &shards,
@@ -1721,6 +1723,7 @@ fn dfly2_prefix_cache_hit_and_ssd_identity_match_ar() {
         window: cfg.window,
         mtp: dfly_inner.drafter.is_mtp(),
         gpu: 0,
+        vision_identity: None,
     });
     let mtp_id = identity_text(&Identity {
         shards: &shards,
@@ -1729,6 +1732,7 @@ fn dfly2_prefix_cache_hit_and_ssd_identity_match_ar() {
         window: cfg.window,
         mtp: true,
         gpu: 0,
+        vision_identity: None,
     });
     assert_eq!(
         dfly_id, ar_id,

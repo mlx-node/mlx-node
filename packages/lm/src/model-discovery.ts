@@ -279,7 +279,11 @@ async function inkling2PairsProjector(dir: string, weightPath: string): Promise<
   }
 }
 
-async function matchingQwen4ExpProjectors(dir: string, embeddingLength: number | undefined): Promise<string[]> {
+async function matchingClipProjectors(
+  dir: string,
+  expectedProjectorType: string,
+  embeddingLength: number | undefined,
+): Promise<string[]> {
   const projectors: string[] = [];
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     if (!isGgufProjectorName(entry.name) || (await resolveDirentKind(dir, entry)) !== 'file') continue;
@@ -288,7 +292,8 @@ async function matchingQwen4ExpProjectors(dir: string, embeddingLength: number |
       if (
         metadata.architecture === 'clip' &&
         metadata.hasVisionEncoder === true &&
-        metadata.clipProjectorType === 'qwen3vl_merger' &&
+        metadata.clipProjectorType === expectedProjectorType &&
+        metadata.projectionDim !== undefined &&
         (embeddingLength === undefined || metadata.projectionDim === embeddingLength)
       ) {
         projectors.push(entry.name);
@@ -301,13 +306,15 @@ async function matchingQwen4ExpProjectors(dir: string, embeddingLength: number |
 }
 
 /**
- * Whether a Qwen3.8-Flash-Next (`qwen4_exp`) GGUF load of `weightPath` pairs a vision projector from `searchDirs`
- * (checked in sibling-before-parent, logical-before-canonical order, deduplicated by canonical path to mirror Rust's
- * `attach_mmproj`): only a readable `mmproj-*.gguf` with `general.architecture === "clip"`,
- * `clip.has_vision_encoder === true`, `clip.projector_type === "qwen3vl_merger"`, and matching
- * `clip.vision.projection_dim` counts, and same-tier ties fail closed.
+ * Whether a GGUF load of `weightPath` for `architecture` (`qwen4exp` or `hy_v4_flash`) pairs a CLIP vision projector
+ * from `searchDirs` (checked in sibling-before-parent, logical-before-canonical order, deduplicated by canonical path
+ * to mirror Rust's `attach_mmproj` / `discover_hy4_mmproj`): only a readable `mmproj-*.gguf` with
+ * `general.architecture === "clip"`, `clip.has_vision_encoder === true`, `clip.projector_type === expectedProjectorType`,
+ * and matching `clip.vision.projection_dim` counts, and same-tier ties fail closed.
  */
-async function qwen4ExpPairsProjector(
+async function clipPairsProjector(
+  architecture: string,
+  expectedProjectorType: string,
   searchDirs: readonly string[],
   weightPath: string,
   embeddingLength: number | undefined,
@@ -326,12 +333,12 @@ async function qwen4ExpPairsProjector(
       seen.add(canonicalDir);
       let matched: string[];
       try {
-        matched = await matchingQwen4ExpProjectors(canonicalDir, embeddingLength);
+        matched = await matchingClipProjectors(canonicalDir, expectedProjectorType, embeddingLength);
       } catch {
         continue;
       }
       if (matched.length === 0) continue;
-      const choice = pickGgufProjector('qwen4exp', weightName, matched);
+      const choice = pickGgufProjector(architecture, weightName, matched);
       if (choice === undefined) return false;
       if (choice.name !== undefined) return true;
       if (choice.tied.length > 0) return false;
@@ -515,15 +522,26 @@ export async function discoverLocalChatModels(
       return;
     }
 
-    // A Qwen3.5, Qwen4Exp, Inkling2 or Gemma4 GGUF load takes its vision tower only from a companion mmproj, and a
-    // Qwen3.5 MoE GGUF load never takes one (native_gguf_preflight). Qwen3.5, Qwen4Exp and Inkling2 ignore config.json;
-    // Gemma4 looks for the projector only when config.json declares a vision tower (gemma4_native_preflight).
+    // A Qwen3.5, Qwen4Exp, Hy4-flash, Inkling2 or Gemma4 GGUF load takes its vision tower only from a companion mmproj,
+    // and a Qwen3.5 MoE GGUF load never takes one (native_gguf_preflight). Qwen3.5, Qwen4Exp, Hy4-flash and Inkling2
+    // ignore config.json; Gemma4 looks for the projector only when config.json declares a vision tower
+    // (gemma4_native_preflight).
     let supportsImages: boolean;
     if (modelType === 'clef') supportsImages = false;
     else if (format === 'gguf' && modelType === 'qwen3_5_moe') supportsImages = false;
     else if (format === 'gguf' && modelType === 'qwen3_5') supportsImages = await hasSiblingMmprojGguf(metadataRoot);
     else if (format === 'gguf' && modelType === 'qwen4_exp')
-      supportsImages = await qwen4ExpPairsProjector(
+      supportsImages = await clipPairsProjector(
+        'qwen4exp',
+        'qwen3vl_merger',
+        ggufProjectorDirs ?? [metadataRoot],
+        path,
+        ggufMetadata?.embeddingLength,
+      );
+    else if (format === 'gguf' && modelType === 'hy_v4_flash')
+      supportsImages = await clipPairsProjector(
+        'hy_v4_flash',
+        'hy_v4_flash',
         ggufProjectorDirs ?? [metadataRoot],
         path,
         ggufMetadata?.embeddingLength,

@@ -64,6 +64,7 @@ fn open_shared_ssd_disk(
         window: cfg.window,
         mtp: false,
         gpu: 0,
+        vision_identity: None,
     });
     assert!(id_text.contains("window 8 slack 6\n"));
     assert!(id_text.contains("mtp off\n"));
@@ -810,7 +811,7 @@ fn transient_object_read_io_preserves_ssd_entry_and_corrupt_prunes() {
 
             // `resume_from_disk` must also return None WITHOUT removing `entry_id`.
             let budget = inner.restore_budget();
-            let resumed = resume_from_disk(inner.paged_mut().unwrap(), 1, key, None, budget);
+            let resumed = resume_from_disk(inner.paged_mut().unwrap(), 1, key, None, budget, false);
             assert!(resumed.is_none());
             assert!(
                 inner
@@ -2075,6 +2076,9 @@ fn landing_ram_budget_exhausted_falls_back_before_decode_and_preserves_ssd() {
                             row: 32,
                             layers: Vec::new(),
                             draft: None,
+                            rope_delta: 0,
+                            media_digests: Vec::new(),
+                            media_prompt_len: 0,
                         },
                         Kind::Prompt,
                     )
@@ -2299,7 +2303,7 @@ fn transient_eval_failure_preserves_ssd_entry_and_retry_succeeds() {
             );
 
             let budget = inner.restore_budget();
-            let resumed = resume_from_disk(inner.paged_mut().unwrap(), 1, key, None, budget);
+            let resumed = resume_from_disk(inner.paged_mut().unwrap(), 1, key, None, budget, false);
             assert!(resumed.is_none());
             assert!(
                 inner
@@ -2479,6 +2483,7 @@ fn open_native_mtp_ssd_disk(
         window: cfg.window,
         mtp: true,
         gpu: 0,
+        vision_identity: None,
     });
     assert!(id_text.contains("mtp on\n"));
     let (namespace, fp) = fingerprint(&id_text).expect("fingerprint");
@@ -3176,8 +3181,17 @@ fn malformed_checksummed_mtp_hy4s_rejected_in_phase1_and_prunes_ssd() {
 
         // Locate the MTP `open.kv` array descriptor (`n_layers`-th array, all 6
         // trunk arrays are present 2D tensors of 19 descriptor bytes each).
+        // HY4S v3 header layout (non-media, no open_pos, empty recent_group_pos):
+        // magic(4) + format(4) + row(8) + n_layers(4)
+        // + media_hdr(is_media:1 + rope_delta:8 + media_prompt_len:8 + digests_len:4 = 21)
+        // + layers(n_layers * 9 + n_indexed * (1 + 4)) + draft_hdr(1 + 8 + 8) + array_count(4).
         let n_layers = cfg.trunk().len();
-        let arrays_off = 4 + 4 + 8 + 4 + n_layers * 9 + 1 + 8 + 8 + 4;
+        let n_indexed = cfg
+            .trunk()
+            .iter()
+            .filter(|l| l.attn == super::config::Attn::Indexed)
+            .count();
+        let arrays_off = 4 + 4 + 8 + 4 + 21 + n_layers * 9 + n_indexed * 5 + 1 + 8 + 8 + 4;
         let open_kv_desc = arrays_off + n_layers * 19;
         assert_eq!(payload[open_kv_desc], 1, "open.kv must be present");
         // Shrink column width by 1 (keeping valid F16 dtype and `open_rows`) so

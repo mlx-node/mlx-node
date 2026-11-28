@@ -79,10 +79,14 @@ pub enum Dfly2LaneSampling<'a> {
 pub struct Dfly2LaneInput<'a> {
     /// Anchor token id (placed at slot 0 of the draft block).
     pub anchor: u32,
-    /// Target sequence position `p` of `anchor` (block occupies `p..p+B`).
-    pub position: usize,
+    /// Target sequence KV cache length (`>= 1` gates slot-0 `mtp_fusion` and `> 0`
+    /// gates L41 target KV context read).
+    pub cache_len: usize,
+    /// Effective 1-D RoPE position of `anchor` (`(cache_len as i64 + rope_delta) as u64`;
+    /// draft block occupies `rope_pos..rope_pos + B`).
+    pub rope_pos: u64,
     /// Previous trunk hidden state `h_prev` (`[1, D]` or `[D]` f32), required
-    /// when `position >= 1` for slot-0 `mtp_fusion`.
+    /// when `cache_len >= 1` for slot-0 `mtp_fusion`.
     pub h_prev: Option<&'a MxArray>,
     /// Target KV views, one per DFly2 layer (`len == cfg.num_hidden_layers`,
     /// ordered matching `cfg.target_kv_layers`, e.g. `[L33, L37, L41]`).
@@ -506,10 +510,10 @@ impl Dfly2DraftModel {
                     cfg.num_hidden_layers
                 )));
             }
-            if l.position >= 1 && l.h_prev.is_none() {
+            if l.cache_len >= 1 && l.h_prev.is_none() {
                 return Err(bad(format!(
-                    "lane {idx} at position {} >= 1 requires h_prev for mtp_fusion",
-                    l.position
+                    "lane {idx} at cache_len {} >= 1 requires h_prev for mtp_fusion",
+                    l.cache_len
                 )));
             }
         }
@@ -589,10 +593,7 @@ impl Dfly2DraftModel {
             .collect();
         let max_cap = caps.iter().copied().max().unwrap_or(0);
         let anchors: Vec<u32> = active.iter().map(|&idx| lanes[idx].anchor).collect();
-        let lane_positions: Vec<u64> = active
-            .iter()
-            .map(|&idx| lanes[idx].position as u64)
-            .collect();
+        let lane_positions: Vec<u64> = active.iter().map(|&idx| lanes[idx].rope_pos).collect();
 
         // 1. Build stacked [N * B] token ids & positions and embed in ONE call.
         let mut stacked_ids = Vec::with_capacity(n_lanes * b_sz);
@@ -613,9 +614,9 @@ impl Dfly2DraftModel {
             .slice(&[0, 0, 0], &[n_i, 1, d_i])?
             .reshape(&[n_i, d_i])?; // [N, D]
 
-        // 2. Slot-0 mtp_fusion (only for lanes with position >= 1; EMBED FIRST, HIDDEN SECOND).
+        // 2. Slot-0 mtp_fusion (only for lanes with cache_len >= 1; EMBED FIRST, HIDDEN SECOND).
         let fused_lanes: Vec<usize> = (0..n_lanes)
-            .filter(|&j| lanes[active[j]].position >= 1)
+            .filter(|&j| lanes[active[j]].cache_len >= 1)
             .collect();
         let mut h_flat = if fused_lanes.is_empty() {
             emb_all
@@ -663,7 +664,7 @@ impl Dfly2DraftModel {
                 let mut f_cursor = 0i64;
                 for j in 0..n_lanes {
                     let base_row = anchor_emb.slice(&[j as i64, 0], &[j as i64 + 1, d_i])?;
-                    if lanes[active[j]].position >= 1 {
+                    if lanes[active[j]].cache_len >= 1 {
                         let d_row = delta.slice(&[f_cursor, 0], &[f_cursor + 1, d_i])?;
                         f_cursor += 1;
                         rows.push(base_row.add(&d_row)?);
@@ -735,7 +736,7 @@ impl Dfly2DraftModel {
             for &orig_idx in active {
                 let lane = &lanes[orig_idx];
                 match lane.target_kv[acorr_src] {
-                    TargetLayerKv::Present { keys, topk } if lane.position > 0 => {
+                    TargetLayerKv::Present { keys, topk } if lane.cache_len > 0 => {
                         let kmax_j = topk.shape_at(1)?;
                         if kmax_j > 0 {
                             if let Some(fk) = first_keys {
@@ -1013,7 +1014,7 @@ impl Dfly2DraftModel {
                         let lane = &lanes[orig_idx];
                         let o_ctx = match lane.target_kv[acorr_src] {
                             TargetLayerKv::Present { keys, topk }
-                                if lane.position > 0 && topk.shape_at(1)? > 0 =>
+                                if lane.cache_len > 0 && topk.shape_at(1)? > 0 =>
                             {
                                 let q_j = if n_lanes == 1 {
                                     query.clone()

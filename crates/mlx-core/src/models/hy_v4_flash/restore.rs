@@ -36,7 +36,7 @@ use super::owner::OwnerCell;
 use super::persist::Disk;
 use super::prefix_state::{Key, PrefixState, Turn, prompt_keys};
 use super::sched::{
-    Paged, Prefix, RestoreBudget, TurnPlan, disk_start, grow_for_restore, lookup_bounds, pass_keys,
+    Paged, Prefix, RestoreBudget, TurnPlan, disk_start, grow_for_restore, lookup_bounds,
     restore_ram_cap,
 };
 use crate::disk_tier::binary_codec::segment_sidecar_fits;
@@ -140,14 +140,16 @@ fn async_restore_state_cap(
     row: usize,
     other_inflight: u64,
     this_raw: u64,
+    trunk_only_owner: bool,
 ) -> u64 {
     let base = p.state_ram_budget_base(restore_budget.total);
+    let (owner_base, mtp_row) = restore_budget.owner_terms(trunk_only_owner);
     let cap_after_owner = restore_ram_cap(
         base.saturating_sub(other_inflight),
         p.owners.held_bytes(seq_id),
         row,
-        restore_budget.owner_base,
-        restore_budget.mtp_row,
+        owner_base,
+        mtp_row,
     );
     let cap_during_decode = base.saturating_sub(other_inflight.saturating_add(this_raw));
     cap_after_owner.min(cap_during_decode)
@@ -465,10 +467,16 @@ impl Inner {
                 && cell_len > 0
                 && live.len() == cell_len
                 && tokens.len() > cell_len
-                && tokens.starts_with(live);
+                && tokens.starts_with(live)
+                && self.warm_media_matches(p, seq_id, tokens, cache_salt);
             let skip_async = p.disk.as_ref().is_none_or(Disk::skips);
             (warm, skip_async)
         };
+        if !warm && self.media_prefill.is_none() && tokens.contains(&super::engram::IMAGE_TOKEN) {
+            return Err(bad(
+                "cannot cold-prefill image placeholder tokens without image payloads",
+            ));
+        }
         if !reuse_cache || warm || skip_async {
             return self
                 .prime(tokens, reuse_cache, cache_salt)
@@ -476,7 +484,7 @@ impl Inner {
         }
 
         let ends = self.grid.ends(0, tokens);
-        let pass = pass_keys(tokens, &ends, self.grid.chunk());
+        let pass = self.prompt_pass_keys(tokens, &ends)?;
         let restore_budget = self.restore_budget();
         let prompt = Key {
             tokens,
@@ -554,6 +562,8 @@ impl Inner {
                 segment_keys
             };
 
+            let is_media_turn = self.media_prefill.is_some();
+            let is_media_state = super::prefix_state::any_image(&raw_extra_keys);
             let Some((layout, need, raw_bytes, segment_encoded_bytes, segment_read_bound)) =
                 self.paged()?.disk.as_ref().and_then(|d| {
                     let layout = d.lane_layout(row)?;
@@ -561,7 +571,7 @@ impl Inner {
                     let raw_bytes = d.raw_restore_bytes(payload_bytes, segment_keys.len())?;
                     Some((
                         layout,
-                        d.state_bytes_at(row),
+                        d.state_bytes_for(row, is_media_state),
                         raw_bytes,
                         d.segment_encoded_bytes(),
                         d.segment_read_bound(),
@@ -591,6 +601,7 @@ impl Inner {
                     row,
                     other_inflight,
                     raw_bytes,
+                    is_media_turn || is_media_state,
                 );
                 if !p
                     .states
@@ -937,21 +948,32 @@ impl Inner {
         };
         let this_raw = bytes_guard.bytes();
         let restore_budget = self.restore_budget();
+        let is_media_turn = self.media_prefill.is_some();
+        let is_media_state = super::prefix_state::any_image(&restore.raw_extra_keys);
+        let trunk_only_owner = is_media_turn || is_media_state;
         let fits_ram = {
             let p = self.paged_mut()?;
-            let Some((need, total_inflight)) = p
-                .disk
-                .as_ref()
-                .map(|d| (d.state_bytes_at(depth), d.inflight_state_bytes_count()))
-            else {
+            let Some((need, total_inflight)) = p.disk.as_ref().map(|d| {
+                (
+                    d.state_bytes_for(depth, is_media_state),
+                    d.inflight_state_bytes_count(),
+                )
+            }) else {
                 restore.abandon();
                 return self
                     .finish_fallback_landing(seq_id, tokens, restore.cache_salt, wait)
                     .map(Some);
             };
             let other_inflight = total_inflight.saturating_sub(this_raw);
-            let effective_cap =
-                async_restore_state_cap(p, restore_budget, seq_id, depth, other_inflight, this_raw);
+            let effective_cap = async_restore_state_cap(
+                p,
+                restore_budget,
+                seq_id,
+                depth,
+                other_inflight,
+                this_raw,
+                trunk_only_owner,
+            );
             p.states.reserve_for_promote(
                 restore.entry_id,
                 need,
@@ -1081,7 +1103,7 @@ impl Inner {
 
         // 4. Attach the landed (or hot) KV chain to `seq_id` and allocate suffix blocks.
         let ends = self.grid.ends(0, tokens);
-        let pass = pass_keys(tokens, &ends, self.grid.chunk());
+        let pass = self.prompt_pass_keys(tokens, &ends)?;
         let nonce = rand::random::<u64>();
         let keys = prompt_keys(
             tokens,
@@ -1133,6 +1155,7 @@ impl Inner {
 
         // 5. Build `OwnerCell::from_state`, confirm `aux_prefix_primed`, promote into
         //    `p.states` (if RAM budget permits), and install `TurnPlan`.
+        let is_media_turn = self.media_prefill.is_some();
         let Inner {
             store,
             drafter,
@@ -1140,17 +1163,21 @@ impl Inner {
             grid,
             ..
         } = self;
-        let mtp = drafter.as_mtp();
+        let mtp = if is_media_turn {
+            None
+        } else {
+            drafter.as_mtp()
+        };
         let p = paged.as_mut().ok_or_else(|| bad("paged pool missing"))?;
-        let draft = mtp.map(|m| m.new_draft(store.ctx));
-        let cell = OwnerCell::from_state(store.model.cfg(), &state, &tokens[..depth], draft)?;
-        let cap = p.restore_state_ram_budget(
-            restore_budget.total,
-            seq_id,
-            depth,
-            restore_budget.owner_base,
-            restore_budget.mtp_row,
-        );
+        let cell = if is_media_turn {
+            OwnerCell::from_state_trunk_only(store.model.cfg(), &state, &tokens[..depth])?
+        } else {
+            let draft = mtp.map(|m| m.new_draft(store.ctx));
+            OwnerCell::from_state(store.model.cfg(), &state, &tokens[..depth], draft)?
+        };
+        let (owner_base, mtp_row) = restore_budget.owner_terms(trunk_only_owner);
+        let cap =
+            p.restore_state_ram_budget(restore_budget.total, seq_id, depth, owner_base, mtp_row);
         p.owners.release(seq_id);
         p.owners.activate(seq_id, || Ok(cell))?;
         p.adapter

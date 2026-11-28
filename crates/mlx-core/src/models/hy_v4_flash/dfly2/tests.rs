@@ -878,7 +878,8 @@ fn synthetic_tiny_dfly2_matches_step_by_step_fp32_reference() {
             };
             let mut lane = Dfly2LaneInput {
                 anchor,
-                position: pos,
+                cache_len: pos,
+                rope_pos: pos as u64,
                 h_prev: use_ctx.then_some(&h_prev),
                 target_kv: &target_kv,
                 max_drafts: 5,
@@ -916,7 +917,8 @@ fn synthetic_tiny_dfly2_matches_step_by_step_fp32_reference() {
             // Sub-cap (max_drafts = 3 and 0) must return exact prefix of max_drafts = 5.
             let mut lane_cap3 = Dfly2LaneInput {
                 anchor,
-                position: pos,
+                cache_len: pos,
+                rope_pos: pos as u64,
                 h_prev: use_ctx.then_some(&h_prev),
                 target_kv: &target_kv,
                 max_drafts: 3,
@@ -929,7 +931,8 @@ fn synthetic_tiny_dfly2_matches_step_by_step_fp32_reference() {
 
             let mut lane_cap0 = Dfly2LaneInput {
                 anchor,
-                position: pos,
+                cache_len: pos,
+                rope_pos: pos as u64,
                 h_prev: use_ctx.then_some(&h_prev),
                 target_kv: &target_kv,
                 max_drafts: 0,
@@ -1025,7 +1028,8 @@ fn multi_lane_batching_n1_vs_n4_is_identical() {
     for i in 0..4 {
         let mut lane = Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: (positions[i] >= 1).then_some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: caps[i],
@@ -1036,7 +1040,8 @@ fn multi_lane_batching_n1_vs_n4_is_identical() {
     let mut batch_greedy: Vec<Dfly2LaneInput<'_>> = (0..4)
         .map(|i| Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: (positions[i] >= 1).then_some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: caps[i],
@@ -1073,7 +1078,8 @@ fn multi_lane_batching_n1_vs_n4_is_identical() {
     for (i, rng_i) in solo_rngs.iter_mut().enumerate() {
         let mut lane = Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: (positions[i] >= 1).then_some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: caps[i],
@@ -1094,7 +1100,8 @@ fn multi_lane_batching_n1_vs_n4_is_identical() {
         .enumerate()
         .map(|(i, rng_i)| Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: (positions[i] >= 1).then_some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: caps[i],
@@ -1241,7 +1248,8 @@ fn real_checkpoint_load_and_mixed_vs_bf16_parity() {
     // Verify N=1 solo vs N=4 batched on REAL mixed-quant weights.
     let mut solo_lane = Dfly2LaneInput {
         anchor: anchors[0],
-        position: positions[0],
+        cache_len: positions[0],
+        rope_pos: positions[0] as u64,
         h_prev: Some(&h_prevs[0]),
         target_kv: &lane_kvs[0],
         max_drafts: 5,
@@ -1253,7 +1261,8 @@ fn real_checkpoint_load_and_mixed_vs_bf16_parity() {
     let mut mixed_lanes: Vec<Dfly2LaneInput<'_>> = (0..4)
         .map(|i| Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: Some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: 5,
@@ -1296,7 +1305,8 @@ fn real_checkpoint_load_and_mixed_vs_bf16_parity() {
     let mut bf16_lanes: Vec<Dfly2LaneInput<'_>> = (0..4)
         .map(|i| Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: Some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: 5,
@@ -1500,6 +1510,7 @@ fn target_cfg_for_dfly2(cfg: &Dfly2Config) -> HyV4FlashConfig {
     target.dim = cfg.hidden_size;
     target.mla.kv_lora_rank = cfg.kv_lora_rank;
     target.mla.rope_dim = cfg.qk_rope_head_dim;
+    target.rope_sections = super::super::config::default_rope_sections(cfg.qk_rope_head_dim);
     target
 }
 
@@ -2564,7 +2575,8 @@ fn sparse_top_k_draft_proposal_matches_support_and_n1_vs_n4_parity() {
     for (i, rng_i) in solo_rngs.iter_mut().enumerate() {
         let mut lane = Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: (positions[i] >= 1).then_some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: caps[i],
@@ -2578,7 +2590,8 @@ fn sparse_top_k_draft_proposal_matches_support_and_n1_vs_n4_parity() {
         .enumerate()
         .map(|(i, rng_i)| Dfly2LaneInput {
             anchor: anchors[i],
-            position: positions[i],
+            cache_len: positions[i],
+            rope_pos: positions[i] as u64,
             h_prev: (positions[i] >= 1).then_some(&h_prevs[i]),
             target_kv: &lane_kvs[i],
             max_drafts: caps[i],

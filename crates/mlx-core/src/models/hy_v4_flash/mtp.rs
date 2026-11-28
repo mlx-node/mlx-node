@@ -1708,9 +1708,17 @@ impl Lagged {
         }
         match (&self.draft, &state.draft) {
             (None, None) | (Some(_), Some(_)) => {}
+            (Some(_), None) if state.is_media() => {
+                self.draft = None;
+            }
             _ => return Err(Self::mismatch()),
         }
         self.trunk.fill(tokens, &state.layers, runs)?;
+        self.trunk.set_media(
+            state.rope_delta,
+            state.media_digests.clone(),
+            state.media_prompt_len,
+        );
         if let (Some(d), Some(ds)) = (self.draft.as_mut(), &state.draft)
             && let Err(e) = fill_draft(d, ds)
         {
@@ -1730,6 +1738,12 @@ impl Lagged {
 
     pub fn parts(&mut self) -> (&mut Session, Option<&mut Draft>) {
         (&mut self.trunk, self.draft.as_mut())
+    }
+
+    pub fn drop_draft(&mut self) {
+        if self.draft.take().is_some() {
+            self.held = None;
+        }
     }
 
     pub fn len(&self) -> usize {

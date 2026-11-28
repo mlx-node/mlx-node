@@ -491,7 +491,7 @@ describe('builds', () => {
         'Qwen3.8-Flash-Next',
         [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 112.2, 'Unsloth GGUF']],
       ],
-      ['Hy4-flash', [['Q4_K_M', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 168.3, 'AngelSlim GGUF']]],
+      ['Hy4-flash', [['Q4_K_M', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 169.4, 'AngelSlim GGUF']]],
     ]);
     expect(MODEL_CATALOG.map((entry) => entry.label)).not.toContain('Gemma-4-26B-A4B');
   });
@@ -593,11 +593,21 @@ describe('the files each build installs', () => {
       [
         'Hy4-flash',
         'Q4_K_M',
-        ['Hy4-flash-Q4_K_M-00001-of-00002.gguf', 'Hy4-flash-Q4_K_M-00002-of-00002.gguf'],
-        168_347_133_632,
+        ['Hy4-flash-Q4_K_M-00001-of-00002.gguf', 'Hy4-flash-Q4_K_M-00002-of-00002.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
+        169_391_531_072,
       ],
-      ['Hy4-flash', 'SPARK-4Bit', ['Hy4-flash-SPARK-4Bit.gguf'], 162_509_777_248],
-      ['Hy4-flash', 'SPARK-4Bit-Fast', ['Hy4-flash-SPARK-4Bit-Fast.gguf'], 159_611_554_144],
+      [
+        'Hy4-flash',
+        'SPARK-4Bit',
+        ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
+        163_554_174_688,
+      ],
+      [
+        'Hy4-flash',
+        'SPARK-4Bit-Fast',
+        ['Hy4-flash-SPARK-4Bit-Fast.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
+        160_655_951_584,
+      ],
       ['CLEF Flash (9B)', 'Q8_0', ['Clef-Flash-Q8_0.gguf'], 9_657_260_288],
       ['CLEF Flash (9B)', 'Q4_K_M', ['Clef-Flash-Q4_K_M.gguf'], 6_732_781_824],
       ['CLEF (27B)', 'Q8_0', ['Clef-Q8_0.gguf'], 28_732_215_456],
@@ -700,6 +710,9 @@ describe('the files each build installs', () => {
       'Inkling-2-Mini UD-Q4_K_XL',
       'Inkling-2-Mini UD-Q4_K_M',
       'Qwen3.8-Flash-Next UD-Q4_K_XL',
+      'Hy4-flash Q4_K_M',
+      'Hy4-flash SPARK-4Bit',
+      'Hy4-flash SPARK-4Bit-Fast',
     ]);
   });
 
@@ -932,8 +945,8 @@ describe('visibleCatalog', () => {
         hy4Builds.map((b) => [b.id, b.hfRepo, b.assetsRepo, b.sizeGb, b.source]),
         platform,
       ).toEqual([
-        ['SPARK-4Bit', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 162.5, 'AngelSlim GGUF'],
-        ['SPARK-4Bit-Fast', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 159.6, 'AngelSlim GGUF'],
+        ['SPARK-4Bit', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 163.6, 'AngelSlim GGUF'],
+        ['SPARK-4Bit-Fast', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 160.7, 'AngelSlim GGUF'],
       ]);
       expect(visibleSystemOneCatalog(BIG_MAC, platform, sparkGpu).length).toBeGreaterThan(0);
 

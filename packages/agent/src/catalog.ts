@@ -309,42 +309,45 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         // the K-quant routed experts stream from SSD too, so the weights may exceed
         // RAM. The loader reads the embedded GGUF tokenizer, never the sidecar files.
         // `*Q4_K_M*` would also take the two `Q4_K_M_MTP_Q8_0*` split sets, 306 GB of
-        // other builds. The load is text-only, so the repo's mmproj is not taken.
+        // other builds. The vision tower is `mmproj-Hy4-flash-bf16.gguf`, paired from
+        // the repo root (BF16 before F16).
         id: 'Q4_K_M',
         hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-Q4_K_M-*'],
+        globs: ['Hy4-flash-Q4_K_M-*', 'mmproj-Hy4-flash-bf16.gguf'],
         assetsRepo: 'tencent/Hy4-flash',
-        sizeGb: 168.3,
+        sizeGb: 169.4,
         source: 'AngelSlim GGUF',
-        included: 'Streams from SSD',
+        included: 'Vision included · streams from SSD',
         platforms: ['darwin'],
       },
       {
         // Windows/Linux CUDA (RTX Spark / DGX Spark): single-file GGUF with NVFP4
-        // routed experts, Q8_0 dense projections, and SSD-streamed Q8_0 Engram table.
+        // routed experts, Q8_0 dense projections, SSD-streamed Q8_0 Engram table,
+        // and the root `mmproj-Hy4-flash-bf16.gguf` vision tower.
         id: 'SPARK-4Bit',
         hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-SPARK-4Bit.gguf'],
+        globs: ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
         assetsRepo: 'tencent/Hy4-flash',
-        sizeGb: 162.5,
+        sizeGb: 163.6,
         source: 'AngelSlim GGUF',
         note: 'NVFP4 experts · Q8_0 dense',
-        included: 'CUDA · Engram streams from SSD',
+        included: 'CUDA · Vision included · Engram streams from SSD',
         folderSuffix: 'spark-4bit',
         platforms: ['win32', 'linux'],
         minGpuMemoryGb: 96,
       },
       {
         // Windows/Linux CUDA fast build: NVFP4 dense projections + NVFP4 routed
-        // experts, Q8_0 attention/indexer, and SSD-streamed Q8_0 Engram table.
+        // experts, Q8_0 attention/indexer, SSD-streamed Q8_0 Engram table, and
+        // the root `mmproj-Hy4-flash-bf16.gguf` vision tower.
         id: 'SPARK-4Bit-Fast',
         hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-SPARK-4Bit-Fast.gguf'],
+        globs: ['Hy4-flash-SPARK-4Bit-Fast.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
         assetsRepo: 'tencent/Hy4-flash',
-        sizeGb: 159.6,
+        sizeGb: 160.7,
         source: 'AngelSlim GGUF',
         note: '2.9 GB smaller · NVFP4 dense + experts',
-        included: 'CUDA · Engram streams from SSD',
+        included: 'CUDA · Vision included · Engram streams from SSD',
         folderSuffix: 'spark-4bit-fast',
         platforms: ['win32', 'linux'],
         minGpuMemoryGb: 96,

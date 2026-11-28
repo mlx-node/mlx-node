@@ -27,8 +27,8 @@ use crate::disk_tier::binary_codec::{DTYPE_F16, DTYPE_F32, RawArray, Reader, Sin
 
 const STATE_MAGIC: &[u8; 4] = b"HY4S";
 const SEGMENT_MAGIC: &[u8; 4] = b"HY4G";
-/// Payload format of a state and a segment object.
-pub const FORMAT: u32 = 1;
+/// Payload format of a state and a segment object (v3 adds bounded `TokTail::recent_group_pos` alongside multimodal media metadata + `open_pos`).
+pub const FORMAT: u32 = 3;
 
 /// The cold layout of one block of the pool `g` describes.
 pub fn block_layout(g: &PageGeometry) -> ColdCacheLayout {
@@ -152,16 +152,21 @@ impl StateShape {
     }
 
     /// The bytes one state record spans: room for the most rows any
-    /// state of this shape holds.
+    /// state of this shape holds (including media header + per-layer open_pos
+    /// and bounded `recent_group_pos`).
     pub fn span_bytes(&self) -> u64 {
         let arrays = self.layers.len() + if self.draft.is_some() { 4 } else { 0 };
-        let mut bytes = 64 + self.layers.len() * 9 + arrays * (3 + 2 * 8);
+        let media_header = 1 + 8 + 8 + 4 + super::media::MAX_MEDIA_DIGESTS * 32;
+        let mut bytes = 64 + media_header + self.layers.len() * (9 + 25) + arrays * (3 + 2 * 8);
         for l in &self.layers {
             bytes += match l {
                 LayerShape::Window { window, width } => {
                     (window + WINDOW_SLACK) * *width as usize * 2
                 }
-                LayerShape::Tail(g) => tail_keep(g) * g.head_dim * 4,
+                LayerShape::Tail(g) => {
+                    let recent_hdr = 4 + super::indexer::max_recent_group_pos(g) * 32;
+                    recent_hdr + tail_keep(g) * g.head_dim * 4
+                }
             };
         }
         if let Some(d) = &self.draft {
@@ -170,6 +175,27 @@ impl StateShape {
                 + open / d.index.kpool.max(1) * d.index.head_dim * 2
                 + tail_keep(&d.index) * d.index.head_dim * 4
                 + d.dim as usize * 4;
+        }
+        bytes as u64
+    }
+
+    /// The bytes one trunk-only (no MTP draft) state record spans: used for
+    /// multimodal checkpoints which persist `draft: None` and 0 draft segments
+    /// even when native MTP is loaded.
+    pub fn trunk_span_bytes(&self) -> u64 {
+        let arrays = self.layers.len();
+        let media_header = 1 + 8 + 8 + 4 + super::media::MAX_MEDIA_DIGESTS * 32;
+        let mut bytes = 64 + media_header + self.layers.len() * (9 + 25) + arrays * (3 + 2 * 8);
+        for l in &self.layers {
+            bytes += match l {
+                LayerShape::Window { window, width } => {
+                    (window + WINDOW_SLACK) * *width as usize * 2
+                }
+                LayerShape::Tail(g) => {
+                    let recent_hdr = 4 + super::indexer::max_recent_group_pos(g) * 32;
+                    recent_hdr + tail_keep(g) * g.head_dim * 4
+                }
+            };
         }
         bytes as u64
     }
@@ -184,6 +210,17 @@ impl StateShape {
             super::persist::segments_at(row) as u64 * segment_bytes
         });
         self.span_bytes().saturating_add(segments)
+    }
+
+    /// Resident RAM bytes a decoded state at `row` holds, taking media
+    /// classification into account: multimodal checkpoints omit native MTP
+    /// draft open rows, tail, seed, and segments.
+    pub fn resident_bytes_for(&self, row: usize, is_media: bool) -> u64 {
+        if is_media {
+            self.trunk_span_bytes()
+        } else {
+            self.resident_bytes_at(row)
+        }
     }
 }
 
@@ -217,17 +254,54 @@ fn state_arrays(s: &PrefixState) -> Vec<Option<&MxArray>> {
 }
 
 fn encode_state_to<S: Sink>(out: &mut Writer<S>, s: &PrefixState) -> Result<bool> {
+    if s.media_digests.len() > super::media::MAX_MEDIA_DIGESTS {
+        return Ok(false);
+    }
     out.put(STATE_MAGIC);
     out.u32(FORMAT);
     out.u64(s.row as u64);
     out.u32(s.layers.len() as u32);
+    out.u8(u8::from(s.is_media()));
+    out.u64(s.rope_delta as u64);
+    out.u64(s.media_prompt_len as u64);
+    out.u32(s.media_digests.len() as u32);
+    for digest in &s.media_digests {
+        for &word in digest {
+            out.u64(word);
+        }
+    }
     for l in &s.layers {
-        let (kind, len) = match l {
-            StateLayer::Window(r) => (0, r.len()),
-            StateLayer::Tail(t) => (1, t.len()),
-        };
-        out.u8(kind);
-        out.u64(len as u64);
+        match l {
+            StateLayer::Window(r) => {
+                out.u8(0);
+                out.u64(r.len() as u64);
+            }
+            StateLayer::Tail(t) => {
+                out.u8(1);
+                out.u64(t.len() as u64);
+                match t.open_pos() {
+                    Some([p0, p1, p2]) => {
+                        out.u8(1);
+                        out.u64(p0 as u64);
+                        out.u64(p1 as u64);
+                        out.u64(p2 as u64);
+                    }
+                    None => out.u8(0),
+                }
+                let recent = t.recent_group_pos();
+                let max_recent = super::indexer::max_recent_group_pos_for(t.kpool(), t.keep());
+                if recent.len() > max_recent {
+                    return Ok(false);
+                }
+                out.u32(recent.len() as u32);
+                for &(gid, [p0, p1, p2]) in recent {
+                    out.u64(gid as u64);
+                    out.u64(p0 as u64);
+                    out.u64(p1 as u64);
+                    out.u64(p2 as u64);
+                }
+            }
+        }
     }
     match &s.draft {
         Some(d) => {
@@ -338,6 +412,33 @@ pub(crate) fn try_decode_state_at(
     {
         return Ok(None);
     }
+    let is_media = match r.u8() {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return Ok(None),
+    };
+    let Some(rope_delta_raw) = r.u64() else {
+        return Ok(None);
+    };
+    let rope_delta = rope_delta_raw as i64;
+    let Some(media_prompt_len) = r.usize() else {
+        return Ok(None);
+    };
+    let Some(digests_len) = r.u32().map(|n| n as usize) else {
+        return Ok(None);
+    };
+    if digests_len > super::media::MAX_MEDIA_DIGESTS || is_media != (digests_len > 0) {
+        return Ok(None);
+    }
+    let mut media_digests = Vec::with_capacity(digests_len);
+    for _ in 0..digests_len {
+        let (Some(w0), Some(w1), Some(w2), Some(w3)) = (r.u64(), r.u64(), r.u64(), r.u64()) else {
+            return Ok(None);
+        };
+        media_digests.push([w0, w1, w2, w3]);
+    }
+    let mut layer_open_pos: Vec<(Option<[i64; 3]>, Vec<(usize, [i64; 3])>)> =
+        Vec::with_capacity(shape.layers.len());
     for l in &shape.layers {
         let expected_kind = match l {
             LayerShape::Window { .. } => 0u8,
@@ -346,6 +447,42 @@ pub(crate) fn try_decode_state_at(
         if r.u8() != Some(expected_kind) || r.usize() != Some(row) {
             return Ok(None);
         }
+        let meta = match l {
+            LayerShape::Window { .. } => (None, Vec::new()),
+            LayerShape::Tail(g) => {
+                let open_pos = match r.u8() {
+                    Some(0) => None,
+                    Some(1) => {
+                        let (Some(p0), Some(p1), Some(p2)) = (r.u64(), r.u64(), r.u64()) else {
+                            return Ok(None);
+                        };
+                        Some([p0 as i64, p1 as i64, p2 as i64])
+                    }
+                    _ => return Ok(None),
+                };
+                let Some(recent_len) = r.u32().map(|n| n as usize) else {
+                    return Ok(None);
+                };
+                if g.kpool == 0 || recent_len > super::indexer::max_recent_group_pos(g) {
+                    return Ok(None);
+                }
+                let max_groups = row / g.kpool;
+                let mut recent = Vec::with_capacity(recent_len);
+                for _ in 0..recent_len {
+                    let (Some(gid), Some(p0), Some(p1), Some(p2)) =
+                        (r.usize(), r.u64(), r.u64(), r.u64())
+                    else {
+                        return Ok(None);
+                    };
+                    if gid >= max_groups {
+                        return Ok(None);
+                    }
+                    recent.push((gid, [p0 as i64, p1 as i64, p2 as i64]));
+                }
+                (open_pos, recent)
+            }
+        };
+        layer_open_pos.push(meta);
     }
     let draft_hdr = match r.u8() {
         Some(0) => None,
@@ -355,7 +492,11 @@ pub(crate) fn try_decode_state_at(
         },
         _ => return Ok(None),
     };
-    if draft_hdr.is_some() != shape.draft.is_some() {
+    let expected_draft = shape.draft.is_some() && !is_media;
+    if draft_hdr.is_some() != expected_draft {
+        return Ok(None);
+    }
+    if draft_hdr.is_none() && !segments.is_empty() {
         return Ok(None);
     }
     let count = shape.layers.len() + if draft_hdr.is_some() { 4 } else { 0 };
@@ -451,7 +592,7 @@ pub(crate) fn try_decode_state_at(
             }
             Some((ds, m, open_raw, tail_raw, seed_raw))
         }
-        (None, None) => None,
+        (None, _) => None,
         _ => return Ok(None),
     };
     if raw_iter.next().is_some() {
@@ -462,13 +603,22 @@ pub(crate) fn try_decode_state_at(
     #[cfg(test)]
     test_hooks::record_decode_state_phase2_call();
     let mut layers = Vec::with_capacity(shape.layers.len());
-    for (l, raw) in shape.layers.iter().zip(layer_raws) {
+    for ((l, raw), (open_pos, recent_pos)) in
+        shape.layers.iter().zip(layer_raws).zip(layer_open_pos)
+    {
         let rows = raw.map(|a| a.to_mx_array()).transpose()?;
         layers.push(match l {
             LayerShape::Window { window, width } => StateLayer::Window(
                 WindowRingSnapshot::of_rows(*window, WINDOW_SLACK, *width, rows, row)?,
             ),
-            LayerShape::Tail(g) => StateLayer::Tail(TokTail::of_rows(g, rows, row)?),
+            LayerShape::Tail(g) => {
+                let mut t = TokTail::of_rows(g, rows, row)?;
+                t.set_open_pos(open_pos);
+                if !recent_pos.is_empty() {
+                    t.set_recent_group_pos(recent_pos);
+                }
+                StateLayer::Tail(t)
+            }
         });
     }
     let draft = match draft_raws {
@@ -491,7 +641,14 @@ pub(crate) fn try_decode_state_at(
         }
         None => None,
     };
-    let state = PrefixState { row, layers, draft };
+    let state = PrefixState {
+        row,
+        layers,
+        draft,
+        rope_delta,
+        media_digests,
+        media_prompt_len,
+    };
     let live = state_arrays(&state);
     let live: Vec<&MxArray> = live.into_iter().flatten().collect();
     eval_decoded_arrays(&live)?;

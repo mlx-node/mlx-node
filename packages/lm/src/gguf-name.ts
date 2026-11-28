@@ -190,18 +190,19 @@ export function isGgufProjectorName(name: string): boolean {
 const PROJECTOR_PRECISIONS: ReadonlyMap<string, readonly string[]> = new Map([
   ['qwen35', ['bf16', 'f16', 'f32']],
   ['qwen4exp', ['bf16', 'f16', 'f32']],
+  ['hy_v4_flash', ['bf16', 'f16', 'f32']],
   ['gemma4', ['bf16', 'f16', 'f32']],
   ['inkling2', ['bf16', 'f32', 'f16', 'q8']],
   ['inkling2_loop', ['bf16', 'f32', 'f16', 'q8']],
 ]);
 
 /** Architectures whose loader also scans the weight's parent folder when no projector sits beside the weight. */
-const PARENT_PROJECTOR_ARCHITECTURES: ReadonlySet<string> = new Set(['qwen4exp']);
+const PARENT_PROJECTOR_ARCHITECTURES: ReadonlySet<string> = new Set(['qwen4exp', 'hy_v4_flash']);
 
 /**
  * True when the GGUF loader of `architecture` falls back to scanning the weight's parent folder for a vision projector
  * when none is found beside the weight (e.g. `unsloth/Qwen3.8-Flash-Next-GGUF`, where split shards sit in
- * `UD-Q4_K_XL/` and `mmproj-BF16.gguf` sits at the repo root).
+ * `UD-Q4_K_XL/` and `mmproj-BF16.gguf` sits at the repo root, or variant-subfolder `hy_v4_flash` layouts).
  */
 export function ggufProjectorChecksParent(architecture: string): boolean {
   return PARENT_PROJECTOR_ARCHITECTURES.has(architecture);
@@ -225,8 +226,8 @@ export interface GgufProjectorChoice {
 
 /**
  * The vision projector the GGUF loader of `architecture` pairs with `weightName`, among `folderNames`, the names in
- * the scanned folder. Undefined when that loader takes no projector. Beside a Qwen3.5, Qwen3.8-Flash-Next, or Gemma4
- * weight a name that holds none of the precision words is never picked: a Q8_0 projector fails that load.
+ * the scanned folder. Undefined when that loader takes no projector. Beside a Qwen3.5, Qwen3.8-Flash-Next, Hy4-flash,
+ * or Gemma4 weight a name that holds none of the precision words is never picked: a Q8_0 projector fails that load.
  */
 export function pickGgufProjector(
   architecture: string,

@@ -17,6 +17,7 @@ pub mod finalize;
 pub mod indexer;
 pub(crate) mod kq_slot;
 pub mod ladder;
+pub mod media;
 pub mod model;
 pub mod moe;
 pub mod mtp;
@@ -37,6 +38,7 @@ pub mod sparse;
 pub mod spec;
 pub mod stats;
 pub mod store;
+pub mod vision;
 pub mod weights;
 
 #[cfg(test)]
@@ -77,6 +79,8 @@ mod tests_rows;
 mod tests_sched;
 #[cfg(test)]
 mod tests_sched_mtp;
+#[cfg(test)]
+mod tests_vision;
 #[cfg(test)]
 mod tests_weights;
 

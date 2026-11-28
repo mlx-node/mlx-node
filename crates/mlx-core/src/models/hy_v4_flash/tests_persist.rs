@@ -51,6 +51,9 @@ fn bare(row: usize) -> PrefixState {
         row,
         layers: Vec::new(),
         draft: None,
+        rope_delta: 0,
+        media_digests: Vec::new(),
+        media_prompt_len: 0,
     }
 }
 
@@ -231,18 +234,20 @@ fn identity_text_is_pinned() {
         window: 512,
         mtp: true,
         gpu: 17,
+        vision_identity: None,
     };
     let on = identity_text(&id);
     assert_eq!(
         on,
-        "hy4-prefix-v1\n\
+        "hy4-prefix-v3\n\
          shard aa\n\
          shard bb\n\
          config cc\n\
          page block=32 layers=12 heads=1 half=288 dtype=Float16 token-major index=8x128 index-dtype=Float16\n\
          window 512 slack 6\n\
          mtp on\n\
-         gpu 17\n"
+         gpu 17\n\
+         vision none\n"
     );
     let off = identity_text(&Identity { mtp: false, ..id });
     assert!(off.contains("mtp off\n"));

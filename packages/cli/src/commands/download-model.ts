@@ -109,10 +109,11 @@ Glob Filtering:
   of the patterns.
 
   A selected GGUF weight whose loader takes a vision projector (Qwen3.5 and
-  Qwen3.8 dense, Qwen3.8-Flash-Next, Gemma 4, Inkling 2) also brings the one
-  mmproj-*.gguf in its repo folder (or parent folder for Qwen3.8-Flash-Next)
-  that the loader pairs with it (BF16 first), unless the globs already select
-  a projector there. Without one the model loads text-only.
+  Qwen3.8 dense, Qwen3.8-Flash-Next, Hy4-flash, Gemma 4, Inkling 2) also
+  brings the one mmproj-*.gguf in its repo folder (or parent folder for
+  Qwen3.8-Flash-Next and Hy4-flash) that the loader pairs with it (BF16
+  first), unless the globs already select a projector there. Without one the
+  model loads text-only.
 
 Examples:
   mlx download model

@@ -29,8 +29,8 @@ use super::moe::{
     try_qlinear_sigmoid_mul_out,
 };
 use super::ops::{
-    fast_rope_with_pos, rms_norm, rope_inv_freqs, rope_positions_f32, try_mla_prep_q_kv,
-    try_partial_rope_tail_out, try_q8_grouped_k192_rope,
+    rms_norm, rope_inv_freqs, rope_positions_f32, try_mla_prep_q_kv, try_partial_rope_tail_out,
+    try_q8_grouped_k192_rope,
 };
 use super::paged::{SlotMap, planes, write_latent, write_latent_split};
 use super::sparse::{
@@ -513,14 +513,47 @@ impl Mla {
         split_q: bool,
         kind: RowKind,
     ) -> Result<Projected> {
+        self.project_normed_with_rope_pos_split_q_for(
+            w,
+            x,
+            super::ops::RopePos::OneD(pos_arr),
+            split_kv,
+            split_q,
+            kind,
+        )
+    }
+
+    pub(crate) fn project_normed_with_rope_pos_split_q_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        rope_pos: super::ops::RopePos<'_>,
+        split_kv: bool,
+        split_q: bool,
+        kind: RowKind,
+    ) -> Result<Projected> {
         let g = &self.g;
         let n = x.shape_at(0)?;
-        if pos_arr.ndim()? != 1 || pos_arr.shape_at(0)? != n {
-            return Err(bad(format!(
-                "pos_arr shape {:?} for {n} rows",
-                pos_arr.shape()?.as_ref()
-            )));
-        }
+        let pos_1d = match rope_pos {
+            super::ops::RopePos::OneD(pos_arr) => {
+                if pos_arr.ndim()? != 1 || pos_arr.shape_at(0)? != n {
+                    return Err(bad(format!(
+                        "pos_arr shape {:?} for {n} rows",
+                        pos_arr.shape()?.as_ref()
+                    )));
+                }
+                Some(pos_arr)
+            }
+            super::ops::RopePos::ThreeD { pos, .. } => {
+                if pos.ndim()? != 2 || pos.shape_at(0)? != n || pos.shape_at(1)? != 3 {
+                    return Err(bad(format!(
+                        "pos_3d shape {:?} for {n} rows",
+                        pos.shape()?.as_ref()
+                    )));
+                }
+                None
+            }
+        };
         let x = if x.dtype()? == DType::Float32 {
             x.clone()
         } else {
@@ -545,7 +578,7 @@ impl Mla {
 
         let out_f16 = super::cache::row_dtype() == DType::Float16;
         let do_split = split_kv && out_f16 && kv_row % 2 == 0;
-        let (qr, kv, kv_split) = if let Some(all) = &fused_all
+        let (qr, kv, kv_split) = if let (Some(pos_arr), Some(all)) = (pos_1d, &fused_all)
             && let Some((qr, kv0, kv1)) = try_mla_prep_q_kv(
                 all,
                 &w.q_a_norm,
@@ -576,10 +609,10 @@ impl Mla {
             };
             let qr = rms_norm(&q_a_out, &w.q_a_norm, g.eps)?;
             let kv = rms_norm(&ckv.slice(&[0, 0], &[n, kv_lora])?, &w.kv_a_norm, g.eps)?;
-            let k_pe = fast_rope_with_pos(
+            let k_pe = super::ops::fast_rope_with_rope_pos(
                 &ckv.slice(&[0, kv_lora], &[n, kv_row])?,
                 &self.inv_freqs,
-                pos_arr,
+                rope_pos,
             )?;
             let kv = MxArray::concatenate(&kv, &k_pe, -1)?;
             (qr, kv, None)
@@ -601,7 +634,8 @@ impl Mla {
             && w.q_b.qmm_parts().is_some()
             && w.k_b.qmm_parts().is_some();
         let q_raw = qlinear_out_for(&qr, &w.q_b, prefill_f16, kind)?.reshape(&[n, heads, qk])?;
-        let (q, q_pe) = if use_k192_rope
+        let (q, q_pe) = if let Some(pos_arr) = pos_1d
+            && use_k192_rope
             && nope == 192
             && let Some(fused_q) =
                 try_q8_grouped_k192_rope(&q_raw, &w.k_b, heads, pos_arr, &self.inv_freqs)?
@@ -613,11 +647,17 @@ impl Mla {
             let q_abs = grouped_mm_t_mgh_out_for(&w.k_b, &q_nope, heads, q_f16, kind)?;
             let pe_f16 = q_f16 && q_abs.dtype()? == DType::Float16;
             let q_pe_in = q_raw.slice(&[0, 0, nope], &[n, heads, qk])?;
-            let q_pe = match try_partial_rope_tail_out(&q_pe_in, pos_arr, &self.inv_freqs, pe_f16)?
-            {
+            let fused_pe = match pos_1d {
+                Some(pos_arr) => {
+                    try_partial_rope_tail_out(&q_pe_in, pos_arr, &self.inv_freqs, pe_f16)?
+                }
+                None => None,
+            };
+            let q_pe = match fused_pe {
                 Some(rot) => rot,
                 None => {
-                    let rot = fast_rope_with_pos(&q_pe_in, &self.inv_freqs, pos_arr)?;
+                    let rot =
+                        super::ops::fast_rope_with_rope_pos(&q_pe_in, &self.inv_freqs, rope_pos)?;
                     if pe_f16 && rot.dtype()? != DType::Float16 {
                         rot.astype(DType::Float16)?
                     } else if !pe_f16 && rot.dtype()? != DType::Float32 {
@@ -697,8 +737,28 @@ impl Mla {
         split_q: bool,
         kind: RowKind,
     ) -> Result<Projected> {
+        self.project_normed_timed_with_rope_pos_split_q_for(
+            w,
+            x,
+            super::ops::RopePos::OneD(pos_arr),
+            split_kv,
+            split_q,
+            kind,
+        )
+    }
+
+    pub(crate) fn project_normed_timed_with_rope_pos_split_q_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        rope_pos: super::ops::RopePos<'_>,
+        split_kv: bool,
+        split_q: bool,
+        kind: RowKind,
+    ) -> Result<Projected> {
         let tp = prof_start();
-        let p = self.project_normed_with_pos_split_q_for(w, x, pos_arr, split_kv, split_q, kind)?;
+        let p =
+            self.project_normed_with_rope_pos_split_q_for(w, x, rope_pos, split_kv, split_q, kind)?;
         prof_end_projected(tp, &p)?;
         Ok(p)
     }
@@ -984,12 +1044,40 @@ impl Mla {
         topk_last_row_only: bool,
         pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
+        self.core_for_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            cache,
+            index,
+            kind,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_for_with_topk_pre_pos(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        cache: &mut LayerCache,
+        index: Option<Indexing<'_>>,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
+    ) -> Result<MxArray> {
         match (self.g.attn, cache, index) {
             (Attn::Sliding, LayerCache::Window(ring), None) => {
                 self.core_sliding_for(w, p, start, ring, kind)
             }
             (Attn::Indexed, LayerCache::Latent(buf), Some(mut ix)) => self
-                .core_indexed_with_topk_pre(
+                .core_indexed_with_topk_pre_pos(
                     w,
                     p,
                     start,
@@ -998,6 +1086,7 @@ impl Mla {
                     topk_out,
                     topk_last_row_only,
                     pre,
+                    indexer_pos,
                 ),
             (attn, cache, index) => Err(mismatch(attn, cache, index.is_some())),
         }
@@ -1110,6 +1199,32 @@ impl Mla {
         topk_last_row_only: bool,
         pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
+        self.core_indexed_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            buf,
+            ix,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_with_topk_pre_pos(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        buf: &mut LatentBuf,
+        ix: &mut Indexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
+    ) -> Result<MxArray> {
         buf.write(&p.kv, start)?;
         let tp = prof_start();
         let call = Call {
@@ -1120,7 +1235,7 @@ impl Mla {
         };
         let idx = ix
             .indexer
-            .select_with_pre(ix.weights, call, pre, ix.state)?;
+            .select_with_pre_pos(ix.weights, call, pre, ix.state, indexer_pos)?;
         if let Some(sink) = topk_out {
             *sink = Some(slice_topk_rows(&idx, topk_last_row_only)?);
         }
@@ -1192,6 +1307,32 @@ impl Mla {
         topk_last_row_only: bool,
         pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
+        self.core_indexed_paged_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            pool,
+            ix,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_paged_with_topk_pre_pos(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        pool: &mut PagedPool<'_>,
+        ix: &mut PagedIndexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
+    ) -> Result<MxArray> {
         if self.g.attn != Attn::Indexed {
             return Err(bad("sliding layer given the paged pool"));
         }
@@ -1209,13 +1350,14 @@ impl Mla {
             start,
             kind: ix.kind,
         };
-        let slots = ix.indexer.select_paged_slots_with_pre(
+        let slots = ix.indexer.select_paged_slots_with_pre_pos(
             ix.weights,
             call,
             pre,
             ix.state,
             pool.adapter,
             pool.slots,
+            indexer_pos,
         )?;
         if let Some(sink) = topk_out {
             *sink = Some(slice_topk_rows(&slots, topk_last_row_only)?);

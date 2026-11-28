@@ -120,7 +120,7 @@ describe('runFirstRunWizard', () => {
       'Qwen3.8-27B (~18.6 GB) — Best tool use — recommended default',
       'Inkling-2-Mini (~18.7 GB) — Looped MoE with vision and DFlash2 draft, 1M context',
       'Qwen3.8-Flash-Next (~112.2 GB) — 125B MoE, 512 experts streamed from SSD',
-      'Hy4-flash (~168.3 GB) — 512-expert MoE streamed from SSD, 256K context',
+      'Hy4-flash (~169.4 GB) — 512-expert MoE streamed from SSD, 256K context',
     ]);
 
     // Hidden entries are never offered (the catalog must actually carry one
@@ -293,6 +293,8 @@ describe('runFirstRunWizard', () => {
         'AngelSlim/Hy4-flash-GGUF',
         '-g',
         'Hy4-flash-Q4_K_M-*',
+        '-g',
+        'mmproj-Hy4-flash-bf16.gguf',
         '--assets-repo',
         'tencent/Hy4-flash',
         '--complete',

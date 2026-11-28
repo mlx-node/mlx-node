@@ -179,6 +179,198 @@ pub fn rope_positions_f32(positions: &[u64]) -> Result<MxArray> {
     Ok(arr)
 }
 
+/// RoPE position input for MLA and indexer projections:
+/// - `OneD`: 1-D f32 positions `[n]` — keeps 100% of fused Metal kernels active
+///   (text-only AND post-image decode shifted by `rope_delta`).
+/// - `ThreeD`: 3-D f32 M-RoPE positions `[n, 3]` (`[t, h, w]`) with `[T, H, W]`
+///   interleaved pair sections — used only for prefill waves overlapping image tokens.
+#[derive(Clone, Copy)]
+pub enum RopePos<'a> {
+    OneD(&'a MxArray),
+    ThreeD {
+        pos: &'a MxArray,
+        sections: [usize; 3],
+    },
+}
+
+/// Converts 3-D M-RoPE positions `[t, h, w]` to an `[n, 3]` f32 `MxArray`.
+pub fn rope_positions_3d_f32(positions: &[[i64; 3]]) -> Result<MxArray> {
+    let n = positions.len();
+    if n == 0 {
+        return MxArray::from_float32(&[], &[0, 3]);
+    }
+    let mut flat = Vec::with_capacity(n * 3);
+    for &[t, h, w] in positions {
+        for v in [t, h, w] {
+            let vi =
+                i32::try_from(v).map_err(|_| bad(format!("mrope position {v} exceeds i32")))?;
+            flat.push(vi as f32);
+        }
+    }
+    MxArray::from_float32(&flat, &[n as i64, 3])
+}
+
+/// Build the per-pair axis selector `[half]` i32 for interleaved 3D M-RoPE
+/// (`i % 3 == 1 && i < 3 * sections[1]` -> H (1), `i % 3 == 2 && i < 3 * sections[2]` -> W (2),
+/// else T (0)), matching `modeling_hy_v4_flash.py::apply_interleaved_mrope`.
+pub fn mrope_axis_map(sections: [usize; 3]) -> Vec<i32> {
+    let half = sections[0] + sections[1] + sections[2];
+    let h_limit = sections[1].saturating_mul(3);
+    let w_limit = sections[2].saturating_mul(3);
+    (0..half)
+        .map(|i| {
+            if i % 3 == 1 && i < h_limit {
+                1
+            } else if i % 3 == 2 && i < w_limit {
+                2
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// Precise-f32 interleaved 3D M-RoPE on GPT-J adjacent pairs of `x` (`[n, rd]` or `[n, H, rd]`)
+/// using pre-built `pos_3d [n, 3]` f32 and `sections [T, H, W]`.
+///
+/// Bit-exact equivalent to 1D `fast_rope_with_pos` when `t == h == w` for every row.
+pub fn fast_mrope_with_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos_3d: &MxArray,
+    sections: [usize; 3],
+) -> Result<MxArray> {
+    if inv_freqs.ndim()? != 1 {
+        return Err(bad(format!(
+            "mrope inv_freqs must be 1-D, got {:?}",
+            dims(inv_freqs)?
+        )));
+    }
+    let half = inv_freqs.shape_at(0)? as usize;
+    if sections[0] + sections[1] + sections[2] != half {
+        return Err(bad(format!(
+            "mrope sections {sections:?} sum != half rope_dim {half}"
+        )));
+    }
+    let d = dims(x)?;
+    let rd = (2 * half) as i64;
+    let (n, heads) = match *d.as_slice() {
+        [n, w] if w == rd => (n, None),
+        [n, h, w] if w == rd => (n, Some(h)),
+        _ => return Err(bad(format!("fast_mrope got shape {d:?} for rope_dim {rd}"))),
+    };
+    if pos_3d.ndim()? != 2 || pos_3d.shape_at(0)? != n || pos_3d.shape_at(1)? != 3 {
+        return Err(bad(format!(
+            "fast_mrope got pos_3d shape {:?} for {n} rows",
+            dims(pos_3d)?
+        )));
+    }
+    if n == 0 {
+        return Ok(x.clone());
+    }
+    let axis_map = mrope_axis_map(sections);
+    let axis_idx = MxArray::from_int32(&axis_map, &[half as i64])?;
+    // pos_per_pair: [n, half] f32
+    let pos_per_pair = pos_3d.take(&axis_idx, 1)?;
+    let angles = pos_per_pair.mul(&inv_freqs.reshape(&[1, half as i64])?)?;
+    let cos = angles.cos()?;
+    let sin = angles.sin()?;
+
+    let dt = x.dtype()?;
+    let xf = if dt == DType::Float32 {
+        x.clone()
+    } else {
+        x.astype(DType::Float32)?
+    };
+    let (cos_b, sin_b, x_pairs) = match heads {
+        None => (
+            cos.reshape(&[n, half as i64])?,
+            sin.reshape(&[n, half as i64])?,
+            xf.reshape(&[n, half as i64, 2])?,
+        ),
+        Some(h) => (
+            cos.reshape(&[n, 1, half as i64])?,
+            sin.reshape(&[n, 1, half as i64])?,
+            xf.reshape(&[n, h, half as i64, 2])?,
+        ),
+    };
+    let last_ax_usize = (x_pairs.ndim()? as usize) - 1;
+    let last_ax = last_ax_usize as i32;
+    let x0 = x_pairs
+        .slice_axis(last_ax_usize, 0, 1)?
+        .squeeze(Some(&[last_ax]))?;
+    let x1 = x_pairs
+        .slice_axis(last_ax_usize, 1, 2)?
+        .squeeze(Some(&[last_ax]))?;
+    let rot0 = x0.mul(&cos_b)?.sub(&x1.mul(&sin_b)?)?;
+    let rot1 = x1.mul(&cos_b)?.add(&x0.mul(&sin_b)?)?;
+    let stacked = MxArray::stack(vec![&rot0, &rot1], Some(last_ax))?;
+    let out = stacked.reshape(&d)?;
+    if dt == DType::Float32 {
+        Ok(out)
+    } else {
+        out.astype(dt)
+    }
+}
+
+/// Dispatch 1D or 3D M-RoPE on `x` (`[n, rd]` or `[n, H, rd]`).
+pub fn fast_rope_with_rope_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos: RopePos<'_>,
+) -> Result<MxArray> {
+    match pos {
+        RopePos::OneD(pos_arr) => fast_rope_with_pos(x, inv_freqs, pos_arr),
+        RopePos::ThreeD { pos, sections } => fast_mrope_with_pos(x, inv_freqs, pos, sections),
+    }
+}
+
+/// Precise-f32 interleaved 3D M-RoPE on the trailing `rd` dims of `x` (`[n, d]` or `[n, H, d]`).
+pub fn fast_partial_mrope_tail_with_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos_3d: &MxArray,
+    sections: [usize; 3],
+) -> Result<MxArray> {
+    if inv_freqs.ndim()? != 1 {
+        return Err(bad(format!(
+            "mrope inv_freqs must be 1-D, got {:?}",
+            dims(inv_freqs)?
+        )));
+    }
+    let rd = 2 * inv_freqs.shape_at(0)?;
+    let d = dims(x)?;
+    let width = *d
+        .last()
+        .ok_or_else(|| bad("fast_partial_mrope_tail: scalar input"))?;
+    if rd <= 0 || rd > width {
+        return Err(bad(format!(
+            "fast_partial_mrope_tail: rope dim {rd} outside 1..={width}"
+        )));
+    }
+    if rd == width {
+        return fast_mrope_with_pos(x, inv_freqs, pos_3d, sections);
+    }
+    let head = last(x, 0, width - rd)?;
+    let tail = last(x, width - rd, width)?;
+    let rot = fast_mrope_with_pos(&tail, inv_freqs, pos_3d, sections)?;
+    MxArray::concatenate(&head, &rot, d.len() as i32 - 1)
+}
+
+/// Dispatch 1D or 3D partial tail RoPE on the trailing `rd` dims of `x`.
+pub fn fast_partial_rope_tail_with_rope_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos: RopePos<'_>,
+) -> Result<MxArray> {
+    match pos {
+        RopePos::OneD(pos_arr) => fast_partial_rope_tail_with_pos(x, inv_freqs, pos_arr),
+        RopePos::ThreeD { pos, sections } => {
+            fast_partial_mrope_tail_with_pos(x, inv_freqs, pos, sections)
+        }
+    }
+}
+
 /// Fused precise-f32 RoPE using a pre-built 1-D f32 `pos_arr [n]`.
 pub fn fast_rope_with_pos(x: &MxArray, inv_freqs: &MxArray, pos_arr: &MxArray) -> Result<MxArray> {
     if inv_freqs.ndim()? != 1 {

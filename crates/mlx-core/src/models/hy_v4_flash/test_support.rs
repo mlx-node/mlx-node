@@ -442,6 +442,7 @@ pub fn tiny_cfg() -> HyV4FlashConfig {
         window: 8,
         rope_theta: 1e7,
         rope_theta_swa: 1e4,
+        rope_sections: super::config::default_rope_sections(8),
         mla: MlaConfig {
             q_lora_rank: 16,
             kv_lora_rank: 16,

@@ -199,6 +199,23 @@ impl Wave {
         pos
     }
 
+    /// Every row's shifted 1-D RoPE position (`pos + rope_delta(owner)`), in row order.
+    pub fn positions_with_deltas(&self, delta_of: impl Fn(usize) -> i64) -> Result<Vec<u64>> {
+        let mut pos = Vec::with_capacity(self.rows);
+        for (i, s) in self.spans.iter().enumerate() {
+            let delta = delta_of(i);
+            for p in s.start..s.start + s.rows {
+                let shifted = (p as i64)
+                    .checked_add(delta)
+                    .ok_or_else(|| bad(format!("rope position overflow at {p} + {delta}")))?;
+                let shifted = u64::try_from(shifted)
+                    .map_err(|_| bad(format!("negative shifted rope position {shifted}")))?;
+                pos.push(shifted);
+            }
+        }
+        Ok(pos)
+    }
+
     /// Owner `owner`'s rows of `x [rows, ..]` along axis 0 (`x` itself for
     /// a one-owner wave).
     pub fn owner_rows(&self, x: &MxArray, owner: usize) -> Result<MxArray> {
@@ -238,6 +255,8 @@ pub struct Core<'a> {
     pub topk_last_row_only: bool,
     /// Optional wave-hoisted indexer projections sliced to this owner's rows.
     pub indexer_pre: Option<&'a super::indexer::PrecomputedIndexer>,
+    /// RoPE position mode for the indexer (1D with `rope_delta`, or 3D M-RoPE on image prefill).
+    pub indexer_pos: super::indexer::IndexerPos<'a>,
 }
 
 /// The owners of a wave, in row order: their calls and their states.
@@ -248,6 +267,20 @@ pub trait Owners {
     /// The owner's tokens before this call (as long as its start).
     fn history(&self, owner: usize) -> &[u32];
     fn want(&self, owner: usize) -> Want;
+    /// Optional pre-spliced `[total_rows, dim]` input embeddings (used on multimodal
+    /// prefill slices overlapping image tokens instead of `token_embd.rows`).
+    fn embeds(&self) -> Option<&MxArray> {
+        None
+    }
+    /// Per-owner 1D RoPE delta (`<= 0` after 3D M-RoPE image compaction; 0 for text-only).
+    fn rope_delta(&self, _owner: usize) -> i64 {
+        0
+    }
+    /// Optional 3D M-RoPE positions `[total_rows]` (`[t, h, w]`) for a single-owner
+    /// multimodal prefill slice overlapping image tokens.
+    fn positions_3d(&self) -> Option<&[[i64; 3]]> {
+        None
+    }
     /// Whether attention cores write into the paged KV pool.
     fn is_paged(&self) -> bool {
         false

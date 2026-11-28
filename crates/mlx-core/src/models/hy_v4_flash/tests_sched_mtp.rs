@@ -819,8 +819,9 @@ fn resume_from_disk_budget_skips_do_not_exhaust_read_limit() {
         total: p.owners.bytes() + need + mtp_row * row_fit as u64,
         owner_base: 0,
         mtp_row,
+        trunk_owner_base: 0,
     };
-    let resumed = resume_from_disk(p, 1, prompt, None, budget);
+    let resumed = resume_from_disk(p, 1, prompt, None, budget, false);
     assert_eq!(resumed, Some((fit_id, row_fit)));
     assert!(
         p.states.get(fit_id).is_some(),

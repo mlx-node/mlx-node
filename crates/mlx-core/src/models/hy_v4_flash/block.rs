@@ -110,6 +110,7 @@ pub struct Block {
     engram: Option<usize>,
     hc: HcConfig,
     eps: f32,
+    rope_sections: [usize; 3],
 }
 
 impl Block {
@@ -133,7 +134,10 @@ impl Block {
             )));
         }
         let indexer = match (l.attn, &w.indexer) {
-            (Attn::Indexed, Some(iw)) => Some(Indexer::new(IndexerGeometry::of(cfg, layer)?, iw)?),
+            (Attn::Indexed, Some(iw)) => Some(
+                Indexer::new(IndexerGeometry::of(cfg, layer)?, iw)?
+                    .with_rope_sections(cfg.rope_sections),
+            ),
             (Attn::Sliding, None) => None,
             (attn, iw) => {
                 return Err(bad(format!(
@@ -157,6 +161,7 @@ impl Block {
             engram: l.engram,
             hc: cfg.hc.clone(),
             eps: cfg.norm_eps,
+            rope_sections: cfg.rope_sections,
         })
     }
 
@@ -297,6 +302,34 @@ impl Block {
         prev_out: Option<&mut Option<MxArray>>,
         topk_sink: Option<(&mut [Option<MxArray>], bool)>,
     ) -> Result<(HcCarry, Option<Routes>)> {
+        self.forward_carry_with_rope_pos(
+            w,
+            carry,
+            wave,
+            pos_f32.map(super::ops::RopePos::OneD),
+            owners,
+            engram,
+            next,
+            need_routes,
+            prev_out,
+            topk_sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_carry_with_rope_pos(
+        &self,
+        w: &LayerWeights,
+        carry: HcCarry,
+        wave: &Wave,
+        rope_pos: Option<super::ops::RopePos<'_>>,
+        owners: &mut dyn Owners,
+        engram: Option<EngramIn<'_>>,
+        next: Option<(&Block, &LayerWeights)>,
+        need_routes: bool,
+        prev_out: Option<&mut Option<MxArray>>,
+        topk_sink: Option<(&mut [Option<MxArray>], bool)>,
+    ) -> Result<(HcCarry, Option<Routes>)> {
         let Residual::Hc {
             attn: hc_attn,
             ffn: hc_ffn,
@@ -320,7 +353,7 @@ impl Block {
         let kind = wave.kind();
 
         let (x, h_attn_norm, post_attn) = match (self.engram, &w.engram, engram) {
-            (Some(_), Some(ew), Some(e)) => {
+            (Some(_), Some(ew), Some(e)) if e.keep.iter().any(|&k| k) => {
                 let x_in = carry.into_streams(self.eps)?;
                 if let Some(slot) = prev_out {
                     *slot = Some(x_in.clone());
@@ -331,7 +364,10 @@ impl Block {
                 let (h_norm, post_a) = self.mix_norm(&x_eng, hc_attn, &w.attn.norm, kind)?;
                 (x_eng, h_norm, post_a)
             }
-            (None, None, None) => match carry {
+            // All-masked Engram chunks (e.g. 100% image tokens where every `keep`
+            // is false) bypass Engram completely — zero host alloc, zero upload,
+            // zero GPU projection — matching `engram::forward_for`'s identity mask.
+            (Some(_), Some(_), Some(_)) | (None, None, None) => match carry {
                 HcCarry::Streams(x_in) => {
                     let (h_norm, post_a) = self.mix_norm(&x_in, hc_attn, &w.attn.norm, kind)?;
                     (x_in, h_norm, post_a)
@@ -367,7 +403,7 @@ impl Block {
             }
         };
 
-        let a_raw = self.attend_normed_raw(w, &h_attn_norm, wave, pos_f32, owners, topk_sink)?;
+        let a_raw = self.attend_normed_raw(w, &h_attn_norm, wave, rope_pos, owners, topk_sink)?;
 
         let (x_mid, h_ffn_norm, post_ffn) = self.bridge(
             &a_raw,
@@ -408,7 +444,7 @@ impl Block {
         w: &LayerWeights,
         x_norm: &MxArray,
         wave: &Wave,
-        pos_f32: Option<&MxArray>,
+        rope_pos: Option<super::ops::RopePos<'_>>,
         owners: &mut dyn Owners,
         mut topk_sink: Option<(&mut [Option<MxArray>], bool)>,
     ) -> Result<MxArray> {
@@ -418,17 +454,18 @@ impl Block {
             && self.mla.geometry().kv_lora == 512
             && self.mla.geometry().rope_dim == 64;
         let owned_pos;
-        let pos_ref = match pos_f32 {
+        let rope_pos_ref = match rope_pos {
             Some(pos) => pos,
             None => {
-                owned_pos = super::ops::rope_positions_f32(&wave.positions())?;
-                &owned_pos
+                let pos_1d = wave.positions_with_deltas(|i| owners.rope_delta(i))?;
+                owned_pos = super::ops::rope_positions_f32(&pos_1d)?;
+                super::ops::RopePos::OneD(&owned_pos)
             }
         };
-        let p = self.mla.project_normed_timed_with_pos_split_q_for(
+        let p = self.mla.project_normed_timed_with_rope_pos_split_q_for(
             &w.attn,
             x_norm,
-            pos_ref,
+            rope_pos_ref,
             split_kv,
             split_q,
             wave.kind(),
@@ -445,7 +482,7 @@ impl Block {
                 .any(|s| !ix.geometry().plan(s.start, s.rows).sparse.is_empty());
             let (iq, hw) = if any_sparse {
                 (
-                    Some(ix.queries_for_with_pos(iw, &p.qr, pos_ref, wave.kind())?),
+                    Some(ix.queries_for_with_rope_pos(iw, &p.qr, rope_pos_ref, wave.kind())?),
                     Some(ix.head_weights(iw, &p.x, wave.kind())?),
                 )
             } else {
@@ -476,6 +513,7 @@ impl Block {
         } else {
             None
         };
+        let pos3d_owned: Option<Vec<[i64; 3]>> = owners.positions_3d().map(|p| p.to_vec());
         let mut outs = match wave_outs {
             Some(outs) => outs,
             None => {
@@ -489,6 +527,15 @@ impl Block {
                         }
                         _ => (None, false),
                     };
+                    let indexer_pos = match pos3d_owned.as_deref() {
+                        Some(pos3d) if wave.owners() == 1 => super::indexer::IndexerPos::ThreeD {
+                            positions: pos3d,
+                            sections: self.rope_sections,
+                        },
+                        _ => super::indexer::IndexerPos::OneD {
+                            rope_delta: owners.rope_delta(i),
+                        },
+                    };
                     let call = Core {
                         blk: self,
                         w,
@@ -498,6 +545,7 @@ impl Block {
                         topk_out,
                         topk_last_row_only,
                         indexer_pre: pre_owner.as_ref(),
+                        indexer_pos,
                     };
                     outs.push(owners.core(i, call)?);
                 }
@@ -553,6 +601,32 @@ impl Block {
         topk_last_row_only: bool,
         pre: Option<&PrecomputedIndexer>,
     ) -> Result<MxArray> {
+        self.core_flat_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            st,
+            kind,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_flat_with_topk_pre_pos(
+        &self,
+        w: &LayerWeights,
+        p: &Projected,
+        start: usize,
+        st: &mut LayerState,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
+    ) -> Result<MxArray> {
         let index = match (&self.indexer, &w.indexer, st.index.as_mut()) {
             (Some(indexer), Some(weights), Some(state)) => Some(Indexing {
                 indexer,
@@ -568,7 +642,7 @@ impl Block {
                 )));
             }
         };
-        self.mla.core_for_with_topk_pre(
+        self.mla.core_for_with_topk_pre_pos(
             &w.attn,
             p,
             start,
@@ -578,6 +652,7 @@ impl Block {
             topk_out,
             topk_last_row_only,
             pre,
+            indexer_pos,
         )
     }
 

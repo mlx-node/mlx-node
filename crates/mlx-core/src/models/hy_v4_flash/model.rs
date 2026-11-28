@@ -149,11 +149,13 @@ pub struct OwnerRows<'a> {
 
 /// `Owners` over flat sessions; the sessions' tokens are appended by
 /// `Model::step` after the wave.
-struct FlatOwners<'s, 'a> {
+struct FlatOwners<'s, 'a, 'm> {
     owners: &'s mut [OwnerRows<'a>],
+    embeds: Option<&'m MxArray>,
+    positions_3d: Option<&'m [[i64; 3]]>,
 }
 
-impl Owners for FlatOwners<'_, '_> {
+impl Owners for FlatOwners<'_, '_, '_> {
     fn count(&self) -> usize {
         self.owners.len()
     }
@@ -176,6 +178,18 @@ impl Owners for FlatOwners<'_, '_> {
         self.owners.get(owner).map_or(Want::STATE, |o| o.want)
     }
 
+    fn embeds(&self) -> Option<&MxArray> {
+        self.embeds
+    }
+
+    fn rope_delta(&self, owner: usize) -> i64 {
+        self.owners.get(owner).map_or(0, |o| o.sess.rope_delta)
+    }
+
+    fn positions_3d(&self) -> Option<&[[i64; 3]]> {
+        self.positions_3d
+    }
+
     fn core(&mut self, owner: usize, call: Core<'_>) -> Result<MxArray> {
         let l = call.blk.layer();
         let st = self
@@ -186,7 +200,7 @@ impl Owners for FlatOwners<'_, '_> {
             .layers
             .get_mut(l)
             .ok_or_else(|| bad(format!("session without layer {l}")))?;
-        call.blk.core_flat_with_topk(
+        call.blk.core_flat_with_topk_pre_pos(
             call.w,
             call.p,
             call.start,
@@ -194,6 +208,8 @@ impl Owners for FlatOwners<'_, '_> {
             call.kind,
             call.topk_out,
             call.topk_last_row_only,
+            call.indexer_pre,
+            call.indexer_pos,
         )
     }
 }
@@ -269,6 +285,8 @@ enum ShortIndexMark {
         prev_len: usize,
         prev_held: usize,
         had_buf: bool,
+        prev_open_pos: Option<[i64; 3]>,
+        prev_recent_group_pos: Vec<(usize, [i64; 3])>,
     },
     Full(IndexerMark),
 }
@@ -289,6 +307,9 @@ pub struct Mark {
     /// The call that wrote position `len - 1`.
     last: Option<u64>,
     layers: Vec<LayerMark>,
+    rope_delta: i64,
+    media_digests: Vec<super::media::MediaDigest>,
+    media_prompt_len: usize,
 }
 
 impl Mark {
@@ -298,6 +319,22 @@ impl Mark {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    pub fn rope_delta(&self) -> i64 {
+        self.rope_delta
+    }
+
+    pub fn media_digests(&self) -> &[super::media::MediaDigest] {
+        &self.media_digests
+    }
+
+    pub fn media_prompt_len(&self) -> usize {
+        self.media_prompt_len
+    }
+
+    pub fn is_media(&self) -> bool {
+        !self.media_digests.is_empty()
     }
 
     /// Each trunk layer's part outside the latent and pooled buffers at
@@ -331,6 +368,9 @@ pub struct Session {
     cap: usize,
     kpool: usize,
     layers: Vec<LayerState>,
+    rope_delta: i64,
+    media_digests: Vec<super::media::MediaDigest>,
+    media_prompt_len: usize,
 }
 
 impl Session {
@@ -359,6 +399,32 @@ impl Session {
         &mut self.layers
     }
 
+    pub fn rope_delta(&self) -> i64 {
+        self.rope_delta
+    }
+
+    pub fn media_digests(&self) -> &[super::media::MediaDigest] {
+        &self.media_digests
+    }
+
+    pub fn media_prompt_len(&self) -> usize {
+        self.media_prompt_len
+    }
+
+    pub fn is_media(&self) -> bool {
+        !self.media_digests.is_empty()
+    }
+
+    pub fn set_media(
+        &mut self,
+        rope_delta: i64,
+        digests: Vec<super::media::MediaDigest>,
+        media_prompt_len: usize,
+    ) {
+        self.rope_delta = rope_delta;
+        self.media_digests = digests;
+        self.media_prompt_len = media_prompt_len;
+    }
     pub fn nbytes(&self) -> usize {
         self.layers.iter().map(LayerState::nbytes).sum::<usize>()
             + self.tokens.len() * std::mem::size_of::<u32>()
@@ -400,6 +466,9 @@ impl Session {
             len: self.tokens.len(),
             last: self.written.last().copied(),
             layers,
+            rope_delta: self.rope_delta,
+            media_digests: self.media_digests.clone(),
+            media_prompt_len: self.media_prompt_len,
         }
     }
 
@@ -437,6 +506,8 @@ impl Session {
                                     prev_len: tail.len(),
                                     prev_held: tail.held(),
                                     had_buf: tail.rows().is_some(),
+                                    prev_open_pos: tail.open_pos(),
+                                    prev_recent_group_pos: tail.recent_group_pos().to_vec(),
                                 }
                             } else {
                                 ShortIndexMark::Full(ix.mark())
@@ -461,11 +532,18 @@ impl Session {
                                 prev_len,
                                 prev_held,
                                 had_buf,
+                                prev_open_pos,
+                                prev_recent_group_pos,
                             } => {
                                 if !*had_buf {
                                     ix.reset_empty()?;
                                 } else {
-                                    ix.rollback_push(*prev_len, *prev_held)?;
+                                    ix.rollback_push_with_pos(
+                                        *prev_len,
+                                        *prev_held,
+                                        *prev_open_pos,
+                                        prev_recent_group_pos.clone(),
+                                    )?;
                                 }
                             }
                             ShortIndexMark::Full(mark) => ix.restore(mark.clone())?,
@@ -523,6 +601,9 @@ impl Session {
         }
         self.tokens.truncate(m.len);
         self.written.truncate(m.len);
+        self.rope_delta = m.rope_delta;
+        self.media_digests = m.media_digests.clone();
+        self.media_prompt_len = m.media_prompt_len;
         Ok(())
     }
 
@@ -692,6 +773,11 @@ impl Session {
         }
         self.tokens.truncate(len);
         self.written.truncate(len);
+        if len == 0 {
+            self.rope_delta = 0;
+            self.media_digests.clear();
+            self.media_prompt_len = 0;
+        }
         Ok(())
     }
 }
@@ -830,9 +916,11 @@ impl Model {
         })
     }
 
-    /// Pre-hashes Engram row IDs for all chunks of a multi-chunk prefill so
-    /// chunk `k+1`'s Engram layers can be prefetched asynchronously during
-    /// chunk `k`.
+    /// Pre-hashes Engram row IDs ONLY for kept (`keep[p] == true`) positions
+    /// across all chunks of a multi-chunk prefill so chunk `k+1`'s Engram
+    /// layers can be prefetched asynchronously during chunk `k` without ever
+    /// queuing SSD reads for masked image rows or stalling the cursor on
+    /// all-image chunks.
     pub fn begin_prefill_engram(&self, prompt: &[u32], from: usize, ends: &[usize]) {
         let n_engram = self.hasher.n_layers();
         let n_cols = self.hasher.n_cols();
@@ -840,9 +928,16 @@ impl Model {
             self.clear_prefill_engram();
             return;
         }
-        let Ok(all_rows) = self.hasher.call_rows(prompt, from) else {
-            self.clear_prefill_engram();
-            return;
+        let keep_all = keeps(&prompt[from..], self.cfg.engram.pad_token_id);
+        let any_kept_in_prompt = keep_all.iter().any(|&k| k);
+        let all_rows = if any_kept_in_prompt {
+            let Ok(rows) = self.hasher.call_rows(prompt, from) else {
+                self.clear_prefill_engram();
+                return;
+            };
+            Some(rows)
+        } else {
+            None
         };
         let stride = n_engram * n_cols;
         let mut chunks = Vec::with_capacity(ends.len());
@@ -854,15 +949,25 @@ impl Model {
             }
             let pos_lo = start - from;
             let pos_hi = end - from;
-            let n_pos = pos_hi - pos_lo;
+            let kept_count = keep_all[pos_lo..pos_hi].iter().filter(|&&k| k).count();
             let mut layer_ids = Vec::with_capacity(n_engram);
-            for e in 0..n_engram {
-                let mut ids_e = Vec::with_capacity(n_pos * n_cols);
-                for p in pos_lo..pos_hi {
-                    let base = p * stride + e * n_cols;
-                    ids_e.extend_from_slice(&all_rows[base..base + n_cols]);
+            if let Some(ref rows_buf) = all_rows
+                && kept_count > 0
+            {
+                for e in 0..n_engram {
+                    let mut ids_e = Vec::with_capacity(kept_count * n_cols);
+                    for (p, &kept) in keep_all.iter().enumerate().take(pos_hi).skip(pos_lo) {
+                        if kept {
+                            let base = p * stride + e * n_cols;
+                            ids_e.extend_from_slice(&rows_buf[base..base + n_cols]);
+                        }
+                    }
+                    layer_ids.push(ids_e);
                 }
-                layer_ids.push(ids_e);
+            } else {
+                for _ in 0..n_engram {
+                    layer_ids.push(Vec::new());
+                }
             }
             chunks.push(PrefillChunkPlan {
                 start,
@@ -949,7 +1054,14 @@ impl Model {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             g.as_ref().and_then(|la| {
-                let next = la.chunks.get(la.cursor)?;
+                // Skip all-masked (image-only) chunks whose `layer_ids[e]` are empty
+                // so we never queue SSD reads for masked rows and keep at most one
+                // non-empty future chunk in flight.
+                let next = la
+                    .chunks
+                    .get(la.cursor..)?
+                    .iter()
+                    .find(|c| e < c.layer_ids.len() && !c.layer_ids[e].is_empty())?;
                 if e < next.handles.len() && next.handles[e].is_none() {
                     Some((next.start, next.end, next.layer_ids[e].clone()))
                 } else {
@@ -966,9 +1078,8 @@ impl Model {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(la) = g.as_mut()
-                && let Some(next) = la.chunks.get_mut(la.cursor)
-                && next.start == start
-                && next.end == end
+                && let Some(chunks) = la.chunks.get_mut(la.cursor..)
+                && let Some(next) = chunks.iter_mut().find(|c| c.start == start && c.end == end)
                 && e < next.handles.len()
                 && next.handles[e].is_none()
             {
@@ -1186,6 +1297,9 @@ impl Model {
                 .iter()
                 .map(|b| b.new_state_with_slack(cap, window_slack))
                 .collect(),
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
         })
     }
 
@@ -1215,10 +1329,46 @@ impl Model {
         trace: Option<&mut Trace>,
         capture_topk: Option<TopkCapture<'_>>,
     ) -> Result<Output> {
+        self.forward_with_media(
+            sess,
+            ids,
+            kind,
+            want,
+            cancel,
+            trace,
+            capture_topk,
+            None,
+            None,
+        )
+    }
+
+    /// `forward_with_topk` with optional pre-spliced embeddings and 3D M-RoPE
+    /// positions for flat multimodal prefill chunks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_media(
+        &self,
+        sess: &mut Session,
+        ids: &[u32],
+        kind: RowKind,
+        want: Want,
+        cancel: Option<&dyn Fn(usize) -> bool>,
+        trace: Option<&mut Trace>,
+        capture_topk: Option<TopkCapture<'_>>,
+        embeds: Option<&MxArray>,
+        positions_3d: Option<&[[i64; 3]]>,
+    ) -> Result<Output> {
         let mut owners = [OwnerRows { sess, ids, want }];
-        self.step_with_topk(&mut owners, kind, cancel, trace, capture_topk)?
-            .pop()
-            .ok_or_else(|| bad("no output"))
+        self.step_with_topk_media(
+            &mut owners,
+            kind,
+            cancel,
+            trace,
+            capture_topk,
+            embeds,
+            positions_3d,
+        )?
+        .pop()
+        .ok_or_else(|| bad("no output"))
     }
 
     /// `forward` with the last row's f32 logits `[1, vocab]` only.
@@ -1257,6 +1407,20 @@ impl Model {
         trace: Option<&mut Trace>,
         capture_topk: Option<TopkCapture<'_>>,
     ) -> Result<Vec<Output>> {
+        self.step_with_topk_media(owners, kind, cancel, trace, capture_topk, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_with_topk_media(
+        &self,
+        owners: &mut [OwnerRows<'_>],
+        kind: RowKind,
+        cancel: Option<&dyn Fn(usize) -> bool>,
+        trace: Option<&mut Trace>,
+        capture_topk: Option<TopkCapture<'_>>,
+        embeds: Option<&MxArray>,
+        positions_3d: Option<&[[i64; 3]]>,
+    ) -> Result<Vec<Output>> {
         if owners.iter().any(|o| {
             o.sess.layers.len() != self.blocks.len() || o.sess.kpool != self.cfg.indexer.kpool
         }) {
@@ -1278,6 +1442,10 @@ impl Model {
             && trace.is_none()
             && capture_topk.is_none()
             && !owners[0].want.topk
+            && embeds.is_none()
+            && positions_3d.is_none()
+            && !owners[0].sess.is_media()
+            && owners[0].sess.rope_delta() == 0
             && self.cuda_cache.is_some()
             && super::cuda_forward::cuda_fast_enabled()
             && owners[0].ids.len() <= 65_535
@@ -1294,6 +1462,8 @@ impl Model {
             self.wave_with_topk(
                 &mut FlatOwners {
                     owners: &mut *owners,
+                    embeds,
+                    positions_3d,
                 },
                 &wave,
                 cancel,
@@ -1411,30 +1581,57 @@ impl Model {
             keep.extend(keeps(call, self.cfg.engram.pad_token_id));
             ids.extend_from_slice(call);
         }
+        let all_keep = keep.iter().all(|&k| k);
+        let any_keep = keep.iter().any(|&k| k);
+        let n_cols = self.hasher.n_cols();
+        let engram_hd = self.cfg.engram.head_dim;
+        let mut filtered_kept_ids: Option<Vec<Vec<u32>>> = None;
+
         let matched_lookahead = if wave.kind() == RowKind::Prefill && wave.owners() == 1 {
             let span = wave.spans()[0];
             if let Some((layer_ids, mut pre_handles)) =
                 self.take_engram_chunk(span.start, owners.ids(0), owners.history(0))
             {
-                for (e, lids) in layer_ids.iter().enumerate() {
-                    let h = match pre_handles.get_mut(e).and_then(Option::take) {
-                        Some(h) => Some(h),
-                        None => self.table.prefetch(e, lids)?,
-                    };
-                    handles.push(h);
-                }
-                if trace.is_some() {
-                    let n_cols = self.hasher.n_cols();
-                    let n_pos = span.rows;
-                    rows.reserve(n_pos * n_engram * n_cols);
-                    for p in 0..n_pos {
-                        for lids in &layer_ids {
-                            let base = p * n_cols;
-                            rows.extend_from_slice(&lids[base..base + n_cols]);
+                if any_keep {
+                    for (e, lids) in layer_ids.iter().enumerate() {
+                        let h = match pre_handles.get_mut(e).and_then(Option::take) {
+                            Some(h) => Some(h),
+                            None if !lids.is_empty() => self.table.prefetch(e, lids)?,
+                            None => None,
+                        };
+                        handles.push(h);
+                    }
+                    if trace.is_some() {
+                        if all_keep {
+                            let n_pos = span.rows;
+                            rows.reserve(n_pos * n_engram * n_cols);
+                            for p in 0..n_pos {
+                                for lids in &layer_ids {
+                                    let base = p * n_cols;
+                                    rows.extend_from_slice(&lids[base..base + n_cols]);
+                                }
+                            }
+                        } else {
+                            rows.extend(call_engram_rows(
+                                &self.hasher,
+                                self.cfg.engram.max_ngram - 1,
+                                owners.history(0),
+                                owners.ids(0),
+                            )?);
                         }
                     }
+                    lookahead_layer_ids = Some(layer_ids);
+                } else {
+                    handles.resize_with(n_engram, || None);
+                    if trace.is_some() {
+                        rows.extend(call_engram_rows(
+                            &self.hasher,
+                            self.cfg.engram.max_ngram - 1,
+                            owners.history(0),
+                            owners.ids(0),
+                        )?);
+                    }
                 }
-                lookahead_layer_ids = Some(layer_ids);
                 true
             } else {
                 false
@@ -1442,28 +1639,52 @@ impl Model {
         } else {
             false
         };
-        let matched_decode_prefetch = if !matched_lookahead && wave.kind() == RowKind::Decode {
-            if let Some((pre_rows, pre_handles)) = self.take_decode_engram(owners, wave) {
-                rows = pre_rows;
-                handles = pre_handles;
-                true
+        let matched_decode_prefetch =
+            if all_keep && !matched_lookahead && wave.kind() == RowKind::Decode {
+                if let Some((pre_rows, pre_handles)) = self.take_decode_engram(owners, wave) {
+                    rows = pre_rows;
+                    handles = pre_handles;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
-            }
-        } else {
-            false
-        };
+            };
         if !matched_lookahead && !matched_decode_prefetch {
-            for i in 0..wave.owners() {
-                rows.extend(call_engram_rows(
-                    &self.hasher,
-                    self.cfg.engram.max_ngram - 1,
-                    owners.history(i),
-                    owners.ids(i),
-                )?);
+            if any_keep || trace.is_some() {
+                for i in 0..wave.owners() {
+                    rows.extend(call_engram_rows(
+                        &self.hasher,
+                        self.cfg.engram.max_ngram - 1,
+                        owners.history(i),
+                        owners.ids(i),
+                    )?);
+                }
             }
-            for e in 0..n_engram {
-                handles.push(self.table.prefetch(e, &self.hasher.layer_ids(&rows, e)?)?);
+            if all_keep {
+                for e in 0..n_engram {
+                    handles.push(self.table.prefetch(e, &self.hasher.layer_ids(&rows, e)?)?);
+                }
+            } else if any_keep {
+                let mut per_layer = Vec::with_capacity(n_engram);
+                for e in 0..n_engram {
+                    let all_e = self.hasher.layer_ids(&rows, e)?;
+                    let mut kept_e = Vec::with_capacity(all_e.len());
+                    for (pos, &k) in keep.iter().enumerate() {
+                        if k {
+                            let base = pos * n_cols;
+                            kept_e.extend_from_slice(&all_e[base..base + n_cols]);
+                        }
+                    }
+                    handles.push(self.table.prefetch(e, &kept_e)?);
+                    per_layer.push(kept_e);
+                }
+                filtered_kept_ids = Some(per_layer);
+            } else {
+                // Every position in this chunk has `!keep` (e.g., 100% image tokens):
+                // skip SSD Engram reads completely and feed zeros (masked out in engram.rs).
+                handles.resize_with(n_engram, || None);
             }
         }
         prof_end(Phase::Engram, tp, &[])?;
@@ -1472,11 +1693,27 @@ impl Model {
         }
         let w = self.weights.as_ref();
         let (ni, hc, dim) = (total as i64, self.cfg.hc.count as i64, self.cfg.dim as i64);
-        let tok = MxArray::from_uint32(&ids, &[ni])?;
+        let embed_rows = match owners.embeds() {
+            Some(emb) => {
+                if emb.ndim()? != 2 || emb.shape_at(0)? != ni || emb.shape_at(1)? != dim {
+                    return Err(bad(format!(
+                        "pre-spliced embeds shape {:?}, need [{ni}, {dim}]",
+                        emb.shape()?.as_ref()
+                    )));
+                }
+                if emb.dtype()? == DType::Float32 {
+                    emb.clone()
+                } else {
+                    emb.astype(DType::Float32)?
+                }
+            }
+            None => {
+                let tok = MxArray::from_uint32(&ids, &[ni])?;
+                w.token_embd().rows(&tok)?.astype(DType::Float32)?
+            }
+        };
         let mut carry = HcCarry::Streams(
-            w.token_embd()
-                .rows(&tok)?
-                .astype(DType::Float32)?
+            embed_rows
                 .reshape(&[ni, 1, dim])?
                 .broadcast_to(&[ni, hc, dim])?,
         );
@@ -1506,7 +1743,25 @@ impl Model {
             && self.decode_prefetch_active();
         let keep_out = trace.as_deref().is_some_and(|t| t.keep_out);
         let mut pending_trace_out = false;
-        let wave_pos_f32 = rope_positions_f32(&wave.positions())?;
+        let wave_pos_3d_arr;
+        let wave_pos_1d_arr;
+        let wave_rope_pos = if let Some(pos3d) = owners.positions_3d() {
+            if pos3d.len() != total {
+                return Err(bad(format!(
+                    "wave 3D positions len {} != {total} rows",
+                    pos3d.len()
+                )));
+            }
+            wave_pos_3d_arr = super::ops::rope_positions_3d_f32(pos3d)?;
+            super::ops::RopePos::ThreeD {
+                pos: &wave_pos_3d_arr,
+                sections: self.cfg.rope_sections,
+            }
+        } else {
+            let shifted = wave.positions_with_deltas(|i| owners.rope_delta(i))?;
+            wave_pos_1d_arr = rope_positions_f32(&shifted)?;
+            super::ops::RopePos::OneD(&wave_pos_1d_arr)
+        };
         let n_owners = wave.owners();
         let mut captured: Vec<Vec<(usize, MxArray)>> = vec![Vec::new(); n_owners];
         for (l, blk) in self.blocks.iter().enumerate() {
@@ -1514,32 +1769,67 @@ impl Model {
                 return Err(bad(format!("cancelled before layer {l}")));
             }
             let table_rows = match blk.engram() {
+                Some(e) if !any_keep => {
+                    // All-masked chunk (e.g. 100% image tokens): skip SSD reads,
+                    // zero-buffer allocation, CPU->GPU upload, and Engram projection,
+                    // while still advancing lookahead prefetch for the next text chunk.
+                    if matched_lookahead {
+                        self.prefetch_next_engram_layer(e);
+                    }
+                    Some(Vec::new())
+                }
                 Some(e) => {
                     let tp = prof_start();
-                    let r = match handles.get_mut(e).and_then(Option::take) {
-                        Some(h) => {
-                            if wave.kind() == RowKind::Decode && !h.is_ready() {
-                                match &carry {
-                                    HcCarry::Streams(y) => {
-                                        MxArray::flush_graph_barrier_with_context(
-                                            &[y],
-                                            "hy_v4_flash engram wait carry",
-                                        )?;
-                                    }
-                                    HcCarry::Pending { y, res, post, .. } => {
-                                        MxArray::flush_graph_barrier_with_context(
-                                            &[y, res, post],
-                                            "hy_v4_flash engram wait carry",
-                                        )?;
+                    let r = if !all_keep {
+                        let fetched = match handles.get_mut(e).and_then(Option::take) {
+                            Some(h) => self.table.take_prefetched(h)?,
+                            None => {
+                                let lids = filtered_kept_ids
+                                    .as_ref()
+                                    .or(lookahead_layer_ids.as_ref())
+                                    .and_then(|v| v.get(e))
+                                    .ok_or_else(|| bad("missing filtered engram layer ids"))?;
+                                self.table.rows(e, lids)?
+                            }
+                        };
+                        let stride = n_cols * engram_hd;
+                        let mut full = vec![0.0f32; total * stride];
+                        let mut src = 0usize;
+                        for (pos, &k) in keep.iter().enumerate() {
+                            if k {
+                                let dst = pos * stride;
+                                full[dst..dst + stride]
+                                    .copy_from_slice(&fetched[src..src + stride]);
+                                src += stride;
+                            }
+                        }
+                        full
+                    } else {
+                        match handles.get_mut(e).and_then(Option::take) {
+                            Some(h) => {
+                                if wave.kind() == RowKind::Decode && !h.is_ready() {
+                                    match &carry {
+                                        HcCarry::Streams(y) => {
+                                            MxArray::flush_graph_barrier_with_context(
+                                                &[y],
+                                                "hy_v4_flash engram wait carry",
+                                            )?;
+                                        }
+                                        HcCarry::Pending { y, res, post, .. } => {
+                                            MxArray::flush_graph_barrier_with_context(
+                                                &[y, res, post],
+                                                "hy_v4_flash engram wait carry",
+                                            )?;
+                                        }
                                     }
                                 }
+                                self.table.take_prefetched(h)?
                             }
-                            self.table.take_prefetched(h)?
+                            None => match lookahead_layer_ids.as_ref().and_then(|v| v.get(e)) {
+                                Some(lids) => self.table.rows(e, lids)?,
+                                None => self.table.rows(e, &self.hasher.layer_ids(&rows, e)?)?,
+                            },
                         }
-                        None => match lookahead_layer_ids.as_ref().and_then(|v| v.get(e)) {
-                            Some(lids) => self.table.rows(e, lids)?,
-                            None => self.table.rows(e, &self.hasher.layer_ids(&rows, e)?)?,
-                        },
                     };
                     prof_end(Phase::Engram, tp, &[])?;
                     if matched_lookahead {
@@ -1576,11 +1866,11 @@ impl Model {
                 Vec::new()
             };
             let topk_sink = cap_here.map(|c| (layer_topk.as_mut_slice(), c.last_row_only));
-            let (next_carry, routes) = blk.forward_carry_with_pos(
+            let (next_carry, routes) = blk.forward_carry_with_rope_pos(
                 &w.layers()[l],
                 carry,
                 wave,
-                Some(&wave_pos_f32),
+                Some(wave_rope_pos),
                 owners,
                 engram,
                 next,

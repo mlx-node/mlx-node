@@ -1251,7 +1251,8 @@ fn forward_trunk_cuda_inner(
     let tp_eng = prof_start();
     let keep_bool = keeps(ids, cfg.engram.pad_token_id);
     let all_keep = keep_bool.iter().all(|&k| k);
-    let keep_mask_arr = if all_keep {
+    let any_keep = keep_bool.iter().any(|&k| k);
+    let keep_mask_arr = if all_keep || !any_keep {
         None
     } else {
         let mask_u8: Vec<u8> = keep_bool.iter().map(|&k| u8::from(k)).collect();
@@ -1259,6 +1260,7 @@ fn forward_trunk_cuda_inner(
     };
 
     let n_engram = hasher.n_layers();
+    let n_cols_engram = hasher.n_cols();
     let mut engram_layer_ids: Vec<Vec<u32>> = Vec::with_capacity(n_engram);
     let mut engram_handles: Vec<Option<PrefetchHandle>> = Vec::with_capacity(n_engram);
     let matched_lookahead = if kind == RowKind::Prefill {
@@ -1267,7 +1269,11 @@ fn forward_trunk_cuda_inner(
         {
             engram_layer_ids = layer_ids;
             engram_handles = pre_handles;
-            if n_engram > 0 && engram_handles.first().is_some_and(Option::is_none) {
+            if any_keep
+                && n_engram > 0
+                && engram_handles.first().is_some_and(Option::is_none)
+                && !engram_layer_ids[0].is_empty()
+            {
                 engram_handles[0] = table.prefetch(0, &engram_layer_ids[0])?;
             }
             true
@@ -1278,21 +1284,44 @@ fn forward_trunk_cuda_inner(
         false
     };
     if !matched_lookahead && n_engram > 0 {
-        let rows = call_engram_rows(hasher, cfg.engram.max_ngram - 1, sess.tokens(), ids)?;
-        for e in 0..n_engram {
-            engram_layer_ids.push(hasher.layer_ids(&rows, e)?);
-            engram_handles.push(None);
-        }
-        // On CUDA decode/verify (m <= 16), submit all Engram layers upfront in ONE
-        // batched `prefetch_all` call (issuing a single `PrefetchVirtualMemory` /
-        // `MADV_WILLNEED` across all 4 layers when OS page-cached mmap is active).
-        let prefetch_count = if m <= 16 { n_engram } else { n_engram.min(2) };
-        let reqs: Vec<(usize, &[u32])> = (0..prefetch_count)
-            .map(|e| (e, engram_layer_ids[e].as_slice()))
-            .collect();
-        let prefetched = table.prefetch_all(&reqs)?;
-        for (e, h) in prefetched.into_iter().enumerate() {
-            engram_handles[e] = h;
+        if !any_keep {
+            engram_layer_ids.resize_with(n_engram, Vec::new);
+            engram_handles.resize_with(n_engram, || None);
+        } else {
+            let rows = call_engram_rows(hasher, cfg.engram.max_ngram - 1, sess.tokens(), ids)?;
+            let kept_count = if all_keep {
+                m
+            } else {
+                keep_bool.iter().filter(|&&k| k).count()
+            };
+            for e in 0..n_engram {
+                let full_ids = hasher.layer_ids(&rows, e)?;
+                let lids = if all_keep {
+                    full_ids
+                } else {
+                    let mut kept = Vec::with_capacity(kept_count * n_cols_engram);
+                    for (p, &k) in keep_bool.iter().enumerate() {
+                        if k {
+                            let base = p * n_cols_engram;
+                            kept.extend_from_slice(&full_ids[base..base + n_cols_engram]);
+                        }
+                    }
+                    kept
+                };
+                engram_layer_ids.push(lids);
+                engram_handles.push(None);
+            }
+            // On CUDA decode/verify (m <= 16), submit all Engram layers upfront in ONE
+            // batched `prefetch_all` call (issuing a single `PrefetchVirtualMemory` /
+            // `MADV_WILLNEED` across all 4 layers when OS page-cached mmap is active).
+            let prefetch_count = if m <= 16 { n_engram } else { n_engram.min(2) };
+            let reqs: Vec<(usize, &[u32])> = (0..prefetch_count)
+                .map(|e| (e, engram_layer_ids[e].as_slice()))
+                .collect();
+            let prefetched = table.prefetch_all(&reqs)?;
+            for (e, h) in prefetched.into_iter().enumerate() {
+                engram_handles[e] = h;
+            }
         }
     }
     prof_end(Phase::Engram, tp_eng, &[])?;
@@ -1336,52 +1365,75 @@ fn forward_trunk_cuda_inner(
 
         // 3a. Engram residual (before HC attention mix).
         if let (Some(ei), Some(ew)) = (blk.engram(), lw.engram.as_ref()) {
-            let tp = prof_start();
-            let raw_f32 = match engram_handles.get_mut(ei).and_then(Option::take) {
-                Some(h) => {
-                    // On cold NVMe misses (ei > 0), workers may still be faulting
-                    // pages while the CPU builds layers 0..il lazily. Kick off GPU
-                    // work for preceding layers asynchronously ONLY when this layer's
-                    // prefetch is not yet ready: zero graph split on OS page-cache
-                    // hits, full GPU/NVMe overlap (~12 ms/block) on cold misses.
-                    if ei > 0 && !h.is_ready() && !super::stats::profiling() {
-                        MxArray::eval_arrays_with_context(&[&x], "hy_v4_flash engram overlap")?;
+            if !any_keep {
+                if matched_lookahead {
+                    model.prefetch_next_engram_layer_cuda(ei);
+                }
+            } else {
+                let tp = prof_start();
+                let raw_f32 = match engram_handles.get_mut(ei).and_then(Option::take) {
+                    Some(h) => {
+                        // On cold NVMe misses (ei > 0), workers may still be faulting
+                        // pages while the CPU builds layers 0..il lazily. Kick off GPU
+                        // work for preceding layers asynchronously ONLY when this layer's
+                        // prefetch is not yet ready: zero graph split on OS page-cache
+                        // hits, full GPU/NVMe overlap (~12 ms/block) on cold misses.
+                        if ei > 0 && !h.is_ready() && !super::stats::profiling() {
+                            MxArray::eval_arrays_with_context(&[&x], "hy_v4_flash engram overlap")?;
+                        }
+                        table.take_prefetched(h)?
                     }
-                    table.take_prefetched(h)?
+                    None => table.rows(ei, &engram_layer_ids[ei])?,
+                };
+                // Keep up to 2 Engram layers in flight on NVMe during prefill
+                // (decode m <= 16 already submitted all n_engram layers upfront).
+                for ahead in 1..=2 {
+                    if let (Some(next_slot), Some(next_ids)) = (
+                        engram_handles.get_mut(ei + ahead),
+                        engram_layer_ids.get(ei + ahead),
+                    ) && next_slot.is_none()
+                        && !next_ids.is_empty()
+                    {
+                        *next_slot = table.prefetch(ei + ahead, next_ids)?;
+                    }
                 }
-                None => table.rows(ei, &engram_layer_ids[ei])?,
-            };
-            // Keep up to 2 Engram layers in flight on NVMe during prefill
-            // (decode m <= 16 already submitted all n_engram layers upfront).
-            for ahead in 1..=2 {
-                if let (Some(next_slot), Some(next_ids)) = (
-                    engram_handles.get_mut(ei + ahead),
-                    engram_layer_ids.get(ei + ahead),
-                ) && next_slot.is_none()
-                {
-                    *next_slot = table.prefetch(ei + ahead, next_ids)?;
+                if matched_lookahead {
+                    model.prefetch_next_engram_layer_cuda(ei);
                 }
+                let n_cols = ew.lookup_norm.shape_at(0)?;
+                let e_hd = ew.lookup_norm.shape_at(1)?;
+                let raw_arr = if all_keep {
+                    MxArray::from_float32(&raw_f32, &[m_i64, n_cols, e_hd])?
+                } else {
+                    let row_stride = (n_cols as usize) * (e_hd as usize);
+                    let mut full_f32 = vec![0f32; m * row_stride];
+                    let mut src_idx = 0usize;
+                    for (p, &kept) in keep_bool.iter().enumerate() {
+                        if kept {
+                            let s0 = src_idx * row_stride;
+                            let d0 = p * row_stride;
+                            full_f32[d0..d0 + row_stride]
+                                .copy_from_slice(&raw_f32[s0..s0 + row_stride]);
+                            src_idx += 1;
+                        }
+                    }
+                    MxArray::from_float32(&full_f32, &[m_i64, n_cols, e_hd])?
+                };
+                let rn = hy4::engram_lookup_norm(&raw_arr, &ew.lookup_norm)?
+                    .ok_or_else(|| bad(format!("layer {il}: hy4::engram_lookup_norm declined")))?;
+                let kv = cuda_linear_bf16(&rn, &ew.kv, lcache.engram_kv.as_ref(), prefill_mode)?;
+                x = hy4::engram_gate_add(
+                    &x,
+                    &kv,
+                    &ew.kv_b,
+                    &ew.gate,
+                    &ew.pre_gamma,
+                    &ew.hc_scale,
+                    keep_mask_arr.as_ref(),
+                )?
+                .ok_or_else(|| bad(format!("layer {il}: hy4::engram_gate_add declined")))?;
+                prof_end(Phase::Engram, tp, &[&x])?;
             }
-            if matched_lookahead {
-                model.prefetch_next_engram_layer_cuda(ei);
-            }
-            let n_cols = ew.lookup_norm.shape_at(0)?;
-            let e_hd = ew.lookup_norm.shape_at(1)?;
-            let raw_arr = MxArray::from_float32(&raw_f32, &[m_i64, n_cols, e_hd])?;
-            let rn = hy4::engram_lookup_norm(&raw_arr, &ew.lookup_norm)?
-                .ok_or_else(|| bad(format!("layer {il}: hy4::engram_lookup_norm declined")))?;
-            let kv = cuda_linear_bf16(&rn, &ew.kv, lcache.engram_kv.as_ref(), prefill_mode)?;
-            x = hy4::engram_gate_add(
-                &x,
-                &kv,
-                &ew.kv_b,
-                &ew.gate,
-                &ew.pre_gamma,
-                &ew.hc_scale,
-                keep_mask_arr.as_ref(),
-            )?
-            .ok_or_else(|| bad(format!("layer {il}: hy4::engram_gate_add declined")))?;
-            prof_end(Phase::Engram, tp, &[&x])?;
         }
 
         let Residual::Hc {

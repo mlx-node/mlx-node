@@ -239,6 +239,34 @@ describe('native-free GGUF metadata', () => {
       await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedBackbone);
       expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedBackbone);
     }
+
+    // Hy4-flash projector + backbone fields: clip.projector_type="hy_v4_flash",
+    // clip.has_vision_encoder=true, clip.vision.projection_dim, hy_v4_flash.embedding_length.
+    writeFileSync(
+      path,
+      header([
+        architecture('clip'),
+        entry('clip.projector_type', 8, str('hy_v4_flash')),
+        entry('clip.has_vision_encoder', 7, Buffer.from([1])),
+        entry('clip.vision.projection_dim', 4, u32(4096)),
+      ]),
+    );
+    const expectedHy4Clip = {
+      architecture: 'clip',
+      clipProjectorType: 'hy_v4_flash',
+      hasVisionEncoder: true,
+      projectionDim: 4096,
+    };
+    await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedHy4Clip);
+    expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedHy4Clip);
+
+    writeFileSync(path, header([entry('hy_v4_flash.embedding_length', 4, u32(4096)), architecture('hy_v4_flash')]));
+    const expectedHy4Backbone = {
+      architecture: 'hy_v4_flash',
+      embeddingLength: 4096,
+    };
+    await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedHy4Backbone);
+    expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedHy4Backbone);
   });
 });
 

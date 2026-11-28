@@ -915,6 +915,8 @@ struct PagedOwners<'a> {
     starts: &'a [usize],
     maps: &'a [SlotMap],
     run_mtp: bool,
+    embeds: Option<&'a MxArray>,
+    positions_3d: Option<&'a [[i64; 3]]>,
     indexer_meta: Option<super::indexer::WaveIndexerBatchMeta>,
     indexer_meta_built: bool,
 }
@@ -945,6 +947,18 @@ impl WaveOwners for PagedOwners<'_> {
             },
             _ => Want::STATE,
         }
+    }
+
+    fn embeds(&self) -> Option<&MxArray> {
+        self.embeds
+    }
+
+    fn rope_delta(&self, owner: usize) -> i64 {
+        self.cells.get(owner).map_or(0, OwnerCell::rope_delta)
+    }
+
+    fn positions_3d(&self) -> Option<&[[i64; 3]]> {
+        self.positions_3d
     }
 
     fn is_paged(&self) -> bool {
@@ -992,7 +1006,7 @@ impl WaveOwners for PagedOwners<'_> {
                     state,
                     kind: call.kind,
                 };
-                mla.core_indexed_paged_with_topk_pre(
+                mla.core_indexed_paged_with_topk_pre_pos(
                     &call.w.attn,
                     call.p,
                     call.start,
@@ -1001,6 +1015,7 @@ impl WaveOwners for PagedOwners<'_> {
                     call.topk_out,
                     call.topk_last_row_only,
                     call.indexer_pre,
+                    call.indexer_pos,
                 )
             }
         }
@@ -1016,7 +1031,8 @@ impl WaveOwners for PagedOwners<'_> {
         topk_sink: Option<(&mut [Option<MxArray>], bool)>,
     ) -> Result<Option<Vec<MxArray>>> {
         let n_owners = wave.owners();
-        if n_owners < 2
+        if self.positions_3d.is_some()
+            || n_owners < 2
             || self.rows.len() != n_owners
             || self.cells.len() != n_owners
             || self.maps.len() != n_owners
@@ -1075,6 +1091,7 @@ impl WaveOwners for PagedOwners<'_> {
             self.indexer_meta_built = true;
         }
         let slot_lists = {
+            let rope_deltas: Vec<i64> = self.cells.iter().map(OwnerCell::rope_delta).collect();
             let mut batch_lanes = Vec::with_capacity(n_owners);
             for (((r, span), (po, pre_i)), (cell, map)) in self
                 .rows
@@ -1099,12 +1116,13 @@ impl WaveOwners for PagedOwners<'_> {
                     slots: map,
                 });
             }
-            indexer.select_paged_slots_batch_with_meta(
+            indexer.select_paged_slots_batch_with_meta_deltas(
                 weights,
                 &mut batch_lanes,
                 self.adapter,
                 wave.kind(),
                 self.indexer_meta.as_ref(),
+                Some(&rope_deltas),
             )?
         };
         if let Some((topk_slots, last_only)) = topk_sink {
@@ -1186,6 +1204,8 @@ struct Run<'a> {
     cancel: Option<&'a dyn Fn(usize) -> bool>,
     capture_topk: Option<TopkCapture<'a>>,
     async_head: bool,
+    embeds: Option<&'a MxArray>,
+    positions_3d: Option<&'a [[i64; 3]]>,
 }
 
 impl Run<'_> {
@@ -1232,6 +1252,8 @@ impl Run<'_> {
                 starts,
                 maps: &maps,
                 run_mtp: self.mtp.is_some(),
+                embeds: self.embeds,
+                positions_3d: self.positions_3d,
                 indexer_meta: None,
                 indexer_meta_built: false,
             },
@@ -1381,7 +1403,10 @@ pub(super) fn publish_turn(p: &mut Paged, seq: SeqId, plan: &mut TurnPlan, state
         return;
     }
     let keys = turn_keys(&tokens, &plan.keys, kv_end, plan.nonce);
-    p.lines.insert(seq, keys.clone());
+    p.lines.insert(
+        seq,
+        super::prefix_state::live_line_keys(&tokens, &plan.keys, kv_end, plan.nonce),
+    );
     let Some((at, state)) = plan.turn.close(kv_end) else {
         return;
     };
@@ -1434,6 +1459,20 @@ pub(crate) struct RestoreBudget {
     pub(crate) total: u64,
     pub(crate) owner_base: u64,
     pub(crate) mtp_row: u64,
+    pub(crate) trunk_owner_base: u64,
+}
+
+impl RestoreBudget {
+    /// Owner allowance `(owner_base, mtp_row)`: trunk-only (`(trunk_owner_base, 0)`)
+    /// whenever the restored owner carries no MTP draft (media checkpoint or media
+    /// turn), else the full native MTP owner allowance.
+    pub(crate) fn owner_terms(&self, trunk_only: bool) -> (u64, u64) {
+        if trunk_only {
+            (self.trunk_owner_base, 0)
+        } else {
+            (self.owner_base, self.mtp_row)
+        }
+    }
 }
 
 /// The deepest state on disk only that `prompt` resumes from past `hit`,
@@ -1449,6 +1488,7 @@ pub(crate) fn resume_from_disk(
     prompt: Key<'_>,
     hit: Option<(u64, usize)>,
     budget: RestoreBudget,
+    is_media_turn: bool,
 ) -> Option<(u64, usize)> {
     let floor = hit.map_or(0, |h| h.1);
     let protect = hit.map(|h| h.0);
@@ -1479,9 +1519,10 @@ pub(crate) fn resume_from_disk(
             };
             segments
         };
-        let need = p.disk.as_ref()?.state_bytes_at(row);
-        let cap =
-            p.restore_state_ram_budget(budget.total, seq, row, budget.owner_base, budget.mtp_row);
+        let is_media_state = super::prefix_state::any_image(&extra);
+        let need = p.disk.as_ref()?.state_bytes_for(row, is_media_state);
+        let (owner_base, mtp_row) = budget.owner_terms(is_media_turn || is_media_state);
+        let cap = p.restore_state_ram_budget(budget.total, seq, row, owner_base, mtp_row);
         if !p.states.reserve_for_promote(id, need, cap, protect) {
             continue;
         }
@@ -1558,7 +1599,7 @@ pub(super) fn hold_turn_state(p: &mut Paged, seq: SeqId, mtp_loaded: bool) {
         return;
     };
     match cell.state() {
-        Ok(Some(s)) if !mtp_loaded || s.draft.is_some() => {
+        Ok(Some(s)) if !mtp_loaded || s.draft.is_some() || s.is_media() => {
             if let Some(plan) = p.turns.get_mut(&seq) {
                 plan.turn.hold(s);
             }
@@ -1640,6 +1681,32 @@ impl Inner {
         capture_topk: Option<TopkCapture<'_>>,
         async_head: bool,
     ) -> Result<Vec<Output>> {
+        self.wave_rows_media(
+            rows,
+            kind,
+            run_mtp,
+            hold_turn,
+            cancel,
+            capture_topk,
+            async_head,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wave_rows_media(
+        &mut self,
+        rows: &[Rows<'_>],
+        kind: RowKind,
+        run_mtp: bool,
+        hold_turn: bool,
+        cancel: Option<&dyn Fn(usize) -> bool>,
+        capture_topk: Option<TopkCapture<'_>>,
+        async_head: bool,
+        embeds: Option<&MxArray>,
+        positions_3d: Option<&[[i64; 3]]>,
+    ) -> Result<Vec<Output>> {
         let out = self.wave_once(
             rows,
             kind,
@@ -1648,6 +1715,8 @@ impl Inner {
             cancel,
             capture_topk,
             async_head,
+            embeds,
+            positions_3d,
         );
         if kind.is_decode() {
             self.publish(None);
@@ -1665,6 +1734,8 @@ impl Inner {
         cancel: Option<&dyn Fn(usize) -> bool>,
         capture_topk: Option<TopkCapture<'_>>,
         async_head: bool,
+        embeds: Option<&MxArray>,
+        positions_3d: Option<&[[i64; 3]]>,
     ) -> Result<Vec<Output>> {
         let mut seen = HashSet::new();
         if rows.is_empty() || rows.iter().any(|r| !seen.insert(r.seq) || r.ids.is_empty()) {
@@ -1711,6 +1782,8 @@ impl Inner {
             cancel,
             capture_topk,
             async_head,
+            embeds,
+            positions_3d,
         };
         let mut recorded = 0;
         let out = run.step(&mut p.adapter, rows, &mut cells, &starts, &mut recorded);
@@ -1823,12 +1896,17 @@ impl Inner {
             store,
             drafter,
             paged,
+            media_prefill,
             ..
         } = self;
         let p = paged.as_mut().ok_or_else(no_pool)?;
         if p.owners.active() != Some(seq) || !p.owners.contains(seq) {
-            p.owners
-                .activate(seq, || new_cell(store, drafter.as_mtp()))?;
+            let mtp = if media_prefill.is_some() {
+                None
+            } else {
+                drafter.as_mtp()
+            };
+            p.owners.activate(seq, || new_cell(store, mtp))?;
             p.saved = p.live_tokens(seq).to_vec();
         }
         Ok(())
@@ -1840,13 +1918,18 @@ impl Inner {
             store,
             drafter,
             paged,
+            media_prefill,
             ..
         } = self;
         let p = paged.as_mut().ok_or_else(no_pool)?;
         p.spec.dfly2_lanes.remove(&seq);
         p.owners.release(seq);
-        p.owners
-            .activate(seq, || new_cell(store, drafter.as_mtp()))?;
+        let mtp = if media_prefill.is_some() {
+            None
+        } else {
+            drafter.as_mtp()
+        };
+        p.owners.activate(seq, || new_cell(store, mtp))?;
         Ok(())
     }
 
@@ -1918,6 +2001,9 @@ impl Inner {
             };
             (base, ends, prompt)
         };
+        if self.media_prefill.is_some() {
+            self.prepare_media_suffix_embeddings(base, tokens)?;
+        }
         let installed_lookahead = match lookahead_prompt.as_deref() {
             Some(prompt) if !self.store.model.has_prefill_engram(prompt, base) => {
                 self.store.model.begin_prefill_engram(prompt, base, &ends);
@@ -1946,6 +2032,29 @@ impl Inner {
                 } else {
                     None
                 };
+                let (chunk_embeds, chunk_pos3d, pre_meta, post_meta) =
+                    if let Some(media) = &self.media_prefill {
+                        let chunk_ids = &tokens[from - base..end - base];
+                        let embeds = media.chunk_embeddings(
+                            from,
+                            end,
+                            chunk_ids,
+                            self.store.model.weights().token_embd(),
+                        )?;
+                        let pos3d = media.chunk_positions_3d(from, end).map(|s| s.to_vec());
+                        // Any pure-text chunk (before, between, or after images) takes the
+                        // fused 1D path with exact causal `rope_delta` at `from`.
+                        let pre = pos3d.is_none().then(|| media.media_metadata_at(from));
+                        let post = Some(media.media_metadata_at(end));
+                        (embeds, pos3d, pre, post)
+                    } else {
+                        (None, None, None, None)
+                    };
+                if let Some((rd, digs, mpl)) = pre_meta
+                    && let Some(cell) = self.paged_mut()?.owners.get_mut(seq)
+                {
+                    cell.set_media(rd, digs, mpl);
+                }
                 let rows = [Rows {
                     seq,
                     ids: &tokens[from - base..end - base],
@@ -1957,14 +2066,17 @@ impl Inner {
                     hidden: seed_here,
                     topk: seed_here,
                 }];
-                let outs = match self.wave_rows(
+                let run_mtp = self.media_prefill.is_none();
+                let outs = match self.wave_rows_media(
                     &rows,
                     RowKind::Prefill,
-                    true,
+                    run_mtp,
                     false,
                     Some(layer_cancel),
                     capture,
                     false,
+                    chunk_embeds.as_ref(),
+                    chunk_pos3d.as_deref(),
                 ) {
                     Ok(o) => o,
                     Err(_) if cancelled(&self.cancel) => {
@@ -1972,6 +2084,11 @@ impl Inner {
                     }
                     Err(e) => return Err(e),
                 };
+                if let Some((rd, digs, mpl)) = post_meta
+                    && let Some(cell) = self.paged_mut()?.owners.get_mut(seq)
+                {
+                    cell.set_media(rd, digs, mpl);
+                }
                 self.publish_at(seq, end);
                 let first_out = outs.into_iter().next();
                 if seed_here
@@ -2044,7 +2161,7 @@ impl Inner {
             return;
         }
         let state = match p.owners.get_mut(seq).map(OwnerCell::state) {
-            Some(Ok(Some(s))) if !mtp_loaded || s.draft.is_some() => s,
+            Some(Ok(Some(s))) if !mtp_loaded || s.draft.is_some() || s.is_media() => s,
             Some(Err(e)) => {
                 tracing::warn!("hy_v4_flash state at {row}: {}", e.reason);
                 return;
@@ -2111,10 +2228,12 @@ impl Inner {
     pub(super) fn restore_budget(&self) -> RestoreBudget {
         let cfg = self.store.model.cfg();
         let mtp_on = self.drafter.is_mtp();
+        let trunk_owner_base = lane_bytes(cfg, false, self.store.ctx);
         RestoreBudget {
             total: self.state_budget(),
             owner_base: lane_bytes(cfg, mtp_on, self.store.ctx),
             mtp_row: kv_per_token(cfg, mtp_on).saturating_sub(kv_per_token(cfg, false)),
+            trunk_owner_base,
         }
     }
 
@@ -2124,6 +2243,60 @@ impl Inner {
     /// prompt is cold. The turn's keys say how it writes its blocks.
     pub(super) fn prime(&mut self, tokens: &[u32], reuse: bool, salt: u64) -> Result<Prefix> {
         self.prime_with_disk(tokens, reuse, salt, true)
+    }
+
+    /// Per-block pass keys for `tokens`, appending `IMAGE_TAG` image identity
+    /// on every whole block overlapping an image during a multimodal turn.
+    pub(super) fn prompt_pass_keys(&self, tokens: &[u32], ends: &[usize]) -> Result<Vec<Vec<u64>>> {
+        let pass = pass_keys(tokens, ends, self.grid.chunk());
+        match &self.media_prefill {
+            Some(media) => super::media::build_image_block_keys(
+                tokens,
+                &pass,
+                self.vision.fingerprint_words(),
+                &media.plans,
+                &media.runs,
+            ),
+            None => Ok(pass),
+        }
+    }
+
+    /// Whether `seq`'s live cell agrees with the active turn's media payloads
+    /// and cache salt for warm continuation.
+    pub(super) fn warm_media_matches(
+        &self,
+        p: &Paged,
+        seq: SeqId,
+        tokens: &[u32],
+        salt: u64,
+    ) -> bool {
+        let Some(cell) = p.owners.get(seq) else {
+            return false;
+        };
+        let cell_len = cell.len();
+        if cell_len == 0 {
+            return false;
+        }
+        let salt_ok = p.adapter.request_cache_salt_for(seq) == Some(salt);
+        match &self.media_prefill {
+            Some(media) => {
+                if !salt_ok {
+                    return false;
+                }
+                let (expected_delta, expected_digs, _) = media.media_metadata_at(cell_len);
+                cell.media_digests() == expected_digs.as_slice()
+                    && cell.rope_delta() == expected_delta
+            }
+            None => {
+                if !cell.is_media() {
+                    true
+                } else {
+                    salt_ok
+                        && cell_len >= cell.media_prompt_len()
+                        && !tokens[cell_len..].contains(&super::engram::IMAGE_TOKEN)
+                }
+            }
+        }
     }
 
     /// Like [`Self::prime`], skipping any synchronous SSD walk when `allow_disk`
@@ -2138,18 +2311,27 @@ impl Inner {
         let seq = self.paged()?.owners.active().unwrap_or(0);
         self.activate_paged_seq(seq)?;
         let (warm, cell_len) = {
-            let p = self.paged_mut()?;
-            p.turns.remove(&seq);
-            p.spec.dfly2_lanes.remove(&seq);
+            let p = self.paged()?;
             let live = p.live_tokens(seq);
             let cell_len = p.owners.get(seq).map_or(0, OwnerCell::len);
             let warm = reuse
                 && cell_len > 0
                 && live.len() == cell_len
                 && tokens.len() > cell_len
-                && tokens.starts_with(live);
+                && tokens.starts_with(live)
+                && self.warm_media_matches(p, seq, tokens, salt);
             (warm, cell_len)
         };
+        {
+            let p = self.paged_mut()?;
+            p.turns.remove(&seq);
+            p.spec.dfly2_lanes.remove(&seq);
+        }
+        if !warm && self.media_prefill.is_none() && tokens.contains(&super::engram::IMAGE_TOKEN) {
+            return Err(bad(
+                "cannot cold-prefill image placeholder tokens without image payloads",
+            ));
+        }
         if !warm {
             self.fresh_row(seq)?;
             let p = self.paged_mut()?;
@@ -2157,9 +2339,10 @@ impl Inner {
             p.lines.remove(&seq);
         }
         let ends = self.grid.ends(0, tokens);
-        let pass = pass_keys(tokens, &ends, self.grid.chunk());
+        let pass = self.prompt_pass_keys(tokens, &ends)?;
         let nonce = rand::random::<u64>();
         let restore_budget = self.restore_budget();
+        let is_media_turn = self.media_prefill.is_some();
         let Inner {
             store,
             drafter,
@@ -2167,7 +2350,11 @@ impl Inner {
             grid,
             ..
         } = self;
-        let mtp = drafter.as_mtp();
+        let mtp = if is_media_turn {
+            None
+        } else {
+            drafter.as_mtp()
+        };
         let p = paged.as_mut().ok_or_else(no_pool)?;
         let prompt = Key {
             tokens,
@@ -2188,7 +2375,7 @@ impl Inner {
         };
         let mut from_disk = None;
         let hit = if reuse && !warm && !skip_disk && p.disk.is_some() {
-            match resume_from_disk(p, seq, prompt, hit, restore_budget) {
+            match resume_from_disk(p, seq, prompt, hit, restore_budget, is_media_turn) {
                 Some(deeper) => {
                     from_disk = Some(deeper.0);
                     Some(deeper)
@@ -2244,8 +2431,12 @@ impl Inner {
                 .states
                 .get(id)
                 .ok_or_else(|| bad("a stored state vanished at restore"))?;
-            let draft = mtp.map(|m| m.new_draft(store.ctx));
-            let cell = OwnerCell::from_state(store.model.cfg(), state, &tokens[..depth], draft)?;
+            let cell = if is_media_turn {
+                OwnerCell::from_state_trunk_only(store.model.cfg(), state, &tokens[..depth])?
+            } else {
+                let draft = mtp.map(|m| m.new_draft(store.ctx));
+                OwnerCell::from_state(store.model.cfg(), state, &tokens[..depth], draft)?
+            };
             p.owners.release(seq);
             p.owners.activate(seq, || Ok(cell))?;
             p.adapter
@@ -2267,9 +2458,22 @@ impl Inner {
         } else {
             (prompt_keys(tokens, 0, &[], &pass, true, nonce), 0)
         };
+        let partial_live_media_block = !is_media_turn
+            && p.owners.get(seq).is_some_and(|c| {
+                if !c.is_media() {
+                    return false;
+                }
+                let below = cached / BLOCK_ROWS;
+                c.media_prompt_len() > below * BLOCK_ROWS
+                    && super::prefix_state::image_part(
+                        keys.get(below).map_or(&[][..], Vec::as_slice),
+                    )
+                    .is_empty()
+            });
+        let publish = reuse && !partial_live_media_block;
         let turn = Turn::new(grid, cached, tokens);
         let last = turn.rows().last().map_or(0, |r| r.row);
-        if reuse && last > from {
+        if publish && last > from {
             disk_start(p, seq, tokens, &keys, salt, last);
         }
         p.turns.insert(
@@ -2278,7 +2482,7 @@ impl Inner {
                 prompt: tokens.to_vec(),
                 keys,
                 salt,
-                publish: reuse,
+                publish,
                 turn,
                 nonce,
             },
@@ -2384,13 +2588,17 @@ impl Inner {
         let Some(p) = self.paged.as_ref() else {
             return 0;
         };
+        let Some(seq) = p.owners.active() else {
+            return 0;
+        };
         let h = &p.saved;
-        let live = p.owners.active().map_or(&[][..], |s| p.live_tokens(s));
+        let live = p.live_tokens(seq);
         if reuse
             && !h.is_empty()
             && live == h.as_slice()
             && tokens.len() > h.len()
             && tokens.starts_with(h)
+            && self.warm_media_matches(p, seq, tokens, self.turn_salt.get())
         {
             h.len()
         } else {
@@ -3030,9 +3238,12 @@ impl Inner {
                     sparse_top_k: spec::dfly2_sparse_top_k(params, greedy),
                 }
             };
+            let rope_delta = p.owners.get(seq).map_or(0, OwnerCell::rope_delta);
+            let rope_pos = shifted_rope_pos(pos, rope_delta)?;
             let mut lane = Dfly2LaneInput {
                 anchor,
-                position: pos,
+                cache_len: pos,
+                rope_pos,
                 h_prev: seed.map(|s| &s.h_prev),
                 target_kv: &kv_views,
                 max_drafts: max_drafts.min(dfly2.max_drafts()),
@@ -3148,6 +3359,7 @@ impl Inner {
                 seq: SeqId,
                 grant: usize,
                 pos: usize,
+                rope_pos: u64,
                 seed: Option<&'a Dfly2Seed>,
             }
 
@@ -3164,12 +3376,19 @@ impl Inner {
                     )));
                     continue;
                 }
-                match validate_dfly2_lane(p, req.seq_id, target_layers.len()) {
-                    Ok((pos, seed)) => active.push(ActiveDfly2 {
+                match validate_dfly2_lane(p, req.seq_id, target_layers.len()).and_then(
+                    |(pos, seed)| {
+                        let rope_delta = p.owners.get(req.seq_id).map_or(0, OwnerCell::rope_delta);
+                        let rope_pos = shifted_rope_pos(pos, rope_delta)?;
+                        Ok((pos, rope_pos, seed))
+                    },
+                ) {
+                    Ok((pos, rope_pos, seed)) => active.push(ActiveDfly2 {
                         req_idx: i,
                         seq: req.seq_id,
                         grant,
                         pos,
+                        rope_pos,
                         seed,
                     }),
                     Err(e) => {
@@ -3255,7 +3474,8 @@ impl Inner {
                 };
                 lane_inputs.push(Dfly2LaneInput {
                     anchor: req.anchor,
-                    position: lane.pos,
+                    cache_len: lane.pos,
+                    rope_pos: lane.rope_pos,
                     h_prev: lane.seed.map(|s| &s.h_prev),
                     target_kv: kv_views.as_slice(),
                     max_drafts: lane.grant.min(max_drafts_cap),
@@ -3708,6 +3928,16 @@ fn from_dfly2_proposal(prop: super::dfly2::Dfly2LaneProposal) -> DsparkProposal 
         draft_sparse_dists: prop.draft_sparse_dists,
         keep_probabilities: None,
     }
+}
+
+/// Computes the shifted 1D RoPE position (`cache_len + rope_delta`) for DFly2.
+fn shifted_rope_pos(cache_len: usize, rope_delta: i64) -> Result<u64> {
+    let shifted = (cache_len as i64).checked_add(rope_delta).ok_or_else(|| {
+        bad(format!(
+            "DFly2 rope_pos overflow at {cache_len} + {rope_delta}"
+        ))
+    })?;
+    u64::try_from(shifted).map_err(|_| bad(format!("negative DFly2 rope_pos {shifted}")))
 }
 
 /// Validates a paged lane's `(pos, block_table_gen, table_identity)` against

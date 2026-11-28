@@ -674,10 +674,11 @@ export declare class HarrierModel {
 }
 
 /**
- * Hy4-flash (GGUF `hy_v4_flash`) with SSD-streamed routed experts:
- * text-only chat on one owned model thread. Sequences of different cache
- * owners run together on the shared scheduler over a paged pool, unless
- * `MLX_SERVE_FORCE_SERIAL=1` at load keeps one whole turn at a time.
+ * Hy4-flash (GGUF `hy_v4_flash`) with SSD-streamed routed experts and
+ * optional companion `mmproj-*.gguf` vision tower: chat on one owned model
+ * thread. Sequences of different cache owners run together on the shared
+ * scheduler over a paged pool, unless `MLX_SERVE_FORCE_SERIAL=1` at load
+ * keeps one whole turn at a time.
  */
 export declare class HyV4FlashModel {
   /**
@@ -728,6 +729,14 @@ export declare class HyV4FlashModel {
   maxConcurrentSequences(): number;
   /** Whether the load runs in paged mode (fixed at load). */
   hasBlockPagedCache(): boolean;
+  /** Whether a validated companion `mmproj-*.gguf` vision tower is attached. */
+  supportsImages(): boolean;
+  /**
+   * Header-only expanded token count for a multimodal prompt (zero image
+   * body copies, zero off-thread JS-buffer borrows, zero SHA hashing, zero
+   * pixel decode, zero ViT load).
+   */
+  expandedPromptTokenCount(promptTokens: Uint32Array, messages: Array<ChatMessage>): Promise<number>;
   /** Prompt and generated ids of the last completed turn, if any. */
   lastTurnTokenIds(): HyV4FlashTurnTokenIds | null;
   residencyInfo(): HyV4FlashResidencyInfo;

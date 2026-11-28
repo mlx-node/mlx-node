@@ -198,8 +198,41 @@ describe('pickGgufProjector', () => {
     ).toEqual({ name: undefined, tied: ['mmproj-a-bf16.gguf', 'mmproj-b-BF16.gguf'] });
   });
 
+  it('takes BF16, then F16, then F32 beside a Hy4-flash (hy_v4_flash) weight and fails closed on ties', () => {
+    expect(
+      pick(
+        'hy_v4_flash',
+        ['mmproj-Hy4-flash-f32.gguf', 'mmproj-Hy4-flash-f16.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
+        'Hy4-flash-Q4_K_M-00001-of-00002.gguf',
+      ),
+    ).toBe('mmproj-Hy4-flash-bf16.gguf');
+    expect(
+      pick(
+        'hy_v4_flash',
+        ['mmproj-Hy4-flash-f32.gguf', 'mmproj-Hy4-flash-f16.gguf'],
+        'Hy4-flash-Q4_K_M-00001-of-00002.gguf',
+      ),
+    ).toBe('mmproj-Hy4-flash-f16.gguf');
+    expect(pick('hy_v4_flash', ['mmproj-Hy4-flash-f32.gguf'], 'Hy4-flash-Q4_K_M-00001-of-00002.gguf')).toBe(
+      'mmproj-Hy4-flash-f32.gguf',
+    );
+    expect(
+      pickGgufProjector('hy_v4_flash', 'Hy4-flash-Q4_K_M-00001-of-00002.gguf', ['mmproj-Hy4-flash-q8_0.gguf']),
+    ).toEqual({
+      name: undefined,
+      tied: [],
+    });
+    expect(
+      pickGgufProjector('hy_v4_flash', 'Hy4-flash-Q4_K_M-00001-of-00002.gguf', [
+        'mmproj-b-bf16.gguf',
+        'mmproj-a-BF16.gguf',
+        'mmproj-f16.gguf',
+      ]),
+    ).toEqual({ name: undefined, tied: ['mmproj-a-BF16.gguf', 'mmproj-b-bf16.gguf'] });
+  });
+
   it('answers nothing for an architecture whose loader takes no projector', () => {
-    for (const architecture of ['qwen35moe', 'clef', 'hy_v4_flash', 'deepseek41', 'muse-glimmer']) {
+    for (const architecture of ['qwen35moe', 'clef', 'deepseek41', 'muse-glimmer']) {
       expect(pickGgufProjector(architecture, 'M.gguf', ['mmproj-BF16.gguf']), architecture).toBeUndefined();
     }
   });
@@ -208,7 +241,8 @@ describe('pickGgufProjector', () => {
 describe('ggufProjectorChecksParent', () => {
   it('is true only for architectures whose loader also scans the parent folder', () => {
     expect(ggufProjectorChecksParent('qwen4exp')).toBe(true);
-    for (const architecture of ['qwen35', 'qwen35moe', 'gemma4', 'inkling2', 'inkling2_loop', 'hy_v4_flash']) {
+    expect(ggufProjectorChecksParent('hy_v4_flash')).toBe(true);
+    for (const architecture of ['qwen35', 'qwen35moe', 'gemma4', 'inkling2', 'inkling2_loop']) {
       expect(ggufProjectorChecksParent(architecture), architecture).toBe(false);
     }
   });
