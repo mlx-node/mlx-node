@@ -23405,17 +23405,20 @@ mod gpu_paged_parity_tests {
                 keys_token_major: true,
                 ..PageLayout::default()
             };
-            // INT8 KTM D=256 (group=6 works on both Metal and CUDA).
-            run_prefill_case(
-                &format!("prefill_int8_ktm_d256_q8={int8_q}"),
-                MetalDtype::Int8,
-                ktm,
-                12,
-                2,
-                256,
-                int8_q,
-                2200 + u64::from(int8_q),
-            );
+            // INT8 KTM D=256 requires the in-place tile prefill kernel (Metal MPP or CUDA);
+            // non-MPP Metal falls back to portable varlen which only accepts rank-5 vLLM K pools.
+            if device_prefill_mpp_builds() {
+                run_prefill_case(
+                    &format!("prefill_int8_ktm_d256_q8={int8_q}"),
+                    MetalDtype::Int8,
+                    ktm,
+                    12,
+                    2,
+                    256,
+                    int8_q,
+                    2200 + u64::from(int8_q),
+                );
+            }
             if crate::accelerator::cuda_ops_available() {
                 run_prefill_case(
                     &format!("prefill_int8_ktm_d128_q8={int8_q}"),
