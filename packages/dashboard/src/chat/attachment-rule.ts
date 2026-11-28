@@ -55,6 +55,11 @@ export const CHAT_IMAGES_MAX = 64;
 /** Flash Next takes this many images per conversation. */
 export const FLASH_NEXT_FAMILY = 'qwen4_exp';
 export const FLASH_NEXT_IMAGES_MAX = 4;
+
+/** Max images one conversation holds for a model of `family`: Flash Next takes 4, others {@link CHAT_IMAGES_MAX}. */
+export function conversationImagesMax(family: string | null | undefined): number {
+  return family === FLASH_NEXT_FAMILY ? FLASH_NEXT_IMAGES_MAX : CHAT_IMAGES_MAX;
+}
 /** The first line of the note a PDF carries in the prompt; a text file that starts with it is refused. */
 export const PDF_NOTE_MARKER = 'Portato PDF note 1';
 /** Pages the PDF tool gives one reader agent. */
@@ -742,7 +747,7 @@ export function planPdfs(input: PdfPlanInput): PdfPlan {
   let tools = 0;
   let misses = 0;
   const ways: PdfWay[] = [];
-  const flashNext = input.family === FLASH_NEXT_FAMILY;
+  const maxImages = conversationImagesMax(input.family);
   for (const pdf of input.pdfs) {
     const count = pdf.sizes.length;
     const tokens = pagesTokens(input.family, pdf.sizes);
@@ -751,9 +756,8 @@ export function planPdfs(input: PdfPlanInput): PdfPlan {
     const fits =
       pages + count <= PDF_MESSAGE_PAGES &&
       chars + pdf.chars <= MESSAGE_IMAGES_MAX_BASE64 &&
-      input.held + images + count <= CHAT_IMAGES_MAX &&
+      input.held + images + count <= maxImages &&
       stored + pdf.chars <= CHAT_PICTURES_MAX_BASE64 &&
-      (!flashNext || input.held + images + count <= FLASH_NEXT_IMAGES_MAX) &&
       (window === null ||
         (input.contextUsed ?? 0) + tokensOf(bytes + noteBytes, pictures, pageTok + tokens) <= window * WINDOW_SHARE);
     if (fits || !input.tool) {

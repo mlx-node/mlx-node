@@ -57,10 +57,10 @@ import {
 } from '../ui/src/pages/chat/drafts.js';
 
 const e = CHAT.attach.errors;
-const CHAT_IMAGES = { mode: 'chat', seesImages: true, seesPages: true, held: 0 } as const;
-const CHAT_TEXT = { mode: 'chat', seesImages: false, seesPages: false, held: 0 } as const;
-const WORK = { mode: 'work', seesImages: false, seesPages: false, held: 0 } as const;
-const WORK_PAGES = { mode: 'work', seesImages: false, seesPages: true, held: 0 } as const;
+const CHAT_IMAGES = { mode: 'chat', seesImages: true, held: 0 } as const;
+const CHAT_TEXT = { mode: 'chat', seesImages: false, held: 0 } as const;
+const WORK = { mode: 'work', seesImages: false, held: 0 } as const;
+const WORK_IMAGES = { mode: 'work', seesImages: true, held: 0 } as const;
 
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const JPEG_MAGIC = [0xff, 0xd8, 0xff];
@@ -340,12 +340,17 @@ describe('ingestFiles: count and image gate', () => {
     expect(result.refused).toEqual([fill(e.pdfModel, { name: 'a.pdf' })]);
   });
 
-  it('a picture with images off: the model sentence in Chat, the Work sentence in Work, never decoded', async () => {
+  it('a picture with images off is refused with the model sentence in Chat and Work, never decoded; images on takes it in Work', async () => {
     const { codec, decoded } = fakeCodec(100, 100);
     const png = file([bytesOf(PNG_MAGIC, 'x')], 'shot.png', 'image/png');
     expect((await ingestFiles([png], CHAT_TEXT, codec)).refused).toEqual([fill(e.imageModel, { name: 'shot.png' })]);
-    expect((await ingestFiles([png], WORK, codec)).refused).toEqual([fill(e.imageWork, { name: 'shot.png' })]);
+    expect((await ingestFiles([png], WORK, codec)).refused).toEqual([fill(e.imageModel, { name: 'shot.png' })]);
     expect(decoded).toEqual([]);
+    const work = await ingestFiles([png], WORK_IMAGES, codec);
+    expect(work.refused).toEqual([]);
+    expect(work.added).toHaveLength(1);
+    expect(work.added[0]).toMatchObject({ kind: 'image', name: 'shot.png', mediaType: 'image/png' });
+    expect(decoded).toHaveLength(1);
   });
 });
 
@@ -472,7 +477,7 @@ describe('ingestFiles: a PDF is drawn page by page', () => {
       fill(e.pdfModel, { name: 'paper.pdf' }),
     ]);
     expect(pdf.opened()).toBe(0);
-    const work = await ingestFiles([pdfFile()], WORK_PAGES, undefined, pdf.codec);
+    const work = await ingestFiles([pdfFile()], WORK_IMAGES, undefined, pdf.codec);
     expect(work.refused).toEqual([]);
     expect(work.added.map((item) => item.kind)).toEqual(['pdf']);
   });
@@ -636,7 +641,7 @@ describe("ingestFiles: the PDF tool's stage", () => {
   it('with the tool, 21 pages go to the stage as drawn, in order, and none stay in the draft', async () => {
     const stage = recordSink();
     const pdf = fakePdf(Array(21).fill(A4));
-    const result = await ingestFiles([pdfFile()], { ...WORK_PAGES, stage: stage.sink }, undefined, pdf.codec);
+    const result = await ingestFiles([pdfFile()], { ...WORK_IMAGES, stage: stage.sink }, undefined, pdf.codec);
     expect(result.refused).toEqual([]);
     expect(stage.pages).toEqual(Array.from({ length: 21 }, (_, i) => [i === 0 ? null : STAGE, i + 1, 21]));
     const draft = result.added[0]!;
@@ -653,7 +658,7 @@ describe("ingestFiles: the PDF tool's stage", () => {
     const stage = recordSink();
     const result = await ingestFiles(
       [pdfFile()],
-      { ...WORK_PAGES, stage: stage.sink },
+      { ...WORK_IMAGES, stage: stage.sink },
       undefined,
       fakePdf([A4, A4, A4]).codec,
     );
@@ -668,7 +673,7 @@ describe("ingestFiles: the PDF tool's stage", () => {
   it('with the tool, over 320 pages is one sentence and nothing is drawn or sent', async () => {
     const stage = recordSink();
     const long = fakePdf(Array(321).fill(A4));
-    const result = await ingestFiles([pdfFile()], { ...WORK_PAGES, stage: stage.sink }, undefined, long.codec);
+    const result = await ingestFiles([pdfFile()], { ...WORK_IMAGES, stage: stage.sink }, undefined, long.codec);
     expect(result.refused).toEqual([fill(e.pdfTooManyPages, { name: 'paper.pdf', n: 321 })]);
     expect(long.draws).toEqual([]);
     expect(stage.pages).toEqual([]);
@@ -678,14 +683,14 @@ describe("ingestFiles: the PDF tool's stage", () => {
     const second = recordSink((page) => page === 2);
     const failed = await ingestFiles(
       [pdfFile()],
-      { ...WORK_PAGES, stage: second.sink },
+      { ...WORK_IMAGES, stage: second.sink },
       undefined,
       fakePdf([A4, A4, A4]).codec,
     );
     expect(failed).toEqual({ added: [], refused: [fill(e.pdfSave, { name: 'paper.pdf' })] });
     expect(second.dropped).toEqual([STAGE]);
     const first = recordSink((page) => page === 1);
-    await ingestFiles([pdfFile()], { ...WORK_PAGES, stage: first.sink }, undefined, fakePdf([A4, A4]).codec);
+    await ingestFiles([pdfFile()], { ...WORK_IMAGES, stage: first.sink }, undefined, fakePdf([A4, A4]).codec);
     expect(first.dropped).toEqual([]);
   });
 
@@ -696,7 +701,7 @@ describe("ingestFiles: the PDF tool's stage", () => {
     });
     const result = await ingestFiles(
       [pdfFile()],
-      { ...WORK_PAGES, stage: stage.sink, watch: seen.watch },
+      { ...WORK_IMAGES, stage: stage.sink, watch: seen.watch },
       undefined,
       fakePdf(Array(30).fill(A4)).codec,
     );
@@ -841,9 +846,7 @@ const PICTURE_DRAFT: DraftAttachment = {
 };
 
 const FACTS: AttachFacts = {
-  mode: 'chat',
   seesImages: true,
-  seesPages: true,
   text: 'What is on these pages?',
   files: [],
   windowTokens: null,
@@ -859,8 +862,8 @@ describe('attachProblem with PDFs', () => {
   it('first match wins: reading, then the model, then two PDFs for the tool, then the picture room', () => {
     const one = pdfDraft('a.pdf', 5);
     expect(attachProblem({ ...FACTS, files: [one] })).toBeNull();
-    expect(attachProblem({ ...FACTS, files: [one], seesPages: false, reading: 1 })).toBe(CHAT.attach.reading);
-    expect(attachProblem({ ...FACTS, files: [one], seesPages: false, heldImages: 60 })).toBe(
+    expect(attachProblem({ ...FACTS, files: [one], seesImages: false, reading: 1 })).toBe(CHAT.attach.reading);
+    expect(attachProblem({ ...FACTS, files: [one], seesImages: false, heldImages: 60 })).toBe(
       CHAT.attach.blockedPdfModel,
     );
     const tool = { ...FACTS, pdfTool: true, heldImages: 60 };
@@ -871,10 +874,41 @@ describe('attachProblem with PDFs', () => {
     expect(attachProblem({ ...full, files: [PICTURE_DRAFT] })).toBe(CHAT.sendErrors['pictures-full'][0]);
   });
 
-  it('a Work PDF on an image model passes while a Work picture is still refused', () => {
-    const work = { ...FACTS, mode: 'work' as const, seesImages: false };
-    expect(attachProblem({ ...work, files: [pdfDraft('a.pdf', 3)] })).toBeNull();
-    expect(attachProblem({ ...work, files: [pdfDraft('a.pdf', 3), PICTURE_DRAFT] })).toBe(CHAT.attach.blockedWork);
+  it('pictures and PDFs pass on an image model, are refused on a text-only model, and respect the conversation image cap', () => {
+    expect(attachProblem({ ...FACTS, files: [pdfDraft('a.pdf', 3), PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...FACTS, seesImages: false, files: [pdfDraft('a.pdf', 3), PICTURE_DRAFT] })).toBe(
+      CHAT.attach.blockedModel,
+    );
+    expect(attachProblem({ ...FACTS, heldImages: 63, files: [PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...FACTS, heldImages: 64, files: [PICTURE_DRAFT] })).toBe(
+      CHAT.sendErrors['pictures-full'][0],
+    );
+    expect(attachProblem({ ...FACTS, heldImages: 63, files: [PICTURE_DRAFT, PICTURE_DRAFT] })).toBe(
+      CHAT.sendErrors['pictures-full'][0],
+    );
+    const staged = pdfDraft('a.pdf', 5, undefined, undefined, STAGE);
+    expect(attachProblem({ ...FACTS, pdfTool: true, heldImages: 60, files: [staged, PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...FACTS, pdfTool: true, heldImages: 64, files: [staged, PICTURE_DRAFT] })).toBe(
+      CHAT.sendErrors['pictures-full'][0],
+    );
+
+    // Flash Next (`qwen4_exp`) caps conversations at 4 images, for pictures as well as PDF pages.
+    const flashNext = { ...FACTS, family: 'qwen4_exp' };
+    expect(attachProblem({ ...flashNext, heldImages: 3, files: [PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, heldImages: 4, files: [PICTURE_DRAFT] })).toBe(
+      CHAT.sendErrors['pictures-full'][0],
+    );
+    expect(attachProblem({ ...flashNext, heldImages: 3, files: [PICTURE_DRAFT, PICTURE_DRAFT] })).toBe(
+      CHAT.sendErrors['pictures-full'][0],
+    );
+    expect(attachProblem({ ...flashNext, heldImages: 0, files: [pdfDraft('a.pdf', 3), PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, heldImages: 0, files: [pdfDraft('a.pdf', 4), PICTURE_DRAFT] })).toBe(
+      CHAT.attach.blockedPdfRoom,
+    );
+    expect(attachProblem({ ...flashNext, pdfTool: true, heldImages: 3, files: [staged, PICTURE_DRAFT] })).toBeNull();
+    expect(attachProblem({ ...flashNext, pdfTool: true, heldImages: 4, files: [staged, PICTURE_DRAFT] })).toBe(
+      CHAT.sendErrors['pictures-full'][0],
+    );
   });
 
   it('with no tool in this mode, pages that do not fit the message keep Send off', () => {
@@ -890,7 +924,7 @@ describe('attachProblem with PDFs', () => {
 });
 
 describe('the way each PDF goes, and what Send sends', () => {
-  const TOOL: AttachFacts = { ...FACTS, mode: 'work', seesImages: false, pdfTool: true };
+  const TOOL: AttachFacts = { ...FACTS, pdfTool: true };
 
   it('a PDF the plan sends to the tool sends its stage and page count; the others their pages', () => {
     const long = pdfDraft('long.pdf', 21, 1_000, undefined, STAGE);
@@ -958,8 +992,8 @@ describe('attachQueue', () => {
     const target = { read: () => store, write: (items: DraftAttachment[]) => (store = items) };
     const batch = (tag: string): File[] => ['1', '2', '3'].map((n) => file([`${tag} ${n}`], `${tag}${n}.txt`));
     const [first, second] = await Promise.all([
-      queue(batch('a'), { mode: 'chat', seesImages: false, seesPages: false }, target),
-      queue(batch('b'), { mode: 'chat', seesImages: false, seesPages: false }, target),
+      queue(batch('a'), { mode: 'chat', seesImages: false }, target),
+      queue(batch('b'), { mode: 'chat', seesImages: false }, target),
     ]);
     expect(store.map((item) => item.name)).toEqual(['a1.txt', 'a2.txt', 'a3.txt', 'b1.txt']);
     expect(first.refused).toEqual([]);
@@ -1022,7 +1056,7 @@ describe('attachQueue', () => {
       },
       write: (items: DraftAttachment[]) => (store = items),
     };
-    const options = { mode: 'chat', seesImages: false, seesPages: false } as const;
+    const options = { mode: 'chat', seesImages: false } as const;
     const [failed, next] = await Promise.allSettled([
       queue([file(['x'], 'x.txt')], options, target),
       queue([file(['y'], 'y.txt')], options, target),

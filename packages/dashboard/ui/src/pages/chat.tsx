@@ -701,9 +701,7 @@ export default function Chat(): ReactElement {
       : storedThinking(mode)
     : conv?.conversation.thinking;
   const levelShown = modelLevels == null ? undefined : stepLevel(levelPicked, modelLevels);
-  const seesImages = mode === 'chat' && modelRow?.images === true;
-  // PDF pages are images too, but they go to an image model in Work as well.
-  const seesPages = modelRow?.images === true;
+  const seesImages = modelRow?.images === true;
   const windowTokens = modelRow?.contextTokens ?? null;
   const family = modelRow?.family ?? null;
   const pdfTool = host?.pdfTool[mode] ?? false;
@@ -939,9 +937,7 @@ export default function Chat(): ReactElement {
   );
   const heldPages = useMemo(() => (threadEntries === undefined ? 0 : heldImages(threadEntries)), [threadEntries]);
   const attachFacts = {
-    mode,
     seesImages,
-    seesPages,
     windowTokens,
     family,
     contextUsed,
@@ -1498,7 +1494,7 @@ export default function Chat(): ReactElement {
     };
     attachDrafts(
       files,
-      { mode, seesImages, seesPages, watch, ...(pdfTool ? { stage: PDF_STAGE } : {}) },
+      { mode, seesImages, watch, ...(pdfTool ? { stage: PDF_STAGE } : {}) },
       { read: () => readAttachments(origin), write: (items) => writeAttachments(origin, items, epoch) },
     )
       .then(
@@ -3147,7 +3143,7 @@ export default function Chat(): ReactElement {
         openAgent={viewRow?.childId ?? null}
         agentMarksOpen={marksOpen}
         live={conv?.live}
-        onReadPdf={mode === 'work' && seesPages && pdfTool ? readPdfNow : undefined}
+        onReadPdf={mode === 'work' && seesImages && pdfTool ? readPdfNow : undefined}
         agentLive={conv?.conversation.hot === true}
         rewind={threadRewind}
         onRemoveRule={mode === 'work' ? removeThreadRule : undefined}
@@ -3206,17 +3202,9 @@ export default function Chat(): ReactElement {
   const attachRow = {
     open: openPicker,
     full,
-    note: full
-      ? CHAT.attach.noteFull
-      : mode === 'work'
-        ? seesPages
-          ? CHAT.attach.noteWorkPdf
-          : CHAT.attach.noteWork
-        : seesImages
-          ? undefined
-          : CHAT.attach.noteNoImages,
+    note: full ? CHAT.attach.noteFull : seesImages ? undefined : CHAT.attach.noteNoImages,
   };
-  const pictureProblem = seesImages ? undefined : mode === 'work' ? CHAT.attach.chipWork : CHAT.attach.chipModel;
+  const pictureProblem = seesImages ? undefined : CHAT.attach.chipModel;
   // Which way each held PDF goes now: a model change or a fuller conversation can move one, with no second draw.
   const heldPlan = held.length > 0 ? attachPlan({ ...attachFacts, text: draft, files: held }) : null;
   const heldWays = fileWays(held, heldPlan);
@@ -3231,7 +3219,7 @@ export default function Chat(): ReactElement {
         pages: item.sizes.length,
         thumbnail: item.thumbnail,
         way: heldWays[index],
-        problem: seesPages ? undefined : CHAT.attach.chipModel,
+        problem: seesImages ? undefined : CHAT.attach.chipModel,
       };
     }
     return {
@@ -3251,7 +3239,7 @@ export default function Chat(): ReactElement {
       kind: 'pdf',
       name: entry.name,
       bytes: entry.bytes,
-      ...(ready ? { pages: entry.done, problem: seesPages ? undefined : CHAT.attach.chipModel } : { drawing: true }),
+      ...(ready ? { pages: entry.done, problem: seesImages ? undefined : CHAT.attach.chipModel } : { drawing: true }),
       ...(entry.thumbnail === null ? {} : { thumbnail: entry.thumbnail }),
     });
   }
