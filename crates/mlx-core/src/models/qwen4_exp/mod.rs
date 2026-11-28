@@ -135,12 +135,12 @@ struct Inner {
     row_access_seq: u64,
     row_last_used: std::collections::HashMap<u32, u64>,
     /// Idle victims actually evicted during an exclusive barrier turn once it
-    /// reached `prime_prefix_state`/`prefill`; drained by `execute_chat_barrier`
-    /// to drop their owner-table entries only when eviction actually happened.
+    /// reached `prime_prefix_state`/decode/verify (used for deferred draft-lane
+    /// cleanup and test observability; evicted owners stay in `owner_sequences`
+    /// and `owner_states` as history-only entries).
     evicted_barrier_seqs: Vec<u32>,
-    /// True while inside `execute_chat_barrier`, so KV-pressure and
-    /// `state_room`-pressure idle-row reclamation runs only when
-    /// `evicted_barrier_seqs` will be drained back into `owners`.
+    /// True while inside `execute_chat_barrier`, authorizing LRU eviction of
+    /// idle parked rows on KV-pool and `state_room` pressure.
     in_chat_barrier: bool,
     /// Resolved `cache_salt` of the turn currently passing through
     /// `admit_paged_turn` -> `render_live_continuation`, so
@@ -330,6 +330,7 @@ impl DecodeStep for Step<'_> {
         self.forward_with_token(ids, token)
     }
     fn forward_with_token(&mut self, _ids: &MxArray, token: u32) -> Result<(MxArray, bool)> {
+        self.0.ensure_barrier_kv_headroom_for_active(1)?;
         let lazy = self.0.decoder.paged.is_none() && cuda_qwen4_fast_enabled();
         let prev = std::mem::replace(&mut self.0.decoder.cuda_ar_lazy_logits, lazy);
         let res = self.0.decoder.step(token);
@@ -384,6 +385,7 @@ impl PagedStepModel for Step<'_> {
     const FINAL_TOKEN_POLICY: FinalTokenPolicy = FinalTokenPolicy::AlwaysDrop;
 
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
+        self.0.ensure_barrier_kv_headroom_for_active(1)?;
         self.0.decoder.step(token_id)
     }
 

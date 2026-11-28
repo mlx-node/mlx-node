@@ -3068,6 +3068,7 @@ fn exclusive_dflash2_image_turn_evicting_lru_victim_keeps_draft_taps_active() {
     }
     assert_eq!(spec_driver.state.inner.rows.len(), super::LANES);
     assert_eq!(spec_driver.state.owner_sequences.len(), super::LANES);
+    let parked1_seq = spec_driver.state.owner_sequences["parked-1"];
 
     let red_png = encode_solid_png(64, 64, [220, 30, 30]);
     let spec_cfg = ChatConfig {
@@ -3092,8 +3093,25 @@ fn exclusive_dflash2_image_turn_evicting_lru_victim_keeps_draft_taps_active() {
         .unwrap();
 
     assert!(
-        !spec_driver.state.owner_sequences.contains_key("parked-1"),
-        "LRU idle victim parked-1 must be evicted from owner_sequences"
+        !spec_driver.state.inner.rows.contains_key(&parked1_seq),
+        "LRU idle victim parked-1 must have its recurrent row evicted"
+    );
+    assert!(
+        spec_driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_table_for(parked1_seq)
+            .is_none(),
+        "LRU idle victim parked-1 must have its live KV block table evicted"
+    );
+    assert!(
+        spec_driver.state.owner_sequences.contains_key("parked-1")
+            && spec_driver.state.owner_states.contains_key("parked-1"),
+        "evicted victim parked-1 must remain a history-only owner so SessionContinue survives"
     );
     assert!(
         spec_driver.state.owner_sequences.contains_key("image-5"),
@@ -3626,6 +3644,9 @@ fn exclusive_image_barrier_reclaims_idle_parked_rows_under_kv_pool_pressure() {
     }
     assert_eq!(driver.state.inner.rows.len(), 3);
     assert_eq!(driver.state.owner_sequences.len(), 3);
+    let sub1_seq = driver.state.owner_sequences["sub-1"];
+    let sub2_seq = driver.state.owner_sequences["sub-2"];
+    let sub3_seq = driver.state.owner_sequences["sub-3"];
     {
         let telemetry = driver
             .state
@@ -3656,15 +3677,25 @@ fn exclusive_image_barrier_reclaims_idle_parked_rows_under_kv_pool_pressure() {
         .expect("exclusive image barrier must reclaim LRU idle row under KV pool pressure");
     assert!(img_turn1.num_tokens > 0);
     assert!(
-        !driver.state.owner_sequences.contains_key("sub-1"),
-        "reclaimed LRU victim sub-1 must be removed from owner_sequences"
+        !driver.state.inner.rows.contains_key(&sub1_seq)
+            && driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(sub1_seq)
+                .is_none(),
+        "reclaimed LRU victim sub-1 must have its row and live KV table evicted"
     );
     assert!(
-        !driver.state.owner_states.contains_key("sub-1"),
-        "reclaimed LRU victim sub-1 must be removed from owner_states"
+        driver.state.owner_sequences.contains_key("sub-1")
+            && driver.state.owner_states.contains_key("sub-1"),
+        "evicted victim sub-1 must remain a history-only owner so SessionContinue survives"
     );
-    assert!(driver.state.owner_sequences.contains_key("sub-2"));
-    assert!(driver.state.owner_sequences.contains_key("sub-3"));
+    assert!(driver.state.inner.rows.contains_key(&sub2_seq));
+    assert!(driver.state.inner.rows.contains_key(&sub3_seq));
     assert!(driver.state.owner_sequences.contains_key("img-1"));
 
     // Live image SessionContinue (`warm == true`) extends `img-1` from 3 blocks
@@ -3692,9 +3723,19 @@ fn exclusive_image_barrier_reclaims_idle_parked_rows_under_kv_pool_pressure() {
         "live image SessionContinue must retain its full live KV prefix after reclaiming sub-2"
     );
     assert!(img_turn2.num_tokens > 0);
-    assert!(!driver.state.owner_sequences.contains_key("sub-2"));
-    assert!(!driver.state.owner_states.contains_key("sub-2"));
-    assert!(driver.state.owner_sequences.contains_key("sub-3"));
+    assert!(
+        !driver.state.inner.rows.contains_key(&sub2_seq)
+            && driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(sub2_seq)
+                .is_none()
+    );
+    assert!(driver.state.inner.rows.contains_key(&sub3_seq));
 
     // A rejected invalid-image barrier command under KV pressure must STILL
     // preserve the remaining idle owner `sub-3`.
@@ -3710,7 +3751,6 @@ fn exclusive_image_barrier_reclaims_idle_parked_rows_under_kv_pool_pressure() {
         driver.state.owner_sequences.contains_key("sub-3"),
         "rejected barrier command under KV pressure must not evict remaining idle owner sub-3"
     );
-    let sub3_seq = driver.state.owner_sequences["sub-3"];
     assert!(driver.state.inner.rows.contains_key(&sub3_seq));
 
     // Finding 4 regression: an oversized image prompt meeting/exceeding the
@@ -3735,4 +3775,656 @@ fn exclusive_image_barrier_reclaims_idle_parked_rows_under_kv_pool_pressure() {
     assert!(driver.state.owner_sequences.contains_key("sub-3"));
     assert!(driver.state.inner.rows.contains_key(&sub3_seq));
     assert!(driver.state.owner_sequences.contains_key("img-1"));
+}
+
+/// Live `e2e-qwen38-flash-next-v3` regression: when an exclusive multimodal
+/// barrier turn primes at an EXACT KV block boundary (`96 == 3 * 32` tokens)
+/// while parked idle subagents saturate the pool (`0` free blocks), the very
+/// first AR decode token crossing into block 4 (`97` tokens) must reclaim the
+/// oldest LRU idle subagent cleanly instead of failing with
+/// `paged decode could not reserve 1 more block(s)`. The newer idle subagent
+/// stays live, and the evicted subagent survives a subsequent `SessionContinue`
+/// by restoring its published prefix checkpoint.
+#[test]
+fn exclusive_image_decode_crossing_block_boundary_reclaims_idle_peer_and_preserves_continue() {
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, cfg, mut inner) =
+        build_multimodal_inner("barrier-decode-boundary-reclaim", false);
+    // Fixed 8-block (256-token) KV pool; 32-token prefill window so `sub-1`
+    // publishes a replay prefix checkpoint at row 64.
+    inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 8, 8).unwrap());
+    inner.decoder.prefill_window_pin = Some(32);
+    inner.decoder.refresh_prefill_window();
+    let mut driver = MultimodalDriver::new(inner);
+
+    let sub_cfg = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // `sub-1`: 2 template + 62 text + 3 template = 67 prompt tokens + 2 decode
+    // = 69 tokens = 3 live blocks, publishing replay prefix checkpoint at row 64.
+    let sub1_text = (0..62usize)
+        .map(|k| format!("t{}", 8 + k % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sub1_t1 = driver
+        .session_start(
+            "sub-1",
+            vec![text_message("user", sub1_text.clone())],
+            sub_cfg.clone(),
+        )
+        .unwrap();
+    assert!(sub1_t1.num_tokens > 0);
+    let sub1_seq = driver.state.owner_sequences["sub-1"];
+    assert!(
+        driver
+            .state
+            .inner
+            .prefix_states
+            .store
+            .entries()
+            .any(|entry| entry.depth() == 64),
+        "sub-1 must publish a prefix checkpoint at row 64 before eviction"
+    );
+
+    // `sub-2`: distinct prompt, 36 text + 5 template + 2 decode = 43 tokens = 2 live blocks.
+    let sub2_text = (0..36usize)
+        .map(|k| format!("t{}", 8 + (k + 19) % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sub2_t1 = driver
+        .session_start(
+            "sub-2",
+            vec![text_message("user", sub2_text)],
+            sub_cfg.clone(),
+        )
+        .unwrap();
+    assert!(sub2_t1.num_tokens > 0);
+    let sub2_seq = driver.state.owner_sequences["sub-2"];
+
+    {
+        let telem = driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_telemetry()
+            .unwrap();
+        assert_eq!(
+            telem.free_blocks + telem.evictable_blocks,
+            3,
+            "sub-1 (3 blocks) + sub-2 (2 blocks) must hold 5 of 8 blocks, leaving exactly 3"
+        );
+    }
+
+    // Exclusive multimodal turn with EXACTLY 96 prompt tokens (3 full blocks):
+    // 2 template + 64 image + 27 text + 3 template = 96 tokens.
+    // Prefill saturates 8/8 blocks (0 free!), then AR decode token 1 (pos 96 ->
+    // token 97) crosses into block 4 and MUST reclaim LRU `sub-1`.
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let img_text = (0..27usize)
+        .map(|k| format!("t{}", 8 + (k + 33) % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let img_res = driver
+        .session_start(
+            "img-1",
+            vec![image_user_message(&red_png, img_text)],
+            ChatConfig {
+                max_new_tokens: Some(4),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect(
+            "AR decode crossing block boundary inside chat barrier must reclaim LRU idle sub-1",
+        );
+    assert_eq!(img_res.prompt_tokens, 96);
+    assert!(img_res.num_tokens > 0);
+    assert!(
+        !driver.state.inner.rows.contains_key(&sub1_seq)
+            && driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(sub1_seq)
+                .is_none(),
+        "oldest LRU idle peer sub-1 must be evicted when decode crosses into block 4"
+    );
+    assert!(
+        driver.state.inner.rows.contains_key(&sub2_seq)
+            && driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(sub2_seq)
+                .is_some(),
+        "newer idle peer sub-2 must remain live and untouched"
+    );
+
+    // Evicted `sub-1` MUST remain a history-only owner and succeed on a later
+    // `SessionContinue` by restoring its published row-64 prefix checkpoint!
+    assert!(driver.state.owner_sequences.contains_key("sub-1"));
+    assert!(driver.state.owner_states.contains_key("sub-1"));
+    let sub1_t2 = driver
+        .session_continue(
+            "sub-1",
+            vec![
+                text_message("user", sub1_text),
+                text_message("assistant", sub1_t1.text),
+                text_message("user", "followup t10 t11".into()),
+            ],
+            sub_cfg,
+        )
+        .expect("evicted history-only sub-1 must survive SessionContinue via its published prefix checkpoint");
+    assert_eq!(
+        sub1_t2.cached_tokens, 64,
+        "sub-1 SessionContinue must restore its published row-64 prefix checkpoint"
+    );
+    assert!(sub1_t2.num_tokens > 0);
+}
+
+/// Exclusive-barrier DFlash2 speculative verify crossing a KV block boundary
+/// mid-turn while parked idle subagents saturate the pool (`0` free blocks):
+/// `admit_paged_speculative_decode` fits inside block 3 (prompt = 91 tokens,
+/// `91 + 4 = 95 <= 96`), then a mid-turn `DraftStepper::reserve_cycle_lookahead`
+/// crossing `96 -> 97+` reclaims LRU `sub-1` via `BarrierKvReclaimer`, runs
+/// DFlash2 speculative cycles (`mtp_cycles > 0`), cleans up `sub-1`'s draft
+/// lane, preserves newer `sub-2`, and matches greedy AR output bit-for-bit.
+#[test]
+fn exclusive_dflash2_image_verify_crossing_block_boundary_reclaims_idle_peer() {
+    let _host = memory::scoped_fixture_host();
+    let (_spec_dir, _, cfg, mut spec_inner) =
+        build_multimodal_inner("barrier-dflash2-verify-boundary-spec", true);
+    spec_inner.decoder.paged = Some(paged::create_with_blocks(&cfg, 8, 8).unwrap());
+    spec_inner.set_draft(Some(multimodal_draft(&cfg))).unwrap();
+    let mut spec_driver = MultimodalDriver::new(spec_inner);
+
+    let (_ar_dir, _, _, ar_inner) =
+        build_multimodal_inner("barrier-dflash2-verify-boundary-ar", true);
+    let mut ar_driver = MultimodalDriver::new(ar_inner);
+
+    let sub_cfg = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        enable_mtp: Some(true),
+        ..Default::default()
+    };
+
+    // Park `sub-1` (3 blocks) + `sub-2` (2 blocks) = 5/8 blocks, leaving 3 free.
+    let sub1_text = (0..62usize)
+        .map(|k| format!("t{}", 8 + k % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = spec_driver
+        .session_start(
+            "sub-1",
+            vec![text_message("user", sub1_text)],
+            sub_cfg.clone(),
+        )
+        .unwrap();
+    let sub1_seq = spec_driver.state.owner_sequences["sub-1"];
+
+    let sub2_text = (0..36usize)
+        .map(|k| format!("t{}", 8 + (k + 19) % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = spec_driver
+        .session_start("sub-2", vec![text_message("user", sub2_text)], sub_cfg)
+        .unwrap();
+    let sub2_seq = spec_driver.state.owner_sequences["sub-2"];
+
+    {
+        let telem = spec_driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_telemetry()
+            .unwrap();
+        assert_eq!(telem.free_blocks + telem.evictable_blocks, 3);
+    }
+
+    // 91-token multimodal prompt (2 + 64 + 22 + 3 = 91): fills blocks 1..3
+    // (`0` free blocks left!), `91 + 4 = 95 <= 96` passes initial admission
+    // without eviction, then cycle 2+ crosses block 3 -> 4 inside
+    // `DraftStepper::reserve_cycle_lookahead` and reclaims LRU `sub-1`.
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let img_text = (0..22usize)
+        .map(|k| format!("t{}", 8 + (k + 33) % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let make_img_msgs = || vec![image_user_message(&red_png, img_text.clone())];
+    let spec_cfg = ChatConfig {
+        max_new_tokens: Some(12),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        enable_mtp: Some(true),
+        report_performance: Some(true),
+        ..Default::default()
+    };
+    let ar_cfg = ChatConfig {
+        enable_mtp: Some(false),
+        ..spec_cfg.clone()
+    };
+
+    let spec_res = spec_driver
+        .session_start("img-spec", make_img_msgs(), spec_cfg)
+        .expect(
+            "DFlash2 verify crossing block boundary inside chat barrier must reclaim LRU sub-1",
+        );
+    let ar_res = ar_driver
+        .session_start("img-ar", make_img_msgs(), ar_cfg)
+        .unwrap();
+
+    assert_eq!(spec_res.prompt_tokens, 91);
+    let perf = spec_res
+        .performance
+        .as_ref()
+        .expect("report_performance must populate metrics");
+    assert!(
+        perf.mtp_cycles.unwrap_or(0) > 0,
+        "exclusive DFlash2 image turn must run speculative verify cycles across block boundary (got {:?})",
+        perf.mtp_cycles
+    );
+    assert_eq!(spec_res.text, ar_res.text);
+    assert_eq!(spec_res.raw_text, ar_res.raw_text);
+    assert!(
+        !spec_driver.state.inner.rows.contains_key(&sub1_seq)
+            && spec_driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(sub1_seq)
+                .is_none(),
+        "oldest LRU sub-1 must be evicted during DFlash2 verify block crossing"
+    );
+    assert!(
+        spec_driver.state.inner.rows.contains_key(&sub2_seq)
+            && spec_driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(sub2_seq)
+                .is_some(),
+        "newer idle sub-2 must remain live and intact"
+    );
+    assert!(
+        spec_driver
+            .state
+            .inner
+            .draft_slot()
+            .is_some_and(|slot| !slot.is_drafting(sub1_seq)),
+        "evicted sub-1 draft lane must be cleaned up after run_paged_speculative_decode"
+    );
+}
+
+/// Host-headroom-capped dynamic pool (`6 -> 10` blocks):
+/// (a) Unfulfillable prefill (7 blocks needed, headroom cap = 6) fails cleanly
+///     WITHOUT wiping either healthy idle peer (`sub-1`, `sub-2`).
+/// (b) Unfulfillable decode crossing a block boundary (needs block 7 while
+///     headroom cap = 6 and the only idle peer shares its blocks with the active
+///     request so `releasable == 0`) fails cleanly WITHOUT wiping the healthy
+///     idle peer.
+/// (c) Raising headroom cap to 7 lets a 3-block barrier turn evict ONLY oldest
+///     `sub-1` (+2 blocks), then grow `6 -> 7` (+1 block) and succeed keeping
+///     newer `sub-2` and `sub-3` intact.
+#[test]
+fn exclusive_barrier_headroom_capped_unfulfillable_decode_and_prefill_preserve_idle_peers() {
+    use std::sync::atomic::AtomicU32;
+
+    let _host = memory::scoped_fixture_host();
+    let (_dir, _mmproj, cfg, mut inner) =
+        build_multimodal_inner("barrier-headroom-unfulfillable", false);
+    let headroom_cap = Arc::new(AtomicU32::new(6));
+    {
+        let mut dyn_adapter = paged::create_with_blocks(&cfg, 6, 10).unwrap();
+        dyn_adapter.set_extent_growth(1);
+        let cap = Arc::clone(&headroom_cap);
+        dyn_adapter.set_grow_headroom_probe_override(Some(Arc::new(move |req| {
+            Ok(req.min(cap.load(Ordering::Relaxed)))
+        })));
+        inner.decoder.paged = Some(dyn_adapter);
+    }
+    let mut driver = MultimodalDriver::new(inner);
+
+    let turn_cfg = ChatConfig {
+        max_new_tokens: Some(2),
+        temperature: Some(0.0),
+        reuse_cache: Some(true),
+        ..Default::default()
+    };
+
+    // Park 3 distinct idle subagents filling 6/6 blocks (2 + 2 + 2 = 6).
+    let mut seqs = Vec::new();
+    for i in 0..3usize {
+        let text = (0..36usize)
+            .map(|k| format!("t{}", 8 + (k + i * 11) % 56))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let res = driver
+            .session_start(
+                &format!("sub-{}", i + 1),
+                vec![text_message("user", text)],
+                turn_cfg.clone(),
+            )
+            .unwrap();
+        assert!(res.num_tokens > 0);
+        seqs.push(driver.state.owner_sequences[&format!("sub-{}", i + 1)]);
+    }
+    let (sub1_seq, sub2_seq, sub3_seq) = (seqs[0], seqs[1], seqs[2]);
+    {
+        let telem = driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_telemetry()
+            .unwrap();
+        assert_eq!(telem.total_blocks, 6);
+        assert_eq!(telem.max_total_blocks, 10);
+        assert_eq!(telem.free_blocks + telem.evictable_blocks, 0);
+    }
+
+    // (a) Unfulfillable prefill needing 7 blocks (209 tokens <= ctx=256) under
+    //     headroom cap = 6 MUST fail WITHOUT evicting any healthy idle peer.
+    let red_png = encode_solid_png(64, 64, [220, 30, 30]);
+    let big_text = (0..140usize)
+        .map(|k| format!("t{}", 8 + k % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let err = driver
+        .session_start(
+            "too-big-prefill",
+            vec![image_user_message(&red_png, big_text)],
+            turn_cfg.clone(),
+        )
+        .expect_err("7-block prompt on a headroom-capped 6-block pool must fail");
+    assert!(
+        err.reason.contains("context_length_exceeded"),
+        "expected context_length_exceeded, got: {}",
+        err.reason
+    );
+    for (idx, seq) in [sub1_seq, sub2_seq, sub3_seq].into_iter().enumerate() {
+        assert!(
+            driver.state.inner.rows.contains_key(&seq)
+                && driver
+                    .state
+                    .inner
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .block_table_for(seq)
+                    .is_some(),
+            "unfulfillable prefill under host headroom cap must not evict sub-{}",
+            idx + 1
+        );
+    }
+
+    // (b) Raise headroom cap to 7 (can grow +1, NOT +3!): a 3-block image turn
+    //     (72 tokens) tries grow +3 (declined: 6+3=9 > 7), evicts ONLY oldest
+    //     `sub-1` (+2 blocks, shrinking shortfall 3 -> 1), grows 6 -> 7, and
+    //     succeeds keeping BOTH `sub-2` and `sub-3` intact!
+    headroom_cap.store(7, Ordering::Relaxed);
+    let partial_res = driver
+        .session_start(
+            "partial-grow-img",
+            vec![image_user_message(&red_png, "describe t20 t21".into())],
+            turn_cfg.clone(),
+        )
+        .expect(
+            "3-block turn must evict only sub-1, grow 6->7 for remaining shortfall 1, and succeed",
+        );
+    assert!(partial_res.num_tokens > 0);
+    {
+        let telem = driver
+            .state
+            .inner
+            .decoder
+            .paged
+            .as_ref()
+            .unwrap()
+            .block_telemetry()
+            .unwrap();
+        assert_eq!(
+            telem.total_blocks, 7,
+            "pool must grow 6 -> 7 after partial eviction shrinks shortfall to 1"
+        );
+        assert!(
+            !driver.state.inner.rows.contains_key(&sub1_seq)
+                && driver
+                    .state
+                    .inner
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .block_table_for(sub1_seq)
+                    .is_none(),
+            "oldest LRU sub-1 should be evicted"
+        );
+        assert!(
+            driver.state.inner.rows.contains_key(&sub2_seq)
+                && driver
+                    .state
+                    .inner
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .block_table_for(sub2_seq)
+                    .is_some(),
+            "newer idle sub-2 must remain intact thanks to partial grow after partial eviction"
+        );
+        assert!(
+            driver.state.inner.rows.contains_key(&sub3_seq)
+                && driver
+                    .state
+                    .inner
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .block_table_for(sub3_seq)
+                    .is_some(),
+            "newest idle sub-3 must remain intact"
+        );
+    }
+
+    // (c) Unfulfillable `SessionContinue` (`warm == true`) under `headroom_cap = 7`:
+    //     `partial-grow-img` holds 3 blocks, `sub-2` holds 2 blocks, `sub-3`
+    //     holds 2 blocks (`7/7` blocks). Extending `partial-grow-img` to 8
+    //     blocks (`250 <= ctx=256`, needing `+5` blocks while `reclaimable == 4`
+    //     and `headroom_cap = 7`) MUST fail with `context_length_exceeded`
+    //     WITHOUT evicting either `sub-2` or `sub-3`!
+    let huge_followup = (0..170usize)
+        .map(|k| format!("t{}", 8 + (k + 3) % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cont_err = driver
+        .session_continue(
+            "partial-grow-img",
+            vec![
+                image_user_message(&red_png, "describe t20 t21".into()),
+                text_message("assistant", partial_res.text),
+                text_message("user", huge_followup),
+            ],
+            turn_cfg,
+        )
+        .expect_err("unfulfillable 8-block SessionContinue at headroom cap=7 must fail");
+    assert!(
+        cont_err.reason.contains("context_length_exceeded"),
+        "expected context_length_exceeded on unfulfillable SessionContinue, got: {}",
+        cont_err.reason
+    );
+    for (label, seq) in [("sub-2", sub2_seq), ("sub-3", sub3_seq)] {
+        assert!(
+            driver.state.inner.rows.contains_key(&seq)
+                && driver
+                    .state
+                    .inner
+                    .decoder
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .block_table_for(seq)
+                    .is_some(),
+            "unfulfillable SessionContinue under host headroom cap MUST NOT wipe {label}"
+        );
+    }
+
+    // (d) Unfulfillable decode crossing a block boundary under headroom cap = 7:
+    //     Park an idle image owner `shared-img-peer` whose entire 3-block live
+    //     table (`[0..96)`) is committed and shared with a row-96 prefix
+    //     checkpoint (`releasable_blocks_of(&[img_peer_seq]) == 0` once
+    //     `full-img-unfulfillable-decode` resumes at row 96!). Extending
+    //     `full-img-unfulfillable-decode` to EXACTLY 224 tokens (7/7 blocks
+    //     saturated!) makes decode token 1 (`225 -> block 8`) hit `headroom_cap = 7`
+    //     with `available == 0` and `reclaimable == 0` -> MUST fail cleanly with
+    //     `context_length_exceeded` WITHOUT wiping `shared-img-peer`!
+    driver.release_owner("partial-grow-img");
+    driver.release_owner("sub-2");
+    driver.release_owner("sub-3");
+    driver.state.inner.decoder.prefill_window_pin = Some(32);
+    driver.state.inner.decoder.refresh_prefill_window();
+
+    // 2 template + 64 image + 30 text + 3 template = 99 prompt tokens ->
+    // publishes row-96 replay checkpoint (`[0..96)` = 3 committed blocks) plus
+    // 3 tokens in block 4; rolling back those 3 uncommitted tail tokens leaves
+    // `shared-img-peer` holding ONLY the 3 committed blocks (`[0..96)`).
+    let img_prefix_text = (0..30usize)
+        .map(|k| format!("t{}", 8 + k % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let img_peer_res = driver
+        .session_start(
+            "shared-img-peer",
+            vec![image_user_message(&red_png, img_prefix_text.clone())],
+            ChatConfig {
+                max_new_tokens: Some(1),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(img_peer_res.prompt_tokens, 99);
+    let img_peer_seq = driver.state.owner_sequences["shared-img-peer"];
+    {
+        let (mut toks97, keys96) = {
+            let entry = driver
+                .state
+                .inner
+                .prefix_states
+                .store
+                .entries()
+                .find(|entry| entry.depth() == 96)
+                .expect("shared-img-peer must publish a row-96 replay checkpoint");
+            (entry.tokens().to_vec(), entry.extra_keys().to_vec())
+        };
+        toks97.push(0);
+        let adapter = driver.state.inner.decoder.paged.as_mut().unwrap();
+        adapter.release_request_for(img_peer_seq).unwrap();
+        adapter.begin_request(img_peer_seq).unwrap();
+        let plan = adapter
+            .prepare_turn_per_block_with_max_cache_hit_tokens(
+                img_peer_seq,
+                &toks97,
+                96,
+                false,
+                &keys96,
+                0,
+                false,
+                96,
+            )
+            .unwrap();
+        assert_eq!(plan.cached_prefix_len, 96);
+        assert_eq!(
+            adapter.block_table_for(img_peer_seq).unwrap().num_blocks(),
+            3,
+            "shared-img-peer must hold only its 3 committed replay blocks [0..96)"
+        );
+    }
+
+    // `full-img-unfulfillable-decode` resumes at row 96 (sharing ALL 3 of
+    // `shared-img-peer`'s blocks!) and fills blocks 4..7 to EXACTLY 224 tokens
+    // (`7/7` saturated, `releasable_blocks_of(&[img_peer_seq]) == 0`). Decode
+    // token 1 (`225 -> block 8`) must fail cleanly WITHOUT wiping `shared-img-peer`.
+    let peer_reply_tokens = driver
+        .state
+        .inner
+        .tokenizer
+        .encode_sync(&img_peer_res.text, Some(false))
+        .unwrap()
+        .len();
+    let pad_len = 224usize - (99 + peer_reply_tokens + 6);
+    let pad_text = (0..pad_len)
+        .map(|k| format!("t{}", 8 + (k + 5) % 56))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Ensure greedy prefill sample does not short-circuit on `<eos>` before
+    // `Step::paged_step` executes token 1 (position 224 -> block 8).
+    Arc::make_mut(&mut driver.state.inner.decoder.config).eos_token_id = 63;
+    driver.state.inner.defaults.eos_token_ids.clear();
+    let decode_err = driver
+        .session_start(
+            "full-img-unfulfillable-decode",
+            vec![
+                image_user_message(&red_png, img_prefix_text),
+                text_message("assistant", img_peer_res.text),
+                text_message("user", pad_text),
+            ],
+            ChatConfig {
+                max_new_tokens: Some(3),
+                temperature: Some(0.0),
+                reuse_cache: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect_err(
+            "unfulfillable decode at headroom cap=7 with 0 releasable peer blocks must fail",
+        );
+    assert!(
+        decode_err.reason.contains("context_length_exceeded")
+            && decode_err.reason.contains("paged decode could not reserve"),
+        "expected paged decode context_length_exceeded on unfulfillable decode, got: {}",
+        decode_err.reason
+    );
+    assert!(
+        driver.state.inner.rows.contains_key(&img_peer_seq)
+            && driver
+                .state
+                .inner
+                .decoder
+                .paged
+                .as_ref()
+                .unwrap()
+                .block_table_for(img_peer_seq)
+                .is_some(),
+        "unfulfillable decode under host headroom cap MUST NOT wipe shared-img-peer"
+    );
 }

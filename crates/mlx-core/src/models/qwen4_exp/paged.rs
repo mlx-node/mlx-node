@@ -460,53 +460,22 @@ impl PagedBackend for Inner {
         } else {
             hit
         };
-        let fits_pool_capacity = tokens.len() <= effective_context
-            && self
-                .decoder
-                .paged
-                .as_ref()
-                .is_some_and(|adapter| tokens.len() <= adapter.max_capacity_tokens() as usize);
         // For a live continuation inside an exclusive barrier (`warm == true`),
-        // ensure enough KV blocks are free/evictable BEFORE `prepare_turn` runs
-        // `continue_turn`: if `continue_turn` fails on KV exhaustion, the adapter
-        // drops `seq`'s live block table before returning `Err`.
-        if warm && self.in_chat_barrier && fits_pool_capacity {
-            let mut grew = false;
-            loop {
-                let shortfall = {
-                    let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
-                        Error::from_reason("Qwen4 prefix preparation has no paged cache")
-                    })?;
-                    let have = adapter
-                        .block_table_for(seq)
-                        .map_or(0, |table| table.num_blocks() as u32);
-                    let total = (tokens.len() as u32).div_ceil(adapter.block_size().max(1));
-                    let needed = total.saturating_sub(have);
-                    if needed > 0 && !grew {
-                        grew = true;
-                        adapter.grow_for(needed);
-                    }
-                    let telemetry = adapter.block_telemetry().unwrap_or_default();
-                    let available = telemetry
-                        .free_blocks
-                        .saturating_add(telemetry.evictable_blocks);
-                    needed.saturating_sub(available)
-                };
-                if shortfall == 0 {
-                    break;
-                }
-                let Some(victim) = self.evictable_idle_kv_victim(seq) else {
-                    break;
-                };
-                self.evict_idle_row(victim);
-                self.activate_paged_seq(seq)?;
-            }
+        // ensure enough KV blocks are free/evictable (accounting for
+        // `held_blocks`) BEFORE `prepare_turn` runs `continue_turn`: if
+        // `continue_turn` fails on KV exhaustion, the adapter drops `seq`'s
+        // live block table before returning `Err`.
+        if warm && self.in_chat_barrier {
+            self.ensure_barrier_kv_headroom(seq, tokens.len())?;
         }
         // Without a stored state the lookup stays off: GDN, indexer and PLE
         // state cannot be rebuilt from attention pages. Inside an exclusive
-        // chat barrier, reclaim LRU idle parked rows on KV reservation failure
-        // (preserving their published prefix states + cached KV prefix blocks)
-        // so dead subagent rows cannot trigger `context_length_exceeded`.
+        // chat barrier, reclaim LRU idle parked rows ONLY on genuine KV
+        // capacity refusal (preserving their published prefix states + cached
+        // KV prefix blocks + history-only owner records) so dead subagent rows
+        // cannot trigger `context_length_exceeded`.
+        let mut prev_shortfall = None;
+        let mut retried_ready = false;
         let plan = loop {
             self.activate_paged_seq(seq)?;
             let attempt = {
@@ -527,11 +496,13 @@ impl PagedBackend for Inner {
             match attempt {
                 Ok(plan) => break plan,
                 Err(err) => {
-                    if self.in_chat_barrier
-                        && fits_pool_capacity
-                        && let Some(victim) = self.evictable_idle_kv_victim(seq)
-                    {
-                        self.evict_idle_row(victim);
+                    if self.handle_barrier_kv_refusal(
+                        seq,
+                        tokens.len(),
+                        &err,
+                        &mut prev_shortfall,
+                        &mut retried_ready,
+                    ) {
                         continue;
                     }
                     return Err(Error::from_reason(err));
@@ -553,6 +524,8 @@ impl PagedBackend for Inner {
             if let (Some(id), Some(disk)) = (from_disk, self.disk.as_mut()) {
                 disk.discard(&mut self.prefix_states.store, id);
             }
+            let mut prev_shortfall = None;
+            let mut retried_ready = false;
             loop {
                 self.activate_paged_seq(seq)?;
                 let attempt = {
@@ -566,11 +539,13 @@ impl PagedBackend for Inner {
                 match attempt {
                     Ok(_) => break,
                     Err(err) => {
-                        if self.in_chat_barrier
-                            && fits_pool_capacity
-                            && let Some(victim) = self.evictable_idle_kv_victim(seq)
-                        {
-                            self.evict_idle_row(victim);
+                        if self.handle_barrier_kv_refusal(
+                            seq,
+                            tokens.len(),
+                            &err,
+                            &mut prev_shortfall,
+                            &mut retried_ready,
+                        ) {
                             continue;
                         }
                         return Err(Error::from_reason(err));
@@ -746,6 +721,7 @@ impl PagedBackend for Inner {
             self.disarm_exclusive_draft_turn();
             return Ok(false);
         }
+        self.ensure_barrier_kv_headroom_for_active(rows)?;
         if let Some(adapter) = self.decoder.paged.as_mut()
             && adapter.reserve_rows(rows as u32).is_err()
         {
@@ -771,7 +747,8 @@ impl PagedBackend for Inner {
         params.extra_eos_ids = crate::engine::backend::ChatBackend::extra_eos_ids(self);
         let mut rng = rand::rng();
         let turn_token_observer = crate::engine::backend::ChatBackend::turn_token_observer(self);
-        let _outcome = crate::engine::dspark_turn::run_dspark_turn(
+        let evicted_before = self.evicted_barrier_seqs.len();
+        let outcome = crate::engine::dspark_turn::run_dspark_turn(
             self,
             &mut rng,
             crate::engine::dspark_turn::DsparkTurnArgs {
@@ -793,7 +770,16 @@ impl PagedBackend for Inner {
                 turn_token_observer,
             },
             args.streaming,
-        )?;
+        );
+        // Clean up any draft lanes belonging to idle peers evicted inside
+        // `DraftStepper`'s `BarrierKvReclaimer` (where `self.draft` was borrowed).
+        if self.evicted_barrier_seqs.len() > evicted_before {
+            let evicted: Vec<SeqId> = self.evicted_barrier_seqs[evicted_before..].to_vec();
+            for victim in evicted {
+                self.reset_draft_lane(victim);
+            }
+        }
+        let _outcome = outcome?;
         Ok(())
     }
     /// The row stays live without publishing decode blocks: rows a decode
@@ -932,30 +918,200 @@ impl Inner {
         self.evictable_idle_victims_lru(keep_seq).into_iter().next()
     }
 
-    fn evictable_idle_kv_victim(&self, keep_seq: SeqId) -> Option<SeqId> {
-        self.evictable_idle_victim(keep_seq).or_else(|| {
-            self.decoder.paged.as_ref().and_then(|adapter| {
-                adapter
-                    .live_seq_ids()
-                    .into_iter()
-                    .filter(|id| *id != keep_seq && !self.open_turns.contains(id))
-                    .min_by_key(|id| (self.row_last_used.get(id).copied().unwrap_or(0), *id))
-            })
-        })
-    }
-
     /// Evict a single idle victim row + live KV table while preserving all
-    /// published `prefix_states` and cached KV prefix blocks, recording `victim`
-    /// in `self.evicted_barrier_seqs` for `execute_chat_barrier` owner sync.
-    fn evict_idle_row(&mut self, victim: SeqId) {
+    /// published `prefix_states`, cached KV prefix blocks, and history-only
+    /// scheduler owner entries. Returns `false` if `release_request_for` fails
+    /// so callers never spin on an unreleasable `live_seq_ids()` entry.
+    fn evict_idle_row(&mut self, victim: SeqId) -> bool {
+        let had_table = self
+            .decoder
+            .paged
+            .as_ref()
+            .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
         if let Some(adapter) = &mut self.decoder.paged
-            && adapter.block_table_for(victim).is_some()
+            && had_table
         {
             drain_paged_writes_before_release(adapter);
-            let _ = adapter.release_request_for(victim);
+            if let Err(err) = adapter.release_request_for(victim) {
+                tracing::warn!(
+                    "qwen4_exp: could not release idle owner {victim} during barrier eviction: {err}"
+                );
+                if let Some(keep) = self.active_seq
+                    && keep != victim
+                    && adapter.block_table_for(keep).is_some()
+                    && adapter.active_seq_id() != Some(keep)
+                {
+                    let _ = adapter.activate_request(keep);
+                }
+                return false;
+            }
         }
+        let had_row = self.rows.contains_key(&victim) || self.active_seq == Some(victim);
         self.release_scheduled_recurrent_for(victim);
         self.evicted_barrier_seqs.push(victim);
+        had_table || had_row
+    }
+
+    /// Inside an exclusive chat barrier, ensure `keep_seq` has enough free or
+    /// evictable KV blocks (accounting for `held_blocks`) to cover
+    /// `target_tokens` BEFORE `continue_turn`, `record_tokens`, or
+    /// `reserve_rows` can fail and drop `keep_seq`'s live block table.
+    /// Zero hot-path overhead when `needed == 0` (31/32 decode tokens).
+    /// Never evicts idle peers for an oversize or host-headroom-unfulfillable
+    /// request.
+    pub(super) fn ensure_barrier_kv_headroom(
+        &mut self,
+        keep_seq: SeqId,
+        target_tokens: usize,
+    ) -> Result<()> {
+        if !self.in_chat_barrier || self.decoder.paged.is_none() {
+            return Ok(());
+        }
+        let max_tokens = self.effective_context_limit();
+        if target_tokens > max_tokens {
+            return Ok(());
+        }
+        let mut prev_shortfall = None;
+        loop {
+            let step = {
+                let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 barrier KV check has no paged cache")
+                })?;
+                let have = adapter
+                    .block_table_for(keep_seq)
+                    .map_or(0, |table| table.num_blocks() as u32);
+                let total = u32::try_from(target_tokens)
+                    .unwrap_or(u32::MAX)
+                    .div_ceil(adapter.block_size().max(1));
+                let needed = total.saturating_sub(have);
+                if needed == 0 {
+                    break;
+                }
+                let required = needed.saturating_add(adapter.held_blocks());
+                let victims = collect_idle_kv_victims_lru(
+                    adapter,
+                    &self.rows,
+                    &self.row_last_used,
+                    &self.open_turns,
+                    self.active_seq,
+                    keep_seq,
+                );
+                plan_barrier_kv_step(adapter, &victims, required, &mut prev_shortfall)
+            };
+            match step {
+                BarrierHeadroom::Ready | BarrierHeadroom::Unfulfillable => break,
+                BarrierHeadroom::Evict(victim) => {
+                    if !self.evict_idle_row(victim) {
+                        break;
+                    }
+                    if let Some(adapter) = self.decoder.paged.as_mut()
+                        && adapter.block_table_for(keep_seq).is_some()
+                    {
+                        adapter
+                            .activate_request(keep_seq)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+            }
+        }
+        if let Some(adapter) = self.decoder.paged.as_mut()
+            && adapter.block_table_for(keep_seq).is_some()
+            && adapter.active_seq_id() != Some(keep_seq)
+        {
+            adapter
+                .activate_request(keep_seq)
+                .map_err(Error::from_reason)?;
+        }
+        Ok(())
+    }
+
+    /// Fast hot-path entry for active-sequence barrier decode / speculative
+    /// admission: returns immediately outside a chat barrier or whenever the
+    /// current block table already covers `history.len() + extra_tokens`.
+    pub(super) fn ensure_barrier_kv_headroom_for_active(
+        &mut self,
+        extra_tokens: usize,
+    ) -> Result<()> {
+        if !self.in_chat_barrier || self.decoder.paged.is_none() {
+            return Ok(());
+        }
+        let seq = self.active_seq.unwrap_or(0);
+        let target = self.decoder.history.len().saturating_add(extra_tokens);
+        self.ensure_barrier_kv_headroom(seq, target)
+    }
+
+    /// Handle a failed KV allocation inside `prime_prefix_state`. Returns
+    /// `true` iff `self.in_chat_barrier`, `err` is a genuine KV capacity
+    /// refusal, and either the dynamic pool grew or an idle peer was evicted
+    /// (so the caller should retry).
+    fn handle_barrier_kv_refusal(
+        &mut self,
+        seq: SeqId,
+        prompt_tokens: usize,
+        err: &str,
+        prev_shortfall: &mut Option<u32>,
+        retried_ready: &mut bool,
+    ) -> bool {
+        if !self.in_chat_barrier {
+            return false;
+        }
+        let refusal = self
+            .decoder
+            .paged
+            .as_ref()
+            .and_then(|adapter| adapter.take_block_refusal());
+        let is_kv_refusal = refusal.is_some()
+            || (err.contains("context_length_exceeded") && err.contains("could not reserve"));
+        if !is_kv_refusal {
+            return false;
+        }
+        let (step, before_blocks, after_blocks) = {
+            let Some(adapter) = self.decoder.paged.as_mut() else {
+                return false;
+            };
+            let needed = refusal.map_or_else(
+                || {
+                    u32::try_from(prompt_tokens)
+                        .unwrap_or(u32::MAX)
+                        .div_ceil(adapter.block_size().max(1))
+                },
+                |r| r.additional,
+            );
+            let required = needed.saturating_add(adapter.held_blocks());
+            let before_blocks = adapter.block_telemetry().map_or(0, |t| t.total_blocks);
+            let victims = collect_idle_kv_victims_lru(
+                adapter,
+                &self.rows,
+                &self.row_last_used,
+                &self.open_turns,
+                self.active_seq,
+                seq,
+            );
+            let step = plan_barrier_kv_step(adapter, &victims, required, prev_shortfall);
+            let after_blocks = adapter.block_telemetry().map_or(0, |t| t.total_blocks);
+            (step, before_blocks, after_blocks)
+        };
+        match step {
+            BarrierHeadroom::Ready => {
+                if after_blocks > before_blocks {
+                    *retried_ready = false;
+                    return true;
+                }
+                if !*retried_ready {
+                    *retried_ready = true;
+                    return true;
+                }
+                false
+            }
+            BarrierHeadroom::Evict(victim) => {
+                if !self.evict_idle_row(victim) {
+                    return false;
+                }
+                *retried_ready = false;
+                true
+            }
+            BarrierHeadroom::Unfulfillable => false,
+        }
     }
 
     /// Evict a previously planned set of idle victims and restore `keep_seq`
@@ -965,7 +1121,7 @@ impl Inner {
             return;
         }
         for &victim in victims {
-            self.evict_idle_row(victim);
+            let _ = self.evict_idle_row(victim);
         }
         if self.active_seq == Some(keep_seq) {
             let _ = self.activate_paged_seq(keep_seq);
@@ -991,9 +1147,8 @@ impl Inner {
     }
 
     /// Evict least-recently-used idle rows (`id != keep_seq && !open_turns`)
-    /// until `rows + active_seq` fits within `scheduler_capacity()`, recording
-    /// every evicted `SeqId` in `self.evicted_barrier_seqs` so
-    /// `execute_chat_barrier` removes only actually-evicted owner records.
+    /// until `rows + active_seq` fits within `scheduler_capacity()`, preserving
+    /// their published prefix states and history-only scheduler owner records.
     pub(super) fn evict_excess_idle_rows(&mut self, keep_seq: SeqId) -> Result<()> {
         let cap = self.scheduler_capacity();
         while self.rows.len() + usize::from(self.active_seq.is_some()) > cap {
@@ -1002,7 +1157,11 @@ impl Inner {
                     "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
                 ));
             };
-            self.evict_idle_row(victim);
+            if !self.evict_idle_row(victim) {
+                return Err(Error::from_reason(
+                    "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
+                ));
+            }
         }
         Ok(())
     }
@@ -2169,42 +2328,319 @@ impl HybridSchedulerBackend for Inner {
     ) -> Prefix {
         Prefix { cached, suffix }
     }
+    /// A whole turn on its owner's row, landing in the owner tables as a
+    /// scheduled turn does. Authorizes LRU eviction of idle parked owners on
+    /// KV/lane/`state_room` pressure while preserving evicted owners as
+    /// history-only entries in `owner_sequences`/`owner_states` (matching
+    /// `HybridSchedulerState::release_owner`; `execute_barrier` drops
+    /// `owner_last_used` automatically once `block_table_for` and
+    /// `turn_end_stamp` are gone).
     fn execute_chat_barrier(
         &mut self,
         command: crate::engine::cmd::ChatCmd,
         owners: crate::engine::hybrid_scheduler::SchedulerOwnerContext<'_, Vec<u32>>,
     ) {
-        self.evicted_barrier_seqs.clear();
-        self.in_chat_barrier = true;
+        let prior_history = crate::engine::hybrid_scheduler::chat_cmd_config(&command)
+            .and_then(|cfg| {
+                let owner = cfg.cache_owner_id.as_deref().unwrap_or("");
+                owners.owner_states.get(owner)
+            })
+            .cloned();
+        let barrier = ChatBarrierGuard::enter(self);
+        let inner = &mut *barrier.0;
         let sub_owners = crate::engine::hybrid_scheduler::SchedulerOwnerContext {
             owner_sequences: &mut *owners.owner_sequences,
             owner_states: &mut *owners.owner_states,
             next_seq_id: &mut *owners.next_seq_id,
         };
         crate::engine::hybrid_scheduler::execute_exclusive_owner_barrier(
-            self,
+            inner,
             command,
             sub_owners,
-            Self::activate_exclusive_seq,
+            |inner, seq| {
+                inner.activate_exclusive_seq(seq)?;
+                if let Some(history) = prior_history
+                    && inner.saved_history.is_empty()
+                    && !history.is_empty()
+                {
+                    inner.saved_history = history;
+                }
+                Ok(())
+            },
             |inner| inner.saved_history.clone(),
-            Self::park_row,
+            |inner| {
+                if let Some(seq) = inner.active_seq
+                    && inner.decoder.history.is_empty()
+                {
+                    if let Some(adapter) = inner.decoder.paged.as_mut() {
+                        let _ = adapter.release_request_for(seq);
+                    }
+                    inner.release_scheduled_recurrent_for(seq);
+                } else {
+                    inner.park_row();
+                }
+            },
         );
-        self.in_chat_barrier = false;
-        for victim in self.evicted_barrier_seqs.drain(..) {
-            let stale_owners: Vec<String> = owners
-                .owner_sequences
-                .iter()
-                .filter(|&(_, &id)| id == victim)
-                .map(|(owner, _)| owner.clone())
-                .collect();
-            for owner in stale_owners {
-                owners.owner_sequences.remove(&owner);
-                owners.owner_states.remove(&owner);
-            }
-        }
     }
     fn step_executor(&mut self) -> Self::StepExecutor<'_> {
         HybridStepExecutor::new(self)
+    }
+}
+
+/// RAII guard that sets `Inner::in_chat_barrier = true` on entry and resets it
+/// on drop (including panic unwinds).
+struct ChatBarrierGuard<'a>(&'a mut Inner);
+
+impl<'a> ChatBarrierGuard<'a> {
+    fn enter(inner: &'a mut Inner) -> Self {
+        inner.evicted_barrier_seqs.clear();
+        inner.in_chat_barrier = true;
+        Self(inner)
+    }
+}
+
+impl Drop for ChatBarrierGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_chat_barrier = false;
+        let evicted = std::mem::take(&mut self.0.evicted_barrier_seqs);
+        for victim in evicted {
+            self.0.reset_draft_lane(victim);
+        }
+    }
+}
+
+enum BarrierHeadroom {
+    /// `available >= required` (already or after growing the dynamic pool).
+    Ready,
+    /// Evicting this oldest LRU idle KV owner can advance toward `required`.
+    Evict(SeqId),
+    /// Even evicting every idle peer (plus probing minimum residual growth on
+    /// a dynamic pool) cannot satisfy `required`.
+    Unfulfillable,
+}
+
+fn collect_idle_kv_victims_lru(
+    adapter: &PagedKVCacheAdapter,
+    rows: &std::collections::HashMap<SeqId, super::decoder::DecoderState>,
+    row_last_used: &std::collections::HashMap<SeqId, u64>,
+    open_turns: &std::collections::HashSet<SeqId>,
+    active_seq: Option<SeqId>,
+    keep_seq: SeqId,
+) -> Vec<SeqId> {
+    let mut victims: Vec<SeqId> = rows
+        .keys()
+        .copied()
+        .filter(|id| {
+            *id != keep_seq && !open_turns.contains(id) && adapter.block_table_for(*id).is_some()
+        })
+        .collect();
+    if let Some(active) = active_seq
+        && active != keep_seq
+        && !open_turns.contains(&active)
+        && adapter.block_table_for(active).is_some()
+        && !victims.contains(&active)
+    {
+        victims.push(active);
+    }
+    for id in adapter.live_seq_ids() {
+        if id != keep_seq && !open_turns.contains(&id) && !victims.contains(&id) {
+            victims.push(id);
+        }
+    }
+    victims.sort_by_key(|id| (row_last_used.get(id).copied().unwrap_or(0), *id));
+    victims
+}
+
+/// Plan one growth-or-eviction step toward `required` available KV blocks
+/// (`needed + held_blocks`).
+///
+/// - Tries dynamic pool growth on the first call AND whenever prior eviction
+///   shrinks `shortfall` (so a smaller shortfall can fit under host headroom
+///   without evicting another peer).
+/// - Before evicting ANY peer, checks whether `available + reclaimable` (plus
+///   minimum residual growth `try_grow_pool(min_growth)` if the pool is still
+///   below `max_total_blocks`) can cover `required`. When host headroom caps
+///   `total_blocks` below what is needed even after reclaiming all idle peers,
+///   returns `Unfulfillable` without wiping healthy idle peers.
+fn plan_barrier_kv_step(
+    adapter: &mut PagedKVCacheAdapter,
+    victims: &[SeqId],
+    required: u32,
+    prev_shortfall: &mut Option<u32>,
+) -> BarrierHeadroom {
+    let mut telemetry = adapter.block_telemetry().unwrap_or_default();
+    let mut available = telemetry
+        .free_blocks
+        .saturating_add(telemetry.evictable_blocks);
+    if available >= required {
+        return BarrierHeadroom::Ready;
+    }
+    let shortfall = required.saturating_sub(available);
+    if prev_shortfall.is_none_or(|prev| shortfall < prev) {
+        *prev_shortfall = Some(shortfall);
+        let before_total = telemetry.total_blocks;
+        adapter.grow_for(required);
+        telemetry = adapter.block_telemetry().unwrap_or_default();
+        available = telemetry
+            .free_blocks
+            .saturating_add(telemetry.evictable_blocks);
+        if available >= required {
+            return BarrierHeadroom::Ready;
+        }
+        // On a dynamic pool with evictable prefix blocks, `grow_for(required)`
+        // sizes growth against `free_blocks` only (preserving prefix cache).
+        // If host headroom declined that larger grow, try growing by just the
+        // smaller `shortfall` over `free + evictable` before evicting a live peer.
+        let new_shortfall = required.saturating_sub(available);
+        if telemetry.total_blocks == before_total
+            && telemetry.evictable_blocks > 0
+            && new_shortfall > 0
+            && telemetry.total_blocks < telemetry.max_total_blocks
+        {
+            adapter.try_grow_pool(new_shortfall);
+            telemetry = adapter.block_telemetry().unwrap_or_default();
+            available = telemetry
+                .free_blocks
+                .saturating_add(telemetry.evictable_blocks);
+            if available >= required {
+                return BarrierHeadroom::Ready;
+            }
+        }
+    }
+    if victims.is_empty() {
+        return BarrierHeadroom::Unfulfillable;
+    }
+    let reclaimable =
+        u32::try_from(adapter.releasable_blocks_of(victims).len()).unwrap_or(u32::MAX);
+    let max_with_evictions = available.saturating_add(reclaimable);
+    if max_with_evictions < required {
+        let min_growth = required.saturating_sub(max_with_evictions);
+        let grow_room = telemetry
+            .max_total_blocks
+            .saturating_sub(telemetry.total_blocks);
+        if grow_room < min_growth || !adapter.try_grow_pool(min_growth) {
+            return BarrierHeadroom::Unfulfillable;
+        }
+        telemetry = adapter.block_telemetry().unwrap_or_default();
+        available = telemetry
+            .free_blocks
+            .saturating_add(telemetry.evictable_blocks);
+        if available >= required {
+            return BarrierHeadroom::Ready;
+        }
+        if available.saturating_add(reclaimable) < required {
+            return BarrierHeadroom::Unfulfillable;
+        }
+    }
+    BarrierHeadroom::Evict(victims[0])
+}
+
+/// Disjoint borrow of `Inner`'s barrier eviction fields held by [`DraftStepper`]
+/// during exclusive-barrier DFlash2 speculative verification so verify /
+/// lookahead reservation can reclaim LRU idle parked peers when crossing a KV
+/// block boundary without conflicting with `Inner::draft`'s active lane borrow.
+pub(super) struct BarrierKvReclaimer<'a> {
+    pub(super) keep_seq: SeqId,
+    pub(super) effective_context: usize,
+    pub(super) open_turns: &'a std::collections::HashSet<SeqId>,
+    pub(super) rows: &'a mut std::collections::HashMap<SeqId, super::decoder::DecoderState>,
+    pub(super) row_last_used: &'a mut std::collections::HashMap<SeqId, u64>,
+    pub(super) mtp: &'a mut super::mtp::State,
+    pub(super) prefix_states: &'a mut prefix_state::States,
+    pub(super) disk: &'a mut Option<super::prefix_disk::Disk>,
+    pub(super) evicted_barrier_seqs: &'a mut Vec<SeqId>,
+}
+
+impl BarrierKvReclaimer<'_> {
+    pub(super) fn ensure_kv_headroom(
+        &mut self,
+        decoder: &mut super::decoder::Decoder,
+        target_tokens: usize,
+    ) -> Result<()> {
+        if decoder.paged.is_none() || target_tokens > self.effective_context {
+            return Ok(());
+        }
+        let mut prev_shortfall = None;
+        loop {
+            let step = {
+                let adapter = decoder.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 barrier KV check has no paged cache")
+                })?;
+                let have = adapter
+                    .block_table_for(self.keep_seq)
+                    .map_or(0, |table| table.num_blocks() as u32);
+                let total = u32::try_from(target_tokens)
+                    .unwrap_or(u32::MAX)
+                    .div_ceil(adapter.block_size().max(1));
+                let needed = total.saturating_sub(have);
+                if needed == 0 {
+                    break;
+                }
+                let required = needed.saturating_add(adapter.held_blocks());
+                let victims = collect_idle_kv_victims_lru(
+                    adapter,
+                    self.rows,
+                    self.row_last_used,
+                    self.open_turns,
+                    Some(self.keep_seq),
+                    self.keep_seq,
+                );
+                plan_barrier_kv_step(adapter, &victims, required, &mut prev_shortfall)
+            };
+            match step {
+                BarrierHeadroom::Ready | BarrierHeadroom::Unfulfillable => break,
+                BarrierHeadroom::Evict(victim) => {
+                    let had_table = decoder
+                        .paged
+                        .as_ref()
+                        .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
+                    if let Some(adapter) = decoder.paged.as_mut()
+                        && had_table
+                    {
+                        drain_paged_writes_before_release(adapter);
+                        if let Err(err) = adapter.release_request_for(victim) {
+                            tracing::warn!(
+                                "qwen4_exp: could not release idle owner {victim} during barrier verify eviction: {err}"
+                            );
+                            if adapter.block_table_for(self.keep_seq).is_some()
+                                && adapter.active_seq_id() != Some(self.keep_seq)
+                            {
+                                let _ = adapter.activate_request(self.keep_seq);
+                            }
+                            break;
+                        }
+                    }
+                    let had_row = self.rows.remove(&victim).is_some();
+                    self.row_last_used.remove(&victim);
+                    self.prefix_states.end_turn(victim);
+                    if let Some(disk) = self.disk.as_mut() {
+                        disk.close(victim);
+                    }
+                    self.mtp.release(victim);
+                    decoder.clear_gather_block_cache();
+                    self.evicted_barrier_seqs.push(victim);
+                    if !had_table && !had_row {
+                        break;
+                    }
+                    if let Some(adapter) = decoder.paged.as_mut()
+                        && adapter.block_table_for(self.keep_seq).is_some()
+                    {
+                        adapter
+                            .activate_request(self.keep_seq)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+            }
+        }
+        if let Some(adapter) = decoder.paged.as_mut()
+            && adapter.block_table_for(self.keep_seq).is_some()
+            && adapter.active_seq_id() != Some(self.keep_seq)
+        {
+            adapter
+                .activate_request(self.keep_seq)
+                .map_err(Error::from_reason)?;
+        }
+        Ok(())
     }
 }
 

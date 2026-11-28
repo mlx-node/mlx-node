@@ -392,6 +392,9 @@ pub(in super::super) struct DraftStepper<'a> {
     context: &'a mut DFlash2ContextCache,
     rows: usize,
     verified: Option<Verified>,
+    /// Optional exclusive-barrier KV reclaimer installed by
+    /// `Inner::draft_stepper` when `in_chat_barrier && decoder.paged.is_some()`.
+    pub(in super::super) barrier: Option<super::super::paged::BarrierKvReclaimer<'a>>,
     /// Enable Wave B MoE-cost-aware `M <= 16` tree verification + SAM prompt
     /// lookup on flat CUDA fast mode (`MLX_QWEN4_TREE`, default `true`).
     tree_enabled: bool,
@@ -484,6 +487,7 @@ impl<'a> DraftStepper<'a> {
             context,
             rows,
             verified: None,
+            barrier: None,
             tree_enabled,
             lookup_enabled,
             tree_fixed_max_nodes,
@@ -679,6 +683,9 @@ impl DsparkStepper for DraftStepper<'_> {
             )));
         }
         let position = self.decoder.history.len();
+        if let Some(barrier) = self.barrier.as_mut() {
+            barrier.ensure_kv_headroom(self.decoder, position.saturating_add(verify_ids.len()))?;
+        }
         let logits = if self.decoder.paged.is_none() && super::super::cuda_qwen4_fast_enabled() {
             let (logits, ticket) = self.decoder.verify_chunk_deferred(verify_ids)?;
             self.verified = Some(Verified::Deferred {
@@ -776,6 +783,12 @@ impl DsparkStepper for DraftStepper<'_> {
     fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
         if self.decoder.history.len() + rows > self.decoder.context_window {
             return Ok(false);
+        }
+        if let Some(barrier) = self.barrier.as_mut() {
+            barrier.ensure_kv_headroom(
+                self.decoder,
+                self.decoder.history.len().saturating_add(rows),
+            )?;
         }
         let Some(adapter) = self.decoder.paged.as_mut() else {
             return Ok(true);
@@ -1430,10 +1443,14 @@ impl super::super::Inner {
         if let Some(seq) = self.active_seq {
             self.drain_active_taps_to_lane(seq);
         }
+        let effective_context = self.effective_context_limit();
+        let in_chat_barrier = self.in_chat_barrier;
+        let active_seq = self.active_seq;
+        let has_paged = self.decoder.paged.is_some();
         let Some(slot) = self.draft.as_mut() else {
             return Ok(None);
         };
-        let context: &mut DFlash2ContextCache = if let Some(seq) = self.active_seq {
+        let context: &mut DFlash2ContextCache = if let Some(seq) = active_seq {
             slot.evict_inactive_lane_if_full(seq);
             slot.last_seq = Some(seq);
             let lane = slot
@@ -1454,14 +1471,26 @@ impl super::super::Inner {
             }
             &mut lane.context
         } else {
-            if slot.solo_seq != self.active_seq {
+            if slot.solo_seq != active_seq {
                 slot.solo_context.reset();
-                slot.solo_seq = self.active_seq;
+                slot.solo_seq = active_seq;
             }
             &mut slot.solo_context
         };
-        #[allow(unused_mut)]
         let mut stepper = DraftStepper::new(&mut self.decoder, &slot.model, context, rows)?;
+        if in_chat_barrier && has_paged {
+            stepper.barrier = Some(super::super::paged::BarrierKvReclaimer {
+                keep_seq: active_seq.unwrap_or(0),
+                effective_context,
+                open_turns: &self.open_turns,
+                rows: &mut self.rows,
+                row_last_used: &mut self.row_last_used,
+                mtp: &mut self.mtp,
+                prefix_states: &mut self.prefix_states,
+                disk: &mut self.disk,
+                evicted_barrier_seqs: &mut self.evicted_barrier_seqs,
+            });
+        }
         #[cfg(test)]
         if let Some(forced) = slot.forced.as_mut() {
             stepper.forced = Some(Box::new(move |position, ids: &[u32]| forced(position, ids)));
