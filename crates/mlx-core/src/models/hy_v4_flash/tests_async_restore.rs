@@ -2664,32 +2664,24 @@ fn concurrent_native_mtp_restores_budget_inflight_bytes_and_release_cleanly() {
         restore1.abandon();
         drop(restore1);
         drop(gate);
+        // The byte reservation and the read slot are separate guards; the slot drops only
+        // when the Track B thread exits, which can be after the bytes reach 0.
         let drain_deadline = Instant::now() + Duration::from_secs(5);
-        while inner
-            .paged()
-            .unwrap()
-            .disk
-            .as_ref()
-            .unwrap()
-            .inflight_state_bytes_count()
-            > 0
-        {
+        loop {
+            let disk = inner.paged().unwrap().disk.as_ref().unwrap();
+            let (bytes, reads) = (
+                disk.inflight_state_bytes_count(),
+                disk.inflight_state_read_count(),
+            );
+            if bytes == 0 && reads == 0 {
+                break;
+            }
             assert!(
                 Instant::now() < drain_deadline,
-                "inflight_state_bytes must return to 0 after ticket abandon/drop"
+                "inflight_state_bytes ({bytes}) and inflight_state_reads ({reads}) must return to 0 after ticket abandon/drop"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(
-            inner
-                .paged()
-                .unwrap()
-                .disk
-                .as_ref()
-                .unwrap()
-                .inflight_state_read_count(),
-            0
-        );
     }
 
     // 2. Ticket reaches `StatePhase::Ready` (Track B worker exited -> read count == 0,
