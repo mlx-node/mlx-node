@@ -10,7 +10,7 @@ import { DataTable, type DataColumn } from '../components/arc-x/data-table/data-
 import { KeyValue } from '../components/arc-x/key-value/key-value';
 import { KpiDrilldown } from '../components/arc-x/kpi-drilldown/kpi-drilldown';
 import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-dot';
-import { EngineStateBadge, LiveTurnList } from '../components/arc-x/live-turn-row/live-turn-row';
+import { LiveTurnList } from '../components/arc-x/live-turn-row/live-turn-row';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { NumberValue } from '../components/arc-x/number-value/number-value';
 import { Panel } from '../components/arc-x/panel/panel';
@@ -300,7 +300,6 @@ function ProcessBody({
       {/* Baseline, not center: the items differ in size. The strip has no text, so its bottom edge (its zero line)
           sits on the shared baseline, which centers it on the rate's digits. */}
       <div ref={body} className="flex flex-wrap items-baseline gap-x-4 gap-y-2">
-        <EngineStateBadge state={state.key} live={running} />
         {/* The rate covers the last 10 s: quiet while no lane decodes now. */}
         <span
           role="group"
