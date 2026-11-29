@@ -1,7 +1,8 @@
 /**
- * No regular expressions in the SPA, the dev scripts or the dashboard tests: this app commits hand-written scanners
- * only (`ui/src/lib/text-scan.ts`). Every file is parsed to its syntax tree, so strings, comments, JSX text and
- * division never read as a pattern, and a file the parser rejects fails the guard instead of passing unread.
+ * No regular expressions in the SPA, the host's GitHub code (`src/github`), the dev scripts or the dashboard tests:
+ * this app commits hand-written scanners only (`ui/src/lib/text-scan.ts`). Every file is parsed to its syntax tree, so
+ * strings, comments, JSX text and division never read as a pattern, and a file the parser rejects fails the guard
+ * instead of passing unread.
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -14,8 +15,13 @@ import { describe, expect, it } from 'vite-plus/test';
 const PACKAGE = fileURLToPath(new URL('..', import.meta.url));
 const UI = join(PACKAGE, 'ui/src');
 
-/** What is scanned: the whole SPA, the dev scripts and the dashboard tests. */
-const NO_REGEX_ROOTS: readonly string[] = [UI, join(PACKAGE, 'scripts'), join(PACKAGE, '__test__')];
+/** What is scanned: the whole SPA, the host's GitHub code, the dev scripts and the dashboard tests. */
+const NO_REGEX_ROOTS: readonly string[] = [
+  UI,
+  join(PACKAGE, 'src/github'),
+  join(PACKAGE, 'scripts'),
+  join(PACKAGE, '__test__'),
+];
 
 /** String methods that compile a string argument into a pattern. */
 const PATTERN_METHODS = new Set(['match', 'matchAll', 'search']);

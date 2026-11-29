@@ -67,6 +67,7 @@ import {
   handleDownloadStart,
   handleDownloadsList,
 } from './handlers/downloads.js';
+import { handleGithubAuth, handleGithubAuthRecheck, handleGithubRefs } from './handlers/github.js';
 import { handleHealth } from './handlers/health.js';
 import { handleHost } from './handlers/host.js';
 import { handleIngest } from './handlers/ingest.js';
@@ -111,6 +112,7 @@ import {
   handleSystemOneState,
   handleSystemOneUnload,
 } from './handlers/systemone.js';
+import { handleTokenActivity } from './handlers/token-activity.js';
 
 /** Which thread answers a route. */
 export type RouteThread = 'main' | 'worker';
@@ -196,6 +198,7 @@ export const ROUTES: Route[] = [
   workerRoute('GET', '/api/metrics/models', handleMetricsModels),
   workerRoute('GET', '/api/metrics/summary', handleMetricsSummary),
   workerRoute('GET', '/api/metrics/timeseries', handleMetricsTimeseries),
+  workerRoute('GET', '/api/metrics/token-activity', handleTokenActivity),
   workerRoute('GET', '/api/metrics/distributions', handleMetricsDistributions),
   workerRoute('GET', '/api/metrics/speculative', handleMetricsSpeculative),
   workerRoute('GET', '/api/metrics/turns', handleMetricsTurns),
@@ -262,6 +265,10 @@ export const ROUTES: Route[] = [
   mainRoute('PUT', '/api/providers/:id/key', handleProviderKeyPut),
   mainRoute('DELETE', '/api/providers/:id/key', handleProviderKeyDelete),
   mainRoute('POST', '/api/providers/:id/validate', handleProviderValidate),
+  // gh runs as a child process and talks to the network, so its routes stay with the transport.
+  mainRoute('GET', '/api/github/auth', handleGithubAuth),
+  mainRoute('POST', '/api/github/auth/recheck', handleGithubAuthRecheck),
+  mainRoute('GET', '/api/github/refs', handleGithubRefs),
   // System One (Clairic + CLEF) async job proxy and history live on the transport thread.
   mainRoute('GET', '/api/systemone/state', handleSystemOneState),
   mainRoute('POST', '/api/systemone/run', handleSystemOneRun, { successStatus: 202 }),

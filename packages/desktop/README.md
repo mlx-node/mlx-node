@@ -19,7 +19,9 @@ uninstalls it and leaves models and settings in place.
 
 ## Coding Agents
 
-Open **Coding Agents** in Portato to let other agents delegate GitHub
+The **Coding Agents** page is hidden for now (not feature complete): it has no menu entry.
+
+The page lets other agents delegate GitHub
 work to `mlx delegate github`. The app includes the CLI and runs it with Electron's
 bundled Node runtime; users do not need npm or a separate Node installation. At
 launch it creates `~/.mlx-node/bin/mlx` (`mlx.cmd` on Windows), verifies delegation

@@ -47,6 +47,7 @@ const JS_URL_PREFIXES = [
   'https://platform.deepseek.com',
   'https://api-dashboard.search.brave.com',
   'https://www.firecrawl.dev/app',
+  'https://cli.github.com',
 ];
 
 function endsWith(name: string, suffix: string): boolean {

@@ -1,7 +1,7 @@
 /**
  * Screenshots of the running dev harness (`yarn workspace @mlx-node/dashboard dev`), in the installed Chrome.
  *
- *   oxnode scripts/dev-shots.ts [--base <url>] [--out <dir>] [--routes /a,/b] [--states palette,settings] [--motion]
+ *   oxnode scripts/dev-shots.ts [--base <url>] [--out <dir>] [--routes /a,/b] [--states palette] [--motion]
  *     [--clip-check] [--card-check]
  *
  * Default: light and dark x 1180x800 and 720x480 x every route, reduced motion, into `.dev-shots/<theme>-<width>/`.
@@ -32,6 +32,7 @@ const ROUTES = [
   '/engine',
   '/cache',
   '/models',
+  '/settings',
   '/coding-agents',
   '/welcome',
 ];
@@ -46,7 +47,7 @@ const MOTION_FRAMES_MS = [0, 120, 240, 480, 840, 1500];
 const QUIET_MS = 300;
 const SETTLE_TIMEOUT_MS = 20_000;
 
-type State = 'palette' | 'settings';
+type State = 'palette';
 
 interface Args {
   base: string;
@@ -79,9 +80,7 @@ function parseArgs(argv: readonly string[]): Args {
     else if (arg === '--routes' && next !== undefined)
       args.routes = argv[(i += 1)]!.split(',').filter((route) => route.length > 0);
     else if (arg === '--states' && next !== undefined)
-      args.states = argv[(i += 1)]!.split(',').filter(
-        (state): state is State => state === 'palette' || state === 'settings',
-      );
+      args.states = argv[(i += 1)]!.split(',').filter((state): state is State => state === 'palette');
   }
   if (args.base.endsWith('/')) args.base = args.base.slice(0, -1);
   return args;
@@ -137,14 +136,9 @@ function watchConsole(page: Page, label: () => string): void {
   page.on('pageerror', (error) => process.stderr.write(`  [${label()}] page error: ${error.message}\n`));
 }
 
-async function shootState(page: Page, state: State, path: string): Promise<void> {
-  if (state === 'palette') {
-    await page.keyboard.press('Meta+k');
-    await page.waitForSelector('[role="dialog"][aria-label="Command palette"]');
-  } else {
-    await page.keyboard.press('Meta+Comma');
-    await page.waitForSelector('[role="dialog"][aria-label="Settings"]');
-  }
+async function shootPalette(page: Page, path: string): Promise<void> {
+  await page.keyboard.press('Meta+k');
+  await page.waitForSelector('[role="dialog"][aria-label="Command palette"]');
   await page.waitForTimeout(QUIET_MS);
   await page.screenshot({ path });
   await page.keyboard.press('Escape');
@@ -175,7 +169,7 @@ async function matrix(browser: Browser, args: Args): Promise<number> {
         await page.screenshot({ path: join(dir, `${slug}.png`), fullPage: true });
         count += 1;
         for (const state of args.states) {
-          await shootState(page, state, join(dir, `${slug}+${state}.png`));
+          await shootPalette(page, join(dir, `${slug}+${state}.png`));
           count += 1;
         }
       }

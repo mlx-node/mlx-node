@@ -16,9 +16,11 @@ import type {
 } from 'stream-markdown-parser';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
+import { githubRef } from '../../../lib/github-ref';
 import { citeNumber, linkView, type LinkRule, type LinkView } from '../../../lib/link-rule';
 import { nodeWords } from '../../../lib/markstream-config';
 import { CodePanel } from '../code-panel/code-panel';
+import { GithubChip } from '../github-chip/github-chip';
 import { CitationChip } from '../source-list/source-list';
 import styles from './chat-markdown.module.css';
 
@@ -28,6 +30,8 @@ export interface ChatMd {
   citations: ReadonlyMap<number, { title: string; host: string }> | undefined;
   onCite: ((n: number) => void) | undefined;
   imagesAsAlt: boolean;
+  /** The text no longer streams: GitHub chips may ask the host for their state. */
+  settled: boolean;
 }
 
 export const ChatMdContext = createContext<ChatMd>({
@@ -35,6 +39,7 @@ export const ChatMdContext = createContext<ChatMd>({
   citations: undefined,
   onCite: undefined,
   imagesAsAlt: true,
+  settled: true,
 });
 
 /** Inside link words: no anchor, chip or image link is drawn there. */
@@ -141,7 +146,18 @@ function Link(props: NodeProps): ReactNode {
   if (node.loading === true || inLink) return <span>{words}</span>;
   // Inline HTML is never parsed, so no link comes from it; should one, it is its source.
   if (node.markup === 'html') return String(node.raw ?? '');
-  return <LinkOut view={linkView(String(node.href ?? ''), nodeWords(node.children), chat.links)} words={words} />;
+  const href = String(node.href ?? '');
+  const text = nodeWords(node.children);
+  const view = linkView(href, text, chat.links);
+  const ref = githubRef(href);
+  if (ref === null) return <LinkOut view={view} words={words} />;
+  // The chip names the real target, so it takes the place of the ` (host)` suffix and of the anchor's title.
+  if (githubRef(text)?.key === ref.key) return <GithubChip target={ref} href={view.href} lookup={chat.settled} />;
+  return (
+    <GithubChip target={ref} href={view.href} form="compact" lookup={chat.settled} className={styles.link}>
+      {words}
+    </GithubChip>
+  );
 }
 
 function Image(props: NodeProps): ReactNode {

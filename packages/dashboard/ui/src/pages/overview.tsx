@@ -79,6 +79,7 @@ import { Page, PageGrid, PageHeader } from '../shell/page';
 import { TurnRowFor } from './engine/flight-section';
 import { kpiDetail, kpiDetailLoading } from './metrics/kpi-detail';
 import { modelPaint, PENDING_DELTA } from './metrics/shared';
+import { TokenActivity } from './overview/token-activity';
 
 const STATUS_DOT: Record<EngineStatus, { tone: LiveDotProps['tone']; pulse: boolean; label: string }> = {
   running: { tone: 'success', pulse: true, label: 'Running' },
@@ -569,7 +570,7 @@ export default function Overview(): ReactElement {
     <Page busy={summaryState.loading || seriesState.loading}>
       <PageHeader
         title="Overview"
-        description="Inference status and the last 24 hours."
+        description="Inference status, token activity over the year and the last 24 hours."
         actions={
           models.data !== undefined && models.error === undefined && models.data.models.length === 0 ? (
             <ButtonLink to="/welcome" variant="primary">
@@ -599,6 +600,7 @@ export default function Overview(): ReactElement {
             }))}
           />
         </Panel>
+        <TokenActivity />
         <KpiDrilldown
           className="col-span-12"
           label="Last 24 hours"

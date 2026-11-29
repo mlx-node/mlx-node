@@ -1,5 +1,6 @@
 import {
   Box,
+  CodeXml,
   Download,
   type LucideIcon,
   MessageCircle,
@@ -25,6 +26,7 @@ import { FONTS } from '../lib/fonts-strings';
 import { formatBytes, formatRelativeTime } from '../lib/format';
 import { tildePath } from '../lib/paths';
 import { isoMs, sessionTitle } from '../lib/sessions';
+import { SETTINGS } from '../lib/settings-strings';
 import type { LocalModel, SessionRow } from '../lib/types';
 import type { ThemePreference } from '../theme/theme';
 import { NAV_ROUTES } from './routes';
@@ -102,7 +104,7 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
       ...(route.section === undefined || route.section === 'top' ? [] : [route.section]),
       ...(route.id === 'system-one' ? ['clairic', 'clef', 'extract', 'forecast', 'decide'] : []),
     ],
-    shortcut: index < 9 ? `⌘ ${index + 1}` : undefined,
+    shortcut: route.id === 'settings' ? '⌘ ,' : index < 9 ? `⌘ ${index + 1}` : undefined,
     icon: route.icon === undefined ? undefined : glyph(route.icon),
     run: () => deps.navigate(route.path),
   }));
@@ -122,7 +124,16 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     group: 'Go to',
     keywords: [...FONTS.goTo.keywords],
     icon: glyph(Type),
-    run: () => deps.navigate('/fonts'),
+    run: () => deps.navigate('/settings'),
+  });
+  goTo.push({
+    id: 'go:coding-settings',
+    label: SETTINGS.goToCoding.label,
+    description: SETTINGS.goToCoding.description,
+    group: 'Go to',
+    keywords: [...SETTINGS.goToCoding.keywords],
+    icon: glyph(CodeXml),
+    run: () => deps.navigate('/settings?section=coding'),
   });
   const actions: AppCommand[] = [
     {

@@ -100,8 +100,8 @@ export function parseJsonObjectLine(line: string): Record<string, unknown> | nul
  * Stat every `*.jsonl` entry ONCE so liveness is decided from what an entry IS, not
  * from what it is named. Only a regular file is a trace source: a directory or a FIFO
  * can carry the suffix too, and neither is readable as one. A directory fails
- * `readFileSync` with EISDIR (and `unlinkSync` with EPERM), so judged by name it stays
- * "live" forever and keeps its rows and watermark in the index; a FIFO is worse —
+ * `readFileSync` with EISDIR, so judged by name it stays "live" forever and keeps its
+ * rows and watermark in the index; a FIFO is worse —
  * `readFileSync` BLOCKS on it until a writer closes, and since the server funnels every
  * pass through one serialized ingest chain that wedges the whole dashboard. Neither is
  * reachable from product code (the writer only ever appends to `<date>-<pid>.jsonl`),
@@ -113,8 +113,7 @@ export function parseJsonObjectLine(line: string): Record<string, unknown> | nul
  * so a transient fault never reads as a deletion.
  *
  * `statSync` FOLLOWS symlinks: a symlinked trace entry is a legitimate source and
- * ingests today; `unlinkSync` does not follow, so the 30-day prune can only ever remove
- * the link itself, never an external target.
+ * ingests today.
  */
 export function statJsonlEntries(dir: string, entries: string[]): Map<string, Stats | null> {
   const kinds = new Map<string, Stats | null>();

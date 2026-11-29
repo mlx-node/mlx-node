@@ -23,6 +23,7 @@ import type { ChatService } from '../chat/service.js';
 import type { CodingAgentsService } from '../coding-agents.js';
 import type { DashboardDb } from '../db/open.js';
 import type { DownloadManager } from '../download.js';
+import type { GithubService } from '../github/service.js';
 import type { LiveWatcher } from '../live.js';
 import type { SystemOneService } from '../systemone.js';
 import { ApiError } from './errors.js';
@@ -87,6 +88,8 @@ export interface MainApiContext extends ApiPaths {
   providers?: ProvidersService;
   /** System One (Clairic + CLEF) async job runner and history. */
   systemone?: SystemOneService;
+  /** The GitHub CLI: sign-in state and link lookups, in memory only. */
+  github?: GithubService;
   /** Host GPU capability probe (cached per runtime; absent in bare unit-test stubs). */
   hostGpu?: () => Promise<CatalogGpuInfo | undefined>;
 }

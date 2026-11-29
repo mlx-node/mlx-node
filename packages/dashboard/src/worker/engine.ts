@@ -9,9 +9,6 @@ import { ingestTraces } from '../ingest/traces.js';
 import { closePrefixCacheWalks } from '../prefix-cache.js';
 import type { DbWorkerBootstrap } from './protocol.js';
 
-/** Trace-file retention passed to the periodic + boot ingest. */
-const RETENTION_DAYS = 30;
-
 export interface DbWorkerEngineCall {
   method: string;
   path: string;
@@ -54,7 +51,7 @@ export function createDbWorkerEngine(boot: DbWorkerBootstrap): DbWorkerEngine {
     let traces: IngestPassResult;
     let runtime: IngestPassResult;
     try {
-      traces = await ingestTraces(dash, tracesDir, { retentionDays: RETENTION_DAYS });
+      traces = await ingestTraces(dash, tracesDir);
     } catch (err) {
       traces = { files: 0, records: 0, pruned: 0, warnings: [String(err)] };
     }

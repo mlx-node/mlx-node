@@ -113,3 +113,24 @@ and a press on the popover (its padding, or the list's scrollbar when scroll bar
 from the input, so that press does not close it and the arrow keys still work after it.
 
 All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
+
+## Adapted from Arc Pro
+
+`components/arc-x/activity-terrain/` is adapted from the Arc Pro block `activity-terrain`. That block is Arc Pro source,
+licensed with the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not
+cover it, and its files are not vendored here. The folder lives under `arc-x` because most of every file changed, so it
+follows the app's rules (CSS modules, tokens, springs from `arc-x/motion/motion.ts`, counters through `NumberValue`)
+instead of staying diffable against upstream.
+
+| | |
+|---|---|
+| Source | Arc Pro block `activity-terrain` (https://uiarc.dev/components/blocks/activity-terrain): `activity-terrain.tsx`, `terrain-engine.ts`, `terrain-data.ts`, `activity-terrain.module.css` |
+| Taken | 2026-11-29 |
+| License | Arc Pro license (not MIT) |
+
+| Upstream file | Here | What changed |
+|---|---|---|
+| `terrain-data.ts` | `terrain-grid.ts` | Replaced. Only the cell type and the index math stay; the seeded week, `Metric` and its helpers are gone. Cells are `{ row, col }` with a kind (`value`, `empty`, `off`). |
+| `terrain-engine.ts` | `terrain-engine.ts` | Grid size from the caller instead of 7 by 24 constants. `springOf` moved to `motion.ts` as `springCoefficients`; the springs are `motionX.terrain`. A color channel per cell beside the height. Top view frames the cells alone inside fixed label bands, draws rounded flat cells and no floor, takes no drag, zoom or fly-in, and has no fog. Axis labels come from the caller (weekdays, month ticks). The readout is a fixed layer on the body, placed with `lib/float-box.ts`. No camera intro; ramp from `--series-1` only. |
+| `activity-terrain.tsx` | `activity-terrain.tsx` | Props instead of module data. The header, toolbar, stats aside, `Delta` and `Rise` are gone, and with them the direct `animated-counter` import. The readout content comes from the caller (`TerrainReadout`). `useId()` is used as it is (upstream stripped it with a regex). Loading and error states. |
+| `activity-terrain.module.css` | `activity-terrain.module.css` | No card, header, stats or spark rules. Plot height per camera; tokens only, durations through `var()`. |

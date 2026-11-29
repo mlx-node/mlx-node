@@ -1,7 +1,7 @@
 /**
  * A seeded, disposable `~/.mlx-node`-shaped home for the dev harness and its screenshots: model folders, 30 days of
  * v2 traces, runtime series, a live heartbeat, a cold cache, agent sessions and coding-agent files. Deterministic for
- * a seed and a `now`. Never point it at the real home: the ingest prunes traces older than 30 days where it reads.
+ * a seed and a `now`. Never point it at the real home: it writes seeded traces, and the ingest keeps every trace file.
  */
 
 import {

@@ -1,0 +1,152 @@
+/*
+ * 2 px short of the line box, top-aligned and moved down 1 px: no line it sits in can grow, whatever the font. An
+ * offset, not block margins: a parent's `> :first-child { margin-top: 0 }` (ExpandableText has one) would drop those.
+ */
+.chip {
+  position: relative;
+  top: 1px;
+  display: inline-flex;
+  box-sizing: border-box;
+  max-width: min(100%, 30rem);
+  height: calc(1.4em - 2px);
+  height: calc(1lh - 2px);
+  align-items: center;
+  padding: 0 var(--space-1-5) 0 var(--space-1);
+  gap: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-chip);
+  background: var(--row-hover);
+  color: var(--foreground);
+  font: inherit;
+  text-decoration: none;
+  vertical-align: top;
+  white-space: nowrap;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard);
+}
+
+.chip[data-kind='advisory'] {
+  max-width: min(100%, 36rem);
+}
+
+.chip[data-form='compact'] {
+  max-width: min(100%, 16rem);
+  margin-inline-start: var(--space-1);
+}
+
+.chip[data-form='compact'][data-kind='advisory'] {
+  max-width: min(100%, 22rem);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chip[data-link]:hover,
+  .compact[data-link]:hover .chip {
+    border-color: var(--border-strong);
+    background: var(--row-active);
+  }
+}
+
+.chip[data-link]:focus-visible,
+.compact[data-link]:focus-visible .chip {
+  border-color: var(--border-strong);
+  background: var(--row-active);
+}
+
+.icon {
+  width: calc(1em + 1px);
+  height: calc(1em + 1px);
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.icon[data-tone='success'] {
+  color: var(--success);
+}
+
+.icon[data-tone='violet'] {
+  color: var(--tone-violet);
+}
+
+.icon[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.icon[data-tone='warning'] {
+  color: var(--warning);
+}
+
+.icon[data-tone='muted'] {
+  color: var(--text-muted);
+}
+
+.ref {
+  min-width: 4ch;
+  flex: 0 1 auto;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+
+.meta {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.sep {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.title {
+  min-width: 0;
+  flex: 0 9999 auto;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+
+.hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@keyframes github-chip-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+.chip[data-fresh] .icon {
+  animation: github-chip-in var(--duration-fast) var(--ease-standard) both;
+}
+
+.chip[data-fresh] .title,
+.chip[data-fresh] .meta,
+.chip[data-fresh] .sep {
+  animation: github-chip-in var(--duration-standard) var(--ease-enter) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chip,
+  .chip[data-link]:hover,
+  .chip[data-link]:focus-visible {
+    transition: none;
+  }
+
+  .chip[data-fresh] .icon,
+  .chip[data-fresh] .title,
+  .chip[data-fresh] .meta,
+  .chip[data-fresh] .sep {
+    animation: none;
+  }
+}
