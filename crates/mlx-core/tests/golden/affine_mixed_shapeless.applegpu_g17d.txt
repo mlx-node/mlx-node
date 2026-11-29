@@ -1,4 +1,4 @@
-# Golden values of bridge outputs, one route per line. native: proven bit-identical to the MLX fork (pin 053e43fec). promoted: MLX's own F32 QuantizedMatmul graph, re-captured on pin bcad39304 after upstream 494c8a6c9.
+# Golden values of bridge outputs, one route per line. native: proven bit-identical to the MLX fork (pin 053e43fec). promoted: MLX's own F32 QuantizedMatmul graph, re-captured on pin 84be893fe after upstream bff10220c (#4682), ba8c005c1 (#4787), 6d38ff93d (#4860), and 5cabdf509 (#4890).
 # One line per case in the gate test's order: first 6 bytes of SHA-256 over dtype, shape and output bytes, base64url, then the route.
 applegpu_g17s = machine
 applegpu_g17d = route
@@ -49,8 +49,8 @@ HsVpbFTY native
 HsVpbFTY native
 HsVpbFTY native
 HsVpbFTY native
-vV38kTyI promoted
-vV38kTyI promoted
+iae28xK5 promoted
+iae28xK5 promoted
 xy4RPg8n native
 xy4RPg8n native
 tO4ZzHkW native
@@ -65,8 +65,8 @@ xUAznE03 native
 xUAznE03 native
 xUAznE03 native
 xUAznE03 native
-k5_tpnwA promoted
-k5_tpnwA promoted
+e64ynD8R promoted
+e64ynD8R promoted
 KzqAS95g native
 KzqAS95g native
 vpkqdS9o promoted
@@ -113,7 +113,7 @@ dkp3zJpR native
 dkp3zJpR native
 dkp3zJpR native
 dkp3zJpR native
-6QGtnmrE promoted
-6QGtnmrE promoted
+Lkv8WxzP promoted
+Lkv8WxzP promoted
 G4zZulKz native
 G4zZulKz native
