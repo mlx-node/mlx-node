@@ -2955,16 +2955,31 @@ fn wave2_batched_ple_and_paged_qsa_parity_int8_bf16_dense_and_sparse() {
                 c.head_dim,
             )
             .unwrap();
+            // `direct_inner()` stores paged QSA KV rows in per-(token, head)
+            // symmetric INT8 (`scale = head_max / 127`). When pre-M3 split-K
+            // BF16 GEMMs (`count >= 5`) shift a pre-quantized value by 1–3
+            // BF16 ULPs across an i8 rounding boundary, the dequantized value
+            // jumps by `1..2 * scale` independent of the element's magnitude.
+            let int8_kv_tol = |a: &MxArray, b: &MxArray| -> f32 {
+                let af = a.astype(DType::Float32).unwrap().to_float32().unwrap();
+                let bf = b.astype(DType::Float32).unwrap().to_float32().unwrap();
+                let peak = af
+                    .iter()
+                    .chain(bf.iter())
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                1e-2f32.max(peak * (3.0 / 127.0))
+            };
             assert_close(
                 &bk,
                 &sk,
-                1e-2,
+                int8_kv_tol(&bk, &sk),
                 &format!("lane {j} layer {layer} logical K rows"),
             );
             assert_close(
                 &bv,
                 &sv,
-                1e-2,
+                int8_kv_tol(&bv, &sv),
                 &format!("lane {j} layer {layer} logical V rows"),
             );
         }
