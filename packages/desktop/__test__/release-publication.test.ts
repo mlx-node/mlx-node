@@ -14,6 +14,8 @@ const names = [
   'Portato-0.0.14-darwin-arm64.zip.blockmap',
   'latest-mac.yml',
   'Portato-0.0.14-win32-arm64-setup.exe',
+  'Portato-0.0.14-linux-arm64.deb',
+  'latest-linux-arm64.yml',
 ];
 let root: string;
 let files: string[];
@@ -92,7 +94,7 @@ describe('desktop release publication', () => {
     ]);
   });
 
-  it('publishes only after all five assets are uploaded and CI succeeds', async () => {
+  it('publishes only after all seven assets are uploaded and CI succeeds', async () => {
     const { github, release, onUpload } = harness();
     prepareDraftRelease(tag, github);
     onUpload.mockImplementation(() => expect(release.isDraft).toBe(true));
@@ -102,7 +104,7 @@ describe('desktop release publication', () => {
     expect(github.mock.calls.at(-1)?.[0]).toEqual(['release', 'edit', tag, '--draft=false', '--verify-tag']);
   });
 
-  it.each(['upload throws', 'missing manifest', 'wrong size', 'unfinished upload'])(
+  it.each(['upload throws', 'missing manifest', 'missing Linux feed', 'wrong size', 'unfinished upload'])(
     'keeps the draft hidden when %s, then allows a successful retry',
     async (failure) => {
       const { github, release, onUpload } = harness();
@@ -112,6 +114,9 @@ describe('desktop release publication', () => {
         if (failure === 'upload throws') throw new Error('connection lost');
         if (failure === 'missing manifest') {
           release.assets = release.assets.filter((asset) => asset.name !== 'latest-mac.yml');
+        }
+        if (failure === 'missing Linux feed') {
+          release.assets = release.assets.filter((asset) => asset.name !== 'latest-linux-arm64.yml');
         }
         if (failure === 'wrong size') manifest.size++;
         if (failure === 'unfinished upload') manifest.state = 'starter';
@@ -136,6 +141,22 @@ describe('desktop release publication', () => {
     await expect(publishDesktopRelease(tag, commit, files, github)).rejects.toThrow('must remain a draft');
     expect(github.mock.calls.every(([args]) => args[1] === 'view')).toBe(true);
   });
+
+  it.each(['Portato-0.0.14-linux-arm64.deb', 'latest-linux-arm64.yml'])(
+    'refuses the release without %s before any release mutation',
+    async (name) => {
+      const { github } = harness();
+      await expect(
+        publishDesktopRelease(
+          tag,
+          commit,
+          files.filter((file) => basename(file) !== name),
+          github,
+        ),
+      ).rejects.toThrow('Linux ARM64 .deb with its update feed');
+      expect(github).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['missing file', 'empty file', 'wrong version'])(
     'rejects %s before any release mutation',

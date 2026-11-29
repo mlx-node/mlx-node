@@ -5,10 +5,17 @@ import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
 import { computeOperations, OperationKind } from 'electron-updater/out/differentialDownloader/downloadPlanBuilder.js';
-import { parseUpdateInfo } from 'electron-updater/out/providers/Provider.js';
+import { findFile, parseUpdateInfo, Provider, resolveFiles } from 'electron-updater/out/providers/Provider.js';
+import { getChannelFilename } from 'electron-updater/out/util.js';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import { assertStagingPercentage, createUpdateArtifacts, writeUpdaterConfig } from '../scripts/update-artifacts.js';
+import {
+  assertStagingPercentage,
+  createLinuxUpdateManifest,
+  createUpdateArtifacts,
+  LINUX_UPDATE_MANIFEST_NAME,
+  writeUpdaterConfig,
+} from '../scripts/update-artifacts.js';
 
 const roots: string[] = [];
 function temporary(): string {
@@ -18,6 +25,7 @@ function temporary(): string {
 }
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  vi.unstubAllEnvs();
 });
 
 describe('update release artifacts', () => {
@@ -122,5 +130,68 @@ describe('update release artifacts', () => {
     expect(readFileSync(join(root, 'app-update.yml'), 'utf-8')).toBe(
       'provider: github\nowner: mlx-node\nrepo: mlx-node\nupdaterCacheDirName: ai.mlxnode.desktop-updater\n',
     );
+  });
+});
+
+describe('Linux update feed', () => {
+  it('is the channel file an arm64 Linux client asks the GitHub provider for', () => {
+    vi.stubEnv('TEST_UPDATER_ARCH', 'arm64');
+    class ChannelProbe extends Provider<never> {
+      constructor() {
+        super({ platform: 'linux', executor: null as never, isUseMultipleRangeRequest: false });
+      }
+      channelFile(): string {
+        return getChannelFilename(this.getDefaultChannelName());
+      }
+      getLatestVersion(): Promise<never> {
+        throw new Error('not used');
+      }
+      resolveFiles(): never[] {
+        throw new Error('not used');
+      }
+    }
+    expect(new ChannelProbe().channelFile()).toBe(LINUX_UPDATE_MANIFEST_NAME);
+  });
+
+  it('describes the .deb so the updater resolves, sizes and checks it', async () => {
+    const root = temporary();
+    const deb = randomBytes(300 * 1024);
+    const debPath = join(root, 'Portato-0.0.26-linux-arm64.deb');
+    writeFileSync(debPath, deb);
+    const { manifestPath } = await createLinuxUpdateManifest({
+      debPath,
+      version: '0.0.26',
+      stagingPercentage: 40,
+      releaseDate: new Date('2026-11-29T00:00:00Z'),
+    });
+    expect(manifestPath).toBe(join(root, LINUX_UPDATE_MANIFEST_NAME));
+    const info = parseUpdateInfo(
+      readFileSync(manifestPath, 'utf-8'),
+      LINUX_UPDATE_MANIFEST_NAME,
+      new URL('https://example.test/'),
+    );
+    const sha512 = createHash('sha512').update(deb).digest('base64');
+    expect(info).toEqual({
+      version: '0.0.26',
+      files: [{ url: 'Portato-0.0.26-linux-arm64.deb', sha512, size: deb.length }],
+      path: 'Portato-0.0.26-linux-arm64.deb',
+      sha512,
+      releaseDate: '2026-11-29T00:00:00.000Z',
+      stagingPercentage: 40,
+    });
+    const base = new URL('https://github.com/mlx-node/mlx-node/releases/download/v0.0.26/');
+    expect(findFile(resolveFiles(info, base), 'deb')?.url.href).toBe(`${base.href}Portato-0.0.26-linux-arm64.deb`);
+  });
+
+  it('refuses a mismatched name, an empty package, and a bad rollout percentage', async () => {
+    const root = temporary();
+    const debPath = join(root, 'Portato-0.0.26-linux-arm64.deb');
+    writeFileSync(debPath, 'deb');
+    await expect(createLinuxUpdateManifest({ debPath, version: '0.0.25' })).rejects.toThrow('filename must match');
+    await expect(createLinuxUpdateManifest({ debPath, version: '0.0.26', stagingPercentage: 101 })).rejects.toThrow(
+      'staging percentage',
+    );
+    writeFileSync(debPath, '');
+    await expect(createLinuxUpdateManifest({ debPath, version: '0.0.26' })).rejects.toThrow('empty Linux .deb');
   });
 });
