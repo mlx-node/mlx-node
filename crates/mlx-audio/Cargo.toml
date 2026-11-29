@@ -13,21 +13,15 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-coreaudio-rs = "0.14.2"
-objc2 = "0.6.4"
-objc2-core-audio = "0.3.2"
-objc2-core-audio-types = "0.3.2"
-objc2-core-foundation = "0.3.2"
-objc2-foundation = { version = "0.3.2", default-features = false, features = [
-  "std",
-  "NSArray",
-  "NSString",
-  "NSUUID",
-  "NSValue",
-] }
+coreaudio-rs = { workspace = true }
+objc2 = { workspace = true }
+objc2-core-audio = { workspace = true }
+objc2-core-audio-types = { workspace = true }
+objc2-core-foundation = { workspace = true }
+objc2-foundation = { workspace = true, features = ["NSArray", "NSString", "NSUUID", "NSValue"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Media_Audio",
   "Win32_System_Com",

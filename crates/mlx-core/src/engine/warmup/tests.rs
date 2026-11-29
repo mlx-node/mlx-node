@@ -222,7 +222,7 @@ fn warmed_serving_creates<B: HybridSchedulerBackend>(inner: B) -> Vec<String> {
         B::SCHEDULER_NAME
     );
     let mut state = HybridSchedulerState::resume(warmed.inner, warmed.next_seq_id).unwrap();
-    let _ = mlx_metal::pipeline_counter::drain_serving();
+    let _ = metal::pipeline_counter::drain_serving();
     crate::engine::pipeline_counter::WARNED
         .lock()
         .unwrap()
@@ -1347,7 +1347,7 @@ where
             sets.push((name, vec![turn]));
         }
     }
-    let _ = mlx_metal::pipeline_counter::drain_serving();
+    let _ = metal::pipeline_counter::drain_serving();
     crate::engine::pipeline_counter::WARNED
         .lock()
         .unwrap()

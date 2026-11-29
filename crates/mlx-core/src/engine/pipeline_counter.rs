@@ -41,7 +41,7 @@ pub(crate) fn install() -> bool {
     if !enabled() {
         return false;
     }
-    match mlx_metal::pipeline_counter::install() {
+    match metal::pipeline_counter::install() {
         Ok(()) => true,
         Err(error) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -63,8 +63,8 @@ pub(crate) fn install() -> bool {
 
 /// Creations on this thread count as loading until the guard drops.
 #[cfg(target_os = "macos")]
-pub(crate) fn loading_scope() -> Option<mlx_metal::pipeline_counter::LoadingScope> {
-    install().then(mlx_metal::pipeline_counter::loading_scope)
+pub(crate) fn loading_scope() -> Option<metal::pipeline_counter::LoadingScope> {
+    install().then(metal::pipeline_counter::loading_scope)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -75,7 +75,7 @@ pub(crate) fn loading_scope() -> Option<()> {
 pub(crate) fn read() -> Option<PipelineStats> {
     #[cfg(target_os = "macos")]
     {
-        let stats = mlx_metal::pipeline_counter::stats()?;
+        let stats = metal::pipeline_counter::stats()?;
         let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         Some(PipelineStats {
             created_loading: count(stats.created_loading),
@@ -103,7 +103,7 @@ pub(crate) fn check_first_warmup(ran_turns: bool, created: u32) {
                 target: "mlx_core::inference",
                 "pipeline counter saw no creation in the first load warm-up; it reads null"
             );
-            mlx_metal::pipeline_counter::declare_dead();
+            metal::pipeline_counter::declare_dead();
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (ran_turns, created);
@@ -113,7 +113,7 @@ pub(crate) fn check_first_warmup(ran_turns: bool, created: u32) {
 /// One warning per pipeline created while serving since the last call.
 pub(crate) fn warn_serving() {
     #[cfg(target_os = "macos")]
-    for created in mlx_metal::pipeline_counter::drain_serving() {
+    for created in metal::pipeline_counter::drain_serving() {
         #[cfg(test)]
         WARNED
             .lock()
@@ -159,7 +159,7 @@ mod tests {
         };
         assert!(install(), "the counter installs in tests");
         let before = read().expect("installed");
-        let _ = mlx_metal::pipeline_counter::drain_serving();
+        let _ = metal::pipeline_counter::drain_serving();
 
         let kernel = "residency_kick";
         state.get_pipeline(kernel).expect("paged pipeline");
@@ -169,7 +169,7 @@ mod tests {
             1,
             "one paged pipeline"
         );
-        let names = mlx_metal::pipeline_counter::drain_serving();
+        let names = metal::pipeline_counter::drain_serving();
         assert_eq!(
             names.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
             vec![kernel]
@@ -182,7 +182,7 @@ mod tests {
         let after_mlx = read().expect("installed");
         let mlx_created = after_mlx.created_serving - after_paged.created_serving;
         assert!(mlx_created >= 1, "the MLX op made a pipeline");
-        let names = mlx_metal::pipeline_counter::drain_serving();
+        let names = metal::pipeline_counter::drain_serving();
         assert_eq!(names.len() as u32, mlx_created, "one name each: {names:?}");
         assert!(
             names.iter().all(|c| !c.name.is_empty() && c.ms >= 0.0),
@@ -208,6 +208,6 @@ mod tests {
             "a creation in a loading scope counts as loading"
         );
         assert_eq!(after_loading.created_serving, after_mlx.created_serving);
-        assert!(mlx_metal::pipeline_counter::drain_serving().is_empty());
+        assert!(metal::pipeline_counter::drain_serving().is_empty());
     }
 }

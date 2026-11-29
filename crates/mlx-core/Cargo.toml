@@ -67,7 +67,7 @@ cc = { workspace = true }
 napi-build = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mlx_metal = { package = "mlx-metal", path = "../mlx-metal" }
+mlx-metal = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
 tokenizers = { workspace = true, features = ["esaxx_fast"] }
@@ -75,7 +75,7 @@ tokenizers = { workspace = true, features = ["esaxx_fast"] }
 [target.'cfg(windows)'.dependencies]
 # esaxx_fast forces the static MSVC CRT. The pure Rust trainer works with Node's DLL CRT.
 tokenizers = { workspace = true }
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
 
 [[bench]]
 name = "attention_vjp_bench"
