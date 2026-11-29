@@ -20,6 +20,22 @@ describe('findBundledAppBinary', () => {
     }
   });
 
+  it('finds resources/native/mlx-agent from inside an Electron Linux app', () => {
+    const root = mkdtempSync(join(tmpdir(), 'bundled-linux-'));
+    try {
+      const deep = join(root, 'opt/Portato/resources/app/node_modules/@mlx-node/agent/dist');
+      mkdirSync(deep, { recursive: true });
+      const start = join(deep, 'binary.js');
+      expect(findBundledAppBinary(start)).toBeUndefined();
+      const bin = join(root, 'opt/Portato/resources/native/mlx-agent');
+      mkdirSync(join(root, 'opt/Portato/resources/native'), { recursive: true });
+      writeFileSync(bin, 'x');
+      expect(findBundledAppBinary(start)).toBe(bin);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('returns undefined outside a bundle', () => {
     expect(findBundledAppBinary('/tmp/somewhere/grok-build.js')).toBeUndefined();
   });
