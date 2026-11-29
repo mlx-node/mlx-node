@@ -963,8 +963,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   installed, skills not installed, or no skills (Off).
 - Files and photos: the row Add files or photos, `⌘U`, paste and drop on the composer all take files the same way
   (`ui/src/lib/chat-attachments.ts`). Small UTF-8 text files work in Chat and Work; PNG, JPEG and WebP pictures work
-  in Chat when the model row of `ChatHostState.models` has `images: true`; PDFs of up to 20 pages work in Chat and
-  Work for the same rows, as page images the page draws itself (below). The page reads the bytes of what was picked,
+  in Chat and Work when the model row of `ChatHostState.models` has `images: true`; PDFs of up to 20 pages work in Chat
+  and Work for the same rows, as page images the page draws itself (below). The page reads the bytes of what was picked,
   pasted or dropped; it never learns a path. The text file goes to the agent as one ACP `resource` block
   (`file:///attached/<name>`, `text/plain`), a picture as one `image` block (no `uri`), a PDF as one `resource` note
   and one `image/jpeg` block per page, all after the one text block, in the order text files, PDF notes, pictures,
@@ -974,9 +974,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     dialog is open (Rename, Permission, Confirm, Settings, the palette), not while the `+` is disabled, and not with 4
     files held. The picker is one hidden `<input type="file" multiple>` with no `accept`; after it closes or is
     cancelled the focus goes back to the text field. Paste takes files only when the clipboard has no plain text.
-  - Row note: Chat and a model that does not see images: "Text files only. This model cannot see images or PDF
-    pages."; Work: "Text files and PDFs in Work" for a model that sees images, else "Text files only in Work"; 4 files
-    held (a PDF still drawing counts): the row is disabled with "Up to 4 files per message".
+  - Row note: a model that does not see images (Chat or Work): "Text files only. This model cannot see images or PDF
+    pages."; 4 files held (a PDF still drawing counts): the row is disabled with "Up to 4 files per message".
   - The content decides, not the type the browser gives: only `image/png`, `image/jpeg` (also `image/jpg`) and
     `image/webp` take the picture path; `application/pdf`, and any file whose name ends in `.pdf` whatever its type,
     take the PDF path; every other file (`.ts` labelled `video/mp2t`, `.svg`, HEIC, a zip) gets the text path. A text file is first looked at in its first 8,192 bytes, so a
@@ -1017,13 +1016,13 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     fits under 4 when it ends and refuses the rest ("Up to 4 files per message"), and the composer on screen follows
     the store, whichever page wrote it. With files and no text
     the field says "Add a message for these files": a message still needs text.
-  - Send is off, first match, after the reasons above: "Reading files…" (also while a PDF draws); a picture in Work; a
-    picture and a model that does not see images (the picture chips say why; nothing is removed); a PDF and such a
-    model, after a model change ("This model cannot read PDF pages. Remove the PDF or pick another model.", its chip
-    "This model cannot see images"); PDF pages that do not fit the message's limits below ("This conversation cannot
-    carry these pages. Start a new chat to send them."); a picture when the conversation's stored pictures and the
-    new ones pass 40 MiB of base64 (below); text plus files and PDF notes over 90,000 bytes; the estimate over 80 % of
-    a known window. A window the host state does not know yet blocks nothing. `send()` runs the
+  - Send is off, first match, after the reasons above: "Reading files…" (also while a PDF draws); a picture and a model
+    that does not see images (the picture chips say why; nothing is removed); a PDF and such a model, after a model
+    change ("This model cannot read PDF pages. Remove the PDF or pick another model.", its chip "This model cannot see
+    images"); PDF pages that do not fit the message's limits below ("This conversation cannot carry these pages. Start a
+    new chat to send them."); a picture when the conversation's stored pictures and the new ones pass 40 MiB of base64
+    or the conversation image cap (64, or 4 on Flash Next, below); text plus files and PDF notes over 90,000 bytes; the
+    estimate over 80 % of a known window. A window the host state does not know yet blocks nothing. `send()` runs the
     same checks, so Retry and Send again cannot pass them.
   - Retry and Send again resend the files while this window holds them. A failed send keeps one `failed` record per
     place (conversation or the New screen; text, files and the failure's strip, in `pages/chat/drafts.ts`). The message
@@ -1054,12 +1053,12 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   | file name                                   | 255 characters in; stored as the base name, controls and `#"<>/\` as `_`, cut to 120      | route                                                                 |
   | picture file picked                         | 20 MiB, PNG / JPEG / WebP                                                                 | page, before the decode                                               |
   | picture sent                                | PNG or JPEG, ≤ 1,000,000 bytes, ≤ 2000 px a side, ≤ 2,400,000 px, ≥ 8 px a side, ≥ 512 px | page; route checks length, base64, bytes and the first bytes          |
-  | pictures                                    | Chat only, model row `images: true`                                                       | page; service (`attachment-refused`); engine (400, below)             |
+  | pictures                                    | Chat and Work, model row `images: true`                                                   | page; service (`attachment-refused`); engine (400, below)             |
   | PDF file picked                             | 50 MiB; one of the 4 files whatever its pages                                             | page, before the open                                                 |
   | PDF pages in one message                    | 1 to 20; Chat and Work, model row `images: true`                                          | page; route; service (`attachment-refused`)                           |
   | PDF page sent                               | JPEG, ≤ 589,824 bytes, the drawn size above, ≥ 8 px a side, ≥ 512 px                      | page; route checks length, padded base64, bytes and the first bytes   |
   | page and picture base64 of one message      | 6 MiB (the agent trims old pictures from 13 MiB down to 8 MiB, so 2 MiB stay for text)    | page; route (`attachment-refused`)                                    |
-  | images one conversation holds               | 64: picture blocks, PDF pages and tool-result pictures of its entries; Flash Next 4       | page; service (`pictures-full`, the 64)                               |
+  | images one conversation holds               | 64: picture blocks, PDF pages and tool-result pictures of its entries; Flash Next 4       | page; service (`pictures-full`)                                       |
   | `/v1/messages`, `/v1/messages/count_tokens` | 16 MiB body (other engine routes 10 MiB), listed as `max_request_bytes` in `/v1/models`   | engine router; the agent drops old pictures from 13 MiB down to 8 MiB |
   | pictures one chat keeps                     | 40 MiB of stored base64 (about 31 full-size pictures), so text and tools keep 24 MiB      | page; service (`pictures-full`): "Start a new chat to send more."     |
   | the session file the thread is read from    | 64 MiB; past it the thread shows only "Some messages could not be read"                   | reader                                                                |
@@ -1685,8 +1684,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   A folder the server refuses (`cwd-invalid` from the branch read) gives the chip a danger dot and the
   sentence as its title. In Chat the strip holds "Work in a folder": the popover with the recent folders only
   ("Recent folders"; with none a click opens the dialog), and a pick chooses the folder,
-  then switches to Work (text and files carry over, as both modes share the New place; a picture gets Work's refused
-  mark); Cancel stays in Chat. After the first send the strip goes and the folder is fixed (the conversation's real
+  then switches to Work (text and files carry over, as both modes share the New place); Cancel stays in Chat. After the first send the strip goes and the folder is fixed (the conversation's real
   path); an open conversation's chip sits at the top right of the bar and only shows the folder: its popover has the
   whole path and Copy path. The server
   checks the folder (`src/chat/work-folder.ts`): not absolute, missing, not a folder, unreadable, `/` or the top of the
@@ -1721,10 +1719,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   is still opening a conversation in it (a fork past its soft deadline holds it until its late copy lands), so a folder
   with any file stays and a fork keeps it. A removed folder's record goes with it. The app never deletes a file there.
   The Sessions page shows such a session by its real folder.
-- **Files.** Text files as in Chat; PDFs of up to 20 pages for a model whose row has `images: true`, drawn into page
-  images in the composer and sent as the prompt's image blocks, exactly as in Chat (Files and photos, above). Pictures
-  stay Chat only: the page refuses one when it is added ("{name} was not added. Images work in Chat only for now.")
-  and the service refuses an `image` item in Work. A model change keeps the PDF chip and holds Send as in Chat.
+- **Files.** Text files, pictures, and PDFs of up to 20 pages as in Chat (Files and photos, above): pictures and PDFs
+  work for a model whose row has `images: true`, drawn in the composer and sent as the prompt's image blocks. A model
+  change keeps picture and PDF chips and holds Send as in Chat.
 - **The PDF tool** (`src/chat/agent/pdf-tool.ts`, `src/chat/pdf-store.ts`). A PDF of up to 320 pages that does not fit
   the message is read by the saved workflow `read-pdf`: reader agents of type `pdf-reader` read its page files 4 at a
   time, one after another, retry a group that gave no notes, and the run's report (at most 16,000 bytes, its first line
@@ -3461,9 +3458,9 @@ here.") at the route; the service then refuses what the conversation's mode and 
 `{kind: 'image', mediaType: 'image/png' | 'image/jpeg', data}` (base64, no `data:` prefix) and `{kind: 'pdf', name,
 images}` (1 to 20 base64 JPEG pages, in order); an empty list is no list, and an item that breaks a limit of [Chat and
 Work](#chat-and-work) is 400 with `reason: 'attachment-refused'` ("The attached files were refused."); a text file
-whose first line is a PDF note's first line is refused too. The service refuses a picture in Work, and a picture or a
-PDF for a model whose row is not `images: true`, the same way; images past the 40 MiB store or the 64 a conversation
-holds are 409 `pictures-full`. A `pdf` item may instead be `{kind: 'pdf', name, stage, pages}` (a stage id and 1 to
+whose first line is a PDF note's first line is refused too. The service refuses a picture or a PDF for a model whose
+row is not `images: true` the same way, in Chat and Work; images past the 40 MiB store or the conversation image cap
+(64, or 4 on Flash Next) are 409 `pictures-full`. A `pdf` item may instead be `{kind: 'pdf', name, stage, pages}` (a stage id and 1 to
 320 pages; one such item per message): the service takes it only in Work while the PDF tool is there, for a model that
 sees images, and for a stage this host run holds whole. `POST /api/chat/pdf-stage {stage, page, pages, data}` takes
 one page (`stage: null` with page 1 opens a stage; each page after it must be the next one) and answers `{stage}`;

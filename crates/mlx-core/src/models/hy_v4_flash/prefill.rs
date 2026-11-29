@@ -492,6 +492,7 @@ impl<R> Driver<'_, R> {
             let want = Want {
                 logits: if last { Logits::Last } else { Logits::None },
                 hidden: self.hidden,
+                topk: false,
             };
             let fired = Cell::new(false);
             let watch = |layer: usize| {

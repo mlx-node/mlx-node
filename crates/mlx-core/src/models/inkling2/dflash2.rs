@@ -128,11 +128,30 @@ impl Default for Inkling2VerifyTreePolicy {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only thread-local override for `Inkling2VerifyTreePolicy::from_env().mode`
+    /// so parallel unit tests can exercise `Auto`, `Always`, and `Off` deterministically
+    /// without racing on process-global `MLX_INKLING2_VERIFY_TREE`.
+    pub(crate) static TEST_VERIFY_TREE_MODE_OVERRIDE: std::cell::Cell<Option<Inkling2VerifyTreeMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Inkling2VerifyTreePolicy {
     /// Parse Inkling-2-Mini verify-tree policy from environment variables.
     pub(crate) fn from_env() -> Self {
-        let mode_raw = std::env::var("MLX_INKLING2_VERIFY_TREE").ok();
-        let mode = Inkling2VerifyTreeMode::parse(mode_raw.as_deref());
+        #[cfg(test)]
+        let mode = TEST_VERIFY_TREE_MODE_OVERRIDE
+            .with(std::cell::Cell::get)
+            .unwrap_or_else(|| {
+                let mode_raw = std::env::var("MLX_INKLING2_VERIFY_TREE").ok();
+                Inkling2VerifyTreeMode::parse(mode_raw.as_deref())
+            });
+        #[cfg(not(test))]
+        let mode = {
+            let mode_raw = std::env::var("MLX_INKLING2_VERIFY_TREE").ok();
+            Inkling2VerifyTreeMode::parse(mode_raw.as_deref())
+        };
         let lookup_enabled = !matches!(
             std::env::var("MLX_INKLING2_LOOKUP")
                 .ok()
@@ -1466,11 +1485,26 @@ impl Inkling2Inner {
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
+        image_embeddings: Option<&MxArray>,
         prefix: &super::paged_forward::Inkling2PrefixState,
         ctx: &mut Inkling2Dflash2Context,
     ) -> Result<MxArray> {
         if tokens.is_empty() {
             return Err(Error::from_reason("Inkling2 DFlash2 prefill: empty tokens"));
+        }
+        let mut img_cursor = 0usize;
+        if let Some(img_emb) = image_embeddings {
+            let total_pads = tokens
+                .iter()
+                .filter(|&&tok| tok == crate::tools::inkling::IMAGE_PAD_ID)
+                .count();
+            let img_rows = img_emb.shape()?[0] as usize;
+            if total_pads != img_rows {
+                return Err(Error::from_reason(format!(
+                    "Inkling2 DFlash2 prefill: prompt has {total_pads} IMAGE_PAD tokens \
+                     but image_embeddings has {img_rows} rows"
+                )));
+            }
         }
         let (chunk_limit, bs) = {
             let rt = self.paged.as_ref().ok_or_else(|| {
@@ -1600,11 +1634,31 @@ impl Inkling2Inner {
                 self.record_tokens_all_exclusive(seq_id, sub_chunk)
                     .map_err(Error::from_reason)?;
 
+                let chunk_img = if let Some(img_emb) = image_embeddings {
+                    let pad_count = sub_chunk
+                        .iter()
+                        .filter(|&&tok| tok == crate::tools::inkling::IMAGE_PAD_ID)
+                        .count();
+                    if pad_count > 0 {
+                        let d = img_emb.shape()?[1];
+                        let slice = img_emb.slice(
+                            &[img_cursor as i64, 0],
+                            &[(img_cursor + pad_count) as i64, d],
+                        )?;
+                        img_cursor += pad_count;
+                        Some(slice)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 let tap_arg: &[usize] = if needs_taps { &tap_visits } else { &[] };
                 let (logits_opt, taps) = self.forward_paged_single_chunk_with_taps(
                     seq_id,
                     sub_chunk,
-                    None,
+                    chunk_img.as_ref(),
                     first_pos,
                     is_final_chunk,
                     tap_arg,
@@ -1643,7 +1697,16 @@ impl Inkling2Inner {
 
                 if is_final_chunk {
                     final_logits = logits_opt;
-                } else {
+                } else if abs_sub_end == abs_chunk_end {
+                    let mut ctx_arrays = Vec::new();
+                    ctx.collect_arrays(&mut ctx_arrays);
+                    ctx_arrays.retain(|arr| !arr.is_available());
+                    if !ctx_arrays.is_empty() {
+                        MxArray::flush_graph_barrier_with_context(
+                            &ctx_arrays,
+                            "inkling2_dflash2_prefill_chunk",
+                        )?;
+                    }
                     crate::array::clear_cache();
                 }
                 abs_sub_start = abs_sub_end;
@@ -2289,7 +2352,7 @@ mod unit_tests {
 
             let mut ctx = Inkling2Dflash2Context::new(&inner.dflash2.as_ref().unwrap().config);
             let _logits = inner
-                .paged_prefill_dflash2_with_taps(seq_id, &prompt, &prefix, &mut ctx)
+                .paged_prefill_dflash2_with_taps(seq_id, &prompt, None, &prefix, &mut ctx)
                 .expect("paged_prefill_dflash2_with_taps");
 
             let rt = inner.paged.as_ref().expect("paged");
@@ -2354,7 +2417,7 @@ mod unit_tests {
             .expect("prepare control");
         let mut ctx = Inkling2Dflash2Context::new(&ctrl.dflash2.as_ref().unwrap().config);
         let _ = ctrl
-            .paged_prefill_dflash2_with_taps(2, &prompt, &prefix, &mut ctx)
+            .paged_prefill_dflash2_with_taps(2, &prompt, None, &prefix, &mut ctx)
             .expect("control prefill");
         let depths: Vec<usize> = ctrl
             .paged
@@ -2369,6 +2432,103 @@ mod unit_tests {
             depths,
             vec![224],
             "control run without extra breakpoint must capture only junction 224"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn paged_prefill_with_draft_state_defers_draft_eval_past_ttft_and_matches_eager() {
+        use crate::engine::backend::PagedBackend;
+        use crate::engine::dspark_turn::PagedDsparkBackend;
+        use crate::stream::Stream;
+
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+
+        // Prompt length 133 with bs=32 and chunk_limit=256 splits at interior junction 128
+        // followed by a 5-token tail [128..133), mirroring the real 1733-token (1728 + 5) case.
+        let prompt: Vec<u32> = (0u32..133u32).map(|i| 10 + ((i * 7) % 70)).collect();
+        let gen_stream = Stream::generation();
+
+        let run_case = |eager_eval_before_y: bool| -> (u32, Vec<i32>) {
+            let mut inner =
+                super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+                    512, None, 64, 2,
+                );
+            inner.paged.as_mut().expect("paged").prefill_chunk_size = 256;
+            let prefix = inner
+                .prime_dspark_prefix_state(&prompt, true, 0xDF33)
+                .expect("prime_dspark_prefix_state");
+            let suffix = &prompt[prefix.effective_cached_prefix_len..];
+            let logits = inner
+                .paged_prefill_with_draft_state(suffix, &prefix, gen_stream)
+                .expect("paged_prefill_with_draft_state");
+            let seq_id = inner.paged.as_ref().unwrap().active_seq;
+
+            let mut ctx_arrays = Vec::new();
+            inner
+                .dspark_turn_contexts
+                .get(&seq_id)
+                .expect("dflash2 ctx stored")
+                .collect_arrays(&mut ctx_arrays);
+            assert!(
+                ctx_arrays.iter().any(|a| !a.is_available()),
+                "paged_prefill_with_draft_state must leave draft_ctx lazy before y.eval() (zero pre-TTFT draft sync)"
+            );
+
+            if eager_eval_before_y {
+                inner
+                    .dspark_turn_contexts
+                    .get(&seq_id)
+                    .unwrap()
+                    .eval_state()
+                    .unwrap();
+            }
+
+            let y = logits.argmax(0, Some(false)).unwrap();
+            y.eval();
+            let first_tok = y.item_at_int32(0).unwrap() as u32;
+
+            if !eager_eval_before_y {
+                // `y.eval()` must NOT have forced evaluation of the unrelated 5-layer DFlash2 KV rings.
+                let mut post_y_arrays = Vec::new();
+                inner
+                    .dspark_turn_contexts
+                    .get(&seq_id)
+                    .unwrap()
+                    .collect_arrays(&mut post_y_arrays);
+                assert!(
+                    post_y_arrays.iter().any(|a| !a.is_available()),
+                    "y.eval() must complete without waiting for DFlash2 context KV rings"
+                );
+            }
+
+            // Wave 0 draft proposal must materialize the lazy draft context and match eager bit-for-bit.
+            let mut ctx = inner.dspark_turn_contexts.remove(&seq_id).unwrap();
+            let draft_ids = match &mut ctx {
+                Inkling2DraftContext::Dflash2(dctx) => {
+                    let draft = inner.dflash2.as_ref().unwrap();
+                    let mut view = inner.target_view();
+                    let mut prop = dctx
+                        .propose_greedy_chain(draft, &mut view, first_tok, 7, true, false)
+                        .expect("wave 0 propose_greedy_chain");
+                    prop.materialize_draft_ids_only().unwrap();
+                    prop.draft_ids
+                }
+                _ => panic!("expected DFlash2 draft context"),
+            };
+            inner.dspark_turn_contexts.insert(seq_id, ctx);
+            inner.finalize_paged_turn(true, 0xDF33);
+            (first_tok, draft_ids)
+        };
+
+        let (tok_lazy, drafts_lazy) = run_case(false);
+        let (tok_eager, drafts_eager) = run_case(true);
+        assert_eq!(tok_lazy, tok_eager, "first token must match eager baseline");
+        assert_eq!(
+            drafts_lazy, drafts_eager,
+            "wave 0 DFlash2 draft IDs from deferred draft_ctx must match eager eval bit-for-bit"
         );
     }
 }

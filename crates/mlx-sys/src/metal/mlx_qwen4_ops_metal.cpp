@@ -10,10 +10,13 @@
 #include <string_view>
 #ifdef MLX_NODE_METAL_ENABLED
 #include "metal/common/quantized.h"
+#include "mlx/allocator.h"
+#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/jit/includes.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
+#include "mlx_paged_metallib.h"
 #endif
 
 namespace {
@@ -1101,3 +1104,322 @@ bool mlx_qwen4_gather_pages(mlx_array *keys, mlx_array *values,
 }
 
 }  // extern "C"
+
+namespace {
+
+#ifdef MLX_NODE_METAL_ENABLED
+struct PagedQsaParams {
+  uint32_t total_rows;
+  uint32_t num_q_heads;
+  uint32_t num_kv_heads;
+  uint32_t gqa_factor;
+  uint32_t head_groups;
+  uint32_t page_size;
+  uint32_t pool_blocks;
+  uint32_t max_pages;
+  uint32_t block_size;
+  uint32_t topk_blocks;
+  float scale;
+  uint32_t pad;
+};
+static_assert(sizeof(PagedQsaParams) == 48, "PagedQsaParams ABI");
+
+inline array ensure_paged_qsa_contiguous(
+    const array &input,
+    mlx::core::Stream s,
+    mlx::core::metal::CommandEncoder &enc) {
+  if (input.flags().row_contiguous) {
+    return input;
+  }
+  array copy(input.shape(), input.dtype(), nullptr, {});
+  copy.set_data(mlx::core::allocator::malloc(copy.nbytes()));
+  mlx::core::copy_gpu(
+      input, copy,
+      input.ndim() == 0 ? mlx::core::CopyType::Scalar
+                        : mlx::core::CopyType::General,
+      s);
+  enc.add_temporary(copy);
+  return copy;
+}
+
+MTL::ComputePipelineState *
+get_cached_paged_qsa_pipe(mlx::core::metal::Device &d,
+                          const std::string &name) {
+  thread_local const void *cached_dev = nullptr;
+  thread_local std::unordered_map<std::string, MTL::ComputePipelineState *>
+      cache;
+  const void *cur_dev = static_cast<const void *>(d.mtl_device());
+  if (cached_dev != cur_dev) {
+    cache.clear();
+    cached_dev = cur_dev;
+  }
+  auto it = cache.find(name);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  auto *pipe = mlx::core::fast::paged::get_prebuilt_kernel(
+      d, "qwen4_paged_qsa", "paged_qsa", name);
+  cache.emplace(name, pipe);
+  return pipe;
+}
+
+std::string paged_qsa_kernel_name(int head_dim, bool is_int8,
+                                  int heads_per_group) {
+  return std::string("qwen4_paged_qsa_attn_d") + std::to_string(head_dim) +
+         (is_int8 ? "_int8_h" : "_bf16_h") + std::to_string(heads_per_group);
+}
+
+inline void bind_paged_qsa_pool_plane(
+    mlx::core::metal::CommandEncoder &enc,
+    const array &plane,
+    int idx,
+    uint32_t pool_blocks,
+    size_t active_blocks) {
+  // Charge only the active-block upper bound reachable via `block_tables`
+  // (`min(pool_blocks, num_lanes * max_pages)`) to MLX's command-buffer memory
+  // budget instead of the entire KV pool (up to 3 GiB at long context).
+  const bool bounded = active_blocks < pool_blocks &&
+      plane.ndim() >= 2 &&
+      plane.shape(0) == static_cast<int>(pool_blocks) &&
+      plane.flags().row_contiguous &&
+      plane.offset() == 0 &&
+      plane.data_size() == plane.size() &&
+      (plane.data_size() % pool_blocks) == 0;
+  if (bounded) {
+    const size_t units_per_block = plane.data_size() / pool_blocks;
+    enc.set_input_array_with_budget(
+        plane, idx, units_per_block * active_blocks);
+  } else {
+    enc.set_input_array(plane, idx);
+  }
+}
+
+class Qwen4PagedQsaAttentionBatch final : public mlx::core::UnaryPrimitive {
+public:
+  Qwen4PagedQsaAttentionBatch(mlx::core::Stream s, float scale, int page_size,
+                              int block_size, int heads_per_group, bool is_int8,
+                              int head_dim)
+      : UnaryPrimitive(s), scale_(scale), page_size_(page_size),
+        block_size_(block_size), heads_per_group_(heads_per_group),
+        is_int8_(is_int8), head_dim_(head_dim) {}
+
+  DEFINE_NAME(Qwen4PagedQsaAttentionBatch)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    if (typeid(*this) != typeid(other)) {
+      return false;
+    }
+    const auto &o = static_cast<const Qwen4PagedQsaAttentionBatch &>(other);
+    return scale_ == o.scale_ && page_size_ == o.page_size_ &&
+           block_size_ == o.block_size_ &&
+           heads_per_group_ == o.heads_per_group_ && is_int8_ == o.is_int8_ &&
+           head_dim_ == o.head_dim_;
+  }
+
+  std::vector<Shape>
+  output_shapes(const std::vector<array> &inputs) override {
+    return {inputs[0].shape()};
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("Qwen4PagedQsaAttentionBatch requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    auto &s = stream();
+    auto &d = mlx::core::metal::device(s.device);
+    auto &enc = mlx::core::metal::get_command_encoder(s);
+
+    // Normalize all 10 inputs BEFORE binding pipeline/buffers.
+    std::vector<array> bound;
+    bound.reserve(inputs.size());
+    for (const auto &in : inputs) {
+      bound.push_back(ensure_paged_qsa_contiguous(in, s, enc));
+    }
+
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
+
+    const uint32_t num_q_heads = static_cast<uint32_t>(bound[0].shape(1));
+    const uint32_t total_rows = static_cast<uint32_t>(bound[0].shape(2));
+    const uint32_t pool_blocks = static_cast<uint32_t>(bound[1].shape(0));
+    const uint32_t num_kv_heads = static_cast<uint32_t>(bound[1].shape(1));
+    const uint32_t gqa = num_q_heads / num_kv_heads;
+    const uint32_t head_groups =
+        (gqa + static_cast<uint32_t>(heads_per_group_) - 1u) /
+        static_cast<uint32_t>(heads_per_group_);
+    const uint32_t max_pages = static_cast<uint32_t>(bound[5].shape(1));
+    const uint32_t topk_blocks = static_cast<uint32_t>(bound[8].shape(1));
+
+    const PagedQsaParams params{
+        total_rows,
+        num_q_heads,
+        num_kv_heads,
+        gqa,
+        head_groups,
+        static_cast<uint32_t>(page_size_),
+        pool_blocks,
+        max_pages,
+        static_cast<uint32_t>(block_size_),
+        topk_blocks,
+        scale_,
+        0u,
+    };
+
+    const uint32_t num_lanes = static_cast<uint32_t>(bound[5].shape(0));
+    const size_t active_blocks = std::min<size_t>(
+        pool_blocks, size_t(num_lanes) * size_t(max_pages));
+    const std::string kname =
+        paged_qsa_kernel_name(head_dim_, is_int8_, heads_per_group_);
+    auto *pipe = get_cached_paged_qsa_pipe(d, kname);
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_input_array(bound[0], 0);
+    bind_paged_qsa_pool_plane(enc, bound[1], 1, pool_blocks, active_blocks);
+    bind_paged_qsa_pool_plane(enc, bound[2], 2, pool_blocks, active_blocks);
+    if (is_int8_) {
+      bind_paged_qsa_pool_plane(enc, bound[3], 3, pool_blocks, active_blocks);
+      bind_paged_qsa_pool_plane(enc, bound[4], 4, pool_blocks, active_blocks);
+    } else {
+      enc.set_input_array(bound[3], 3);
+      enc.set_input_array(bound[4], 4);
+    }
+    for (int i = 5; i < 10; ++i) {
+      enc.set_input_array(bound[i], i);
+    }
+    enc.set_output_array(out, 10);
+    enc.set_bytes(params, 11);
+    enc.dispatch_threadgroups(MTL::Size(total_rows, num_kv_heads, head_groups),
+                              MTL::Size(kQsaThreads, 1u, 1u));
+  }
+
+private:
+  float scale_;
+  int page_size_;
+  int block_size_;
+  int heads_per_group_;
+  bool is_int8_;
+  int head_dim_;
+};
+#endif
+
+} // namespace
+
+extern "C" mlx_array *mlx_qwen4_paged_qsa_attention_batch(
+    mlx_array *queries, mlx_array *k_pool, mlx_array *v_pool,
+    mlx_array *k_scales, mlx_array *v_scales, mlx_array *block_tables,
+    mlx_array *row_to_lane, mlx_array *query_ends, mlx_array *selected_blocks,
+    mlx_array *dense_mode, float scale, int page_size, int block_size) {
+#ifdef MLX_NODE_METAL_ENABLED
+  try {
+    if (!mlx::core::metal::is_available() ||
+        !(mlx::core::default_device() == mlx::core::Device::gpu)) {
+      return nullptr;
+    }
+    if (!queries || !k_pool || !v_pool || !k_scales || !v_scales ||
+        !block_tables || !row_to_lane || !query_ends || !selected_blocks ||
+        !dense_mode || !std::isfinite(scale) || page_size <= 0 ||
+        block_size <= 0) {
+      return nullptr;
+    }
+    const auto &q = *reinterpret_cast<array *>(queries);
+    const auto &kp = *reinterpret_cast<array *>(k_pool);
+    const auto &vp = *reinterpret_cast<array *>(v_pool);
+    const auto &ks_in = *reinterpret_cast<array *>(k_scales);
+    const auto &vs_in = *reinterpret_cast<array *>(v_scales);
+    const auto &bt = *reinterpret_cast<array *>(block_tables);
+    const auto &r2l = *reinterpret_cast<array *>(row_to_lane);
+    const auto &qends = *reinterpret_cast<array *>(query_ends);
+    const auto &sel = *reinterpret_cast<array *>(selected_blocks);
+    const auto &dense = *reinterpret_cast<array *>(dense_mode);
+
+    if (q.ndim() != 4 || q.shape(0) != 1 || q.dtype() != mlx::core::bfloat16) {
+      return nullptr;
+    }
+    const int num_q_heads = q.shape(1);
+    const int total_rows = q.shape(2);
+    const int head_dim = q.shape(3);
+    if (total_rows < 1 || (head_dim != 128 && head_dim != 256)) {
+      return nullptr;
+    }
+    if (kp.ndim() != 4 || kp.shape() != vp.shape() ||
+        kp.dtype() != vp.dtype()) {
+      return nullptr;
+    }
+    const int num_kv_heads = kp.shape(1);
+    if (num_kv_heads <= 0 || num_q_heads % num_kv_heads != 0 ||
+        !token_major_page(kp, vp, num_kv_heads, head_dim, page_size)) {
+      return nullptr;
+    }
+    const bool is_int8 = (kp.dtype() == mlx::core::int8);
+    if (!is_int8 && kp.dtype() != mlx::core::bfloat16) {
+      return nullptr;
+    }
+    array ks = ks_in;
+    array vs = vs_in;
+    if (is_int8) {
+      if (!int8_page_scales_valid(kp, ks, vs, head_dim)) {
+        return nullptr;
+      }
+    } else {
+      if (ks.size() == 0 || ks.dtype() != mlx::core::float32) {
+        ks = array({1.0f}, mlx::core::float32);
+      }
+      if (vs.size() == 0 || vs.dtype() != mlx::core::float32) {
+        vs = array({1.0f}, mlx::core::float32);
+      }
+    }
+    if (bt.ndim() != 2 || bt.dtype() != mlx::core::int32 || bt.shape(0) < 1 ||
+        bt.shape(1) < 1 || r2l.shape() != Shape{total_rows} ||
+        r2l.dtype() != mlx::core::int32 ||
+        qends.shape() != Shape{total_rows} ||
+        qends.dtype() != mlx::core::int32 || sel.ndim() != 2 ||
+        sel.shape(0) != total_rows || sel.shape(1) < 1 ||
+        sel.dtype() != mlx::core::int32 ||
+        dense.shape() != Shape{total_rows} ||
+        dense.dtype() != mlx::core::int32) {
+      return nullptr;
+    }
+
+    auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
+    auto &dev = mlx::core::metal::device(stream.device);
+    const int gqa = num_q_heads / num_kv_heads;
+    int chosen_heads = 0;
+    for (int h = std::min(2, gqa); h >= 1; --h) {
+      auto *pipe = get_cached_paged_qsa_pipe(
+          dev, paged_qsa_kernel_name(head_dim, is_int8, h));
+      if (pipe && pipe->threadExecutionWidth() == kQsaSimdWidth &&
+          pipe->maxTotalThreadsPerThreadgroup() >= kQsaThreads) {
+        chosen_heads = h;
+        break;
+      }
+    }
+    if (chosen_heads == 0) {
+      return nullptr;
+    }
+
+    auto prim = std::make_shared<Qwen4PagedQsaAttentionBatch>(
+        stream, scale, page_size, block_size, chosen_heads, is_int8, head_dim);
+    std::vector<array> inputs{q,  kp,  vp,    std::move(ks), std::move(vs),
+                              bt, r2l, qends, sel,           dense};
+    array out(q.shape(), q.dtype(), prim, std::move(inputs));
+    return reinterpret_cast<mlx_array *>(new array(std::move(out)));
+  } catch (const std::exception &e) {
+    std::cerr << "Qwen4 batched paged QSA attention: " << e.what() << std::endl;
+    return nullptr;
+  }
+#else
+  (void)queries;
+  (void)k_pool;
+  (void)v_pool;
+  (void)k_scales;
+  (void)v_scales;
+  (void)block_tables;
+  (void)row_to_lane;
+  (void)query_ends;
+  (void)selected_blocks;
+  (void)dense_mode;
+  (void)scale;
+  (void)page_size;
+  (void)block_size;
+  return nullptr;
+#endif
+}

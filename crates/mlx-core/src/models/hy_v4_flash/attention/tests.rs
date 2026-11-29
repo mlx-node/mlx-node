@@ -403,23 +403,33 @@ fn truncate_then_replay_equals_the_first_pass() {
     for attn in [Attn::Sliding, Attn::Indexed] {
         let g = geometry(attn);
         let (w, rw) = weights(&g, 23);
-        let (mla, hs) = (Mla::new(g.clone(), &w).unwrap(), inputs(9, 5));
+        let total = g.window + WINDOW_SLACK + 2;
+        let cut = total - WINDOW_SLACK;
+        let (mla, hs) = (Mla::new(g.clone(), &w).unwrap(), inputs(total, 5));
         let want = reference(&g, &rw, &hs);
-        let mut layer = Layer::new(&g, 16);
-        run_split(&mla, &w, &mut layer, &hs, 0, &[9]);
-        layer.truncate(9 - WINDOW_SLACK).unwrap();
-        assert_eq!(layer.cache.len(), 6);
-        let got = run_split(&mla, &w, &mut layer, &hs[6..], 6, &[1, 2]);
-        assert_rows(&got, &want[6..], &format!("{attn:?} replay"));
+        let mut layer = Layer::new(&g, total + 4);
+        run_split(&mla, &w, &mut layer, &hs, 0, &[total]);
+        layer.truncate(cut).unwrap();
+        assert_eq!(layer.cache.len(), cut);
+        let got = run_split(
+            &mla,
+            &w,
+            &mut layer,
+            &hs[cut..],
+            cut,
+            &[1, WINDOW_SLACK - 1],
+        );
+        assert_rows(&got, &want[cut..], &format!("{attn:?} replay"));
     }
 }
 
 #[test]
 fn sliding_ring_refuses_a_truncate_past_its_slack() {
     let (g, w, mla) = make_mla(Attn::Sliding, 3);
-    let mut layer = Layer::new(&g, 16);
-    run_split(&mla, &w, &mut layer, &inputs(9, 8), 0, &[9]);
-    assert!(layer.truncate(9 - WINDOW_SLACK - 1).is_err() && layer.cache.len() == 9);
+    let total = g.window + WINDOW_SLACK + 2;
+    let mut layer = Layer::new(&g, total + 4);
+    run_split(&mla, &w, &mut layer, &inputs(total, 8), 0, &[total]);
+    assert!(layer.truncate(total - WINDOW_SLACK - 1).is_err() && layer.cache.len() == total);
     layer.truncate(0).unwrap();
     assert!(layer.cache.is_empty());
 }
@@ -494,35 +504,43 @@ fn ring_vals(wk: WindowKeys<'_>, range: std::ops::Range<usize>) -> (Vec<f32>, us
 
 #[test]
 fn window_ring_keeps_window_plus_slack() {
-    let mut ring = WindowRing::new(4, WINDOW_SLACK, 2);
-    let (v, cap) = ring_vals(ring.append(&positions(0..5), 0).unwrap(), 0..5);
-    assert_eq!((cap, v.as_slice()), (7, &[0., 1., 2., 3., 4.][..]));
-    let (v, cap) = ring_vals(ring.append(&positions(5..9), 5).unwrap(), 2..9);
-    assert_eq!(
-        (cap, ring.kept(), v.as_slice()),
-        (7, 7, &[2., 3., 4., 5., 6., 7., 8.][..])
-    );
-    let (v, _) = ring_vals(ring.append(&positions(9..10), 9).unwrap(), 3..10);
-    assert_eq!(v, [3., 4., 5., 6., 7., 8., 9.]);
+    let win = 4usize;
+    let cap = win + WINDOW_SLACK;
+    let mut ring = WindowRing::new(win, WINDOW_SLACK, 2);
+    let (v, got_cap) = ring_vals(ring.append(&positions(0..5), 0).unwrap(), 0..5);
+    assert_eq!((got_cap, v.as_slice()), (cap, &[0., 1., 2., 3., 4.][..]));
+    let n2 = cap + 2;
+    let (v, got_cap) = ring_vals(ring.append(&positions(5..n2), 5).unwrap(), 2..n2);
+    let want2: Vec<f32> = (2..n2).map(|p| p as f32).collect();
+    assert_eq!((got_cap, ring.kept(), v), (cap, cap, want2));
+    let n3 = n2 + 1;
+    let (v, _) = ring_vals(ring.append(&positions(n2..n3), n2).unwrap(), 3..n3);
+    let want3: Vec<f32> = (3..n3).map(|p| p as f32).collect();
+    assert_eq!(v, want3);
     assert!(ring.append(&positions(0..1), 4).is_err());
 
     let snap = ring.snapshot().unwrap();
-    ring.truncate(7).unwrap();
-    assert_eq!((ring.len(), ring.kept()), (7, 4));
-    let rep = positions(7..8).mul_scalar(10.0).unwrap();
+    let cut = n3 - WINDOW_SLACK;
+    ring.truncate(cut).unwrap();
+    assert_eq!((ring.len(), ring.kept()), (cut, win));
+    let rep = positions(cut..cut + 1).mul_scalar(10.0).unwrap();
+    let mut want_rep: Vec<f32> = (cut - win..cut).map(|p| p as f32).collect();
+    want_rep.push((cut as f32) * 10.0);
     assert_eq!(
-        ring_vals(ring.append(&rep, 7).unwrap(), 3..8).0,
-        [3., 4., 5., 6., 70.]
+        ring_vals(ring.append(&rep, cut).unwrap(), cut - win..cut + 1).0,
+        want_rep
     );
-    assert!(ring.truncate(5).is_err());
-    assert_eq!((snap.len(), snap.kept()), (10, 7));
-    assert_eq!(col0(snap.rows().unwrap()), [3., 4., 5., 6., 7., 8., 9.]);
+    assert!(ring.truncate(cut - 2).is_err());
+    assert_eq!((snap.len(), snap.kept()), (n3, cap));
+    assert_eq!(col0(snap.rows().unwrap()), want3);
 }
 
 #[test]
 fn window_ring_defers_appends_and_truncates_within_slack_without_eval() {
     use crate::models::hy_v4_flash::stats::{self, DeferScope};
-    let (mut ring, mut latent) = (WindowRing::new(4, WINDOW_SLACK, 2), LatentBuf::new(16, 2));
+    let win = 4usize;
+    let cap = win + WINDOW_SLACK;
+    let (mut ring, mut latent) = (WindowRing::new(win, WINDOW_SLACK, 2), LatentBuf::new(16, 2));
     latent.write(&positions(0..1), 0).unwrap();
     {
         let _scope = DeferScope::enter();
@@ -539,22 +557,24 @@ fn window_ring_defers_appends_and_truncates_within_slack_without_eval() {
     }
     let snap = ring.snapshot().unwrap();
     let want_snap = col0(snap.rows().unwrap());
-    assert_eq!(want_snap, [9., 10., 11., 12., 13., 14., 15.]);
+    let expected_snap: Vec<f32> = (16 - cap..16).map(|p| p as f32).collect();
+    assert_eq!(want_snap, expected_snap);
 
     let before = stats::thread_evals();
-    ring.truncate(16 - WINDOW_SLACK).unwrap();
+    let cut = 16 - WINDOW_SLACK;
+    ring.truncate(cut).unwrap();
     assert_eq!(
         (stats::thread_evals(), ring.len(), ring.kept()),
-        (before, 13, 4)
+        (before, cut, win)
     );
-    assert_eq!(
-        col0(ring.snapshot().unwrap().rows().unwrap()),
-        [9., 10., 11., 12.]
-    );
+    let expected_cut: Vec<f32> = (cut - win..cut).map(|p| p as f32).collect();
+    assert_eq!(col0(ring.snapshot().unwrap().rows().unwrap()), expected_cut);
 
-    let rep = positions(13..14).mul_scalar(10.0).unwrap();
-    let (v, _) = ring_vals(ring.append(&rep, 13).unwrap(), 9..14);
-    assert_eq!(v, [9., 10., 11., 12., 130.]);
+    let rep = positions(cut..cut + 1).mul_scalar(10.0).unwrap();
+    let (v, _) = ring_vals(ring.append(&rep, cut).unwrap(), cut - win..cut + 1);
+    let mut expected_rep = expected_cut;
+    expected_rep.push((cut as f32) * 10.0);
+    assert_eq!(v, expected_rep);
     assert_eq!(col0(snap.rows().unwrap()), want_snap);
     assert_eq!(col0(latent.rows().unwrap())[..3], [0., 1., 2.]);
 }
@@ -1473,5 +1493,83 @@ fn mla_prefill_f16_io_matches_f32_cast() {
         &want,
         (3e-3, None),
         "alternating mixed/all-padding tiles",
+    );
+}
+
+#[test]
+fn cached_window_idx_reuses_entries_across_multiple_lanes() {
+    // 4 distinct lanes across 30 sliding layers (mimicking 4-lane DFly2-B6).
+    let lanes = [
+        (true, 100usize, 6usize, 540usize, 512usize),
+        (true, 217, 6, 540, 512),
+        (true, 640, 6, 540, 512),
+        (false, 520, 6, 12, 512),
+    ];
+    let want: Vec<Vec<i32>> = lanes
+        .iter()
+        .map(|&(is_ring, start, n, param, win)| {
+            if is_ring {
+                window_ring_rows(start, n, param, win)
+            } else {
+                window_rows(start, n, param, win)
+            }
+        })
+        .collect();
+
+    // Warm all 4 lanes (layer 0), then replay across 29 more layers.
+    let (h0, m0) = window_idx_cache_counts();
+    for (li, &(is_ring, start, n, param, win)) in lanes.iter().enumerate() {
+        let got = cached_window_idx(is_ring, start, n, param, win).unwrap();
+        assert_eq!(
+            got.to_int32().unwrap().as_ref(),
+            want[li].as_slice(),
+            "warm lane {li}"
+        );
+    }
+    let (h1, m1) = window_idx_cache_counts();
+    assert_eq!((h1 - h0, m1 - m0), (0, 4), "initial 4 lanes populate cache");
+
+    for _layer in 1..30 {
+        for (li, &(is_ring, start, n, param, win)) in lanes.iter().enumerate() {
+            let got = cached_window_idx(is_ring, start, n, param, win).unwrap();
+            assert_eq!(
+                got.to_int32().unwrap().as_ref(),
+                want[li].as_slice(),
+                "cached lane {li}"
+            );
+        }
+    }
+    let (h2, m2) = window_idx_cache_counts();
+    assert_eq!(
+        (h2 - h1, m2 - m1),
+        (4 * 29, 0),
+        "all 4 lanes must hit cache across all remaining 29 sliding layers"
+    );
+
+    // 8 distinct entries all fit without evicting each other; a 9th evicts the oldest.
+    let extra: Vec<_> = (0..5)
+        .map(|i| (true, 900 + i * 17, 4usize, 540usize, 512usize))
+        .collect();
+    // Insert 4 more (total 8): lane 0 must still hit!
+    for &(is_ring, start, n, param, win) in &extra[..4] {
+        let _ = cached_window_idx(is_ring, start, n, param, win).unwrap();
+    }
+    let (h3, m3) = window_idx_cache_counts();
+    let (is_ring, start, n, param, win) = lanes[0];
+    let _ = cached_window_idx(is_ring, start, n, param, win).unwrap();
+    let (h4, m4) = window_idx_cache_counts();
+    assert_eq!((h4 - h3, m4 - m3), (1, 0), "8-entry cache retains lane 0");
+
+    // Insert the 9th distinct key -> evicts oldest (lane 0), retains lane 1.
+    let (is_ring, start, n, param, win) = extra[4];
+    let _ = cached_window_idx(is_ring, start, n, param, win).unwrap();
+    let (h5, m5) = window_idx_cache_counts();
+    let (is_ring, start, n, param, win) = lanes[1];
+    let _ = cached_window_idx(is_ring, start, n, param, win).unwrap();
+    let (h6, m6) = window_idx_cache_counts();
+    assert_eq!(
+        (h6 - h5, m6 - m5),
+        (1, 0),
+        "9th entry keeps lane 1 cached after evicting oldest"
     );
 }

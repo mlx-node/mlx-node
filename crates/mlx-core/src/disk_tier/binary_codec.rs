@@ -8,20 +8,24 @@ use napi::Result;
 
 use crate::array::{DType, MxArray};
 
+pub(crate) const DTYPE_BF16: u8 = 1;
+pub(crate) const DTYPE_F16: u8 = 2;
+pub(crate) const DTYPE_F32: u8 = 3;
+
 fn dtype_code(dtype: DType, allow_bf16: bool) -> Option<u8> {
     match dtype {
-        DType::BFloat16 if allow_bf16 => Some(1),
-        DType::Float16 => Some(2),
-        DType::Float32 => Some(3),
+        DType::BFloat16 if allow_bf16 => Some(DTYPE_BF16),
+        DType::Float16 => Some(DTYPE_F16),
+        DType::Float32 => Some(DTYPE_F32),
         _ => None,
     }
 }
 
 fn element_bytes(code: u8, allow_bf16: bool) -> Option<usize> {
     match code {
-        1 if allow_bf16 => Some(2),
-        2 => Some(2),
-        3 => Some(4),
+        DTYPE_BF16 if allow_bf16 => Some(2),
+        DTYPE_F16 => Some(2),
+        DTYPE_F32 => Some(4),
         _ => None,
     }
 }
@@ -164,6 +168,47 @@ impl<S: Sink> Writer<S> {
     }
 }
 
+/// Parsed descriptor + raw little-endian payload slice for one serialized array
+/// before MLX allocation.
+pub(crate) struct RawArray<'a> {
+    pub(crate) code: u8,
+    pub(crate) shape: Vec<i64>,
+    pub(crate) bytes: &'a [u8],
+}
+
+impl RawArray<'_> {
+    /// Materializes this validated raw array payload into an [`MxArray`].
+    ///
+    /// Because [`Reader::raw_arrays`] already validates the dtype code, non-negative
+    /// dimensions, and exact byte length, any error returned here is an MLX runtime
+    /// allocation/materialization failure rather than payload corruption.
+    pub(crate) fn to_mx_array(&self) -> Result<MxArray> {
+        if self.code == 3 {
+            let values: Vec<f32> = self
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            MxArray::from_float32(&values, &self.shape)
+        } else {
+            let values: Vec<u16> = self
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect();
+            if self.code == 1 {
+                MxArray::from_bfloat16(&values, &self.shape)
+            } else {
+                MxArray::from_float16(&values, &self.shape)
+            }
+        }
+    }
+}
+
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -205,20 +250,26 @@ impl<'a> Reader<'a> {
         self.u64().and_then(|v| usize::try_from(v).ok())
     }
 
-    /// `arrays` arrays as [`Writer::arrays`] wrote them.
-    pub(crate) fn arrays(
+    /// Parses `arrays` array descriptors and slices their raw little-endian bytes
+    /// purely on the host (zero MLX calls). Returns `None` on framing, dtype,
+    /// overflow, or truncation errors.
+    pub(crate) fn raw_arrays(
         &mut self,
         arrays: usize,
         allow_bf16: bool,
-    ) -> Option<Vec<Option<MxArray>>> {
+    ) -> Option<Vec<Option<RawArray<'a>>>> {
         if self.u32()? as usize != arrays {
             return None;
         }
         let mut shapes = Vec::with_capacity(arrays);
         for _ in 0..arrays {
-            if self.u8()? == 0 {
-                shapes.push(None);
-                continue;
+            match self.u8()? {
+                0 => {
+                    shapes.push(None);
+                    continue;
+                }
+                1 => {}
+                _ => return None,
             }
             let code = self.u8()?;
             let size = element_bytes(code, allow_bf16)?;
@@ -239,30 +290,25 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let raw = self.take(len)?;
-            let array = if code == 3 {
-                let values: Vec<f32> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect();
-                MxArray::from_float32(&values, &shape).ok()?
-            } else {
-                let values: Vec<u16> = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_le_bytes(*b))
-                    .collect();
-                if code == 1 {
-                    MxArray::from_bfloat16(&values, &shape).ok()?
-                } else {
-                    MxArray::from_float16(&values, &shape).ok()?
-                }
-            };
-            out.push(Some(array));
+            out.push(Some(RawArray {
+                code,
+                shape,
+                bytes: raw,
+            }));
         }
         Some(out)
+    }
+
+    /// `arrays` arrays as [`Writer::arrays`] wrote them.
+    pub(crate) fn arrays(
+        &mut self,
+        arrays: usize,
+        allow_bf16: bool,
+    ) -> Option<Vec<Option<MxArray>>> {
+        self.raw_arrays(arrays, allow_bf16)?
+            .into_iter()
+            .map(|raw| raw.map(|a| a.to_mx_array()).transpose().ok())
+            .collect()
     }
 }
 

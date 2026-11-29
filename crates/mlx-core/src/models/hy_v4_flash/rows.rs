@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -413,6 +413,12 @@ fn coalesce_mmap_ranges(
     (merged, total_bytes)
 }
 
+/// Minimum cached-row hit count to offload row decoding to the Engram
+/// worker pool when a prefetch has zero miss spans.
+const HIT_OFFLOAD_MIN_ROWS: usize = 16;
+/// Rows per worker hit-decode chunk.
+const HIT_CHUNK_ROWS: usize = 32;
+
 const NONE: u32 = u32::MAX;
 /// Per-entry index budget alongside `head_dim` raw bytes and `LruNode` (12 B):
 /// at `head_dim = 96`, 128 B/entry fits 2,097,152 rows inside 256 MiB.
@@ -448,6 +454,12 @@ pub trait EngramRows {
 
     fn take_prefetched(&self, handle: PrefetchHandle) -> Result<Vec<f32>> {
         handle.wait()
+    }
+
+    /// Whether [`Self::prefetch`] populates an in-memory row cache that
+    /// subsequent lookups can reuse.
+    fn cache_enabled(&self) -> bool {
+        false
     }
 }
 
@@ -667,9 +679,12 @@ impl F8RowCache {
         self.cap
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.index.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index.is_empty()
     }
 
     #[cfg(test)]
@@ -817,9 +832,118 @@ impl Columns {
     }
 }
 
+/// Owned heap buffer transferred out of a `Vec<T>` so workers can write
+/// strictly disjoint element ranges concurrently via [`RawSlice`] without
+/// aliasing `&mut Vec<T>`, then recovered zero-copy into `Vec<T>` once all
+/// workers complete.
+struct RawBuf<T> {
+    ptr: *mut T,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: `RawBuf<T>` exclusively owns its heap allocation (equivalent to `Vec<T>`).
+unsafe impl<T: Send> Send for RawBuf<T> {}
+
+impl<T> RawBuf<T> {
+    fn from_vec(v: Vec<T>) -> Self {
+        let mut md = std::mem::ManuallyDrop::new(v);
+        Self {
+            ptr: md.as_mut_ptr(),
+            len: md.len(),
+            cap: md.capacity(),
+        }
+    }
+
+    fn view(&self) -> RawSlice<T> {
+        RawSlice {
+            ptr: self.ptr,
+            len: self.len,
+        }
+    }
+
+    /// SAFETY: caller must guarantee no concurrent writers remain.
+    unsafe fn as_slice(&self) -> &[T] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    /// SAFETY: caller must guarantee all concurrent writes have happened-before
+    /// this call and no further accesses through any [`RawSlice`] occur.
+    unsafe fn take_vec(&mut self) -> Vec<T> {
+        let (ptr, len, cap) = (self.ptr, self.len, self.cap);
+        self.ptr = std::ptr::NonNull::dangling().as_ptr();
+        self.len = 0;
+        self.cap = 0;
+        if cap == 0 {
+            Vec::new()
+        } else {
+            unsafe { Vec::from_raw_parts(ptr, len, cap) }
+        }
+    }
+}
+
+impl<T> Drop for RawBuf<T> {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawSlice<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+// SAFETY: `RawSlice<T>` is only written at strictly disjoint element ranges by
+// workers claiming unique span or hit-chunk indices via `next_span` /
+// `next_hit_chunk` while `tasks_remaining > 0`, and the owning `RawBuf<T>`
+// stays alive inside `Arc<EngramBatch>` until after `completed` is set (`Release`).
+unsafe impl<T: Send> Send for RawSlice<T> {}
+unsafe impl<T: Send> Sync for RawSlice<T> {}
+
+impl<T: Copy> RawSlice<T> {
+    /// SAFETY: caller must guarantee `offset + src.len() <= self.len`, the
+    /// backing `RawBuf<T>` is still alive, and no other thread reads or writes
+    /// `offset..offset + src.len()` concurrently.
+    unsafe fn write_at(&self, offset: usize, src: &[T]) {
+        assert!(offset + src.len() <= self.len);
+        if !src.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
+            }
+        }
+    }
+}
+
+struct SpanDesc {
+    start: u64,
+    end: u64,
+    targets_lo: usize,
+    targets_hi: usize,
+}
+
+struct HitChunkDesc {
+    targets_lo: usize,
+    targets_hi: usize,
+}
+
+#[derive(Clone, Copy)]
+enum BatchTask {
+    Span(usize),
+    HitChunk(usize),
+}
+
 #[derive(Default)]
 struct QueueState {
-    jobs: VecDeque<SpanJob>,
+    batches: VecDeque<Arc<EngramBatch>>,
     shutdown: bool,
 }
 
@@ -840,24 +964,37 @@ struct TableShared {
     ready: Condvar,
     bytes: AtomicU64,
     ns: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
     #[cfg(test)]
     next_done_seq: AtomicU64,
 }
 
 struct BatchState {
-    remaining: usize,
-    output: Vec<f32>,
-    miss_raw: Vec<u8>,
+    output: RawBuf<f32>,
+    miss_raw: RawBuf<u8>,
     err: Option<Error>,
-    bytes_read: u64,
-    wait_ns: u64,
     #[cfg(test)]
     done_seq: u64,
 }
 
 struct EngramBatch {
     cancelled: AtomicBool,
-    done_flag: AtomicBool,
+    completed: AtomicBool,
+    tasks_remaining: AtomicUsize,
+    next_span: AtomicUsize,
+    spans: Vec<SpanDesc>,
+    /// Flat `(miss_idx, uniq_idx, row_id)` targets sliced by each [`SpanDesc`].
+    targets: Vec<(usize, usize, u32)>,
+    next_hit_chunk: AtomicUsize,
+    hit_chunks: Vec<HitChunkDesc>,
+    /// Flat `(hit_idx, uniq_idx, row_id)` targets sliced by each [`HitChunkDesc`].
+    hit_targets: Vec<(usize, usize, u32)>,
+    /// Contiguous raw row bytes (`n_hits * row_bytes`) copied under cache lock
+    /// for worker-side decoding; immutable once published.
+    hit_raw: Vec<u8>,
+    output_view: RawSlice<f32>,
+    miss_raw_view: RawSlice<u8>,
     state: Mutex<BatchState>,
     done: Condvar,
     shared: Arc<TableShared>,
@@ -865,6 +1002,31 @@ struct EngramBatch {
     uniq: Vec<u32>,
     miss_ids: Vec<u32>,
     ids_are_uniq_order: bool,
+}
+
+impl EngramBatch {
+    fn claim_task(&self) -> Option<BatchTask> {
+        let n_spans = self.spans.len();
+        if self.next_span.load(Ordering::Relaxed) < n_spans {
+            let idx = self.next_span.fetch_add(1, Ordering::Relaxed);
+            if idx < n_spans {
+                return Some(BatchTask::Span(idx));
+            }
+        }
+        let n_hits = self.hit_chunks.len();
+        if self.next_hit_chunk.load(Ordering::Relaxed) < n_hits {
+            let idx = self.next_hit_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx < n_hits {
+                return Some(BatchTask::HitChunk(idx));
+            }
+        }
+        None
+    }
+
+    fn has_unclaimed_tasks(&self) -> bool {
+        self.next_span.load(Ordering::Relaxed) < self.spans.len()
+            || self.next_hit_chunk.load(Ordering::Relaxed) < self.hit_chunks.len()
+    }
 }
 
 /// Handle for an in-flight asynchronous Engram row fetch.
@@ -876,18 +1038,20 @@ pub struct PrefetchHandle {
 }
 
 impl PrefetchHandle {
-    /// Non-blocking check whether all background span decodes for this handle
-    /// have completed (lock-free).
+    /// Non-blocking, lock-free check for whether every coalesced miss span in
+    /// this batch has completed (including LRU cache population).
     pub fn is_ready(&self) -> bool {
-        self.batch.done_flag.load(Ordering::Acquire)
+        self.batch.completed.load(Ordering::Acquire)
     }
-    /// Waits for all coalesced miss spans to finish, inserts validated raw F8
-    /// misses into the LRU cache, and returns `[ids.len(), head_dim]` f32 rows.
+
+    /// Waits for all coalesced miss spans to finish (validated raw misses
+    /// are inserted into the LRU cache by the completing worker) and returns
+    /// `[ids.len(), head_dim]` f32 rows.
     pub fn wait(mut self) -> Result<Vec<f32>> {
         self.waited = true;
         let t0 = Instant::now();
         let mut st = lock(&self.batch.state);
-        while st.remaining > 0 {
+        while !self.batch.completed.load(Ordering::Acquire) {
             st = self
                 .batch
                 .done
@@ -896,23 +1060,15 @@ impl PrefetchHandle {
         }
         if let Some(err) = st.err.take() {
             let wait_ns = t0.elapsed().as_nanos() as u64;
-            st.wait_ns = wait_ns;
             self.batch.shared.ns.fetch_add(wait_ns, Ordering::Relaxed);
             return Err(err);
         }
-        let uniq_dec = std::mem::take(&mut st.output);
-        let miss_raw = std::mem::take(&mut st.miss_raw);
+        // SAFETY: `completed` was observed with `Acquire`, so all worker writes
+        // to `output_view` have happened-before this call.
+        let uniq_dec = unsafe { st.output.take_vec() };
         drop(st);
 
         let hd = self.batch.shared.head_dim;
-        let rb = self.batch.shared.row_bytes;
-        if self.batch.shared.cache_enabled && !self.batch.miss_ids.is_empty() {
-            let mut cache = lock(&self.batch.shared.cache);
-            for (i, &row_id) in self.batch.miss_ids.iter().enumerate() {
-                cache.insert(row_id, &miss_raw[i * rb..(i + 1) * rb]);
-            }
-        }
-
         let out = if self.batch.ids_are_uniq_order {
             uniq_dec
         } else {
@@ -929,7 +1085,6 @@ impl PrefetchHandle {
         };
 
         let wait_ns = t0.elapsed().as_nanos() as u64;
-        lock(&self.batch.state).wait_ns = wait_ns;
         self.batch.shared.ns.fetch_add(wait_ns, Ordering::Relaxed);
         Ok(out)
     }
@@ -937,7 +1092,7 @@ impl PrefetchHandle {
     #[cfg(test)]
     pub(crate) fn done_seq(&self) -> u64 {
         let mut st = lock(&self.batch.state);
-        while st.remaining > 0 {
+        while !self.batch.completed.load(Ordering::Acquire) {
             st = self
                 .batch
                 .done
@@ -951,24 +1106,23 @@ impl PrefetchHandle {
 impl Drop for PrefetchHandle {
     fn drop(&mut self) {
         if !self.waited {
-            self.batch.cancelled.store(true, Ordering::Relaxed);
+            self.batch.cancelled.store(true, Ordering::Release);
         }
     }
 }
 
-struct SpanJob {
-    batch: Arc<EngramBatch>,
-    start: u64,
-    end: u64,
-    /// `(miss_idx, uniq_idx, row_id)` for every row covered by this span.
-    targets: Vec<(usize, usize, u32)>,
-}
-
-fn next_job(shared: &TableShared) -> Option<SpanJob> {
+fn next_batch(shared: &TableShared) -> Option<(Arc<EngramBatch>, BatchTask)> {
     let mut q = lock(&shared.queue);
     loop {
-        if let Some(job) = q.jobs.pop_front() {
-            return Some(job);
+        while let Some(front) = q.batches.front() {
+            if let Some(task) = front.claim_task() {
+                let batch = Arc::clone(front);
+                if !front.has_unclaimed_tasks() {
+                    q.batches.pop_front();
+                }
+                return Some((batch, task));
+            }
+            q.batches.pop_front();
         }
         if q.shutdown {
             return None;
@@ -979,35 +1133,51 @@ fn next_job(shared: &TableShared) -> Option<SpanJob> {
 
 fn run_span(
     shared: &TableShared,
-    job: &SpanJob,
+    batch: &EngramBatch,
+    span: &SpanDesc,
+    targets: &[(usize, usize, u32)],
     buf: &mut AlignedBuf,
     #[cfg(windows)] unbuf: Option<&std::fs::File>,
-) -> Result<(Vec<u8>, Vec<f32>, u64)> {
+    raw_scratch: &mut Vec<u8>,
+    dec_scratch: &mut Vec<f32>,
+) -> Result<()> {
     let hd = shared.head_dim;
     let rb = shared.row_bytes;
-    let n = job.targets.len();
+    let n = targets.len();
+    let span_len = span.end - span.start;
     #[cfg(not(target_os = "macos"))]
     if let Some(mmap) = shared.mmap.as_ref() {
-        let span_len = job.end - job.start;
-        if job.batch.cancelled.load(Ordering::Relaxed) {
-            return Ok((Vec::new(), Vec::new(), 0));
+        if batch.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
         }
         let slice = mmap.as_slice();
-        let mut dec_out = vec![0f32; n * hd];
-        for (i, &(_miss_idx, _uniq_idx, row_id)) in job.targets.iter().enumerate() {
+        dec_scratch.resize(n * hd, 0.0);
+        for (i, &(_miss_idx, _uniq_idx, row_id)) in targets.iter().enumerate() {
             let off = (shared.base + u64::from(row_id) * rb as u64) as usize;
             let raw = &slice[off..off + rb];
-            decode_row(shared.format, raw, &mut dec_out[i * hd..(i + 1) * hd])
+            decode_row(shared.format, raw, &mut dec_scratch[i * hd..(i + 1) * hd])
                 .map_err(|err| bad(format!("row {row_id}: {}", err.reason)))?;
         }
         shared.bytes.fetch_add(span_len, Ordering::Relaxed);
-        return Ok((Vec::new(), dec_out, span_len));
+        if batch.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        for (i, &(_miss_idx, uniq_idx, _row_id)) in targets.iter().enumerate() {
+            // SAFETY: Every target across all spans of `batch` has a strictly
+            // distinct `uniq_idx`, and `tasks_remaining > 0` guarantees the
+            // owning `RawBuf` stays alive and unaccessed by the waiter.
+            unsafe {
+                batch
+                    .output_view
+                    .write_at(uniq_idx * hd, &dec_scratch[i * hd..(i + 1) * hd]);
+            }
+        }
+        return Ok(());
     }
 
-    let span_len = job.end - job.start;
     let e = Extent {
         shard: shared.shard,
-        offset: job.start,
+        offset: span.start,
         len: span_len,
     };
     #[cfg(windows)]
@@ -1018,26 +1188,150 @@ fn run_span(
     #[cfg(not(windows))]
     let page_bytes = shared.shards.read_aligned(e, buf)?;
     shared.bytes.fetch_add(span_len, Ordering::Relaxed);
-    if job.batch.cancelled.load(Ordering::Relaxed) {
-        return Ok((Vec::new(), Vec::new(), span_len));
+    if batch.cancelled.load(Ordering::Relaxed) {
+        return Ok(());
     }
-    let mut raw_out = if shared.cache_enabled {
-        Vec::with_capacity(n * rb)
-    } else {
-        Vec::new()
-    };
-    let mut dec_out = vec![0f32; n * hd];
-    for (i, &(_miss_idx, _uniq_idx, row_id)) in job.targets.iter().enumerate() {
+    dec_scratch.resize(n * hd, 0.0);
+    raw_scratch.clear();
+    if shared.cache_enabled {
+        raw_scratch.reserve(n * rb);
+    }
+    for (i, &(_miss_idx, _uniq_idx, row_id)) in targets.iter().enumerate() {
         let off = shared.base + u64::from(row_id) * rb as u64;
-        let rel = (off - job.start) as usize;
+        let rel = (off - span.start) as usize;
         let raw = &page_bytes[rel..rel + rb];
-        decode_row(shared.format, raw, &mut dec_out[i * hd..(i + 1) * hd])
+        decode_row(shared.format, raw, &mut dec_scratch[i * hd..(i + 1) * hd])
             .map_err(|err| bad(format!("row {row_id}: {}", err.reason)))?;
         if shared.cache_enabled {
-            raw_out.extend_from_slice(raw);
+            raw_scratch.extend_from_slice(raw);
         }
     }
-    Ok((raw_out, dec_out, span_len))
+    if batch.cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    for (i, &(miss_idx, uniq_idx, _row_id)) in targets.iter().enumerate() {
+        // SAFETY: Every target across all spans and hit chunks of `batch` has
+        // strictly distinct `uniq_idx` and `miss_idx`, and `tasks_remaining > 0`
+        // guarantees the owning `RawBuf`s stay alive and unaccessed by the waiter.
+        unsafe {
+            batch
+                .output_view
+                .write_at(uniq_idx * hd, &dec_scratch[i * hd..(i + 1) * hd]);
+            if shared.cache_enabled {
+                batch
+                    .miss_raw_view
+                    .write_at(miss_idx * rb, &raw_scratch[i * rb..(i + 1) * rb]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_hit_chunk(
+    shared: &TableShared,
+    batch: &EngramBatch,
+    targets: &[(usize, usize, u32)],
+    dec_scratch: &mut Vec<f32>,
+) -> Result<()> {
+    if batch.cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let hd = shared.head_dim;
+    let rb = shared.row_bytes;
+    let n = targets.len();
+    dec_scratch.resize(n * hd, 0.0);
+    for (i, &(hit_idx, _uniq_idx, row_id)) in targets.iter().enumerate() {
+        let raw = &batch.hit_raw[hit_idx * rb..(hit_idx + 1) * rb];
+        decode_row(shared.format, raw, &mut dec_scratch[i * hd..(i + 1) * hd])
+            .map_err(|err| bad(format!("row {row_id}: {}", err.reason)))?;
+    }
+    if batch.cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    for (i, &(_hit_idx, uniq_idx, _row_id)) in targets.iter().enumerate() {
+        // SAFETY: Every target across all spans and hit chunks of `batch` has
+        // strictly distinct `uniq_idx`, and `tasks_remaining > 0` guarantees
+        // the owning `RawBuf` stays alive and unaccessed by the waiter.
+        unsafe {
+            batch
+                .output_view
+                .write_at(uniq_idx * hd, &dec_scratch[i * hd..(i + 1) * hd]);
+        }
+    }
+    Ok(())
+}
+
+fn process_task(
+    shared: &TableShared,
+    batch: &EngramBatch,
+    task: BatchTask,
+    buf: &mut AlignedBuf,
+    #[cfg(windows)] unbuf: Option<&std::fs::File>,
+    raw_scratch: &mut Vec<u8>,
+    dec_scratch: &mut Vec<f32>,
+) {
+    let rb = shared.row_bytes;
+    if !batch.cancelled.load(Ordering::Relaxed) {
+        let res = match task {
+            BatchTask::Span(span_idx) => {
+                let span = &batch.spans[span_idx];
+                let targets = &batch.targets[span.targets_lo..span.targets_hi];
+                catch_unwind(AssertUnwindSafe(|| {
+                    run_span(
+                        shared,
+                        batch,
+                        span,
+                        targets,
+                        buf,
+                        #[cfg(windows)]
+                        unbuf,
+                        raw_scratch,
+                        dec_scratch,
+                    )
+                }))
+                .unwrap_or_else(|_| Err(bad("reader panicked")))
+            }
+            BatchTask::HitChunk(chunk_idx) => {
+                let chunk = &batch.hit_chunks[chunk_idx];
+                let targets = &batch.hit_targets[chunk.targets_lo..chunk.targets_hi];
+                catch_unwind(AssertUnwindSafe(|| {
+                    run_hit_chunk(shared, batch, targets, dec_scratch)
+                }))
+                .unwrap_or_else(|_| Err(bad("decoder panicked")))
+            }
+        };
+        if let Err(e) = res {
+            let mut st = lock(&batch.state);
+            st.err.get_or_insert(e);
+            drop(st);
+            batch.cancelled.store(true, Ordering::Release);
+        }
+    }
+    if batch.tasks_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let mut st = lock(&batch.state);
+        if shared.cache_enabled
+            && !batch.miss_ids.is_empty()
+            && st.err.is_none()
+            && !batch.cancelled.load(Ordering::Acquire)
+        {
+            // SAFETY: `tasks_remaining` reached 0 with `AcqRel`, so all worker
+            // writes to `miss_raw_view` have completed.
+            let miss_raw = unsafe { st.miss_raw.as_slice() };
+            let mut cache = lock(&shared.cache);
+            for (i, &row_id) in batch.miss_ids.iter().enumerate() {
+                cache.insert(row_id, &miss_raw[i * rb..(i + 1) * rb]);
+            }
+        }
+        // SAFETY: no worker accesses `miss_raw_view` after `tasks_remaining` reaches 0.
+        let _ = unsafe { st.miss_raw.take_vec() };
+        #[cfg(test)]
+        {
+            st.done_seq = shared.next_done_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        batch.completed.store(true, Ordering::Release);
+        drop(st);
+        batch.done.notify_all();
+    }
 }
 
 fn worker(shared: &TableShared) {
@@ -1051,60 +1345,25 @@ fn worker(shared: &TableShared) {
             .path(shared.shard)
             .and_then(|p| crate::moe_stream::io::open_unbuffered(p).ok())
     };
-    let hd = shared.head_dim;
-    let rb = shared.row_bytes;
-    while let Some(job) = next_job(shared) {
-        if job.batch.cancelled.load(Ordering::Relaxed) {
-            let mut st = lock(&job.batch.state);
-            st.remaining -= 1;
-            if st.remaining == 0 {
-                #[cfg(test)]
-                {
-                    st.done_seq = shared.next_done_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                }
-                job.batch.done_flag.store(true, Ordering::Release);
-                job.batch.done.notify_all();
-            }
-            continue;
-        }
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            run_span(
+    let mut raw_scratch: Vec<u8> = Vec::new();
+    let mut dec_scratch: Vec<f32> = Vec::new();
+    while let Some((batch, first_task)) = next_batch(shared) {
+        let mut task = first_task;
+        loop {
+            process_task(
                 shared,
-                &job,
+                &batch,
+                task,
                 &mut buf,
                 #[cfg(windows)]
                 unbuf.as_ref(),
-            )
-        }))
-        .unwrap_or_else(|_| Err(bad("reader panicked")));
-        let mut st = lock(&job.batch.state);
-        match res {
-            Ok((raw_out, dec_out, bytes_read)) => {
-                st.bytes_read += bytes_read;
-                if !job.batch.cancelled.load(Ordering::Relaxed) && st.err.is_none() {
-                    for (i, &(miss_idx, uniq_idx, _row_id)) in job.targets.iter().enumerate() {
-                        st.output[uniq_idx * hd..(uniq_idx + 1) * hd]
-                            .copy_from_slice(&dec_out[i * hd..(i + 1) * hd]);
-                        if shared.cache_enabled {
-                            st.miss_raw[miss_idx * rb..(miss_idx + 1) * rb]
-                                .copy_from_slice(&raw_out[i * rb..(i + 1) * rb]);
-                        }
-                    }
-                }
+                &mut raw_scratch,
+                &mut dec_scratch,
+            );
+            match batch.claim_task() {
+                Some(next) => task = next,
+                None => break,
             }
-            Err(e) => {
-                st.err.get_or_insert(e);
-                job.batch.cancelled.store(true, Ordering::Relaxed);
-            }
-        }
-        st.remaining -= 1;
-        if st.remaining == 0 {
-            #[cfg(test)]
-            {
-                st.done_seq = shared.next_done_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            }
-            job.batch.done_flag.store(true, Ordering::Release);
-            job.batch.done.notify_all();
         }
     }
 }
@@ -1278,6 +1537,8 @@ impl F8Table {
             ready: Condvar::new(),
             bytes: AtomicU64::new(0),
             ns: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             #[cfg(test)]
             next_done_seq: AtomicU64::new(0),
         });
@@ -1323,6 +1584,14 @@ impl F8Table {
         )
     }
 
+    /// Cumulative raw-F8 LRU cache `(hits, misses)` counted over unique rows requested.
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (
+            self.shared.hits.load(Ordering::Relaxed),
+            self.shared.misses.load(Ordering::Relaxed),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn cache_len(&self) -> usize {
         lock(&self.shared.cache).len()
@@ -1331,6 +1600,44 @@ impl F8Table {
     #[cfg(test)]
     pub(crate) fn cache_capacity(&self) -> usize {
         lock(&self.shared.cache).capacity()
+    }
+
+    fn empty_prefetch(&self) -> PrefetchHandle {
+        let output = RawBuf::from_vec(Vec::new());
+        let miss_raw = RawBuf::from_vec(Vec::new());
+        let output_view = output.view();
+        let miss_raw_view = miss_raw.view();
+        let batch = Arc::new(EngramBatch {
+            cancelled: AtomicBool::new(false),
+            completed: AtomicBool::new(true),
+            tasks_remaining: AtomicUsize::new(0),
+            next_span: AtomicUsize::new(0),
+            spans: Vec::new(),
+            targets: Vec::new(),
+            next_hit_chunk: AtomicUsize::new(0),
+            hit_chunks: Vec::new(),
+            hit_targets: Vec::new(),
+            hit_raw: Vec::new(),
+            output_view,
+            miss_raw_view,
+            state: Mutex::new(BatchState {
+                output,
+                miss_raw,
+                err: None,
+                #[cfg(test)]
+                done_seq: 0,
+            }),
+            done: Condvar::new(),
+            shared: Arc::clone(&self.shared),
+            ids: Vec::new(),
+            uniq: Vec::new(),
+            miss_ids: Vec::new(),
+            ids_are_uniq_order: true,
+        });
+        PrefetchHandle {
+            batch,
+            waited: false,
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1348,30 +1655,7 @@ impl F8Table {
             )));
         }
         if ids.is_empty() {
-            let batch = Arc::new(EngramBatch {
-                cancelled: AtomicBool::new(false),
-                done_flag: AtomicBool::new(true),
-                state: Mutex::new(BatchState {
-                    remaining: 0,
-                    output: Vec::new(),
-                    miss_raw: Vec::new(),
-                    err: None,
-                    bytes_read: 0,
-                    wait_ns: 0,
-                    #[cfg(test)]
-                    done_seq: 0,
-                }),
-                done: Condvar::new(),
-                shared: Arc::clone(&self.shared),
-                ids: Vec::new(),
-                uniq: Vec::new(),
-                miss_ids: Vec::new(),
-                ids_are_uniq_order: true,
-            });
-            return Ok(PrefetchHandle {
-                batch,
-                waited: false,
-            });
+            return Ok(self.empty_prefetch());
         }
 
         let hd = self.shared.head_dim;
@@ -1400,18 +1684,45 @@ impl F8Table {
         } else {
             uniq.len().div_ceil(32).max(8)
         };
-        let n_jobs = uniq.len().div_ceil(chunk_rows);
-        let uniq_dec = vec![0f32; uniq.len() * hd];
+        let n_spans = uniq.len().div_ceil(chunk_rows);
+        let mut spans = Vec::with_capacity(n_spans);
+        let mut targets = Vec::with_capacity(uniq.len());
+        for (ji, chunk) in uniq.chunks(chunk_rows).enumerate() {
+            let lo = targets.len();
+            let base_idx = ji * chunk_rows;
+            for (k, &row_id) in chunk.iter().enumerate() {
+                targets.push((0, base_idx + k, row_id));
+            }
+            let job_bytes = if ji == 0 { total_page_bytes } else { 0 };
+            spans.push(SpanDesc {
+                start: 0,
+                end: job_bytes,
+                targets_lo: lo,
+                targets_hi: targets.len(),
+            });
+        }
+
+        let output = RawBuf::from_vec(vec![0f32; uniq.len() * hd]);
+        let miss_raw = RawBuf::from_vec(Vec::new());
+        let output_view = output.view();
+        let miss_raw_view = miss_raw.view();
         let batch = Arc::new(EngramBatch {
             cancelled: AtomicBool::new(false),
-            done_flag: AtomicBool::new(n_jobs == 0),
+            completed: AtomicBool::new(n_spans == 0),
+            tasks_remaining: AtomicUsize::new(n_spans),
+            next_span: AtomicUsize::new(0),
+            spans,
+            targets,
+            next_hit_chunk: AtomicUsize::new(0),
+            hit_chunks: Vec::new(),
+            hit_targets: Vec::new(),
+            hit_raw: Vec::new(),
+            output_view,
+            miss_raw_view,
             state: Mutex::new(BatchState {
-                remaining: n_jobs,
-                output: uniq_dec,
-                miss_raw: Vec::new(),
+                output,
+                miss_raw,
                 err: None,
-                bytes_read: 0,
-                wait_ns: 0,
                 #[cfg(test)]
                 done_seq: 0,
             }),
@@ -1422,41 +1733,27 @@ impl F8Table {
             } else {
                 ids.to_vec()
             },
-            uniq: if ids_are_uniq_order {
-                Vec::new()
-            } else {
-                uniq.clone()
-            },
+            uniq: if ids_are_uniq_order { Vec::new() } else { uniq },
             miss_ids: Vec::new(),
             ids_are_uniq_order,
         });
 
-        let mut jobs = Vec::with_capacity(n_jobs);
-        for (ji, chunk) in uniq.chunks(chunk_rows).enumerate() {
-            let base_idx = ji * chunk_rows;
-            let mut targets = Vec::with_capacity(chunk.len());
-            for (k, &row_id) in chunk.iter().enumerate() {
-                targets.push((0, base_idx + k, row_id));
+        if n_spans > 0 {
+            {
+                let mut q = lock(&self.shared.queue);
+                if q.shutdown {
+                    return Err(bad("engram worker pool is shut down"));
+                }
+                q.batches.push_back(Arc::clone(&batch));
             }
-            let job_bytes = if ji == 0 { total_page_bytes } else { 0 };
-            jobs.push(SpanJob {
-                batch: Arc::clone(&batch),
-                start: 0,
-                end: job_bytes,
-                targets,
-            });
-        }
-        {
-            let mut q = lock(&self.shared.queue);
-            if q.shutdown {
-                return Err(bad("engram worker pool is shut down"));
+            let wake = n_spans.min(self.workers.len());
+            if wake >= self.workers.len() {
+                self.shared.ready.notify_all();
+            } else {
+                for _ in 0..wake {
+                    self.shared.ready.notify_one();
+                }
             }
-            q.jobs.extend(jobs);
-        }
-        if n_jobs == 1 {
-            self.shared.ready.notify_one();
-        } else {
-            self.shared.ready.notify_all();
         }
         self.shared
             .ns
@@ -1467,9 +1764,14 @@ impl F8Table {
         })
     }
 
-    /// Submits coalesced 16 KiB-aligned misses to the persistent worker pool
-    /// after serving raw-F8 LRU hits under a single lock.
+    /// Submits coalesced 16 KiB-aligned misses and (when large or mixed) raw
+    /// LRU hit decoding to the persistent worker pool after copying raw hit
+    /// bytes under a single short cache lock.
     pub fn prefetch_rows(&self, ids: &[u32]) -> Result<PrefetchHandle> {
+        self.prefetch_rows_inner(ids, true)
+    }
+
+    fn prefetch_rows_inner(&self, ids: &[u32], offload_hits: bool) -> Result<PrefetchHandle> {
         #[cfg(not(target_os = "macos"))]
         if let Some(mmap) = self.shared.mmap.as_ref() {
             return self.prefetch_rows_mmap(mmap, ids, false);
@@ -1482,30 +1784,7 @@ impl F8Table {
             )));
         }
         if ids.is_empty() {
-            let batch = Arc::new(EngramBatch {
-                cancelled: AtomicBool::new(false),
-                done_flag: AtomicBool::new(true),
-                state: Mutex::new(BatchState {
-                    remaining: 0,
-                    output: Vec::new(),
-                    miss_raw: Vec::new(),
-                    err: None,
-                    bytes_read: 0,
-                    wait_ns: 0,
-                    #[cfg(test)]
-                    done_seq: 0,
-                }),
-                done: Condvar::new(),
-                shared: Arc::clone(&self.shared),
-                ids: Vec::new(),
-                uniq: Vec::new(),
-                miss_ids: Vec::new(),
-                ids_are_uniq_order: true,
-            });
-            return Ok(PrefetchHandle {
-                batch,
-                waited: false,
-            });
+            return Ok(self.empty_prefetch());
         }
 
         let hd = self.shared.head_dim;
@@ -1522,43 +1801,120 @@ impl F8Table {
 
         let mut uniq_dec = vec![0f32; uniq.len() * hd];
         let mut misses: Vec<(usize, u32)> = Vec::new();
+        let mut hit_raw: Vec<u8> = Vec::new();
+        let mut hit_targets: Vec<(usize, usize, u32)> = Vec::new();
+        let mut hit_count = 0u64;
+        let mut miss_count = 0u64;
         if self.shared.cache_enabled {
             let mut cache = lock(&self.shared.cache);
+            if !cache.is_empty() {
+                let est = uniq.len().min(cache.len());
+                hit_raw.reserve(est * rb);
+                hit_targets.reserve(est);
+            }
             for (u_idx, &id) in uniq.iter().enumerate() {
                 if let Some(raw) = cache.get(id) {
-                    decode_row(
-                        self.shared.format,
-                        raw,
-                        &mut uniq_dec[u_idx * hd..(u_idx + 1) * hd],
-                    )
-                    .map_err(|err| bad(format!("row {id}: {}", err.reason)))?;
+                    let hit_idx = hit_targets.len();
+                    hit_raw.extend_from_slice(raw);
+                    hit_targets.push((hit_idx, u_idx, id));
+                    hit_count += 1;
                 } else {
                     misses.push((u_idx, id));
+                    miss_count += 1;
                 }
             }
         } else {
             misses.extend(uniq.iter().copied().enumerate());
+            miss_count = uniq.len() as u64;
+        }
+        if hit_count > 0 {
+            self.shared.hits.fetch_add(hit_count, Ordering::Relaxed);
+        }
+        if miss_count > 0 {
+            self.shared.misses.fetch_add(miss_count, Ordering::Relaxed);
         }
 
         let miss_ids: Vec<u32> = misses.iter().map(|&(_, id)| id).collect();
-        let spans = coalesce_spans(&miss_ids, self.shared.base, rb, self.shared.file_len);
-        let n_spans = spans.len();
-        let miss_raw = if self.shared.cache_enabled && !miss_ids.is_empty() {
+        let raw_spans = coalesce_spans(&miss_ids, self.shared.base, rb, self.shared.file_len);
+        let n_spans = raw_spans.len();
+        let mut spans = Vec::with_capacity(n_spans);
+        let mut targets = Vec::with_capacity(misses.len());
+        let mut cursor = 0usize;
+        for span in raw_spans {
+            let lo = targets.len();
+            for row_id in span.rows {
+                let miss_idx = cursor;
+                let (uniq_idx, expected_id) = misses[miss_idx];
+                debug_assert_eq!(row_id, expected_id);
+                targets.push((miss_idx, uniq_idx, row_id));
+                cursor += 1;
+            }
+            spans.push(SpanDesc {
+                start: span.start,
+                end: span.end,
+                targets_lo: lo,
+                targets_hi: targets.len(),
+            });
+        }
+        assert_eq!(cursor, misses.len());
+
+        let worker_decode_hits = offload_hits
+            && !hit_targets.is_empty()
+            && (hit_targets.len() >= HIT_OFFLOAD_MIN_ROWS || n_spans > 0);
+        let (hit_chunks, batch_hit_targets, batch_hit_raw) = if worker_decode_hits {
+            let n_chunks = hit_targets.len().div_ceil(HIT_CHUNK_ROWS);
+            let mut chunks = Vec::with_capacity(n_chunks);
+            let mut lo = 0usize;
+            while lo < hit_targets.len() {
+                let hi = (lo + HIT_CHUNK_ROWS).min(hit_targets.len());
+                chunks.push(HitChunkDesc {
+                    targets_lo: lo,
+                    targets_hi: hi,
+                });
+                lo = hi;
+            }
+            (chunks, hit_targets, hit_raw)
+        } else {
+            for &(hit_idx, u_idx, id) in &hit_targets {
+                let raw = &hit_raw[hit_idx * rb..(hit_idx + 1) * rb];
+                decode_row(
+                    self.shared.format,
+                    raw,
+                    &mut uniq_dec[u_idx * hd..(u_idx + 1) * hd],
+                )
+                .map_err(|err| bad(format!("row {id}: {}", err.reason)))?;
+            }
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let total_tasks = n_spans + hit_chunks.len();
+
+        let miss_raw_vec = if self.shared.cache_enabled && !miss_ids.is_empty() {
             vec![0u8; miss_ids.len() * rb]
         } else {
             Vec::new()
         };
+        let output = RawBuf::from_vec(uniq_dec);
+        let miss_raw = RawBuf::from_vec(miss_raw_vec);
+        let output_view = output.view();
+        let miss_raw_view = miss_raw.view();
 
         let batch = Arc::new(EngramBatch {
             cancelled: AtomicBool::new(false),
-            done_flag: AtomicBool::new(n_spans == 0),
+            completed: AtomicBool::new(total_tasks == 0),
+            tasks_remaining: AtomicUsize::new(total_tasks),
+            next_span: AtomicUsize::new(0),
+            spans,
+            targets,
+            next_hit_chunk: AtomicUsize::new(0),
+            hit_chunks,
+            hit_targets: batch_hit_targets,
+            hit_raw: batch_hit_raw,
+            output_view,
+            miss_raw_view,
             state: Mutex::new(BatchState {
-                remaining: n_spans,
-                output: uniq_dec,
+                output,
                 miss_raw,
                 err: None,
-                bytes_read: 0,
-                wait_ns: 0,
                 #[cfg(test)]
                 done_seq: 0,
             }),
@@ -1574,37 +1930,21 @@ impl F8Table {
             ids_are_uniq_order,
         });
 
-        if n_spans > 0 {
-            let mut jobs = Vec::with_capacity(n_spans);
-            let mut cursor = 0usize;
-            for span in spans {
-                let count = span.rows.len();
-                let mut targets = Vec::with_capacity(count);
-                for (k, row_id) in span.rows.into_iter().enumerate() {
-                    let miss_idx = cursor + k;
-                    let (uniq_idx, expected_id) = misses[miss_idx];
-                    debug_assert_eq!(row_id, expected_id);
-                    targets.push((miss_idx, uniq_idx, row_id));
-                }
-                cursor += count;
-                jobs.push(SpanJob {
-                    batch: Arc::clone(&batch),
-                    start: span.start,
-                    end: span.end,
-                    targets,
-                });
-            }
+        if total_tasks > 0 {
             {
                 let mut q = lock(&self.shared.queue);
                 if q.shutdown {
                     return Err(bad("engram worker pool is shut down"));
                 }
-                q.jobs.extend(jobs);
+                q.batches.push_back(Arc::clone(&batch));
             }
-            if n_spans == 1 {
-                self.shared.ready.notify_one();
-            } else {
+            let wake = total_tasks.min(self.workers.len());
+            if wake >= self.workers.len() {
                 self.shared.ready.notify_all();
+            } else {
+                for _ in 0..wake {
+                    self.shared.ready.notify_one();
+                }
             }
         }
 
@@ -1619,7 +1959,7 @@ impl F8Table {
 
     /// Decoded rows `[ids.len(), head_dim]` for any global row ids, in order.
     pub fn read_rows(&self, ids: &[u32]) -> Result<Vec<f32>> {
-        self.prefetch_rows(ids)?.wait()
+        self.prefetch_rows_inner(ids, false)?.wait()
     }
 }
 
@@ -1679,6 +2019,10 @@ impl EngramRows for F8Table {
 
     fn take_prefetched(&self, handle: PrefetchHandle) -> Result<Vec<f32>> {
         handle.wait()
+    }
+
+    fn cache_enabled(&self) -> bool {
+        self.shared.cache_enabled
     }
 }
 
@@ -1742,4 +2086,428 @@ fn table_rows(loc: &Located, cfg: &EngramConfig) -> Result<(u64, EngramRowFormat
         )));
     }
     Ok((n_rows, format))
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use std::time::Duration;
+
+    use super::super::f8::is_nan_code;
+    use super::super::test_support::{Rng, Temp};
+    use super::*;
+    use crate::utils::gguf::GgufTensorInfo;
+
+    const HD: usize = 64;
+    const PAGE: u64 = 16 << 10;
+
+    fn test_fixture(
+        seed: u64,
+        threads: usize,
+        cache_rows: usize,
+    ) -> (Temp, Vec<u8>, EngramConfig, F8Table, Arc<ShardSet>) {
+        let stride = 2 * (PAGE / HD as u64);
+        let sizes = [stride; 16];
+        let mut acc = 0u64;
+        let offsets: Vec<u64> = sizes
+            .iter()
+            .map(|&s| {
+                let o = acc;
+                acc += s;
+                o
+            })
+            .collect();
+        let cfg = EngramConfig {
+            layers: vec![1, 11, 21, 31],
+            max_ngram: 3,
+            n_heads: 2,
+            head_dim: HD,
+            multipliers: (0..12).map(|i| 2 * i as u64 + 1).collect(),
+            head_offsets: offsets,
+            head_vocab_sizes: sizes.to_vec(),
+            pad_token_id: 0,
+            token_map: (0..16).collect(),
+            compressed_vocab_size: 16,
+            vocab_size: None,
+        };
+        let n_rows: u64 = sizes.iter().sum();
+        let codes: Vec<u8> = Rng::new(seed)
+            .bytes(n_rows as usize * HD)
+            .into_iter()
+            .map(|c| if is_nan_code(c) { c ^ 1 } else { c })
+            .collect();
+        let tmp = Temp::new("rows-unit");
+        let path = tmp.write("table.gguf", &codes);
+        let loc = Located {
+            shard: 0,
+            data_offset: 0,
+            info: GgufTensorInfo {
+                name: ENGRAM_TABLE.into(),
+                n_dims: 2,
+                dims: vec![HD as u64, n_rows],
+                tensor_type: GgufTensorType::MXFP8,
+                offset: 0,
+            },
+        };
+        let shards = Arc::new(ShardSet::open(&[path.as_path()]).unwrap());
+        let table =
+            F8Table::open_with_options(Arc::clone(&shards), 0, &loc, &cfg, threads, cache_rows)
+                .unwrap();
+        (tmp, codes, cfg, table, shards)
+    }
+
+    fn wait_ready(h: &PrefetchHandle) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h.is_ready() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for is_ready()"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn prefetch_is_ready_cache_stats_and_atomic_batch_work_claiming() {
+        let (_tmp, codes, cfg, table, shards) = test_fixture(101, 4, 64);
+        let resident = ResidentF8Table::new(codes, &cfg).unwrap();
+        // 16 distinct 2-page-apart rows -> 16 independent spans claimed atomically by 4 workers.
+        let ids: Vec<u32> = cfg.head_offsets.iter().map(|&o| o as u32).collect();
+        let want: Vec<u32> = resident
+            .rows(0, &ids[..4])
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+
+        assert_eq!(table.cache_stats(), (0, 0));
+        shards.delay_ms.store(20, Ordering::Relaxed);
+        let h = table.prefetch_rows(&ids).unwrap();
+        assert!(
+            !h.is_ready(),
+            "delayed multi-span prefetch must not be ready yet"
+        );
+        shards.delay_ms.store(0, Ordering::Relaxed);
+        wait_ready(&h);
+        assert!(h.is_ready());
+        let got = h.wait().unwrap();
+        assert_eq!(got.len(), ids.len() * HD);
+        let got_l0: Vec<u32> = got[..4 * HD].iter().copied().map(f32::to_bits).collect();
+        assert_eq!(got_l0, want);
+        assert_eq!(table.cache_stats(), (0, 16));
+        assert_eq!(table.cache_len(), 16);
+
+        // Full cache hit batch (>= HIT_OFFLOAD_MIN_ROWS): decoded by workers with zero disk reads.
+        let bytes_before = table.read_stats().0;
+        let h_hit = table.prefetch_rows(&ids).unwrap();
+        wait_ready(&h_hit);
+        assert!(
+            h_hit.is_ready(),
+            "100% cache hit batch must complete on worker pool"
+        );
+        let got_hit = h_hit.wait().unwrap();
+        assert_eq!(
+            got_hit
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>(),
+            got.iter().copied().map(f32::to_bits).collect::<Vec<_>>()
+        );
+        assert_eq!(table.read_stats().0, bytes_before);
+        assert_eq!(table.cache_stats(), (16, 16));
+
+        // Partial hit + partial miss: 8 cached + 8 uncached (+1 offset from each).
+        let mut mixed: Vec<u32> = ids[..8].to_vec();
+        mixed.extend(ids[8..16].iter().map(|&id| id + 1));
+        let h_mixed = table.prefetch_rows(&mixed).unwrap();
+        let got_mixed = h_mixed.wait().unwrap();
+        assert_eq!(got_mixed.len(), 16 * HD);
+        assert_eq!(table.cache_stats(), (24, 24));
+        assert_eq!(table.cache_len(), 24);
+
+        // Worker-side LRU cache warming: keeping handle alive until is_ready()
+        // populates cache even when dropped without calling wait().
+        let warm_ids: Vec<u32> = ids[..4].iter().map(|&id| id + 2).collect();
+        let h_warm = table.prefetch_rows(&warm_ids).unwrap();
+        wait_ready(&h_warm);
+        drop(h_warm);
+        assert_eq!(table.cache_len(), 28);
+        let bytes_after_warm = table.read_stats().0;
+        let h_check = table.prefetch_rows(&warm_ids).unwrap();
+        assert!(h_check.is_ready(), "warmed rows must hit cache immediately");
+        let _ = h_check.wait().unwrap();
+        assert_eq!(table.read_stats().0, bytes_after_warm);
+        assert_eq!(table.cache_stats(), (28, 28));
+    }
+
+    #[test]
+    fn worker_reuses_scratch_without_per_span_reallocation() {
+        let (_tmp, codes, cfg, table, _) = test_fixture(202, 1, 64);
+        let shared = Arc::clone(&table.shared);
+        let r0 = cfg.head_offsets[0] as u32;
+        let r1 = cfg.head_offsets[1] as u32;
+        let r2 = cfg.head_offsets[2] as u32;
+        let targets = vec![
+            (0, 0, r0),
+            (1, 1, r0 + 1),
+            (2, 2, r1),
+            (3, 3, r1 + 1),
+            (4, 4, r2),
+        ];
+        let spans = vec![
+            SpanDesc {
+                start: u64::from(r0) * HD as u64,
+                end: u64::from(r0) * HD as u64 + PAGE,
+                targets_lo: 0,
+                targets_hi: 2,
+            },
+            SpanDesc {
+                start: u64::from(r1) * HD as u64,
+                end: u64::from(r1) * HD as u64 + PAGE,
+                targets_lo: 2,
+                targets_hi: 4,
+            },
+            SpanDesc {
+                start: u64::from(r2) * HD as u64,
+                end: u64::from(r2) * HD as u64 + PAGE,
+                targets_lo: 4,
+                targets_hi: 5,
+            },
+        ];
+        let output = RawBuf::from_vec(vec![0f32; 5 * HD]);
+        let miss_raw = RawBuf::from_vec(vec![0u8; 5 * HD]);
+        let batch = Arc::new(EngramBatch {
+            cancelled: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
+            tasks_remaining: AtomicUsize::new(spans.len()),
+            next_span: AtomicUsize::new(0),
+            spans,
+            targets,
+            next_hit_chunk: AtomicUsize::new(0),
+            hit_chunks: Vec::new(),
+            hit_targets: Vec::new(),
+            hit_raw: Vec::new(),
+            output_view: output.view(),
+            miss_raw_view: miss_raw.view(),
+            state: Mutex::new(BatchState {
+                output,
+                miss_raw,
+                err: None,
+                done_seq: 0,
+            }),
+            done: Condvar::new(),
+            shared: Arc::clone(&shared),
+            ids: Vec::new(),
+            uniq: vec![r0, r0 + 1, r1, r1 + 1, r2],
+            miss_ids: vec![r0, r0 + 1, r1, r1 + 1, r2],
+            ids_are_uniq_order: true,
+        });
+
+        let mut buf = AlignedBuf::new();
+        let mut raw_scratch: Vec<u8> = Vec::new();
+        let mut dec_scratch: Vec<f32> = Vec::new();
+
+        // Span 0 (2 rows) warms scratch capacities.
+        run_span(
+            &shared,
+            &batch,
+            &batch.spans[0],
+            &batch.targets[0..2],
+            &mut buf,
+            #[cfg(windows)]
+            None,
+            &mut raw_scratch,
+            &mut dec_scratch,
+        )
+        .unwrap();
+        let (raw_ptr, raw_cap) = (raw_scratch.as_ptr(), raw_scratch.capacity());
+        let (dec_ptr, dec_cap) = (dec_scratch.as_ptr(), dec_scratch.capacity());
+        assert!(raw_cap >= 2 * HD && dec_cap >= 2 * HD);
+
+        // Span 1 (2 rows) and Span 2 (1 row) must reuse exact scratch allocations.
+        for s_idx in [1usize, 2] {
+            let sp = &batch.spans[s_idx];
+            run_span(
+                &shared,
+                &batch,
+                sp,
+                &batch.targets[sp.targets_lo..sp.targets_hi],
+                &mut buf,
+                #[cfg(windows)]
+                None,
+                &mut raw_scratch,
+                &mut dec_scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                (raw_scratch.as_ptr(), raw_scratch.capacity()),
+                (raw_ptr, raw_cap),
+                "raw_scratch reallocated on span {s_idx}"
+            );
+            assert_eq!(
+                (dec_scratch.as_ptr(), dec_scratch.capacity()),
+                (dec_ptr, dec_cap),
+                "dec_scratch reallocated on span {s_idx}"
+            );
+        }
+
+        // Verify disjoint outputs wrote every target's raw & decoded values accurately.
+        let mut st = lock(&batch.state);
+        // SAFETY: no concurrent workers ran in this direct unit test.
+        let got_out = unsafe { st.output.take_vec() };
+        let got_raw = unsafe { st.miss_raw.take_vec() };
+        for (idx, &row_id) in batch.miss_ids.iter().enumerate() {
+            let want_raw = &codes[row_id as usize * HD..(row_id as usize + 1) * HD];
+            assert_eq!(&got_raw[idx * HD..(idx + 1) * HD], want_raw);
+            let mut want_dec = vec![0f32; HD];
+            decode_f8_rows(want_raw, &mut want_dec).unwrap();
+            assert_eq!(
+                got_out[idx * HD..(idx + 1) * HD]
+                    .iter()
+                    .copied()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                want_dec
+                    .iter()
+                    .copied()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn multi_span_nan_error_cancels_and_becomes_ready_without_caching() {
+        let (tmp, mut codes, cfg, _, _) = test_fixture(303, 4, 32);
+        let bad_row = cfg.head_offsets[5] as usize;
+        codes[bad_row * HD + 3] = 0xFF;
+        let path = tmp.write("table-nan.gguf", &codes);
+        let n_rows: u64 = cfg.head_vocab_sizes.iter().sum();
+        let loc = Located {
+            shard: 0,
+            data_offset: 0,
+            info: GgufTensorInfo {
+                name: ENGRAM_TABLE.into(),
+                n_dims: 2,
+                dims: vec![HD as u64, n_rows],
+                tensor_type: GgufTensorType::MXFP8,
+                offset: 0,
+            },
+        };
+        let shards = Arc::new(ShardSet::open(&[path.as_path()]).unwrap());
+        let table = F8Table::open_with_options(shards, 0, &loc, &cfg, 4, 32).unwrap();
+        let ids: Vec<u32> = cfg.head_offsets.iter().map(|&o| o as u32).collect();
+        let h = table.prefetch_rows(&ids).unwrap();
+        wait_ready(&h);
+        assert!(h.is_ready());
+        let err = h.wait().unwrap_err();
+        assert!(err.reason.contains(&format!("row {bad_row}")));
+        assert_eq!(table.cache_len(), 0);
+    }
+
+    #[test]
+    fn engram_rows_cache_enabled_reflects_cache_capacity() {
+        let (_tmp0, codes0, cfg0, table_disabled, _) = test_fixture(401, 2, 0);
+        assert!(!table_disabled.cache_enabled());
+        assert_eq!(table_disabled.cache_capacity(), 0);
+
+        let (_tmp1, _, _, table_enabled, _) = test_fixture(402, 2, 16);
+        assert!(table_enabled.cache_enabled());
+        assert_eq!(table_enabled.cache_capacity(), 16);
+
+        let resident = ResidentF8Table::new(codes0, &cfg0).unwrap();
+        assert!(!resident.cache_enabled());
+    }
+
+    #[test]
+    fn prefetch_offloads_lru_hit_decoding_mixed_and_cancellation() {
+        let (_tmp, codes, cfg, table, shards) = test_fixture(505, 4, 256);
+        let resident = ResidentF8Table::new(codes, &cfg).unwrap();
+        // Build 96 unique row IDs spanning 3 worker hit-decode chunks (HIT_CHUNK_ROWS = 32),
+        // all inside layer 0's columns so we can cross-check directly against `EngramRows::rows`.
+        let mut l0_ids: Vec<u32> = Vec::with_capacity(96);
+        for step in 0..24u32 {
+            for &off in &cfg.head_offsets[..4] {
+                l0_ids.push(off as u32 + step);
+            }
+        }
+        assert_eq!(l0_ids.len(), 96);
+
+        // Warm all 96 rows via synchronous read_rows.
+        let sync_want = table.rows(0, &l0_ids).unwrap();
+        let res_want = resident.rows(0, &l0_ids).unwrap();
+        let to_bits = |v: &[f32]| -> Vec<u32> { v.iter().copied().map(f32::to_bits).collect() };
+        assert_eq!(to_bits(&sync_want), to_bits(&res_want));
+        assert_eq!(table.cache_stats(), (0, 96));
+        assert_eq!(table.cache_len(), 96);
+
+        // 1. 100% cache hit prefetch (>= 64 rows -> offloaded across 3 hit chunks, 0 disk bytes).
+        let bytes_before = table.read_stats().0;
+        let h_hits = table.prefetch(0, &l0_ids).unwrap().unwrap();
+        assert_eq!(h_hits.batch.hit_chunks.len(), 3);
+        assert!(h_hits.batch.spans.is_empty());
+        let got_hits = table.take_prefetched(h_hits).unwrap();
+        assert_eq!(to_bits(&got_hits), to_bits(&sync_want));
+        assert_eq!(table.read_stats().0, bytes_before);
+        assert_eq!(table.cache_stats(), (96, 96));
+
+        // 2. Mixed hits + misses (64 cached hits + 32 new misses + repeated rows in unsorted order).
+        let mut mixed_ids: Vec<u32> = Vec::with_capacity(112);
+        // 64 cached rows (steps 0..16, all 4 cols)
+        for step in (0..16u32).rev() {
+            for &off in &cfg.head_offsets[..4] {
+                mixed_ids.push(off as u32 + step);
+            }
+        }
+        // 32 uncached miss rows (steps 24..32, all 4 cols)
+        for step in 24..32u32 {
+            for &off in &cfg.head_offsets[..4] {
+                mixed_ids.push(off as u32 + step);
+            }
+        }
+        // 16 duplicate rows (both hits and misses) to exercise scatter from uniq_dec.
+        mixed_ids.extend_from_slice(&l0_ids[..8]);
+        mixed_ids.extend_from_within(64..72);
+
+        let h_mixed = table.prefetch(0, &mixed_ids).unwrap().unwrap();
+        assert_eq!(h_mixed.batch.hit_chunks.len(), 2);
+        assert!(!h_mixed.batch.spans.is_empty());
+        let got_mixed = table.take_prefetched(h_mixed).unwrap();
+        let want_mixed = table.rows(0, &mixed_ids).unwrap();
+        assert_eq!(to_bits(&got_mixed), to_bits(&want_mixed));
+        assert_eq!(
+            to_bits(&got_mixed),
+            to_bits(&resident.rows(0, &mixed_ids).unwrap())
+        );
+        // Before `want_mixed`: 96 + 64 = 160 hits, 96 + 32 = 128 misses; `want_mixed` added 96 unique hits.
+        assert_eq!(table.cache_stats(), (256, 128));
+        assert_eq!(table.cache_len(), 128);
+
+        // 3. Clean cancellation on 100%-hit and delayed mixed batches: drop without wait()
+        // must not block, corrupt cache, or fail subsequent reads.
+        let h_cancel_hit = table.prefetch(0, &l0_ids).unwrap().unwrap();
+        let t0 = Instant::now();
+        drop(h_cancel_hit);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        let mut cancel_mixed: Vec<u32> = l0_ids[..64].to_vec();
+        for step in 32..40u32 {
+            for &off in &cfg.head_offsets[..4] {
+                cancel_mixed.push(off as u32 + step);
+            }
+        }
+        shards.delay_ms.store(15, Ordering::Relaxed);
+        let h_cancel_mix = table.prefetch(0, &cancel_mixed).unwrap().unwrap();
+        let t1 = Instant::now();
+        drop(h_cancel_mix);
+        assert!(t1.elapsed() < Duration::from_millis(50));
+        shards.delay_ms.store(0, Ordering::Relaxed);
+
+        let verify_after = table.prefetch(0, &cancel_mixed).unwrap().unwrap();
+        let got_after = table.take_prefetched(verify_after).unwrap();
+        assert_eq!(
+            to_bits(&got_after),
+            to_bits(&resident.rows(0, &cancel_mixed).unwrap())
+        );
+    }
 }

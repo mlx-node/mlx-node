@@ -385,7 +385,6 @@ describe('ComposerMenu', () => {
     it.each([
       ['images on', { note: undefined }, null],
       ['images off', { note: CHAT.attach.noteNoImages }, CHAT.attach.noteNoImages],
-      ['Work', { note: CHAT.attach.noteWork }, CHAT.attach.noteWork],
     ] as const)('the row note with %s; the row acts', async (_, attach, note) => {
       setup({ attach });
       const row = byRole(await openMenu(), 'menuitem', CHAT.attach.row)!;

@@ -232,10 +232,14 @@ describe('standalone GGUF model detection', () => {
     expect(await detectModelType(modelPath)).toBe('hy_v4_flash');
     const loaded = {} as HyV4FlashModel;
     const loadSpy = vi.spyOn(HyV4FlashModel, 'load').mockResolvedValue(loaded);
+    const autoSupported = supportsAutomaticDFlash2('hy_v4_flash');
     await expect(loadModel(modelPath)).resolves.toBe(loaded);
-    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, null);
+    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, autoSupported ? null : { autoLoadDraft: false });
     await loadModel(modelPath, { maxContextTokens: 131_072 });
-    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, { maxContextTokens: 131_072 });
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      modelPath,
+      autoSupported ? { maxContextTokens: 131_072 } : { maxContextTokens: 131_072, autoLoadDraft: false },
+    );
   });
 
   // Mutation: leave any of the three out of `hyV4FlashLoadOptions` (its null
@@ -250,13 +254,78 @@ describe('standalone GGUF model detection', () => {
     const { modelPath } = await writeStandaloneGguf('hy_v4_flash');
     const loadSpy = vi.spyOn(HyV4FlashModel, 'load').mockResolvedValue({} as HyV4FlashModel);
     await loadModel(modelPath, options);
-    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, options);
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      modelPath,
+      supportsAutomaticDFlash2('hy_v4_flash') ? options : { ...options, autoLoadDraft: false },
+    );
+  });
+
+  it('keeps Hy4-flash DFly2 auto-discovery soft, honors autoLoadDraft:false, and forwards explicit draftModelPath', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mlx-model-loader-hy4-dfly2-'));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const modelDir = join(root, 'hy4-flash-gguf');
+    await mkdir(modelDir);
+    const modelPath = join(modelDir, 'Hy4-flash-Q4_K_M-00001-of-00002.gguf');
+    await writeFile(modelPath, minimalGguf('hy_v4_flash'));
+
+    // Sibling DFly2 companion exists on disk: automatic load must delegate to Rust
+    // (soft fallback) rather than elevating it to strict `draftModelPath`.
+    const siblingDraft = join(root, 'hy4-flash-dfly2-b6');
+    await mkdir(siblingDraft);
+    await writeFile(
+      join(siblingDraft, 'config.json'),
+      JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'] }),
+    );
+    await writeFile(join(siblingDraft, 'model.safetensors'), 'dfly2-weights');
+
+    const loaded = {} as HyV4FlashModel;
+    const loadSpy = vi.spyOn(HyV4FlashModel, 'load').mockResolvedValue(loaded);
+    const autoSupported = supportsAutomaticDFlash2('hy_v4_flash');
+
+    await expect(loadModel(modelPath)).resolves.toBe(loaded);
+    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, autoSupported ? null : { autoLoadDraft: false });
+
+    // Explicit `draftModelPath` is forwarded verbatim for strict native validation.
+    await loadModel(modelPath, { draftModelPath: siblingDraft });
+    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, { draftModelPath: siblingDraft });
+
+    // `autoDraftModelPath` flows through to HyV4FlashModel.load without becoming explicit `draftModelPath`.
+    const externalDfly2 = join(root, 'external-hy4-flash-dfly2-b6');
+    await loadModel(modelPath, { autoDraftModelPath: externalDfly2 });
+    expect(loadSpy).toHaveBeenLastCalledWith(
+      modelPath,
+      autoSupported
+        ? { autoDraftModelPath: externalDfly2 }
+        : { autoDraftModelPath: externalDfly2, autoLoadDraft: false },
+    );
+
+    // Explicit `draftModelPath` stays distinct from `autoDraftModelPath` when both are supplied.
+    await loadModel(modelPath, { draftModelPath: siblingDraft, autoDraftModelPath: externalDfly2 });
+    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, {
+      draftModelPath: siblingDraft,
+      autoDraftModelPath: externalDfly2,
+    });
+
+    // `autoLoadDraft: false` propagates alongside Hy4-flash memory/context/cache options.
+    await loadModel(modelPath, {
+      autoLoadDraft: false,
+      maxMemoryBytes: 64_000_000_000,
+      maxContextTokens: 131_072,
+      cacheDisk: '16G',
+      cacheDir: '/tmp/hy4-cache',
+    });
+    expect(loadSpy).toHaveBeenLastCalledWith(modelPath, {
+      autoLoadDraft: false,
+      maxMemoryBytes: 64_000_000_000,
+      maxContextTokens: 131_072,
+      cacheDisk: '16G',
+      cacheDir: '/tmp/hy4-cache',
+    });
   });
 
   it.each([
     [{ kvFormat: 'int8' as const }, 'kvFormat (K/V cache format) is only supported by'],
     [{ decodeShare: 0.5 }, 'decodeShare (decode time owed per unit of prefill time) is only supported by'],
-    [{ draftModelPath: '/draft' }, 'draftModelPath (speculative-decoding draft) is only supported by'],
     [{ auxiliaryModelPath: '/matching/hf' }, 'auxiliaryModelPath is only supported by qwen4_exp'],
   ])('rejects %j for Hy4-flash before the native load', async (options, message) => {
     const { modelPath } = await writeStandaloneGguf('hy_v4_flash');

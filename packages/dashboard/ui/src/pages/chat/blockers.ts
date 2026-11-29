@@ -8,7 +8,9 @@ import {
   type AttachmentInput,
   attachmentView,
   CHAT_PICTURES_MAX_BASE64,
+  conversationImagesMax,
   estimateTokens,
+  imageCount,
   MESSAGE_FILES_MAX_BYTES,
   numberedBytes,
   pdfNotes,
@@ -285,11 +287,8 @@ export function sendFailure(
 }
 
 export interface AttachFacts {
-  mode: ChatMode;
-  /** Chat and the model row has images = true. */
-  seesImages: boolean;
   /** The model row has images = true, in either mode. */
-  seesPages: boolean;
+  seesImages: boolean;
   text: string;
   files: readonly DraftAttachment[];
   /** The model's context window in tokens; null while no agent listed the model. */
@@ -377,21 +376,24 @@ export function attachProblem(facts: AttachFacts): string | null {
   if (facts.files.length === 0) return null;
   const pictures = facts.files.some((file) => file.kind === 'image');
   const pdfs = facts.files.some((file) => file.kind === 'pdf');
-  if (pictures && facts.mode === 'work') return a.blockedWork;
   if (pictures && !facts.seesImages) return a.blockedModel;
-  if (pdfs && !facts.seesPages) return a.blockedPdfModel;
+  if (pdfs && !facts.seesImages) return a.blockedPdfModel;
   const plan = attachPlan(facts);
   if (plan?.problem === 'one') return a.blockedPdfOne;
   if (plan?.problem === 'room') return a.blockedPdfRoom;
-  const others: AttachmentInput[] = [];
-  for (const file of facts.files) if (file.kind !== 'pdf') others.push(draftInput(file));
-  if (pictures && facts.heldPictures + storedPictureChars(others.map(attachmentView)) > CHAT_PICTURES_MAX_BASE64) {
+  const inputs = messageInputs(facts.files, plan);
+  const views = inputs.map(attachmentView);
+  if (
+    pictures &&
+    (facts.heldPictures + storedPictureChars(views) > CHAT_PICTURES_MAX_BASE64 ||
+      facts.heldImages + imageCount(views) > conversationImagesMax(facts.family))
+  ) {
     return CHAT.sendErrors['pictures-full'][0];
   }
   const ways = fileWays(facts.files, plan);
   let bytes = utf8Bytes(facts.text);
   for (const file of facts.files) if (file.kind === 'file') bytes += file.numbered;
-  for (const note of pdfNotes(messageInputs(facts.files, plan), SESSION_ID_SIZED)) bytes += numberedBytes(note);
+  for (const note of pdfNotes(inputs, SESSION_ID_SIZED)) bytes += numberedBytes(note);
   if (bytes > MESSAGE_FILES_MAX_BYTES) return a.blockedLong;
   const window = facts.windowTokens;
   if (

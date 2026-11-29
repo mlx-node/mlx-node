@@ -8,7 +8,7 @@
 
 import { totalmem } from 'node:os';
 
-import { INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
+import { HY4_FLASH_DFLY2_B6, INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
 
 const GIB = 2 ** 30;
 
@@ -149,8 +149,16 @@ export interface CatalogEntry {
   /**
    * Companion draft weights, downloaded to their own folder and never offered as a chat model.
    * When `autoInstall` is true, installing a build of this entry downloads the draft alongside it.
+   * Optional `platforms` restricts the companion to matching platforms (absent means every platform
+   * supported by the entry).
    */
-  draft?: { label: string; hfRepo: string; sizeGb: number; autoInstall?: boolean };
+  draft?: {
+    label: string;
+    hfRepo: string;
+    sizeGb: number;
+    autoInstall?: boolean;
+    platforms?: readonly NodeJS.Platform[];
+  };
 }
 
 /** The files Inkling-2-Mini's GGUF builds take beside the weight: the vision tower and the root DSpark draft. */
@@ -272,15 +280,16 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         // The four shards sit in the repo folder `UD-Q4_K_XL/`, and downloads keep
         // repo paths, so they install to `<slug>/UD-Q4_K_XL/`. The routed experts
         // and the shard-4 n-gram table stream from SSD, so the weights may exceed
-        // RAM. A GGUF load is text-only: the repo's `mmproj-*.gguf` and MTP GGUF
-        // files are never paired, so they are not globbed.
+        // RAM. The vision tower is `mmproj-BF16.gguf`, paired from the repo root
+        // (BF16 before F16); the repo's MTP GGUF files are never paired, so they
+        // are not globbed.
         id: 'UD-Q4_K_XL',
         hfRepo: 'unsloth/Qwen3.8-Flash-Next-GGUF',
-        globs: ['*UD-Q4_K_XL*'],
+        globs: ['*UD-Q4_K_XL*', 'mmproj-BF16.gguf'],
         assetsRepo: 'Qwen/Qwen3.8-Flash-Next',
-        sizeGb: 111.3,
+        sizeGb: 112.2,
         source: 'Unsloth GGUF',
-        included: 'Text only · streams from SSD',
+        included: 'Vision included · streams from SSD',
       },
     ],
   },
@@ -300,47 +309,54 @@ export const MODEL_CATALOG: readonly CatalogEntry[] = [
         // the K-quant routed experts stream from SSD too, so the weights may exceed
         // RAM. The loader reads the embedded GGUF tokenizer, never the sidecar files.
         // `*Q4_K_M*` would also take the two `Q4_K_M_MTP_Q8_0*` split sets, 306 GB of
-        // other builds. The load is text-only, so the repo's mmproj is not taken.
+        // other builds. The vision tower is `mmproj-Hy4-flash-bf16.gguf`, paired from
+        // the repo root (BF16 before F16).
         id: 'Q4_K_M',
         hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-Q4_K_M-*'],
+        globs: ['Hy4-flash-Q4_K_M-*', 'mmproj-Hy4-flash-bf16.gguf'],
         assetsRepo: 'tencent/Hy4-flash',
-        sizeGb: 168.3,
+        sizeGb: 169.4,
         source: 'AngelSlim GGUF',
-        included: 'Streams from SSD',
+        included: 'Vision included · streams from SSD',
         platforms: ['darwin'],
       },
       {
         // Windows/Linux CUDA (RTX Spark / DGX Spark): single-file GGUF with NVFP4
-        // routed experts, Q8_0 dense projections, and SSD-streamed Q8_0 Engram table.
+        // routed experts, Q8_0 dense projections, SSD-streamed Q8_0 Engram table,
+        // and the root `mmproj-Hy4-flash-bf16.gguf` vision tower.
         id: 'SPARK-4Bit',
         hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-SPARK-4Bit.gguf'],
+        globs: ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
         assetsRepo: 'tencent/Hy4-flash',
-        sizeGb: 162.5,
+        sizeGb: 163.6,
         source: 'AngelSlim GGUF',
         note: 'NVFP4 experts · Q8_0 dense',
-        included: 'CUDA · Engram streams from SSD',
+        included: 'CUDA · Vision included · Engram streams from SSD',
         folderSuffix: 'spark-4bit',
         platforms: ['win32', 'linux'],
         minGpuMemoryGb: 96,
       },
       {
         // Windows/Linux CUDA fast build: NVFP4 dense projections + NVFP4 routed
-        // experts, Q8_0 attention/indexer, and SSD-streamed Q8_0 Engram table.
+        // experts, Q8_0 attention/indexer, SSD-streamed Q8_0 Engram table, and
+        // the root `mmproj-Hy4-flash-bf16.gguf` vision tower.
         id: 'SPARK-4Bit-Fast',
         hfRepo: 'AngelSlim/Hy4-flash-GGUF',
-        globs: ['Hy4-flash-SPARK-4Bit-Fast.gguf'],
+        globs: ['Hy4-flash-SPARK-4Bit-Fast.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
         assetsRepo: 'tencent/Hy4-flash',
-        sizeGb: 159.6,
+        sizeGb: 160.7,
         source: 'AngelSlim GGUF',
         note: '2.9 GB smaller · NVFP4 dense + experts',
-        included: 'CUDA · Engram streams from SSD',
+        included: 'CUDA · Vision included · Engram streams from SSD',
         folderSuffix: 'spark-4bit-fast',
         platforms: ['win32', 'linux'],
         minGpuMemoryGb: 96,
       },
     ],
+    // Shared AngelSlim DFly2-B6 draft pairs with Hy4-flash on macOS Metal and
+    // takes precedence over the inline MTP head; downloaded alongside any darwin
+    // build install (Windows/Linux CUDA SPARK builds use inline MTP-3).
+    draft: { ...HY4_FLASH_DFLY2_B6, autoInstall: true, platforms: ['darwin'] },
   },
   {
     label: 'Gemma-4-12B',
@@ -579,7 +595,9 @@ function filterEntryForPlatform(entry: CatalogEntry, platform: NodeJS.Platform):
   const [first, ...rest] = entry.builds.filter((build) => catalogSupportedOnPlatform(build, platform));
   if (first === undefined) return undefined;
   const builds: readonly [CatalogBuild, ...CatalogBuild[]] = [first, ...rest];
-  return builds.length === entry.builds.length ? entry : { ...entry, builds };
+  const draft =
+    entry.draft !== undefined && catalogSupportedOnPlatform(entry.draft, platform) ? entry.draft : undefined;
+  return builds.length === entry.builds.length && draft === entry.draft ? entry : { ...entry, builds, draft };
 }
 
 function filterEntryForHost(
@@ -591,7 +609,9 @@ function filterEntryForHost(
   const [first, ...rest] = entry.builds.filter((build) => catalogBuildSupportedOnHost(build, platform, gpu));
   if (first === undefined) return undefined;
   const builds: readonly [CatalogBuild, ...CatalogBuild[]] = [first, ...rest];
-  return builds.length === entry.builds.length ? entry : { ...entry, builds };
+  const draft =
+    entry.draft !== undefined && catalogSupportedOnPlatform(entry.draft, platform) ? entry.draft : undefined;
+  return builds.length === entry.builds.length && draft === entry.draft ? entry : { ...entry, builds, draft };
 }
 
 /**
@@ -647,9 +667,7 @@ export function catalogSharesRepo(build: CatalogBuild, platform: NodeJS.Platform
   return MODEL_CATALOG.some((entry) =>
     entry.builds.some(
       (other) =>
-        other !== build &&
-        catalogSupportedOnPlatform(other, platform) &&
-        catalogBuildRepo(other, platform) === repo,
+        other !== build && catalogSupportedOnPlatform(other, platform) && catalogBuildRepo(other, platform) === repo,
     ),
   );
 }

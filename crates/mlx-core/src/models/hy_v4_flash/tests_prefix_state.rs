@@ -35,6 +35,9 @@ fn bare(row: usize) -> PrefixState {
         row,
         layers: Vec::new(),
         draft: None,
+        rope_delta: 0,
+        media_digests: Vec::new(),
+        media_prompt_len: 0,
     }
 }
 

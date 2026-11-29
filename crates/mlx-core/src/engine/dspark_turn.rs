@@ -104,7 +104,7 @@ fn accept_device_budgeted_greedy(
             "device verification budget exceeds physical rows",
         ));
     }
-    proposal.materialize_draft_ids()?;
+    proposal.materialize_draft_ids_only()?;
     let mut raw_matches = 0;
     while raw_matches < rows.min(draft_len)
         && argmax.item_at_int32(raw_matches)? == proposal.draft_ids[raw_matches]
@@ -148,7 +148,7 @@ fn accept_dspark_greedy_argmax(
     timeline::mark(Mark::VerifyWait);
     // The verify graph (incl. a device-resident proposal path) is
     // now materialized: the host back-fill below is a plain copy.
-    proposal.materialize_draft_ids()?;
+    proposal.materialize_draft_ids_only()?;
     let forced = cut_targets(cut, &proposal.draft_ids);
     let mut target_argmax: Vec<i32> = Vec::with_capacity(draft_len + 1);
     for i in 0..=draft_len {
@@ -206,7 +206,7 @@ pub(crate) fn accept_dspark_proposal(
     } else if greedy_temp {
         // Host ids feed the penalized history prefix before the eval, so a
         // device path (not produced under active penalties) must land first.
-        proposal.materialize_draft_ids()?;
+        proposal.materialize_draft_ids_only()?;
         let forced = cut_targets(cut, &proposal.draft_ids);
         penalized_greedy_accept(logits, &proposal.draft_ids, hist, p, forced.as_ref())
     } else {
@@ -218,6 +218,11 @@ pub(crate) fn accept_dspark_proposal(
             // Sampled accept consumes host proposal ids and rows at graph-build
             // time; a device-drawn proposal lands here first.
             proposal.materialize_draft_ids()?;
+            if proposal.draft_sparse_dists.is_empty()
+                && let Some(rows) = proposal.device_draft_sparse.take()
+            {
+                proposal.draft_sparse_dists = rows.host()?;
+            }
             let forced = cut_targets(cut, &proposal.draft_ids);
             if forced.is_some() {
                 // A cycle whose rows are all decided reads no target; the
@@ -359,27 +364,53 @@ pub(crate) fn accept_device_sampled(
             "device sampled acceptance requires an unpenalized sampled turn",
         ));
     }
-    let (Some(ids), Some(rows)) = (
-        proposal.device_draft_ids.as_ref(),
-        proposal.device_draft_sparse.as_ref(),
-    ) else {
+    let Some(rows) = proposal.device_draft_sparse.as_ref() else {
         return Err(Error::from_reason(
-            "device sampled acceptance needs a device-drawn proposal",
+            "device sampled acceptance needs device sparse proposal rows",
         ));
+    };
+    let vocab = if logits.ndim()? == 3 {
+        logits.shape_at(2)?
+    } else {
+        0
     };
     if draft_len == 0
         || logits.ndim()? != 3
         || logits.shape_at(0)? != 1
         || logits.shape_at(1)? != (draft_len + 1) as i64
+        || vocab <= 0
+        || rows.ids.ndim()? != 2
+        || rows.probs.ndim()? != 2
         || rows.ids.shape_at(0)? != draft_len as i64
+        || rows.probs.shape_at(0)? != draft_len as i64
+        || rows.ids.shape_at(1)? == 0
+        || rows.ids.shape_at(1)? != rows.probs.shape_at(1)?
+        || rows.vocab_size != vocab as usize
     {
         return Err(Error::from_reason(
             "speculative verifier logits do not match proposal width",
         ));
     }
+    let host_ids;
+    let ids: &MxArray = match proposal.device_draft_ids.as_ref() {
+        Some(ids) => ids,
+        None => {
+            if proposal.draft_ids.len() != draft_len
+                || proposal
+                    .draft_ids
+                    .iter()
+                    .any(|&id| id < 0 || i64::from(id) >= vocab)
+            {
+                return Err(Error::from_reason(
+                    "device sampled acceptance: invalid host draft_ids",
+                ));
+            }
+            host_ids = MxArray::from_int32(&proposal.draft_ids, &[draft_len as i64])?;
+            &host_ids
+        }
+    };
     #[cfg(test)]
     TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
-    let vocab = logits.shape_at(2)?;
     let len = draft_len as i64;
     let rows_2d = logits.squeeze(Some(&[0]))?;
     let all_targets =
@@ -433,7 +464,7 @@ pub(crate) fn accept_device_sampled(
         ));
     }
     proposal.device_draft_sparse = None;
-    proposal.materialize_draft_ids()?;
+    proposal.materialize_draft_ids_only()?;
     Ok((k, boundary as u32))
 }
 
@@ -509,21 +540,44 @@ pub(crate) fn submit_sampled_rows(
     }
     let drafts = if draft_len == 0 {
         None
-    } else if let (Some(ids), Some(sparse)) = (
-        proposal.device_draft_ids.as_ref(),
-        proposal.device_draft_sparse.as_ref(),
-    ) {
-        if sparse.ids.ndim()? != 2
+    } else if let Some(sparse) = proposal.device_draft_sparse.as_ref() {
+        if sparse.vocab_size != vocab as usize
+            || sparse.ids.ndim()? != 2
+            || sparse.probs.ndim()? != 2
             || sparse.ids.shape_at(0)? != draft_len as i64
+            || sparse.probs.shape_at(0)? != draft_len as i64
+            || sparse.ids.shape_at(1)? == 0
+            || sparse.ids.shape_at(1)? != sparse.probs.shape_at(1)?
             || sparse.ids.shape_at(1)? > SAMPLED_ROWS_MAX_CANDIDATES as i64
         {
             return Ok(None);
         }
-        Some((
-            ids.astype(DType::Int32)?,
-            sparse.ids.astype(DType::Int32)?,
-            sparse.probs.astype(DType::Float32)?,
-        ))
+        let draft_ids_arr = match proposal.device_draft_ids.as_ref() {
+            Some(ids) => {
+                if ids.dtype()? == DType::Int32 {
+                    ids.clone()
+                } else {
+                    ids.astype(DType::Int32)?
+                }
+            }
+            None => {
+                if proposal.draft_ids.len() != draft_len {
+                    return Ok(None);
+                }
+                MxArray::from_int32(&proposal.draft_ids, &[draft_len as i64])?
+            }
+        };
+        let sparse_ids = if sparse.ids.dtype()? == DType::Int32 {
+            sparse.ids.clone()
+        } else {
+            sparse.ids.astype(DType::Int32)?
+        };
+        let sparse_probs = if sparse.probs.dtype()? == DType::Float32 {
+            sparse.probs.clone()
+        } else {
+            sparse.probs.astype(DType::Float32)?
+        };
+        Some((draft_ids_arr, sparse_ids, sparse_probs))
     } else if proposal.device_draft_ids.is_none() && proposal.draft_sparse_dists.len() == draft_len
     {
         let width = proposal
@@ -612,7 +666,7 @@ impl SampledRows {
     ) -> Result<(usize, u32)> {
         let records = self.records.to_float32()?;
         proposal.device_draft_sparse = None;
-        proposal.materialize_draft_ids()?;
+        proposal.materialize_draft_ids_only()?;
         let draft_len = proposal.draft_ids.len();
         if self.coins.len() != draft_len || records.len() != (draft_len + 1) * SAMPLED_ROWS_RECORD {
             return Err(Error::from_reason(
@@ -649,6 +703,632 @@ impl SampledRows {
             Some(token) => Ok((draft_len, token)),
             None => Ok((draft_len, drawn(draft_len)?)),
         }
+    }
+}
+
+/// Lazy greedy acceptance for one lane: either a single batched argmax (when
+/// penalties are no-op) or per-row penalized argmaxes, with zero eval calls
+/// inside the builder so a multi-lane wave can force every lane in one eval.
+pub(crate) struct GreedyLane {
+    decisions: GreedyLaneDecisions,
+    draft_len: usize,
+}
+
+enum GreedyLaneDecisions {
+    Batched(MxArray),
+    PerRow(Vec<MxArray>),
+}
+
+/// Queue lazy greedy acceptance for one verify slice `logits` of shape
+/// `[1, 1 + L, vocab]` without forcing evaluation. Supports both unpenalized
+/// and penalized greedy turns (using deterministic prefix `hist + drafts[..i]`).
+pub(crate) fn submit_greedy_lane(
+    logits: &MxArray,
+    proposal: &DsparkProposal,
+    hist: &[u32],
+    p: &ChatParams,
+) -> Result<GreedyLane> {
+    let draft_len = proposal.draft_len()?;
+    if logits.ndim()? != 3
+        || logits.shape_at(0)? != 1
+        || logits.shape_at(1)? != (draft_len + 1) as i64
+    {
+        return Err(Error::from_reason(
+            "speculative verifier logits do not match proposal width",
+        ));
+    }
+    let penalties_no_op =
+        p.repetition_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0;
+    if penalties_no_op {
+        let argmax = logits.argmax(-1, None)?;
+        Ok(GreedyLane {
+            decisions: GreedyLaneDecisions::Batched(argmax),
+            draft_len,
+        })
+    } else {
+        if proposal.device_draft_ids.is_some() {
+            return Err(Error::from_reason(
+                "penalized greedy lane requires materialized host draft ids",
+            ));
+        }
+        if proposal.draft_ids.len() != draft_len {
+            return Err(Error::from_reason(
+                "speculative proposal draft_ids length mismatch",
+            ));
+        }
+        let vocab = logits.shape_at(2)?;
+        let mut prefix = hist.to_vec();
+        let mut decisions = Vec::with_capacity(draft_len + 1);
+        for i in 0..=draft_len {
+            let row = logits
+                .slice(&[0, i as i64, 0], &[1, i as i64 + 1, vocab])?
+                .squeeze(Some(&[0, 1]))?;
+            decisions.push(apply_all_penalties(row, &prefix, p)?.argmax(0, None)?);
+            if let Some(&draft) = proposal.draft_ids.get(i) {
+                prefix.push(draft as u32);
+            }
+        }
+        Ok(GreedyLane {
+            decisions: GreedyLaneDecisions::PerRow(decisions),
+            draft_len,
+        })
+    }
+}
+
+impl GreedyLane {
+    /// Push every lazy root owned by this lane onto `out` for a shared eval.
+    pub(crate) fn push_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        match &self.decisions {
+            GreedyLaneDecisions::Batched(argmax) => out.push(argmax),
+            GreedyLaneDecisions::PerRow(rows) => out.extend(rows.iter()),
+        }
+    }
+
+    /// Read `(k, boundary)` on CPU after the caller has evaluated
+    /// [`Self::push_eval_arrays`].
+    pub(crate) fn accept(
+        self,
+        proposal: &mut DsparkProposal,
+        cut: Option<&ThinkingCut>,
+    ) -> Result<(usize, u32)> {
+        proposal.materialize_draft_ids_only()?;
+        if proposal.draft_ids.len() != self.draft_len {
+            return Err(Error::from_reason(
+                "greedy lane proposal width changed after submit",
+            ));
+        }
+        let forced = cut_targets(cut, &proposal.draft_ids);
+        for i in 0..=self.draft_len {
+            let target = match forced.as_ref().and_then(|f| f.at(i)) {
+                Some(token) => token as i32,
+                None => match &self.decisions {
+                    GreedyLaneDecisions::Batched(argmax) => argmax.item_at_int32(i)?,
+                    GreedyLaneDecisions::PerRow(rows) => rows[i].item_at_int32(0)?,
+                },
+            };
+            if proposal.draft_ids.get(i) != Some(&target) {
+                return Ok((i, target as u32));
+            }
+        }
+        unreachable!("the bonus row has no corresponding draft")
+    }
+}
+
+/// Scatter a single host sparse proposal distribution into a 1D `[vocab]` f32
+/// dense row on device without padding wrap-around.
+fn scatter_sparse_row(sparse: &sampling::SparseDistribution, vocab: i64) -> Result<MxArray> {
+    let (token_ids, probs) = sparse.candidates();
+    if token_ids.len() != probs.len() {
+        return Err(Error::from_reason(
+            "sparse proposal token/probability length mismatch",
+        ));
+    }
+    if token_ids.is_empty() {
+        return MxArray::zeros(&[vocab], Some(DType::Float32));
+    }
+    if token_ids.iter().any(|&id| id < 0 || i64::from(id) >= vocab) {
+        return Err(Error::from_reason(
+            "sparse proposal token id out of bounds for verifier vocab",
+        ));
+    }
+    let ids = MxArray::from_int32(token_ids, &[token_ids.len() as i64])?;
+    let values: Vec<f32> = probs.iter().map(|&p| p as f32).collect();
+    let values = MxArray::from_float32(&values, &[values.len() as i64])?;
+    MxArray::zeros(&[vocab], Some(DType::Float32))?.put_along_axis(&ids, &values, 0)
+}
+
+/// Lazy device-graph stochastic acceptance for one lane: produces `(accepted,
+/// boundary)` on device with zero eval calls inside the builder so a multi-lane
+/// wave can evaluate every lane together in one GPU sync.
+pub(crate) struct DenseSampledLane {
+    accepted: MxArray,
+    boundary: MxArray,
+    /// Kept only when every row is forced by a [`ThinkingCut`] so the shared
+    /// eval still materializes the verify graph and its lazy KV writes.
+    force_logits: Option<MxArray>,
+}
+
+/// Queue lazy stochastic acceptance for one verify slice `logits` of shape
+/// `[1, 1 + L, vocab]` without forcing evaluation.
+///
+/// Supports dense `proposal.draft_dists`, host sparse `proposal.draft_sparse_dists`,
+/// device sparse `proposal.device_draft_sparse`, zero-draft AR rows (`L == 0`),
+/// active repetition/presence/frequency penalties (`hist + drafts[..i]`), and
+/// optional [`ThinkingCut`] forced tokens.
+///
+/// Mirrors [`accept_device_sampled`]: acceptance coins and residual/bonus draw
+/// keys are drawn from `rng` before building the device graph; no GPU sync
+/// occurs until the caller evaluates [`DenseSampledLane::push_eval_arrays`].
+pub(crate) fn submit_dense_sampled_lane(
+    logits: &MxArray,
+    proposal: &DsparkProposal,
+    hist: &[u32],
+    p: &ChatParams,
+    rng: &mut dyn rand::Rng,
+    cut: Option<&ThinkingCut>,
+) -> Result<DenseSampledLane> {
+    use rand::RngExt;
+    let draft_len = proposal.draft_len()?;
+    let temperature = p.sampling_config.and_then(|c| c.temperature).unwrap_or(1.0);
+    if sampling::is_greedy_temperature(temperature) {
+        return Err(Error::from_reason(
+            "dense sampled lane requires a non-greedy temperature",
+        ));
+    }
+    if logits.ndim()? != 3
+        || logits.shape_at(0)? != 1
+        || logits.shape_at(1)? != (draft_len + 1) as i64
+    {
+        return Err(Error::from_reason(
+            "speculative verifier logits do not match proposal width",
+        ));
+    }
+    let vocab = logits.shape_at(2)?;
+    if vocab <= 0 {
+        return Err(Error::from_reason(
+            "speculative verifier logits have empty vocabulary",
+        ));
+    }
+    let penalties_no_op =
+        p.repetition_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0;
+    let cut_active = cut.is_some_and(|c| c.touches(draft_len));
+    let has_device_draft_source = draft_len == 0
+        || proposal.device_draft_sparse.is_some()
+        || (proposal.draft_dists.len() == draft_len && proposal.draft_sparse_dists.is_empty());
+    if proposal.device_draft_ids.is_some()
+        && (!has_device_draft_source || !penalties_no_op || cut_active)
+    {
+        return Err(Error::from_reason(
+            "unmaterialized device proposal requires unpenalized uncut device sparse or dense draft distributions",
+        ));
+    }
+    let forced = if cut_active {
+        cut_targets(cut, &proposal.draft_ids)
+    } else {
+        None
+    };
+    let forced_at = |row: usize| forced.as_ref().and_then(|f| f.at(row));
+
+    if draft_len == 0 {
+        #[cfg(test)]
+        TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+        let accepted = MxArray::from_int32(&[0], &[1])?;
+        if let Some(token) = forced_at(0) {
+            return Ok(DenseSampledLane {
+                accepted,
+                boundary: MxArray::from_int32(&[token as i32], &[1])?,
+                force_logits: Some(logits.clone()),
+            });
+        }
+        let row = logits
+            .slice(&[0, 0, 0], &[1, 1, vocab])?
+            .squeeze(Some(&[0, 1]))?;
+        let penalized = if penalties_no_op {
+            row
+        } else {
+            apply_all_penalties(row, hist, p)?
+        };
+        let dist = sampling::sampling_distribution(&penalized, p.sampling_config)?
+            .astype(DType::Float32)?;
+        let boundary = sampling::sample_dense_distribution_array(&dist, rng)?.reshape(&[1])?;
+        return Ok(DenseSampledLane {
+            accepted,
+            boundary,
+            force_logits: None,
+        });
+    }
+
+    enum DraftDistSource<'a> {
+        Dense(Option<&'a MxArray>, &'a [MxArray]),
+        HostSparse(&'a [sampling::SparseDistribution]),
+        DeviceSparse(
+            Option<&'a MxArray>,
+            &'a crate::engine::backend::DeviceSparseRows,
+        ),
+    }
+
+    let len = draft_len as i64;
+    let dist_source = if let Some(sparse) = proposal.device_draft_sparse.as_ref() {
+        if sparse.ids.ndim()? != 2
+            || sparse.probs.ndim()? != 2
+            || sparse.ids.shape_at(0)? != len
+            || sparse.probs.shape_at(0)? != len
+            || sparse.ids.shape_at(1)? == 0
+            || sparse.ids.shape_at(1)? != sparse.probs.shape_at(1)?
+            || sparse.vocab_size != vocab as usize
+        {
+            return Err(Error::from_reason(
+                "speculative verifier logits do not match device sparse proposal",
+            ));
+        }
+        if proposal.device_draft_ids.is_none() {
+            if proposal.draft_ids.len() != draft_len {
+                return Err(Error::from_reason(
+                    "speculative proposal draft_ids length mismatch",
+                ));
+            }
+            for &id in &proposal.draft_ids {
+                if id < 0 || i64::from(id) >= vocab {
+                    return Err(Error::from_reason(format!(
+                        "speculative draft_id {id} out of bounds for vocab {vocab}"
+                    )));
+                }
+            }
+        }
+        DraftDistSource::DeviceSparse(proposal.device_draft_ids.as_ref(), sparse)
+    } else {
+        let has_dense = proposal.draft_dists.len() == draft_len;
+        let has_sparse = proposal.draft_sparse_dists.len() == draft_len;
+        if has_dense == has_sparse {
+            return Err(Error::from_reason(format!(
+                "DSpark sampled accept requires exactly one dense or sparse proposal \
+                 distribution per drafted token (got {} dense, {} sparse for {} drafts)",
+                proposal.draft_dists.len(),
+                proposal.draft_sparse_dists.len(),
+                draft_len
+            )));
+        }
+        if proposal.device_draft_ids.is_none() {
+            if proposal.draft_ids.len() != draft_len {
+                return Err(Error::from_reason(
+                    "speculative proposal draft_ids length mismatch",
+                ));
+            }
+            for &id in &proposal.draft_ids {
+                if id < 0 || i64::from(id) >= vocab {
+                    return Err(Error::from_reason(format!(
+                        "speculative draft_id {id} out of bounds for vocab {vocab}"
+                    )));
+                }
+            }
+        }
+        if has_dense {
+            for d in &proposal.draft_dists {
+                if d.ndim()? != 1 || d.shape_at(0)? != vocab {
+                    return Err(Error::from_reason(
+                        "speculative dense draft distribution shape mismatch",
+                    ));
+                }
+            }
+            DraftDistSource::Dense(proposal.device_draft_ids.as_ref(), &proposal.draft_dists)
+        } else {
+            for s in &proposal.draft_sparse_dists {
+                let (ids, probs) = s.candidates();
+                if ids.len() != probs.len()
+                    || ids.iter().any(|&id| id < 0 || i64::from(id) >= vocab)
+                {
+                    return Err(Error::from_reason(
+                        "speculative sparse draft distribution vocab mismatch",
+                    ));
+                }
+            }
+            DraftDistSource::HostSparse(&proposal.draft_sparse_dists)
+        }
+    };
+
+    #[cfg(test)]
+    TEST_SAMPLED_ACCEPTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+
+    let any_unforced_draft = (0..draft_len).any(|i| forced_at(i).is_none());
+    let any_forced_draft = (0..draft_len).any(|i| forced_at(i).is_some());
+
+    // Fast path when every draft row is forced by a thinking cut: acceptance
+    // count is known on CPU without building target distributions for cut rows.
+    if !any_unforced_draft {
+        if let Some((k, tok)) = (0..draft_len).find_map(|i| {
+            forced_at(i)
+                .filter(|&tok| proposal.draft_ids[i] != tok as i32)
+                .map(|tok| (i, tok))
+        }) {
+            return Ok(DenseSampledLane {
+                accepted: MxArray::from_int32(&[k as i32], &[1])?,
+                boundary: MxArray::from_int32(&[tok as i32], &[1])?,
+                force_logits: Some(logits.clone()),
+            });
+        }
+        let accepted = MxArray::from_int32(&[draft_len as i32], &[1])?;
+        if let Some(tok) = forced_at(draft_len) {
+            return Ok(DenseSampledLane {
+                accepted,
+                boundary: MxArray::from_int32(&[tok as i32], &[1])?,
+                force_logits: Some(logits.clone()),
+            });
+        }
+        let row = logits
+            .slice(&[0, len, 0], &[1, len + 1, vocab])?
+            .squeeze(Some(&[0, 1]))?;
+        let penalized = if penalties_no_op {
+            row
+        } else {
+            let mut hist_extended = hist.to_vec();
+            hist_extended.extend(proposal.draft_ids.iter().map(|&d| d as u32));
+            apply_all_penalties(row, &hist_extended, p)?
+        };
+        let dist = sampling::sampling_distribution(&penalized, p.sampling_config)?
+            .astype(DType::Float32)?;
+        let boundary = sampling::sample_dense_distribution_array(&dist, rng)?.reshape(&[1])?;
+        return Ok(DenseSampledLane {
+            accepted,
+            boundary,
+            force_logits: None,
+        });
+    }
+
+    let target_row_dist = |row_idx: usize, history: &[u32]| -> Result<MxArray> {
+        let row = logits
+            .slice(&[0, row_idx as i64, 0], &[1, row_idx as i64 + 1, vocab])?
+            .squeeze(Some(&[0, 1]))?;
+        let penalized = if penalties_no_op {
+            row
+        } else {
+            apply_all_penalties(row, history, p)?
+        };
+        sampling::sampling_distribution(&penalized, p.sampling_config)?.astype(DType::Float32)
+    };
+
+    let mut hist_extended: Vec<u32> = if penalties_no_op {
+        Vec::new()
+    } else {
+        hist.to_vec()
+    };
+
+    if !any_forced_draft {
+        // Common vectorized path: all draft rows are unforced.
+        let mut draft_targets: Vec<MxArray> = Vec::with_capacity(draft_len);
+        for i in 0..draft_len {
+            draft_targets.push(target_row_dist(i, &hist_extended)?);
+            if !penalties_no_op && let Some(&draft_id) = proposal.draft_ids.get(i) {
+                hist_extended.push(draft_id as u32);
+            }
+        }
+        let coins: Vec<f32> = (0..draft_len).map(|_| rng.random::<f32>()).collect();
+        let coins = MxArray::from_float32(&coins, &[len])?;
+        let drafted = MxArray::stack(draft_targets.iter().collect(), Some(0))?;
+        let host_ids;
+        let ids_arr: &MxArray = match dist_source {
+            DraftDistSource::DeviceSparse(Some(ids), _) | DraftDistSource::Dense(Some(ids), _) => {
+                ids
+            }
+            DraftDistSource::DeviceSparse(None, _)
+            | DraftDistSource::Dense(None, _)
+            | DraftDistSource::HostSparse(_) => {
+                host_ids = MxArray::from_int32(&proposal.draft_ids, &[len])?;
+                &host_ids
+            }
+        };
+        let column = ids_arr.reshape(&[len, 1])?;
+        let p_draft = drafted.take_along_axis(&column, 1)?.reshape(&[len])?;
+        let mut draws = Vec::with_capacity(draft_len + 1);
+        let q_draft = match dist_source {
+            DraftDistSource::Dense(_, dists) => {
+                let q_f32: Vec<MxArray> = dists
+                    .iter()
+                    .map(|d| d.astype(DType::Float32))
+                    .collect::<Result<_>>()?;
+                let q_stacked = MxArray::stack(q_f32.iter().collect(), Some(0))?;
+                let q_draft = q_stacked
+                    .take_along_axis(&column, 1)?
+                    .reshape(&[len])?
+                    .clip(Some(0.0), None)?;
+                let residual = drafted.sub(&q_stacked)?.clip(Some(0.0), None)?;
+                for (i, target) in draft_targets.iter().enumerate() {
+                    let row = residual
+                        .slice_axis(0, i as i64, i as i64 + 1)?
+                        .reshape(&[vocab])?;
+                    draws.push(sampling::residual_draw_array(target, &row, rng)?.reshape(&[1])?);
+                }
+                q_draft
+            }
+            DraftDistSource::DeviceSparse(_, sparse) => {
+                let sparse_ids = if sparse.ids.dtype()? == DType::Int32 {
+                    sparse.ids.clone()
+                } else {
+                    sparse.ids.astype(DType::Int32)?
+                };
+                let sparse_probs = if sparse.probs.dtype()? == DType::Float32 {
+                    sparse.probs.clone()
+                } else {
+                    sparse.probs.astype(DType::Float32)?
+                };
+                let q_draft = sparse_probs
+                    .mul(&sparse_ids.equal(&column)?.astype(DType::Float32)?)?
+                    .sum(Some(&[1]), None)?
+                    .clip(Some(0.0), None)?;
+                let q_dense = MxArray::zeros(&[len, vocab], Some(DType::Float32))?.put_along_axis(
+                    &sparse_ids,
+                    &sparse_probs,
+                    1,
+                )?;
+                let residual = drafted.sub(&q_dense)?.clip(Some(0.0), None)?;
+                for (i, target) in draft_targets.iter().enumerate() {
+                    let row = residual
+                        .slice_axis(0, i as i64, i as i64 + 1)?
+                        .reshape(&[vocab])?;
+                    draws.push(sampling::residual_draw_array(target, &row, rng)?.reshape(&[1])?);
+                }
+                q_draft
+            }
+            DraftDistSource::HostSparse(sparse_rows) => {
+                let q_host: Vec<f32> = sparse_rows
+                    .iter()
+                    .zip(&proposal.draft_ids)
+                    .map(|(s, &d)| s.as_row().probability(d).max(0.0) as f32)
+                    .collect();
+                let q_draft = MxArray::from_float32(&q_host, &[len])?;
+                for (target, sparse) in draft_targets.iter().zip(sparse_rows.iter()) {
+                    let sparse_dense = scatter_sparse_row(sparse, vocab)?;
+                    let residual = target.sub(&sparse_dense)?.clip(Some(0.0), None)?;
+                    draws.push(
+                        sampling::residual_draw_array(target, &residual, rng)?.reshape(&[1])?,
+                    );
+                }
+                q_draft
+            }
+        };
+        let kept = coins.mul(&q_draft)?.less(&p_draft)?;
+        let refused = MxArray::concatenate(
+            &kept.logical_not()?.astype(DType::Int32)?,
+            &MxArray::from_int32(&[1], &[1])?,
+            0,
+        )?;
+        let accepted = refused.argmax(0, None)?;
+        if let Some(tok) = forced_at(draft_len) {
+            draws.push(MxArray::from_int32(&[tok as i32], &[1])?);
+        } else {
+            let bonus_target = target_row_dist(draft_len, &hist_extended)?;
+            draws.push(
+                sampling::sample_dense_distribution_array(&bonus_target, rng)?.reshape(&[1])?,
+            );
+        }
+        let boundary =
+            MxArray::concatenate_many(draws.iter().collect(), Some(0))?.take(&accepted, 0)?;
+        return Ok(DenseSampledLane {
+            accepted,
+            boundary,
+            force_logits: None,
+        });
+    }
+
+    // Mixed forced + unforced draft rows (thinking cut starts mid-block).
+    let mut refused_rows: Vec<MxArray> = Vec::with_capacity(draft_len + 1);
+    let mut draws: Vec<MxArray> = Vec::with_capacity(draft_len + 1);
+    for (i, &draft_id) in proposal.draft_ids.iter().enumerate().take(draft_len) {
+        if let Some(tok) = forced_at(i) {
+            let refused_i = i32::from(draft_id != tok as i32);
+            refused_rows.push(MxArray::from_int32(&[refused_i], &[1])?);
+            draws.push(MxArray::from_int32(&[tok as i32], &[1])?);
+        } else {
+            let target = target_row_dist(i, &hist_extended)?;
+            let idx = MxArray::from_int32(&[draft_id], &[1])?;
+            let p_i = target.take(&idx, 0)?;
+            let (q_i, residual) = match dist_source {
+                DraftDistSource::Dense(None, dists) => {
+                    let q_row = dists[i].astype(DType::Float32)?;
+                    let q_i = q_row.take(&idx, 0)?.clip(Some(0.0), None)?;
+                    let residual = target.sub(&q_row)?.clip(Some(0.0), None)?;
+                    (q_i, residual)
+                }
+                DraftDistSource::HostSparse(sparse_rows) => {
+                    let q_val = sparse_rows[i].as_row().probability(draft_id).max(0.0) as f32;
+                    let q_i = MxArray::from_float32(&[q_val], &[1])?;
+                    let sparse_dense = scatter_sparse_row(&sparse_rows[i], vocab)?;
+                    let residual = target.sub(&sparse_dense)?.clip(Some(0.0), None)?;
+                    (q_i, residual)
+                }
+                DraftDistSource::DeviceSparse(None, sparse) => {
+                    let row_i = i as i64;
+                    let width = sparse.ids.shape_at(1)?;
+                    let row_ids = sparse
+                        .ids
+                        .slice_axis(0, row_i, row_i + 1)?
+                        .reshape(&[width])?;
+                    let row_ids = if row_ids.dtype()? == DType::Int32 {
+                        row_ids
+                    } else {
+                        row_ids.astype(DType::Int32)?
+                    };
+                    let row_probs = sparse
+                        .probs
+                        .slice_axis(0, row_i, row_i + 1)?
+                        .reshape(&[width])?;
+                    let row_probs = if row_probs.dtype()? == DType::Float32 {
+                        row_probs
+                    } else {
+                        row_probs.astype(DType::Float32)?
+                    };
+                    let q_i = row_probs
+                        .mul(&row_ids.equal(&idx)?.astype(DType::Float32)?)?
+                        .sum(Some(&[0]), Some(true))?
+                        .clip(Some(0.0), None)?;
+                    let q_dense = MxArray::zeros(&[vocab], Some(DType::Float32))?
+                        .put_along_axis(&row_ids, &row_probs, 0)?;
+                    let residual = target.sub(&q_dense)?.clip(Some(0.0), None)?;
+                    (q_i, residual)
+                }
+                DraftDistSource::Dense(Some(_), _) | DraftDistSource::DeviceSparse(Some(_), _) => {
+                    unreachable!("cut_active rejects unmaterialized device proposals")
+                }
+            };
+            let coin = MxArray::from_float32(&[rng.random::<f32>()], &[1])?;
+            let refused_i = coin
+                .mul(&q_i)?
+                .less(&p_i)?
+                .logical_not()?
+                .astype(DType::Int32)?;
+            refused_rows.push(refused_i);
+            draws.push(sampling::residual_draw_array(&target, &residual, rng)?.reshape(&[1])?);
+        }
+        if !penalties_no_op {
+            hist_extended.push(draft_id as u32);
+        }
+    }
+    refused_rows.push(MxArray::from_int32(&[1], &[1])?);
+    let refused = MxArray::concatenate_many(refused_rows.iter().collect(), Some(0))?;
+    let accepted = refused.argmax(0, None)?;
+    if let Some(tok) = forced_at(draft_len) {
+        draws.push(MxArray::from_int32(&[tok as i32], &[1])?);
+    } else {
+        let bonus_target = target_row_dist(draft_len, &hist_extended)?;
+        draws.push(sampling::sample_dense_distribution_array(&bonus_target, rng)?.reshape(&[1])?);
+    }
+    let boundary =
+        MxArray::concatenate_many(draws.iter().collect(), Some(0))?.take(&accepted, 0)?;
+    Ok(DenseSampledLane {
+        accepted,
+        boundary,
+        force_logits: None,
+    })
+}
+
+impl DenseSampledLane {
+    /// Push every lazy root owned by this lane onto `out` for a shared eval.
+    pub(crate) fn push_eval_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        out.push(&self.accepted);
+        out.push(&self.boundary);
+        if let Some(ref logits) = self.force_logits {
+            out.push(logits);
+        }
+    }
+
+    /// Read `(k, boundary)` on CPU after the caller has evaluated
+    /// [`Self::push_eval_arrays`].
+    pub(crate) fn accept(self, proposal: &mut DsparkProposal) -> Result<(usize, u32)> {
+        let k = usize::try_from(self.accepted.item_at_int32(0)?)
+            .map_err(|_| Error::from_reason("dense sampled acceptance: negative count"))?;
+        let boundary = self.boundary.item_at_int32(0)?;
+        if boundary < 0 {
+            return Err(Error::from_reason(
+                "speculative target distribution has no positive probability mass",
+            ));
+        }
+        proposal.device_draft_sparse = None;
+        proposal.materialize_draft_ids_only()?;
+        if k > proposal.draft_ids.len() {
+            return Err(Error::from_reason(
+                "dense sampled acceptance: count exceeds proposal width",
+            ));
+        }
+        Ok((k, boundary as u32))
     }
 }
 
@@ -1423,7 +2103,7 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                 // verifies host ids.
                 let touched = cut.as_ref().is_some_and(|c| c.touches(proposed_len));
                 if touched && let Some(c) = cut.as_ref() {
-                    proposal.materialize_draft_ids()?;
+                    proposal.materialize_draft_ids_only()?;
                     proposal.replace_prefix(c.proposals(proposed_len))?;
                 }
 
@@ -1546,7 +2226,13 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                                 timeline::mark(Mark::VerifyWait);
                                 rows.accept(&mut proposal, cut.as_ref())
                             }),
-                            Ok(None) if !touched && proposal.device_draft_sparse.is_some() => {
+                            Ok(None)
+                                if !touched
+                                    && draft_len > 0
+                                    && !sampling::is_greedy_temperature(temperature)
+                                    && penalties_no_op
+                                    && proposal.device_draft_sparse.is_some() =>
+                            {
                                 accept_device_sampled(&logits, &mut proposal, p, rng)
                             }
                             Ok(None) => accept_dspark_proposal(
@@ -1567,8 +2253,9 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                 // Acceptance has forced the verify graph. Back-fill a device proposal
                 // now so commit can reuse the engine's exact verify provenance instead
                 // of reading the concatenated verify input from the device again. The
-                // ordinary accept paths already did this.
-                proposal.materialize_draft_ids()?;
+                // ordinary accept paths already did this. Keep `device_draft_sparse`
+                // off CPU — it is never read after acceptance.
+                proposal.materialize_draft_ids_only()?;
                 let verify_ns = if measurement_cycle == DsparkMeasurementCycle::ArProbe {
                     verify_started_at.map_or(0, |t| {
                         t.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
@@ -1957,7 +2644,12 @@ pub(crate) fn run_paged_dspark_turn<B: PagedDsparkBackend>(
     let mut p = args.params.clone();
     p.extra_eos_ids = backend.extra_eos_ids();
     let report_perf = p.report_performance;
-    let max_new_tokens = p.max_new_tokens;
+    let max_new_tokens = match backend.context_token_limit() {
+        Some(limit) => p
+            .max_new_tokens
+            .min(i32::try_from((limit + 1).saturating_sub(args.tokens.len())).unwrap_or(i32::MAX)),
+        None => p.max_new_tokens,
+    };
     let reuse_cache = if is_delta { true } else { p.reuse_cache };
     let block_size = backend.dspark_block_size()?;
 
@@ -2290,7 +2982,12 @@ pub(crate) fn run_flat_dspark_turn<B: FlatDsparkBackend>(
     params.extra_eos_ids = backend.extra_eos_ids();
     let reuse_cache = params.reuse_cache;
     let report_perf = params.report_performance;
-    let max_new_tokens = params.max_new_tokens;
+    let max_new_tokens = match backend.context_token_limit() {
+        Some(limit) => params
+            .max_new_tokens
+            .min(i32::try_from((limit + 1).saturating_sub(tokens.len())).unwrap_or(i32::MAX)),
+        None => params.max_new_tokens,
+    };
 
     let prefix = backend.prepare_flat_dspark_turn(&tokens, &params, is_delta)?;
 
@@ -2498,7 +3195,7 @@ mod tests {
     use super::{
         DSPARK_BREAK_EVEN_SPEC_CYCLES, DsparkBreakEvenChoice, DsparkBreakEvenPolicy,
         DsparkMeasurementCycle, DsparkTurnArgs, accept_dspark_proposal, apply_all_penalties,
-        penalized_greedy_accept, run_dspark_turn,
+        penalized_greedy_accept, run_dspark_turn, submit_dense_sampled_lane, submit_greedy_lane,
     };
 
     #[test]
@@ -5644,6 +6341,373 @@ mod tests {
         assert!(mean.abs() < 1e-9, "zero accepted drafts");
         assert_eq!(cycles, 1);
     }
+
+    #[test]
+    fn submit_greedy_lane_matches_accept_dspark_proposal_with_penalties_and_cuts() {
+        use rand::SeedableRng;
+        let vocab = 16i64;
+        let logits_vals: Vec<f32> = (0..(4 * vocab as usize))
+            .map(|idx| {
+                let row = idx / vocab as usize;
+                let col = idx % vocab as usize;
+                let peak = (row * 3 + 2) % vocab as usize;
+                if col == peak {
+                    6.0
+                } else if col == (peak + 1) % vocab as usize {
+                    5.5
+                } else {
+                    0.1 * col as f32
+                }
+            })
+            .collect();
+        let logits = MxArray::from_float32(&logits_vals, &[1, 4, vocab]).unwrap();
+        let drafts = vec![2i32, 5, 9];
+        let hist = vec![2u32, 5, 5];
+
+        let unpenalized = greedy_params();
+        let mut penalized = greedy_params();
+        penalized.repetition_penalty = 1.6;
+        penalized.repetition_context_size = 64;
+        penalized.presence_penalty = 0.5;
+        penalized.presence_context_size = 64;
+        penalized.frequency_penalty = 0.3;
+        penalized.frequency_context_size = 64;
+
+        let tracker_cut = ReasoningTracker::new(true, Some(1), &[13, 14]);
+        let cut = tracker_cut.thinking_cut();
+
+        // Batch 4 greedy lanes (unpenalized/penalized x no-cut/cut) in ONE eval.
+        let cases = [
+            (&unpenalized, None),
+            (&penalized, None),
+            (&unpenalized, cut.as_ref()),
+            (&penalized, cut.as_ref()),
+        ];
+        let mut proposals: Vec<DsparkProposal> = cases
+            .iter()
+            .map(|_| DsparkProposal {
+                draft_ids: drafts.clone(),
+                device_draft_ids: None,
+                device_draft_sparse: None,
+                draft_dists: Vec::new(),
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            })
+            .collect();
+        let lanes: Vec<_> = cases
+            .iter()
+            .zip(&proposals)
+            .map(|((params, _), prop)| submit_greedy_lane(&logits, prop, &hist, params).unwrap())
+            .collect();
+        let mut roots = Vec::new();
+        for lane in &lanes {
+            lane.push_eval_arrays(&mut roots);
+        }
+        MxArray::eval_arrays_with_context(&roots, "test_batch_greedy_lanes").unwrap();
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for ((lane, prop), (params, cut_opt)) in lanes
+            .into_iter()
+            .zip(proposals.iter_mut())
+            .zip(cases.iter())
+        {
+            let got = lane.accept(prop, *cut_opt).unwrap();
+            let mut ref_prop = DsparkProposal {
+                draft_ids: drafts.clone(),
+                device_draft_ids: None,
+                device_draft_sparse: None,
+                draft_dists: Vec::new(),
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            };
+            let expected =
+                accept_dspark_proposal(&logits, &mut ref_prop, &hist, params, &mut rng, *cut_opt)
+                    .unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn submit_dense_sampled_lane_handles_dense_sparse_penalized_zero_draft_and_cuts() {
+        use rand::SeedableRng;
+        let vocab = 80usize; // > 64 to exercise sparse draft support wider than SAMPLED_ROWS_MAX_CANDIDATES
+        let draft_len = 3usize;
+        let mut logit_vals = vec![0.0f32; (draft_len + 1) * vocab];
+        for row in 0..=draft_len {
+            for col in 0..vocab {
+                let favored = match col {
+                    0..=3 => 2.5 - 0.3 * col as f32 + 0.1 * row as f32,
+                    4..=7 => 1.2,
+                    _ => -2.0,
+                };
+                logit_vals[row * vocab + col] = favored;
+            }
+        }
+        let logits =
+            MxArray::from_float32(&logit_vals, &[1, (draft_len + 1) as i64, vocab as i64]).unwrap();
+
+        let mut dense_p = dense_params();
+        dense_p.sampling_config = Some(SamplingConfig {
+            temperature: Some(0.8),
+            top_k: Some(0),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+        });
+        let mut pen_p = dense_p.clone();
+        pen_p.repetition_penalty = 1.25;
+        pen_p.repetition_context_size = 64;
+        pen_p.presence_penalty = 0.2;
+        pen_p.presence_context_size = 64;
+        pen_p.frequency_penalty = 0.15;
+        pen_p.frequency_context_size = 64;
+
+        // Build dense proposal dists (uniform over 0..8) and ragged sparse dists (68, 3, 70 candidates).
+        let mut dense_q = vec![0.0f32; vocab];
+        for slot in dense_q.iter_mut().take(8) {
+            *slot = 1.0 / 8.0;
+        }
+        let q_arr = MxArray::from_float32(&dense_q, &[vocab as i64]).unwrap();
+        let make_sparse = |width: usize| {
+            let ids: Vec<i32> = (0..width as i32).collect();
+            let probs = vec![1.0 / width as f64; width];
+            crate::sampling::SparseDistribution::from_parts(ids, probs, vocab).unwrap()
+        };
+        let sparse_dists = vec![make_sparse(68), make_sparse(3), make_sparse(70)];
+        let hist = vec![0u32, 1, 1];
+
+        let mut prop_dense = DsparkProposal {
+            draft_ids: vec![0, 1, 2],
+            device_draft_ids: None,
+            device_draft_sparse: None,
+            draft_dists: vec![q_arr.clone(), q_arr.clone(), q_arr.clone()],
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        let mut prop_sparse_pen = DsparkProposal {
+            draft_ids: vec![0, 2, 5],
+            device_draft_ids: None,
+            device_draft_sparse: None,
+            draft_dists: Vec::new(),
+            draft_sparse_dists: sparse_dists.clone(),
+            keep_probabilities: None,
+        };
+        let mut prop_zero = DsparkProposal {
+            draft_ids: Vec::new(),
+            device_draft_ids: None,
+            device_draft_sparse: None,
+            draft_dists: Vec::new(),
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        let logits_zero = logits.slice(&[0, 0, 0], &[1, 1, vocab as i64]).unwrap();
+
+        // Mid-block cut (forces rows 1..=2) and all-forced cut (forces rows 0..=3).
+        let mid_cut = ReasoningTracker::new(true, Some(1), &[40, 41]).thinking_cut();
+        let all_cut = ReasoningTracker::new(true, Some(0), &[40, 41, 42, 43]).thinking_cut();
+        let mut prop_mid_cut = DsparkProposal {
+            draft_ids: vec![0, 40, 41],
+            device_draft_ids: None,
+            device_draft_sparse: None,
+            draft_dists: vec![q_arr.clone(), q_arr.clone(), q_arr.clone()],
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        let mut prop_all_cut = DsparkProposal {
+            draft_ids: vec![40, 41, 42],
+            device_draft_ids: None,
+            device_draft_sparse: None,
+            draft_dists: vec![q_arr.clone(), q_arr.clone(), q_arr.clone()],
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+
+        // Queue ALL 5 heterogeneous lanes lazily and execute ONE eval.
+        let mut rng_a = rand::rngs::StdRng::seed_from_u64(12345);
+        let mut rng_b = rand::rngs::StdRng::seed_from_u64(12345);
+        let l0 = submit_dense_sampled_lane(&logits, &prop_dense, &[], &dense_p, &mut rng_a, None)
+            .unwrap();
+        let l1 =
+            submit_dense_sampled_lane(&logits, &prop_sparse_pen, &hist, &pen_p, &mut rng_a, None)
+                .unwrap();
+        let l2 =
+            submit_dense_sampled_lane(&logits_zero, &prop_zero, &hist, &pen_p, &mut rng_a, None)
+                .unwrap();
+        let l3 = submit_dense_sampled_lane(
+            &logits,
+            &prop_mid_cut,
+            &hist,
+            &pen_p,
+            &mut rng_a,
+            mid_cut.as_ref(),
+        )
+        .unwrap();
+        let l4 = submit_dense_sampled_lane(
+            &logits,
+            &prop_all_cut,
+            &hist,
+            &pen_p,
+            &mut rng_a,
+            all_cut.as_ref(),
+        )
+        .unwrap();
+        assert!(
+            l4.force_logits.is_some(),
+            "all-forced cut must retain verify logits dependency in the shared eval"
+        );
+
+        let mut roots = Vec::new();
+        for lane in [&l0, &l1, &l2, &l3, &l4] {
+            lane.push_eval_arrays(&mut roots);
+        }
+        MxArray::eval_arrays_with_context(&roots, "test_batch_dense_sampled_lanes").unwrap();
+
+        let (k0, b0) = l0.accept(&mut prop_dense).unwrap();
+        let (k1, b1) = l1.accept(&mut prop_sparse_pen).unwrap();
+        let (k2, b2) = l2.accept(&mut prop_zero).unwrap();
+        let (k3, b3) = l3.accept(&mut prop_mid_cut).unwrap();
+        let (k4, b4) = l4.accept(&mut prop_all_cut).unwrap();
+        assert!(k0 <= draft_len && (b0 as usize) < vocab);
+        assert!(k1 <= draft_len && (b1 as usize) < vocab);
+        assert_eq!(k2, 0);
+        assert!((b2 as usize) < vocab);
+        assert!(k3 <= draft_len && (b3 as usize) < vocab);
+        // All 3 drafts matched forced [40, 41, 42] and bonus row is forced to 43.
+        assert_eq!((k4, b4), (3, 43));
+
+        // Deterministic replay with identical seed gives identical outcomes.
+        let r0 = submit_dense_sampled_lane(&logits, &prop_dense, &[], &dense_p, &mut rng_b, None)
+            .unwrap();
+        let mut r_roots = Vec::new();
+        r0.push_eval_arrays(&mut r_roots);
+        MxArray::eval_arrays_with_context(&r_roots, "test_replay_dense_sampled").unwrap();
+        assert_eq!(r0.accept(&mut prop_dense).unwrap(), (k0, b0));
+
+        // Statistical distribution parity against accept_dspark_proposal on a 1-draft
+        // problem where analytical target distribution is exact (Leviathan-Chen law).
+        let v_small = 4usize;
+        let small_logits =
+            MxArray::from_float32(&[2.0, 1.0, 0.2, -0.5, 0.0, 0.0, 0.0, 0.0], &[1, 2, 4]).unwrap();
+        let target_row0 = crate::sampling::sampling_distribution(
+            &small_logits
+                .slice(&[0, 0, 0], &[1, 1, 4])
+                .unwrap()
+                .squeeze(Some(&[0, 1]))
+                .unwrap(),
+            dense_p.sampling_config,
+        )
+        .unwrap()
+        .astype(crate::array::DType::Float32)
+        .unwrap();
+        target_row0.eval();
+        let expected_p: Vec<f64> = target_row0
+            .to_float32()
+            .unwrap()
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
+        let q_small_vec = vec![0.1f32, 0.5, 0.3, 0.1];
+        let q_small = MxArray::from_float32(&q_small_vec, &[4]).unwrap();
+
+        let trials = 2_000usize;
+        let mut counts_lazy = [0usize; 4];
+        let mut counts_ref = [0usize; 4];
+        let mut rng_lazy = rand::rngs::StdRng::seed_from_u64(0xCAFE);
+        let mut rng_ref = rand::rngs::StdRng::seed_from_u64(0xBEEF);
+
+        // Batch 100 trials per eval to keep the test fast.
+        for _batch in 0..(trials / 100) {
+            let mut batch_lanes = Vec::with_capacity(100);
+            let mut batch_props = Vec::with_capacity(100);
+            for _ in 0..100 {
+                // Draw draft token from q_small.
+                let u: f32 = rand::RngExt::random(&mut rng_lazy);
+                let mut acc = 0.0f32;
+                let mut draft = 3i32;
+                for (tok, &prob) in q_small_vec.iter().enumerate() {
+                    acc += prob;
+                    if u < acc {
+                        draft = tok as i32;
+                        break;
+                    }
+                }
+                let prop = DsparkProposal {
+                    draft_ids: vec![draft],
+                    device_draft_ids: None,
+                    device_draft_sparse: None,
+                    draft_dists: vec![q_small.clone()],
+                    draft_sparse_dists: Vec::new(),
+                    keep_probabilities: None,
+                };
+                let lane = submit_dense_sampled_lane(
+                    &small_logits,
+                    &prop,
+                    &[],
+                    &dense_p,
+                    &mut rng_lazy,
+                    None,
+                )
+                .unwrap();
+                batch_lanes.push(lane);
+                batch_props.push(prop);
+            }
+            let mut roots = Vec::new();
+            for lane in &batch_lanes {
+                lane.push_eval_arrays(&mut roots);
+            }
+            MxArray::eval_arrays_with_context(&roots, "test_distribution_parity").unwrap();
+            for (lane, prop) in batch_lanes.into_iter().zip(batch_props.iter_mut()) {
+                let (k, b) = lane.accept(prop).unwrap();
+                let emitted_row0 = if k > 0 {
+                    prop.draft_ids[0] as usize
+                } else {
+                    b as usize
+                };
+                counts_lazy[emitted_row0] += 1;
+            }
+        }
+        for _ in 0..trials {
+            let u: f32 = rand::RngExt::random(&mut rng_ref);
+            let mut acc = 0.0f32;
+            let mut draft = 3i32;
+            for (tok, &prob) in q_small_vec.iter().enumerate() {
+                acc += prob;
+                if u < acc {
+                    draft = tok as i32;
+                    break;
+                }
+            }
+            let mut prop = DsparkProposal {
+                draft_ids: vec![draft],
+                device_draft_ids: None,
+                device_draft_sparse: None,
+                draft_dists: vec![q_small.clone()],
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            };
+            let (k, b) =
+                accept_dspark_proposal(&small_logits, &mut prop, &[], &dense_p, &mut rng_ref, None)
+                    .unwrap();
+            let emitted_row0 = if k > 0 {
+                prop.draft_ids[0] as usize
+            } else {
+                b as usize
+            };
+            counts_ref[emitted_row0] += 1;
+        }
+        for tok in 0..v_small {
+            let p_lazy = counts_lazy[tok] as f64 / trials as f64;
+            let p_ref = counts_ref[tok] as f64 / trials as f64;
+            assert!(
+                (p_lazy - expected_p[tok]).abs() < 0.04,
+                "token {tok}: lazy={p_lazy:.4} vs exact={:.4} (ref={p_ref:.4})",
+                expected_p[tok]
+            );
+            assert!(
+                (p_lazy - p_ref).abs() < 0.05,
+                "token {tok}: lazy={p_lazy:.4} vs ref={p_ref:.4}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7278,5 +8342,471 @@ mod tree_verify_tests {
         let chunks = sink.chunks.lock().unwrap();
         let done = chunks.iter().find(|c| c.done).expect("terminal chunk");
         assert_eq!(done.thinking_enabled, Some(true));
+    }
+
+    #[test]
+    fn host_ids_with_device_draft_sparse_works_across_all_accept_paths() {
+        use crate::engine::backend::DeviceSparseRows;
+        use rand::SeedableRng;
+
+        let vocab = 64usize;
+        let draft_len = 3usize;
+        let k_width = 8usize;
+
+        let mut logit_vals = vec![0.0f32; (draft_len + 1) * vocab];
+        for row in 0..=draft_len {
+            for col in 0..vocab {
+                logit_vals[row * vocab + col] = match col {
+                    0..=3 => 2.4 - 0.25 * col as f32 + 0.1 * row as f32,
+                    4..=7 => 1.1 - 0.05 * (col - 4) as f32,
+                    _ => -2.5,
+                };
+            }
+        }
+        let logits =
+            MxArray::from_float32(&logit_vals, &[1, (draft_len + 1) as i64, vocab as i64]).unwrap();
+
+        let draft_ids = vec![0i32, 2, 5];
+        let mut flat_ids = Vec::with_capacity(draft_len * k_width);
+        let mut flat_probs = Vec::with_capacity(draft_len * k_width);
+        let mut host_sparse_rows = Vec::with_capacity(draft_len);
+        for row in 0..draft_len {
+            let ids_row: Vec<i32> = (0..k_width as i32).collect();
+            let raw_w: Vec<f32> = (0..k_width)
+                .map(|c| 1.0 + ((c + row) % 4) as f32 * 0.5)
+                .collect();
+            let sum: f32 = raw_w.iter().sum();
+            let probs_f32: Vec<f32> = raw_w.iter().map(|&w| w / sum).collect();
+            let probs_f64: Vec<f64> = probs_f32.iter().map(|&p| f64::from(p)).collect();
+            flat_ids.extend_from_slice(&ids_row);
+            flat_probs.extend_from_slice(&probs_f32);
+            host_sparse_rows.push(
+                crate::sampling::SparseDistribution::from_parts(ids_row, probs_f64, vocab).unwrap(),
+            );
+        }
+
+        let make_dev_sparse = || DeviceSparseRows {
+            ids: MxArray::from_int32(&flat_ids, &[draft_len as i64, k_width as i64]).unwrap(),
+            probs: MxArray::from_float32(&flat_probs, &[draft_len as i64, k_width as i64]).unwrap(),
+            vocab_size: vocab,
+        };
+        let make_dfly2_style_prop = |ids: Vec<i32>| DsparkProposal {
+            draft_ids: ids,
+            device_draft_ids: None,
+            device_draft_sparse: Some(make_dev_sparse()),
+            draft_dists: Vec::new(),
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        let make_host_sparse_prop = |ids: Vec<i32>| DsparkProposal {
+            draft_ids: ids,
+            device_draft_ids: None,
+            device_draft_sparse: None,
+            draft_dists: Vec::new(),
+            draft_sparse_dists: host_sparse_rows.clone(),
+            keep_probabilities: None,
+        };
+
+        let base_p =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.8),
+                top_k: Some(16),
+                top_p: Some(0.95),
+                min_p: Some(0.0),
+                ..crate::engine::types::ChatConfig::default()
+            });
+        let mut pen_p = base_p.clone();
+        pen_p.repetition_penalty = 1.25;
+        pen_p.repetition_context_size = 64;
+        pen_p.presence_penalty = 0.2;
+        pen_p.presence_context_size = 64;
+        pen_p.frequency_penalty = 0.15;
+        pen_p.frequency_context_size = 64;
+        let hist = vec![0u32, 1, 1];
+
+        // 1. submit_sampled_rows: host draft_ids + GPU device_draft_sparse matches host sparse exactly.
+        if super::sampled_rows_take(&base_p) {
+            let mut p_dev = make_dfly2_style_prop(draft_ids.clone());
+            let mut p_host = make_host_sparse_prop(draft_ids.clone());
+            let mut rng_dev = rand::rngs::StdRng::seed_from_u64(0x1001);
+            let mut rng_host = rand::rngs::StdRng::seed_from_u64(0x1001);
+            let r_dev = super::submit_sampled_rows(&logits, &p_dev, &base_p, &mut rng_dev)
+                .unwrap()
+                .expect("submit_sampled_rows must accept host draft_ids + device_draft_sparse");
+            let r_host = super::submit_sampled_rows(&logits, &p_host, &base_p, &mut rng_host)
+                .unwrap()
+                .expect("submit_sampled_rows must accept host sparse");
+            MxArray::eval_arrays_with_context(
+                &[r_dev.records(), r_host.records()],
+                "test_host_ids_device_sparse_sampled_rows",
+            )
+            .unwrap();
+            assert_eq!(
+                r_dev.accept(&mut p_dev, None).unwrap(),
+                r_host.accept(&mut p_host, None).unwrap(),
+                "submit_sampled_rows parity for host draft_ids + device_draft_sparse"
+            );
+            assert!(p_dev.device_draft_sparse.is_none());
+        }
+
+        // 2. submit_dense_sampled_lane:
+        //    (a) unpenalized uncut, (b) active repetition/presence/frequency penalty,
+        //    (c) active mid-block thinking cut (any_forced_draft = true -> no panic!),
+        //    (d) all-forced thinking cut.
+        let mid_cut = ReasoningTracker::new(true, Some(1), &[40, 41]).thinking_cut();
+        let all_cut = ReasoningTracker::new(true, Some(0), &[40, 41, 42, 43]).thinking_cut();
+        let cases: Vec<(&str, Vec<i32>, &[u32], &ChatParams, Option<&ThinkingCut>)> = vec![
+            ("uncut", draft_ids.clone(), &[], &base_p, None),
+            ("penalized", draft_ids.clone(), &hist, &pen_p, None),
+            (
+                "mid_block_cut_penalized",
+                vec![0, 40, 41],
+                &hist,
+                &pen_p,
+                mid_cut.as_ref(),
+            ),
+            (
+                "all_forced_cut",
+                vec![40, 41, 42],
+                &hist,
+                &pen_p,
+                all_cut.as_ref(),
+            ),
+        ];
+        for (name, ids, h, params, cut) in cases {
+            let mut p_dev = make_dfly2_style_prop(ids.clone());
+            let mut p_host = make_host_sparse_prop(ids);
+            let mut rng_dev = rand::rngs::StdRng::seed_from_u64(0x2002);
+            let mut rng_host = rand::rngs::StdRng::seed_from_u64(0x2002);
+            let l_dev =
+                submit_dense_sampled_lane(&logits, &p_dev, h, params, &mut rng_dev, cut).unwrap();
+            let l_host =
+                submit_dense_sampled_lane(&logits, &p_host, h, params, &mut rng_host, cut).unwrap();
+            let mut roots = Vec::new();
+            l_dev.push_eval_arrays(&mut roots);
+            l_host.push_eval_arrays(&mut roots);
+            MxArray::eval_arrays_with_context(&roots, "test_host_ids_device_sparse_dense_lane")
+                .unwrap();
+            let out_dev = l_dev.accept(&mut p_dev).unwrap();
+            let out_host = l_host.accept(&mut p_host).unwrap();
+            assert_eq!(
+                out_dev, out_host,
+                "submit_dense_sampled_lane parity failed for case '{name}'"
+            );
+            assert!(p_dev.device_draft_sparse.is_none());
+        }
+
+        // 3. accept_device_sampled: host draft_ids + device_draft_sparse matches full device ids + sparse.
+        {
+            let mut p_host_ids = make_dfly2_style_prop(draft_ids.clone());
+            let mut p_dev_ids = DsparkProposal {
+                draft_ids: Vec::new(),
+                device_draft_ids: Some(
+                    MxArray::from_int32(&draft_ids, &[draft_len as i64]).unwrap(),
+                ),
+                device_draft_sparse: Some(make_dev_sparse()),
+                draft_dists: Vec::new(),
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            };
+            let mut rng_a = rand::rngs::StdRng::seed_from_u64(0x3003);
+            let mut rng_b = rand::rngs::StdRng::seed_from_u64(0x3003);
+            let out_a = super::accept_device_sampled(&logits, &mut p_host_ids, &base_p, &mut rng_a)
+                .unwrap();
+            let out_b =
+                super::accept_device_sampled(&logits, &mut p_dev_ids, &base_p, &mut rng_b).unwrap();
+            assert_eq!(
+                out_a, out_b,
+                "accept_device_sampled parity for host draft_ids + device_draft_sparse"
+            );
+            assert!(p_host_ids.device_draft_sparse.is_none());
+            assert_eq!(p_host_ids.draft_ids, draft_ids);
+        }
+
+        // 4. accept_dspark_proposal host fallback materializes device_draft_sparse seamlessly
+        //    under unpenalized, penalized, and thinking-cut regimes.
+        for (name, ids, h, params, cut) in [
+            ("unpenalized", draft_ids.clone(), &[][..], &base_p, None),
+            ("penalized", draft_ids.clone(), &hist[..], &pen_p, None),
+            (
+                "mid_block_cut",
+                vec![0, 40, 41],
+                &hist[..],
+                &pen_p,
+                mid_cut.as_ref(),
+            ),
+        ] {
+            let mut p_dev = make_dfly2_style_prop(ids.clone());
+            let mut p_host = make_host_sparse_prop(ids);
+            let mut rng_dev = rand::rngs::StdRng::seed_from_u64(0x4004);
+            let mut rng_host = rand::rngs::StdRng::seed_from_u64(0x4004);
+            let out_dev =
+                accept_dspark_proposal(&logits, &mut p_dev, h, params, &mut rng_dev, cut).unwrap();
+            let out_host =
+                accept_dspark_proposal(&logits, &mut p_host, h, params, &mut rng_host, cut)
+                    .unwrap();
+            assert_eq!(
+                out_dev, out_host,
+                "accept_dspark_proposal fallback parity failed for case '{name}'"
+            );
+            assert!(p_dev.device_draft_sparse.is_none());
+            assert_eq!(p_dev.draft_sparse_dists.len(), draft_len);
+        }
+    }
+
+    #[test]
+    fn materialize_draft_ids_only_keeps_lazy_device_sparse_for_dense_sampled_lane() {
+        use crate::engine::backend::DeviceSparseRows;
+        use rand::SeedableRng;
+
+        let vocab = 48usize;
+        let draft_len = 4usize;
+        let k_width = 8usize;
+        let logits_vals: Vec<f32> = (0..(draft_len + 1) * vocab)
+            .map(|i| ((i * 19 + 5) % 23) as f32 * 0.14 - 1.5)
+            .collect();
+        let logits =
+            MxArray::from_float32(&logits_vals, &[1, (draft_len + 1) as i64, vocab as i64])
+                .unwrap();
+
+        let draft_ids = vec![2i32, 11, 20, 29];
+        let mut flat_ids = Vec::with_capacity(draft_len * k_width);
+        let mut flat_probs = Vec::with_capacity(draft_len * k_width);
+        let mut host_sparse_rows = Vec::with_capacity(draft_len);
+        for row in 0..draft_len {
+            let base = (row * 9) as i32;
+            let ids_row: Vec<i32> = (0..k_width)
+                .map(|j| (base + j as i32) % vocab as i32)
+                .collect();
+            let raw_w: Vec<f32> = (0..k_width)
+                .map(|j| 1.0 / ((j + 1) as f32 + 0.25 * row as f32))
+                .collect();
+            let sum: f32 = raw_w.iter().sum();
+            let probs_f32: Vec<f32> = raw_w.iter().map(|&w| w / sum).collect();
+            let probs_f64: Vec<f64> = probs_f32.iter().map(|&p| f64::from(p)).collect();
+            flat_ids.extend_from_slice(&ids_row);
+            flat_probs.extend_from_slice(&probs_f32);
+            host_sparse_rows.push(
+                crate::sampling::SparseDistribution::from_parts(ids_row, probs_f64, vocab).unwrap(),
+            );
+        }
+
+        // Inkling-2-Mini default (`top_k = 0`) and penalized sampled configs both
+        // route through `submit_dense_sampled_lane`.
+        let topk0_p =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.8),
+                top_k: Some(0),
+                top_p: Some(0.95),
+                min_p: Some(0.0),
+                ..crate::engine::types::ChatConfig::default()
+            });
+        let mut pen_topk0_p = topk0_p.clone();
+        pen_topk0_p.repetition_penalty = 1.2;
+        pen_topk0_p.presence_penalty = 0.15;
+        let hist = [2u32, 11, 11, 5];
+
+        for (label, params, h) in [
+            ("top_k_0_unpenalized", &topk0_p, &[][..]),
+            ("top_k_0_penalized", &pen_topk0_p, &hist[..]),
+        ] {
+            let lazy_dev_ids = MxArray::from_int32(&draft_ids, &[draft_len as i64])
+                .unwrap()
+                .add(&MxArray::scalar_int(0).unwrap())
+                .unwrap();
+            let lazy_sparse_ids =
+                MxArray::from_int32(&flat_ids, &[draft_len as i64, k_width as i64])
+                    .unwrap()
+                    .add(&MxArray::scalar_int(0).unwrap())
+                    .unwrap();
+            let lazy_sparse_probs =
+                MxArray::from_float32(&flat_probs, &[draft_len as i64, k_width as i64])
+                    .unwrap()
+                    .add(&MxArray::scalar_float(0.0).unwrap())
+                    .unwrap();
+            assert!(!lazy_sparse_ids.is_available() && !lazy_sparse_probs.is_available());
+
+            let mut p_dev = DsparkProposal {
+                draft_ids: Vec::new(),
+                device_draft_ids: Some(lazy_dev_ids),
+                device_draft_sparse: Some(DeviceSparseRows {
+                    ids: lazy_sparse_ids,
+                    probs: lazy_sparse_probs,
+                    vocab_size: vocab,
+                }),
+                draft_dists: Vec::new(),
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            };
+            p_dev.materialize_draft_ids_only().unwrap();
+            assert_eq!(p_dev.draft_ids, draft_ids);
+            assert!(p_dev.draft_sparse_dists.is_empty());
+            let sparse_ref = p_dev
+                .device_draft_sparse
+                .as_ref()
+                .expect("device_draft_sparse must stay on device after materialize_draft_ids_only");
+            assert!(
+                !sparse_ref.ids.is_available() && !sparse_ref.probs.is_available(),
+                "{label}: materialize_draft_ids_only must not force-eval device_draft_sparse"
+            );
+
+            let mut p_host = DsparkProposal {
+                draft_ids: draft_ids.clone(),
+                device_draft_ids: None,
+                device_draft_sparse: None,
+                draft_dists: Vec::new(),
+                draft_sparse_dists: host_sparse_rows.clone(),
+                keep_probabilities: None,
+            };
+
+            let mut rng_dev = rand::rngs::StdRng::seed_from_u64(0x5005);
+            let mut rng_host = rand::rngs::StdRng::seed_from_u64(0x5005);
+            let lane_dev =
+                submit_dense_sampled_lane(&logits, &p_dev, h, params, &mut rng_dev, None).unwrap();
+            // Even building the lazy accept graph must not sync device_draft_sparse to CPU!
+            let sparse_after_submit = p_dev.device_draft_sparse.as_ref().unwrap();
+            assert!(
+                !sparse_after_submit.ids.is_available()
+                    && !sparse_after_submit.probs.is_available(),
+                "{label}: submit_dense_sampled_lane must keep device_draft_sparse lazy on GPU"
+            );
+            let lane_host =
+                submit_dense_sampled_lane(&logits, &p_host, h, params, &mut rng_host, None)
+                    .unwrap();
+            let mut roots = Vec::new();
+            lane_dev.push_eval_arrays(&mut roots);
+            lane_host.push_eval_arrays(&mut roots);
+            MxArray::eval_arrays_with_context(&roots, "test_zero_bounce_dense_sampled_lane")
+                .unwrap();
+            assert_eq!(
+                lane_dev.accept(&mut p_dev).unwrap(),
+                lane_host.accept(&mut p_host).unwrap(),
+                "{label}: GPU vectorized DeviceSparseRows must match host sparse scatter bit-for-bit"
+            );
+            assert!(p_dev.device_draft_sparse.is_none());
+        }
+    }
+
+    #[test]
+    fn submit_dense_sampled_lane_device_draft_ids_with_dense_dists_zero_sync_parity() {
+        use rand::SeedableRng;
+
+        let vocab = 16usize;
+        let draft_len = 4usize;
+        let mut raw_logits = Vec::with_capacity((draft_len + 1) * vocab);
+        for row in 0..=draft_len {
+            for col in 0..vocab {
+                raw_logits.push(((row * 7 + col * 3) % 13) as f32 * 0.25 - 1.2);
+            }
+        }
+        let logits =
+            MxArray::from_float32(&raw_logits, &[1, (draft_len + 1) as i64, vocab as i64]).unwrap();
+        let draft_ids = vec![3i32, 7, 1, 12];
+
+        let mut host_dists = Vec::with_capacity(draft_len);
+        let mut lazy_dists = Vec::with_capacity(draft_len);
+        for row in 0..draft_len {
+            let mut vals = vec![0.0f32; vocab];
+            let mut sum = 0.0f32;
+            for (col, slot) in vals.iter_mut().enumerate() {
+                let w = (((row * 5 + col * 11) % 17) as f32 + 1.0) * 0.1;
+                *slot = w;
+                sum += w;
+            }
+            for slot in &mut vals {
+                *slot /= sum;
+            }
+            let host_arr = MxArray::from_float32(&vals, &[vocab as i64]).unwrap();
+            let lazy_arr = host_arr.add(&MxArray::scalar_float(0.0).unwrap()).unwrap();
+            assert!(!lazy_arr.is_available());
+            host_dists.push(host_arr);
+            lazy_dists.push(lazy_arr);
+        }
+
+        let lazy_dev_ids = MxArray::from_int32(&draft_ids, &[draft_len as i64])
+            .unwrap()
+            .add(&MxArray::scalar_int(0).unwrap())
+            .unwrap();
+        assert!(!lazy_dev_ids.is_available());
+
+        let params =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.8),
+                top_k: Some(0),
+                top_p: Some(0.95),
+                min_p: Some(0.0),
+                ..crate::engine::types::ChatConfig::default()
+            });
+
+        let mut p_dev = DsparkProposal {
+            draft_ids: Vec::new(),
+            device_draft_ids: Some(lazy_dev_ids),
+            device_draft_sparse: None,
+            draft_dists: lazy_dists,
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        let mut p_host = DsparkProposal {
+            draft_ids: draft_ids.clone(),
+            device_draft_ids: None,
+            device_draft_sparse: None,
+            draft_dists: host_dists,
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+
+        let syncs_before = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        let mut rng_dev = rand::rngs::StdRng::seed_from_u64(0xD3A5_2B01);
+        let mut rng_host = rand::rngs::StdRng::seed_from_u64(0xD3A5_2B01);
+        let lane_dev =
+            submit_dense_sampled_lane(&logits, &p_dev, &[], &params, &mut rng_dev, None).unwrap();
+        let syncs_after = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            syncs_before, syncs_after,
+            "submit_dense_sampled_lane must not synchronize when given device_draft_ids + draft_dists"
+        );
+        assert!(
+            !p_dev.device_draft_ids.as_ref().unwrap().is_available(),
+            "device_draft_ids must remain lazy until unified wave eval"
+        );
+        assert!(
+            p_dev.draft_dists.iter().all(|d| !d.is_available()),
+            "dense draft_dists must remain lazy until unified wave eval"
+        );
+        let lane_host =
+            submit_dense_sampled_lane(&logits, &p_host, &[], &params, &mut rng_host, None).unwrap();
+
+        let mut roots = Vec::new();
+        lane_dev.push_eval_arrays(&mut roots);
+        roots.push(p_dev.device_draft_ids.as_ref().unwrap());
+        lane_host.push_eval_arrays(&mut roots);
+        MxArray::eval_arrays_with_context(&roots, "test_device_dense_sampled_lane").unwrap();
+
+        let dev_res = lane_dev.accept(&mut p_dev).unwrap();
+        let host_res = lane_host.accept(&mut p_host).unwrap();
+        assert_eq!(
+            dev_res, host_res,
+            "device_draft_ids + dense draft_dists must match host draft_ids bit-for-bit"
+        );
+        assert_eq!(p_dev.draft_ids, draft_ids);
+
+        // Penalized turns with unmaterialized device_draft_ids must still be rejected.
+        let mut pen_params = params.clone();
+        pen_params.repetition_penalty = 1.2;
+        let lazy_pen_ids = MxArray::from_int32(&draft_ids, &[draft_len as i64]).unwrap();
+        let p_pen = DsparkProposal {
+            draft_ids: Vec::new(),
+            device_draft_ids: Some(lazy_pen_ids),
+            device_draft_sparse: None,
+            draft_dists: p_host.draft_dists.clone(),
+            draft_sparse_dists: Vec::new(),
+            keep_probabilities: None,
+        };
+        let mut rng_pen = rand::rngs::StdRng::seed_from_u64(0x99);
+        assert!(
+            submit_dense_sampled_lane(&logits, &p_pen, &[1, 2], &pen_params, &mut rng_pen, None)
+                .is_err(),
+            "penalized dense turn with unmaterialized device_draft_ids must be rejected"
+        );
     }
 }

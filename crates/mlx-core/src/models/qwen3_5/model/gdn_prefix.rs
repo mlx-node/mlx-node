@@ -742,6 +742,52 @@ impl Qwen35Inner {
         Ok(false)
     }
 
+    /// Deepest restorable VLM GDN state strictly within `1..=max_depth` on the
+    /// exact image-keyed lineage (`dflash2_states.store` RAM/disk or ready
+    /// `gdn_prefix_checkpoints`). Unready test ladder stubs (`caches` empty)
+    /// are ignored so cold-restart tests keep their exact semantics.
+    fn deepest_restorable_vlm_gdn_depth(
+        &self,
+        tokens: &[u32],
+        max_depth: usize,
+        block_size: u32,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+    ) -> Option<u32> {
+        if max_depth == 0 || tokens.is_empty() {
+            return None;
+        }
+        let store_depth = {
+            let lineage = super::super::dflash2_state::store::Lineage {
+                tokens,
+                extra_keys: extra_keys_per_block,
+                salt: cache_salt,
+            };
+            self.dflash2_states
+                .store
+                .deepest_accepted_within(lineage, max_depth, |id| {
+                    super::super::dflash2_state::disk::restorable(self, id)
+                })
+                .map(|hit| hit.depth)
+                .unwrap_or(0)
+        };
+        let max_depth_u32 = u32::try_from(max_depth).unwrap_or(u32::MAX);
+        let ladder_depth = find_longest_valid_gdn_checkpoint_index(
+            &self.gdn_prefix_checkpoints,
+            &self.active_cache_owner_id,
+            tokens,
+            max_depth_u32,
+            block_size,
+            extra_keys_per_block,
+            cache_salt,
+            |checkpoint| dense_paged_linear_caches_ready(&self.config, Some(&checkpoint.caches)),
+        )
+        .map(|idx| self.gdn_prefix_checkpoints[idx].prefix_len as usize)
+        .unwrap_or(0);
+        let best = store_depth.max(ladder_depth);
+        (best > 0).then(|| u32::try_from(best).unwrap_or(u32::MAX))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_dense_vlm_paged_prefix(
         &mut self,
@@ -822,6 +868,106 @@ impl Qwen35Inner {
                 return Err(error);
             }
         };
+
+        // When KV matched deeper than any matching GDN state (e.g. Turn 1
+        // registered extra reply blocks in KV beyond `prompt_replay`, or a
+        // fresh `/v1/messages` `cacheOwnerId` / interleaved subagent cannot
+        // continue seq 0 live), cap KV lookup to the deepest restorable
+        // image-keyed GDN state instead of throwing away the entire prefix.
+        if reuse_cache && candidate_plan.cached_prefix_len > 0 && !gdn_prefix_already_primed {
+            let max_attempts = self
+                .dflash2_states
+                .store
+                .bytes()
+                .entries
+                .saturating_add(self.gdn_prefix_checkpoints.len())
+                .saturating_add(1);
+            let mut cap = (candidate_plan.cached_prefix_len as usize).saturating_sub(1);
+            for _ in 0..max_attempts {
+                let Some(fallback_depth) = self.deepest_restorable_vlm_gdn_depth(
+                    tokens,
+                    cap,
+                    block_size,
+                    extra_keys_per_block,
+                    cache_salt,
+                ) else {
+                    break;
+                };
+                let retry_disk_state = crate::models::qwen3_5::dflash2_turn::disk_state_depth(
+                    self,
+                    tokens,
+                    extra_keys_per_block,
+                    cache_salt,
+                    fallback_depth,
+                );
+                let retry_plan = match crate::models::qwen3_5::dflash2_turn::claimed(
+                    self,
+                    keep,
+                    |inner| {
+                        let adapter = inner.paged_adapter.as_mut().ok_or_else(|| {
+                            Error::from_reason(
+                                "prepare_dense_vlm_paged_prefix: paged_adapter dropped before shallow retry",
+                            )
+                        })?;
+                        if let Some(depth) = retry_disk_state {
+                            adapter.arm_state_restore(depth);
+                        }
+                        adapter
+                            .prepare_turn_per_block_with_max_cache_hit_tokens(
+                                0,
+                                tokens,
+                                total_budget,
+                                false,
+                                extra_keys_per_block,
+                                cache_salt,
+                                false,
+                                fallback_depth,
+                            )
+                            .map_err(Error::from_reason)
+                    },
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        self.dflash2_states.state_read = None;
+                        self.invalidate_dense_paged_session(
+                            "VLM shallow paged-prefix retry failure",
+                        );
+                        return Err(error);
+                    }
+                };
+                if retry_plan.cached_prefix_len > 0 {
+                    match self.prepare_dense_gdn_vlm_prefix_state(
+                        tokens,
+                        retry_plan.cached_prefix_len,
+                        block_size,
+                        extra_keys_per_block,
+                        cache_salt,
+                        retry_plan.continued_live_prefix,
+                        image_key,
+                    ) {
+                        Ok(true) => {
+                            return Ok(engine::VlmPagedPrefixResolution {
+                                candidate_cached_prefix_len: candidate_plan.cached_prefix_len,
+                                effective_plan: retry_plan,
+                                gdn_prefix_already_primed: true,
+                                downgraded_to_cold: false,
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.invalidate_dense_paged_session(
+                                "VLM shallow GDN-prefix retry failure",
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+                cap = (fallback_depth as usize).saturating_sub(1);
+                if cap == 0 {
+                    break;
+                }
+            }
+        }
 
         let resolution = engine::resolve_vlm_paged_prefix(
             candidate_plan,

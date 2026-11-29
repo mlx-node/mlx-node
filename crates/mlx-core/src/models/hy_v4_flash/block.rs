@@ -20,7 +20,7 @@ use super::batch::{Core, Group, Op, Owners, Wave, group};
 use super::cache::LayerCache;
 use super::config::{Attn, HcConfig, HyV4FlashConfig};
 use super::engram;
-use super::indexer::{Indexer, IndexerGeometry, IndexerState, Indexing};
+use super::indexer::{Indexer, IndexerGeometry, IndexerState, Indexing, PrecomputedIndexer};
 use super::moe::{ExpertSource, FfnConfig, LayerFfn, Routes, RowKind};
 use super::ops::{hc_bridge, hc_mix_reduce_norm, post_norm_hc_post};
 use super::stats::{Phase, prof_end, prof_start};
@@ -110,6 +110,7 @@ pub struct Block {
     engram: Option<usize>,
     hc: HcConfig,
     eps: f32,
+    rope_sections: [usize; 3],
 }
 
 impl Block {
@@ -133,7 +134,10 @@ impl Block {
             )));
         }
         let indexer = match (l.attn, &w.indexer) {
-            (Attn::Indexed, Some(iw)) => Some(Indexer::new(IndexerGeometry::of(cfg, layer)?, iw)?),
+            (Attn::Indexed, Some(iw)) => Some(
+                Indexer::new(IndexerGeometry::of(cfg, layer)?, iw)?
+                    .with_rope_sections(cfg.rope_sections),
+            ),
             (Attn::Sliding, None) => None,
             (attn, iw) => {
                 return Err(bad(format!(
@@ -157,6 +161,7 @@ impl Block {
             engram: l.engram,
             hc: cfg.hc.clone(),
             eps: cfg.norm_eps,
+            rope_sections: cfg.rope_sections,
         })
     }
 
@@ -279,6 +284,7 @@ impl Block {
             next,
             need_routes,
             prev_out,
+            None,
         )
     }
 
@@ -294,6 +300,35 @@ impl Block {
         next: Option<(&Block, &LayerWeights)>,
         need_routes: bool,
         prev_out: Option<&mut Option<MxArray>>,
+        topk_sink: Option<(&mut [Option<MxArray>], bool)>,
+    ) -> Result<(HcCarry, Option<Routes>)> {
+        self.forward_carry_with_rope_pos(
+            w,
+            carry,
+            wave,
+            pos_f32.map(super::ops::RopePos::OneD),
+            owners,
+            engram,
+            next,
+            need_routes,
+            prev_out,
+            topk_sink,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_carry_with_rope_pos(
+        &self,
+        w: &LayerWeights,
+        carry: HcCarry,
+        wave: &Wave,
+        rope_pos: Option<super::ops::RopePos<'_>>,
+        owners: &mut dyn Owners,
+        engram: Option<EngramIn<'_>>,
+        next: Option<(&Block, &LayerWeights)>,
+        need_routes: bool,
+        prev_out: Option<&mut Option<MxArray>>,
+        topk_sink: Option<(&mut [Option<MxArray>], bool)>,
     ) -> Result<(HcCarry, Option<Routes>)> {
         let Residual::Hc {
             attn: hc_attn,
@@ -318,18 +353,21 @@ impl Block {
         let kind = wave.kind();
 
         let (x, h_attn_norm, post_attn) = match (self.engram, &w.engram, engram) {
-            (Some(_), Some(ew), Some(e)) => {
+            (Some(_), Some(ew), Some(e)) if e.keep.iter().any(|&k| k) => {
                 let x_in = carry.into_streams(self.eps)?;
                 if let Some(slot) = prev_out {
                     *slot = Some(x_in.clone());
                 }
                 let tp = prof_start();
-                let x_eng = engram::forward(&x_in, e.rows, e.keep, ew)?;
+                let x_eng = engram::forward_for(&x_in, e.rows, e.keep, ew, kind)?;
                 prof_end(Phase::Engram, tp, &[&x_eng])?;
                 let (h_norm, post_a) = self.mix_norm(&x_eng, hc_attn, &w.attn.norm, kind)?;
                 (x_eng, h_norm, post_a)
             }
-            (None, None, None) => match carry {
+            // All-masked Engram chunks (e.g. 100% image tokens where every `keep`
+            // is false) bypass Engram completely — zero host alloc, zero upload,
+            // zero GPU projection — matching `engram::forward_for`'s identity mask.
+            (Some(_), Some(_), Some(_)) | (None, None, None) => match carry {
                 HcCarry::Streams(x_in) => {
                     let (h_norm, post_a) = self.mix_norm(&x_in, hc_attn, &w.attn.norm, kind)?;
                     (x_in, h_norm, post_a)
@@ -365,7 +403,7 @@ impl Block {
             }
         };
 
-        let a_raw = self.attend_normed_raw(w, &h_attn_norm, wave, pos_f32, owners)?;
+        let a_raw = self.attend_normed_raw(w, &h_attn_norm, wave, rope_pos, owners, topk_sink)?;
 
         let (x_mid, h_ffn_norm, post_ffn) = self.bridge(
             &a_raw,
@@ -406,43 +444,120 @@ impl Block {
         w: &LayerWeights,
         x_norm: &MxArray,
         wave: &Wave,
-        pos_f32: Option<&MxArray>,
+        rope_pos: Option<super::ops::RopePos<'_>>,
         owners: &mut dyn Owners,
+        mut topk_sink: Option<(&mut [Option<MxArray>], bool)>,
     ) -> Result<MxArray> {
         let split_kv = owners.is_paged() && self.mla.geometry().attn == Attn::Indexed;
         let split_q = wave.kind() == RowKind::Prefill
             && wave.rows() >= 16
             && self.mla.geometry().kv_lora == 512
             && self.mla.geometry().rope_dim == 64;
-        let p = match pos_f32 {
-            Some(pos) => self
-                .mla
-                .project_normed_timed_with_pos_split_q(&w.attn, x_norm, pos, split_kv, split_q)?,
+        let owned_pos;
+        let rope_pos_ref = match rope_pos {
+            Some(pos) => pos,
             None => {
-                let pos = super::ops::rope_positions_f32(&wave.positions())?;
-                self.mla.project_normed_timed_with_pos_split_q(
-                    &w.attn, x_norm, &pos, split_kv, split_q,
-                )?
+                let pos_1d = wave.positions_with_deltas(|i| owners.rope_delta(i))?;
+                owned_pos = super::ops::rope_positions_f32(&pos_1d)?;
+                super::ops::RopePos::OneD(&owned_pos)
             }
         };
-        let mut outs = Vec::with_capacity(wave.owners());
-        for (i, s) in wave.spans().iter().enumerate() {
-            let po = p.owner(wave, i)?;
-            let call = Core {
-                blk: self,
-                w,
-                p: &po,
-                start: s.start,
-                kind: wave.kind(),
+        let p = self.mla.project_normed_timed_with_rope_pos_split_q_for(
+            &w.attn,
+            x_norm,
+            rope_pos_ref,
+            split_kv,
+            split_q,
+            wave.kind(),
+        )?;
+        let pre_all = if wave.owners() > 1
+            && wave.rows() <= 32
+            && let (Some(ix), Some(iw)) = (&self.indexer, &w.indexer)
+        {
+            let tp = prof_start();
+            let tok_k = ix.tok_k_for(iw, &p.x, wave.kind())?;
+            let any_sparse = wave
+                .spans()
+                .iter()
+                .any(|s| !ix.geometry().plan(s.start, s.rows).sparse.is_empty());
+            let (iq, hw) = if any_sparse {
+                (
+                    Some(ix.queries_for_with_rope_pos(iw, &p.qr, rope_pos_ref, wave.kind())?),
+                    Some(ix.head_weights(iw, &p.x, wave.kind())?),
+                )
+            } else {
+                (None, None)
             };
-            outs.push(owners.core(i, call)?);
-        }
+            if tp.is_some() {
+                let mut refs: Vec<&MxArray> = Vec::with_capacity(3);
+                refs.push(&tok_k);
+                if let Some(q) = &iq {
+                    refs.push(q);
+                }
+                if let Some(w_h) = &hw {
+                    refs.push(w_h);
+                }
+                prof_end(Phase::Indexer, tp, &refs)?;
+            }
+            Some(PrecomputedIndexer { tok_k, iq, hw })
+        } else {
+            None
+        };
+        let wave_outs = if owners.is_paged()
+            && let Some(pre) = pre_all.as_ref()
+        {
+            let sink_reborrow = topk_sink
+                .as_mut()
+                .map(|(slots, last_only)| (&mut **slots, *last_only));
+            owners.core_indexed_wave(wave, self, w, &p, pre, sink_reborrow)?
+        } else {
+            None
+        };
+        let pos3d_owned: Option<Vec<[i64; 3]>> = owners.positions_3d().map(|p| p.to_vec());
+        let mut outs = match wave_outs {
+            Some(outs) => outs,
+            None => {
+                let mut outs = Vec::with_capacity(wave.owners());
+                for (i, s) in wave.spans().iter().enumerate() {
+                    let po = p.owner(wave, i)?;
+                    let pre_owner = pre_all.as_ref().map(|pre| pre.owner(wave, i)).transpose()?;
+                    let (topk_out, topk_last_row_only) = match topk_sink.as_mut() {
+                        Some((slots, last_only)) if owners.want(i).topk => {
+                            (Some(&mut slots[i]), *last_only)
+                        }
+                        _ => (None, false),
+                    };
+                    let indexer_pos = match pos3d_owned.as_deref() {
+                        Some(pos3d) if wave.owners() == 1 => super::indexer::IndexerPos::ThreeD {
+                            positions: pos3d,
+                            sections: self.rope_sections,
+                        },
+                        _ => super::indexer::IndexerPos::OneD {
+                            rope_delta: owners.rope_delta(i),
+                        },
+                    };
+                    let call = Core {
+                        blk: self,
+                        w,
+                        p: &po,
+                        start: s.start,
+                        kind: wave.kind(),
+                        topk_out,
+                        topk_last_row_only,
+                        indexer_pre: pre_owner.as_ref(),
+                        indexer_pos,
+                    };
+                    outs.push(owners.core(i, call)?);
+                }
+                outs
+            }
+        };
         let o = match outs.len() {
             1 => outs.swap_remove(0),
             _ => MxArray::concatenate_many(outs.iter().collect(), Some(0))?,
         };
         self.mla
-            .finish_raw_timed_with_gate(&w.attn, &p.x, p.gate_lin.as_ref(), &o)
+            .finish_raw_timed_with_gate_for(&w.attn, &p.x, p.gate_lin.as_ref(), &o, wave.kind())
     }
 
     /// The attention core of one owner's rows `p` at positions `start..`
@@ -454,6 +569,63 @@ impl Block {
         start: usize,
         st: &mut LayerState,
         kind: RowKind,
+    ) -> Result<MxArray> {
+        self.core_flat_with_topk(w, p, start, st, kind, None, false)
+    }
+
+    /// `core_flat` with optional top-k index capture on indexed layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_flat_with_topk(
+        &self,
+        w: &LayerWeights,
+        p: &Projected,
+        start: usize,
+        st: &mut LayerState,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+    ) -> Result<MxArray> {
+        self.core_flat_with_topk_pre(w, p, start, st, kind, topk_out, topk_last_row_only, None)
+    }
+
+    /// `core_flat_with_topk` reusing optional wave-hoisted indexer projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_flat_with_topk_pre(
+        &self,
+        w: &LayerWeights,
+        p: &Projected,
+        start: usize,
+        st: &mut LayerState,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+    ) -> Result<MxArray> {
+        self.core_flat_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            st,
+            kind,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_flat_with_topk_pre_pos(
+        &self,
+        w: &LayerWeights,
+        p: &Projected,
+        start: usize,
+        st: &mut LayerState,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
     ) -> Result<MxArray> {
         let index = match (&self.indexer, &w.indexer, st.index.as_mut()) {
             (Some(indexer), Some(weights), Some(state)) => Some(Indexing {
@@ -470,8 +642,18 @@ impl Block {
                 )));
             }
         };
-        self.mla
-            .core_for(&w.attn, p, start, &mut st.cache, index, kind)
+        self.mla.core_for_with_topk_pre_pos(
+            &w.attn,
+            p,
+            start,
+            &mut st.cache,
+            index,
+            kind,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            indexer_pos,
+        )
     }
 
     /// Fused HC mix + reduce + input RMSNorm under the HC clock.

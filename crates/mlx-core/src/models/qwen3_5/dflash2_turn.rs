@@ -149,6 +149,13 @@ pub(crate) trait DFlash2Target: ChatBackend {
     fn dflash2_turn_state_clear(&mut self);
     /// Drops the lane's draft ring: the turn starts from nothing.
     fn clear_draft_context(&mut self);
+    /// Take the lane's live draft ring if it already ends at `depth` tokens.
+    fn take_live_dflash2_ring_at(&mut self, _depth: usize) -> Option<DFlash2ContextCache> {
+        None
+    }
+    /// Install the tapped prefill's draft ring and next logical position for
+    /// `begin_dspark_decode`.
+    fn install_dflash2_turn_state(&mut self, _context: DFlash2ContextCache, _next_position: i32) {}
     /// The live GDN cell, evaluated: a state taken from the lane after the
     /// chunk that ended at it.
     fn snapshot_live_linear(&mut self) -> Result<Vec<super::layer_cache::Qwen3_5LayerCache>>;
@@ -270,9 +277,10 @@ pub(crate) fn prepare_dflash2_turn(
 /// `StateCache::acquireDeepest`); `None` without reuse.
 /// A disk state whose chain cannot come back whole is discarded and the
 /// next deepest taken.
-pub(crate) fn parked_state_hit<T: DFlash2Target>(
+pub(crate) fn parked_state_hit_with_keys<T: DFlash2Target>(
     target: &mut T,
     tokens: &[u32],
+    extra_keys: &[Vec<u64>],
     reuse_cache: bool,
     cache_salt: u64,
 ) -> Option<super::dflash2_state::store::StoreHit> {
@@ -280,10 +288,11 @@ pub(crate) fn parked_state_hit<T: DFlash2Target>(
         return None;
     }
     for _ in 0..=target.dflash2_states().store.bytes().entries {
-        let hit = target
-            .dflash2_states()
-            .store
-            .lookup(Lineage::text(tokens, cache_salt))?;
+        let hit = target.dflash2_states().store.lookup(Lineage {
+            tokens,
+            extra_keys,
+            salt: cache_salt,
+        })?;
         if disk::restorable(&*target, hit.id) {
             return Some(hit);
         }
@@ -679,12 +688,26 @@ fn junction_probe<T: DFlash2Target>(
     cache_salt: u64,
     resume: u32,
 ) -> u32 {
+    junction_probe_with_keys(target, tokens, &[], cache_salt, resume)
+}
+
+fn junction_probe_with_keys<T: DFlash2Target>(
+    target: &T,
+    tokens: &[u32],
+    extra_keys: &[Vec<u64>],
+    cache_salt: u64,
+    resume: u32,
+) -> u32 {
     let Some(adapter) = target.paged_adapter_ref() else {
         return 0;
     };
     let block = adapter.block_size().max(1) as usize;
     let store = &target.dflash2_states().store;
-    let mut chain = store.chain(Lineage::text(tokens, cache_salt));
+    let mut chain = store.chain(Lineage {
+        tokens,
+        extra_keys,
+        salt: cache_salt,
+    });
     chain.truncate(tokens.len().saturating_sub(1) / block);
     let matched = chain
         .iter()
@@ -825,14 +848,25 @@ fn plan_resume<T: DFlash2Target>(
     reuse_cache: bool,
     cache_salt: u64,
 ) -> Result<ResumePlan> {
-    let hit = parked_state_hit(target, tokens, reuse_cache, cache_salt);
+    plan_resume_with_keys(target, tokens, prompt, &[], reuse_cache, cache_salt)
+}
+
+fn plan_resume_with_keys<T: DFlash2Target>(
+    target: &mut T,
+    tokens: &[u32],
+    prompt: u32,
+    extra_keys: &[Vec<u64>],
+    reuse_cache: bool,
+    cache_salt: u64,
+) -> Result<ResumePlan> {
+    let hit = parked_state_hit_with_keys(target, tokens, extra_keys, reuse_cache, cache_salt);
     let resume = match hit {
         Some(hit) => u32::try_from(hit.depth)
             .map_err(|_| Error::from_reason("DFlash2 parked state depth overflow"))?,
         None => 0,
     };
     let junction = if reuse_cache {
-        junction_probe(&*target, tokens, cache_salt, resume)
+        junction_probe_with_keys(&*target, tokens, extra_keys, cache_salt, resume)
     } else {
         0
     };
@@ -844,7 +878,7 @@ fn plan_resume<T: DFlash2Target>(
         junction,
         cache_salt,
         reuse_cache,
-        Some(Vec::new()),
+        Some(extra_keys.to_vec()),
     )?;
     let end = u32::try_from(tokens.len())
         .map_err(|_| Error::from_reason("DFlash2 prompt exceeds u32 tokens"))?;
@@ -898,9 +932,10 @@ fn restore_bytes<T: DFlash2Target>(target: &T, id: EntryId, restore_draft: bool)
 /// the deepest parked state, installed under the turn's claim for the
 /// lane's buffers, else cold. A restore the ledger fails goes cold (Splash
 /// `admit` skips the cache). Returns the parked state's id beside the hit.
-pub(crate) fn resolve_dflash2_resume<T: DFlash2Target>(
+pub(crate) fn resolve_dflash2_resume_with_keys<T: DFlash2Target>(
     target: &mut T,
     tokens: &[u32],
+    extra_keys: &[Vec<u64>],
     reuse_cache: bool,
     cache_salt: u64,
 ) -> Result<(DFlash2Hit, Option<EntryId>)> {
@@ -917,12 +952,16 @@ pub(crate) fn resolve_dflash2_resume<T: DFlash2Target>(
     // runs again (Splash: a failed restore discards the state, and the next
     // attempt matches what remains).
     for _ in 0..=target.dflash2_states().store.bytes().entries {
-        let resume = plan_resume(target, tokens, prompt, reuse_cache, cache_salt)?;
+        let resume =
+            plan_resume_with_keys(target, tokens, prompt, extra_keys, reuse_cache, cache_salt)?;
         let Some(hit) = resume.hit else {
             return Ok((DFlash2Hit::Cold, None));
         };
         let bytes = restore_bytes(&*target, hit.id, resume.restore_draft);
-        let keep = Keep { tokens, keys: None };
+        let keep = Keep {
+            tokens,
+            keys: (!extra_keys.is_empty()).then_some((extra_keys, cache_salt)),
+        };
         let reservation = match claim_restore(target, bytes, keep)? {
             StateClaim::Refused => {
                 reopen_cold(target, tokens, prompt)?;
@@ -1061,11 +1100,389 @@ pub(crate) fn admit_resumed<T: DFlash2Target>(
     Ok(())
 }
 
+/// A parked DFlash2 state that has been verified (KV present, draft window
+/// available when required, memory claim granted) and loaded into staged local
+/// buffers WITHOUT mutating or releasing live seq 0. Consumed immediately by
+/// [`prime_dflash2_turn_with_staged`] or returned cleanly via
+/// [`return_staged_parked_restore`].
+pub(crate) struct StagedParkedRestore {
+    entry_id: EntryId,
+    depth: u32,
+    restore_draft: bool,
+    on_disk: bool,
+    history: Vec<u32>,
+    caches: Vec<super::layer_cache::Qwen3_5LayerCache>,
+    ring: DFlash2ContextCache,
+    lane: Option<DraftContextWindow>,
+}
+
+/// Returns a staged restore's draft buffers to `idle_lane` when discarded
+/// before installation.
+pub(crate) fn return_staged_parked_restore<T: DFlash2Target>(
+    target: &mut T,
+    staged: StagedParkedRestore,
+) {
+    let idle = &mut target.dflash2_states_mut().idle_lane;
+    idle.give_ring(Some(staged.ring));
+    idle.give_window(staged.lane);
+}
+
+fn entry_has_draft_window<T: DFlash2Target>(target: &T, id: EntryId) -> bool {
+    let Some(entry) = target.dflash2_states().store.get(id) else {
+        return false;
+    };
+    if let Some(ram) = entry.ram() {
+        return ram.window.is_some();
+    }
+    entry
+        .disk()
+        .is_some_and(|copy| copy.window_begin < u32::try_from(entry.depth()).unwrap_or(0))
+}
+
+fn entry_kv_ready<T: DFlash2Target>(target: &T, id: EntryId) -> bool {
+    let Some(entry) = target.dflash2_states().store.get(id) else {
+        return false;
+    };
+    if !disk::restorable(target, id) {
+        return false;
+    }
+    if entry.ram().is_some() {
+        let Some(adapter) = target.paged_adapter_ref() else {
+            return false;
+        };
+        if !entry
+            .chain()
+            .iter()
+            .all(|&hash| adapter.prefix_cached(hash))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pure read-only check of whether resuming at `resume` on `tokens` requires
+/// restoring the stored state's `DraftContextWindow` (`restores_draft_state`).
+fn plan_restore_draft_readonly<T: DFlash2Target>(
+    target: &T,
+    tokens: &[u32],
+    prompt: u32,
+    extra_keys: &[Vec<u64>],
+    reuse_cache: bool,
+    cache_salt: u64,
+    resume: u32,
+) -> Result<bool> {
+    let junction = if reuse_cache {
+        junction_probe_with_keys(target, tokens, extra_keys, cache_salt, resume)
+    } else {
+        0
+    };
+    let head_tokens = if reuse_cache {
+        live_prompt_head_tokens(target, tokens, prompt, resume, cache_salt, extra_keys)
+    } else {
+        0
+    };
+    let plan = if reuse_cache {
+        state_plan(target, tokens, prompt, resume, junction, head_tokens)?
+            .map(|(plan, _, _)| plan)
+            .unwrap_or_default()
+    } else {
+        StatePlan::default()
+    };
+    let end = u32::try_from(tokens.len())
+        .map_err(|_| Error::from_reason("DFlash2 prompt exceeds u32 tokens"))?;
+    match target.dflash2() {
+        Some(draft) if resume > 0 && resume < end => {
+            let points: Vec<u32> = plan.boundaries.iter().map(|point| point.tokens).collect();
+            Ok(plan_draft_context(
+                resume,
+                end,
+                &points,
+                u32::try_from(draft.config.sliding_window).unwrap_or(u32::MAX),
+            )?
+            .restores_draft_state)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Load a parked state into staged local buffers without modifying live seq 0's
+/// `caches`, `dflash2_context`, `cached_*`, or `paged_adapter`.
+fn stage_parked_state<T: DFlash2Target>(
+    target: &mut T,
+    id: EntryId,
+    restore_draft: bool,
+) -> Result<Option<StagedParkedRestore>> {
+    let (mark, depth, on_disk, history) = {
+        let Some(entry) = target.dflash2_states().store.get(id) else {
+            return Ok(None);
+        };
+        (
+            entry.mark(),
+            entry.depth(),
+            entry.ram().is_none(),
+            entry.tokens().to_vec(),
+        )
+    };
+    let depth_u32 = u32::try_from(depth)
+        .map_err(|_| Error::from_reason("DFlash2 parked state depth overflow"))?;
+    if !on_disk
+        && !target
+            .paged_adapter_ref()
+            .is_some_and(|adapter| adapter.prefix_cached(mark))
+    {
+        return Ok(None);
+    }
+    let mut caches = target.fresh_layer_caches();
+    let config = target
+        .dflash2()
+        .ok_or_else(|| Error::from_reason("DFlash2 state stage without a draft"))?
+        .config
+        .clone();
+    let idle = &mut target.dflash2_states_mut().idle_lane;
+    let mut ring = idle.take_ring(&config);
+    let mut lane = if restore_draft || on_disk {
+        match idle.take_window(&config) {
+            Ok(lane) => Some(lane),
+            Err(error) => {
+                target.dflash2_states_mut().idle_lane.give_ring(Some(ring));
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    let loaded = if on_disk {
+        match disk::read_state(target, id, lane.as_mut()) {
+            Some(linear) => {
+                super::dflash2_state::paged::adopt_linear(&mut caches, linear).map(|()| true)
+            }
+            None => {
+                disk::discard_state(target, id);
+                Ok(false)
+            }
+        }
+    } else {
+        let Some(anchor) = target
+            .dflash2_states()
+            .store
+            .get(id)
+            .and_then(|entry| entry.ram())
+        else {
+            let idle = &mut target.dflash2_states_mut().idle_lane;
+            idle.give_ring(Some(ring));
+            idle.give_window(lane);
+            return Ok(None);
+        };
+        let linear_res = super::dflash2_state::paged::install_linear(&mut caches, &anchor.linear);
+        match (linear_res, lane.as_mut()) {
+            (Ok(()), Some(lane_window)) => match anchor.window.as_ref() {
+                Some(window) => lane_window.copy_from(window).map(|()| true),
+                None => Ok(false),
+            },
+            (Ok(()), None) => Ok(true),
+            (Err(err), _) => Err(err),
+        }
+    };
+    match loaded {
+        Ok(true) => {}
+        Ok(false) => {
+            let idle = &mut target.dflash2_states_mut().idle_lane;
+            idle.give_ring(Some(ring));
+            idle.give_window(lane);
+            return Ok(None);
+        }
+        Err(error) => {
+            let idle = &mut target.dflash2_states_mut().idle_lane;
+            idle.give_ring(Some(ring));
+            idle.give_window(lane);
+            return Err(error);
+        }
+    }
+    let Some(draft) = target.dflash2() else {
+        let idle = &mut target.dflash2_states_mut().idle_lane;
+        idle.give_ring(Some(ring));
+        idle.give_window(lane);
+        return Err(Error::from_reason("DFlash2 state stage without a draft"));
+    };
+    let restored_ring = match lane.as_ref().filter(|_| restore_draft) {
+        Some(window) => DFlash2ContextCache::restore(ring, draft, window, &history),
+        None => {
+            ring.reset();
+            ring.record_only(&history).map(|()| ring)
+        }
+    };
+    let ring = match restored_ring {
+        Ok(ring) => ring,
+        Err(error) => {
+            target.dflash2_states_mut().idle_lane.give_window(lane);
+            return Err(error);
+        }
+    };
+    Ok(Some(StagedParkedRestore {
+        entry_id: id,
+        depth: depth_u32,
+        restore_draft,
+        on_disk,
+        history,
+        caches,
+        ring,
+        lane,
+    }))
+}
+
+/// Pre-verify, claim memory for, and stage the deepest parked image-keyed state
+/// covering `[0..min_depth)` WITHOUT releasing or mutating live seq 0. Returns
+/// `Ok(None)` when no covering entry has restorable KV + required draft window
+/// or when the restore memory claim is refused — leaving live seq 0 completely
+/// intact for live AR fallback.
+pub(crate) fn stage_covering_image_dflash2_restore<T: DFlash2Target>(
+    target: &mut T,
+    tokens: &[u32],
+    extra_keys: &[Vec<u64>],
+    reuse_cache: bool,
+    cache_salt: u64,
+    min_depth: usize,
+) -> Result<Option<StagedParkedRestore>> {
+    if !reuse_cache || min_depth == 0 || tokens.len() <= min_depth || target.dflash2().is_none() {
+        return Ok(None);
+    }
+    let prompt = u32::try_from(tokens.len())
+        .map_err(|_| Error::from_reason("DFlash2 prompt exceeds u32 tokens"))?;
+    let mut cap = tokens.len().saturating_sub(1);
+    let max_steps = target
+        .dflash2_states()
+        .store
+        .bytes()
+        .entries
+        .saturating_add(1);
+    for _ in 0..max_steps {
+        if cap < min_depth {
+            break;
+        }
+        let Some(hit) = target.dflash2_states().store.lookup_within(
+            Lineage {
+                tokens,
+                extra_keys,
+                salt: cache_salt,
+            },
+            cap,
+        ) else {
+            break;
+        };
+        if hit.depth < min_depth {
+            break;
+        }
+        let next_cap = hit.depth.saturating_sub(1);
+        if !disk::restorable(&*target, hit.id) {
+            disk::discard_state(target, hit.id);
+            cap = next_cap;
+            continue;
+        }
+        if !entry_kv_ready(&*target, hit.id) {
+            cap = next_cap;
+            continue;
+        }
+        let depth_u32 = u32::try_from(hit.depth)
+            .map_err(|_| Error::from_reason("DFlash2 parked state depth overflow"))?;
+        let restore_draft = plan_restore_draft_readonly(
+            &*target,
+            tokens,
+            prompt,
+            extra_keys,
+            reuse_cache,
+            cache_salt,
+            depth_u32,
+        )?;
+        if restore_draft && !entry_has_draft_window(&*target, hit.id) {
+            // An Ordinary AR image anchor without a draft window cannot serve
+            // a short continuation that requires restoring the draft window.
+            // Skip without discarding the valid AR GDN anchor.
+            cap = next_cap;
+            continue;
+        }
+        let bytes = restore_bytes(&*target, hit.id, restore_draft);
+        let keep = Keep {
+            tokens,
+            keys: (!extra_keys.is_empty()).then_some((extra_keys, cache_salt)),
+        };
+        let reservation = match claim_restore(target, bytes, keep)? {
+            StateClaim::Refused => return Ok(None),
+            StateClaim::Unclaimed => None,
+            StateClaim::Reserved(reservation, _) => Some(reservation),
+        };
+        let staged = stage_parked_state(target, hit.id, restore_draft)?;
+        drop(reservation);
+        if let Some(staged) = staged {
+            return Ok(Some(staged));
+        }
+        cap = next_cap;
+    }
+    Ok(None)
+}
+
+fn install_staged_parked_state<T: DFlash2Target>(
+    target: &mut T,
+    tokens: &[u32],
+    extra_keys: &[Vec<u64>],
+    reuse_cache: bool,
+    cache_salt: u64,
+    staged: StagedParkedRestore,
+) -> Result<(DFlash2Hit, Option<EntryId>)> {
+    target.dflash2_turn_state_clear();
+    let states = target.dflash2_states_mut();
+    let old_lane = states.lane_window.take();
+    states.idle_lane.give_window(old_lane);
+    if let Some(read) = states.disk_read.take() {
+        states.idle_lane.give_window(read.window);
+    }
+    let prompt = u32::try_from(tokens.len())
+        .map_err(|_| Error::from_reason("DFlash2 prompt exceeds u32 tokens"))?;
+    let junction = if reuse_cache {
+        junction_probe_with_keys(&*target, tokens, extra_keys, cache_salt, staged.depth)
+    } else {
+        0
+    };
+    open_turn(
+        target,
+        tokens,
+        prompt,
+        staged.depth,
+        junction,
+        cache_salt,
+        reuse_cache,
+        Some(extra_keys.to_vec()),
+    )?;
+    target.adopt_parked_state(staged.caches, staged.ring, staged.history);
+    let states = target.dflash2_states_mut();
+    let (lane, kept) = if staged.restore_draft {
+        (staged.lane, None)
+    } else {
+        (None, staged.lane)
+    };
+    states.lane_window = lane;
+    if staged.on_disk {
+        states.disk_read = Some(super::dflash2_state::paged::DiskRead {
+            id: staged.entry_id,
+            window: kept,
+        });
+    }
+    states.store.touch(staged.entry_id);
+    #[cfg(test)]
+    SUSPEND_LOG.with(|log| {
+        log.borrow_mut().push(SuspendRecord::Restored {
+            depth: staged.depth as usize,
+        })
+    });
+    Ok((DFlash2Hit::Stored(staged.depth), Some(staged.entry_id)))
+}
+
 /// The DFlash2 prime of a turn of `tokens` on `seq`: a live request there
 /// (an autoregressive turn's) is released, the resume resolved, and
 /// `prime` prepares the prefix from it (Splash `Engine::admit` →
 /// `completeAdmission`, which counts the lookup's junction once the turn
 /// starts: `Cache::recordLookup`).
+#[allow(dead_code)]
 pub(crate) fn prime_dflash2_turn<T: DFlash2Target, P: crate::engine::backend::PagedPrefix>(
     target: &mut T,
     tokens: &[u32],
@@ -1074,12 +1491,45 @@ pub(crate) fn prime_dflash2_turn<T: DFlash2Target, P: crate::engine::backend::Pa
     seq: u32,
     prime: impl FnOnce(&mut T, DFlash2Hit) -> Result<P>,
 ) -> Result<P> {
-    if let Some(adapter) = target.paged_adapter_mut_ref() {
-        adapter
-            .release_request_for(seq)
-            .map_err(Error::from_reason)?;
+    prime_dflash2_turn_with_staged(target, tokens, reuse_cache, cache_salt, seq, None, prime)
+}
+
+/// Like [`prime_dflash2_turn`], optionally installing a pre-verified
+/// [`StagedParkedRestore`] that was claimed and loaded before releasing seq 0.
+pub(crate) fn prime_dflash2_turn_with_staged<
+    T: DFlash2Target,
+    P: crate::engine::backend::PagedPrefix,
+>(
+    target: &mut T,
+    tokens: &[u32],
+    reuse_cache: bool,
+    cache_salt: u64,
+    seq: u32,
+    staged: Option<StagedParkedRestore>,
+    prime: impl FnOnce(&mut T, DFlash2Hit) -> Result<P>,
+) -> Result<P> {
+    let extra_keys = lane_image_keys(&*target, tokens.len());
+    if let Some(adapter) = target.paged_adapter_mut_ref()
+        && let Err(error) = adapter.release_request_for(seq).map_err(Error::from_reason)
+    {
+        if let Some(staged) = staged {
+            return_staged_parked_restore(target, staged);
+        }
+        return Err(error);
     }
-    let (hit, stored) = resolve_dflash2_resume(target, tokens, reuse_cache, cache_salt)?;
+    let (hit, stored) = match staged {
+        Some(staged) => install_staged_parked_state(
+            target,
+            tokens,
+            &extra_keys,
+            reuse_cache,
+            cache_salt,
+            staged,
+        )?,
+        None => {
+            resolve_dflash2_resume_with_keys(target, tokens, &extra_keys, reuse_cache, cache_salt)?
+        }
+    };
     let prefix = prime(target, hit)?;
     let cached = prefix.effective_cached_prefix_len();
     if cached == 0 {
@@ -2000,33 +2450,61 @@ impl<'a> DraftTapSink<'a> {
     pub(crate) fn new(
         draft: &'a DFlash2Model,
         context: DFlash2ContextCache,
+        lane: DraftContextWindow,
+        tokens: &[u32],
+        cached: usize,
+        plan: &StatePlan,
+        captures: &[u32],
+    ) -> Result<Self> {
+        Self::new_with_tail(draft, context, lane, tokens, cached, plan, captures, false)
+    }
+
+    /// Like [`Self::new`], optionally extending the lane `DraftContextWindow`
+    /// capture spans all the way to `tokens.len()` (`capture_to_end = true`)
+    /// so subsequent decode cycles can keep updating `lane` and snapshot an
+    /// exact turn-end `Ordinary` state covering `prompt + reply` full blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_tail(
+        draft: &'a DFlash2Model,
+        context: DFlash2ContextCache,
         mut lane: DraftContextWindow,
         tokens: &[u32],
         cached: usize,
         plan: &StatePlan,
         captures: &[u32],
+        capture_to_end: bool,
     ) -> Result<Self> {
         let window_rows = draft.config.sliding_window;
         let to_u32 = |row: usize| {
             u32::try_from(row).map_err(|_| Error::from_reason("DFlash2 prompt exceeds u32 rows"))
         };
         let points: Vec<u32> = plan.boundaries.iter().map(|point| point.tokens).collect();
-        let spans = match points.last() {
-            Some(&last) => plan_draft_context(
+        let spans = if capture_to_end {
+            plan_draft_context(
                 to_u32(cached)?,
                 to_u32(tokens.len())?,
                 &points,
                 to_u32(window_rows)?,
             )?
             .spans
-            .into_iter()
-            .filter(|span| span.begin < last)
-            .map(|span| CaptureSpan {
-                end: span.end.min(last),
-                ..span
-            })
-            .collect(),
-            None => Vec::new(),
+        } else {
+            match points.last() {
+                Some(&last) => plan_draft_context(
+                    to_u32(cached)?,
+                    to_u32(tokens.len())?,
+                    &points,
+                    to_u32(window_rows)?,
+                )?
+                .spans
+                .into_iter()
+                .filter(|span| span.begin < last)
+                .map(|span| CaptureSpan {
+                    end: span.end.min(last),
+                    ..span
+                })
+                .collect(),
+                None => Vec::new(),
+            }
         };
         if let Some(first) = spans.first()
             && (first.reset || lane.end() != first.begin)
@@ -2424,8 +2902,13 @@ fn open_lane_turn_at<T: DFlash2Target>(
 /// state's window first in the lane; `take_draft` and `give_draft` move the
 /// draft off the model for the prefill. An image turn decodes
 /// autoregressively, so the draft ring goes back to the idle lane.
+/// Like `image_lane_prefill`, with controls for retaining the populated
+/// `DFlash2ContextCache` ring for speculative decode (`retain_dflash2_for_decode`)
+/// and extending the `DraftContextWindow` capture span to `tokens.len()`
+/// (`capture_to_end`) so decode can publish a turn-end `Ordinary` image-keyed
+/// state covering `prompt + reply` full blocks.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn image_lane_prefill<T, L, R>(
+pub(crate) fn image_lane_prefill_with_options<T, L, R>(
     target: &mut T,
     tokens: &[u32],
     extra_keys: &[Vec<u64>],
@@ -2434,6 +2917,9 @@ pub(crate) fn image_lane_prefill<T, L, R>(
     reuse: bool,
     restored: Option<EntryId>,
     chunk_rows: i32,
+    retain_dflash2_for_decode: bool,
+    capture_to_end: bool,
+    live_continuation: bool,
     take_draft: impl FnOnce(&mut T) -> Option<DFlash2Model>,
     give_draft: impl FnOnce(&mut T, DFlash2Model),
     prefill: impl FnOnce(
@@ -2484,13 +2970,42 @@ where
         .get(&target.lane_seq())
         .map(|turn| turn.plan.clone())
         .unwrap_or_default();
+    // Only reuse the live draft ring on a genuine live continuation of the same
+    // image & token lineage (`live_continuation && resumed.is_none()`). Any
+    // parked restore (`resumed.is_some()`) or non-live hit MUST drop any
+    // leftover live ring (e.g. another image ending at the same depth N) and
+    // rebuild cleanly from the matched entry's restored `lane` window.
+    let allow_live_ring =
+        retain_dflash2_for_decode && live_continuation && resumed.is_none() && cached_rows > 0;
+    let live_ring = if allow_live_ring {
+        target
+            .take_live_dflash2_ring_at(cached_rows)
+            .and_then(|ring| {
+                if ring.token_history() == &tokens[..cached_rows] {
+                    Some(ring)
+                } else {
+                    target.dflash2_states_mut().idle_lane.give_ring(Some(ring));
+                    None
+                }
+            })
+    } else {
+        target.clear_draft_context();
+        None
+    };
+    let live_ring_taken = live_ring.is_some();
     let states = target.dflash2_states_mut();
     let lane = match states.lane_window.take() {
         Some(lane) => lane,
         None => states.idle_lane.take_window(&config)?,
     };
-    let mut ring = states.idle_lane.take_ring(&config);
-    ring.reset();
+    let mut ring = match live_ring {
+        Some(ring) => ring,
+        None => {
+            let mut ring = states.idle_lane.take_ring(&config);
+            ring.reset();
+            ring
+        }
+    };
     let Some(model) = take_draft(target) else {
         let idle = &mut target.dflash2_states_mut().idle_lane;
         idle.give_window(Some(lane));
@@ -2499,19 +3014,150 @@ where
             "an image prefill lost its DFlash2 draft",
         ));
     };
-    let prefilled = ring
-        .record_only(&tokens[..cached_rows])
-        .and_then(|()| DraftTapSink::new(&model, ring, lane, tokens, cached_rows, &plan, &captures))
+    let prepared_ring = if retain_dflash2_for_decode {
+        if live_ring_taken && usize::try_from(ring.logical_len()) == Ok(cached_rows) {
+            Ok(ring)
+        } else if cached_rows > 0
+            && lane.end() == cached
+            && tokens.len().saturating_sub(cached_rows) < model.config.sliding_window
+        {
+            DFlash2ContextCache::restore(ring, &model, &lane, &tokens[..cached_rows])
+        } else {
+            ring.reset();
+            ring.record_only(&tokens[..cached_rows]).map(|()| ring)
+        }
+    } else {
+        ring.record_only(&tokens[..cached_rows]).map(|()| ring)
+    };
+    let prefilled = prepared_ring
+        .and_then(|ring| {
+            let sink = DraftTapSink::new_with_tail(
+                &model,
+                ring,
+                lane,
+                tokens,
+                cached_rows,
+                &plan,
+                &captures,
+                capture_to_end,
+            )?;
+            Ok(if retain_dflash2_for_decode {
+                sink
+            } else {
+                sink.without_ring()
+            })
+        })
         .and_then(|mut sink| {
             let prefilled = prefill(&mut LanePrefill(&mut *target), &mut sink);
             let (ring, lane) = sink.into_parts();
-            let idle = &mut target.dflash2_states_mut().idle_lane;
-            idle.give_window(lane);
-            idle.give_ring(Some(ring));
+            if retain_dflash2_for_decode && prefilled.is_ok() {
+                let next_position = i32::try_from(tokens.len()).unwrap_or(i32::MAX);
+                target.install_dflash2_turn_state(ring, next_position);
+                if capture_to_end {
+                    target.dflash2_states_mut().lane_window = lane;
+                } else {
+                    target.dflash2_states_mut().idle_lane.give_window(lane);
+                }
+            } else {
+                let idle = &mut target.dflash2_states_mut().idle_lane;
+                idle.give_window(lane);
+                idle.give_ring(Some(ring));
+            }
             prefilled
         });
     give_draft(target, model);
     prefilled
+}
+
+/// Publish an `Ordinary` state at the last full block of a completed VLM turn
+/// (`prompt + reply`) into `dflash2_states.store` under the turn's image
+/// `extra_keys`, so subsequent turns with a fresh `cacheOwnerId` or after
+/// interleaved subagents restore all full blocks of `prompt + reply`.
+pub(crate) fn publish_turn_end_state<T: DFlash2Target>(
+    target: &mut T,
+    tokens: &[u32],
+    extra_keys: &[Vec<u64>],
+    cache_salt: u64,
+    anchor: PagedAnchor,
+) -> Result<bool> {
+    if tokens.is_empty() {
+        return Ok(false);
+    }
+    let lineage = Lineage {
+        tokens,
+        extra_keys,
+        salt: cache_salt,
+    };
+    let (block, existing) = target.dflash2_states().store.locate(lineage);
+    let registered = target
+        .paged_adapter_ref()
+        .is_some_and(|adapter| adapter.prefix_cached(block));
+    if !registered {
+        return Ok(false);
+    }
+    if let Some(id) = existing {
+        let states = target.dflash2_states_mut();
+        states.store.reuse(id, false);
+        states.counters.deduplicated_state_publications += 1;
+        target.sync_gdn_state_marks();
+        return Ok(true);
+    }
+    let block_size = target
+        .paged_adapter_ref()
+        .map_or(1, PagedKVCacheAdapter::block_size)
+        .max(1) as usize;
+    let bytes = anchor_bytes(
+        &target.dense_config(),
+        anchor
+            .window
+            .as_ref()
+            .and_then(|_| target.dflash2().map(|d| &d.config)),
+    )
+    .saturating_add(lineage_bytes(tokens.len(), tokens.len() / block_size));
+    let keep = Keep {
+        tokens,
+        keys: (!extra_keys.is_empty()).then_some((extra_keys, cache_salt)),
+    };
+    let reservation = match claim_state(
+        target,
+        CaptureClass::Ordinary,
+        bytes,
+        keep,
+        Refusal::Settled,
+        |_, retry| !retry,
+    ) {
+        StateClaim::Unclaimed => None,
+        StateClaim::Reserved(reservation, _) => Some(reservation),
+        StateClaim::Refused => return Ok(false),
+    };
+    let now = super::dflash2_state::disk::clock(&*target);
+    let depth = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+    let inserted = {
+        let states = target.dflash2_states_mut();
+        match states.store.insert(lineage, anchor, StateClass::Ordinary) {
+            Ok(Inserted { id, .. }) => {
+                drop(reservation);
+                states.counters.replay_state_publications += 1;
+                super::dflash2_state::write_behind::published_with_head(
+                    states, id, depth, now, false,
+                );
+                true
+            }
+            Err(error) => {
+                drop(reservation);
+                tracing::warn!(
+                    target: "mlx_core::inference",
+                    "VLM turn-end state at row {depth} not published: {}",
+                    error.reason
+                );
+                false
+            }
+        }
+    };
+    if inserted {
+        target.sync_gdn_state_marks();
+    }
+    Ok(inserted)
 }
 
 /// Puts the context window of stored state `id` into `lane`, which then

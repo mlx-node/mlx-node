@@ -30,7 +30,7 @@ import {
   catalogUpdateRepos,
   MODEL_CATALOG,
 } from '@mlx-node/agent/catalog';
-import { findDFlash2Draft, INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
+import { findDFlash2Draft, HY4_FLASH_DFLY2_B6, INKLING2_DFLASH2, QWEN38_DFLASH2 } from '@mlx-node/lm/draft-companion';
 import { discoverLocalChatModels } from '@mlx-node/lm/model-discovery';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vite-plus/test';
 
@@ -462,6 +462,8 @@ const SLUG_OTHER = catalogBuildSlug(BUILD_OTHER);
 const DRAFT_SLUG = catalogDraftSlug(QWEN38_DFLASH2);
 /** The folder of the auto-installed Inkling-2-Mini DFlash2 draft. */
 const INKLING_DRAFT_SLUG = catalogDraftSlug(INKLING2_DFLASH2);
+/** The folder of the auto-installed Hy4-flash DFly2-B6 draft (darwin-only). */
+const HY4_DRAFT_SLUG = catalogDraftSlug(HY4_FLASH_DFLY2_B6);
 /**
  * The `Qwen/Qwen3.8-27B` base-model repo {@link BUILD}'s `assetsRepo` names for
  * the tokenizer/config sidecars a GGUF quantization repo does not ship.
@@ -1007,6 +1009,57 @@ describe('DownloadManager', () => {
     },
   );
 
+  it.skipIf(process.platform !== 'darwin').each([
+    { valid: true, badArch: 'DFlash2DraftModel' },
+    { valid: false, badArch: 'DFlash2DraftModel' },
+  ])(
+    'publishes only a complete Hy4-flash DFly2-B6 companion (valid architecture: $valid)',
+    async ({ valid, badArch }) => {
+      const config = JSON.stringify(
+        valid
+          ? { model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }
+          : { model_type: 'qwen3', architectures: [badArch] },
+      );
+      hub.manifest = [
+        { type: 'file', path: 'config.json', size: Buffer.byteLength(config) },
+        { type: 'file', path: 'model.safetensors', size: 16 },
+      ];
+      const weightsFetch = makeFetchImpl({ 'model.safetensors': 16 });
+      const manager = new DownloadManager({
+        modelsDir,
+        cacheDir,
+        fetchImpl: (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          return url.endsWith('/config.json') ? Promise.resolve(new Response(config)) : weightsFetch(input, init);
+        },
+      });
+      const id = manager.start(HY4_DRAFT_SLUG).id;
+      await waitFor(() => manager.jobs().some((job) => job.id === id && ['done', 'error'].includes(job.state)));
+      const job = manager.jobs().find((item) => item.id === id)!;
+      expect(job.state).toBe(valid ? 'done' : 'error');
+      const draftPath = join(modelsDir, HY4_DRAFT_SLUG);
+      expect(existsSync(draftPath)).toBe(valid);
+      expect(findDFlash2Draft(join(modelsDir, 'hy4-flash-gguf'), 'hy_v4_flash', modelsDir)).toBe(
+        valid ? draftPath : undefined,
+      );
+      const target = catalogWithState(modelsDir).find((item) => item.label === 'Hy4-flash')!;
+      expect(target.builds.some((build) => build.present)).toBe(false);
+      expect(target.draft?.present).toBe(valid);
+      expect(target.draft?.installed).toBe(valid);
+      if (valid) {
+        // Mutating config.json out of HY4DFlyDraftModel / hy4_angelspec_draft forces a repair re-download.
+        writeFileSync(join(draftPath, 'config.json'), JSON.stringify({ architectures: [badArch] }));
+        const repairId = manager.start(HY4_DRAFT_SLUG).id;
+        await waitFor(() => manager.jobs().some((item) => item.id === repairId && item.state === 'done'));
+        expect(JSON.parse(readFileSync(join(draftPath, 'config.json'), 'utf8'))).toMatchObject({
+          model_type: 'hy4_angelspec_draft',
+          architectures: ['HY4DFlyDraftModel'],
+        });
+      }
+      await manager.shutdown();
+    },
+  );
+
   it('refuses a hidden catalog entry up front instead of failing mid-download', async () => {
     // A `hidden` entry is an UNPUBLISHED repo: it stays in MODEL_CATALOG so a
     // locally converted checkpoint at the canonical slug is still recognized as
@@ -1169,6 +1222,7 @@ describe('DownloadManager', () => {
       cacheDir,
       fetchImpl: makeFetchImpl({
         ...Object.fromEntries(shards.map((path) => [path, 100])),
+        'mmproj-BF16.gguf': 100,
         'config.json': 12,
         'tokenizer.json': 20,
       }),
@@ -1177,10 +1231,16 @@ describe('DownloadManager', () => {
     await waitFor(() => manager.jobs().some((job) => job.id === id && ['done', 'error'].includes(job.state)));
     expect(manager.jobs().find((job) => job.id === id)?.state).toBe('done');
     expect([...hub.downloadedFrom].sort()).toEqual(
-      [...shards.map((path) => `${repo}/${path}`), `${assetsRepo}/config.json`, `${assetsRepo}/tokenizer.json`].sort(),
+      [
+        ...shards.map((path) => `${repo}/${path}`),
+        `${repo}/mmproj-BF16.gguf`,
+        `${assetsRepo}/config.json`,
+        `${assetsRepo}/tokenizer.json`,
+      ].sort(),
     );
     const item = catalogWithState(modelsDir).find((candidate) => candidate.label === 'Qwen3.8-Flash-Next')!.builds[0];
     for (const shard of shards) expect(existsSync(join(modelsDir, item.slug, shard)), shard).toBe(true);
+    expect(existsSync(join(modelsDir, item.slug, 'mmproj-BF16.gguf'))).toBe(true);
     expect(existsSync(join(modelsDir, item.slug, 'config.json'))).toBe(true);
     expect(item).toMatchObject({ installed: true, present: true, blockedByForeignDir: false, blocker: null });
     await manager.shutdown();

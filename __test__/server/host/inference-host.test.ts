@@ -930,6 +930,112 @@ describe('createInferenceHost — out-of-band loadModel', () => {
     }
   });
 
+  it('routes an external hy_v4_flash DFly2-B6 companion through autoDraftModelPath and leaves native layouts unset', async () => {
+    const modelsDir = await makeModelsDir([]);
+    const externalDraft = join(modelsDir, 'hy4-flash-dfly2-b6');
+    await mkdir(externalDraft);
+    await writeFile(
+      join(externalDraft, 'config.json'),
+      JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }),
+    );
+    await writeFile(join(externalDraft, 'model.safetensors'), 'dfly2-weights');
+
+    // 1. Direct repo GGUF under modelsDir/hy4-flash-gguf: native load discovers sibling hy4-flash-dfly2-b6 directly.
+    const directDir = join(modelsDir, 'hy4-flash-gguf');
+    await mkdir(directDir);
+    const directGguf = join(directDir, 'Hy4-flash-Q4_K_M-00001-of-00002.gguf');
+    await writeFile(directGguf, ggufHeader('hy_v4_flash'));
+    await writeFile(join(directDir, 'Hy4-flash-Q4_K_M-00002-of-00002.gguf'), 'shard');
+
+    // 2. Variant-folder GGUF: modelsDir is outside dirname(modelDir), so host forwards via autoDraftModelPath.
+    const variantDir = join(modelsDir, 'hy4-flash-variants', 'Q4_K_M');
+    await mkdir(variantDir, { recursive: true });
+    const variantGguf = join(variantDir, 'Hy4-flash-Variant-Q4_K_M-00001-of-00002.gguf');
+    await writeFile(variantGguf, ggufHeader('hy_v4_flash'));
+    await writeFile(join(variantDir, 'Hy4-flash-Variant-Q4_K_M-00002-of-00002.gguf'), 'shard');
+
+    // 3. Variant-folder GGUF with a colocated draft/ (even corrupt/invalid weights):
+    //    host MUST still forward the external shared companion via autoDraftModelPath so
+    //    native Rust tries colocated draft/ first and can soft-fall back to modelsDir.
+    const colocatedDir = join(modelsDir, 'hy4-flash-variants', 'Q3_K');
+    await mkdir(colocatedDir, { recursive: true });
+    const colocatedGguf = join(colocatedDir, 'Hy4-flash-Q3_K-00001-of-00002.gguf');
+    await writeFile(colocatedGguf, ggufHeader('hy_v4_flash'));
+    await writeFile(join(colocatedDir, 'Hy4-flash-Q3_K-00002-of-00002.gguf'), 'shard');
+    const colocatedDraft = join(colocatedDir, 'draft');
+    await mkdir(colocatedDraft);
+    await writeFile(
+      join(colocatedDraft, 'config.json'),
+      JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }),
+    );
+    await writeFile(join(colocatedDraft, 'model.safetensors'), 'corrupt-colocated-weights');
+
+    const calls: Array<{ path: string; options?: LoadModelOptions }> = [];
+    const host = await start({
+      modelsDir,
+      loadModel: async (path, options) => {
+        calls.push({ path, options });
+        return fakeModel();
+      },
+    });
+
+    const autoEnabled = supportsAutomaticDFlash2('hy_v4_flash');
+    await host.loadModel('Hy4-flash-Variant-Q4_K_M');
+    await host.loadModel('Hy4-flash-Q4_K_M');
+    await host.loadModel('Hy4-flash-Q3_K');
+
+    expect(calls).toEqual([
+      {
+        path: variantGguf,
+        options: autoEnabled ? { autoDraftModelPath: externalDraft } : { autoLoadDraft: false },
+      },
+      {
+        path: directGguf,
+        options: autoEnabled ? undefined : { autoLoadDraft: false },
+      },
+      {
+        path: colocatedGguf,
+        options: autoEnabled ? { autoDraftModelPath: externalDraft } : { autoLoadDraft: false },
+      },
+    ]);
+    for (const call of calls) {
+      expect(call.options?.draftModelPath).toBeUndefined();
+    }
+  });
+
+  it('forwards the source hy_v4_flash DFly2-B6 companion via autoDraftModelPath when pagedConfigOverrides clones the directory', async () => {
+    const modelsDir = await makeModelsDir([]);
+    const modelDir = join(modelsDir, 'hy4-flash-dir');
+    await mkdir(modelDir);
+    await writeFile(join(modelDir, 'config.json'), JSON.stringify({ model_type: 'hy_v4_flash' }));
+    await writeFile(join(modelDir, 'model.safetensors'), 'weights');
+    const siblingDraft = join(modelsDir, 'hy4-flash-dfly2-b6');
+    await mkdir(siblingDraft);
+    await writeFile(
+      join(siblingDraft, 'config.json'),
+      JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }),
+    );
+    await writeFile(join(siblingDraft, 'model.safetensors'), 'dfly2-weights');
+
+    const calls: Array<{ path: string; options?: LoadModelOptions }> = [];
+    const host = await start({
+      modelsDir,
+      pagedModelTypes: ['hy_v4_flash'],
+      loadModel: async (path, options) => {
+        calls.push({ path, options });
+        return fakeModel();
+      },
+    });
+
+    await host.loadModel('hy4-flash-dir');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].path).not.toBe(modelDir);
+    expect(calls[0].options).toEqual(
+      supportsAutomaticDFlash2('hy_v4_flash') ? { autoDraftModelPath: siblingDraft } : { autoLoadDraft: false },
+    );
+    expect(calls[0].options?.draftModelPath).toBeUndefined();
+  });
+
   it.each([
     ['qwen3_5', 'qwen3.8-27b-mxfp4-mlx'],
     ['qwen3_5_moe', 'qwen3.6-35b-a3b-q4-k-mlx'],

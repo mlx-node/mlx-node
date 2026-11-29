@@ -173,6 +173,29 @@ pub(crate) fn dense_prefill(
     }
 }
 
+/// AOT Metal 4 NAX Q8 dense GEMM for small batches (`R <= 16`, `mlx_qwen4_dense_nax`).
+#[inline]
+pub(crate) fn dense_nax(
+    x: &MxArray,
+    weight: &MxArray,
+    scales: &MxArray,
+    biases: &MxArray,
+) -> Result<Option<MxArray>> {
+    let raw = unsafe {
+        sys::mlx_qwen4_dense_nax(
+            x.as_raw_ptr(),
+            weight.as_raw_ptr(),
+            scales.as_raw_ptr(),
+            biases.as_raw_ptr(),
+        )
+    };
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        MxArray::from_handle(raw, "Qwen4 dense NAX").map(Some)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Row-batched decode kernels (1..=4 rows sharing one weight stream)
 // ---------------------------------------------------------------------------
@@ -260,6 +283,20 @@ pub(crate) fn routed_shared_experts_rows(inputs: &[&MxArray; 22]) -> Result<Opti
         Ok(None)
     } else {
         MxArray::from_handle(raw, "Qwen4 row-batched routed/shared experts").map(Some)
+    }
+}
+
+/// Direct AOT grouped routed + shared MoE primitive (`mlx_qwen4_grouped_moe`),
+/// admitting arbitrary runtime dims (`H % 256 == 0`, `I % 32 == 0`, `E <= 512`).
+#[cfg(test)]
+#[inline]
+pub(crate) fn grouped_moe(inputs: &[&MxArray; 22]) -> Result<Option<MxArray>> {
+    let ptrs: [*mut sys::mlx_array; 22] = std::array::from_fn(|i| inputs[i].as_raw_ptr());
+    let raw = unsafe { sys::mlx_qwen4_grouped_moe(ptrs.as_ptr(), ptrs.len()) };
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        MxArray::from_handle(raw, "Qwen4 grouped MoE").map(Some)
     }
 }
 
@@ -822,4 +859,202 @@ pub(crate) fn gather_window(
         MxArray::from_handle(k, "sparse page keys")?,
         MxArray::from_handle(v, "sparse page values")?,
     ))
+}
+
+/// Outputs of `gdn_verify_batch_deferred`:
+/// `(out, state_out, conv_out, k_tape, v_tape, g_tape, beta_tape)`.
+pub(crate) struct GdnVerifyBatchOutputs {
+    pub out: MxArray,
+    pub state_out: MxArray,
+    pub conv_out: MxArray,
+    pub k_tape: MxArray,
+    pub v_tape: MxArray,
+    pub g_tape: MxArray,
+    pub beta_tape: MxArray,
+}
+
+/// AOT batched multi-lane deferred-fold GDN kernel
+/// (`mlx_qwen4_gdn_verify_batch_deferred`).
+/// Returns `Ok(None)` when Metal/AOT pipeline is unavailable or geometry
+/// does not match the Flash-Next `(16, 48, 128, 128)` contract.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_verify_batch_deferred(
+    qkv: &MxArray,
+    z: &MxArray,
+    a: &MxArray,
+    b: &MxArray,
+    conv_w: &MxArray,
+    scale: &MxArray,
+    dt: &MxArray,
+    norm_w: &MxArray,
+    state_in: &MxArray,
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    row_offsets: &MxArray,
+    prev_row_offsets: &MxArray,
+    prev_keep: &MxArray,
+    eps: f64,
+    tiled_heads: bool,
+) -> Result<Option<GdnVerifyBatchOutputs>> {
+    let mut raw = [std::ptr::null_mut(); 7];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_verify_batch_deferred(
+            qkv.as_raw_ptr(),
+            z.as_raw_ptr(),
+            a.as_raw_ptr(),
+            b.as_raw_ptr(),
+            conv_w.as_raw_ptr(),
+            scale.as_raw_ptr(),
+            dt.as_raw_ptr(),
+            norm_w.as_raw_ptr(),
+            state_in.as_raw_ptr(),
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            row_offsets.as_raw_ptr(),
+            prev_row_offsets.as_raw_ptr(),
+            prev_keep.as_raw_ptr(),
+            eps,
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some(GdnVerifyBatchOutputs {
+        out: MxArray::from_handle(raw[0], "Qwen4 GDN verify batch out")?,
+        state_out: MxArray::from_handle(raw[1], "Qwen4 GDN verify batch state_out")?,
+        conv_out: MxArray::from_handle(raw[2], "Qwen4 GDN verify batch conv_out")?,
+        k_tape: MxArray::from_handle(raw[3], "Qwen4 GDN verify batch k_tape")?,
+        v_tape: MxArray::from_handle(raw[4], "Qwen4 GDN verify batch v_tape")?,
+        g_tape: MxArray::from_handle(raw[5], "Qwen4 GDN verify batch g_tape")?,
+        beta_tape: MxArray::from_handle(raw[6], "Qwen4 GDN verify batch beta_tape")?,
+    }))
+}
+
+/// AOT deferred GDN settle kernel (`mlx_qwen4_gdn_replay_settle`): folds
+/// `0..prev_keep[l]` rows into `(state_in, conv_in)` and returns settled
+/// `(state_out, conv_out)` lazily on GPU (zero CPU<->GPU sync).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_replay_settle(
+    state_in: &MxArray,
+    conv_in: &MxArray,
+    prev_qkv: &MxArray,
+    prev_k: &MxArray,
+    prev_v: &MxArray,
+    prev_g: &MxArray,
+    prev_beta: &MxArray,
+    prev_row_offsets: &MxArray,
+    prev_keep: &MxArray,
+    tiled_heads: bool,
+) -> Result<Option<(MxArray, MxArray)>> {
+    let mut raw = [std::ptr::null_mut(); 2];
+    let ok = unsafe {
+        sys::mlx_qwen4_gdn_replay_settle(
+            state_in.as_raw_ptr(),
+            conv_in.as_raw_ptr(),
+            prev_qkv.as_raw_ptr(),
+            prev_k.as_raw_ptr(),
+            prev_v.as_raw_ptr(),
+            prev_g.as_raw_ptr(),
+            prev_beta.as_raw_ptr(),
+            prev_row_offsets.as_raw_ptr(),
+            prev_keep.as_raw_ptr(),
+            tiled_heads,
+            raw.as_mut_ptr(),
+        )
+    };
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(raw[0], "Qwen4 GDN settle state_out")?,
+        MxArray::from_handle(raw[1], "Qwen4 GDN settle conv_out")?,
+    )))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_PAGED_QSA_BATCH_DECLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard returned by [`force_paged_qsa_batch_decline`].
+#[cfg(test)]
+pub(crate) struct PagedQsaBatchDeclineGuard(bool);
+
+#[cfg(test)]
+impl Drop for PagedQsaBatchDeclineGuard {
+    fn drop(&mut self) {
+        FORCE_PAGED_QSA_BATCH_DECLINE.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Test-only guard that forces [`paged_qsa_attention_batch`] to return `Ok(None)`
+/// on the current thread so callers exercise their fallback paths cleanly.
+#[cfg(test)]
+pub(crate) fn force_paged_qsa_batch_decline() -> PagedQsaBatchDeclineGuard {
+    let prev = FORCE_PAGED_QSA_BATCH_DECLINE.with(|flag| {
+        let prev = flag.get();
+        flag.set(true);
+        prev
+    });
+    PagedQsaBatchDeclineGuard(prev)
+}
+
+/// AOT batched paged QSA attention (`mlx_qwen4_paged_qsa_attention_batch`):
+/// reads directly from token-major KV pools (`int8` with scales or `bf16`),
+/// supporting unified per-row dense and sparse attention across lanes.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paged_qsa_attention_batch(
+    queries: &MxArray,
+    k_pool: &MxArray,
+    v_pool: &MxArray,
+    k_scales: &MxArray,
+    v_scales: &MxArray,
+    block_tables: &MxArray,
+    row_to_lane: &MxArray,
+    query_ends: &MxArray,
+    selected_blocks: &MxArray,
+    dense_mode: &MxArray,
+    scale: f32,
+    page_size: usize,
+    block_size: usize,
+) -> Result<Option<MxArray>> {
+    #[cfg(test)]
+    if FORCE_PAGED_QSA_BATCH_DECLINE.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
+    let raw = unsafe {
+        sys::mlx_qwen4_paged_qsa_attention_batch(
+            queries.as_raw_ptr(),
+            k_pool.as_raw_ptr(),
+            v_pool.as_raw_ptr(),
+            k_scales.as_raw_ptr(),
+            v_scales.as_raw_ptr(),
+            block_tables.as_raw_ptr(),
+            row_to_lane.as_raw_ptr(),
+            query_ends.as_raw_ptr(),
+            selected_blocks.as_raw_ptr(),
+            dense_mode.as_raw_ptr(),
+            scale,
+            page_size as i32,
+            block_size as i32,
+        )
+    };
+    if raw.is_null() {
+        Ok(None)
+    } else {
+        MxArray::from_handle(raw, "Qwen4 batched paged QSA attention").map(Some)
+    }
 }

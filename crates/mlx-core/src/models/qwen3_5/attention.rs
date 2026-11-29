@@ -2741,6 +2741,11 @@ impl Qwen3_5Attention {
         Ok(())
     }
 
+    /// Whether M-RoPE (`mrope_section`) has been initialized on this layer.
+    pub(crate) fn has_mrope(&self) -> bool {
+        self.mrope.is_some()
+    }
+
     /// Set the rotary position embedding mode used when 3D `position_ids` +
     /// `mrope` are active.
     #[allow(dead_code)]

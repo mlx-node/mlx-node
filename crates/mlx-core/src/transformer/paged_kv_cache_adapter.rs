@@ -5546,7 +5546,7 @@ impl PagedKVCacheAdapter {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn eval_pending_pool_writes(&mut self) -> Result<(), String> {
+    fn collect_pending_pool_write_arrays(&mut self) -> (Vec<usize>, Vec<MxArray>) {
         let mut dirty_layers = Vec::new();
         let mut arrays: Vec<MxArray> = Vec::new();
         let pool_generation = self.layer_kv_pool.generation();
@@ -5589,6 +5589,12 @@ impl PagedKVCacheAdapter {
                 }
             }
         }
+        (dirty_layers, arrays)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn eval_pending_pool_writes(&mut self) -> Result<(), String> {
+        let (dirty_layers, arrays) = self.collect_pending_pool_write_arrays();
         if dirty_layers.is_empty() {
             return Ok(());
         }
@@ -5621,6 +5627,53 @@ impl PagedKVCacheAdapter {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn async_eval_pending_pool_writes(&mut self) -> Result<(), String> {
+        let (dirty_layers, arrays) = self.collect_pending_pool_write_arrays();
+        if dirty_layers.is_empty() {
+            return Ok(());
+        }
+        if arrays.is_empty() {
+            for state in self.native_pool_arrays.iter_mut().flatten() {
+                state.dirty = false;
+            }
+            return Ok(());
+        }
+        let trace_enabled = inference_trace_enabled();
+        let trace_start = trace_enabled.then(Instant::now);
+        if trace_enabled {
+            write_inference_trace(format_args!(
+                "[MLX_TRACE] paged_kv async_eval_pending_pool_writes_start layers={:?} arrays={}",
+                dirty_layers,
+                arrays.len()
+            ));
+        }
+        let refs: Vec<&MxArray> = arrays.iter().collect();
+        MxArray::flush_graph_barrier_with_context(&refs, "paged_kv_async_pool_writes")
+            .map_err(|e| e.reason)?;
+        for state in self.native_pool_arrays.iter_mut().flatten() {
+            state.dirty = false;
+        }
+        if trace_enabled {
+            write_inference_trace(format_args!(
+                "[MLX_TRACE] paged_kv async_eval_pending_pool_writes_done layers={:?} arrays={} elapsed_ms={:.1}",
+                dirty_layers,
+                arrays.len(),
+                trace_start.map(elapsed_ms).unwrap_or(0.0)
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn discard_pending_pool_writes(&mut self) {
+        for slot in &mut self.native_pool_arrays {
+            if slot.as_ref().is_some_and(|s| s.dirty) {
+                *slot = None;
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -5703,6 +5756,14 @@ impl PagedKVCacheAdapter {
     pub fn eval_pending_pool_writes(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn async_eval_pending_pool_writes(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn discard_pending_pool_writes(&mut self) {}
 
     /// The lazy pool arrays of `layer_idx`'s unevaluated native writes on the
     /// live pool, as eval roots; empty when it has none.
@@ -9622,9 +9683,8 @@ impl PagedKVCacheAdapter {
     /// Cache-only blocks inside a marked chain.
     pub(crate) fn marked_blocks(&self) -> u32 {
         let guard = self.allocator_guard();
-        guard
-            .num_reusable_blocks()
-            .saturating_sub(guard.num_evictable_blocks())
+        let (reusable, evictable) = guard.reusable_and_evictable_blocks();
+        reusable.saturating_sub(evictable)
     }
 
     /// Whether the prefix cache holds a block under `hash`.
@@ -9712,12 +9772,13 @@ impl PagedKVCacheAdapter {
             .allocator
             .lock()
             .map_err(|error| format!("BlockAllocator mutex poisoned: {error}"))?;
+        let (reclaimable_blocks, evictable_blocks) = allocator.reusable_and_evictable_blocks();
         Ok(PagedBlockTelemetry {
             total_blocks: allocator.num_blocks(),
             max_total_blocks: allocator.max_num_blocks(),
             free_blocks: allocator.num_free_blocks(),
-            reclaimable_blocks: allocator.num_reusable_blocks(),
-            evictable_blocks: allocator.num_evictable_blocks(),
+            reclaimable_blocks,
+            evictable_blocks,
             allocated_blocks: allocator.num_allocated_blocks(),
         })
     }
@@ -10235,11 +10296,36 @@ impl PagedKVCacheAdapter {
         rows: &MxArray,
         first_block: u32,
     ) -> Result<MxArray, String> {
+        let index_rows_per_block = self.layer_kv_pool.layout().index_rows;
+        if index_rows_per_block == 0 {
+            return Err("the pool has no index plane".to_string());
+        }
+        let physical_revision = self
+            .block_table
+            .as_ref()
+            .ok_or_else(|| "index plane access with no active request".to_string())?
+            .physical_revision();
         let count = rows.shape_at(0).map_err(|e| e.to_string())? as u32;
-        let slots = (first_block..first_block + count)
-            .map(|block| self.index_plane_row(block))
-            .collect::<Result<Vec<_>, _>>()?;
-        let slots = MxArray::from_int32(&slots, &[i64::from(count)]).map_err(|e| e.to_string())?;
+        let slots = match self.meta.index_write_slots(
+            physical_revision,
+            first_block,
+            count,
+            index_rows_per_block,
+        ) {
+            Some(cached) => cached,
+            None => {
+                let slot_ids = (first_block..first_block + count)
+                    .map(|block| self.index_plane_row(block))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.meta.store_index_write_slots(
+                    physical_revision,
+                    first_block,
+                    count,
+                    index_rows_per_block,
+                    slot_ids,
+                )?
+            }
+        };
         let target_dt = metal_io_dtype(self.layer_kv_pool.index_dtype())?;
         let rows = if rows.dtype().map_err(|e| e.to_string())? == target_dt {
             rows.clone()
@@ -10316,6 +10402,22 @@ impl PagedKVCacheAdapter {
         _first_block: u32,
     ) -> Result<MxArray, String> {
         Err("store_index_rows is only supported on macOS (Metal backend)".to_string())
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn meta_index_write_slots_for_test(
+        &self,
+        physical_revision: u64,
+        start_group: u32,
+        num_groups: u32,
+        index_rows_per_block: u32,
+    ) -> Option<MxArray> {
+        self.meta.index_write_slots(
+            physical_revision,
+            start_group,
+            num_groups,
+            index_rows_per_block,
+        )
     }
 
     /// Non-macOS stub for `index_rows`.
@@ -21308,6 +21410,75 @@ mod tests {
             adapter.native_pool_arrays[0].is_none(),
             "stale clean entry must be dropped"
         );
+    }
+
+    /// Failing `async_eval_pending_pool_writes` must return `Err` AND leave
+    /// `state.dirty == true` so pending writes are never silently marked clean;
+    /// once unarmed, the retry succeeds and clears `dirty`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_async_eval_pending_pool_writes_preserves_dirty_on_error() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 8,
+            num_kv_heads: 1,
+            head_size: 64,
+            num_layers: 1,
+            ..mlx_paged_attn::PagedAttentionConfig::default()
+        };
+        let pool = Arc::new(
+            mlx_paged_attn::LayerKVPool::new_for_validation_only(
+                cfg,
+                4,
+                1,
+                mlx_paged_attn::metal::MetalDtype::Float16,
+            )
+            .expect("validation-only pool"),
+        );
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 4, 8)));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 8).expect("adapter");
+
+        let base = MxArray::from_int32(&[3], &[1]).expect("base");
+        let lazy_key = base.add(&base).expect("lazy key");
+        let lazy_val = base.mul(&base).expect("lazy val");
+        assert!(!lazy_key.is_available());
+        let live_generation = adapter.layer_kv_pool.generation();
+        adapter.native_pool_arrays.push(Some(NativePoolArrays {
+            k_scale: base.clone(),
+            v_scale: base,
+            key: lazy_key,
+            value: lazy_val,
+            index: None,
+            dirty: true,
+            generation: live_generation,
+        }));
+
+        {
+            let _armed = crate::array::fail_native_call_at(
+                "paged_kv_async_pool_writes",
+                "synthetic metal oom",
+            );
+            let err = adapter
+                .async_eval_pending_pool_writes()
+                .expect_err("async pool flush must propagate native failure");
+            assert!(err.contains("synthetic metal oom"), "{err}");
+            assert!(
+                adapter.native_pool_arrays[0]
+                    .as_ref()
+                    .expect("entry retained")
+                    .dirty,
+                "dirty must stay true when async_eval fails"
+            );
+        }
+
+        adapter
+            .async_eval_pending_pool_writes()
+            .expect("unarmed async pool flush succeeds");
+        let state = adapter.native_pool_arrays[0]
+            .as_ref()
+            .expect("entry retained");
+        assert!(!state.dirty, "dirty must clear after successful async_eval");
+        assert_eq!(state.key.item_at_int32(0).expect("materialized key"), 6);
+        assert_eq!(state.value.item_at_int32(0).expect("materialized val"), 9);
     }
 
     /// A grouped sliding sidecar is decoded as `[B, H, T, D]`, while the

@@ -59,6 +59,7 @@ describe('discoverModels', () => {
 
   it('keeps draft companions out of the server model picker', async () => {
     makeModel('qwen3.8-27b-dflash2', { model_type: 'qwen3', architectures: ['DFlash2DraftModel'] });
+    makeModel('hy4-flash-dfly2-b6', { model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'] });
     makeModel('qwen3.8-27b-mxfp4-mlx', { model_type: 'qwen3_5' });
     expect((await discoverModels(root)).map((model) => model.name)).toEqual(['qwen3.8-27b-mxfp4-mlx']);
   });

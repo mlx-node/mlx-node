@@ -82,6 +82,12 @@ pub(crate) struct TurnState<P> {
     /// Maximum additional hypothetical query rows; never part of token_history.
     pub decode_draft_allowance: u32,
     pub pinned_prefill_breaks: Vec<u32>,
+    /// The family fixed this turn's prefill slice ends via
+    /// `HybridSchedulerBackend::scheduler_prefill_ends`; `build_plan` must
+    /// never shave a slice below its next boundary to fit remaining step
+    /// budget, and instead defers the row to the next step (or runs the full
+    /// slice if no prefill row has been planned in this step yet).
+    pub exact_prefill_breaks: bool,
     /// The family prefills this prompt in groups of windows, each pinned
     /// slice one step outside the budget
     /// (`HybridSchedulerBackend::scheduler_whole_prompt_prefill`); re-pinned
@@ -190,6 +196,7 @@ pub(crate) fn install_preemption_replay<P>(
     // cached-prefix start and no extra breaks (those re-pin on restore).
     turn.pinned_prefill_breaks =
         super::hybrid_scheduler::prefill_slice_ends(0, target, long_prefill_tokens, []);
+    turn.exact_prefill_breaks = false;
     turn.block_materialized_blocks = 0;
     turn.block_reservation_active = false;
     turn.recurrent_state_reservation_active = false;
@@ -242,6 +249,7 @@ impl<P> TurnState<P> {
             prompt_tokens,
             decode_draft_allowance: 0,
             pinned_prefill_breaks,
+            exact_prefill_breaks: false,
             whole_prompt_prefill: false,
             token_history,
             status: TurnStatus::Waiting,
@@ -1004,6 +1012,11 @@ pub(crate) struct Scheduler<P, Exclusive, Barrier> {
     /// The pass before the next plan spent its prefix budget beside a
     /// running lane: that plan owes its decode rows the step.
     prefix_work_owed: bool,
+    /// Round-robin cursor for fixed-budget `exact_prefill_breaks` turns:
+    /// holds the `SeqId` of the first budget-deferred exact-pinned prefill
+    /// turn from the previous step so the next step starts scanning at it
+    /// instead of starving it behind earlier or narrower prefill turns.
+    next_exact_prefill_seq: Option<SeqId>,
     global_step: u64,
     stats: SchedulerStats,
 }
@@ -1028,6 +1041,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             next_order: 0,
             youngest_served: None,
             prefix_work_owed: false,
+            next_exact_prefill_seq: None,
             global_step: 0,
             stats: SchedulerStats::default(),
         })
@@ -1137,6 +1151,14 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
     /// would otherwise attach to.
     pub fn has_pending_control(&self) -> bool {
         !self.exclusive_lane.is_empty() || !self.barriers.is_empty()
+    }
+
+    pub fn pending_exclusives(&self) -> impl Iterator<Item = &Exclusive> {
+        self.exclusive_lane.iter().map(|item| &item.value)
+    }
+
+    pub fn pending_barriers(&self) -> impl Iterator<Item = &Barrier> {
+        self.barriers.iter().map(|item| &item.value)
     }
 
     pub fn waiting_len(&self) -> usize {
@@ -1656,8 +1678,25 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     budget -= extra;
                 }
             }
-            for turn in &self.running {
-                if budget == 0 || turn.status != TurnStatus::Running {
+            let start_idx = if planned_kind == StepKind::Prefill {
+                self.next_exact_prefill_seq
+                    .and_then(|seq_id| {
+                        self.running.iter().position(|turn| {
+                            turn.seq_id == seq_id
+                                && turn.status == TurnStatus::Running
+                                && turn.num_computed_tokens < turn.prompt_tokens
+                                && turn.exact_prefill_breaks
+                        })
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut first_deferred_exact: Option<SeqId> = None;
+            let len = self.running.len();
+            for offset in 0..len {
+                let turn = &self.running[(start_idx + offset) % len];
+                if turn.status != TurnStatus::Running {
                     continue;
                 }
                 let pending = turn.num_tokens.saturating_sub(turn.num_computed_tokens);
@@ -1678,6 +1717,18 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                         .saturating_sub(turn.num_computed_tokens),
                     StepKind::Decode => 1,
                 };
+                let target = pending.min(row_limit);
+                if target == 0 {
+                    continue;
+                }
+                let exact =
+                    kind == StepKind::Prefill && turn.exact_prefill_breaks && !turn.cancel_snapshot;
+                if budget == 0 {
+                    if exact && rows.iter().any(|row| row.kind == StepKind::Prefill) {
+                        first_deferred_exact.get_or_insert(turn.seq_id);
+                    }
+                    continue;
+                }
                 // A whole-prompt prefill row ignores the token budget and is
                 // the step's only prefill row; it waits while another turn's
                 // prefill row is planned ahead of it.
@@ -1685,10 +1736,22 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 if whole && rows.iter().any(|row| row.kind == StepKind::Prefill) {
                     continue;
                 }
-                let num_tokens = if whole {
-                    pending.min(row_limit)
+                // A family-pinned slice (`scheduler_prefill_ends`) must land on
+                // its exact boundary so prefix-state capture stays canonical:
+                // never shave it off-grid to fit a smaller remaining budget.
+                // Defer it when another prefill row is already planned in this
+                // step, or run the full slice if it is the step's first prefill
+                // row so it cannot starve behind decoding rows.
+                let (num_tokens, consume_all) = if whole {
+                    (target, true)
+                } else if exact && budget < target {
+                    if rows.iter().any(|row| row.kind == StepKind::Prefill) {
+                        first_deferred_exact.get_or_insert(turn.seq_id);
+                        continue;
+                    }
+                    (target, true)
                 } else {
-                    pending.min(row_limit).min(budget)
+                    (target.min(budget), false)
                 };
                 if num_tokens == 0 {
                     continue;
@@ -1700,7 +1763,12 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     num_tokens,
                     cancel_snapshot: turn.cancel_snapshot,
                 });
-                budget = if whole { 0 } else { budget - num_tokens };
+                budget = if consume_all { 0 } else { budget - num_tokens };
+            }
+            if planned_kind == StepKind::Prefill
+                && rows.iter().any(|row| row.kind == StepKind::Prefill)
+            {
+                self.next_exact_prefill_seq = first_deferred_exact;
             }
         }
         StepPlan {
@@ -3636,6 +3704,316 @@ mod tests {
         assert_eq!(
             rows(&scheduler.build_plan(None)),
             [(7, StepKind::Prefill, 6219)]
+        );
+    }
+
+    /// A family-pinned prefill turn (`exact_prefill_breaks`, from
+    /// `scheduler_prefill_ends`) never gets shaved off-grid when remaining step
+    /// budget is smaller than its next boundary: it defers behind an earlier
+    /// prefill row and runs its full pinned slice on a subsequent step (or runs
+    /// its full slice when it is the step's first prefill row), while turns
+    /// without `exact_prefill_breaks` keep `.min(budget)` slicing.
+    #[test]
+    fn exact_prefill_breaks_defer_instead_of_shaving_below_row_limit() {
+        let running = |seq_id: SeqId, prompt: usize, breaks: Vec<u32>, exact: bool| {
+            let mut turn =
+                TurnState::new(seq_id, vec![1; prompt], 0, breaks, None, "payload").expect("turn");
+            turn.status = TurnStatus::Running;
+            turn.exact_prefill_breaks = exact;
+            turn
+        };
+        let decoding = |seq_id: SeqId| {
+            let mut peer = running(seq_id, 4, vec![4], false);
+            peer.num_computed_tokens = 4;
+            peer.token_history.push(9);
+            peer.num_tokens += 1;
+            peer
+        };
+        let rows = |plan: &StepPlan| {
+            plan.rows
+                .iter()
+                .map(|row| (row.seq_id, row.kind, row.token_start, row.num_tokens))
+                .collect::<Vec<_>>()
+        };
+
+        // 1 Decode + 2 exact-pinned Prefills (1024-token slices) under budget=2048:
+        // Decode consumes 1 (budget=2047), Prefill A takes 1024 (budget=1023),
+        // and Prefill B MUST defer rather than shaving to off-grid 1023.
+        let mut scheduler = Scheduler::<_, (), ()>::new(4, 2048).unwrap();
+        scheduler.running.push(decoding(1));
+        scheduler
+            .running
+            .push(running(2, 1760, vec![1024, 1760], true));
+        scheduler
+            .running
+            .push(running(3, 3072, vec![1024, 2048, 3072], true));
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [(1, StepKind::Decode, 4, 1), (2, StepKind::Prefill, 0, 1024)]
+        );
+
+        // Once Prefill A reaches its shorter 736-token tail (1024..1760), round-robin
+        // rotates to Prefill B first (exact 1024), and remaining budget after
+        // Decode(1) + Prefill B(1024) is 1023 >= 736, so Prefill A's tail also fits
+        // on-grid in the same step.
+        scheduler.running[1].num_computed_tokens = 1024;
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [
+                (1, StepKind::Decode, 4, 1),
+                (3, StepKind::Prefill, 0, 1024),
+                (2, StepKind::Prefill, 1024, 736),
+            ]
+        );
+
+        // Once Prefill A finishes prefill (transitions to Decode), Prefill B continues
+        // on its exact 1024 boundary (1024..2048).
+        scheduler.running[1].num_computed_tokens = 1760;
+        scheduler.running[1].token_history.push(9);
+        scheduler.running[1].num_tokens += 1;
+        scheduler.running[2].num_computed_tokens = 1024;
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [
+                (1, StepKind::Decode, 4, 1),
+                (2, StepKind::Decode, 1760, 1),
+                (3, StepKind::Prefill, 1024, 1024),
+            ]
+        );
+
+        // Forward progress when the first exact prefill slice exceeds remaining budget
+        // (either with no prior rows or only decoding rows): run the full pinned slice
+        // and exhaust remaining budget so a second prefill row still defers.
+        let mut small_budget = Scheduler::<_, (), ()>::new(4, 512).unwrap();
+        small_budget
+            .running
+            .push(running(10, 2048, vec![1024, 2048], true));
+        small_budget
+            .running
+            .push(running(11, 2048, vec![1024, 2048], true));
+        assert_eq!(
+            rows(&small_budget.build_plan(None)),
+            [(10, StepKind::Prefill, 0, 1024)]
+        );
+
+        let mut decode_plus_large = Scheduler::<_, (), ()>::new(4, 1024).unwrap();
+        decode_plus_large.running.push(decoding(20));
+        decode_plus_large
+            .running
+            .push(running(21, 2048, vec![1024, 2048], true));
+        decode_plus_large
+            .running
+            .push(running(22, 2048, vec![1024, 2048], true));
+        assert_eq!(
+            rows(&decode_plus_large.build_plan(None)),
+            [
+                (20, StepKind::Decode, 4, 1),
+                (21, StepKind::Prefill, 0, 1024),
+            ]
+        );
+
+        // Non-exact turns (`exact_prefill_breaks == false`, e.g. default fixed chunking)
+        // preserve existing `.min(budget)` behavior verbatim.
+        let mut non_exact = Scheduler::<_, (), ()>::new(4, 2048).unwrap();
+        non_exact.running.push(decoding(30));
+        non_exact
+            .running
+            .push(running(31, 3072, vec![1024, 2048, 3072], false));
+        non_exact
+            .running
+            .push(running(32, 3072, vec![1024, 2048, 3072], false));
+        assert_eq!(
+            rows(&non_exact.build_plan(None)),
+            [
+                (30, StepKind::Decode, 4, 1),
+                (31, StepKind::Prefill, 0, 1024),
+                (32, StepKind::Prefill, 0, 1023),
+            ]
+        );
+    }
+
+    /// When contending `exact_prefill_breaks` rows cannot both fit beside a
+    /// decoding row, the scheduler rotates across exact prefill turns in
+    /// round-robin order so a short Turn B is not starved behind all slices of
+    /// a long Turn A.
+    #[test]
+    fn exact_prefill_breaks_round_robin_fairness_across_contending_prefills() {
+        let running = |seq_id: SeqId, prompt: usize, breaks: Vec<u32>, exact: bool| {
+            let mut turn =
+                TurnState::new(seq_id, vec![1; prompt], 0, breaks, None, "payload").expect("turn");
+            turn.status = TurnStatus::Running;
+            turn.exact_prefill_breaks = exact;
+            turn
+        };
+        let mut decode_peer = running(1, 4, vec![4], false);
+        decode_peer.num_computed_tokens = 4;
+        decode_peer.token_history.push(9);
+        decode_peer.num_tokens += 1;
+
+        let rows = |plan: &StepPlan| {
+            plan.rows
+                .iter()
+                .map(|row| (row.seq_id, row.kind, row.token_start, row.num_tokens))
+                .collect::<Vec<_>>()
+        };
+
+        // 1 active Decode + Turn A (4096 tokens, 4x1024 exact slices) + Turn B
+        // (1024 tokens, 1x1024 exact slice) under budget = 2048.
+        let mut scheduler = Scheduler::<_, (), ()>::new(4, 2048).unwrap();
+        scheduler.running.push(decode_peer);
+        scheduler
+            .running
+            .push(running(2, 4096, vec![1024, 2048, 3072, 4096], true));
+        scheduler.running.push(running(3, 1024, vec![1024], true));
+
+        // Step 1: Decode(1) + Turn A(0..1024); Turn B defers (1023 < 1024).
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [(1, StepKind::Decode, 4, 1), (2, StepKind::Prefill, 0, 1024)]
+        );
+        scheduler.running[1].num_computed_tokens = 1024;
+
+        // Step 2: Round-robin advances past Turn A so Turn B runs its full
+        // 1024-token slice immediately instead of waiting behind Turn A's
+        // remaining 3 slices.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [(1, StepKind::Decode, 4, 1), (3, StepKind::Prefill, 0, 1024)]
+        );
+        scheduler.running[2].num_computed_tokens = 1024;
+        scheduler.running[2].token_history.push(9);
+        scheduler.running[2].num_tokens += 1;
+
+        // Step 3: Turn B is now decoding and Turn A resumes on-grid at 1024..2048.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [
+                (1, StepKind::Decode, 4, 1),
+                (3, StepKind::Decode, 1024, 1),
+                (2, StepKind::Prefill, 1024, 1024),
+            ]
+        );
+    }
+
+    /// With unequal exact slices `[A(1024), B(2048), C(1024)]` under
+    /// `budget = 2048`, Step 1 packs A and C and defers B; recording the first
+    /// deferred exact row guarantees B starts Step 2 and runs its full 2048
+    /// slice instead of starving behind narrower turns.
+    #[test]
+    fn exact_prefill_breaks_unequal_slices_do_not_starve_wide_turn() {
+        let running = |seq_id: SeqId, prompt: usize, breaks: Vec<u32>| {
+            let mut turn =
+                TurnState::new(seq_id, vec![1; prompt], 0, breaks, None, "payload").expect("turn");
+            turn.status = TurnStatus::Running;
+            turn.exact_prefill_breaks = true;
+            turn
+        };
+        let rows = |plan: &StepPlan| {
+            plan.rows
+                .iter()
+                .map(|row| (row.seq_id, row.kind, row.token_start, row.num_tokens))
+                .collect::<Vec<_>>()
+        };
+
+        let mut scheduler = Scheduler::<_, (), ()>::new(4, 2048).unwrap();
+        scheduler.running.push(running(1, 2048, vec![1024, 2048]));
+        scheduler.running.push(running(2, 4096, vec![2048, 4096]));
+        scheduler.running.push(running(3, 2048, vec![1024, 2048]));
+
+        // Step 1: A(1024) runs, B(2048) defers (`first_deferred_exact = Some(2)`),
+        // C(1024) fits in the remaining 1024 budget.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [
+                (1, StepKind::Prefill, 0, 1024),
+                (3, StepKind::Prefill, 0, 1024),
+            ]
+        );
+        scheduler.running[0].num_computed_tokens = 1024;
+        scheduler.running[2].num_computed_tokens = 1024;
+
+        // Step 2: Cursor starts at deferred B(2048); B runs its full 2048 slice
+        // and exhausts budget, recording C (next in ring) as first deferred.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [(2, StepKind::Prefill, 0, 2048)]
+        );
+        scheduler.running[1].num_computed_tokens = 2048;
+
+        // Step 3: Cursor starts at C(1024), packs C(1024) + A(1024), and defers B.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [
+                (3, StepKind::Prefill, 1024, 1024),
+                (1, StepKind::Prefill, 1024, 1024),
+            ]
+        );
+        scheduler.running[0].num_computed_tokens = 2048;
+        scheduler.running[2].num_computed_tokens = 2048;
+
+        // Step 4: B finishes its second 2048 slice.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [(2, StepKind::Prefill, 2048, 2048)]
+        );
+    }
+
+    /// A decoding turn that previously had `exact_prefill_breaks` (even if it
+    /// had been stored in `next_exact_prefill_seq` before finishing prefill)
+    /// must never reorder non-exact prefill turns `[N1, E, N2]`: N1 still runs
+    /// ahead of N2.
+    #[test]
+    fn decoding_exact_turn_does_not_reorder_non_exact_prefills() {
+        let running = |seq_id: SeqId, prompt: usize, breaks: Vec<u32>, exact: bool| {
+            let mut turn =
+                TurnState::new(seq_id, vec![1; prompt], 0, breaks, None, "payload").expect("turn");
+            turn.status = TurnStatus::Running;
+            turn.exact_prefill_breaks = exact;
+            turn
+        };
+        let rows = |plan: &StepPlan| {
+            plan.rows
+                .iter()
+                .map(|row| (row.seq_id, row.kind, row.token_start, row.num_tokens))
+                .collect::<Vec<_>>()
+        };
+
+        let mut scheduler = Scheduler::<_, (), ()>::new(4, 1536).unwrap();
+        scheduler
+            .running
+            .push(running(1, 3072, vec![1024, 2048, 3072], false));
+        scheduler.running.push(running(2, 1024, vec![1024], true));
+        scheduler
+            .running
+            .push(running(3, 3072, vec![1024, 2048, 3072], false));
+
+        // Step 1: N1 takes 1024 (budget=512), E(1024) defers (`next_exact_prefill_seq = Some(2)`),
+        // N2 takes the remaining 512.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [
+                (1, StepKind::Prefill, 0, 1024),
+                (3, StepKind::Prefill, 0, 512),
+            ]
+        );
+        scheduler.running[0].num_computed_tokens = 1024;
+        scheduler.running[2].num_computed_tokens = 512;
+
+        // Now E finishes prefill and moves to Decode while `next_exact_prefill_seq`
+        // still points to E (seq 2).
+        scheduler.running[1].num_computed_tokens = 1024;
+        scheduler.running[1].token_history.push(9);
+        scheduler.running[1].num_tokens += 1;
+
+        // Step 2: E is no longer prefilling, so `start_idx` falls back to 0 and
+        // non-exact N1 strictly runs ahead of N2.
+        assert_eq!(
+            rows(&scheduler.build_plan(None)),
+            [
+                (2, StepKind::Decode, 1024, 1),
+                (1, StepKind::Prefill, 1024, 1024),
+                (3, StepKind::Prefill, 512, 511),
+            ]
         );
     }
 

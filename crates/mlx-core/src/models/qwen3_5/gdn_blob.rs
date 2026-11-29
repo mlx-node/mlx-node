@@ -299,6 +299,76 @@ impl GdnStateBlobs {
         Ok(cell)
     }
 
+    /// Snapshot a detached, evaluated copy of every linear layer's GDN state
+    /// after advancing `prefix_rows` (`1..=8`) into `tape` from `caches` (which
+    /// holds the post-fold settled state at the start of the verify cycle).
+    ///
+    /// Used when a DFlash2 decode commit crosses a KV block boundary so the
+    /// turn-end image-keyed state stored at that block boundary is bit-exact.
+    pub(crate) fn snapshot_after_prefix(
+        &self,
+        caches: &[Qwen3_5LayerCache],
+        tape: &[Option<GdnLayerTape>],
+        prefix_rows: usize,
+    ) -> Result<Vec<Qwen3_5LayerCache>> {
+        if !(1..=DFLASH2_VERIFY_ROWS).contains(&prefix_rows) {
+            return Err(Error::from_reason(format!(
+                "GDN boundary snapshot: {prefix_rows} rows, not 1..={DFLASH2_VERIFY_ROWS}"
+            )));
+        }
+        let mut snapped: Vec<Qwen3_5LayerCache> = caches
+            .iter()
+            .map(|cache| match cache {
+                Qwen3_5LayerCache::Linear(_) => Qwen3_5LayerCache::new_linear(),
+                Qwen3_5LayerCache::FullAttention(_) => Qwen3_5LayerCache::new_full_attention(),
+            })
+            .collect();
+        let mut to_eval: Vec<MxArray> = Vec::with_capacity(self.layers.len() * 2);
+        for &layer in &self.layers {
+            let Qwen3_5LayerCache::Linear(live) = &caches[layer] else {
+                return Err(Error::from_reason(format!(
+                    "GDN boundary snapshot: layer {layer} is not linear"
+                )));
+            };
+            let (Some(conv), Some(state)) = (live.get(0), live.get(1)) else {
+                return Err(Error::from_reason(format!(
+                    "GDN boundary snapshot: layer {layer} has no state"
+                )));
+            };
+            let layer_tape = tape.get(layer).and_then(Option::as_ref).ok_or_else(|| {
+                Error::from_reason(format!(
+                    "GDN boundary snapshot: layer {layer} has no verify tape"
+                ))
+            })?;
+            let replay = GdnLayerTape {
+                kernel: settle_kernel_tape(
+                    &layer_tape.kernel.k,
+                    &layer_tape.kernel.v,
+                    &layer_tape.kernel.g,
+                    &layer_tape.kernel.beta,
+                    self.tiled_heads,
+                )?,
+                qkv: layer_tape.qkv.clone(),
+                conv_kernel_dim: conv.shape_at(1)? as i32 + 1,
+            };
+            let dst = snapped[layer].as_arrays_cache_mut().ok_or_else(|| {
+                Error::from_reason("GDN boundary snapshot: destination not linear")
+            })?;
+            replay.replay_into(dst, Some(conv), Some(state), prefix_rows)?;
+            if let Some(c) = dst.get(0) {
+                to_eval.push(c.clone());
+            }
+            if let Some(s) = dst.get(1) {
+                to_eval.push(s.clone());
+            }
+        }
+        if !to_eval.is_empty() {
+            let refs: Vec<&MxArray> = to_eval.iter().collect();
+            MxArray::eval_arrays(&refs)?;
+        }
+        Ok(snapped)
+    }
+
     /// Point every packed layer's cache slots at its blob rows.
     pub(crate) fn apply_views(&self, caches: &mut [Qwen3_5LayerCache]) -> Result<()> {
         for (row, &layer) in self.layers.iter().enumerate() {

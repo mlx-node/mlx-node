@@ -29,17 +29,22 @@ use std::time::Instant;
 use napi::{Error, Result};
 use napi_derive::napi;
 
+use super::dfly2::{self, Dfly2DraftModel, Dfly2Snapshot, Dfly2Weights, DraftRequest};
 use super::finalize::{self, Hy4Tags};
 use super::ladder::{Kind, Ladder};
+use super::media::Vision;
+use super::model::{Logits, Model, Output, TopkCapture, Want};
+use super::moe::RowKind;
 use super::mtp::{LagRunner, Lagged, MtpLayer};
 use super::persist::{self, BlockRuns, Disk, FlatTier};
 use super::persist_writer::{Closer, Telemetry};
 use super::prefill::{Driver, Grid, Plan, Prefilled, Runner, Seq};
 use super::prefix_state::PrefixState;
+use super::scan::Scan;
 use super::sched::{self, Paged, pass_keys};
 use super::spec;
 use super::stats::{self, Counters, Line, WaveLog, Waves};
-use super::store::{Options, Store};
+use super::store::{AutoDfly2Fit, Options, Store};
 use crate::array::MxArray;
 use crate::disk_tier::{DiskTierOptions, TierHandle};
 use crate::engine::backend::{
@@ -52,7 +57,9 @@ use crate::engine::params::{
     ChatParams, ModelGenerationDefaults, ThinkingPolicy, apply_generation_defaults,
     extract_chat_params,
 };
-use crate::engine::plan::{ExecutionPlan, PagedAttentionPlan};
+use crate::engine::plan::{
+    DecoderPlan, ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan, SpeculativeKind,
+};
 use crate::engine::types::{ChatConfig, ChatResult};
 use crate::engine::warmup::WarmupReport;
 use crate::model_thread::{LoopControl, ModelThread};
@@ -184,6 +191,83 @@ impl<S: Seq> Conv<S> {
 
     pub fn ladder(&self) -> &Ladder<S::Snap> {
         &self.ladder
+    }
+
+    pub(super) fn ladder_mut(&mut self) -> &mut Ladder<S::Snap> {
+        &mut self.ladder
+    }
+
+    pub(super) fn set_prefilled_from(&mut self, from: usize) {
+        self.from = from;
+    }
+
+    pub(super) fn mark_kept(&mut self) {
+        self.kept = true;
+    }
+
+    /// Whether a verified plan exists that starts fresh from row 0 for `tokens`.
+    pub(super) fn planned_starts_fresh(&self, tokens: &[u32]) -> bool {
+        let plan = self.plan.take();
+        let fresh = matches!(
+            &plan,
+            Some(p) if p.reuse() == 0 && p.prompt() == tokens
+        );
+        self.plan.set(plan);
+        fresh
+    }
+
+    /// Settles `self.seq` against `tokens` and any verified `Plan` before a
+    /// flat multimodal prefill so the caller knows `from` before lazily
+    /// encoding uncached images.
+    pub(super) fn settle_media(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, usize)> {
+        let plan = self.plan.take();
+        self.kept = false;
+        self.saved.clear();
+        if tokens.is_empty() {
+            return Err(bad("nothing to prefill"));
+        }
+        let (prompt, target) = match plan {
+            Some(p)
+                if p.reuse() + tokens.len() == p.prompt().len()
+                    && p.prompt()[p.reuse()..] == *tokens =>
+            {
+                (p.prompt().to_vec(), p.reuse())
+            }
+            _ => {
+                let held = self.seq.tokens();
+                let mut prompt = Vec::with_capacity(held.len() + tokens.len());
+                prompt.extend_from_slice(held);
+                prompt.extend_from_slice(tokens);
+                (prompt, held.len())
+            }
+        };
+        if prompt.len() > self.seq.cap() {
+            return Err(bad(format!(
+                "a prompt of {} tokens exceeds the context of {}",
+                prompt.len(),
+                self.seq.cap()
+            )));
+        }
+        let shared = super::prefill::common_prefix(self.seq.tokens(), &prompt);
+        if shared >= target && self.seq.truncate(target).is_ok() {
+            self.ladder.drop_above(target);
+            return Ok((prompt, target));
+        }
+        let limit = target.min(shared);
+        while let Some(len) = self.ladder.deepest(limit, self.seq.len()) {
+            let restored = self
+                .ladder
+                .snap(len)
+                .is_some_and(|s| self.seq.restore(s).is_ok());
+            if restored {
+                self.ladder.drop_above(len);
+                return Ok((prompt, len));
+            }
+            self.ladder.remove(len);
+        }
+        self.seq.truncate(0)?;
+        self.ladder.clear();
+        Ok((prompt, 0))
     }
 
     /// The committed history (`cached_token_history`).
@@ -329,6 +413,70 @@ impl<S: Seq> Conv<S> {
     }
 }
 
+/// Active speculative drafter attached to a loaded Hy4-flash model.
+pub(crate) enum SpecDrafter {
+    None,
+    NativeMtp(Box<MtpLayer>),
+    Dfly2(Box<Dfly2DraftModel>),
+}
+
+impl SpecDrafter {
+    /// True ONLY for the in-GGUF native MTP head (`blk.42`). Must stay false
+    /// for `Dfly2` so `OwnerCell::draft`, `Lagged`, `persist::open`, and KV
+    /// per-token accounting treat DFly2 identically to AR.
+    pub(crate) fn is_mtp(&self) -> bool {
+        matches!(self, Self::NativeMtp(_))
+    }
+
+    pub(crate) fn is_dfly2(&self) -> bool {
+        matches!(self, Self::Dfly2(_))
+    }
+
+    pub(crate) fn is_spec(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn as_mtp(&self) -> Option<&MtpLayer> {
+        match self {
+            Self::NativeMtp(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_dfly2(&self) -> Option<&Dfly2DraftModel> {
+        match self {
+            Self::Dfly2(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Maximum verify rows per speculative wave (`block_size` for DFly2,
+    /// `MTP_DEPTH_MAX + 1` for NativeMtp, `1` for None).
+    pub(crate) fn max_lookahead(&self) -> usize {
+        match self {
+            Self::None => 1,
+            Self::NativeMtp(_) => MTP_DEPTH_MAX + 1,
+            Self::Dfly2(d) => d.config().block_size,
+        }
+    }
+
+    pub(crate) fn draft_kind(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::NativeMtp(_) => Some("mtp".to_string()),
+            Self::Dfly2(d) => Some(format!("dfly2-b{}", d.config().block_size)),
+        }
+    }
+
+    pub(crate) fn draft_bytes(&self) -> Option<u64> {
+        match self {
+            Self::None => None,
+            Self::NativeMtp(m) => Some(m.bytes()),
+            Self::Dfly2(d) => Some(d.total_bytes()),
+        }
+    }
+}
+
 /// Admission and bank state as of the last turn edge (host values only).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Residency {
@@ -352,6 +500,10 @@ pub(crate) struct Residency {
     pub prefix: [u64; 4],
     /// The last saved turn: its rendered prompt ids and generated ids.
     pub turn_ids: Option<(Vec<u32>, Vec<u32>)>,
+    /// Active drafter kind (`"dfly2-b6"`, `"mtp"`, or `None`).
+    pub draft_kind: Option<String>,
+    /// Resident bytes of active drafter + draft head, or `None` when no drafter is loaded.
+    pub draft_bytes: Option<u64>,
 }
 
 /// One turn's clocks and counters for the `MLX_HY4_STATS` lines.
@@ -367,8 +519,8 @@ struct TurnStats {
 
 pub(crate) struct Inner {
     pub(crate) store: Store,
-    pub(super) mtp: Option<MtpLayer>,
-    conv: Conv<Lagged>,
+    pub(super) drafter: SpecDrafter,
+    pub(super) conv: Conv<Lagged>,
     pub(super) grid: Grid,
     tokenizer: Arc<Qwen3Tokenizer>,
     tags: Hy4Tags,
@@ -382,6 +534,9 @@ pub(crate) struct Inner {
     /// The flat mode's stored states and their disk; `None` in paged mode
     /// or without a disk.
     pub(super) flat: Option<FlatTier>,
+    /// Flat-mode per-turn DFly2 conditioning state (`None` in paged mode or
+    /// outside a DFly2 flat turn).
+    pub(super) flat_dfly2: Option<spec::FlatDfly2State>,
     pub(super) telemetry: Arc<Telemetry>,
     /// The paged mode's decode waves.
     pub(super) waves: WaveLog,
@@ -389,7 +544,11 @@ pub(crate) struct Inner {
     /// here.
     pub(super) served_from: Counters,
     /// The cache salt of the turn about to verify.
-    turn_salt: Cell<u64>,
+    pub(super) turn_salt: Cell<u64>,
+    /// Lazy companion `mmproj-*.gguf` vision tower + bounded LRU feature cache.
+    pub(super) vision: Vision,
+    /// Prepared multimodal prefill state for the active `run_media` turn.
+    pub(super) media_prefill: Option<super::media::Prepared>,
 }
 
 impl Drop for Inner {
@@ -399,6 +558,78 @@ impl Drop for Inner {
         if let Some(f) = self.flat.as_mut() {
             f.dispose(self.conv.seq());
         }
+    }
+}
+
+fn open_with_native_mtp_or_ar(scan: Scan, opts: &Options) -> Result<(Store, SpecDrafter)> {
+    let mut store = Store::open_with_scan(scan, opts)?;
+    let drafter = if store.mtp {
+        let m = MtpLayer::load(&store.scan, &store.shards, &store.model)?;
+        store.dense_bytes += m.bytes();
+        SpecDrafter::NativeMtp(Box::new(m))
+    } else {
+        SpecDrafter::None
+    };
+    Ok((store, drafter))
+}
+
+/// Flat-mode prefill runner for DFly2: skips hidden/top-k capture on earlier
+/// chunks and captures `hidden` + target `topk` (`last_row_only: true`) on
+/// the final prefill chunk (`want.logits == Logits::Last`).
+struct Dfly2LagRunner<'a> {
+    model: &'a Model,
+    target_kv_layers: &'a [usize],
+}
+
+impl Runner<Lagged> for Dfly2LagRunner<'_> {
+    type Out = Output;
+
+    fn can_truncate(&self, seq: &Lagged, len: usize) -> bool {
+        seq.keeps(len, self.model.cfg().indexer.kpool)
+    }
+
+    fn run(
+        &self,
+        seq: &mut Lagged,
+        ids: &[u32],
+        want: Want,
+        cancel: &dyn Fn(usize) -> bool,
+    ) -> Result<Output> {
+        let last = want.logits == Logits::Last;
+        let effective = if last {
+            Want {
+                logits: Logits::Last,
+                hidden: true,
+                topk: true,
+            }
+        } else {
+            want
+        };
+        let capture = last.then_some(TopkCapture {
+            layers: self.target_kv_layers,
+            last_row_only: true,
+        });
+        let (trunk, draft) = seq.parts();
+        if draft.is_some() {
+            return Err(bad("DFly2 flat prefill on a sequence with an MTP draft"));
+        }
+        self.model.forward_with_topk(
+            trunk,
+            ids,
+            RowKind::Prefill,
+            effective,
+            Some(cancel),
+            None,
+            capture,
+        )
+    }
+
+    fn begin_prefill(&self, prompt: &[u32], from: usize, ends: &[usize]) {
+        self.model.begin_prefill_engram(prompt, from, ends);
+    }
+
+    fn end_prefill(&self) {
+        self.model.clear_prefill_engram();
     }
 }
 
@@ -413,10 +644,9 @@ impl Inner {
         Self::open(path, max_context, None, residency, true, None).map(|(inner, _)| inner)
     }
 
-    /// `load` in flat mode with `serial`, else in paged mode when the wave
-    /// row cap holds a padded Q8 call; the stored states on the disk tier of
-    /// `tier`, which a paged load gets back to attach after its warm-up;
-    /// every admission within `max_memory`.
+    /// `open_with_draft` without external DFly2 discovery (for tests that
+    /// exercise native MTP / AR directly).
+    #[cfg(test)]
     pub(crate) fn open(
         path: &Path,
         max_context: Option<usize>,
@@ -425,29 +655,191 @@ impl Inner {
         serial: bool,
         tier: Option<&DiskTierOptions>,
     ) -> Result<(Self, Option<Disk>)> {
+        Self::open_with_draft(
+            path,
+            max_context,
+            max_memory,
+            residency,
+            serial,
+            tier,
+            DraftRequest::Disabled,
+        )
+    }
+
+    /// `load` in flat mode with `serial`, else in paged mode when the wave
+    /// row cap holds a padded Q8 call; the stored states on the disk tier of
+    /// `tier`, which a paged load gets back to attach after its warm-up;
+    /// every admission within `max_memory`; speculative draft resolved per
+    /// `draft_req`.
+    pub(crate) fn open_with_draft(
+        path: &Path,
+        max_context: Option<usize>,
+        max_memory: Option<u64>,
+        residency: Arc<Mutex<Residency>>,
+        serial: bool,
+        tier: Option<&DiskTierOptions>,
+        draft_req: DraftRequest,
+    ) -> Result<(Self, Option<Disk>)> {
         let paths = shard_paths(path)?;
         let (tokenizer, eos) = gguf_tokenizer(&paths[0])?;
         check_eos(eos)?;
-        let opts = Options {
+        let scan = Scan::open(&paths)?;
+        let mmproj = super::media::discover_hy4_mmproj(&paths[0], scan.cfg.dim);
+        let vision_bytes = mmproj.as_ref().map_or(0, |s| s.estimated_bytes);
+        let base_opts = Options {
             max_memory,
+            extra_fixed_bytes: vision_bytes,
             ..Options::from_env(max_context, serial)?
         };
-        let mut store = Store::open(&paths, &opts)?;
-        let mtp = if store.mtp {
-            let m = MtpLayer::load(&store.scan, &store.shards, &store.model)?;
-            store.dense_bytes += m.bytes();
-            Some(m)
-        } else {
-            None
+        let (store, drafter) = match draft_req {
+            DraftRequest::Explicit(dir) => {
+                let snapshot = Dfly2Snapshot::open(&dir, &scan.cfg)?;
+                let dfly_bytes = snapshot
+                    .estimated_bytes
+                    .checked_add(super::mtp::draft_head_bytes(&scan)?)
+                    .ok_or_else(|| bad("DFly2 resident bytes overflow u64"))?;
+                let opts = Options {
+                    mtp: false,
+                    extra_fixed_bytes: dfly_bytes.saturating_add(vision_bytes),
+                    ..base_opts
+                };
+                let mut store = Store::open_with_scan(scan, &opts)?;
+                let weights = Dfly2Weights::load_from_snapshot(snapshot)?;
+                let dfly2 = Dfly2DraftModel::new(weights, Some(store.model.weights().output()))?;
+                store.dense_bytes += dfly2.total_bytes();
+                (store, SpecDrafter::Dfly2(Box::new(dfly2)))
+            }
+            DraftRequest::Auto {
+                auto_draft_model_path,
+            } => {
+                let candidates =
+                    dfly2::discover_hy4_dfly2_candidates(path, auto_draft_model_path.as_deref());
+                let mut loaded: Option<(Store, SpecDrafter)> = None;
+                let mut scan_opt = Some(scan);
+                for cand in candidates {
+                    if scan_opt.is_none() {
+                        scan_opt = Some(Scan::open(&paths)?);
+                    }
+                    let Some(scan_ref) = scan_opt.as_ref() else {
+                        break;
+                    };
+                    let snapshot = match Dfly2Snapshot::open(&cand, &scan_ref.cfg) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!(
+                                "hy_v4_flash: skipping auto DFly2 candidate {}: {}",
+                                cand.display(),
+                                e.reason
+                            );
+                            continue;
+                        }
+                    };
+                    let dfly_bytes = match super::mtp::draft_head_bytes(scan_ref).and_then(|h| {
+                        snapshot
+                            .estimated_bytes
+                            .checked_add(h)
+                            .ok_or_else(|| bad("DFly2 resident bytes overflow u64"))
+                    }) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            tracing::warn!(
+                                "hy_v4_flash: auto DFly2 candidate {} head check failed: {}",
+                                cand.display(),
+                                e.reason
+                            );
+                            continue;
+                        }
+                    };
+                    match Store::auto_dfly2_fits(scan_ref, &base_opts, dfly_bytes) {
+                        Ok(AutoDfly2Fit::Fits) => {}
+                        Ok(AutoDfly2Fit::WouldDropMmap { reason }) => {
+                            tracing::warn!(
+                                "hy_v4_flash: stepping down auto DFly2 candidate {} ({reason}); falling back to NativeMtp/AR",
+                                cand.display()
+                            );
+                            continue;
+                        }
+                        Ok(AutoDfly2Fit::AdmissionFailed { reason }) => {
+                            tracing::warn!(
+                                "hy_v4_flash: auto DFly2 candidate {} does not fit memory admission ({reason}); falling back to NativeMtp/AR",
+                                cand.display()
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "hy_v4_flash: auto DFly2 candidate {} fit check error ({}); falling back to NativeMtp/AR",
+                                cand.display(),
+                                e.reason
+                            );
+                            continue;
+                        }
+                    }
+                    let opts = Options {
+                        mtp: false,
+                        extra_fixed_bytes: dfly_bytes.saturating_add(vision_bytes),
+                        ..base_opts.clone()
+                    };
+                    let Some(owned_scan) = scan_opt.take() else {
+                        continue;
+                    };
+                    match Store::open_with_scan(owned_scan, &opts) {
+                        Ok(mut store) => {
+                            match Dfly2Weights::load_from_snapshot(snapshot).and_then(|w| {
+                                Dfly2DraftModel::new(w, Some(store.model.weights().output()))
+                            }) {
+                                Ok(dfly2) => {
+                                    store.dense_bytes += dfly2.total_bytes();
+                                    loaded = Some((store, SpecDrafter::Dfly2(Box::new(dfly2))));
+                                    break;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "hy_v4_flash: auto DFly2 candidate {} weight load failed ({}); falling back to NativeMtp/AR",
+                                        cand.display(),
+                                        e.reason
+                                    );
+                                    drop(store);
+                                    crate::array::clear_cache();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "hy_v4_flash: auto DFly2 candidate {} store admission failed ({}); falling back to NativeMtp/AR",
+                                cand.display(),
+                                e.reason
+                            );
+                            crate::array::clear_cache();
+                        }
+                    }
+                }
+                match loaded {
+                    Some(pair) => pair,
+                    None => {
+                        let owned_scan = match scan_opt.take() {
+                            Some(s) => s,
+                            None => Scan::open(&paths)?,
+                        };
+                        open_with_native_mtp_or_ar(owned_scan, &base_opts)?
+                    }
+                }
+            }
+            DraftRequest::Disabled => open_with_native_mtp_or_ar(scan, &base_opts)?,
         };
         store.files_unchanged()?;
-        let mut inner = Self::new(store, mtp, tokenizer, residency)?;
+        let vision = match mmproj {
+            Some(spec) => Vision::from_spec(spec),
+            None => Vision::none(),
+        };
+        let mut inner = Self::new_with_vision(store, drafter, vision, tokenizer, residency)?;
         let disk = tier.and_then(|t| {
             persist::open(
                 t,
                 &paths,
                 inner.store.model.cfg(),
-                inner.mtp.is_some(),
+                inner.drafter.is_mtp(),
+                inner.vision.fingerprint(),
                 Arc::clone(&inner.telemetry),
             )
         });
@@ -456,18 +848,19 @@ impl Inner {
         Ok((inner, held))
     }
 
-    pub(crate) fn new(
+    pub(crate) fn new_with_vision(
         store: Store,
-        mtp: Option<MtpLayer>,
+        drafter: SpecDrafter,
+        vision: Vision,
         tokenizer: Qwen3Tokenizer,
         residency: Arc<Mutex<Residency>>,
     ) -> Result<Self> {
         let tags = Hy4Tags::from_tokenizer(&tokenizer)?;
         let grid = Grid::new(store.chunk, assistant_open(&tokenizer)?)?;
-        let seq = new_seq(&store, mtp.as_ref())?;
+        let seq = new_seq(&store, drafter.as_mtp())?;
         let mut inner = Self {
             store,
-            mtp,
+            drafter,
             conv: Conv::new(seq),
             grid,
             tokenizer: Arc::new(tokenizer),
@@ -479,10 +872,13 @@ impl Inner {
             turn_stats: None,
             paged: None,
             flat: None,
+            flat_dfly2: None,
             telemetry: Arc::new(Telemetry::default()),
             waves: WaveLog::default(),
             served_from: Counters::default(),
             turn_salt: Cell::new(0),
+            vision,
+            media_prefill: None,
         };
         inner.publish(None);
         Ok(inner)
@@ -495,17 +891,72 @@ impl Inner {
         grid: Grid,
         paged: Paged,
     ) -> Result<Self> {
-        let seq = new_seq(&store, mtp.as_ref())?;
-        let tok_json = r#"{
+        let drafter = match mtp {
+            Some(m) => SpecDrafter::NativeMtp(Box::new(m)),
+            None => SpecDrafter::None,
+        };
+        Self::for_paged_test_with_drafter(store, drafter, grid, paged)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_paged_test_with_drafter(
+        store: Store,
+        drafter: SpecDrafter,
+        grid: Grid,
+        paged: Paged,
+    ) -> Result<Self> {
+        Self::for_test_inner(store, drafter, grid, Some(paged))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_flat_test_with_drafter(
+        store: Store,
+        drafter: SpecDrafter,
+        grid: Grid,
+    ) -> Result<Self> {
+        Self::for_test_inner(store, drafter, grid, None)
+    }
+
+    #[cfg(test)]
+    fn for_test_inner(
+        store: Store,
+        drafter: SpecDrafter,
+        grid: Grid,
+        paged: Option<Paged>,
+    ) -> Result<Self> {
+        let seq = new_seq(&store, drafter.as_mtp())?;
+        let vocab_size = store.model.cfg().vocab_size;
+        let vocab_entries: Vec<String> = (0..vocab_size)
+            .map(|i| {
+                if vocab_size >= 96 && i == vocab_size - 3 {
+                    format!("\"<think>\": {i}")
+                } else if vocab_size >= 96 && i == vocab_size - 2 {
+                    format!("\"</think>\": {i}")
+                } else {
+                    format!("\"t{i}\": {i}")
+                }
+            })
+            .collect();
+        let tok_json = format!(
+            r#"{{
             "version": "1.0",
-            "model": { "type": "WordLevel", "vocab": { "t0": 0 }, "unk_token": "t0" }
-        }"#;
+            "pre_tokenizer": {{ "type": "WhitespaceSplit" }},
+            "model": {{ "type": "WordLevel", "vocab": {{ {} }}, "unk_token": "t0" }}
+        }}"#,
+            vocab_entries.join(", ")
+        );
         let raw = tokenizers::Tokenizer::from_bytes(tok_json.as_bytes())
             .map_err(|e| bad(format!("test tokenizer: {e}")))?;
-        let tokenizer = Qwen3Tokenizer::from_tokenizer(raw, None)?;
-        Ok(Self {
+        let tokenizer = Qwen3Tokenizer::from_tokenizer(
+            raw,
+            Some(
+                "{% for m in messages %}{{ m['content'] }} {% endfor %}{% if enable_thinking %}<think> {% endif %}"
+                    .to_string(),
+            ),
+        )?;
+        let mut inner = Self {
             store,
-            mtp,
+            drafter,
             conv: Conv::new(seq),
             grid,
             tokenizer: Arc::new(tokenizer),
@@ -515,13 +966,28 @@ impl Inner {
             in_turn: true,
             residency: Arc::new(Mutex::new(Residency::default())),
             turn_stats: None,
-            paged: Some(paged),
+            paged,
             flat: None,
+            flat_dfly2: None,
             telemetry: Arc::new(Telemetry::default()),
             waves: WaveLog::default(),
             served_from: Counters::default(),
             turn_salt: Cell::new(0),
-        })
+            vision: Vision::none(),
+            media_prefill: None,
+        };
+        inner.publish(None);
+        Ok(inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_vision_for_test(&mut self, vision: Vision) {
+        self.vision = vision;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vision_for_test(&self) -> &Vision {
+        &self.vision
     }
 
     #[cfg(test)]
@@ -545,7 +1011,7 @@ impl Inner {
     }
 
     /// The flat disk's pass over the sequence's rows.
-    fn flat_tick(&mut self) {
+    pub(super) fn flat_tick(&mut self) {
         if let Some(f) = self.flat.as_mut() {
             f.tick(self.conv.seq());
         }
@@ -564,7 +1030,7 @@ impl Inner {
         let Some((_, prompt)) = f.found_prompt(tokens) else {
             return Ok((None, None));
         };
-        let (store, mtp) = (&self.store, self.mtp.as_ref());
+        let (store, mtp) = (&self.store, self.drafter.as_mtp());
         let filled =
             f.restore(|row, state, runs| filled_seq(store, mtp, &prompt[..row], state, runs));
         match filled {
@@ -575,25 +1041,274 @@ impl Inner {
             }
             None => {
                 f.forget();
-                let seq = new_seq(&self.store, self.mtp.as_ref())?;
+                let seq = new_seq(&self.store, self.drafter.as_mtp())?;
                 self.conv.replace(seq, self.turn_salt.get());
                 Ok((None, Some(prompt)))
             }
         }
     }
 
+    /// Updates the turn salt used by `verify_cache_prefix` and `flat` SSD lookup.
+    pub(super) fn set_turn_salt(&self, salt: u64) {
+        self.turn_salt.set(salt);
+        if let Some(f) = &self.flat {
+            f.set_salt(salt);
+        }
+    }
+
+    /// Active native MTP layer for the current flat sequence (`None` when the
+    /// sequence dropped its draft, e.g. on multimodal conversations).
+    fn flat_seq_mtp(&self) -> Option<&MtpLayer> {
+        self.conv
+            .seq()
+            .draft()
+            .is_some()
+            .then(|| self.drafter.as_mtp())
+            .flatten()
+    }
+
+    /// Flat-mode multimodal chunked prefill (shared by flat AR and flat DFly2).
+    /// Settles prefix reuse FIRST so ViT encoding is skipped whenever every
+    /// image already lies inside the reused prefix.
+    fn flat_prefill_media(
+        &mut self,
+        tokens: &[u32],
+        target_kv_layers: Option<&[usize]>,
+    ) -> Result<Output> {
+        let (line, whole) = self.flat_restore(tokens)?;
+        if let Err(e) = self.conv.own(self.turn_salt.get()) {
+            self.fresh(&e);
+        }
+        let tokens = whole.as_deref().unwrap_or(tokens);
+        let (prompt, from) = self.conv.settle_media(tokens)?;
+        self.prepare_media_suffix_embeddings(from, &prompt[from..])?;
+        if self.conv.seq().draft().is_some() {
+            self.conv.seq_mut().drop_draft();
+            self.conv.ladder_mut().clear();
+        }
+
+        let states = self.grid.states(from, &prompt);
+        let ends = self.grid.ends(from, &prompt);
+        let total = prompt.len().saturating_sub(from);
+        let mut ran = 0usize;
+        let flag = self.cancel.clone();
+        let cancel_fn = move |_: usize| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+
+        self.store.model.begin_prefill_engram(&prompt, from, &ends);
+        let run_res = (|| -> Result<Output> {
+            let mut start = from;
+            for end in ends {
+                let last = end == prompt.len();
+                let seed_here = last && target_kv_layers.is_some();
+                let want = Want {
+                    logits: if last { Logits::Last } else { Logits::None },
+                    hidden: seed_here,
+                    topk: seed_here,
+                };
+                let capture = seed_here
+                    .then_some(target_kv_layers)
+                    .flatten()
+                    .map(|layers| TopkCapture {
+                        layers,
+                        last_row_only: true,
+                    });
+                let (chunk_embeds, chunk_pos3d, pre_meta, post_meta) =
+                    if let Some(media) = &self.media_prefill {
+                        let embeds = media.chunk_embeddings(
+                            start,
+                            end,
+                            &prompt[start..end],
+                            self.store.model.weights().token_embd(),
+                        )?;
+                        let pos3d = media.chunk_positions_3d(start, end).map(|s| s.to_vec());
+                        // Any pure-text chunk (before, between, or after images) takes the
+                        // fused 1D path with exact causal `rope_delta` at `start`.
+                        let pre = pos3d.is_none().then(|| media.media_metadata_at(start));
+                        let post = Some(media.media_metadata_at(end));
+                        (embeds, pos3d, pre, post)
+                    } else {
+                        (None, None, None, None)
+                    };
+                if let Some((rd, digs, mpl)) = pre_meta {
+                    let (trunk, _) = self.conv.seq_mut().parts();
+                    trunk.set_media(rd, digs, mpl);
+                }
+                let fired = Cell::new(false);
+                let watch = |layer: usize| {
+                    let stop = cancel_fn(layer);
+                    if stop {
+                        fired.set(true);
+                    }
+                    stop
+                };
+                let step_res = {
+                    let (trunk, _) = self.conv.seq_mut().parts();
+                    self.store.model.forward_with_media(
+                        trunk,
+                        &prompt[start..end],
+                        RowKind::Prefill,
+                        want,
+                        Some(&watch),
+                        None,
+                        capture,
+                        chunk_embeds.as_ref(),
+                        chunk_pos3d.as_deref(),
+                    )
+                };
+                match step_res {
+                    Ok(out) => {
+                        if let Some((rd, digs, mpl)) = post_meta {
+                            let (trunk, _) = self.conv.seq_mut().parts();
+                            trunk.set_media(rd, digs, mpl);
+                        }
+                        if let Some(s) = states.iter().find(|s| s.row == end) {
+                            let snap = self.conv.seq().snap();
+                            self.conv.ladder_mut().put(s.kind, snap);
+                        }
+                        ran += end - start;
+                        let done = u32::try_from(ran.min(total)).unwrap_or(u32::MAX);
+                        crate::engine::progress::with_turn_progress(|p| p.prefill_advanced(done));
+                        if last {
+                            self.conv.set_prefilled_from(from);
+                            return Ok(out);
+                        }
+                        start = end;
+                    }
+                    Err(_) if fired.get() && self.conv.seq().len() == start => {
+                        if start > 0 && !self.conv.ladder().contains(start) {
+                            let snap = self.conv.seq().snap();
+                            self.conv.ladder_mut().put(Kind::Cancel, snap);
+                        }
+                        self.conv.mark_kept();
+                        return Err(Error::from_reason(PREFILL_CANCELLED));
+                    }
+                    Err(_) if cancel_fn(0) => {
+                        return Err(Error::from_reason(PREFILL_CANCELLED));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(bad(format!(
+                "no chunk ends past {from} for a prompt of {}",
+                prompt.len()
+            )))
+        })();
+        self.store.model.clear_prefill_engram();
+        let out = match run_res {
+            Ok(out) => out,
+            Err(e) => {
+                if let Some(f) = self.flat.as_mut() {
+                    f.forget();
+                }
+                return Err(e);
+            }
+        };
+        self.flat_publish(line);
+        Ok(out)
+    }
+
+    /// Flat-mode prefill with DFly2 final-chunk hidden + top-k seed capture.
+    pub(super) fn flat_prefill_dfly2(&mut self, tokens: &[u32], stream: Stream) -> Result<MxArray> {
+        let target_kv_layers = self
+            .drafter
+            .as_dfly2()
+            .ok_or_else(|| bad("flat DFly2 prefill without a DFly2 drafter"))?
+            .config()
+            .target_kv_layers
+            .clone();
+        self.flat_dfly2 = None;
+        self.start_stats(tokens.len());
+        let t0 = Instant::now();
+        self.begin()?;
+        let _ctx = StreamContext::new(stream);
+        let out = if self.media_prefill.is_some() {
+            self.flat_prefill_media(tokens, Some(&target_kv_layers))?
+        } else {
+            let flag = self.cancel.clone();
+            let cancel = move |_: usize| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+            let (line, whole) = self.flat_restore(tokens)?;
+            if let Err(e) = self.conv.own(self.turn_salt.get()) {
+                self.fresh(&e);
+            }
+            let tokens = whole.as_deref().unwrap_or(tokens);
+            let total = tokens.len();
+            let mut ran = 0usize;
+            let mut on_chunk = |rows: Range<usize>| {
+                ran += rows.len();
+                let done = u32::try_from(ran.min(total)).unwrap_or(u32::MAX);
+                crate::engine::progress::with_turn_progress(|p| p.prefill_advanced(done));
+            };
+            let runner = Dfly2LagRunner {
+                model: &self.store.model,
+                target_kv_layers: &target_kv_layers,
+            };
+            let out = self
+                .conv
+                .prefill(&runner, &self.grid, tokens, &cancel, &mut on_chunk);
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    if let Some(f) = self.flat.as_mut() {
+                        f.forget();
+                    }
+                    return Err(e);
+                }
+            };
+            self.flat_publish(line);
+            out
+        };
+        let logits = out
+            .logits
+            .ok_or_else(|| bad("the prefill returned no logits"))?;
+        let hidden = out
+            .hidden
+            .ok_or_else(|| bad("DFly2 flat prefill returned no hidden state"))?;
+        let h_prev = spec::last_row_copy(&hidden)?;
+        let topk_raw = spec::extract_ordered_topk(&out.topk, &target_kv_layers, 1)?;
+        let mut topk_rows = Vec::with_capacity(topk_raw.len());
+        for t in &topk_raw {
+            topk_rows.push(t.deep_copy()?);
+        }
+        let mut to_eval: Vec<&MxArray> = Vec::with_capacity(1 + topk_rows.len());
+        to_eval.push(&h_prev);
+        to_eval.extend(topk_rows.iter());
+        MxArray::eval_arrays_with_context(&to_eval, "hy_v4_flash dfly2 flat prefill seed")?;
+        self.flat_dfly2 = Some(spec::FlatDfly2State {
+            seed: Some(spec::FlatDfly2Seed {
+                pos: self.conv.seq().len(),
+                h_prev,
+                topk_rows,
+            }),
+            pending_verify: None,
+        });
+        self.emit_stats(&logits, true, t0);
+        stats::emit_profile("prefill");
+        logits.reshape(&[-1])
+    }
+
     /// After a prefill: the flat turn's keys from the row it started at,
     /// and the prompt's state rows published.
     fn flat_publish(&mut self, line: Option<Vec<Vec<u64>>>) {
+        if self.flat.is_none() {
+            return;
+        }
+        let from = self.conv.prefilled_from();
+        let prompt = self.conv.seq().tokens().to_vec();
+        let ends = self.grid.ends(0, &prompt);
+        let pass = self
+            .prompt_pass_keys(&prompt, &ends)
+            .unwrap_or_else(|_| pass_keys(&prompt, &ends, self.grid.chunk()));
+        let rows = self.grid.states(from, &prompt);
         let Some(f) = self.flat.as_mut() else {
             return;
         };
-        let from = self.conv.prefilled_from();
-        let prompt = self.conv.seq().tokens();
-        let ends = self.grid.ends(0, prompt);
-        let pass = pass_keys(prompt, &ends, self.grid.chunk());
-        f.begin_turn(prompt, from, line, &pass, from == 0 || ends.contains(&from));
-        let rows = self.grid.states(from, prompt);
+        f.begin_turn(
+            &prompt,
+            from,
+            line,
+            &pass,
+            from == 0 || ends.contains(&from),
+        );
         f.publish_prompt(self.conv.seq(), self.conv.ladder(), &rows);
     }
 
@@ -638,6 +1353,8 @@ impl Inner {
             (None, Some(f)) => f.counts(),
             (None, None) => [0; 4],
         };
+        let draft_kind = self.drafter.draft_kind();
+        let draft_bytes = self.drafter.draft_bytes();
         let mut r = self.residency();
         r.residency = residency;
         r.total_expert_slots = total_expert_slots;
@@ -651,6 +1368,8 @@ impl Inner {
         r.counters = counters;
         r.waves = waves;
         r.prefix = prefix;
+        r.draft_kind = draft_kind;
+        r.draft_bytes = draft_bytes;
         if let Some(b) = bank_resident {
             r.bank_resident = b;
         }
@@ -710,12 +1429,13 @@ impl Inner {
     }
 
     /// A new empty sequence in place of the conversation.
-    fn fresh(&mut self, why: &Error) {
+    pub(super) fn fresh(&mut self, why: &Error) {
         tracing::warn!("hy_v4_flash: {}; starting a new sequence", why.reason);
+        self.flat_dfly2 = None;
         if let Some(f) = self.flat.as_mut() {
             f.forget();
         }
-        match new_seq(&self.store, self.mtp.as_ref()) {
+        match new_seq(&self.store, self.drafter.as_mtp()) {
             Ok(s) => self.conv.replace(s, self.turn_salt.get()),
             Err(e) => tracing::warn!("hy_v4_flash new sequence: {}", e.reason),
         }
@@ -784,11 +1504,9 @@ impl DecodeStep for Step<'_> {
     fn forward_with_token(&mut self, _ids: &MxArray, token: u32) -> Result<(MxArray, bool)> {
         let t = Instant::now();
         let inner = &mut *self.0;
-        let (logits, _) =
-            inner
-                .conv
-                .seq_mut()
-                .step(&inner.store.model, inner.mtp.as_ref(), token)?;
+        let has_draft = inner.conv.seq().draft().is_some();
+        let mtp = has_draft.then(|| inner.drafter.as_mtp()).flatten();
+        let (logits, _) = inner.conv.seq_mut().step(&inner.store.model, mtp, token)?;
         inner.flat_tick();
         inner.emit_stats(&logits, false, t);
         stats::emit_profile("decode");
@@ -830,13 +1548,39 @@ impl ChatBackend for Inner {
         Some(&self.defaults)
     }
 
-    /// MTP is on unless the request turns it off; defaults to depth 3 in
-    /// full-residency `Mmap`/`Direct` mode and 1 in `Streamed` mode.
+    /// Speculative decoding is on unless the request turns it off:
+    /// - `Dfly2`: defaults to `d.max_drafts()` (5 for B6), clamped to `1..=d.max_drafts()`, never adaptive.
+    /// - `NativeMtp`: defaults to depth 3 in full-residency `Mmap`/`Direct` mode and 1 in `Streamed` mode.
+    /// - `None`: disabled.
     fn resolve_params(&self, config: &ChatConfig) -> ChatParams {
-        let mut p = resolve_with_residency(config, &self.defaults, self.store.is_direct());
-        if config.enable_mtp.is_none() {
-            p.enable_mtp = self.mtp.is_some();
-        }
+        let p = match &self.drafter {
+            SpecDrafter::Dfly2(d) => {
+                let mut cfg = config.clone();
+                apply_generation_defaults(&mut cfg, &self.defaults);
+                let mut params = extract_chat_params(&cfg);
+                params.enable_mtp = config.enable_mtp.unwrap_or(true);
+                let max_d = d.max_drafts();
+                params.mtp_depth = config
+                    .mtp_depth
+                    .map_or(max_d, |v| (v.max(1) as usize).min(max_d));
+                params.mtp_adaptive_depth = false;
+                params
+            }
+            SpecDrafter::NativeMtp(_) => {
+                let mut params =
+                    resolve_with_residency(config, &self.defaults, self.store.is_direct());
+                if config.enable_mtp.is_none() {
+                    params.enable_mtp = true;
+                }
+                params
+            }
+            SpecDrafter::None => {
+                let mut params =
+                    resolve_with_residency(config, &self.defaults, self.store.is_direct());
+                params.enable_mtp = false;
+                params
+            }
+        };
         self.turn_salt.set(p.cache_salt);
         if let Some(f) = &self.flat {
             f.set_salt(p.cache_salt);
@@ -856,9 +1600,13 @@ impl ChatBackend for Inner {
     }
 
     fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
+        if matches!(scope, ResetScope::Command) {
+            self.vision.clear_cache();
+        }
         if self.paged.is_some() {
             return self.paged_reset(matches!(scope, ResetScope::Command));
         }
+        self.flat_dfly2 = None;
         if matches!(scope, ResetScope::Command)
             && let Some(f) = self.flat.as_mut()
         {
@@ -866,6 +1614,15 @@ impl ChatBackend for Inner {
         }
         if let Err(e) = self.conv.reset(scope) {
             self.fresh(&e);
+        }
+        if self.conv.seq().is_empty()
+            && self.conv.seq().draft().is_none()
+            && self.drafter.as_mtp().is_some()
+        {
+            match new_seq(&self.store, self.drafter.as_mtp()) {
+                Ok(seq) => self.conv.replace(seq, self.turn_salt.get()),
+                Err(e) => tracing::warn!("hy_v4_flash restore draft seq: {}", e.reason),
+            }
         }
         Ok(())
     }
@@ -878,9 +1635,32 @@ impl ChatBackend for Inner {
         }
         let runner = LagRunner {
             model: &self.store.model,
-            mtp: self.mtp.as_ref(),
+            mtp: self.flat_seq_mtp(),
         };
-        let ram = reuse && self.conv.reuses(self.turn_salt.get());
+        let trunk = self.conv.seq().trunk();
+        let ram_media_ok = match &self.media_prefill {
+            Some(media) => {
+                if trunk.is_empty() {
+                    true
+                } else if trunk.is_media() {
+                    let td = trunk.media_digests();
+                    let common = super::prefill::common_prefix(trunk.tokens(), tokens);
+                    td.len() <= media.digest_words.len()
+                        && media.digest_words.starts_with(td)
+                        && common >= trunk.media_prompt_len()
+                } else {
+                    let first_img = media.runs.first().map_or(tokens.len(), |&(s, _)| s);
+                    super::prefill::common_prefix(trunk.tokens(), tokens) <= first_img
+                }
+            }
+            None => {
+                !trunk.is_media()
+                    || (tokens.starts_with(trunk.tokens())
+                        && tokens.len() > trunk.len()
+                        && !tokens[trunk.len()..].contains(&super::engram::IMAGE_TOKEN))
+            }
+        };
+        let ram = reuse && ram_media_ok && self.conv.reuses(self.turn_salt.get());
         let rows = self.conv.verify(&runner, &self.grid, tokens, ram);
         let Some(f) = &self.flat else {
             return rows;
@@ -890,7 +1670,9 @@ impl ChatBackend for Inner {
             return rows;
         }
         let ends = self.grid.ends(0, tokens);
-        let pass = pass_keys(tokens, &ends, self.grid.chunk());
+        let Ok(pass) = self.prompt_pass_keys(tokens, &ends) else {
+            return rows;
+        };
         rows.max(f.find(tokens, &pass, rows))
     }
 
@@ -955,37 +1737,50 @@ impl ChatBackend for Inner {
         let t0 = Instant::now();
         self.begin()?;
         let _ctx = StreamContext::new(stream);
-        let flag = self.cancel.clone();
-        let cancel = move |_: usize| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
-        let (line, whole) = self.flat_restore(tokens)?;
-        if let Err(e) = self.conv.own(self.turn_salt.get()) {
-            self.fresh(&e);
-        }
-        let tokens = whole.as_deref().unwrap_or(tokens);
-        let total = tokens.len();
-        let mut ran = 0usize;
-        let mut on_chunk = |rows: Range<usize>| {
-            ran += rows.len();
-            let done = u32::try_from(ran.min(total)).unwrap_or(u32::MAX);
-            crate::engine::progress::with_turn_progress(|p| p.prefill_advanced(done));
-        };
-        let runner = LagRunner {
-            model: &self.store.model,
-            mtp: self.mtp.as_ref(),
-        };
-        let out = self
-            .conv
-            .prefill(&runner, &self.grid, tokens, &cancel, &mut on_chunk);
-        let out = match out {
-            Ok(out) => out,
-            Err(e) => {
-                if let Some(f) = self.flat.as_mut() {
-                    f.forget();
-                }
-                return Err(e);
+        let out = if self.media_prefill.is_some() {
+            self.flat_prefill_media(tokens, None)?
+        } else {
+            let flag = self.cancel.clone();
+            let cancel = move |_: usize| flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+            let (line, whole) = self.flat_restore(tokens)?;
+            if let Err(e) = self.conv.own(self.turn_salt.get()) {
+                self.fresh(&e);
             }
+            let tokens = whole.as_deref().unwrap_or(tokens);
+            if self.drafter.as_mtp().is_some()
+                && self.conv.seq().draft().is_none()
+                && (self.conv.seq().is_empty() || self.conv.planned_starts_fresh(tokens))
+            {
+                let seq = new_seq(&self.store, self.drafter.as_mtp())?;
+                self.conv.replace(seq, self.turn_salt.get());
+            }
+            let total = tokens.len();
+            let mut ran = 0usize;
+            let mut on_chunk = |rows: Range<usize>| {
+                ran += rows.len();
+                let done = u32::try_from(ran.min(total)).unwrap_or(u32::MAX);
+                crate::engine::progress::with_turn_progress(|p| p.prefill_advanced(done));
+            };
+            let has_draft = self.conv.seq().draft().is_some();
+            let runner = LagRunner {
+                model: &self.store.model,
+                mtp: has_draft.then(|| self.drafter.as_mtp()).flatten(),
+            };
+            let out = self
+                .conv
+                .prefill(&runner, &self.grid, tokens, &cancel, &mut on_chunk);
+            let out = match out {
+                Ok(out) => out,
+                Err(e) => {
+                    if let Some(f) = self.flat.as_mut() {
+                        f.forget();
+                    }
+                    return Err(e);
+                }
+            };
+            self.flat_publish(line);
+            out
         };
-        self.flat_publish(line);
         let logits = out
             .logits
             .ok_or_else(|| bad("the prefill returned no logits"))?;
@@ -1004,27 +1799,139 @@ impl ChatBackend for Inner {
     }
 
     fn execution_plan(&self) -> ExecutionPlan {
-        if self.paged.is_some() {
+        let paged = self.paged.is_some();
+        let speculative = match (&self.drafter, paged) {
+            (SpecDrafter::None, _) => None,
+            (SpecDrafter::NativeMtp(_), true) => Some(spec::PAGED_PLAN),
+            (SpecDrafter::NativeMtp(_), false) => Some(spec::PLAN),
+            (SpecDrafter::Dfly2(_), true) => Some(spec::DFLY2_PAGED_PLAN),
+            (SpecDrafter::Dfly2(_), false) => Some(spec::DFLY2_FLAT_PLAN),
+        };
+        let media = MediaPlan::with_backend_validation(
+            if self.vision.available() {
+                MediaCapabilities::IMAGES
+            } else {
+                MediaCapabilities::NONE
+            },
+            MediaCapabilities::IMAGES,
+        );
+        if paged {
             return ExecutionPlan {
+                media,
                 paged_attention: Some(PagedAttentionPlan {
                     supports_delta: true,
                 }),
-                speculative: self.mtp.as_ref().map(|_| spec::PAGED_PLAN),
-                ..ExecutionPlan::TEXT_ONLY
+                speculative,
             };
         }
         ExecutionPlan {
-            speculative: self.mtp.as_ref().map(|_| spec::PLAN),
+            media,
+            speculative,
             ..ExecutionPlan::TEXT_ONLY
         }
     }
 
     fn run_paged_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
-        crate::engine::paged_turn::run_paged_turn(self, args)
+        match args.plan.decoder {
+            DecoderPlan::Speculative(SpeculativeKind::DraftModel) if self.drafter.is_dfly2() => {
+                crate::engine::dspark_turn::run_paged_dspark_turn(self, args)
+            }
+            _ => crate::engine::paged_turn::run_paged_turn(self, args),
+        }
     }
 
     fn run_speculative_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
-        spec::run_turn(self, args)
+        match &self.drafter {
+            SpecDrafter::Dfly2(_) if self.paged.is_some() => {
+                crate::engine::dspark_turn::run_paged_dspark_turn(self, args)
+            }
+            SpecDrafter::Dfly2(_) => crate::engine::dspark_turn::run_flat_dspark_turn(self, args),
+            SpecDrafter::NativeMtp(_) => spec::run_turn(self, args),
+            SpecDrafter::None => Err(bad("a speculative turn without a drafter")),
+        }
+    }
+
+    fn run_multimodal_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
+        self.run_media(args)
+    }
+
+    fn session_media(&self) -> MediaCapabilities {
+        let has_media = match &self.paged {
+            Some(p) => p
+                .owners
+                .active()
+                .and_then(|seq| p.owners.get(seq))
+                .is_some_and(super::owner::OwnerCell::is_media),
+            None => self.conv.seq().trunk().is_media(),
+        };
+        if has_media {
+            MediaCapabilities::IMAGES
+        } else {
+            MediaCapabilities::NONE
+        }
+    }
+
+    fn session_media_matches_payloads(&self, images: &[Vec<u8>], audio: &[Vec<u8>]) -> bool {
+        if !audio.is_empty() {
+            return false;
+        }
+        let digests = crate::engine::cache::compute_image_cache_keys(images).1;
+        let Some(words) = super::media::digest_words(&digests) else {
+            return false;
+        };
+        match &self.paged {
+            Some(p) => {
+                let Some(seq) = p.owners.active() else {
+                    return false;
+                };
+                let Some(cell) = p.owners.get(seq) else {
+                    return false;
+                };
+                cell.media_digests() == words.as_slice()
+                    && p.adapter.is_live_for_continue_for(seq)
+                    && p.adapter.request_cache_salt_for(seq) == Some(self.turn_salt.get())
+            }
+            None => {
+                self.conv.reuses(self.turn_salt.get())
+                    && self.conv.seq().trunk().media_digests() == words.as_slice()
+            }
+        }
+    }
+
+    fn template_history_comparison_tokens<'a>(
+        &self,
+        tokens: &'a [u32],
+    ) -> std::borrow::Cow<'a, [u32]> {
+        let (is_media, media_len, history): (bool, usize, &[u32]) = match &self.paged {
+            Some(p) => match p.owners.active().and_then(|seq| p.owners.get(seq)) {
+                Some(cell) if cell.is_media() => (true, cell.media_prompt_len(), &p.saved),
+                _ => (false, 0, &[]),
+            },
+            None => {
+                let trunk = self.conv.seq().trunk();
+                if trunk.is_media() {
+                    (true, trunk.media_prompt_len(), self.conv.history())
+                } else {
+                    (false, 0, &[])
+                }
+            }
+        };
+        let positions: Vec<(u32, u64)> = if !is_media {
+            Vec::new()
+        } else {
+            history
+                .iter()
+                .take(media_len)
+                .enumerate()
+                .filter(|(_, t)| **t == super::engram::IMAGE_TOKEN)
+                .map(|(i, _)| (i as u32, 0))
+                .collect()
+        };
+        crate::engine::cache::collapse_cached_media_placeholder_runs(
+            tokens,
+            super::engram::IMAGE_TOKEN,
+            &positions,
+        )
     }
 }
 
@@ -1039,8 +1946,8 @@ impl MtpBackend for Inner {
             return spec::Stepper::paged(self);
         }
         let mtp = self
-            .mtp
-            .as_ref()
+            .drafter
+            .as_mtp()
             .ok_or_else(|| bad("an MTP turn without the MTP layer"))?;
         spec::Stepper::begin(&self.store.model, mtp, self.conv.seq_mut())
     }
@@ -1070,6 +1977,20 @@ fn filled_seq(
 #[napi(object)]
 #[derive(Default)]
 pub struct HyV4FlashLoadOptions {
+    /// Optional explicit external DFly2 speculative drafter directory.
+    /// Strict: fails hard on load, validation, or memory-fit error; pass
+    /// `"none"` / `"off"` / `""` to disable DFly2 (native `MLX_HY4_MTP` is
+    /// unaffected unless `MLX_HY4_MTP=0`).
+    pub draft_model_path: Option<String>,
+    /// Optional auto-discovered external DFly2 companion directory candidate
+    /// from the host `modelsDir`, tried with soft fallback to sibling DFly2,
+    /// native MTP, or pure AR on load/validation/memory-fit error. Ignored
+    /// when `draftModelPath` is set or `autoLoadDraft === false`.
+    pub auto_draft_model_path: Option<String>,
+    /// Auto-discover a colocated `<modelDir>/draft/`, external, or sibling
+    /// `hy4-flash-dfly2-b6/` DFly2 companion when `draftModelPath` is unset
+    /// (default `true`). Does not disable native `MLX_HY4_MTP`.
+    pub auto_load_draft: Option<bool>,
     /// Context token limit (`--max-context`): the admission budgets for at
     /// most this many tokens (and at most 262,144).
     pub max_context_tokens: Option<i64>,
@@ -1201,6 +2122,10 @@ pub struct HyV4FlashResidencyInfo {
     pub evals_per_wave: f64,
     /// Milliseconds of prefill slices run while another scheduled turn was open.
     pub prefill_chunk_stall_ms: f64,
+    /// Active speculative drafter (`"dfly2-b6"`, `"mtp"`, or undefined when none).
+    pub draft_kind: Option<String>,
+    /// Resident bytes of the active drafter plus draft LM head, or undefined when none.
+    pub draft_bytes: Option<i64>,
 }
 
 /// The model thread's state: the flat whole-turn backend or the shared
@@ -1210,10 +2135,11 @@ enum Engine {
     Paged(Box<HybridSchedulerState<Inner>>),
 }
 
-/// Hy4-flash (GGUF `hy_v4_flash`) with SSD-streamed routed experts:
-/// text-only chat on one owned model thread. Sequences of different cache
-/// owners run together on the shared scheduler over a paged pool, unless
-/// `MLX_SERVE_FORCE_SERIAL=1` at load keeps one whole turn at a time.
+/// Hy4-flash (GGUF `hy_v4_flash`) with SSD-streamed routed experts and
+/// optional companion `mmproj-*.gguf` vision tower: chat on one owned model
+/// thread. Sequences of different cache owners run together on the shared
+/// scheduler over a paged pool, unless `MLX_SERVE_FORCE_SERIAL=1` at load
+/// keeps one whole turn at a time.
 #[napi]
 pub struct HyV4FlashModel {
     thread: ModelThread<ModelCommand>,
@@ -1227,6 +2153,31 @@ pub struct HyV4FlashModel {
     state_tier: TierHandle,
     telemetry: Arc<Telemetry>,
     warmup: Option<WarmupReport>,
+    vision_cfg: Option<Arc<super::vision::Hy4VisionConfig>>,
+}
+
+/// Async libuv task backing [`HyV4FlashModel::expanded_prompt_token_count`].
+///
+/// Header-only token count planning runs synchronously on the JS thread while
+/// `Uint32Array` / `Uint8Array` views are immutably borrowed (zero copies,
+/// zero off-thread JS-buffer data races) and resolves via `Promise<number>`.
+pub struct ExpandedPromptTokenCountTask {
+    result: Option<Result<u32>>,
+}
+
+impl napi::Task for ExpandedPromptTokenCountTask {
+    type Output = u32;
+    type JsValue = u32;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        self.result
+            .take()
+            .unwrap_or_else(|| Err(bad("expandedPromptTokenCount task polled twice")))
+    }
+
+    fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
 }
 
 #[napi]
@@ -1251,19 +2202,25 @@ impl HyV4FlashModel {
             options.cache_dir.clone(),
             env.as_deref(),
         )?;
+        let draft_req = DraftRequest::from_options(
+            options.draft_model_path.as_deref(),
+            options.auto_draft_model_path,
+            options.auto_load_draft,
+        );
         let residency = Arc::new(Mutex::new(Residency::default()));
         let shared = Arc::clone(&residency);
         let serial = HybridSchedulerState::<Inner>::force_serial();
         let (thread, ready) = ModelThread::spawn_with_scheduler(
             move || {
                 let tier = disk.then_some(&tier);
-                let (inner, held) = Inner::open(
+                let (inner, held) = Inner::open_with_draft(
                     Path::new(&model_path),
                     max_context,
                     max_memory,
                     shared,
                     serial,
                     tier,
+                    draft_req,
                 )?;
                 let s = &inner.store;
                 let governor = inner.paged.as_ref().map(|p| p.governor.model_id());
@@ -1280,6 +2237,7 @@ impl HyV4FlashModel {
                 let closer = tier_disk.map(Disk::closer);
                 let state_tier = tier_disk.map(Disk::tier_handle).unwrap_or_default();
                 let telemetry = Arc::clone(&inner.telemetry);
+                let vision_cfg = inner.vision.config().cloned().map(Arc::new);
                 let (engine, warmup) = match lanes {
                     Some(_) => {
                         let (mut state, warmup) = crate::engine::warmup::serving_scheduler_minimal(
@@ -1301,6 +2259,7 @@ impl HyV4FlashModel {
                     engine,
                     (
                         limits, dense, lanes, closer, state_tier, telemetry, warmup, governor,
+                        vision_cfg,
                     ),
                 ))
             },
@@ -1319,9 +2278,10 @@ impl HyV4FlashModel {
                 },
             },
         );
-        let (limits, dense, lanes, closer, state_tier, telemetry, warmup, governor) = ready
-            .await
-            .map_err(|e| Error::from_reason(e.to_string()))??;
+        let (limits, dense, lanes, closer, state_tier, telemetry, warmup, governor, vision_cfg) =
+            ready
+                .await
+                .map_err(|e| Error::from_reason(e.to_string()))??;
         drop(progress);
         if let (Some(sender), Some(model)) = (thread.cmd_sender(), governor) {
             crate::engine::model_command::register_memory_waker(model, &sender);
@@ -1348,6 +2308,7 @@ impl HyV4FlashModel {
             state_tier,
             telemetry,
             warmup,
+            vision_cfg,
         })
     }
 
@@ -1425,6 +2386,31 @@ impl HyV4FlashModel {
         self.paged
     }
 
+    /// Whether a validated companion `mmproj-*.gguf` vision tower is attached.
+    #[napi]
+    pub fn supports_images(&self) -> bool {
+        self.vision_cfg.is_some()
+    }
+
+    /// Header-only expanded token count for a multimodal prompt (zero image
+    /// body copies, zero off-thread JS-buffer borrows, zero SHA hashing, zero
+    /// pixel decode, zero ViT load).
+    #[napi(ts_return_type = "Promise<number>")]
+    pub fn expanded_prompt_token_count(
+        &self,
+        prompt_tokens: napi::bindgen_prelude::Uint32Array,
+        messages: Vec<crate::tokenizer::ChatMessage>,
+    ) -> napi::bindgen_prelude::AsyncTask<ExpandedPromptTokenCountTask> {
+        let result = super::media::expanded_prompt_token_count_from_messages(
+            prompt_tokens.as_ref(),
+            &messages,
+            self.vision_cfg.as_deref(),
+        );
+        napi::bindgen_prelude::AsyncTask::new(ExpandedPromptTokenCountTask {
+            result: Some(result),
+        })
+    }
+
     /// Prompt and generated ids of the last completed turn, if any.
     #[napi]
     pub fn last_turn_token_ids(&self) -> Option<HyV4FlashTurnTokenIds> {
@@ -1497,6 +2483,8 @@ impl HyV4FlashModel {
             hit_rate_by_lanes: w.hit_rate_by_lanes().to_vec(),
             evals_per_wave: w.evals_per_wave(),
             prefill_chunk_stall_ms: w.prefill_stall_ns as f64 * 1e-6,
+            draft_kind: r.draft_kind.clone(),
+            draft_bytes: r.draft_bytes.map(|b| i64::try_from(b).unwrap_or(i64::MAX)),
         }
     }
 }
@@ -1505,7 +2493,7 @@ crate::models::chat_napi::chat_napi_surface! {
     class: HyV4FlashModel,
     thread_cmd: crate::engine::model_command::ModelCommand,
     thread: direct,
-    image_guard: text_only,
+    image_guard: none,
     ts_stream_start: "messages: ChatMessage[], config: ChatConfig | null, callback: (err: Error | null, chunk: ChatStreamChunk) => void",
     ts_stream_continue: "messages: ChatMessage[], config: ChatConfig | null, callback: (err: Error | null, chunk: ChatStreamChunk) => void",
     ts_stream_continue_tool: "messages: ChatMessage[], config: ChatConfig | null, callback: (err: Error | null, chunk: ChatStreamChunk) => void",

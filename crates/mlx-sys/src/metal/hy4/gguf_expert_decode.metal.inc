@@ -216,33 +216,116 @@ inline float hy4_gguf_q6k_dot_unpacked(
       s[2] * float(u.sc[2]) + s[3] * float(u.sc[3]));
 }
 
-inline uint hy4_gguf_dedup_a(uint4 ent, uint m) {
-  if (m == 0u) return ent.y & 0x3FFu;
-  if (m == 1u) return (ent.y >> 10) & 0x3FFu;
-  if (m == 2u) return (ent.y >> 20) & 0x3FFu;
-  return ent.z & 0x3FFu;
-}
+template <typename SlotsPtr, typename ParamsPtr>
+inline void hy4_gguf_dedup_csr_impl(
+    SlotsPtr slots,
+    ParamsPtr params,
+    device uint* uniq_meta,
+    device uint* sorted_assigns,
+    threadgroup atomic_uint* tg_counts,
+    threadgroup uint* tg_offsets,
+    threadgroup uint* sg_c,
+    threadgroup uint* sg_u,
+    uint tid,
+    uint sg,
+    uint lane) {
+  const uint N = params[0];
+  const uint TOP = params[1];
+  const uint E = params[2];
+  const uint B = E + 1u;
 
-inline uint hy4_gguf_dedup_r(uint4 ent, uint m) {
-  if (m == 0u) return (ent.z >> 10) & 0x3FFu;
-  if (m == 1u) return (ent.z >> 20) & 0x3FFu;
-  if (m == 2u) return ent.w & 0x3FFu;
-  return (ent.w >> 10) & 0x3FFu;
+  for (uint b = tid; b < B; b += 256u) {
+    atomic_store_explicit(&tg_counts[b], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < N; i += 256u) {
+    const uint e = slots[i];
+    const uint b = (e < E) ? e : E;
+    atomic_fetch_add_explicit(&tg_counts[b], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device uint4* meta4 = reinterpret_cast<device uint4*>(uniq_meta);
+  uint carry_c = 0u;
+  uint carry_u = 0u;
+  for (uint base = 0u; base < B; base += 256u) {
+    const uint b = base + tid;
+    const uint c = (b < B)
+        ? atomic_load_explicit(&tg_counts[b], memory_order_relaxed)
+        : 0u;
+    const uint u = (c > 0u) ? 1u : 0u;
+
+    const uint ex_c = simd_prefix_exclusive_sum(c);
+    const uint tot_c = simd_sum(c);
+    const uint ex_u = simd_prefix_exclusive_sum(u);
+    const uint tot_u = simd_sum(u);
+    if (lane == 0u) {
+      sg_c[sg] = tot_c;
+      sg_u[sg] = tot_u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_ex_c = 0u;
+    uint sg_ex_u = 0u;
+    for (uint s = 0u; s < sg; ++s) {
+      sg_ex_c += sg_c[s];
+      sg_ex_u += sg_u[s];
+    }
+    uint chunk_c = sg_ex_c;
+    uint chunk_u = sg_ex_u;
+    for (uint s = sg; s < 8u; ++s) {
+      chunk_c += sg_c[s];
+      chunk_u += sg_u[s];
+    }
+
+    if (b < B) {
+      const uint off = carry_c + sg_ex_c + ex_c;
+      tg_offsets[b] = off;
+      if (c > 0u) {
+        const uint uid = carry_u + sg_ex_u + ex_u;
+        meta4[1u + uid] = uint4(b, off, c, 0u);
+      }
+    }
+    carry_c += chunk_c;
+    carry_u += chunk_u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tid == 0u) {
+    meta4[0] = uint4(carry_u, 0u, 0u, 0u);
+  }
+
+  for (uint b = tid; b < B; b += 256u) {
+    atomic_store_explicit(&tg_counts[b], tg_offsets[b], memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < N; i += 256u) {
+    const uint e = slots[i];
+    const uint b = (e < E) ? e : E;
+    const uint pos =
+        atomic_fetch_add_explicit(&tg_counts[b], 1u, memory_order_relaxed);
+    const uint rid = i / TOP;
+    sorted_assigns[pos] = (rid << 16) | (i & 0xFFFFu);
+  }
 }
 
 template <
     bool FAST,
     bool DEDUP,
-    int MAX_MATCH,
+    int TILE_M,
     int NSG,
     int RPS,
     typename RowIdsPtr,
-    typename SlotsPtr>
+    typename SlotsPtr,
+    typename SortedAssignsPtr>
 inline void hy4_gguf_gate_up_swiglu_impl(
     const device float* x,
     RowIdsPtr row_ids,
     SlotsPtr slots,
-    const device uint* dedup,
+    const device uint* uniq_meta,
+    SortedAssignsPtr sorted_assigns,
     const device uint8_t* gate_buf,
     uint64_t gate_off,
     const device uint8_t* up_buf,
@@ -255,12 +338,13 @@ inline void hy4_gguf_gate_up_swiglu_impl(
     size_t x_row_stride,
     int M,
     int S,
-    uint assign,
+    uint tg_z,
+    uint grid_z,
     uint tile,
     uint simd,
     uint lane) {
   const int first = int(tile) * (NSG * RPS) + int(simd) * RPS;
-  if (assign >= uint(N_ASSIGN) || first >= M) return;
+  if (first >= M) return;
 
   const int nb = K / 256;
   const size_t row_bytes = size_t(nb) * 144u;
@@ -271,153 +355,158 @@ inline void hy4_gguf_gate_up_swiglu_impl(
   const size_t y_lane_off = size_t(64 * iq + 4 * ir);
 
   if constexpr (DEDUP) {
-    const device uint4* dedup4 = reinterpret_cast<const device uint4*>(dedup);
-    const uint n_uniq = dedup4[0].x;
-    if (assign >= n_uniq) return;
+    const device uint4* meta4 = reinterpret_cast<const device uint4*>(uniq_meta);
+    const uint n_uniq = meta4[0].x;
+    for (uint u = tg_z; u < n_uniq; u += grid_z) {
+      const uint4 ent = meta4[1u + u];
+      const uint slot = ent.x;
+      const uint begin = ent.y;
+      const uint cnt = ent.z;
 
-    const uint4 ent = dedup4[1u + assign];
-    const uint slot = ent.x;
-    const uint cnt = (ent.y >> 30) + 1u;
-
-    if (slot >= uint(S)) {
-      if (lane == 0u) {
-        for (uint m = 0u; m < cnt; ++m) {
-          const uint dst_a = hy4_gguf_dedup_a(ent, m);
+      if (slot >= uint(S)) {
+        if (lane == 0u) {
+          for (uint m = 0u; m < cnt; ++m) {
+            const uint dst_a = sorted_assigns[begin + m] & 0xFFFFu;
 #pragma unroll
-          for (int r = 0; r < RPS; ++r) {
-            if (FAST || first + r < M) {
-              out[size_t(dst_a) * size_t(M) + size_t(first + r)] = 0.0f;
+            for (int r = 0; r < RPS; ++r) {
+              if (FAST || first + r < M) {
+                out[size_t(dst_a) * size_t(M) + size_t(first + r)] = 0.0f;
+              }
             }
           }
         }
+        continue;
       }
-      return;
-    }
 
-    const size_t base_off = (size_t(slot) * size_t(M) + size_t(first)) * row_bytes;
-    const device uint8_t* g_base = gate_buf + size_t(gate_off) + base_off;
-    const device uint8_t* u_base = up_buf + size_t(up_off) + base_off;
+      const size_t base_off = (size_t(slot) * size_t(M) + size_t(first)) * row_bytes;
+      const device uint8_t* g_base = gate_buf + size_t(gate_off) + base_off;
+      const device uint8_t* u_base = up_buf + size_t(up_off) + base_off;
 
-    if (cnt == 1u) {
-      const uint dst_a = ent.y & 0x3FFu;
-      const uint rid = (ent.z >> 10) & 0x3FFu;
-      float g[RPS];
-      float u_acc[RPS];
+      if (cnt == 1u) {
+        const uint packed = sorted_assigns[begin];
+        const uint dst_a = packed & 0xFFFFu;
+        const uint rid = packed >> 16;
+        float g[RPS];
+        float u_acc[RPS];
 #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+          g[r] = 0.0f;
+          u_acc[r] = 0.0f;
+        }
+
+        if (rid < uint(ROWS)) {
+          const device float* x_row = x + size_t(rid) * x_row_stride + y_lane_off;
+          for (int ib = int(ix); ib < nb; ib += 2) {
+            const device float* y4 = x_row + size_t(ib) * 256u;
+            const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
+            const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
+            const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
+            const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
+            const float4 sumy = float4(
+                v0[0] + v0[1] + v0[2] + v0[3],
+                v1[0] + v1[1] + v1[2] + v1[3],
+                v2[0] + v2[1] + v2[2] + v2[3],
+                v3[0] + v3[1] + v3[2] + v3[3]);
+            const size_t blk_off = size_t(ib) * 144u;
+#pragma unroll
+            for (int r = 0; r < RPS; r += 2) {
+              Hy4GgufQ4kRow gw0, uw0, gw1, uw1;
+              if (FAST || first + r < M) {
+                gw0 = hy4_gguf_q4k_load(g_base + size_t(r) * row_bytes + blk_off, iq, ir);
+                uw0 = hy4_gguf_q4k_load(u_base + size_t(r) * row_bytes + blk_off, iq, ir);
+              }
+              if (FAST || first + r + 1 < M) {
+                gw1 = hy4_gguf_q4k_load(g_base + size_t(r + 1) * row_bytes + blk_off, iq, ir);
+                uw1 = hy4_gguf_q4k_load(u_base + size_t(r + 1) * row_bytes + blk_off, iq, ir);
+              }
+              if (FAST || first + r < M) {
+                g[r] += hy4_gguf_q4k_dot(gw0, v0, v1, v2, v3, sumy);
+                u_acc[r] += hy4_gguf_q4k_dot(uw0, v0, v1, v2, v3, sumy);
+              }
+              if (FAST || first + r + 1 < M) {
+                g[r + 1] += hy4_gguf_q4k_dot(gw1, v0, v1, v2, v3, sumy);
+                u_acc[r + 1] += hy4_gguf_q4k_dot(uw1, v0, v1, v2, v3, sumy);
+              }
+            }
+          }
+        }
+
+#pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+          if (FAST || first + r < M) {
+            float gv = simd_sum(g[r]);
+            float uv = simd_sum(u_acc[r]);
+            if (lane == 0u) {
+              // Asymmetric clamp: never lower-clamp gate.
+              if (lim > 0.0f) {
+                gv = metal::min(gv, lim);
+                uv = metal::clamp(uv, -lim, lim);
+              }
+              const float sig = 1.0f / (1.0f + metal::exp(-gv));
+              out[size_t(dst_a) * size_t(M) + size_t(first + r)] = (sig * gv) * uv;
+            }
+          }
+        }
+        continue;
+      }
+
+      // 1-row pass with TILE_M=8 register tile keeps live state <= 56 regs (zero spill);
+      // gw and uw load strictly once per ib outside `for m` (or L1-hit for cnt > TILE_M).
       for (int r = 0; r < RPS; ++r) {
-        g[r] = 0.0f;
-        u_acc[r] = 0.0f;
-      }
-
-      if (rid < uint(ROWS)) {
-        const device float* x_row = x + size_t(rid) * x_row_stride + y_lane_off;
-        for (int ib = int(ix); ib < nb; ib += 2) {
-          const device float* y4 = x_row + size_t(ib) * 256u;
-          const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
-          const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
-          const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
-          const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
-          const float4 sumy = float4(
-              v0[0] + v0[1] + v0[2] + v0[3],
-              v1[0] + v1[1] + v1[2] + v1[3],
-              v2[0] + v2[1] + v2[2] + v2[3],
-              v3[0] + v3[1] + v3[2] + v3[3]);
-          const size_t blk_off = size_t(ib) * 144u;
+        if (!FAST && first + r >= M) break;
+        const device uint8_t* gr = g_base + size_t(r) * row_bytes;
+        const device uint8_t* ur = u_base + size_t(r) * row_bytes;
+        for (uint m0 = 0u; m0 < cnt; m0 += uint(TILE_M)) {
+          const uint m_cnt = metal::min(uint(TILE_M), cnt - m0);
+          float g[TILE_M];
+          float u_acc[TILE_M];
 #pragma unroll
-          for (int r = 0; r < RPS; r += 2) {
-            Hy4GgufQ4kRow gw0, uw0, gw1, uw1;
-            if (FAST || first + r < M) {
-              gw0 = hy4_gguf_q4k_load(g_base + size_t(r) * row_bytes + blk_off, iq, ir);
-              uw0 = hy4_gguf_q4k_load(u_base + size_t(r) * row_bytes + blk_off, iq, ir);
-            }
-            if (FAST || first + r + 1 < M) {
-              gw1 = hy4_gguf_q4k_load(g_base + size_t(r + 1) * row_bytes + blk_off, iq, ir);
-              uw1 = hy4_gguf_q4k_load(u_base + size_t(r + 1) * row_bytes + blk_off, iq, ir);
-            }
-            if (FAST || first + r < M) {
-              g[r] += hy4_gguf_q4k_dot(gw0, v0, v1, v2, v3, sumy);
-              u_acc[r] += hy4_gguf_q4k_dot(uw0, v0, v1, v2, v3, sumy);
-            }
-            if (FAST || first + r + 1 < M) {
-              g[r + 1] += hy4_gguf_q4k_dot(gw1, v0, v1, v2, v3, sumy);
-              u_acc[r + 1] += hy4_gguf_q4k_dot(uw1, v0, v1, v2, v3, sumy);
+          for (int m = 0; m < TILE_M; ++m) {
+            g[m] = 0.0f;
+            u_acc[m] = 0.0f;
+          }
+          for (int ib = int(ix); ib < nb; ib += 2) {
+            const size_t blk_off = size_t(ib) * 144u;
+            const size_t x_ib_off = size_t(ib) * 256u + y_lane_off;
+            const Hy4GgufQ4kRow gw = hy4_gguf_q4k_load(gr + blk_off, iq, ir);
+            const Hy4GgufQ4kRow uw = hy4_gguf_q4k_load(ur + blk_off, iq, ir);
+#pragma unroll
+            for (int m = 0; m < TILE_M; ++m) {
+              if (uint(m) < m_cnt) {
+                const uint rid = sorted_assigns[begin + m0 + uint(m)] >> 16;
+                if (rid < uint(ROWS)) {
+                  const device float* y4 = x + size_t(rid) * x_row_stride + x_ib_off;
+                  const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
+                  const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
+                  const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
+                  const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
+                  const float4 sumy = float4(
+                      v0[0] + v0[1] + v0[2] + v0[3],
+                      v1[0] + v1[1] + v1[2] + v1[3],
+                      v2[0] + v2[1] + v2[2] + v2[3],
+                      v3[0] + v3[1] + v3[2] + v3[3]);
+                  g[m] += hy4_gguf_q4k_dot(gw, v0, v1, v2, v3, sumy);
+                  u_acc[m] += hy4_gguf_q4k_dot(uw, v0, v1, v2, v3, sumy);
+                }
+              }
             }
           }
-        }
-      }
-
 #pragma unroll
-      for (int r = 0; r < RPS; ++r) {
-        if (FAST || first + r < M) {
-          float gv = simd_sum(g[r]);
-          float uv = simd_sum(u_acc[r]);
-          if (lane == 0u) {
-            // Asymmetric clamp: never lower-clamp gate.
-            if (lim > 0.0f) {
-              gv = metal::min(gv, lim);
-              uv = metal::clamp(uv, -lim, lim);
+          for (int m = 0; m < TILE_M; ++m) {
+            if (uint(m) < m_cnt) {
+              const uint dst_a = sorted_assigns[begin + m0 + uint(m)] & 0xFFFFu;
+              float gv = simd_sum(g[m]);
+              float uv = simd_sum(u_acc[m]);
+              if (lane == 0u) {
+                // Asymmetric clamp: never lower-clamp gate.
+                if (lim > 0.0f) {
+                  gv = metal::min(gv, lim);
+                  uv = metal::clamp(uv, -lim, lim);
+                }
+                const float sig = 1.0f / (1.0f + metal::exp(-gv));
+                out[size_t(dst_a) * size_t(M) + size_t(first + r)] = (sig * gv) * uv;
+              }
             }
-            const float sig = 1.0f / (1.0f + metal::exp(-gv));
-            out[size_t(dst_a) * size_t(M) + size_t(first + r)] = (sig * gv) * uv;
-          }
-        }
-      }
-      return;
-    }
-
-    // 1-row pass keeps live state at ~46 regs (zero spill); gw and uw load
-    // strictly once per ib outside `for m` and share x[rid]+sumy across both.
-    for (int r = 0; r < RPS; ++r) {
-      if (!FAST && first + r >= M) break;
-      float g[MAX_MATCH];
-      float u_acc[MAX_MATCH];
-#pragma unroll
-      for (int m = 0; m < MAX_MATCH; ++m) {
-        g[m] = 0.0f;
-        u_acc[m] = 0.0f;
-      }
-      const device uint8_t* gr = g_base + size_t(r) * row_bytes;
-      const device uint8_t* ur = u_base + size_t(r) * row_bytes;
-      for (int ib = int(ix); ib < nb; ib += 2) {
-        const size_t blk_off = size_t(ib) * 144u;
-        const size_t x_ib_off = size_t(ib) * 256u + y_lane_off;
-        const Hy4GgufQ4kRow gw = hy4_gguf_q4k_load(gr + blk_off, iq, ir);
-        const Hy4GgufQ4kRow uw = hy4_gguf_q4k_load(ur + blk_off, iq, ir);
-#pragma unroll
-        for (int m = 0; m < MAX_MATCH; ++m) {
-          if (uint(m) < cnt) {
-            const uint rid = hy4_gguf_dedup_r(ent, uint(m));
-            if (rid < uint(ROWS)) {
-              const device float* y4 = x + size_t(rid) * x_row_stride + x_ib_off;
-              const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
-              const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
-              const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
-              const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
-              const float4 sumy = float4(
-                  v0[0] + v0[1] + v0[2] + v0[3],
-                  v1[0] + v1[1] + v1[2] + v1[3],
-                  v2[0] + v2[1] + v2[2] + v2[3],
-                  v3[0] + v3[1] + v3[2] + v3[3]);
-              g[m] += hy4_gguf_q4k_dot(gw, v0, v1, v2, v3, sumy);
-              u_acc[m] += hy4_gguf_q4k_dot(uw, v0, v1, v2, v3, sumy);
-            }
-          }
-        }
-      }
-#pragma unroll
-      for (int m = 0; m < MAX_MATCH; ++m) {
-        if (uint(m) < cnt) {
-          const uint dst_a = hy4_gguf_dedup_a(ent, uint(m));
-          float gv = simd_sum(g[m]);
-          float uv = simd_sum(u_acc[m]);
-          if (lane == 0u) {
-            // Asymmetric clamp: never lower-clamp gate.
-            if (lim > 0.0f) {
-              gv = metal::min(gv, lim);
-              uv = metal::clamp(uv, -lim, lim);
-            }
-            const float sig = 1.0f / (1.0f + metal::exp(-gv));
-            out[size_t(dst_a) * size_t(M) + size_t(first + r)] = (sig * gv) * uv;
           }
         }
       }
@@ -425,6 +514,8 @@ inline void hy4_gguf_gate_up_swiglu_impl(
     return;
   }
 
+  const uint assign = tg_z;
+  if (assign >= uint(N_ASSIGN)) return;
   const uint slot = slots[assign];
   const uint row_id = row_ids[assign];
   float g[RPS];
@@ -498,16 +589,18 @@ template <
     int BITS,
     bool FAST,
     bool DEDUP,
-    int MAX_MATCH,
+    int TILE_M,
     int NSG,
     int RPS,
     typename SlotsPtr,
-    typename WeightsPtr>
+    typename WeightsPtr,
+    typename SortedAssignsPtr>
 inline void hy4_gguf_down_proj_impl(
     const device float* hidden,
     SlotsPtr slots,
     WeightsPtr weights,
-    const device uint* dedup,
+    const device uint* uniq_meta,
+    SortedAssignsPtr sorted_assigns,
     const device uint8_t* down_buf,
     uint64_t down_off,
     device float* partial,
@@ -515,247 +608,254 @@ inline void hy4_gguf_down_proj_impl(
     int M,
     int H,
     int S,
-    uint assign,
+    uint tg_z,
+    uint grid_z,
     uint tile,
     uint simd,
     uint lane) {
   const int first = int(tile) * (NSG * RPS) + int(simd) * RPS;
-  if (assign >= uint(N_ASSIGN) || first >= H) return;
+  if (first >= H) return;
 
   const int nb = M / 256;
   constexpr size_t BLK_BYTES = (BITS == 6) ? 210u : 144u;
   const size_t row_bytes = size_t(nb) * BLK_BYTES;
 
   if constexpr (DEDUP) {
-    const device uint4* dedup4 = reinterpret_cast<const device uint4*>(dedup);
-    const uint n_uniq = dedup4[0].x;
-    if (assign >= n_uniq) return;
+    const device uint4* meta4 = reinterpret_cast<const device uint4*>(uniq_meta);
+    const uint n_uniq = meta4[0].x;
+    for (uint u = tg_z; u < n_uniq; u += grid_z) {
+      const uint4 ent = meta4[1u + u];
+      const uint slot = ent.x;
+      const uint begin = ent.y;
+      const uint cnt = ent.z;
 
-    const uint4 ent = dedup4[1u + assign];
-    const uint slot = ent.x;
-    const uint cnt = (ent.y >> 30) + 1u;
-
-    if (slot >= uint(S)) {
-      if (lane == 0u) {
-        for (uint m = 0u; m < cnt; ++m) {
-          const uint dst_a = hy4_gguf_dedup_a(ent, m);
+      if (slot >= uint(S)) {
+        if (lane == 0u) {
+          for (uint m = 0u; m < cnt; ++m) {
+            const uint dst_a = sorted_assigns[begin + m] & 0xFFFFu;
 #pragma unroll
-          for (int r = 0; r < RPS; ++r) {
-            if (FAST || first + r < H) {
-              partial[size_t(dst_a) * size_t(H) + size_t(first + r)] = 0.0f;
+            for (int r = 0; r < RPS; ++r) {
+              if (FAST || first + r < H) {
+                partial[size_t(dst_a) * size_t(H) + size_t(first + r)] = 0.0f;
+              }
             }
           }
         }
+        continue;
       }
-      return;
-    }
 
-    const device uint8_t* d_base =
-        down_buf + size_t(down_off) +
-        (size_t(slot) * size_t(H) + size_t(first)) * row_bytes;
+      const device uint8_t* d_base =
+          down_buf + size_t(down_off) +
+          (size_t(slot) * size_t(H) + size_t(first)) * row_bytes;
 
-    if (cnt == 1u) {
-      const uint a0 = ent.y & 0x3FFu;
-      const device float* h_row = hidden + size_t(a0) * size_t(M);
-      float acc[RPS];
+      if (cnt == 1u) {
+        const uint a0 = sorted_assigns[begin] & 0xFFFFu;
+        const device float* h_row = hidden + size_t(a0) * size_t(M);
+        float acc[RPS];
 #pragma unroll
-      for (int r = 0; r < RPS; ++r) {
-        acc[r] = 0.0f;
-      }
-      if constexpr (BITS == 4) {
-        const short ix = short(lane >> 4);
-        const short it = short(lane & 15u);
-        const short iq = it >> 3;
-        const short ir = it & 7;
-        const device float* x_lane = h_row + size_t(64 * iq + 4 * ir);
-        for (int ib = int(ix); ib < nb; ib += 2) {
-          const device float* y4 = x_lane + size_t(ib) * 256u;
-          const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
-          const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
-          const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
-          const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
-          const float4 sumy = float4(
-              v0[0] + v0[1] + v0[2] + v0[3],
-              v1[0] + v1[1] + v1[2] + v1[3],
-              v2[0] + v2[1] + v2[2] + v2[3],
-              v3[0] + v3[1] + v3[2] + v3[3]);
-          const size_t blk_off = size_t(ib) * 144u;
+        for (int r = 0; r < RPS; ++r) {
+          acc[r] = 0.0f;
+        }
+        if constexpr (BITS == 4) {
+          const short ix = short(lane >> 4);
+          const short it = short(lane & 15u);
+          const short iq = it >> 3;
+          const short ir = it & 7;
+          const device float* x_lane = h_row + size_t(64 * iq + 4 * ir);
+          for (int ib = int(ix); ib < nb; ib += 2) {
+            const device float* y4 = x_lane + size_t(ib) * 256u;
+            const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
+            const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
+            const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
+            const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
+            const float4 sumy = float4(
+                v0[0] + v0[1] + v0[2] + v0[3],
+                v1[0] + v1[1] + v1[2] + v1[3],
+                v2[0] + v2[1] + v2[2] + v2[3],
+                v3[0] + v3[1] + v3[2] + v3[3]);
+            const size_t blk_off = size_t(ib) * 144u;
 #pragma unroll
-          for (int r = 0; r < RPS; r += 2) {
-            Hy4GgufQ4kRow dw0, dw1;
-            if (FAST || first + r < H) {
-              dw0 = hy4_gguf_q4k_load(d_base + size_t(r) * row_bytes + blk_off, iq, ir);
+            for (int r = 0; r < RPS; r += 2) {
+              Hy4GgufQ4kRow dw0, dw1;
+              if (FAST || first + r < H) {
+                dw0 = hy4_gguf_q4k_load(d_base + size_t(r) * row_bytes + blk_off, iq, ir);
+              }
+              if (FAST || first + r + 1 < H) {
+                dw1 = hy4_gguf_q4k_load(d_base + size_t(r + 1) * row_bytes + blk_off, iq, ir);
+              }
+              if (FAST || first + r < H) {
+                acc[r] += hy4_gguf_q4k_dot(dw0, v0, v1, v2, v3, sumy);
+              }
+              if (FAST || first + r + 1 < H) {
+                acc[r + 1] += hy4_gguf_q4k_dot(dw1, v0, v1, v2, v3, sumy);
+              }
             }
-            if (FAST || first + r + 1 < H) {
-              dw1 = hy4_gguf_q4k_load(d_base + size_t(r + 1) * row_bytes + blk_off, iq, ir);
-            }
-            if (FAST || first + r < H) {
-              acc[r] += hy4_gguf_q4k_dot(dw0, v0, v1, v2, v3, sumy);
-            }
-            if (FAST || first + r + 1 < H) {
-              acc[r + 1] += hy4_gguf_q4k_dot(dw1, v0, v1, v2, v3, sumy);
+          }
+        } else {
+          const short ix = short(lane >> 4);
+          const short tid_l = short(lane & 15u);
+          const short ip = tid_l >> 3;
+          const short il = tid_l & 7;
+          const short l0 = 4 * il;
+          const short is = 8 * ip + (l0 >> 4);
+          const device float* x_lane = h_row + size_t(128 * ip + l0);
+          for (int ib = int(ix); ib < nb; ib += 2) {
+            const device float* y = x_lane + size_t(ib) * 256u;
+            const float4 y0 = *reinterpret_cast<const device float4*>(y + 0);
+            const float4 y1 = *reinterpret_cast<const device float4*>(y + 32);
+            const float4 y2 = *reinterpret_cast<const device float4*>(y + 64);
+            const float4 y3 = *reinterpret_cast<const device float4*>(y + 96);
+            const float4 sumy = float4(
+                y0[0] + y0[1] + y0[2] + y0[3],
+                y1[0] + y1[1] + y1[2] + y1[3],
+                y2[0] + y2[1] + y2[2] + y2[3],
+                y3[0] + y3[1] + y3[2] + y3[3]);
+            const size_t blk_off = size_t(ib) * 210u;
+#pragma unroll
+            for (int r = 0; r < RPS; r += 2) {
+              Hy4GgufQ6kRow dw0, dw1;
+              if (FAST || first + r < H) {
+                dw0 = hy4_gguf_q6k_load(d_base + size_t(r) * row_bytes + blk_off, ip, l0, is);
+              }
+              if (FAST || first + r + 1 < H) {
+                dw1 = hy4_gguf_q6k_load(d_base + size_t(r + 1) * row_bytes + blk_off, ip, l0, is);
+              }
+              if (FAST || first + r < H) {
+                acc[r] += hy4_gguf_q6k_dot(dw0, y0, y1, y2, y3, sumy);
+              }
+              if (FAST || first + r + 1 < H) {
+                acc[r + 1] += hy4_gguf_q6k_dot(dw1, y0, y1, y2, y3, sumy);
+              }
             }
           }
         }
-      } else {
-        const short ix = short(lane >> 4);
-        const short tid_l = short(lane & 15u);
-        const short ip = tid_l >> 3;
-        const short il = tid_l & 7;
-        const short l0 = 4 * il;
-        const short is = 8 * ip + (l0 >> 4);
-        const device float* x_lane = h_row + size_t(128 * ip + l0);
-        for (int ib = int(ix); ib < nb; ib += 2) {
-          const device float* y = x_lane + size_t(ib) * 256u;
-          const float4 y0 = *reinterpret_cast<const device float4*>(y + 0);
-          const float4 y1 = *reinterpret_cast<const device float4*>(y + 32);
-          const float4 y2 = *reinterpret_cast<const device float4*>(y + 64);
-          const float4 y3 = *reinterpret_cast<const device float4*>(y + 96);
-          const float4 sumy = float4(
-              y0[0] + y0[1] + y0[2] + y0[3],
-              y1[0] + y1[1] + y1[2] + y1[3],
-              y2[0] + y2[1] + y2[2] + y2[3],
-              y3[0] + y3[1] + y3[2] + y3[3]);
-          const size_t blk_off = size_t(ib) * 210u;
+        const float weight = weights[a0];
 #pragma unroll
-          for (int r = 0; r < RPS; r += 2) {
-            Hy4GgufQ6kRow dw0, dw1;
-            if (FAST || first + r < H) {
-              dw0 = hy4_gguf_q6k_load(d_base + size_t(r) * row_bytes + blk_off, ip, l0, is);
-            }
-            if (FAST || first + r + 1 < H) {
-              dw1 = hy4_gguf_q6k_load(d_base + size_t(r + 1) * row_bytes + blk_off, ip, l0, is);
-            }
-            if (FAST || first + r < H) {
-              acc[r] += hy4_gguf_q6k_dot(dw0, y0, y1, y2, y3, sumy);
-            }
-            if (FAST || first + r + 1 < H) {
-              acc[r + 1] += hy4_gguf_q6k_dot(dw1, y0, y1, y2, y3, sumy);
+        for (int r = 0; r < RPS; ++r) {
+          if (FAST || first + r < H) {
+            const float val = simd_sum(acc[r]);
+            if (lane == 0u) {
+              partial[size_t(a0) * size_t(H) + size_t(first + r)] = val * weight;
             }
           }
         }
+        continue;
       }
-      const float weight = weights[a0];
-#pragma unroll
-      for (int r = 0; r < RPS; ++r) {
-        if (FAST || first + r < H) {
-          const float val = simd_sum(acc[r]);
-          if (lane == 0u) {
-            partial[size_t(a0) * size_t(H) + size_t(first + r)] = val * weight;
-          }
-        }
-      }
-      return;
-    }
 
-    // Spill-free 2-row half-pass: loads dw0,dw1 once and hidden[a_m]+sumy once per match.
-    for (int h0 = 0; h0 < RPS; h0 += 2) {
-      float acc[MAX_MATCH][2];
+      // Spill-free 2-row half-pass with TILE_M=8 register tile: loads & unpacks dw0,dw1
+      // strictly once per ib outside `for m` and shares hidden[a_m]+sumy across both rows.
+      for (int h0 = 0; h0 < RPS; h0 += 2) {
+        if (!FAST && first + h0 >= H) break;
+        const device uint8_t* dh = d_base + size_t(h0) * row_bytes;
+        for (uint m0 = 0u; m0 < cnt; m0 += uint(TILE_M)) {
+          const uint m_cnt = metal::min(uint(TILE_M), cnt - m0);
+          float acc[TILE_M][2];
 #pragma unroll
-      for (int m = 0; m < MAX_MATCH; ++m) {
-        acc[m][0] = 0.0f;
-        acc[m][1] = 0.0f;
-      }
-      const device uint8_t* dh = d_base + size_t(h0) * row_bytes;
-      if constexpr (BITS == 4) {
-        const short ix = short(lane >> 4);
-        const short it = short(lane & 15u);
-        const short iq = it >> 3;
-        const short ir = it & 7;
-        const size_t x_lane_off = size_t(64 * iq + 4 * ir);
-        for (int ib = int(ix); ib < nb; ib += 2) {
-          const size_t blk_off = size_t(ib) * 144u;
-          const size_t y_ib_off = size_t(ib) * 256u + x_lane_off;
-          Hy4GgufQ4kRow dw0, dw1;
-          if (FAST || first + h0 < H) {
-            dw0 = hy4_gguf_q4k_load(dh + blk_off, iq, ir);
+          for (int m = 0; m < TILE_M; ++m) {
+            acc[m][0] = 0.0f;
+            acc[m][1] = 0.0f;
           }
-          if (FAST || first + h0 + 1 < H) {
-            dw1 = hy4_gguf_q4k_load(dh + row_bytes + blk_off, iq, ir);
-          }
-#pragma unroll
-          for (int m = 0; m < MAX_MATCH; ++m) {
-            if (uint(m) < cnt) {
-              const uint a_m = hy4_gguf_dedup_a(ent, uint(m));
-              const device float* y4 = hidden + size_t(a_m) * size_t(M) + y_ib_off;
-              const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
-              const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
-              const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
-              const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
-              const float4 sumy = float4(
-                  v0[0] + v0[1] + v0[2] + v0[3],
-                  v1[0] + v1[1] + v1[2] + v1[3],
-                  v2[0] + v2[1] + v2[2] + v2[3],
-                  v3[0] + v3[1] + v3[2] + v3[3]);
+          if constexpr (BITS == 4) {
+            const short ix = short(lane >> 4);
+            const short it = short(lane & 15u);
+            const short iq = it >> 3;
+            const short ir = it & 7;
+            const size_t x_lane_off = size_t(64 * iq + 4 * ir);
+            for (int ib = int(ix); ib < nb; ib += 2) {
+              const size_t blk_off = size_t(ib) * 144u;
+              const size_t y_ib_off = size_t(ib) * 256u + x_lane_off;
+              Hy4GgufQ4kRow dw0, dw1;
               if (FAST || first + h0 < H) {
-                acc[m][0] += hy4_gguf_q4k_dot(dw0, v0, v1, v2, v3, sumy);
+                dw0 = hy4_gguf_q4k_load(dh + blk_off, iq, ir);
               }
               if (FAST || first + h0 + 1 < H) {
-                acc[m][1] += hy4_gguf_q4k_dot(dw1, v0, v1, v2, v3, sumy);
+                dw1 = hy4_gguf_q4k_load(dh + row_bytes + blk_off, iq, ir);
+              }
+#pragma unroll
+              for (int m = 0; m < TILE_M; ++m) {
+                if (uint(m) < m_cnt) {
+                  const uint a_m = sorted_assigns[begin + m0 + uint(m)] & 0xFFFFu;
+                  const device float* y4 = hidden + size_t(a_m) * size_t(M) + y_ib_off;
+                  const float4 v0 = *reinterpret_cast<const device float4*>(y4 + 0);
+                  const float4 v1 = *reinterpret_cast<const device float4*>(y4 + 32);
+                  const float4 v2 = *reinterpret_cast<const device float4*>(y4 + 128);
+                  const float4 v3 = *reinterpret_cast<const device float4*>(y4 + 160);
+                  const float4 sumy = float4(
+                      v0[0] + v0[1] + v0[2] + v0[3],
+                      v1[0] + v1[1] + v1[2] + v1[3],
+                      v2[0] + v2[1] + v2[2] + v2[3],
+                      v3[0] + v3[1] + v3[2] + v3[3]);
+                  if (FAST || first + h0 < H) {
+                    acc[m][0] += hy4_gguf_q4k_dot(dw0, v0, v1, v2, v3, sumy);
+                  }
+                  if (FAST || first + h0 + 1 < H) {
+                    acc[m][1] += hy4_gguf_q4k_dot(dw1, v0, v1, v2, v3, sumy);
+                  }
+                }
               }
             }
-          }
-        }
-      } else {
-        const short ix = short(lane >> 4);
-        const short tid_l = short(lane & 15u);
-        const short ip = tid_l >> 3;
-        const short il = tid_l & 7;
-        const short l0 = 4 * il;
-        const short is = 8 * ip + (l0 >> 4);
-        const size_t x_lane_off = size_t(128 * ip + l0);
-        for (int ib = int(ix); ib < nb; ib += 2) {
-          const size_t blk_off = size_t(ib) * 210u;
-          const size_t y_ib_off = size_t(ib) * 256u + x_lane_off;
-          Hy4GgufQ6kRow dw0, dw1;
-          if (FAST || first + h0 < H) {
-            dw0 = hy4_gguf_q6k_load(dh + blk_off, ip, l0, is);
-          }
-          if (FAST || first + h0 + 1 < H) {
-            dw1 = hy4_gguf_q6k_load(dh + row_bytes + blk_off, ip, l0, is);
-          }
-          Hy4GgufQ6kUnpacked u0, u1;
-          if (FAST || first + h0 < H) {
-            u0 = hy4_gguf_q6k_unpack(dw0);
-          }
-          if (FAST || first + h0 + 1 < H) {
-            u1 = hy4_gguf_q6k_unpack(dw1);
-          }
-#pragma unroll
-          for (int m = 0; m < MAX_MATCH; ++m) {
-            if (uint(m) < cnt) {
-              const uint a_m = hy4_gguf_dedup_a(ent, uint(m));
-              const device float* y = hidden + size_t(a_m) * size_t(M) + y_ib_off;
-              const float4 y0 = *reinterpret_cast<const device float4*>(y + 0);
-              const float4 y1 = *reinterpret_cast<const device float4*>(y + 32);
-              const float4 y2 = *reinterpret_cast<const device float4*>(y + 64);
-              const float4 y3 = *reinterpret_cast<const device float4*>(y + 96);
-              const float4 sumy = float4(
-                  y0[0] + y0[1] + y0[2] + y0[3],
-                  y1[0] + y1[1] + y1[2] + y1[3],
-                  y2[0] + y2[1] + y2[2] + y2[3],
-                  y3[0] + y3[1] + y3[2] + y3[3]);
+          } else {
+            const short ix = short(lane >> 4);
+            const short tid_l = short(lane & 15u);
+            const short ip = tid_l >> 3;
+            const short il = tid_l & 7;
+            const short l0 = 4 * il;
+            const short is = 8 * ip + (l0 >> 4);
+            const size_t x_lane_off = size_t(128 * ip + l0);
+            for (int ib = int(ix); ib < nb; ib += 2) {
+              const size_t blk_off = size_t(ib) * 210u;
+              const size_t y_ib_off = size_t(ib) * 256u + x_lane_off;
+              Hy4GgufQ6kRow dw0, dw1;
               if (FAST || first + h0 < H) {
-                acc[m][0] += hy4_gguf_q6k_dot_unpacked(u0, y0, y1, y2, y3, sumy);
+                dw0 = hy4_gguf_q6k_load(dh + blk_off, ip, l0, is);
               }
               if (FAST || first + h0 + 1 < H) {
-                acc[m][1] += hy4_gguf_q6k_dot_unpacked(u1, y0, y1, y2, y3, sumy);
+                dw1 = hy4_gguf_q6k_load(dh + row_bytes + blk_off, ip, l0, is);
+              }
+              Hy4GgufQ6kUnpacked u0, u1;
+              if (FAST || first + h0 < H) {
+                u0 = hy4_gguf_q6k_unpack(dw0);
+              }
+              if (FAST || first + h0 + 1 < H) {
+                u1 = hy4_gguf_q6k_unpack(dw1);
+              }
+#pragma unroll
+              for (int m = 0; m < TILE_M; ++m) {
+                if (uint(m) < m_cnt) {
+                  const uint a_m = sorted_assigns[begin + m0 + uint(m)] & 0xFFFFu;
+                  const device float* y = hidden + size_t(a_m) * size_t(M) + y_ib_off;
+                  const float4 y0 = *reinterpret_cast<const device float4*>(y + 0);
+                  const float4 y1 = *reinterpret_cast<const device float4*>(y + 32);
+                  const float4 y2 = *reinterpret_cast<const device float4*>(y + 64);
+                  const float4 y3 = *reinterpret_cast<const device float4*>(y + 96);
+                  const float4 sumy = float4(
+                      y0[0] + y0[1] + y0[2] + y0[3],
+                      y1[0] + y1[1] + y1[2] + y1[3],
+                      y2[0] + y2[1] + y2[2] + y2[3],
+                      y3[0] + y3[1] + y3[2] + y3[3]);
+                  if (FAST || first + h0 < H) {
+                    acc[m][0] += hy4_gguf_q6k_dot_unpacked(u0, y0, y1, y2, y3, sumy);
+                  }
+                  if (FAST || first + h0 + 1 < H) {
+                    acc[m][1] += hy4_gguf_q6k_dot_unpacked(u1, y0, y1, y2, y3, sumy);
+                  }
+                }
               }
             }
           }
-        }
-      }
 #pragma unroll
-      for (int m = 0; m < MAX_MATCH; ++m) {
-        if (uint(m) < cnt) {
-          const uint dst_a = hy4_gguf_dedup_a(ent, uint(m));
-          const float weight = weights[dst_a];
+          for (int m = 0; m < TILE_M; ++m) {
+            if (uint(m) < m_cnt) {
+              const uint dst_a = sorted_assigns[begin + m0 + uint(m)] & 0xFFFFu;
+              const float weight = weights[dst_a];
 #pragma unroll
-          for (int r = 0; r < 2; ++r) {
-            if (FAST || first + h0 + r < H) {
-              const float val = simd_sum(acc[m][r]);
-              if (lane == 0u) {
-                partial[size_t(dst_a) * size_t(H) + size_t(first + h0 + r)] = val * weight;
+              for (int r = 0; r < 2; ++r) {
+                if (FAST || first + h0 + r < H) {
+                  const float val = simd_sum(acc[m][r]);
+                  if (lane == 0u) {
+                    partial[size_t(dst_a) * size_t(H) + size_t(first + h0 + r)] = val * weight;
+                  }
+                }
               }
             }
           }
@@ -765,6 +865,8 @@ inline void hy4_gguf_down_proj_impl(
     return;
   }
 
+  const uint assign = tg_z;
+  if (assign >= uint(N_ASSIGN)) return;
   const uint slot = slots[assign];
   float acc[RPS];
 #pragma unroll

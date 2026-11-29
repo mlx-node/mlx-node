@@ -319,6 +319,14 @@ impl Yarn {
             factor: scaling.attention_factor(),
         }))
     }
+
+    #[cfg(test)]
+    pub(super) fn from_parts(inverse: Vec<f32>, factor: f32) -> Self {
+        Self {
+            inverse: inverse.into(),
+            factor,
+        }
+    }
 }
 
 /// `cos(angles)` and `sin(angles)` in f32, each times the YaRN attention
@@ -333,6 +341,231 @@ fn cos_sin(angles: &MxArray, yarn: Option<&Yarn>, dtype: DType) -> Result<(MxArr
         None => (cos, sin),
     };
     Ok((cos.astype(dtype)?, sin.astype(dtype)?))
+}
+
+/// Chunked GPU `(cos, sin)` cache for 1D text RoPE: precomputes exact f64
+/// `rotary_angles` + `cos_sin` for 256 contiguous positions at once (one tiny
+/// 32 KB upload every 256 tokens instead of 96-144 uploads/verify), while
+/// preserving 0-ULP bit-exact parity with `rotary_angles` + `cos_sin` across
+/// all positions, strides, and YaRN configurations.
+const ROPE_CHUNK_SIZE: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct YarnCacheKey {
+    factor_bits: u32,
+    inverse_hash: u64,
+    inverse_bits: Box<[u32]>,
+}
+
+fn yarn_inverse_hash(inverse: &[f32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &v in inverse {
+        hash ^= u64::from(v.to_bits());
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= inverse.len() as u64;
+    hash.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+impl YarnCacheKey {
+    fn of(yarn: &Yarn) -> Self {
+        let inverse_bits: Box<[u32]> = yarn.inverse.iter().map(|v| v.to_bits()).collect();
+        Self {
+            factor_bits: yarn.factor.to_bits(),
+            inverse_hash: yarn_inverse_hash(&yarn.inverse),
+            inverse_bits,
+        }
+    }
+
+    fn matches(&self, factor_bits: u32, inverse_hash: u64, inverse: &[f32]) -> bool {
+        self.factor_bits == factor_bits
+            && self.inverse_hash == inverse_hash
+            && self.inverse_bits.len() == inverse.len()
+            && self
+                .inverse_bits
+                .iter()
+                .zip(inverse.iter())
+                .all(|(&bits, &v)| bits == v.to_bits())
+    }
+}
+
+fn yarn_key_matches(cached: Option<&YarnCacheKey>, lookup: Option<(u32, u64, &[f32])>) -> bool {
+    match (cached, lookup) {
+        (None, None) => true,
+        (Some(cached), Some((factor_bits, hash, inverse))) => {
+            cached.matches(factor_bits, hash, inverse)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RopeChunkKey {
+    chunk_id: usize,
+    dims: usize,
+    theta_bits: u64,
+    dtype: i32,
+    yarn: Option<YarnCacheKey>,
+}
+
+fn cached_1d_cos_sin_chunk(
+    chunk_id: usize,
+    dims: usize,
+    theta: f64,
+    dtype: DType,
+    yarn: Option<&Yarn>,
+) -> Result<(MxArray, MxArray)> {
+    let theta_bits = theta.to_bits();
+    let dtype_id = dtype as i32;
+    let yarn_lookup = yarn.map(|y| {
+        (
+            y.factor.to_bits(),
+            yarn_inverse_hash(&y.inverse),
+            y.inverse.as_ref(),
+        )
+    });
+    thread_local! {
+        static CHUNK_CACHE: std::cell::RefCell<Vec<(RopeChunkKey, MxArray, MxArray)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CHUNK_CACHE.with(|cache| {
+        {
+            let entries = cache.borrow();
+            if let Some((_, cos, sin)) = entries.iter().find(|(k, _, _)| {
+                k.chunk_id == chunk_id
+                    && k.dims == dims
+                    && k.theta_bits == theta_bits
+                    && k.dtype == dtype_id
+                    && yarn_key_matches(k.yarn.as_ref(), yarn_lookup)
+            }) {
+                return Ok((cos.clone(), sin.clone()));
+            }
+        }
+        let half = dims / 2;
+        let base = chunk_id * ROPE_CHUNK_SIZE;
+        let mut angles = Vec::with_capacity(ROPE_CHUNK_SIZE * half);
+        match yarn {
+            Some(yarn) => {
+                for offset in 0..ROPE_CHUNK_SIZE {
+                    let pos = (base + offset) as f64;
+                    for &inv in &yarn.inverse[..half] {
+                        angles.push((pos * f64::from(inv)) as f32);
+                    }
+                }
+            }
+            None => {
+                let inv_denoms: Vec<f64> = (0..half)
+                    .map(|i| theta.powf((2 * i) as f64 / dims as f64))
+                    .collect();
+                for offset in 0..ROPE_CHUNK_SIZE {
+                    let pos = (base + offset) as f64;
+                    for &denom in &inv_denoms {
+                        angles.push((pos / denom) as f32);
+                    }
+                }
+            }
+        }
+        let angles = MxArray::from_float32(&angles, &[ROPE_CHUNK_SIZE as i64, half as i64])?;
+        let (cos, sin) = cos_sin(&angles, yarn, dtype)?;
+        let key = RopeChunkKey {
+            chunk_id,
+            dims,
+            theta_bits,
+            dtype: dtype_id,
+            yarn: yarn.map(YarnCacheKey::of),
+        };
+        let mut entries = cache.borrow_mut();
+        if entries.len() >= 8 {
+            entries.remove(0);
+        }
+        entries.push((key, cos.clone(), sin.clone()));
+        Ok((cos, sin))
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MRopeRowKey {
+    positions: [i64; 3],
+    dims: usize,
+    theta_bits: u64,
+    sections: [usize; 3],
+    interleaved: bool,
+    dtype: i32,
+    yarn: Option<YarnCacheKey>,
+}
+
+fn cached_mrope_cos_sin(
+    positions: [i64; 3],
+    dims: usize,
+    theta: f64,
+    sections: [usize; 3],
+    interleaved: bool,
+    dtype: DType,
+    yarn: Option<&Yarn>,
+) -> Result<(MxArray, MxArray)> {
+    let half = dims as i64 / 2;
+    if positions[0] == positions[1]
+        && positions[1] == positions[2]
+        && let Ok(pos) = usize::try_from(positions[0])
+    {
+        let chunk_id = pos / ROPE_CHUNK_SIZE;
+        let offset = (pos % ROPE_CHUNK_SIZE) as i64;
+        let (cos_chunk, sin_chunk) = cached_1d_cos_sin_chunk(chunk_id, dims, theta, dtype, yarn)?;
+        let cos = cos_chunk
+            .slice_axis(0, offset, offset + 1)?
+            .reshape(&[half])?;
+        let sin = sin_chunk
+            .slice_axis(0, offset, offset + 1)?
+            .reshape(&[half])?;
+        return Ok((cos, sin));
+    }
+    let theta_bits = theta.to_bits();
+    let dtype_id = dtype as i32;
+    let yarn_lookup = yarn.map(|y| {
+        (
+            y.factor.to_bits(),
+            yarn_inverse_hash(&y.inverse),
+            y.inverse.as_ref(),
+        )
+    });
+    thread_local! {
+        static ROW_CACHE: std::cell::RefCell<Vec<(MRopeRowKey, MxArray, MxArray)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    ROW_CACHE.with(|cache| {
+        {
+            let entries = cache.borrow();
+            if let Some((_, cos, sin)) = entries.iter().find(|(k, _, _)| {
+                k.positions == positions
+                    && k.dims == dims
+                    && k.theta_bits == theta_bits
+                    && k.sections == sections
+                    && k.interleaved == interleaved
+                    && k.dtype == dtype_id
+                    && yarn_key_matches(k.yarn.as_ref(), yarn_lookup)
+            }) {
+                return Ok((cos.clone(), sin.clone()));
+            }
+        }
+        let angles = rotary_angles(positions, dims, theta, sections, interleaved, yarn);
+        let angles = MxArray::from_float32(&angles, &[half])?;
+        let (cos, sin) = cos_sin(&angles, yarn, dtype)?;
+        let key = MRopeRowKey {
+            positions,
+            dims,
+            theta_bits,
+            sections,
+            interleaved,
+            dtype: dtype_id,
+            yarn: yarn.map(YarnCacheKey::of),
+        };
+        let mut entries = cache.borrow_mut();
+        if entries.len() >= 64 {
+            entries.remove(0);
+        }
+        entries.push((key, cos.clone(), sin.clone()));
+        Ok((cos, sin))
+    })
 }
 
 /// Split-half partial RoPE. Text positions coincide on the three MRoPE axes.
@@ -366,15 +599,33 @@ pub fn mrope(
         .ok_or_else(|| Error::from_reason("Qwen4 rotary input must have a feature dimension"))?;
     let axis = axes.len();
     let half = dims as i64 / 2;
-    let angles = rotary_angles(positions, dims, theta, sections, interleaved, yarn);
-    let angles = MxArray::from_float32(&angles, &[half])?;
-    let (cos, sin) = cos_sin(&angles, yarn, x.dtype()?)?;
+    let (cos, sin) = cached_mrope_cos_sin(
+        positions,
+        dims,
+        theta,
+        sections,
+        interleaved,
+        x.dtype()?,
+        yarn,
+    )?;
     let a = x.slice_axis(axis, 0, half)?;
     let b = x.slice_axis(axis, half, dims as i64)?;
     let left = a.mul(&cos)?.sub(&b.mul(&sin)?)?;
     let right = b.mul(&cos)?.add(&a.mul(&sin)?)?;
     let tail = x.slice_axis(axis, dims as i64, width)?;
     MxArray::concatenate_many(vec![&left, &right, &tail], Some(-1))
+}
+
+#[cfg(test)]
+pub(super) fn rotary_angles_reference(
+    positions: [i64; 3],
+    dims: usize,
+    theta: f64,
+    sections: [usize; 3],
+    interleaved: bool,
+    yarn: Option<&Yarn>,
+) -> Vec<f32> {
+    rotary_angles(positions, dims, theta, sections, interleaved, yarn)
 }
 
 fn rotary_angles(
@@ -506,11 +757,54 @@ fn rotary_tables(
     yarn: Option<&Yarn>,
 ) -> Result<(MxArray, MxArray)> {
     let half = dims as i64 / 2;
+    let count = positions.len();
+    if count > 0
+        && let Ok(first) = usize::try_from(positions[0][0])
+        && positions
+            .iter()
+            .enumerate()
+            .all(|(t, &p)| p == [positions[0][0] + t as i64; 3])
+    {
+        let start_chunk = first / ROPE_CHUNK_SIZE;
+        let end_pos = first + count - 1;
+        let end_chunk = end_pos / ROPE_CHUNK_SIZE;
+        if start_chunk == end_chunk {
+            let offset = (first % ROPE_CHUNK_SIZE) as i64;
+            let (cos_chunk, sin_chunk) =
+                cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+            let cos = cos_chunk
+                .slice_axis(0, offset, offset + count as i64)?
+                .reshape(&[1, 1, count as i64, half])?;
+            let sin = sin_chunk
+                .slice_axis(0, offset, offset + count as i64)?
+                .reshape(&[1, 1, count as i64, half])?;
+            return Ok((cos, sin));
+        } else if end_chunk == start_chunk + 1 {
+            let offset = (first % ROPE_CHUNK_SIZE) as i64;
+            let first_len = ROPE_CHUNK_SIZE as i64 - offset;
+            let second_len = count as i64 - first_len;
+            let (cos0, sin0) = cached_1d_cos_sin_chunk(start_chunk, dims, theta, dtype, yarn)?;
+            let (cos1, sin1) = cached_1d_cos_sin_chunk(end_chunk, dims, theta, dtype, yarn)?;
+            let cos = MxArray::concatenate(
+                &cos0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
+                &cos1.slice_axis(0, 0, second_len)?,
+                0,
+            )?
+            .reshape(&[1, 1, count as i64, half])?;
+            let sin = MxArray::concatenate(
+                &sin0.slice_axis(0, offset, ROPE_CHUNK_SIZE as i64)?,
+                &sin1.slice_axis(0, 0, second_len)?,
+                0,
+            )?
+            .reshape(&[1, 1, count as i64, half])?;
+            return Ok((cos, sin));
+        }
+    }
     let angles: Vec<f32> = positions
         .iter()
         .flat_map(|&p| rotary_angles(p, dims, theta, sections, interleaved, yarn))
         .collect();
-    let angles = MxArray::from_float32(&angles, &[1, 1, positions.len() as i64, half])?;
+    let angles = MxArray::from_float32(&angles, &[1, 1, count as i64, half])?;
     cos_sin(&angles, yarn, dtype)
 }
 
@@ -543,6 +837,27 @@ pub fn l2(x: &MxArray) -> Result<MxArray> {
     .astype(x.dtype()?)
 }
 
+fn conv_tap_indices(kernel: usize, dilation: usize) -> Result<MxArray> {
+    thread_local! {
+        static INDICES_CACHE: std::cell::RefCell<
+            std::collections::HashMap<(usize, usize), MxArray>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    INDICES_CACHE.with(|cache| {
+        if let Some(arr) = cache.borrow().get(&(kernel, dilation)) {
+            return Ok(arr.clone());
+        }
+        let values: Vec<i32> = (0..kernel).map(|i| (i * dilation) as i32).collect();
+        let arr = MxArray::from_int32(&values, &[kernel as i64])?;
+        let mut map = cache.borrow_mut();
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert((kernel, dilation), arr.clone());
+        Ok(arr)
+    })
+}
+
 /// Stateful depthwise causal convolution. Unless `defer_state`, complete the
 /// owned finite history before returning the lazy activation to its caller;
 /// a deferred history must be completed before its frontier is published.
@@ -563,12 +878,7 @@ pub(super) fn conv_with_completion(
         None => MxArray::zeros(&[keep as i64, width], Some(x.dtype()?))?,
     };
     let input = MxArray::concatenate(&old, &x.reshape(&[1, width])?, 0)?;
-    let indices = MxArray::from_int32(
-        &(0..kernel)
-            .map(|i| (i * dilation) as i32)
-            .collect::<Vec<_>>(),
-        &[kernel as i64],
-    )?;
+    let indices = conv_tap_indices(kernel, dilation)?;
     let selected = input.take(&indices, 0)?.astype(DType::Float32)?;
     let weights = weight
         .reshape(&[width, kernel as i64])?
@@ -645,6 +955,80 @@ pub(super) fn conv_window(
     };
     *state = Some(input.slice_axis(0, tokens, tokens + keep)?.deep_copy()?);
     Activations::silu(&out)
+}
+
+/// Stateless dilated causal convolution over a `[1, T, W]` PLE slice against
+/// `pre_state` (`[keep, W]`), without mutating or deep-copying the post-`T`
+/// state tail. Used by batched speculative verify (`verify_lanes`) so
+/// `commit_mtp(keep)` can rebuild the exact post-`keep` tail once.
+pub(super) fn conv_window_stateless(
+    x: &MxArray,
+    weight: &MxArray,
+    pre_state: Option<&MxArray>,
+    kernel: usize,
+    dilation: usize,
+) -> Result<MxArray> {
+    let shape = x.shape()?;
+    let (tokens, width) = (shape[1], shape[2]);
+    let keep = ((kernel - 1) * dilation) as i64;
+    let old = match pre_state {
+        Some(s) => s.clone(),
+        None => MxArray::zeros(&[keep, width], Some(x.dtype()?))?,
+    };
+    let input = MxArray::concatenate(&old, &x.reshape(&[tokens, width])?, 0)?;
+    let weights = weight
+        .reshape(&[width, kernel as i64])?
+        .transpose(None)?
+        .astype(DType::Float32)?;
+    let out = if tokens == 1 {
+        let indices = conv_tap_indices(kernel, dilation)?;
+        let selected = input.take(&indices, 0)?.astype(DType::Float32)?;
+        selected
+            .mul(&weights)?
+            .sum(Some(&[0]), Some(false))?
+            .astype(x.dtype()?)?
+            .reshape(&[1, 1, width])?
+    } else {
+        let indices = (0..tokens)
+            .flat_map(|t| (0..kernel).map(move |k| t as i32 + (k * dilation) as i32))
+            .collect::<Vec<_>>();
+        let selected = input
+            .take(&MxArray::from_int32(&indices, &[indices.len() as i64])?, 0)?
+            .reshape(&[tokens, kernel as i64, width])?
+            .astype(DType::Float32)?;
+        selected
+            .mul(&weights)?
+            .sum(Some(&[1]), Some(false))?
+            .astype(x.dtype()?)?
+            .reshape(&shape)?
+    };
+    Activations::silu(&out)
+}
+
+/// Rebuild exact `[keep_len, W]` dilated-conv history after committing `keep`
+/// rows (`0..=rows`) from `conv_in` (`[rows, W]`) onto `pre_state`.
+pub(super) fn advance_conv_history(
+    pre_state: Option<&MxArray>,
+    conv_in: &MxArray,
+    keep: usize,
+    kernel: usize,
+    dilation: usize,
+) -> Result<Option<MxArray>> {
+    if keep == 0 {
+        return Ok(pre_state.cloned());
+    }
+    let keep_len = ((kernel - 1) * dilation) as i64;
+    let width = conv_in.shape_at(1)?;
+    let old = match pre_state {
+        Some(s) => s.clone(),
+        None => MxArray::zeros(&[keep_len, width], Some(conv_in.dtype()?))?,
+    };
+    let accepted = conv_in.slice_axis(0, 0, keep as i64)?;
+    let combined = MxArray::concatenate(&old, &accepted, 0)?;
+    let next = combined
+        .slice_axis(0, keep as i64, keep as i64 + keep_len)?
+        .deep_copy()?;
+    Ok(Some(next))
 }
 
 pub fn hash_ids(

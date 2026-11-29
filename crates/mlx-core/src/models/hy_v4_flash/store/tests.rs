@@ -1073,7 +1073,12 @@ fn splitk_env_reads_like_atoi() {
 fn lanes_charge_their_floor() {
     let cfg = tiny_cfg();
     let floor = lane_floor(&cfg, false);
-    assert_eq!(floor, 2 * 11 * 24 * 2 + 2 * 6 * 16 * 4);
+    let slack = super::super::cache::WINDOW_SLACK as u64;
+    assert_eq!(
+        floor,
+        2 * (cfg.window as u64 + slack) * cfg.mla.kv_row() as u64 * 2
+            + 2 * (cfg.indexer.kpool as u64 - 1 + slack) * cfg.indexer.head_dim as u64 * 4
+    );
     assert_eq!(lane_floor(&cfg, true) - floor, SEEDS as u64 * 32 * 4);
     let p = profile(15_812);
     assert_eq!(
@@ -1301,6 +1306,7 @@ fn real_store_admits_at_load() {
     let opts = Options {
         max_context: None,
         mtp: true,
+        extra_fixed_bytes: 0,
         chunk_cap: None,
         lanes: LANES_MAX,
         plan: CachePlan::AdmitWith(Limits::default()),

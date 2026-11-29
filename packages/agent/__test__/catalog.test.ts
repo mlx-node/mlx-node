@@ -1,7 +1,12 @@
 import { totalmem } from 'node:os';
 
 import { familyDataFor } from '@mlx-node/lm/family-data';
-import { isGgufCompanionName, isGgufProjectorName, pickGgufProjector } from '@mlx-node/lm/model-discovery';
+import {
+  ggufProjectorChecksParent,
+  isGgufCompanionName,
+  isGgufProjectorName,
+  pickGgufProjector,
+} from '@mlx-node/lm/model-discovery';
 import { ggufNames, ggufVariant } from '@mlx-node/lm/model-variant';
 import { describe, expect, it } from 'vite-plus/test';
 
@@ -384,6 +389,7 @@ describe('install folders', () => {
       ['CLEF (27B)', 'Q4_K_M', 'clef-gguf-q4_k_m'],
       ['Qwen3.8-27B', 'DFlash2', 'qwen3.8-27b-dflash2'],
       ['Inkling-2-Mini', 'Inkling-2-Mini DFlash2', 'inkling-2-mini-dflash2'],
+      ['Hy4-flash', 'Hy4-flash DFly2-B6', 'hy4-flash-dfly2-b6'],
     ]);
     const names = folders.map((row) => row[2]);
     expect(new Set(names).size).toBe(names.length);
@@ -483,9 +489,9 @@ describe('builds', () => {
       ],
       [
         'Qwen3.8-Flash-Next',
-        [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 111.3, 'Unsloth GGUF']],
+        [['UD-Q4_K_XL', 'unsloth/Qwen3.8-Flash-Next-GGUF', 'Qwen/Qwen3.8-Flash-Next', 112.2, 'Unsloth GGUF']],
       ],
-      ['Hy4-flash', [['Q4_K_M', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 168.3, 'AngelSlim GGUF']]],
+      ['Hy4-flash', [['Q4_K_M', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 169.4, 'AngelSlim GGUF']]],
     ]);
     expect(MODEL_CATALOG.map((entry) => entry.label)).not.toContain('Gemma-4-26B-A4B');
   });
@@ -580,17 +586,23 @@ describe('the files each build installs', () => {
           'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf',
           'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf',
           'UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf',
+          'mmproj-BF16.gguf',
         ],
-        111_334_654_778,
+        112_242_197_722,
       ],
       [
         'Hy4-flash',
         'Q4_K_M',
-        ['Hy4-flash-Q4_K_M-00001-of-00002.gguf', 'Hy4-flash-Q4_K_M-00002-of-00002.gguf'],
-        168_347_133_632,
+        ['Hy4-flash-Q4_K_M-00001-of-00002.gguf', 'Hy4-flash-Q4_K_M-00002-of-00002.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
+        169_391_531_072,
       ],
-      ['Hy4-flash', 'SPARK-4Bit', ['Hy4-flash-SPARK-4Bit.gguf'], 162_509_777_248],
-      ['Hy4-flash', 'SPARK-4Bit-Fast', ['Hy4-flash-SPARK-4Bit-Fast.gguf'], 159_611_554_144],
+      ['Hy4-flash', 'SPARK-4Bit', ['Hy4-flash-SPARK-4Bit.gguf', 'mmproj-Hy4-flash-bf16.gguf'], 163_554_174_688],
+      [
+        'Hy4-flash',
+        'SPARK-4Bit-Fast',
+        ['Hy4-flash-SPARK-4Bit-Fast.gguf', 'mmproj-Hy4-flash-bf16.gguf'],
+        160_655_951_584,
+      ],
       ['CLEF Flash (9B)', 'Q8_0', ['Clef-Flash-Q8_0.gguf'], 9_657_260_288],
       ['CLEF Flash (9B)', 'Q4_K_M', ['Clef-Flash-Q4_K_M.gguf'], 6_732_781_824],
       ['CLEF (27B)', 'Q8_0', ['Clef-Q8_0.gguf'], 28_732_215_456],
@@ -618,7 +630,8 @@ describe('the files each build installs', () => {
         ...visibleSystemOneCatalog(BIG_MAC, platform, gpu),
       ]) {
         if (entry.label.startsWith('Clairic')) continue;
-        for (const build of entry.builds) expect(covered.has(build), `${platform} ${entry.label} ${build.id}`).toBe(true);
+        for (const build of entry.builds)
+          expect(covered.has(build), `${platform} ${entry.label} ${build.id}`).toBe(true);
       }
     }
   });
@@ -657,6 +670,11 @@ describe('the files each build installs', () => {
 
   it('a GGUF build takes the one projector its loader pairs, and a build whose loader takes none takes none', () => {
     const projectorFamilies: string[] = [];
+    const folderNames = (listing: RepoFiles, folder: string): string[] =>
+      listing
+        .map(([path]) => path)
+        .filter((path) => path.startsWith(folder) && !path.slice(folder.length).includes('/'))
+        .map((path) => path.slice(folder.length));
     for (const { entry, build } of ALL_BUILDS) {
       const listing = REPO_FILES.get(build.hfRepo);
       if (listing === undefined || entry.ggufFamily === undefined || build.globs === undefined) continue;
@@ -665,20 +683,32 @@ describe('the files each build installs', () => {
       const selected = selectedFiles(build, listing);
       const weight = selected.find((path) => path.endsWith('.gguf') && !isGgufCompanionName(path.split('/').pop()!))!;
       const folder = weight.includes('/') ? weight.slice(0, weight.lastIndexOf('/') + 1) : '';
-      const names = listing
-        .map(([path]) => path)
-        .filter((path) => path.startsWith(folder) && !path.slice(folder.length).includes('/'))
-        .map((path) => path.slice(folder.length));
-      const picked = pickGgufProjector(architecture!, weight.slice(folder.length), names)?.name;
+      let pickedFolder = folder;
+      let picked = pickGgufProjector(architecture!, weight.slice(folder.length), folderNames(listing, folder))?.name;
+      if (picked === undefined && folder !== '' && ggufProjectorChecksParent(architecture!)) {
+        const trimmed = folder.slice(0, -1);
+        pickedFolder = trimmed.includes('/') ? trimmed.slice(0, trimmed.lastIndexOf('/') + 1) : '';
+        picked = pickGgufProjector(
+          architecture!,
+          weight.slice(folder.length),
+          folderNames(listing, pickedFolder),
+        )?.name;
+      }
       if (picked !== undefined) projectorFamilies.push(`${entry.label} ${build.id}`);
       const projectors = selected.filter((path) => isGgufProjectorName(path.split('/').pop()!));
-      expect(projectors, `${entry.label} ${build.id}`).toEqual(picked === undefined ? [] : [`${folder}${picked}`]);
+      expect(projectors, `${entry.label} ${build.id}`).toEqual(
+        picked === undefined ? [] : [`${pickedFolder}${picked}`],
+      );
     }
     expect(projectorFamilies).toEqual([
       'Qwen3.8-27B UD-Q4_K_XL',
       'Qwen3.8-27B UD-Q4_K_M',
       'Inkling-2-Mini UD-Q4_K_XL',
       'Inkling-2-Mini UD-Q4_K_M',
+      'Qwen3.8-Flash-Next UD-Q4_K_XL',
+      'Hy4-flash Q4_K_M',
+      'Hy4-flash SPARK-4Bit',
+      'Hy4-flash SPARK-4Bit-Fast',
     ]);
   });
 
@@ -702,6 +732,7 @@ describe('download targets', () => {
       ['draft', 'inkling-2-mini-dflash2', 'incoai/Inkling-2-Mini-DFlash2'],
       ['build', 'qwen3.8-flash-next-gguf', 'unsloth/Qwen3.8-Flash-Next-GGUF'],
       ['build', 'hy4-flash-gguf', 'AngelSlim/Hy4-flash-GGUF'],
+      ['draft', 'hy4-flash-dfly2-b6', 'AngelSlim/Hy4-flash-DFly2-B6'],
       ['build', 'clairic-flash-gguf', 'Brooooooklyn/Clairic-Flash-GGUF'],
       ['build', 'clairic-gguf', 'Brooooooklyn/Clairic-GGUF'],
       ['build', 'clef-flash-gguf', 'ggml-org/Clef-Flash-GGUF'],
@@ -751,16 +782,21 @@ describe('catalogUpdateRepos — update discovery covers the sidecar sources', (
     expect(catalogTargetForSlug('hy4-flash-gguf', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', 'darwin')).toBeUndefined();
     expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', 'darwin')).toBeUndefined();
+    expect(catalogTargetForSlug('hy4-flash-dfly2-b6', 'darwin')?.repo).toBe('AngelSlim/Hy4-flash-DFly2-B6');
+    expect(catalogUpdateRepos('darwin')).toContain('AngelSlim/Hy4-flash-DFly2-B6');
     for (const platform of ['win32', 'linux'] as const) {
       const slugs = catalogTargets(platform).map((t) => t.slug);
       expect(slugs, platform).not.toContain('hy4-flash-gguf');
+      expect(slugs, platform).not.toContain('hy4-flash-dfly2-b6');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit');
       expect(slugs, platform).toContain('hy4-flash-gguf-spark-4bit-fast');
       expect(catalogTargetForSlug('hy4-flash-gguf', platform)).toBeUndefined();
+      expect(catalogTargetForSlug('hy4-flash-dfly2-b6', platform)).toBeUndefined();
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       expect(catalogTargetForSlug('hy4-flash-gguf-spark-4bit-fast', platform)?.repo).toBe('AngelSlim/Hy4-flash-GGUF');
       const updates = catalogUpdateRepos(platform);
       expect(updates).toContain('AngelSlim/Hy4-flash-GGUF');
+      expect(updates).not.toContain('AngelSlim/Hy4-flash-DFly2-B6');
       expect(updates).toContain('tencent/Hy4-flash');
       expect(updates).toContain('unsloth/Qwen3.8-27B-GGUF');
       expect(updates).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
@@ -785,7 +821,7 @@ describe('MODEL_CATALOG', () => {
     expect(MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash')!.minMemoryGb).toBeGreaterThanOrEqual(39);
   });
 
-  it('Qwen3.8-27B and Inkling-2-Mini carry auto-installed DFlash2 companions', () => {
+  it('Qwen3.8-27B, Inkling-2-Mini, and Hy4-flash carry auto-installed speculative companions', () => {
     const qwen = MODEL_CATALOG.find((entry) => entry.label === 'Qwen3.8-27B');
     expect(qwen?.draft).toEqual({
       label: 'DFlash2',
@@ -800,8 +836,16 @@ describe('MODEL_CATALOG', () => {
       sizeGb: 1.0,
       autoInstall: true,
     });
+    const hy4 = MODEL_CATALOG.find((entry) => entry.label === 'Hy4-flash');
+    expect(hy4?.draft).toEqual({
+      label: 'Hy4-flash DFly2-B6',
+      hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
+      sizeGb: 6.24,
+      autoInstall: true,
+      platforms: ['darwin'],
+    });
     for (const entry of MODEL_CATALOG) {
-      if (entry.label === 'Qwen3.8-27B' || entry.label === 'Inkling-2-Mini') continue;
+      if (entry.label === 'Qwen3.8-27B' || entry.label === 'Inkling-2-Mini' || entry.label === 'Hy4-flash') continue;
       expect(entry.draft, entry.label).toBeUndefined();
     }
   });
@@ -897,8 +941,8 @@ describe('visibleCatalog', () => {
         hy4Builds.map((b) => [b.id, b.hfRepo, b.assetsRepo, b.sizeGb, b.source]),
         platform,
       ).toEqual([
-        ['SPARK-4Bit', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 162.5, 'AngelSlim GGUF'],
-        ['SPARK-4Bit-Fast', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 159.6, 'AngelSlim GGUF'],
+        ['SPARK-4Bit', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 163.6, 'AngelSlim GGUF'],
+        ['SPARK-4Bit-Fast', 'AngelSlim/Hy4-flash-GGUF', 'tencent/Hy4-flash', 160.7, 'AngelSlim GGUF'],
       ]);
       expect(visibleSystemOneCatalog(BIG_MAC, platform, sparkGpu).length).toBeGreaterThan(0);
 

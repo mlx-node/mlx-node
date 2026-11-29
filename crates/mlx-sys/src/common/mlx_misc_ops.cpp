@@ -260,10 +260,20 @@ static CompiledSamplerLogits compiled_sampler_logits(
   // Default mode filters on raw model probabilities, then applies temperature
   // only for the final categorical draw. MTPLX parity mode filters on the
   // temperature-scaled distribution, matching its sparse MTP proposal path.
+  //
+  // Promote low-precision logits (bf16/f16) to float32 before computing
+  // logprobs (`logits - logsumexp(logits)`): subtracting `logsumexp` in bf16
+  // shifts exponents upward and crushes distinct logits into coarse 7-bit
+  // mantissa bins, flipping top_k ordering and diverging from
+  // `dflash2_rows.metal`, `sparse_distributions_from_logits`, and the
+  // temperature_first / no-filter paths (which already promote via `1/T`).
   bool temperature_first = sampler_mode == 1;
-  auto sampler_logits = logits;
+  auto sampler_logits =
+      (logits.dtype() == mlx::core::bfloat16 || logits.dtype() == mlx::core::float16)
+          ? mlx::core::astype(logits, mlx::core::float32)
+          : logits;
   if (temperature_first) {
-    sampler_logits = mlx::core::multiply(logits, mlx::core::array(1.0f / temperature));
+    sampler_logits = mlx::core::multiply(sampler_logits, mlx::core::array(1.0f / temperature));
   }
 
   // Convert sampler logits to logprobs: logprobs = logits - logsumexp(logits)
@@ -432,10 +442,15 @@ void mlx_compiled_sample_and_logprobs(
 ) {
   try {
   auto logits = *reinterpret_cast<array*>(logits_handle);
+  auto logits_f32 =
+      (logits.dtype() == mlx::core::bfloat16 || logits.dtype() == mlx::core::float16)
+          ? mlx::core::astype(logits, mlx::core::float32)
+          : logits;
 
-  // Compute logprobs once
-  auto logsumexp_val = mlx::core::logsumexp(logits, std::vector<int>{-1}, true);
-  auto logprobs = mlx::core::subtract(logits, logsumexp_val);
+  // Compute logprobs once in float32 (matching `compiled_sampler_logits`) so
+  // bf16/f16 logits do not lose mantissa precision on `logits - logsumexp`.
+  auto logsumexp_val = mlx::core::logsumexp(logits_f32, std::vector<int>{-1}, true);
+  auto logprobs = mlx::core::subtract(logits_f32, logsumexp_val);
 
   // Greedy fast path. Treat the whole [0, GREEDY_TEMPERATURE_EPS] band as
   // greedy so the AR sampler stays byte-identical with the MTP samplers and the

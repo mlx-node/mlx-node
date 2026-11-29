@@ -377,6 +377,16 @@ fn bytes_to_mib(bytes: f64) -> f64 {
     bytes / (1024.0 * 1024.0)
 }
 
+fn paged_decode_early_layers() -> usize {
+    static EARLY_LAYERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *EARLY_LAYERS.get_or_init(|| {
+        std::env::var("MLX_QWEN35_DECODE_EARLY_EVAL_LAYERS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(4)
+    })
+}
+
 /// Queue complete early decode layers while the host builds later layers.
 /// These callers are eager paged AR/MTP forwards; prefill and traced/training
 /// graphs keep their existing submission boundaries. Hidden-state dependencies
@@ -386,20 +396,16 @@ pub(crate) fn maybe_submit_paged_decode_layer(
     num_layers: usize,
     hidden: &MxArray,
 ) {
-    static EARLY_LAYERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let early_layers = *EARLY_LAYERS.get_or_init(|| {
-        std::env::var("MLX_QWEN35_DECODE_EARLY_EVAL_LAYERS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(4)
-    });
-    submit_paged_layer(layer_idx, num_layers, early_layers, hidden);
+    submit_paged_layer(layer_idx, num_layers, paged_decode_early_layers(), hidden);
 }
 
 /// Which layers of a paged verify forward go to the GPU as they are built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VerifySubmit {
-    /// The early layers of [`maybe_submit_paged_decode_layer`].
+    /// The early layers of [`maybe_submit_paged_decode_layer`], plus periodic
+    /// every-8-layer barriers on deep models (`0, 1, 2, 3, 11, 19, ..., 59` on
+    /// 64-layer Qwen3.8 27B) so Metal never stalls behind a 60-layer CPU graph
+    /// backlog.
     Decode,
     /// Every layer but the last.
     EveryLayer,
@@ -428,16 +434,49 @@ fn dflash2_verify_submit(submit: VerifySubmit) -> VerifySubmit {
     submit
 }
 
+fn should_submit_verify_layer_with_early(
+    submit: VerifySubmit,
+    layer_idx: usize,
+    num_layers: usize,
+    early_layers: usize,
+) -> bool {
+    if layer_idx + 1 >= num_layers {
+        return false;
+    }
+    match submit {
+        VerifySubmit::EveryLayer => true,
+        VerifySubmit::Decode => {
+            layer_idx < early_layers
+                || (early_layers > 0
+                    && layer_idx >= early_layers
+                    && (layer_idx - (early_layers - 1)).is_multiple_of(8))
+        }
+    }
+}
+
+fn should_submit_verify_layer(submit: VerifySubmit, layer_idx: usize, num_layers: usize) -> bool {
+    should_submit_verify_layer_with_early(
+        submit,
+        layer_idx,
+        num_layers,
+        paged_decode_early_layers(),
+    )
+}
+
 fn submit_verify_layer(
     submit: VerifySubmit,
     layer_idx: usize,
     num_layers: usize,
     hidden: &MxArray,
-) {
-    match submit {
-        VerifySubmit::Decode => maybe_submit_paged_decode_layer(layer_idx, num_layers, hidden),
-        VerifySubmit::EveryLayer => submit_paged_layer(layer_idx, num_layers, num_layers, hidden),
+) -> Result<()> {
+    if should_submit_verify_layer(submit, layer_idx, num_layers)
+        && crate::engine::persistence::compiled_forward_backend_available()
+    {
+        #[cfg(test)]
+        PAGED_LAYER_SUBMITS.with(|submits| submits.set(submits.get() + 1));
+        MxArray::flush_graph_barrier_with_context(&[hidden], "paged_verify_layer")?;
     }
+    Ok(())
 }
 
 fn submit_paged_layer(layer_idx: usize, num_layers: usize, early_layers: usize, hidden: &MxArray) {
@@ -477,7 +516,7 @@ fn maybe_submit_paged_prefill_layer(
     layer_idx: usize,
     layers_end: usize,
     hidden: &MxArray,
-) -> Result<()> {
+) -> Result<bool> {
     let interval = crate::array::paged_prefill_eval_interval();
     maybe_submit_paged_prefill_layer_with_interval(layer_idx, layers_end, interval, hidden)
 }
@@ -487,18 +526,19 @@ fn maybe_submit_paged_prefill_layer_with_interval(
     layers_end: usize,
     interval: i32,
     hidden: &MxArray,
-) -> Result<()> {
+) -> Result<bool> {
     if !should_submit_paged_prefill_layer(layer_idx, layers_end, interval) {
-        return Ok(());
+        return Ok(false);
     }
     #[cfg(test)]
     PAGED_PREFILL_LAYER_SUBMITS.with(|submits| submits.set(submits.get() + 1));
     if crate::accelerator::supports_async_overlap() {
-        MxArray::async_eval_arrays_with_context(&[hidden], "paged_prefill_layer_barrier")
+        MxArray::async_eval_arrays_with_context(&[hidden], "paged_prefill_layer_barrier")?;
+        Ok(true)
     } else {
         MxArray::eval_arrays_with_context(&[hidden], "paged_prefill_layer_barrier")?;
         crate::array::clear_cache();
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1186,6 +1226,7 @@ impl PrefillDriver {
         mut taps: Option<&mut dyn PrefillTapSink>,
         budget_ms: Option<f64>,
     ) -> Result<PrefillProgress> {
+        reset_last_prefill_unit_synchronized();
         let pass_start = Instant::now();
         let mut measured = true;
         loop {
@@ -1214,7 +1255,7 @@ impl PrefillDriver {
             {
                 let parts = target.parts()?;
                 let use_store_epilogue = self.use_store_epilogue && !has_moe_layers(parts.layers);
-                run_paged_prefill_layers(
+                if let Err(err) = run_paged_prefill_layers(
                     launch,
                     from..to,
                     parts.layers,
@@ -1224,7 +1265,10 @@ impl PrefillDriver {
                     self.cached_rope_deltas,
                     &self.tap_layers,
                     use_store_epilogue,
-                )?;
+                ) {
+                    crate::array::synchronize();
+                    return Err(err);
+                }
             }
             let ran = &layer_kinds[from..to];
             let pause = budget_ms.is_some()
@@ -1243,7 +1287,10 @@ impl PrefillDriver {
                 // passes (or until a failed run ends) would make their next
                 // writes copy the whole pool.
                 launch.tail_writes.clear();
-                evaluated?;
+                if let Err(err) = evaluated {
+                    crate::array::synchronize();
+                    return Err(err);
+                }
                 if measured {
                     let attention = ran
                         .iter()
@@ -1258,7 +1305,14 @@ impl PrefillDriver {
                 note_prefill_pass(ran.len());
                 return Ok(PrefillProgress::Paused);
             }
-            if self.end_launch(embed, target, layer_kinds, taps.as_deref_mut())? {
+            let done = match self.end_launch(embed, target, layer_kinds, taps.as_deref_mut()) {
+                Ok(done) => done,
+                Err(err) => {
+                    crate::array::synchronize();
+                    return Err(err);
+                }
+            };
+            if done {
                 let checkpoints = std::mem::take(&mut self.checkpoints);
                 if budget_ms.is_some() {
                     note_prefill_pass(ran.len());
@@ -1434,14 +1488,36 @@ impl PrefillDriver {
         let hidden_states = launch.hidden;
         let parts = target.parts()?;
         if self.single_shot {
-            self.last_logits = end_unit(
-                launch.output,
-                &hidden_states,
-                &launch.tail_writes,
-                &parts,
-                embed,
-                _layer_kinds,
-            )?;
+            if launch.output == ChunkOutput::Read {
+                self.last_logits = Some(project_last_token_logits(
+                    &hidden_states,
+                    parts.final_norm,
+                    parts.lm_head,
+                    embed,
+                )?);
+            } else {
+                {
+                    let mut roots: Vec<&MxArray> = vec![&hidden_states];
+                    roots.extend(&launch.tail_writes);
+                    let merged = !serial_order();
+                    if merged && let Some(sink) = taps.as_deref() {
+                        sink.collect_arrays(&mut roots);
+                    }
+                    MxArray::eval_arrays_with_context(&roots, "paged_prefill_unit_end")?;
+                    #[cfg(test)]
+                    note_tail_writes(&*parts.adapter, _layer_kinds);
+                    if !merged && let Some(sink) = taps.as_deref() {
+                        #[cfg(test)]
+                        PREFILL_SINK_EVALS.with(|count| count.set(count.get() + 1));
+                        sink.eval()?;
+                    }
+                }
+                crate::array::memory::synchronize_and_clear_cache_checked(
+                    "paged_prefill_unit_end",
+                )?;
+                mark_last_prefill_unit_synchronized(true);
+                self.last_logits = None;
+            }
             if let Some(start) = self.started {
                 let (active_mib, cache_mib, peak_mib) = trace_memory_mib();
                 tracing::info!(
@@ -1466,30 +1542,82 @@ impl PrefillDriver {
         let capture_checkpoint = self.checkpoint_boundaries.contains(&context_after);
         let grant = launch.grant;
         if self.next == total_chunks {
-            self.last_logits = end_unit(
-                launch.output,
-                &hidden_states,
-                &launch.tail_writes,
-                &parts,
-                embed,
-                _layer_kinds,
-            )?;
-            if capture_checkpoint {
-                materialize_linear_layer_caches(parts.caches)?;
-                if let Some(caches) = snapshot_materialized_linear_layer_caches(parts.caches) {
+            if launch.output == ChunkOutput::Read {
+                self.last_logits = Some(project_last_token_logits(
+                    &hidden_states,
+                    parts.final_norm,
+                    parts.lm_head,
+                    embed,
+                )?);
+                if capture_checkpoint {
+                    materialize_linear_layer_caches(parts.caches)?;
+                    if let Some(caches) = snapshot_materialized_linear_layer_caches(parts.caches) {
+                        self.checkpoints.push(MaterializedGdnPrefixCheckpoint {
+                            prefix_len: context_after,
+                            caches,
+                        });
+                    }
+                }
+                if grant.is_some() {
+                    if grant.as_ref().is_some_and(CaptureGrant::armed)
+                        && let Some(sink) = taps.as_deref_mut()
+                    {
+                        capture_chunk_linear(
+                            parts.caches,
+                            sink,
+                            context_after,
+                            capture_checkpoint,
+                        )?;
+                    }
+                    reach_chunk(target, taps.as_deref_mut(), context_after, grant)?;
+                }
+            } else {
+                let need_linear = capture_checkpoint
+                    || (grant.as_ref().is_some_and(CaptureGrant::armed) && taps.is_some());
+                {
+                    let mut roots: Vec<&MxArray> = vec![&hidden_states];
+                    roots.extend(&launch.tail_writes);
+                    if need_linear {
+                        for cache in parts.caches.iter() {
+                            if matches!(cache, Qwen3_5LayerCache::Linear(_)) {
+                                cache.collect_arrays(&mut roots);
+                            }
+                        }
+                    }
+                    let merged = !serial_order();
+                    if merged && let Some(sink) = taps.as_deref() {
+                        sink.collect_arrays(&mut roots);
+                    }
+                    MxArray::eval_arrays_with_context(&roots, "paged_prefill_unit_end")?;
+                    #[cfg(test)]
+                    note_tail_writes(&*parts.adapter, _layer_kinds);
+                    if !merged && let Some(sink) = taps.as_deref() {
+                        #[cfg(test)]
+                        PREFILL_SINK_EVALS.with(|count| count.set(count.get() + 1));
+                        sink.eval()?;
+                    }
+                }
+                if capture_checkpoint
+                    && let Some(caches) = snapshot_materialized_linear_layer_caches(parts.caches)
+                {
                     self.checkpoints.push(MaterializedGdnPrefixCheckpoint {
                         prefix_len: context_after,
                         caches,
                     });
                 }
-            }
-            if grant.is_some() {
-                if grant.as_ref().is_some_and(CaptureGrant::armed)
-                    && let Some(sink) = taps.as_deref_mut()
-                {
-                    capture_chunk_linear(parts.caches, sink, context_after, capture_checkpoint)?;
+                if grant.is_some() {
+                    if grant.as_ref().is_some_and(CaptureGrant::armed)
+                        && let Some(sink) = taps.as_deref_mut()
+                    {
+                        capture_chunk_linear(parts.caches, sink, context_after, need_linear)?;
+                    }
+                    reach_chunk(target, taps.as_deref_mut(), context_after, grant)?;
                 }
-                reach_chunk(target, taps.as_deref_mut(), context_after, grant)?;
+                crate::array::memory::synchronize_and_clear_cache_checked(
+                    "paged_prefill_unit_end",
+                )?;
+                mark_last_prefill_unit_synchronized(true);
+                self.last_logits = None;
             }
             if let Some(start) = launch.trace_start {
                 let chunk_elapsed_ms = elapsed_ms(start);
@@ -1530,9 +1658,18 @@ impl PrefillDriver {
             }
             return Ok(true);
         }
+        let need_linear = capture_checkpoint
+            || (grant.as_ref().is_some_and(CaptureGrant::armed) && taps.is_some());
         {
             let mut roots: Vec<&MxArray> = vec![&hidden_states];
             roots.extend(&launch.tail_writes);
+            if need_linear {
+                for cache in parts.caches.iter() {
+                    if matches!(cache, Qwen3_5LayerCache::Linear(_)) {
+                        cache.collect_arrays(&mut roots);
+                    }
+                }
+            }
             let merged = !serial_order();
             if merged && let Some(sink) = taps.as_deref() {
                 sink.collect_arrays(&mut roots);
@@ -1553,21 +1690,20 @@ impl PrefillDriver {
             let ready = available(arrays.iter().copied());
             PREFILL_SINK_READY.with(|log| log.borrow_mut().push(ready));
         }
-        if capture_checkpoint {
-            materialize_linear_layer_caches(parts.caches)?;
-            if let Some(caches) = snapshot_materialized_linear_layer_caches(parts.caches) {
-                self.checkpoints.push(MaterializedGdnPrefixCheckpoint {
-                    prefix_len: context_after,
-                    caches,
-                });
-            }
+        if capture_checkpoint
+            && let Some(caches) = snapshot_materialized_linear_layer_caches(parts.caches)
+        {
+            self.checkpoints.push(MaterializedGdnPrefixCheckpoint {
+                prefix_len: context_after,
+                caches,
+            });
         }
         if grant.as_ref().is_some_and(CaptureGrant::armed)
             && let Some(sink) = taps.as_deref_mut()
         {
-            capture_chunk_linear(parts.caches, sink, context_after, capture_checkpoint)?;
+            capture_chunk_linear(parts.caches, sink, context_after, need_linear)?;
         }
-        crate::array::synchronize_and_clear_cache();
+        crate::array::memory::synchronize_and_clear_cache_checked("paged_prefill_chunk")?;
         #[cfg(test)]
         note_timeline("settled", context_after);
         reach_chunk(target, taps, context_after, grant)?;
@@ -1641,6 +1777,26 @@ impl PrefillDriver {
     }
 }
 
+thread_local! {
+    /// True iff the most recently completed paged prefill unit executed
+    /// `synchronize_and_clear_cache_checked` as its final GPU operation with
+    /// no further GPU work queued before returning.
+    static LAST_PREFILL_UNIT_SYNCHRONIZED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn reset_last_prefill_unit_synchronized() {
+    LAST_PREFILL_UNIT_SYNCHRONIZED.with(|flag| flag.set(false));
+}
+
+pub(crate) fn take_last_prefill_unit_synchronized() -> bool {
+    LAST_PREFILL_UNIT_SYNCHRONIZED.with(|flag| flag.replace(false))
+}
+
+fn mark_last_prefill_unit_synchronized(synchronized: bool) {
+    LAST_PREFILL_UNIT_SYNCHRONIZED.with(|flag| flag.set(synchronized));
+}
+
 /// The GDN cells as they are, sharing their arrays; attention slots are
 /// placeholders (their K/V lives in the paged pool).
 pub(crate) fn clone_linear_cells(caches: &[Qwen3_5LayerCache]) -> Vec<Qwen3_5LayerCache> {
@@ -1691,79 +1847,88 @@ fn run_paged_prefill_layers(
     cached_rope_deltas: i32,
     tap_layers: &[usize],
     use_store_epilogue: bool,
-) -> Result<()> {
+) -> Result<bool> {
     debug_assert_eq!(layers.len(), caches.len());
     debug_assert_eq!(layers.len(), layer_kinds.len());
     let rope_position_offset = paged_rope_offset(launch.start, cached_rope_deltas);
     let mut mrope_cache: Option<(MxArray, MxArray)> = None;
     let layers_end = layers_to_run.end;
-    for layer_idx in layers_to_run {
-        #[cfg(test)]
-        let build_scope = crate::array::host_waits::scope("prefill_chunk_graph");
-        let kind = layer_kinds[layer_idx];
-        if use_store_epilogue
-            && let Some(paged_idx) = store_only_tail(
-                launch.output,
-                layer_idx,
-                layers.len(),
-                kind,
-                tap_layers,
-                false,
-            )
-        {
-            layers[layer_idx].store_paged_kv(
-                &launch.hidden,
-                paged_idx,
-                paged_adapter,
-                launch.start,
-                rope_position_offset,
-            )?;
-            launch.tail_writes = paged_adapter.pending_pool_write_arrays(paged_idx);
+    let mut submitted_async = false;
+    let res: Result<()> = (|| {
+        for layer_idx in layers_to_run {
             #[cfg(test)]
-            PREFILL_TAILS_STORED.with(|count| count.set(count.get() + 1));
-            launch.next_layer = layer_idx + 1;
-            continue;
-        }
-        launch.hidden = if !use_store_epilogue || separate_ops() {
-            layers[layer_idx].forward_paged_or_flat(
-                &launch.hidden,
-                kind,
-                paged_adapter,
-                launch.start,
-                PagedPass::Prefill,
-                /* mask */ None,
-                Some(&mut caches[layer_idx]),
-                /* position_ids */ None,
-                /* use_kernel */ true,
-                rope_position_offset,
-                &mut mrope_cache,
-            )?
-        } else {
-            layers[layer_idx].forward_paged_prefill(
-                &launch.hidden,
-                kind,
-                paged_adapter,
-                launch.start,
-                Some(&mut caches[layer_idx]),
-                /* position_ids */ None,
-                rope_position_offset,
-                &mut mrope_cache,
-            )?
-        };
-        for (slot, &tap_layer) in tap_layers.iter().enumerate() {
-            if tap_layer == layer_idx {
-                launch.taps[slot] = Some(launch.hidden.clone());
+            let build_scope = crate::array::host_waits::scope("prefill_chunk_graph");
+            let kind = layer_kinds[layer_idx];
+            if use_store_epilogue
+                && let Some(paged_idx) = store_only_tail(
+                    launch.output,
+                    layer_idx,
+                    layers.len(),
+                    kind,
+                    tap_layers,
+                    false,
+                )
+            {
+                layers[layer_idx].store_paged_kv(
+                    &launch.hidden,
+                    paged_idx,
+                    paged_adapter,
+                    launch.start,
+                    rope_position_offset,
+                )?;
+                launch.tail_writes = paged_adapter.pending_pool_write_arrays(paged_idx);
+                #[cfg(test)]
+                PREFILL_TAILS_STORED.with(|count| count.set(count.get() + 1));
+                launch.next_layer = layer_idx + 1;
+                continue;
             }
+            launch.hidden = if !use_store_epilogue || separate_ops() {
+                layers[layer_idx].forward_paged_or_flat(
+                    &launch.hidden,
+                    kind,
+                    paged_adapter,
+                    launch.start,
+                    PagedPass::Prefill,
+                    /* mask */ None,
+                    Some(&mut caches[layer_idx]),
+                    /* position_ids */ None,
+                    /* use_kernel */ true,
+                    rope_position_offset,
+                    &mut mrope_cache,
+                )?
+            } else {
+                layers[layer_idx].forward_paged_prefill(
+                    &launch.hidden,
+                    kind,
+                    paged_adapter,
+                    launch.start,
+                    Some(&mut caches[layer_idx]),
+                    /* position_ids */ None,
+                    rope_position_offset,
+                    &mut mrope_cache,
+                )?
+            };
+            for (slot, &tap_layer) in tap_layers.iter().enumerate() {
+                if tap_layer == layer_idx {
+                    launch.taps[slot] = Some(launch.hidden.clone());
+                }
+            }
+            #[cfg(test)]
+            {
+                drop(build_scope);
+                note_timeline("layer", launch.start + layer_idx as u32);
+            }
+            if maybe_submit_paged_prefill_layer(layer_idx, layers_end, &launch.hidden)? {
+                submitted_async = true;
+            }
+            launch.next_layer = layer_idx + 1;
         }
-        #[cfg(test)]
-        {
-            drop(build_scope);
-            note_timeline("layer", launch.start + layer_idx as u32);
-        }
-        maybe_submit_paged_prefill_layer(layer_idx, layers_end, &launch.hidden)?;
-        launch.next_layer = layer_idx + 1;
+        Ok(())
+    })();
+    if res.is_err() && submitted_async {
+        crate::array::synchronize();
     }
-    Ok(())
+    res.map(|()| submitted_async)
 }
 
 /// Image-bearing paged prefill with optional cached-prefix reuse.
@@ -1792,6 +1957,7 @@ fn run_paged_prefill_layers(
 /// With `taps` the chunks book through `target` and reach the turn's state
 /// points as a text prefill's do (Splash `publishReachedStateBoundaries`
 /// runs for an image request too).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_paged_vlm_prefill(
     expanded_tokens: &[u32],
@@ -1802,8 +1968,48 @@ pub(crate) fn run_paged_vlm_prefill(
     target: &mut dyn PrefillTarget<DecoderLayer>,
     layer_kinds: &[Qwen3_5LayerKind],
     turn_cancel: Option<&AtomicBool>,
+    taps: Option<&mut dyn PrefillTapSink>,
+) -> Result<(MxArray, Vec<MaterializedGdnPrefixCheckpoint>)> {
+    run_paged_vlm_prefill_suffix(
+        expanded_tokens,
+        Some(merge),
+        None,
+        merge.rope_deltas as i32,
+        cached_prefix_len,
+        gdn_prefix_already_primed,
+        embed,
+        target,
+        layer_kinds,
+        turn_cancel,
+        taps,
+    )
+}
+
+/// Paged VLM prefill supporting three suffix representations:
+/// - `Some(merge)` with full-prompt tensors (`len == prompt_len`),
+/// - `Some(merge)` with suffix-only tensors (`len == prompt_len - cached_prefix_len`),
+/// - `None` when every image placeholder lies inside `[0..cached_prefix_len)`,
+///   embedding only the uncached text suffix chunks. When the model uses M-RoPE,
+///   callers pass lightweight `suffix_position_ids` (`[3, 1, suffix_len]` or
+///   `[3, 1, prompt_len]`) built on CPU from `ImageRopePlan` so cached-vision
+///   suffix prefill executes the exact same M-RoPE rotary arithmetic as cold
+///   prefill without running vision or merging `inputs_embeds`; otherwise scalar
+///   RoPE offset `chunk_first_position + rope_deltas` is used.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_paged_vlm_prefill_suffix(
+    expanded_tokens: &[u32],
+    merge: Option<&VisionMerge>,
+    suffix_position_ids: Option<&MxArray>,
+    rope_deltas: i32,
+    cached_prefix_len: u32,
+    gdn_prefix_already_primed: bool,
+    embed: &Embedding,
+    target: &mut dyn PrefillTarget<DecoderLayer>,
+    layer_kinds: &[Qwen3_5LayerKind],
+    turn_cancel: Option<&AtomicBool>,
     mut taps: Option<&mut dyn PrefillTapSink>,
 ) -> Result<(MxArray, Vec<MaterializedGdnPrefixCheckpoint>)> {
+    reset_last_prefill_unit_synchronized();
     if expanded_tokens.is_empty() {
         return Err(Error::from_reason(
             "run_paged_vlm_prefill called with empty prompt",
@@ -1820,14 +2026,40 @@ pub(crate) fn run_paged_vlm_prefill(
             cached_prefix_len, prompt_len
         )));
     }
-    let embed_len = merge.inputs_embeds.shape_at(1)?;
-    let position_len = merge.position_ids.shape_at(2)?;
-    if embed_len != prompt_len as i64 || position_len != prompt_len as i64 {
-        return Err(Error::from_reason(format!(
-            "run_paged_vlm_prefill merge length mismatch: tokens={} inputs_embeds={} position_ids={}",
-            prompt_len, embed_len, position_len
-        )));
-    }
+    let suffix_len = prompt_len - cached_prefix_len_us;
+    let merge_slice_base: usize = if let Some(merge) = merge {
+        let embed_len = merge.inputs_embeds.shape_at(1)?;
+        let position_len = merge.position_ids.shape_at(2)?;
+        if embed_len == prompt_len as i64 && position_len == prompt_len as i64 {
+            cached_prefix_len_us
+        } else if embed_len == suffix_len as i64 && position_len == suffix_len as i64 {
+            0
+        } else {
+            return Err(Error::from_reason(format!(
+                "run_paged_vlm_prefill merge length mismatch: tokens={} suffix={} inputs_embeds={} position_ids={}",
+                prompt_len, suffix_len, embed_len, position_len
+            )));
+        }
+    } else {
+        0
+    };
+    let pos_slice_base: usize = if merge.is_none()
+        && let Some(pos_ids) = suffix_position_ids
+    {
+        let position_len = pos_ids.shape_at(2)?;
+        if position_len == prompt_len as i64 {
+            cached_prefix_len_us
+        } else if position_len == suffix_len as i64 {
+            0
+        } else {
+            return Err(Error::from_reason(format!(
+                "run_paged_vlm_prefill suffix_position_ids length mismatch: tokens={} suffix={} position_ids={}",
+                prompt_len, suffix_len, position_len
+            )));
+        }
+    } else {
+        0
+    };
     let adapter_prefix_len = target.parts()?.adapter.current_token_count();
     if adapter_prefix_len != cached_prefix_len {
         return Err(Error::from_reason(format!(
@@ -1890,14 +2122,28 @@ pub(crate) fn run_paged_vlm_prefill(
         let absolute_start = cached_prefix_len_us + range.start;
         let absolute_end = cached_prefix_len_us + range.end;
         let chunk_tokens = &expanded_tokens[absolute_start..absolute_end];
-        let chunk_embeds =
-            merge
-                .inputs_embeds
-                .slice_axis(1, absolute_start as i64, absolute_end as i64)?;
-        let chunk_positions =
-            merge
-                .position_ids
-                .slice_axis(2, absolute_start as i64, absolute_end as i64)?;
+        let (chunk_embeds, chunk_positions, chunk_rope_deltas) = if let Some(merge) = merge {
+            let slice_start = (merge_slice_base + range.start) as i64;
+            let slice_end = (merge_slice_base + range.end) as i64;
+            (
+                Some(merge.inputs_embeds.slice_axis(1, slice_start, slice_end)?),
+                Some(merge.position_ids.slice_axis(2, slice_start, slice_end)?),
+                // The explicit M-RoPE grid is authoritative for image prefill.
+                0,
+            )
+        } else if let Some(pos_ids) = suffix_position_ids {
+            let slice_start = (pos_slice_base + range.start) as i64;
+            let slice_end = (pos_slice_base + range.end) as i64;
+            (
+                None,
+                Some(pos_ids.slice_axis(2, slice_start, slice_end)?),
+                // Explicit M-RoPE coordinates already carry `rope_deltas` and
+                // execute the same M-RoPE rotary arithmetic as cold turns.
+                0,
+            )
+        } else {
+            (None, None, rope_deltas)
+        };
 
         let context_after = absolute_end as u32;
         let is_last_chunk = chunk_idx + 1 == total_chunks;
@@ -1919,10 +2165,9 @@ pub(crate) fn run_paged_vlm_prefill(
             parts.caches,
             layer_kinds,
             parts.adapter,
-            Some(&chunk_embeds),
-            Some(&chunk_positions),
-            // The explicit M-RoPE grid is authoritative for image prefill.
-            0,
+            chunk_embeds.as_ref(),
+            chunk_positions.as_ref(),
+            chunk_rope_deltas,
             &tap_layers,
             if is_last_chunk {
                 ChunkOutput::Read
@@ -2016,6 +2261,7 @@ pub(crate) fn run_paged_prefill_chunk_with_hidden_with_size(
     turn_cancel: Option<&AtomicBool>,
     mut taps: Option<&mut dyn PrefillTapSink>,
 ) -> Result<(MxArray, MxArray, Vec<MaterializedGdnPrefixCheckpoint>)> {
+    reset_last_prefill_unit_synchronized();
     if suffix_tokens.is_empty() {
         return Err(Error::from_reason(
             "run_paged_prefill_chunk_with_hidden called with empty suffix",
@@ -2458,94 +2704,103 @@ fn run_paged_prefill_one_chunk_tapped_inner(
     let mut mrope_cache: Option<(MxArray, MxArray)> = None;
     let mut taps: Vec<Option<MxArray>> = vec![None; tap_layers.len()];
     let num_layers = layers.len();
+    let mut submitted_async = false;
     #[cfg(test)]
     drop(embed_scope);
 
-    for (layer_idx, ((layer, cache_slot), kind)) in layers
-        .iter_mut()
-        .zip(caches.iter_mut())
-        .zip(layer_kinds.iter().copied())
-        .enumerate()
-    {
-        #[cfg(test)]
-        let build_scope = crate::array::host_waits::scope("prefill_chunk_graph");
-        if use_store_epilogue
-            && let Some(paged_idx) = store_only_tail(
-                output,
-                layer_idx,
-                num_layers,
-                kind,
-                tap_layers,
-                position_ids.is_some(),
-            )
+    let loop_res: Result<PrefillChunk> = (|| {
+        for (layer_idx, ((layer, cache_slot), kind)) in layers
+            .iter_mut()
+            .zip(caches.iter_mut())
+            .zip(layer_kinds.iter().copied())
+            .enumerate()
         {
-            layer.store_paged_kv(
-                &hidden_states,
-                paged_idx,
-                paged_adapter,
-                chunk_first_position,
-                rope_position_offset,
-            )?;
-            let mut roots = vec![hidden_states];
-            roots.extend(paged_adapter.pending_pool_write_arrays(paged_idx));
             #[cfg(test)]
-            PREFILL_TAILS_STORED.with(|count| count.set(count.get() + 1));
-            return Ok(PrefillChunk {
-                hidden: None,
-                roots,
-                taps: collect_taps(taps, tap_layers)?,
-            });
-        }
-        // M-RoPE positions feed full-attention layers only; GDN/linear layers
-        // take none (matches the flat VLM prefill policy).
-        let layer_positions = match kind {
-            Qwen3_5LayerKind::FullAttentionPaged { .. } => position_ids,
-            Qwen3_5LayerKind::Linear => None,
-        };
-        hidden_states = if !use_store_epilogue || separate_ops() {
-            layer.forward_paged_or_flat(
-                &hidden_states,
-                kind,
-                paged_adapter,
-                chunk_first_position,
-                PagedPass::Prefill,
-                /* mask */ None,
-                Some(cache_slot),
-                layer_positions,
-                /* use_kernel */ true,
-                rope_position_offset,
-                &mut mrope_cache,
-            )?
-        } else {
-            layer.forward_paged_prefill(
-                &hidden_states,
-                kind,
-                paged_adapter,
-                chunk_first_position,
-                Some(cache_slot),
-                layer_positions,
-                rope_position_offset,
-                &mut mrope_cache,
-            )?
-        };
-        for (slot, &tap_layer) in tap_layers.iter().enumerate() {
-            if tap_layer == layer_idx {
-                taps[slot] = Some(hidden_states.clone());
+            let build_scope = crate::array::host_waits::scope("prefill_chunk_graph");
+            if use_store_epilogue
+                && let Some(paged_idx) = store_only_tail(
+                    output,
+                    layer_idx,
+                    num_layers,
+                    kind,
+                    tap_layers,
+                    position_ids.is_some(),
+                )
+            {
+                layer.store_paged_kv(
+                    &hidden_states,
+                    paged_idx,
+                    paged_adapter,
+                    chunk_first_position,
+                    rope_position_offset,
+                )?;
+                let mut roots = vec![hidden_states];
+                roots.extend(paged_adapter.pending_pool_write_arrays(paged_idx));
+                #[cfg(test)]
+                PREFILL_TAILS_STORED.with(|count| count.set(count.get() + 1));
+                return Ok(PrefillChunk {
+                    hidden: None,
+                    roots,
+                    taps: collect_taps(taps, tap_layers)?,
+                });
+            }
+            // M-RoPE positions feed full-attention layers only; GDN/linear layers
+            // take none (matches the flat VLM prefill policy).
+            let layer_positions = match kind {
+                Qwen3_5LayerKind::FullAttentionPaged { .. } => position_ids,
+                Qwen3_5LayerKind::Linear => None,
+            };
+            hidden_states = if !use_store_epilogue || separate_ops() {
+                layer.forward_paged_or_flat(
+                    &hidden_states,
+                    kind,
+                    paged_adapter,
+                    chunk_first_position,
+                    PagedPass::Prefill,
+                    /* mask */ None,
+                    Some(cache_slot),
+                    layer_positions,
+                    /* use_kernel */ true,
+                    rope_position_offset,
+                    &mut mrope_cache,
+                )?
+            } else {
+                layer.forward_paged_prefill(
+                    &hidden_states,
+                    kind,
+                    paged_adapter,
+                    chunk_first_position,
+                    Some(cache_slot),
+                    layer_positions,
+                    rope_position_offset,
+                    &mut mrope_cache,
+                )?
+            };
+            for (slot, &tap_layer) in tap_layers.iter().enumerate() {
+                if tap_layer == layer_idx {
+                    taps[slot] = Some(hidden_states.clone());
+                }
+            }
+            #[cfg(test)]
+            {
+                drop(build_scope);
+                note_timeline("layer", chunk_first_position + layer_idx as u32);
+            }
+            if maybe_submit_paged_prefill_layer(layer_idx, num_layers, &hidden_states)? {
+                submitted_async = true;
             }
         }
-        #[cfg(test)]
-        {
-            drop(build_scope);
-            note_timeline("layer", chunk_first_position + layer_idx as u32);
-        }
-        maybe_submit_paged_prefill_layer(layer_idx, num_layers, &hidden_states)?;
+        let taps = collect_taps(taps, tap_layers)?;
+        Ok(PrefillChunk {
+            roots: vec![hidden_states.clone()],
+            hidden: Some(hidden_states),
+            taps,
+        })
+    })();
+    if loop_res.is_err() && submitted_async {
+        crate::array::synchronize();
     }
-    let taps = collect_taps(taps, tap_layers)?;
-    Ok(PrefillChunk {
-        roots: vec![hidden_states.clone()],
-        hidden: Some(hidden_states),
-        taps,
-    })
+    loop_res
 }
 
 /// Whether a prefill chunk's caller reads the last layer's output rows
@@ -2706,28 +2961,6 @@ pub(crate) fn collect_taps(
             })
         })
         .collect()
-}
-
-/// The end of a unit's last launch: its last row's logits when they are
-/// read; otherwise the eval the last layer's barrier does on a read launch,
-/// naming a store-only last layer's pool writes too.
-fn end_unit(
-    output: ChunkOutput,
-    hidden: &MxArray,
-    tail_writes: &[MxArray],
-    parts: &PrefillParts<'_, DecoderLayer>,
-    embed: &Embedding,
-    _layer_kinds: &[Qwen3_5LayerKind],
-) -> Result<Option<MxArray>> {
-    if output == ChunkOutput::Read {
-        return project_last_token_logits(hidden, parts.final_norm, parts.lm_head, embed).map(Some);
-    }
-    let mut roots = vec![hidden];
-    roots.extend(tail_writes);
-    MxArray::eval_arrays_with_context(&roots, "paged_prefill_unit_end")?;
-    #[cfg(test)]
-    note_tail_writes(&*parts.adapter, _layer_kinds);
-    Ok(None)
 }
 
 fn project_last_token_logits(
@@ -3128,6 +3361,7 @@ pub(crate) fn run_paged_dflash2_verify_step_with_mode(
 /// [`run_paged_dflash2_verify_step`] over a chunk the pool already recorded
 /// (a scheduled lane's ticket records its 8 rows before the forward): the
 /// rows end at the cursor, and the chunk was checked before the record.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_recorded_dflash2_verify_step(
     verify_ids: &[u32],
@@ -3143,8 +3377,42 @@ pub(crate) fn run_recorded_dflash2_verify_step(
     tap_layers: &[usize],
     gdn: &super::gdn_blob::GdnStateBlobs,
 ) -> Result<(MxArray, Vec<MxArray>)> {
-    paged_verify_core(
+    run_recorded_dflash2_verify_step_input(
         VerifyInput::Host(verify_ids),
+        embed,
+        layers,
+        caches,
+        final_norm,
+        lm_head,
+        layer_kinds,
+        paged_adapter,
+        tape,
+        cached_rope_deltas,
+        tap_layers,
+        gdn,
+    )
+}
+
+/// [`run_recorded_dflash2_verify_step`] accepting either host token IDs or
+/// device-resident `[rows]` token IDs backed by `u32::MAX` placeholders already
+/// recorded in `paged_adapter`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_recorded_dflash2_verify_step_input(
+    verify_ids: VerifyInput<'_>,
+    embed: &Embedding,
+    layers: &mut [DecoderLayer],
+    caches: &mut [Qwen3_5LayerCache],
+    final_norm: &RMSNorm,
+    lm_head: &Option<LinearProj>,
+    layer_kinds: &[Qwen3_5LayerKind],
+    paged_adapter: &mut PagedKVCacheAdapter,
+    tape: &mut Vec<Option<super::gated_delta_net::GdnLayerTape>>,
+    cached_rope_deltas: i32,
+    tap_layers: &[usize],
+    gdn: &super::gdn_blob::GdnStateBlobs,
+) -> Result<(MxArray, Vec<MxArray>)> {
+    paged_verify_core(
+        verify_ids,
         embed,
         layers,
         caches,
@@ -3210,19 +3478,25 @@ fn paged_verify_core(
         }
     }
     let chunk_first_position = if recorded {
-        let VerifyInput::Host(ids) = verify_ids else {
-            return Err(Error::from_reason(
-                "paged verify: a recorded chunk takes host ids",
-            ));
-        };
         let recorded_ids = paged_adapter.request_tokens();
-        let first = recorded_ids
-            .len()
-            .checked_sub(verify_len)
-            .filter(|&first| recorded_ids[first..] == *ids)
-            .ok_or_else(|| {
-                Error::from_reason("paged verify: the pool's last rows are not the verify ids")
-            })?;
+        let first = match verify_ids {
+            VerifyInput::Host(ids) => recorded_ids
+                .len()
+                .checked_sub(verify_len)
+                .filter(|&first| recorded_ids[first..] == *ids)
+                .ok_or_else(|| {
+                    Error::from_reason("paged verify: the pool's last rows are not the verify ids")
+                })?,
+            VerifyInput::Device { .. } => recorded_ids
+                .len()
+                .checked_sub(verify_len)
+                .filter(|&first| recorded_ids[first..].iter().all(|&tok| tok == u32::MAX))
+                .ok_or_else(|| {
+                    Error::from_reason(
+                        "paged verify: the pool's last rows are not device placeholders",
+                    )
+                })?,
+        };
         u32::try_from(first).map_err(|_| Error::from_reason("paged verify position overflow"))?
     } else {
         paged_adapter.current_token_count()
@@ -3246,9 +3520,11 @@ fn paged_verify_core(
             let input_ids = ids
                 .astype(crate::array::DType::Uint32)?
                 .reshape(&[1, verify_len as i64])?;
-            paged_adapter
-                .record_placeholder_tokens(verify_len)
-                .map_err(Error::from_reason)?;
+            if !recorded {
+                paged_adapter
+                    .record_placeholder_tokens(verify_len)
+                    .map_err(Error::from_reason)?;
+            }
             input_ids
         }
     };
@@ -3263,104 +3539,118 @@ fn paged_verify_core(
     tape.resize(num_layers, None);
     let mut taps: Vec<Option<MxArray>> = vec![None; tap_layers.len()];
     let mut linear_ordinal = 0usize;
-    #[allow(clippy::needless_range_loop)]
-    for layer_idx in 0..num_layers {
-        let kind = layer_kinds[layer_idx];
-        let layer = unsafe {
-            let ptr = layers.as_mut_ptr().add(layer_idx);
-            &mut *ptr
-        };
-        let cache_slot = unsafe {
-            let ptr = caches.as_mut_ptr().add(layer_idx);
-            &mut *ptr
-        };
-        let mut slot: Option<super::gated_delta_net::GdnLayerTape> = None;
-        hidden_states = match (kind, gdn) {
-            (Qwen3_5LayerKind::Linear, Some(gdn)) => {
-                let live = cache_slot.as_arrays_cache_mut().ok_or_else(|| {
-                    Error::from_reason("DFlash2 paged verify: linear layer has no GDN slot")
-                })?;
-                let detached = gdn.verify_cell(live, linear_ordinal)?;
-                linear_ordinal += 1;
-                let mut detached = Qwen3_5LayerCache::Linear(detached);
-                let hidden = if planes_route {
-                    layer.forward_verify_with_tape(
-                        &hidden_states,
-                        kind,
-                        paged_adapter,
-                        chunk_first_position,
-                        Some(&mut detached),
-                        Some(&mut slot),
-                        rope_position_offset,
-                        row_budget,
-                    )?
-                } else {
-                    layer.forward_paged_or_flat_with_tape(
-                        &hidden_states,
-                        kind,
-                        paged_adapter,
-                        chunk_first_position,
-                        PagedPass::Verify,
-                        Some(&mut detached),
-                        Some(&mut slot),
-                        rope_position_offset,
-                        row_budget,
-                    )?
-                };
-                let written = detached.as_arrays_cache_mut().ok_or_else(|| {
-                    Error::from_reason("DFlash2 paged verify: detached GDN slot vanished")
-                })?;
-                super::gdn_blob::adopt_verify_cell(live, written)?;
-                hidden
+    let forward_res: Result<(crate::engine::mtp_decode::MtpVerifyOutput, Vec<MxArray>)> = (|| {
+        #[allow(clippy::needless_range_loop)]
+        for layer_idx in 0..num_layers {
+            let kind = layer_kinds[layer_idx];
+            let layer = unsafe {
+                let ptr = layers.as_mut_ptr().add(layer_idx);
+                &mut *ptr
+            };
+            let cache_slot = unsafe {
+                let ptr = caches.as_mut_ptr().add(layer_idx);
+                &mut *ptr
+            };
+            let mut slot: Option<super::gated_delta_net::GdnLayerTape> = None;
+            hidden_states = match (kind, gdn) {
+                (Qwen3_5LayerKind::Linear, Some(gdn)) => {
+                    let live = cache_slot.as_arrays_cache_mut().ok_or_else(|| {
+                        Error::from_reason("DFlash2 paged verify: linear layer has no GDN slot")
+                    })?;
+                    let detached = gdn.verify_cell(live, linear_ordinal)?;
+                    linear_ordinal += 1;
+                    let mut detached = Qwen3_5LayerCache::Linear(detached);
+                    let hidden = if planes_route {
+                        layer.forward_verify_with_tape(
+                            &hidden_states,
+                            kind,
+                            paged_adapter,
+                            chunk_first_position,
+                            Some(&mut detached),
+                            Some(&mut slot),
+                            rope_position_offset,
+                            row_budget,
+                        )?
+                    } else {
+                        layer.forward_paged_or_flat_with_tape(
+                            &hidden_states,
+                            kind,
+                            paged_adapter,
+                            chunk_first_position,
+                            PagedPass::Verify,
+                            Some(&mut detached),
+                            Some(&mut slot),
+                            rope_position_offset,
+                            row_budget,
+                        )?
+                    };
+                    let written = detached.as_arrays_cache_mut().ok_or_else(|| {
+                        Error::from_reason("DFlash2 paged verify: detached GDN slot vanished")
+                    })?;
+                    super::gdn_blob::adopt_verify_cell(live, written)?;
+                    hidden
+                }
+                _ if planes_route => layer.forward_verify_with_tape(
+                    &hidden_states,
+                    kind,
+                    paged_adapter,
+                    chunk_first_position,
+                    Some(cache_slot),
+                    Some(&mut slot),
+                    rope_position_offset,
+                    row_budget,
+                )?,
+                _ => layer.forward_paged_or_flat_with_tape(
+                    &hidden_states,
+                    kind,
+                    paged_adapter,
+                    chunk_first_position,
+                    PagedPass::Verify,
+                    Some(cache_slot),
+                    Some(&mut slot),
+                    rope_position_offset,
+                    row_budget,
+                )?,
+            };
+            tape[layer_idx] = slot;
+            for (tap, &tap_layer) in tap_layers.iter().enumerate() {
+                if tap_layer == layer_idx {
+                    taps[tap] = Some(hidden_states.clone());
+                }
             }
-            _ if planes_route => layer.forward_verify_with_tape(
-                &hidden_states,
-                kind,
-                paged_adapter,
-                chunk_first_position,
-                Some(cache_slot),
-                Some(&mut slot),
-                rope_position_offset,
-                row_budget,
-            )?,
-            _ => layer.forward_paged_or_flat_with_tape(
-                &hidden_states,
-                kind,
-                paged_adapter,
-                chunk_first_position,
-                PagedPass::Verify,
-                Some(cache_slot),
-                Some(&mut slot),
-                rope_position_offset,
-                row_budget,
-            )?,
-        };
-        tape[layer_idx] = slot;
-        for (tap, &tap_layer) in tap_layers.iter().enumerate() {
-            if tap_layer == layer_idx {
-                taps[tap] = Some(hidden_states.clone());
-            }
+            submit_verify_layer(submit, layer_idx, num_layers, &hidden_states)?;
+            #[cfg(test)]
+            note_verify_layer(Some(layer_idx));
         }
-        submit_verify_layer(submit, layer_idx, num_layers, &hidden_states);
-        #[cfg(test)]
-        note_verify_layer(Some(layer_idx));
-    }
 
-    let hiddens = final_norm.forward(&hidden_states)?;
-    let logits = if let Some(head) = lm_head {
-        head.forward(&hiddens)?
-    } else {
-        embed.as_linear(&hiddens)?
-    };
-    Ok((
-        crate::engine::mtp_decode::MtpVerifyOutput::logits_only(logits, hiddens),
-        collect_taps(taps, tap_layers)?,
-    ))
+        let hiddens = final_norm.forward(&hidden_states)?;
+        let logits = if let Some(head) = lm_head {
+            head.forward_logits(&hiddens)?
+        } else {
+            embed.as_linear(&hiddens)?
+        };
+        Ok((
+            crate::engine::mtp_decode::MtpVerifyOutput::logits_only(logits, hiddens),
+            collect_taps(taps, tap_layers)?,
+        ))
+    })();
+    if forward_res.is_err() {
+        if paged_adapter.eval_pending_pool_writes().is_err() {
+            paged_adapter.discard_pending_pool_writes();
+        }
+        crate::array::synchronize();
+        if let Some(gdn) = gdn {
+            let _ = gdn.apply_views(caches);
+        }
+        tape.clear();
+    }
+    forward_res
 }
 
 /// One lane of [`paged_verify_wave`]: a sequence whose verify ids the pool
 /// already recorded, its cache slots (viewing its packed cells), its cells,
 /// the tape the verify fills, and its cross-turn RoPE delta.
+#[cfg(test)]
 pub(crate) struct VerifyWaveLane<'a> {
     pub seq: crate::transformer::paged_kv_cache_adapter::SeqId,
     pub ids: &'a [u32],
@@ -3370,13 +3660,25 @@ pub(crate) struct VerifyWaveLane<'a> {
     pub rope_deltas: i32,
 }
 
+/// One lane of [`paged_verify_wave_input`]: accepts either host token IDs or
+/// device-resident `[rows]` token IDs backed by `u32::MAX` placeholders.
+pub(crate) struct VerifyWaveLaneInput<'a> {
+    pub seq: crate::transformer::paged_kv_cache_adapter::SeqId,
+    pub ids: VerifyInput<'a>,
+    pub caches: &'a mut [Qwen3_5LayerCache],
+    pub gdn: &'a super::gdn_blob::GdnStateBlobs,
+    pub tape: &'a mut Vec<Option<super::gated_delta_net::GdnLayerTape>>,
+    pub rope_deltas: i32,
+}
+
 /// [`run_recorded_dflash2_verify_step`] for N lanes in one forward: the
 /// activations stay `[N, T, H]` through embed, every layer
 /// ([`DecoderLayer::forward_wave`]), the final norm and the head
-/// (`forward_lanes`), so each projection streams its weights once. Per lane:
-/// logits `[1, T, vocab]` and the taps, each the bits the lane kernel gives
-/// that lane from the same state; every lane's tape and live slots are left
-/// as the lane kernel leaves them. The last lane's sequence stays active.
+/// (`forward_logits_lanes`), so each projection streams its weights once. Per
+/// lane: logits `[1, T, vocab]` and the taps, each the bits the lane kernel
+/// gives that lane from the same state; every lane's tape and live slots are
+/// left as the lane kernel leaves them. The last lane's sequence stays active.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paged_verify_wave(
     lanes: &mut [VerifyWaveLane<'_>],
@@ -3388,11 +3690,46 @@ pub(crate) fn paged_verify_wave(
     paged_adapter: &mut PagedKVCacheAdapter,
     tap_layers: &[usize],
 ) -> Result<Vec<(MxArray, Vec<MxArray>)>> {
+    let mut wave_inputs: Vec<VerifyWaveLaneInput<'_>> = lanes
+        .iter_mut()
+        .map(|lane| VerifyWaveLaneInput {
+            seq: lane.seq,
+            ids: VerifyInput::Host(lane.ids),
+            caches: &mut *lane.caches,
+            gdn: lane.gdn,
+            tape: &mut *lane.tape,
+            rope_deltas: lane.rope_deltas,
+        })
+        .collect();
+    paged_verify_wave_input(
+        &mut wave_inputs,
+        embed,
+        layers,
+        final_norm,
+        lm_head,
+        layer_kinds,
+        paged_adapter,
+        tap_layers,
+    )
+}
+
+/// [`paged_verify_wave`] accepting per-lane [`VerifyInput`] (host or device).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paged_verify_wave_input(
+    lanes: &mut [VerifyWaveLaneInput<'_>],
+    embed: &Embedding,
+    layers: &[DecoderLayer],
+    final_norm: &RMSNorm,
+    lm_head: &Option<LinearProj>,
+    layer_kinds: &[Qwen3_5LayerKind],
+    paged_adapter: &mut PagedKVCacheAdapter,
+    tap_layers: &[usize],
+) -> Result<Vec<(MxArray, Vec<MxArray>)>> {
     use super::attention::PagedWaveLane;
     use super::gdn_blob::GdnWaveCells;
     debug_assert_eq!(layers.len(), layer_kinds.len());
-    let rows = lanes.first().map_or(0, |lane| lane.ids.len());
-    if rows == 0 || lanes.iter().any(|lane| lane.ids.len() != rows) {
+    let rows = lanes.first().map_or(0, |lane| lane.ids.rows());
+    if rows == 0 || lanes.iter().any(|lane| lane.ids.rows() != rows) {
         return Err(Error::from_reason(
             "DFlash2 verify wave: every lane needs the same nonzero row count",
         ));
@@ -3409,6 +3746,7 @@ pub(crate) fn paged_verify_wave(
         waves.set((count + 1, lanes_run + lanes.len() as u64));
     });
     let mut attn_lanes = Vec::with_capacity(lanes.len());
+    let mut any_device = false;
     for (i, lane) in lanes.iter().enumerate() {
         let dst = lane.gdn.destinations();
         if dst.state.len() != n_linear || dst.conv.len() != n_linear {
@@ -3429,13 +3767,35 @@ pub(crate) fn paged_verify_wave(
                 lane.seq
             ))
         })?;
-        let first = recorded
-            .len()
-            .checked_sub(rows)
-            .filter(|&first| recorded[first..] == *lane.ids)
-            .ok_or_else(|| {
-                Error::from_reason("paged verify wave: the pool's last rows are not the verify ids")
-            })?;
+        let first = match lane.ids {
+            VerifyInput::Host(ids) => recorded
+                .len()
+                .checked_sub(rows)
+                .filter(|&first| recorded[first..] == *ids)
+                .ok_or_else(|| {
+                    Error::from_reason(
+                        "paged verify wave: the pool's last rows are not the verify ids",
+                    )
+                })?,
+            VerifyInput::Device { ids, .. } => {
+                any_device = true;
+                if ids.ndim()? != 1 || ids.shape_at(0)? != rows as i64 {
+                    return Err(Error::from_reason(format!(
+                        "DFlash2 verify wave: lane {i} device ids of shape {:?} for {rows} rows",
+                        ids.shape()?.as_ref()
+                    )));
+                }
+                recorded
+                    .len()
+                    .checked_sub(rows)
+                    .filter(|&first| recorded[first..].iter().all(|&tok| tok == u32::MAX))
+                    .ok_or_else(|| {
+                        Error::from_reason(
+                            "paged verify wave: the pool's last rows are not device placeholders",
+                        )
+                    })?
+            }
+        };
         let first = u32::try_from(first)
             .map_err(|_| Error::from_reason("paged verify position overflow"))?;
         attn_lanes.push(PagedWaveLane {
@@ -3445,11 +3805,28 @@ pub(crate) fn paged_verify_wave(
         });
     }
 
-    let mut ids = Vec::with_capacity(lanes.len() * rows);
-    for lane in lanes.iter() {
-        ids.extend_from_slice(lane.ids);
-    }
-    let input_ids = MxArray::from_uint32(&ids, &[lanes.len() as i64, rows as i64])?;
+    let input_ids = if !any_device {
+        let mut ids = Vec::with_capacity(lanes.len() * rows);
+        for lane in lanes.iter() {
+            if let VerifyInput::Host(host_ids) = lane.ids {
+                ids.extend_from_slice(host_ids);
+            }
+        }
+        MxArray::from_uint32(&ids, &[lanes.len() as i64, rows as i64])?
+    } else {
+        let mut lane_rows = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter() {
+            let row = match lane.ids {
+                VerifyInput::Host(host_ids) => MxArray::from_uint32(host_ids, &[1, rows as i64])?,
+                VerifyInput::Device { ids, .. } => ids
+                    .astype(crate::array::DType::Uint32)?
+                    .reshape(&[1, rows as i64])?,
+            };
+            lane_rows.push(row);
+        }
+        let refs: Vec<&MxArray> = lane_rows.iter().collect();
+        MxArray::concatenate_many(refs, Some(0))?
+    };
     let mut hidden_states = embed.forward(&input_ids)?;
 
     for lane in lanes.iter_mut() {
@@ -3458,60 +3835,73 @@ pub(crate) fn paged_verify_wave(
     }
     let mut taps: Vec<Vec<Option<MxArray>>> = vec![vec![None; tap_layers.len()]; lanes.len()];
     let mut linear_ordinal = 0usize;
-    for (layer_idx, (layer, &kind)) in layers.iter().zip(layer_kinds).enumerate() {
-        let mut gdn_lanes: Vec<GdnWaveCells<'_>> = if matches!(kind, Qwen3_5LayerKind::Linear) {
-            lanes
-                .iter_mut()
-                .map(|lane| GdnWaveCells {
-                    caches: &mut *lane.caches,
-                    blobs: lane.gdn,
-                    tape: lane.tape.as_mut_slice(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        hidden_states = layer.forward_wave(
-            &hidden_states,
-            kind,
-            layer_idx,
-            linear_ordinal,
-            paged_adapter,
-            &attn_lanes,
-            &mut gdn_lanes,
-        )?;
-        if matches!(kind, Qwen3_5LayerKind::Linear) {
-            linear_ordinal += 1;
-        }
-        for (tap, &tap_layer) in tap_layers.iter().enumerate() {
-            if tap_layer == layer_idx {
-                for (i, lane_taps) in taps.iter_mut().enumerate() {
-                    let from = i as i64;
-                    lane_taps[tap] = Some(hidden_states.slice_axis(0, from, from + 1)?);
+    let wave_res: Result<Vec<(MxArray, Vec<MxArray>)>> = (|| {
+        for (layer_idx, (layer, &kind)) in layers.iter().zip(layer_kinds).enumerate() {
+            let mut gdn_lanes: Vec<GdnWaveCells<'_>> = if matches!(kind, Qwen3_5LayerKind::Linear) {
+                lanes
+                    .iter_mut()
+                    .map(|lane| GdnWaveCells {
+                        caches: &mut *lane.caches,
+                        blobs: lane.gdn,
+                        tape: lane.tape.as_mut_slice(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            hidden_states = layer.forward_wave(
+                &hidden_states,
+                kind,
+                layer_idx,
+                linear_ordinal,
+                paged_adapter,
+                &attn_lanes,
+                &mut gdn_lanes,
+            )?;
+            if matches!(kind, Qwen3_5LayerKind::Linear) {
+                linear_ordinal += 1;
+            }
+            for (tap, &tap_layer) in tap_layers.iter().enumerate() {
+                if tap_layer == layer_idx {
+                    for (i, lane_taps) in taps.iter_mut().enumerate() {
+                        let from = i as i64;
+                        lane_taps[tap] = Some(hidden_states.slice_axis(0, from, from + 1)?);
+                    }
                 }
             }
+            submit_verify_layer(submit, layer_idx, num_layers, &hidden_states)?;
         }
-        submit_verify_layer(submit, layer_idx, num_layers, &hidden_states);
-    }
 
-    let hiddens = final_norm.forward(&hidden_states)?;
-    let logits = if let Some(head) = lm_head {
-        head.forward_lanes(&hiddens)?
-    } else {
-        let per_lane = (0..lanes.len() as i64)
-            .map(|i| embed.as_linear(&hiddens.slice_axis(0, i, i + 1)?))
-            .collect::<Result<Vec<_>>>()?;
-        MxArray::concatenate_many(per_lane.iter().collect(), Some(0))?
-    };
-    let mut out = Vec::with_capacity(lanes.len());
-    for (i, lane_taps) in taps.into_iter().enumerate() {
-        let from = i as i64;
-        out.push((
-            logits.slice_axis(0, from, from + 1)?,
-            collect_taps(lane_taps, tap_layers)?,
-        ));
+        let hiddens = final_norm.forward(&hidden_states)?;
+        let logits = if let Some(head) = lm_head {
+            head.forward_logits_lanes(&hiddens)?
+        } else {
+            let per_lane = (0..lanes.len() as i64)
+                .map(|i| embed.as_linear(&hiddens.slice_axis(0, i, i + 1)?))
+                .collect::<Result<Vec<_>>>()?;
+            MxArray::concatenate_many(per_lane.iter().collect(), Some(0))?
+        };
+        let mut out = Vec::with_capacity(lanes.len());
+        for (i, lane_taps) in taps.into_iter().enumerate() {
+            let from = i as i64;
+            out.push((
+                logits.slice_axis(0, from, from + 1)?,
+                collect_taps(lane_taps, tap_layers)?,
+            ));
+        }
+        Ok(out)
+    })();
+    if wave_res.is_err() {
+        if paged_adapter.eval_pending_pool_writes().is_err() {
+            paged_adapter.discard_pending_pool_writes();
+        }
+        crate::array::synchronize();
+        for lane in lanes.iter_mut() {
+            let _ = lane.gdn.apply_views(lane.caches);
+            lane.tape.clear();
+        }
     }
-    Ok(out)
+    wave_res
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3896,6 +4286,37 @@ mod pass_sizing_tests {
         assert_eq!(passes, vec![64]);
         let deeper = passes_of_a_launch(deep.for_launch(24_000, 2048), 46.0, 101.0);
         assert!(deeper.len() > 30, "{deeper:?}");
+    }
+
+    #[test]
+    fn verify_submit_decode_cadence_feeds_deep_models_without_breaking_eight_layer_waves() {
+        let on_8: Vec<usize> = (0..8)
+            .filter(|&layer| {
+                should_submit_verify_layer_with_early(VerifySubmit::Decode, layer, 8, 4)
+            })
+            .collect();
+        assert_eq!(on_8, vec![0, 1, 2, 3]);
+
+        let on_64: Vec<usize> = (0..64)
+            .filter(|&layer| {
+                should_submit_verify_layer_with_early(VerifySubmit::Decode, layer, 64, 4)
+            })
+            .collect();
+        assert_eq!(on_64, vec![0, 1, 2, 3, 11, 19, 27, 35, 43, 51, 59]);
+
+        let early_zero: Vec<usize> = (0..64)
+            .filter(|&layer| {
+                should_submit_verify_layer_with_early(VerifySubmit::Decode, layer, 64, 0)
+            })
+            .collect();
+        assert!(early_zero.is_empty());
+
+        let every_8: Vec<usize> = (0..8)
+            .filter(|&layer| {
+                should_submit_verify_layer_with_early(VerifySubmit::EveryLayer, layer, 8, 4)
+            })
+            .collect();
+        assert_eq!(every_8, vec![0, 1, 2, 3, 4, 5, 6]);
     }
 
     /// A launch starts from the last launch's numbers scaled by rows and

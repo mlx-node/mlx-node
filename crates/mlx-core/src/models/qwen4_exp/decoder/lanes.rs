@@ -1,15 +1,68 @@
-//! One decode step over 2-4 sequences, one row each, on the row-exact
-//! kernels of a verify pass: projections, mixers, router, experts and head
-//! read their weights once for all rows, and row `j` carries the bits of its
-//! sequence's one-row step. The per-row part (PLE mix, GDN state, attention
-//! with its page write) runs with that row's own state and page table. The
-//! rows' page writes chain through the adapter's pool arrays, which every
-//! request shares, so the step waits once, at its end.
+//! One decode or speculative-verify pass over 2-4 sequences on the row-exact
+//! kernels: projections, mixers, router, experts and head read their weights
+//! once for all rows (up to 16 total rows), and row `j` carries the bits of
+//! its sequence's one-row step / one-lane `verify_chunk`. The per-row part
+//! (PLE mix, GDN state, attention with its page write) runs with that lane's
+//! own state and page table. On Metal direct mode, KV pool writes and states
+//! flush asynchronously so Verify/Decode + KV writes + Acceptance join in one
+//! blocking sync in the scheduler.
 use super::*;
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 
-/// The most rows one lane step takes: the row kernels serve 1-4 rows.
+/// The most sequences one lane step takes.
 pub(in super::super) const LANE_ROWS: usize = 4;
+
+/// Maximum total rows stacked into one multi-lane `verify_lanes` pass.
+pub(in super::super) const VERIFY_LANE_MAX_TOTAL_ROWS: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_LANE_START_AFTER_RECORD: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in super::super) struct LaneStartFailGuard(usize);
+
+#[cfg(test)]
+impl Drop for LaneStartFailGuard {
+    fn drop(&mut self) {
+        TEST_FAIL_LANE_START_AFTER_RECORD.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Test-only guard: fails the `on_call`-th `lane_verify_start` / `lane_start`
+/// call (1-based) immediately AFTER `adapter.record_tokens(...)` succeeds,
+/// exercising post-record embedding/prefetch rollback cleanup.
+#[cfg(test)]
+pub(in super::super) fn fail_lane_start_after_record(on_call: usize) -> LaneStartFailGuard {
+    let prev = TEST_FAIL_LANE_START_AFTER_RECORD.with(|cell| {
+        let prev = cell.get();
+        cell.set(on_call);
+        prev
+    });
+    LaneStartFailGuard(prev)
+}
+
+#[cfg(test)]
+fn check_fail_lane_start_after_record() -> Result<()> {
+    let should_fail = TEST_FAIL_LANE_START_AFTER_RECORD.with(|cell| {
+        let rem = cell.get();
+        if rem > 0 {
+            let next = rem - 1;
+            cell.set(next);
+            next == 0
+        } else {
+            false
+        }
+    });
+    if should_fail {
+        return Err(Error::from_reason(
+            "injected post-record lane_start failure",
+        ));
+    }
+    Ok(())
+}
 
 /// One sequence's row of a lane step: its next token and its state, out of
 /// the decoder while the step runs.
@@ -19,6 +72,17 @@ pub(in super::super) struct Lane {
     pub(in super::super) state: DecoderState,
 }
 
+/// One sequence's slice of a batched multi-lane (or solo `L=1`) speculative
+/// verify wave. Carries a zero-clone [`VerifyLaneTicket`] instead of per-row
+/// cloned `DecoderState` snapshots.
+pub(in super::super) struct VerifyLane {
+    pub(in super::super) seq: SeqId,
+    pub(in super::super) tokens: Vec<u32>,
+    pub(in super::super) state: DecoderState,
+    /// Lightweight per-layer rollback/commit ticket populated by `verify_lanes`.
+    pub(in super::super) ticket: Option<VerifyLaneTicket>,
+}
+
 impl Decoder {
     fn swap_lane(&mut self, state: &mut DecoderState) {
         std::mem::swap(&mut self.caches, &mut state.caches);
@@ -26,16 +90,18 @@ impl Decoder {
         std::mem::swap(&mut self.positions, &mut state.positions);
         std::mem::swap(&mut self.rope_delta, &mut state.rope_delta);
         std::mem::swap(&mut self.media_digests, &mut state.media_digests);
+        std::mem::swap(&mut self.media_prompt_len, &mut state.media_prompt_len);
         std::mem::swap(&mut self.last_chunk_hidden, &mut state.last_chunk_hidden);
         std::mem::swap(&mut self.cancelled, &mut state.cancelled);
         std::mem::swap(&mut self.route_guard, &mut state.route_guard);
+        std::mem::swap(&mut self.metal_pending_gdn, &mut state.metal_pending_gdn);
     }
 
-    /// `run` with `lane`'s state in the decoder and, with `pages`, its page
-    /// table active.
-    fn as_lane<R>(
+    /// `run` with `state` in the decoder and, with `pages`, `seq`'s page table active.
+    pub(super) fn as_seq_state<R>(
         &mut self,
-        lane: &mut Lane,
+        seq: SeqId,
+        state: &mut DecoderState,
         pages: bool,
         run: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<R> {
@@ -43,35 +109,55 @@ impl Decoder {
             self.paged
                 .as_mut()
                 .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
-                .activate_request(lane.seq)
+                .activate_request(seq)
                 .map_err(Error::from_reason)?;
         }
-        self.swap_lane(&mut lane.state);
+        self.swap_lane(state);
         let out = run(self);
-        self.swap_lane(&mut lane.state);
+        self.swap_lane(state);
         out
+    }
+
+    fn as_lane<R>(
+        &mut self,
+        lane: &mut Lane,
+        pages: bool,
+        run: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<R> {
+        self.as_seq_state(lane.seq, &mut lane.state, pages, run)
     }
 
     /// One decode step of `lanes` (2 through [`LANE_ROWS`] distinct
     /// sequences): `[rows, 1, vocabulary]` logits, row `j` for `lanes[j]`.
-    /// Each lane's state comes back advanced by its token, with every array
-    /// and page write evaluated by the step's one blocking eval.
     pub(in super::super) fn lanes_step(&mut self, lanes: &mut [Lane]) -> Result<MxArray> {
+        let (logits, _) = self.lanes_step_with_taps(lanes, false)?;
+        Ok(logits)
+    }
+
+    /// [`lanes_step`] with optional per-lane hidden tap capture (used when
+    /// 0-draft multi-lane `verify_mtp` dispatches through `lanes_step`).
+    pub(in super::super) fn lanes_step_with_taps(
+        &mut self,
+        lanes: &mut [Lane],
+        capture_taps: bool,
+    ) -> Result<(MxArray, Vec<Option<TappedRows>>)> {
         if !(2..=LANE_ROWS).contains(&lanes.len()) {
             return Err(Error::from_reason(format!(
                 "Qwen4 lane step takes 2-{LANE_ROWS} rows, not {}",
                 lanes.len()
             )));
         }
+        self.settle_lanes_metal_pending_gdn(lanes)?;
         self.rotary_tables.get_mut().clear();
         self.verification = Some(Vec::new());
         if self.verify_routes_on_device() {
-            self.device_routes = Some(Vec::with_capacity(self.config.num_hidden_layers));
+            self.device_routes = DeviceRouteMode::DirectIdentity;
         }
         self.index_planes = Some(Vec::new());
-        let result = self.lanes_pass(lanes);
+        let mut recorded: Vec<(SeqId, usize)> = Vec::with_capacity(lanes.len());
+        let result = self.lanes_pass(lanes, capture_taps, &mut recorded);
         self.verification = None;
-        self.device_routes = None;
+        self.device_routes = DeviceRouteMode::Off;
         self.index_planes = None;
         self.rotary_tables.get_mut().clear();
         if result.is_ok() {
@@ -83,78 +169,585 @@ impl Decoder {
             {
                 self.lane_steps += 1;
             }
+        } else {
+            crate::array::synchronize();
+            if let Some(adapter) = &mut self.paged {
+                adapter.discard_pending_pool_writes();
+                for (seq, count) in recorded {
+                    if adapter.activate_request(seq).is_ok() {
+                        let _ = adapter.rollback_last_tokens(count as u32);
+                    }
+                }
+            }
         }
         result
     }
 
-    fn lanes_pass(&mut self, lanes: &mut [Lane]) -> Result<MxArray> {
+    fn lanes_pass(
+        &mut self,
+        lanes: &mut [Lane],
+        capture_taps: bool,
+        recorded: &mut Vec<(SeqId, usize)>,
+    ) -> Result<(MxArray, Vec<Option<TappedRows>>)> {
         let rows = lanes.len();
+        let tap_layers: Vec<usize> = if capture_taps {
+            self.hidden_tap_layers()
+                .map(<[usize]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut tap_buffers: Vec<Vec<Option<MxArray>>> = if tap_layers.is_empty() {
+            Vec::new()
+        } else {
+            vec![vec![None; tap_layers.len()]; rows]
+        };
+        let base_positions: Vec<usize> = lanes.iter().map(|l| l.state.history.len()).collect();
         let mut starts = Vec::with_capacity(rows);
         for lane in lanes.iter_mut() {
+            let seq = lane.seq;
             let token = lane.token;
-            starts.push(self.as_lane(lane, true, |d| d.lane_start(token))?);
+            starts.push(self.as_lane(lane, true, |d| d.lane_start(seq, token, recorded))?);
         }
         let mut x = MxArray::concatenate_many(starts.iter().collect(), Some(1))?;
         drop(starts);
+        let wave_qsa_layout = match &self.paged {
+            Some(adapter) if self.can_use_paged_qsa_batch(x.dtype()?) => {
+                Some(WaveQsaLayout::from_step_lanes(adapter, lanes)?)
+            }
+            _ => None,
+        };
+        let direct_metal = self
+            .weights
+            .direct_identity_ready(self.config.num_hidden_layers)
+            && crate::engine::persistence::compiled_forward_backend_available();
         for i in 0..self.config.num_hidden_layers {
-            let next = self.lanes_layer(&x, lanes, i)?;
-            self.submit(&[&next], "qwen4::decoder::lanes")?;
+            let next = self.lanes_layer(&x, lanes, i, wave_qsa_layout.as_ref())?;
+            if !tap_layers.is_empty()
+                && let Some(slot) = tap_layers.iter().position(|&l| l == i)
+            {
+                let mean =
+                    hidden_taps::stream_mean(&next, self.config.hc_count, self.config.hidden_size)?;
+                for (j, buf) in tap_buffers.iter_mut().enumerate() {
+                    buf[slot] = Some(mean.slice_axis(1, j as i64, j as i64 + 1)?);
+                }
+            }
+            if !direct_metal || matches!(i, 0 | 8 | 16 | 24 | 32 | 40) {
+                self.submit(&[&next], "qwen4::decoder::lanes_layer")?;
+            }
             x = next;
-            super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         }
+        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         let (mixed, _) = self.hyper_rows(&x, "hyper_connection_mixer", "output_hc", false, None)?;
         let logits = self
             .linear_rows(&mixed, "lm_head.weight", "output.weight")?
             .reshape(&[rows as i64, 1, -1])?;
-        let routes = self.device_routes.take();
-        let tape = routes
-            .as_ref()
-            .filter(|routes| !routes.is_empty())
-            .map(|routes| {
-                MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))
-            })
-            .transpose()?;
+        let lane_taps: Vec<Option<TappedRows>> = if tap_layers.is_empty() {
+            (0..rows).map(|_| None).collect()
+        } else {
+            tap_buffers
+                .into_iter()
+                .zip(base_positions)
+                .map(|(buf, first)| {
+                    let hidden = buf
+                        .into_iter()
+                        .zip(&tap_layers)
+                        .map(|(t, &layer)| {
+                            t.ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "Qwen4 lane tap at layer {layer} was not taken"
+                                ))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(Some(TappedRows { first, hidden }))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let routes = self.device_routes.take_tentative();
         let planes = self.index_planes.take().unwrap_or_default();
-        let completed: Vec<_> = std::iter::once(&logits)
-            .chain(std::iter::once(&x))
-            .chain(
-                lanes
-                    .iter()
-                    .flat_map(|lane| lane.state.caches.iter().flat_map(LayerCache::arrays)),
-            )
-            .chain(tape.iter())
-            .chain(planes.iter())
-            .collect();
-        MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::lanes")?;
-        // The K/V writes are inputs of the last row's page reads and the
-        // index stores are in `completed`: this only clears their marks.
-        self.paged
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
-            .eval_pending_pool_writes()
-            .map_err(Error::from_reason)?;
-        if let (Some(routes), Some(tape)) = (routes, tape) {
-            let layers: Vec<_> = routes.iter().map(|(layer, _)| *layer).collect();
-            if !self.weights.commit_device_routes(
-                &layers,
-                &tape.to_uint32()?,
-                rows * self.config.num_experts_per_tok,
-            )? {
-                return Err(Error::from_reason(
-                    "Qwen4 lane step routes lost their expert banks",
-                ));
+        if routes.is_none() && direct_metal {
+            // Direct-mode Metal: async pool writes + async barrier on states/planes/taps,
+            // returning lazy `logits` so decode + KV writes + sampling join in ONE sync.
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
+                .async_eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+            let state_and_planes: Vec<_> = std::iter::once(&x)
+                .chain(
+                    lanes
+                        .iter()
+                        .flat_map(|lane| lane.state.caches.iter().flat_map(LayerCache::arrays)),
+                )
+                .chain(lane_taps.iter().flatten().flat_map(|t| t.hidden.iter()))
+                .chain(planes.iter())
+                .collect();
+            MxArray::flush_graph_barrier_with_context(&state_and_planes, "qwen4::decoder::lanes")?;
+        } else {
+            let tape = routes
+                .as_ref()
+                .filter(|routes| !routes.is_empty())
+                .map(|routes| {
+                    MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))
+                })
+                .transpose()?;
+            let completed: Vec<_> = std::iter::once(&logits)
+                .chain(std::iter::once(&x))
+                .chain(
+                    lanes
+                        .iter()
+                        .flat_map(|lane| lane.state.caches.iter().flat_map(LayerCache::arrays)),
+                )
+                .chain(lane_taps.iter().flatten().flat_map(|t| t.hidden.iter()))
+                .chain(tape.iter())
+                .chain(planes.iter())
+                .collect();
+            MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::lanes")?;
+            // The K/V writes are inputs of the last row's page reads and the
+            // index stores are in `completed`: this only clears their marks.
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
+                .eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+            if let (Some(routes), Some(tape)) = (routes, tape) {
+                let layers: Vec<_> = routes.iter().map(|(layer, _)| *layer).collect();
+                if !self.weights.commit_device_routes(
+                    &layers,
+                    &tape.to_uint32()?,
+                    rows * self.config.num_experts_per_tok,
+                )? {
+                    return Err(Error::from_reason(
+                        "Qwen4 lane step routes lost their expert banks",
+                    ));
+                }
             }
         }
         for (j, lane) in lanes.iter_mut().enumerate() {
             lane.state.history.push(lane.token);
             lane.state.last_chunk_hidden = vec![x.slice_axis(1, j as i64, j as i64 + 1)?];
         }
+        Ok((logits, lane_taps))
+    }
+
+    /// Batched speculative verification across `1..=LANE_ROWS` lanes (`1..=16`
+    /// total rows): reads weights once, runs batched PLE pre-conv (1 call),
+    /// batched deferred-fold GDN (36 dispatches/wave, zero speculative state
+    /// DRAM writes), and batched paged QSA (12 dispatches/wave, zero
+    /// `gather_window` intermediate copies), returning a zero-clone
+    /// [`VerifyLaneTicket`] per lane.
+    pub(in super::super) fn verify_lanes(
+        &mut self,
+        lanes: &mut [VerifyLane],
+        capture_taps: bool,
+    ) -> Result<MxArray> {
+        let total_rows: usize = lanes.iter().map(|l| l.tokens.len()).sum();
+        if lanes.is_empty()
+            || lanes.len() > LANE_ROWS
+            || !(1..=VERIFY_LANE_MAX_TOTAL_ROWS).contains(&total_rows)
+            || lanes
+                .iter()
+                .any(|l| l.tokens.is_empty() || l.tokens.len() > 4)
+        {
+            return Err(Error::from_reason(format!(
+                "Qwen4 batched verify requires 1-{LANE_ROWS} lanes and 1-{VERIFY_LANE_MAX_TOTAL_ROWS} total rows (got {} lanes, {total_rows} rows)",
+                lanes.len()
+            )));
+        }
+        self.settle_cuda_pending_gdn()?;
+        self.rotary_tables.get_mut().clear();
+        let started = std::time::Instant::now();
+        self.verification = Some(Vec::new());
+        if self.verify_routes_on_device() {
+            self.device_routes = DeviceRouteMode::DirectIdentity;
+        }
+        self.index_planes = Some(Vec::new());
+        let pass = std::mem::replace(&mut self.decode_pass, true);
+        let mut recorded: Vec<(SeqId, usize)> = Vec::with_capacity(lanes.len());
+        let result = (|| {
+            if cfg!(target_os = "macos") {
+                self.weights.check_forward_headroom()?;
+            }
+            self.verify_lanes_pass(lanes, total_rows, capture_taps, &mut recorded)
+        })();
+        self.decode_pass = pass;
+        self.verification = None;
+        self.device_routes = DeviceRouteMode::Off;
+        self.index_planes = None;
+        self.rotary_tables.get_mut().clear();
+        if result.is_ok() {
+            self.observe_pass(total_rows, started.elapsed());
+            if lanes.len() >= 2 {
+                #[cfg(test)]
+                {
+                    self.verify_lane_waves += 1;
+                }
+            }
+        } else {
+            crate::array::synchronize();
+            if let Some(adapter) = &mut self.paged {
+                adapter.discard_pending_pool_writes();
+                for (seq, count) in recorded {
+                    if adapter.activate_request(seq).is_ok() {
+                        let _ = adapter.rollback_last_tokens(count as u32);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn verify_lanes_pass(
+        &mut self,
+        lanes: &mut [VerifyLane],
+        total_rows: usize,
+        capture_taps: bool,
+        recorded: &mut Vec<(SeqId, usize)>,
+    ) -> Result<MxArray> {
+        let layers = self.config.num_hidden_layers;
+        let is_solo = lanes.len() == 1;
+        let layer_ctx = if is_solo {
+            "qwen4::decoder::verify"
+        } else {
+            "qwen4::decoder::verify_lanes_layer"
+        };
+        let finish_ctx = if is_solo {
+            "qwen4::decoder::verify"
+        } else {
+            "qwen4::decoder::verify_lanes"
+        };
+        let tap_layers: Vec<usize> = if capture_taps {
+            self.hidden_tap_layers()
+                .map(<[usize]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut tap_buffers: Vec<Vec<Option<MxArray>>> = if tap_layers.is_empty() {
+            Vec::new()
+        } else {
+            vec![vec![None; tap_layers.len()]; lanes.len()]
+        };
+        let base_positions: Vec<usize> = lanes.iter().map(|l| l.state.history.len()).collect();
+        let mut starts = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter_mut() {
+            let seq = lane.seq;
+            let tokens = lane.tokens.clone();
+            let start = self.as_seq_state(seq, &mut lane.state, true, |d| {
+                d.lane_verify_start(seq, &tokens, recorded)
+            })?;
+            starts.push(start);
+            lane.ticket = Some(VerifyLaneTicket::new(
+                lane.state.history.len(),
+                tokens,
+                layers,
+            ));
+        }
+        let mut x = if starts.len() == 1 {
+            starts.remove(0)
+        } else {
+            MxArray::concatenate_many(starts.iter().collect(), Some(1))?
+        };
+        drop(starts);
+        let wave_qsa_layout = match &self.paged {
+            Some(adapter) if self.can_use_paged_qsa_batch(x.dtype()?) => {
+                Some(WaveQsaLayout::from_verify_lanes(
+                    adapter,
+                    lanes,
+                    Some(&mut self.gather_block_cache.borrow_mut()),
+                )?)
+            }
+            _ => None,
+        };
+        let direct_metal = self.weights.direct_identity_ready(layers)
+            && crate::engine::persistence::compiled_forward_backend_available();
+        for i in 0..layers {
+            let next =
+                self.verify_lanes_layer_with_layout(&x, lanes, i, wave_qsa_layout.as_ref())?;
+            if !tap_layers.is_empty()
+                && let Some(slot) = tap_layers.iter().position(|&l| l == i)
+            {
+                let mean =
+                    hidden_taps::stream_mean(&next, self.config.hc_count, self.config.hidden_size)?;
+                let mut offset = 0i64;
+                for (lane_idx, lane) in lanes.iter().enumerate() {
+                    let len = lane.tokens.len() as i64;
+                    tap_buffers[lane_idx][slot] = if is_solo {
+                        Some(mean.clone())
+                    } else {
+                        Some(mean.slice_axis(1, offset, offset + len)?)
+                    };
+                    offset += len;
+                }
+            }
+            if !direct_metal || matches!(i, 0 | 8 | 16 | 24 | 32 | 40) {
+                self.submit(&[&next], layer_ctx)?;
+            }
+            x = next;
+        }
+        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
+        let (mixed, _) = self.hyper_rows(&x, "hyper_connection_mixer", "output_hc", false, None)?;
+        let logits = self
+            .linear_rows(&mixed, "lm_head.weight", "output.weight")?
+            .reshape(&[total_rows as i64, 1, -1])?;
+        let mut offset = 0i64;
+        for (lane_idx, lane) in lanes.iter_mut().enumerate() {
+            let r_l = lane.tokens.len();
+            let mut hidden_rows = Vec::with_capacity(r_l);
+            for j in 0..r_l {
+                hidden_rows.push(x.slice_axis(1, offset + j as i64, offset + j as i64 + 1)?);
+            }
+            offset += r_l as i64;
+            let taps = if !tap_layers.is_empty() {
+                let hidden = tap_buffers[lane_idx]
+                    .iter_mut()
+                    .zip(&tap_layers)
+                    .map(|(t, &layer)| {
+                        t.take().ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "Qwen4 verify_lanes tap at layer {layer} was not taken"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Some(TappedRows {
+                    first: base_positions[lane_idx],
+                    hidden,
+                })
+            } else {
+                None
+            };
+            if let Some(ticket) = lane.ticket.as_mut() {
+                ticket.hidden_rows = hidden_rows;
+                ticket.taps = taps;
+            }
+        }
+        let routes = self.device_routes.take_tentative();
+        let planes = self.index_planes.take().unwrap_or_default();
+        if routes.is_none() && direct_metal {
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
+                .async_eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+            // Flush ONLY settled pre-wave states + tiny tapes + taps + planes
+            // (zero discarded speculative GDN states!).
+            let mut state_and_taps: Vec<&MxArray> = Vec::new();
+            state_and_taps.push(&x);
+            for lane in lanes.iter() {
+                state_and_taps.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
+                if let Some(ticket) = lane.ticket.as_ref() {
+                    state_and_taps.extend(ticket.arrays());
+                }
+            }
+            state_and_taps.extend(planes.iter());
+            MxArray::flush_graph_barrier_with_context(&state_and_taps, finish_ctx)?;
+        } else {
+            let tape = routes
+                .as_ref()
+                .filter(|routes| !routes.is_empty())
+                .map(|routes| {
+                    MxArray::concatenate_many(routes.iter().map(|(_, ids)| ids).collect(), Some(0))
+                })
+                .transpose()?;
+            let mut completed: Vec<&MxArray> = Vec::new();
+            completed.push(&logits);
+            completed.push(&x);
+            for lane in lanes.iter() {
+                completed.extend(lane.state.caches.iter().flat_map(LayerCache::arrays));
+                if let Some(ticket) = lane.ticket.as_ref() {
+                    completed.extend(ticket.arrays());
+                }
+            }
+            if let Some(ref t) = tape {
+                completed.push(t);
+            }
+            completed.extend(planes.iter());
+            MxArray::eval_arrays_with_context(&completed, finish_ctx)?;
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
+                .eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+            if let (Some(routes), Some(tape)) = (routes, tape) {
+                let layers: Vec<_> = routes.iter().map(|(layer, _)| *layer).collect();
+                if !self.weights.commit_device_routes(
+                    &layers,
+                    &tape.to_uint32()?,
+                    total_rows * self.config.num_experts_per_tok,
+                )? {
+                    return Err(Error::from_reason(
+                        "Qwen4 verify_lanes routes lost their expert banks",
+                    ));
+                }
+            }
+        }
         Ok(logits)
+    }
+
+    fn lane_verify_start(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        recorded: &mut Vec<(SeqId, usize)>,
+    ) -> Result<MxArray> {
+        let base = self.history.len();
+        if base + tokens.len() > self.context_window
+            || tokens.iter().any(|&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::from_reason(
+                "Qwen4 verify lane tokens exceed vocabulary/context",
+            ));
+        }
+        self.paged_chunk_start = base;
+        let adapter = self
+            .paged
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("Qwen4 verify lane has no paged cache"))?;
+        if adapter.request_tokens() != self.history {
+            return Err(Error::from_reason("Qwen4 verify lane frontier mismatch"));
+        }
+        adapter.record_tokens(tokens).map_err(Error::from_reason)?;
+        // Register rollback IMMEDIATELY after `record_tokens` succeeds so a
+        // subsequent prefetch or embedding lookup failure rolls back this lane.
+        recorded.push((seq, tokens.len()));
+        #[cfg(test)]
+        check_fail_lane_start_after_record()?;
+        self.prefetch_window_rows(tokens, &[], true)?;
+        let key = self.key("embed_tokens.weight", "token_embd.weight");
+        let rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
+        let emb = self.weights.lookup_rows(&key, &rows)?.reshape(&[
+            1,
+            tokens.len() as i64,
+            self.config.hidden_size as i64,
+        ])?;
+        MxArray::tile(&emb, &[1, 1, self.config.hc_count as i32])
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in super::super) fn verify_lanes_layer(
+        &mut self,
+        x: &MxArray,
+        lanes: &mut [VerifyLane],
+        i: usize,
+    ) -> Result<MxArray> {
+        self.verify_lanes_layer_with_layout(x, lanes, i, None)
+    }
+
+    fn verify_lanes_layer_with_layout(
+        &mut self,
+        x: &MxArray,
+        lanes: &mut [VerifyLane],
+        i: usize,
+        wave_qsa_layout: Option<&WaveQsaLayout>,
+    ) -> Result<MxArray> {
+        let x = if self.config.ple_layer_ids.contains(&(i + 1)) {
+            let dtype = x.dtype()?;
+            let width = x.shape_at(2)?;
+            let mut embeddings = Vec::with_capacity(lanes.len());
+            for lane in lanes.iter_mut() {
+                let tokens = lane.tokens.clone();
+                embeddings.push(self.as_seq_state(lane.seq, &mut lane.state, false, |d| {
+                    d.ple_embeddings(&tokens, i, dtype)
+                })?);
+            }
+            let embeddings = if embeddings.len() == 1 {
+                embeddings.remove(0)
+            } else {
+                MxArray::concatenate_many(embeddings.iter().collect(), Some(1))?
+            };
+            let (key, value) = self.ple_projections(&embeddings, i)?;
+            // Token-independent PLE pre-conv stage ONCE across all [1, T_tot, 4H] rows.
+            let (gated_value, conv_in) = self.ple_pre_conv(x, &key, &value, i)?;
+            let is_single_lane = lanes.len() == 1;
+            let mut parts = Vec::with_capacity(lanes.len());
+            let mut offset = 0i64;
+            for lane in lanes.iter_mut() {
+                let r_l = lane.tokens.len() as i64;
+                let lo = offset;
+                let hi = offset + r_l;
+                let (lane_x, lane_val, lane_conv_in) = if is_single_lane {
+                    (x.clone(), gated_value.clone(), conv_in.clone())
+                } else {
+                    (
+                        x.slice_axis(1, lo, hi)?,
+                        gated_value.slice_axis(1, lo, hi)?,
+                        conv_in.slice_axis(1, lo, hi)?,
+                    )
+                };
+                let pre_conv = lane.state.caches[i].ple_conv.clone();
+                let convolved = self.ple_conv_stateless(&lane_conv_in, pre_conv.as_ref(), i)?;
+                let out = lane_x.add(&lane_val.add(&convolved)?)?;
+                if let Some(ticket) = lane.ticket.as_mut() {
+                    ticket.ple_tapes[i] = Some(PleVerifyTape {
+                        pre_conv,
+                        conv_in: lane_conv_in.reshape(&[r_l, width])?,
+                    });
+                }
+                parts.push(out);
+                offset = hi;
+            }
+            if parts.len() == 1 {
+                parts.remove(0)
+            } else {
+                MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+            }
+        } else {
+            x.clone()
+        };
+        let (mixed, gate) = self.hyper_rows(
+            &x,
+            &format!("layers.{i}.attn_hyper_connection"),
+            &format!("blk.{i}.hc_attn"),
+            true,
+            None,
+        )?;
+        let branch = if self.config.linear(i) {
+            let p = format!("layers.{i}.linear_attn");
+            let g = format!("blk.{i}");
+            let projections = self.gdn_projections(&mixed, &p, &g)?;
+            let dtype = mixed.dtype()?;
+            let out = self.gdn_verify_lanes_layer(dtype, &projections, lanes, i)?;
+            self.linear_rows(
+                &out,
+                &format!("{p}.out_proj.weight"),
+                &format!("{g}.ssm_out.weight"),
+            )?
+        } else {
+            let projections = self.attention_projections(&mixed, i)?;
+            let out =
+                self.qsa_verify_lanes_layer(&mixed, &projections, lanes, i, wave_qsa_layout)?;
+            self.linear_rows(
+                &out,
+                &format!("layers.{i}.self_attn.o_proj.weight"),
+                &format!("blk.{i}.attn_output.weight"),
+            )?
+        };
+        let gate = gate
+            .ok_or_else(|| Error::from_reason("Qwen4 attention is missing its injection gate"))?;
+        let (x, normed) = self.inject_for_mlp(&x, &branch, &gate, i, true)?;
+        let (mixed, gate) = self.hyper_rows(
+            &x,
+            &format!("layers.{i}.mlp_hyper_connection"),
+            &format!("blk.{i}.hc_ffn"),
+            true,
+            normed.as_ref(),
+        )?;
+        let branch = self.moe_rows(&mixed, i)?;
+        let gate =
+            gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;
+        Self::inject(&x, &branch, &gate)
     }
 
     /// The lane's frontier check, its page cursor's record, its row
     /// requests and its embedding, as the stream entering layer 0.
-    fn lane_start(&mut self, token: u32) -> Result<MxArray> {
+    fn lane_start(
+        &mut self,
+        seq: SeqId,
+        token: u32,
+        recorded: &mut Vec<(SeqId, usize)>,
+    ) -> Result<MxArray> {
         let base = self.history.len();
         if base + 1 > self.context_window || token as usize >= self.config.vocab_size {
             return Err(Error::from_reason(
@@ -172,6 +765,11 @@ impl Decoder {
         adapter
             .record_tokens(&[token])
             .map_err(Error::from_reason)?;
+        // Register rollback IMMEDIATELY after `record_tokens` succeeds so a
+        // subsequent prefetch or embedding lookup failure rolls back this lane.
+        recorded.push((seq, 1));
+        #[cfg(test)]
+        check_fail_lane_start_after_record()?;
         self.prefetch_window_rows(&[token], &[], true)?;
         MxArray::tile(
             &self.embed_token(token)?,
@@ -180,7 +778,13 @@ impl Decoder {
     }
 
     /// Layer `i` over the lanes' `[1, rows, 4H]` streams.
-    fn lanes_layer(&mut self, x: &MxArray, lanes: &mut [Lane], i: usize) -> Result<MxArray> {
+    fn lanes_layer(
+        &mut self,
+        x: &MxArray,
+        lanes: &mut [Lane],
+        i: usize,
+        wave_qsa_layout: Option<&WaveQsaLayout>,
+    ) -> Result<MxArray> {
         let row = |a: &MxArray, j: usize| a.slice_axis(1, j as i64, j as i64 + 1);
         let x = if self.config.ple_layer_ids.contains(&(i + 1)) {
             let dtype = x.dtype()?;
@@ -238,20 +842,26 @@ impl Decoder {
             )?
         } else {
             let projections = self.attention_projections(&mixed, i)?;
-            let mut outputs = Vec::with_capacity(lanes.len());
-            for (j, lane) in lanes.iter_mut().enumerate() {
-                let input = row(&mixed, j)?;
-                let projections = projections.row(j)?;
-                outputs.push(self.as_lane(lane, true, |d| {
-                    d.paged_chunk_start = d.history.len();
-                    let mut cache = std::mem::take(&mut d.caches[i]);
-                    let out =
-                        d.attention_projected(&input, i, &mut cache, &projections, false, true);
-                    d.caches[i] = cache;
-                    out
-                })?);
-            }
-            let out = MxArray::concatenate_many(outputs.iter().collect(), Some(1))?;
+            let out = if let Some(batched) =
+                self.qsa_lanes_step_layer(&mixed, &projections, lanes, i, wave_qsa_layout)?
+            {
+                batched
+            } else {
+                let mut outputs = Vec::with_capacity(lanes.len());
+                for (j, lane) in lanes.iter_mut().enumerate() {
+                    let input = row(&mixed, j)?;
+                    let projections = projections.row(j)?;
+                    outputs.push(self.as_lane(lane, true, |d| {
+                        d.paged_chunk_start = d.history.len();
+                        let mut cache = std::mem::take(&mut d.caches[i]);
+                        let out =
+                            d.attention_projected(&input, i, &mut cache, &projections, false, true);
+                        d.caches[i] = cache;
+                        out
+                    })?);
+                }
+                MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
+            };
             self.linear_rows(
                 &out,
                 &format!("layers.{i}.self_attn.o_proj.weight"),

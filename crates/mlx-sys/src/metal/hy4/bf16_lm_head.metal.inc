@@ -34,6 +34,7 @@ if constexpr (FAST_K) {
               wb + size_t(vrow) * size_t(K) + col);
           const float4 w0 = float4(wp[0]);
           const float4 w1 = float4(wp[1]);
+#pragma unroll
           for (int r = 0; r < R_TILE; ++r) {
             const int row = row0 + r;
             if (row < M) {
@@ -89,6 +90,7 @@ if constexpr (FAST_K) {
           if (vrow < V) {
             const float4 w0 = float4(*reinterpret_cast<const device bfloat4*>(
                 wb + size_t(vrow) * size_t(K) + col));
+#pragma unroll
             for (int r = 0; r < R_TILE; ++r) {
               const int row = row0 + r;
               if (row < M) {

@@ -33,6 +33,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import { matchFamily } from '@mlx-node/agent/catalog';
+import { isDraftOnlyConfig } from '@mlx-node/lm/draft-companion';
 import { readGgufArchitectureSync } from '@mlx-node/lm/gguf-metadata';
 import { bareGgufFamily, ggufSplitPartNames, isGgufCompanionName } from '@mlx-node/lm/model-discovery';
 import { ggufNames, ggufVariant } from '@mlx-node/lm/model-variant';
@@ -1331,7 +1332,7 @@ export function discoverLocalModels(
     if (truncated) {
       warnings.push(`${entry.name}: directory too large to size fully; reported size is a lower bound`);
     }
-    if (Array.isArray(config.architectures) && config.architectures.includes('DFlash2DraftModel')) {
+    if (isDraftOnlyConfig(config)) {
       companions.push({ name: entry.name, path: full, sizeBytes, fileCount });
       continue;
     }

@@ -11,7 +11,9 @@ use super::cache::{WINDOW_SLACK, with_row_dtype};
 use super::config::HyV4FlashConfig;
 use super::engram::Hasher;
 use super::ladder::Ladder;
-use super::model::{Logits, Model, Output, OwnerRows, Session, Trace, Want, call_engram_rows};
+use super::model::{
+    Logits, Model, Output, OwnerRows, Session, TopkCapture, Trace, Want, call_engram_rows,
+};
 use super::moe::{ExpertSource, RowKind, forced, with_prefill_indirect_gu};
 use super::ops::head_logits;
 use super::prefill::{Driver, Grid, Prefilled};
@@ -480,6 +482,7 @@ fn last_row_and_hidden_rows() {
     let want_lh = Want {
         logits: Logits::Last,
         hidden: true,
+        topk: false,
     };
     let out = fwd(&f.model, &mut b, &ids, RowKind::Prefill, want_lh);
     assert_eq!(
@@ -493,9 +496,12 @@ fn last_row_and_hidden_rows() {
     assert_close(&rows, &all, "head of the hidden rows");
 
     let mut c = f.model.new_session(TINY_CTX).unwrap();
-    let Output { logits, hidden } =
-        fwd(&f.model, &mut c, &ids[..20], RowKind::Prefill, Want::STATE);
-    assert!(logits.is_none() && hidden.is_none() && c.len() == 20);
+    let Output {
+        logits,
+        hidden,
+        topk,
+    } = fwd(&f.model, &mut c, &ids[..20], RowKind::Prefill, Want::STATE);
+    assert!(logits.is_none() && hidden.is_none() && topk.is_empty() && c.len() == 20);
     let tail = decode(&f.model, &mut c, &ids[20..]);
     let tol = prefill_mma_tol();
     assert_within(&tail, &all[20..], "decode after state-only", tol, tol);
@@ -689,6 +695,9 @@ fn batched_bf16_head_four_owner_decode_wave_matches_alone_bitwise() {
         assert!(out.hidden.is_none());
     }
 
+    // Mixed-wants 4-owner wave of 6 rows (1+2+1+2): crosses into the M=6..=32
+    // 2-MMA hi+lo NAX regime, so verify tight FP32 parity against scalar M=1/2
+    // and exact bitwise invariance when comparing M=6 solo vs M=24 4-owner.
     let mixed_ids: [&[u32]; 4] = [&[11], &[12, 13], &[14], &[15, 16]];
     let mixed_wants = [
         Want::LAST,
@@ -697,6 +706,7 @@ fn batched_bf16_head_four_owner_decode_wave_matches_alone_bitwise() {
         Want {
             logits: Logits::Last,
             hidden: true,
+            topk: false,
         },
     ];
     let alone_mixed: Vec<_> = prompts
@@ -707,8 +717,8 @@ fn batched_bf16_head_four_owner_decode_wave_matches_alone_bitwise() {
             let mut s = prefilled(&f.model, p);
             let out = fwd(&f.model, &mut s, ids, RowKind::Decode, want);
             (
-                out.logits.as_ref().map(read_bits),
-                out.hidden.as_ref().map(read_bits),
+                out.logits.as_ref().map(read_f32),
+                out.hidden.as_ref().map(read_f32),
             )
         })
         .collect();
@@ -716,15 +726,64 @@ fn batched_bf16_head_four_owner_decode_wave_matches_alone_bitwise() {
     let (outs, evals_mixed) = step_wave(&f.model, &mut sessions, &mixed_ids, &mixed_wants, None);
     assert_eq!(evals_mixed, evals_1, "mixed-wants 4-owner wave evals");
     for (i, ((wl, wh), out)) in alone_mixed.iter().zip(&outs).enumerate() {
+        match (wl, out.logits.as_ref().map(read_f32)) {
+            (Some(want), Some(got)) => {
+                let d = max_abs_err(&got, want);
+                assert!(d < 1e-3, "mixed owner {i} logits max_abs {d}");
+            }
+            (None, None) => {}
+            _ => panic!("mixed owner {i} logits presence mismatch"),
+        }
+        match (wh, out.hidden.as_ref().map(read_f32)) {
+            (Some(want), Some(got)) => {
+                let d = max_abs_err(&got, want);
+                assert!(d < 1e-3, "mixed owner {i} hidden max_abs {d}");
+            }
+            (None, None) => {}
+            _ => panic!("mixed owner {i} hidden presence mismatch"),
+        }
+    }
+
+    // 4-owner DFly2-sized decode wave (4 × 6 = 24 rows, Want::ALL + hidden)
+    // must match solo M=6 bit-for-bit across all 4 owners in the M=6..=32
+    // 2-MMA hi+lo NAX regime (both trunk and BF16 LM head get 6 vs 24 rows).
+    let spec_ids: [&[u32]; 4] = [
+        &[11, 12, 13, 14, 15, 16],
+        &[21, 22, 23, 24, 25, 26],
+        &[31, 32, 33, 34, 35, 36],
+        &[41, 42, 43, 44, 45, 46],
+    ];
+    let spec_wants = [Want {
+        logits: Logits::All,
+        hidden: true,
+        topk: false,
+    }; 4];
+    let alone_spec: Vec<_> = prompts
+        .iter()
+        .zip(spec_ids)
+        .zip(spec_wants)
+        .map(|((p, ids), want)| {
+            let mut s = prefilled(&f.model, p);
+            let out = fwd(&f.model, &mut s, ids, RowKind::Decode, want);
+            (
+                out.logits.as_ref().map(read_bits),
+                out.hidden.as_ref().map(read_bits),
+            )
+        })
+        .collect();
+    let mut sessions: Vec<Session> = prompts.iter().map(|p| prefilled(&f.model, p)).collect();
+    let (outs_spec, evals_spec) = step_wave(&f.model, &mut sessions, &spec_ids, &spec_wants, None);
+    assert_eq!(evals_spec, evals_1, "4x6 DFly2-sized wave evals");
+    for (i, ((wl, wh), out)) in alone_spec.iter().zip(&outs_spec).enumerate() {
         assert_eq!(
             out.logits.as_ref().map(read_bits),
             *wl,
-            "mixed owner {i} logits"
+            "4x6 owner {i} logits must match solo M=6 bitwise"
         );
         assert_eq!(
             out.hidden.as_ref().map(read_bits),
             *wh,
-            "mixed owner {i} hidden"
+            "4x6 owner {i} hidden must match solo M=6 bitwise"
         );
     }
 }
@@ -958,6 +1017,7 @@ fn direct_mode_decode_wave_matches_partial_bitwise_with_single_eval() {
         Want {
             logits: Logits::All,
             hidden: true,
+            topk: false,
         },
     ];
     let (p_outs, _) = step_wave(&partial.model, &mut p_sesss, &wave_ids, &wave_wants, None);
@@ -1113,6 +1173,7 @@ fn mmap_mode_decode_and_prefill_match_direct_bank() {
         Want {
             logits: Logits::All,
             hidden: true,
+            topk: false,
         },
     ];
     let (d_outs, _) = step_wave(&direct.model, &mut d_sesss, &wave_ids, &wave_wants, None);
@@ -1326,6 +1387,9 @@ fn cross_chunk_engram_lookahead_bit_exact_and_prefetches_next_chunk() {
             self.events.lock().unwrap().push(Ev::Take(0));
             self.inner.take_prefetched(handle)
         }
+        fn cache_enabled(&self) -> bool {
+            self.inner.cache_enabled()
+        }
     }
 
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1431,4 +1495,140 @@ fn cross_chunk_engram_lookahead_bit_exact_and_prefetches_next_chunk() {
         .unwrap();
     assert!(matches!(res, Prefilled::Cancelled { at: 0 }));
     assert!(!la_rig.model.has_prefill_engram(&ids, 32));
+}
+
+#[test]
+fn wave_with_topk_captures_exact_selected_layers_and_shapes() {
+    let (f, ids) = (model_fixture(), prompt());
+    let indexed_layers: Vec<usize> = f
+        .model
+        .cfg()
+        .trunk()
+        .iter()
+        .enumerate()
+        .filter_map(|(l, lc)| (lc.attn == super::config::Attn::Indexed).then_some(l))
+        .collect();
+    let sliding_layer = f
+        .model
+        .cfg()
+        .trunk()
+        .iter()
+        .position(|lc| lc.attn == super::config::Attn::Sliding)
+        .unwrap();
+    assert!(!indexed_layers.is_empty());
+    let target_l = indexed_layers[0];
+
+    // 1. capture_topk = None returns empty topk even when want.topk = true.
+    let mut s_none = prefilled(&f.model, &ids[..16]);
+    let want_topk_only = Want {
+        logits: Logits::None,
+        hidden: false,
+        topk: true,
+    };
+    let out_none = f
+        .model
+        .forward_with_topk(
+            &mut s_none,
+            &ids[16..20],
+            RowKind::Decode,
+            want_topk_only,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(out_none.topk.is_empty());
+
+    // 2. last_row_only = false returns [rows, kmax] for requested indexed layer only
+    //    (sliding layers in `layers` are ignored cleanly).
+    let req_layers = [sliding_layer, target_l];
+    let mut s_all = prefilled(&f.model, &ids[..16]);
+    let out_all = f
+        .model
+        .forward_with_topk(
+            &mut s_all,
+            &ids[16..20],
+            RowKind::Decode,
+            Want {
+                logits: Logits::Last,
+                hidden: false,
+                topk: true,
+            },
+            None,
+            None,
+            Some(TopkCapture {
+                layers: &req_layers,
+                last_row_only: false,
+            }),
+        )
+        .unwrap();
+    assert_eq!(out_all.topk.len(), 1);
+    assert_eq!(out_all.topk[0].0, target_l);
+    let full_arr = &out_all.topk[0].1;
+    let kmax = full_arr.shape_at(1).unwrap();
+    assert_eq!(full_arr.shape().unwrap().as_ref(), &[4, kmax]);
+    let full_vals = full_arr.to_int32().unwrap().to_vec();
+
+    // 3. last_row_only = true returns [1, kmax] matching the last row of full capture,
+    //    and works on the !any_wanted path (logits = None, hidden = false, topk = true).
+    let mut s_last = prefilled(&f.model, &ids[..16]);
+    let out_last = f
+        .model
+        .forward_with_topk(
+            &mut s_last,
+            &ids[16..20],
+            RowKind::Decode,
+            want_topk_only,
+            None,
+            None,
+            Some(TopkCapture {
+                layers: &req_layers,
+                last_row_only: true,
+            }),
+        )
+        .unwrap();
+    assert!(out_last.logits.is_none() && out_last.hidden.is_none());
+    assert_eq!(out_last.topk.len(), 1);
+    assert_eq!(out_last.topk[0].0, target_l);
+    assert_eq!(out_last.topk[0].1.shape().unwrap().as_ref(), &[1, kmax]);
+    let last_vals = out_last.topk[0].1.to_int32().unwrap().to_vec();
+    let row3_start = 3 * kmax as usize;
+    assert_eq!(last_vals, full_vals[row3_start..row3_start + kmax as usize]);
+
+    // 4. Multi-owner selective capture: only owners with want.topk == true populate topk.
+    let mut o0 = prefilled(&f.model, &ids[..16]);
+    let mut o1 = prefilled(&f.model, &ids[..14]);
+    let mut owners = [
+        OwnerRows {
+            sess: &mut o0,
+            ids: &ids[16..20],
+            want: Want {
+                logits: Logits::Last,
+                hidden: false,
+                topk: true,
+            },
+        },
+        OwnerRows {
+            sess: &mut o1,
+            ids: &ids[14..17],
+            want: Want::LAST,
+        },
+    ];
+    let outs = f
+        .model
+        .step_with_topk(
+            &mut owners,
+            RowKind::Decode,
+            None,
+            None,
+            Some(TopkCapture {
+                layers: &[target_l],
+                last_row_only: true,
+            }),
+        )
+        .unwrap();
+    assert_eq!(outs[0].topk.len(), 1);
+    assert_eq!(outs[0].topk[0].0, target_l);
+    assert_eq!(outs[0].topk[0].1.to_int32().unwrap().to_vec(), last_vals);
+    assert!(outs[1].topk.is_empty());
 }

@@ -39,7 +39,7 @@ impl Decoder {
         &self,
         offsets: impl Iterator<Item = usize>,
     ) -> (Vec<[i64; 3]>, [usize; 3], bool) {
-        let media = self.scope.is_empty() && !self.positions.is_empty();
+        let media = self.scope.is_empty() && self.has_media_rope();
         let positions: Vec<_> = offsets
             .map(|pos| {
                 if media {

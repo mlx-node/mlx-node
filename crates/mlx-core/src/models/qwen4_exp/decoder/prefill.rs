@@ -115,6 +115,11 @@ impl Decoder {
         });
         self.rotary_tables.get_mut().clear();
         if result.is_err() {
+            if let Some(adapter) = &mut self.paged {
+                super::super::paged::drain_paged_writes_before_release(adapter);
+            } else {
+                super::super::paged::synchronize_gpu_streams();
+            }
             self.reset();
         } else {
             self.observe_pass(tokens.len(), started.elapsed());
@@ -344,6 +349,11 @@ impl Decoder {
         let logits = match result {
             Ok(logits) => logits,
             Err(error) => {
+                if let Some(adapter) = &mut self.paged {
+                    super::super::paged::drain_paged_writes_before_release(adapter);
+                } else {
+                    super::super::paged::synchronize_gpu_streams();
+                }
                 self.group_streams.clear();
                 self.reset();
                 return Err(error);
@@ -506,9 +516,15 @@ impl Decoder {
                 || i + 1 == layers)
             && !(defer_final && i + 1 == layers)
         {
-            adapter
-                .eval_pending_pool_writes()
-                .map_err(Error::from_reason)?;
+            if crate::engine::persistence::compiled_forward_backend_available() {
+                adapter
+                    .async_eval_pending_pool_writes()
+                    .map_err(Error::from_reason)?;
+            } else {
+                adapter
+                    .eval_pending_pool_writes()
+                    .map_err(Error::from_reason)?;
+            }
         }
         Ok(())
     }
@@ -652,6 +668,7 @@ impl Decoder {
         }
         if self.verification.is_none() {
             self.settle_cuda_pending_gdn()?;
+            self.settle_metal_pending_gdn()?;
         }
         let base = self.history.len();
         let started = std::time::Instant::now();
@@ -781,9 +798,11 @@ impl Decoder {
                         positions: self.positions.clone(),
                         rope_delta: self.rope_delta,
                         media_digests: self.media_digests.clone(),
+                        media_prompt_len: self.media_prompt_len,
                         last_chunk_hidden: Vec::new(),
                         cancelled: self.cancelled.clone(),
                         route_guard: self.route_guard.clone(),
+                        metal_pending_gdn: vec![None; self.config.num_hidden_layers],
                     })
                     .collect(),
             );
@@ -825,6 +844,13 @@ impl Decoder {
                     // reads, Layer 3 to keep GPU saturated while Layers 4..11
                     // build, then every 12 layers (5 async batches vs 48).
                     i == 0 || i == 3 || ((i + 1).is_multiple_of(12) && i + 1 < layers)
+                } else if self.weights.direct_identity_ready(layers)
+                    && crate::engine::persistence::compiled_forward_backend_available()
+                {
+                    // On Metal direct verify: submit right after Layer 0 so GPU
+                    // overlaps with Layer 1 PLE, then every 8 layers (6 flushes
+                    // instead of 48).
+                    matches!(i, 0 | 8 | 16 | 24 | 32 | 40)
                 } else {
                     true
                 };
@@ -857,7 +883,6 @@ impl Decoder {
                 self.paged_chunk_start = base;
             }
             self.caches[i] = cache;
-            super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
             if group {
                 #[cfg(test)]
                 if let Some(mut hook) = self.after_sweep.take() {
@@ -866,6 +891,7 @@ impl Decoder {
                 }
             }
         }
+        super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
         self.finish_taps(base)?;
         let last_tokens = windows[windows.len() - 1];
         let final_window = if carry {
@@ -912,16 +938,14 @@ impl Decoder {
             mixed
         };
         if !defer_final {
+            let mut completed = vec![&logits];
             if super::super::cuda_qwen4_fast_enabled() {
-                let mut completed = vec![&logits];
                 completed.extend(self.pending_state_arrays());
-                if let Some(taps) = &self.hidden_taps {
-                    completed.extend(taps.last_pass_arrays().iter());
-                }
-                MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
-            } else {
-                MxArray::eval_arrays_with_context(&[&logits], "qwen4::decoder::logits")?;
             }
+            if let Some(taps) = &self.hidden_taps {
+                completed.extend(taps.last_pass_arrays().iter());
+            }
+            MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
         }
         let filled = self.fill_records();
         tracing::debug!(

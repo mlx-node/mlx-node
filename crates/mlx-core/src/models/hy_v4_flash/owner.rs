@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use napi::{Error, Result};
@@ -101,7 +102,12 @@ struct CellMark {
     recent: Vec<u32>,
     layers: Vec<LayerMark>,
     draft: Option<DraftMark>,
+    rope_delta: i64,
+    media_digests: Vec<super::media::MediaDigest>,
+    media_prompt_len: usize,
 }
+
+static NEXT_BLOCK_TABLE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// One paged sequence's cell.
 pub struct OwnerCell {
@@ -113,6 +119,10 @@ pub struct OwnerCell {
     len: usize,
     segments: Vec<Weak<Segment>>,
     mark: Option<CellMark>,
+    block_table_gen: u64,
+    rope_delta: i64,
+    media_digests: Vec<super::media::MediaDigest>,
+    media_prompt_len: usize,
 }
 
 impl OwnerCell {
@@ -136,6 +146,10 @@ impl OwnerCell {
             len: 0,
             segments: Vec::new(),
             mark: None,
+            block_table_gen: NEXT_BLOCK_TABLE_GEN.fetch_add(1, Ordering::Relaxed),
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
         })
     }
 
@@ -148,6 +162,28 @@ impl OwnerCell {
         lineage: &[u32],
         draft: Option<Draft>,
     ) -> Result<Self> {
+        Self::from_state_inner(cfg, s, lineage, draft, false)
+    }
+
+    /// Like [`Self::from_state`], restoring only the trunk KV/indexer state
+    /// and explicitly dropping any MTP draft stored on a text checkpoint
+    /// (used when a multimodal turn resumes from a cached text prefix on a
+    /// native MTP load).
+    pub fn from_state_trunk_only(
+        cfg: &HyV4FlashConfig,
+        s: &PrefixState,
+        lineage: &[u32],
+    ) -> Result<Self> {
+        Self::from_state_inner(cfg, s, lineage, None, true)
+    }
+
+    fn from_state_inner(
+        cfg: &HyV4FlashConfig,
+        s: &PrefixState,
+        lineage: &[u32],
+        draft: Option<Draft>,
+        drop_state_draft: bool,
+    ) -> Result<Self> {
         if lineage.len() != s.row {
             return Err(bad(format!(
                 "a state at row {} for a lineage of {}",
@@ -155,6 +191,11 @@ impl OwnerCell {
                 lineage.len()
             )));
         }
+        let draft = if s.is_media() || drop_state_draft {
+            None
+        } else {
+            draft
+        };
         let mut cell = Self::new(cfg, draft)?;
         if cell.layers.len() != s.layers.len() {
             return Err(bad(format!(
@@ -175,17 +216,52 @@ impl OwnerCell {
             };
             *c = part;
         }
-        match (cell.draft.as_mut(), &s.draft) {
-            (None, None) => {}
-            (Some(d), Some(ds)) => {
-                fill_draft(d, ds)?;
-                cell.segments = ds.segments.iter().map(Arc::downgrade).collect();
+        if !drop_state_draft {
+            match (cell.draft.as_mut(), &s.draft) {
+                (None, None) => {}
+                (Some(d), Some(ds)) => {
+                    fill_draft(d, ds)?;
+                    cell.segments = ds.segments.iter().map(Arc::downgrade).collect();
+                }
+                _ => return Err(bad("a state and a cell that differ in the MTP layer")),
             }
-            _ => return Err(bad("a state and a cell that differ in the MTP layer")),
         }
         cell.len = s.row;
         cell.recent = lineage[s.row.saturating_sub(cell.back)..].to_vec();
+        cell.rope_delta = s.rope_delta;
+        cell.media_digests = s.media_digests.clone();
+        cell.media_prompt_len = s.media_prompt_len;
         Ok(cell)
+    }
+
+    pub fn rope_delta(&self) -> i64 {
+        self.rope_delta
+    }
+
+    pub fn media_digests(&self) -> &[super::media::MediaDigest] {
+        &self.media_digests
+    }
+
+    pub fn media_prompt_len(&self) -> usize {
+        self.media_prompt_len
+    }
+
+    pub fn is_media(&self) -> bool {
+        !self.media_digests.is_empty()
+    }
+
+    pub fn set_media(
+        &mut self,
+        rope_delta: i64,
+        digests: Vec<super::media::MediaDigest>,
+        media_prompt_len: usize,
+    ) {
+        self.rope_delta = rope_delta;
+        self.media_digests = digests;
+        self.media_prompt_len = media_prompt_len;
+        if !self.media_digests.is_empty() {
+            self.drop_draft();
+        }
     }
 
     /// Positions the trunk holds.
@@ -195,6 +271,17 @@ impl OwnerCell {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Monotonic generation bumped when this sequence's paged block table is
+    /// released, preempted, or re-created (unchanged across normal appends and
+    /// in-place truncations).
+    pub fn block_table_gen(&self) -> u64 {
+        self.block_table_gen
+    }
+
+    pub fn bump_block_table_gen(&mut self) {
+        self.block_table_gen = NEXT_BLOCK_TABLE_GEN.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn layers(&self) -> &[CellLayer] {
@@ -279,6 +366,9 @@ impl OwnerCell {
             recent: self.recent.clone(),
             layers,
             draft,
+            rope_delta: self.rope_delta,
+            media_digests: self.media_digests.clone(),
+            media_prompt_len: self.media_prompt_len,
         })
     }
 
@@ -303,6 +393,9 @@ impl OwnerCell {
         self.segments.truncate(m.len.saturating_sub(1) / BLOCK_ROWS);
         self.len = m.len;
         self.recent = m.recent;
+        self.rope_delta = m.rope_delta;
+        self.media_digests = m.media_digests;
+        self.media_prompt_len = m.media_prompt_len;
         Ok(())
     }
 
@@ -435,6 +528,11 @@ impl OwnerCell {
         }
         self.len = len;
         self.recent = history[len.saturating_sub(self.back)..len].to_vec();
+        if len == 0 {
+            self.rope_delta = 0;
+            self.media_digests.clear();
+            self.media_prompt_len = 0;
+        }
         Ok(())
     }
 
@@ -442,13 +540,33 @@ impl OwnerCell {
     /// or with a draft not settled there (`len - 1` rows and the seed of
     /// row `len - 1`).
     pub fn state(&mut self) -> Result<Option<PrefixState>> {
+        self.state_with_media(None)
+    }
+
+    /// Like [`Self::state`], optionally overriding the causal media metadata
+    /// at the current block row (used during multimodal prefill before the
+    /// final chunk sets cell-wide `rope_delta`).
+    pub fn state_with_media(
+        &mut self,
+        media_override: Option<(i64, Vec<super::media::MediaDigest>, usize)>,
+    ) -> Result<Option<PrefixState>> {
         let b = self.len;
         if b == 0 || !b.is_multiple_of(BLOCK_ROWS) {
             return Ok(None);
         }
-        let draft = if self.draft.is_some() {
-            match self.draft_state(b)? {
-                Some(d) => Some(d),
+        let (rope_delta, media_digests, media_prompt_len) = match media_override {
+            Some(m) => m,
+            None => (
+                self.rope_delta,
+                self.media_digests.clone(),
+                self.media_prompt_len,
+            ),
+        };
+        let is_media = !media_digests.is_empty();
+        // Media prefix states always omit native MTP draft segments.
+        let draft_parts = if self.draft.is_some() && !is_media {
+            match self.draft_state_lazy(b)? {
+                Some(parts) => Some(parts),
                 None => return Ok(None),
             }
         } else {
@@ -462,24 +580,62 @@ impl OwnerCell {
                 CellLayer::Index(ix) => ix.tail().snapshot_lazy().map(StateLayer::Tail),
             })
             .collect::<Result<_>>()?;
-        let live: Vec<&MxArray> = layers
+        let mut live: Vec<&MxArray> = layers
             .iter()
             .filter_map(|sl| match sl {
                 StateLayer::Window(s) => s.rows(),
                 StateLayer::Tail(t) => t.rows(),
             })
             .collect();
+        if let Some((_, fresh, open, tail, seed)) = &draft_parts {
+            for s in fresh {
+                live.push(&s.kv);
+                live.push(&s.pooled);
+            }
+            if let Some(o) = open {
+                live.push(&o.kv);
+                live.extend(o.pooled.iter());
+            }
+            if let Some(r) = tail.rows() {
+                live.push(r);
+            }
+            live.push(seed);
+        }
         if !live.is_empty() {
             MxArray::eval_arrays_with_context(&live, "hy_v4_flash window state")?;
         }
+        let draft = draft_parts.map(|(mut segments, fresh, open, tail, seed)| {
+            segments.extend(fresh.into_iter().map(Arc::new));
+            self.segments = segments.iter().map(Arc::downgrade).collect();
+            DraftState {
+                segments,
+                open,
+                tail,
+                seed,
+            }
+        });
         Ok(Some(PrefixState {
             row: b,
             layers,
             draft,
+            rope_delta,
+            media_digests,
+            media_prompt_len,
         }))
     }
 
-    fn draft_state(&mut self, b: usize) -> Result<Option<DraftState>> {
+    fn draft_state_lazy(
+        &self,
+        b: usize,
+    ) -> Result<
+        Option<(
+            Vec<Arc<Segment>>,
+            Vec<Segment>,
+            Option<OpenRows>,
+            TokTail,
+            MxArray,
+        )>,
+    > {
         let Some(d) = self.draft.as_ref() else {
             return Ok(None);
         };
@@ -490,24 +646,20 @@ impl OwnerCell {
         if d.len() != m || d.index().len() != m || d.index().pooled_len() != m / self.kpool {
             return Ok(None);
         }
-        let tail = d.index().tail().snapshot()?;
-        draft_state_at(d, m, self.kpool, &mut self.segments, tail, seed).map(Some)
+        let tail = d.index().tail().snapshot_lazy()?;
+        let (segments, fresh, open) =
+            build_draft_state_lazy(d, m, self.kpool, &self.segments, &tail)?;
+        Ok(Some((segments, fresh, open, tail, seed)))
     }
 }
 
-/// The MTP part of a state whose draft settled at `m` rows: segments of
-/// the whole 32-row blocks below `m` (the ones `shared` still holds are
-/// reused, the rest copied and recorded there), the open rows past them,
-/// `tail` and `seed`. `d` must hold at least `m` rows and their closed
-/// groups.
-pub fn draft_state_at(
+fn build_draft_state_lazy(
     d: &Draft,
     m: usize,
     kpool: usize,
-    shared: &mut Vec<Weak<Segment>>,
-    tail: TokTail,
-    seed: MxArray,
-) -> Result<DraftState> {
+    shared: &[Weak<Segment>],
+    tail: &TokTail,
+) -> Result<(Vec<Arc<Segment>>, Vec<Segment>, Option<OpenRows>)> {
     if d.len() < m || d.index().pooled_len() < m / kpool || tail.len() != m {
         return Err(bad(format!(
             "a draft of {} rows and {} groups for a state of {m} rows",
@@ -520,8 +672,7 @@ pub fn draft_state_at(
     let rows = |a: &MxArray, w: i64, lo: usize, hi: usize| -> Result<MxArray> {
         a.slice(&[lo as i64, 0], &[hi as i64, w])?.deep_copy()
     };
-    let mut segments: Vec<Arc<Segment>> =
-        shared.iter().take(full).map_while(Weak::upgrade).collect();
+    let segments: Vec<Arc<Segment>> = shared.iter().take(full).map_while(Weak::upgrade).collect();
     let mut fresh = Vec::new();
     let mut open = None;
     if m > 0 {
@@ -546,6 +697,23 @@ pub fn draft_state_at(
             });
         }
     }
+    Ok((segments, fresh, open))
+}
+
+/// The MTP part of a state whose draft settled at `m` rows: segments of
+/// the whole 32-row blocks below `m` (the ones `shared` still holds are
+/// reused, the rest copied and recorded there), the open rows past them,
+/// `tail` and `seed`. `d` must hold at least `m` rows and their closed
+/// groups.
+pub fn draft_state_at(
+    d: &Draft,
+    m: usize,
+    kpool: usize,
+    shared: &mut Vec<Weak<Segment>>,
+    tail: TokTail,
+    seed: MxArray,
+) -> Result<DraftState> {
+    let (mut segments, fresh, open) = build_draft_state_lazy(d, m, kpool, shared, &tail)?;
     let mut live: Vec<&MxArray> = fresh.iter().flat_map(|s| [&s.kv, &s.pooled]).collect();
     if let Some(o) = &open {
         live.push(&o.kv);
@@ -596,6 +764,8 @@ pub fn fill_draft(d: &mut Draft, ds: &DraftState) -> Result<()> {
 pub struct Owners {
     cells: HashMap<SeqId, OwnerCell>,
     active: Option<SeqId>,
+    access_seq: u64,
+    last_used: HashMap<SeqId, u64>,
 }
 
 impl Owners {
@@ -620,6 +790,19 @@ impl Owners {
         self.active
     }
 
+    pub fn seq_ids(&self) -> impl Iterator<Item = SeqId> + '_ {
+        self.cells.keys().copied()
+    }
+
+    pub fn last_used(&self, seq: SeqId) -> u64 {
+        self.last_used.get(&seq).copied().unwrap_or(0)
+    }
+
+    pub fn touch(&mut self, seq: SeqId) {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.last_used.insert(seq, self.access_seq);
+    }
+
     /// Makes `seq` the active owner, parking the one before; a new owner
     /// gets `make()`.
     pub fn activate(
@@ -631,6 +814,8 @@ impl Owners {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(make()?),
         };
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.last_used.insert(seq, self.access_seq);
         self.active = Some(seq);
         Ok(cell)
     }
@@ -668,12 +853,14 @@ impl Owners {
         if self.cells.contains_key(&seq) {
             return Err(bad(format!("owner {seq} already holds a cell")));
         }
+        self.touch(seq);
         self.cells.insert(seq, cell);
         Ok(())
     }
 
     /// Drops `seq`'s cell.
     pub fn release(&mut self, seq: SeqId) -> Option<OwnerCell> {
+        self.last_used.remove(&seq);
         self.take(seq)
     }
 
@@ -687,6 +874,7 @@ impl Owners {
 
     pub fn clear(&mut self) {
         self.cells.clear();
+        self.last_used.clear();
         self.active = None;
     }
 }

@@ -43,11 +43,24 @@ impl Owner {
         }
     }
 }
+enum PendingTarget {
+    /// 0-draft multi-lane `lanes_step_with_taps` (`tokens.len() == 1`).
+    SingleStep {
+        base: Box<DecoderState>,
+        after: Box<DecoderState>,
+    },
+    /// Zero-clone speculative verification ticket (`L = 1..=4`, `1..=4` rows/lane).
+    /// Applies in-place to the lane's settled pre-wave `DecoderState` on `commit_mtp`.
+    Ticket(super::decoder::VerifyLaneTicket),
+}
+
 struct Pending {
-    base: DecoderState,
-    after: Vec<DecoderState>,
+    target: PendingTarget,
+    base_pos: usize,
     hidden: Vec<MxArray>,
     tokens: Vec<u32>,
+    taps: Option<super::decoder::TappedRows>,
+    logits: MxArray,
 }
 #[derive(Default)]
 pub struct State {
@@ -136,6 +149,11 @@ impl State {
     /// Whether the scheduler began speculation on `seq`'s owner.
     pub(super) fn speculative(&self, seq: u32) -> bool {
         self.owners.get(&seq).is_some_and(|owner| owner.speculative)
+    }
+    /// Whether `seq` currently holds an uncommitted verifier transaction.
+    #[cfg(test)]
+    pub(super) fn has_pending(&self, seq: u32) -> bool {
+        self.pending.contains_key(&seq)
     }
     pub fn owner_frontier(&self, seq: u32) -> Option<usize> {
         self.owners.get(&seq).map(|owner| owner.frontier)
@@ -492,78 +510,357 @@ impl Inner {
             keep_probabilities: confidence.then_some(keep_probabilities),
         })
     }
+    pub fn validate_verify_row(&mut self, row: &ScheduledVerifyRow) -> Result<()> {
+        if self.mtp.pending.contains_key(&row.seq_id) {
+            return Err(Error::from_reason(
+                "Qwen4 verifier transaction already open for sequence",
+            ));
+        }
+        if row.tokens.is_empty() || row.tokens.len() > 4 {
+            return Err(Error::from_reason(
+                "Qwen4 verifier width must be 1-4 tokens",
+            ));
+        }
+        let history_len = if self.active_seq == Some(row.seq_id) {
+            self.decoder.history.len()
+        } else if let Some(state) = self.rows.get(&row.seq_id) {
+            state.history().len()
+        } else {
+            return Err(Error::from_reason(
+                "Qwen4 verifier row has no recurrent state",
+            ));
+        };
+        if history_len != row.first_position as usize {
+            return Err(Error::from_reason(format!(
+                "Qwen4 verifier frontier mismatch: history={history_len} row={}",
+                row.first_position
+            )));
+        }
+        Ok(())
+    }
+
     pub fn verify_mtp(&mut self, rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
         if !self.mtp.pending.is_empty() {
             return Err(Error::from_reason(
                 "Qwen4 verifier transaction already open",
             ));
         }
-        let mut logits = Vec::new();
-        for row in rows {
-            self.activate_paged_seq(row.seq_id)?;
-            if self.decoder.history.len() != row.first_position as usize
-                || row.tokens.is_empty()
-                || row.tokens.len() > 4
-            {
-                return Err(Error::from_reason(
-                    "Qwen4 verifier frontier or width mismatch",
-                ));
+        let total_rows: usize = rows.iter().map(|r| r.tokens.len()).sum();
+        let capture_taps = self.draft.is_some() && self.decoder.hidden_tap_layers().is_some();
+
+        // Fast path 1 (P0-3): 0-draft multi-lane wave (all rows len == 1) ->
+        // dispatch through ONE batched `lanes_step_with_taps` pass instead of
+        // N serial 48-layer `verify_chunk` sweeps!
+        if rows.len() >= 2
+            && rows.len() <= super::decoder::LANE_ROWS
+            && rows.iter().all(|r| r.tokens.len() == 1)
+            && self.decoder.weights.plan.direct
+        {
+            for row in rows {
+                self.validate_verify_row(row)?;
             }
-            let mut pending = Pending {
-                base: self.decoder.snapshot(),
-                after: Vec::new(),
-                hidden: Vec::new(),
-                tokens: row.tokens.clone(),
-            };
-            let result = self.decoder.verify_chunk(&row.tokens);
-            let (batch_logits, states) = match result {
-                Ok(value) => value,
+            self.note_verify_wave_start(rows.len(), total_rows);
+            let mut lanes = Vec::with_capacity(rows.len());
+            let mut bases = Vec::with_capacity(rows.len());
+            for row in rows {
+                self.activate_paged_seq(row.seq_id)?;
+                self.active_seq = None;
+                let state = self.decoder.take_state();
+                bases.push(state.clone());
+                lanes.push(super::decoder::Lane {
+                    seq: row.seq_id,
+                    token: row.tokens[0],
+                    state,
+                });
+            }
+            let result = self.decoder.lanes_step_with_taps(&mut lanes, capture_taps);
+            match result {
+                Ok((logits, lane_taps)) => {
+                    for (((lane, base), row), taps) in
+                        lanes.into_iter().zip(bases).zip(rows).zip(lane_taps)
+                    {
+                        let base_pos = base.history().len();
+                        let hidden = lane.state.last_chunk_hidden().to_vec();
+                        let after_state = lane.state.clone();
+                        self.rows.insert(lane.seq, lane.state);
+                        self.mtp.pending.insert(
+                            row.seq_id,
+                            Pending {
+                                target: PendingTarget::SingleStep {
+                                    base: Box::new(base),
+                                    after: Box::new(after_state),
+                                },
+                                base_pos,
+                                hidden,
+                                tokens: row.tokens.clone(),
+                                taps,
+                                logits: logits.clone(),
+                            },
+                        );
+                    }
+                    return Ok(logits);
+                }
                 Err(error) => {
+                    for (lane, base) in lanes.into_iter().zip(bases) {
+                        self.rows.insert(lane.seq, base);
+                        self.mtp.release(lane.seq);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        // Fast path 2 (Wave 2): unified batched multi-lane & solo speculative
+        // verify (`L = 1..=4`, `total_rows <= 16`) -> ONE 48-layer `verify_lanes`
+        // pass with deferred-fold GDN (36 dispatches/wave), batched PLE (1 pre-conv),
+        // batched paged QSA (12 dispatches/wave, 0 gather copies), and zero-clone
+        // `VerifyLaneTicket` (zero `DecoderState` clones!).
+        if !rows.is_empty()
+            && rows.len() <= super::decoder::LANE_ROWS
+            && total_rows <= 16
+            && rows.iter().all(|r| (1..=4).contains(&r.tokens.len()))
+            && (rows.len() == 1 || self.decoder.weights.plan.direct)
+        {
+            for row in rows {
+                self.validate_verify_row(row)?;
+            }
+            if capture_taps && rows.len() == 1 {
+                let earlier = self.decoder.take_hidden_taps();
+                if !earlier.is_empty() {
+                    self.record_earlier_draft_taps(rows[0].seq_id, earlier);
+                }
+            }
+            self.note_verify_wave_start(rows.len(), total_rows);
+            let mut vlanes = Vec::with_capacity(rows.len());
+            for row in rows {
+                self.activate_paged_seq(row.seq_id)?;
+                self.active_seq = None;
+                let state = self.decoder.take_state();
+                vlanes.push(super::decoder::VerifyLane {
+                    seq: row.seq_id,
+                    tokens: row.tokens.clone(),
+                    state,
+                    ticket: None,
+                });
+            }
+            let result = self.decoder.verify_lanes(&mut vlanes, capture_taps);
+            match result {
+                Ok(logits) => {
+                    for (lane, row) in vlanes.into_iter().zip(rows) {
+                        let mut ticket = lane.ticket.ok_or_else(|| {
+                            Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
+                        })?;
+                        let base_pos = ticket.base_history_len;
+                        let hidden = ticket.hidden_rows.clone();
+                        let taps = ticket.taps.take();
+                        self.rows.insert(lane.seq, lane.state);
+                        self.mtp.pending.insert(
+                            row.seq_id,
+                            Pending {
+                                target: PendingTarget::Ticket(ticket),
+                                base_pos,
+                                hidden,
+                                tokens: row.tokens.clone(),
+                                taps,
+                                logits: logits.clone(),
+                            },
+                        );
+                    }
+                    return Ok(logits);
+                }
+                Err(error) => {
+                    for lane in vlanes {
+                        self.rows.insert(lane.seq, lane.state);
+                        self.mtp.release(lane.seq);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        // Multi-row partial-store fallback: run each row through solo `verify_lanes`
+        // (`L = 1`) so zero `DecoderState` clones are needed here either.
+        for row in rows {
+            self.validate_verify_row(row)?;
+        }
+        self.note_verify_wave_start(rows.len(), total_rows);
+        let mut logits = Vec::with_capacity(rows.len());
+        for row in rows {
+            if capture_taps {
+                let earlier = self.decoder.take_hidden_taps();
+                if !earlier.is_empty() {
+                    self.record_earlier_draft_taps(row.seq_id, earlier);
+                }
+            }
+            self.activate_paged_seq(row.seq_id)?;
+            self.active_seq = None;
+            let state = self.decoder.take_state();
+            let mut vlanes = vec![super::decoder::VerifyLane {
+                seq: row.seq_id,
+                tokens: row.tokens.clone(),
+                state,
+                ticket: None,
+            }];
+            match self.decoder.verify_lanes(&mut vlanes, capture_taps) {
+                Ok(batch_logits) => {
+                    let lane = vlanes.remove(0);
+                    let mut ticket = lane.ticket.ok_or_else(|| {
+                        Error::from_reason("Qwen4 verify_lanes did not produce a lane ticket")
+                    })?;
+                    let base_pos = ticket.base_history_len;
+                    let hidden = ticket.hidden_rows.clone();
+                    let taps = ticket.taps.take();
+                    self.rows.insert(lane.seq, lane.state);
+                    self.mtp.pending.insert(
+                        row.seq_id,
+                        Pending {
+                            target: PendingTarget::Ticket(ticket),
+                            base_pos,
+                            hidden,
+                            tokens: row.tokens.clone(),
+                            taps,
+                            logits: batch_logits.clone(),
+                        },
+                    );
+                    logits.push(batch_logits);
+                }
+                Err(error) => {
+                    let lane = vlanes.remove(0);
+                    self.rows.insert(lane.seq, lane.state);
                     self.mtp.release(row.seq_id);
                     return Err(error);
                 }
-            };
-            // Shared speculative sampling expects [queries, 1, vocabulary]
-            // and transposes each owner's slice to [1, queries, vocabulary].
-            logits.push(batch_logits.expand_dims(1)?);
-            pending.hidden = self.decoder.last_chunk_hidden.clone();
-            pending.after = states;
-            self.mtp.pending.insert(row.seq_id, pending);
+            }
         }
-        MxArray::concatenate_many(logits.iter().collect(), Some(0))
+        if logits.len() == 1 {
+            Ok(logits.remove(0))
+        } else {
+            MxArray::concatenate_many(logits.iter().collect(), Some(0))
+        }
     }
     pub fn commit_mtp(&mut self, rows: &[ScheduledVerifyCommit]) -> Result<Vec<Result<()>>> {
         let mut results = Vec::with_capacity(rows.len());
+        let mut committed_taps = Vec::new();
+        let mut synced = false;
         for row in rows {
             results.push((|| {
-                let pending = self.mtp.pending.remove(&row.seq_id).ok_or_else(|| {
-                    Error::from_reason("Qwen4 verifier commit has no transaction")
-                })?;
-                if row.keep > pending.tokens.len() {
+                // Phase 1: validate pending transaction & `row.keep` BEFORE
+                // removing `pending`, rolling back paged KV, or mutating decoder.
+                let (tokens_len, needs_sync) = {
+                    let pending = self.mtp.pending.get(&row.seq_id).ok_or_else(|| {
+                        Error::from_reason("Qwen4 verifier commit has no transaction")
+                    })?;
+                    if row.keep > pending.tokens.len() {
+                        return Err(Error::from_reason(
+                            "Qwen4 verifier commit exceeds verified rows",
+                        ));
+                    }
+                    let needs_sync = !synced
+                        && !unsafe { mlx_sys::mlx_array_is_available(pending.logits.as_raw_ptr()) };
+                    (pending.tokens.len(), needs_sync)
+                };
+                if self.decoder.paged.is_none() {
                     return Err(Error::from_reason(
-                        "Qwen4 verifier commit exceeds verified rows",
+                        "Qwen4 verifier commit has no paged cache",
                     ));
                 }
+                // Rollback safety: if the caller did not already evaluate the
+                // lazy verify logits (e.g. direct test or abort), drain GPU
+                // before rolling back KV blocks or restoring state.
+                if needs_sync {
+                    crate::array::synchronize();
+                    synced = true;
+                }
                 self.activate_paged_seq(row.seq_id)?;
+
+                // Phase 2: fallible staging (+ non-direct frontier evaluation)
+                // BEFORE mutating `self.decoder`, rolling back paged KV, or
+                // removing `pending` from `self.mtp.pending`.
+                let prepared_ticket = match &self
+                    .mtp
+                    .pending
+                    .get(&row.seq_id)
+                    .ok_or_else(|| Error::from_reason("Qwen4 verifier commit has no transaction"))?
+                    .target
+                {
+                    PendingTarget::SingleStep { .. } => None,
+                    PendingTarget::Ticket(ticket) => {
+                        let prepared = ticket.prepare_commit(
+                            &self.decoder.caches,
+                            row.keep,
+                            &self.decoder.config,
+                        )?;
+                        // Non-direct/partial stores evaluate their frontier eagerly
+                        // during verify; materialize the tiny rebuilt `ple_conv` /
+                        // `index_tail` slices here BEFORE mutating state or rolling
+                        // back KV. Direct-mode Metal keeps them lazy (zero extra syncs!).
+                        if !self
+                            .decoder
+                            .weights
+                            .direct_identity_ready(self.decoder.config.num_hidden_layers)
+                        {
+                            let lazy_frontier: Vec<&MxArray> = prepared
+                                .arrays()
+                                .into_iter()
+                                .chain(self.decoder.caches.iter().flat_map(|c| c.arrays()))
+                                .filter(|a| !unsafe {
+                                    mlx_sys::mlx_array_is_available(a.as_raw_ptr())
+                                })
+                                .collect();
+                            if !lazy_frontier.is_empty() {
+                                MxArray::eval_arrays_with_context(
+                                    &lazy_frontier,
+                                    "qwen4::mtp::commit_frontier",
+                                )?;
+                            }
+                        }
+                        Some(prepared)
+                    }
+                };
+
+                // Phase 3: roll back rejected paged KV tokens BEFORE removing
+                // `pending` or mutating `self.decoder`.
                 self.decoder
                     .paged
                     .as_mut()
                     .ok_or_else(|| Error::from_reason("Qwen4 verifier commit has no paged cache"))?
-                    .rollback_last_tokens((pending.tokens.len() - row.keep) as u32)
+                    .rollback_last_tokens((tokens_len - row.keep) as u32)
                     .map_err(Error::from_reason)?;
-                let state = if row.keep == 0 {
-                    pending.base
-                } else {
-                    pending.after[row.keep - 1].clone()
-                };
-                self.decoder.restore_state(state);
+
+                // Phase 4: infallible commit point — remove `pending`, apply
+                // state in-place, and update `saved_history`.
+                let pending = self.mtp.pending.remove(&row.seq_id).ok_or_else(|| {
+                    Error::from_reason("Qwen4 verifier commit has no transaction")
+                })?;
+                let base_pos = pending.base_pos;
+                match (pending.target, prepared_ticket) {
+                    (PendingTarget::SingleStep { base, after }, None) => {
+                        let state = if row.keep == 0 { *base } else { *after };
+                        self.decoder.restore_state(state);
+                    }
+                    (PendingTarget::Ticket(_), Some(prepared)) => {
+                        prepared.apply_to_decoder(&mut self.decoder);
+                    }
+                    _ => unreachable!("Qwen4 pending target changed during commit_mtp"),
+                }
                 self.saved_history = self.decoder.history.clone();
+                if row.keep > 0
+                    && let Some(taps) = pending.taps
+                {
+                    committed_taps.push((row.seq_id, base_pos, row.keep, taps));
+                }
                 self.observe_mtp(
                     row.seq_id,
                     &pending.tokens[..row.keep],
                     &pending.hidden[..row.keep],
                 )
             })());
+        }
+        if !rows.is_empty() && results.iter().any(Result::is_ok) {
+            self.note_verify_wave_complete();
+        }
+        if !committed_taps.is_empty() {
+            self.record_committed_draft_taps(committed_taps)?;
         }
         Ok(results)
     }

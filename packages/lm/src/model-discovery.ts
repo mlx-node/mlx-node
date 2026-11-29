@@ -4,6 +4,7 @@ import type { Dirent } from 'node:fs';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
+import { isDraftOnlyConfig, isDraftOnlyDirectory } from './draft-companion.js';
 import {
   launchPresetFor,
   familyTraitsFor,
@@ -40,6 +41,7 @@ import {
 } from './model-variant.js';
 
 export {
+  ggufProjectorChecksParent,
   ggufSplitPartNames,
   isGgufCompanionName,
   isGgufProjectorName,
@@ -277,6 +279,76 @@ async function inkling2PairsProjector(dir: string, weightPath: string): Promise<
   }
 }
 
+async function matchingClipProjectors(
+  dir: string,
+  expectedProjectorType: string,
+  embeddingLength: number | undefined,
+): Promise<string[]> {
+  const projectors: string[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    if (!isGgufProjectorName(entry.name) || (await resolveDirentKind(dir, entry)) !== 'file') continue;
+    try {
+      const metadata = await readGgufDiscoveryMetadata(join(dir, entry.name));
+      if (
+        metadata.architecture === 'clip' &&
+        metadata.hasVisionEncoder === true &&
+        metadata.clipProjectorType === expectedProjectorType &&
+        metadata.projectionDim !== undefined &&
+        (embeddingLength === undefined || metadata.projectionDim === embeddingLength)
+      ) {
+        projectors.push(entry.name);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return projectors;
+}
+
+/**
+ * Whether a GGUF load of `weightPath` for `architecture` (`qwen4exp` or `hy_v4_flash`) pairs a CLIP vision projector
+ * from `searchDirs` (checked in sibling-before-parent, logical-before-canonical order, deduplicated by canonical path
+ * to mirror Rust's `attach_mmproj` / `discover_hy4_mmproj`): only a readable `mmproj-*.gguf` with
+ * `general.architecture === "clip"`, `clip.has_vision_encoder === true`, `clip.projector_type === expectedProjectorType`,
+ * and matching `clip.vision.projection_dim` counts, and same-tier ties fail closed.
+ */
+async function clipPairsProjector(
+  architecture: string,
+  expectedProjectorType: string,
+  searchDirs: readonly string[],
+  weightPath: string,
+  embeddingLength: number | undefined,
+): Promise<boolean> {
+  try {
+    const weightName = basename(await realpath(weightPath));
+    const seen = new Set<string>();
+    for (const candidateDir of searchDirs) {
+      let canonicalDir: string;
+      try {
+        canonicalDir = await realpath(candidateDir);
+      } catch {
+        continue;
+      }
+      if (seen.has(canonicalDir)) continue;
+      seen.add(canonicalDir);
+      let matched: string[];
+      try {
+        matched = await matchingClipProjectors(canonicalDir, expectedProjectorType, embeddingLength);
+      } catch {
+        continue;
+      }
+      if (matched.length === 0) continue;
+      const choice = pickGgufProjector(architecture, weightName, matched);
+      if (choice === undefined) return false;
+      if (choice.name !== undefined) return true;
+      if (choice.tied.length > 0) return false;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function readDiscoveryMetadata(
   modelPath: string,
   modelType: ModelType,
@@ -291,7 +363,7 @@ async function readDiscoveryMetadata(
       : undefined;
     const supportsImages =
       familyDataFor(modelType)?.visionConfigKeys?.some((key) => nonEmptyRecord(config[key])) ?? false;
-    const draftOnly = Array.isArray(config.architectures) && config.architectures.includes('DFlash2DraftModel');
+    const draftOnly = isDraftOnlyConfig(config);
 
     return {
       contextWindow: root ?? nested ?? fallbackContextWindow,
@@ -372,6 +444,7 @@ export async function discoverLocalChatModels(
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
+  const modelsDirReal = await realpath(modelsDir).catch(() => modelsDir);
   // Collision resolution below gives the first occurrence the bare filename
   // stem. Directory enumeration order is unspecified, so sort before assigning
   // IDs to keep persisted `mlx/<id>` selections stable across filesystems.
@@ -397,7 +470,8 @@ export async function discoverLocalChatModels(
     format: ModelFormat,
     splitFileId: string | undefined,
     naming: (config: unknown, id: string) => ModelVariantName,
-    ggufMetadata?: Pick<GgufDiscoveryMetadata, 'chatTemplate' | 'hasEmbeddedGpt2Tokenizer'>,
+    ggufMetadata?: Pick<GgufDiscoveryMetadata, 'chatTemplate' | 'hasEmbeddedGpt2Tokenizer' | 'embeddingLength'>,
+    ggufProjectorDirs?: readonly string[],
   ): Promise<void> => {
     const decision = familyDataFor(modelType)?.kind === 'decision' && opts?.includeDecisions === true;
     if (NON_GENERATIVE_FAMILY_IDS.has(modelType) && !decision) return;
@@ -448,13 +522,30 @@ export async function discoverLocalChatModels(
       return;
     }
 
-    // A Qwen3.5, Inkling2 or Gemma4 GGUF load takes its vision tower only from a sibling mmproj, and a Qwen3.5 MoE
-    // GGUF load never takes one (native_gguf_preflight). Qwen3.5 and Inkling2 ignore config.json; Gemma4 looks for the
-    // projector only when config.json declares a vision tower (gemma4_native_preflight).
+    // A Qwen3.5, Qwen4Exp, Hy4-flash, Inkling2 or Gemma4 GGUF load takes its vision tower only from a companion mmproj,
+    // and a Qwen3.5 MoE GGUF load never takes one (native_gguf_preflight). Qwen3.5, Qwen4Exp, Hy4-flash and Inkling2
+    // ignore config.json; Gemma4 looks for the projector only when config.json declares a vision tower
+    // (gemma4_native_preflight).
     let supportsImages: boolean;
     if (modelType === 'clef') supportsImages = false;
     else if (format === 'gguf' && modelType === 'qwen3_5_moe') supportsImages = false;
     else if (format === 'gguf' && modelType === 'qwen3_5') supportsImages = await hasSiblingMmprojGguf(metadataRoot);
+    else if (format === 'gguf' && modelType === 'qwen4_exp')
+      supportsImages = await clipPairsProjector(
+        'qwen4exp',
+        'qwen3vl_merger',
+        ggufProjectorDirs ?? [metadataRoot],
+        path,
+        ggufMetadata?.embeddingLength,
+      );
+    else if (format === 'gguf' && modelType === 'hy_v4_flash')
+      supportsImages = await clipPairsProjector(
+        'hy_v4_flash',
+        'hy_v4_flash',
+        ggufProjectorDirs ?? [metadataRoot],
+        path,
+        ggufMetadata?.embeddingLength,
+      );
     else if (format === 'gguf' && modelType === 'inkling2')
       supportsImages = await inkling2PairsProjector(metadataRoot, path);
     else if (format === 'gguf' && modelType === 'gemma4')
@@ -525,6 +616,22 @@ export async function discoverLocalChatModels(
       }
       const names = ggufNames(name, repoFolder, variantFolder);
       const splitFileId = names.split ? name.slice(0, -'.gguf'.length) : undefined;
+      // Mirror Rust's `attach_mmproj` sibling-before-parent (logical before canonical)
+      // search order while never scanning `modelsDir` (or its parent) for flat GGUFs.
+      const projectorDirs: string[] = [metadataRoot, assetsRoot];
+      if (variantFolder !== undefined) {
+        const logicalParent = dirname(metadataRoot);
+        if (logicalParent !== metadataRoot) {
+          const logicalParentReal = await realpath(logicalParent).catch(() => undefined);
+          if (logicalParentReal !== undefined && logicalParentReal !== modelsDirReal) {
+            projectorDirs.push(logicalParentReal);
+          }
+        }
+        const canonicalParent = dirname(assetsRoot);
+        if (canonicalParent !== assetsRoot && canonicalParent !== modelsDirReal) {
+          projectorDirs.push(canonicalParent);
+        }
+      }
       await append(
         names.id,
         path,
@@ -535,6 +642,7 @@ export async function discoverLocalChatModels(
         splitFileId,
         (_config, id) => ggufVariant(names.stem, repoFolder, variantFolder, id),
         ggufMetadata,
+        projectorDirs,
       );
     } catch (err) {
       reportFailure(err, path);
@@ -609,6 +717,10 @@ export async function discoverLocalChatModels(
         if (inventory.hasGguf) continue;
         // Weights on a disk that is away: the root config.json alone must not list the folder as a model.
         if (inventory.hasDeadWeightLink || variants.deadLink) continue;
+      }
+      if (isDraftOnlyDirectory(full)) {
+        if (debug) console.warn(`[mlx] skip ${full}: companion draft checkpoint is not a chat model`);
+        continue;
       }
       const modelType = await detectModelType(full);
       await append(entry.name, full, full, modelType, entry.name, 'mlx', undefined, (config) =>

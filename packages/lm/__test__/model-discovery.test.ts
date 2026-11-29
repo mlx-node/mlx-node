@@ -90,6 +90,31 @@ describe('discoverLocalChatModels — GGUF variant folders', () => {
     expect(found[0]!.preset.sampling).toMatchObject({ temperature: 0.9, topP: 1.0 });
   });
 
+  it('skips hy4-flash-dfly2-b6 draft companions without onEntryFailure while discovering sibling hy4-flash-gguf', async () => {
+    const dir = modelsDir('hy4-with-dfly2', {
+      'hy4-flash-gguf/Hy4-flash-Q4_K_M-00001-of-00002.gguf': minimalGguf('hy_v4_flash'),
+      'hy4-flash-gguf/Hy4-flash-Q4_K_M-00002-of-00002.gguf': 'shard',
+      'hy4-flash-dfly2-b6/config.json': JSON.stringify({
+        model_type: 'hy4_angelspec_draft',
+        architectures: ['HY4DFlyDraftModel'],
+        block_size: 6,
+      }),
+      'hy4-flash-dfly2-b6/model.safetensors': 'dfly2-weights',
+      // Also cover model_type-only and incomplete draft directories.
+      'hy4-dfly2-incomplete/config.json': JSON.stringify({ model_type: 'hy4_angelspec_draft' }),
+    });
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map((m) => ({ name: m.name, modelType: m.modelType, path: m.path }))).toEqual([
+      {
+        name: 'Hy4-flash-Q4_K_M',
+        modelType: 'hy_v4_flash',
+        path: join(dir, 'hy4-flash-gguf', 'Hy4-flash-Q4_K_M-00001-of-00002.gguf'),
+      },
+    ]);
+  });
+
   it('keeps the id of a single file, and a split set beside it with the same stem takes its folder', async () => {
     const dir = modelsDir('split-beside-single', {
       'direct/X.gguf': minimalGguf('qwen4exp'),
@@ -967,6 +992,386 @@ describe('discoverLocalChatModels', () => {
         format: 'mlx',
       }),
     ]);
+  });
+
+  describe('qwen4_exp GGUF vision projector discovery', () => {
+    type GgufValue = string | { bool: boolean } | { u32: number };
+    const ggufWith = (architecture: string, extra: Record<string, GgufValue> = {}): Buffer => {
+      const entries: [string, GgufValue][] = [['general.architecture', architecture], ...Object.entries(extra)];
+      const header = Buffer.alloc(24);
+      header.write('GGUF');
+      header.writeUInt32LE(3, 4);
+      header.writeBigUInt64LE(BigInt(entries.length), 16);
+      const encodeString = (value: string): Buffer => {
+        const bytes = Buffer.from(value);
+        const length = Buffer.alloc(8);
+        length.writeBigUInt64LE(BigInt(bytes.length));
+        return Buffer.concat([length, bytes]);
+      };
+      const encodeU32 = (value: number): Buffer => {
+        const buf = Buffer.alloc(4);
+        buf.writeUInt32LE(value);
+        return buf;
+      };
+      return Buffer.concat([
+        header,
+        ...entries.flatMap(([key, value]) => {
+          if (typeof value === 'string') return [encodeString(key), encodeU32(8), encodeString(value)];
+          if ('bool' in value) return [encodeString(key), encodeU32(7), Buffer.from([value.bool ? 1 : 0])];
+          return [encodeString(key), encodeU32(4), encodeU32(value.u32)];
+        }),
+      ]);
+    };
+
+    const flashBackbone = (embeddingLength = 2560): Buffer =>
+      ggufWith('qwen4exp', { 'qwen4exp.embedding_length': { u32: embeddingLength } });
+
+    const flashProjector = (opts?: {
+      hasVisionEncoder?: boolean;
+      projectorType?: string;
+      projectionDim?: number;
+    }): Buffer =>
+      ggufWith('clip', {
+        ...(opts?.hasVisionEncoder !== undefined
+          ? { 'clip.has_vision_encoder': { bool: opts.hasVisionEncoder } }
+          : { 'clip.has_vision_encoder': { bool: true } }),
+        'clip.projector_type': opts?.projectorType ?? 'qwen3vl_merger',
+        ...(opts?.projectionDim !== undefined
+          ? { 'clip.vision.projection_dim': { u32: opts.projectionDim } }
+          : { 'clip.vision.projection_dim': { u32: 2560 } }),
+      });
+
+    const flashVariantFiles = (extra: Record<string, string | Buffer> = {}): Record<string, string | Buffer> => ({
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf': flashBackbone(),
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf': 'shard',
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf': 'shard',
+      'qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf': 'shard',
+      ...Object.fromEntries(
+        Object.entries(extra).map(([path, contents]) => [`qwen3.8-flash-next-gguf/${path}`, contents]),
+      ),
+    });
+
+    it('advertises supportsImages: true when a parent mmproj-BF16.gguf matches the variant-folder shards', async () => {
+      const dir = modelsDir('qwen4-parent-mmproj', flashVariantFiles({ 'mmproj-BF16.gguf': flashProjector() }));
+      const models = await discoverLocalChatModels(dir);
+      expect(models).toEqual([
+        expect.objectContaining({
+          name: 'Qwen3.8-Flash-Next-UD-Q4_K_XL',
+          modelType: 'qwen4_exp',
+          format: 'gguf',
+          supportsImages: true,
+        }),
+      ]);
+    });
+
+    it('advertises supportsImages: true when a matching mmproj-BF16.gguf sits beside the shards in UD-Q4_K_XL/', async () => {
+      const dir = modelsDir(
+        'qwen4-sibling-mmproj',
+        flashVariantFiles({ 'UD-Q4_K_XL/mmproj-BF16.gguf': flashProjector() }),
+      );
+      const models = await discoverLocalChatModels(dir);
+      expect(models).toEqual([
+        expect.objectContaining({
+          name: 'Qwen3.8-Flash-Next-UD-Q4_K_XL',
+          modelType: 'qwen4_exp',
+          format: 'gguf',
+          supportsImages: true,
+        }),
+      ]);
+    });
+
+    it('advertises supportsImages: false when mmproj is absent, mismatched, or ambiguous', async () => {
+      const cases: ReadonlyArray<readonly [string, Record<string, string | Buffer>]> = [
+        ['missing', flashVariantFiles()],
+        ['wrong-dim', flashVariantFiles({ 'mmproj-BF16.gguf': flashProjector({ projectionDim: 4096 }) })],
+        [
+          'wrong-projector-type',
+          flashVariantFiles({ 'mmproj-BF16.gguf': flashProjector({ projectorType: 'inkling2v' }) }),
+        ],
+        ['no-vision-encoder', flashVariantFiles({ 'mmproj-BF16.gguf': flashProjector({ hasVisionEncoder: false }) })],
+        [
+          'tied-bf16',
+          flashVariantFiles({
+            'mmproj-a-BF16.gguf': flashProjector(),
+            'mmproj-b-BF16.gguf': flashProjector(),
+          }),
+        ],
+      ];
+      for (const [label, files] of cases) {
+        const dir = modelsDir(`qwen4-no-vision-${label}`, files);
+        const models = await discoverLocalChatModels(dir);
+        expect(models, label).toEqual([
+          expect.objectContaining({
+            name: 'Qwen3.8-Flash-Next-UD-Q4_K_XL',
+            modelType: 'qwen4_exp',
+            supportsImages: false,
+          }),
+        ]);
+      }
+    });
+
+    it('ignores a mismatched projector beside a valid one and ignores config.json vision_config without an mmproj', async () => {
+      const dir = modelsDir(
+        'qwen4-mismatched-and-valid',
+        flashVariantFiles({
+          'mmproj-BF16.gguf': flashProjector({ projectionDim: 4096 }),
+          'mmproj-F16.gguf': flashProjector({ projectionDim: 2560 }),
+        }),
+      );
+      expect((await discoverLocalChatModels(dir))[0]?.supportsImages).toBe(true);
+
+      const flatDir = modelsDir('qwen4-flat-config-only', {
+        'mmproj-BF16.gguf': flashProjector(),
+        'qwen3.8-flash-next-gguf/config.json': JSON.stringify({
+          model_type: 'qwen4_exp',
+          vision_config: { hidden_size: 1152 },
+        }),
+        'qwen3.8-flash-next-gguf/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf': flashBackbone(),
+      });
+      expect(await discoverLocalChatModels(flatDir)).toEqual([
+        expect.objectContaining({
+          name: 'Qwen3.8-Flash-Next-UD-Q4_K_XL',
+          modelType: 'qwen4_exp',
+          format: 'gguf',
+          supportsImages: false,
+        }),
+      ]);
+    });
+
+    it('advertises supportsImages: true when symlinked variant-folder shards pair a projector in their logical parent dir', async () => {
+      const external = modelsDir('qwen4-symlink-external-blobs', {
+        'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf': flashBackbone(),
+        'Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf': 'shard',
+        'Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf': 'shard',
+        'Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf': 'shard',
+      });
+      const dir = modelsDir('qwen4-symlink-logical-parent', {
+        'qwen3.8-flash-next-gguf/mmproj-BF16.gguf': flashProjector(),
+      });
+      const variantDir = join(dir, 'qwen3.8-flash-next-gguf', 'UD-Q4_K_XL');
+      mkdirSync(variantDir, { recursive: true });
+      for (const k of [1, 2, 3, 4]) {
+        const name = `Qwen3.8-Flash-Next-UD-Q4_K_XL-0000${k}-of-00004.gguf`;
+        symlinkSync(join(external, name), join(variantDir, name));
+      }
+
+      // Valid projector exists ONLY in the logical repo root (`qwen3.8-flash-next-gguf/`).
+      expect(await discoverLocalChatModels(dir)).toEqual([
+        expect.objectContaining({
+          name: 'Qwen3.8-Flash-Next-UD-Q4_K_XL',
+          modelType: 'qwen4_exp',
+          format: 'gguf',
+          supportsImages: true,
+        }),
+      ]);
+
+      // Canonical sibling takes precedence over logical parent (tied canonical siblings fail closed).
+      writeFileSync(join(external, 'mmproj-a-BF16.gguf'), flashProjector());
+      writeFileSync(join(external, 'mmproj-b-BF16.gguf'), flashProjector());
+      expect((await discoverLocalChatModels(dir))[0]?.supportsImages).toBe(false);
+
+      // Logical sibling takes precedence over canonical sibling.
+      writeFileSync(join(variantDir, 'mmproj-F16.gguf'), flashProjector());
+      expect((await discoverLocalChatModels(dir))[0]?.supportsImages).toBe(true);
+
+      // Flat symlinked GGUF directly in modelsDir never scans modelsDir's parent.
+      const flatWrapper = join(tmp, 'qwen4-flat-symlink-guard');
+      const flatModels = join(flatWrapper, 'models');
+      const flatExternal = join(flatWrapper, 'external-flat');
+      mkdirSync(flatModels, { recursive: true });
+      mkdirSync(flatExternal, { recursive: true });
+      writeFileSync(join(flatWrapper, 'mmproj-BF16.gguf'), flashProjector());
+      writeFileSync(join(flatExternal, 'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf'), flashBackbone());
+      symlinkSync(
+        join(flatExternal, 'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf'),
+        join(flatModels, 'Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf'),
+      );
+      expect((await discoverLocalChatModels(flatModels))[0]?.supportsImages).toBe(false);
+    });
+  });
+
+  describe('hy_v4_flash GGUF vision projector discovery', () => {
+    type GgufValue = string | { bool: boolean } | { u32: number };
+    const ggufWith = (architecture: string, extra: Record<string, GgufValue> = {}): Buffer => {
+      const entries: [string, GgufValue][] = [['general.architecture', architecture], ...Object.entries(extra)];
+      const header = Buffer.alloc(24);
+      header.write('GGUF');
+      header.writeUInt32LE(3, 4);
+      header.writeBigUInt64LE(BigInt(entries.length), 16);
+      const encodeString = (value: string): Buffer => {
+        const bytes = Buffer.from(value);
+        const length = Buffer.alloc(8);
+        length.writeBigUInt64LE(BigInt(bytes.length));
+        return Buffer.concat([length, bytes]);
+      };
+      const encodeU32 = (value: number): Buffer => {
+        const buf = Buffer.alloc(4);
+        buf.writeUInt32LE(value);
+        return buf;
+      };
+      return Buffer.concat([
+        header,
+        ...entries.flatMap(([key, value]) => {
+          if (typeof value === 'string') return [encodeString(key), encodeU32(8), encodeString(value)];
+          if ('bool' in value) return [encodeString(key), encodeU32(7), Buffer.from([value.bool ? 1 : 0])];
+          return [encodeString(key), encodeU32(4), encodeU32(value.u32)];
+        }),
+      ]);
+    };
+
+    const hy4Backbone = (embeddingLength = 4096): Buffer =>
+      ggufWith('hy_v4_flash', { 'hy_v4_flash.embedding_length': { u32: embeddingLength } });
+
+    const hy4Projector = (opts?: {
+      hasVisionEncoder?: boolean;
+      projectorType?: string;
+      projectionDim?: number | null;
+    }): Buffer =>
+      ggufWith('clip', {
+        'clip.has_vision_encoder': { bool: opts?.hasVisionEncoder ?? true },
+        'clip.projector_type': opts?.projectorType ?? 'hy_v4_flash',
+        ...(opts?.projectionDim === null ? {} : { 'clip.vision.projection_dim': { u32: opts?.projectionDim ?? 4096 } }),
+      });
+
+    const hy4RootFiles = (extra: Record<string, string | Buffer> = {}): Record<string, string | Buffer> => ({
+      'hy4-flash-gguf/Hy4-flash-Q4_K_M-00001-of-00002.gguf': hy4Backbone(),
+      'hy4-flash-gguf/Hy4-flash-Q4_K_M-00002-of-00002.gguf': 'shard',
+      ...Object.fromEntries(Object.entries(extra).map(([path, contents]) => [`hy4-flash-gguf/${path}`, contents])),
+    });
+
+    const hy4VariantFiles = (extra: Record<string, string | Buffer> = {}): Record<string, string | Buffer> => ({
+      'hy4-flash-gguf/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf': hy4Backbone(),
+      'hy4-flash-gguf/Q4_K_M/Hy4-flash-Q4_K_M-00002-of-00002.gguf': 'shard',
+      ...Object.fromEntries(Object.entries(extra).map(([path, contents]) => [`hy4-flash-gguf/${path}`, contents])),
+    });
+
+    it('advertises supportsImages: true when a matching mmproj-Hy4-flash-bf16.gguf sits beside the shards', async () => {
+      const dir = modelsDir('hy4-sibling-mmproj', hy4RootFiles({ 'mmproj-Hy4-flash-bf16.gguf': hy4Projector() }));
+      expect(await discoverLocalChatModels(dir)).toEqual([
+        expect.objectContaining({
+          name: 'Hy4-flash-Q4_K_M',
+          modelType: 'hy_v4_flash',
+          format: 'gguf',
+          supportsImages: true,
+        }),
+      ]);
+    });
+
+    it('advertises supportsImages: true when a parent or sibling mmproj-Hy4-flash-bf16.gguf matches variant-folder shards', async () => {
+      const parentDir = modelsDir(
+        'hy4-parent-mmproj',
+        hy4VariantFiles({ 'mmproj-Hy4-flash-bf16.gguf': hy4Projector() }),
+      );
+      expect(await discoverLocalChatModels(parentDir)).toEqual([
+        expect.objectContaining({
+          name: 'Hy4-flash-Q4_K_M',
+          modelType: 'hy_v4_flash',
+          format: 'gguf',
+          supportsImages: true,
+        }),
+      ]);
+
+      const siblingDir = modelsDir(
+        'hy4-variant-sibling-mmproj',
+        hy4VariantFiles({ 'Q4_K_M/mmproj-Hy4-flash-bf16.gguf': hy4Projector() }),
+      );
+      expect(await discoverLocalChatModels(siblingDir)).toEqual([
+        expect.objectContaining({
+          name: 'Hy4-flash-Q4_K_M',
+          modelType: 'hy_v4_flash',
+          format: 'gguf',
+          supportsImages: true,
+        }),
+      ]);
+    });
+
+    it('advertises supportsImages: false when mmproj is absent, mismatched, unranked, or ambiguous', async () => {
+      const cases: ReadonlyArray<readonly [string, Record<string, string | Buffer>]> = [
+        ['missing', hy4RootFiles()],
+        ['wrong-dim', hy4RootFiles({ 'mmproj-Hy4-flash-bf16.gguf': hy4Projector({ projectionDim: 2560 }) })],
+        ['missing-dim', hy4RootFiles({ 'mmproj-Hy4-flash-bf16.gguf': hy4Projector({ projectionDim: null }) })],
+        [
+          'wrong-projector-type',
+          hy4RootFiles({ 'mmproj-Hy4-flash-bf16.gguf': hy4Projector({ projectorType: 'qwen3vl_merger' }) }),
+        ],
+        [
+          'no-vision-encoder',
+          hy4RootFiles({ 'mmproj-Hy4-flash-bf16.gguf': hy4Projector({ hasVisionEncoder: false }) }),
+        ],
+        ['unranked-q8', hy4RootFiles({ 'mmproj-Hy4-flash-q8_0.gguf': hy4Projector() })],
+        [
+          'tied-bf16',
+          hy4RootFiles({
+            'mmproj-a-bf16.gguf': hy4Projector(),
+            'mmproj-b-BF16.gguf': hy4Projector(),
+          }),
+        ],
+      ];
+      for (const [label, files] of cases) {
+        const dir = modelsDir(`hy4-no-vision-${label}`, files);
+        expect(await discoverLocalChatModels(dir), label).toEqual([
+          expect.objectContaining({
+            name: 'Hy4-flash-Q4_K_M',
+            modelType: 'hy_v4_flash',
+            supportsImages: false,
+          }),
+        ]);
+      }
+    });
+
+    it('ignores a mismatched projector beside a valid one and never scans modelsDir for a flat repo GGUF', async () => {
+      const dir = modelsDir(
+        'hy4-mismatched-and-valid',
+        hy4RootFiles({
+          'mmproj-Hy4-flash-bf16.gguf': hy4Projector({ projectionDim: 2560 }),
+          'mmproj-Hy4-flash-f16.gguf': hy4Projector({ projectionDim: 4096 }),
+        }),
+      );
+      expect((await discoverLocalChatModels(dir))[0]?.supportsImages).toBe(true);
+
+      const flatDir = modelsDir('hy4-flat-modelsdir-mmproj', {
+        'mmproj-Hy4-flash-bf16.gguf': hy4Projector(),
+        'hy4-flash-gguf/config.json': JSON.stringify({
+          model_type: 'hy_v4_flash',
+          vision_config: { hidden_size: 1152 },
+        }),
+        'hy4-flash-gguf/Hy4-flash-Q4_K_M-00001-of-00002.gguf': hy4Backbone(),
+        'hy4-flash-gguf/Hy4-flash-Q4_K_M-00002-of-00002.gguf': 'shard',
+      });
+      expect(await discoverLocalChatModels(flatDir)).toEqual([
+        expect.objectContaining({
+          name: 'Hy4-flash-Q4_K_M',
+          modelType: 'hy_v4_flash',
+          format: 'gguf',
+          supportsImages: false,
+        }),
+      ]);
+    });
+
+    it('advertises supportsImages: true when symlinked variant-folder shards pair a projector in their logical parent dir', async () => {
+      const external = modelsDir('hy4-symlink-external-blobs', {
+        'Hy4-flash-Q4_K_M-00001-of-00002.gguf': hy4Backbone(),
+        'Hy4-flash-Q4_K_M-00002-of-00002.gguf': 'shard',
+      });
+      const dir = modelsDir('hy4-symlink-logical-parent', {
+        'hy4-flash-gguf/mmproj-Hy4-flash-bf16.gguf': hy4Projector(),
+      });
+      const variantDir = join(dir, 'hy4-flash-gguf', 'Q4_K_M');
+      mkdirSync(variantDir, { recursive: true });
+      for (const k of [1, 2]) {
+        const name = `Hy4-flash-Q4_K_M-0000${k}-of-00002.gguf`;
+        symlinkSync(join(external, name), join(variantDir, name));
+      }
+
+      expect(await discoverLocalChatModels(dir)).toEqual([
+        expect.objectContaining({
+          name: 'Hy4-flash-Q4_K_M',
+          modelType: 'hy_v4_flash',
+          format: 'gguf',
+          supportsImages: true,
+        }),
+      ]);
+    });
   });
 });
 

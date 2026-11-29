@@ -38,11 +38,17 @@ pub(super) fn kquant_rows_merge(packed: &QuantizedLinear, widths: &[i64]) -> boo
         && packed.group_size() == 64
 }
 
+/// Spare physical ring slots beyond `sliding_window + block_size + 1` so normal
+/// decode appends (`<= block_size + 1`) stay strictly in the dead gap ahead of
+/// `start % slots` even after wraparound, turning `materialize_append_rollbacks`
+/// into a 0-sync no-op.
+pub(crate) const DRAFT_RING_GUARD_SLOTS: usize = 16;
+
 /// One draft layer's attention context (Splash `draft_attention_split_phase`):
 /// a ring of `slots` K and V rows, row p at slot p % slots, whose live rows
-/// are the newest `slots - 1`, logical rows `[start, end)`. The buffers hold
-/// `reserve` rows past the ring, where a proposal's block lands. Appends
-/// write their slots in place (`mlx_kv_store_rows`), and the attention reads
+/// are the newest `window_rows` (`sliding_window - 1`), logical rows `[start, end)`.
+/// The buffers hold `reserve` rows past the ring, where a proposal's block lands.
+/// Appends write their slots in place (`mlx_kv_store_rows`), and the attention reads
 /// the buffers in place, so neither the commit nor the propose copies the
 /// window, and nothing ever grows.
 pub(crate) struct DraftKvWindow {
@@ -51,7 +57,22 @@ pub(crate) struct DraftKvWindow {
     pub(super) start: i64,
     pub(super) end: i64,
     slots: i64,
+    window_rows: i64,
     reserve: i64,
+}
+
+/// Saved pre-append state of one [`DraftKvWindow`], including eagerly
+/// materialized deep copies of any live ring slot ranges that an in-place
+/// append of `append_rows` will overwrite.
+pub(crate) struct DraftWindowRollback {
+    prev_keys: Option<MxArray>,
+    prev_values: Option<MxArray>,
+    prev_start: i64,
+    prev_end: i64,
+    /// Disjoint `(slot_offset, saved_keys, saved_values)` slices copied from
+    /// live ring slots that the append will overwrite in place. Empty whenever
+    /// the append only writes dead slots (e.g. ring not yet full).
+    saved_segments: Vec<(i64, MxArray, MxArray)>,
 }
 
 #[cfg(test)]
@@ -83,6 +104,7 @@ impl Clone for DraftKvWindow {
             start: self.start,
             end: self.end,
             slots: self.slots,
+            window_rows: self.window_rows,
             reserve: self.reserve,
         }
     }
@@ -115,15 +137,28 @@ enum BlockKeys {
 }
 
 impl DraftKvWindow {
+    #[cfg(test)]
     pub(super) fn new(slots: i64, reserve: i64) -> Self {
+        Self::new_with_guard(slots, reserve, 0)
+    }
+
+    pub(super) fn new_with_guard(sliding_window: i64, reserve: i64, extra_ring_slots: i64) -> Self {
+        let window = sliding_window.max(2);
+        let extra = extra_ring_slots.max(0);
         Self {
             keys: None,
             values: None,
             start: 0,
             end: 0,
-            slots: slots.max(2),
+            slots: window + extra,
+            window_rows: window - 1,
             reserve: reserve.max(0),
         }
+    }
+
+    /// Physical ring slot count (`>= sliding_window`).
+    pub(super) fn slots(&self) -> i64 {
+        self.slots
     }
 
     /// Live rows.
@@ -132,7 +167,7 @@ impl DraftKvWindow {
     }
 
     fn window(&self) -> i64 {
-        self.slots - 1
+        self.window_rows
     }
 
     fn capacity(&self) -> Result<i64> {
@@ -383,6 +418,102 @@ impl DraftKvWindow {
         Ok(())
     }
 
+    /// Compute the disjoint contiguous ring-slot ranges `[lo, hi)` in
+    /// `[0, self.slots)` that are currently live in `[self.start, self.end)`
+    /// AND will be written by [`Self::append`] for `append_rows` rows at `base`.
+    fn overwritten_live_slot_ranges(&self, base: i64, append_rows: i64) -> Vec<(i64, i64)> {
+        if self.keys.is_none()
+            || self.values.is_none()
+            || self.end <= self.start
+            || append_rows <= 0
+        {
+            return Vec::new();
+        }
+        let live_len = (self.end - self.start).min(self.slots);
+        let live_first = self.start.rem_euclid(self.slots);
+        let live_seg1 = live_len.min(self.slots - live_first);
+        let mut live_ranges = [(0i64, 0i64); 2];
+        let mut live_count = 1usize;
+        live_ranges[0] = (live_first, live_first + live_seg1);
+        if live_seg1 < live_len {
+            live_ranges[1] = (0, live_len - live_seg1);
+            live_count = 2;
+        }
+
+        let (write_base, write_rows) = if append_rows > self.window() {
+            let skip = append_rows - self.window();
+            (base + skip, self.window())
+        } else {
+            (base, append_rows)
+        };
+        let write_first = write_base.rem_euclid(self.slots);
+        let write_seg1 = write_rows.min(self.slots - write_first);
+        let mut write_ranges = [(0i64, 0i64); 2];
+        let mut write_count = 1usize;
+        write_ranges[0] = (write_first, write_first + write_seg1);
+        if write_seg1 < write_rows {
+            write_ranges[1] = (0, write_rows - write_seg1);
+            write_count = 2;
+        }
+
+        let mut out = Vec::new();
+        for &(l_lo, l_hi) in &live_ranges[..live_count] {
+            for &(w_lo, w_hi) in &write_ranges[..write_count] {
+                let lo = l_lo.max(w_lo);
+                let hi = l_hi.min(w_hi);
+                if lo < hi {
+                    out.push((lo, hi));
+                }
+            }
+        }
+        out
+    }
+
+    /// Capture a pre-append rollback snapshot for `append_rows` starting at
+    /// `base`. Copies only live ring slots that would be overwritten in place;
+    /// caller must evaluate all `saved_segments` before mutating the buffer.
+    fn snapshot_for_append(&self, base: i64, append_rows: i64) -> Result<DraftWindowRollback> {
+        let overwritten = self.overwritten_live_slot_ranges(base, append_rows);
+        let mut saved_segments = Vec::with_capacity(overwritten.len());
+        if !overwritten.is_empty()
+            && let (Some(keys), Some(values)) = (&self.keys, &self.values)
+        {
+            let k_cap = keys.shape_at(2)?;
+            let v_cap = values.shape_at(2)?;
+            for (lo, hi) in overwritten {
+                if lo < 0 || hi > k_cap || hi > v_cap {
+                    return Err(Error::from_reason(format!(
+                        "DFlash2 draft window snapshot out of bounds: range=[{lo}, {hi}), k_cap={k_cap}, v_cap={v_cap}"
+                    )));
+                }
+                let saved_k = keys.slice_axis(2, lo, hi)?.deep_copy()?;
+                let saved_v = values.slice_axis(2, lo, hi)?.deep_copy()?;
+                saved_segments.push((lo, saved_k, saved_v));
+            }
+        }
+        Ok(DraftWindowRollback {
+            prev_keys: self.keys.clone(),
+            prev_values: self.values.clone(),
+            prev_start: self.start,
+            prev_end: self.end,
+            saved_segments,
+        })
+    }
+
+    /// Restore a [`DraftWindowRollback`]; returns `true` when saved segments
+    /// were written back into the ring buffers and require an eval barrier.
+    fn restore_append_rollback(&mut self, rollback: DraftWindowRollback) -> Result<bool> {
+        self.keys = rollback.prev_keys;
+        self.values = rollback.prev_values;
+        self.start = rollback.prev_start;
+        self.end = rollback.prev_end;
+        let restored_segments = !rollback.saved_segments.is_empty();
+        for (lo, saved_k, saved_v) in rollback.saved_segments {
+            self.store_rows(lo, &saved_k, &saved_v)?;
+        }
+        Ok(restored_segments)
+    }
+
     fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
         out.extend(self.keys.as_ref());
         out.extend(self.values.as_ref());
@@ -395,6 +526,35 @@ pub(crate) struct ProjectedContext {
     base: i32,
     rows: i64,
     kv: Vec<(MxArray, MxArray)>,
+}
+
+/// Fallible, production-safe rollback snapshot for [`DFlash2ContextCache`]
+/// across an in-place `append` / `append_batched` call.
+///
+/// Captures O(1) handle clones when the ring is not overwriting live slots,
+/// and eagerly copies only the `<= append_rows` overwritten ring rows when
+/// the ring wraps over live entries.
+pub(crate) struct DFlash2AppendRollback {
+    layers: Vec<DraftWindowRollback>,
+    prev_mask_memo: SlidingMaskMemo,
+    prev_logical_len: i32,
+    prev_kv_end: i32,
+    prev_token_history_len: usize,
+    prev_wide_vocab: bool,
+}
+
+impl DFlash2AppendRollback {
+    /// Collect every saved overwritten-slot array across all layers that must
+    /// be materialized before in-place `append` / `append_batched` mutates the
+    /// ring buffers.
+    pub(crate) fn collect_saved_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        for layer in &self.layers {
+            for (_, k, v) in &layer.saved_segments {
+                out.push(k);
+                out.push(v);
+            }
+        }
+    }
 }
 
 pub(crate) struct DFlash2ContextCache {
@@ -445,10 +605,26 @@ impl Clone for DFlash2ContextCache {
 
 impl DFlash2ContextCache {
     pub(crate) fn new(config: &DFlash2Config) -> Self {
+        Self::new_with_guard_slots(config, 0)
+    }
+
+    /// Create a draft context cache whose physical ring allocates
+    /// `sliding_window + block_size + 1 + guard_slots` slots when
+    /// `guard_slots > 0` (retaining at most `sliding_window - 1` live rows).
+    /// Leaving at least `block_size + 1 + guard_slots + 1` dead slots ahead of
+    /// `start % slots` ensures normal decode appends never overwrite live slots
+    /// across wraparound, eliminating the pre-append rollback GPU sync.
+    pub(crate) fn new_with_guard_slots(config: &DFlash2Config, guard_slots: usize) -> Self {
+        let reserve = config.block_size as i64 + 1;
+        let extra = if guard_slots > 0 {
+            reserve + guard_slots as i64
+        } else {
+            0
+        };
         Self {
             layers: (0..config.num_hidden_layers)
                 .map(|_| {
-                    DraftKvWindow::new(config.sliding_window as i64, config.block_size as i64 + 1)
+                    DraftKvWindow::new_with_guard(config.sliding_window as i64, reserve, extra)
                 })
                 .collect(),
             mask_memo: None,
@@ -481,6 +657,136 @@ impl DFlash2ContextCache {
 
     pub(crate) fn clear_pre_propose_handles(&mut self) {
         self.pre_propose_handles = None;
+    }
+
+    /// Build a lazy pre-append rollback snapshot for `append_rows` rows without
+    /// evaluating any saved overwritten-slot copies yet.
+    ///
+    /// Callers batching multiple lanes MUST materialize all lanes' saved arrays
+    /// via [`Self::materialize_append_rollbacks`] (or
+    /// [`DFlash2AppendRollback::collect_saved_arrays`]) in one synchronous eval
+    /// barrier BEFORE any in-place `append` / `append_batched` mutates the ring
+    /// buffers.
+    ///
+    /// Why synchronous eval instead of `async_eval` (`flush_graph_barrier`):
+    /// MLX allocates Metal buffers with `MTLResourceHazardTrackingModeUntracked`,
+    /// and `metal::CommandEncoder::end_encoding()` only inserts cross-encoder
+    /// fences for RAW/WAW (`prev_ce_outputs_`), NOT WAR (Write-After-Read)
+    /// across `async_eval`'s `finalize()` commit boundary. An async snapshot
+    /// copy reading a ring buffer followed by in-place `KvStoreRows` writing
+    /// that ring buffer in the next command buffer can race on Apple Silicon.
+    /// Batching all lanes into one synchronous eval preserves WAR safety while
+    /// reducing N per-lane blocking GPU waits to 1 (and 0 waits when pre-wrap).
+    pub(crate) fn snapshot_for_append_lazy(
+        &self,
+        append_rows: usize,
+    ) -> Result<DFlash2AppendRollback> {
+        let rows = i64::try_from(append_rows).map_err(|_| {
+            Error::from_reason(format!(
+                "DFlash2 rollback append_rows {append_rows} exceeds i64"
+            ))
+        })?;
+        let base = i64::from(self.logical_len);
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for window in &self.layers {
+            layers.push(window.snapshot_for_append(base, rows)?);
+        }
+        Ok(DFlash2AppendRollback {
+            layers,
+            prev_mask_memo: self.mask_memo.clone(),
+            prev_logical_len: self.logical_len,
+            prev_kv_end: self.kv_end,
+            prev_token_history_len: self.token_history.len(),
+            prev_wide_vocab: self.wide_vocab,
+        })
+    }
+
+    /// Materialize all overwritten-slot copies across one or more lazy
+    /// [`DFlash2AppendRollback`] snapshots in a single synchronous eval barrier
+    /// so in-place `KvStoreRows` cannot overwrite live ring storage before the
+    /// snapshot copies finish reading it. No-op (zero GPU waits) when every
+    /// snapshot is pre-wrap.
+    pub(crate) fn materialize_append_rollbacks(
+        rollbacks: &[&DFlash2AppendRollback],
+        context: &str,
+    ) -> Result<()> {
+        let mut to_eval: Vec<&MxArray> = Vec::new();
+        for rb in rollbacks {
+            rb.collect_saved_arrays(&mut to_eval);
+        }
+        if !to_eval.is_empty() {
+            MxArray::eval_arrays_with_context(&to_eval, context)?;
+        }
+        Ok(())
+    }
+
+    /// Capture a fallible rollback snapshot before an in-place `append` /
+    /// `append_batched` of `append_rows` rows.
+    ///
+    /// When the ring is not overwriting any live slots, this performs O(1)
+    /// handle clones with zero GPU copies and zero evaluations. When the ring
+    /// is full and wrapping, only the `<= append_rows` overwritten live ring
+    /// rows per layer are deep-copied and eagerly materialized in one eval
+    /// barrier before the append mutates the buffers in place.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot_for_append(&self, append_rows: usize) -> Result<DFlash2AppendRollback> {
+        let rollback = self.snapshot_for_append_lazy(append_rows)?;
+        Self::materialize_append_rollbacks(&[&rollback], "dflash2::snapshot_for_append")?;
+        Ok(rollback)
+    }
+
+    /// Restore a [`DFlash2AppendRollback`] captured prior to an in-place
+    /// append, writing back any overwritten wrapped ring slots and evaluating
+    /// the restore barrier so GPU buffers are bit-exact before the next
+    /// proposal. On error, resets the cache so no half-restored state remains.
+    pub(crate) fn restore_append_rollback(
+        &mut self,
+        rollback: DFlash2AppendRollback,
+    ) -> Result<()> {
+        if rollback.layers.len() != self.layers.len() {
+            self.reset();
+            return Err(Error::from_reason(format!(
+                "DFlash2 rollback layer count {} != cache layers {}",
+                rollback.layers.len(),
+                self.layers.len()
+            )));
+        }
+        if self.token_history.len() < rollback.prev_token_history_len {
+            self.reset();
+            return Err(Error::from_reason(format!(
+                "DFlash2 rollback token history length {} exceeds current {}",
+                rollback.prev_token_history_len,
+                self.token_history.len()
+            )));
+        }
+        let mut any_restored_segments = false;
+        for (window, saved) in self.layers.iter_mut().zip(rollback.layers) {
+            match window.restore_append_rollback(saved) {
+                Ok(restored) => any_restored_segments |= restored,
+                Err(err) => {
+                    self.reset();
+                    return Err(err);
+                }
+            }
+        }
+        self.mask_memo = rollback.prev_mask_memo;
+        self.logical_len = rollback.prev_logical_len;
+        self.kv_end = rollback.prev_kv_end;
+        self.token_history.truncate(rollback.prev_token_history_len);
+        self.wide_vocab = rollback.prev_wide_vocab;
+        self.pre_propose_handles = None;
+        if any_restored_segments {
+            let mut to_eval = Vec::new();
+            self.collect_arrays(&mut to_eval);
+            if !to_eval.is_empty()
+                && let Err(err) =
+                    MxArray::eval_arrays_with_context(&to_eval, "dflash2::restore_append_rollback")
+            {
+                self.reset();
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn observe_token(&mut self, token: u32) {
@@ -821,5 +1127,703 @@ impl DFlash2ContextCache {
         }
         ring.clear_pre_propose_handles();
         Ok(ring)
+    }
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+    use crate::array::DType;
+    use crate::models::quantized_linear::LinearProj;
+    use crate::models::qwen3_5::dflash2::compiled::CompiledDraft;
+    use crate::models::qwen3_5::dflash2::config::DraftExecutionPolicy;
+    use crate::models::qwen3_5::dflash2::layers::{
+        DFlash2Attention, DFlash2Layer, DFlash2Mlp, GroupedDynamicCausalConv,
+    };
+    use crate::models::qwen3_5::dflash2::selector::CandidateSelector;
+    use crate::nn::{Embedding, Linear, RMSNorm, RoPE};
+
+    fn det_bf16(shape: &[i64], seed: u64, scale: f32) -> MxArray {
+        let len = shape.iter().product::<i64>() as usize;
+        let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut vals = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((s >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
+            vals.push(u * scale);
+        }
+        MxArray::from_float32(&vals, shape)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+    }
+
+    fn build_two_layer_wrap_model(sliding_window: usize) -> DFlash2Model {
+        let hidden = 32usize;
+        let head_dim = 8usize;
+        let num_heads = 2usize;
+        let num_kv_heads = 2usize;
+        let intermediate = 64usize;
+        let config = DFlash2Config {
+            block_size: 7,
+            mask_token_id: 0,
+            target_layers: vec![0, 1],
+            target_num_layers: 2,
+            hidden_size: hidden,
+            intermediate_size: intermediate,
+            num_hidden_layers: 2,
+            num_attention_heads: num_heads,
+            num_key_value_heads: num_kv_heads,
+            head_dim,
+            vocab_size: 32,
+            rms_norm_eps: 1e-6,
+            max_position_embeddings: 128,
+            sliding_window,
+            conv_group_size: head_dim,
+            conv_kernel_size: 2,
+            selector_rank: 8,
+            selector_top_k: 4,
+            rope_theta: 10_000.0,
+            final_logit_softcapping: None,
+            selector_softcap_mode: None,
+            valid_vocab_size: None,
+            capture_final_norm: None,
+            embedding_normalization: None,
+        };
+        let execution_policy = DraftExecutionPolicy::capture();
+        let seed = std::cell::Cell::new(100u64);
+        let next_seed = || {
+            let next = seed.get() + 1;
+            seed.set(next);
+            next
+        };
+        let linear = |input: usize, output: usize| -> LinearProj {
+            let mut layer = Linear::new(input as u32, output as u32, Some(false)).unwrap();
+            layer
+                .set_weight(&det_bf16(&[output as i64, input as i64], next_seed(), 0.25))
+                .unwrap();
+            LinearProj::Standard(layer)
+        };
+        let norm = |size: usize| -> RMSNorm {
+            let mut layer = RMSNorm::new(size as u32, Some(config.rms_norm_eps)).unwrap();
+            layer
+                .set_weight(&MxArray::ones(&[size as i64], Some(DType::BFloat16)).unwrap())
+                .unwrap();
+            layer
+        };
+        let embedding = |rows: usize, width: usize| -> Embedding {
+            let mut layer = Embedding::new(rows as u32, width as u32).unwrap();
+            layer
+                .load_weight(&det_bf16(&[rows as i64, width as i64], next_seed(), 0.25))
+                .unwrap();
+            layer
+        };
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for _ in 0..config.num_hidden_layers {
+            let attention = DFlash2Attention {
+                tensor_attention_enabled: execution_policy.tensor_attention(),
+                q_proj: linear(hidden, num_heads * head_dim),
+                k_proj: linear(hidden, num_kv_heads * head_dim),
+                v_proj: linear(hidden, num_kv_heads * head_dim),
+                o_proj: linear(num_heads * head_dim, hidden),
+                qkv_proj: None,
+                q_norm: norm(head_dim),
+                k_norm: norm(head_dim),
+                rope: RoPE::new(head_dim as i32, Some(false), Some(config.rope_theta), None),
+                num_heads: num_heads as i64,
+                num_kv_heads: num_kv_heads as i64,
+                head_dim: head_dim as i64,
+            };
+            let mlp = DFlash2Mlp {
+                gate_proj: linear(hidden, intermediate),
+                up_proj: linear(hidden, intermediate),
+                down_proj: linear(intermediate, hidden),
+                gate_up: None,
+            };
+            let attention_conv = GroupedDynamicCausalConv {
+                base_kernel: det_bf16(&[2, 2, hidden as i64], next_seed(), 0.25),
+                kernel_projection: linear(hidden, 2 * 2 * (hidden / head_dim)),
+                kernel_size: 2,
+                group_size: head_dim,
+            };
+            let mlp_conv = GroupedDynamicCausalConv {
+                base_kernel: det_bf16(&[2, 2, hidden as i64], next_seed(), 0.25),
+                kernel_projection: linear(hidden, 2 * 2 * (hidden / head_dim)),
+                kernel_size: 2,
+                group_size: head_dim,
+            };
+            layers.push(DFlash2Layer {
+                attention,
+                mlp,
+                input_norm: norm(hidden),
+                post_attention_norm: norm(hidden),
+                attention_conv,
+                mlp_conv,
+            });
+        }
+        DFlash2Model {
+            execution_policy,
+            fc: linear(hidden * config.target_layers.len(), hidden),
+            hidden_norm: norm(hidden),
+            norm: norm(hidden),
+            selector: CandidateSelector {
+                predecessor_codebook: embedding(config.vocab_size, config.selector_rank),
+                successor_codebook: embedding(config.vocab_size, config.selector_rank),
+                hidden_projection: linear(hidden, config.selector_rank),
+                top_k: config.selector_top_k,
+                rank: config.selector_rank,
+                vocab_size: config.vocab_size,
+                valid_vocab_size: config.valid_vocab_size,
+                post_softcap: config.post_edge_softcap(),
+            },
+            mask_embedding: None,
+            layers,
+            config,
+            weight_bytes: 0,
+            context_kv: None,
+            compiled: CompiledDraft::default(),
+        }
+    }
+
+    fn bf16_bits(arr: &MxArray) -> Vec<u16> {
+        arr.eval();
+        arr.to_uint16_native().unwrap().to_vec()
+    }
+
+    fn assert_caches_bit_exact(
+        got: &DFlash2ContextCache,
+        oracle: &DFlash2ContextCache,
+        label: &str,
+    ) {
+        assert_eq!(got.logical_len, oracle.logical_len, "{label}: logical_len");
+        assert_eq!(got.kv_end, oracle.kv_end, "{label}: kv_end");
+        assert_eq!(
+            got.token_history, oracle.token_history,
+            "{label}: token_history"
+        );
+        assert_eq!(got.wide_vocab, oracle.wide_vocab, "{label}: wide_vocab");
+        assert_eq!(
+            got.layers.len(),
+            oracle.layers.len(),
+            "{label}: layer count"
+        );
+        let got_views = got.window_views();
+        let oracle_views = oracle.window_views();
+        for (layer, ((gw, ow), (gv, ov))) in got
+            .layers
+            .iter()
+            .zip(&oracle.layers)
+            .zip(got_views.iter().zip(&oracle_views))
+            .enumerate()
+        {
+            assert_eq!(
+                (gw.start, gw.end),
+                (ow.start, ow.end),
+                "{label} layer {layer}: (start, end)"
+            );
+            let (gk, gv_arr) = gv.as_ref().expect("restored view present");
+            let (ok, ov_arr) = ov.as_ref().expect("oracle view present");
+            assert_eq!(
+                gk.shape().unwrap().as_ref(),
+                ok.shape().unwrap().as_ref(),
+                "{label} layer {layer}: K shape"
+            );
+            assert_eq!(
+                gv_arr.shape().unwrap().as_ref(),
+                ov_arr.shape().unwrap().as_ref(),
+                "{label} layer {layer}: V shape"
+            );
+            assert_eq!(
+                bf16_bits(gk),
+                bf16_bits(ok),
+                "{label} layer {layer}: K bits must match untouched oracle bit-for-bit"
+            );
+            assert_eq!(
+                bf16_bits(gv_arr),
+                bf16_bits(ov_arr),
+                "{label} layer {layer}: V bits must match untouched oracle bit-for-bit"
+            );
+        }
+    }
+
+    /// Production rollback path across a wrapped ring (`end > slots`) where
+    /// `append_batched` writes `>= 2` rows crossing the `slots - 1 -> 0` ring
+    /// boundary AND executes on GPU (mutating the shared ring buffers in place).
+    /// Restoring the rollback must recover every single K and V bit of every
+    /// layer identically to an untouched oracle.
+    #[test]
+    fn rollback_wrapped_ring_across_boundary_restores_gpu_overwritten_kv_bit_exact() {
+        let model = build_two_layer_wrap_model(8);
+        let hidden = model.config.hidden_size as i64;
+        let mut cache = DFlash2ContextCache::new(&model.config);
+        let mut oracle = DFlash2ContextCache::new(&model.config);
+        let mut peer = DFlash2ContextCache::new(&model.config);
+
+        // Fill `cache` and `oracle` to logical_len = 13 on an 8-slot ring:
+        // wrapped (`end = 13 > slots = 8`), live logical positions `[6, 13)`
+        // occupy ring slots `{6, 7, 0, 1, 2, 3, 4}` (dead slot is `5`).
+        let mut pos = 0i32;
+        for (step, chunk) in [5usize, 4, 4].into_iter().enumerate() {
+            let fused = det_bf16(&[1, chunk as i64, hidden], 1000 + step as u64, 0.5);
+            let toks: Vec<u32> = (0..chunk)
+                .map(|i| 1 + ((pos as usize + i) % 15) as u32)
+                .collect();
+            cache.append(&model, &fused, pos, &toks).unwrap();
+            oracle.append(&model, &fused, pos, &toks).unwrap();
+            pos += chunk as i32;
+        }
+        let peer_init = det_bf16(&[1, 3, hidden], 2000, 0.5);
+        peer.append(&model, &peer_init, 0, &[2, 3, 4]).unwrap();
+
+        cache.eval().unwrap();
+        oracle.eval().unwrap();
+        peer.eval().unwrap();
+        assert!(
+            cache.layers[0].wrapped(),
+            "ring must be wrapped (end > slots)"
+        );
+        assert_eq!((cache.layers[0].start, cache.layers[0].end), (6, 13));
+        assert_caches_bit_exact(&cache, &oracle, "pre-append baseline");
+
+        // Append 4 rows at base = 13: writes slots 5 (dead), 6 (live), 7 (live),
+        // and wraps across `slots - 1 -> 0` to overwrite slot 0 (live).
+        let append_rows = 4usize;
+        let rollback = cache.snapshot_for_append(append_rows).unwrap();
+        for (l, layer_rb) in rollback.layers.iter().enumerate() {
+            let ranges: Vec<(i64, i64)> = layer_rb
+                .saved_segments
+                .iter()
+                .map(|(lo, k, _)| (*lo, *lo + k.shape_at(2).unwrap()))
+                .collect();
+            assert_eq!(
+                ranges,
+                vec![(6, 8), (0, 1)],
+                "layer {l}: must snapshot exact overwritten live slot ranges across wrap boundary"
+            );
+        }
+
+        let new_cache_fused = det_bf16(&[1, append_rows as i64, hidden], 3001, 2.0);
+        let new_peer_fused = det_bf16(&[1, 2, hidden], 3002, 2.0);
+        let fused_all =
+            MxArray::concatenate_many(vec![&new_cache_fused, &new_peer_fused], Some(1)).unwrap();
+        let new_cache_toks = [10u32, 11, 12, 13];
+        let new_peer_toks = [5u32, 6];
+        DFlash2ContextCache::append_batched(
+            &model,
+            &fused_all,
+            &mut [(&mut cache, &new_cache_toks), (&mut peer, &new_peer_toks)],
+        )
+        .unwrap();
+
+        // Eagerly evaluate the appended ring buffers on GPU so in-place
+        // `mlx_kv_store_rows` actually overwrites the shared GPU storage.
+        cache.eval().unwrap();
+        assert_eq!(cache.logical_len(), 17);
+        let overwritten_k = bf16_bits(&cache.window_views()[0].as_ref().unwrap().0);
+        let oracle_k = bf16_bits(&oracle.window_views()[0].as_ref().unwrap().0);
+        assert_ne!(
+            overwritten_k, oracle_k,
+            "GPU-evaluated append_batched must have mutated live ring buffer in place"
+        );
+
+        // Restore via production rollback path and verify bit-exact equality.
+        cache.restore_append_rollback(rollback).unwrap();
+        assert_caches_bit_exact(&cache, &oracle, "post-rollback wrapped boundary");
+
+        // Subsequent append on the restored cache must stay bit-exact with oracle.
+        let follow_fused = det_bf16(&[1, 3, hidden], 4001, 0.75);
+        let follow_toks = [7u32, 8, 9];
+        cache
+            .append(&model, &follow_fused, 13, &follow_toks)
+            .unwrap();
+        oracle
+            .append(&model, &follow_fused, 13, &follow_toks)
+            .unwrap();
+        cache.eval().unwrap();
+        oracle.eval().unwrap();
+        assert_caches_bit_exact(&cache, &oracle, "post-rollback subsequent append");
+    }
+
+    /// Verifies both the zero-copy non-wrapping fast path (`saved_segments`
+    /// empty) and the first-wrap transition (`end == slots - 1` -> wrapped)
+    /// under GPU-evaluated `append_batched` + `restore_append_rollback`.
+    #[test]
+    fn rollback_pre_wrap_and_first_wrap_boundary_are_exact() {
+        let model = build_two_layer_wrap_model(8);
+        let hidden = model.config.hidden_size as i64;
+        let mut cache = DFlash2ContextCache::new(&model.config);
+        let mut oracle = DFlash2ContextCache::new(&model.config);
+        let mut peer = DFlash2ContextCache::new(&model.config);
+
+        // 1. Non-wrapping fast path: logical_len = 3, append 3 -> writes dead slots [3, 6).
+        let init_fused = det_bf16(&[1, 3, hidden], 5001, 0.5);
+        cache.append(&model, &init_fused, 0, &[1, 2, 3]).unwrap();
+        oracle.append(&model, &init_fused, 0, &[1, 2, 3]).unwrap();
+        peer.append(&model, &init_fused, 0, &[1, 2, 3]).unwrap();
+        cache.eval().unwrap();
+        oracle.eval().unwrap();
+        peer.eval().unwrap();
+
+        let rb_nowrap = cache.snapshot_for_append(3).unwrap();
+        assert!(
+            rb_nowrap.layers.iter().all(|l| l.saved_segments.is_empty()),
+            "non-wrapping append must not copy any ring rows"
+        );
+        let add_a = det_bf16(&[1, 3, hidden], 5002, 1.5);
+        let add_p = det_bf16(&[1, 2, hidden], 5003, 1.5);
+        let fused_all = MxArray::concatenate_many(vec![&add_a, &add_p], Some(1)).unwrap();
+        DFlash2ContextCache::append_batched(
+            &model,
+            &fused_all,
+            &mut [(&mut cache, &[4, 5, 6]), (&mut peer, &[4, 5])],
+        )
+        .unwrap();
+        cache.eval().unwrap();
+        cache.restore_append_rollback(rb_nowrap).unwrap();
+        assert_caches_bit_exact(&cache, &oracle, "post-rollback non-wrapping fast path");
+
+        // 2. First-wrap transition: advance to logical_len = 7 (live `[0, 7)`, dead slot `7`),
+        // then append 3 rows writing dead slot `7` and wrapping to overwrite live slots `[0, 2)`.
+        let fill4 = det_bf16(&[1, 4, hidden], 5004, 0.5);
+        cache.append(&model, &fill4, 3, &[4, 5, 6, 7]).unwrap();
+        oracle.append(&model, &fill4, 3, &[4, 5, 6, 7]).unwrap();
+        cache.eval().unwrap();
+        oracle.eval().unwrap();
+        assert!(!cache.layers[0].wrapped());
+        assert_eq!((cache.layers[0].start, cache.layers[0].end), (0, 7));
+
+        let rb_first_wrap = cache.snapshot_for_append(3).unwrap();
+        for layer_rb in &rb_first_wrap.layers {
+            let ranges: Vec<(i64, i64)> = layer_rb
+                .saved_segments
+                .iter()
+                .map(|(lo, k, _)| (*lo, *lo + k.shape_at(2).unwrap()))
+                .collect();
+            assert_eq!(ranges, vec![(0, 2)]);
+        }
+        let add_wrap = det_bf16(&[1, 3, hidden], 5005, 2.0);
+        let fused_wrap = MxArray::concatenate_many(vec![&add_wrap, &add_p], Some(1)).unwrap();
+        DFlash2ContextCache::append_batched(
+            &model,
+            &fused_wrap,
+            &mut [(&mut cache, &[8, 9, 10]), (&mut peer, &[6, 7])],
+        )
+        .unwrap();
+        cache.eval().unwrap();
+        cache.restore_append_rollback(rb_first_wrap).unwrap();
+        assert_caches_bit_exact(&cache, &oracle, "post-rollback first-wrap transition");
+    }
+
+    /// Multi-lane (4-lane) wrapped-ring rollback across distinct wrap
+    /// boundaries: `snapshot_for_append_lazy` performs 0 GPU waits across all
+    /// 4 lanes, `materialize_append_rollbacks` collapses all 4 wrapped lanes
+    /// into ONE shared GPU wait (not 4), GPU-evaluated `append_batched`
+    /// overwrites live ring storage in place on every lane, and
+    /// `restore_append_rollback` recovers every K/V bit on every lane and layer
+    /// identically to untouched oracles (under both default and generation
+    /// streams).
+    #[test]
+    fn batched_wrapped_ring_rollback_materializes_in_one_eval_and_restores_all_lanes_bit_exact() {
+        use crate::stream::{Stream, StreamContext};
+
+        for use_generation_stream in [false, true] {
+            let _stream_ctx =
+                use_generation_stream.then(|| StreamContext::new(Stream::generation()));
+            let stream_label = if use_generation_stream {
+                "generation-stream"
+            } else {
+                "default-stream"
+            };
+            let model = build_two_layer_wrap_model(8);
+            let hidden = model.config.hidden_size as i64;
+
+            // Four wrapped lanes at distinct ring offsets, each appending rows
+            // that overwrite live slots across the `7 -> 0` wrap boundary:
+            // - lane 0: len=13 (dead=5), append 4 -> writes 5,6,7,0 -> overwrites [6,8) & [0,1)
+            // - lane 1: len=14 (dead=6), append 3 -> writes 6,7,0   -> overwrites [7,8) & [0,1)
+            // - lane 2: len=15 (dead=7), append 4 -> writes 7,0,1,2 -> overwrites [0,3)
+            // - lane 3: len=12 (dead=4), append 5 -> writes 4,5,6,7,0 -> overwrites [5,8) & [0,1)
+            let lane_specs: [(Vec<usize>, usize, Vec<(i64, i64)>); 4] = [
+                (vec![5, 4, 4], 4, vec![(6, 8), (0, 1)]),
+                (vec![5, 5, 4], 3, vec![(7, 8), (0, 1)]),
+                (vec![5, 5, 5], 4, vec![(0, 3)]),
+                (vec![4, 4, 4], 5, vec![(5, 8), (0, 1)]),
+            ];
+
+            let mut lanes: Vec<DFlash2ContextCache> = (0..lane_specs.len())
+                .map(|_| DFlash2ContextCache::new(&model.config))
+                .collect();
+            let mut oracles: Vec<DFlash2ContextCache> = (0..lane_specs.len())
+                .map(|_| DFlash2ContextCache::new(&model.config))
+                .collect();
+
+            for (lane_idx, (chunks, _, _)) in lane_specs.iter().enumerate() {
+                let mut pos = 0i32;
+                for (step, &chunk) in chunks.iter().enumerate() {
+                    let seed = 10_000 + (lane_idx as u64) * 100 + step as u64;
+                    let fused = det_bf16(&[1, chunk as i64, hidden], seed, 0.5);
+                    let toks: Vec<u32> = (0..chunk)
+                        .map(|i| 1 + ((lane_idx * 7 + pos as usize + i) % 15) as u32)
+                        .collect();
+                    lanes[lane_idx].append(&model, &fused, pos, &toks).unwrap();
+                    oracles[lane_idx]
+                        .append(&model, &fused, pos, &toks)
+                        .unwrap();
+                    pos += chunk as i32;
+                }
+                lanes[lane_idx].eval().unwrap();
+                oracles[lane_idx].eval().unwrap();
+                assert!(
+                    lanes[lane_idx].layers[0].wrapped(),
+                    "{stream_label} lane {lane_idx}: must be wrapped before batch snapshot"
+                );
+                assert_caches_bit_exact(
+                    &lanes[lane_idx],
+                    &oracles[lane_idx],
+                    &format!("{stream_label} lane {lane_idx} baseline"),
+                );
+            }
+
+            // 1. Lazy snapshots across all 4 wrapped lanes perform ZERO waited evals.
+            let _ = crate::array::take_waited_evals();
+            let mut rollbacks: Vec<DFlash2AppendRollback> = Vec::with_capacity(lanes.len());
+            for (lane_idx, (_, append_rows, expected_ranges)) in lane_specs.iter().enumerate() {
+                let rb = lanes[lane_idx]
+                    .snapshot_for_append_lazy(*append_rows)
+                    .unwrap();
+                for (l, layer_rb) in rb.layers.iter().enumerate() {
+                    let ranges: Vec<(i64, i64)> = layer_rb
+                        .saved_segments
+                        .iter()
+                        .map(|(lo, k, _)| (*lo, *lo + k.shape_at(2).unwrap()))
+                        .collect();
+                    assert_eq!(
+                        ranges, *expected_ranges,
+                        "{stream_label} lane {lane_idx} layer {l}: overwritten ranges mismatch"
+                    );
+                }
+                rollbacks.push(rb);
+            }
+            assert!(
+                crate::array::take_waited_evals().is_empty(),
+                "{stream_label}: snapshot_for_append_lazy must not trigger any blocking eval"
+            );
+
+            // 2. One shared `materialize_append_rollbacks` performs EXACTLY ONE waited eval.
+            let rb_refs: Vec<&DFlash2AppendRollback> = rollbacks.iter().collect();
+            DFlash2ContextCache::materialize_append_rollbacks(
+                &rb_refs,
+                "dflash2::snapshot_for_append_batch",
+            )
+            .unwrap();
+            assert_eq!(
+                crate::array::take_waited_evals(),
+                vec!["dflash2::snapshot_for_append_batch".to_string()],
+                "{stream_label}: 4 wrapped lanes must materialize in ONE shared eval, not 4"
+            );
+
+            // 3. Evaluate `append_batched` across all 4 lanes so GPU storage is
+            //    mutated in place on every lane.
+            let new_fused: Vec<MxArray> = lane_specs
+                .iter()
+                .enumerate()
+                .map(|(lane_idx, (_, append_rows, _))| {
+                    det_bf16(
+                        &[1, *append_rows as i64, hidden],
+                        20_000 + lane_idx as u64,
+                        2.5,
+                    )
+                })
+                .collect();
+            let fused_all = MxArray::concatenate_many(new_fused.iter().collect(), Some(1)).unwrap();
+            let new_toks: Vec<Vec<u32>> = lane_specs
+                .iter()
+                .enumerate()
+                .map(|(lane_idx, (_, append_rows, _))| {
+                    (0..*append_rows)
+                        .map(|i| 16 + ((lane_idx * 3 + i) % 15) as u32)
+                        .collect()
+                })
+                .collect();
+            {
+                let mut batch_args: Vec<(&mut DFlash2ContextCache, &[u32])> = lanes
+                    .iter_mut()
+                    .zip(&new_toks)
+                    .map(|(cache, toks)| (cache, toks.as_slice()))
+                    .collect();
+                DFlash2ContextCache::append_batched(&model, &fused_all, &mut batch_args).unwrap();
+            }
+            let mut mutated_arrays: Vec<&MxArray> = Vec::new();
+            for lane in &lanes {
+                lane.collect_arrays(&mut mutated_arrays);
+            }
+            MxArray::eval_arrays_with_context(&mutated_arrays, "test::overwrite_all_lanes")
+                .unwrap();
+
+            for (lane_idx, (lane, oracle)) in lanes.iter().zip(&oracles).enumerate() {
+                let got_k = bf16_bits(&lane.window_views()[0].as_ref().unwrap().0);
+                let exp_k = bf16_bits(&oracle.window_views()[0].as_ref().unwrap().0);
+                assert_ne!(
+                    got_k, exp_k,
+                    "{stream_label} lane {lane_idx}: GPU append_batched must have mutated live ring in place"
+                );
+            }
+
+            // 4. Restore all 4 lanes and assert bit-exact K/V recovery on every
+            //    lane and layer, plus bit-exact follow-up append.
+            for (lane_idx, ((lane, oracle), rb)) in lanes
+                .iter_mut()
+                .zip(oracles.iter_mut())
+                .zip(rollbacks)
+                .enumerate()
+            {
+                lane.restore_append_rollback(rb).unwrap();
+                assert_caches_bit_exact(
+                    lane,
+                    oracle,
+                    &format!("{stream_label} lane {lane_idx} post-rollback"),
+                );
+                let follow_pos = lane.logical_len();
+                let follow_fused = det_bf16(&[1, 3, hidden], 30_000 + lane_idx as u64, 0.75);
+                let follow_toks = [4u32, 5, 6];
+                lane.append(&model, &follow_fused, follow_pos, &follow_toks)
+                    .unwrap();
+                oracle
+                    .append(&model, &follow_fused, follow_pos, &follow_toks)
+                    .unwrap();
+                lane.eval().unwrap();
+                oracle.eval().unwrap();
+                assert_caches_bit_exact(
+                    lane,
+                    oracle,
+                    &format!("{stream_label} lane {lane_idx} post-rollback follow-up"),
+                );
+            }
+        }
+    }
+
+    /// With `DRAFT_RING_GUARD_SLOTS` (+16 spare slots past `sliding_window + block_size + 1`),
+    /// a wrapped ring (`end > slots > sliding_window`) has ZERO overwritten live
+    /// slots for normal decode appends (`<= block_size + 1`), turning
+    /// `materialize_append_rollbacks` into a 0-sync no-op, while an oversized
+    /// append that exceeds the guard margin still snapshots and restores
+    /// bit-for-bit identically to an untouched oracle.
+    #[test]
+    fn wrapped_guard_slot_ring_has_zero_sync_normal_appends_and_exact_oversized_rollback() {
+        let model = build_two_layer_wrap_model(32);
+        let hidden = model.config.hidden_size as i64;
+        // sliding_window = 32, block_size = 7 -> reserve = 8, guard = 16 -> slots = 56,
+        // window_rows = 31 -> 25 spare dead slots ahead of `start % slots`.
+        let mut cache =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+        let mut oracle =
+            DFlash2ContextCache::new_with_guard_slots(&model.config, DRAFT_RING_GUARD_SLOTS);
+        assert_eq!(
+            cache.layers[0].slots(),
+            32 + 8 + DRAFT_RING_GUARD_SLOTS as i64
+        );
+
+        // Advance past physical `slots` (56) so the ring is genuinely wrapped.
+        let mut pos = 0i32;
+        for step in 0..10u64 {
+            let chunk = 7usize;
+            let fused = det_bf16(&[1, chunk as i64, hidden], 70_000 + step, 0.5);
+            let toks: Vec<u32> = (0..chunk)
+                .map(|i| 1 + ((pos as usize + i) % 15) as u32)
+                .collect();
+            cache.append(&model, &fused, pos, &toks).unwrap();
+            oracle.append(&model, &fused, pos, &toks).unwrap();
+            pos += chunk as i32;
+        }
+        cache.eval().unwrap();
+        oracle.eval().unwrap();
+        assert!(
+            cache.layers[0].wrapped(),
+            "guard-slot ring must be wrapped (end={} > slots={})",
+            cache.layers[0].end,
+            cache.layers[0].slots()
+        );
+        assert_eq!(
+            cache.layers[0].len(),
+            model.config.sliding_window as i64 - 1,
+            "live window length must remain sliding_window - 1"
+        );
+        assert_caches_bit_exact(&cache, &oracle, "wrapped guard-slot baseline");
+
+        // 1. Normal decode appends across multiple wrap steps (4, 7, 8 rows)
+        //    must have EMPTY overwritten live ranges and trigger ZERO waited evals!
+        for (wave, &append_rows) in [4usize, 7, 8, 4].iter().enumerate() {
+            let _ = crate::array::take_waited_evals();
+            let rb = cache.snapshot_for_append_lazy(append_rows).unwrap();
+            for (l, layer_rb) in rb.layers.iter().enumerate() {
+                assert!(
+                    layer_rb.saved_segments.is_empty(),
+                    "wave {wave} layer {l}: normal append_rows={append_rows} on wrapped guard ring must overwrite 0 live slots"
+                );
+            }
+            DFlash2ContextCache::materialize_append_rollbacks(
+                &[&rb],
+                "dflash2::snapshot_for_append_batch",
+            )
+            .unwrap();
+            assert!(
+                crate::array::take_waited_evals().is_empty(),
+                "wave {wave}: materialize_append_rollbacks must be a 0-sync no-op on wrapped guard ring"
+            );
+
+            // Rollback on a normal append still restores pre-append state bit-exact!
+            let base = cache.logical_len();
+            let fused = det_bf16(&[1, append_rows as i64, hidden], 71_000 + wave as u64, 1.5);
+            let toks: Vec<u32> = (0..append_rows).map(|i| 5 + (i as u32)).collect();
+            cache.append(&model, &fused, base, &toks).unwrap();
+            cache.eval().unwrap();
+            cache.restore_append_rollback(rb).unwrap();
+            assert_caches_bit_exact(&cache, &oracle, &format!("normal wave {wave} rollback"));
+
+            // Advance both caches across wraparound so subsequent waves test fresh offsets.
+            cache.append(&model, &fused, base, &toks).unwrap();
+            oracle.append(&model, &fused, base, &toks).unwrap();
+            cache.eval().unwrap();
+            oracle.eval().unwrap();
+        }
+
+        // 2. Oversized append (> reserve + GUARD_SLOTS + 1 = 25 rows, e.g. 29 rows)
+        //    overwrites 4 live slots, materializes in 1 sync, and restores bit-exact!
+        let oversized = 29usize;
+        let _ = crate::array::take_waited_evals();
+        let rb_big = cache.snapshot_for_append_lazy(oversized).unwrap();
+        let total_saved: i64 = rb_big.layers[0]
+            .saved_segments
+            .iter()
+            .map(|(_, k, _)| k.shape_at(2).unwrap())
+            .sum();
+        assert_eq!(
+            total_saved, 4,
+            "oversized append of 29 rows past 25 spare slots must save exactly 4 overwritten live rows"
+        );
+        DFlash2ContextCache::materialize_append_rollbacks(
+            &[&rb_big],
+            "dflash2::snapshot_for_append_batch",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::array::take_waited_evals(),
+            vec!["dflash2::snapshot_for_append_batch".to_string()],
+            "oversized append must materialize saved live segments in one barrier"
+        );
+
+        let base = cache.logical_len();
+        let big_fused = det_bf16(&[1, oversized as i64, hidden], 72_000, 2.5);
+        let big_toks: Vec<u32> = (0..oversized).map(|i| 1 + (i % 15) as u32).collect();
+        cache.append(&model, &big_fused, base, &big_toks).unwrap();
+        cache.eval().unwrap();
+        let mutated_k = bf16_bits(&cache.window_views()[0].as_ref().unwrap().0);
+        let oracle_k = bf16_bits(&oracle.window_views()[0].as_ref().unwrap().0);
+        assert_ne!(mutated_k, oracle_k);
+
+        cache.restore_append_rollback(rb_big).unwrap();
+        assert_caches_bit_exact(&cache, &oracle, "oversized wrapped guard-slot rollback");
     }
 }

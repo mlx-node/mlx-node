@@ -417,6 +417,10 @@ fn compile_paged_attn_metallib(
         "sampling/dflash2_rows.metal",
         "inkling2/inkling2_ops.metal",
         "inkling2/inkling2_moe.metal",
+        "qwen4/qwen4_dense_nax.metal",
+        "qwen4/qwen4_moe.metal",
+        "qwen4/gdn_verify_batch.metal",
+        "qwen4/paged_qsa_attention.metal",
     ] {
         let args = vec![
             "-x".to_string(),

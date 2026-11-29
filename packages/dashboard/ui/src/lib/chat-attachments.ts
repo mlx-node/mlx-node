@@ -97,10 +97,8 @@ export interface PdfStageSink {
 
 export interface IngestOptions {
   mode: ChatMode;
-  /** Chat and the model row has images = true. */
+  /** The model row has images = true, in either mode: pictures and PDF pages go to it as images. */
   seesImages: boolean;
-  /** The model row has images = true, in either mode: PDF pages go to it as images. */
-  seesPages: boolean;
   watch?: PdfWatch;
   /** The PDF tool is in this mode: every page also goes to a stage as it is drawn, and a PDF may have 320 pages. */
   stage?: PdfStageSink;
@@ -417,7 +415,7 @@ export async function ingestFiles(
     const type = normalizeMime(file);
     let read: Read<DraftAttachment>;
     if (isPdf(file, type)) {
-      if (!options.seesPages) read = refuse(e.pdfModel, name);
+      if (!options.seesImages) read = refuse(e.pdfModel, name);
       else {
         try {
           read = await readPdf(file, name, pdfCodec, watch, options.stage);
@@ -426,7 +424,7 @@ export async function ingestFiles(
         }
       }
     } else if (PICTURE_TYPES.has(type)) {
-      if (!options.seesImages) read = refuse(options.mode === 'work' ? e.imageWork : e.imageModel, name);
+      if (!options.seesImages) read = refuse(e.imageModel, name);
       else read = await readPicture(file, name, type, codec);
     } else {
       try {

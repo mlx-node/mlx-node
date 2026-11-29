@@ -258,7 +258,7 @@ fn run_single_dspark(
             prompt_ids,
             None,
             &tap_visits,
-            |draft, taps, len| draft_ctx.append_taps(draft, taps, len),
+            Some(&mut draft_ctx),
         )
         .expect("dspark prefill");
     draft_ctx.eval_state().expect("eval draft ctx");
@@ -583,13 +583,7 @@ fn run_4lane_dspark(
         inner.reset_paged_sequence(seq_id).expect("reset");
         let ctx_ref = &mut draft_ctxs[i];
         let (logits, _) = inner
-            .paged_prefill_sequence_with_taps(
-                seq_id,
-                prompt,
-                None,
-                &tap_visits,
-                |draft, taps, len| ctx_ref.append_taps(draft, taps, len),
-            )
+            .paged_prefill_sequence_with_taps(seq_id, prompt, None, &tap_visits, Some(ctx_ref))
             .expect("dspark prefill");
         ctx_ref.eval_state().expect("eval ctx");
         let tok = logits
@@ -2636,7 +2630,7 @@ fn profile_dspark_propose(inner: &mut Inkling2Inner, ctx_prompt: &[u32]) -> Dspa
             ctx_prompt,
             None,
             &tap_visits,
-            |draft, taps, len| draft_ctx.append_taps(draft, taps, len),
+            Some(&mut draft_ctx),
         )
         .expect("prefill");
     draft_ctx.eval_state().expect("eval ctx");
@@ -4787,7 +4781,7 @@ fn run_single_dflash2(
         reuse_cache: true,
     };
     let first_logits = inner
-        .paged_prefill_dflash2_with_taps(seq_id, prompt_ids, &bench_prefix, &mut draft_ctx)
+        .paged_prefill_dflash2_with_taps(seq_id, prompt_ids, None, &bench_prefix, &mut draft_ctx)
         .expect("dflash2 prefill");
     draft_ctx.eval_state().expect("eval dflash2 ctx");
     let mut anchor = first_logits
@@ -5165,7 +5159,7 @@ fn profile_dflash2_propose(
         reuse_cache: true,
     };
     let first_logits = inner
-        .paged_prefill_dflash2_with_taps(seq_id, ctx_prompt, &bench_prefix, &mut draft_ctx)
+        .paged_prefill_dflash2_with_taps(seq_id, ctx_prompt, None, &bench_prefix, &mut draft_ctx)
         .expect("dflash2 prefill");
     draft_ctx.eval_state().expect("eval ctx");
     let anchor = first_logits

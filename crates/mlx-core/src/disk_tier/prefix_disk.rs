@@ -13,7 +13,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -129,6 +129,10 @@ pub struct Slot {
     flush: u64,
     flushed: u64,
     flush_until: Option<Instant>,
+    /// Active [`PrefixDisk::flush_points`] top-up scopes; while non-zero the
+    /// parker ignores `read_waiters > 0` so bounded-queue headroom opens up
+    /// before [`Parker::flush`] runs.
+    flushing_points: u32,
     /// The last flush for which the thread waited out the copies it handed.
     drained: u64,
     pub stop: bool,
@@ -183,6 +187,18 @@ impl Parker {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    /// Puts the parker into flush mode before [`PrefixDisk::flush_points`]
+    /// tops up the bounded queue, waking a parker paused on `read_waiters > 0`.
+    /// Dropping the returned guard restores normal read-waiter pausing.
+    pub(crate) fn begin_flush(self: &Arc<Self>) -> FlushGuard {
+        let mut slot = self.lock();
+        slot.flushing_points = slot.flushing_points.saturating_add(1);
+        self.wake.notify_all();
+        FlushGuard {
+            parker: Arc::clone(self),
+        }
+    }
+
     /// Hands every queued copy to the writer and waits until the writer is
     /// past them, until `deadline`. False when a copy was not handed over by
     /// then or the thread stopped first.
@@ -213,6 +229,38 @@ impl Default for Parker {
     }
 }
 
+/// RAII guard returned by [`Parker::begin_flush`]; decrements
+/// `Slot::flushing_points` on drop so non-shutdown callers restore read-waiter
+/// pausing cleanly.
+pub(crate) struct FlushGuard {
+    parker: Arc<Parker>,
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        let mut slot = self.parker.lock();
+        slot.flushing_points = slot.flushing_points.saturating_sub(1);
+    }
+}
+
+/// RAII guard held while an async SSD restore is actively reading from disk.
+/// While any guard is live, background write-behind (`due_points`, `top_up`,
+/// and the parker worker) pauses launching new writes to avoid SSD write-vs-read
+/// contention. Dropping the last guard wakes the parker thread.
+pub(crate) struct ReadWait {
+    waiters: Arc<AtomicU32>,
+    parker: Arc<Parker>,
+}
+
+impl Drop for ReadWait {
+    fn drop(&mut self) {
+        if self.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _slot = self.parker.lock();
+            self.parker.wake.notify_all();
+        }
+    }
+}
+
 /// Hands the queued copies to the writer one at a time, and measures the
 /// cache root after a state write went out (that can remove another cache's
 /// directory: never on the model thread). With no copy left and a chain
@@ -224,6 +272,7 @@ pub(crate) fn run(
     tier: Arc<DiskTier>,
     telemetry: Arc<DiskTelemetry>,
     wake: Arc<Wake>,
+    read_waiters: Arc<AtomicU32>,
 ) {
     let manager = Arc::clone(&tier.manager);
     let mut slot = parker.lock();
@@ -253,7 +302,9 @@ pub(crate) fn run(
         let held = slot.hold;
         #[cfg(not(test))]
         let held = false;
-        if !held && let Some(object) = slot.items.pop_front() {
+        let paused = held
+            || (!flushing && slot.flushing_points == 0 && read_waiters.load(Ordering::Acquire) > 0);
+        if !paused && let Some(object) = slot.items.pop_front() {
             let bytes = object_bytes(&object);
             let wait = now + slot.slot_wait();
             drop(slot);
@@ -290,7 +341,7 @@ pub(crate) fn run(
             parker.done.notify_all();
         }
         let plan = slot.plan;
-        if slot.items.is_empty() && plan.owing && slot.drained_epoch != plan.epoch {
+        if !paused && slot.items.is_empty() && plan.owing && slot.drained_epoch != plan.epoch {
             slot.drained_epoch = plan.epoch;
             drop(slot);
             manager.drain(SLOT_WAIT);
@@ -581,8 +632,24 @@ pub(crate) enum DiskRead<S> {
     State(S),
     /// The staging buffer did not come back in time: the object stays.
     Busy,
-    /// It did not read back: the object is gone.
+    /// A transient OS I/O error or MLX materialization/eval error occurred while
+    /// reading the state or a segment: the object remained indexed on disk and
+    /// was NOT pruned.
+    Io,
+    /// It did not read back (missing or confirmed corrupt payload): the object is gone.
     Failed,
+}
+
+/// Outcome of decoding a verified on-disk state or segment payload.
+pub(crate) enum DecodeOutcome<T> {
+    /// Payload decoded and materialized into MLX arrays.
+    Ok(T),
+    /// Confirmed invalid/corrupt payload (magic, version, length, shape, truncation,
+    /// or framing): caller should prune the SSD object and store entry.
+    Corrupt,
+    /// Transient MLX runtime allocation or evaluation failure on a structurally valid
+    /// payload: caller MUST preserve the SSD object and store entry.
+    Materialize(Error),
 }
 
 /// Per-model codec and policy for [`PrefixDisk`].
@@ -623,8 +690,31 @@ pub(crate) trait PrefixCodec {
         segments: Vec<Self::Segment>,
     ) -> Option<Self::DecodedState>;
 
+    /// Like [`Self::decode_state`], distinguishing confirmed payload corruption
+    /// from transient MLX materialization/evaluation failures.
+    fn try_decode_state(
+        &self,
+        bytes: &[u8],
+        row: usize,
+        segments: Vec<Self::Segment>,
+    ) -> DecodeOutcome<Self::DecodedState> {
+        match self.decode_state(bytes, row, segments) {
+            Some(state) => DecodeOutcome::Ok(state),
+            None => DecodeOutcome::Corrupt,
+        }
+    }
+
     fn encode_segment(&self, stride: usize, segment: &Self::Segment) -> Result<Option<Vec<u8>>>;
     fn decode_segment(&self, bytes: &[u8]) -> Option<Self::Segment>;
+
+    /// Like [`Self::decode_segment`], distinguishing confirmed payload corruption
+    /// from transient MLX materialization/evaluation failures.
+    fn try_decode_segment(&self, bytes: &[u8]) -> DecodeOutcome<Self::Segment> {
+        match self.decode_segment(bytes) {
+            Some(segment) => DecodeOutcome::Ok(segment),
+            None => DecodeOutcome::Corrupt,
+        }
+    }
 
     fn is_superseded(&self, store: &HybridStateStore<Self::StoreState>, id: EntryId) -> bool {
         store.superseded(id)
@@ -721,6 +811,7 @@ pub(crate) struct PrefixDisk<C: PrefixCodec> {
     demand_until: Option<Instant>,
     seen_drops: u64,
     parker: Arc<Parker>,
+    read_waiters: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
     cursors: HashMap<SeqId, Cursor<C::Segment>>,
     pub(crate) telemetry: Arc<DiskTelemetry>,
@@ -736,6 +827,8 @@ pub(crate) struct PrefixDisk<C: PrefixCodec> {
     pub step_runs: usize,
     #[cfg(test)]
     pub landed_states: Vec<ColdCacheKey>,
+    #[cfg(test)]
+    pub(crate) queue_bytes: u64,
 }
 
 impl<C: PrefixCodec> PrefixDisk<C> {
@@ -758,17 +851,19 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             );
         }
         let parker = Arc::new(Parker::new());
+        let read_waiters = Arc::new(AtomicU32::new(0));
         let wake = Arc::new(Wake::default());
         let thread = {
-            let (parker, tier, telemetry, wake) = (
+            let (parker, tier, telemetry, wake, read_waiters) = (
                 Arc::clone(&parker),
                 Arc::clone(&tier),
                 Arc::clone(&telemetry),
                 Arc::clone(&wake),
+                Arc::clone(&read_waiters),
             );
             std::thread::Builder::new()
                 .name(C::THREAD_NAME.to_string())
-                .spawn(move || run(parker, tier, telemetry, wake))
+                .spawn(move || run(parker, tier, telemetry, wake, read_waiters))
                 .map_err(|e| Error::from_reason(format!("{}: {e}", C::LOG_PREFIX)))?
         };
         telemetry
@@ -796,6 +891,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             demand_until: None,
             seen_drops: 0,
             parker,
+            read_waiters,
             thread: Some(thread),
             cursors: HashMap::new(),
             telemetry,
@@ -811,7 +907,20 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             step_runs: 0,
             #[cfg(test)]
             landed_states: Vec::new(),
+            #[cfg(test)]
+            queue_bytes: QUEUE_BYTES,
         })
+    }
+
+    fn queue_bytes(&self) -> u64 {
+        #[cfg(test)]
+        {
+            self.queue_bytes
+        }
+        #[cfg(not(test))]
+        {
+            QUEUE_BYTES
+        }
     }
 
     pub(crate) fn attach_kv_only(&self, adapter: &mut PagedKVCacheAdapter) {
@@ -820,6 +929,59 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             fingerprint: self.fingerprint,
             backing: ColdContextBacking::KvOnly,
         });
+    }
+
+    pub(crate) fn attach_state_only(&self, adapter: &mut PagedKVCacheAdapter) {
+        adapter.set_cold_tier(ColdTierContext {
+            manager: Arc::clone(&self.manager),
+            fingerprint: self.fingerprint,
+            backing: ColdContextBacking::StateOnly,
+        });
+    }
+
+    pub(crate) fn acquire_read_wait(&self) -> ReadWait {
+        self.read_waiters.fetch_add(1, Ordering::AcqRel);
+        ReadWait {
+            waiters: Arc::clone(&self.read_waiters),
+            parker: Arc::clone(&self.parker),
+        }
+    }
+
+    pub(crate) fn has_read_waiters(&self) -> bool {
+        self.read_waiters.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_waiters(&self) -> u32 {
+        self.read_waiters.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn manager(&self) -> &Arc<ColdCacheManager> {
+        &self.manager
+    }
+
+    pub(crate) fn fingerprint(&self) -> ColdCacheFingerprint {
+        self.fingerprint
+    }
+
+    pub(crate) fn codec(&self) -> &C {
+        &self.codec
+    }
+
+    pub(crate) fn wake(&self) -> &Arc<Wake> {
+        &self.closer.wake
+    }
+
+    pub(crate) fn lane_layout(&self, row: usize) -> Option<ColdStateLayout> {
+        self.lane.layout(row)
+    }
+
+    pub(crate) fn record_restored(&self) {
+        self.restored();
+    }
+
+    pub(crate) fn record_dropped_chain(&self) {
+        DiskTelemetry::bump(&self.telemetry.dropped_chain);
     }
 
     pub(crate) fn closer(&self) -> Weak<Closer> {
@@ -1038,11 +1200,20 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     pub(crate) fn top_up(&mut self, seq: SeqId, source: &mut dyn Blocks) {
-        if !self.closer.tier.is_open() || !self.copying() || !self.owes(seq) {
+        self.top_up_inner(seq, source, false);
+    }
+
+    fn top_up_inner(&mut self, seq: SeqId, source: &mut dyn Blocks, force: bool) {
+        if (!force && self.has_read_waiters())
+            || !self.closer.tier.is_open()
+            || !self.copying()
+            || !self.owes(seq)
+        {
             return;
         }
+        let queue_bytes = self.queue_bytes();
         let mut bytes = self.parker.lock().item_bytes;
-        if bytes >= QUEUE_BYTES {
+        if bytes >= queue_bytes {
             return;
         }
         let fp = self.fingerprint;
@@ -1053,7 +1224,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let target = (cursor.registered / C::BLOCK_ROWS).min(cursor.cold.len());
         let mut items = Vec::new();
         let mut begun = false;
-        while cursor.blocks < target && bytes < QUEUE_BYTES {
+        while cursor.blocks < target && bytes < queue_bytes {
             let i = cursor.blocks;
             if self.manager.contains(&cursor.cold[i]) {
                 cursor.blocks += 1;
@@ -1086,7 +1257,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
         let stride = cursor.segment_stride;
         let seg_format = self.codec.segment_format();
-        while !cursor.broken && cursor.segments < cursor.pending.len() && bytes < QUEUE_BYTES {
+        while !cursor.broken && cursor.segments < cursor.pending.len() && bytes < queue_bytes {
             let k = cursor.segments;
             let Some(key) = draft_segment_key(
                 fp,
@@ -1148,7 +1319,10 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         }
     }
 
-    fn top_up_all(&mut self, source: &mut dyn Blocks) {
+    fn top_up_all(&mut self, source: &mut dyn Blocks, force: bool) {
+        if !force && self.has_read_waiters() {
+            return;
+        }
         let owing: Vec<SeqId> = self
             .cursors
             .keys()
@@ -1156,7 +1330,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             .filter(|&seq| self.owes(seq))
             .collect();
         for seq in owing {
-            self.top_up(seq, source);
+            self.top_up_inner(seq, source, force);
         }
         let open = self.closer.tier.is_open() && self.copying();
         let done: Vec<SeqId> = self
@@ -1222,7 +1396,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.take_evictions(store);
         self.judge_owed(store, now);
         self.due_points(store, now);
-        self.top_up_all(source);
+        self.top_up_all(source, false);
         self.store_plan();
     }
 
@@ -1391,6 +1565,9 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     }
 
     fn due_points(&mut self, store: &mut HybridStateStore<C::StoreState>, now: Instant) {
+        if self.has_read_waiters() {
+            return;
+        }
         let mut at = 0;
         while let Some(&point) = self.points.get(at) {
             if point.due > now {
@@ -1572,18 +1749,20 @@ impl<C: PrefixCodec> PrefixDisk<C> {
     ) -> bool {
         let mut complete = true;
         if self.persistent {
+            let _flush_guard = self.parker.begin_flush();
+            let queue_bytes = self.queue_bytes();
             let refused = self.telemetry.refused.load(Ordering::Relaxed);
             loop {
                 self.take_landings(store);
                 self.judge_owed(store, Instant::now());
                 let (room, before) = match C::FLUSH_POLICY {
                     FlushPolicy::DrainCursorsStrict => (
-                        self.parker.lock().item_bytes < QUEUE_BYTES,
+                        self.parker.lock().item_bytes < queue_bytes,
                         self.owed_items(),
                     ),
                     FlushPolicy::PointsOnly => (false, 0),
                 };
-                self.top_up_all(source);
+                self.top_up_all(source, true);
                 let after = match C::FLUSH_POLICY {
                     FlushPolicy::DrainCursorsStrict => self.owed_items(),
                     FlushPolicy::PointsOnly => 0,
@@ -1835,18 +2014,40 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         };
         let stride = self.codec.segment_stride();
         let seg_format = self.codec.segment_format();
-        let read = (|| {
-            let layout = self.lane.layout(row)?;
-            self.manager
-                .load_state(key, self.fingerprint, &layout, extra_keys, &mut staging)?;
+        enum InnerRead<S> {
+            State(S),
+            Io,
+            Failed { bad_segment: Option<ColdCacheKey> },
+        }
+        let read = (|| -> InnerRead<C::DecodedState> {
+            let Some(layout) = self.lane.layout(row) else {
+                return InnerRead::Failed { bad_segment: None };
+            };
+            if self
+                .manager
+                .load_state(key, self.fingerprint, &layout, extra_keys, &mut staging)
+                .is_none()
+            {
+                return if self.manager.contains_in(&key, ColdGroup::DFlash2State) {
+                    InnerRead::Io
+                } else {
+                    InnerRead::Failed { bad_segment: None }
+                };
+            }
             let mut segments = Vec::with_capacity(segment_keys.len());
             for (k, seg_key) in segment_keys.iter().enumerate() {
-                let object = self.manager.load_object(
+                let Some(object) = self.manager.load_object(
                     *seg_key,
                     self.fingerprint,
                     ColdGroup::HybridDraft,
                     bound,
-                )?;
+                ) else {
+                    return if self.manager.contains_in(seg_key, ColdGroup::HybridDraft) {
+                        InnerRead::Io
+                    } else {
+                        InnerRead::Failed { bad_segment: None }
+                    };
+                };
                 if !segment_sidecar_fits(
                     &object.layout,
                     ColdGroup::HybridDraft,
@@ -1855,16 +2056,54 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                     k + 1,
                     stride,
                 ) {
-                    return None;
+                    return InnerRead::Failed {
+                        bad_segment: Some(*seg_key),
+                    };
                 }
-                segments.push(self.codec.decode_segment(object.tensors.first()?)?);
+                let Some(raw) = object.tensors.first() else {
+                    return InnerRead::Failed {
+                        bad_segment: Some(*seg_key),
+                    };
+                };
+                let segment = match self.codec.try_decode_segment(raw) {
+                    DecodeOutcome::Ok(segment) => segment,
+                    DecodeOutcome::Corrupt => {
+                        return InnerRead::Failed {
+                            bad_segment: Some(*seg_key),
+                        };
+                    }
+                    DecodeOutcome::Materialize(err) => {
+                        tracing::warn!(
+                            "{}: transient MLX error decoding segment (preserving SSD entry): {}",
+                            C::LOG_PREFIX,
+                            err.reason
+                        );
+                        return InnerRead::Io;
+                    }
+                };
+                segments.push(segment);
             }
-            self.codec.decode_state(&staging, row, segments)
+            match self.codec.try_decode_state(&staging, row, segments) {
+                DecodeOutcome::Ok(state) => InnerRead::State(state),
+                DecodeOutcome::Corrupt => InnerRead::Failed { bad_segment: None },
+                DecodeOutcome::Materialize(err) => {
+                    tracing::warn!(
+                        "{}: transient MLX error decoding state (preserving SSD entry): {}",
+                        C::LOG_PREFIX,
+                        err.reason
+                    );
+                    InnerRead::Io
+                }
+            }
         })();
         self.lane.staging = Some(staging);
         match read {
-            Some(state) => DiskRead::State(state),
-            None => {
+            InnerRead::State(state) => DiskRead::State(state),
+            InnerRead::Io => DiskRead::Io,
+            InnerRead::Failed { bad_segment } => {
+                if let Some(seg_key) = bad_segment {
+                    self.remove_object(&seg_key);
+                }
                 self.remove_object(&key);
                 DiskTelemetry::bump(&self.telemetry.dropped_chain);
                 DiskRead::Failed
@@ -1891,5 +2130,315 @@ impl<C: PrefixCodec> Drop for PrefixDisk<C> {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyState(u64);
+
+    impl StateBytes for DummyState {
+        fn state_bytes(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct DummyCodec;
+
+    impl PrefixCodec for DummyCodec {
+        type StoreState = DummyState;
+        type DecodedState = Vec<u8>;
+        type Segment = Vec<u8>;
+
+        const BLOCK_ROWS: usize = 4;
+        const THREAD_NAME: &'static str = "test-prefix-parker";
+        const LOG_PREFIX: &'static str = "test_prefix_disk";
+        const EXTEND_CURSOR: bool = true;
+        const FLUSH_POLICY: FlushPolicy = FlushPolicy::DrainCursorsStrict;
+        const COUNT_ON_TIER_BYTES: bool = false;
+
+        fn spans(&self) -> Vec<u64> {
+            vec![16]
+        }
+
+        fn geometry(&self) -> String {
+            "dummy-16".to_string()
+        }
+
+        fn has_draft(&self) -> bool {
+            false
+        }
+
+        fn segment_stride(&self) -> usize {
+            4
+        }
+
+        fn segment_format(&self) -> u32 {
+            1
+        }
+
+        fn state_matches_lane(&self, _: &DummyState, _: usize) -> bool {
+            true
+        }
+
+        fn state_segment_count(&self, _: &DummyState) -> usize {
+            0
+        }
+
+        fn expected_segment_count(&self, _: usize, _: usize) -> usize {
+            0
+        }
+
+        fn encode_state_into(&self, _: &DummyState, into: &mut [u8]) -> Result<bool> {
+            into.fill(0x5A);
+            Ok(true)
+        }
+
+        fn decode_state(&self, bytes: &[u8], _: usize, _: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+            (bytes.len() == 16 && bytes.iter().all(|&b| b == 0x5A)).then(|| bytes.to_vec())
+        }
+
+        fn encode_segment(&self, _: usize, _: &Vec<u8>) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn decode_segment(&self, _: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    struct NoBlocks;
+    impl Blocks for NoBlocks {
+        fn begin(&mut self, _: &[u32]) -> bool {
+            true
+        }
+        fn block(&mut self, _: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+            None
+        }
+    }
+
+    #[test]
+    fn read_wait_pauses_due_points_and_resumes_on_drop() {
+        let dir = std::env::temp_dir().join(format!("mlx-prefix-disk-rw-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = crate::disk_tier::DiskTierOptions {
+            cache_disk: crate::disk_tier::CacheDisk::Bytes(64 << 20),
+            persistent: true,
+            cache_dir: Some(dir.join("cache")),
+            temp_root: Some(dir.join("tmp")),
+        };
+        let fp = ColdCacheFingerprint::from_components([b"dummy-rw-test".as_slice()]);
+        let tier = crate::disk_tier::open_disk_tier(
+            &opts,
+            || {
+                Some(crate::disk_tier::PersistentIdentity {
+                    namespace: "0123456789abcdef0123456789abcdef".into(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            16,
+        )
+        .unwrap();
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+        disk.minimum = 4;
+        disk.delay = Duration::ZERO;
+
+        let mut store = HybridStateStore::new(4);
+        let tokens = [1u32, 2, 3, 4];
+        let id = store
+            .insert(
+                Lineage {
+                    tokens: &tokens,
+                    extra_keys: &[],
+                    salt: 0,
+                },
+                DummyState(16),
+                crate::disk_tier::store::StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        disk.published(&store, 1, 4, None, Some(id));
+
+        // While a ReadWait guard is held, background write-behind must pause.
+        let rw = disk.acquire_read_wait();
+        assert!(disk.has_read_waiters());
+        assert_eq!(disk.read_waiters(), 1);
+        disk.step_now(&mut store, &mut NoBlocks);
+        assert_eq!(
+            disk.encoded, 0,
+            "due_points must NOT launch state writes while ReadWait is held"
+        );
+
+        // Dropping ReadWait allows due_points to launch the write immediately.
+        drop(rw);
+        assert!(!disk.has_read_waiters());
+        assert_eq!(disk.read_waiters(), 0);
+        disk.step_now(&mut store, &mut NoBlocks);
+        assert_eq!(
+            disk.encoded, 1,
+            "due_points must resume state writes once ReadWait drops"
+        );
+
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FixedBlocks {
+        bytes_per_block: usize,
+    }
+
+    impl Blocks for FixedBlocks {
+        fn begin(&mut self, _: &[u32]) -> bool {
+            true
+        }
+
+        fn block(&mut self, i: usize, _: u64) -> Option<Vec<ColdLayerBlock>> {
+            Some(vec![ColdLayerBlock {
+                keys: vec![(i as u8).wrapping_add(1); self.bytes_per_block],
+                values: Vec::new(),
+            }])
+        }
+
+        fn layout(&self, layers: &[ColdLayerBlock]) -> Option<ColdCacheLayout> {
+            let first = layers.first()?;
+            Some(ColdCacheLayout {
+                block_size: DummyCodec::BLOCK_ROWS as u32,
+                num_layers: layers.len() as u32,
+                num_kv_heads: 1,
+                head_size: 4,
+                cache_dtype: "Float16".to_string(),
+                key_bytes_per_layer: first.keys.len(),
+                value_bytes_per_layer: first.values.len(),
+            })
+        }
+    }
+
+    #[test]
+    fn flush_points_drains_over_queue_bytes_while_read_wait_held() {
+        let dir =
+            std::env::temp_dir().join(format!("mlx-prefix-disk-flush-rw-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = crate::disk_tier::DiskTierOptions {
+            cache_disk: crate::disk_tier::CacheDisk::Bytes(64 << 20),
+            persistent: true,
+            cache_dir: Some(dir.join("cache")),
+            temp_root: Some(dir.join("tmp")),
+        };
+        let fp = ColdCacheFingerprint::from_components([b"dummy-flush-rw-test".as_slice()]);
+        let tier = crate::disk_tier::open_disk_tier(
+            &opts,
+            || {
+                Some(crate::disk_tier::PersistentIdentity {
+                    namespace: "fedcba9876543210fedcba9876543210".into(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            16,
+        )
+        .unwrap();
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let mut disk = PrefixDisk::open(tier, telemetry, DummyCodec).unwrap();
+        disk.minimum = 4;
+        disk.delay = Duration::ZERO;
+        // 64 B queue bound vs 6 blocks * 32 B = 192 B (3x queue capacity):
+        // flush_points MUST wake the parker before topping up so headroom opens.
+        disk.queue_bytes = 64;
+
+        let mut store = HybridStateStore::new(4);
+        let tokens: Vec<u32> = (1..=24).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 6];
+        let hot: Vec<u64> = (1..=6).collect();
+        let id = store
+            .insert(
+                Lineage {
+                    tokens: &tokens,
+                    extra_keys: &extra_keys,
+                    salt: 0,
+                },
+                DummyState(16),
+                crate::disk_tier::store::StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        disk.start(1, &tokens, &extra_keys, &hot, 0, 4);
+        disk.published(&store, 1, tokens.len(), None, Some(id));
+        assert_eq!(disk.owed_items(), 6);
+
+        let expected_keys = lineage_keys(
+            ColdGroup::Kv,
+            fp,
+            Lineage {
+                tokens: &tokens,
+                extra_keys: &extra_keys,
+                salt: 0,
+            },
+            DummyCodec::BLOCK_ROWS as u32,
+        );
+        assert_eq!(expected_keys.len(), 6);
+
+        // Hold an active ReadWait guard across the entire flush_points call.
+        let rw = disk.acquire_read_wait();
+        assert_eq!(disk.read_waiters(), 1);
+
+        let mut blocks = FixedBlocks {
+            bytes_per_block: 32,
+        };
+        let t0 = Instant::now();
+        let ok = disk.flush_points(&mut store, &mut blocks, t0 + Duration::from_secs(2));
+        let elapsed = t0.elapsed();
+
+        assert!(
+            ok,
+            "flush_points must drain owed items exceeding queue_bytes while ReadWait is held"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "flush_points timed out / stalled ({elapsed:?}) instead of draining immediately"
+        );
+        assert_eq!(
+            disk.read_waiters(),
+            1,
+            "ReadWait guard must still be held after flush_points returns"
+        );
+        assert_eq!(disk.owed_items(), 0);
+        assert!(disk.idle());
+        for (i, key) in expected_keys.iter().enumerate() {
+            assert!(
+                disk.manager().contains(key),
+                "expected block {i} to be drained onto disk"
+            );
+        }
+
+        // RAII guard dropped cleanly: background writes stay paused while ReadWait is held.
+        assert_eq!(disk.parker.lock().flushing_points, 0);
+        let tokens2 = [101u32, 102, 103, 104];
+        let id2 = store
+            .insert(
+                Lineage {
+                    tokens: &tokens2,
+                    extra_keys: &[],
+                    salt: 0,
+                },
+                DummyState(16),
+                crate::disk_tier::store::StateClass::Ordinary,
+            )
+            .unwrap()
+            .id;
+        let encoded_before = disk.encoded;
+        disk.published(&store, 2, 4, None, Some(id2));
+        disk.step_now(&mut store, &mut NoBlocks);
+        assert_eq!(
+            disk.encoded, encoded_before,
+            "background writes must remain paused while ReadWait is held after flush_points"
+        );
+
+        drop(rw);
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

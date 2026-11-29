@@ -8460,7 +8460,7 @@ impl Gemma4MmprojKind {
 /// than hard-error on ambiguity, and BF16 wins because it is what the model
 /// computes in and what upstream labels primary. ("bf16" itself contains
 /// "f16", so the order of these checks IS the order of the preference.)
-fn mmproj_dtype_tier(path: &Path) -> u8 {
+pub(crate) fn mmproj_dtype_tier(path: &Path) -> u8 {
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -8956,15 +8956,14 @@ impl NativeGgufFamily {
     }
 }
 
-/// True when `metadata` describes a Qwen3-VL / Qwen3.5 vision projector GGUF
-/// (`mmproj-BF16.gguf` exported by `convert_hf_to_gguf.py --mmproj`).
-fn is_qwen35_mmproj_gguf(
-    metadata: &HashMap<String, GgufMetaValue>,
-    backbone_embedding_length: Option<u64>,
-) -> bool {
+/// True when `gguf` describes a dense-float, non-DeepStack, unsplit Qwen3-VL /
+/// Qwen3.5 / Qwen3.8 vision projector GGUF (`mmproj-*.gguf` exported by
+/// `convert_hf_to_gguf.py --mmproj`).
+pub(crate) fn is_qwen3vl_mmproj_gguf(gguf: &GgufFile, expected_dim: Option<u64>) -> bool {
+    let metadata = &gguf.metadata;
     if metadata
         .get("general.architecture")
-        .and_then(|value| value.as_str())
+        .and_then(GgufMetaValue::as_str)
         != Some("clip")
         || !matches!(
             metadata.get("clip.has_vision_encoder"),
@@ -8972,21 +8971,180 @@ fn is_qwen35_mmproj_gguf(
         )
         || metadata
             .get("clip.projector_type")
-            .and_then(|value| value.as_str())
+            .and_then(GgufMetaValue::as_str)
             != Some("qwen3vl_merger")
     {
         return false;
     }
-    if let Some(expected_dim) = backbone_embedding_length {
+    if metadata
+        .get("split.count")
+        .and_then(GgufMetaValue::as_u32)
+        .is_some_and(|count| count != 1)
+        || metadata
+            .get("split.no")
+            .and_then(GgufMetaValue::as_u32)
+            .is_some_and(|no| no != 0)
+    {
+        return false;
+    }
+    if let Some(expected_dim) = expected_dim {
         match metadata
             .get("clip.vision.projection_dim")
-            .and_then(|value| value.as_u64())
+            .and_then(GgufMetaValue::as_u64)
         {
             Some(proj_dim) if proj_dim == expected_dim => {}
             _ => return false,
         }
     }
-    true
+    if let Some(deepstack) = metadata.get("clip.vision.is_deepstack_layers") {
+        match deepstack.as_bool_array() {
+            Some(flags) if flags.iter().all(|&flag| !flag) => {}
+            _ => return false,
+        }
+    }
+    gguf.tensors.iter().all(|tensor| {
+        matches!(
+            tensor.tensor_type,
+            GgufTensorType::F32 | GgufTensorType::F16 | GgufTensorType::BF16
+        )
+    })
+}
+
+/// Discover a matching Qwen3-VL `mmproj-*.gguf` vision projector inside `dir`,
+/// validating payload tensor bounds (`check_tensor_bounds`) and an extra
+/// caller-provided predicate BEFORE ranking dtype tiers.
+///
+/// Unreadable, truncated, quantized, split, DeepStack, mismatched-`projection_dim`,
+/// or validator-rejected optional candidates are skipped with a warning so a
+/// corrupt higher-tier file never blocks a valid fallback or text-only load.
+/// Among valid candidates, prefers `BF16 > F16 > F32` by filename tier, and
+/// fails closed on same-tier ties.
+pub(crate) fn discover_qwen3vl_mmproj_in_dir_with<F>(
+    dir: &Path,
+    expected_dim: Option<u64>,
+    label: &str,
+    mut validate: F,
+) -> Result<Option<(PathBuf, GgufFile)>>
+where
+    F: FnMut(&Path, &GgufFile) -> Result<()>,
+{
+    let mut candidates: Vec<(PathBuf, PathBuf, GgufFile)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        if path.is_file() && lower.starts_with("mmproj-") && lower.ends_with(".gguf") {
+            let canonical = match path.canonicalize() {
+                Ok(p) => p,
+                Err(error) => {
+                    warn!(
+                        "{label}: ignoring unreadable mmproj candidate '{}': {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let file_len = match fs::metadata(&canonical) {
+                Ok(meta) => meta.len(),
+                Err(error) => {
+                    warn!(
+                        "{label}: ignoring unreadable mmproj candidate '{}': {error}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            match parse_gguf(&canonical) {
+                Ok(parsed) => {
+                    if !is_qwen3vl_mmproj_gguf(&parsed, expected_dim) {
+                        continue;
+                    }
+                    if let Err(error) =
+                        super::gguf_source::check_tensor_bounds(&parsed, file_len, &canonical)
+                    {
+                        warn!(
+                            "{label}: ignoring truncated optional mmproj candidate '{}': {error}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    if let Err(error) = validate(&canonical, &parsed) {
+                        warn!(
+                            "{label}: ignoring invalid optional mmproj candidate '{}': {error}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    candidates.push((canonical, path, parsed));
+                }
+                Err(error) => {
+                    warn!(
+                        "{label}: ignoring unreadable mmproj candidate '{}': {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| mmproj_dtype_tier(&a.1).cmp(&mmproj_dtype_tier(&b.1)))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    candidates.dedup_by(|a, b| a.0 == b.0);
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates
+            .pop()
+            .map(|(canonical, _, parsed)| (canonical, parsed))),
+        _ => {
+            let best = candidates
+                .iter()
+                .map(|(_, logical, _)| mmproj_dtype_tier(logical))
+                .min()
+                .unwrap_or(u8::MAX);
+            let mut narrowed: Vec<(PathBuf, PathBuf, GgufFile)> = candidates
+                .into_iter()
+                .filter(|(_, logical, _)| mmproj_dtype_tier(logical) == best)
+                .collect();
+            if narrowed.len() > 1 {
+                let names: Vec<String> = narrowed
+                    .iter()
+                    .map(|(_, logical, _)| {
+                        logical
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                return Err(Error::from_reason(format!(
+                    "Ambiguous {label} mmproj companions in '{}' (multiple projectors at the same dtype tier: {})",
+                    dir.display(),
+                    names.join(", ")
+                )));
+            }
+            Ok(narrowed
+                .pop()
+                .map(|(canonical, _, parsed)| (canonical, parsed)))
+        }
+    }
+}
+
+/// Discover a matching Qwen3-VL `mmproj-*.gguf` vision projector inside `dir`.
+///
+/// Unreadable, truncated, quantized, split, DeepStack, or mismatched-`projection_dim`
+/// candidates are ignored. Among valid candidates, prefers `BF16 > F16 > F32`
+/// by filename tier, and fails closed on same-tier ties.
+pub(crate) fn discover_qwen3vl_mmproj_in_dir(
+    dir: &Path,
+    expected_dim: Option<u64>,
+    label: &str,
+) -> Result<Option<PathBuf>> {
+    Ok(
+        discover_qwen3vl_mmproj_in_dir_with(dir, expected_dim, label, |_, _| Ok(()))?
+            .map(|(path, _)| path),
+    )
 }
 
 /// Opportunistically pick a Qwen3.5 `mmproj-*.gguf` sitting beside `input`.
@@ -9003,51 +9161,7 @@ fn qwen35_native_mmproj(input: &Path) -> Result<Option<PathBuf>> {
         .get("qwen35.embedding_length")
         .and_then(|value| value.as_u64());
     let parent = input.parent().unwrap_or(Path::new("."));
-    let mut candidates = Vec::new();
-    for entry in fs::read_dir(parent)? {
-        let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if path.is_file()
-            && name.to_ascii_lowercase().starts_with("mmproj-")
-            && name.to_ascii_lowercase().ends_with(".gguf")
-            && is_qwen35_mmproj_gguf(&parse_gguf(&path)?.metadata, backbone_embedding_length)
-        {
-            candidates.push(path.canonicalize()?);
-        }
-    }
-    candidates.sort();
-    match candidates.len() {
-        0 => Ok(None),
-        1 => Ok(candidates.pop()),
-        _ => {
-            let best = candidates
-                .iter()
-                .map(|path| mmproj_dtype_tier(path))
-                .min()
-                .unwrap_or(u8::MAX);
-            let mut narrowed: Vec<PathBuf> = candidates
-                .into_iter()
-                .filter(|path| mmproj_dtype_tier(path) == best)
-                .collect();
-            if narrowed.len() > 1 {
-                let names: Vec<String> = narrowed
-                    .iter()
-                    .map(|p| {
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect();
-                return Err(Error::from_reason(format!(
-                    "Ambiguous Qwen3.5 mmproj companions beside '{}' (multiple projectors at the same dtype tier: {})",
-                    input.display(),
-                    names.join(", ")
-                )));
-            }
-            Ok(narrowed.pop())
-        }
-    }
+    discover_qwen3vl_mmproj_in_dir(parent, backbone_embedding_length, "Qwen3.5")
 }
 
 /// Family checks that run before any cache work: the main GGUF's architecture,

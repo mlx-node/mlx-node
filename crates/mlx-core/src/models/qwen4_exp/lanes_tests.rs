@@ -290,11 +290,18 @@ fn a_lane_step_waits_once() {
                 // once and keeps them.
                 waited.retain(|context| context != "Qwen4 paired projection preparation");
             }
-            assert_eq!(
-                waited,
-                ["qwen4::decoder::lanes"],
-                "{n} lanes step {k}: blocking evals"
-            );
+            if crate::engine::persistence::compiled_forward_backend_available() {
+                assert!(
+                    waited.is_empty(),
+                    "{n} lanes step {k}: direct-mode Metal lane step should flush asynchronously without a pre-sample blocking eval, got {waited:?}"
+                );
+            } else {
+                assert_eq!(
+                    waited,
+                    ["qwen4::decoder::lanes"],
+                    "{n} lanes step {k}: blocking evals"
+                );
+            }
             for j in 0..n {
                 if crossed_at[j].is_none() && seq_blocks(&inner, seqs[j]) > initial_blocks[j] {
                     crossed_at[j] = Some(k);

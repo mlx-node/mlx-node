@@ -575,7 +575,7 @@ pub(super) fn attach_auxiliary(
         return super::auxiliary::attach(weights, config, Path::new(aux));
     }
     if weights.gguf {
-        return Ok(serde_json::Value::Null);
+        return super::gguf::attach_mmproj(weights, config, path);
     }
     Ok(serde_json::from_slice(&std::fs::read(
         path.join("config.json"),
@@ -685,6 +685,53 @@ pub(super) fn estimate_with_margin(
     })
 }
 
+pub(super) fn estimate_context_window_with_live(
+    model_path: &Path,
+    options: &super::Qwen4ExpLoadOptions,
+    live: LiveMemory,
+) -> Result<Qwen4ExpContextEstimate> {
+    const LABEL: &str = "Qwen4Exp";
+    let max_memory = max_memory_option(LABEL, options.max_memory_bytes)?;
+    let max_context =
+        crate::nn::rope_scaling::max_context_option(LABEL, options.max_context_tokens)?;
+    let mut weights = super::weights::Store::open_descriptors(model_path)?;
+    let mut config = checkpoint_config(&weights, model_path)?;
+    let raw = attach_auxiliary(
+        &mut weights,
+        &mut config,
+        model_path,
+        options.auxiliary_model_path.as_deref(),
+    )?;
+    serve_context(LABEL, &mut config, max_context)?;
+    config.kv_format = resolve_kv_format(LABEL, options.kv_format.as_deref(), &config)?;
+    let has_mtp = super::auxiliary::validate_mtp(&weights, &config)?;
+    refuse_head_with_draft(LABEL, has_mtp, options.draft_model_path.as_deref())?;
+    let vision = super::media::Vision::metadata(&raw, &weights, &config)?.available();
+    let inventory = weights.load_inventory(&config, vision)?;
+    let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
+    let disk = if crate::accelerator::host_has_metal() {
+        super::disk_plan(LABEL, options, env.as_deref())?.1
+    } else {
+        false
+    };
+    let draft = match options.draft_model_path.as_deref() {
+        Some(dir) => DraftPrice::of_checkpoint(LABEL, &config, Path::new(dir))?,
+        None => DraftPrice::default(),
+    };
+    estimate_with_margin(
+        LABEL,
+        &config,
+        &inventory,
+        live,
+        max_memory,
+        max_context,
+        has_mtp,
+        disk,
+        draft,
+        host_margin(),
+    )
+}
+
 /// The load-free estimate behind `/v1/models`: the plan a load of
 /// `model_path` with `options` would make, from the tensors' descriptors
 /// (no payload read, no pack sweep, no asset written). `None` when the device
@@ -696,51 +743,13 @@ pub async fn estimate_qwen4_exp_context_window(
 ) -> Result<Option<Qwen4ExpContextEstimate>> {
     const LABEL: &str = "Qwen4Exp";
     let options = options.unwrap_or_default();
-    let max_memory = max_memory_option(LABEL, options.max_memory_bytes)?;
-    let max_context =
-        crate::nn::rope_scaling::max_context_option(LABEL, options.max_context_tokens)?;
+    let _ = max_memory_option(LABEL, options.max_memory_bytes)?;
+    let _ = crate::nn::rope_scaling::max_context_option(LABEL, options.max_context_tokens)?;
     napi::bindgen_prelude::spawn_blocking(move || {
         let Some(live) = super::memory::live_memory() else {
             return Ok(None);
         };
-        let path = Path::new(&model_path);
-        let mut weights = super::weights::Store::open_descriptors(path)?;
-        let mut config = checkpoint_config(&weights, path)?;
-        let raw = attach_auxiliary(
-            &mut weights,
-            &mut config,
-            path,
-            options.auxiliary_model_path.as_deref(),
-        )?;
-        serve_context(LABEL, &mut config, max_context)?;
-        config.kv_format = resolve_kv_format(LABEL, options.kv_format.as_deref(), &config)?;
-        let has_mtp = super::auxiliary::validate_mtp(&weights, &config)?;
-        refuse_head_with_draft(LABEL, has_mtp, options.draft_model_path.as_deref())?;
-        let vision = super::media::Vision::metadata(&raw, &weights, &config)?.available();
-        let inventory = weights.load_inventory(&config, vision)?;
-        let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
-        let disk = if crate::accelerator::host_has_metal() {
-            super::disk_plan(LABEL, &options, env.as_deref())?.1
-        } else {
-            false
-        };
-        let draft = match options.draft_model_path.as_deref() {
-            Some(dir) => DraftPrice::of_checkpoint(LABEL, &config, Path::new(dir))?,
-            None => DraftPrice::default(),
-        };
-        estimate_with_margin(
-            LABEL,
-            &config,
-            &inventory,
-            live,
-            max_memory,
-            max_context,
-            has_mtp,
-            disk,
-            draft,
-            host_margin(),
-        )
-        .map(Some)
+        estimate_context_window_with_live(Path::new(&model_path), &options, live).map(Some)
     })
     .await
     .map_err(|error| Error::from_reason(format!("{LABEL} estimate: {error}")))?

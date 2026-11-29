@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 #[cfg(test)]
 use std::time::Instant;
@@ -24,8 +25,8 @@ use super::mtp::{LagMark, Lagged};
 use super::owner::draft_state_at;
 use super::paged::{PAGE_DTYPE, PageGeometry};
 use super::persist_codec::{
-    StateShape, block_layout, decode_segment, decode_state, encode_segment, encode_state_into,
-    split_block,
+    DraftShape, StateShape, block_layout, decode_segment, decode_state, encode_segment,
+    encode_state_into, split_block, try_decode_segment, try_decode_state_at,
 };
 use super::persist_writer::{Closer, Telemetry};
 use super::prefill::{BLOCK_ROWS, StateRow, turn_row};
@@ -36,7 +37,9 @@ use super::prefix_state::{
 use crate::array::MxArray;
 #[cfg(test)]
 use crate::disk_tier::binary_codec::draft_segment_key;
-use crate::disk_tier::prefix_disk::{DiskRead, FlushPolicy, PrefixCodec, PrefixDisk};
+use crate::disk_tier::prefix_disk::{
+    DecodeOutcome, DiskRead, FlushPolicy, PrefixCodec, PrefixDisk,
+};
 use crate::disk_tier::state_disk::lineage_keys;
 use crate::disk_tier::store::{EntryId, HybridStateStore, Lineage};
 use crate::disk_tier::{DiskTier, DiskTierOptions, PersistentIdentity, TierHandle};
@@ -50,9 +53,11 @@ pub use crate::disk_tier::prefix_disk::{MINIMUM_ROWS, QUEUE_BYTES};
 /// once.
 pub const FLAT_RUN: usize = 32;
 /// The identity text's first line; a change of any format below bumps it.
-pub const TAG: &str = "hy4-prefix-v1";
+pub const TAG: &str = "hy4-prefix-v3";
 /// The most bytes one MTP segment object may read.
 pub const SEGMENT_BOUND: u64 = 4 << 20;
+/// Generous safetensors framing margin above one exact `HY4G` segment payload.
+const SEGMENT_SIDECAR_MARGIN: u64 = 4096;
 
 pub(crate) type Store = HybridStateStore<Held<PrefixState>>;
 
@@ -74,6 +79,8 @@ pub struct Identity<'a> {
     pub window: usize,
     pub mtp: bool,
     pub gpu: i32,
+    /// SHA-256 fingerprint of the companion `mmproj-*.gguf`, or `None` when text-only.
+    pub vision_identity: Option<[u8; 32]>,
 }
 
 /// The identity as one text, compared as text and hashed into the tier's
@@ -92,6 +99,10 @@ pub fn identity_text(id: &Identity<'_>) -> String {
     out.push_str(&format!("window {} slack {WINDOW_SLACK}\n", id.window));
     out.push_str(&format!("mtp {}\n", if id.mtp { "on" } else { "off" }));
     out.push_str(&format!("gpu {}\n", id.gpu));
+    match id.vision_identity {
+        Some(fp) => out.push_str(&format!("vision {}\n", super::vision::fingerprint_hex(fp))),
+        None => out.push_str("vision none\n"),
+    }
     out
 }
 
@@ -337,9 +348,11 @@ impl PrefixCodec for Hy4Codec {
     }
 
     fn state_matches_lane(&self, Held { state, .. }: &Held<PrefixState>, row: usize) -> bool {
+        let expected_draft = self.shape.draft.is_some() && !state.is_media();
         state.row == row
             && state.layers.len() == self.shape.layers.len()
-            && state.draft.is_some() == self.shape.draft.is_some()
+            && state.draft.is_some() == expected_draft
+            && state.media_digests.len() <= super::media::MAX_MEDIA_DIGESTS
     }
 
     fn state_segment_count(&self, Held { state, .. }: &Held<PrefixState>) -> usize {
@@ -367,12 +380,36 @@ impl PrefixCodec for Hy4Codec {
         decode_state(bytes, &self.shape, segments).filter(|state| state.row == row)
     }
 
+    fn try_decode_state(
+        &self,
+        bytes: &[u8],
+        row: usize,
+        segments: Vec<Arc<Segment>>,
+    ) -> DecodeOutcome<PrefixState> {
+        match try_decode_state_at(bytes, &self.shape, Some(row), segments) {
+            Ok(Some(state)) => DecodeOutcome::Ok(state),
+            Ok(None) => DecodeOutcome::Corrupt,
+            Err(err) => DecodeOutcome::Materialize(err),
+        }
+    }
+
     fn encode_segment(&self, _stride: usize, segment: &Arc<Segment>) -> Result<Option<Vec<u8>>> {
         encode_segment(segment)
     }
 
     fn decode_segment(&self, bytes: &[u8]) -> Option<Arc<Segment>> {
         Some(Arc::new(decode_segment(bytes, self.shape.draft.as_ref()?)?))
+    }
+
+    fn try_decode_segment(&self, bytes: &[u8]) -> DecodeOutcome<Arc<Segment>> {
+        let Some(draft) = self.shape.draft.as_ref() else {
+            return DecodeOutcome::Corrupt;
+        };
+        match try_decode_segment(bytes, draft) {
+            Ok(Some(seg)) => DecodeOutcome::Ok(Arc::new(seg)),
+            Ok(None) => DecodeOutcome::Corrupt,
+            Err(err) => DecodeOutcome::Materialize(err),
+        }
     }
 
     /// Prompt-end replay states (cold `!any_written` states and warm
@@ -392,15 +429,18 @@ impl PrefixCodec for Hy4Codec {
 }
 
 /// What [`Disk::read_state`] gave back.
+#[allow(clippy::large_enum_variant)]
 pub enum Read {
     State(PrefixState),
     /// The staging buffer did not come back in time: the object stays.
     Busy,
+    /// A transient OS I/O error occurred while reading: the object stayed on disk.
+    Io,
     /// It did not read back: the object is gone.
     Failed,
 }
 
-pub(crate) struct Disk(PrefixDisk<Hy4Codec>);
+pub(crate) struct Disk(PrefixDisk<Hy4Codec>, Arc<AtomicUsize>, Arc<AtomicU64>);
 
 impl Deref for Disk {
     type Target = PrefixDisk<Hy4Codec>;
@@ -430,7 +470,78 @@ impl Disk {
             layout: block_layout(&page),
             page,
         };
-        PrefixDisk::open(tier, telemetry, codec).map(Self)
+        PrefixDisk::open(tier, telemetry, codec).map(|disk| {
+            Self(
+                disk,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicU64::new(0)),
+            )
+        })
+    }
+
+    /// Counter bounding concurrent detached async SSD state reader threads
+    /// (`hy4-ssd-state-read`) for this disk tier.
+    pub(crate) fn inflight_state_reads(&self) -> &Arc<AtomicUsize> {
+        &self.1
+    }
+
+    /// Counter tracking raw host bytes reserved by all in-flight async SSD
+    /// state + MTP segment restores (while reading, queued, or parked in
+    /// `StatePhase::Ready`).
+    pub(crate) fn inflight_state_bytes(&self) -> &Arc<AtomicU64> {
+        &self.2
+    }
+
+    /// Current live raw host bytes reserved across all in-flight async SSD
+    /// restore tickets.
+    pub(crate) fn inflight_state_bytes_count(&self) -> u64 {
+        self.2.load(Ordering::Acquire)
+    }
+
+    /// Exact encoded byte length of one valid `HY4G` MTP draft segment when MTP
+    /// is enabled on this disk tier.
+    pub(crate) fn segment_encoded_bytes(&self) -> Option<u64> {
+        self.0
+            .codec
+            .shape
+            .draft
+            .as_ref()
+            .map(DraftShape::segment_encoded_bytes)
+    }
+
+    /// Tight upper bound on one `HybridDraft` sidecar `.safetensors` file read
+    /// passed to `ColdCacheManager::load_object`.
+    pub(crate) fn segment_read_bound(&self) -> u64 {
+        self.segment_encoded_bytes()
+            .map_or(SEGMENT_BOUND, |encoded| {
+                encoded
+                    .saturating_add(SEGMENT_SIDECAR_MARGIN)
+                    .min(SEGMENT_BOUND)
+            })
+    }
+
+    /// Upper-bound raw host bytes held in flight while reading and buffering
+    /// one `HY4S` state payload (`payload_bytes`) plus `segment_count` `HY4G`
+    /// segment payloads (including one transient sidecar read buffer when
+    /// segments are present).
+    pub(crate) fn raw_restore_bytes(
+        &self,
+        payload_bytes: u64,
+        segment_count: usize,
+    ) -> Option<u64> {
+        if segment_count == 0 {
+            return Some(payload_bytes);
+        }
+        let seg_bytes = self.segment_encoded_bytes()?;
+        let all_segments = (segment_count as u64).checked_mul(seg_bytes)?;
+        payload_bytes
+            .checked_add(all_segments)?
+            .checked_add(self.segment_read_bound())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_state_read_count(&self) -> usize {
+        self.1.load(Ordering::Acquire)
     }
 
     /// The adapter restores the KV blocks of a state's chain from this
@@ -449,7 +560,7 @@ impl Disk {
         if !fits {
             return Err(bad("the pool's page is not the stored blocks' page"));
         }
-        self.0.attach_kv_only(adapter);
+        self.0.attach_state_only(adapter);
         Ok(())
     }
 
@@ -557,7 +668,8 @@ impl Disk {
         row: usize,
         cached: &dyn Fn(u64) -> bool,
     ) -> Option<Vec<ColdCacheKey>> {
-        let draft_window = self.0.codec.has_draft().then_some(BLOCK_ROWS);
+        let draft_window = (self.0.codec.has_draft() && !super::prefix_state::any_image(keys))
+            .then_some(BLOCK_ROWS);
         self.0
             .chain_whole(tokens, keys, salt, row, true, cached, draft_window)
     }
@@ -568,13 +680,72 @@ impl Disk {
 
     pub(crate) fn adopt(&mut self, store: &mut Store) -> u64 {
         let shape = self.0.codec.shape.clone();
-        self.0.adopt(store, |row| shape.resident_bytes_at(row))
+        if !self.0.codec.has_draft() {
+            return self.0.adopt(store, |row| shape.resident_bytes_at(row));
+        }
+        if !self.0.closer.tier.persistent || store.entries().next().is_some() {
+            return 0;
+        }
+        let tier = Arc::clone(&self.0.closer.tier);
+        let spans = self.0.codec.spans();
+        let geometry = self.0.codec.geometry();
+        let stride = self.0.codec.segment_stride();
+        let fp = self.0.fingerprint;
+        let manager = Arc::clone(&self.0.manager);
+        let adopted =
+            crate::disk_tier::state_disk::adopt_states(store, &tier, &spans, &geometry, |label| {
+                let row = label.tokens.len();
+                let is_media = super::prefix_state::any_image(&label.extra_keys);
+                // Exact same rule as `Disk::chain_whole`: multimodal checkpoints
+                // persist 0 MTP draft segments even when native MTP is loaded.
+                if !is_media {
+                    let lineage = Lineage {
+                        tokens: &label.tokens,
+                        extra_keys: &label.extra_keys,
+                        salt: label.salt,
+                    };
+                    let draft_chain =
+                        lineage_keys(ColdGroup::HybridDraft, fp, lineage, BLOCK_ROWS as u32);
+                    let count = segments_at(row);
+                    for k in 0..count {
+                        let key = crate::disk_tier::binary_codec::draft_segment_key(
+                            fp,
+                            &draft_chain,
+                            &label.tokens,
+                            BLOCK_ROWS,
+                            stride,
+                            k,
+                        )?;
+                        if !manager.contains_in(&key, ColdGroup::HybridDraft) {
+                            return None;
+                        }
+                    }
+                }
+                let bytes = shape.resident_bytes_for(row, is_media);
+                Some((bytes, u32::try_from(row).ok()?))
+            });
+        self.0
+            .telemetry
+            .adopted
+            .fetch_add(adopted, Ordering::Relaxed);
+        if adopted > 0 {
+            tracing::info!("hy_v4_flash: took back {adopted} stored states from the SSD cache");
+        }
+        adopted
     }
 
-    /// Resident RAM bytes a decoded state at `row` holds (state span plus all
-    /// whole MTP draft segments when MTP is enabled).
+    /// Resident RAM bytes a decoded text state at `row` holds (state span plus
+    /// all whole MTP draft segments when MTP is enabled).
+    #[cfg(test)]
     pub(crate) fn state_bytes_at(&self, row: usize) -> u64 {
-        self.0.codec.shape.resident_bytes_at(row)
+        self.state_bytes_for(row, false)
+    }
+
+    /// Resident RAM bytes a decoded state at `row` holds, accounting for
+    /// multimodal checkpoints having 0 MTP draft state/segments even on native
+    /// MTP loads.
+    pub(crate) fn state_bytes_for(&self, row: usize, is_media: bool) -> u64 {
+        self.0.codec.shape.resident_bytes_for(row, is_media)
     }
 
     pub(crate) fn read_state(
@@ -592,6 +763,7 @@ impl Disk {
         {
             DiskRead::State(state) => Read::State(state),
             DiskRead::Busy => Read::Busy,
+            DiskRead::Io => Read::Io,
             DiskRead::Failed => Read::Failed,
         }
     }
@@ -732,6 +904,7 @@ pub(crate) fn open(
     paths: &[PathBuf],
     cfg: &HyV4FlashConfig,
     mtp: bool,
+    vision_identity: Option<[u8; 32]>,
     telemetry: Arc<Telemetry>,
 ) -> Option<Disk> {
     let (page, shape) = match (PageGeometry::of(cfg), StateShape::of(cfg, mtp)) {
@@ -752,6 +925,7 @@ pub(crate) fn open(
                 window: cfg.window,
                 mtp,
                 gpu: unsafe { mlx_sys::mlx_gpu_architecture_gen() },
+                vision_identity,
             });
             let (namespace, fp) = fingerprint(&text)?;
             Some(PersistentIdentity {
@@ -925,7 +1099,7 @@ impl FlatTier {
             SEGMENT_BOUND,
         ) {
             Read::State(s) => s,
-            Read::Busy => return None,
+            Read::Busy | Read::Io => return None,
             Read::Failed => {
                 self.states.store_mut().remove(id);
                 return None;
@@ -972,12 +1146,15 @@ impl FlatTier {
         if let Some(line) = line {
             self.line = line;
         }
-        self.line.truncate(from / BLOCK_ROWS);
         self.segments.truncate(segments_at(from));
         self.disk.cut(FLAT_SEQ, from);
         self.disk.take_skip();
         let nonce = rand::random::<u64>();
+        // Run `prompt_keys` BEFORE truncating `self.line` so a trailing partial
+        // block's `IMAGE_TAG` carried at `self.line[from / BLOCK_ROWS]` merges
+        // into the write-path block key on payload-free warm continuations.
         let keys = prompt_keys(prompt, from, &self.line, pass, cold_end, nonce);
+        self.line.truncate(from / BLOCK_ROWS);
         self.turn = Some(FlatTurn { keys, nonce, from });
     }
 
@@ -1025,7 +1202,8 @@ impl FlatTier {
         };
         let tokens = seq.tokens().to_vec();
         let keys = turn_keys(&tokens, &turn.keys, tokens.len(), turn.nonce);
-        self.line = keys.clone();
+        self.line =
+            super::prefix_state::live_line_keys(&tokens, &turn.keys, tokens.len(), turn.nonce);
         let Some(mark) = seq.held() else {
             return;
         };
@@ -1140,6 +1318,16 @@ impl FlatTier {
         self.disk
             .dispose(self.states.store_mut(), &mut FlatBlocks::new(seq, page));
     }
+
+    #[cfg(test)]
+    pub(crate) fn flush_for_test(&mut self, seq: &Lagged, deadline: Instant) -> bool {
+        let page = self.disk.page();
+        self.disk.flush_points(
+            self.states.store_mut(),
+            &mut FlatBlocks::new(seq, page),
+            deadline,
+        )
+    }
 }
 
 /// The state of `seq` at its ladder mark `mark`: the mark's rings and
@@ -1151,27 +1339,35 @@ fn state_of(
     segments: &mut Vec<Weak<Segment>>,
 ) -> Result<PrefixState> {
     let layers = mark.trunk().state_layers()?;
-    let draft = match (mark.draft()?, seq.draft()) {
-        (None, None) => None,
-        (Some(dm), Some(d)) => {
-            let seed = dm
-                .seed()
-                .ok_or_else(|| bad("a draft mark without its seed"))?
-                .clone();
-            Some(draft_state_at(
-                d,
-                dm.len(),
-                kpool,
-                segments,
-                dm.tail().clone(),
-                seed,
-            )?)
+    let is_media = mark.trunk().is_media();
+    let draft = if is_media {
+        None
+    } else {
+        match (mark.draft()?, seq.draft()) {
+            (None, None) => None,
+            (Some(dm), Some(d)) => {
+                let seed = dm
+                    .seed()
+                    .ok_or_else(|| bad("a draft mark without its seed"))?
+                    .clone();
+                Some(draft_state_at(
+                    d,
+                    dm.len(),
+                    kpool,
+                    segments,
+                    dm.tail().clone(),
+                    seed,
+                )?)
+            }
+            _ => return Err(bad("a mark of another draft")),
         }
-        _ => return Err(bad("a mark of another draft")),
     };
     Ok(PrefixState {
         row: mark.len(),
         layers,
         draft,
+        rope_delta: mark.trunk().rope_delta(),
+        media_digests: mark.trunk().media_digests().to_vec(),
+        media_prompt_len: mark.trunk().media_prompt_len(),
     })
 }

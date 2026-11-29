@@ -19,19 +19,31 @@
 //! and the rollback's cut leaves the exact rows.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::sync::atomic::Ordering;
+
 use napi::{Error, Result};
 
-use super::cache::WINDOW_SLACK;
-use super::chat::Inner;
-use super::model::{Logits, Model, Want};
+use super::cache::{LayerCache, WINDOW_SLACK};
+use super::chat::{Inner, PREFILL_CANCELLED};
+use super::dfly2::{Dfly2LaneInput, Dfly2LaneSampling, TargetLayerKv};
+use super::model::{Logits, Model, TopkCapture, Want};
 use super::moe::RowKind;
 use super::mtp::{Draft, DraftRollback, Lagged, MtpLayer, Seeds};
+use super::prefill::Seq;
+use super::sparse::KeyRows;
 use crate::array::MxArray;
-use crate::engine::backend::{MtpStepper, SpecFrontier, TurnOutput, WholeTurnArgs};
+use crate::engine::backend::{
+    ChatBackend, DsparkBackend, DsparkProposal, DsparkStepper, DsparkVerifyOutput, MtpStepper,
+    ResetScope, SaveStateArgs, SpecFrontier, TurnOutput, WholeTurnArgs,
+};
+use crate::engine::dspark_turn::{FlatDsparkBackend, FlatDsparkPrefix, PagedDsparkBackend};
+use crate::engine::hybrid_scheduler::ScheduledVerifyRow;
 use crate::engine::mtp_decode::{MtpCommitAnchor, MtpVerifyOutput};
 use crate::engine::mtp_turn::{FlatMtpBackend, run_flat_mtp_turn};
+use crate::engine::params::ChatParams;
 use crate::engine::plan::{MediaCapabilities, SpeculativeKind, SpeculativePlan};
 use crate::nn::Embedding;
+use crate::stream::Stream;
 use crate::transformer::paged_kv_cache_adapter::SeqId;
 
 /// Most trunk rows one cycle may add past the snapshot: the anchor plus
@@ -52,6 +64,109 @@ pub(crate) const PAGED_PLAN: SpeculativePlan = SpeculativePlan {
     supports_paged_attention: true,
     ..PLAN
 };
+
+/// The flat DFly2 plan: external draft model, no paged pool, streaming arm.
+pub(crate) const DFLY2_FLAT_PLAN: SpeculativePlan = SpeculativePlan {
+    kind: SpeculativeKind::DraftModel,
+    supported_input_media: MediaCapabilities::IMAGES,
+    supported_context_media: MediaCapabilities::IMAGES,
+    supports_paged_attention: false,
+    supports_streaming: true,
+};
+
+/// The paged DFly2 plan: external draft model on the paged pool, scheduled lane.
+pub(crate) const DFLY2_PAGED_PLAN: SpeculativePlan = SpeculativePlan {
+    supports_paged_attention: true,
+    ..DFLY2_FLAT_PLAN
+};
+
+/// Slices row `row` of a 2-D array `[rows, cols]` as a `[1, cols]` view
+/// without copying or blocking (safe when the parent has only `<= LOOKAHEAD_MAX`
+/// already-evaluated rows).
+pub(crate) fn row_slice(arr: &MxArray, row: usize) -> Result<MxArray> {
+    if arr.ndim()? != 2 {
+        return Err(bad(format!(
+            "expected 2-D array for row slice, got {}D",
+            arr.ndim()?
+        )));
+    }
+    let rows = arr.shape_at(0)? as usize;
+    let cols = arr.shape_at(1)?;
+    if row >= rows {
+        return Err(bad(format!("row {row} out of range for {rows} rows")));
+    }
+    if rows == 1 {
+        Ok(arr.clone())
+    } else {
+        arr.slice(&[row as i64, 0], &[row as i64 + 1, cols])
+    }
+}
+
+/// Copies row `row` of a 2-D array `[rows, cols]` into an independent `[1, cols]`
+/// buffer so retaining it never pins the larger parent tensor.
+pub(crate) fn row_copy(arr: &MxArray, row: usize) -> Result<MxArray> {
+    if arr.ndim()? != 2 {
+        return Err(bad(format!(
+            "expected 2-D array for row slice, got {}D",
+            arr.ndim()?
+        )));
+    }
+    let rows = arr.shape_at(0)? as usize;
+    let cols = arr.shape_at(1)?;
+    if row >= rows {
+        return Err(bad(format!("row {row} out of range for {rows} rows")));
+    }
+    if rows == 1 {
+        arr.deep_copy()
+    } else {
+        arr.slice(&[row as i64, 0], &[row as i64 + 1, cols])?
+            .deep_copy()
+    }
+}
+
+/// Copies the final row `[rows - 1..rows, cols]` of a 2-D array into an
+/// independent `[1, cols]` buffer.
+pub(crate) fn last_row_copy(arr: &MxArray) -> Result<MxArray> {
+    if arr.ndim()? != 2 {
+        return Err(bad(format!(
+            "expected 2-D array for last row slice, got {}D",
+            arr.ndim()?
+        )));
+    }
+    let rows = arr.shape_at(0)? as usize;
+    if rows == 0 {
+        return Err(bad("cannot slice last row of empty 2-D array"));
+    }
+    row_copy(arr, rows - 1)
+}
+
+/// Orders captured `(layer_idx, topk)` pairs to match `target_layers` and
+/// checks each array has shape `[expected_rows, kmax]`.
+pub(crate) fn extract_ordered_topk(
+    captured: &[(usize, MxArray)],
+    target_layers: &[usize],
+    expected_rows: usize,
+) -> Result<Vec<MxArray>> {
+    let mut ordered = Vec::with_capacity(target_layers.len());
+    for &layer_idx in target_layers {
+        let (_, arr) = captured
+            .iter()
+            .find(|&&(l, _)| l == layer_idx)
+            .ok_or_else(|| {
+                bad(format!(
+                    "missing captured top-k indices for layer {layer_idx}"
+                ))
+            })?;
+        if arr.ndim()? != 2 || arr.shape_at(0)? as usize != expected_rows {
+            return Err(bad(format!(
+                "layer {layer_idx} top-k shape mismatch: expected [{expected_rows}, kmax], got {:?}",
+                arr.shape()?.as_ref()
+            )));
+        }
+        ordered.push(arr.clone());
+    }
+    Ok(ordered)
+}
 
 fn bad(msg: impl std::fmt::Display) -> Error {
     Error::from_reason(format!("Hy4 MTP decode: {msg}"))
@@ -325,6 +440,7 @@ impl MtpStepper for Flat<'_> {
         let want = Want {
             logits: Logits::All,
             hidden: true,
+            topk: false,
         };
         let out = {
             let (trunk, _) = self.seq.parts();
@@ -549,8 +665,8 @@ pub(crate) struct Paged<'a> {
 impl<'a> Paged<'a> {
     fn begin(inner: &'a mut Inner) -> Result<Self> {
         let embedding = inner
-            .mtp
-            .as_ref()
+            .drafter
+            .as_mtp()
             .ok_or_else(|| bad("an MTP turn without the MTP layer"))?
             .embedding()
             .clone();
@@ -957,4 +1073,546 @@ pub(crate) fn run_turn<B: FlatMtpBackend>(
     args: &mut WholeTurnArgs<'_>,
 ) -> Result<TurnOutput> {
     run_flat_mtp_turn(backend, args)
+}
+
+// ---------------------------------------------------------------------------
+// Exclusive DFly2-B6 DSpark steppers (paged & flat)
+// ---------------------------------------------------------------------------
+
+fn dfly2_bad(msg: impl std::fmt::Display) -> Error {
+    Error::from_reason(format!("Hy4 DFly2 decode: {msg}"))
+}
+
+/// Returns the sparse top-k support width (`1..=64`) when a stochastic DFly2
+/// proposal should emit compact device sparse rows (`device_draft_sparse`) for
+/// the fused sampled-rows verifier kernel (`submit_sampled_rows`) instead of
+/// dense `[vocab]` rows.
+pub(crate) fn dfly2_sparse_top_k(params: &ChatParams, greedy: bool) -> Option<usize> {
+    if greedy || !crate::engine::dspark_turn::sampled_rows_take(params) {
+        return None;
+    }
+    let k = usize::try_from(params.sampling_config.and_then(|c| c.top_k).unwrap_or(0)).ok()?;
+    (1..=64).contains(&k).then_some(k)
+}
+
+/// Flat-mode DFly2 conditioning seed captured on the final prefill chunk or
+/// last committed verify row.
+pub(crate) struct FlatDfly2Seed {
+    pub pos: usize,
+    pub h_prev: MxArray,
+    /// Logical key row indices `[1, kmax]` i32 per `target_kv_layers` entry.
+    pub topk_rows: Vec<MxArray>,
+}
+
+/// Uncommitted flat-mode verify capture awaiting `DsparkStepper::commit`.
+pub(crate) struct FlatDfly2VerifyCapture {
+    pub start: usize,
+    pub rows: usize,
+    pub hidden: MxArray,
+    pub topk_rows: Vec<MxArray>,
+}
+
+/// Per-turn flat-mode DFly2 conditioning state owned by [`Inner`].
+#[derive(Default)]
+pub(crate) struct FlatDfly2State {
+    pub seed: Option<FlatDfly2Seed>,
+    pub pending_verify: Option<FlatDfly2VerifyCapture>,
+}
+
+/// Exclusive paged-mode DFly2 stepper driven by `run_paged_dspark_turn`.
+pub(crate) struct Dfly2Paged<'a> {
+    inner: &'a mut Inner,
+    seq: SeqId,
+}
+
+impl<'a> Dfly2Paged<'a> {
+    fn begin(inner: &'a mut Inner) -> Result<Self> {
+        if !inner.drafter.is_dfly2() {
+            return Err(dfly2_bad("paged DFly2 turn without a DFly2 drafter"));
+        }
+        let seq = inner
+            .paged()?
+            .owners
+            .active()
+            .ok_or_else(|| dfly2_bad("paged DFly2 turn without an active owner"))?;
+        Ok(Self { inner, seq })
+    }
+}
+
+impl DsparkStepper for Dfly2Paged<'_> {
+    fn device_sampled_rows(&self) -> bool {
+        true
+    }
+
+    fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
+        self.inner.reserve_rows(self.seq, rows)
+    }
+
+    fn propose(
+        &mut self,
+        anchor_id: u32,
+        max_len: usize,
+        params: &ChatParams,
+        rng: &mut dyn rand::Rng,
+    ) -> Result<DsparkProposal> {
+        self.inner
+            .propose_dfly2_one(self.seq, anchor_id, max_len, params, rng)
+    }
+
+    fn verify(&mut self, verify_ids: &[u32]) -> Result<DsparkVerifyOutput> {
+        let start = self.inner.owner_len(self.seq);
+        let row = ScheduledVerifyRow {
+            seq_id: self.seq,
+            first_position: u32::try_from(start).map_err(|_| dfly2_bad("position exceeds u32"))?,
+            tokens: verify_ids.to_vec(),
+            speculative: true,
+        };
+        let logits = self.inner.verify_scheduled(&[row])?;
+        // `verify_scheduled` returns `[rows, 1, vocab]`; `DsparkVerifyOutput` expects `[1, rows, vocab]`.
+        Ok(DsparkVerifyOutput {
+            logits: logits.transpose(Some(&[1, 0, 2]))?,
+        })
+    }
+
+    fn commit(&mut self, keep: usize, total_written: usize) -> Result<()> {
+        if keep > total_written {
+            return Err(dfly2_bad(format!(
+                "commit keep {keep} exceeds total_written {total_written}"
+            )));
+        }
+        self.inner.close_verify(self.seq, keep)
+    }
+
+    fn eval_boundary(&self, token: &MxArray) {
+        MxArray::async_eval_arrays(&[token]);
+    }
+}
+
+/// Exclusive flat-mode DFly2 stepper driven by `run_flat_dspark_turn`.
+pub(crate) struct Dfly2Flat<'a> {
+    inner: &'a mut Inner,
+}
+
+impl<'a> Dfly2Flat<'a> {
+    fn begin(inner: &'a mut Inner) -> Result<Self> {
+        if !inner.drafter.is_dfly2() {
+            return Err(dfly2_bad("flat DFly2 turn without a DFly2 drafter"));
+        }
+        Ok(Self { inner })
+    }
+}
+
+impl DsparkStepper for Dfly2Flat<'_> {
+    fn device_sampled_rows(&self) -> bool {
+        true
+    }
+
+    fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
+        let trunk = self.inner.conv.seq().trunk();
+        Ok(rows <= LOOKAHEAD_MAX && trunk.len() + rows <= trunk.cap())
+    }
+
+    fn propose(
+        &mut self,
+        anchor_id: u32,
+        max_len: usize,
+        params: &ChatParams,
+        rng: &mut dyn rand::Rng,
+    ) -> Result<DsparkProposal> {
+        if max_len == 0 {
+            return Ok(DsparkProposal {
+                draft_ids: Vec::new(),
+                device_draft_ids: None,
+                device_draft_sparse: None,
+                draft_dists: Vec::new(),
+                draft_sparse_dists: Vec::new(),
+                keep_probabilities: None,
+            });
+        }
+        let dfly2 = self
+            .inner
+            .drafter
+            .as_dfly2()
+            .ok_or_else(|| dfly2_bad("missing DFly2 drafter"))?;
+        let target_layers = &dfly2.config().target_kv_layers;
+        let trunk = self.inner.conv.seq().trunk();
+        let pos = trunk.len();
+
+        let (h_prev, target_kv): (Option<&MxArray>, Vec<TargetLayerKv<'_>>) = if pos == 0 {
+            (None, vec![TargetLayerKv::Empty; target_layers.len()])
+        } else {
+            let seed = self
+                .inner
+                .flat_dfly2
+                .as_ref()
+                .and_then(|s| s.seed.as_ref())
+                .ok_or_else(|| dfly2_bad(format!("missing flat DFly2 seed at pos {pos}")))?;
+            if seed.pos != pos {
+                return Err(dfly2_bad(format!(
+                    "stale flat DFly2 seed at pos {} for trunk len {pos}",
+                    seed.pos
+                )));
+            }
+            if seed.topk_rows.len() != target_layers.len() {
+                return Err(dfly2_bad(format!(
+                    "flat DFly2 seed topk len {} != {}",
+                    seed.topk_rows.len(),
+                    target_layers.len()
+                )));
+            }
+            let mut kv_views = Vec::with_capacity(target_layers.len());
+            for (li, &layer_idx) in target_layers.iter().enumerate() {
+                let st = trunk
+                    .layers()
+                    .get(layer_idx)
+                    .ok_or_else(|| dfly2_bad(format!("missing trunk layer {layer_idx}")))?;
+                match &st.cache {
+                    LayerCache::Latent(buf) => {
+                        kv_views.push(TargetLayerKv::Present {
+                            keys: KeyRows::Whole(buf.rows()?),
+                            topk: &seed.topk_rows[li],
+                        });
+                    }
+                    LayerCache::Window(_) => {
+                        return Err(dfly2_bad(format!(
+                            "target layer {layer_idx} is sliding, expected indexed"
+                        )));
+                    }
+                }
+            }
+            (Some(&seed.h_prev), kv_views)
+        };
+
+        let target_cfg = params.sampling_config.unwrap_or_default();
+        let greedy = crate::sampling::is_greedy_temperature(target_cfg.temperature.unwrap_or(1.0));
+        let sampling = if greedy {
+            Dfly2LaneSampling::Greedy
+        } else {
+            Dfly2LaneSampling::Stochastic {
+                config: target_cfg,
+                rng,
+                sparse_top_k: dfly2_sparse_top_k(params, greedy),
+            }
+        };
+        let rope_pos = u64::try_from(
+            (pos as i64)
+                .checked_add(trunk.rope_delta())
+                .ok_or_else(|| dfly2_bad("flat DFly2 rope_pos overflow"))?,
+        )
+        .map_err(|_| dfly2_bad("flat DFly2 negative rope_pos"))?;
+        let mut lane = Dfly2LaneInput {
+            anchor: anchor_id,
+            cache_len: pos,
+            rope_pos,
+            h_prev,
+            target_kv: &target_kv,
+            max_drafts: max_len.min(dfly2.max_drafts()),
+            sampling,
+        };
+        let weights = self.inner.store.model.weights();
+        let prop = dfly2.propose_one(weights.token_embd(), weights.output(), &mut lane)?;
+        Ok(DsparkProposal {
+            draft_ids: prop.draft_ids,
+            device_draft_ids: None,
+            device_draft_sparse: prop.device_draft_sparse,
+            draft_dists: prop.draft_dists,
+            draft_sparse_dists: prop.draft_sparse_dists,
+            keep_probabilities: None,
+        })
+    }
+
+    fn verify(&mut self, verify_ids: &[u32]) -> Result<DsparkVerifyOutput> {
+        if verify_ids.is_empty() || verify_ids.len() > LOOKAHEAD_MAX {
+            return Err(dfly2_bad(format!(
+                "{} verify ids outside 1..={LOOKAHEAD_MAX}",
+                verify_ids.len()
+            )));
+        }
+        let target_layers = self
+            .inner
+            .drafter
+            .as_dfly2()
+            .ok_or_else(|| dfly2_bad("missing DFly2 drafter"))?
+            .config()
+            .target_kv_layers
+            .clone();
+        let (trunk, draft) = self.inner.conv.seq_mut().parts();
+        if draft.is_some() {
+            return Err(dfly2_bad("flat DFly2 verify on sequence with MTP draft"));
+        }
+        let start = trunk.len();
+        let want = Want {
+            logits: Logits::All,
+            hidden: true,
+            topk: true,
+        };
+        let capture = TopkCapture {
+            layers: &target_layers,
+            last_row_only: false,
+        };
+        let out = self.inner.store.model.forward_with_topk(
+            trunk,
+            verify_ids,
+            RowKind::Decode,
+            want,
+            None,
+            None,
+            Some(capture),
+        )?;
+        let n = verify_ids.len();
+        let prepared = (|| -> Result<(MxArray, FlatDfly2VerifyCapture)> {
+            let l = out
+                .logits
+                .ok_or_else(|| dfly2_bad("flat DFly2 verify returned no logits"))?;
+            let h = out
+                .hidden
+                .ok_or_else(|| dfly2_bad("flat DFly2 verify returned no hidden states"))?;
+            let topk_rows = extract_ordered_topk(&out.topk, &target_layers, n)?;
+            let vocab = l.shape_at(1)?;
+            let logits = l.reshape(&[1, n as i64, vocab])?;
+            Ok((
+                logits,
+                FlatDfly2VerifyCapture {
+                    start,
+                    rows: n,
+                    hidden: h,
+                    topk_rows,
+                },
+            ))
+        })();
+        match prepared {
+            Ok((logits, cap)) => {
+                self.inner
+                    .flat_dfly2
+                    .get_or_insert_with(FlatDfly2State::default)
+                    .pending_verify = Some(cap);
+                Ok(DsparkVerifyOutput { logits })
+            }
+            Err(e) => {
+                let _ = self.inner.conv.seq_mut().truncate(start);
+                Err(e)
+            }
+        }
+    }
+
+    fn commit(&mut self, keep: usize, total_written: usize) -> Result<()> {
+        let cap = self
+            .inner
+            .flat_dfly2
+            .as_mut()
+            .and_then(|s| s.pending_verify.take())
+            .ok_or_else(|| dfly2_bad("flat DFly2 commit with no pending verify"))?;
+        if cap.rows != total_written || keep > total_written {
+            let _ = self.inner.conv.seq_mut().truncate(cap.start);
+            return Err(dfly2_bad(format!(
+                "flat DFly2 commit keep={keep} total={total_written} vs open rows={}",
+                cap.rows
+            )));
+        }
+        let target_len = cap.start + keep;
+        self.inner.conv.seq_mut().truncate(target_len)?;
+        if keep > 0 {
+            let row_idx = keep - 1;
+            let h_prev = row_slice(&cap.hidden, row_idx)?;
+            let mut topk_rows = Vec::with_capacity(cap.topk_rows.len());
+            for t in &cap.topk_rows {
+                topk_rows.push(row_slice(t, row_idx)?);
+            }
+            self.inner
+                .flat_dfly2
+                .get_or_insert_with(FlatDfly2State::default)
+                .seed = Some(FlatDfly2Seed {
+                pos: target_len,
+                h_prev,
+                topk_rows,
+            });
+        }
+        self.inner.flat_tick();
+        Ok(())
+    }
+
+    fn eval_boundary(&self, token: &MxArray) {
+        MxArray::async_eval_arrays(&[token]);
+    }
+}
+
+/// Unified per-turn DFly2 DSpark stepper: paged or flat.
+pub(crate) enum Dfly2Stepper<'a> {
+    Paged(Dfly2Paged<'a>),
+    Flat(Dfly2Flat<'a>),
+}
+
+impl DsparkStepper for Dfly2Stepper<'_> {
+    fn device_sampled_rows(&self) -> bool {
+        match self {
+            Self::Paged(s) => s.device_sampled_rows(),
+            Self::Flat(s) => s.device_sampled_rows(),
+        }
+    }
+
+    fn reserve_cycle_lookahead(&mut self, rows: usize) -> Result<bool> {
+        match self {
+            Self::Paged(s) => s.reserve_cycle_lookahead(rows),
+            Self::Flat(s) => s.reserve_cycle_lookahead(rows),
+        }
+    }
+
+    fn propose(
+        &mut self,
+        anchor_id: u32,
+        max_len: usize,
+        params: &ChatParams,
+        rng: &mut dyn rand::Rng,
+    ) -> Result<DsparkProposal> {
+        match self {
+            Self::Paged(s) => s.propose(anchor_id, max_len, params, rng),
+            Self::Flat(s) => s.propose(anchor_id, max_len, params, rng),
+        }
+    }
+
+    fn verify(&mut self, verify_ids: &[u32]) -> Result<DsparkVerifyOutput> {
+        match self {
+            Self::Paged(s) => s.verify(verify_ids),
+            Self::Flat(s) => s.verify(verify_ids),
+        }
+    }
+
+    fn commit(&mut self, keep: usize, total_written: usize) -> Result<()> {
+        match self {
+            Self::Paged(s) => s.commit(keep, total_written),
+            Self::Flat(s) => s.commit(keep, total_written),
+        }
+    }
+
+    fn eval_boundary(&self, token: &MxArray) {
+        match self {
+            Self::Paged(s) => s.eval_boundary(token),
+            Self::Flat(s) => s.eval_boundary(token),
+        }
+    }
+}
+
+impl DsparkBackend for Inner {
+    type DsparkDecode<'a>
+        = Dfly2Stepper<'a>
+    where
+        Self: 'a;
+
+    fn begin_dspark_decode(&mut self, _block_size: usize) -> Result<Self::DsparkDecode<'_>> {
+        if self.paged.is_some() {
+            Dfly2Paged::begin(self).map(Dfly2Stepper::Paged)
+        } else {
+            Dfly2Flat::begin(self).map(Dfly2Stepper::Flat)
+        }
+    }
+}
+
+impl PagedDsparkBackend for Inner {
+    fn paged_prefill_with_draft_state(
+        &mut self,
+        suffix_tokens: &[u32],
+        _prefix: &Self::PrefixState,
+        stream: Stream,
+    ) -> Result<MxArray> {
+        let _ctx = crate::stream::StreamContext::new(stream);
+        let seq = self
+            .paged()?
+            .owners
+            .active()
+            .ok_or_else(|| dfly2_bad("paged DFly2 prefill without an active owner"))?;
+        self.prefill_rows_dfly2(seq, suffix_tokens)
+    }
+
+    fn dspark_block_size(&self) -> Result<usize> {
+        self.drafter
+            .as_dfly2()
+            .map(|d| d.max_drafts())
+            .ok_or_else(|| dfly2_bad("paged DFly2 turn without a DFly2 drafter"))
+    }
+
+    fn paged_spec_seq_id(&self) -> u32 {
+        self.paged
+            .as_ref()
+            .and_then(|p| p.owners.active())
+            .unwrap_or(0)
+    }
+}
+
+impl FlatDsparkBackend for Inner {
+    fn prepare_flat_dspark_turn(
+        &mut self,
+        tokens: &[u32],
+        params: &ChatParams,
+        is_delta: bool,
+    ) -> Result<FlatDsparkPrefix> {
+        let block_size = self
+            .drafter
+            .as_dfly2()
+            .map(|d| d.max_drafts())
+            .ok_or_else(|| dfly2_bad("flat DFly2 turn without a DFly2 drafter"))?;
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+        {
+            return Err(Error::from_reason(PREFILL_CANCELLED));
+        }
+        self.set_turn_salt(params.cache_salt);
+        let hit = self.verify_cache_prefix(tokens, params.reuse_cache);
+        let (prefill_tokens, cached_prefix_len, prior_cached_len) = if hit > 0 && hit < tokens.len()
+        {
+            (tokens[hit..].to_vec(), hit, if is_delta { hit } else { 0 })
+        } else {
+            self.reset_caches(ResetScope::PrefixMiss)?;
+            (tokens.to_vec(), 0, 0)
+        };
+        Ok(FlatDsparkPrefix {
+            prefill_tokens,
+            cached_prefix_len,
+            prior_cached_len,
+            block_size,
+        })
+    }
+
+    fn flat_prefill_with_draft_state(
+        &mut self,
+        prefix: &FlatDsparkPrefix,
+        stream: Stream,
+    ) -> Result<MxArray> {
+        self.flat_prefill_dfly2(&prefix.prefill_tokens, stream)
+    }
+
+    fn fail_closed_flat_dspark(&mut self, error: Error) -> Error {
+        self.flat_dfly2 = None;
+        if error.reason != PREFILL_CANCELLED
+            && let Err(e) = self.reset_caches(ResetScope::Command)
+        {
+            self.fresh(&e);
+        }
+        error
+    }
+
+    fn finish_flat_dspark_turn(
+        &mut self,
+        tokens: &[u32],
+        generated_tokens: &[u32],
+        finish_reason: &str,
+        _last_in_cache: bool,
+        is_delta: bool,
+        reuse_cache: bool,
+        _stream: Stream,
+    ) -> Result<()> {
+        self.flat_dfly2 = None;
+        self.save_cache_state(SaveStateArgs {
+            reuse_cache,
+            is_delta,
+            has_images: false,
+            generated_tokens,
+            finish_reason,
+            save_tokens: tokens,
+            save_expanded_tokens: None,
+            image_cache_key: 0,
+        });
+        Ok(())
+    }
 }

@@ -172,7 +172,10 @@ impl Qwen35Inner {
             })?;
             adapter.block_size()
         };
-        let carries_image_lineage = self.cached_image_key.is_some()
+        // Image lineage and `cached_rope_deltas` belong to barrier seq 0 only;
+        // scheduled text sequences (`seq_id != 0`) are always plain text turns.
+        let carries_image_lineage = seq_id == 0
+            && self.cached_image_key.is_some()
             && !self.cached_paged_image_token_positions.is_empty()
             && !self.cached_token_history.is_empty()
             && plan.starts_with(&self.cached_token_history);
@@ -402,23 +405,43 @@ impl Qwen35Inner {
                 .confirm_aux_prefix_primed(cached_prefix_len)
                 .map_err(Error::from_reason)?;
         }
-        let preserves_image_lineage = carries_image_lineage && cached_prefix_len > 0;
-        // Clear the per-turn session state here (history is re-set in
-        // `save_paged_history`; image key is reset because the paged path does
-        // not carry it across turns). The cross-turn M-RoPE delta is carried
-        // only when this turn extends the live image sequence
-        // (continued_live_prefix); a cold start or a non-live prefix-cache hit
-        // (text-only prefix) drops a stale image delta so the text suffix
-        // rotates at the raw physical slot.
-        self.cached_token_history.clear();
-        if !preserves_image_lineage {
-            self.cached_image_key = None;
-            self.cached_paged_image_token_positions.clear();
+        let last_image_end = if carries_image_lineage {
+            self.cached_paged_image_token_positions
+                .iter()
+                .map(|&(pos, _)| pos as usize + 1)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if carries_image_lineage && (cached_prefix_len as usize) < last_image_end {
+            if let Some(adapter) = self.paged_adapter.as_mut() {
+                let _ = adapter.release_request_for(self.active_scheduled_seq.unwrap_or(0));
+            }
+            return Err(Error::from_reason(
+                "image-conditioned prefix could not be restored through all image tokens; refusing to replay image placeholders as plain text",
+            ));
         }
-        self.cached_rope_deltas = crate::models::qwen3_5::paged_forward::rope_delta_for_paged_turn(
-            self.cached_rope_deltas,
-            preserves_image_lineage,
-        );
+        let preserves_image_lineage = carries_image_lineage
+            && cached_prefix_len > 0
+            && (cached_prefix_len as usize) >= last_image_end;
+        // Barrier seq 0 session metadata (`cached_token_history`,
+        // `cached_image_key`, `cached_paged_image_token_positions`,
+        // `cached_rope_deltas`) belongs exclusively to barrier turns. Scheduled
+        // text sequences (`active_scheduled_seq.is_some()`) must not overwrite
+        // or wipe barrier seq 0's image lineage when priming.
+        if self.active_scheduled_seq.is_none() {
+            self.cached_token_history.clear();
+            if !preserves_image_lineage {
+                self.cached_image_key = None;
+                self.cached_paged_image_token_positions.clear();
+            }
+            self.cached_rope_deltas =
+                crate::models::qwen3_5::paged_forward::rope_delta_for_paged_turn(
+                    self.cached_rope_deltas,
+                    preserves_image_lineage,
+                );
+        }
 
         let suffix_len = total_budget.checked_sub(cached_prefix_len).ok_or_else(|| {
             Error::from_reason("prime_prefix_state: cached_prefix_len > total_prompt_tokens")
@@ -438,8 +461,10 @@ impl Qwen35Inner {
     /// An autoregressive whole turn on a draft load primes and prefills as a
     /// DFlash2 turn (Splash `configureDraftStatePlan` for every request): its
     /// states carry the draft window, and its lane is released at its end.
+    /// Live image-derived AR continuations bypass this so they keep seq 0 live
+    /// instead of releasing it to restore a parked state.
     pub(crate) fn draft_lane_turn(&self) -> bool {
-        self.dflash2.is_some() && self.active_scheduled_seq.is_none()
+        self.dflash2.is_some() && self.active_scheduled_seq.is_none() && !self.live_image_ar_turn
     }
 
     /// Opens the lane's state points once the prime put it at `cached`, on
@@ -480,7 +505,6 @@ impl Qwen35Inner {
             && self.dflash2.is_some()
             && !self.scheduled_mtp.owners.contains_key(&seq)
             && self.dflash2_states.turns.contains_key(&seq)
-            && self.cached_rope_deltas.unwrap_or(0) == 0
     }
 
     /// The draft-lane prefill unit `[start, end)` of the active sequence's
@@ -526,7 +550,9 @@ impl Qwen35Inner {
                 let chunk_size = crate::models::qwen3_5::paged_forward::prefill_chunk_rows(
                     self.cold_gdn_prefill_chunk_size(),
                 );
-                let rope_deltas = self.cached_rope_deltas.unwrap_or(0);
+                // Scheduled prefill passes are always text-only (`rope_deltas = 0`),
+                // independent of barrier seq 0's `cached_rope_deltas`.
+                let rope_deltas = 0;
                 let rates = self.prefill_pass_rates;
                 crate::models::qwen3_5::dflash2_turn::begin_scheduled_draft_run(
                     self,
@@ -671,10 +697,13 @@ impl Qwen35Inner {
             |i| self.config.is_linear_layer(i),
         );
         let embed = self.embedding.clone();
-        // Cross-turn M-RoPE delta (0 unless this engine-driven text turn warm-
-        // continues an image prefill); aligns the suffix keys with the
-        // compressed-position image keys.
-        let rope_deltas = self.cached_rope_deltas.unwrap_or(0);
+        // Cross-turn M-RoPE delta (0 for scheduled text sequences and plain text
+        // turns; non-zero only when barrier seq 0 warm-continues an image prefill).
+        let rope_deltas = if self.active_scheduled_seq.is_some() {
+            0
+        } else {
+            self.cached_rope_deltas.unwrap_or(0)
+        };
         let chunk_size = crate::models::qwen3_5::paged_forward::prefill_chunk_rows(
             self.cold_gdn_prefill_chunk_size(),
         );
@@ -974,7 +1003,7 @@ impl PagedBackend for Qwen35Inner {
                 cache_salt,
             );
         }
-        if self.dflash2.is_some() {
+        if self.dflash2.is_some() && !self.live_image_ar_turn {
             return crate::models::qwen3_5::dflash2_turn::prime_scheduled_draft_lane(
                 self,
                 plan,
@@ -1277,12 +1306,14 @@ impl PagedBackend for Qwen35Inner {
         // this one-turn latch so the engine's unconditional save cannot revive
         // the session from expanded image-placeholder ids.
         if std::mem::take(&mut self.paged_finalize_failed) {
-            self.cached_token_history.clear();
-            self.cached_image_key = None;
-            self.cached_paged_image_token_positions.clear();
-            self.cached_rope_deltas = None;
-            self.gdn_last_history_checkpoint = None;
-            self.caches = None;
+            if turn_seq.is_none_or(|seq| seq == 0) {
+                self.cached_token_history.clear();
+                self.cached_image_key = None;
+                self.cached_paged_image_token_positions.clear();
+                self.cached_rope_deltas = None;
+                self.gdn_last_history_checkpoint = None;
+                self.caches = None;
+            }
             return Ok(());
         }
         // dense paged ALWAYS drops the last token, regardless of the engine's
@@ -1295,10 +1326,12 @@ impl PagedBackend for Qwen35Inner {
         // checkpoint → clear image key. PRESERVE THIS EXACT ORDER — it is the
         // most delicate part for T=0 byte-equality.
         if !reuse_cache {
-            self.cached_token_history.clear();
-            self.cached_image_key = None;
-            self.cached_paged_image_token_positions.clear();
-            self.cached_rope_deltas = None;
+            if turn_seq.is_none_or(|seq| seq == 0) {
+                self.cached_token_history.clear();
+                self.cached_image_key = None;
+                self.cached_paged_image_token_positions.clear();
+                self.cached_rope_deltas = None;
+            }
             if let Some(seq_id) = turn_seq {
                 self.end_gdn_use(seq_id);
             }
@@ -1418,8 +1451,88 @@ impl Qwen35Inner {
         &mut self,
         args: &mut WholeTurnArgs<'_>,
     ) -> Result<TurnOutput> {
+        // When continuing a live image session with a text-only turn, DFlash2
+        // releases seq 0 and resumes from an image-keyed parked state. Pre-verify,
+        // claim memory for, and stage a covering image-keyed parked state (KV +
+        // GDN + draft window when required) BEFORE releasing live seq 0 so a
+        // window-less AR anchor or a claim refusal never tears down the live
+        // image session or cold-replays `<|image_pad|>` placeholders as text.
+        if self.cached_image_key.is_some()
+            && !self.cached_paged_image_token_positions.is_empty()
+            && args.tokens.starts_with(&self.cached_token_history)
+        {
+            let last_image_end = self
+                .cached_paged_image_token_positions
+                .iter()
+                .map(|&(pos, _)| pos as usize + 1)
+                .max()
+                .unwrap_or(0);
+            let block_size = self
+                .paged_adapter
+                .as_ref()
+                .map_or(1, PagedKVCacheAdapter::block_size);
+            let extra_keys = engine::build_paged_extra_keys(
+                args.tokens.len(),
+                block_size,
+                &self.cached_paged_image_token_positions,
+            );
+            let reuse_cache = if args.plan.is_delta {
+                true
+            } else {
+                args.params.reuse_cache
+            };
+            self.dflash2_states.generation_suffix =
+                args.tokenizer.generation_suffix(args.config).ok().flatten();
+            let staged =
+                crate::models::qwen3_5::dflash2_turn::stage_covering_image_dflash2_restore(
+                    self,
+                    args.tokens,
+                    &extra_keys,
+                    reuse_cache,
+                    args.params.cache_salt,
+                    last_image_end,
+                )?;
+            if let Some(staged) = staged {
+                if let Some(old) = self.pending_image_dflash2_restore.replace(staged) {
+                    crate::models::qwen3_5::dflash2_turn::return_staged_parked_restore(self, old);
+                }
+            } else {
+                let live_seq0_available = self.caches.is_some()
+                    && self
+                        .paged_adapter
+                        .as_ref()
+                        .is_some_and(|adapter| adapter.is_live_for_continue_for(0));
+                if !live_seq0_available {
+                    return Err(Error::from_reason(
+                        "image-conditioned DFlash2 prefix could not be restored through all image tokens and live session is unavailable; refusing to replay image placeholders as plain text",
+                    ));
+                }
+                let mut fallback_args = WholeTurnArgs {
+                    tokens: args.tokens,
+                    tokenizer: args.tokenizer,
+                    eos_id: args.eos_id,
+                    config: args.config,
+                    params: args.params,
+                    thinking: args.thinking,
+                    plan: crate::engine::plan::TurnPlan {
+                        decoder: DecoderPlan::Autoregressive,
+                        ..args.plan
+                    },
+                    sink: args.sink,
+                    cancelled: args.cancelled,
+                    media: args.media,
+                };
+                return self.paged_whole_turn(&mut fallback_args);
+            }
+        }
         let mut constrained_params = args.params.clone();
-        self.preflight_paged_context(args.tokens.len(), &mut constrained_params)?;
+        if let Err(error) = self.preflight_paged_context(args.tokens.len(), &mut constrained_params)
+        {
+            if let Some(staged) = self.pending_image_dflash2_restore.take() {
+                crate::models::qwen3_5::dflash2_turn::return_staged_parked_restore(self, staged);
+            }
+            return Err(error);
+        }
         let mut constrained_args = WholeTurnArgs {
             tokens: args.tokens,
             tokenizer: args.tokenizer,
@@ -1432,7 +1545,11 @@ impl Qwen35Inner {
             cancelled: args.cancelled,
             media: args.media,
         };
-        crate::engine::dspark_turn::run_paged_dspark_turn(self, &mut constrained_args)
+        let result = crate::engine::dspark_turn::run_paged_dspark_turn(self, &mut constrained_args);
+        if let Some(staged) = self.pending_image_dflash2_restore.take() {
+            crate::models::qwen3_5::dflash2_turn::return_staged_parked_restore(self, staged);
+        }
+        result
     }
 
     /// Whole-turn block-paged dispatch behind [`ChatBackend::run_paged_turn`].
@@ -1465,6 +1582,19 @@ impl Qwen35Inner {
             ) || self.has_mtp_weights()
         );
         self.preflight_paged_context(args.tokens.len(), &mut constrained_params)?;
+        // When an AR continuation of a live image session runs on a DFlash2-loaded
+        // model (either via fallback from `paged_dflash2_turn` or an explicit AR
+        // request), keep seq 0 on the live AR path instead of letting
+        // `draft_lane_turn()` release seq 0 and re-enter DFlash2 restore.
+        let use_live_image_ar = self.dflash2.is_some()
+            && self.active_scheduled_seq.is_none()
+            && self.cached_image_key.is_some()
+            && !self.cached_paged_image_token_positions.is_empty()
+            && args.tokens.starts_with(&self.cached_token_history);
+        let prev_live_image_ar = self.live_image_ar_turn;
+        if use_live_image_ar {
+            self.live_image_ar_turn = true;
+        }
         if !self.draft_lane_turn() {
             self.dflash2_context = None;
             self.dflash2_turn_state = None;
@@ -1490,6 +1620,8 @@ impl Qwen35Inner {
             cancelled: args.cancelled,
             media: args.media,
         };
-        crate::engine::paged_turn::run_paged_turn(self, &mut constrained_args)
+        let result = crate::engine::paged_turn::run_paged_turn(self, &mut constrained_args);
+        self.live_image_ar_turn = prev_live_image_ar;
+        result
     }
 }

@@ -222,6 +222,37 @@ describe('discoverLocalModels', () => {
     expect(inventory.warnings[0]).toContain('junk');
   });
 
+  it('places hy4-flash-dfly2-b6 in companions and never in standalone models', () => {
+    const config = JSON.stringify({
+      model_type: 'hy4_angelspec_draft',
+      architectures: ['HY4DFlyDraftModel'],
+      block_size: 6,
+    });
+    writeModel(modelsDir, 'hy4-flash-dfly2-b6', config, 512);
+    const incompleteConfig = JSON.stringify({ model_type: 'hy4_angelspec_draft' });
+    writeModel(modelsDir, 'hy4-dfly2-partial', incompleteConfig, 64);
+    rmSync(join(modelsDir, 'hy4-dfly2-partial', 'model.safetensors'));
+
+    const inventory = discoverLocalModels(modelsDir);
+    expect(inventory.models.map((model) => model.name)).toEqual(['model-a', 'model-b']);
+    expect(inventory.companions).toEqual([
+      {
+        name: 'hy4-dfly2-partial',
+        path: join(modelsDir, 'hy4-dfly2-partial'),
+        sizeBytes: Buffer.byteLength(incompleteConfig),
+        fileCount: 1,
+      },
+      {
+        name: 'hy4-flash-dfly2-b6',
+        path: join(modelsDir, 'hy4-flash-dfly2-b6'),
+        sizeBytes: Buffer.byteLength(config) + 512,
+        fileCount: 2,
+      },
+    ]);
+    expect(inventory.warnings).toHaveLength(1);
+    expect(inventory.warnings[0]).toContain('junk');
+  });
+
   it('discovers models with correct type/quant/ctx/size and warns on junk', () => {
     const { models, warnings } = discoverLocalModels(modelsDir);
 
@@ -980,6 +1011,54 @@ describe('catalog companion state', () => {
     writeFileSync(join(embedded, 'model.safetensors'), 'dflash2');
     const draft = catalogWithState(modelsDir).find((item) => item.label === 'Inkling-2-Mini')!.draft;
     expect(draft).toMatchObject({ present: true, installed: false, blockedByForeignDir: false });
+  });
+
+  it('tracks Hy4-flash DFly2-B6 companion state and rejects cross-family DFlash2 checkpoints', () => {
+    const state = () => catalogWithState(modelsDir, 'darwin').find((item) => item.label === 'Hy4-flash')!.draft;
+    expect(state()).toMatchObject({
+      slug: 'hy4-flash-dfly2-b6',
+      hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
+      sizeGb: 6.24,
+      autoInstall: true,
+      present: false,
+      installed: false,
+      blockedByForeignDir: false,
+    });
+
+    // A DFlash2DraftModel directory at the Hy4-flash companion slug must NOT satisfy DFly2-B6.
+    const draft = join(modelsDir, 'hy4-flash-dfly2-b6');
+    mkdirSync(draft);
+    writeFileSync(join(draft, 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }));
+    writeFileSync(join(draft, 'model.safetensors'), 'wrong-family');
+    expect(state()).toMatchObject({ present: false, installed: false, blockedByForeignDir: true });
+
+    // An incomplete HY4DFlyDraftModel dir (missing model.safetensors) reports blocked.
+    writeFileSync(
+      join(draft, 'config.json'),
+      JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }),
+    );
+    rmSync(join(draft, 'model.safetensors'));
+    expect(state()).toMatchObject({ present: false, installed: false, blockedByForeignDir: true });
+
+    // Completing the DFly2-B6 companion marks it present (still unowned without completion marker).
+    writeFileSync(join(draft, 'model.safetensors'), 'dfly2-weights');
+    expect(state()).toMatchObject({
+      present: true,
+      installed: false,
+      blockedByForeignDir: false,
+      localRevision: null,
+    });
+
+    // Also recognize an embedded `<modelsDir>/hy4-flash-gguf/draft/` when canonical sibling is absent.
+    rmSync(draft, { recursive: true, force: true });
+    const embedded = join(modelsDir, 'hy4-flash-gguf', 'draft');
+    mkdirSync(embedded, { recursive: true });
+    writeFileSync(
+      join(embedded, 'config.json'),
+      JSON.stringify({ model_type: 'hy4_angelspec_draft', architectures: ['HY4DFlyDraftModel'], block_size: 6 }),
+    );
+    writeFileSync(join(embedded, 'model.safetensors'), 'dfly2-weights');
+    expect(state()).toMatchObject({ present: true, installed: false, blockedByForeignDir: false });
   });
 });
 

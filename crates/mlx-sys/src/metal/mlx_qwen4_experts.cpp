@@ -1,18 +1,23 @@
 #include "mlx_common.h"
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
 #ifdef MLX_NODE_METAL_ENABLED
+#include "mlx/backend/gpu/copy.h"
+#include "mlx/primitives.h"
 #include "metal/common/native_activations.h"
 #include "metal/common/quantized.h"
+
+extern "C" int mlx_gpu_architecture_gen();
+
+namespace mlx::core::qwen4_moe {
+bool available();
+std::optional<array> grouped_routed_shared(const std::vector<array> &inputs);
+} // namespace mlx::core::qwen4_moe
+
 namespace {
 using mlx::core::metal::native_bf16_silu_table;
 using mlx::core::quantized_preamble::qmv_header;
-
-const std::string &expert_header() {
-  static const std::string header = qmv_header() +
-#include "metal/common/precise_sigmoid.metal.inc"
-#include "metal/common/quantized_expert_decode.metal.inc"
-      ;
-  return header;
-}
 
 // A native sigmoid can choose a different exponential approximation from
 // metal::precise::exp at a BF16 halfway point (for example -6.84375).
@@ -38,6 +43,14 @@ const array &native_bf16_sigmoid_table() {
     return result;
   }();
   return table;
+}
+
+const std::string &expert_header() {
+  static const std::string header = qmv_header() +
+#include "metal/common/precise_sigmoid.metal.inc"
+#include "metal/common/quantized_expert_decode.metal.inc"
+      ;
+  return header;
 }
 
 // All changing weights, slot mappings, scores and activations are inputs.
@@ -88,31 +101,91 @@ const std::string &shared_expert_header() {
   return header;
 }
 
+// Guarantees 4-byte buffer alignment for `constant` address-space bindings
+// (`size < max_constant_array_size = 8`, e.g. BF16 `shared_gate` for R = 1..4)
+// at `eval_gpu` time — catching BOTH evaluated and lazy odd-offset slices —
+// with zero GPU dispatches / copies / mallocs on the aligned hot path.
+class AlignConstant4 final : public mlx::core::UnaryPrimitive {
+public:
+  explicit AlignConstant4(mlx::core::Stream s) : UnaryPrimitive(s) {}
+
+  DEFINE_NAME(AlignConstant4)
+
+  bool is_equivalent(const mlx::core::Primitive &other) const override {
+    return typeid(*this) == typeid(other);
+  }
+
+  void eval_cpu(const std::vector<array> &, array &) override {
+    throw std::runtime_error("AlignConstant4 requires GPU");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs, array &out) override {
+    const auto &in = inputs[0];
+    if (in.flags().row_contiguous && (in.offset() % 4) == 0) {
+      out.copy_shared_buffer(in);
+    } else {
+      mlx::core::copy_gpu(in, out, mlx::core::CopyType::General, stream());
+    }
+  }
+};
+
+int routed_shared_down_max_sg_rows() {
+  static const int max_rows = [] {
+    if (const char *env = std::getenv("MLX_QWEN4_DOWN_MAX_SG_ROWS")) {
+      const int forced = std::atoi(env);
+      if (forced >= 1 && forced <= 4) {
+        return forced;
+      }
+    }
+    if (const char *v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+        v && v[0] != '\0' && v[0] != '0') {
+      return 2;
+    }
+    // `qwen4_routed_shared_down` uses `6 * SG_ROWS` simdgroups per threadgroup.
+    // Apple10+ (M5, arch >= 17) holds 24 simdgroups (768 threads) with full
+    // register capacity; Apple7-9 (M1-M4, arch < 17) can cap this kernel at 640
+    // threads/TG, so cap at 2 row chunks (12 SGs = 384 threads <= 512) for
+    // guaranteed fit and higher multi-TG occupancy on M1-M4.
+    return mlx_gpu_architecture_gen() >= 17 ? 4 : 2;
+  }();
+  return max_rows;
+}
+
 std::vector<array> routed_shared_experts(const std::vector<array> &a) {
   constexpr int RPS = 4;
   const int rows = a[0].shape(1);
   const int experts = a[3].shape(0) / 640;
   const int gate_bits = a[3].shape(1) * 32 / 2560;
   const int down_bits = a[9].shape(1) * 32 / 640;
-  // Threadgroup z < 10 * ROWS is the routed assignment row * 10 + slot; the
-  // last z serves the shared expert. A threadgroup holds 2 * ROWS simdgroups,
-  // one per (output half, activation row). Shared hidden rows follow the
-  // 10 * ROWS routed rows.
+  // Specialize `gu_sg_rows = min(rows, 4)` (at most 8 SGs = 256 threads/TG)
+  // so R = 1, 2, 3, 4 never leave half their simdgroups idle (R >= 5 routes to
+  // AOT Qwen4GroupedMoe on NAX and uses SG_ROWS = 4 on non-NAX fallback -> 0
+  // new JIT pipelines for R = 5..16).
+  const int gu_sg_rows = std::min(rows, 4);
+  const int down_sg_rows = std::min(rows, routed_shared_down_max_sg_rows());
+  const bool down_single_chunk = (rows == down_sg_rows);
+  // Threadgroup z < 10 * R is the routed assignment row * 10 + slot; the
+  // last z serves the shared expert. A threadgroup holds 2 * SG_ROWS
+  // simdgroups, looping over runtime R when R > 4 so weights stay cached in
+  // L1/L2 across all rows with zero per-R JIT for R >= 5.
   static auto gu = mlx::core::fast::metal_kernel(
       "qwen4_routed_shared_gu",
       {"x", "ids", "wg", "sg", "bg", "wu", "su", "bu", "swg", "ssg", "sbg",
        "swu", "ssu", "sbu", "sigmoid_table"},
       {"out"}, R"(
+    const uint R = uint(x_shape[1]);
     const uint z = threadgroup_position_in_grid.z;
     const uint simd = simdgroup_index_in_threadgroup;
-    if (z < 10 * ROWS) {
-      routed_gu_rows<T,BITS,2560,640,E,10,ROWS>(x,ids,wg,sg,bg,wu,su,bu,out,
-        z,threadgroup_position_in_grid.y,simd,thread_index_in_simdgroup);
+    if (z < 10 * R) {
+      routed_gu_rows<T,BITS,2560,640,E,10,SG_ROWS>(x,ids,wg,sg,bg,wu,su,bu,out,
+        R,z,threadgroup_position_in_grid.y,simd,thread_index_in_simdgroup);
     } else {
-      const uint row = simd % ROWS;
-      q4_shared_gu<T>(x + row * 2560,swg,ssg,sbg,swu,ssu,sbu,sigmoid_table,
-        out + (10 * ROWS + row) * 640,
-        threadgroup_position_in_grid.y * 8 + (simd / ROWS) * 4,thread_index_in_simdgroup);
+      const uint first = threadgroup_position_in_grid.y * 8 + (simd / SG_ROWS) * 4;
+      for (uint row = simd % SG_ROWS; row < R; row += uint(SG_ROWS)) {
+        q4_shared_gu<T>(x + size_t(row) * 2560,swg,ssg,sbg,swu,ssu,sbu,sigmoid_table,
+          out + size_t(10 * R + row) * 640,
+          first,thread_index_in_simdgroup);
+      }
     }
   )",
       shared_expert_header());
@@ -120,36 +193,59 @@ std::vector<array> routed_shared_experts(const std::vector<array> &a) {
       gu({a[0], a[1], a[3], a[4], a[5], a[6], a[7], a[8], a[12], a[13], a[14],
           a[15], a[16], a[17], a[22]},
          {{11 * rows, 1, 640}}, {mlx::core::float32},
-         {32, 160 * rows, 10 * rows + 1}, {32, 2 * rows, 1},
+         {32, 160 * gu_sg_rows, 10 * rows + 1}, {32, 2 * gu_sg_rows, 1},
          {{"T", mlx::core::bfloat16},
           {"BITS", gate_bits},
           {"E", experts},
-          {"ROWS", rows}},
+          {"SG_ROWS", gu_sg_rows}},
          std::nullopt, false, mlx::core::Device::gpu)[0];
-  // One threadgroup per RPS-column output tile serves every row with
-  // 6 * ROWS simdgroups, one per (role, activation row).
+  // One threadgroup per RPS-column output tile serves every row in chunks of
+  // `down_sg_rows` (at most 24 SGs = 768 threads on M5+, at most 12 SGs = 384
+  // threads on M1-M4) so hot routed and shared expert weights stay cached
+  // across all rows.
+  // - For R = 1..4 (hot path): wrap `a[21]` in `AlignConstant4`, which shares
+  //   the buffer with ZERO GPU dispatches when 4-byte aligned (100% of real
+  //   inference) and copies only if a caller passes an odd-offset BF16 slice
+  //   (lazy or evaluated) that would violate Metal's 4-byte `constant` binding
+  //   alignment.
+  // - For non-NAX fallback R = 5..7: pad `a[21]` to 8 elements so R = 5..16
+  //   stays uniformly in `device` address space (zero extra pipeline at R=7->8).
+  const array gate =
+      (rows >= 5 && rows < 8)
+          ? mlx::core::pad(a[21],
+                           std::vector<std::pair<int, int>>{
+                               {0, 0}, {0, 8 - rows}, {0, 0}},
+                           array(0.0f, mlx::core::bfloat16))
+          : (rows < 8
+                 ? array(a[21].shape(), a[21].dtype(),
+                         std::make_shared<AlignConstant4>(
+                             mlx::core::to_stream(mlx::core::Device::gpu)),
+                         {a[21]})
+                 : a[21]);
   static auto down = mlx::core::fast::metal_kernel(
       "qwen4_routed_shared_down",
       {"x", "ids", "scores", "w", "scales", "biases", "sw", "ss", "sb", "gate",
        "sigmoid_table"},
       {"out"}, R"(
-    threadgroup P products[10*RPS*ROWS];
-    threadgroup T shared_products[RPS*ROWS];
-    q4_down_combine_shared<T,P,BITS,2560,640,E,10,RPS,5,ROWS>(
+    const uint R = uint(ids_shape[0]) / 10u;
+    threadgroup P products[10*RPS*SG_ROWS];
+    threadgroup T shared_products[RPS*SG_ROWS];
+    q4_down_combine_shared<T,P,BITS,2560,640,E,10,RPS,5,SG_ROWS,SINGLE_CHUNK>(
       x,ids,scores,w,scales,biases,sw,ss,sb,gate,sigmoid_table,out,products,shared_products,
-      threadgroup_position_in_grid.y,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
+      R,threadgroup_position_in_grid.y,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
   )",
       shared_expert_header());
   return down({hidden, a[1], a[2], a[9], a[10], a[11], a[18], a[19], a[20],
-               a[21], a[22]},
+               gate, a[22]},
               {{1, rows, 2560}}, {mlx::core::bfloat16},
-              {32, (2560 / RPS) * 6 * rows, 1}, {32, 6 * rows, 1},
+              {32, (2560 / RPS) * 6 * down_sg_rows, 1}, {32, 6 * down_sg_rows, 1},
               {{"T", mlx::core::bfloat16},
                {"P", a[2].dtype()},
                {"RPS", RPS},
                {"BITS", down_bits},
                {"E", experts},
-               {"ROWS", rows}},
+               {"SG_ROWS", down_sg_rows},
+               {"SINGLE_CHUNK", down_single_chunk}},
               std::nullopt, false, mlx::core::Device::gpu);
 }
 
@@ -237,6 +333,8 @@ bool dense_decode_admits(const array &x, const array &w, const array &s,
 std::vector<array> dense_decode_graph(const std::vector<array> &in) {
   const auto &x = in[0], &w = in[1], &s = in[2], &b = in[3];
   const int k = x.shape(-1), n = w.shape(0), rows = x.size() / k;
+  const int tile = rows == 1 ? 1 : 4;
+  const int row_tiles = (rows + tile - 1) / tile;
   static auto kernel = mlx::core::fast::metal_kernel(
       "qwen4_dense_decode",
       {"x", "w", "scales", "biases", "normed", "sigmoid_table"}, {"out"},
@@ -245,19 +343,19 @@ std::vector<array> dense_decode_graph(const std::vector<array> &in) {
   auto shape = x.shape();
   shape.back() = n;
   // Rows per simdgroup only schedule the work: every output keeps its lane
-  // partials and K order, so the bits do not depend on it. One activation
-  // row keeps MLX's four rows per simdgroup; narrow projections with several
-  // rows need the extra threadgroups to fill the GPU.
-  const int rps = rows == 1 || n >= 8192 ? 4 : 2;
+  // partials and K order, so the bits do not depend on it. Fixed by TILE and N
+  // (never runtime rows), yielding at most two pipelines per (K, N).
+  const int rps = (tile == 1 || n >= 8192) ? 4 : 2;
   return kernel({x, w, s, b, x, x}, {shape}, {mlx::core::bfloat16},
-                {32, 2 * ((n + 2 * rps - 1) / (2 * rps)), 1}, {32, 2, 1},
+                {32, 2 * ((n + 2 * rps - 1) / (2 * rps)), row_tiles},
+                {32, 2, 1},
                 {{"T", mlx::core::bfloat16},
                  {"K", k},
                  {"N", n},
                  {"FAST", n % 8 == 0 && k % 512 == 0},
                  {"RPS", rps},
                  {"MIX", false},
-                 {"ROWS", rows}},
+                 {"TILE", tile}},
                 std::nullopt, false, mlx::core::Device::gpu);
 }
 
@@ -287,14 +385,17 @@ const mlx::core::fast::CustomKernelFunction &mixer_act_kernel() {
   return kernel;
 }
 
-// One threadgroup of eight simdgroups per output row.
+// One threadgroup of eight simdgroups per (output row, TILE-row tile).
+// Only two pipelines ever: TILE = 1 (R == 1) and TILE = 4 (R >= 2).
 std::vector<array> mixer_act_dispatch(const std::vector<array> &a, bool sums) {
   const int rows = a[0].shape(1);
+  const int tile = rows == 1 ? 1 : 4;
+  const int row_tiles = (rows + tile - 1) / tile;
   return mixer_act_kernel()(
       {a[0], a[1], a[2], a[3], a[4]}, {{1, rows, 320}},
-      {sums ? mlx::core::float32 : mlx::core::bfloat16}, {32, 320 * 8, 1},
-      {32, 8, 1},
-      {{"T", mlx::core::bfloat16}, {"ROWS", rows}, {"SUMS", sums}},
+      {sums ? mlx::core::float32 : mlx::core::bfloat16},
+      {32, 320 * 8, row_tiles}, {32, 8, 1},
+      {{"T", mlx::core::bfloat16}, {"TILE", tile}, {"SUMS", sums}},
       std::nullopt, false, mlx::core::Device::gpu);
 }
 
@@ -323,20 +424,22 @@ bool hyper_up_admits(const array &x, const array &w, const array &s,
 std::vector<array> hyper_up_graph(const std::vector<array> &in) {
   const auto &x = in[0], &w = in[1], &s = in[2], &b = in[3], &n = in[4];
   const int rows = x.shape(1);
+  const int tile = rows == 1 ? 1 : 4;
+  const int row_tiles = (rows + tile - 1) / tile;
   static auto kernel = mlx::core::fast::metal_kernel(
       "qwen4_hyper_up",
       {"x", "w", "scales", "biases", "normed", "sigmoid_table"}, {"out"},
 #include "metal/qwen4/dense_decode.metal.inc"
       , qmv_header());
   return kernel({x, w, s, b, n, in[5]}, {{1, rows, 2560}}, {x.dtype()},
-                {32, 2560, 1}, {32, 2, 1},
+                {32, 2560, row_tiles}, {32, 2, 1},
                 {{"T", x.dtype()},
                  {"K", 320},
                  {"N", 10240},
                  {"FAST", false},
                  {"RPS", 4},
                  {"MIX", 1},
-                 {"ROWS", rows}},
+                 {"TILE", tile}},
                 std::nullopt, false, mlx::core::Device::gpu);
 }
 
@@ -418,7 +521,7 @@ extern "C" mlx_array *mlx_qwen4_dense_decode(mlx_array *input,
   return nullptr;
 }
 
-// Up to four activation rows share one weight stream; row j carries the bits
+// Up to sixteen activation rows share one weight stream; row j carries the bits
 // of mlx_qwen4_dense_decode on row j alone.
 extern "C" mlx_array *mlx_qwen4_dense_decode_rows(mlx_array *input,
                                                   mlx_array *weight,
@@ -432,7 +535,7 @@ extern "C" mlx_array *mlx_qwen4_dense_decode_rows(mlx_array *input,
     const auto &w = *reinterpret_cast<array *>(weight);
     const auto &s = *reinterpret_cast<array *>(scales);
     const auto &b = *reinterpret_cast<array *>(biases);
-    if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) < 1 || x.shape(1) > 4 ||
+    if (x.ndim() != 3 || x.shape(0) != 1 || x.shape(1) < 1 || x.shape(1) > 16 ||
         !dense_decode_admits(x, w, s, b))
       return nullptr;
     return dense_decode_run(x, w, s, b);
@@ -478,7 +581,7 @@ extern "C" mlx_array *mlx_qwen4_decode_mixer_act_rows(mlx_array *input,
     const auto &w = *reinterpret_cast<array *>(weight);
     const auto &s = *reinterpret_cast<array *>(scales);
     const auto &b = *reinterpret_cast<array *>(biases);
-    if (!mixer_act_admits(x, w, s, b, 4))
+    if (!mixer_act_admits(x, w, s, b, 16))
       return nullptr;
     return mixer_act_run(x, w, s, b);
   } catch (const std::exception &e) {
@@ -502,7 +605,7 @@ extern "C" mlx_array *mlx_qwen4_mixer_sums(mlx_array *input, mlx_array *weight,
     const auto &w = *reinterpret_cast<array *>(weight);
     const auto &s = *reinterpret_cast<array *>(scales);
     const auto &b = *reinterpret_cast<array *>(biases);
-    if (!mixer_act_admits(x, w, s, b, 4))
+    if (!mixer_act_admits(x, w, s, b, 16))
       return nullptr;
     if (split)
       return reinterpret_cast<mlx_array *>(new array(
@@ -514,15 +617,17 @@ extern "C" mlx_array *mlx_qwen4_mixer_sums(mlx_array *input, mlx_array *weight,
         , qmv_header());
     const auto xf = mlx::core::astype(x, mlx::core::float32);
     const int rows = x.shape(1);
+    const int tile = rows == 1 ? 1 : 4;
+    const int row_tiles = (rows + tile - 1) / tile;
     auto out = chain({xf, w, s, b, xf, xf}, {{1, rows, 320}},
-                     {mlx::core::float32}, {32, 320, 1}, {32, 2, 1},
+                     {mlx::core::float32}, {32, 320, row_tiles}, {32, 2, 1},
                      {{"T", mlx::core::float32},
                       {"K", 10240},
                       {"N", 320},
                       {"FAST", true},
                       {"RPS", 1},
                       {"MIX", false},
-                      {"ROWS", rows}},
+                      {"TILE", tile}},
                      std::nullopt, false, mlx::core::Device::gpu);
     return reinterpret_cast<mlx_array *>(new array(std::move(out[0])));
   } catch (const std::exception &e) {
@@ -570,7 +675,7 @@ extern "C" mlx_array *mlx_qwen4_hyper_up_rows(mlx_array *input,
     const auto &s = *reinterpret_cast<array *>(scales);
     const auto &b = *reinterpret_cast<array *>(biases);
     const auto &n = *reinterpret_cast<array *>(normed);
-    if (!hyper_up_admits(x, w, s, b, n, 4))
+    if (!hyper_up_admits(x, w, s, b, n, 16))
       return nullptr;
     auto result =
         hyper_up_compiled()({x, w, s, b, n, native_bf16_sigmoid_table()});
@@ -657,7 +762,7 @@ extern "C" mlx_array *mlx_qwen4_routed_shared_experts(mlx_array *const *inputs,
   return nullptr;
 }
 
-// Same inputs for up to four rows: x [1,R,2560], ids [10R], scores 10R,
+// Same inputs for up to sixteen rows: x [1,R,2560], ids [10R], scores 10R,
 // gate [1,R,1]. Row j carries the bits of the single-row entry on row j.
 extern "C" mlx_array *
 mlx_qwen4_routed_shared_experts_rows(mlx_array *const *inputs, size_t count) {
@@ -665,8 +770,13 @@ mlx_qwen4_routed_shared_experts_rows(mlx_array *const *inputs, size_t count) {
   try {
     std::vector<array> a;
     if (count != 22 || !collect_arrays(inputs, count, a) ||
-        !routed_shared_admits(a, 4))
+        !routed_shared_admits(a, 16))
       return nullptr;
+    if (a[0].shape(1) >= 5 && mlx::core::qwen4_moe::available()) {
+      if (auto grouped = mlx::core::qwen4_moe::grouped_routed_shared(a)) {
+        return reinterpret_cast<mlx_array *>(new array(std::move(*grouped)));
+      }
+    }
     a.push_back(native_bf16_sigmoid_table());
     return reinterpret_cast<mlx_array *>(
         new array(routed_shared_default()(a)[0]));

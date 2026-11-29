@@ -2,6 +2,38 @@
 
 use super::*;
 
+thread_local! {
+    /// Per-model truthfulness latch for [`HybridSchedulerBackend::prefill_slice_already_synchronized`]:
+    /// set to `true` ONLY when the just-finished scheduled prefill slice actually
+    /// executed `synchronize_and_clear_cache_checked` at its very end with no
+    /// subsequent GPU work queued.
+    static LAST_PREFILL_SLICE_SYNCHRONIZED: std::cell::RefCell<HashMap<u64, bool>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn set_last_prefill_slice_synchronized(model_id: u64, synchronized: bool) {
+    LAST_PREFILL_SLICE_SYNCHRONIZED.with(|map| {
+        map.borrow_mut().insert(model_id, synchronized);
+    });
+}
+
+fn get_last_prefill_slice_synchronized(model_id: u64) -> bool {
+    LAST_PREFILL_SLICE_SYNCHRONIZED
+        .with(|map| map.borrow().get(&model_id).copied().unwrap_or(false))
+}
+
+impl Qwen35Inner {
+    fn drain_in_flight_prefill(&self, seq_id: SeqId) {
+        if self
+            .prefill_runs
+            .get(&seq_id)
+            .is_some_and(|run| run.driver.in_flight_rows().is_some())
+        {
+            crate::array::synchronize();
+        }
+    }
+}
+
 /// Commands dispatched from NAPI methods to the dedicated model thread.
 pub(crate) type Qwen35Cmd = crate::engine::model_command::ModelCommand<Qwen35FamilyCommand>;
 
@@ -236,6 +268,8 @@ impl HybridSchedulerBackend for Qwen35Inner {
     /// ends here, the first hook of a turn's end: the history checkpoint and
     /// the parked owner state read the sequence's cells after this.
     fn scheduled_turn_closed(&mut self, seq_id: SeqId) {
+        set_last_prefill_slice_synchronized(self.model_id, false);
+        self.drain_in_flight_prefill(seq_id);
         self.drop_prefill_run(seq_id);
         crate::models::qwen3_5::scheduled_dflash2::end_lane(self, seq_id);
         self.end_gdn_use(seq_id);
@@ -269,6 +303,7 @@ impl HybridSchedulerBackend for Qwen35Inner {
     }
 
     fn reset_after_gpu_oom(&mut self) -> Result<()> {
+        set_last_prefill_slice_synchronized(self.model_id, false);
         crate::engine::backend::ChatBackend::reset_caches(
             self,
             crate::engine::backend::ResetScope::Command,
@@ -376,10 +411,11 @@ impl HybridSchedulerBackend for Qwen35Inner {
         } else {
             self.has_speculative_weights()
         };
-        has_spec
-            && self.paged_adapter.is_some()
-            && self.config.recurrent_state_bytes() > 0
-            && self.cached_rope_deltas.unwrap_or(0) == 0
+        // Scheduled lanes only run text-only sequences (image turns and
+        // continuations of barrier image sessions stay on the barrier via
+        // `chat_requires_barrier`), so barrier seq 0's `cached_rope_deltas`
+        // must not force independent text subagents off the scheduled lane.
+        has_spec && self.paged_adapter.is_some() && self.config.recurrent_state_bytes() > 0
     }
     fn scheduled_draft_state_bytes(&self, total_tokens: u32) -> u64 {
         if !self.is_moe()
@@ -528,6 +564,32 @@ impl HybridSchedulerBackend for Qwen35Inner {
             self, seq_id, anchor, cap, params, rng,
         )
     }
+    fn propose_scheduled_batch(
+        &mut self,
+        requests: &mut [crate::engine::hybrid_scheduler::ScheduledProposalRequest<'_>],
+    ) -> Vec<Result<crate::engine::backend::DsparkProposal>> {
+        if !self.is_moe() && self.dflash2.is_some() && requests.len() > 1 {
+            return crate::models::qwen3_5::scheduled_dflash2::propose_batch(self, requests);
+        }
+        requests
+            .iter_mut()
+            .map(|req| {
+                self.propose_scheduled(
+                    req.seq_id,
+                    req.anchor,
+                    req.max_drafts,
+                    req.params,
+                    req.rng,
+                    req.confidence,
+                )
+            })
+            .collect()
+    }
+    fn restore_scheduled_draft_handles(&mut self, seq_id: SeqId) {
+        if !self.is_moe() && self.dflash2.is_some() {
+            crate::models::qwen3_5::scheduled_dflash2::restore_draft_handles(self, seq_id);
+        }
+    }
     fn run_scheduled_verify(
         &mut self,
         rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyRow],
@@ -536,6 +598,43 @@ impl HybridSchedulerBackend for Qwen35Inner {
             return crate::models::qwen3_5::scheduled_dflash2::verify(self, rows);
         }
         crate::models::qwen3_5::scheduled_mtp::ScheduledMtpTarget::verify_scheduled_mtp(self, rows)
+    }
+    fn supports_device_scheduled_verify(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            !self.is_moe()
+                && self.dflash2.is_some()
+                && self.paged_adapter.is_some()
+                && unsafe { mlx_sys::mlx_metal_is_available() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+    fn run_scheduled_verify_device(
+        &mut self,
+        rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        if !self.is_moe() && self.dflash2.is_some() {
+            return crate::models::qwen3_5::scheduled_dflash2::verify_device(
+                self,
+                rows,
+                device_draft_ids,
+                greedy_argmax,
+            );
+        }
+        self.run_scheduled_verify(rows)
+    }
+    fn patch_scheduled_verify_tokens(&mut self, seq_id: SeqId, tokens: &[u32]) -> Result<()> {
+        if !self.is_moe() && self.dflash2.is_some() {
+            return crate::models::qwen3_5::scheduled_dflash2::patch_verify_tokens(
+                self, seq_id, tokens,
+            );
+        }
+        Ok(())
     }
     fn commit_scheduled_verify(
         &mut self,
@@ -547,6 +646,8 @@ impl HybridSchedulerBackend for Qwen35Inner {
         crate::models::qwen3_5::scheduled_mtp::ScheduledMtpTarget::commit_scheduled_mtp(self, rows)
     }
     fn release_scheduled_speculation(&mut self, seq_id: SeqId) {
+        set_last_prefill_slice_synchronized(self.model_id, false);
+        self.drain_in_flight_prefill(seq_id);
         self.drop_prefill_run(seq_id);
         self.scheduled_mtp.release(seq_id);
         crate::models::qwen3_5::scheduled_dflash2::end_lane(self, seq_id);
@@ -579,7 +680,13 @@ impl HybridSchedulerBackend for Qwen35Inner {
     }
 
     fn retained_state_entries(&self) -> usize {
-        self.gdn_prefix_checkpoints.len() + usize::from(self.gdn_last_history_checkpoint.is_some())
+        self.gdn_prefix_checkpoints.len()
+            + usize::from(self.gdn_last_history_checkpoint.is_some())
+            + usize::from(
+                self.parked_barrier_session
+                    .as_ref()
+                    .is_some_and(|parked| parked.gdn_last_history_checkpoint.is_some()),
+            )
     }
 
     fn scheduled_speculation_owners(&self) -> usize {
@@ -613,11 +720,15 @@ impl HybridSchedulerBackend for Qwen35Inner {
     }
 
     fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
+        set_last_prefill_slice_synchronized(self.model_id, false);
+        self.drain_in_flight_prefill(seq_id);
         self.drop_prefill_run(seq_id);
         self.release_scheduled_recurrent_for(seq_id);
     }
 
     fn release_scheduled_cache(&mut self, seq_id: SeqId) -> Result<()> {
+        set_last_prefill_slice_synchronized(self.model_id, false);
+        self.drain_in_flight_prefill(seq_id);
         self.drop_prefill_run(seq_id);
         let Some(adapter) = self.paged_adapter.as_mut() else {
             return Ok(());
@@ -660,6 +771,8 @@ impl HybridSchedulerBackend for Qwen35Inner {
         mode: crate::engine::scheduler::PreemptionMode,
     ) -> Result<()> {
         const PREEMPT_KEEP_REPLY_MIN_TOKENS: u32 = 2048;
+        set_last_prefill_slice_synchronized(self.model_id, false);
+        self.drain_in_flight_prefill(seq_id);
         self.end_prefill_run(seq_id)?;
         let block = self
             .paged_adapter
@@ -711,13 +824,14 @@ impl HybridSchedulerBackend for Qwen35Inner {
             .map_err(Error::from_reason)
     }
 
+    fn prefill_slice_already_synchronized(&self) -> bool {
+        get_last_prefill_slice_synchronized(self.model_id)
+    }
+
     /// A draft load's text prefills take the draft-lane path; a pass checks
     /// the sequence's own path again.
     fn prefill_runs_in_passes(&self, seq_id: SeqId) -> bool {
-        !self.is_moe()
-            && self.dflash2.is_some()
-            && !self.scheduled_mtp.owners.contains_key(&seq_id)
-            && self.cached_rope_deltas.unwrap_or(0) == 0
+        !self.is_moe() && self.dflash2.is_some() && !self.scheduled_mtp.owners.contains_key(&seq_id)
     }
 
     fn prefill_rows_done(&self, seq_id: SeqId) -> Option<u32> {
@@ -738,6 +852,8 @@ impl HybridSchedulerBackend for Qwen35Inner {
         budget_ms: Option<f64>,
     ) -> Result<crate::engine::hybrid_scheduler::ScheduledPrefillPass> {
         use crate::engine::hybrid_scheduler::ScheduledPrefillPass;
+        set_last_prefill_slice_synchronized(self.model_id, false);
+        crate::models::qwen3_5::paged_forward::reset_last_prefill_unit_synchronized();
         #[cfg(test)]
         let budget_ms = budget_ms.map(|ms| {
             crate::models::qwen3_5::paged_forward::PREFILL_PASS_BUDGET_OVERRIDE
@@ -749,6 +865,7 @@ impl HybridSchedulerBackend for Qwen35Inner {
             || !self.prefill_takes_passes(seq_id)
             || self.draft_lane_turn()
         {
+            self.drain_in_flight_prefill(seq_id);
             self.end_prefill_run(seq_id)?;
             return self
                 .run_scheduled_prefill_slice(
@@ -769,7 +886,11 @@ impl HybridSchedulerBackend for Qwen35Inner {
             source.to_vec(),
             first_chunk,
         );
-        self.dense_paged_prefill_pass(&prefix, start, end, budget_ms)
+        let pass = self.dense_paged_prefill_pass(&prefix, start, end, budget_ms)?;
+        let synced = matches!(pass, ScheduledPrefillPass::Done(_))
+            && crate::models::qwen3_5::paged_forward::take_last_prefill_unit_synchronized();
+        set_last_prefill_slice_synchronized(self.model_id, synced);
+        Ok(pass)
     }
 
     /// A draft lane's unit short of its source's end gives no logits (the
@@ -784,6 +905,8 @@ impl HybridSchedulerBackend for Qwen35Inner {
         generation_stream: Stream,
         first_chunk: bool,
     ) -> Result<Option<MxArray>> {
+        set_last_prefill_slice_synchronized(self.model_id, false);
+        crate::models::qwen3_5::paged_forward::reset_last_prefill_unit_synchronized();
         let prefix = self.build_scheduled_prefix(
             base,
             start,
@@ -792,13 +915,19 @@ impl HybridSchedulerBackend for Qwen35Inner {
             first_chunk,
         );
         if self.is_moe() || self.draft_lane_turn() {
-            return self
+            let logits = self
                 .paged_prefill(&source[start..end], &prefix, generation_stream)
-                .map(Some);
+                .map(Some)?;
+            crate::models::qwen3_5::paged_forward::reset_last_prefill_unit_synchronized();
+            return Ok(logits);
         }
         let end_output = crate::models::qwen3_5::paged_forward::unit_end_output(end, source.len());
-        self.dense_paged_prefill_unit(&source[start..end], &prefix, None, end_output)
-            .map(|(logits, _)| logits)
+        let logits = self
+            .dense_paged_prefill_unit(&source[start..end], &prefix, None, end_output)
+            .map(|(logits, _)| logits)?;
+        let synced = crate::models::qwen3_5::paged_forward::take_last_prefill_unit_synchronized();
+        set_last_prefill_slice_synchronized(self.model_id, synced);
+        Ok(logits)
     }
 
     fn run_paged_decode_step_batched(&mut self, rows: &[(SeqId, u32)]) -> Result<MxArray> {
@@ -810,8 +939,12 @@ impl HybridSchedulerBackend for Qwen35Inner {
     }
 
     /// The scheduler installs the owner's history before it activates the
-    /// sequence on some paths: the live draft window no longer matches it.
-    fn install_owner_state(&mut self, _seq_id: SeqId, state: &Self::OwnerState) {
+    /// sequence on some paths: stash barrier seq 0's live session before any
+    /// scheduled sequence (`seq_id != 0`) touches `cached_token_history`.
+    fn install_owner_state(&mut self, seq_id: SeqId, state: &Self::OwnerState) {
+        if seq_id != 0 {
+            self.park_barrier_session_if_needed();
+        }
         if self.active_scheduled_seq.is_none() {
             self.drop_live_dflash2_window("install_owner_state");
         }
@@ -840,6 +973,29 @@ impl HybridSchedulerBackend for Qwen35Inner {
             full_tokens,
             cache_salt: base.cache_salt,
             gdn_prefix_already_primed: !first_chunk || base.gdn_prefix_already_primed,
+        }
+    }
+
+    fn execute_chat_barrier(
+        &mut self,
+        command: ChatCmd,
+        _owners: crate::engine::hybrid_scheduler::SchedulerOwnerContext<'_, Self::OwnerState>,
+    ) {
+        self.restore_barrier_session_if_parked();
+        crate::engine::cmd::handle_chat_cmd(self, command);
+    }
+
+    fn execute_barrier(
+        &mut self,
+        command: crate::engine::model_command::ModelCommand<Self::FamilyCommand>,
+        owners: crate::engine::hybrid_scheduler::SchedulerOwnerContext<'_, Self::OwnerState>,
+    ) {
+        self.restore_barrier_session_if_parked();
+        match command {
+            crate::engine::model_command::ModelCommand::Chat(chat) => {
+                self.execute_chat_barrier(*chat, owners);
+            }
+            other => crate::engine::model_command::handle_model_command(self, other),
         }
     }
 

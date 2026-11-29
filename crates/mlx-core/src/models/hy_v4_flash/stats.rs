@@ -266,7 +266,7 @@ impl Counters {
 
 /// Wave rows the histogram tells apart; its last bucket also takes every
 /// wider wave.
-pub const WAVE_ROWS: usize = 12;
+pub const WAVE_ROWS: usize = 32;
 
 static EVALS: AtomicU64 = AtomicU64::new(0);
 
@@ -325,14 +325,26 @@ pub fn flush(what: &str) -> napi::Result<()> {
     eval(&[], what)
 }
 
-/// Submits what [`defer`] holds via `async_eval` without blocking the host.
-pub fn async_flush() {
+/// Submits what [`defer`] holds via [`MxArray::flush_graph_barrier_with_context`]
+/// without blocking the host on Metal.
+pub fn async_flush(what: &str) -> napi::Result<()> {
     let held = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
     if held.is_empty() {
-        return;
+        return Ok(());
     }
     let refs: Vec<&MxArray> = held.iter().collect();
-    MxArray::async_eval_arrays(&refs);
+    MxArray::flush_graph_barrier_with_context(&refs, what)
+}
+
+/// Submits `outs` and every array [`defer`] holds via
+/// [`MxArray::flush_graph_barrier_with_context`] without blocking the host on Metal.
+pub fn async_eval(outs: &[&MxArray], what: &str) -> napi::Result<()> {
+    let held = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    if held.is_empty() {
+        return MxArray::flush_graph_barrier_with_context(outs, what);
+    }
+    let all: Vec<&MxArray> = outs.iter().copied().chain(held.iter()).collect();
+    MxArray::flush_graph_barrier_with_context(&all, what)
 }
 
 /// Arrays [`defer`] holds on this thread.

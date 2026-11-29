@@ -2213,7 +2213,6 @@ impl Inkling2DsparkContext {
 
         if use_device_sparse {
             // Device-side top-K sparse draft sampling feeding `dflash2_rows.metal` (`submit_sampled_rows`).
-            let k_width = top_k as i64;
             let mut token_parts = Vec::with_capacity(n_draft);
             let mut cand_ids_parts = Vec::with_capacity(n_draft);
             let mut cand_probs_parts = Vec::with_capacity(n_draft);
@@ -2221,8 +2220,12 @@ impl Inkling2DsparkContext {
             for _ in 0..n_draft {
                 uniforms.push(rng.random::<f32>());
             }
+            // Hoist loop-invariant scalars & uniforms out of the `0..n_draft` loop.
+            let eps_scalar = MxArray::scalar_float(1e-30)?;
+            let zero_i32 = MxArray::scalar_int(0)?;
+            let uniforms_arr = MxArray::from_float32(&uniforms, &[n_draft as i64])?;
 
-            for (step, &u) in uniforms.iter().enumerate() {
+            for step in 0..n_draft {
                 let s_i64 = step as i64;
                 let ctx_i = ctx_all.slice(&[s_i64, 0], &[s_i64 + 1, 3 * rank_i64])?;
                 let base_i = base_logits.slice(&[s_i64, 0], &[s_i64 + 1, padded_vocab])?;
@@ -2238,37 +2241,21 @@ impl Inkling2DsparkContext {
                 )?;
                 state = next_state;
                 let logits_1d = logits_2d.squeeze(Some(&[0]))?;
-                let dist = sampling::sampling_distribution(&logits_1d, params.sampling_config)?
-                    .astype(DType::Float32)?;
-
-                // Top-K sparse support (all nonzero mass lies inside top-K when top_k <= 64).
-                let neg_dist = dist.negative()?;
-                let sorted_idx = neg_dist.argpartition(top_k - 1, Some(-1))?;
-                let top_idx = sorted_idx.slice(&[0], &[k_width])?.astype(DType::Int32)?; // [K]
-                let top_p = dist.take(&top_idx, 0)?; // [K]
-                let p_sum = top_p
-                    .sum(None, Some(true))?
-                    .maximum(&MxArray::scalar_float(1e-30)?)?;
-                let norm_p = top_p.div(&p_sum)?; // [K]
-
-                // Inverse-CDF draw on-device using uniform `u`.
-                // Guard against FP32 cumsum rounding slightly below `u`: fall back to the
-                // argmax entry (guaranteed nonzero mass) instead of unsorted `top_idx[0]`.
-                let cdf = norm_p.cumsum(-1)?;
-                let u_arr = MxArray::scalar_float(f64::from(u))?;
-                let gt_i32 = cdf.greater(&u_arr)?.astype(DType::Int32)?;
-                let any_gt = gt_i32
-                    .sum(None, Some(false))?
-                    .greater(&MxArray::scalar_int(0)?)?;
-                let raw_slot = gt_i32.argmax(0, Some(false))?;
-                let fallback_slot = norm_p.argmax(0, Some(false))?;
-                let slot = any_gt.where_(&raw_slot, &fallback_slot)?.reshape(&[1])?;
-                let chosen = top_idx.take(&slot, 0)?.astype(DType::Int32)?; // [1]
+                let u_arr = uniforms_arr.slice(&[s_i64], &[s_i64 + 1])?;
+                let (chosen, top_idx_row, norm_p_row) = sparse_topk_draft_dist_and_sample(
+                    &logits_1d,
+                    unpadded_vocab,
+                    top_k,
+                    params.sampling_config,
+                    &u_arr,
+                    &eps_scalar,
+                    &zero_i32,
+                )?;
                 prev_tok = chosen.clone();
 
                 token_parts.push(chosen);
-                cand_ids_parts.push(top_idx.reshape(&[1, k_width])?);
-                cand_probs_parts.push(norm_p.reshape(&[1, k_width])?);
+                cand_ids_parts.push(top_idx_row);
+                cand_probs_parts.push(norm_p_row);
             }
 
             let tok_refs: Vec<&MxArray> = token_parts.iter().collect();
@@ -2292,7 +2279,9 @@ impl Inkling2DsparkContext {
         }
 
         // Exact general sampled path (supports Inkling2 default `top_k = 0, top_p = 1.0`, penalties, etc.)
-        let mut draft_ids = Vec::with_capacity(n_draft);
+        // Uses on-device `sample_dense_distribution_array` so all `n_draft` Markov steps stay
+        // chained on GPU with ZERO mid-loop blocking GPU syncs!
+        let mut token_parts = Vec::with_capacity(n_draft);
         let mut draft_dists = Vec::with_capacity(n_draft);
         for step in 0..n_draft {
             let s_i64 = step as i64;
@@ -2312,19 +2301,100 @@ impl Inkling2DsparkContext {
             let logits_1d = logits_2d.squeeze(Some(&[0]))?;
             let dist = sampling::sampling_distribution(&logits_1d, params.sampling_config)?
                 .astype(DType::Float32)?;
-            let sampled = sampling::sample_dense_distribution(&dist, rng)?;
-            draft_ids.push(sampled);
+            let chosen = sampling::sample_dense_distribution_array(&dist, rng)?
+                .astype(DType::Int32)?
+                .reshape(&[1])?;
+            prev_tok = chosen.clone();
+            token_parts.push(chosen);
             draft_dists.push(dist);
-            prev_tok = MxArray::from_int32(&[sampled], &[1])?;
         }
+        let tok_refs: Vec<&MxArray> = token_parts.iter().collect();
+        let device_draft_ids = MxArray::concatenate_many(tok_refs, Some(0))?;
         Ok(DsparkProposal {
-            draft_ids,
-            device_draft_ids: None,
+            draft_ids: Vec::new(),
+            device_draft_ids: Some(device_draft_ids),
             device_draft_sparse: None,
             draft_dists,
             draft_sparse_dists: Vec::new(),
             keep_probabilities: None,
         })
+    }
+}
+
+/// Fast top-K sparse draft sampling operating on `[K]` logits instead of full `[V]`,
+/// avoiding a full-vocab `argsort` for `top_p` / `min_p` on 200K vocabularies:
+/// 1. `argpartition(top_k - 1)` on `-logits_1d` selects top-K indices in `O(V)` (falling back
+///    to all `unpadded_vocab` indices when `top_k >= unpadded_vocab`).
+/// 2. Gathers `top_logits` (`[eff_k]`) and applies `sampling::sampling_distribution` with
+///    `top_k: None` (preserving `temperature`, `top_p`, `min_p`, and active parity mode).
+/// 3. Renormalizes over `[eff_k]` and performs an on-device inverse-CDF draw using `u_arr`,
+///    falling back to `argmax(norm_p)` if FP32 cumsum rounds slightly below `u`.
+///
+/// Returns `(chosen [1] Int32, top_idx [1, eff_k] Int32, norm_p [1, eff_k] Float32)`.
+fn sparse_topk_draft_dist_and_sample(
+    logits_1d: &MxArray,
+    unpadded_vocab: i64,
+    top_k: i32,
+    sampling_config: Option<crate::sampling::SamplingConfig>,
+    u_arr: &MxArray,
+    eps_scalar: &MxArray,
+    zero_i32: &MxArray,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    let eff_k = (top_k as i64).min(unpadded_vocab);
+    let (top_idx, top_logits) = if (top_k as i64) < unpadded_vocab {
+        let neg_logits = logits_1d.negative()?;
+        let sorted_idx = neg_logits.argpartition(top_k - 1, Some(-1))?;
+        let top_idx = sorted_idx.slice(&[0], &[eff_k])?.astype(DType::Int32)?; // [K]
+        let top_logits = logits_1d.take(&top_idx, 0)?; // [K]
+        (top_idx, top_logits)
+    } else {
+        let top_idx = MxArray::arange(0.0, unpadded_vocab as f64, None, Some(DType::Int32))?;
+        (top_idx, logits_1d.clone())
+    };
+
+    let top_k_cleared_config = sampling_config.map(|mut cfg| {
+        cfg.top_k = None;
+        cfg
+    });
+    let top_p = sampling::sampling_distribution(&top_logits, top_k_cleared_config)?
+        .astype(DType::Float32)?;
+    let p_sum = top_p.sum(None, Some(true))?.maximum(eps_scalar)?;
+    let norm_p = top_p.div(&p_sum)?; // [eff_k]
+
+    // Inverse-CDF draw on-device using uniform `u`.
+    // Guard against FP32 cumsum rounding slightly below `u`: fall back to the
+    // argmax entry (guaranteed nonzero mass) instead of unsorted `top_idx[0]`.
+    let cdf = norm_p.cumsum(-1)?;
+    let gt_i32 = cdf.greater(u_arr)?.astype(DType::Int32)?;
+    let any_gt = gt_i32.sum(None, Some(false))?.greater(zero_i32)?;
+    let raw_slot = gt_i32.argmax(0, Some(false))?;
+    let fallback_slot = norm_p.argmax(0, Some(false))?;
+    let slot = any_gt.where_(&raw_slot, &fallback_slot)?.reshape(&[1])?;
+    let chosen = top_idx.take(&slot, 0)?.astype(DType::Int32)?; // [1]
+    Ok((
+        chosen,
+        top_idx.reshape(&[1, eff_k])?,
+        norm_p.reshape(&[1, eff_k])?,
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DenseSamplingKey {
+    temp_bits: Option<u64>,
+    top_k: Option<i32>,
+    top_p_bits: Option<u64>,
+    min_p_bits: Option<u64>,
+}
+
+impl DenseSamplingKey {
+    fn from_config(cfg: Option<crate::sampling::SamplingConfig>) -> Self {
+        let cfg = cfg.unwrap_or_default();
+        Self {
+            temp_bits: cfg.temperature.map(f64::to_bits),
+            top_k: cfg.top_k,
+            top_p_bits: cfg.top_p.map(f64::to_bits),
+            min_p_bits: cfg.min_p.map(f64::to_bits),
+        }
     }
 }
 
@@ -2404,9 +2474,9 @@ impl Inkling2DsparkModel {
             }
         }
 
-        // Single active lane or mixed/sampled batch: delegate directly to per-lane `propose_block`
+        // Single active lane: delegate directly to per-lane `propose_block`
         // (which still benefits from fused `inkling2_markov_gate` and chains only `cap` steps).
-        if active_indices.len() <= 1 || !all_greedy {
+        if active_indices.len() <= 1 {
             let mut out = Vec::with_capacity(lanes.len());
             for (lane, rng) in lanes.iter().zip(rngs.iter_mut()) {
                 out.push(lane.ctx.propose_block(
@@ -2613,52 +2683,6 @@ impl Inkling2DsparkModel {
         let softcap = self.config.final_logit_softcapping;
         let mut state = MxArray::zeros(&[n_i64, rank_i64], Some(DType::BFloat16))?;
         let mut prev_tok = anchor_arr; // [N] Int32
-        let mut step_tokens = Vec::with_capacity(max_draft);
-
-        for step in 0..max_draft {
-            let s_i64 = step as i64;
-            let ctx_i = ctx_all
-                .slice(&[0, s_i64, 0], &[n_i64, s_i64 + 1, 3 * rank_i64])?
-                .squeeze(Some(&[1]))?; // [N, 3*R] F32
-            let base_i = base_logits
-                .slice(&[0, s_i64, 0], &[n_i64, s_i64 + 1, padded_vocab])?
-                .squeeze(Some(&[1]))?; // [N, V] BF16
-            let (next_state, chosen) = if use_metal && let Some(ref q8) = head.fold_weight_q8 {
-                let (nst, latent) = markov_rnn_latent(head, &state, &prev_tok, &ctx_i)?;
-                let ch = super::kernels::inkling2_markov_fold_softcap_argmax(
-                    &latent,
-                    &q8.weight,
-                    &q8.scales,
-                    Some(&q8.biases),
-                    &head.fold_bias,
-                    &base_i,
-                    unpadded_vocab as usize,
-                    softcap as f32,
-                )?;
-                (nst, ch)
-            } else {
-                let (nst, bias) = markov_rnn_step(head, &state, &prev_tok, &ctx_i)?;
-                let ch = if use_metal {
-                    super::kernels::inkling2_lm_head_softcap_argmax(
-                        &base_i,
-                        Some(&bias),
-                        unpadded_vocab as usize,
-                        softcap as f32,
-                        true,
-                    )?
-                } else {
-                    let logits = markov_add_softcap_slice(&base_i, &bias, unpadded_vocab, softcap)?;
-                    logits.argmax(-1, Some(false))?.astype(DType::Int32)?
-                };
-                (nst, ch)
-            };
-            state = next_state;
-            prev_tok = chosen.clone();
-            step_tokens.push(chosen.reshape(&[n_i64, 1])?);
-        }
-
-        let step_refs: Vec<&MxArray> = step_tokens.iter().collect();
-        let all_drafts = MxArray::concatenate_many(step_refs, Some(1))?; // [N, max_draft] Int32
 
         let mut results: Vec<DsparkProposal> = (0..lanes.len())
             .map(|_| DsparkProposal {
@@ -2670,12 +2694,304 @@ impl Inkling2DsparkModel {
                 keep_probabilities: None,
             })
             .collect();
-        for (slot, (&orig_idx, &cap)) in active_indices.iter().zip(&active_caps).enumerate() {
-            let s_i64 = slot as i64;
-            let lane_ids = all_drafts
-                .slice(&[s_i64, 0], &[s_i64 + 1, cap as i64])?
-                .squeeze(Some(&[0]))?; // [cap] Int32
-            results[orig_idx].device_draft_ids = Some(lane_ids);
+
+        if all_greedy {
+            let mut step_tokens = Vec::with_capacity(max_draft);
+
+            for step in 0..max_draft {
+                let s_i64 = step as i64;
+                let ctx_i = ctx_all
+                    .slice(&[0, s_i64, 0], &[n_i64, s_i64 + 1, 3 * rank_i64])?
+                    .squeeze(Some(&[1]))?; // [N, 3*R] F32
+                let base_i = base_logits
+                    .slice(&[0, s_i64, 0], &[n_i64, s_i64 + 1, padded_vocab])?
+                    .squeeze(Some(&[1]))?; // [N, V] BF16
+                let (next_state, chosen) = if use_metal && let Some(ref q8) = head.fold_weight_q8 {
+                    let (nst, latent) = markov_rnn_latent(head, &state, &prev_tok, &ctx_i)?;
+                    let ch = super::kernels::inkling2_markov_fold_softcap_argmax(
+                        &latent,
+                        &q8.weight,
+                        &q8.scales,
+                        Some(&q8.biases),
+                        &head.fold_bias,
+                        &base_i,
+                        unpadded_vocab as usize,
+                        softcap as f32,
+                    )?;
+                    (nst, ch)
+                } else {
+                    let (nst, bias) = markov_rnn_step(head, &state, &prev_tok, &ctx_i)?;
+                    let ch = if use_metal {
+                        super::kernels::inkling2_lm_head_softcap_argmax(
+                            &base_i,
+                            Some(&bias),
+                            unpadded_vocab as usize,
+                            softcap as f32,
+                            true,
+                        )?
+                    } else {
+                        let logits =
+                            markov_add_softcap_slice(&base_i, &bias, unpadded_vocab, softcap)?;
+                        logits.argmax(-1, Some(false))?.astype(DType::Int32)?
+                    };
+                    (nst, ch)
+                };
+                state = next_state;
+                prev_tok = chosen.clone();
+                step_tokens.push(chosen.reshape(&[n_i64, 1])?);
+            }
+
+            let step_refs: Vec<&MxArray> = step_tokens.iter().collect();
+            let all_drafts = MxArray::concatenate_many(step_refs, Some(1))?; // [N, max_draft] Int32
+
+            for (slot, (&orig_idx, &cap)) in active_indices.iter().zip(&active_caps).enumerate() {
+                let s_i64 = slot as i64;
+                let lane_ids = all_drafts
+                    .slice(&[s_i64, 0], &[s_i64 + 1, cap as i64])?
+                    .squeeze(Some(&[0]))?; // [cap] Int32
+                results[orig_idx].device_draft_ids = Some(lane_ids);
+            }
+            return Ok(results);
+        }
+
+        // Mixed or sampled multi-lane batch: share ONE batched `[N, 256] @ fold_weight_t`
+        // Markov projection per step across all `N` lanes while preserving exact per-lane
+        // RNG draw order and zero mid-loop blocking GPU syncs!
+        enum BatchedLaneMode {
+            Greedy,
+            DeviceSparse { top_k: i32, uniforms_arr: MxArray },
+            DenseSampled,
+        }
+
+        let mut lane_modes = Vec::with_capacity(n);
+        let mut any_sparse = false;
+        for (&orig_idx, &cap) in active_indices.iter().zip(&active_caps) {
+            let params = lanes[orig_idx].params;
+            let temp = params
+                .sampling_config
+                .and_then(|c| c.temperature)
+                .unwrap_or(1.0);
+            let greedy = is_greedy_temperature(temp);
+            let top_k = params.sampling_config.and_then(|c| c.top_k).unwrap_or(0);
+            let use_device_sparse = !greedy
+                && sampled_rows_take(params)
+                && (1..=DEVICE_SAMPLED_MAX_TOP_K).contains(&top_k);
+            if greedy {
+                lane_modes.push(BatchedLaneMode::Greedy);
+            } else if use_device_sparse {
+                any_sparse = true;
+                let mut uniforms = Vec::with_capacity(cap);
+                for _ in 0..cap {
+                    uniforms.push(rngs[orig_idx].random::<f32>());
+                }
+                let uniforms_arr = MxArray::from_float32(&uniforms, &[cap as i64])?;
+                lane_modes.push(BatchedLaneMode::DeviceSparse {
+                    top_k,
+                    uniforms_arr,
+                });
+            } else {
+                lane_modes.push(BatchedLaneMode::DenseSampled);
+            }
+        }
+
+        // Hoist loop-invariant scalars ONCE outside the `0..max_draft` step loop.
+        let sparse_scalars = if any_sparse {
+            Some((MxArray::scalar_float(1e-30)?, MxArray::scalar_int(0)?))
+        } else {
+            None
+        };
+
+        let mut lane_tokens: Vec<Vec<MxArray>> = active_caps
+            .iter()
+            .map(|&cap| Vec::with_capacity(cap))
+            .collect();
+        let mut lane_sparse_ids: Vec<Vec<MxArray>> = active_caps
+            .iter()
+            .enumerate()
+            .map(|(slot, &cap)| {
+                if matches!(lane_modes[slot], BatchedLaneMode::DeviceSparse { .. }) {
+                    Vec::with_capacity(cap)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let mut lane_sparse_probs: Vec<Vec<MxArray>> = active_caps
+            .iter()
+            .enumerate()
+            .map(|(slot, &cap)| {
+                if matches!(lane_modes[slot], BatchedLaneMode::DeviceSparse { .. }) {
+                    Vec::with_capacity(cap)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        let mut lane_dists: Vec<Vec<MxArray>> = active_caps
+            .iter()
+            .enumerate()
+            .map(|(slot, &cap)| {
+                if matches!(lane_modes[slot], BatchedLaneMode::DenseSampled) {
+                    Vec::with_capacity(cap)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+
+        for step in 0..max_draft {
+            let s_i64 = step as i64;
+            let ctx_i = ctx_all
+                .slice(&[0, s_i64, 0], &[n_i64, s_i64 + 1, 3 * rank_i64])?
+                .squeeze(Some(&[1]))?; // [N, 3*R] F32
+            let base_i = base_logits
+                .slice(&[0, s_i64, 0], &[n_i64, s_i64 + 1, padded_vocab])?
+                .squeeze(Some(&[1]))?; // [N, V] BF16
+            let (next_state, logits_2d) = markov_step_logits(
+                head,
+                &state,
+                &prev_tok,
+                &ctx_i,
+                &base_i,
+                unpadded_vocab,
+                softcap,
+                use_metal,
+            )?;
+            state = next_state;
+
+            // When 2+ active `DenseSampled` lanes at this step share identical `SamplingConfig`,
+            // evaluate `sampling::sampling_distribution` ONCE on the stacked `[M, V]` tensor
+            // and slice per-lane `[V]` rows while preserving exact per-lane RNG draw order.
+            let mut batched_dense_dists: Vec<Option<MxArray>> = vec![None; n];
+            let mut dense_groups: Vec<(
+                DenseSamplingKey,
+                Option<crate::sampling::SamplingConfig>,
+                Vec<usize>,
+            )> = Vec::new();
+            for (slot, (&orig_idx, &cap)) in active_indices.iter().zip(&active_caps).enumerate() {
+                if step >= cap || !matches!(lane_modes[slot], BatchedLaneMode::DenseSampled) {
+                    continue;
+                }
+                let cfg = lanes[orig_idx].params.sampling_config;
+                let key = DenseSamplingKey::from_config(cfg);
+                if let Some((_, _, slots)) = dense_groups.iter_mut().find(|(k, _, _)| *k == key) {
+                    slots.push(slot);
+                } else {
+                    dense_groups.push((key, cfg, vec![slot]));
+                }
+            }
+            for (_, cfg, slots) in dense_groups {
+                if slots.len() < 2 {
+                    continue;
+                }
+                let dists_2d = if slots.len() == n {
+                    sampling::sampling_distribution(&logits_2d, cfg)?.astype(DType::Float32)?
+                } else {
+                    let row_indices: Vec<i32> = slots.iter().map(|&s| s as i32).collect();
+                    let idx_arr = MxArray::from_int32(&row_indices, &[slots.len() as i64])?;
+                    let sub_logits = logits_2d.take(&idx_arr, 0)?;
+                    sampling::sampling_distribution(&sub_logits, cfg)?.astype(DType::Float32)?
+                };
+                for (row, &slot) in slots.iter().enumerate() {
+                    let r_i64 = row as i64;
+                    let dist_1d = dists_2d
+                        .slice(&[r_i64, 0], &[r_i64 + 1, unpadded_vocab])?
+                        .squeeze(Some(&[0]))?;
+                    batched_dense_dists[slot] = Some(dist_1d);
+                }
+            }
+
+            let mut step_chosen = Vec::with_capacity(n);
+            for (slot, (&orig_idx, &cap)) in active_indices.iter().zip(&active_caps).enumerate() {
+                let slot_i64 = slot as i64;
+                if step >= cap {
+                    // Inactive slot for shorter ragged lane: carry prior token, consume zero RNG.
+                    step_chosen.push(prev_tok.slice(&[slot_i64], &[slot_i64 + 1])?);
+                    continue;
+                }
+                let params = lanes[orig_idx].params;
+                match &lane_modes[slot] {
+                    BatchedLaneMode::Greedy => {
+                        let logits_1d = logits_2d
+                            .slice(&[slot_i64, 0], &[slot_i64 + 1, unpadded_vocab])?
+                            .squeeze(Some(&[0]))?;
+                        let chosen = logits_1d
+                            .argmax(-1, Some(false))?
+                            .astype(DType::Int32)?
+                            .reshape(&[1])?;
+                        lane_tokens[slot].push(chosen.clone());
+                        step_chosen.push(chosen);
+                    }
+                    BatchedLaneMode::DeviceSparse {
+                        top_k,
+                        uniforms_arr,
+                    } => {
+                        let (eps_scalar, zero_i32) = sparse_scalars.as_ref().ok_or_else(|| {
+                            Error::from_reason("batched DSpark missing sparse_scalars")
+                        })?;
+                        let logits_1d = logits_2d
+                            .slice(&[slot_i64, 0], &[slot_i64 + 1, unpadded_vocab])?
+                            .squeeze(Some(&[0]))?;
+                        let u_arr = uniforms_arr.slice(&[s_i64], &[s_i64 + 1])?;
+                        let (chosen, top_idx_row, norm_p_row) = sparse_topk_draft_dist_and_sample(
+                            &logits_1d,
+                            unpadded_vocab,
+                            *top_k,
+                            params.sampling_config,
+                            &u_arr,
+                            eps_scalar,
+                            zero_i32,
+                        )?;
+
+                        lane_tokens[slot].push(chosen.clone());
+                        lane_sparse_ids[slot].push(top_idx_row);
+                        lane_sparse_probs[slot].push(norm_p_row);
+                        step_chosen.push(chosen);
+                    }
+                    BatchedLaneMode::DenseSampled => {
+                        let dist = match batched_dense_dists[slot].take() {
+                            Some(dist) => dist,
+                            None => {
+                                let logits_1d = logits_2d
+                                    .slice(&[slot_i64, 0], &[slot_i64 + 1, unpadded_vocab])?
+                                    .squeeze(Some(&[0]))?;
+                                sampling::sampling_distribution(&logits_1d, params.sampling_config)?
+                                    .astype(DType::Float32)?
+                            }
+                        };
+                        let chosen =
+                            sampling::sample_dense_distribution_array(&dist, rngs[orig_idx])?
+                                .astype(DType::Int32)?
+                                .reshape(&[1])?;
+                        lane_tokens[slot].push(chosen.clone());
+                        lane_dists[slot].push(dist);
+                        step_chosen.push(chosen);
+                    }
+                }
+            }
+            let step_refs: Vec<&MxArray> = step_chosen.iter().collect();
+            prev_tok = MxArray::concatenate_many(step_refs, Some(0))?; // [N] Int32
+        }
+
+        for (slot, &orig_idx) in active_indices.iter().enumerate() {
+            let tok_refs: Vec<&MxArray> = lane_tokens[slot].iter().collect();
+            results[orig_idx].device_draft_ids =
+                Some(MxArray::concatenate_many(tok_refs, Some(0))?);
+            match lane_modes[slot] {
+                BatchedLaneMode::Greedy => {}
+                BatchedLaneMode::DeviceSparse { .. } => {
+                    let id_refs: Vec<&MxArray> = lane_sparse_ids[slot].iter().collect();
+                    let prob_refs: Vec<&MxArray> = lane_sparse_probs[slot].iter().collect();
+                    results[orig_idx].device_draft_sparse = Some(DeviceSparseRows {
+                        ids: MxArray::concatenate_many(id_refs, Some(0))?,
+                        probs: MxArray::concatenate_many(prob_refs, Some(0))?,
+                        vocab_size: unpadded_vocab as usize,
+                    });
+                }
+                BatchedLaneMode::DenseSampled => {
+                    results[orig_idx].draft_dists = std::mem::take(&mut lane_dists[slot]);
+                }
+            }
         }
         Ok(results)
     }
@@ -3700,5 +4016,441 @@ mod tests {
         assert_eq!(cands_prefer_gguf, vec![gguf_path, mtp_path]);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dspark_sampled_top_k_zero_and_batched_non_greedy_match_sequential_with_zero_mid_loop_syncs()
+    {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+        let hidden = 32usize;
+        let inter = 64usize;
+        let n_q = 4usize;
+        let n_kv = 2usize;
+        let hd = 8usize;
+        let q_dim = n_q * hd;
+        let kv_dim = n_kv * hd;
+        let vocab = 64usize;
+        let unpadded = 60usize;
+        let rank = 32usize;
+        let block_size = 8usize;
+        let num_layers = 2usize;
+
+        let seed = std::cell::Cell::new(0xD59A_1234u64);
+        let det_f32 = |shape: &[i64], scale: f32, bias: f32| -> MxArray {
+            let count: usize = shape.iter().map(|&d| d as usize).product();
+            let mut vals = Vec::with_capacity(count);
+            for _ in 0..count {
+                let s = seed.get().wrapping_mul(6364136223846793005).wrapping_add(1);
+                seed.set(s);
+                let u = ((s >> 40) as f32) / 16777216.0 - 0.5;
+                vals.push(u * scale + bias);
+            }
+            MxArray::from_float32(&vals, shape).unwrap()
+        };
+        let det_bf16 = |shape: &[i64], scale: f32, bias: f32| -> MxArray {
+            det_f32(shape, scale, bias).astype(DType::BFloat16).unwrap()
+        };
+        let make_lin = |out_d: usize, in_d: usize, scale: f32| -> LinearProj {
+            let w = det_bf16(&[out_d as i64, in_d as i64], scale, 0.0);
+            LinearProj::Standard(Linear::from_weights(&w, None).unwrap())
+        };
+
+        let embed_w = det_bf16(&[vocab as i64, hidden as i64], 0.3, 0.0);
+        let target_embed = Embedding::from_weight(&embed_w).unwrap();
+        let target_embed_norm = det_f32(&[hidden as i64], 0.05, 1.0);
+        let lm_w = det_bf16(&[vocab as i64, hidden as i64], 0.4, 0.0);
+        let target_lm_head = LinearProj::Standard(Linear::from_weights(&lm_w, None).unwrap());
+
+        let mut layers = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            layers.push(Inkling2DsparkLayer {
+                is_local: l == 0,
+                input_layernorm: det_f32(&[hidden as i64], 0.05, 1.0),
+                post_attention_layernorm: det_f32(&[hidden as i64], 0.05, 1.0),
+                dflare_norm: det_f32(&[hidden as i64], 0.05, 1.0),
+                q_norm: det_f32(&[hd as i64], 0.05, 1.0),
+                k_norm: det_f32(&[hd as i64], 0.05, 1.0),
+                k_ctx_norm: det_f32(&[hd as i64], 0.05, 1.0),
+                fused_qkv: None,
+                q_proj: make_lin(q_dim, hidden, 0.15),
+                k_proj: make_lin(kv_dim, hidden, 0.15),
+                v_proj: make_lin(kv_dim, hidden, 0.15),
+                fused_kv_ctx: None,
+                k_ctx_proj: make_lin(kv_dim, hidden, 0.15),
+                v_ctx_proj: make_lin(kv_dim, hidden, 0.15),
+                o_proj: make_lin(hidden, q_dim, 0.15),
+                fused_gate_up: None,
+                gate_proj: make_lin(inter, hidden, 0.15),
+                up_proj: make_lin(inter, hidden, 0.15),
+                down_proj: make_lin(hidden, inter, 0.15),
+            });
+        }
+
+        let fold_w_bf16 = det_bf16(&[unpadded as i64, rank as i64], 0.25, 0.0);
+        let fold_weight_t = Some(det_bf16(&[rank as i64, vocab as i64], 0.25, 0.0));
+        let fold_weight_q8 = {
+            #[cfg(target_os = "macos")]
+            {
+                if unsafe { mlx_sys::mlx_metal_is_available() } {
+                    Some(quantize_fold_weight_q8(&fold_w_bf16).unwrap())
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = &fold_w_bf16;
+                None
+            }
+        };
+
+        let markov_head = Inkling2MarkovHead {
+            markov_rank: rank,
+            dflare_norm: det_f32(&[hidden as i64], 0.05, 1.0),
+            markov_w1: det_bf16(&[vocab as i64, rank as i64], 0.25, 0.0),
+            rnn_bias_f32: det_f32(&[1, (3 * rank) as i64], 0.1, 0.0),
+            rnn_proj_rec_w_t: det_bf16(&[(2 * rank) as i64, (3 * rank) as i64], 0.15, 0.0),
+            rnn_proj_ctx_w_t: det_bf16(&[(2 * hidden) as i64, (3 * rank) as i64], 0.15, 0.0),
+            fold_weight_q8,
+            fold_weight_t,
+            fold_bias: det_bf16(&[1, vocab as i64], 0.1, 0.0),
+            one_scalar: MxArray::scalar_float(1.0).unwrap(),
+        };
+
+        let draft = Inkling2DsparkModel {
+            config: Inkling2DsparkDraftConfig {
+                hidden_size: hidden,
+                intermediate_size: inter,
+                num_hidden_layers: num_layers,
+                num_attention_heads: n_q,
+                num_key_value_heads: n_kv,
+                head_dim: hd,
+                rope_theta: 10_000.0,
+                rms_norm_eps: 1e-6,
+                vocab_size: vocab,
+                unpadded_vocab_size: unpadded,
+                block_size,
+                target_layer_ids: vec![1, 2],
+                markov_rank: rank,
+                sliding_window: 32,
+                sliding_window_pattern: vec![true, false],
+                final_logit_softcapping: 30.0,
+                max_position_embeddings: 128,
+            },
+            layers,
+            output_norm: det_f32(&[hidden as i64], 0.05, 1.0),
+            mask_embd: det_bf16(&[1, hidden as i64], 0.2, 0.0),
+            fuse_alpha: vec![vec![0.6, 0.4], vec![0.3, 0.7], vec![0.5, 0.5]],
+            markov_head,
+            rope: RoPE::new(hd as i32, Some(false), Some(10_000.0), Some(1.0)),
+        };
+
+        // Seed 3 distinct lane contexts (lengths 4, 7, 5).
+        let mut ctxs = Vec::new();
+        for len in [4usize, 7, 5] {
+            let mut ctx = Inkling2DsparkContext::new(num_layers);
+            let t0 = det_bf16(&[len as i64, hidden as i64], 0.4, 0.0);
+            let t1 = det_bf16(&[len as i64, hidden as i64], 0.4, 0.0);
+            ctx.append_taps(&draft, &[t0, t1], len).unwrap();
+            ctx.eval_state().unwrap();
+            ctxs.push(ctx);
+        }
+
+        let params_topk0 =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.85),
+                top_k: Some(0),
+                top_p: Some(1.0),
+                ..Default::default()
+            });
+        let params_sparse =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.75),
+                top_k: Some(8),
+                top_p: Some(0.95),
+                ..Default::default()
+            });
+        let params_greedy =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.0),
+                top_k: Some(0),
+                top_p: Some(1.0),
+                ..Default::default()
+            });
+
+        // 1. Single-lane `top_k = 0` must stay completely lazy on GPU (0 mid-loop syncs!).
+        let syncs_before = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        let mut rng_solo = StdRng::seed_from_u64(0x1111_2222);
+        let solo_prop = ctxs[0]
+            .propose_block(
+                &draft,
+                &target_embed,
+                &target_embed_norm,
+                &target_lm_head,
+                5,
+                7,
+                &params_topk0,
+                &mut rng_solo,
+            )
+            .unwrap();
+        let syncs_after = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            syncs_before, syncs_after,
+            "propose_block must not synchronize"
+        );
+        assert!(
+            solo_prop.draft_ids.is_empty(),
+            "top_k=0 propose_block must defer host ID readback"
+        );
+        let solo_dev_ids = solo_prop
+            .device_draft_ids
+            .as_ref()
+            .expect("top_k=0 must return device_draft_ids");
+        assert!(
+            !solo_dev_ids.is_available(),
+            "top_k=0 device_draft_ids must remain lazy (0 mid-loop eval syncs!)"
+        );
+        assert_eq!(solo_prop.draft_dists.len(), 7);
+        assert!(solo_prop.device_draft_sparse.is_none());
+
+        // 2. Batched multi-lane non-greedy (DenseSampled + DeviceSparse + Greedy) with ragged depths
+        //    must keep 0 mid-loop syncs, preserve exact per-lane RNG draw order, and match
+        //    sequential `propose_block` tokens & probabilities!
+        let mut rng_b0 = StdRng::seed_from_u64(0xAAAA_0001);
+        let mut rng_b1 = StdRng::seed_from_u64(0xBBBB_0002);
+        let mut rng_b2 = StdRng::seed_from_u64(0xCCCC_0003);
+        let mut rng_s0 = StdRng::seed_from_u64(0xAAAA_0001);
+        let mut rng_s1 = StdRng::seed_from_u64(0xBBBB_0002);
+        let mut rng_s2 = StdRng::seed_from_u64(0xCCCC_0003);
+
+        let lanes = [
+            BatchedDsparkLane {
+                ctx: &ctxs[0],
+                anchor_id: 5,
+                max_drafts: 5,
+                params: &params_topk0,
+            },
+            BatchedDsparkLane {
+                ctx: &ctxs[1],
+                anchor_id: 12,
+                max_drafts: 7,
+                params: &params_sparse,
+            },
+            BatchedDsparkLane {
+                ctx: &ctxs[2],
+                anchor_id: 19,
+                max_drafts: 4,
+                params: &params_greedy,
+            },
+        ];
+        let mut batched_rngs: [&mut dyn rand::Rng; 3] = [&mut rng_b0, &mut rng_b1, &mut rng_b2];
+        let mut batched_props = draft
+            .propose_blocks_batched(
+                &target_embed,
+                &target_embed_norm,
+                &target_lm_head,
+                &lanes,
+                &mut batched_rngs,
+            )
+            .unwrap();
+        assert_eq!(batched_props.len(), 3);
+        for (i, prop) in batched_props.iter().enumerate() {
+            let dev = prop
+                .device_draft_ids
+                .as_ref()
+                .expect("batched lane must return device_draft_ids");
+            assert!(
+                !dev.is_available(),
+                "batched lane {i} must stay lazy (0 mid-loop syncs!)"
+            );
+        }
+
+        let mut seq_rngs: [&mut dyn rand::Rng; 3] = [&mut rng_s0, &mut rng_s1, &mut rng_s2];
+        let mut seq_props = Vec::with_capacity(3);
+        for (lane, rng) in lanes.iter().zip(seq_rngs.iter_mut()) {
+            seq_props.push(
+                lane.ctx
+                    .propose_block(
+                        &draft,
+                        &target_embed,
+                        &target_embed_norm,
+                        &target_lm_head,
+                        lane.anchor_id,
+                        lane.max_drafts,
+                        lane.params,
+                        *rng,
+                    )
+                    .unwrap(),
+            );
+        }
+
+        // Exact RNG draw count & order preserved per lane!
+        assert_eq!(rng_b0.random::<u64>(), rng_s0.random::<u64>());
+        assert_eq!(rng_b1.random::<u64>(), rng_s1.random::<u64>());
+        assert_eq!(rng_b2.random::<u64>(), rng_s2.random::<u64>());
+
+        // Materialize and verify exact token & distribution parity across all 3 lanes!
+        for (i, (bp, sp)) in batched_props
+            .iter_mut()
+            .zip(seq_props.iter_mut())
+            .enumerate()
+        {
+            bp.materialize_draft_ids_only().unwrap();
+            sp.materialize_draft_ids_only().unwrap();
+            assert_eq!(
+                bp.draft_ids, sp.draft_ids,
+                "lane {i} batched draft_ids must match sequential reference"
+            );
+            assert_eq!(bp.draft_dists.len(), sp.draft_dists.len());
+            for (step, (bd, sd)) in bp.draft_dists.iter().zip(&sp.draft_dists).enumerate() {
+                let bv = bd.to_float32().unwrap();
+                let sv = sd.to_float32().unwrap();
+                let max_diff = bv
+                    .iter()
+                    .zip(sv.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "lane {i} step {step} dense dist max_diff={max_diff}"
+                );
+            }
+            match (&bp.device_draft_sparse, &sp.device_draft_sparse) {
+                (Some(bs), Some(ss)) => {
+                    assert_eq!(bs.vocab_size, ss.vocab_size);
+                    assert_eq!(
+                        bs.ids.to_int32().unwrap().as_ref(),
+                        ss.ids.to_int32().unwrap().as_ref(),
+                        "lane {i} sparse ids mismatch"
+                    );
+                    let bpv = bs.probs.to_float32().unwrap();
+                    let spv = ss.probs.to_float32().unwrap();
+                    let max_diff = bpv
+                        .iter()
+                        .zip(spv.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(max_diff < 1e-4, "lane {i} sparse probs max_diff={max_diff}");
+                }
+                (None, None) => {}
+                _ => panic!("lane {i} sparse presence mismatch"),
+            }
+        }
+
+        // 3. Multi-lane 2D batched `DenseSampled` with identical `SamplingConfig` (covering
+        //    both no-filter `top_p=1.0` and filtered `top_p=0.9, min_p=0.05`) + `DeviceSparse`
+        //    out-of-bounds guard (`top_k >= unpadded_vocab`) must stay lazy and match solo!
+        let params_dense_filtered =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.8),
+                top_k: Some(0),
+                top_p: Some(0.9),
+                min_p: Some(0.05),
+                ..Default::default()
+            });
+        let params_sparse_wide =
+            crate::engine::params::extract_chat_params(&crate::engine::types::ChatConfig {
+                temperature: Some(0.75),
+                top_k: Some(64), // > unpadded_vocab (60): must guard argpartition cleanly!
+                top_p: Some(0.95),
+                ..Default::default()
+            });
+
+        for (label, shared_params) in [
+            ("dense_unfiltered_2d", &params_topk0),
+            ("dense_filtered_2d", &params_dense_filtered),
+        ] {
+            let mut rb0 = StdRng::seed_from_u64(0x1111_0001);
+            let mut rb1 = StdRng::seed_from_u64(0x2222_0002);
+            let mut rb2 = StdRng::seed_from_u64(0x3333_0003);
+            let mut rs0 = StdRng::seed_from_u64(0x1111_0001);
+            let mut rs1 = StdRng::seed_from_u64(0x2222_0002);
+            let mut rs2 = StdRng::seed_from_u64(0x3333_0003);
+
+            let dense_lanes = [
+                BatchedDsparkLane {
+                    ctx: &ctxs[0],
+                    anchor_id: 5,
+                    max_drafts: 6,
+                    params: shared_params,
+                },
+                BatchedDsparkLane {
+                    ctx: &ctxs[1],
+                    anchor_id: 12,
+                    max_drafts: 4,
+                    params: shared_params,
+                },
+                BatchedDsparkLane {
+                    ctx: &ctxs[2],
+                    anchor_id: 19,
+                    max_drafts: 5,
+                    params: &params_sparse_wide,
+                },
+            ];
+            let mut b_rngs: [&mut dyn rand::Rng; 3] = [&mut rb0, &mut rb1, &mut rb2];
+            let mut b_props = draft
+                .propose_blocks_batched(
+                    &target_embed,
+                    &target_embed_norm,
+                    &target_lm_head,
+                    &dense_lanes,
+                    &mut b_rngs,
+                )
+                .unwrap();
+            for (i, prop) in b_props.iter().enumerate() {
+                assert!(
+                    !prop.device_draft_ids.as_ref().unwrap().is_available(),
+                    "{label} lane {i} must remain lazy"
+                );
+            }
+            let mut s_rngs: [&mut dyn rand::Rng; 3] = [&mut rs0, &mut rs1, &mut rs2];
+            let mut s_props = Vec::with_capacity(3);
+            for (lane, rng) in dense_lanes.iter().zip(s_rngs.iter_mut()) {
+                s_props.push(
+                    lane.ctx
+                        .propose_block(
+                            &draft,
+                            &target_embed,
+                            &target_embed_norm,
+                            &target_lm_head,
+                            lane.anchor_id,
+                            lane.max_drafts,
+                            lane.params,
+                            *rng,
+                        )
+                        .unwrap(),
+                );
+            }
+            assert_eq!(rb0.random::<u64>(), rs0.random::<u64>());
+            assert_eq!(rb1.random::<u64>(), rs1.random::<u64>());
+            assert_eq!(rb2.random::<u64>(), rs2.random::<u64>());
+            for (i, (bp, sp)) in b_props.iter_mut().zip(s_props.iter_mut()).enumerate() {
+                bp.materialize_draft_ids_only().unwrap();
+                sp.materialize_draft_ids_only().unwrap();
+                assert_eq!(bp.draft_ids, sp.draft_ids, "{label} lane {i} draft_ids");
+                for (step, (bd, sd)) in bp.draft_dists.iter().zip(&sp.draft_dists).enumerate() {
+                    let bv = bd.to_float32().unwrap();
+                    let sv = sd.to_float32().unwrap();
+                    let max_diff = bv
+                        .iter()
+                        .zip(sv.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_diff < 1e-4,
+                        "{label} lane {i} step {step} dense dist max_diff={max_diff}"
+                    );
+                }
+                if let (Some(bs), Some(ss)) = (&bp.device_draft_sparse, &sp.device_draft_sparse) {
+                    assert_eq!(bs.ids.shape_at(1).unwrap(), unpadded as i64);
+                    assert_eq!(
+                        bs.ids.to_int32().unwrap().as_ref(),
+                        ss.ids.to_int32().unwrap().as_ref(),
+                        "{label} lane {i} wide sparse ids"
+                    );
+                }
+            }
+        }
     }
 }

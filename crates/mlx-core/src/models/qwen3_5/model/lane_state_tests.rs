@@ -1535,3 +1535,7 @@ mod store_tail_order_tests;
 #[cfg(target_os = "macos")]
 #[path = "restart_order_tests.rs"]
 mod restart_order_tests;
+
+#[cfg(target_os = "macos")]
+#[path = "vlm_dflash2_prefix_tests.rs"]
+mod vlm_dflash2_prefix_tests;

@@ -17,9 +17,9 @@ use crate::array::{DType, MxArray};
 
 /// Rows a `WindowRing` keeps past the window, so a speculative append of up
 /// to this many rows can be dropped exactly.
-pub const WINDOW_SLACK: usize = 3;
+pub const WINDOW_SLACK: usize = 6;
 /// Live circular-ring slack for flat `Session` sliding layers: one row wider
-/// than [`WINDOW_SLACK`] (`LOOKAHEAD_MAX = 4`) so an `M = 4` MTP-3 verify step
+/// than [`WINDOW_SLACK`] (`LOOKAHEAD_MAX`) so a max-lookahead verify step
 /// always fits `StepMark::Short` at any context (`>= window`) without copying
 /// all 31 sliding window rings on every verify cycle. Persisted snapshots still
 /// emit at most `window + WINDOW_SLACK` rows.
@@ -832,7 +832,7 @@ mod tests {
         let all_bits = bits_of(&all);
         let row_bits = |p: usize| &all_bits[p * width..(p + 1) * width];
 
-        // 1. Large prefill chunk: 0..20 (> cap = 15).
+        // 1. Large prefill chunk: 0..20 (> cap = window + WINDOW_SLACK = 18).
         match ring.append(&pattern_f16(0..20, width), 0).unwrap() {
             WindowKeys::Linear { keys, first } => {
                 assert_eq!(first, 0);
@@ -842,13 +842,15 @@ mod tests {
         }
         assert_eq!((ring.len(), ring.kept(), ring.cap()), (20, cap, cap));
 
-        // 2. Decode single & multi-row appends crossing wrap boundary multiple times.
+        // 2. Decode single & multi-row appends crossing wrap boundary multiple times
+        // (including B=6 speculative verify widths).
         let mut pos = 20;
-        for step in [1usize, 3, 2, 1, 4, 1, 3, 2] {
+        let steps = [1usize, 3, 2, 1, 6, 1, 5, 4];
+        let mut si = 0;
+        while pos < total {
+            let step = steps[si % steps.len()];
+            si += 1;
             let end = (pos + step).min(total);
-            if pos >= end {
-                break;
-            }
             let chunk = pattern_f16(pos..end, width);
             match ring.append(&chunk, pos).unwrap() {
                 WindowKeys::Ring { keys, cap: c } => {
@@ -945,5 +947,51 @@ mod tests {
             };
             assert_eq!(got, want, "slot {slot}");
         }
+    }
+
+    #[test]
+    fn window_ring_o1_truncate_drop_five_and_six() {
+        assert_eq!(WINDOW_SLACK, 6);
+        let window = 12usize;
+        let width = 32usize;
+        let cap = window + WINDOW_SLACK;
+        let total = 30usize;
+        let all = pattern_f16(0..total, width);
+        let all_bits = bits_of(&all);
+        let row_bits = |p: usize| &all_bits[p * width..(p + 1) * width];
+
+        for drop_n in [5usize, 6usize] {
+            let mut ring = WindowRing::new(window, WINDOW_SLACK, width as i64);
+            // Prefill 0..24 then append `drop_n` speculative decode rows.
+            let base = total - drop_n;
+            ring.append(&pattern_f16(0..base, width), 0).unwrap();
+            assert_eq!((ring.len(), ring.kept()), (base, cap));
+            match ring.append(&pattern_f16(base..total, width), base).unwrap() {
+                WindowKeys::Ring { .. } => {}
+                WindowKeys::Linear { .. } => panic!("drop={drop_n} should stay on Ring"),
+            }
+            assert_eq!((ring.len(), ring.kept()), (total, cap));
+            assert!(ring.can_truncate(base));
+
+            let evals_before = stats::thread_evals();
+            ring.truncate(base).unwrap();
+            assert_eq!(
+                stats::thread_evals(),
+                evals_before,
+                "drop={drop_n} truncate must be O(1) with 0 evals"
+            );
+            assert_eq!(ring.len(), base);
+            let snap_bits = bits_of(ring.snapshot().unwrap().rows().unwrap());
+            let expected: Vec<u16> = (base - ring.kept()..base)
+                .flat_map(|p| row_bits(p).iter().copied())
+                .collect();
+            assert_eq!(snap_bits, expected, "drop={drop_n} preserved rows");
+        }
+
+        // Refuses drop = WINDOW_SLACK + 1 = 7.
+        let mut ring = WindowRing::new(window, WINDOW_SLACK, width as i64);
+        ring.append(&pattern_f16(0..total, width), 0).unwrap();
+        assert!(!ring.can_truncate(total - WINDOW_SLACK - 1));
+        assert!(ring.truncate(total - WINDOW_SLACK - 1).is_err());
     }
 }

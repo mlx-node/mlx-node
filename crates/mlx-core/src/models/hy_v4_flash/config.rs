@@ -110,6 +110,9 @@ pub struct HyV4FlashConfig {
     pub window: usize,
     pub rope_theta: f32,
     pub rope_theta_swa: f32,
+    /// 3D M-RoPE pair sections `[T, H, W]` (`2 * (T + H + W) == mla.rope_dim`).
+    /// Defaults to `[12, 10, 10]` for `rope_dim == 64`.
+    pub rope_sections: [usize; 3],
     pub mla: MlaConfig,
     pub moe: MoeConfig,
     pub hc: HcConfig,
@@ -277,6 +280,7 @@ impl HyV4FlashConfig {
         if context_length == 0 {
             return Err(bad("context_length is 0"));
         }
+        let rope_sections = rope_sections(&m, mla.rope_dim)?;
         let layers = layers(
             &m,
             n_layers,
@@ -298,6 +302,7 @@ impl HyV4FlashConfig {
             window,
             rope_theta,
             rope_theta_swa,
+            rope_sections,
             mla,
             moe,
             hc,
@@ -353,6 +358,45 @@ fn check_rope_scaling(m: &Meta) -> Result<()> {
             other => Err(bad(format!("rope scaling {other:?} is not supported"))),
         },
     }
+}
+
+/// Default 3D M-RoPE pair sections `[T, H, W]` for `rope_dim`: `[12, 10, 10]`
+/// for the real Hy4-flash `rope_dim == 64`, or balanced split for tiny test configs.
+pub fn default_rope_sections(rope_dim: usize) -> [usize; 3] {
+    let half = rope_dim / 2;
+    if half == 32 {
+        [12, 10, 10]
+    } else {
+        let spatial = half / 3;
+        [half - 2 * spatial, spatial, spatial]
+    }
+}
+
+fn rope_sections(m: &Meta, rope_dim: usize) -> Result<[usize; 3]> {
+    let half = rope_dim / 2;
+    let sections = match m.opt("rope.dimension_sections") {
+        None => default_rope_sections(rope_dim),
+        Some(_) => {
+            let vals = m.usizes("rope.dimension_sections")?;
+            if vals.len() < 3 {
+                return Err(bad(format!(
+                    "{ARCH}.rope.dimension_sections has {} entries, need >= 3",
+                    vals.len()
+                )));
+            }
+            [vals[0], vals[1], vals[2]]
+        }
+    };
+    let sum = sections[0]
+        .checked_add(sections[1])
+        .and_then(|s| s.checked_add(sections[2]))
+        .ok_or_else(|| bad("rope.dimension_sections overflows"))?;
+    if sum != half {
+        return Err(bad(format!(
+            "rope.dimension_sections {sections:?} sums to {sum}, expected {half} (rope_dim / 2)"
+        )));
+    }
+    Ok(sections)
 }
 
 fn mla(m: &Meta) -> Result<MlaConfig> {

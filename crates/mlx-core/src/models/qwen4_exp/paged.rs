@@ -10,7 +10,7 @@ use crate::engine::hybrid_scheduler::{
 };
 use crate::engine::paged_stepper::PagedStepper;
 use crate::models::qwen3_5::dflash2_state::store::{EntryId, StoreHit};
-use crate::stream::Stream;
+use crate::stream::{DeviceType, Stream};
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, SeqId};
 use crate::vision::qwen::prompt::IMAGE_TOKEN_ID;
 use napi::{Error, Result};
@@ -135,7 +135,49 @@ fn build(
     let pool =
         mlx_paged_attn::LayerKVPool::new_with_layout(cfg, initial, max, dtype, page_layout(config))
             .map_err(|e| Error::from_reason(e.to_string()))?;
+    record_base_gpu_stream(Stream::default(DeviceType::Gpu));
     PagedKVCacheAdapter::new(allocator, Arc::new(pool), 32).map_err(Error::from_reason)
+}
+
+thread_local! {
+    static BASE_GPU_STREAM: std::cell::Cell<Option<Stream>> = const { std::cell::Cell::new(None) };
+}
+
+fn record_base_gpu_stream(stream: Stream) {
+    let generation = Stream::generation();
+    if stream.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(stream)));
+    }
+}
+
+/// Synchronize `Stream::generation()`, `Stream::default(DeviceType::Gpu)`, any
+/// thread-local recorded base GPU stream (for callers nested inside
+/// `StreamContext`), and the thread's active default stream
+/// (`crate::array::synchronize()`).
+pub(super) fn synchronize_gpu_streams() {
+    Stream::generation().synchronize();
+    Stream::default(DeviceType::Gpu).synchronize();
+    if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
+        base.synchronize();
+    }
+    crate::array::synchronize();
+}
+
+/// Flush any lazy native pool-write graphs while the sequence still owns its
+/// physical pages — discarding retained dirty graphs if evaluation fails so an
+/// aborted request can never write into recycled pages later — and drain both
+/// `Stream::generation()` and `Stream::default(DeviceType::Gpu)` before
+/// releasing pages back to the pool.
+pub(super) fn drain_paged_writes_before_release(adapter: &mut PagedKVCacheAdapter) {
+    Stream::generation().synchronize();
+    Stream::default(DeviceType::Gpu).synchronize();
+    if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
+        base.synchronize();
+    }
+    if adapter.eval_pending_pool_writes().is_err() {
+        adapter.discard_pending_pool_writes();
+    }
+    synchronize_gpu_streams();
 }
 
 /// The native bridge compacts strided inputs and preserves offsets for
@@ -200,6 +242,13 @@ pub struct Prefix {
     pub cached: usize,
     pub suffix: usize,
 }
+
+struct StagedDiskResume {
+    id: EntryId,
+    depth: usize,
+    cell: prefix_state::Cell,
+    need: u64,
+}
 impl PagedPrefix for Prefix {
     fn effective_cached_prefix_len(&self) -> usize {
         self.cached
@@ -220,34 +269,97 @@ impl PagedBackend for Inner {
         salt: u64,
     ) -> Result<Prefix> {
         let seq = self.active_seq.unwrap_or(0);
-        self.activate_paged_seq(seq)?;
-        self.close_prefix_turn(seq);
-        // A live continuation needs the row's whole history (decode rows
-        // included) as the prompt's prefix; it publishes no state.
+        self.activate_row(seq)?;
+        // Read-only live-continuation check BEFORE evicting idle victims or
+        // mutating `adapter`/`self.decoder`, so a rejected image continuation
+        // or lazy vision failure cannot destroy an unrelated live session.
+        let media_matches = match &self.media_prefill {
+            Some(media) => super::media::digest_words(&media.digests)
+                .is_some_and(|words| self.decoder.media_digests == words),
+            None => true,
+        };
+        let adapter_warm = self.decoder.paged.as_ref().is_none_or(|adapter| {
+            adapter.is_live_for_continue_for(seq)
+                && adapter.request_cache_salt_for(seq) == Some(salt)
+        });
         let warm = reuse
+            && media_matches
+            && adapter_warm
             && !self.decoder.history.is_empty()
             && tokens.len() > self.decoder.history.len()
             && tokens.starts_with(&self.decoder.history);
-        if !warm {
-            self.decoder.reset();
-            self.saved_history.clear();
+        if !warm
+            && self.media_prefill.is_none()
+            && !self.decoder.media_digests.is_empty()
+            && tokens.contains(&(IMAGE_TOKEN_ID as u32))
+        {
+            return Err(Error::from_reason(
+                "Qwen4 image continuation lost its live prefix (for example after a cache_salt change or eviction) and cannot cold-prefill image placeholders without image payloads; restart the turn with image inputs",
+            ));
+        }
+        // Reject prompts that exceed the effective context window BEFORE any
+        // SSD read, lazy ViT load, or parked-peer eviction.
+        let effective_context = self.effective_context_limit();
+        if tokens.len() > effective_context {
+            return Err(Error::from_reason(format!(
+                "context_length_exceeded: prompt ({}) exceeds effective context window ({effective_context})",
+                tokens.len()
+            )));
         }
         if self.decoder.paged.is_none() {
+            self.decoder.check_cancelled()?;
+            let expected_cached = if warm { self.decoder.history.len() } else { 0 };
+            if self
+                .media_prefill
+                .as_ref()
+                .is_some_and(|media| expected_cached < media.last_image_end)
+            {
+                self.prepare_media_suffix_embeddings(expected_cached, &tokens[expected_cached..])?;
+            }
+            self.decoder.check_cancelled()?;
+            self.evict_excess_idle_rows(seq)?;
+            self.close_prefix_turn(seq);
+            if !warm {
+                self.decoder.reset();
+                self.saved_history.clear();
+                self.reset_draft_lane_context(seq);
+            }
             let cached = if warm { self.decoder.history.len() } else { 0 };
             return Ok(Prefix {
                 cached,
                 suffix: tokens.len() - cached,
             });
         }
-        // Token ids do not identify an image: an image row neither resumes
-        // nor publishes, and keeps the plain window walk.
+        // Unidentified image placeholder tokens (without `media_prefill`
+        // digests) neither resume nor publish. Image turns with prepared
+        // `media_prefill` digests key every block via `image_block_keys`.
+        let is_media = !warm && self.media_prefill.is_some();
         let text =
             !warm && self.media_prefill.is_none() && !tokens.contains(&(IMAGE_TOKEN_ID as u32));
+        let tracked = text || is_media;
         let grid = self.decoder.prefill_slice_size();
-        // Every text prompt, reused or not, cuts its passes where a cold
-        // prefill of it does.
+        // Every tracked prompt, reused or not, cuts its passes where a cold
+        // prefill of it does. Image turns use only prompt-prefix-invariant
+        // boundaries (assistant openings plus each image run's block-aligned
+        // end strictly below `tokens.len()`), never a length-dependent tail.
         let (cuts, ends) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+            let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
+                self.decoder.prefill_rows_at(row)
+            });
+            (cuts, ends)
+        } else if is_media {
+            let mut cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
+            if let Some(media) = &self.media_prefill {
+                for &(_, end) in &media.image_runs {
+                    let aligned = end.next_multiple_of(prefix_state::BLOCK_ROWS);
+                    if aligned > 0 && aligned < tokens.len() {
+                        cuts.push(aligned);
+                    }
+                }
+                cuts.sort_unstable();
+                cuts.dedup();
+            }
             let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
                 self.decoder.prefill_rows_at(row)
             });
@@ -255,34 +367,90 @@ impl PagedBackend for Inner {
         } else {
             (Vec::new(), Vec::new())
         };
-        let publish = text && reuse;
-        if text && !reuse {
-            self.prefix_states.counters.skipped_reuse_off += 1;
-        }
-        let keys = if publish {
-            prefix_state::pass_keys(tokens, &ends, grid)
-        } else {
+        let publish = tracked && reuse;
+        let keys = if !publish {
             Vec::new()
+        } else if let Some(media) = &self.media_prefill {
+            prefix_state::image_block_keys(
+                tokens,
+                &ends,
+                grid,
+                self.vision.fingerprint(),
+                &media.image_token_positions,
+            )
+        } else {
+            prefix_state::pass_keys(tokens, &ends, grid)
         };
         let hit = if publish {
             let adapter =
                 self.decoder.paged.as_ref().ok_or_else(|| {
                     Error::from_reason("Qwen4 prefix preparation has no paged cache")
                 })?;
+            // Note: `qwen4_exp` intentionally does NOT call `adapter.set_state_marks(...)`.
+            // Unlike `qwen3_5`/`inkling2`, `qwen4_exp` has no governor loop to unmark RAM
+            // states when `BlockAllocator::reserve` needs cache-only pages, so pinning state
+            // marks would cause KV-pool exhaustion under pressure. Instead, `prune` drops RAM
+            // copies whose KV chain was LRU-evicted while keeping durable SSD entries
+            // restorable through `prefix_disk` + `ColdGroup::Kv`.
             self.prefix_states.prune(adapter, grid);
             self.prefix_states.lookup_ram(tokens, &keys, salt)
         } else {
             None
         };
-        // After a command reset the purged prefix is prefilled again, as the
-        // adapter skips its own cold restore once.
+        self.decoder.check_cancelled()?;
+        // Stage any SSD state read BEFORE evicting parked peers or deciding
+        // whether lazy ViT can be skipped: if `disk.read_state` returns `Busy`
+        // or `Failed`, we immediately run fallback `prepare_media_suffix_embeddings`
+        // BEFORE `evict_excess_idle_rows`, so a failing SSD restore combined with
+        // a missing/broken projector never evicts an unrelated live peer session.
         let skip_disk = self
             .disk
-            .as_mut()
-            .is_some_and(super::prefix_disk::Disk::take_skip);
+            .as_ref()
+            .is_some_and(super::prefix_disk::Disk::skips);
+        let staged_disk = if publish && !skip_disk && self.disk.is_some() {
+            self.stage_resume_from_disk(seq, tokens, &keys, salt, hit, is_media)
+        } else {
+            None
+        };
+        let expected_cached = if warm {
+            self.decoder.history.len()
+        } else {
+            staged_disk
+                .as_ref()
+                .map(|staged| staged.depth)
+                .or_else(|| hit.map(|h| h.depth))
+                .unwrap_or(0)
+        };
+        if self
+            .media_prefill
+            .as_ref()
+            .is_some_and(|media| expected_cached < media.last_image_end)
+        {
+            self.prepare_media_suffix_embeddings(expected_cached, &tokens[expected_cached..])?;
+        }
+        self.decoder.check_cancelled()?;
+        // Commit point: validation, context-window check, SSD state read, and
+        // any fallback ViT materialization have all succeeded.
+        self.evict_excess_idle_rows(seq)?;
+        self.activate_paged_seq(seq)?;
+        self.close_prefix_turn(seq);
+        if !warm {
+            self.decoder.reset();
+            self.saved_history.clear();
+            self.reset_draft_lane_context(seq);
+        }
+        if tracked && !reuse {
+            self.prefix_states.counters.skipped_reuse_off += 1;
+        }
+        // After a command reset the purged prefix is prefilled again, as the
+        // adapter skips its own cold restore once. Consume the one-shot skip
+        // flag only at commit so aborted/cancelled turns do not lose it.
+        if let Some(disk) = self.disk.as_mut() {
+            let _ = disk.take_skip();
+        }
         let mut from_disk = None;
-        let hit = if publish && !skip_disk && self.disk.is_some() {
-            match self.resume_from_disk(tokens, &keys, salt, hit) {
+        let hit = if let Some(staged) = staged_disk {
+            match self.commit_staged_disk_resume(seq, tokens, &keys, salt, staged) {
                 Some((deeper, id)) => {
                     from_disk = Some(id);
                     Some(deeper)
@@ -292,39 +460,100 @@ impl PagedBackend for Inner {
         } else {
             hit
         };
-        let adapter = self
-            .decoder
-            .paged
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 prefix preparation has no paged cache"))?;
+        // For a live continuation inside an exclusive barrier (`warm == true`),
+        // ensure enough KV blocks are free/evictable (accounting for
+        // `held_blocks`) BEFORE `prepare_turn` runs `continue_turn`: if
+        // `continue_turn` fails on KV exhaustion, the adapter drops `seq`'s
+        // live block table before returning `Err`.
+        if warm && self.in_chat_barrier {
+            self.ensure_barrier_kv_headroom(seq, tokens.len())?;
+        }
         // Without a stored state the lookup stays off: GDN, indexer and PLE
-        // state cannot be rebuilt from attention pages.
-        let plan = adapter
-            .prepare_turn_per_block_with_max_cache_hit_tokens(
-                seq,
-                tokens,
-                tokens.len() as u32,
-                warm,
-                &keys,
-                salt,
-                hit.is_none(),
-                hit.map_or(tokens.len().saturating_sub(1), |hit| hit.depth) as u32,
-            )
-            .map_err(Error::from_reason)?;
+        // state cannot be rebuilt from attention pages. Inside an exclusive
+        // chat barrier, reclaim LRU idle parked rows ONLY on genuine KV
+        // capacity refusal (preserving their published prefix states + cached
+        // KV prefix blocks + history-only owner records) so dead subagent rows
+        // cannot trigger `context_length_exceeded`.
+        let mut prev_shortfall = None;
+        let mut retried_ready = false;
+        let plan = loop {
+            self.activate_paged_seq(seq)?;
+            let attempt = {
+                let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 prefix preparation has no paged cache")
+                })?;
+                adapter.prepare_turn_per_block_with_max_cache_hit_tokens(
+                    seq,
+                    tokens,
+                    tokens.len() as u32,
+                    warm,
+                    &keys,
+                    salt,
+                    hit.is_none(),
+                    hit.map_or(tokens.len().saturating_sub(1), |hit| hit.depth) as u32,
+                )
+            };
+            match attempt {
+                Ok(plan) => break plan,
+                Err(err) => {
+                    if self.handle_barrier_kv_refusal(
+                        seq,
+                        tokens.len(),
+                        &err,
+                        &mut prev_shortfall,
+                        &mut retried_ready,
+                    ) {
+                        continue;
+                    }
+                    return Err(Error::from_reason(err));
+                }
+            }
+        };
         let expected = hit.map_or(self.decoder.history.len(), |hit| hit.depth);
         let mut resumed = None;
         let mut cached = 0;
         if plan.cached_prefix_len as usize != expected {
+            if self.media_prefill.is_none()
+                && !self.decoder.media_digests.is_empty()
+                && tokens.contains(&(IMAGE_TOKEN_ID as u32))
+            {
+                return Err(Error::from_reason(
+                    "Qwen4 image continuation lost its live KV prefix and cannot cold-prefill image placeholders without image payloads; restart the turn with image inputs",
+                ));
+            }
             if let (Some(id), Some(disk)) = (from_disk, self.disk.as_mut()) {
                 disk.discard(&mut self.prefix_states.store, id);
             }
-            adapter
-                .reset_for_new_request(seq)
-                .map_err(Error::from_reason)?;
-            adapter
-                .allocate_suffix_blocks(tokens.len() as u32)
-                .map_err(Error::from_reason)?;
+            let mut prev_shortfall = None;
+            let mut retried_ready = false;
+            loop {
+                self.activate_paged_seq(seq)?;
+                let attempt = {
+                    let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
+                        Error::from_reason("Qwen4 prefix preparation has no paged cache")
+                    })?;
+                    adapter
+                        .reset_for_new_request(seq)
+                        .and_then(|()| adapter.allocate_suffix_blocks(tokens.len() as u32))
+                };
+                match attempt {
+                    Ok(_) => break,
+                    Err(err) => {
+                        if self.handle_barrier_kv_refusal(
+                            seq,
+                            tokens.len(),
+                            &err,
+                            &mut prev_shortfall,
+                            &mut retried_ready,
+                        ) {
+                            continue;
+                        }
+                        return Err(Error::from_reason(err));
+                    }
+                }
+            }
             self.decoder.reset();
+            self.reset_draft_lane_context(seq);
         } else if let Some(hit) = hit {
             cached = hit.depth;
             let entry = self
@@ -365,7 +594,7 @@ impl PagedBackend for Inner {
                 self.mtp.forget(seq);
             }
         }
-        if text {
+        if tracked {
             self.open_prefix_turn(
                 seq,
                 tokens,
@@ -374,7 +603,16 @@ impl PagedBackend for Inner {
                 cached,
                 resumed,
                 publish,
+                is_media,
             );
+        }
+        // When resuming a preempted turn, `seq` is already in `open_turns` and
+        // `preempt_scheduled_cache` removed it from `open_draft_turns`; restore
+        // its draft-admission reservation now before replay starts.
+        if let Some(seq) = self.active_seq
+            && self.open_turns.contains(&seq)
+        {
+            self.draft_peer_opened(seq);
         }
         Ok(Prefix {
             cached,
@@ -382,55 +620,87 @@ impl PagedBackend for Inner {
         })
     }
     fn paged_prefill(&mut self, tokens: &[u32], _: &Prefix, stream: Stream) -> Result<MxArray> {
-        let _context = crate::stream::StreamContext::new(stream);
-        let seq = self.active_seq.unwrap_or(0);
+        record_base_gpu_stream(Stream::default(DeviceType::Gpu));
         let base = self.decoder.history.len();
-        let grid = self.decoder.prefill_slice_size();
-        let limit = self
-            .decoder
-            .group_limit(base, tokens.len())
-            .unwrap_or(super::decoder::GroupLimit::Windows(1));
-        let runs = self
-            .prefix_states
-            .turns
-            .get(&seq)
-            .filter(|_| self.media_prefill.is_none())
-            .map(|turn| turn.runs(base, base + tokens.len(), grid, limit));
-        let logits = if let Some(runs) = runs {
-            // Group mode follows the direct-fill state at execution time; a
-            // group holds only whole windows of the turn's passes.
-            let mut logits = None;
-            for run in runs {
-                let (from, to) = (run[0].0, run[run.len() - 1].1);
-                let group = run.len() > 1 && self.decoder.group_limit(from, to - from).is_some();
-                logits = Some(if group {
-                    let windows: Vec<&[u32]> = run
-                        .iter()
-                        .map(|&(start, end)| &tokens[start - base..end - base])
-                        .collect();
-                    let logits =
-                        self.prefill_group_run(seq, &windows, to == base + tokens.len())?;
-                    let cut_ok = self
-                        .prefix_states
-                        .turns
-                        .get(&seq)
-                        .is_some_and(|turn| turn.cold_pass(from, to));
-                    self.reach_prefix_point(seq, to, cut_ok);
-                    logits
+        if self.media_prefill.is_some() {
+            if let Err(err) = self.prepare_media_suffix_embeddings(base, tokens) {
+                stream.synchronize();
+                if let Some(adapter) = &mut self.decoder.paged {
+                    drain_paged_writes_before_release(adapter);
                 } else {
-                    self.prefill_windows(seq, tokens, from - base, to - base)?
-                });
+                    synchronize_gpu_streams();
+                }
+                stream.synchronize();
+                return Err(err);
             }
-            logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))?
-        } else if self.media_prefill.is_none()
-            && let Some(limit) = self.decoder.group_limit(base, tokens.len())
-        {
-            self.prefill_group_part(seq, tokens, limit)?
-        } else {
-            self.prefill_windows(seq, tokens, 0, tokens.len())?
+            if let Some(media) = self.media_prefill.as_mut() {
+                media.raw_images.clear();
+            }
+        }
+        let result = {
+            let _context = crate::stream::StreamContext::new(stream);
+            let seq = self.active_seq.unwrap_or(0);
+            (|| -> Result<MxArray> {
+                let base = self.decoder.history.len();
+                let grid = self.decoder.prefill_slice_size();
+                let limit = self
+                    .decoder
+                    .group_limit(base, tokens.len())
+                    .unwrap_or(super::decoder::GroupLimit::Windows(1));
+                let runs = self
+                    .prefix_states
+                    .turns
+                    .get(&seq)
+                    .filter(|_| self.media_prefill.is_none())
+                    .map(|turn| turn.runs(base, base + tokens.len(), grid, limit));
+                let logits = if let Some(runs) = runs {
+                    // Group mode follows the direct-fill state at execution time; a
+                    // group holds only whole windows of the turn's passes.
+                    let mut logits = None;
+                    for run in runs {
+                        let (from, to) = (run[0].0, run[run.len() - 1].1);
+                        let group =
+                            run.len() > 1 && self.decoder.group_limit(from, to - from).is_some();
+                        logits = Some(if group {
+                            let windows: Vec<&[u32]> = run
+                                .iter()
+                                .map(|&(start, end)| &tokens[start - base..end - base])
+                                .collect();
+                            let logits =
+                                self.prefill_group_run(seq, &windows, to == base + tokens.len())?;
+                            let cut_ok = self
+                                .prefix_states
+                                .turns
+                                .get(&seq)
+                                .is_some_and(|turn| turn.cold_pass(from, to));
+                            self.reach_prefix_point(seq, to, cut_ok);
+                            logits
+                        } else {
+                            self.prefill_windows(seq, tokens, from - base, to - base)?
+                        });
+                    }
+                    logits.ok_or_else(|| Error::from_reason("Qwen4 empty paged prefill"))?
+                } else if self.media_prefill.is_none()
+                    && let Some(limit) = self.decoder.group_limit(base, tokens.len())
+                {
+                    self.prefill_group_part(seq, tokens, limit)?
+                } else {
+                    self.prefill_windows(seq, tokens, 0, tokens.len())?
+                };
+                self.close_prefill_owner(seq);
+                logits.squeeze(Some(&[1]))
+            })()
         };
-        self.close_prefill_owner(seq);
-        logits.squeeze(Some(&[1]))
+        if result.is_err() {
+            stream.synchronize();
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
+            stream.synchronize();
+        }
+        result
     }
     fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
         Ok(PagedStepper(Step(self)))
@@ -439,18 +709,92 @@ impl PagedBackend for Inner {
         &mut self,
         _: &crate::engine::params::ChatParams,
     ) -> Result<bool> {
-        // The scheduled lane owns proposal/verification transactions. An owned
-        // turn routed here (cold continue of an unknown owner,
-        // MLX_SERVE_FORCE_SERIAL) serves target AR without opening a second,
-        // competing speculative cache owner. An ownerless one never gets here:
-        // `run_paged_turn` refuses it before prefill.
-        Ok(false)
+        // Exclusive paged turns (including multimodal turns) run DFlash2
+        // speculative decoding when armed before prefill and direct banks are
+        // ready. Native MTP stays on the shared scheduler.
+        if !self.exclusive_draft_armed || !self.exclusive_draft_eligible() {
+            self.disarm_exclusive_draft_turn();
+            return Ok(false);
+        }
+        let rows = super::decoder::DRAFT_VERIFY_ROWS;
+        if self.decoder.history.len() + rows > self.decoder.context_window {
+            self.disarm_exclusive_draft_turn();
+            return Ok(false);
+        }
+        self.ensure_barrier_kv_headroom_for_active(rows)?;
+        if let Some(adapter) = self.decoder.paged.as_mut()
+            && adapter.reserve_rows(rows as u32).is_err()
+        {
+            self.disarm_exclusive_draft_turn();
+            return Ok(false);
+        }
+        Ok(true)
     }
-    /// The row stays live without publishing its blocks: rows a decode wrote
-    /// are not what a cold prefill writes. States published during the
-    /// prefill stay.
-    fn finalize_paged_turn(&mut self, reuse: bool, _: u64) {
-        self.close_prefix_turn(self.active_seq.unwrap_or(0));
+    fn run_paged_speculative_decode(
+        &mut self,
+        args: crate::engine::backend::PagedSpeculativeArgs<'_, '_, '_>,
+    ) -> Result<()> {
+        let draft_block_size = self
+            .draft
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen4 paged speculative decode missing draft"))?
+            .model
+            .config
+            .block_size
+            .max(1);
+        let block_size = (super::decoder::DRAFT_VERIFY_ROWS - 1).min(draft_block_size);
+        let mut params = args.params.clone();
+        params.extra_eos_ids = crate::engine::backend::ChatBackend::extra_eos_ids(self);
+        let mut rng = rand::rng();
+        let turn_token_observer = crate::engine::backend::ChatBackend::turn_token_observer(self);
+        let evicted_before = self.evicted_barrier_seqs.len();
+        let outcome = crate::engine::dspark_turn::run_dspark_turn(
+            self,
+            &mut rng,
+            crate::engine::dspark_turn::DsparkTurnArgs {
+                y: args.y,
+                block_size,
+                params: &params,
+                reasoning_tracker: args.reasoning_tracker,
+                thinking: None,
+                profiler: args.profiler,
+                max_new_tokens: args.max_new_tokens,
+                eos_id: args.eos_id,
+                generated_tokens: args.generated_tokens,
+                token_history: args.token_history,
+                finish_reason: args.finish_reason,
+                first_token_instant: args.first_token_instant,
+                report_perf: args.report_perf,
+                generation_stream: args.generation_stream,
+                cancel_flag: args.cancel_flag,
+                turn_token_observer,
+            },
+            args.streaming,
+        );
+        // Clean up any draft lanes belonging to idle peers evicted inside
+        // `DraftStepper`'s `BarrierKvReclaimer` (where `self.draft` was borrowed).
+        if self.evicted_barrier_seqs.len() > evicted_before {
+            let evicted: Vec<SeqId> = self.evicted_barrier_seqs[evicted_before..].to_vec();
+            for victim in evicted {
+                self.reset_draft_lane(victim);
+            }
+        }
+        let _outcome = outcome?;
+        Ok(())
+    }
+    /// The row stays live without publishing decode blocks: rows a decode
+    /// wrote are not equivalent to a cold prefill on an int8 KV pool. States
+    /// published during prefill stay.
+    fn finalize_paged_turn(&mut self, reuse: bool, _salt: u64) {
+        let seq = self.active_seq.unwrap_or(0);
+        if self.exclusive_draft_armed {
+            self.exclusive_draft_armed = false;
+            self.end_draft_turn(seq);
+        }
+        self.close_prefix_turn(seq);
+        if reuse {
+            let _ = self.decoder.settle_metal_pending_gdn();
+        }
         if let Some(adapter) = &mut self.decoder.paged {
             let result = if reuse {
                 adapter.finalize_turn_keep_live_no_prefix()
@@ -461,6 +805,10 @@ impl PagedBackend for Inner {
                 self.decoder.reset();
                 self.saved_history.clear();
             }
+        }
+        if !reuse {
+            self.decoder.clear_gather_block_cache();
+            self.reset_draft_lane(seq);
         }
     }
     fn save_paged_history(&mut self, _: &[u32], _: &[u32], _: bool, reuse: bool) -> Result<()> {
@@ -477,27 +825,425 @@ impl PagedBackend for Inner {
     /// States published before the failure stay: each was published only
     /// once its blocks were registered.
     fn abort_paged_turn(&mut self) {
-        self.close_prefix_turn(self.active_seq.unwrap_or(0));
+        let seq = self.active_seq.unwrap_or(0);
+        self.exclusive_draft_armed = false;
+        self.close_prefix_turn(seq);
         if let Some(adapter) = &mut self.decoder.paged {
+            drain_paged_writes_before_release(adapter);
             let _ = adapter.release_request();
+        } else {
+            synchronize_gpu_streams();
         }
+        self.reset_draft_lane(seq);
         self.decoder.reset();
         self.saved_history.clear();
     }
 }
 
 impl Inner {
+    /// Whether an exclusive paged turn (including image turns) can run
+    /// DFlash2 speculative decoding: attached draft + paged cache + direct
+    /// expert banks filled.
+    pub(super) fn exclusive_draft_eligible(&self) -> bool {
+        self.draft.is_some()
+            && self.decoder.paged.is_some()
+            && self.decoder.weights.plan.direct
+            && !self.decoder.weights.direct_fill_pass()
+    }
+
+    pub(super) fn arm_exclusive_draft_turn(&mut self) -> Result<()> {
+        let Some(model) = self.draft.as_ref().map(|slot| slot.model.clone()) else {
+            return Ok(());
+        };
+        self.decoder.draft_taps_on(&model)?;
+        self.exclusive_draft_armed = true;
+        Ok(())
+    }
+
+    pub(super) fn disarm_exclusive_draft_turn(&mut self) {
+        if self.exclusive_draft_armed {
+            self.exclusive_draft_armed = false;
+            let seq = self.active_seq.unwrap_or(0);
+            self.end_draft_turn(seq);
+        }
+    }
+
+    /// Effective per-turn context limit across the decoder window, explicit
+    /// `--max-context`, planned pool window, and physical paged-pool capacity.
+    pub(super) fn effective_context_limit(&self) -> usize {
+        let mut limit = self.decoder.context_window;
+        if let Some(cap) = self.max_context {
+            limit = limit.min(cap as usize);
+        }
+        if let Some(pool) = self.memory_plan.pool.as_ref() {
+            limit = limit.min(pool.lane.window.maximum() as usize);
+        }
+        if let Some(adapter) = self.decoder.paged.as_ref() {
+            limit = limit.min(adapter.max_capacity_tokens() as usize);
+        }
+        limit
+    }
+
+    /// Whether `entry` is still genuinely durable on SSD (its state object,
+    /// full KV block chain, and any required draft segments all remain indexed
+    /// on the cold tier). Pure in-memory index check, zero disk I/O.
+    pub(super) fn entry_durable_intact(
+        &self,
+        entry: &crate::disk_tier::store::Entry<prefix_state::Cell>,
+    ) -> bool {
+        self.disk
+            .as_ref()
+            .is_some_and(|disk| disk.entry_ssd_intact(entry))
+    }
+
+    fn evictable_idle_victims_lru(&self, keep_seq: SeqId) -> Vec<SeqId> {
+        let mut victims: Vec<SeqId> = self
+            .rows
+            .keys()
+            .copied()
+            .filter(|id| *id != keep_seq && !self.open_turns.contains(id))
+            .collect();
+        victims.sort_by_key(|id| (self.row_last_used.get(id).copied().unwrap_or(0), *id));
+        if let Some(active) = self
+            .active_seq
+            .filter(|id| *id != keep_seq && !self.open_turns.contains(id))
+            && !victims.contains(&active)
+        {
+            victims.push(active);
+        }
+        victims
+    }
+
+    fn evictable_idle_victim(&self, keep_seq: SeqId) -> Option<SeqId> {
+        self.evictable_idle_victims_lru(keep_seq).into_iter().next()
+    }
+
+    /// Evict a single idle victim row + live KV table while preserving all
+    /// published `prefix_states`, cached KV prefix blocks, and history-only
+    /// scheduler owner entries. Returns `false` if `release_request_for` fails
+    /// so callers never spin on an unreleasable `live_seq_ids()` entry.
+    fn evict_idle_row(&mut self, victim: SeqId) -> bool {
+        let had_table = self
+            .decoder
+            .paged
+            .as_ref()
+            .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
+        if let Some(adapter) = &mut self.decoder.paged
+            && had_table
+        {
+            drain_paged_writes_before_release(adapter);
+            if let Err(err) = adapter.release_request_for(victim) {
+                tracing::warn!(
+                    "qwen4_exp: could not release idle owner {victim} during barrier eviction: {err}"
+                );
+                if let Some(keep) = self.active_seq
+                    && keep != victim
+                    && adapter.block_table_for(keep).is_some()
+                    && adapter.active_seq_id() != Some(keep)
+                {
+                    let _ = adapter.activate_request(keep);
+                }
+                return false;
+            }
+        }
+        let had_row = self.rows.contains_key(&victim) || self.active_seq == Some(victim);
+        self.release_scheduled_recurrent_for(victim);
+        self.evicted_barrier_seqs.push(victim);
+        had_table || had_row
+    }
+
+    /// Inside an exclusive chat barrier, ensure `keep_seq` has enough free or
+    /// evictable KV blocks (accounting for `held_blocks`) to cover
+    /// `target_tokens` BEFORE `continue_turn`, `record_tokens`, or
+    /// `reserve_rows` can fail and drop `keep_seq`'s live block table.
+    /// Zero hot-path overhead when `needed == 0` (31/32 decode tokens).
+    /// Never evicts idle peers for an oversize or host-headroom-unfulfillable
+    /// request.
+    pub(super) fn ensure_barrier_kv_headroom(
+        &mut self,
+        keep_seq: SeqId,
+        target_tokens: usize,
+    ) -> Result<()> {
+        if !self.in_chat_barrier || self.decoder.paged.is_none() {
+            return Ok(());
+        }
+        let max_tokens = self.effective_context_limit();
+        if target_tokens > max_tokens {
+            return Ok(());
+        }
+        let mut prev_shortfall = None;
+        loop {
+            let step = {
+                let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 barrier KV check has no paged cache")
+                })?;
+                let have = adapter
+                    .block_table_for(keep_seq)
+                    .map_or(0, |table| table.num_blocks() as u32);
+                let total = u32::try_from(target_tokens)
+                    .unwrap_or(u32::MAX)
+                    .div_ceil(adapter.block_size().max(1));
+                let needed = total.saturating_sub(have);
+                if needed == 0 {
+                    break;
+                }
+                let required = needed.saturating_add(adapter.held_blocks());
+                let victims = collect_idle_kv_victims_lru(
+                    adapter,
+                    &self.rows,
+                    &self.row_last_used,
+                    &self.open_turns,
+                    self.active_seq,
+                    keep_seq,
+                );
+                plan_barrier_kv_step(adapter, &victims, required, &mut prev_shortfall)
+            };
+            match step {
+                BarrierHeadroom::Ready | BarrierHeadroom::Unfulfillable => break,
+                BarrierHeadroom::Evict(victim) => {
+                    if !self.evict_idle_row(victim) {
+                        break;
+                    }
+                    if let Some(adapter) = self.decoder.paged.as_mut()
+                        && adapter.block_table_for(keep_seq).is_some()
+                    {
+                        adapter
+                            .activate_request(keep_seq)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+            }
+        }
+        if let Some(adapter) = self.decoder.paged.as_mut()
+            && adapter.block_table_for(keep_seq).is_some()
+            && adapter.active_seq_id() != Some(keep_seq)
+        {
+            adapter
+                .activate_request(keep_seq)
+                .map_err(Error::from_reason)?;
+        }
+        Ok(())
+    }
+
+    /// Fast hot-path entry for active-sequence barrier decode / speculative
+    /// admission: returns immediately outside a chat barrier or whenever the
+    /// current block table already covers `history.len() + extra_tokens`.
+    pub(super) fn ensure_barrier_kv_headroom_for_active(
+        &mut self,
+        extra_tokens: usize,
+    ) -> Result<()> {
+        if !self.in_chat_barrier || self.decoder.paged.is_none() {
+            return Ok(());
+        }
+        let seq = self.active_seq.unwrap_or(0);
+        let target = self.decoder.history.len().saturating_add(extra_tokens);
+        self.ensure_barrier_kv_headroom(seq, target)
+    }
+
+    /// Handle a failed KV allocation inside `prime_prefix_state`. Returns
+    /// `true` iff `self.in_chat_barrier`, `err` is a genuine KV capacity
+    /// refusal, and either the dynamic pool grew or an idle peer was evicted
+    /// (so the caller should retry).
+    fn handle_barrier_kv_refusal(
+        &mut self,
+        seq: SeqId,
+        prompt_tokens: usize,
+        err: &str,
+        prev_shortfall: &mut Option<u32>,
+        retried_ready: &mut bool,
+    ) -> bool {
+        if !self.in_chat_barrier {
+            return false;
+        }
+        let refusal = self
+            .decoder
+            .paged
+            .as_ref()
+            .and_then(|adapter| adapter.take_block_refusal());
+        let is_kv_refusal = refusal.is_some()
+            || (err.contains("context_length_exceeded") && err.contains("could not reserve"));
+        if !is_kv_refusal {
+            return false;
+        }
+        let (step, before_blocks, after_blocks) = {
+            let Some(adapter) = self.decoder.paged.as_mut() else {
+                return false;
+            };
+            let needed = refusal.map_or_else(
+                || {
+                    u32::try_from(prompt_tokens)
+                        .unwrap_or(u32::MAX)
+                        .div_ceil(adapter.block_size().max(1))
+                },
+                |r| r.additional,
+            );
+            let required = needed.saturating_add(adapter.held_blocks());
+            let before_blocks = adapter.block_telemetry().map_or(0, |t| t.total_blocks);
+            let victims = collect_idle_kv_victims_lru(
+                adapter,
+                &self.rows,
+                &self.row_last_used,
+                &self.open_turns,
+                self.active_seq,
+                seq,
+            );
+            let step = plan_barrier_kv_step(adapter, &victims, required, prev_shortfall);
+            let after_blocks = adapter.block_telemetry().map_or(0, |t| t.total_blocks);
+            (step, before_blocks, after_blocks)
+        };
+        match step {
+            BarrierHeadroom::Ready => {
+                if after_blocks > before_blocks {
+                    *retried_ready = false;
+                    return true;
+                }
+                if !*retried_ready {
+                    *retried_ready = true;
+                    return true;
+                }
+                false
+            }
+            BarrierHeadroom::Evict(victim) => {
+                if !self.evict_idle_row(victim) {
+                    return false;
+                }
+                *retried_ready = false;
+                true
+            }
+            BarrierHeadroom::Unfulfillable => false,
+        }
+    }
+
+    /// Evict a previously planned set of idle victims and restore `keep_seq`
+    /// as the active paged sequence when `keep_seq` is active.
+    fn evict_planned_idle_rows(&mut self, keep_seq: SeqId, victims: &[SeqId]) {
+        if victims.is_empty() {
+            return;
+        }
+        for &victim in victims {
+            let _ = self.evict_idle_row(victim);
+        }
+        if self.active_seq == Some(keep_seq) {
+            let _ = self.activate_paged_seq(keep_seq);
+        }
+    }
+
+    /// Activate `seq` for an exclusive barrier turn. When `rows + active_seq`
+    /// is at capacity, verify that at least one evictable idle victim exists
+    /// (`!open_turns.contains(id)`) without evicting it yet; actual eviction is
+    /// deferred until `prime_prefix_state`/`prefill` so rejected commands
+    /// (invalid media, unknown-owner continuations, cancelled turns) never
+    /// destroy an unrelated live session.
     pub(super) fn activate_exclusive_seq(&mut self, seq: SeqId) -> Result<()> {
-        // Media runs behind a scheduler barrier, outside ordinary admission.
-        // Bound retained auxiliary rows before creating another request there.
         if !self.has_scheduled_recurrent(seq)
             && self.rows.len() + usize::from(self.active_seq.is_some()) >= self.scheduler_capacity()
+            && self.evictable_idle_victim(seq).is_none()
         {
             return Err(Error::from_reason(
                 "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
             ));
         }
         self.activate_paged_seq(seq)
+    }
+
+    /// Evict least-recently-used idle rows (`id != keep_seq && !open_turns`)
+    /// until `rows + active_seq` fits within `scheduler_capacity()`, preserving
+    /// their published prefix states and history-only scheduler owner records.
+    pub(super) fn evict_excess_idle_rows(&mut self, keep_seq: SeqId) -> Result<()> {
+        let cap = self.scheduler_capacity();
+        while self.rows.len() + usize::from(self.active_seq.is_some()) > cap {
+            let Some(victim) = self.evictable_idle_victim(keep_seq) else {
+                return Err(Error::from_reason(
+                    "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
+                ));
+            };
+            if !self.evict_idle_row(victim) {
+                return Err(Error::from_reason(
+                    "Qwen4 exclusive owner capacity reached; releaseCacheOwner or resetCaches before adding another image session",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact projected `state_room` after evicting `excluded` idle rows
+    /// (without mutating `self.rows`, `self.mtp`, or `self.draft`).
+    pub(super) fn projected_state_room_excluding(&self, excluded: &[SeqId]) -> u64 {
+        #[cfg(test)]
+        if let Some(room) = self.prefix_states.room_override {
+            return room;
+        }
+        let c = &self.decoder.config;
+        let removed_rows = excluded
+            .iter()
+            .filter(|id| self.rows.contains_key(id) || self.active_seq == Some(**id))
+            .count();
+        let remaining_rows =
+            (self.rows.len() + usize::from(self.active_seq.is_some())).saturating_sub(removed_rows);
+        let removed_mtp: u64 = excluded
+            .iter()
+            .map(|&id| self.mtp.owner_held_bytes(c, id))
+            .sum();
+        let held = remaining_rows as u64 * super::memory::row_state_bytes(c)
+            + self.mtp.held_bytes(c).saturating_sub(removed_mtp)
+            + self.reserved_draft_lane_bytes()
+            + self.extra_draft_state_bytes_excluding(excluded);
+        super::memory::state_room(
+            self.memory_plan.dynamic_budget_bytes,
+            super::memory::prefill_scratch(
+                c,
+                self.decoder.prefill_chunk_size,
+                self.decoder.context_window,
+            ),
+            &self.pool_charge(),
+            held,
+        )
+    }
+
+    /// Read-only planner: find the minimal LRU idle parked rows (barrier-only)
+    /// and `prefix_states` RAM victims needed to fit `need` bytes inside
+    /// `state_room()`. Pre-checks attainability across ALL eligible idle peers
+    /// before selecting any victim so an unattainable capture never evicts a
+    /// single peer row. Mutates nothing.
+    pub(super) fn plan_state_room_victims(
+        &self,
+        keep_seq: SeqId,
+        need: u64,
+    ) -> Option<(Vec<SeqId>, Vec<EntryId>, u64)> {
+        let is_durable = |entry: &crate::disk_tier::store::Entry<prefix_state::Cell>| {
+            self.entry_durable_intact(entry)
+        };
+        if let Some((states, freed)) =
+            self.prefix_states
+                .room_for_with(self.state_room(), need, &is_durable)
+        {
+            return Some((Vec::new(), states, freed));
+        }
+        if !self.in_chat_barrier {
+            return None;
+        }
+        #[cfg(test)]
+        if self.prefix_states.room_override.is_some() {
+            return None;
+        }
+        let candidates = self.evictable_idle_victims_lru(keep_seq);
+        if candidates.is_empty() {
+            return None;
+        }
+        // Pre-check attainability with ALL eligible idle peers evicted: if even
+        // reclaiming every idle peer cannot fit `need`, evict zero peers.
+        let max_room = self.projected_state_room_excluding(&candidates);
+        self.prefix_states
+            .room_for_with(max_room, need, &is_durable)?;
+        for count in 1..=candidates.len() {
+            let slice = &candidates[..count];
+            let room = self.projected_state_room_excluding(slice);
+            if let Some((states, freed)) = self.prefix_states.room_for_with(room, need, &is_durable)
+            {
+                return Some((slice.to_vec(), states, freed));
+            }
+        }
+        None
     }
 
     /// The pool's share of the dynamic budget now.
@@ -521,6 +1267,7 @@ impl Inner {
 
     fn park_row(&mut self) {
         if let Some(seq) = self.active_seq.take() {
+            self.drain_active_taps_to_lane(seq);
             self.rows.insert(seq, self.decoder.take_state());
         }
     }
@@ -532,14 +1279,16 @@ impl Inner {
             }
             self.active_seq = Some(seq);
         }
+        self.row_access_seq = self.row_access_seq.wrapping_add(1);
+        self.row_last_used.insert(seq, self.row_access_seq);
         self.saved_history = self.decoder.history.clone();
         Ok(())
     }
 }
 impl Inner {
-    /// Opens `seq`'s text turn of `tokens`: its pass ends, and when it may
-    /// publish, its points past `resume`, with the block of the state it
-    /// resumed from in use.
+    /// Opens `seq`'s turn of `tokens`: its pass ends, and when it may publish,
+    /// its points past `resume`, with the block of the state it resumed from in
+    /// use.
     #[allow(clippy::too_many_arguments)]
     fn open_prefix_turn(
         &mut self,
@@ -550,6 +1299,7 @@ impl Inner {
         resume: usize,
         resumed: Option<u64>,
         publish: bool,
+        is_media: bool,
     ) {
         let grid = self.decoder.prefill_slice_size();
         let states = &mut self.prefix_states;
@@ -591,6 +1341,7 @@ impl Inner {
             prefix_state::Turn {
                 salt,
                 prompt_len: tokens.len(),
+                is_media,
                 resume,
                 ends,
                 lineage: tokens[..last].to_vec(),
@@ -654,16 +1405,17 @@ impl Inner {
         }
     }
 
-    /// Whether a state of `row` rows fits beside the stored ones: the states
-    /// memory gives up for it and its bytes, or `None` after counting the
-    /// refusal.
-    fn room_for_state(&mut self, row: usize) -> Option<(Vec<EntryId>, u64)> {
+    /// Read-only room + live-memory check for a state of `row` rows. Counts
+    /// refusals (`refused_room` / `refused_live`) without evicting any idle
+    /// peer row or RAM state.
+    fn plan_room_for_state(&mut self, seq: SeqId, row: usize, is_media: bool) -> Option<u64> {
         use crate::models::qwen3_5::dflash2_state::store::lineage_bytes;
         let grid = self.decoder.prefill_slice_size();
+        let expect_draft = self.has_mtp && !is_media;
         let need =
-            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, self.has_mtp)
+            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft)
                 .saturating_add(lineage_bytes(row, row / prefix_state::BLOCK_ROWS));
-        let Some((victims, freed)) = self.prefix_states.room_for(self.state_room(), need) else {
+        let Some((_, _, freed)) = self.plan_state_room_victims(seq, need) else {
             self.prefix_states.counters.refused_room += 1;
             return None;
         };
@@ -682,24 +1434,24 @@ impl Inner {
             self.prefix_states.counters.refused_live += 1;
             return None;
         }
-        Some((victims, need))
+        Some(need)
     }
 
-    /// Splash's restore from disk: the deepest state of `tokens` on disk
-    /// only past the memory `hit`, whose chain is whole, read back under the
-    /// room and live checks of a publication and given its RAM copy back,
-    /// with the pool grown for the blocks the adapter then restores. A state
-    /// whose chain is not whole or that does not read back goes with its
-    /// object and the next is tried, two at most. The state's id and its
-    /// hit; `None` keeps `hit`.
-    fn resume_from_disk(
+    /// Stage Splash's restore from disk BEFORE any peer eviction or ViT
+    /// fallback decision: verifies the chain is whole, checks room and live
+    /// memory read-only, and reads the SSD state into a temporary `Cell`
+    /// without evicting any parked peer row or RAM state yet.
+    fn stage_resume_from_disk(
         &mut self,
+        seq: SeqId,
         tokens: &[u32],
         keys: &[Vec<u64>],
         salt: u64,
         hit: Option<StoreHit>,
-    ) -> Option<(StoreHit, EntryId)> {
+        is_media: bool,
+    ) -> Option<StagedDiskResume> {
         let grid = self.decoder.prefill_slice_size();
+        let expect_draft = self.has_mtp && !is_media;
         let floor = hit.map_or(0, |hit| hit.depth);
         let found = self
             .prefix_states
@@ -720,7 +1472,7 @@ impl Inner {
                     salt,
                     row,
                     adapter,
-                    self.has_mtp.then_some(grid),
+                    expect_draft.then_some(grid),
                 )
             };
             let Some(segments) = segments else {
@@ -729,7 +1481,7 @@ impl Inner {
                     .discard(&mut self.prefix_states.store, id);
                 continue;
             };
-            let (victims, need) = self.room_for_state(row)?;
+            let need = self.plan_room_for_state(seq, row, is_media)?;
             let read = self.disk.as_mut()?.read_state(
                 &mut self.prefix_states.store,
                 key,
@@ -747,22 +1499,61 @@ impl Inner {
                     continue;
                 }
             };
-            for victim in victims {
-                self.prefix_states.release(victim);
+            if cell.is_media() != is_media {
+                self.disk
+                    .as_mut()?
+                    .discard(&mut self.prefix_states.store, id);
+                continue;
             }
-            if !self.prefix_states.store.promote(id, cell) {
-                return None;
-            }
-            self.grow_for_restore(tokens, keys, salt, row)?;
-            tracing::debug!(
-                target: "mlx_core::qwen4_exp::prefix",
-                row,
-                prompt = tokens.len(),
-                "read a stored state back from disk"
-            );
-            return Some((StoreHit { id, depth: row }, id));
+            return Some(StagedDiskResume {
+                id,
+                depth: row,
+                cell,
+                need,
+            });
         }
         None
+    }
+
+    /// Commit a previously staged SSD state restore at the turn commit point:
+    /// evict only the minimal remaining idle rows / RAM states needed, promote
+    /// the decoded cell into `prefix_states`, grow the KV pool for any cold
+    /// blocks, and bump `disk_restored`.
+    fn commit_staged_disk_resume(
+        &mut self,
+        seq: SeqId,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        staged: StagedDiskResume,
+    ) -> Option<(StoreHit, EntryId)> {
+        let Some((idle_victims, victims, _)) = self.plan_state_room_victims(seq, staged.need)
+        else {
+            self.prefix_states.counters.refused_room += 1;
+            return None;
+        };
+        let is_media = staged.cell.is_media();
+        let row = staged.depth;
+        let id = staged.id;
+        self.evict_planned_idle_rows(seq, &idle_victims);
+        for victim in victims {
+            self.prefix_states.release(victim);
+        }
+        if !self.prefix_states.store.promote(id, staged.cell) {
+            return None;
+        }
+        self.grow_for_restore(tokens, keys, salt, row)?;
+        if let Some(disk) = self.disk.as_ref() {
+            disk.note_restored();
+        }
+        tracing::debug!(
+            target: "mlx_core::qwen4_exp::prefix",
+            row,
+            is_media,
+            prompt = tokens.len(),
+            "read a stored state back from disk"
+        );
+        Some((StoreHit { id, depth: row }, id))
     }
 
     /// The pool grows for the blocks of `tokens`' first `row` rows the
@@ -801,7 +1592,9 @@ impl Inner {
         let c = &self.decoder.config;
         let held = (self.rows.len() + usize::from(self.active_seq.is_some())) as u64
             * super::memory::row_state_bytes(c)
-            + self.mtp.held_bytes(c);
+            + self.mtp.held_bytes(c)
+            + self.reserved_draft_lane_bytes()
+            + self.extra_draft_state_bytes();
         super::memory::state_room(
             self.memory_plan.dynamic_budget_bytes,
             super::memory::prefill_scratch(
@@ -853,16 +1646,17 @@ impl Inner {
         let Some(turn) = self.prefix_states.turns.get_mut(&seq) else {
             return;
         };
+        let is_media = turn.is_media;
         if turn.chain.len() < blocks || turn.keys.len() < blocks {
             self.prefix_states.counters.refused_register += 1;
             turn.canonical = false;
             return;
         }
+        let expect_draft = self.has_mtp && !is_media;
         let need =
-            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, self.has_mtp)
+            super::memory::state_bytes(&self.decoder.config, row as u64, grid as u64, expect_draft)
                 .saturating_add(lineage_bytes(row, blocks));
-        let room = self.state_room();
-        let Some((victims, freed)) = self.prefix_states.room_for(room, need) else {
+        let Some((idle_victims, victims, freed)) = self.plan_state_room_victims(seq, need) else {
             self.prefix_states.counters.refused_room += 1;
             return;
         };
@@ -881,9 +1675,9 @@ impl Inner {
             self.prefix_states.counters.refused_live += 1;
             return;
         }
-        // On a load with the MTP head a state never goes without the draft
-        // history the cold prefill has there.
-        let draft = if self.has_mtp {
+        // On a load with the MTP head a text state never goes without the draft
+        // history the cold prefill has there. Image turns do not use native MTP.
+        let draft = if expect_draft {
             match self
                 .mtp
                 .capture(seq, row, grid, self.decoder.config.indexer_compress_ratio)
@@ -897,28 +1691,58 @@ impl Inner {
         } else {
             None
         };
-        let Some(adapter) = self.decoder.paged.as_mut() else {
-            return;
+        let media_meta = if is_media {
+            let Some(meta) = self
+                .media_prefill
+                .as_ref()
+                .and_then(|media| media.media_metadata_at(row))
+            else {
+                self.prefix_states.counters.refused_register += 1;
+                return;
+            };
+            Some(meta)
+        } else {
+            None
         };
+        {
+            let Some(adapter) = self.decoder.paged.as_mut() else {
+                return;
+            };
+            let states = &mut self.prefix_states;
+            let Some(turn) = states.turns.get_mut(&seq) else {
+                return;
+            };
+            let registered = adapter
+                .register_committed_blocks(row, &turn.keys[..blocks], turn.salt)
+                .is_ok()
+                && turn.chain[..blocks]
+                    .iter()
+                    .all(|&hash| adapter.prefix_cached(hash));
+            if !registered {
+                states.counters.refused_register += 1;
+                turn.canonical = false;
+                return;
+            }
+        }
+        // Commit point: room, live headroom, draft/media capture, and KV block
+        // registration all succeeded, so evict only the planned minimal idle
+        // rows and RAM states now.
+        self.evict_planned_idle_rows(seq, &idle_victims);
         let states = &mut self.prefix_states;
         let Some(turn) = states.turns.get_mut(&seq) else {
             return;
         };
-        let registered = adapter
-            .register_committed_blocks(row, &turn.keys[..blocks], turn.salt)
-            .is_ok()
-            && turn.chain[..blocks]
-                .iter()
-                .all(|&hash| adapter.prefix_cached(hash));
-        if !registered {
-            states.counters.refused_register += 1;
-            turn.canonical = false;
-            return;
-        }
         for id in victims {
             prefix_state::release(&mut states.store, &mut states.counters, id);
         }
-        let cell = match self.decoder.cell(grid) {
+        let cell_res = match media_meta {
+            Some((rope_delta, digests, media_prompt_len)) => {
+                self.decoder
+                    .cell_with_media(grid, rope_delta, digests, media_prompt_len)
+            }
+            None => self.decoder.cell(grid),
+        };
+        let cell = match cell_res {
             Ok(Some(cell)) => prefix_state::Cell { draft, ..cell },
             Ok(None) | Err(_) => {
                 states.counters.refused_register += 1;
@@ -988,6 +1812,7 @@ impl Inner {
             seq,
             row,
             checkpoint = point.checkpoint,
+            is_media,
             states = states.store.bytes().entries,
             bytes = states.store.bytes().state_bytes,
             "published a stored state"
@@ -1086,14 +1911,27 @@ impl Inner {
             let chunk = &tokens[start..end];
             let next = &tokens[end..(end + window).min(tokens.len())];
             let embeddings = if let Some(media) = &self.media_prefill {
-                self.decoder.positions = media.positions.clone();
                 self.decoder.rope_delta = media.delta;
-                self.decoder.media_digests = media.digests.clone();
-                Some(
-                    media
-                        .embeddings
-                        .slice_axis(1, base as i64, (base + chunk.len()) as i64)?,
-                )
+                self.decoder.media_digests = super::media::digest_words(&media.digests)
+                    .ok_or_else(|| {
+                        Error::from_reason("Qwen4 failed to extract media digest words")
+                    })?;
+                self.decoder.media_prompt_len = media.last_image_end;
+                if let Some((offset, ref emb)) = media.suffix_embeddings {
+                    self.decoder.positions = media.positions.clone();
+                    let rel = base.checked_sub(offset).ok_or_else(|| {
+                        Error::from_reason("Qwen4 media suffix embeddings missed prefill base")
+                    })?;
+                    Some(emb.slice_axis(1, rel as i64, (rel + chunk.len()) as i64)?)
+                } else {
+                    if base < media.last_image_end {
+                        return Err(Error::from_reason(
+                            "Qwen4 media prefill skipped image embeddings before last image end",
+                        ));
+                    }
+                    self.decoder.positions.clear();
+                    None
+                }
             } else {
                 None
             };
@@ -1167,6 +2005,12 @@ impl HybridSchedulerBackend for Inner {
     fn supports_adaptive_scheduled_speculation(&self) -> bool {
         self.has_mtp || self.draft.is_some()
     }
+    fn scheduled_sampled_rows(&self) -> bool {
+        self.draft.is_some()
+    }
+    fn complete_scheduled_draft_state(&self, seq_ids: &[SeqId]) -> Result<()> {
+        self.complete_draft_state(seq_ids)
+    }
     /// A draft's rows come from its own rule, never from a measured cost.
     fn scheduled_verification_budget(
         &mut self,
@@ -1211,6 +2055,21 @@ impl HybridSchedulerBackend for Inner {
             }
             inner.propose_mtp(seq, anchor, cap, params, rng, confidence)
         })
+    }
+    fn propose_scheduled_batch(
+        &mut self,
+        requests: &mut [crate::engine::hybrid_scheduler::ScheduledProposalRequest<'_>],
+    ) -> Vec<Result<crate::engine::backend::DsparkProposal>> {
+        self.in_decode_pass(|inner| inner.propose_draft_batch(requests))
+    }
+    fn restore_scheduled_draft_handles(&mut self, seq_id: SeqId) {
+        self.restore_draft_handles(seq_id);
+    }
+    fn validate_scheduled_verify_row(
+        &mut self,
+        row: &crate::engine::hybrid_scheduler::ScheduledVerifyRow,
+    ) -> Result<()> {
+        self.validate_verify_row(row)
     }
     fn run_scheduled_verify(
         &mut self,
@@ -1315,9 +2174,11 @@ impl HybridSchedulerBackend for Inner {
                     self.decoder.context_window,
                 ),
                 &self.pool_charge(),
-            ),
+            )
+            .saturating_sub(self.reserved_draft_lane_bytes()),
             held: (self.rows.len() + usize::from(self.active_seq.is_some())) as u64 * row
                 + self.mtp.held_bytes(c)
+                + self.extra_draft_state_bytes()
                 + self.prefix_states.bytes(),
         })
     }
@@ -1326,7 +2187,11 @@ impl HybridSchedulerBackend for Inner {
     /// outrank them), then the pool's free extents back (Splash
     /// `Cache::releaseExtent`), cached pages last.
     fn reclaim_for_scheduled_state(&mut self, shortfall: u64) -> bool {
-        if self.prefix_states.reclaim(shortfall) > 0 {
+        let disk = self.disk.as_ref();
+        if self.prefix_states.reclaim_with(shortfall, &|entry| {
+            disk.is_some_and(|disk| disk.entry_ssd_intact(entry))
+        }) > 0
+        {
             return true;
         }
         let Some(paged) = self.decoder.paged.as_mut() else {
@@ -1336,6 +2201,7 @@ impl HybridSchedulerBackend for Inner {
             || paged.try_release_pool_extents(shortfall, true) > 0
     }
     fn scheduled_state_candidate_bytes(&self, seq: SeqId, tokens: u32, speculative: bool) -> u64 {
+        self.note_draft_candidate_speculative(seq, speculative);
         let c = &self.decoder.config;
         let row = if self.has_scheduled_recurrent(seq) {
             0
@@ -1349,6 +2215,7 @@ impl HybridSchedulerBackend for Inner {
         let rows = u64::from(tokens).saturating_sub(held);
         let draft = if speculative && self.draft.is_some() {
             super::decoder::DRAFT_VERIFY_ROWS as u64 * super::memory::row_state_bytes(c)
+                + self.extra_draft_candidate_bytes(seq)
         } else if speculative {
             super::memory::draft_state_bytes(c, rows)
                 + rows * super::memory::draft_index_bytes_per_token(c)
@@ -1365,6 +2232,7 @@ impl HybridSchedulerBackend for Inner {
         let c = &self.decoder.config;
         u64::from(self.has_scheduled_recurrent(seq)) * super::memory::row_state_bytes(c)
             + self.mtp.owner_held_bytes(c, seq)
+            + self.extra_draft_lane_held_bytes(seq)
     }
     fn has_scheduled_recurrent(&self, seq: SeqId) -> bool {
         self.active_seq == Some(seq) || self.rows.contains_key(&seq)
@@ -1398,20 +2266,26 @@ impl HybridSchedulerBackend for Inner {
         _: crate::engine::scheduler::PreemptionMode,
     ) -> Result<()> {
         self.close_prefix_turn(seq);
+        self.reset_draft_lane(seq);
         let adapter = self.decoder.paged.as_mut().ok_or_else(|| {
             Error::from_reason("qwen4_exp cache manager is unavailable during preemption")
         })?;
         if adapter.block_table_for(seq).is_some() {
+            drain_paged_writes_before_release(adapter);
             adapter
                 .release_request_for(seq)
                 .map_err(Error::from_reason)?;
         }
+        self.decoder.clear_gather_block_cache();
         Ok(())
     }
     fn release_scheduled_recurrent_for(&mut self, seq: SeqId) {
         self.close_prefix_turn(seq);
+        self.reset_draft_lane(seq);
         self.rows.remove(&seq);
+        self.row_last_used.remove(&seq);
         self.mtp.release(seq);
+        self.decoder.clear_gather_block_cache();
         if self.active_seq == Some(seq) {
             self.decoder.reset();
             self.active_seq = None;
@@ -1454,18 +2328,58 @@ impl HybridSchedulerBackend for Inner {
     ) -> Prefix {
         Prefix { cached, suffix }
     }
+    /// A whole turn on its owner's row, landing in the owner tables as a
+    /// scheduled turn does. Authorizes LRU eviction of idle parked owners on
+    /// KV/lane/`state_room` pressure while preserving evicted owners as
+    /// history-only entries in `owner_sequences`/`owner_states` (matching
+    /// `HybridSchedulerState::release_owner`; `execute_barrier` drops
+    /// `owner_last_used` automatically once `block_table_for` and
+    /// `turn_end_stamp` are gone).
     fn execute_chat_barrier(
         &mut self,
         command: crate::engine::cmd::ChatCmd,
         owners: crate::engine::hybrid_scheduler::SchedulerOwnerContext<'_, Vec<u32>>,
     ) {
+        let prior_history = crate::engine::hybrid_scheduler::chat_cmd_config(&command)
+            .and_then(|cfg| {
+                let owner = cfg.cache_owner_id.as_deref().unwrap_or("");
+                owners.owner_states.get(owner)
+            })
+            .cloned();
+        let barrier = ChatBarrierGuard::enter(self);
+        let inner = &mut *barrier.0;
+        let sub_owners = crate::engine::hybrid_scheduler::SchedulerOwnerContext {
+            owner_sequences: &mut *owners.owner_sequences,
+            owner_states: &mut *owners.owner_states,
+            next_seq_id: &mut *owners.next_seq_id,
+        };
         crate::engine::hybrid_scheduler::execute_exclusive_owner_barrier(
-            self,
+            inner,
             command,
-            owners,
-            Self::activate_exclusive_seq,
+            sub_owners,
+            |inner, seq| {
+                inner.activate_exclusive_seq(seq)?;
+                if let Some(history) = prior_history
+                    && inner.saved_history.is_empty()
+                    && !history.is_empty()
+                {
+                    inner.saved_history = history;
+                }
+                Ok(())
+            },
             |inner| inner.saved_history.clone(),
-            Self::park_row,
+            |inner| {
+                if let Some(seq) = inner.active_seq
+                    && inner.decoder.history.is_empty()
+                {
+                    if let Some(adapter) = inner.decoder.paged.as_mut() {
+                        let _ = adapter.release_request_for(seq);
+                    }
+                    inner.release_scheduled_recurrent_for(seq);
+                } else {
+                    inner.park_row();
+                }
+            },
         );
     }
     fn step_executor(&mut self) -> Self::StepExecutor<'_> {
@@ -1473,9 +2387,381 @@ impl HybridSchedulerBackend for Inner {
     }
 }
 
+/// RAII guard that sets `Inner::in_chat_barrier = true` on entry and resets it
+/// on drop (including panic unwinds).
+struct ChatBarrierGuard<'a>(&'a mut Inner);
+
+impl<'a> ChatBarrierGuard<'a> {
+    fn enter(inner: &'a mut Inner) -> Self {
+        inner.evicted_barrier_seqs.clear();
+        inner.in_chat_barrier = true;
+        Self(inner)
+    }
+}
+
+impl Drop for ChatBarrierGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_chat_barrier = false;
+        let evicted = std::mem::take(&mut self.0.evicted_barrier_seqs);
+        for victim in evicted {
+            self.0.reset_draft_lane(victim);
+        }
+    }
+}
+
+enum BarrierHeadroom {
+    /// `available >= required` (already or after growing the dynamic pool).
+    Ready,
+    /// Evicting this oldest LRU idle KV owner can advance toward `required`.
+    Evict(SeqId),
+    /// Even evicting every idle peer (plus probing minimum residual growth on
+    /// a dynamic pool) cannot satisfy `required`.
+    Unfulfillable,
+}
+
+fn collect_idle_kv_victims_lru(
+    adapter: &PagedKVCacheAdapter,
+    rows: &std::collections::HashMap<SeqId, super::decoder::DecoderState>,
+    row_last_used: &std::collections::HashMap<SeqId, u64>,
+    open_turns: &std::collections::HashSet<SeqId>,
+    active_seq: Option<SeqId>,
+    keep_seq: SeqId,
+) -> Vec<SeqId> {
+    let mut victims: Vec<SeqId> = rows
+        .keys()
+        .copied()
+        .filter(|id| {
+            *id != keep_seq && !open_turns.contains(id) && adapter.block_table_for(*id).is_some()
+        })
+        .collect();
+    if let Some(active) = active_seq
+        && active != keep_seq
+        && !open_turns.contains(&active)
+        && adapter.block_table_for(active).is_some()
+        && !victims.contains(&active)
+    {
+        victims.push(active);
+    }
+    for id in adapter.live_seq_ids() {
+        if id != keep_seq && !open_turns.contains(&id) && !victims.contains(&id) {
+            victims.push(id);
+        }
+    }
+    victims.sort_by_key(|id| (row_last_used.get(id).copied().unwrap_or(0), *id));
+    victims
+}
+
+/// Plan one growth-or-eviction step toward `required` available KV blocks
+/// (`needed + held_blocks`).
+///
+/// - Tries dynamic pool growth on the first call AND whenever prior eviction
+///   shrinks `shortfall` (so a smaller shortfall can fit under host headroom
+///   without evicting another peer).
+/// - Before evicting ANY peer, checks whether `available + reclaimable` (plus
+///   minimum residual growth `try_grow_pool(min_growth)` if the pool is still
+///   below `max_total_blocks`) can cover `required`. When host headroom caps
+///   `total_blocks` below what is needed even after reclaiming all idle peers,
+///   returns `Unfulfillable` without wiping healthy idle peers.
+fn plan_barrier_kv_step(
+    adapter: &mut PagedKVCacheAdapter,
+    victims: &[SeqId],
+    required: u32,
+    prev_shortfall: &mut Option<u32>,
+) -> BarrierHeadroom {
+    let mut telemetry = adapter.block_telemetry().unwrap_or_default();
+    let mut available = telemetry
+        .free_blocks
+        .saturating_add(telemetry.evictable_blocks);
+    if available >= required {
+        return BarrierHeadroom::Ready;
+    }
+    let shortfall = required.saturating_sub(available);
+    if prev_shortfall.is_none_or(|prev| shortfall < prev) {
+        *prev_shortfall = Some(shortfall);
+        let before_total = telemetry.total_blocks;
+        adapter.grow_for(required);
+        telemetry = adapter.block_telemetry().unwrap_or_default();
+        available = telemetry
+            .free_blocks
+            .saturating_add(telemetry.evictable_blocks);
+        if available >= required {
+            return BarrierHeadroom::Ready;
+        }
+        // On a dynamic pool with evictable prefix blocks, `grow_for(required)`
+        // sizes growth against `free_blocks` only (preserving prefix cache).
+        // If host headroom declined that larger grow, try growing by just the
+        // smaller `shortfall` over `free + evictable` before evicting a live peer.
+        let new_shortfall = required.saturating_sub(available);
+        if telemetry.total_blocks == before_total
+            && telemetry.evictable_blocks > 0
+            && new_shortfall > 0
+            && telemetry.total_blocks < telemetry.max_total_blocks
+        {
+            adapter.try_grow_pool(new_shortfall);
+            telemetry = adapter.block_telemetry().unwrap_or_default();
+            available = telemetry
+                .free_blocks
+                .saturating_add(telemetry.evictable_blocks);
+            if available >= required {
+                return BarrierHeadroom::Ready;
+            }
+        }
+    }
+    if victims.is_empty() {
+        return BarrierHeadroom::Unfulfillable;
+    }
+    let reclaimable =
+        u32::try_from(adapter.releasable_blocks_of(victims).len()).unwrap_or(u32::MAX);
+    let max_with_evictions = available.saturating_add(reclaimable);
+    if max_with_evictions < required {
+        let min_growth = required.saturating_sub(max_with_evictions);
+        let grow_room = telemetry
+            .max_total_blocks
+            .saturating_sub(telemetry.total_blocks);
+        if grow_room < min_growth || !adapter.try_grow_pool(min_growth) {
+            return BarrierHeadroom::Unfulfillable;
+        }
+        telemetry = adapter.block_telemetry().unwrap_or_default();
+        available = telemetry
+            .free_blocks
+            .saturating_add(telemetry.evictable_blocks);
+        if available >= required {
+            return BarrierHeadroom::Ready;
+        }
+        if available.saturating_add(reclaimable) < required {
+            return BarrierHeadroom::Unfulfillable;
+        }
+    }
+    BarrierHeadroom::Evict(victims[0])
+}
+
+/// Disjoint borrow of `Inner`'s barrier eviction fields held by [`DraftStepper`]
+/// during exclusive-barrier DFlash2 speculative verification so verify /
+/// lookahead reservation can reclaim LRU idle parked peers when crossing a KV
+/// block boundary without conflicting with `Inner::draft`'s active lane borrow.
+pub(super) struct BarrierKvReclaimer<'a> {
+    pub(super) keep_seq: SeqId,
+    pub(super) effective_context: usize,
+    pub(super) open_turns: &'a std::collections::HashSet<SeqId>,
+    pub(super) rows: &'a mut std::collections::HashMap<SeqId, super::decoder::DecoderState>,
+    pub(super) row_last_used: &'a mut std::collections::HashMap<SeqId, u64>,
+    pub(super) mtp: &'a mut super::mtp::State,
+    pub(super) prefix_states: &'a mut prefix_state::States,
+    pub(super) disk: &'a mut Option<super::prefix_disk::Disk>,
+    pub(super) evicted_barrier_seqs: &'a mut Vec<SeqId>,
+}
+
+impl BarrierKvReclaimer<'_> {
+    pub(super) fn ensure_kv_headroom(
+        &mut self,
+        decoder: &mut super::decoder::Decoder,
+        target_tokens: usize,
+    ) -> Result<()> {
+        if decoder.paged.is_none() || target_tokens > self.effective_context {
+            return Ok(());
+        }
+        let mut prev_shortfall = None;
+        loop {
+            let step = {
+                let adapter = decoder.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 barrier KV check has no paged cache")
+                })?;
+                let have = adapter
+                    .block_table_for(self.keep_seq)
+                    .map_or(0, |table| table.num_blocks() as u32);
+                let total = u32::try_from(target_tokens)
+                    .unwrap_or(u32::MAX)
+                    .div_ceil(adapter.block_size().max(1));
+                let needed = total.saturating_sub(have);
+                if needed == 0 {
+                    break;
+                }
+                let required = needed.saturating_add(adapter.held_blocks());
+                let victims = collect_idle_kv_victims_lru(
+                    adapter,
+                    self.rows,
+                    self.row_last_used,
+                    self.open_turns,
+                    Some(self.keep_seq),
+                    self.keep_seq,
+                );
+                plan_barrier_kv_step(adapter, &victims, required, &mut prev_shortfall)
+            };
+            match step {
+                BarrierHeadroom::Ready | BarrierHeadroom::Unfulfillable => break,
+                BarrierHeadroom::Evict(victim) => {
+                    let had_table = decoder
+                        .paged
+                        .as_ref()
+                        .is_some_and(|adapter| adapter.block_table_for(victim).is_some());
+                    if let Some(adapter) = decoder.paged.as_mut()
+                        && had_table
+                    {
+                        drain_paged_writes_before_release(adapter);
+                        if let Err(err) = adapter.release_request_for(victim) {
+                            tracing::warn!(
+                                "qwen4_exp: could not release idle owner {victim} during barrier verify eviction: {err}"
+                            );
+                            if adapter.block_table_for(self.keep_seq).is_some()
+                                && adapter.active_seq_id() != Some(self.keep_seq)
+                            {
+                                let _ = adapter.activate_request(self.keep_seq);
+                            }
+                            break;
+                        }
+                    }
+                    let had_row = self.rows.remove(&victim).is_some();
+                    self.row_last_used.remove(&victim);
+                    self.prefix_states.end_turn(victim);
+                    if let Some(disk) = self.disk.as_mut() {
+                        disk.close(victim);
+                    }
+                    self.mtp.release(victim);
+                    decoder.clear_gather_block_cache();
+                    self.evicted_barrier_seqs.push(victim);
+                    if !had_table && !had_row {
+                        break;
+                    }
+                    if let Some(adapter) = decoder.paged.as_mut()
+                        && adapter.block_table_for(self.keep_seq).is_some()
+                    {
+                        adapter
+                            .activate_request(self.keep_seq)
+                            .map_err(Error::from_reason)?;
+                    }
+                }
+            }
+        }
+        if let Some(adapter) = decoder.paged.as_mut()
+            && adapter.block_table_for(self.keep_seq).is_some()
+            && adapter.active_seq_id() != Some(self.keep_seq)
+        {
+            adapter
+                .activate_request(self.keep_seq)
+                .map_err(Error::from_reason)?;
+        }
+        Ok(())
+    }
+}
+
+struct CachedBlockTable {
+    revision: u64,
+    num_blocks: usize,
+    /// `[num_blocks]` Int32 page table for `gather_window`.
+    blocks_1d: MxArray,
+    /// `[1, num_blocks]` Int32 zero-copy view for single-lane `paged_qsa_attention_batch`.
+    blocks_2d: MxArray,
+}
+
+/// Per-sequence cache of the Int32 page-table `MxArray` (`[num_blocks]` and
+/// zero-copy `[1, num_blocks]` view) used by `gather_window`,
+/// `qsa_paged_attention_single`, and solo `verify_lanes` / `verify_qsa_rows`,
+/// keyed on `(metadata_identity, physical_revision, num_blocks)` so 12 QSA
+/// layers (and every token within a page) avoid rebuilding and copying the
+/// same page table on every call.
+#[derive(Default)]
+pub(super) struct GatherBlockTableCache {
+    entries: std::collections::HashMap<u64, CachedBlockTable>,
+    #[cfg(test)]
+    builds: u64,
+}
+
+impl GatherBlockTableCache {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn builds(&self) -> u64 {
+        self.builds
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_or_build_entry(
+        &mut self,
+        table: &mlx_paged_attn::SequenceBlockTable,
+        block_size: usize,
+        min_tokens: usize,
+    ) -> Result<&CachedBlockTable> {
+        let identity = table.metadata_identity();
+        let revision = table.physical_revision();
+        let num_blocks = table.num_blocks();
+        if num_blocks * block_size < min_tokens {
+            return Err(Error::from_reason(
+                "Qwen4 page table does not cover its retained prefix",
+            ));
+        }
+        let hit = self
+            .entries
+            .get(&identity)
+            .is_some_and(|e| e.revision == revision && e.num_blocks == num_blocks);
+        if !hit {
+            let blocks =
+                crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
+            if blocks.len() * block_size < min_tokens {
+                return Err(Error::from_reason(
+                    "Qwen4 page table does not cover its retained prefix",
+                ));
+            }
+            let blocks_1d = MxArray::from_int32(&blocks, &[blocks.len() as i64])?;
+            let blocks_2d = blocks_1d.reshape(&[1, blocks.len() as i64])?;
+            if self.entries.len() >= 16 {
+                self.entries.clear();
+            }
+            self.entries.insert(
+                identity,
+                CachedBlockTable {
+                    revision,
+                    num_blocks,
+                    blocks_1d,
+                    blocks_2d,
+                },
+            );
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
+        self.entries
+            .get(&identity)
+            .ok_or_else(|| Error::from_reason("Qwen4 page table cache lost inserted entry"))
+    }
+
+    fn get_or_build(
+        &mut self,
+        table: &mlx_paged_attn::SequenceBlockTable,
+        block_size: usize,
+        base: usize,
+    ) -> Result<MxArray> {
+        Ok(self
+            .get_or_build_entry(table, block_size, base)?
+            .blocks_1d
+            .clone())
+    }
+
+    /// Return cached `[1, num_blocks]` Int32 block table for single-lane
+    /// `paged_qsa_attention_batch`, sharing the underlying buffer with `gather_window`.
+    pub(super) fn get_or_build_row(
+        &mut self,
+        table: &mlx_paged_attn::SequenceBlockTable,
+        block_size: usize,
+        min_tokens: usize,
+    ) -> Result<MxArray> {
+        Ok(self
+            .get_or_build_entry(table, block_size, min_tokens)?
+            .blocks_2d
+            .clone())
+    }
+}
+
 /// Sparse logical indices stay on GPU. One gather combines prior pages and
 /// the uncommitted current chunk without a CPU readback or split/concatenation.
 /// Int8 pool rows come back as BF16 values (`dequantize_kv_rows` bits).
+#[cfg(test)]
 pub(super) fn gather_window(
     adapter: &PagedKVCacheAdapter,
     layer: u32,
@@ -1484,16 +2770,47 @@ pub(super) fn gather_window(
     values: &MxArray,
     base: usize,
 ) -> Result<(MxArray, MxArray)> {
+    gather_window_with_cache(adapter, layer, tokens, keys, values, base, None)
+}
+
+pub(super) fn gather_window_cached(
+    adapter: &PagedKVCacheAdapter,
+    layer: u32,
+    tokens: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    base: usize,
+    cache: &mut GatherBlockTableCache,
+) -> Result<(MxArray, MxArray)> {
+    gather_window_with_cache(adapter, layer, tokens, keys, values, base, Some(cache))
+}
+
+fn gather_window_with_cache(
+    adapter: &PagedKVCacheAdapter,
+    layer: u32,
+    tokens: &MxArray,
+    keys: &MxArray,
+    values: &MxArray,
+    base: usize,
+    cache: Option<&mut GatherBlockTableCache>,
+) -> Result<(MxArray, MxArray)> {
     let table = adapter
         .block_table()
         .ok_or_else(|| Error::from_reason("Qwen4 missing page table"))?;
-    let blocks = crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
-    if blocks.len() * (adapter.block_size() as usize) < base {
-        return Err(Error::from_reason(
-            "Qwen4 page table does not cover its retained prefix",
-        ));
-    }
-    let blocks = MxArray::from_int32(&blocks, &[blocks.len() as i64])?;
+    let block_size = adapter.block_size() as usize;
+    let blocks = match cache {
+        Some(cache) => cache.get_or_build(table, block_size, base)?,
+        None => {
+            let blocks =
+                crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(table, 0);
+            if blocks.len() * block_size < base {
+                return Err(Error::from_reason(
+                    "Qwen4 page table does not cover its retained prefix",
+                ));
+            }
+            MxArray::from_int32(&blocks, &[blocks.len() as i64])?
+        }
+    };
     let kp = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
     let vp = adapter
         .value_pool_array(layer)
@@ -1502,16 +2819,7 @@ pub(super) fn gather_window(
         .scale_pool_arrays(layer)
         .map_err(Error::from_reason)?;
     crate::kernels::qwen4::metal::gather_window(
-        &kp,
-        &vp,
-        &ks,
-        &vs,
-        &blocks,
-        tokens,
-        keys,
-        values,
-        base,
-        adapter.block_size() as usize,
+        &kp, &vp, &ks, &vs, &blocks, tokens, keys, values, base, block_size,
     )
 }
 
@@ -1588,6 +2896,12 @@ impl Inner {
             .and(result);
         }
         if result.is_err() {
+            // Flush lazy pool writes and drain both GPU streams before releasing KV blocks / state.
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
             // A failed layer has no trusted frontier in any participating row.
             for &(seq, _) in rows {
                 if let Some(adapter) = &mut self.decoder.paged
@@ -1629,6 +2943,12 @@ impl Inner {
             MxArray::concatenate_many(logits.iter().collect(), Some(0))
         })();
         if result.is_err() {
+            // Flush lazy pool writes and drain both GPU streams before releasing KV blocks / state.
+            if let Some(adapter) = &mut self.decoder.paged {
+                drain_paged_writes_before_release(adapter);
+            } else {
+                synchronize_gpu_streams();
+            }
             // A failed layer has no trusted frontier in any participating row.
             for &(seq, _) in rows {
                 if let Some(adapter) = &mut self.decoder.paged

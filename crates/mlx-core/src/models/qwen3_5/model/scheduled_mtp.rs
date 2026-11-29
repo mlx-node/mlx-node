@@ -94,11 +94,6 @@ impl ScheduledMtpTarget for Qwen35Inner {
         {
             return Err(Error::from_reason("invalid scheduled MTP target layout"));
         }
-        if self.cached_rope_deltas.unwrap_or(0) != 0 {
-            return Err(Error::from_reason(
-                "scheduled MTP requires text-only position state",
-            ));
-        }
         let width = rows[0].1.len();
         if rows.iter().any(|(_, ids)| ids.len() != width) {
             return Err(Error::from_reason(

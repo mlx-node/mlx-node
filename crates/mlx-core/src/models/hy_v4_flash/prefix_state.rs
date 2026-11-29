@@ -91,9 +91,19 @@ pub struct PrefixState {
     pub row: usize,
     pub layers: Vec<StateLayer>,
     pub draft: Option<DraftState>,
+    /// Cumulative 3D M-RoPE compaction delta (`<= 0` after images; `0` for text-only).
+    pub rope_delta: i64,
+    /// Canonical 256-bit image digests for images at or before `row` (empty for text-only).
+    pub media_digests: Vec<super::media::MediaDigest>,
+    /// End offset of the last image span covered by `media_digests`.
+    pub media_prompt_len: usize,
 }
 
 impl PrefixState {
+    pub fn is_media(&self) -> bool {
+        !self.media_digests.is_empty()
+    }
+
     fn own_bytes(&self) -> u64 {
         let layers: usize = self
             .layers
@@ -733,15 +743,22 @@ pub(crate) fn durable<S>(e: &Entry<S>) -> bool {
 }
 
 /// Whether a prompt resumes from `e`: the same salt, a strict prefix of
-/// its tokens, and either write-path keys (the lineage that wrote them) or
-/// the prompt's own keys on every block below.
+/// its tokens, identical per-block image identity on every block below `depth`,
+/// and either write-path keys (the lineage that wrote them) or the prompt's own
+/// keys on every block below.
 pub(crate) fn resumes<S>(e: &Entry<S>, prompt: Key<'_>) -> bool {
     let depth = e.depth();
+    let blocks = depth / BLOCK_ROWS;
     depth > 0
         && depth < prompt.tokens.len()
         && e.salt() == prompt.salt
         && prompt.tokens[..depth] == *e.tokens()
-        && (any_written(e.extra_keys()) || agrees(e.extra_keys(), prompt.keys, depth / BLOCK_ROWS))
+        && image_parts_agree(e.extra_keys(), prompt.keys, blocks)
+        && (any_written(e.extra_keys()) || agrees(e.extra_keys(), prompt.keys, blocks))
+}
+
+fn image_parts_agree(a: &[Vec<u64>], b: &[Vec<u64>], blocks: usize) -> bool {
+    (0..blocks).all(|i| image_part(block_key(a, i)) == image_part(block_key(b, i)))
 }
 
 fn agrees(a: &[Vec<u64>], b: &[Vec<u64>], blocks: usize) -> bool {
@@ -749,10 +766,15 @@ fn agrees(a: &[Vec<u64>], b: &[Vec<u64>], blocks: usize) -> bool {
 }
 
 /// Whether a stored block's extra key matches a prompt's cold pass key:
-/// exact equality, or a pre-upgrade 1-element `[k]` key matching the
-/// deterministic `[WRITE_TAG, k]` key now emitted for transient chunks.
+/// identical image identity plus exact base equality (or a pre-upgrade 1-element
+/// `[k]` base matching `[WRITE_TAG, k]`).
 fn block_key_agrees(stored: &[u64], prompt: &[u64]) -> bool {
-    stored == prompt || matches!((stored, prompt), ([k], [WRITE_TAG, p]) if k == p)
+    if image_part(stored) != image_part(prompt) {
+        return false;
+    }
+    let sb = base_part(stored);
+    let pb = base_part(prompt);
+    sb == pb || matches!((sb, pb), ([k], [WRITE_TAG, p]) if k == p)
 }
 
 fn block_key(keys: &[Vec<u64>], i: usize) -> &[u64] {
@@ -762,14 +784,48 @@ fn block_key(keys: &[Vec<u64>], i: usize) -> &[u64] {
 /// The first extra key of a block a cold prefill never writes.
 pub const WRITE_TAG: u64 = 0x6879_345f_7772_6974;
 
+/// Disjoint domain tag introducing per-block image identity (`[IMAGE_TAG, vision_fp..., grid..., digests...]`).
+pub const IMAGE_TAG: u64 = 0x6879_345f_696d_6731;
+
+/// Slice of `key` holding the image-identity tail (starting with `IMAGE_TAG`), or empty.
+pub fn image_part(key: &[u64]) -> &[u64] {
+    if key.first() == Some(&IMAGE_TAG) {
+        key
+    } else if key.len() >= 2 && key[0] != WRITE_TAG && key[1] == IMAGE_TAG {
+        &key[1..]
+    } else if key.len() >= 3 && key[0] == WRITE_TAG && key[2] == IMAGE_TAG {
+        &key[2..]
+    } else {
+        &[]
+    }
+}
+
+/// Non-image prefix of `key` (cold pass key or `[WRITE_TAG, hash]`).
+pub fn base_part(key: &[u64]) -> &[u64] {
+    if key.first() == Some(&IMAGE_TAG) {
+        &[]
+    } else if key.len() >= 2 && key[0] != WRITE_TAG && key[1] == IMAGE_TAG {
+        &key[..1]
+    } else if key.len() >= 3 && key[0] == WRITE_TAG && key[2] == IMAGE_TAG {
+        &key[..2]
+    } else {
+        key
+    }
+}
+
 /// Whether one block's extra keys are a write-path key.
 pub fn is_written(key: &[u64]) -> bool {
-    matches!(key, [WRITE_TAG, _])
+    matches!(base_part(key), [WRITE_TAG, _])
 }
 
 /// Whether any block of `keys` is a write-path block.
 pub fn any_written(keys: &[Vec<u64>]) -> bool {
     keys.iter().any(|k| is_written(k))
+}
+
+/// Whether any block of `keys` carries image identity (`IMAGE_TAG`).
+pub fn any_image(keys: &[Vec<u64>]) -> bool {
+    keys.iter().any(|k| !image_part(k).is_empty())
 }
 
 /// The write-path key of block `i` of `tokens`, written by the turn of
@@ -782,12 +838,34 @@ pub fn written_key(tokens: &[u32], i: usize, nonce: u64) -> Vec<u64> {
     ]
 }
 
+fn written_key_preserving_image(
+    tokens: &[u32],
+    i: usize,
+    nonce: u64,
+    pass: &[Vec<u64>],
+    line: &[Vec<u64>],
+) -> Vec<u64> {
+    let mut k = written_key(tokens, i, nonce);
+    let pass_img = image_part(block_key(pass, i));
+    let img = if !pass_img.is_empty() {
+        pass_img
+    } else {
+        image_part(block_key(line, i))
+    };
+    if !img.is_empty() {
+        k.extend_from_slice(img);
+    }
+    k
+}
+
 /// Per-block extra keys of `prompt` prefilled from row `from` on top of
 /// rows whose whole blocks carry `line`: blocks below `from / 32` keep
 /// `line`; where `from` is a cold chunk end of the prompt (`cold_end`, or
 /// 0) the rest are the cold prefill's pass keys `pass`, else write-path
-/// keys of `nonce` for every whole block from the one holding `from`.
-/// Blocks `line` misses below `from` get write-path keys too.
+/// keys of `nonce` (preserving any `IMAGE_TAG` suffix from `pass` or a
+/// trailing partial block carried in `line`) for every whole block from the
+/// one holding `from`. Blocks `line` misses below `from` get write-path keys
+/// too.
 pub fn prompt_keys(
     prompt: &[u32],
     from: usize,
@@ -797,29 +875,73 @@ pub fn prompt_keys(
     nonce: u64,
 ) -> Vec<Vec<u64>> {
     let below = from / BLOCK_ROWS;
+    let whole_blocks = prompt.len() / BLOCK_ROWS;
     let mut keys: Vec<Vec<u64>> = (0..below)
         .map(|i| match line.get(i) {
-            Some(k) if !k.is_empty() => k.clone(),
-            _ => written_key(prompt, i, nonce),
+            Some(k) if !base_part(k).is_empty() => k.clone(),
+            _ => written_key_preserving_image(prompt, i, nonce, pass, line),
         })
         .collect();
-    if from == 0 || cold_end {
+    if from == 0 || (cold_end && from.is_multiple_of(BLOCK_ROWS)) {
         keys.extend(pass.iter().skip(below).cloned());
     } else {
-        keys.extend((below..prompt.len() / BLOCK_ROWS).map(|i| written_key(prompt, i, nonce)));
+        keys.extend(
+            (below..whole_blocks)
+                .map(|i| written_key_preserving_image(prompt, i, nonce, pass, line)),
+        );
+        // Preserve any trailing partial-block image identity (from `pass` on a
+        // media turn, or carried in `line` across payload-free continuations) so
+        // decode or a later continuation completing this block carries `IMAGE_TAG`.
+        if below <= whole_blocks {
+            let pass_img = image_part(block_key(pass, whole_blocks));
+            let img = if !pass_img.is_empty() {
+                pass_img
+            } else if below == whole_blocks {
+                image_part(block_key(line, whole_blocks))
+            } else {
+                &[]
+            };
+            if !img.is_empty() {
+                keys.push(img.to_vec());
+            }
+        }
     }
     keys
 }
 
 /// The keys of the whole blocks of `tokens` below `row` at a turn's end:
 /// the prompt's `keys`, then write-path keys of `nonce` for every block they
-/// do not cover (the prompt's last chunk and the decode rows).
+/// do not cover (the prompt's last chunk and the decode rows), preserving any
+/// `IMAGE_TAG` identity suffix on blocks overlapping images.
 pub fn turn_keys(tokens: &[u32], keys: &[Vec<u64>], row: usize, nonce: u64) -> Vec<Vec<u64>> {
     let blocks = row.min(tokens.len()) / BLOCK_ROWS;
     (0..blocks)
         .map(|i| match keys.get(i) {
-            Some(k) if !k.is_empty() => k.clone(),
+            Some(k) if !base_part(k).is_empty() => k.clone(),
+            Some(k) if !k.is_empty() => {
+                let mut out = written_key(tokens, i, nonce);
+                out.extend_from_slice(image_part(k));
+                out
+            }
             _ => written_key(tokens, i, nonce),
         })
         .collect()
+}
+
+/// Keys stored on the live lineage (`p.lines` / `FlatTier::line`) at turn end:
+/// every completed whole block `0..blocks` (via [`turn_keys`]), PLUS any
+/// trailing partial block's `IMAGE_TAG` identity suffix when `row` ended
+/// mid-block inside/after an image so later payload-free warm continuations
+/// preserve image identity when that block completes.
+pub fn live_line_keys(tokens: &[u32], keys: &[Vec<u64>], row: usize, nonce: u64) -> Vec<Vec<u64>> {
+    let mut out = turn_keys(tokens, keys, row, nonce);
+    let clamped = row.min(tokens.len());
+    let whole = clamped / BLOCK_ROWS;
+    if !clamped.is_multiple_of(BLOCK_ROWS) {
+        let img = image_part(block_key(keys, whole));
+        if !img.is_empty() {
+            out.push(img.to_vec());
+        }
+    }
+    out
 }

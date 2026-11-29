@@ -126,12 +126,22 @@ impl DualLaneChatBarrier for Inkling2Inner {
 
     fn prepare_ownerless_barrier(&mut self, _flat_lane: bool) {
         if let Some(rt) = self.paged.as_mut() {
+            let switched_from_named = rt.active_seq != 0;
             rt.active_seq = 0;
-            rt.cached_paged_image_token_positions.clear();
-            rt.seq_image_lineage.remove(&0);
+            if switched_from_named {
+                self.cached_token_history.clear();
+                if let Some((key, pos)) = rt.seq_image_lineage.get(&0).cloned() {
+                    self.cached_image_key = Some(key);
+                    rt.cached_paged_image_token_positions = pos;
+                } else {
+                    self.cached_image_key = None;
+                    rt.cached_paged_image_token_positions.clear();
+                }
+            }
+        } else {
+            self.cached_token_history.clear();
+            self.cached_image_key = None;
         }
-        self.cached_token_history.clear();
-        self.cached_image_key = None;
         if let Some(ref mut ctx) = self.cuda_dflash2_ctx {
             ctx.reset();
         }
@@ -986,7 +996,36 @@ impl Inkling2Inner {
         reuse_cache: bool,
         cache_salt: u64,
     ) -> Result<Inkling2PrefixState> {
-        self.prepare_prefix_sync_with_mode(seq_id, tokens, reuse_cache, cache_salt, false)
+        self.prepare_prefix_sync_with_mode_and_extra_keys(
+            seq_id,
+            tokens,
+            reuse_cache,
+            cache_salt,
+            false,
+            None,
+            &[],
+        )
+    }
+
+    /// Multimodal/per-block `extra_keys`-aware variant of [`Self::prepare_prefix_sync`].
+    pub(crate) fn prepare_prefix_sync_with_extra_keys(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        image_lineage: Option<(u64, &[(u32, u64)])>,
+        extra_keys: &[Vec<u64>],
+    ) -> Result<Inkling2PrefixState> {
+        self.prepare_prefix_sync_with_mode_and_extra_keys(
+            seq_id,
+            tokens,
+            reuse_cache,
+            cache_salt,
+            false,
+            image_lineage,
+            extra_keys,
+        )
     }
 
     pub(crate) fn prepare_prefix_sync_with_mode(
@@ -997,17 +1036,106 @@ impl Inkling2Inner {
         cache_salt: u64,
         is_preemption_replay: bool,
     ) -> Result<Inkling2PrefixState> {
+        self.prepare_prefix_sync_with_mode_and_extra_keys(
+            seq_id,
+            tokens,
+            reuse_cache,
+            cache_salt,
+            is_preemption_replay,
+            None,
+            &[],
+        )
+    }
+
+    /// Read-only check for whether `seq_id` can live-continue on `tokens` under `cache_salt`
+    /// and `image_lineage` without mutating any runtime or coordinator state.
+    pub(crate) fn can_live_continue_seq(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        cache_salt: u64,
+        image_lineage: Option<(u64, &[(u32, u64)])>,
+    ) -> bool {
+        let Some(rt) = self.paged.as_ref() else {
+            return false;
+        };
+        let existing = if let Some((key, pos)) = rt.seq_image_lineage.get(&seq_id) {
+            Some((*key, pos.as_slice()))
+        } else if rt.active_seq == seq_id {
+            self.cached_image_key
+                .map(|key| (key, rt.cached_paged_image_token_positions.as_slice()))
+                .or_else(|| {
+                    (!rt.cached_paged_image_token_positions.is_empty())
+                        .then_some((0, rt.cached_paged_image_token_positions.as_slice()))
+                })
+        } else {
+            None
+        };
+        let same_image_lineage = match (existing, image_lineage) {
+            (None, None) => true,
+            (Some((old_key, old_pos)), Some((new_key, new_pos))) => {
+                old_key == new_key && old_pos == new_pos
+            }
+            _ => false,
+        };
+        same_image_lineage
+            && rt.live_seq_matches_cache_salt(seq_id, cache_salt)
+            && rt.conv_states.contains_key(&seq_id)
+            && rt.coordinator.can_continue_all(seq_id, tokens)
+    }
+
+    /// Read-only prefix probe matching `prepare_prefix_sync_with_mode_and_extra_keys` (step 1
+    /// live continuation + step 2 salted `StateStore` lookup) without mutating `seq_id`.
+    pub(crate) fn probe_prefix_cached_len_readonly(
+        &self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        image_lineage: Option<(u64, &[(u32, u64)])>,
+        extra_keys: &[Vec<u64>],
+    ) -> usize {
+        if !reuse_cache {
+            return 0;
+        }
+        let Some(rt) = self.paged.as_ref() else {
+            return 0;
+        };
+        if self.can_live_continue_seq(seq_id, tokens, cache_salt, image_lineage) {
+            return rt
+                .coordinator
+                .request_token_count_all(seq_id)
+                .map_or(0, |n| n as usize);
+        }
+        rt.state_store
+            .lookup_deepest_restorable_with_extra_keys(
+                &rt.coordinator,
+                tokens,
+                extra_keys,
+                cache_salt,
+            )
+            .map_or(0, |hit| hit.depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_prefix_sync_with_mode_and_extra_keys(
+        &mut self,
+        seq_id: SeqId,
+        tokens: &[u32],
+        reuse_cache: bool,
+        cache_salt: u64,
+        is_preemption_replay: bool,
+        image_lineage: Option<(u64, &[(u32, u64)])>,
+        extra_keys: &[Vec<u64>],
+    ) -> Result<Inkling2PrefixState> {
         let total_budget = u32::try_from(tokens.len())
             .map_err(|_| Error::from_reason("Inkling2 prompt length overflows u32"))?;
         let config = self.config.clone();
         {
             let rt = self
                 .paged
-                .as_mut()
+                .as_ref()
                 .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
-            rt.active_seq = seq_id;
-            rt.seq_reuse_cache.insert(seq_id, reuse_cache);
-            rt.seq_cache_salt.insert(seq_id, cache_salt);
             if !rt.coordinator.can_fit_logical_tokens(total_budget) {
                 let capacity = rt.coordinator.max_capacity_tokens();
                 return Err(Error::from_reason(format!(
@@ -1018,18 +1146,21 @@ impl Inkling2Inner {
         }
 
         if reuse_cache {
-            // 1. Live continuation on the exact same sequence (zero copy!).
-            let can_continue = self.paged.as_ref().is_some_and(|rt| {
-                rt.conv_states.contains_key(&seq_id)
-                    && rt.coordinator.can_continue_all(seq_id, tokens)
-            });
+            // 1. Live continuation on the exact same sequence (zero copy!), allowed iff
+            //    image lineage, bound `cache_salt`, ShortConv state, and token prefix all match.
+            let can_continue =
+                self.can_live_continue_seq(seq_id, tokens, cache_salt, image_lineage);
             if can_continue {
                 let boundary = self
                     .continue_turn_all_exclusive(seq_id, tokens, total_budget)
                     .map_err(Error::from_reason)? as usize;
                 if let Some(rt) = self.paged.as_mut() {
+                    rt.active_seq = seq_id;
+                    rt.seq_reuse_cache.insert(seq_id, reuse_cache);
+                    rt.seq_cache_salt.insert(seq_id, cache_salt);
                     rt.state_store.end_seq_use(seq_id);
                 }
+                self.set_seq_image_lineage(seq_id, image_lineage);
                 return Ok(Inkling2PrefixState {
                     effective_cached_prefix_len: boundary,
                     suffix_len: tokens.len().saturating_sub(boundary),
@@ -1040,27 +1171,37 @@ impl Inkling2Inner {
                 });
             }
 
-            // 2. Content-addressed hybrid state hit (RAM or SSD StateDisk).
+            // 2. Content-addressed hybrid state hit (RAM or SSD StateDisk), isolated by `extra_keys`.
             let hit = self.paged.as_ref().and_then(|rt| {
-                rt.state_store
-                    .lookup_deepest_restorable(&rt.coordinator, tokens, cache_salt)
+                rt.state_store.lookup_deepest_restorable_with_extra_keys(
+                    &rt.coordinator,
+                    tokens,
+                    extra_keys,
+                    cache_salt,
+                )
             });
             if let Some(hit) = hit
                 && let Some(boundary) = self.install_state_hit_sync(
                     seq_id,
                     tokens,
+                    extra_keys,
                     cache_salt,
                     hit,
                     is_preemption_replay,
                 )?
             {
-                // StateStore restores text-only target KV/ShortConv + staged
-                // `restored_draft_windows` (no DSpark draft KV or prior multimodal image lineage),
-                // so drop any stale draft context previously owned by `seq_id`.
+                // StateStore restores target KV/ShortConv + staged `restored_draft_windows`
+                // (no live DSpark draft KV), so drop any stale draft context previously owned
+                // by `seq_id` and install/clear the resolved image lineage.
+                if let Some(rt) = self.paged.as_mut() {
+                    rt.active_seq = seq_id;
+                    rt.seq_reuse_cache.insert(seq_id, reuse_cache);
+                    rt.seq_cache_salt.insert(seq_id, cache_salt);
+                }
                 self.dspark_turn_contexts.remove(&seq_id);
                 self.scheduled_dspark.seq_lanes.remove(&seq_id);
                 self.scheduled_dspark.sync_decode_limit();
-                self.clear_seq_image_lineage(seq_id);
+                self.set_seq_image_lineage(seq_id, image_lineage);
                 return Ok(Inkling2PrefixState {
                     effective_cached_prefix_len: boundary,
                     suffix_len: tokens.len().saturating_sub(boundary),
@@ -1081,6 +1222,7 @@ impl Inkling2Inner {
             .paged
             .as_mut()
             .ok_or_else(|| Error::from_reason("Inkling2 paged runtime missing"))?;
+        rt.active_seq = seq_id;
         let saved_extra_boundaries = rt.seq_extra_capture_boundaries.remove(&seq_id);
         rt.reset_sequence(seq_id, &config)?;
         if let Some(boundaries) = saved_extra_boundaries {
@@ -1088,6 +1230,9 @@ impl Inkling2Inner {
         }
         rt.seq_reuse_cache.insert(seq_id, reuse_cache);
         rt.seq_cache_salt.insert(seq_id, cache_salt);
+        // Install incoming image lineage (if any) BEFORE prefill starts so rolling checkpoints
+        // and prompt junctions captured during cold prefill publish under `extra_keys`.
+        self.set_seq_image_lineage(seq_id, image_lineage);
         Ok(Inkling2PrefixState {
             effective_cached_prefix_len: 0,
             suffix_len: tokens.len(),
@@ -1101,10 +1246,12 @@ impl Inkling2Inner {
     /// Install a `StoreHit` synchronously (either hot Global KV + RAM anchor, or armed synchronous
     /// Global KV SSD restore + StateDisk blob read). Returns `Ok(Some(depth))` on hit or
     /// `Ok(None)` if the hit fell back cleanly to cold.
+    #[allow(clippy::too_many_arguments)]
     fn install_state_hit_sync(
         &mut self,
         seq_id: SeqId,
         tokens: &[u32],
+        extra_keys: &[Vec<u64>],
         cache_salt: u64,
         hit: StoreHit,
         is_preemption_replay: bool,
@@ -1125,6 +1272,16 @@ impl Inkling2Inner {
             anchor
         };
 
+        // `install_state_hit_sync` only runs after step 1 rejected live continuation (or for a
+        // parked SSD restore). Release any stale live block table on `seq_id` BEFORE calling
+        // `prepare_turn_per_block_booking_hit_only` so Group 0 cannot live-continue an older
+        // image's Global KV blocks by token-ID + salt match alone and pair them with `hit`'s
+        // SWA/ShortConv state.
+        if let Some(rt) = self.paged.as_mut() {
+            rt.state_store.end_seq_use(seq_id);
+            let _ = rt.coordinator.release_request_all(seq_id);
+        }
+
         // Restore Group 0 (8 Global visits) up to exact `depth` using
         // `prepare_turn_per_block_booking_hit_only`, which installs the matched blocks (hot or
         // restored via `arm_state_restore` / `arm_landed_chain`) directly into `seq_id`'s block
@@ -1141,16 +1298,22 @@ impl Inkling2Inner {
                 if !chain_hot {
                     full_adapter.arm_state_restore(depth);
                 }
-                let keys = crate::engine::build_paged_extra_keys(
-                    tokens.len(),
-                    full_adapter.block_size(),
-                    &[],
-                );
+                let bs = full_adapter.block_size().max(1) as usize;
+                let num_blocks = tokens.len().div_ceil(bs);
+                let owned_keys;
+                let keys: &[Vec<u64>] = if extra_keys.len() >= num_blocks {
+                    &extra_keys[..num_blocks]
+                } else {
+                    owned_keys = (0..num_blocks)
+                        .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
+                        .collect::<Vec<_>>();
+                    &owned_keys
+                };
                 let prepared = full_adapter.prepare_turn_per_block_booking_hit_only(
                     seq_id,
                     tokens,
                     total_budget,
-                    &keys,
+                    keys,
                     cache_salt,
                     false,
                     depth,
@@ -1159,7 +1322,9 @@ impl Inkling2Inner {
                 (prepared, chain_hot, refused)
             };
             match prepared {
-                Ok(plan) if plan.cached_prefix_len == depth => break plan.cached_prefix_len,
+                Ok(plan) if plan.cached_prefix_len == depth && !plan.continued_live_prefix => {
+                    break plan.cached_prefix_len;
+                }
                 Ok(_) => {
                     if let Some(rt) = self.paged.as_mut() {
                         let _ = rt.coordinator.release_request_all(seq_id);
@@ -1378,7 +1543,6 @@ impl Inkling2Inner {
                 now,
             );
         }
-        self.clear_seq_image_lineage(seq_id);
         Ok(Some(hit.depth))
     }
 
@@ -1396,7 +1560,8 @@ impl Inkling2Inner {
             && self.cached_image_key.is_none()
             && self.paged.as_ref().is_some_and(|rt| {
                 rt.state_store.disk.is_some()
-                    && !(rt.conv_states.contains_key(&seq_id)
+                    && !(rt.live_seq_matches_cache_salt(seq_id, cache_salt)
+                        && rt.conv_states.contains_key(&seq_id)
                         && rt.coordinator.can_continue_all(seq_id, tokens))
             });
 
@@ -1543,8 +1708,14 @@ impl Inkling2Inner {
                 if let Some(rt) = self.paged.as_mut() {
                     rt.coordinator.full_adapter_mut().arm_landed_chain(prefetch);
                 }
-                let res =
-                    self.install_state_hit_sync(seq_id, tokens, salt, hit, is_preemption_replay);
+                let res = self.install_state_hit_sync(
+                    seq_id,
+                    tokens,
+                    &[],
+                    salt,
+                    hit,
+                    is_preemption_replay,
+                );
                 if let Some(rt) = self.paged.as_mut() {
                     rt.coordinator.full_adapter_mut().disarm_landed_chain();
                 }
@@ -1553,6 +1724,7 @@ impl Inkling2Inner {
                         self.dspark_turn_contexts.remove(&seq_id);
                         self.scheduled_dspark.seq_lanes.remove(&seq_id);
                         self.scheduled_dspark.sync_decode_limit();
+                        self.clear_seq_image_lineage(seq_id);
                         Inkling2PrefixState {
                             effective_cached_prefix_len: matched,
                             suffix_len: tokens.len().saturating_sub(matched),
@@ -1990,7 +2162,15 @@ impl Inkling2Inner {
             }
             // Drain any in-flight `async_eval_arrays` command buffer from the just-closed turn so
             // dropping `ctx` immediately releases its MLX GPU ring buffers back to active memory.
-            crate::array::memory::synchronize();
+            if let Err(err) = crate::array::memory::synchronize_checked("inkling2_take_victim") {
+                tracing::warn!(
+                    target: "mlx_core::inkling2::scheduler",
+                    seq_id,
+                    error = %err,
+                    "Inkling2 draft-context victim eviction aborted: GPU synchronize failed"
+                );
+                return LedgerTaken::default();
+            }
             let active_before = crate::array::memory::active_memory_bytes();
             let Some(ctx) = self.dspark_turn_contexts.remove(&seq_id) else {
                 return LedgerTaken::default();
@@ -2639,6 +2819,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
     fn release_scheduled_cache(&mut self, seq_id: SeqId) -> Result<()> {
         self.abort_prefill_run(seq_id);
         self.release_scheduled_dspark(seq_id);
+        self.clear_seq_image_lineage(seq_id);
         if let Some(rt) = self.paged.as_mut() {
             rt.active_scheduled_seqs.remove(&seq_id);
             rt.state_store.clear_seq_checkpoint(seq_id);
@@ -2667,7 +2848,6 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.abort_prefill_run(seq_id);
         self.release_scheduled_dspark(seq_id);
 
-        let has_image_lineage = self.seq_has_image_lineage(seq_id);
         let now = self.governor_now();
         let governor = self
             .memory_registration
@@ -2675,11 +2855,11 @@ impl HybridSchedulerBackend for Inkling2Inner {
             .map(|g| (g.governor(), g.model_id()));
         if let Some(rt) = self.paged.as_mut() {
             let allow_cache = rt.seq_reuse_cache(seq_id);
-            if allow_cache && !has_image_lineage {
+            if allow_cache {
                 // 2. Preserve completed prefix state if we have a valid block-aligned frontier before
                 //    releasing the sequence's physical blocks so preemption replay can resume cleanly,
-                //    UNLESS the turn opted out of cache reuse (`reuse_cache == false`) or carries
-                //    multimodal image lineage.
+                //    UNLESS the turn opted out of cache reuse (`reuse_cache == false`).
+                //    Image-bearing sequences publish under their per-block `extra_keys`.
                 //    Splash 1.7.2 `Engine::vacateLane`: long replies (`>= prompt_replay + 2048`)
                 //    are kept as non-disposable `StateClass::Ordinary` (without eager write-behind)
                 //    so they survive Checkpoint-first eviction and spill to SSD on governor reclaim.
@@ -2699,6 +2879,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
                         .map(|t| t.to_vec())
                     && tokens.len() >= boundary as usize
                 {
+                    let extra_keys = rt.seq_extra_keys(seq_id, tokens.len());
                     let long_reply = prompt_tokens != u32::MAX && boundary >= long_reply_threshold;
                     let class = if long_reply {
                         StateClass::Ordinary
@@ -2710,31 +2891,44 @@ impl HybridSchedulerBackend for Inkling2Inner {
                         .get(&seq_id)
                         .filter(|(wb, _)| *wb == boundary)
                         .map(|(_, w)| w);
-                    let _ = rt.state_store.capture_boundary_with_window_and_options(
-                        &mut rt.coordinator,
-                        &conv,
-                        seq_id,
-                        &tokens,
-                        boundary,
-                        cache_salt,
-                        class,
-                        draft_win,
-                        governor,
-                        CaptureOptions {
-                            keep_prev_checkpoint: false,
-                            enqueue_write_behind: false,
-                            is_head: false,
-                            now,
-                        },
-                    );
+                    let _ = rt
+                        .state_store
+                        .capture_boundary_with_window_and_options_and_extra_keys(
+                            &mut rt.coordinator,
+                            &conv,
+                            seq_id,
+                            &tokens,
+                            boundary,
+                            &extra_keys,
+                            cache_salt,
+                            class,
+                            draft_win,
+                            governor,
+                            CaptureOptions {
+                                keep_prev_checkpoint: false,
+                                enqueue_write_behind: false,
+                                is_head: false,
+                                now,
+                            },
+                        );
                 }
 
-                // 3. Register full Group 0 blocks for prefix reuse, then release Group 0 + Group 1 + ShortConv.
-                let _ = rt.coordinator.register_full_blocks_for_reuse_for(
-                    seq_id,
-                    cache_salt,
-                    mode == PreemptionMode::Ssd,
-                );
+                // 3. Register full Group 0 blocks for prefix reuse (under `extra_keys`), then
+                //    release Group 0 + Group 1 + ShortConv.
+                let reuse_len = rt
+                    .coordinator
+                    .full_adapter()
+                    .request_tokens_for(seq_id)
+                    .map_or(0, |t| t.len());
+                let reuse_extra_keys = rt.seq_extra_keys(seq_id, reuse_len);
+                let _ = rt
+                    .coordinator
+                    .register_full_blocks_for_reuse_for_with_extra_keys(
+                        seq_id,
+                        &reuse_extra_keys,
+                        cache_salt,
+                        mode == PreemptionMode::Ssd,
+                    );
             }
             rt.active_scheduled_seqs.remove(&seq_id);
             rt.state_store.clear_seq_checkpoint(seq_id);
@@ -2838,6 +3032,10 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.has_speculative_draft() && self.paged.is_some()
     }
 
+    fn supports_sampled_adaptive_scheduled_speculation(&self) -> bool {
+        self.dflash2.is_none() && self.dspark.is_some()
+    }
+
     fn speculative_turn_requires_exclusive_lane(
         &self,
         params: &crate::engine::params::ChatParams,
@@ -2848,6 +3046,19 @@ impl HybridSchedulerBackend for Inkling2Inner {
             params,
             policy.mode,
         )
+    }
+
+    fn speculative_turn_exclusive_allows_concurrent_fallback(
+        &self,
+        params: &crate::engine::params::ChatParams,
+    ) -> bool {
+        let policy = super::dflash2::Inkling2VerifyTreePolicy::from_env();
+        policy.mode == super::dflash2::Inkling2VerifyTreeMode::Auto
+            && should_use_exclusive_verify_tree_lane(
+                self.dflash2.as_ref().map(|d| d.config.block_size),
+                params,
+                policy.mode,
+            )
     }
 
     fn scheduled_sampled_rows(&self) -> bool {
@@ -2930,6 +3141,45 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.verify_scheduled_dspark(rows)
     }
 
+    fn supports_device_scheduled_verify(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.paged.is_some()
+                && self.has_speculative_draft()
+                && unsafe { mlx_sys::mlx_metal_is_available() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn supports_greedy_scheduled_verify(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.paged.is_some()
+                && self.has_speculative_draft()
+                && unsafe { mlx_sys::mlx_metal_is_available() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn run_scheduled_verify_device(
+        &mut self,
+        rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyRow],
+        device_draft_ids: &[Option<&MxArray>],
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        self.verify_scheduled_dspark_device(rows, device_draft_ids, greedy_argmax)
+    }
+
+    fn patch_scheduled_verify_tokens(&mut self, seq_id: SeqId, tokens: &[u32]) -> Result<()> {
+        self.patch_scheduled_dspark_verify_tokens(seq_id, tokens)
+    }
+
     fn commit_scheduled_verify(
         &mut self,
         rows: &[crate::engine::hybrid_scheduler::ScheduledVerifyCommit],
@@ -2949,9 +3199,9 @@ impl HybridSchedulerBackend for Inkling2Inner {
         rt.coordinator
             .eval_pending_pool_writes_all()
             .map_err(Error::from_reason)?;
-        // Queue async evaluation of all updated ShortConv + DraftContextWindow states in ONE
-        // non-blocking batch (same MLX stream guarantees materialization before the next step
-        // reads them; durable StateDisk capture explicitly syncs via `eval_conv_state_arrays`).
+        // Queue checked async evaluation of any unevaluated ShortConv + DraftContextWindow states
+        // in ONE non-blocking batch (same MLX stream guarantees materialization before the next
+        // step reads them; durable StateDisk capture explicitly syncs via `eval_conv_state_arrays`).
         let mut conv_arrays: Vec<&MxArray> = Vec::with_capacity(rows.len() * (48 * 4 + 1));
         for &(seq_id, _) in rows {
             if let Some(conv) = rt.conv_states.get(&seq_id) {
@@ -2966,8 +3216,12 @@ impl HybridSchedulerBackend for Inkling2Inner {
                 dw.collect_arrays(&mut conv_arrays);
             }
         }
+        conv_arrays.retain(|arr| !arr.is_available());
         if !conv_arrays.is_empty() {
-            MxArray::async_eval_arrays(&conv_arrays);
+            MxArray::flush_graph_barrier_with_context(
+                &conv_arrays,
+                "inkling2_finish_decode_batch",
+            )?;
         }
         for &(seq_id, _) in rows {
             rt.coordinator
@@ -3470,7 +3724,7 @@ mod verify_tree_routing_tests {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -7865,7 +8119,7 @@ pub(super) mod tests {
             let draft_cfg = inner.dflash2.as_ref().expect("dflash2").config.clone();
             let mut ctx = Inkling2Dflash2Context::new(&draft_cfg);
             let _ = inner
-                .paged_prefill_dflash2_with_taps(seq_id, &prompt, &prefix, &mut ctx)
+                .paged_prefill_dflash2_with_taps(seq_id, &prompt, None, &prefix, &mut ctx)
                 .expect("prefill dflash2");
             assert_eq!(ctx.committed_len() as u32, 32);
             inner
@@ -8425,7 +8679,7 @@ pub(super) mod tests {
         }
         let mut ctx_base = Inkling2Dflash2Context::new(&draft_cfg);
         let logits_base = inner
-            .paged_prefill_dflash2_with_taps(1, &prompt, &prefix_base, &mut ctx_base)
+            .paged_prefill_dflash2_with_taps(1, &prompt, None, &prefix_base, &mut ctx_base)
             .expect("healthy exclusive DFlash2 prefill");
         let logits_base_vec = logits_base.to_float32().expect("base logits f32").to_vec();
         assert_eq!(ctx_base.committed_len() as usize, prompt.len());
@@ -8485,7 +8739,7 @@ pub(super) mod tests {
         };
         let mut ctx_inj = Inkling2Dflash2Context::new(&draft_cfg);
         let logits_inj = inner
-            .paged_prefill_dflash2_with_taps(2, &prompt, &prefix_inj, &mut ctx_inj)
+            .paged_prefill_dflash2_with_taps(2, &prompt, None, &prefix_inj, &mut ctx_inj)
             .expect("exclusive DFlash2 prefill must survive rolling checkpoint capture failure");
         let logits_inj_vec = logits_inj.to_float32().expect("inj logits f32").to_vec();
         assert_eq!(
@@ -11669,13 +11923,26 @@ pub(super) mod tests {
             );
         }
 
-        // 2. Live text continuation Turn 2 extending past block 1 (to 72 tokens = 2 full blocks):
-        //    `prepare_prefix_sync` must preserve image lineage, and `finalize_paged_turn` must
-        //    re-register blocks 0..2 with image A's extra_keys (NEVER poisoning empty extra_keys!).
+        // 2. Live continuation Turn 2 extending past block 1 (to 72 tokens = 2 full blocks):
+        //    `prepare_prefix_sync_with_extra_keys` with matching image A lineage must live-continue,
+        //    preserve image lineage, and `finalize_paged_turn` must re-register blocks 0..2 AND
+        //    store a `StateStore` anchor under image A's extra_keys (NEVER poisoning empty or
+        //    other-image extra_keys!).
         let mut turn2_tokens = expanded_tokens.clone();
         turn2_tokens.extend(200..232);
+        let turn2_keys_a = {
+            let bs = inner.paged.as_ref().unwrap().coordinator.block_size();
+            crate::engine::build_paged_extra_keys(turn2_tokens.len(), bs, &pos_a)
+        };
         let p2 = inner
-            .prepare_prefix_sync(seq_id, &turn2_tokens, true, salt)
+            .prepare_prefix_sync_with_extra_keys(
+                seq_id,
+                &turn2_tokens,
+                true,
+                salt,
+                Some((key_a, &pos_a)),
+                &turn2_keys_a,
+            )
             .expect("live continuation");
         assert!(p2.live_continuation);
         assert_eq!(inner.cached_image_key, Some(key_a));
@@ -11692,6 +11959,7 @@ pub(super) mod tests {
             rt.coordinator
                 .record_tokens_all(seq_id, &turn2_tokens[p2.effective_cached_prefix_len..])
                 .unwrap();
+            rt.record_block_boundary_conv(seq_id, 64);
         }
         inner.finalize_paged_turn(true, salt);
         {
@@ -11699,12 +11967,18 @@ pub(super) mod tests {
             let bs = rt.coordinator.block_size();
             let empty_keys = crate::engine::build_paged_extra_keys(turn2_tokens.len(), bs, &[]);
             let keys_a = crate::engine::build_paged_extra_keys(turn2_tokens.len(), bs, &pos_a);
+            let keys_b = crate::engine::build_paged_extra_keys(turn2_tokens.len(), bs, &pos_b);
             {
                 let full = rt.coordinator.full_adapter_mut();
                 assert_eq!(
                     probe_prefix(full, &turn2_tokens, &empty_keys, salt),
                     0,
                     "live continuation must NOT poison Group 0 PrefixRegistry under empty extra_keys"
+                );
+                assert_eq!(
+                    probe_prefix(full, &turn2_tokens, &keys_b, salt),
+                    0,
+                    "image B must NOT hit image A's Group 0 blocks"
                 );
                 assert_eq!(
                     probe_prefix(full, &turn2_tokens, &keys_a, salt),
@@ -11714,9 +11988,46 @@ pub(super) mod tests {
             }
             assert_eq!(
                 rt.state_store.store.entries().count(),
-                0,
-                "multimodal live continuation must NOT capture into text-lineage StateStore"
+                1,
+                "multimodal live continuation must capture into image-keyed StateStore"
             );
+            let mut query_t2 = turn2_tokens.clone();
+            query_t2.push(999);
+            let query_empty = crate::engine::build_paged_extra_keys(query_t2.len(), bs, &[]);
+            let query_a = crate::engine::build_paged_extra_keys(query_t2.len(), bs, &pos_a);
+            let query_b = crate::engine::build_paged_extra_keys(query_t2.len(), bs, &pos_b);
+            assert!(
+                rt.state_store
+                    .lookup_deepest_restorable_with_extra_keys(
+                        &rt.coordinator,
+                        &query_t2,
+                        &query_empty,
+                        salt,
+                    )
+                    .is_none(),
+                "text-only StateStore lookup MUST miss image A's anchor"
+            );
+            assert!(
+                rt.state_store
+                    .lookup_deepest_restorable_with_extra_keys(
+                        &rt.coordinator,
+                        &query_t2,
+                        &query_b,
+                        salt,
+                    )
+                    .is_none(),
+                "image B StateStore lookup MUST miss image A's anchor"
+            );
+            let hit_a = rt
+                .state_store
+                .lookup_deepest_restorable_with_extra_keys(
+                    &rt.coordinator,
+                    &query_t2,
+                    &query_a,
+                    salt,
+                )
+                .expect("image A StateStore lookup MUST hit image A's anchor");
+            assert_eq!(hit_a.depth, 64);
         }
     }
 
@@ -11753,46 +12064,92 @@ pub(super) mod tests {
         let salt = 0xBB22u64;
 
         // 1. Seed sticky multimodal image state on `seq_id = 0`.
+        let mm_positions = vec![(4, 0x1111), (4, 0x2222)];
+        let mm_tokens: Vec<u32> = (500..540).collect();
         inner.cached_image_key = Some(0xDEAD_BEEF);
         {
             let rt = inner.paged.as_mut().unwrap();
             rt.active_seq = seq_id;
             rt.reset_sequence(seq_id, &inner.config).unwrap();
-            let mm_tokens: Vec<u32> = (500..540).collect();
             rt.coordinator
                 .record_tokens_all(seq_id, &mm_tokens)
                 .unwrap();
             rt.record_block_boundary_conv(seq_id, 32);
-            rt.cached_paged_image_token_positions = vec![(4, 0x1111), (4, 0x2222)];
+            rt.cached_paged_image_token_positions = mm_positions.clone();
             rt.seq_image_lineage
-                .insert(seq_id, (0xDEAD_BEEF, vec![(4, 0x1111), (4, 0x2222)]));
+                .insert(seq_id, (0xDEAD_BEEF, mm_positions.clone()));
         }
 
-        // Verify `preempt_scheduled_cache` skips StateStore capture & PrefixRegistry registration
-        // while `seq_id` carries image lineage (even when another owner is installed on `self`).
+        // Verify `preempt_scheduled_cache` isolates image-bearing state under `extra_keys`
+        // (even when another owner is installed on `self`): stored in `StateStore` under
+        // `mm_positions`'s `extra_keys`, NEVER hitting empty/other-image lookups!
         inner.cached_image_key = None; // simulate another text owner installed on `self`
         inner
             .preempt_scheduled_cache(seq_id, salt, PreemptionMode::Recompute)
             .expect("preempt multimodal seq");
         {
             let rt = inner.paged.as_mut().unwrap();
-            assert_eq!(
-                rt.state_store.store.entries().count(),
-                0,
-                "preempt_scheduled_cache must skip StateStore capture for image-bearing seq"
-            );
-            let mm_tokens: Vec<u32> = (500..540).collect();
             let empty = crate::engine::build_paged_extra_keys(mm_tokens.len(), 32, &[]);
+            let mm_keys = crate::engine::build_paged_extra_keys(mm_tokens.len(), 32, &mm_positions);
+            let other_keys = crate::engine::build_paged_extra_keys(
+                mm_tokens.len(),
+                32,
+                &[(4, 0x3333), (4, 0x4444)],
+            );
+            assert!(
+                rt.state_store
+                    .lookup_deepest_restorable_with_extra_keys(
+                        &rt.coordinator,
+                        &mm_tokens,
+                        &empty,
+                        salt,
+                    )
+                    .is_none(),
+                "preempted image-bearing anchor MUST miss empty extra_keys lookup"
+            );
+            assert!(
+                rt.state_store
+                    .lookup_deepest_restorable_with_extra_keys(
+                        &rt.coordinator,
+                        &mm_tokens,
+                        &other_keys,
+                        salt,
+                    )
+                    .is_none(),
+                "preempted image-bearing anchor MUST miss different-image extra_keys lookup"
+            );
+            assert_eq!(
+                rt.state_store
+                    .lookup_deepest_restorable_with_extra_keys(
+                        &rt.coordinator,
+                        &mm_tokens,
+                        &mm_keys,
+                        salt,
+                    )
+                    .map(|h| h.depth),
+                Some(32),
+                "preempted image-bearing anchor MUST hit matching extra_keys lookup"
+            );
             let full = rt.coordinator.full_adapter_mut();
             full.reset_for_new_request(778).unwrap();
-            let hit = full
+            let hit_empty = full
                 .find_cached_prefix_per_block(&mm_tokens, &empty, salt, false)
                 .unwrap()
                 .cached_token_count;
             let _ = full.release_request_for(778);
+            full.reset_for_new_request(778).unwrap();
+            let hit_mm = full
+                .find_cached_prefix_per_block(&mm_tokens, &mm_keys, salt, false)
+                .unwrap()
+                .cached_token_count;
+            let _ = full.release_request_for(778);
             assert_eq!(
-                hit, 0,
+                hit_empty, 0,
                 "preempt_scheduled_cache must not register image-bearing blocks under empty extra_keys"
+            );
+            assert_eq!(
+                hit_mm, 32,
+                "preempt_scheduled_cache must register image-bearing blocks under matching extra_keys"
             );
         }
 
@@ -11832,18 +12189,18 @@ pub(super) mod tests {
             rt.record_block_boundary_conv(seq_id, 32);
         }
         inner.finalize_paged_turn(true, salt);
-        let stored_after_turn2 = inner
+        let text_entry_id = inner
             .paged
             .as_ref()
             .unwrap()
             .state_store
-            .store
-            .entries()
-            .count();
-        assert!(
-            stored_after_turn2 >= 1,
-            "finalize_paged_turn must capture cold text Turn 2 into StateStore once sticky key is cleared"
-        );
+            .lookup_deepest_restorable(
+                &inner.paged.as_ref().unwrap().coordinator,
+                &text_turn2,
+                salt,
+            )
+            .expect("finalize_paged_turn must capture cold text Turn 2 into StateStore once sticky key is cleared")
+            .id;
 
         // 3. Re-arm sticky `cached_image_key` on a new sequence and hit the text-only StateStore entry
         //    via `prepare_prefix_sync`: text-only StateStore hit must ALSO clear sticky image lineage!
@@ -11877,7 +12234,7 @@ pub(super) mod tests {
         //    blocks are evicted to SSD (proving `should_park` is re-enabled after cold clear!).
         {
             let rt = inner.paged.as_mut().unwrap();
-            let entry_id = rt.state_store.store.entries().next().unwrap().id();
+            let entry_id = text_entry_id;
             let _ = rt.state_store.reclaim_entry(&rt.coordinator, entry_id);
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
@@ -16412,5 +16769,2020 @@ pub(super) mod tests {
                 "HostBudgetAccount must stay byte-exact after releasing all 4 sequences"
             );
         }
+    }
+
+    #[test]
+    fn scheduled_device_id_and_greedy_argmax_verify_parity_patching_and_rollback() {
+        use crate::array::{DType, MxArray};
+        use crate::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
+        };
+        use crate::stream::{DeviceType, Stream};
+
+        let make_prefilled = |seqs: &[(u32, &[u32], bool)]| {
+            let mut inner = build_synthetic_dflash2_inner_with_window(256, None, 16, 4);
+            let stream = Stream::default(DeviceType::Gpu);
+            for &(seq_id, prompt, spec) in seqs {
+                let prefix = inner
+                    .prepare_prefix_sync(seq_id, prompt, true, 0)
+                    .expect("prepare_prefix_sync");
+                if spec {
+                    assert!(
+                        inner
+                            .begin_scheduled_speculation(seq_id, 0)
+                            .expect("begin_scheduled_speculation")
+                    );
+                }
+                let _ = inner
+                    .run_scheduled_prefill_slice(
+                        seq_id,
+                        prompt,
+                        &prefix,
+                        0,
+                        prompt.len(),
+                        stream,
+                        true,
+                    )
+                    .expect("prefill slice");
+                inner
+                    .reserve_scheduled_speculation(seq_id, 8)
+                    .expect("reserve lookahead");
+            }
+            inner
+        };
+
+        // 1. Capability flags active on Metal paged runtime.
+        let probe = make_prefilled(&[(1, &[11, 12, 13, 14, 15, 16], true)]);
+        assert!(probe.supports_device_scheduled_verify());
+        assert!(probe.supports_greedy_scheduled_verify());
+
+        // 2. 1-lane wave: Device-ID + GreedyArgmax vs Host-ID FullSoftcap + argmax.
+        {
+            let prompt: &[u32] = &[11, 12, 13, 14, 15, 16];
+            let mut host_m = make_prefilled(&[(1, prompt, true)]);
+            let mut dev_m = make_prefilled(&[(1, prompt, true)]);
+
+            let real_toks = vec![20u32, 21, 22, 23, 24];
+            let host_logits = host_m
+                .run_scheduled_verify(&[ScheduledVerifyRow {
+                    seq_id: 1,
+                    first_position: prompt.len() as u32,
+                    tokens: real_toks.clone(),
+                    speculative: true,
+                }])
+                .expect("host verify");
+            let host_argmax = host_logits
+                .argmax(-1, None)
+                .unwrap()
+                .astype(DType::Int32)
+                .unwrap()
+                .reshape(&[real_toks.len() as i64])
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            host_m
+                .retract_open_dspark_wave()
+                .expect("close host ticket");
+
+            let dev_drafts = MxArray::from_int32(&[21, 22, 23, 24], &[4])
+                .unwrap()
+                .add(&MxArray::scalar_int(0).unwrap())
+                .unwrap();
+            assert!(!dev_drafts.is_available());
+            let dev_argmax_arr = dev_m
+                .run_scheduled_verify_device(
+                    &[ScheduledVerifyRow {
+                        seq_id: 1,
+                        first_position: prompt.len() as u32,
+                        tokens: vec![20, 0, 0, 0, 0],
+                        speculative: true,
+                    }],
+                    &[Some(&dev_drafts)],
+                    true,
+                )
+                .expect("device greedy verify");
+            assert_eq!(dev_argmax_arr.dtype().unwrap(), DType::Int32);
+            assert_eq!(dev_argmax_arr.shape().unwrap().as_ref(), &[5]);
+            let dev_argmax = dev_argmax_arr.to_int32().unwrap().to_vec();
+            assert_eq!(
+                dev_argmax, host_argmax,
+                "1-lane device-ID GreedyArgmax must match host FullSoftcap + argmax bit-for-bit"
+            );
+
+            // Placeholder records must exist across BOTH Global and SWA before patching.
+            {
+                let rt = dev_m.paged.as_ref().unwrap();
+                for gid in 0..rt.coordinator.groups().len() {
+                    let rec = rt
+                        .coordinator
+                        .adapter(gid)
+                        .unwrap()
+                        .request_tokens_for(1)
+                        .unwrap();
+                    assert_eq!(&rec[prompt.len()..], &[u32::MAX; 5]);
+                }
+            }
+
+            // Patch placeholders with real host tokens and commit `keep = 3`.
+            dev_m
+                .patch_scheduled_verify_tokens(1, &real_toks)
+                .expect("patch seq 1");
+            let commit_res = dev_m
+                .commit_scheduled_verify(&[ScheduledVerifyCommit { seq_id: 1, keep: 3 }])
+                .expect("commit seq 1");
+            assert!(commit_res[0].is_ok());
+
+            // Both Global & SWA recorded histories AND DFlash2 draft context provenance must hold
+            // exact real tokens (zero `u32::MAX` or placeholder `0`s).
+            let mut expected = prompt.to_vec();
+            expected.extend_from_slice(&real_toks[..3]);
+            {
+                let rt = dev_m.paged.as_ref().unwrap();
+                for gid in 0..rt.coordinator.groups().len() {
+                    let rec = rt
+                        .coordinator
+                        .adapter(gid)
+                        .unwrap()
+                        .request_tokens_for(1)
+                        .unwrap();
+                    assert_eq!(
+                        rec,
+                        expected.as_slice(),
+                        "group {gid} recorded tokens mismatch"
+                    );
+                }
+            }
+            if let Some(lane) = dev_m.scheduled_dspark.seq_lanes.get(&1)
+                && let crate::models::inkling2::dflash2::Inkling2DraftContext::Dflash2(ref dctx) =
+                    lane.ctx
+            {
+                assert_eq!(
+                    dctx.cache.token_history(),
+                    expected.as_slice(),
+                    "on_patch_verify_tokens must update DFlash2 token provenance"
+                );
+            }
+        }
+
+        // 3. Multi-lane wave (2 ragged speculative lanes + 1 AR peer):
+        //    (a) device-ID + GreedyArgmax, (b) host-ID + GreedyArgmax, (c) device-ID + FullSoftcap
+        //    must all match host-ID FullSoftcap bit-for-bit!
+        {
+            let p1: &[u32] = &[10, 11, 12, 13, 14, 15];
+            let p2: &[u32] = &[30, 31, 32, 33, 34, 35, 36, 37];
+            let p3: &[u32] = &[50, 51, 52, 53, 54];
+            let setup = [(1u32, p1, true), (2u32, p2, true), (3u32, p3, false)];
+
+            let mut host_m = make_prefilled(&setup);
+            let mut dev_greedy_m = make_prefilled(&setup);
+            let mut host_greedy_m = make_prefilled(&setup);
+            let mut dev_logits_m = make_prefilled(&setup);
+
+            let r1 = vec![20u32, 21, 22, 23, 24]; // 5 rows (full accept test)
+            let r2 = vec![40u32, 41, 42, 43]; // 4 rows (partial accept test)
+            let r3 = vec![60u32]; // 1 row AR peer
+            let total_rows = r1.len() + r2.len() + r3.len();
+
+            let host_rows = vec![
+                ScheduledVerifyRow {
+                    seq_id: 1,
+                    first_position: p1.len() as u32,
+                    tokens: r1.clone(),
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 2,
+                    first_position: p2.len() as u32,
+                    tokens: r2.clone(),
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 3,
+                    first_position: p3.len() as u32,
+                    tokens: r3.clone(),
+                    speculative: false,
+                },
+            ];
+            let host_logits = host_m.run_scheduled_verify(&host_rows).expect("host wave");
+            let host_logits_f32 = host_logits.to_float32().unwrap().to_vec();
+            let host_argmax = host_logits
+                .argmax(-1, None)
+                .unwrap()
+                .astype(DType::Int32)
+                .unwrap()
+                .reshape(&[total_rows as i64])
+                .unwrap()
+                .to_int32()
+                .unwrap()
+                .to_vec();
+            host_m
+                .retract_open_dspark_wave()
+                .expect("close host multi-lane ticket");
+
+            let d1 = MxArray::from_int32(&[21, 22, 23, 24], &[4]).unwrap();
+            let d2 = MxArray::from_int32(&[41, 42, 43], &[3]).unwrap();
+            let dev_rows = vec![
+                ScheduledVerifyRow {
+                    seq_id: 1,
+                    first_position: p1.len() as u32,
+                    tokens: vec![20, 0, 0, 0, 0],
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 2,
+                    first_position: p2.len() as u32,
+                    tokens: vec![40, 0, 0, 0],
+                    speculative: true,
+                },
+                ScheduledVerifyRow {
+                    seq_id: 3,
+                    first_position: p3.len() as u32,
+                    tokens: r3.clone(),
+                    speculative: false,
+                },
+            ];
+
+            // (a) Device-ID + GreedyArgmax
+            let dev_greedy = dev_greedy_m
+                .run_scheduled_verify_device(&dev_rows, &[Some(&d1), Some(&d2), None], true)
+                .expect("device greedy multi-lane wave");
+            assert_eq!(dev_greedy.shape().unwrap().as_ref(), &[total_rows as i64]);
+            assert_eq!(
+                dev_greedy.to_int32().unwrap().as_ref(),
+                host_argmax.as_slice(),
+                "multi-lane device-ID GreedyArgmax mismatch"
+            );
+            dev_greedy_m
+                .patch_scheduled_verify_tokens(1, &r1)
+                .expect("patch 1");
+            dev_greedy_m
+                .patch_scheduled_verify_tokens(2, &r2)
+                .expect("patch 2");
+            let commits = dev_greedy_m
+                .commit_scheduled_verify(&[
+                    ScheduledVerifyCommit { seq_id: 1, keep: 5 },
+                    ScheduledVerifyCommit { seq_id: 2, keep: 2 },
+                    ScheduledVerifyCommit { seq_id: 3, keep: 1 },
+                ])
+                .expect("commit wave");
+            assert!(commits.iter().all(Result::is_ok));
+            assert_eq!(dev_greedy_m.scheduled_dspark.multi_lane_verify_waves, 1);
+
+            // (b) Host-ID + GreedyArgmax
+            let host_greedy = host_greedy_m
+                .run_scheduled_verify_device(&host_rows, &[None, None, None], true)
+                .expect("host greedy multi-lane wave");
+            assert_eq!(
+                host_greedy.to_int32().unwrap().as_ref(),
+                host_argmax.as_slice(),
+                "multi-lane host-ID GreedyArgmax mismatch"
+            );
+            host_greedy_m
+                .retract_open_dspark_wave()
+                .expect("close host_greedy ticket");
+
+            // (c) Device-ID + FullSoftcap logits parity
+            let dev_full = dev_logits_m
+                .run_scheduled_verify_device(&dev_rows, &[Some(&d1), Some(&d2), None], false)
+                .expect("device full logits multi-lane wave");
+            let dev_full_f32 = dev_full.to_float32().unwrap().to_vec();
+            dev_logits_m
+                .retract_open_dspark_wave()
+                .expect("close dev_logits ticket");
+            assert_eq!(
+                dev_full_f32.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                host_logits_f32
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+                "multi-lane device-ID FullSoftcap logits must be bit-identical to host-ID"
+            );
+        }
+
+        // 4. Clean error rollback: unpatched device lane fails commit without harming patched peer,
+        //    and invalid device_draft_ids shape retracts cleanly with zero placeholder leakage.
+        {
+            let p1: &[u32] = &[10, 11, 12, 13, 14, 15];
+            let p2: &[u32] = &[30, 31, 32, 33, 34, 35];
+            let mut m = make_prefilled(&[(1, p1, true), (2, p2, true)]);
+
+            let bad_shape = MxArray::from_int32(&[21, 22], &[2]).unwrap();
+            assert!(
+                m.run_scheduled_verify_device(
+                    &[ScheduledVerifyRow {
+                        seq_id: 1,
+                        first_position: p1.len() as u32,
+                        tokens: vec![20, 0, 0, 0, 0],
+                        speculative: true,
+                    }],
+                    &[Some(&bad_shape)],
+                    true,
+                )
+                .is_err()
+            );
+            assert!(m.scheduled_dspark.lane_batch.is_none());
+
+            let d1 = MxArray::from_int32(&[21, 22, 23], &[3]).unwrap();
+            let d2 = MxArray::from_int32(&[41, 42, 43], &[3]).unwrap();
+            let out = m
+                .run_scheduled_verify_device(
+                    &[
+                        ScheduledVerifyRow {
+                            seq_id: 1,
+                            first_position: p1.len() as u32,
+                            tokens: vec![20, 0, 0, 0],
+                            speculative: true,
+                        },
+                        ScheduledVerifyRow {
+                            seq_id: 2,
+                            first_position: p2.len() as u32,
+                            tokens: vec![40, 0, 0, 0],
+                            speculative: true,
+                        },
+                    ],
+                    &[Some(&d1), Some(&d2)],
+                    true,
+                )
+                .expect("open wave");
+            out.eval();
+
+            // Patch ONLY seq 2, leave seq 1 unpatched -> seq 1 must fail & retract to p1.len(),
+            // while seq 2 commits cleanly!
+            m.patch_scheduled_verify_tokens(2, &[40, 41, 42, 43])
+                .expect("patch seq 2");
+            let res = m
+                .commit_scheduled_verify(&[
+                    ScheduledVerifyCommit { seq_id: 1, keep: 2 },
+                    ScheduledVerifyCommit { seq_id: 2, keep: 3 },
+                ])
+                .expect("commit");
+            assert!(
+                res[0]
+                    .as_ref()
+                    .unwrap_err()
+                    .reason
+                    .contains("not patched before commit")
+            );
+            assert!(res[1].is_ok());
+
+            let rt = m.paged.as_ref().unwrap();
+            for gid in 0..rt.coordinator.groups().len() {
+                let a = rt.coordinator.adapter(gid).unwrap();
+                assert_eq!(a.request_tokens_for(1).unwrap(), p1);
+                assert_eq!(
+                    a.request_tokens_for(2).unwrap(),
+                    &[30, 31, 32, 33, 34, 35, 40, 41, 42]
+                );
+            }
+        }
+    }
+
+    /// Build a synthetic WordLevel Inkling2 tokenizer whose control tokens use the exact
+    /// official Inkling2 token IDs (`CONTENT_IMAGE_ID = 200_005`, `IMAGE_PAD_ID = 200_054`, etc.)
+    /// so `render_inkling2_chat_messages_to_ids` + `expand_image_tokens` work identically to a
+    /// real Inkling-2-Mini checkpoint.
+    fn build_synthetic_multimodal_inkling2_tokenizer() -> crate::tokenizer::Qwen3Tokenizer {
+        use crate::tools::inkling::*;
+
+        let mut vocab = serde_json::Map::new();
+        for (i, ch) in (32u8..=126u8).enumerate() {
+            vocab.insert((ch as char).to_string(), serde_json::json!(i));
+        }
+        vocab.insert("\n".to_string(), serde_json::json!(95));
+
+        let control_entries: &[(&str, u32)] = &[
+            (END_OF_TEXT, 199_998),
+            (MESSAGE_USER, MESSAGE_USER_ID),
+            (MESSAGE_MODEL, MESSAGE_MODEL_ID),
+            (MESSAGE_SYSTEM, MESSAGE_SYSTEM_ID),
+            (MESSAGE_TOOL, MESSAGE_TOOL_ID),
+            (CONTENT_TEXT, CONTENT_TEXT_ID),
+            (CONTENT_IMAGE, CONTENT_IMAGE_ID),
+            (CONTENT_MODEL_END_SAMPLING, CONTENT_MODEL_END_SAMPLING_ID),
+            (CONTENT_THINKING, CONTENT_THINKING_ID),
+            (END_MESSAGE, END_MESSAGE_ID),
+            (CONTENT_TOOL_ERROR, CONTENT_TOOL_ERROR_ID),
+            (CONTENT_XML, CONTENT_XML_ID),
+            (BEGIN_OF_TEXT, BEGIN_OF_TEXT_ID),
+            (CONTENT_INVOKE_TOOL_JSON, CONTENT_INVOKE_TOOL_JSON_ID),
+            (IMAGE_PAD, IMAGE_PAD_ID),
+            (CONTENT_INVOKE_TOOL_TEXT, CONTENT_INVOKE_TOOL_TEXT_ID),
+        ];
+        for &(content, id) in control_entries {
+            vocab.insert(content.to_string(), serde_json::json!(id));
+        }
+        let added_tokens: Vec<serde_json::Value> = control_entries
+            .iter()
+            .map(|&(content, id)| {
+                serde_json::json!({
+                    "id": id,
+                    "content": content,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                })
+            })
+            .collect();
+
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Split",
+                "pattern": { "Regex": "." },
+                "behavior": "Isolated",
+                "invert": false
+            },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": vocab,
+                "unk_token": "?"
+            }
+        });
+        let tok = tokenizers::Tokenizer::from_bytes(tokenizer_json.to_string().as_bytes())
+            .expect("build multimodal WordLevel tokenizer");
+        assert_eq!(tok.token_to_id(CONTENT_IMAGE), Some(CONTENT_IMAGE_ID));
+        assert_eq!(tok.token_to_id(IMAGE_PAD), Some(IMAGE_PAD_ID));
+        crate::tokenizer::Qwen3Tokenizer::from_tokenizer(tok, None).expect("wrap Qwen3Tokenizer")
+    }
+
+    /// Build a fast synthetic `Inkling2VisionEncoder` (`patch_size=4, spatial_merge_size=2 ->
+    /// alignment=8, hidden_size=16, 1 ViT block, projection_dim=256`) with deterministic
+    /// pixel-sensitive weights so distinct RGB images produce distinct projected embeddings.
+    fn build_synthetic_vision_encoder(
+        projection_dim: usize,
+    ) -> crate::models::inkling2::vision::Inkling2VisionEncoder {
+        use crate::array::{DType, MxArray};
+        use crate::models::inkling2::config::Inkling2VisionConfig;
+        use crate::models::inkling2::vision::{
+            Inkling2VisionBlock, Inkling2VisionEncoder, VisionLinear,
+        };
+        use crate::nn::LayerNorm;
+
+        let cfg = Inkling2VisionConfig {
+            hidden_size: 16,
+            intermediate_size: 16,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            image_size: 8,
+            patch_size: 4,
+            spatial_merge_size: 2,
+            projection_dim,
+            layer_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+        };
+        let d = 16i64;
+        let ones_d = MxArray::ones(&[d], Some(DType::Float32)).unwrap();
+        let zeros_d = MxArray::zeros(&[d], Some(DType::Float32)).unwrap();
+        let block = Inkling2VisionBlock {
+            norm1: LayerNorm::from_weights(&ones_d, Some(&zeros_d), Some(1e-5)).unwrap(),
+            q_proj: VisionLinear::from_weights(&det_bf16(701, &[d, d], 0.1, 0.0), None).unwrap(),
+            k_proj: VisionLinear::from_weights(&det_bf16(702, &[d, d], 0.1, 0.0), None).unwrap(),
+            v_proj: VisionLinear::from_weights(&det_bf16(703, &[d, d], 0.1, 0.0), None).unwrap(),
+            o_proj: VisionLinear::from_weights(&det_bf16(704, &[d, d], 0.1, 0.0), None).unwrap(),
+            ls1: MxArray::from_float32(&[0.25f32; 16], &[d]).unwrap(),
+            norm2: LayerNorm::from_weights(&ones_d, Some(&zeros_d), Some(1e-5)).unwrap(),
+            fc1: VisionLinear::from_weights(&det_bf16(705, &[d, d], 0.1, 0.0), None).unwrap(),
+            fc2: VisionLinear::from_weights(&det_bf16(706, &[d, d], 0.1, 0.0), None).unwrap(),
+            ls2: MxArray::from_float32(&[0.25f32; 16], &[d]).unwrap(),
+        };
+        let merged_dim = 64i64; // (spatial_merge_size^2) * hidden_size = 4 * 16
+        Inkling2VisionEncoder {
+            config: cfg,
+            class_embedding: det_f32(710, &[d], 0.05, 0.0),
+            class_position_embedding: det_f32(711, &[d], 0.05, 0.0),
+            patch_weight_flat: det_f32(712, &[d, 3 * 4 * 4], 0.35, 0.0),
+            position_embedding: det_f32(713, &[4, d], 0.05, 0.0),
+            pre_ln: LayerNorm::from_weights(&ones_d, Some(&zeros_d), Some(1e-5)).unwrap(),
+            blocks: vec![block],
+            proj_fc1: VisionLinear::from_weights(
+                &det_bf16(714, &[merged_dim, merged_dim], 0.25, 0.0),
+                None,
+            )
+            .unwrap(),
+            proj_fc2: VisionLinear::from_weights(
+                &det_bf16(715, &[projection_dim as i64, merged_dim], 0.4, 0.0),
+                None,
+            )
+            .unwrap(),
+        }
+    }
+
+    /// Build a synthetic Inkling2+DFlash2+ViT inner model with an expanded `embed_tokens` table
+    /// covering Inkling2's official special token IDs (`200_000..200_058`) and a deterministic
+    /// synthetic vision encoder.
+    fn build_synthetic_multimodal_dflash2_inner(
+        max_model_len: u32,
+        draft_sliding_window: usize,
+    ) -> crate::models::inkling2::model::Inkling2Inner {
+        use crate::array::{DType, MxArray};
+        use crate::nn::Embedding;
+
+        let mut inner =
+            build_synthetic_dflash2_inner_with_window(max_model_len, None, draft_sliding_window, 2);
+        let d = inner.config.hidden_size as i64;
+        let base_w = inner.embed_tokens.get_weight();
+        let mid_zeros = MxArray::zeros(&[200_000 - 128, d], Some(DType::BFloat16)).unwrap();
+        let ctrl_w = det_bf16(888, &[58, d], 0.35, 0.1);
+        let full_embed_w =
+            MxArray::concatenate_many(vec![&base_w, &mid_zeros, &ctrl_w], Some(0)).unwrap();
+        full_embed_w.eval();
+        inner.embed_tokens = Embedding::from_weight(&full_embed_w).expect("expanded embed_tokens");
+        inner.vision_encoder = Some(build_synthetic_vision_encoder(inner.config.hidden_size));
+        inner.tokenizer = Some(Arc::new(build_synthetic_multimodal_inkling2_tokenizer()));
+        inner
+    }
+
+    fn make_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode solid png");
+        bytes
+    }
+
+    fn send_release_cache_owner(
+        sched: &mut Inkling2SchedulerState,
+        tx: &mpsc::UnboundedSender<Inkling2Cmd>,
+        rx: &mut mpsc::UnboundedReceiver<Inkling2Cmd>,
+        owner_id: &str,
+    ) {
+        let (reply, mut done_rx) = tokio::sync::oneshot::channel();
+        tx.send(Inkling2Cmd::Chat(Box::new(ChatCmd::ReleaseCacheOwner {
+            owner_id: owner_id.to_string(),
+            reply,
+        })))
+        .expect("send ReleaseCacheOwner");
+        loop {
+            match done_rx.try_recv() {
+                Ok(res) => {
+                    res.expect("ReleaseCacheOwner succeeded");
+                    return;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    let _ = sched.drive(rx);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("ReleaseCacheOwner reply channel closed");
+                }
+            }
+        }
+    }
+
+    fn make_chat_msg(role: &str, content: &str, images: Option<Vec<Vec<u8>>>) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: images.map(|imgs| imgs.into_iter().map(Into::into).collect()),
+            audio: None,
+        }
+    }
+
+    fn multimodal_dflash2_config(owner: &str, max_tokens: i32, salt: &str) -> ChatConfig {
+        let mut cfg = exclusive_dflash2_config(owner, max_tokens, salt);
+        cfg.report_performance = Some(true);
+        cfg
+    }
+
+    /// E2E `/v1/messages` regression:
+    /// Turn 1 image `Start` -> `ReleaseCacheOwner` (`disposeSession`) -> Turn 2 full-history
+    /// image `Start` with a BRAND NEW `cacheOwnerId`:
+    /// - gets `cached_tokens > 0` (covering Turn 1's image + prompt/reply full blocks)
+    /// - skips ViT completely (`vision_encode_calls == 0`)
+    /// - runs DFlash2 speculative decoding (`mtp_cycles > 0`)
+    /// - produces bit-exact tokens/text matching a cold Turn 2!
+    #[test]
+    fn multimodal_turn1_dispose_turn2_new_owner_hits_state_store_skips_vit_runs_dflash2_bit_exact()
+    {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
+
+        // 32x32 solid red PNG with synthetic alignment=8 -> 4x4 = 16 IMAGE_PAD_ID tokens.
+        // Placing the image in message 0 followed by text in message 1 puts all 16 IMAGE_PAD_IDs
+        // strictly inside Turn 1's cached prompt junction (`pad_end < cached_tokens`), matching
+        // multi-turn `/v1/messages` sessions where Turn 1's image precedes later messages.
+        let red_png = make_solid_png(32, 32, [230, 30, 20]);
+        let salt = "mm-e2e-salt-1";
+        let turn1_prompt = "Describe the color and pattern shown in this square image in detail.";
+
+        // Warm scheduler: Turn 1 -> ReleaseCacheOwner -> Turn 2 (new cacheOwnerId)
+        let inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        reset_vision_encode_calls();
+        let turn1 = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", turn1_prompt, None),
+            ],
+            multimodal_dflash2_config("messages-owner-1", 10, salt),
+        )
+        .expect("Turn 1 multimodal DFlash2 start");
+        assert_eq!(turn1.cached_tokens, 0, "Turn 1 must be cold");
+        assert_eq!(vision_encode_calls(), 1, "Turn 1 must run ViT exactly once");
+        let t1_mtp_cycles = turn1
+            .performance
+            .as_ref()
+            .and_then(|p| p.mtp_cycles)
+            .unwrap_or(0);
+        assert!(
+            t1_mtp_cycles > 0,
+            "Turn 1 multimodal turn must run DFlash2 (got mtp_cycles={t1_mtp_cycles})"
+        );
+        assert!(
+            sched
+                .inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .store
+                .entries()
+                .count()
+                >= 1,
+            "Turn 1 multimodal finalize must publish image-keyed anchor into StateStore"
+        );
+
+        // Simulate `/v1/messages` `finally { releaseCacheOwner }`.
+        send_release_cache_owner(&mut sched, &tx, &mut rx, "messages-owner-1");
+
+        // Build full Turn 2 conversation history (carrying Turn 1's image + reply + follow-up).
+        let build_turn2_msgs = || {
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", turn1_prompt, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg("user", "Now summarize that in three short words.", None),
+            ]
+        };
+
+        reset_vision_encode_calls();
+        let turn2_warm = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            build_turn2_msgs(),
+            multimodal_dflash2_config("messages-owner-2", 10, salt),
+        )
+        .expect("Turn 2 multimodal DFlash2 start with new owner");
+
+        assert!(
+            turn2_warm.cached_tokens >= 64,
+            "Turn 2 with new owner must hit Turn 1's image-keyed StateStore anchor covering image+prompt (>= 64), got {}",
+            turn2_warm.cached_tokens
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "Turn 2 must skip ViT completely when Turn 1's image is inside cached_tokens"
+        );
+        let t2_mtp_cycles = turn2_warm
+            .performance
+            .as_ref()
+            .and_then(|p| p.mtp_cycles)
+            .unwrap_or(0);
+        assert!(
+            t2_mtp_cycles > 0,
+            "Turn 2 multimodal state-hit turn must run DFlash2 (got mtp_cycles={t2_mtp_cycles})"
+        );
+
+        // Cold reference Turn 2 on an identical fresh model (empty cache -> guaranteed cold).
+        let cold_inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut cold_sched = Inkling2SchedulerState::new(cold_inner).expect("cold scheduler");
+        let (cold_tx, mut cold_rx) = mpsc::unbounded_channel();
+        let cold_cfg = multimodal_dflash2_config("cold-owner", 10, salt);
+        reset_vision_encode_calls();
+        let turn2_cold = send_session_start(
+            &mut cold_sched,
+            &cold_tx,
+            &mut cold_rx,
+            build_turn2_msgs(),
+            cold_cfg,
+        )
+        .expect("cold reference Turn 2");
+        assert_eq!(turn2_cold.cached_tokens, 0);
+        assert_eq!(vision_encode_calls(), 1);
+        assert_eq!(
+            turn2_warm.text, turn2_cold.text,
+            "warm Turn 2 (StateStore hit + ViT skip + DFlash2) must match cold Turn 2 bit-exact"
+        );
+        assert_eq!(turn2_warm.num_tokens, turn2_cold.num_tokens);
+        assert_eq!(turn2_warm.prompt_tokens, turn2_cold.prompt_tokens);
+    }
+
+    /// Cross-image and image-vs-text isolation:
+    /// Same prompt tokens with different image bytes OR text-only lookup MUST NOT hit Turn 1's
+    /// image-keyed `StateStore` anchor.
+    #[test]
+    fn multimodal_state_store_isolates_cross_image_and_image_vs_text() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::engine::backend::ChatBackend;
+        use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
+        use crate::tools::inkling::{CONTENT_IMAGE_ID, IMAGE_PAD_ID};
+
+        let img_red = make_solid_png(32, 32, [255, 0, 0]);
+        let img_blue = make_solid_png(32, 32, [0, 0, 255]);
+        let salt = "mm-iso-salt";
+        let prompt_text = "Identify the primary color of this exact 32x32 test patch in detail.";
+
+        let inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 1. Turn 1 with RED image.
+        reset_vision_encode_calls();
+        let t1_red = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![img_red.clone()])),
+                make_chat_msg("user", prompt_text, None),
+            ],
+            multimodal_dflash2_config("iso-red-1", 8, salt),
+        )
+        .expect("Turn 1 red");
+        assert_eq!(vision_encode_calls(), 1);
+
+        // Verify live image lineage & expanded token history before releasing owner.
+        {
+            let backend = &sched.inner;
+            let expected_red_key =
+                crate::engine::compute_image_cache_key(std::slice::from_ref(&img_red));
+            assert_eq!(backend.cached_image_key, Some(expected_red_key));
+            let rt = backend.paged.as_ref().unwrap();
+            let seq_id = rt.active_seq;
+            let unique_pad_positions: std::collections::BTreeSet<u32> = rt
+                .seq_image_lineage_positions(seq_id)
+                .iter()
+                .map(|&(pos, _)| pos)
+                .collect();
+            assert_eq!(
+                unique_pad_positions.len(),
+                16,
+                "live image lineage must track all 16 IMAGE_PAD_ID positions"
+            );
+
+            let cached = backend.cached_token_history();
+            let pad_count = cached.iter().filter(|&&t| t == IMAGE_PAD_ID).count();
+            assert_eq!(
+                pad_count, 16,
+                "expanded history must contain 16 IMAGE_PAD_IDs"
+            );
+            assert!(
+                cached.contains(&CONTENT_IMAGE_ID),
+                "expanded history must keep <|content_image|>"
+            );
+        }
+
+        let expanded_red_snapshot = sched.inner.cached_token_history().to_vec();
+
+        // Dispose Turn 1 owner (keeping only StateStore + PrefixRegistry).
+        send_release_cache_owner(&mut sched, &tx, &mut rx, "iso-red-1");
+
+        // 2. Text-only StateStore lookup on the EXACT same expanded tokens MUST MISS!
+        {
+            let mut query_text = expanded_red_snapshot.clone();
+            query_text.push(42);
+            let rt = sched.inner.paged.as_ref().unwrap();
+            let salt_u64 = crate::engine::params::extract_chat_params(&multimodal_dflash2_config(
+                "probe", 4, salt,
+            ))
+            .cache_salt;
+            assert!(
+                rt.state_store
+                    .lookup_deepest_restorable(&rt.coordinator, &query_text, salt_u64)
+                    .is_none(),
+                "text-only StateStore lookup MUST NOT hit RED image's anchor"
+            );
+        }
+
+        // 3. Turn 2 with BLUE image (identical dimensions -> identical expanded token IDs!)
+        //    and identical prompt/reply history MUST NOT hit RED image's anchor!
+        let build_blue_turn2 = || {
+            vec![
+                make_chat_msg("user", "", Some(vec![img_blue.clone()])),
+                make_chat_msg("user", prompt_text, None),
+                make_chat_msg("assistant", &t1_red.text, None),
+                make_chat_msg("user", "Confirm the color.", None),
+            ]
+        };
+
+        reset_vision_encode_calls();
+        let t2_blue = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            build_blue_turn2(),
+            multimodal_dflash2_config("iso-blue-2", 8, salt),
+        )
+        .expect("Turn 2 blue");
+        assert_eq!(
+            t2_blue.cached_tokens, 0,
+            "different image bytes with identical tokens MUST miss RED image's StateStore anchor"
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            1,
+            "BLUE image must run ViT because RED anchor was isolated"
+        );
+
+        // Cold reference for BLUE Turn 2 (empty fresh scheduler) must match t2_blue bit-exact.
+        let cold_inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut cold_sched = Inkling2SchedulerState::new(cold_inner).expect("cold scheduler");
+        let (cold_tx, mut cold_rx) = mpsc::unbounded_channel();
+        let cold_cfg = multimodal_dflash2_config("cold-blue", 8, salt);
+        let t2_blue_cold = send_session_start(
+            &mut cold_sched,
+            &cold_tx,
+            &mut cold_rx,
+            build_blue_turn2(),
+            cold_cfg,
+        )
+        .expect("cold blue Turn 2");
+        assert_eq!(t2_blue_cold.cached_tokens, 0);
+        assert_eq!(t2_blue.text, t2_blue_cold.text);
+    }
+
+    /// Interleaved text subagent between Turn 1 and Turn 2:
+    /// Turn 1 (image) -> dispose -> text subagent turn -> dispose -> Turn 2 (image, new owner)
+    /// MUST STILL hit Turn 1's image-keyed `StateStore` anchor (`cached_tokens > 0`,
+    /// `vision_encode_calls == 0`, `mtp_cycles > 0`, bit-exact with cold Turn 2).
+    #[test]
+    fn multimodal_state_store_survives_interleaved_text_subagent() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
+
+        let img_green = make_solid_png(32, 32, [20, 210, 40]);
+        let salt = "mm-subagent-salt";
+        let turn1_prompt =
+            "Inspect this green calibration tile carefully and note details in full.";
+
+        let inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 1. Turn 1 multimodal + dispose
+        reset_vision_encode_calls();
+        let turn1 = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![img_green.clone()])),
+                make_chat_msg("user", turn1_prompt, None),
+            ],
+            multimodal_dflash2_config("mm-main-1", 10, salt),
+        )
+        .expect("Turn 1 green");
+        assert_eq!(vision_encode_calls(), 1);
+        send_release_cache_owner(&mut sched, &tx, &mut rx, "mm-main-1");
+
+        // 2. Interleaved text-only subagent turn + dispose
+        reset_vision_encode_calls();
+        let sub = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![make_chat_msg(
+                "user",
+                "Subagent task: list four prime numbers greater than twenty.",
+                None,
+            )],
+            multimodal_dflash2_config("text-subagent", 8, salt),
+        )
+        .expect("interleaved text subagent");
+        assert_eq!(sub.cached_tokens, 0);
+        assert_eq!(vision_encode_calls(), 0);
+        send_release_cache_owner(&mut sched, &tx, &mut rx, "text-subagent");
+
+        // 3. Turn 2 multimodal with new owner MUST still hit Turn 1's image-keyed StateStore anchor!
+        let build_turn2_msgs = || {
+            vec![
+                make_chat_msg("user", "", Some(vec![img_green.clone()])),
+                make_chat_msg("user", turn1_prompt, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg("user", "What else stands out?", None),
+            ]
+        };
+
+        reset_vision_encode_calls();
+        let turn2 = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            build_turn2_msgs(),
+            multimodal_dflash2_config("mm-main-2", 10, salt),
+        )
+        .expect("Turn 2 after interleaved subagent");
+        assert!(
+            turn2.cached_tokens >= 64,
+            "Turn 2 must still hit Turn 1's image-keyed anchor after interleaved text subagent, got {}",
+            turn2.cached_tokens
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "Turn 2 must skip ViT after interleaved text subagent"
+        );
+        assert!(
+            turn2
+                .performance
+                .as_ref()
+                .and_then(|p| p.mtp_cycles)
+                .unwrap_or(0)
+                > 0,
+            "Turn 2 must run DFlash2 after interleaved text subagent"
+        );
+
+        // Cold reference Turn 2 (empty fresh scheduler) must match bit-exact.
+        let cold_inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut cold_sched = Inkling2SchedulerState::new(cold_inner).expect("cold scheduler");
+        let (cold_tx, mut cold_rx) = mpsc::unbounded_channel();
+        let cold_cfg = multimodal_dflash2_config("cold-sub", 10, salt);
+        let turn2_cold = send_session_start(
+            &mut cold_sched,
+            &cold_tx,
+            &mut cold_rx,
+            build_turn2_msgs(),
+            cold_cfg,
+        )
+        .expect("cold Turn 2");
+        assert_eq!(turn2_cold.cached_tokens, 0);
+        assert_eq!(turn2.text, turn2_cold.text);
+        assert_eq!(turn2.num_tokens, turn2_cold.num_tokens);
+    }
+
+    /// Build a PNG with a valid 32x32 IHDR header (passes `probe_image_grid_bytes`) and a
+    /// corrupted/truncated IDAT pixel stream (fails `preprocess_image_bytes` / `encode_image_bytes`).
+    fn make_corrupt_body_png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = make_solid_png(width, height, [10, 200, 150]);
+        // PNG signature (8 bytes) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25 bytes) = 33 bytes.
+        // Next chunk header is 4-byte length + 4-byte chunk type ("IDAT") at bytes 33..41.
+        // Keep the chunk headers intact so `probe_image_grid_bytes` succeeds, and corrupt/truncate
+        // the compressed IDAT payload starting at byte 42 so full pixel decode fails.
+        assert!(png.len() > 50, "valid PNG must be larger than 50 bytes");
+        png.truncate(48);
+        for b in &mut png[42..] {
+            *b ^= 0xA5;
+        }
+        png
+    }
+
+    /// Finding 1 regression: same-owner live image continuation with a changed `cache_salt`
+    /// MUST NOT reuse the old-salt live KV (even with identical image lineage and token prefix),
+    /// must NOT skip ViT when the new salt has no cache entry, and must succeed cleanly under
+    /// the new salt without failing at finalize! Also verifies falling through to a pre-seeded
+    /// `StateStore` anchor under the new salt.
+    #[test]
+    fn multimodal_same_owner_changed_cache_salt_isolates_live_cache_and_succeeds() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
+
+        let red_png = make_solid_png(32, 32, [220, 40, 30]);
+        let prompt1 = "Inspect this red calibration square and describe its shading carefully.";
+
+        let inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 1. Turn 1 under salt-A on owner "salt-owner".
+        reset_vision_encode_calls();
+        let turn1 = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+            ],
+            multimodal_dflash2_config("salt-owner", 8, "salt-A"),
+        )
+        .expect("Turn 1 under salt-A");
+        assert_eq!(turn1.cached_tokens, 0);
+        assert_eq!(vision_encode_calls(), 1);
+
+        // Directly verify `can_live_continue_seq` enforces salt equality even on an exact
+        // token+image-lineage extension of the live sequence!
+        let seq_id = *sched.owner_sequences.get("salt-owner").expect("seq_id");
+        let salt_a = crate::engine::params::extract_chat_params(&multimodal_dflash2_config(
+            "p", 4, "salt-A",
+        ))
+        .cache_salt;
+        let salt_b = crate::engine::params::extract_chat_params(&multimodal_dflash2_config(
+            "p", 4, "salt-B",
+        ))
+        .cache_salt;
+        assert_ne!(salt_a, salt_b);
+        {
+            let rt = sched.inner.paged.as_ref().unwrap();
+            let mut ext = rt
+                .coordinator
+                .full_adapter()
+                .request_tokens_for(seq_id)
+                .unwrap()
+                .to_vec();
+            ext.push(42);
+            let (key, pos) = rt.seq_image_lineage.get(&seq_id).unwrap();
+            assert!(
+                sched.inner.can_live_continue_seq(
+                    seq_id,
+                    &ext,
+                    salt_a,
+                    Some((*key, pos.as_slice()))
+                ),
+                "matching salt + image lineage + token extension must allow live continuation"
+            );
+            assert!(
+                !sched.inner.can_live_continue_seq(
+                    seq_id,
+                    &ext,
+                    salt_b,
+                    Some((*key, pos.as_slice()))
+                ),
+                "changed cache_salt MUST reject live continuation BEFORE forward/finalize"
+            );
+        }
+
+        // 2. Same-owner SessionContinue with CHANGED cache_salt ("salt-B"):
+        //    must NOT reuse salt-A's live cache, must run ViT, and must succeed without finalize error!
+        let build_turn2_msgs = || {
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg("user", "Now repeat in one word.", None),
+            ]
+        };
+        reset_vision_encode_calls();
+        let turn2_salt_b = send_session_continue(
+            &mut sched,
+            &tx,
+            &mut rx,
+            build_turn2_msgs(),
+            multimodal_dflash2_config("salt-owner", 8, "salt-B"),
+        )
+        .expect("same-owner SessionContinue with changed cache_salt must succeed cleanly");
+        assert_eq!(
+            turn2_salt_b.cached_tokens, 0,
+            "changed cache_salt must not reuse old-salt live KV or StateStore"
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            1,
+            "changed cache_salt with cold new domain must run ViT"
+        );
+
+        // Verify bit-exact match with a fresh cold run under salt-B.
+        let cold_inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut cold_sched = Inkling2SchedulerState::new(cold_inner).expect("cold scheduler");
+        let (cold_tx, mut cold_rx) = mpsc::unbounded_channel();
+        let turn2_cold = send_session_start(
+            &mut cold_sched,
+            &cold_tx,
+            &mut cold_rx,
+            build_turn2_msgs(),
+            multimodal_dflash2_config("cold-b", 8, "salt-B"),
+        )
+        .expect("cold Turn 2 salt-B");
+        assert_eq!(turn2_salt_b.text, turn2_cold.text);
+        assert_eq!(turn2_salt_b.num_tokens, turn2_cold.num_tokens);
+
+        // 3. Now salt-B ALSO has a StateStore anchor (published by Turn 2).
+        //    Switch owner "salt-owner" BACK to salt-A (which still has Turn 1's StateStore anchor!):
+        //    must reject live continuation (bound to salt-B), fall through to step 2 (salt-A's
+        //    StateStore anchor!), skip ViT, and succeed cleanly!
+        let mut turn3_msgs = build_turn2_msgs();
+        turn3_msgs.push(make_chat_msg("assistant", &turn2_salt_b.text, None));
+        turn3_msgs.push(make_chat_msg("user", "Any final note?", None));
+        reset_vision_encode_calls();
+        let turn3_salt_a = send_session_continue(
+            &mut sched,
+            &tx,
+            &mut rx,
+            turn3_msgs,
+            multimodal_dflash2_config("salt-owner", 8, "salt-A"),
+        )
+        .expect("switching back to salt-A must fall through to salt-A StateStore cleanly");
+        assert!(
+            turn3_salt_a.cached_tokens >= 64,
+            "switching back to salt-A must hit salt-A's StateStore anchor (>= 64), got {}",
+            turn3_salt_a.cached_tokens
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "hitting salt-A's image-covering StateStore anchor must skip ViT"
+        );
+    }
+
+    /// Finding 2 regression: when a live multimodal session exists and a subsequent turn carries
+    /// an uncached suffix image whose header passes `probe_image_grid_bytes` but whose pixel body
+    /// fails decode/ViT, the turn must fail BEFORE mutating `seq_id` or calling `abort_paged_turn`,
+    /// leaving the established session's live KV, history, and image lineage 100% intact so a
+    /// subsequent valid continuation succeeds without a fresh start!
+    #[test]
+    fn multimodal_corrupt_suffix_image_preserves_established_live_session() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::engine::backend::ChatBackend;
+        use crate::models::inkling2::vision::{
+            preprocess_image_bytes, probe_image_grid_bytes, reset_vision_encode_calls,
+            vision_encode_calls,
+        };
+
+        let red_png = make_solid_png(32, 32, [235, 30, 30]);
+        let corrupt_png = make_corrupt_body_png(32, 32);
+        let salt = "mm-corrupt-suffix-salt";
+        let prompt1 = "Examine this red calibration tile carefully and record its color.";
+
+        let inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        // Confirm our fixture triggers the exact bug shape: header probe passes, full decode fails.
+        let vcfg = inner.vision_encoder.as_ref().unwrap().config.clone();
+        assert_eq!(
+            probe_image_grid_bytes(&corrupt_png, &vcfg).expect("corrupt PNG header must probe ok"),
+            (4, 4)
+        );
+        assert!(
+            preprocess_image_bytes(&corrupt_png, &vcfg).is_err(),
+            "corrupt PNG pixel body must fail full decode"
+        );
+
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Ownerless session (cache_owner_id: None) keeps live `seq_id = 0` across Start/Continue.
+        let make_ownerless_cfg = |max_tokens: i32| {
+            let mut cfg = multimodal_dflash2_config("unused", max_tokens, salt);
+            cfg.cache_owner_id = None;
+            cfg
+        };
+
+        // 1. Establish live multimodal session on Turn 1 with valid `red_png`.
+        reset_vision_encode_calls();
+        let turn1 = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+            ],
+            make_ownerless_cfg(8),
+        )
+        .expect("Turn 1 valid multimodal start");
+        assert_eq!(vision_encode_calls(), 1);
+
+        let history_before = sched.inner.cached_token_history().to_vec();
+        let image_key_before = sched.inner.cached_image_key;
+        let (seq_id, live_len_before, lineage_before) = {
+            let rt = sched.inner.paged.as_ref().unwrap();
+            let seq = rt.active_seq;
+            assert!(rt.coordinator.is_live_all(seq));
+            (
+                seq,
+                rt.coordinator.request_token_count_all(seq).unwrap(),
+                rt.seq_image_lineage.get(&seq).cloned(),
+            )
+        };
+        assert!(!history_before.is_empty());
+        assert!(image_key_before.is_some());
+        assert!(lineage_before.is_some());
+
+        // 2. Continuation carrying valid cached `red_png` + corrupt-body suffix image:
+        //    must return Err WITHOUT mutating `seq_id` or wiping the established session!
+        reset_vision_encode_calls();
+        let corrupt_res = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg(
+                    "user",
+                    "Compare with this second tile.",
+                    Some(vec![corrupt_png]),
+                ),
+            ],
+            make_ownerless_cfg(8),
+        );
+        assert!(
+            corrupt_res.is_err(),
+            "corrupt-body suffix image must fail the turn"
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "cached prefix image must NOT be re-encoded and corrupt suffix fails before ViT"
+        );
+
+        // Verify the established live session survived 100% intact!
+        assert_eq!(
+            sched.inner.cached_token_history(),
+            history_before.as_slice(),
+            "failed suffix image must NOT wipe cached_token_history"
+        );
+        assert_eq!(
+            sched.inner.cached_image_key, image_key_before,
+            "failed suffix image must NOT wipe cached_image_key"
+        );
+        {
+            let rt = sched.inner.paged.as_ref().unwrap();
+            assert!(
+                rt.coordinator.is_live_all(seq_id),
+                "failed suffix image must NOT release live KV sequence"
+            );
+            assert_eq!(
+                rt.coordinator.request_token_count_all(seq_id).unwrap(),
+                live_len_before,
+                "failed suffix image must NOT alter live token count"
+            );
+            assert_eq!(
+                rt.seq_image_lineage.get(&seq_id),
+                lineage_before.as_ref(),
+                "failed suffix image must NOT wipe seq_image_lineage"
+            );
+            assert!(rt.pending_multimodal.is_none());
+        }
+
+        // 3. Subsequent valid SessionContinue MUST succeed on the preserved session with zero ViT!
+        reset_vision_encode_calls();
+        let turn3 = send_session_continue(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png])),
+                make_chat_msg("user", prompt1, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg("user", "Summarize the color briefly.", None),
+            ],
+            make_ownerless_cfg(8),
+        )
+        .expect("valid SessionContinue after failed suffix image must succeed without fresh start");
+        assert!(
+            turn3.cached_tokens >= 64,
+            "preserved session must still hit cached prefix (>= 64), got {}",
+            turn3.cached_tokens
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "subsequent valid continuation must skip ViT"
+        );
+    }
+
+    /// Finding 3 regression: when a RAM/SSD image-covering `StateStore` anchor exists WITHOUT a
+    /// `PackedDraftWindow` (or when optional DFlash2 draft-window restore fails) and a short
+    /// continuation arrives (`suffix_len < sliding_window`), `prime_dspark_prefix_state` MUST
+    /// preserve the restored target KV + ShortConv frontier (`cached_tokens > 0`), MUST NOT
+    /// re-run ViT (`vision_encode_calls == 0`), and MUST decode cleanly via AR fallback with
+    /// bit-exact output matching a cold run!
+    #[test]
+    fn multimodal_missing_or_failed_draft_window_preserves_target_prefix_skips_vit_and_decodes_ar()
+    {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
+
+        struct KvRestoreFailGuard;
+        impl Drop for KvRestoreFailGuard {
+            fn drop(&mut self) {
+                super::FAIL_DRAFT_KV_RESTORE_SEQ.with(|c| c.set(None));
+                super::DRAFT_KV_RESTORE_INJECTED_COUNT.with(|c| c.set(0));
+            }
+        }
+        let _guard = KvRestoreFailGuard;
+
+        let red_png = make_solid_png(32, 32, [210, 50, 25]);
+        let salt = "mm-f3-nodw-salt";
+        let prompt1 = "Describe the color and texture shown in this 32x32 calibration tile.";
+
+        // Large draft_sliding_window = 128 guarantees Turn 2's short suffix satisfies
+        // `suffix_len < sliding_window`.
+        let mut inner = build_synthetic_multimodal_dflash2_inner(512, 128);
+        // Temporarily stash DFlash2 during Turn 1 so Turn 1 runs AR and publishes an
+        // image-covering StateStore anchor WITHOUT any PackedDraftWindow!
+        let stashed_dflash2 = inner.dflash2.take().expect("dflash2");
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        reset_vision_encode_calls();
+        let turn1 = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+            ],
+            multimodal_dflash2_config("f3-seed-ar", 8, salt),
+        )
+        .expect("Turn 1 AR seed");
+        assert_eq!(vision_encode_calls(), 1);
+        send_release_cache_owner(&mut sched, &tx, &mut rx, "f3-seed-ar");
+        // Confirm the published StateStore anchor has NO draft window.
+        assert!(
+            sched
+                .inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .state_store
+                .store
+                .entries()
+                .any(|e| e.ram().is_some_and(|a| a.draft_window.is_none())),
+            "AR seed must publish an image-covering anchor without a PackedDraftWindow"
+        );
+
+        // Re-attach DFlash2 before Turn 2 (short continuation with `suffix_len < 128`).
+        sched.inner.dflash2 = Some(stashed_dflash2);
+
+        let build_turn2_msgs = || {
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg("user", "Short reply.", None),
+            ]
+        };
+
+        // 3A. Anchor missing draft_window -> must keep target prefix, skip ViT, decode AR cleanly!
+        reset_vision_encode_calls();
+        let turn2_nodw = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            build_turn2_msgs(),
+            multimodal_dflash2_config("f3-turn2-nodw", 10, salt),
+        )
+        .expect("Turn 2 on image anchor without draft window must succeed via AR fallback");
+        assert!(
+            turn2_nodw.cached_tokens >= 64,
+            "missing draft window must preserve image-covering target prefix (>= 64), got {}",
+            turn2_nodw.cached_tokens
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "missing draft window must NOT force ViT to rerun"
+        );
+        assert_eq!(
+            turn2_nodw
+                .performance
+                .as_ref()
+                .and_then(|p| p.mtp_cycles)
+                .unwrap_or(0),
+            0,
+            "missing draft window fallback must decode cleanly via AR (mtp_cycles == 0)"
+        );
+
+        // Cold reference Turn 2 (fresh model with DFlash2 enabled) must match bit-exact.
+        let cold_inner = build_synthetic_multimodal_dflash2_inner(512, 128);
+        let mut cold_sched = Inkling2SchedulerState::new(cold_inner).expect("cold scheduler");
+        let (cold_tx, mut cold_rx) = mpsc::unbounded_channel();
+        let turn2_cold = send_session_start(
+            &mut cold_sched,
+            &cold_tx,
+            &mut cold_rx,
+            build_turn2_msgs(),
+            multimodal_dflash2_config("f3-cold", 10, salt),
+        )
+        .expect("cold Turn 2");
+        assert_eq!(turn2_cold.cached_tokens, 0);
+        assert_eq!(turn2_nodw.text, turn2_cold.text);
+        assert_eq!(turn2_nodw.num_tokens, turn2_cold.num_tokens);
+
+        // 3B. Anchor WITH a draft window whose optional restore FAILS (`FAIL_DRAFT_KV_RESTORE_SEQ`)
+        //     must ALSO preserve target prefix, skip ViT, and decode cleanly via AR!
+        let inner_b = build_synthetic_multimodal_dflash2_inner(512, 128);
+        let mut sched_b = Inkling2SchedulerState::new(inner_b).expect("scheduler_b");
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let _seed_b = send_session_start(
+            &mut sched_b,
+            &tx_b,
+            &mut rx_b,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+            ],
+            multimodal_dflash2_config("f3-seed-dw", 8, salt),
+        )
+        .expect("Turn 1 DFlash2 seed");
+        let seed_b_seq = *sched_b
+            .owner_sequences
+            .get("f3-seed-dw")
+            .expect("seed_b_seq");
+        send_release_cache_owner(&mut sched_b, &tx_b, &mut rx_b, "f3-seed-dw");
+
+        let expected_inj_seq = seed_b_seq + 1;
+        super::DRAFT_KV_RESTORE_INJECTED_COUNT.with(|c| c.set(0));
+        super::FAIL_DRAFT_KV_RESTORE_SEQ.with(|c| c.set(Some(expected_inj_seq)));
+        reset_vision_encode_calls();
+        let turn2_inj = send_session_start(
+            &mut sched_b,
+            &tx_b,
+            &mut rx_b,
+            build_turn2_msgs(),
+            multimodal_dflash2_config("f3-turn2-inj", 10, salt),
+        )
+        .expect("Turn 2 with injected draft-window restore failure must fall back cleanly to AR");
+        super::FAIL_DRAFT_KV_RESTORE_SEQ.with(|c| c.set(None));
+        assert_eq!(
+            super::DRAFT_KV_RESTORE_INJECTED_COUNT.with(|c| c.get()),
+            1,
+            "injected draft-window failure must have fired"
+        );
+        assert!(
+            turn2_inj.cached_tokens >= 64,
+            "failed optional draft-window restore must preserve image-covering target prefix (>= 64), got {}",
+            turn2_inj.cached_tokens
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "failed optional draft-window restore must NOT force ViT to rerun"
+        );
+        assert_eq!(turn2_inj.text, turn2_cold.text);
+        assert_eq!(turn2_inj.num_tokens, turn2_cold.num_tokens);
+    }
+
+    /// Finding 4 regression: end-to-end `ChatCmd::SessionContinue` on an Inkling2 multimodal
+    /// session through the real `Inkling2SchedulerState` + `handle_chat_cmd` path:
+    /// - Matching image continuation hits cached prefix, skips ViT (`vision_encode_calls == 0`),
+    ///   speculates with DFlash2, and matches cold Turn 2 bit-exact.
+    /// - Historical image divergence falls back cleanly to full-media replay (`cached_tokens == 0`,
+    ///   `vision_encode_calls == 1`) matching cold replay bit-exact.
+    /// - Supplying a new image on the pending continuation message is rejected cleanly.
+    #[test]
+    fn multimodal_session_continue_e2e_skips_vit_and_replays_on_divergence() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::models::inkling2::vision::{reset_vision_encode_calls, vision_encode_calls};
+
+        let red_png = make_solid_png(32, 32, [240, 20, 20]);
+        let blue_png = make_solid_png(32, 32, [20, 20, 240]);
+        let salt = "mm-cont-e2e-salt";
+        let prompt1 = "Inspect this calibration patch and describe its exact color in detail.";
+
+        let inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // 1. SessionStart with red_png.
+        reset_vision_encode_calls();
+        let turn1 = send_session_start(
+            &mut sched,
+            &tx,
+            &mut rx,
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+            ],
+            multimodal_dflash2_config("cont-owner", 8, salt),
+        )
+        .expect("Turn 1 SessionStart");
+        assert_eq!(turn1.cached_tokens, 0);
+        assert_eq!(vision_encode_calls(), 1);
+
+        // 2. Real ChatCmd::SessionContinue with matching history + red_png:
+        //    must hit cached image prefix, skip ViT completely, speculate, and match cold!
+        let build_red_cont = || {
+            vec![
+                make_chat_msg("user", "", Some(vec![red_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg("user", "Now state that color in two words.", None),
+            ]
+        };
+        reset_vision_encode_calls();
+        let turn2_hit = send_session_continue(
+            &mut sched,
+            &tx,
+            &mut rx,
+            build_red_cont(),
+            multimodal_dflash2_config("cont-owner", 10, salt),
+        )
+        .expect("Turn 2 SessionContinue hit");
+        assert!(
+            turn2_hit.cached_tokens >= 64,
+            "SessionContinue must reuse image-covering prefix (>= 64), got {}",
+            turn2_hit.cached_tokens
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            0,
+            "SessionContinue must skip ViT when cached prefix covers historical image"
+        );
+        assert!(
+            turn2_hit
+                .performance
+                .as_ref()
+                .and_then(|p| p.mtp_cycles)
+                .unwrap_or(0)
+                > 0,
+            "SessionContinue on DFlash2 must speculate"
+        );
+
+        let cold_inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut cold_sched = Inkling2SchedulerState::new(cold_inner).expect("cold scheduler");
+        let (cold_tx, mut cold_rx) = mpsc::unbounded_channel();
+        let turn2_cold = send_session_start(
+            &mut cold_sched,
+            &cold_tx,
+            &mut cold_rx,
+            build_red_cont(),
+            multimodal_dflash2_config("cold-red", 10, salt),
+        )
+        .expect("cold red Turn 2");
+        assert_eq!(turn2_hit.text, turn2_cold.text);
+        assert_eq!(turn2_hit.num_tokens, turn2_cold.num_tokens);
+
+        // 3. Real ChatCmd::SessionContinue with DIVERGENT historical image (red_png -> blue_png):
+        //    must fall back to full-media replay (cached_tokens == 0, ViT runs once) and match cold!
+        let build_blue_div = || {
+            vec![
+                make_chat_msg("user", "", Some(vec![blue_png.clone()])),
+                make_chat_msg("user", prompt1, None),
+                make_chat_msg("assistant", &turn1.text, None),
+                make_chat_msg("user", "Now state that color in two words.", None),
+            ]
+        };
+        reset_vision_encode_calls();
+        let turn3_div = send_session_continue(
+            &mut sched,
+            &tx,
+            &mut rx,
+            build_blue_div(),
+            multimodal_dflash2_config("cont-owner", 10, salt),
+        )
+        .expect("Turn 3 SessionContinue divergence replay");
+        assert_eq!(
+            turn3_div.cached_tokens, 0,
+            "divergent historical image on SessionContinue must cold-replay"
+        );
+        assert_eq!(
+            vision_encode_calls(),
+            1,
+            "divergent historical image on SessionContinue must re-encode blue_png via ViT"
+        );
+
+        let cold_blue_inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let mut cold_blue_sched =
+            Inkling2SchedulerState::new(cold_blue_inner).expect("cold blue scheduler");
+        let (cold_blue_tx, mut cold_blue_rx) = mpsc::unbounded_channel();
+        let turn3_cold = send_session_start(
+            &mut cold_blue_sched,
+            &cold_blue_tx,
+            &mut cold_blue_rx,
+            build_blue_div(),
+            multimodal_dflash2_config("cold-blue", 10, salt),
+        )
+        .expect("cold blue replay");
+        assert_eq!(turn3_div.text, turn3_cold.text);
+        assert_eq!(turn3_div.num_tokens, turn3_cold.num_tokens);
+
+        // 4. Pending new image on SessionContinue's last message is rejected cleanly.
+        let mut with_pending_img = build_blue_div();
+        with_pending_img.push(make_chat_msg("assistant", &turn3_div.text, None));
+        with_pending_img.push(make_chat_msg(
+            "user",
+            "New image on continue",
+            Some(vec![red_png]),
+        ));
+        let err = send_session_continue(
+            &mut sched,
+            &tx,
+            &mut rx,
+            with_pending_img,
+            multimodal_dflash2_config("cont-owner", 8, salt),
+        )
+        .expect_err("SessionContinue must reject new image on pending message");
+        assert!(
+            err.reason
+                .contains(crate::engine::cache::IMAGE_CHANGE_RESTART_PREFIX),
+            "expected restart prefix error, got: {}",
+            err.reason
+        );
+    }
+
+    /// Round-2 Finding 1 regression: when a live sequence holds image A's Global KV at exact
+    /// block-aligned depth `D` and switches to same-sized image B (same `cache_salt`, identical
+    /// expanded token IDs) whose `StateStore` anchor exists at depth `D`, `install_state_hit_sync`
+    /// MUST release image A's stale live block table BEFORE calling
+    /// `prepare_turn_per_block_booking_hit_only` so Group 0 attaches image B's Global KV (NEVER
+    /// mixing image A's Global KV with image B's SWA + ShortConv!), producing bit-exact output
+    /// matching fresh cold image B.
+    #[test]
+    fn multimodal_state_store_switch_same_size_image_never_mixes_global_kv_with_shortconv() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::array::MxArray;
+        use crate::engine::backend::PagedBackend;
+        use crate::models::inkling2::vision::{
+            expand_image_tokens_with_spans, probe_image_grid_bytes,
+        };
+        use crate::stream::Stream;
+        use crate::tools::inkling::{CONTENT_IMAGE_ID, IMAGE_PAD_ID};
+
+        let img_a = make_solid_png(32, 32, [255, 0, 0]);
+        let img_b = make_solid_png(32, 32, [0, 0, 255]);
+        let salt = 0x5A17_A0B1u64;
+
+        // Build a 64-token (exact 2 * block_size) prompt carrying 16 IMAGE_PAD_ID tokens + suffix.
+        let mut inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let vcfg = inner.vision_encoder.as_ref().unwrap().config.clone();
+        let (gr, gc) = probe_image_grid_bytes(&img_a, &vcfg).unwrap();
+        assert_eq!((gr, gc), (4, 4));
+        assert_eq!(probe_image_grid_bytes(&img_b, &vcfg).unwrap(), (4, 4));
+
+        // Raw prompt: 4 prefix tokens + CONTENT_IMAGE_ID + 43 tail tokens = 48 tokens ->
+        // expanded with 16 IMAGE_PAD_IDs = EXACTLY 64 tokens (2 full blocks)!
+        let mut raw_64 = vec![10u32, 11, 12, 13, CONTENT_IMAGE_ID];
+        raw_64.extend(20u32..63u32);
+        let (expanded_64, spans_64) = expand_image_tokens_with_spans(&raw_64, &[16]).unwrap();
+        assert_eq!(expanded_64.len(), 64);
+
+        let mut expanded_72 = expanded_64.clone();
+        expanded_72.extend(70u32..78u32);
+
+        let (key_a, digests_a) =
+            crate::engine::compute_image_cache_keys(std::slice::from_ref(&img_a));
+        let (key_b, digests_b) =
+            crate::engine::compute_image_cache_keys(std::slice::from_ref(&img_b));
+        let pos_a = crate::engine::map_expanded_image_token_positions(
+            &expanded_64,
+            IMAGE_PAD_ID,
+            &[16],
+            &digests_a,
+        )
+        .unwrap();
+        let pos_b = crate::engine::map_expanded_image_token_positions(
+            &expanded_64,
+            IMAGE_PAD_ID,
+            &[16],
+            &digests_b,
+        )
+        .unwrap();
+        let bs = inner.paged.as_ref().unwrap().coordinator.block_size();
+        let extra_a_64 = crate::engine::build_paged_extra_keys(64, bs, &pos_a);
+        let extra_b_72 = crate::engine::build_paged_extra_keys(72, bs, &pos_b);
+
+        let emb_a = {
+            let (e, _, _) = inner
+                .vision_encoder
+                .as_ref()
+                .unwrap()
+                .encode_image_bytes(&img_a)
+                .unwrap();
+            MxArray::eval_arrays_with_context(&[&e], "test_emb_a").unwrap();
+            e
+        };
+        let emb_b = {
+            let (e, _, _) = inner
+                .vision_encoder
+                .as_ref()
+                .unwrap()
+                .encode_image_bytes(&img_b)
+                .unwrap();
+            MxArray::eval_arrays_with_context(&[&e], "test_emb_b").unwrap();
+            e
+        };
+        let gen_stream = Stream::generation();
+
+        // 1. Seed seq 1 with Image A at exact live length 64 (finalized & kept live!).
+        let seq_a = 1u32;
+        let p_a = inner
+            .prepare_prefix_sync_with_extra_keys(
+                seq_a,
+                &expanded_64,
+                true,
+                salt,
+                Some((key_a, &pos_a)),
+                &extra_a_64,
+            )
+            .expect("cold Image A on seq 1");
+        assert_eq!(p_a.effective_cached_prefix_len, 0);
+        let _ = inner
+            .paged_prefill_sequence_with_taps_and_prefix(
+                seq_a,
+                &expanded_64,
+                Some(&emb_a),
+                &[],
+                Some(&p_a),
+                None,
+            )
+            .expect("prefill Image A");
+        inner.finalize_paged_turn(true, salt);
+        let seq_a_global_blocks: Vec<u32> = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .block_table_for(seq_a)
+            .unwrap()
+            .blocks()
+            .iter()
+            .map(|b| b.block_id)
+            .collect();
+        assert_eq!(seq_a_global_blocks.len(), 2);
+
+        // 2. Seed seq 2 with same-sized Image B on `expanded_72` under the SAME `cache_salt`,
+        //    publishing Image B's StateStore anchor at exact depth 64!
+        let seq_b = 2u32;
+        let p_b = inner
+            .prepare_prefix_sync_with_extra_keys(
+                seq_b,
+                &expanded_72,
+                true,
+                salt,
+                Some((key_b, &pos_b)),
+                &extra_b_72,
+            )
+            .expect("cold Image B on seq 2");
+        assert_eq!(p_b.effective_cached_prefix_len, 0);
+        let logits_cold_b = inner
+            .paged_prefill_sequence_with_taps_and_prefix(
+                seq_b,
+                &expanded_72,
+                Some(&emb_b),
+                &[],
+                Some(&p_b),
+                None,
+            )
+            .expect("prefill Image B")
+            .0;
+        MxArray::eval_arrays_with_context(&[&logits_cold_b], "test_cold_b_logits").unwrap();
+        let cold_b_vals = logits_cold_b.to_float32().unwrap().to_vec();
+        inner.finalize_paged_turn(true, salt);
+        let seq_b_global_blocks: Vec<u32> = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .block_table_for(seq_b)
+            .unwrap()
+            .blocks()
+            .iter()
+            .take(2)
+            .map(|b| b.block_id)
+            .collect();
+        assert_ne!(
+            seq_a_global_blocks, seq_b_global_blocks,
+            "Image A and Image B must occupy distinct Global KV blocks"
+        );
+
+        // Also compute cold Image A logits on `expanded_72` to prove Image A != Image B.
+        let mut cold_a_inner = build_synthetic_multimodal_dflash2_inner(512, 16);
+        let p_cold_a = cold_a_inner
+            .prepare_prefix_sync_with_extra_keys(
+                10,
+                &expanded_72,
+                false,
+                salt,
+                Some((key_a, &pos_a)),
+                &extra_a_64,
+            )
+            .unwrap();
+        let logits_cold_a = cold_a_inner
+            .paged_prefill_sequence_with_taps_and_prefix(
+                10,
+                &expanded_72,
+                Some(&emb_a),
+                &[],
+                Some(&p_cold_a),
+                None,
+            )
+            .unwrap()
+            .0;
+        MxArray::eval_arrays_with_context(&[&logits_cold_a], "test_cold_a_logits").unwrap();
+        let cold_a_vals = logits_cold_a.to_float32().unwrap().to_vec();
+        let ab_max_diff = cold_a_vals
+            .iter()
+            .zip(&cold_b_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            ab_max_diff > 1e-3,
+            "distinct RGB images must produce distinct target logits (diff={ab_max_diff})"
+        );
+
+        // 3. Now switch LIVE seq 1 (still holding Image A's 64-token live block table!) to
+        //    Image B on `expanded_72` under the SAME `cache_salt`:
+        //    - Step 1 rejects live continuation (key_a != key_b)
+        //    - Step 2 hits Image B's StateStore anchor at depth 64
+        //    - `install_state_hit_sync` MUST release seq 1's Image A live blocks BEFORE attaching
+        //      Image B's Global blocks!
+        let _ = (spans_64, gen_stream);
+        let p_switch = inner
+            .prepare_prefix_sync_with_extra_keys(
+                seq_a,
+                &expanded_72,
+                true,
+                salt,
+                Some((key_b, &pos_b)),
+                &extra_b_72,
+            )
+            .expect("switch seq 1 from Image A to Image B via StateStore");
+        assert!(
+            !p_switch.live_continuation,
+            "switching images must NOT take live continuation"
+        );
+        assert_eq!(
+            p_switch.effective_cached_prefix_len, 64,
+            "switching to Image B must hit Image B's 64-token StateStore anchor"
+        );
+        let switched_global_blocks: Vec<u32> = inner
+            .paged
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .full_adapter()
+            .block_table_for(seq_a)
+            .unwrap()
+            .blocks()
+            .iter()
+            .take(2)
+            .map(|b| b.block_id)
+            .collect();
+        assert_eq!(
+            switched_global_blocks, seq_b_global_blocks,
+            "switched seq 1 MUST attach Image B's Global KV blocks, NOT keep Image A's live Global KV blocks!"
+        );
+
+        // Prefill suffix [64..72) on seq 1 and verify logits match cold Image B bit-exact!
+        let logits_switched = inner
+            .paged_prefill_sequence_with_taps_and_prefix(
+                seq_a,
+                &expanded_72[64..],
+                None,
+                &[],
+                Some(&p_switch),
+                None,
+            )
+            .expect("prefill suffix on switched seq 1")
+            .0;
+        MxArray::eval_arrays_with_context(&[&logits_switched], "test_switched_logits").unwrap();
+        let switched_vals = logits_switched.to_float32().unwrap().to_vec();
+        let max_err = switched_vals
+            .iter()
+            .zip(&cold_b_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "switched Image A -> Image B logits must match cold Image B (max_err={max_err}, ab_diff={ab_max_diff})"
+        );
+        let argmax_switched = switched_vals
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        let argmax_cold_b = cold_b_vals
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(
+            argmax_switched, argmax_cold_b,
+            "switched Image A -> Image B next token must match cold Image B bit-exact"
+        );
+    }
+
+    /// Round-2 Finding 3 regression: in draftless / AR-fallback mode (`dspark_ar_fallback_seqs`
+    /// or after `enter_ar_fallback`), `Inkling2DsparkStepper::reserve_cycle_lookahead` MUST
+    /// return `Ok(true)` immediately without reserving unused speculative lookahead or evicting
+    /// unrelated idle owners under tight pool capacity.
+    #[test]
+    fn dspark_ar_fallback_reserve_cycle_lookahead_does_not_evict_idle_owner() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        use crate::engine::backend::{DsparkBackend, DsparkStepper};
+        use crate::models::qwen3_5::dflash2::DFLASH2_DRAFT_PROPOSALS;
+
+        // 2-block (64-token) Global pool:
+        // - Idle seq 1 holds block 0 (32 tokens, finalized live with turn-end stamp)
+        // - Active seq 2 holds block 1 at 31 tokens (1 free slot left in block 1, 0 free blocks)
+        // Reserving 8 speculative lookahead rows would cross into a 2nd block for seq 2 and
+        // evict idle seq 1; draftless AR fallback writes only 1 row (fits in slot 31) and must
+        // NOT call `reserve_lookahead_exclusive` or evict seq 1!
+        let mut inner = build_synthetic_dflash2_inner(64, None);
+        let cfg = inner.config.clone();
+        let seq_idle = 1u32;
+        let seq_active = 2u32;
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.exclusive_turn_active = true;
+            rt.reset_sequence(seq_idle, &cfg).unwrap();
+            let idle_toks: Vec<u32> = (10..42).collect();
+            rt.coordinator
+                .record_tokens_all(seq_idle, &idle_toks)
+                .unwrap();
+            rt.coordinator
+                .finalize_keep_live_all(seq_idle, &[], 0x1111)
+                .unwrap();
+
+            rt.active_seq = seq_active;
+            rt.reset_sequence(seq_active, &cfg).unwrap();
+            let active_toks: Vec<u32> = (50..81).collect(); // 31 tokens -> 1 slot left in block 1
+            rt.coordinator
+                .record_tokens_all(seq_active, &active_toks)
+                .unwrap();
+            let tel = rt.coordinator.full_adapter().block_telemetry().unwrap();
+            assert_eq!(tel.max_total_blocks, 2);
+            assert_eq!(tel.free_blocks, 0, "pool must have 0 free blocks");
+            assert!(rt.coordinator.is_live_all(seq_idle));
+
+            // Mark seq_active as entering draftless AR fallback (no draft context).
+            rt.dspark_ar_fallback_seqs.insert(seq_active);
+        }
+
+        // 1. Draftless AR fallback stepper: `reserve_cycle_lookahead(8)` must succeed without
+        //    evicting idle seq 1!
+        {
+            let mut stepper = inner
+                .begin_dspark_decode(DFLASH2_DRAFT_PROPOSALS)
+                .expect("begin_dspark_decode in draftless AR fallback");
+            assert!(
+                !stepper.supports_adaptive_ar_fallback(),
+                "already-in-AR-fallback stepper must not start break-even calibration"
+            );
+            assert!(
+                stepper
+                    .reserve_cycle_lookahead(DFLASH2_DRAFT_PROPOSALS + 1)
+                    .expect("reserve_cycle_lookahead in AR fallback"),
+                "draftless AR fallback reserve_cycle_lookahead must return Ok(true)"
+            );
+            stepper.finish().expect("finish AR fallback stepper");
+        }
+        assert!(
+            inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .is_live_all(seq_idle),
+            "draftless AR fallback reserve_cycle_lookahead MUST NOT evict idle seq 1!"
+        );
+
+        // 2. Contrast check: a real speculative reservation of 8 lookahead rows on the exact
+        //    same tight pool WOULD reclaim idle seq 1, proving the test pool was genuinely tight!
+        assert!(
+            inner
+                .reserve_lookahead_exclusive(seq_active, DFLASH2_DRAFT_PROPOSALS + 1)
+                .expect("speculative reserve_lookahead_exclusive"),
+            "speculative lookahead must succeed by reclaiming idle seq 1"
+        );
+        assert!(
+            !inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .is_live_all(seq_idle),
+            "speculative lookahead on tight 2-block pool must reclaim idle seq 1"
+        );
     }
 }

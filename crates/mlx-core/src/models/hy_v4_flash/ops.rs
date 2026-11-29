@@ -179,6 +179,198 @@ pub fn rope_positions_f32(positions: &[u64]) -> Result<MxArray> {
     Ok(arr)
 }
 
+/// RoPE position input for MLA and indexer projections:
+/// - `OneD`: 1-D f32 positions `[n]` — keeps 100% of fused Metal kernels active
+///   (text-only AND post-image decode shifted by `rope_delta`).
+/// - `ThreeD`: 3-D f32 M-RoPE positions `[n, 3]` (`[t, h, w]`) with `[T, H, W]`
+///   interleaved pair sections — used only for prefill waves overlapping image tokens.
+#[derive(Clone, Copy)]
+pub enum RopePos<'a> {
+    OneD(&'a MxArray),
+    ThreeD {
+        pos: &'a MxArray,
+        sections: [usize; 3],
+    },
+}
+
+/// Converts 3-D M-RoPE positions `[t, h, w]` to an `[n, 3]` f32 `MxArray`.
+pub fn rope_positions_3d_f32(positions: &[[i64; 3]]) -> Result<MxArray> {
+    let n = positions.len();
+    if n == 0 {
+        return MxArray::from_float32(&[], &[0, 3]);
+    }
+    let mut flat = Vec::with_capacity(n * 3);
+    for &[t, h, w] in positions {
+        for v in [t, h, w] {
+            let vi =
+                i32::try_from(v).map_err(|_| bad(format!("mrope position {v} exceeds i32")))?;
+            flat.push(vi as f32);
+        }
+    }
+    MxArray::from_float32(&flat, &[n as i64, 3])
+}
+
+/// Build the per-pair axis selector `[half]` i32 for interleaved 3D M-RoPE
+/// (`i % 3 == 1 && i < 3 * sections[1]` -> H (1), `i % 3 == 2 && i < 3 * sections[2]` -> W (2),
+/// else T (0)), matching `modeling_hy_v4_flash.py::apply_interleaved_mrope`.
+pub fn mrope_axis_map(sections: [usize; 3]) -> Vec<i32> {
+    let half = sections[0] + sections[1] + sections[2];
+    let h_limit = sections[1].saturating_mul(3);
+    let w_limit = sections[2].saturating_mul(3);
+    (0..half)
+        .map(|i| {
+            if i % 3 == 1 && i < h_limit {
+                1
+            } else if i % 3 == 2 && i < w_limit {
+                2
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// Precise-f32 interleaved 3D M-RoPE on GPT-J adjacent pairs of `x` (`[n, rd]` or `[n, H, rd]`)
+/// using pre-built `pos_3d [n, 3]` f32 and `sections [T, H, W]`.
+///
+/// Bit-exact equivalent to 1D `fast_rope_with_pos` when `t == h == w` for every row.
+pub fn fast_mrope_with_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos_3d: &MxArray,
+    sections: [usize; 3],
+) -> Result<MxArray> {
+    if inv_freqs.ndim()? != 1 {
+        return Err(bad(format!(
+            "mrope inv_freqs must be 1-D, got {:?}",
+            dims(inv_freqs)?
+        )));
+    }
+    let half = inv_freqs.shape_at(0)? as usize;
+    if sections[0] + sections[1] + sections[2] != half {
+        return Err(bad(format!(
+            "mrope sections {sections:?} sum != half rope_dim {half}"
+        )));
+    }
+    let d = dims(x)?;
+    let rd = (2 * half) as i64;
+    let (n, heads) = match *d.as_slice() {
+        [n, w] if w == rd => (n, None),
+        [n, h, w] if w == rd => (n, Some(h)),
+        _ => return Err(bad(format!("fast_mrope got shape {d:?} for rope_dim {rd}"))),
+    };
+    if pos_3d.ndim()? != 2 || pos_3d.shape_at(0)? != n || pos_3d.shape_at(1)? != 3 {
+        return Err(bad(format!(
+            "fast_mrope got pos_3d shape {:?} for {n} rows",
+            dims(pos_3d)?
+        )));
+    }
+    if n == 0 {
+        return Ok(x.clone());
+    }
+    let axis_map = mrope_axis_map(sections);
+    let axis_idx = MxArray::from_int32(&axis_map, &[half as i64])?;
+    // pos_per_pair: [n, half] f32
+    let pos_per_pair = pos_3d.take(&axis_idx, 1)?;
+    let angles = pos_per_pair.mul(&inv_freqs.reshape(&[1, half as i64])?)?;
+    let cos = angles.cos()?;
+    let sin = angles.sin()?;
+
+    let dt = x.dtype()?;
+    let xf = if dt == DType::Float32 {
+        x.clone()
+    } else {
+        x.astype(DType::Float32)?
+    };
+    let (cos_b, sin_b, x_pairs) = match heads {
+        None => (
+            cos.reshape(&[n, half as i64])?,
+            sin.reshape(&[n, half as i64])?,
+            xf.reshape(&[n, half as i64, 2])?,
+        ),
+        Some(h) => (
+            cos.reshape(&[n, 1, half as i64])?,
+            sin.reshape(&[n, 1, half as i64])?,
+            xf.reshape(&[n, h, half as i64, 2])?,
+        ),
+    };
+    let last_ax_usize = (x_pairs.ndim()? as usize) - 1;
+    let last_ax = last_ax_usize as i32;
+    let x0 = x_pairs
+        .slice_axis(last_ax_usize, 0, 1)?
+        .squeeze(Some(&[last_ax]))?;
+    let x1 = x_pairs
+        .slice_axis(last_ax_usize, 1, 2)?
+        .squeeze(Some(&[last_ax]))?;
+    let rot0 = x0.mul(&cos_b)?.sub(&x1.mul(&sin_b)?)?;
+    let rot1 = x1.mul(&cos_b)?.add(&x0.mul(&sin_b)?)?;
+    let stacked = MxArray::stack(vec![&rot0, &rot1], Some(last_ax))?;
+    let out = stacked.reshape(&d)?;
+    if dt == DType::Float32 {
+        Ok(out)
+    } else {
+        out.astype(dt)
+    }
+}
+
+/// Dispatch 1D or 3D M-RoPE on `x` (`[n, rd]` or `[n, H, rd]`).
+pub fn fast_rope_with_rope_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos: RopePos<'_>,
+) -> Result<MxArray> {
+    match pos {
+        RopePos::OneD(pos_arr) => fast_rope_with_pos(x, inv_freqs, pos_arr),
+        RopePos::ThreeD { pos, sections } => fast_mrope_with_pos(x, inv_freqs, pos, sections),
+    }
+}
+
+/// Precise-f32 interleaved 3D M-RoPE on the trailing `rd` dims of `x` (`[n, d]` or `[n, H, d]`).
+pub fn fast_partial_mrope_tail_with_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos_3d: &MxArray,
+    sections: [usize; 3],
+) -> Result<MxArray> {
+    if inv_freqs.ndim()? != 1 {
+        return Err(bad(format!(
+            "mrope inv_freqs must be 1-D, got {:?}",
+            dims(inv_freqs)?
+        )));
+    }
+    let rd = 2 * inv_freqs.shape_at(0)?;
+    let d = dims(x)?;
+    let width = *d
+        .last()
+        .ok_or_else(|| bad("fast_partial_mrope_tail: scalar input"))?;
+    if rd <= 0 || rd > width {
+        return Err(bad(format!(
+            "fast_partial_mrope_tail: rope dim {rd} outside 1..={width}"
+        )));
+    }
+    if rd == width {
+        return fast_mrope_with_pos(x, inv_freqs, pos_3d, sections);
+    }
+    let head = last(x, 0, width - rd)?;
+    let tail = last(x, width - rd, width)?;
+    let rot = fast_mrope_with_pos(&tail, inv_freqs, pos_3d, sections)?;
+    MxArray::concatenate(&head, &rot, d.len() as i32 - 1)
+}
+
+/// Dispatch 1D or 3D partial tail RoPE on the trailing `rd` dims of `x`.
+pub fn fast_partial_rope_tail_with_rope_pos(
+    x: &MxArray,
+    inv_freqs: &MxArray,
+    pos: RopePos<'_>,
+) -> Result<MxArray> {
+    match pos {
+        RopePos::OneD(pos_arr) => fast_partial_rope_tail_with_pos(x, inv_freqs, pos_arr),
+        RopePos::ThreeD { pos, sections } => {
+            fast_partial_mrope_tail_with_pos(x, inv_freqs, pos, sections)
+        }
+    }
+}
+
 /// Fused precise-f32 RoPE using a pre-built 1-D f32 `pos_arr [n]`.
 pub fn fast_rope_with_pos(x: &MxArray, inv_freqs: &MxArray, pos_arr: &MxArray) -> Result<MxArray> {
     if inv_freqs.ndim()? != 1 {
@@ -878,7 +1070,7 @@ pub fn hc_bridge_head(
     }
 }
 
-/// Row-invariant f32/f16 router GEMV for `1..=16` rows when `router` is a 2-D
+/// Row-invariant f32/f16 router GEMV for `1..=32` rows when `router` is a 2-D
 /// f32 or f16 weight with `K % 32 == 0`. Returns `Ok(None)` when Metal or shape
 /// is unsupported.
 pub(crate) fn try_router_mv(xf: &MxArray, router: &Dense) -> Result<Option<MxArray>> {
@@ -890,7 +1082,7 @@ pub(crate) fn try_router_mv(xf: &MxArray, router: &Dense) -> Result<Option<MxArr
     }
     let m = xf.shape_at(0)?;
     let k = xf.shape_at(1)?;
-    if !(1..=16).contains(&m) || k < 32 || k % 32 != 0 || w.shape_at(1)? != k {
+    if !(1..=32).contains(&m) || k < 32 || k % 32 != 0 || w.shape_at(1)? != k {
         return Ok(None);
     }
     // SAFETY: live array handles; returns a new array or null on unsupported/non-Metal.
@@ -905,7 +1097,7 @@ pub(crate) fn try_router_mv(xf: &MxArray, router: &Dense) -> Result<Option<MxArr
 pub fn router_logits(x: &MxArray, router: &Dense) -> Result<MxArray> {
     let xf = as_f32(x)?;
     if xf.ndim()? == 2
-        && (1..=16).contains(&xf.shape_at(0)?)
+        && (1..=32).contains(&xf.shape_at(0)?)
         && let Some(logits) = try_router_mv(&xf, router)?
     {
         return Ok(logits);
@@ -914,14 +1106,16 @@ pub fn router_logits(x: &MxArray, router: &Dense) -> Result<MxArray> {
 }
 
 /// Fused `routed_up(routed_latent) + shared_down(swiglu(shared_gu, limit))` for
-/// SymQ8 decode (`1..=8` rows) and NAX prefill (`> 8` rows, `K % 64 == 0`).
-/// Returns `Ok(None)` when unsupported.
+/// SymQ8 decode (`1..=5` scalar, `6..=32` 2-MMA hi+lo NAX when `force_decode`
+/// is true for bitwise row-invariance within each regime) and NAX prefill
+/// (`> 8` rows, `K % 64 == 0`). Returns `Ok(None)` when unsupported.
 pub(crate) fn try_q8_dual_down_add(
     routed_latent: &MxArray,
     shared_gu: &MxArray,
     routed_up: &Dense,
     shared_down: &Dense,
     limit: f32,
+    force_decode: bool,
 ) -> Result<Option<MxArray>> {
     let (
         Dense::SymQ8 {
@@ -949,11 +1143,37 @@ pub(crate) fn try_q8_dual_down_add(
     {
         return Ok(None);
     }
-    if m > 8 && (k < 64 || k % 64 != 0 || !super::moe::prefill_q8_nax_enabled()) {
+    let use_decode = m <= 8 || (force_decode && m <= 32);
+    if !use_decode && (k < 64 || k % 64 != 0 || !super::moe::prefill_q8_nax_enabled()) {
         return Ok(None);
     }
     let rlf = as_f32(routed_latent)?;
     let sguf = as_f32(shared_gu)?;
+    if force_decode
+        && (6..=32).contains(&m)
+        && k >= 64
+        && k % 64 == 0
+        && super::moe::prefill_q8_nax_enabled()
+    {
+        // SAFETY: live array handles; returns a new array or null on unsupported/non-Metal.
+        let h = unsafe {
+            mlx_sys::mlx_hy4_q8_dual_down_prefill_hilo(
+                rlf.as_raw_ptr(),
+                sguf.as_raw_ptr(),
+                w_up.as_raw_ptr(),
+                s_up.as_raw_ptr(),
+                w_sd.as_raw_ptr(),
+                s_sd.as_raw_ptr(),
+                limit,
+            )
+        };
+        if !h.is_null() {
+            return Ok(Some(MxArray::from_handle(
+                h,
+                "hy_v4_flash q8_dual_down_prefill_hilo",
+            )?));
+        }
+    }
     // SAFETY: live array handles; returns a new array or null on unsupported/non-Metal.
     let h = unsafe {
         mlx_sys::mlx_hy4_q8_dual_down_add(
@@ -964,6 +1184,7 @@ pub(crate) fn try_q8_dual_down_add(
             w_sd.as_raw_ptr(),
             s_sd.as_raw_ptr(),
             limit,
+            force_decode,
         )
     };
     if h.is_null() {
@@ -1121,7 +1342,7 @@ pub fn route_pair(
 }
 
 /// Single-dispatch row-invariant affine-4 g64 (bf16 scales/biases) dense matmul
-/// for `1..=8` rows (`K % 64 == 0`). Returns `Ok(None)` when Metal or shape is
+/// for `1..=32` rows (`K % 64 == 0`). Returns `Ok(None)` when Metal or shape is
 /// unsupported.
 pub(crate) fn try_affine4_dense_decode(
     x: &MxArray,
@@ -1134,7 +1355,7 @@ pub(crate) fn try_affine4_dense_decode(
     }
     let m = x.shape_at(0)?;
     let k = x.shape_at(1)?;
-    if !(1..=8).contains(&m)
+    if !(1..=32).contains(&m)
         || k < 64
         || k % 64 != 0
         || scales.dtype()? != DType::BFloat16
@@ -1161,7 +1382,7 @@ pub(crate) fn try_affine4_dense_decode(
     )?))
 }
 
-/// Single-dispatch BF16-weight / F32-accumulation LM head for 1..=16 rows,
+/// Single-dispatch BF16-weight / F32-accumulation LM head for 1..=32 rows,
 /// supporting both resident `Dense::Array(bf16)` and zero-copy `Dense::MmapBf16`.
 pub(crate) fn try_bf16_lm_head(xf: &MxArray, head: &Dense) -> Result<Option<MxArray>> {
     if xf.ndim()? != 2 {
@@ -1169,7 +1390,7 @@ pub(crate) fn try_bf16_lm_head(xf: &MxArray, head: &Dense) -> Result<Option<MxAr
     }
     let rows = xf.shape_at(0)?;
     let k = xf.shape_at(1)?;
-    if !(1..=16).contains(&rows) || k <= 0 || k % 4 != 0 {
+    if !(1..=32).contains(&rows) || k <= 0 || k % 4 != 0 {
         return Ok(None);
     }
     let h = match head {
@@ -1216,7 +1437,7 @@ pub fn head_logits(x: &MxArray, head: &Dense) -> Result<MxArray> {
 }
 
 /// f32 logits of `x [s, d]`. A `Qmm` head is one `quantized_matmul`; a BF16
-/// `Dense::Array` or `Dense::MmapBf16` with 1..=16 rows runs through the native
+/// `Dense::Array` or `Dense::MmapBf16` with 1..=32 rows runs through the native
 /// BF16 LM head kernel; any other head is cast to f32 `chunk` vocab rows at a
 /// time (`head_chunks`).
 pub fn head_logits_chunked(x: &MxArray, head: &Dense, chunk: i64) -> Result<MxArray> {
@@ -1330,7 +1551,7 @@ pub fn gguf_routed_decode(
 }
 
 /// Fused 2-kernel routed expert decode for resident MLX affine-4 g64 bf16
-/// scales/biases (`rows <= 8`, `top <= 32`, asymmetric clamp `limit`).
+/// scales/biases (`rows <= 32`, `top <= 32`, asymmetric clamp `limit`).
 /// Returns `Ok(None)` when Metal is unavailable or shapes/dtypes are unsupported.
 #[allow(clippy::too_many_arguments)]
 pub fn affine4_routed_decode(
@@ -1374,6 +1595,46 @@ pub fn affine4_routed_decode(
     Ok(Some(MxArray::from_handle(
         handle,
         "hy_v4_flash affine4_routed_decode",
+    )?))
+}
+
+/// Fused 2-kernel routed expert decode for resident BF16 expert banks
+/// (`1 <= rows <= 32`, `1 <= top <= 32`, asymmetric clamp `limit`).
+/// Supports both split (`wu = Some([E, M, K])`) and fused (`wu = None`,
+/// `wg: [E, 2*M, K]` where `[:M]` = gate, `[M:]` = up) projections with
+/// `wd: [E, H, M]`. Returns `Ok(None)` when Metal or shapes/dtypes are
+/// unsupported.
+#[allow(clippy::too_many_arguments)]
+pub fn try_bf16_routed_decode(
+    x: &MxArray,
+    slots: &MxArray,
+    weights: &MxArray,
+    wg: &MxArray,
+    wu: Option<&MxArray>,
+    wd: &MxArray,
+    limit: f32,
+) -> Result<Option<MxArray>> {
+    let xf = as_f32(x)?;
+    let wf = as_f32(weights)?;
+    let wu_ptr = wu.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    // SAFETY: all handles are live arrays owned by this call; wu_ptr may be null for fused gate_up.
+    let handle = unsafe {
+        mlx_sys::mlx_hy4_bf16_routed_decode(
+            xf.as_raw_ptr(),
+            slots.as_raw_ptr(),
+            wf.as_raw_ptr(),
+            wg.as_raw_ptr(),
+            wu_ptr,
+            wd.as_raw_ptr(),
+            limit,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "hy_v4_flash bf16_routed_decode",
     )?))
 }
 
@@ -1671,6 +1932,101 @@ pub(crate) fn try_indexer_topk_cells(
     )?))
 }
 
+/// Multi-lane batched fused indexer group scoring directly from a flat
+/// `[cap_g, 128]` f16 or paged `[n_blocks, index_rows, 128]` f16 pool.
+/// `lane_meta` is `[n_lanes, 4]` i32/u32 with columns `[s_start, s_count, N_g, start_g]`
+/// and `page_table` is `[n_lanes, max_pages]` i32 (or `None` for flat).
+/// Returns `[S_tot, n_g_max]` f32, or `Ok(None)` when Metal or shape is unsupported.
+pub(crate) fn try_indexer_score_decode_batched(
+    q: &MxArray,
+    w: &MxArray,
+    k_pool: &MxArray,
+    page_table: Option<&MxArray>,
+    lane_meta: &MxArray,
+    n_g_max: usize,
+    max_s_per_lane: usize,
+) -> Result<Option<MxArray>> {
+    let (Ok(ng_i32), Ok(ms_i32)) = (i32::try_from(n_g_max), i32::try_from(max_s_per_lane)) else {
+        return Ok(None);
+    };
+    if ng_i32 < 1 || !(1..=16).contains(&ms_i32) {
+        return Ok(None);
+    }
+    let qf = as_f32(q)?;
+    let wf = as_f32(w)?;
+    let pt_ptr = page_table.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    // SAFETY: all handles are live for the call; returns a new array or null.
+    let handle = unsafe {
+        mlx_sys::mlx_hy4_indexer_score_decode_batched(
+            qf.as_raw_ptr(),
+            wf.as_raw_ptr(),
+            k_pool.as_raw_ptr(),
+            pt_ptr,
+            lane_meta.as_raw_ptr(),
+            ng_i32,
+            ms_i32,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "hy_v4_flash indexer_score_decode_batched",
+    )?))
+}
+
+/// Multi-lane batched fused radix top-k group selection + cell expansion +
+/// causal tail + optional per-lane paged slot mapping (`page_table[row_lane[r], c / block_size] * block_size + c % block_size`)
+/// padded to `kmax` with `-1`. Returns `[S_tot, kmax]` i32, or `Ok(None)` when
+/// Metal or shape is unsupported.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_indexer_topk_cells_batched(
+    scores: &MxArray,
+    visible_groups: &MxArray,
+    tail_starts: &MxArray,
+    tail_lens: &MxArray,
+    page_table: Option<&MxArray>,
+    row_lane: &MxArray,
+    n_top: usize,
+    kpool: usize,
+    kmax: usize,
+    block_size: usize,
+) -> Result<Option<MxArray>> {
+    let (Ok(nt_i32), Ok(kp_i32), Ok(km_i32), Ok(bs_i32)) = (
+        i32::try_from(n_top),
+        i32::try_from(kpool),
+        i32::try_from(kmax),
+        i32::try_from(block_size),
+    ) else {
+        return Ok(None);
+    };
+    let sf = as_f32(scores)?;
+    let pt_ptr = page_table.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    // SAFETY: all handles are live for the call; returns a new array or null.
+    let handle = unsafe {
+        mlx_sys::mlx_hy4_indexer_topk_cells_batched(
+            sf.as_raw_ptr(),
+            visible_groups.as_raw_ptr(),
+            tail_starts.as_raw_ptr(),
+            tail_lens.as_raw_ptr(),
+            pt_ptr,
+            row_lane.as_raw_ptr(),
+            nt_i32,
+            kp_i32,
+            km_i32,
+            bs_i32,
+        )
+    };
+    if handle.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(MxArray::from_handle(
+        handle,
+        "hy_v4_flash indexer_topk_cells_batched",
+    )?))
+}
+
 /// Fused `rms_norm(q_a)`, `rms_norm(kv_lora)`, interleaved precise `rope(k_pe)`,
 /// and optional f16 cast / split `[M, half]` × 2 output directly from strided
 /// `q_kv_gate` / `q_kv` `[M, total]`. Returns `(qr, kv0, kv1_opt)`.
@@ -1758,7 +2114,7 @@ pub(crate) fn try_q8_grouped_k192_rope(
     let Some((qw, scales, biases)) = k_b.qmm_parts() else {
         return Ok(None);
     };
-    if q_b.ndim()? != 3 || q_b.shape_at(1)? != heads || !(1..=16).contains(&q_b.shape_at(0)?) {
+    if q_b.ndim()? != 3 || q_b.shape_at(1)? != heads || !(1..=32).contains(&q_b.shape_at(0)?) {
         return Ok(None);
     }
     let qbf = as_f32(q_b)?;
@@ -1971,7 +2327,7 @@ pub(crate) fn try_engram_gate_add(
     )?))
 }
 
-/// Single-dispatch row-invariant f32 GEMV with folded `scale` for `1..=16` rows.
+/// Single-dispatch row-invariant f32 GEMV with folded `scale` for `1..=32` rows.
 pub(crate) fn try_f32_head_weights(x: &MxArray, w: &Dense, scale: f32) -> Result<Option<MxArray>> {
     let Dense::Array(wf) = w else {
         return Ok(None);
@@ -1981,7 +2337,7 @@ pub(crate) fn try_f32_head_weights(x: &MxArray, w: &Dense, scale: f32) -> Result
     }
     let m = x.shape_at(0)?;
     let k = x.shape_at(1)?;
-    if !(1..=16).contains(&m) || k < 8 || k % 4 != 0 || wf.shape_at(1)? != k {
+    if !(1..=32).contains(&m) || k < 8 || k % 4 != 0 || wf.shape_at(1)? != k {
         return Ok(None);
     }
     let xf = as_f32(x)?;

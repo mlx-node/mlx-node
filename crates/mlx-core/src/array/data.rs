@@ -349,6 +349,25 @@ impl MxArray {
         }
     }
 
+    /// Materialization barrier to break lazy graph growth between chunks/steps
+    /// while propagating any native C++ exception with `context` attached.
+    /// Uses non-blocking [`Self::async_eval_arrays_with_context`] on Metal and
+    /// synchronous [`Self::eval_arrays_with_context`] off Metal (where
+    /// cross-stream async eval segfaults in `cu::AtomicEvent::wait`).
+    pub(crate) fn flush_graph_barrier_with_context(
+        arrays: &[&MxArray],
+        context: &str,
+    ) -> Result<()> {
+        if arrays.is_empty() {
+            return Ok(());
+        }
+        if crate::accelerator::supports_async_overlap() {
+            Self::async_eval_arrays_with_context(arrays, context)
+        } else {
+            Self::eval_arrays_with_context(arrays, context)
+        }
+    }
+
     /// Synchronously evaluate multiple arrays (blocking).
     /// Used between prefill chunks to materialize KV caches and break lazy dependency chains.
     #[cfg_attr(test, track_caller)]
@@ -834,5 +853,51 @@ mod native_error_tests {
         assert_eq!(lazy.item_at_int32(0).expect("async_eval materialized"), 6);
         MxArray::async_eval_arrays_with_context(&[&lazy], "probe_async_eval")
             .expect("already available array is a clean no-op");
+    }
+
+    #[test]
+    fn a_failed_synchronize_checked_returns_the_native_error_without_clearing_cache() {
+        let sync_before = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        let clear_before = crate::array::memory::TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+        {
+            let _armed = crate::array::fail_native_call_at("probe_sync_only", OOM);
+            let error = crate::array::memory::synchronize_checked("probe_sync_only")
+                .expect_err("synchronize_checked fails");
+            assert_eq!(
+                error.reason,
+                format!("MLX synchronize failed in probe_sync_only: {OOM}")
+            );
+            assert!(is_gpu_out_of_memory(&error.reason), "{}", error.reason);
+        }
+        assert!(crate::array::memory::synchronize_checked("probe_sync_only").is_ok());
+        let sync_after = crate::array::memory::TEST_SYNCHRONIZE_CALLS.with(std::cell::Cell::get);
+        let clear_after = crate::array::memory::TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+        assert_eq!(sync_after - sync_before, 2);
+        assert_eq!(
+            clear_after, clear_before,
+            "synchronize_checked must not wipe the allocator cache"
+        );
+    }
+
+    #[test]
+    fn a_failed_flush_graph_barrier_returns_the_native_error() {
+        let lazy = lazy_six();
+        assert!(!lazy.is_available(), "lazy_six must start unevaluated");
+        {
+            let _armed = fail_native_call_at("probe_flush_barrier", OOM);
+            let error = MxArray::flush_graph_barrier_with_context(&[&lazy], "probe_flush_barrier")
+                .expect_err("flush_graph_barrier_with_context fails");
+            assert!(is_gpu_out_of_memory(&error.reason), "{}", error.reason);
+            assert!(
+                error.reason.contains("probe_flush_barrier"),
+                "{}",
+                error.reason
+            );
+        }
+        MxArray::flush_graph_barrier_with_context(&[&lazy], "probe_flush_barrier")
+            .expect("unarmed flush_graph_barrier_with_context succeeds");
+        assert_eq!(lazy.item_at_int32(0).expect("barrier materialized"), 6);
+        MxArray::flush_graph_barrier_with_context(&[], "probe_flush_barrier")
+            .expect("empty slice is a clean no-op");
     }
 }

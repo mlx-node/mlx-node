@@ -57,8 +57,8 @@ import { visibleText } from './agent/visible-text.js';
 import {
   attachmentView,
   type AttachmentInput,
-  CHAT_IMAGES_MAX,
   CHAT_PICTURES_MAX_BASE64,
+  conversationImagesMax,
   imageCount,
   isToolPdf,
   pdfToolId,
@@ -279,20 +279,23 @@ function modeChanged(): ApiError {
 
 /**
  * A message with pictures or PDF pages is refused once the chat's stored ones and its own pass `maxBase64`, or the
- * images the chat holds and its own pass {@link CHAT_IMAGES_MAX}.
+ * images the chat holds and its own pass {@link conversationImagesMax} for the model's `family`.
  */
 function checkPictureRoom(
-  conversation: Conversation,
+  conversation: Conversation | null,
   attachments: readonly AttachmentInput[],
+  family: string | null | undefined,
   maxBase64: number = CHAT_PICTURES_MAX_BASE64,
 ): void {
   const added = attachments.map(attachmentView);
   const images = imageCount(added);
   if (images === 0) return;
-  if (storedPictureChars([...conversation.userAttachments(), ...added]) > maxBase64) {
+  const existing = conversation === null ? [] : conversation.userAttachments();
+  if (storedPictureChars([...existing, ...added]) > maxBase64) {
     throw chatRouteError('pictures-full');
   }
-  if (conversation.heldImages() + images > CHAT_IMAGES_MAX) throw chatRouteError('pictures-full');
+  const held = conversation === null ? 0 : conversation.heldImages();
+  if (held + images > conversationImagesMax(family)) throw chatRouteError('pictures-full');
 }
 
 /** The agent took the prompt and ran the turn to an end of its own: no Stop, no exit, no crash. */
@@ -675,7 +678,8 @@ export class ChatService {
       if (endpoint === null) throw chatRouteError('inference-stopped');
       const modelId = input.modelId ?? (await this.state()).defaultModelId ?? undefined;
       if (modelId === undefined) throw chatRouteError('no-models');
-      await this.checkImages(mode, modelId, input.attachments);
+      const family = await this.checkImages(mode, modelId, input.attachments);
+      checkPictureRoom(null, input.attachments ?? [], family, this.opts.maxPicturesBase64 ?? CHAT_PICTURES_MAX_BASE64);
       for (const item of input.attachments ?? []) {
         if (isToolPdf(item) && !this.pdfStore.complete(item.stage, item.pages)) {
           throw chatRouteError('attachment-refused');
@@ -1154,7 +1158,9 @@ export class ChatService {
     busyFails: boolean,
   ): Promise<string | undefined> {
     const mode = conversation.info.mode;
-    await this.checkImages(mode, conversation.info.modelId, attachments);
+    const hasMedia = attachments.some((a) => a.kind === 'image' || a.kind === 'pdf');
+    let checkedModelId = conversation.info.modelId;
+    let family = await this.checkImages(mode, checkedModelId, attachments);
     let cwd: string | undefined;
     if (mode === 'work') {
       const problem = await this.folderState(conversation);
@@ -1166,11 +1172,21 @@ export class ChatService {
     const host = this.hosts[mode];
     if (busyFails && host.isBusy(conversation.info.id)) throw chatRouteError('conversation-busy');
     if (!conversation.hasBase()) await this.loadBase(conversation);
-    checkPictureRoom(conversation, attachments, this.opts.maxPicturesBase64 ?? CHAT_PICTURES_MAX_BASE64);
+    const maxBase64 = this.opts.maxPicturesBase64 ?? CHAT_PICTURES_MAX_BASE64;
+    checkPictureRoom(conversation, attachments, family, maxBase64);
     if (busyFails && host.isBusy(conversation.info.id)) throw chatRouteError('conversation-busy');
     await this.endpoint();
     if (cwd !== undefined) this.assertNotSwitching(cwd);
+    const recheckModel = async (): Promise<void> => {
+      while (hasMedia && conversation.info.modelId !== checkedModelId) {
+        checkedModelId = conversation.info.modelId;
+        family = await this.checkImages(mode, checkedModelId, attachments);
+        checkPictureRoom(conversation, attachments, family, maxBase64);
+      }
+    };
+    await recheckModel();
     await this.placePdfs(conversation, attachments);
+    await recheckModel();
     return cwd;
   }
 
@@ -1193,24 +1209,23 @@ export class ChatService {
   }
 
   /**
-   * A picture goes only to a Chat conversation, a PDF to either mode (one for the PDF tool to Work while the tool is
-   * there), and both only when the model row takes images
-   * (`images`, as the host state lists it). The page blocks it first; this settles a model change that landed before
-   * this check. A change still in flight is caught by the engine's 400 and the agent's retry without the images.
+   * A picture or a PDF goes to either mode (one for the PDF tool to Work while the tool is there), and only when the
+   * model row takes images (`images`, as the host state lists it). Returns the checked model row's `family` (null when
+   * no image or PDF is attached). The page blocks it first; this settles a model change that landed before this check.
+   * A change still in flight is caught by the engine's 400 and the agent's retry without the images.
    */
   private async checkImages(
     mode: ChatMode,
     modelId: string,
     attachments: readonly AttachmentInput[] = [],
-  ): Promise<void> {
-    const pictures = attachments.some((a) => a.kind === 'image');
-    if (!pictures && !attachments.some((a) => a.kind === 'pdf')) return;
-    if (pictures && mode === 'work') throw chatRouteError('attachment-refused');
+  ): Promise<string | null> {
+    if (!attachments.some((a) => a.kind === 'image' || a.kind === 'pdf')) return null;
     if (attachments.some(isToolPdf) && (mode !== 'work' || !(await this.pdfToolWork()))) {
       throw chatRouteError('attachment-refused');
     }
     const row = (await this.state()).models.find((m) => m.id === modelId);
     if (row?.images !== true) throw chatRouteError('attachment-refused');
+    return row.family;
   }
 
   /**

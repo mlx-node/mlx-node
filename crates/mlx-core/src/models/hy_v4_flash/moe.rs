@@ -241,12 +241,21 @@ impl RowKind {
     }
 }
 
-/// `linear` using the row-invariant Q8 Metal kernel for 1..=11 decode rows
-/// and the NAX tensor-op Q8 kernel for `M >= 12` rows, falling back to
-/// decode for 12..=16 when NAX is unavailable/disabled, and then to MLX
-/// `quantized_matmul` (with `MIN_Q8_ROWS` padding when needed).
+/// `linear` using the row-invariant Q8 Metal kernel for 1..=11 prefill rows
+/// (or 1..=32 decode rows via [`qlinear_for`]) and the NAX tensor-op Q8 kernel
+/// for `M >= 12` prefill rows, falling back to decode for 12..=16 when NAX is
+/// unavailable/disabled, and then to MLX `quantized_matmul` (with
+/// `MIN_Q8_ROWS` padding when needed).
 pub fn qlinear(x: &MxArray, w: &Dense) -> Result<MxArray> {
     qlinear_out(x, w, false)
+}
+
+/// `qlinear` with explicit [`RowKind`]: `RowKind::Decode` uses scalar
+/// `q8_dense_decode` for `1..=5` rows and 2-MMA hi+lo NAX
+/// `q8_dense_prefill_hilo` for `6..=32` rows so solo (`M = 6`) and multi-lane
+/// (`M = 12 / 18 / 24 / 32`) waves match bit-for-bit.
+pub fn qlinear_for(x: &MxArray, w: &Dense, kind: RowKind) -> Result<MxArray> {
+    qlinear_out_for(x, w, false, kind)
 }
 
 fn cast_qlinear_out(y: MxArray, out_f16: bool) -> Result<MxArray> {
@@ -265,17 +274,51 @@ fn cast_qlinear_out(y: MxArray, out_f16: bool) -> Result<MxArray> {
 /// `qlinear` accepting `Float16` or `Float32` `x` and returning `Float16`
 /// when `out_f16` is set and `Float32` otherwise.
 pub(crate) fn qlinear_out(x: &MxArray, w: &Dense, out_f16: bool) -> Result<MxArray> {
+    qlinear_out_for(x, w, out_f16, RowKind::Prefill)
+}
+
+/// `qlinear_out` with explicit [`RowKind`]: `RowKind::Decode` uses
+/// `mlx_hy4_q8_dense_prefill_hilo` for `6..=32` rows (falling back to
+/// `mlx_hy4_q8_dense_decode`) and keeps `1..=5` rows on
+/// `mlx_hy4_q8_dense_decode`, while `RowKind::Prefill` preserves the existing
+/// `n <= 11` decode / `n >= 12` NAX prefill split.
+pub(crate) fn qlinear_out_for(
+    x: &MxArray,
+    w: &Dense,
+    out_f16: bool,
+    kind: RowKind,
+) -> Result<MxArray> {
     if let Some((qw, scales, biases)) = w.qmm_parts()
         && x.ndim()? == 2
     {
         let n = x.shape_at(0)?;
-        if (1..=11).contains(&n) {
+        let decode_direct_max = if kind.is_decode() { 32 } else { 11 };
+        if (1..=decode_direct_max).contains(&n) {
+            let biases_ptr = biases.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+            if kind.is_decode() && (6..=32).contains(&n) && prefill_q8_nax_enabled() {
+                let xp = match x.dtype()? {
+                    DType::Float16 | DType::Float32 => x.clone(),
+                    _ => x.astype(DType::Float32)?,
+                };
+                // SAFETY: all handles are live arrays owned by this call.
+                let h = unsafe {
+                    mlx_sys::mlx_hy4_q8_dense_prefill_hilo(
+                        xp.as_raw_ptr(),
+                        qw.as_raw_ptr(),
+                        scales.as_raw_ptr(),
+                        biases_ptr,
+                        out_f16,
+                    )
+                };
+                if !h.is_null() {
+                    return MxArray::from_handle(h, "hy_v4_flash q8_dense_prefill_hilo");
+                }
+            }
             let xf = if x.dtype()? == DType::Float32 {
                 x.clone()
             } else {
                 x.astype(DType::Float32)?
             };
-            let biases_ptr = biases.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
             // SAFETY: all handles are live arrays owned by this call.
             let h = unsafe {
                 mlx_sys::mlx_hy4_q8_dense_decode(
@@ -720,20 +763,21 @@ fn mlp(
     up: &Dense,
     down: &Dense,
     gate_up: Option<&Dense>,
+    kind: RowKind,
 ) -> Result<MxArray> {
     let (g, u) = match gate_up {
         Some(fused) => {
             let n = x.shape_at(0)?;
             let ff = gate.shape_at(0)?;
-            let all = qlinear(x, fused)?;
+            let all = qlinear_for(x, fused, kind)?;
             (
                 all.slice(&[0, 0], &[n, ff])?,
                 all.slice(&[0, ff], &[n, 2 * ff])?,
             )
         }
-        None => (qlinear(x, gate)?, qlinear(x, up)?),
+        None => (qlinear_for(x, gate, kind)?, qlinear_for(x, up, kind)?),
     };
-    qlinear(&Activations::swiglu_compiled(&g, &u)?, down)
+    qlinear_for(&Activations::swiglu_compiled(&g, &u)?, down, kind)
 }
 
 struct Moe {
@@ -814,7 +858,7 @@ impl Moe {
         weights: &MxArray,
         a: &AffineExperts,
     ) -> Result<Option<MxArray>> {
-        if a.group_size() != 64 || a.bits() != 4 || z.shape_at(0)? > 8 {
+        if a.group_size() != 64 || a.bits() != 4 || z.shape_at(0)? > 32 {
             return Ok(None);
         }
         let projs = a.projs();
@@ -842,6 +886,7 @@ impl Moe {
         &self,
         w: &MoeWeights,
         x: &MxArray,
+        kind: RowKind,
     ) -> Result<(MxArray, Option<MxArray>)> {
         match &w.down_shared_gu {
             Some(fused) => {
@@ -849,7 +894,7 @@ impl Moe {
                 let n = x.shape_at(0)?;
                 let lat = w.routed_down.shape_at(0)?;
                 let sff = w.shared_gate.shape_at(0)?;
-                let all = qlinear(x, fused)?;
+                let all = qlinear_for(x, fused, kind)?;
                 let z = all.slice(&[0, 0], &[n, lat])?;
                 let shared_gu = all.slice(&[0, lat], &[n, lat + 2 * sff])?;
                 prof_end(Phase::Routed, tp, &[&z, &shared_gu])?;
@@ -857,7 +902,7 @@ impl Moe {
             }
             None => {
                 let tp = prof_start();
-                let z = qlinear(x, &w.routed_down)?;
+                let z = qlinear_for(x, &w.routed_down, kind)?;
                 prof_end(Phase::Routed, tp, &[&z])?;
                 Ok((z, None))
             }
@@ -915,18 +960,21 @@ impl Moe {
         x: &MxArray,
         r: &MxArray,
         shared_gu: Option<MxArray>,
+        kind: RowKind,
     ) -> Result<MxArray> {
         let skip_dual_down =
             matches!(&self.experts, ExpertSource::Bank(b) if !b.is_direct() && b.split());
         if !skip_dual_down && let Some(ref sgu) = shared_gu {
             let tp = prof_start();
-            if let Some(f) = try_q8_dual_down_add(r, sgu, &w.routed_up, &w.shared_down, 0.0)? {
+            if let Some(f) =
+                try_q8_dual_down_add(r, sgu, &w.routed_up, &w.shared_down, 0.0, kind.is_decode())?
+            {
                 prof_end(Phase::Shared, tp, &[&f])?;
                 return Ok(f);
             }
         }
         let tp = prof_start();
-        let up = qlinear(r, &w.routed_up)?;
+        let up = qlinear_for(r, &w.routed_up, kind)?;
         prof_end(Phase::Routed, tp, &[&up])?;
         let tp = prof_start();
         let shared = match shared_gu {
@@ -935,9 +983,13 @@ impl Moe {
                 let sff = sgu.shape_at(1)? / 2;
                 let sg = sgu.slice(&[0, 0], &[n, sff])?;
                 let su = sgu.slice(&[0, sff], &[n, 2 * sff])?;
-                qlinear(&Activations::swiglu_compiled(&sg, &su)?, &w.shared_down)?
+                qlinear_for(
+                    &Activations::swiglu_compiled(&sg, &su)?,
+                    &w.shared_down,
+                    kind,
+                )?
             }
-            None => mlp(x, &w.shared_gate, &w.shared_up, &w.shared_down, None)?,
+            None => mlp(x, &w.shared_gate, &w.shared_up, &w.shared_down, None, kind)?,
         };
         let f = up.add(&shared)?;
         prof_end(Phase::Shared, tp, &[&f])?;
@@ -983,7 +1035,7 @@ impl Moe {
                                 bad(format!("layer {layer}: direct bank missing"))
                             })?;
                             prof_end(Phase::Fill, tp_fill, &[])?;
-                            let (z, shared_gu) = self.down_and_shared_gu(w, x)?;
+                            let (z, shared_gu) = self.down_and_shared_gu(w, x, kind)?;
                             let tp_r = prof_start();
                             let r = match arrays {
                                 DirectLayerArrays::Repacked(arrays) => {
@@ -1010,7 +1062,7 @@ impl Moe {
                                 )?,
                             };
                             prof_end(Phase::Routed, tp_r, &[&r])?;
-                            let f = self.finish_with_shared(w, x, &r, shared_gu)?;
+                            let f = self.finish_with_shared(w, x, &r, shared_gu, kind)?;
                             return Ok((f, None));
                         }
                         prof_end(Phase::Router, tp, &[&gpu_ids, &gpu_weights])?;
@@ -1019,7 +1071,7 @@ impl Moe {
                             .direct_layer_arrays(layer)?
                             .ok_or_else(|| bad(format!("layer {layer}: direct bank missing")))?;
                         prof_end(Phase::Fill, tp_fill, &[])?;
-                        let (z, shared_gu) = self.down_and_shared_gu(w, x)?;
+                        let (z, shared_gu) = self.down_and_shared_gu(w, x, kind)?;
                         let tp_r = prof_start();
                         let r = match arrays {
                             DirectLayerArrays::Repacked(arrays) => {
@@ -1030,7 +1082,7 @@ impl Moe {
                             }
                         };
                         prof_end(Phase::Routed, tp_r, &[&r])?;
-                        let f = self.finish_with_shared(w, x, &r, shared_gu)?;
+                        let f = self.finish_with_shared(w, x, &r, shared_gu, kind)?;
                         return Ok((f, None));
                     }
                     let scores = Activations::sigmoid(&r_logits)?;
@@ -1043,7 +1095,7 @@ impl Moe {
                         router_topk_gpu(&r_logits, self.bias_gpu.as_ref(), &self.moe)?
                     {
                         prof_end(Phase::Router, tp, &[&gpu_ids, &gpu_weights])?;
-                        let (z, shared_gu) = self.down_and_shared_gu(w, x)?;
+                        let (z, shared_gu) = self.down_and_shared_gu(w, x, kind)?;
                         let tp_r = prof_start();
                         let r =
                             match self.affine4_routed_decode_gpu(&z, &gpu_ids, &gpu_weights, a)? {
@@ -1055,7 +1107,7 @@ impl Moe {
                                 }
                             };
                         prof_end(Phase::Routed, tp_r, &[&r])?;
-                        let f = self.finish_with_shared(w, x, &r, shared_gu)?;
+                        let f = self.finish_with_shared(w, x, &r, shared_gu, kind)?;
                         return Ok((f, None));
                     }
                     let scores = Activations::sigmoid(&r_logits)?;
@@ -1157,7 +1209,7 @@ impl Moe {
             )?;
             return Ok((f, Some(routes)));
         }
-        let (z, shared_gu) = self.down_and_shared_gu(w, x)?;
+        let (z, shared_gu) = self.down_and_shared_gu(w, x, kind)?;
         let r = self.routed_with_next(
             layer,
             &z,
@@ -1167,7 +1219,7 @@ impl Moe {
                 .as_ref()
                 .map(|(nb, nl, want)| (nb.as_ref(), *nl, want.as_slice())),
         )?;
-        let f = self.finish_with_shared(w, x, &r, shared_gu)?;
+        let f = self.finish_with_shared(w, x, &r, shared_gu, kind)?;
         Ok((f, Some(routes)))
     }
 
@@ -1204,7 +1256,7 @@ impl Moe {
         }
         prof_end(Phase::Fill, tp, &[])?;
 
-        let (z, shared_gu) = self.down_and_shared_gu(w, x)?;
+        let (z, shared_gu) = self.down_and_shared_gu(w, x, RowKind::Decode)?;
         let tp_sh = prof_start();
         let shared = match shared_gu {
             Some(sgu) => {
@@ -1212,9 +1264,20 @@ impl Moe {
                 let sff = sgu.shape_at(1)? / 2;
                 let sg = sgu.slice(&[0, 0], &[n, sff])?;
                 let su = sgu.slice(&[0, sff], &[n, 2 * sff])?;
-                qlinear(&Activations::swiglu_compiled(&sg, &su)?, &w.shared_down)?
+                qlinear_for(
+                    &Activations::swiglu_compiled(&sg, &su)?,
+                    &w.shared_down,
+                    RowKind::Decode,
+                )?
             }
-            None => mlp(x, &w.shared_gate, &w.shared_up, &w.shared_down, None)?,
+            None => mlp(
+                x,
+                &w.shared_gate,
+                &w.shared_up,
+                &w.shared_down,
+                None,
+                RowKind::Decode,
+            )?,
         };
         prof_end(Phase::Shared, tp_sh, &[&shared])?;
 
@@ -1232,7 +1295,7 @@ impl Moe {
                 })
                 .collect::<Result<Vec<u32>>>()?;
             if let Some(r) = self.kq_routed_decode(&z, &slots, &w_asc, &p)? {
-                let up = qlinear(&r, &w.routed_up)?;
+                let up = qlinear_for(&r, &w.routed_up, RowKind::Decode)?;
                 prof_end(Phase::Routed, tp, &[&up])?;
                 let tp = prof_start();
                 let f = up.add(&shared)?;
@@ -1336,7 +1399,7 @@ impl Moe {
         let r = flat
             .reshape(&[rows, k as i64, latent])?
             .sum(Some(&[1]), Some(false))?;
-        let up = qlinear(&r, &w.routed_up)?;
+        let up = qlinear_for(&r, &w.routed_up, RowKind::Decode)?;
         prof_end(Phase::Routed, tp, &[&up])?;
         let tp = prof_start();
         let f = up.add(&shared)?;
@@ -1378,7 +1441,7 @@ impl Moe {
         match &self.experts {
             ExpertSource::Resident(a) => {
                 let tp = prof_start();
-                let y = if kind.is_decode() && rows <= 8 {
+                let y = if kind.is_decode() && rows <= 32 {
                     let k = self.moe.n_used as i64;
                     let ids_arr = MxArray::from_uint32(&ids, &[rows, k])?;
                     let w_arr = MxArray::from_float32(&w, &[rows, k])?;
@@ -2686,7 +2749,7 @@ impl LayerFfn {
                     },
                 ) => {
                     let tp = prof_start();
-                    let f = mlp(&xc, gate, up, down, gate_up.as_ref())?;
+                    let f = mlp(&xc, gate, up, down, gate_up.as_ref(), kind)?;
                     prof_end(Phase::Shared, tp, &[&f])?;
                     f
                 }
@@ -2785,7 +2848,7 @@ impl LayerFfn {
                     },
                 ) => {
                     let tp = prof_start();
-                    let f = mlp(&xc, gate, up, down, gate_up.as_ref())?;
+                    let f = mlp(&xc, gate, up, down, gate_up.as_ref(), kind)?;
                     prof_end(Phase::Shared, tp, &[&f])?;
                     f
                 }

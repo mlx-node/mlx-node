@@ -771,6 +771,7 @@ export const MODEL_FAMILY_DATA = [
     id: 'hy_v4_flash',
     kind: 'loadable',
     match: { rawModelTypes: ['hy_v4_flash'] },
+    acceptsDraftModel: true,
     acceptsMaxMemory: true,
     loadsAlone: true,
     acceptsMaxContext: true,
@@ -1246,11 +1247,11 @@ export function matchFamily(modelPath: string, parsedConfig: unknown): ModelType
 export interface LoadModelOptions {
   /** Matching original HF checkpoint supplying Qwen4 MTP and vision omitted by GGUF. */
   auxiliaryModelPath?: string;
-  /** Discover a Qwen DFlash2 companion on disk (default true). Explicit draftModelPath wins. */
+  /** Discover a speculative draft companion on disk (Qwen/Inkling2 DFlash2, Hy4-flash DFly2-B6; default true). Explicit draftModelPath wins. */
   autoLoadDraft?: boolean;
   /**
-   * Optional auto-discovered external draft checkpoint path for `inkling2`
-   * (soft fallback on load failure when `autoLoadDraft` is enabled).
+   * Optional auto-discovered external draft checkpoint path for `inkling2` and
+   * `hy_v4_flash` (soft fallback on load failure when `autoLoadDraft` is enabled).
    */
   autoDraftModelPath?: string;
   /**
@@ -1265,14 +1266,21 @@ export interface LoadModelOptions {
    * runs on the flat KV-cache path, so the target checkpoint must not
    * explicitly enable `use_block_paged_cache`.
    *
-   * `qwen3_5` and `qwen3_5_moe` accept a matching `DFlash2DraftModel`
-   * companion, such as `z-lab/Qwen3.8-27B-DFlash2` for dense targets or
-   * `incoai/Qwen3.6-35B-A3B-DFlash2` for 35B-A3B MoE. It shares the target embedding and
-   * LM head, validates all companion tensors at load time, and takes
-   * precedence over an inline target MTP head. `qwen4_exp` accepts
+   * `qwen3_5`, `qwen3_5_moe`, and `inkling2` accept a matching `DFlash2DraftModel`
+   * companion, such as `z-lab/Qwen3.8-27B-DFlash2` for dense targets,
+   * `incoai/Qwen3.6-35B-A3B-DFlash2` for 35B-A3B MoE, or `incoai/Inkling-2-Mini-DFlash2`
+   * for Inkling-2-Mini. It shares the target embedding and LM head, validates all
+   * companion tensors at load time, and takes precedence over an inline target MTP
+   * head or bundled DSpark draft. `qwen4_exp` accepts
    * `incoai/Qwen3.8-Flash-Next-DFlash2`, only from this option (it is never
    * discovered): a turn that sets `enableMtp` runs its cycle when it starts
    * alone on a whole store whose banks are filled.
+   *
+   * `hy_v4_flash` accepts a matching `HY4DFlyDraftModel` (`hy4_angelspec_draft`)
+   * companion such as `AngelSlim/Hy4-flash-DFly2-B6` (strict when passed via
+   * `draftModelPath`; when omitted and `autoLoadDraft` is enabled on Metal,
+   * `<modelDir>/draft/` or a sibling `hy4-flash-dfly2-b6/` is discovered
+   * automatically with soft fallback to native MTP or pure AR).
    * Other model families reject this option.
    */
   draftModelPath?: string;

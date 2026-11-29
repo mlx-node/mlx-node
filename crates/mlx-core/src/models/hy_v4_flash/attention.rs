@@ -23,14 +23,14 @@ use napi::{Error, Result};
 use super::batch::{MIN_Q8_ROWS, Wave};
 use super::cache::{LatentBuf, LayerCache, WindowKeys, WindowRing};
 use super::config::{Attn, HyV4FlashConfig};
-use super::indexer::{Call, Indexing, PagedIndexing};
+use super::indexer::{Call, Indexing, PagedIndexing, PrecomputedIndexer};
 use super::moe::{
-    RowKind, prefill_q8_grouped_nax_enabled, prefill_q8_nax_enabled, qlinear, qlinear_out,
+    RowKind, prefill_q8_grouped_nax_enabled, prefill_q8_nax_enabled, qlinear_for, qlinear_out_for,
     try_qlinear_sigmoid_mul_out,
 };
 use super::ops::{
-    fast_rope_with_pos, rms_norm, rope_inv_freqs, rope_positions_f32, try_mla_prep_q_kv,
-    try_partial_rope_tail_out, try_q8_grouped_k192_rope,
+    rms_norm, rope_inv_freqs, rope_positions_f32, try_mla_prep_q_kv, try_partial_rope_tail_out,
+    try_q8_grouped_k192_rope,
 };
 use super::paged::{SlotMap, planes, write_latent, write_latent_split};
 use super::sparse::{
@@ -125,8 +125,23 @@ pub fn window_ring_rows(start: usize, n: usize, cap: usize, window: usize) -> Ve
 
 type WindowIdxKey = (bool, usize, usize, usize, usize);
 
-/// Shares one `[n, window]` sliding-window index tensor across all 30 sliding
-/// layers of a decode wave when `(is_ring, start, n, param, window)` matches.
+#[cfg(test)]
+thread_local! {
+    static WINDOW_IDX_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WINDOW_IDX_CACHE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn window_idx_cache_counts() -> (usize, usize) {
+    (
+        WINDOW_IDX_CACHE_HITS.with(std::cell::Cell::get),
+        WINDOW_IDX_CACHE_MISSES.with(std::cell::Cell::get),
+    )
+}
+
+/// Shares up to 8 `[n, window]` sliding-window index tensors across all 30
+/// sliding layers of a multi-lane decode wave when `(is_ring, start, n, param, window)`
+/// matches.
 fn cached_window_idx(
     is_ring: bool,
     start: usize,
@@ -135,17 +150,20 @@ fn cached_window_idx(
     window: usize,
 ) -> Result<MxArray> {
     thread_local! {
-        static CACHE: std::cell::RefCell<Option<(WindowIdxKey, MxArray)>> =
-            const { std::cell::RefCell::new(None) };
+        static CACHE: std::cell::RefCell<Vec<(WindowIdxKey, MxArray)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     let key = (is_ring, start, n, param, window);
     if let Some(hit) = CACHE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|(k, a)| (*k == key).then(|| a.clone()))
+        let c = c.borrow();
+        c.iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone())
     }) {
+        #[cfg(test)]
+        WINDOW_IDX_CACHE_HITS.with(|h| h.set(h.get() + 1));
         return Ok(hit);
     }
+    #[cfg(test)]
+    WINDOW_IDX_CACHE_MISSES.with(|m| m.set(m.get() + 1));
     let idx_vec = if is_ring {
         window_ring_rows(start, n, param, window)
     } else {
@@ -153,7 +171,11 @@ fn cached_window_idx(
     };
     let arr = MxArray::from_int32(&idx_vec, &[n as i64, window as i64])?;
     CACHE.with(|c| {
-        *c.borrow_mut() = Some((key, arr.clone()));
+        let mut c = c.borrow_mut();
+        if c.len() >= 8 {
+            c.remove(0);
+        }
+        c.push((key, arr.clone()));
     });
     Ok(arr)
 }
@@ -209,24 +231,55 @@ pub(crate) fn grouped_mm_t_mgh(w: &Dense, x_mgh: &MxArray, g: i64) -> Result<MxA
     grouped_mm_t_mgh_out(w, x_mgh, g, false)
 }
 
+#[cfg(test)]
 pub(crate) fn grouped_mm_t_mgh_out(
     w: &Dense,
     x_mgh: &MxArray,
     g: i64,
     out_f16: bool,
 ) -> Result<MxArray> {
+    grouped_mm_t_mgh_out_for(w, x_mgh, g, out_f16, RowKind::Prefill)
+}
+
+pub(crate) fn grouped_mm_t_mgh_out_for(
+    w: &Dense,
+    x_mgh: &MxArray,
+    g: i64,
+    out_f16: bool,
+    kind: RowKind,
+) -> Result<MxArray> {
     let m = x_mgh.shape_at(0)?;
+    let decode_max = if kind.is_decode() { 32 } else { 16 };
     if let Some((qw, scales, biases)) = w.qmm_parts()
         && x_mgh.ndim()? == 3
         && x_mgh.shape_at(1)? == g
     {
-        if (1..=16).contains(&m) {
+        if (1..=decode_max).contains(&m) {
+            let biases_ptr = biases.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+            if kind.is_decode() && (6..=32).contains(&m) && prefill_q8_grouped_nax_enabled() {
+                let xp = match x_mgh.dtype()? {
+                    DType::Float16 | DType::Float32 => x_mgh.clone(),
+                    _ => x_mgh.astype(DType::Float32)?,
+                };
+                // SAFETY: all handles are live arrays owned by this call.
+                let h = unsafe {
+                    mlx_sys::mlx_hy4_q8_grouped_prefill_hilo(
+                        xp.as_raw_ptr(),
+                        qw.as_raw_ptr(),
+                        scales.as_raw_ptr(),
+                        biases_ptr,
+                        out_f16,
+                    )
+                };
+                if !h.is_null() {
+                    return MxArray::from_handle(h, "hy_v4_flash q8_grouped_prefill_hilo");
+                }
+            }
             let xf = if x_mgh.dtype()? == DType::Float32 {
                 x_mgh.clone()
             } else {
                 x_mgh.astype(DType::Float32)?
             };
-            let biases_ptr = biases.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
             // SAFETY: all handles are live arrays owned by this call.
             let h = unsafe {
                 mlx_sys::mlx_hy4_q8_grouped_decode(
@@ -243,7 +296,7 @@ pub(crate) fn grouped_mm_t_mgh_out(
                     out_f16,
                 );
             }
-        } else if m > 16 && prefill_q8_grouped_nax_enabled() {
+        } else if m > decode_max && prefill_q8_grouped_nax_enabled() {
             let xf = match x_mgh.dtype()? {
                 DType::Float16 | DType::Float32 => x_mgh.clone(),
                 _ => x_mgh.astype(DType::Float32)?,
@@ -448,14 +501,59 @@ impl Mla {
         split_kv: bool,
         split_q: bool,
     ) -> Result<Projected> {
+        self.project_normed_with_pos_split_q_for(w, x, pos_arr, split_kv, split_q, RowKind::Prefill)
+    }
+
+    pub(crate) fn project_normed_with_pos_split_q_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        pos_arr: &MxArray,
+        split_kv: bool,
+        split_q: bool,
+        kind: RowKind,
+    ) -> Result<Projected> {
+        self.project_normed_with_rope_pos_split_q_for(
+            w,
+            x,
+            super::ops::RopePos::OneD(pos_arr),
+            split_kv,
+            split_q,
+            kind,
+        )
+    }
+
+    pub(crate) fn project_normed_with_rope_pos_split_q_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        rope_pos: super::ops::RopePos<'_>,
+        split_kv: bool,
+        split_q: bool,
+        kind: RowKind,
+    ) -> Result<Projected> {
         let g = &self.g;
         let n = x.shape_at(0)?;
-        if pos_arr.ndim()? != 1 || pos_arr.shape_at(0)? != n {
-            return Err(bad(format!(
-                "pos_arr shape {:?} for {n} rows",
-                pos_arr.shape()?.as_ref()
-            )));
-        }
+        let pos_1d = match rope_pos {
+            super::ops::RopePos::OneD(pos_arr) => {
+                if pos_arr.ndim()? != 1 || pos_arr.shape_at(0)? != n {
+                    return Err(bad(format!(
+                        "pos_arr shape {:?} for {n} rows",
+                        pos_arr.shape()?.as_ref()
+                    )));
+                }
+                Some(pos_arr)
+            }
+            super::ops::RopePos::ThreeD { pos, .. } => {
+                if pos.ndim()? != 2 || pos.shape_at(0)? != n || pos.shape_at(1)? != 3 {
+                    return Err(bad(format!(
+                        "pos_3d shape {:?} for {n} rows",
+                        pos.shape()?.as_ref()
+                    )));
+                }
+                None
+            }
+        };
         let x = if x.dtype()? == DType::Float32 {
             x.clone()
         } else {
@@ -469,18 +567,18 @@ impl Mla {
 
         let (fused_all, gate_lin) = match (n <= FUSED_GATE_MAX_ROWS, &w.q_kv_gate, &w.q_kv) {
             (true, Some(fused), _) => {
-                let all = qlinear(&x, fused)?;
+                let all = qlinear_for(&x, fused, kind)?;
                 let total = all.shape_at(1)?;
                 let gate = all.slice(&[0, q_lora + kv_row], &[n, total])?;
                 (Some(all), Some(gate))
             }
-            (false, _, Some(fused)) => (Some(qlinear(&x, fused)?), None),
+            (false, _, Some(fused)) => (Some(qlinear_for(&x, fused, kind)?), None),
             _ => (None, None),
         };
 
         let out_f16 = super::cache::row_dtype() == DType::Float16;
         let do_split = split_kv && out_f16 && kv_row % 2 == 0;
-        let (qr, kv, kv_split) = if let Some(all) = &fused_all
+        let (qr, kv, kv_split) = if let (Some(pos_arr), Some(all)) = (pos_1d, &fused_all)
             && let Some((qr, kv0, kv1)) = try_mla_prep_q_kv(
                 all,
                 &w.q_a_norm,
@@ -504,20 +602,29 @@ impl Mla {
                     all.slice(&[0, 0], &[n, q_lora])?,
                     all.slice(&[0, q_lora], &[n, q_lora + kv_row])?,
                 ),
-                None => (qlinear(&x, &w.q_a)?, qlinear(&x, &w.kv_a)?),
+                None => (
+                    qlinear_for(&x, &w.q_a, kind)?,
+                    qlinear_for(&x, &w.kv_a, kind)?,
+                ),
             };
             let qr = rms_norm(&q_a_out, &w.q_a_norm, g.eps)?;
             let kv = rms_norm(&ckv.slice(&[0, 0], &[n, kv_lora])?, &w.kv_a_norm, g.eps)?;
-            let k_pe = fast_rope_with_pos(
+            let k_pe = super::ops::fast_rope_with_rope_pos(
                 &ckv.slice(&[0, kv_lora], &[n, kv_row])?,
                 &self.inv_freqs,
-                pos_arr,
+                rope_pos,
             )?;
             let kv = MxArray::concatenate(&kv, &k_pe, -1)?;
             (qr, kv, None)
         };
 
-        let prefill_f16 = split_q
+        let use_k192_rope = if kind.is_decode() {
+            (1..=5).contains(&n) || ((1..=32).contains(&n) && !prefill_q8_grouped_nax_enabled())
+        } else {
+            (1..=16).contains(&n)
+        };
+        let prefill_f16 = !kind.is_decode()
+            && split_q
             && n > 16
             && kv_lora == 512
             && rd == 64
@@ -526,8 +633,9 @@ impl Mla {
             && prefill_q8_grouped_nax_enabled()
             && w.q_b.qmm_parts().is_some()
             && w.k_b.qmm_parts().is_some();
-        let q_raw = qlinear_out(&qr, &w.q_b, prefill_f16)?.reshape(&[n, heads, qk])?;
-        let (q, q_pe) = if (1..=16).contains(&n)
+        let q_raw = qlinear_out_for(&qr, &w.q_b, prefill_f16, kind)?.reshape(&[n, heads, qk])?;
+        let (q, q_pe) = if let Some(pos_arr) = pos_1d
+            && use_k192_rope
             && nope == 192
             && let Some(fused_q) =
                 try_q8_grouped_k192_rope(&q_raw, &w.k_b, heads, pos_arr, &self.inv_freqs)?
@@ -536,14 +644,20 @@ impl Mla {
         } else {
             let q_f16 = prefill_f16 && q_raw.dtype()? == DType::Float16;
             let q_nope = q_raw.slice(&[0, 0, 0], &[n, heads, nope])?;
-            let q_abs = grouped_mm_t_mgh_out(&w.k_b, &q_nope, heads, q_f16)?;
+            let q_abs = grouped_mm_t_mgh_out_for(&w.k_b, &q_nope, heads, q_f16, kind)?;
             let pe_f16 = q_f16 && q_abs.dtype()? == DType::Float16;
             let q_pe_in = q_raw.slice(&[0, 0, nope], &[n, heads, qk])?;
-            let q_pe = match try_partial_rope_tail_out(&q_pe_in, pos_arr, &self.inv_freqs, pe_f16)?
-            {
+            let fused_pe = match pos_1d {
+                Some(pos_arr) => {
+                    try_partial_rope_tail_out(&q_pe_in, pos_arr, &self.inv_freqs, pe_f16)?
+                }
+                None => None,
+            };
+            let q_pe = match fused_pe {
                 Some(rot) => rot,
                 None => {
-                    let rot = fast_rope_with_pos(&q_pe_in, &self.inv_freqs, pos_arr)?;
+                    let rot =
+                        super::ops::fast_rope_with_rope_pos(&q_pe_in, &self.inv_freqs, rope_pos)?;
                     if pe_f16 && rot.dtype()? != DType::Float16 {
                         rot.astype(DType::Float16)?
                     } else if !pe_f16 && rot.dtype()? != DType::Float32 {
@@ -553,7 +667,7 @@ impl Mla {
                     }
                 }
             };
-            if split_q && n >= 16 && kv_lora == 512 && rd == 64 {
+            if !kind.is_decode() && split_q && n >= 16 && kv_lora == 512 && rd == 64 {
                 (q_abs, Some(q_pe))
             } else {
                 (MxArray::concatenate(&q_abs, &q_pe, -1)?, None)
@@ -603,8 +717,48 @@ impl Mla {
         split_kv: bool,
         split_q: bool,
     ) -> Result<Projected> {
+        self.project_normed_timed_with_pos_split_q_for(
+            w,
+            x,
+            pos_arr,
+            split_kv,
+            split_q,
+            RowKind::Prefill,
+        )
+    }
+
+    /// `project_normed_with_pos_split_q_for` under the attention-projection clock.
+    pub(crate) fn project_normed_timed_with_pos_split_q_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        pos_arr: &MxArray,
+        split_kv: bool,
+        split_q: bool,
+        kind: RowKind,
+    ) -> Result<Projected> {
+        self.project_normed_timed_with_rope_pos_split_q_for(
+            w,
+            x,
+            super::ops::RopePos::OneD(pos_arr),
+            split_kv,
+            split_q,
+            kind,
+        )
+    }
+
+    pub(crate) fn project_normed_timed_with_rope_pos_split_q_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        rope_pos: super::ops::RopePos<'_>,
+        split_kv: bool,
+        split_q: bool,
+        kind: RowKind,
+    ) -> Result<Projected> {
         let tp = prof_start();
-        let p = self.project_normed_with_pos_split_q(w, x, pos_arr, split_kv, split_q)?;
+        let p =
+            self.project_normed_with_rope_pos_split_q_for(w, x, rope_pos, split_kv, split_q, kind)?;
         prof_end_projected(tp, &p)?;
         Ok(p)
     }
@@ -622,11 +776,25 @@ impl Mla {
         gate_lin: Option<&MxArray>,
         o_lat: &MxArray,
     ) -> Result<MxArray> {
+        self.finish_raw_with_gate_for(w, x, gate_lin, o_lat, RowKind::Prefill)
+    }
+
+    /// `finish_raw_with_gate` with explicit row kind for decode vs prefill kernel selection.
+    pub(crate) fn finish_raw_with_gate_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        gate_lin: Option<&MxArray>,
+        o_lat: &MxArray,
+        kind: RowKind,
+    ) -> Result<MxArray> {
         let g = &self.g;
         let n = o_lat.shape_at(0)?;
         let heads = g.n_heads as i64;
         let width = heads * g.head_v as i64;
-        let prefill_f16 = o_lat.dtype()? == DType::Float16
+        let decode_max = if kind.is_decode() { 32 } else { 16 };
+        let prefill_f16 = !kind.is_decode()
+            && o_lat.dtype()? == DType::Float16
             && n > 16
             && attn_prefill_f16_enabled()
             && prefill_q8_nax_enabled()
@@ -636,7 +804,7 @@ impl Mla {
             && o_lat.ndim()? == 3
             && o_lat.shape_at(1)? == heads
         {
-            if (1..=16).contains(&n) {
+            if (1..=decode_max).contains(&n) {
                 let xf = if o_lat.dtype()? == DType::Float32 {
                     o_lat.clone()
                 } else {
@@ -648,6 +816,24 @@ impl Mla {
                     gl.astype(DType::Float32)?
                 };
                 let biases_ptr = biases.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+                if kind.is_decode() && (6..=32).contains(&n) && prefill_q8_grouped_nax_enabled() {
+                    // SAFETY: all handles are live arrays owned by this call.
+                    let h = unsafe {
+                        mlx_sys::mlx_hy4_q8_grouped_prefill_gated_hilo(
+                            xf.as_raw_ptr(),
+                            qw.as_raw_ptr(),
+                            scales.as_raw_ptr(),
+                            biases_ptr,
+                            glf.as_raw_ptr(),
+                            false,
+                        )
+                    };
+                    if !h.is_null() {
+                        let gated =
+                            MxArray::from_handle(h, "hy_v4_flash q8_grouped_prefill_gated_hilo")?;
+                        return qlinear_for(&gated, &w.output, kind);
+                    }
+                }
                 // SAFETY: all handles are live arrays owned by this call.
                 let h = unsafe {
                     mlx_sys::mlx_hy4_q8_grouped_decode(
@@ -660,9 +846,9 @@ impl Mla {
                 };
                 if !h.is_null() {
                     let gated = MxArray::from_handle(h, "hy_v4_flash q8_grouped_decode_gated")?;
-                    return qlinear(&gated, &w.output);
+                    return qlinear_for(&gated, &w.output, kind);
                 }
-            } else if n > 16 && prefill_q8_grouped_nax_enabled() {
+            } else if n > decode_max && prefill_q8_grouped_nax_enabled() {
                 let xf = match o_lat.dtype()? {
                     DType::Float16 | DType::Float32 => o_lat.clone(),
                     _ => o_lat.astype(DType::Float32)?,
@@ -685,19 +871,21 @@ impl Mla {
                 };
                 if !h.is_null() {
                     let gated = MxArray::from_handle(h, "hy_v4_flash q8_grouped_prefill_gated")?;
-                    return qlinear(&gated, &w.output);
+                    return qlinear_for(&gated, &w.output, kind);
                 }
             }
         }
-        let o = grouped_mm_t_mgh_out(&w.v_b, o_lat, heads, prefill_f16)?.reshape(&[n, width])?;
+        let o = grouped_mm_t_mgh_out_for(&w.v_b, o_lat, heads, prefill_f16, kind)?
+            .reshape(&[n, width])?;
         if gate_lin.is_none()
+            && !kind.is_decode()
             && let Some(gated) = try_qlinear_sigmoid_mul_out(x, &w.gate, &o, prefill_f16)?
         {
-            return qlinear(&gated, &w.output);
+            return qlinear_for(&gated, &w.output, kind);
         }
         let gate_lin = match gate_lin {
             Some(gl) => gl.clone(),
-            None => qlinear(x, &w.gate)?,
+            None => qlinear_for(x, &w.gate, kind)?,
         };
         let o_f32 = if o.dtype()? == DType::Float32 {
             o
@@ -705,7 +893,7 @@ impl Mla {
             o.astype(DType::Float32)?
         };
         let gated = Activations::sigmoid_mul_compiled(&gate_lin, &o_f32)?;
-        qlinear(&gated, &w.output)
+        qlinear_for(&gated, &w.output, kind)
     }
 
     /// `finish` using a precomputed `gate_lin` when `project_at` fused `attn_gate`.
@@ -740,6 +928,7 @@ impl Mla {
     }
 
     /// `finish_raw_with_gate` under the attention-projection clock.
+    #[allow(dead_code)]
     pub(crate) fn finish_raw_timed_with_gate(
         &self,
         w: &AttnWeights,
@@ -747,8 +936,20 @@ impl Mla {
         gate_lin: Option<&MxArray>,
         o_lat: &MxArray,
     ) -> Result<MxArray> {
+        self.finish_raw_timed_with_gate_for(w, x, gate_lin, o_lat, RowKind::Prefill)
+    }
+
+    /// `finish_raw_with_gate_for` under the attention-projection clock.
+    pub(crate) fn finish_raw_timed_with_gate_for(
+        &self,
+        w: &AttnWeights,
+        x: &MxArray,
+        gate_lin: Option<&MxArray>,
+        o_lat: &MxArray,
+        kind: RowKind,
+    ) -> Result<MxArray> {
         let tp = prof_start();
-        let y = self.finish_raw_with_gate(w, x, gate_lin, o_lat)?;
+        let y = self.finish_raw_with_gate_for(w, x, gate_lin, o_lat, kind)?;
         prof_end(Phase::AttnProj, tp, &[&y])?;
         Ok(y)
     }
@@ -800,13 +1001,93 @@ impl Mla {
         index: Option<Indexing<'_>>,
         kind: RowKind,
     ) -> Result<MxArray> {
+        self.core_for_with_topk(w, p, start, cache, index, kind, None, false)
+    }
+
+    /// `core_for` with optional top-k index capture on indexed layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_for_with_topk(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        cache: &mut LayerCache,
+        index: Option<Indexing<'_>>,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+    ) -> Result<MxArray> {
+        self.core_for_with_topk_pre(
+            w,
+            p,
+            start,
+            cache,
+            index,
+            kind,
+            topk_out,
+            topk_last_row_only,
+            None,
+        )
+    }
+
+    /// `core_for_with_topk` reusing optional wave-hoisted indexer projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_for_with_topk_pre(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        cache: &mut LayerCache,
+        index: Option<Indexing<'_>>,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+    ) -> Result<MxArray> {
+        self.core_for_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            cache,
+            index,
+            kind,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_for_with_topk_pre_pos(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        cache: &mut LayerCache,
+        index: Option<Indexing<'_>>,
+        kind: RowKind,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
+    ) -> Result<MxArray> {
         match (self.g.attn, cache, index) {
             (Attn::Sliding, LayerCache::Window(ring), None) => {
                 self.core_sliding_for(w, p, start, ring, kind)
             }
-            (Attn::Indexed, LayerCache::Latent(buf), Some(mut ix)) => {
-                self.core_indexed(w, p, start, buf, &mut ix)
-            }
+            (Attn::Indexed, LayerCache::Latent(buf), Some(mut ix)) => self
+                .core_indexed_with_topk_pre_pos(
+                    w,
+                    p,
+                    start,
+                    buf,
+                    &mut ix,
+                    topk_out,
+                    topk_last_row_only,
+                    pre,
+                    indexer_pos,
+                ),
             (attn, cache, index) => Err(mismatch(attn, cache, index.is_some())),
         }
     }
@@ -887,6 +1168,63 @@ impl Mla {
         buf: &mut LatentBuf,
         ix: &mut Indexing<'_>,
     ) -> Result<MxArray> {
+        self.core_indexed_with_topk(w, p, start, buf, ix, None, false)
+    }
+
+    /// `core_indexed` with optional top-k index capture (`[1 or rows, kmax]` i32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_with_topk(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        buf: &mut LatentBuf,
+        ix: &mut Indexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+    ) -> Result<MxArray> {
+        self.core_indexed_with_topk_pre(w, p, start, buf, ix, topk_out, topk_last_row_only, None)
+    }
+
+    /// `core_indexed_with_topk` reusing optional wave-hoisted indexer projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_with_topk_pre(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        buf: &mut LatentBuf,
+        ix: &mut Indexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+    ) -> Result<MxArray> {
+        self.core_indexed_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            buf,
+            ix,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_with_topk_pre_pos(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        buf: &mut LatentBuf,
+        ix: &mut Indexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
+    ) -> Result<MxArray> {
         buf.write(&p.kv, start)?;
         let tp = prof_start();
         let call = Call {
@@ -895,7 +1233,12 @@ impl Mla {
             start,
             kind: ix.kind,
         };
-        let idx = ix.indexer.select(ix.weights, call, ix.state)?;
+        let idx = ix
+            .indexer
+            .select_with_pre_pos(ix.weights, call, pre, ix.state, indexer_pos)?;
+        if let Some(sink) = topk_out {
+            *sink = Some(slice_topk_rows(&idx, topk_last_row_only)?);
+        }
         prof_end(Phase::Indexer, tp, &[&idx])?;
         let tp = prof_start();
         let o = gather_sink_attention_split_q_for(
@@ -924,6 +1267,72 @@ impl Mla {
         pool: &mut PagedPool<'_>,
         ix: &mut PagedIndexing<'_>,
     ) -> Result<MxArray> {
+        self.core_indexed_paged_with_topk(w, p, start, pool, ix, None, false)
+    }
+
+    /// `core_indexed_paged` with optional top-k slot index capture (`[1 or rows, kmax]` i32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_paged_with_topk(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        pool: &mut PagedPool<'_>,
+        ix: &mut PagedIndexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+    ) -> Result<MxArray> {
+        self.core_indexed_paged_with_topk_pre(
+            w,
+            p,
+            start,
+            pool,
+            ix,
+            topk_out,
+            topk_last_row_only,
+            None,
+        )
+    }
+
+    /// `core_indexed_paged_with_topk` reusing optional wave-hoisted indexer projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_paged_with_topk_pre(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        pool: &mut PagedPool<'_>,
+        ix: &mut PagedIndexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+    ) -> Result<MxArray> {
+        self.core_indexed_paged_with_topk_pre_pos(
+            w,
+            p,
+            start,
+            pool,
+            ix,
+            topk_out,
+            topk_last_row_only,
+            pre,
+            super::indexer::IndexerPos::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn core_indexed_paged_with_topk_pre_pos(
+        &self,
+        w: &AttnWeights,
+        p: &Projected,
+        start: usize,
+        pool: &mut PagedPool<'_>,
+        ix: &mut PagedIndexing<'_>,
+        topk_out: Option<&mut Option<MxArray>>,
+        topk_last_row_only: bool,
+        pre: Option<&PrecomputedIndexer>,
+        indexer_pos: super::indexer::IndexerPos<'_>,
+    ) -> Result<MxArray> {
         if self.g.attn != Attn::Indexed {
             return Err(bad("sliding layer given the paged pool"));
         }
@@ -941,9 +1350,18 @@ impl Mla {
             start,
             kind: ix.kind,
         };
-        let slots =
-            ix.indexer
-                .select_paged_slots(ix.weights, call, ix.state, pool.adapter, pool.slots)?;
+        let slots = ix.indexer.select_paged_slots_with_pre_pos(
+            ix.weights,
+            call,
+            pre,
+            ix.state,
+            pool.adapter,
+            pool.slots,
+            indexer_pos,
+        )?;
+        if let Some(sink) = topk_out {
+            *sink = Some(slice_topk_rows(&slots, topk_last_row_only)?);
+        }
         prof_end(Phase::Indexer, tp, &[&slots])?;
         let tp = prof_start();
         let (k, v) = planes(pool.adapter, layer)?;
@@ -1057,6 +1475,18 @@ fn prof_end_projected(tp: Option<std::time::Instant>, p: &Projected) -> Result<(
         refs.push(g);
     }
     prof_end(Phase::AttnProj, tp, &refs)
+}
+
+fn slice_topk_rows(idx: &MxArray, last_row_only: bool) -> Result<MxArray> {
+    if !last_row_only {
+        return Ok(idx.clone());
+    }
+    let rows = idx.shape_at(0)?;
+    if rows <= 1 {
+        return Ok(idx.clone());
+    }
+    let cols = idx.shape_at(1)?;
+    idx.slice(&[rows - 1, 0], &[rows, cols])
 }
 
 /// Positions `start..start + n` of the rows of `h [n, ..]`.

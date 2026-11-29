@@ -1116,24 +1116,62 @@ describe('Chat service — attachments', () => {
     }
   }, 30_000);
 
-  // Mutation: let a picture through in Work → red.
-  it('a picture is refused in Work on any model, before the session; a file is not', async () => {
+  // Mutation: let a picture through in Work on a blind model → red; refuse a picture in Work on an image model → red.
+  it('a picture goes to Work on a model that sees images and is refused on one that does not', async () => {
     await withWork(
       'work-always',
       async (fake, project) => {
         const svc = fake.service;
-        const work = await apiError(svc.create({ mode: 'work', text: 'list', cwd: project, attachments: [PICTURE] }));
-        expect(refusedAs(work)).toEqual(REFUSED);
+        const prompts = () => fake.sent().filter((m) => m.method === 'session/prompt');
+        const done = (p: Page) => {
+          const first = p.events[0];
+          return p.ends().length + (first?.type === 'sync' && first.turn === null ? 1 : 0);
+        };
+        const blind = await apiError(
+          svc.create({ mode: 'work', text: 'look', cwd: project, modelId: BLIND.name, attachments: [PICTURE] }),
+        );
+        expect(refusedAs(blind)).toEqual(REFUSED);
         expect(fake.sent().filter((m) => m.method === 'session/new')).toEqual([]);
-        const { conversation } = await svc.create({ mode: 'work', text: 'list', cwd: project, attachments: [FILE] });
-        await until(() => fake.sent().some((m) => m.method === 'session/prompt'), 5_000);
-        const prompt = fake.sent().find((m) => m.method === 'session/prompt')!;
-        expect(prompt.params).toEqual(promptParams(conversation.id, 'list', [FILE], { mode: 'agent' }));
-        expect(refusedAs(await apiError(svc.prompt(conversation.id, 'again', [PICTURE])))).toEqual(REFUSED);
+
+        const firstAttachments = [FILE, PICTURE];
+        const { conversation } = await svc.create({
+          mode: 'work',
+          text: 'look',
+          cwd: project,
+          modelId: SEES.name,
+          attachments: firstAttachments,
+        });
+        const page = new Page(svc, conversation.id);
+        await until(() => prompts().length === 1 && page.events.length > 0 && done(page) === 1, 5_000);
+        expect(prompts()[0]!.params).toEqual(
+          promptParams(conversation.id, 'look', firstAttachments, { mode: 'agent' }),
+        );
+        expect(page.state!.entries.filter((e) => e.kind === 'user')).toEqual([
+          expect.objectContaining({ text: 'look', attachments: firstAttachments.map(attachmentView) }),
+        ]);
+
+        await svc.prompt(conversation.id, 'another picture', [PICTURE]);
+        await until(() => prompts().length === 2 && done(page) === 2, 5_000);
+        expect(prompts()[1]!.params).toEqual(
+          promptParams(conversation.id, 'another picture', [PICTURE], { mode: 'agent' }),
+        );
+        page.detach();
+
+        const textOnly = await svc.create({ mode: 'work', text: 'list', cwd: project, modelId: BLIND.name });
+        const second = new Page(svc, textOnly.conversation.id);
+        await until(() => prompts().length === 3 && second.events.length > 0 && done(second) === 1, 5_000);
+        expect(refusedAs(await apiError(svc.prompt(textOnly.conversation.id, 'look', [PICTURE])))).toEqual(REFUSED);
+        expect(prompts()).toHaveLength(3);
+        await svc.prompt(textOnly.conversation.id, 'file still goes', [FILE]);
+        await until(() => prompts().length === 4 && done(second) === 2, 5_000);
+        expect(prompts()[3]!.params).toEqual(
+          promptParams(textOnly.conversation.id, 'file still goes', [FILE], { mode: 'agent' }),
+        );
+        second.detach();
       },
-      { endpointModels: [SEES] },
+      { endpointModels: [SEES, BLIND], mutate: scripted },
     );
-  }, 20_000);
+  }, 30_000);
 
   const PAGE = '/9j/4AAQ';
   const pdf = (pages: number, name = 'paper.pdf'): AttachmentInput => ({
@@ -1142,26 +1180,153 @@ describe('Chat service — attachments', () => {
     images: Array<string>(pages).fill(PAGE),
   });
 
-  // Mutation: the Work picture refusal dropped along with the PDF change → red; a PDF refused in Work → red.
-  it('a PDF goes to Work on a model that sees images; a picture in Work is still refused', async () => {
+  // Mutation: refuse mixed PDF and picture in Work, or drop the 64-image cap in Work → red.
+  it('a PDF and a picture go together in Work on a model that sees images, up to the 64-image cap', async () => {
     await withWork(
       'work-always',
       async (fake, project) => {
         const svc = fake.service;
-        const { conversation } = await svc.create({ mode: 'work', text: 'read', cwd: project, attachments: [pdf(2)] });
-        await until(() => fake.sent().some((m) => m.method === 'session/prompt'), 5_000);
-        const prompt = fake.sent().find((m) => m.method === 'session/prompt')!;
-        expect(prompt.params).toEqual(promptParams(conversation.id, 'read', [pdf(2)], { mode: 'agent' }));
-        expect(refusedAs(await apiError(svc.prompt(conversation.id, 'again', [pdf(1), PICTURE])))).toEqual(REFUSED);
-        const picture = await apiError(
-          svc.create({ mode: 'work', text: 'look', cwd: project, attachments: [PICTURE] }),
-        );
-        expect(refusedAs(picture)).toEqual(REFUSED);
-        expect(fake.sent().filter((m) => m.method === 'session/new')).toHaveLength(1);
+        const prompts = () => fake.sent().filter((m) => m.method === 'session/prompt');
+        const { conversation } = await svc.create({
+          mode: 'work',
+          text: 'first',
+          cwd: project,
+          attachments: [pdf(20)],
+        });
+        const page = new Page(svc, conversation.id);
+        const done = () => {
+          const first = page.events[0];
+          return page.ends().length + (first?.type === 'sync' && first.turn === null ? 1 : 0);
+        };
+        await until(() => page.events.length > 0 && done() === 1, 5_000);
+        expect(prompts()[0]!.params).toEqual(promptParams(conversation.id, 'first', [pdf(20)], { mode: 'agent' }));
+        for (const [n, text] of ['second', 'third'].entries()) {
+          await svc.prompt(conversation.id, text, [pdf(19, 'b.pdf'), PICTURE]);
+          await until(() => done() === n + 2, 5_000);
+          expect(prompts()[n + 1]!.params).toEqual(
+            promptParams(conversation.id, text, [pdf(19, 'b.pdf'), PICTURE], { mode: 'agent' }),
+          );
+        }
+        await svc.prompt(conversation.id, 'four more', [pdf(3, 'c.pdf'), PICTURE]);
+        await until(() => done() === 4, 5_000);
+        expect(refusedAs(await apiError(svc.prompt(conversation.id, 'one more', [PICTURE])))).toEqual([
+          'E_CONFLICT',
+          'pictures-full',
+          'This chat has too many pictures to keep. Start a new chat to send more.',
+        ]);
+        await svc.prompt(conversation.id, 'text still goes', [FILE]);
+        await until(() => done() === 5, 5_000);
+        page.detach();
       },
-      { endpointModels: [SEES] },
+      { endpointModels: [SEES], mutate: scripted },
     );
-  }, 20_000);
+  }, 30_000);
+
+  // Mutation: drop Flash Next's 4-image cap on create or prompt → the 5th image goes out.
+  it('Flash Next caps a conversation at 4 images across create and prompt in Work', async () => {
+    const FLASH_NEXT = {
+      ...endpointModel('qwen3.5-4b', '/models/qwen3.5-4b'),
+      modelType: 'qwen4_exp',
+      images: true,
+    };
+    const FULL = [
+      'E_CONFLICT',
+      'pictures-full',
+      'This chat has too many pictures to keep. Start a new chat to send more.',
+    ];
+    await withWork(
+      'work-always',
+      async (fake, project) => {
+        const svc = fake.service;
+        const tooManyOnCreate = await apiError(
+          svc.create({
+            mode: 'work',
+            text: 'five at once',
+            cwd: project,
+            modelId: FLASH_NEXT.name,
+            attachments: [pdf(4), PICTURE],
+          }),
+        );
+        expect(refusedAs(tooManyOnCreate)).toEqual(FULL);
+        expect(fake.sent().filter((m) => m.method === 'session/new')).toEqual([]);
+
+        const { conversation } = await svc.create({
+          mode: 'work',
+          text: 'first two',
+          cwd: project,
+          modelId: FLASH_NEXT.name,
+          attachments: [PICTURE, PICTURE],
+        });
+        const page = new Page(svc, conversation.id);
+        const done = () => {
+          const first = page.events[0];
+          return page.ends().length + (first?.type === 'sync' && first.turn === null ? 1 : 0);
+        };
+        await until(() => page.events.length > 0 && done() === 1, 5_000);
+        await svc.prompt(conversation.id, 'next two', [PICTURE, PICTURE]);
+        await until(() => done() === 2, 5_000);
+        expect(refusedAs(await apiError(svc.prompt(conversation.id, 'fifth', [PICTURE])))).toEqual(FULL);
+        await svc.prompt(conversation.id, 'text file still goes', [FILE]);
+        await until(() => done() === 3, 5_000);
+        page.detach();
+      },
+      { endpointModels: [FLASH_NEXT], mutate: scripted },
+    );
+  }, 30_000);
+
+  // Mutation: drop the post-await model recheck in sendChecks → picture goes out after switching to a blind or Flash Next model.
+  it('a model switch during sendChecks awaits rechecks image eligibility before starting the turn', async () => {
+    const raceSwitch = async (
+      secondModel: ReturnType<typeof endpointModel> & { modelType?: string; images?: boolean },
+      expected: string[],
+    ) => {
+      await withWork(
+        'work-always',
+        async (fake, project) => {
+          const svc = fake.service;
+          const prompts = () => fake.sent().filter((m) => m.method === 'session/prompt');
+          const { conversation } = await svc.create({
+            mode: 'work',
+            text: 'start',
+            cwd: project,
+            modelId: SEES.name,
+            attachments: [pdf(4)],
+          });
+          const page = new Page(svc, conversation.id);
+          const done = () => {
+            const first = page.events[0];
+            return page.ends().length + (first?.type === 'sync' && first.turn === null ? 1 : 0);
+          };
+          await until(() => page.events.length > 0 && done() === 1, 5_000);
+
+          const internal = svc as unknown as { folderState: (c: unknown) => Promise<unknown> };
+          const realFolderState = internal.folderState.bind(svc);
+          let switched = false;
+          internal.folderState = async (c) => {
+            const res = await realFolderState(c);
+            if (!switched) {
+              switched = true;
+              await svc.patch(conversation.id, { modelId: secondModel.name });
+            }
+            return res;
+          };
+
+          expect(refusedAs(await apiError(svc.prompt(conversation.id, 'raced', [PICTURE])))).toEqual(expected);
+          expect(prompts()).toHaveLength(1);
+          internal.folderState = realFolderState;
+          page.detach();
+        },
+        { endpointModels: [SEES, secondModel], mutate: scripted },
+      );
+    };
+
+    await raceSwitch(BLIND, REFUSED);
+    await raceSwitch({ ...endpointModel('qwen3.5-9b', '/models/qwen3.5-9b'), modelType: 'qwen4_exp', images: true }, [
+      'E_CONFLICT',
+      'pictures-full',
+      'This chat has too many pictures to keep. Start a new chat to send more.',
+    ]);
+  }, 30_000);
 
   // Mutation: a PDF let through on a model whose row has images false, in either mode → red.
   it('a PDF on a model that does not see images is refused in Chat and in Work, before any session', async () => {

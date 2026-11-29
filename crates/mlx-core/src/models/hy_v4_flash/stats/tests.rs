@@ -235,11 +235,11 @@ fn waves_count_rows_union_and_lanes() {
     log.record(&wave(&[(1, 4), (2, 4), (3, 4), (4, 4)], 900, 90, 216));
     let w = log.waves;
     assert_eq!(w.decode, 3);
-    // rows 1, 2 and 16 (the last bucket takes the wave past 12)
+    // rows 1, 2 and 16 (distinct buckets with WAVE_ROWS = 32)
     let mut hist = [0; WAVE_ROWS];
     hist[0] = 1;
     hist[1] = 1;
-    hist[WAVE_ROWS - 1] = 1;
+    hist[15] = 1;
     assert_eq!(w.rows, hist);
     assert_eq!(w.union_experts, 1_700);
     assert_eq!(w.row_experts, 19 * 8 * 41);
@@ -252,6 +252,22 @@ fn waves_count_rows_union_and_lanes() {
     assert_eq!(by[2], 0.0);
     assert!((by[3] - 0.9).abs() < 1e-9, "{by:?}");
     assert!((w.miss_bytes_per_token() - 200_000_000.0 / 19.0).abs() < 1e-6);
+}
+
+#[test]
+fn waves_record_18_24_and_clamp_above_wave_rows() {
+    assert_eq!(WAVE_ROWS, 32);
+    let mut log = WaveLog::default();
+    // 3-lane DFly2-B6 wave (18 rows) and 4-lane DFly2-B6 wave (24 rows) stay unclamped.
+    log.record(&wave(&[(1, 6), (2, 6), (3, 6)], 600, 60, 1));
+    log.record(&wave(&[(1, 6), (2, 6), (3, 6), (4, 6)], 800, 80, 1));
+    // Anything wider than WAVE_ROWS clamps into the last bucket.
+    log.record(&wave(&[(1, 10), (2, 10), (3, 10), (4, 10)], 900, 90, 1));
+    let mut hist = [0; WAVE_ROWS];
+    hist[17] = 1;
+    hist[23] = 1;
+    hist[WAVE_ROWS - 1] = 1;
+    assert_eq!(log.waves.rows, hist);
 }
 
 #[test]
@@ -345,4 +361,48 @@ fn deferred_arrays_ride_the_next_eval() {
         defer(&b, "test").unwrap();
     }
     assert_eq!(deferred(), 0);
+}
+
+#[test]
+fn async_eval_and_async_flush_propagate_native_errors() {
+    let x = MxArray::from_float32(&[1.0, 2.0], &[2]).unwrap();
+    let lazy_eval = x.add(&x).unwrap();
+    assert!(!lazy_eval.is_available());
+    {
+        let _armed =
+            crate::array::fail_native_call_at("hy_v4_flash test async_eval", "synthetic OOM");
+        let err = async_eval(&[&lazy_eval], "hy_v4_flash test async_eval")
+            .expect_err("async_eval must propagate native failure");
+        assert!(err.reason.contains("synthetic OOM"), "{}", err.reason);
+        assert!(
+            err.reason.contains("hy_v4_flash test async_eval"),
+            "{}",
+            err.reason
+        );
+    }
+    async_eval(&[&lazy_eval], "hy_v4_flash test async_eval").expect("unarmed async_eval succeeds");
+    assert_eq!(lazy_eval.to_float32().unwrap().to_vec(), vec![2.0, 4.0]);
+
+    let _scope = DeferScope::enter();
+    let lazy_flush = x.mul(&x).unwrap();
+    assert!(!lazy_flush.is_available());
+    defer(&lazy_flush, "test").unwrap();
+    assert_eq!(deferred(), 1);
+    {
+        let _armed =
+            crate::array::fail_native_call_at("hy_v4_flash test async_flush", "synthetic OOM");
+        let err = async_flush("hy_v4_flash test async_flush")
+            .expect_err("async_flush must propagate native failure");
+        assert!(err.reason.contains("synthetic OOM"), "{}", err.reason);
+        assert!(
+            err.reason.contains("hy_v4_flash test async_flush"),
+            "{}",
+            err.reason
+        );
+    }
+    assert_eq!(deferred(), 0);
+    defer(&lazy_flush, "test").unwrap();
+    async_flush("hy_v4_flash test async_flush").expect("unarmed async_flush succeeds");
+    assert_eq!(deferred(), 0);
+    assert_eq!(lazy_flush.to_float32().unwrap().to_vec(), vec![1.0, 4.0]);
 }

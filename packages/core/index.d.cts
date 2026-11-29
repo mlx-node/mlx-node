@@ -674,10 +674,11 @@ export declare class HarrierModel {
 }
 
 /**
- * Hy4-flash (GGUF `hy_v4_flash`) with SSD-streamed routed experts:
- * text-only chat on one owned model thread. Sequences of different cache
- * owners run together on the shared scheduler over a paged pool, unless
- * `MLX_SERVE_FORCE_SERIAL=1` at load keeps one whole turn at a time.
+ * Hy4-flash (GGUF `hy_v4_flash`) with SSD-streamed routed experts and
+ * optional companion `mmproj-*.gguf` vision tower: chat on one owned model
+ * thread. Sequences of different cache owners run together on the shared
+ * scheduler over a paged pool, unless `MLX_SERVE_FORCE_SERIAL=1` at load
+ * keeps one whole turn at a time.
  */
 export declare class HyV4FlashModel {
   /**
@@ -728,6 +729,14 @@ export declare class HyV4FlashModel {
   maxConcurrentSequences(): number;
   /** Whether the load runs in paged mode (fixed at load). */
   hasBlockPagedCache(): boolean;
+  /** Whether a validated companion `mmproj-*.gguf` vision tower is attached. */
+  supportsImages(): boolean;
+  /**
+   * Header-only expanded token count for a multimodal prompt (zero image
+   * body copies, zero off-thread JS-buffer borrows, zero SHA hashing, zero
+   * pixel decode, zero ViT load).
+   */
+  expandedPromptTokenCount(promptTokens: Uint32Array, messages: Array<ChatMessage>): Promise<number>;
   /** Prompt and generated ids of the last completed turn, if any. */
   lastTurnTokenIds(): HyV4FlashTurnTokenIds | null;
   residencyInfo(): HyV4FlashResidencyInfo;
@@ -2767,8 +2776,10 @@ export declare class Qwen4ExpModel {
    */
   hasMtpWeights(): boolean;
   /**
-   * SSD-backed draft and verification work is opt-in; head availability
-   * alone does not establish a latency benefit for the current workload.
+   * Auto-enable speculation when a DFlash2 draft model is attached; actual
+   * drafting stays gated on direct bank residency inside `draft_turn`.
+   * SSD-backed inline MTP without DFlash2 stays opt-in because head
+   * availability alone does not guarantee a latency benefit.
    */
   mtpAutoEnabled(): boolean;
   hasBlockPagedCache(): boolean;
@@ -4971,6 +4982,26 @@ export interface HyV4FlashContextLimits {
 
 export interface HyV4FlashLoadOptions {
   /**
+   * Optional explicit external DFly2 speculative drafter directory.
+   * Strict: fails hard on load, validation, or memory-fit error; pass
+   * `"none"` / `"off"` / `""` to disable DFly2 (native `MLX_HY4_MTP` is
+   * unaffected unless `MLX_HY4_MTP=0`).
+   */
+  draftModelPath?: string;
+  /**
+   * Optional auto-discovered external DFly2 companion directory candidate
+   * from the host `modelsDir`, tried with soft fallback to sibling DFly2,
+   * native MTP, or pure AR on load/validation/memory-fit error. Ignored
+   * when `draftModelPath` is set or `autoLoadDraft === false`.
+   */
+  autoDraftModelPath?: string;
+  /**
+   * Auto-discover a colocated `<modelDir>/draft/`, external, or sibling
+   * `hy4-flash-dfly2-b6/` DFly2 companion when `draftModelPath` is unset
+   * (default `true`). Does not disable native `MLX_HY4_MTP`.
+   */
+  autoLoadDraft?: boolean;
+  /**
    * Context token limit (`--max-context`): the admission budgets for at
    * most this many tokens (and at most 262,144).
    */
@@ -5107,6 +5138,10 @@ export interface HyV4FlashResidencyInfo {
   evalsPerWave: number;
   /** Milliseconds of prefill slices run while another scheduled turn was open. */
   prefillChunkStallMs: number;
+  /** Active speculative drafter (`"dfly2-b6"`, `"mtp"`, or undefined when none). */
+  draftKind?: string;
+  /** Resident bytes of the active drafter plus draft LM head, or undefined when none. */
+  draftBytes?: number;
 }
 
 /** The last saved turn of the session (prompt and output ids). */

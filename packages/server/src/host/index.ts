@@ -60,7 +60,12 @@ import {
   type LoadableModel,
   type LoadModelOptions,
 } from '@mlx-node/lm';
-import { findDFlash2Draft, findExternalInkling2DFlash2Draft } from '@mlx-node/lm/draft-companion';
+import {
+  findDFlash2Draft,
+  findExternalHy4Dfly2Draft,
+  findExternalInkling2DFlash2Draft,
+  findHy4Dfly2Draft,
+} from '@mlx-node/lm/draft-companion';
 import { familyDataFor, filterFamilyLoadOptions } from '@mlx-node/lm/family-data';
 import { discoverRerankers, type DiscoveredReranker } from '@mlx-node/rerank/catalog';
 import { validateRerankerFamilies, familyLoadOptions } from '@mlx-node/rerank/protocol';
@@ -554,19 +559,28 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     const entry = models.find((model) => model.path === path)!;
     // Resolve against the source directory before creating the paged config overlay.
     // The host's explicit draft option would otherwise bypass automatic-DFlash2 capability gating.
-    // Inkling2 discovers colocated/sibling DFlash2 and bundled DSpark natively
-    // with soft fallback on bad drafts. Forward ONLY a DFlash2 companion found
-    // in an external `modelsDir != parent(modelPath)` that native load cannot see
-    // via `autoDraftModelPath`, keeping explicit `draftModelPath` strictly user-supplied.
-    const autoDraftModelPath =
-      entry.modelType === 'inkling2' && supportsAutomaticDFlash2(entry.modelType)
+    // Inkling2 and Hy4-flash discover colocated/sibling companions natively with soft
+    // fallback on bad drafts. Forward ONLY a companion found in an external
+    // `modelsDir != parent(modelPath)` that native load cannot see via
+    // `autoDraftModelPath` (or any source-dir companion if `pagedConfigOverrides`
+    // cloned the model into a temp dir), keeping explicit `draftModelPath` strictly user-supplied.
+    const nativeAutoDraftFamily = entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash';
+    const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
+    const externalAutoDraft = !autoDraftSupported
+      ? undefined
+      : entry.modelType === 'inkling2'
         ? findExternalInkling2DFlash2Draft(path, modelsDir)
-        : undefined;
+        : entry.modelType === 'hy_v4_flash'
+          ? findExternalHy4Dfly2Draft(path, modelsDir)
+          : undefined;
     const draftModelPath =
-      entry.modelType === 'inkling2' || !supportsAutomaticDFlash2(entry.modelType)
-        ? undefined
-        : findDFlash2Draft(path, entry.modelType, modelsDir);
+      nativeAutoDraftFamily || !autoDraftSupported ? undefined : findDFlash2Draft(path, entry.modelType, modelsDir);
     const resolvedPath = await pagedConfigOverrides.resolve(path, entry.modelType);
+    const autoDraftModelPath =
+      externalAutoDraft ??
+      (entry.modelType === 'hy_v4_flash' && autoDraftSupported && resolvedPath !== path
+        ? findHy4Dfly2Draft(path, modelsDir)
+        : undefined);
     // A muse_glimmer .gguf resolve leased the prepared asset dir; that
     // reference is this attempt's. A successful load keeps the lazy
     // tokenizer/template assets protected for the model's lifetime — a failed
@@ -576,7 +590,7 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     const options: LoadModelOptions = {
       ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
       ...(draftModelPath !== undefined ? { draftModelPath } : {}),
-      ...(entry.modelType === 'inkling2' && !supportsAutomaticDFlash2(entry.modelType) ? { autoLoadDraft: false } : {}),
+      ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),
       ...filterFamilyLoadOptions(entry.modelType, opts),
     };
     try {

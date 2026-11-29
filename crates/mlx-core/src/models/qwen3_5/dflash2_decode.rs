@@ -14,6 +14,23 @@ use super::dflash2_turn::{DFlash2Target, DFlash2TurnState};
 use super::gdn_blob::GdnStateBlobs;
 use super::model::{PREFILL_STEP_SIZE, Qwen35Inner};
 
+/// Exact full-block snapshot (`linear` GDN + optional 4-bit `DraftContextWindow`)
+/// captured during decode so a VLM turn can publish an `Ordinary` image-keyed
+/// state covering `prompt + reply` full blocks at turn end.
+pub(crate) struct TurnEndBoundarySnapshot {
+    pub(crate) depth: usize,
+    pub(crate) linear: Vec<super::layer_cache::Qwen3_5LayerCache>,
+    pub(crate) window: Option<super::draft_context::DraftContextWindow>,
+}
+
+/// Tracks block-boundary crossings during a DFlash2 VLM decode turn.
+pub(crate) struct DecodeBoundaryTracker {
+    pub(crate) block_size: usize,
+    pub(crate) committed_len: usize,
+    pub(crate) lane_window: super::draft_context::DraftContextWindow,
+    pub(crate) latest: Option<TurnEndBoundarySnapshot>,
+}
+
 pub(crate) struct Qwen35DFlash2Stepper<'a> {
     inner: &'a mut Qwen35Inner,
     context: DFlash2ContextCache,
@@ -45,6 +62,7 @@ pub(crate) struct Qwen35DFlash2Stepper<'a> {
     last_tree_len: usize,
     verify_confidence: Option<MxArray>,
     verify_row_budget: Option<MxArray>,
+    boundary_tracker: Option<DecodeBoundaryTracker>,
     paged: PagedVerifyLane,
 }
 
@@ -841,8 +859,12 @@ impl Qwen35DFlash2Stepper<'_> {
     /// 8 rows written over the pool's placeholder records.
     fn patch_device_rows(&mut self, ids: MxArray, drafted: MxArray) -> Result<Vec<u32>> {
         let ids = DraftedProposals::Device(ids).host()?;
-        let drafted = DraftedProposals::Device(drafted).host()?;
-        let full = full_verify_ids(&ids, &drafted)?;
+        let full = if ids.len() == super::dflash2::DFLASH2_VERIFY_ROWS {
+            ids.clone()
+        } else {
+            let drafted = DraftedProposals::Device(drafted).host()?;
+            full_verify_ids(&ids, &drafted)?
+        };
         timeline::mark(Mark::ProposalHost);
         self.inner
             .paged_adapter
@@ -867,30 +889,64 @@ impl Qwen35DFlash2Stepper<'_> {
     }
 
     fn append_tapped(&mut self, tapped: &[MxArray], token_ids: &[u32]) -> Result<()> {
+        let _ = self.append_tapped_inner(tapped, token_ids, false)?;
+        Ok(())
+    }
+
+    /// Append kept verify taps to the draft K/V ring. When `return_fused` is
+    /// true, returns the `[1, keep, hidden]` fused bf16 rows so a decode
+    /// block-boundary tracker can write them into its `DraftContextWindow`
+    /// without running `fuse_context` a second time.
+    fn append_tapped_inner(
+        &mut self,
+        tapped: &[MxArray],
+        token_ids: &[u32],
+        return_fused: bool,
+    ) -> Result<Option<MxArray>> {
         let is_moe = self.inner.is_moe();
         let draft = self
             .inner
             .dflash2
             .as_ref()
             .ok_or_else(|| Error::from_reason("Qwen3.8 DFlash2 model disappeared"))?;
-        if is_moe {
-            let keep = token_ids.len();
-            let full_width = prefer_full_width_context(keep)
-                && draft.config.block_size == 7
-                && tapped
-                    .first()
-                    .is_some_and(|hidden| hidden.shape_at(1).is_ok_and(|rows| rows == 8));
-            if full_width {
-                let fused = draft.fuse_context(tapped)?;
-                self.context.append_full_width_prefix(
-                    draft,
-                    &fused,
-                    self.next_position,
-                    token_ids,
-                )?;
-                self.next_position = self.next_position.saturating_add(keep as i32);
-                return Ok(());
-            }
+        let keep = token_ids.len();
+        let prefer_full = if is_moe {
+            prefer_full_width_context(keep)
+        } else {
+            (2..=super::dflash2::DFLASH2_VERIFY_ROWS).contains(&keep)
+        };
+        let full_width = prefer_full
+            && draft.config.block_size == super::dflash2::DFLASH2_DRAFT_PROPOSALS
+            && self.next_position == self.context.logical_len()
+            && draft
+                .validate_context_for_append(&self.context, keep)
+                .is_ok()
+            && tapped
+                .first()
+                .is_some_and(|hidden| hidden.shape_at(1).is_ok_and(|rows| rows == 8));
+        if full_width {
+            let fused = draft.fuse_context(tapped)?;
+            self.context
+                .append_full_width_prefix(draft, &fused, self.next_position, token_ids)?;
+            self.next_position = self.next_position.saturating_add(keep as i32);
+            let kept_fused = if return_fused {
+                Some(fused.slice_axis(1, 0, keep as i64)?)
+            } else {
+                None
+            };
+            return Ok(kept_fused);
+        }
+        if return_fused {
+            let keep_i64 = keep as i64;
+            let sliced = tapped
+                .iter()
+                .map(|hidden| hidden.slice_axis(1, 0, keep_i64))
+                .collect::<Result<Vec<_>>>()?;
+            let fused = draft.fuse_context(&sliced)?;
+            let projected = self.context.project(draft, &fused, self.next_position)?;
+            self.context.append_projected(projected, token_ids)?;
+            self.next_position = self.next_position.saturating_add(keep as i32);
+            return Ok(Some(fused));
         }
         self.next_position = append_kept_taps(
             draft,
@@ -899,7 +955,7 @@ impl Qwen35DFlash2Stepper<'_> {
             tapped,
             token_ids,
         )?;
-        Ok(())
+        Ok(None)
     }
 
     fn append_tapped_tree(
@@ -1438,12 +1494,56 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
         }
         self.commit_paged_cycle(keep)?;
         timeline::mark(Mark::CommitKv);
+        // When tracking full-block boundaries for turn-end image state capture,
+        // snapshot the exact GDN state at the crossed block boundary BEFORE
+        // `retain` swaps parity — right now `self.inner.caches` holds the
+        // post-fold settled GDN state at `prev`.
+        let crossed_boundary = self.boundary_tracker.as_ref().and_then(|tracker| {
+            let prev = tracker.committed_len;
+            let next = prev + keep;
+            let boundary = (next / tracker.block_size) * tracker.block_size;
+            (boundary > prev).then(|| (prev, boundary, boundary - prev))
+        });
+        let boundary_linear = if let Some((_, _, delta)) = crossed_boundary {
+            let gdn_blobs = self.gdn_blobs.as_ref().ok_or_else(missing_cells)?;
+            let caches =
+                self.inner.caches.as_deref().ok_or_else(|| {
+                    Error::from_reason("Qwen3.8 DFlash2 target caches are absent")
+                })?;
+            Some(gdn_blobs.snapshot_after_prefix(caches, &tape, delta)?)
+        } else {
+            None
+        };
         self.gdn_blobs
             .as_mut()
             .ok_or_else(missing_cells)?
             .retain(&tape, keep)?;
         timeline::mark(Mark::CommitGdn);
-        self.append_tapped(&tapped, &verified_ids[..keep])?;
+        let track_boundary = self.boundary_tracker.is_some();
+        let fused_keep =
+            self.append_tapped_inner(&tapped, &verified_ids[..keep], track_boundary)?;
+        if let (Some(tracker), Some(fused_keep)) = (self.boundary_tracker.as_mut(), fused_keep) {
+            let prev = tracker.committed_len;
+            let next = prev + keep;
+            if let (Some((_, boundary, delta)), Some(linear)) = (crossed_boundary, boundary_linear)
+            {
+                let head = fused_keep.slice_axis(1, 0, delta as i64)?;
+                tracker.lane_window.store_rows(&head, prev as u32)?;
+                let window_snap = tracker.lane_window.snapshot()?;
+                if delta < keep {
+                    let tail = fused_keep.slice_axis(1, delta as i64, keep as i64)?;
+                    tracker.lane_window.store_rows(&tail, boundary as u32)?;
+                }
+                tracker.latest = Some(TurnEndBoundarySnapshot {
+                    depth: boundary,
+                    linear,
+                    window: Some(window_snap),
+                });
+            } else {
+                tracker.lane_window.store_rows(&fused_keep, prev as u32)?;
+            }
+            tracker.committed_len = next;
+        }
         timeline::mark(Mark::CommitRing);
         Ok(())
     }
@@ -1521,6 +1621,13 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
             .as_mut()
             .ok_or_else(missing_cells)?
             .settle(caches)?;
+        if let Some(tracker) = self.boundary_tracker.take() {
+            self.inner
+                .dflash2_states
+                .idle_lane
+                .give_window(Some(tracker.lane_window));
+            self.inner.dflash2_turn_end_snapshot = tracker.latest;
+        }
         let config = self
             .inner
             .dflash2
@@ -1948,7 +2055,7 @@ impl DsparkBackend for Qwen35Inner {
                 )),
             ),
         };
-        if !eager_flat && self.active_scheduled_seq.is_none() {
+        if !eager_flat && self.serial_text_lane() {
             self.serial_decode = Some(crate::models::qwen3_5::dflash2_turn::SerialDecode::DFlash2);
         }
         let cuda_deferred_eligible = eager_flat
@@ -1986,6 +2093,7 @@ impl DsparkBackend for Qwen35Inner {
             .unwrap_or(super::verify_tree::MAX_TREE_NODES)
             .clamp(2, super::verify_tree::MAX_TREE_NODES);
         let lookup_enabled = std::env::var("MLX_DFLASH2_LOOKUP").ok().as_deref() != Some("0");
+        let boundary_tracker = self.dflash2_decode_boundary_tracker.take();
         timeline::begin_turn();
         Ok(Qwen35DFlash2Stepper {
             inner: self,
@@ -2010,6 +2118,7 @@ impl DsparkBackend for Qwen35Inner {
             last_tree_len: 0,
             verify_confidence: None,
             verify_row_budget: None,
+            boundary_tracker,
             paged,
         })
     }
@@ -2019,6 +2128,12 @@ impl Drop for Qwen35DFlash2Stepper<'_> {
     fn drop(&mut self) {
         timeline::end_turn();
         self.inner.serial_decode = None;
+        if let Some(tracker) = self.boundary_tracker.take() {
+            self.inner
+                .dflash2_states
+                .idle_lane
+                .give_window(Some(tracker.lane_window));
+        }
         if let Some(mut pending) = self.cuda_pending_gdn.take()
             && let Some(caches) = self.inner.caches.as_mut()
         {
@@ -2193,12 +2308,7 @@ impl crate::engine::dspark_turn::PagedDsparkBackend for Qwen35Inner {
     }
 
     fn paged_spec_seq_id(&self) -> u32 {
-        self.paged_adapter
-            .as_ref()
-            .and_then(
-                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::active_seq_id,
-            )
-            .unwrap_or(0)
+        self.active_scheduled_seq.unwrap_or(0)
     }
 
     fn prime_dspark_prefix_state(
@@ -2208,14 +2318,82 @@ impl crate::engine::dspark_turn::PagedDsparkBackend for Qwen35Inner {
         cache_salt: u64,
     ) -> Result<Self::PrefixState> {
         let seq = self.active_scheduled_seq.unwrap_or(0);
-        crate::models::qwen3_5::dflash2_turn::prime_dflash2_turn(
+        // Preserve barrier seq 0's image lineage across `install_parked_state`
+        // when a text-only delta continues a live image session on DFlash2.
+        let preserved_image = (seq == 0
+            && self.cached_image_key.is_some()
+            && !self.cached_paged_image_token_positions.is_empty()
+            && !self.cached_token_history.is_empty()
+            && tokens.starts_with(&self.cached_token_history))
+        .then(|| {
+            let last_image_end = self
+                .cached_paged_image_token_positions
+                .iter()
+                .map(|&(pos, _)| pos as usize + 1)
+                .max()
+                .unwrap_or(0);
+            (
+                self.cached_image_key,
+                self.cached_paged_image_token_positions.clone(),
+                self.cached_rope_deltas,
+                self.cached_token_history.clone(),
+                last_image_end,
+            )
+        });
+        let mut staged = self.pending_image_dflash2_restore.take();
+        if staged.is_none()
+            && let Some((_, ref positions, _, _, last_image_end)) = preserved_image
+            && last_image_end > 0
+        {
+            let block_size = self.paged_adapter.as_ref().map_or(
+                1,
+                crate::transformer::paged_kv_cache_adapter::PagedKVCacheAdapter::block_size,
+            );
+            let extra_keys =
+                crate::engine::build_paged_extra_keys(tokens.len(), block_size, positions);
+            staged = crate::models::qwen3_5::dflash2_turn::stage_covering_image_dflash2_restore(
+                self,
+                tokens,
+                &extra_keys,
+                reuse_cache,
+                cache_salt,
+                last_image_end,
+            )?;
+            if staged.is_none() {
+                return Err(Error::from_reason(
+                    "image-conditioned DFlash2 prefix could not be restored through all image tokens; refusing to replay image placeholders as plain text",
+                ));
+            }
+        }
+        let last_image_end = preserved_image.as_ref().map_or(0, |p| p.4);
+        let prefix = crate::models::qwen3_5::dflash2_turn::prime_dflash2_turn_with_staged(
             self,
             tokens,
             reuse_cache,
             cache_salt,
             seq,
-            |inner, hit| inner.prime_dense_prefix(tokens, cache_salt, Some(hit)),
-        )
+            staged,
+            |inner, hit| {
+                if let Some((key, positions, rope_deltas, history, _)) = preserved_image {
+                    inner.cached_image_key = key;
+                    inner.cached_paged_image_token_positions = positions;
+                    inner.cached_rope_deltas = rope_deltas;
+                    if inner.cached_token_history.is_empty() {
+                        inner.cached_token_history = history;
+                    }
+                }
+                inner.prime_dense_prefix(tokens, cache_salt, Some(hit))
+            },
+        )?;
+        if last_image_end > 0
+            && crate::engine::backend::PagedPrefix::effective_cached_prefix_len(&prefix)
+                < last_image_end
+        {
+            return Err(Error::from_reason(
+                "image-conditioned DFlash2 prefix could not be restored through all image tokens; refusing to replay image placeholders as plain text",
+            ));
+        }
+        Ok(prefix)
     }
 }
 
@@ -2346,10 +2524,23 @@ impl DFlash2Target for Qwen35Inner {
         self.serial_decode.filter(|_| self.serial_text_lane())
     }
 
+    fn take_live_dflash2_ring_at(&mut self, depth: usize) -> Option<DFlash2ContextCache> {
+        self.dflash2_context
+            .take_if(|ring| usize::try_from(ring.logical_len()) == Ok(depth))
+    }
+
+    fn install_dflash2_turn_state(&mut self, context: DFlash2ContextCache, next_position: i32) {
+        self.dflash2_turn_state = Some(DFlash2TurnState {
+            context,
+            next_position,
+        });
+    }
+
     fn serial_text_lane(&self) -> bool {
         self.active_scheduled_seq.is_none()
             && self.cached_image_key.is_none()
             && self.cached_paged_image_token_positions.is_empty()
+            && self.cached_rope_deltas.unwrap_or(0) == 0
     }
 
     fn set_serial_decode(
@@ -7678,6 +7869,39 @@ pub(crate) mod paged_dflash2_tests {
         driver.finish(inner)
     }
 
+    /// Asserts two draft rings hold the same logical length, token provenance,
+    /// and K/V tensors within 1 BF16 ULP (batched `append_committed_taps_batch`
+    /// fuses multiple lanes into one `[1, sum(keep_i), H]` GEMM whose Metal
+    /// tile width can differ by 1 BF16 rounding ULP from a solo `[1, 8, H]`
+    /// projection).
+    fn assert_ring_close(got: &RingState, want: &RingState, tag: &str) {
+        assert_eq!(got.0, want.0, "{tag}: ring logical_len");
+        assert_eq!(got.1, want.1, "{tag}: ring token_history");
+        assert_eq!(got.2.len(), want.2.len(), "{tag}: ring views");
+        for (view_idx, (g_view, w_view)) in got.2.iter().zip(&want.2).enumerate() {
+            assert_eq!(
+                g_view.len(),
+                w_view.len(),
+                "{tag}: ring view {view_idx} len"
+            );
+            for (elem_idx, (&gb, &wb)) in g_view.iter().zip(w_view).enumerate() {
+                if gb == wb {
+                    continue;
+                }
+                let gf = f32::from_bits(gb);
+                let wf = f32::from_bits(wb);
+                if gf == 0.0 && wf == 0.0 {
+                    continue;
+                }
+                let ulp = (gb >> 16).abs_diff(wb >> 16);
+                assert!(
+                    gf.is_finite() && wf.is_finite() && ulp <= 1,
+                    "{tag}: ring view {view_idx} elem {elem_idx} diff exceeds 1 BF16 ULP: got={gf} (0x{gb:08x}) want={wf} (0x{wb:08x}) ulp={ulp}"
+                );
+            }
+        }
+    }
+
     /// Asserts `run` is `alone`, naming the first part that differs.
     fn assert_lane_run(run: &LaneRun, alone: &LaneRun, tag: &str) {
         assert_eq!(run.resumed, alone.resumed, "{tag}: resumed rows");
@@ -7690,11 +7914,10 @@ pub(crate) mod paged_dflash2_tests {
         for (cycle, (got, want)) in run.cycles.iter().zip(&alone.cycles).enumerate() {
             assert!(got.0 == want.0, "{tag}: cycle {cycle} logits bits");
             assert_eq!(got.1, want.1, "{tag}: cycle {cycle} keep");
-            assert!(got.2 == want.2, "{tag}: cycle {cycle} ring");
+            assert_ring_close(&got.2, &want.2, &format!("{tag}: cycle {cycle}"));
         }
         assert_eq!(run.tokens, alone.tokens, "{tag}: tokens");
         assert!(run.cells == alone.cells, "{tag}: settled cells");
-        assert!(run == alone, "{tag}");
     }
 
     fn keeps(run: &LaneRun) -> std::collections::BTreeSet<usize> {
@@ -13341,6 +13564,1502 @@ pub(crate) mod paged_dflash2_tests {
             assert_eq!(second.text, ar_second.text, "turn 2 against scheduled AR");
             Ok(())
         }
+    }
+
+    #[test]
+    fn scheduled_dflash2_propose_batch_and_restore_draft_handles() -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_propose_batch_and_restore_draft_handles",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledProposalRequest};
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9901;
+        let prompts = lane_prompts();
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let setup_two = || -> Result<(Qwen35Inner, Vec<(u32, u32)>)> {
+            let mut inner = tiny_paged_int8_dflash_inner(seed);
+            let mut anchors = Vec::new();
+            for (seq, p) in &prompts {
+                let base = scheduled_prime(&mut inner, *seq, p)?;
+                let resumed = base.effective_cached_prefix_len();
+                assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                    &mut inner,
+                    *seq,
+                    resumed as u32
+                )?);
+                let logits = scheduled_last_slice(&mut inner, *seq, p, &base, resumed)?;
+                let anchor = argmax_rows(&logits)?[0];
+                anchors.push((*seq, anchor));
+            }
+            Ok((inner, anchors))
+        };
+
+        let (mut solo_inner, anchors) = setup_two()?;
+        let mut solo_ids = Vec::new();
+        for &(seq, anchor) in &anchors {
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut solo_inner,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            solo_ids.push(prop.draft_ids);
+        }
+
+        let (mut batch_inner, anchors) = setup_two()?;
+        let mut rng0 = rand::rng();
+        let mut rng1 = rand::rng();
+        let mut reqs = vec![
+            ScheduledProposalRequest {
+                seq_id: anchors[0].0,
+                anchor: anchors[0].1,
+                max_drafts: DFLASH2_DRAFT_PROPOSALS,
+                params: &params,
+                rng: &mut rng0,
+                confidence: false,
+            },
+            ScheduledProposalRequest {
+                seq_id: anchors[1].0,
+                anchor: anchors[1].1,
+                max_drafts: DFLASH2_DRAFT_PROPOSALS,
+                params: &params,
+                rng: &mut rng1,
+                confidence: false,
+            },
+        ];
+        let batch_out =
+            HybridSchedulerBackend::propose_scheduled_batch(&mut batch_inner, &mut reqs);
+        assert_eq!(batch_out.len(), 2);
+        for (idx, res) in batch_out.into_iter().enumerate() {
+            let mut prop = res?;
+            prop.materialize_draft_ids()?;
+            assert_eq!(prop.draft_ids, solo_ids[idx], "batch vs solo lane {idx}");
+        }
+
+        // Simulate a failed batch eval: restore handles and retry solo cleanly.
+        for &(seq, _) in &anchors {
+            HybridSchedulerBackend::restore_scheduled_draft_handles(&mut batch_inner, seq);
+            assert!(
+                batch_inner.dflash2_states.seq_lanes[&seq].drafted.is_none(),
+                "restore clears stale drafted proposals"
+            );
+        }
+        for (idx, &(seq, anchor)) in anchors.iter().enumerate() {
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut batch_inner,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            assert_eq!(
+                prop.draft_ids, solo_ids[idx],
+                "solo retry after restore_scheduled_draft_handles lane {idx}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dflash2_device_verify_and_batched_tap_append_match_host() -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_device_verify_and_batched_tap_append_match_host",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledProposalRequest, ScheduledVerifyCommit,
+            ScheduledVerifyRow,
+        };
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9902;
+        let prompts = lane_prompts();
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let setup_two = || -> Result<(Qwen35Inner, Vec<(u32, u32, u32)>)> {
+            let mut inner = tiny_paged_int8_dflash_inner(seed);
+            let mut lanes = Vec::new();
+            for (seq, p) in &prompts {
+                let base = scheduled_prime(&mut inner, *seq, p)?;
+                let resumed = base.effective_cached_prefix_len();
+                assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                    &mut inner,
+                    *seq,
+                    resumed as u32
+                )?);
+                let logits = scheduled_last_slice(&mut inner, *seq, p, &base, resumed)?;
+                let anchor = argmax_rows(&logits)?[0];
+                let pos = p.len() as u32;
+                lanes.push((*seq, anchor, pos));
+            }
+            Ok((inner, lanes))
+        };
+
+        // Run 2 cycles: cycle 0 full (cap=7, cap=7), cycle 1 mixed (cap=3, cap=7).
+        let caps_schedule = [
+            [DFLASH2_DRAFT_PROPOSALS, DFLASH2_DRAFT_PROPOSALS],
+            [3, DFLASH2_DRAFT_PROPOSALS],
+        ];
+
+        let (mut host_inner, mut host_lanes) = setup_two()?;
+        let (mut dev_inner, mut dev_lanes) = setup_two()?;
+        if !HybridSchedulerBackend::supports_device_scheduled_verify(&dev_inner) {
+            return Ok(());
+        }
+
+        for (cycle, caps) in caps_schedule.iter().enumerate() {
+            // Host path: propose -> materialize -> run_scheduled_verify -> commit.
+            let mut host_rows = Vec::new();
+            for (i, &(seq, anchor, pos)) in host_lanes.iter().enumerate() {
+                assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                    &mut host_inner,
+                    seq,
+                    caps[i] + 1
+                )?);
+                let mut rng = rand::rng();
+                let mut prop = HybridSchedulerBackend::propose_scheduled(
+                    &mut host_inner,
+                    seq,
+                    anchor,
+                    caps[i],
+                    &params,
+                    &mut rng,
+                    false,
+                )?;
+                prop.materialize_draft_ids()?;
+                let mut tokens = Vec::with_capacity(1 + prop.draft_ids.len());
+                tokens.push(anchor);
+                tokens.extend(prop.draft_ids.iter().map(|&id| id as u32));
+                host_rows.push(ScheduledVerifyRow {
+                    seq_id: seq,
+                    first_position: pos,
+                    tokens,
+                    speculative: true,
+                });
+            }
+            let host_logits =
+                HybridSchedulerBackend::run_scheduled_verify(&mut host_inner, &host_rows)?;
+            host_logits.eval();
+
+            // Device path: propose_scheduled_batch -> run_scheduled_verify_device (zero pre-sync!)
+            // -> single sync -> patch_scheduled_verify_tokens -> commit_scheduled_verify.
+            for (i, &(seq, _, _)) in dev_lanes.iter().enumerate() {
+                assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                    &mut dev_inner,
+                    seq,
+                    caps[i] + 1
+                )?);
+            }
+            let mut rng0 = rand::rng();
+            let mut rng1 = rand::rng();
+            let mut reqs = vec![
+                ScheduledProposalRequest {
+                    seq_id: dev_lanes[0].0,
+                    anchor: dev_lanes[0].1,
+                    max_drafts: caps[0],
+                    params: &params,
+                    rng: &mut rng0,
+                    confidence: false,
+                },
+                ScheduledProposalRequest {
+                    seq_id: dev_lanes[1].0,
+                    anchor: dev_lanes[1].1,
+                    max_drafts: caps[1],
+                    params: &params,
+                    rng: &mut rng1,
+                    confidence: false,
+                },
+            ];
+            let dev_props: Vec<_> =
+                HybridSchedulerBackend::propose_scheduled_batch(&mut dev_inner, &mut reqs)
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()?;
+            assert!(
+                dev_props.iter().all(|p| p.device_draft_ids.is_some()),
+                "cycle {cycle}: expected device-resident draft IDs"
+            );
+            let dev_rows: Vec<ScheduledVerifyRow> = dev_lanes
+                .iter()
+                .enumerate()
+                .map(|(i, &(seq, anchor, pos))| {
+                    let mut placeholder_tokens = vec![0u32; 1 + caps[i]];
+                    placeholder_tokens[0] = anchor;
+                    ScheduledVerifyRow {
+                        seq_id: seq,
+                        first_position: pos,
+                        tokens: placeholder_tokens,
+                        speculative: true,
+                    }
+                })
+                .collect();
+            let dev_id_refs: Vec<Option<&MxArray>> = dev_props
+                .iter()
+                .map(|p| p.device_draft_ids.as_ref())
+                .collect();
+            let dev_logits = HybridSchedulerBackend::run_scheduled_verify_device(
+                &mut dev_inner,
+                &dev_rows,
+                &dev_id_refs,
+                false,
+            )?;
+
+            // Verify placeholders are recorded BEFORE patching.
+            for &(seq, _, _) in &dev_lanes {
+                let recorded = dev_inner
+                    .paged_adapter
+                    .as_ref()
+                    .expect("pool")
+                    .request_tokens_for(seq)
+                    .expect("seq tokens");
+                assert!(
+                    recorded[recorded.len() - DFLASH2_VERIFY_ROWS..]
+                        .iter()
+                        .all(|&t| t == u32::MAX),
+                    "cycle {cycle} seq {seq}: expected u32::MAX placeholders before patch"
+                );
+            }
+
+            // Single sync evaluating logits + device draft IDs together.
+            let mut to_eval: Vec<&MxArray> = vec![&dev_logits];
+            for p in &dev_props {
+                if let Some(ids) = p.device_draft_ids.as_ref() {
+                    to_eval.push(ids);
+                }
+            }
+            MxArray::eval_arrays_with_context(&to_eval, "test_single_sync")?;
+
+            assert_eq!(
+                bits(&dev_logits)?,
+                bits(&host_logits)?,
+                "cycle {cycle}: device verify logits must match host verify bit-for-bit"
+            );
+
+            // Patch real tokens on device path, compute keeps, commit both.
+            let mut host_commits = Vec::new();
+            let mut dev_commits = Vec::new();
+            let mut offset = 0i64;
+            for (i, (h_row, mut d_prop)) in host_rows.iter().zip(dev_props).enumerate() {
+                d_prop.materialize_draft_ids()?;
+                let mut real_tokens = Vec::with_capacity(1 + d_prop.draft_ids.len());
+                real_tokens.push(dev_lanes[i].1);
+                real_tokens.extend(d_prop.draft_ids.iter().map(|&id| id as u32));
+                assert_eq!(real_tokens, h_row.tokens, "cycle {cycle} lane {i} tokens");
+
+                HybridSchedulerBackend::patch_scheduled_verify_tokens(
+                    &mut dev_inner,
+                    dev_lanes[i].0,
+                    &real_tokens,
+                )?;
+                let patched = dev_inner
+                    .paged_adapter
+                    .as_ref()
+                    .expect("pool")
+                    .request_tokens_for(dev_lanes[i].0)
+                    .expect("patched tokens");
+                assert!(
+                    !patched.contains(&u32::MAX),
+                    "cycle {cycle} lane {i}: placeholders must be cleared after patch"
+                );
+
+                let width = h_row.tokens.len() as i64;
+                let lane_logits = host_logits
+                    .slice_axis(0, offset, offset + width)?
+                    .transpose(Some(&[1, 0, 2]))?;
+                offset += width;
+                let target = argmax_rows(&lane_logits)?;
+                let accepted = (0..h_row.tokens.len() - 1)
+                    .take_while(|&k| target[k] == h_row.tokens[k + 1])
+                    .count();
+                let keep = accepted + 1;
+                let next_anchor = target[accepted];
+                host_commits.push(ScheduledVerifyCommit {
+                    seq_id: h_row.seq_id,
+                    keep,
+                });
+                dev_commits.push(ScheduledVerifyCommit {
+                    seq_id: dev_lanes[i].0,
+                    keep,
+                });
+                host_lanes[i].1 = next_anchor;
+                host_lanes[i].2 += keep as u32;
+                dev_lanes[i].1 = next_anchor;
+                dev_lanes[i].2 += keep as u32;
+            }
+            for res in
+                HybridSchedulerBackend::commit_scheduled_verify(&mut host_inner, &host_commits)?
+            {
+                res?;
+            }
+            for res in
+                HybridSchedulerBackend::commit_scheduled_verify(&mut dev_inner, &dev_commits)?
+            {
+                res?;
+            }
+            for &(seq, _, pos) in &dev_lanes {
+                let h_toks = host_inner
+                    .paged_adapter
+                    .as_ref()
+                    .unwrap()
+                    .request_tokens_for(seq)
+                    .unwrap();
+                let d_toks = dev_inner
+                    .paged_adapter
+                    .as_ref()
+                    .unwrap()
+                    .request_tokens_for(seq)
+                    .unwrap();
+                assert_eq!(d_toks, h_toks, "cycle {cycle} seq {seq}: recorded tokens");
+                assert_eq!(
+                    d_toks.len(),
+                    pos as usize,
+                    "cycle {cycle} seq {seq}: frontier"
+                );
+                let h_ring = ring_state(&host_inner.dflash2_states.seq_lanes[&seq].ring)?;
+                let d_ring = ring_state(&dev_inner.dflash2_states.seq_lanes[&seq].ring)?;
+                assert!(
+                    d_ring == h_ring,
+                    "cycle {cycle} seq {seq}: draft ring parity"
+                );
+            }
+        }
+
+        // Also explicitly compare `append_committed_taps_batch` (multi-lane commit)
+        // against sequential single-lane `append_committed_taps` on a twin fixture.
+        let (mut seq_inner, seq_lanes) = setup_two()?;
+        let (mut bat_inner, bat_lanes) = setup_two()?;
+        let mut verify_rows = Vec::new();
+        for &(seq, anchor, pos) in &seq_lanes {
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut seq_inner,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut bat_inner,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut seq_inner,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            let mut tokens = Vec::with_capacity(DFLASH2_VERIFY_ROWS);
+            tokens.push(anchor);
+            tokens.extend(prop.draft_ids.iter().map(|&id| id as u32));
+            verify_rows.push(ScheduledVerifyRow {
+                seq_id: seq,
+                first_position: pos,
+                tokens,
+                speculative: true,
+            });
+        }
+        // Sequential: verify & commit each lane alone (hits `append_committed_taps`).
+        let keeps = [3usize, 5usize];
+        for (i, row) in verify_rows.iter().enumerate() {
+            let logits = HybridSchedulerBackend::run_scheduled_verify(
+                &mut seq_inner,
+                std::slice::from_ref(row),
+            )?;
+            logits.eval();
+            for res in HybridSchedulerBackend::commit_scheduled_verify(
+                &mut seq_inner,
+                &[ScheduledVerifyCommit {
+                    seq_id: row.seq_id,
+                    keep: keeps[i],
+                }],
+            )? {
+                res?;
+            }
+        }
+        // Batched: verify & commit both lanes together (hits `append_committed_taps_batch`).
+        let bat_logits =
+            HybridSchedulerBackend::run_scheduled_verify(&mut bat_inner, &verify_rows)?;
+        bat_logits.eval();
+        let bat_commits: Vec<ScheduledVerifyCommit> = bat_lanes
+            .iter()
+            .enumerate()
+            .map(|(i, &(seq, _, _))| ScheduledVerifyCommit {
+                seq_id: seq,
+                keep: keeps[i],
+            })
+            .collect();
+        for res in HybridSchedulerBackend::commit_scheduled_verify(&mut bat_inner, &bat_commits)? {
+            res?;
+        }
+        for &(seq, _, _) in &bat_lanes {
+            let seq_ring = ring_state(&seq_inner.dflash2_states.seq_lanes[&seq].ring)?;
+            let bat_ring = ring_state(&bat_inner.dflash2_states.seq_lanes[&seq].ring)?;
+            assert_ring_close(
+                &bat_ring,
+                &seq_ring,
+                &format!("batched vs sequential tap append seq {seq}"),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dflash2_single_lane_verify_failure_restores_committed_gdn_views() -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_single_lane_verify_failure_restores_committed_gdn_views",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
+        };
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9911;
+        let tokens = wave_prompt(1, 40);
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let setup_one = || -> Result<(Qwen35Inner, u32, u32)> {
+            let mut inner = lanes_inner(seed, false, 1);
+            let base = scheduled_prime(&mut inner, 1, &tokens)?;
+            let resumed = base.effective_cached_prefix_len();
+            assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                &mut inner,
+                1,
+                resumed as u32
+            )?);
+            let logits = scheduled_last_slice(&mut inner, 1, &tokens, &base, resumed)?;
+            let anchor = argmax_rows(&logits)?[0];
+            // Complete one clean cycle so `lane.gdn` is packed with committed views
+            // and pending rows before injecting the mid-forward failure.
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut inner,
+                1,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut inner,
+                1,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            let mut verify_tokens = Vec::with_capacity(DFLASH2_VERIFY_ROWS);
+            verify_tokens.push(anchor);
+            verify_tokens.extend(prop.draft_ids.iter().map(|&id| id as u32));
+            let row = ScheduledVerifyRow {
+                seq_id: 1,
+                first_position: tokens.len() as u32,
+                tokens: verify_tokens,
+                speculative: true,
+            };
+            let v_logits = HybridSchedulerBackend::run_scheduled_verify(&mut inner, &[row])?;
+            v_logits.eval();
+            let target = argmax_rows(&v_logits.transpose(Some(&[1, 0, 2]))?)?;
+            for res in HybridSchedulerBackend::commit_scheduled_verify(
+                &mut inner,
+                &[ScheduledVerifyCommit { seq_id: 1, keep: 2 }],
+            )? {
+                res?;
+            }
+            Ok((inner, target[1], tokens.len() as u32 + 2))
+        };
+
+        let (mut inner, anchor, pos) = setup_one()?;
+        let (mut clean, clean_anchor, clean_pos) = setup_one()?;
+        assert_eq!((anchor, pos), (clean_anchor, clean_pos));
+
+        let build_row = |target: &mut Qwen35Inner| -> Result<ScheduledVerifyRow> {
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                target,
+                1,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                target,
+                1,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            let mut verify_tokens = Vec::with_capacity(DFLASH2_VERIFY_ROWS);
+            verify_tokens.push(anchor);
+            verify_tokens.extend(prop.draft_ids.iter().map(|&id| id as u32));
+            Ok(ScheduledVerifyRow {
+                seq_id: 1,
+                first_position: pos,
+                tokens: verify_tokens,
+                speculative: true,
+            })
+        };
+
+        let row = build_row(&mut inner)?;
+        let clean_row = build_row(&mut clean)?;
+        assert_eq!(row.tokens, clean_row.tokens);
+
+        // Snapshot committed GDN cache contents before the mid-forward failure.
+        HybridSchedulerBackend::activate_paged_seq(&mut inner, 1)?;
+        let gdn_layers = inner.dflash2_states.seq_lanes[&1]
+            .gdn
+            .as_ref()
+            .expect("packed gdn")
+            .layers
+            .clone();
+        let before_gdn: Vec<(Vec<u32>, Vec<u32>)> = {
+            let caches = inner.caches.as_ref().expect("caches");
+            gdn_layers
+                .iter()
+                .map(|&layer| {
+                    let super::super::layer_cache::Qwen3_5LayerCache::Linear(arrays) =
+                        &caches[layer]
+                    else {
+                        panic!("layer {layer} is not linear");
+                    };
+                    Ok((
+                        bits(arrays.get(0).expect("conv"))?,
+                        bits(arrays.get(1).expect("recurrent"))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        let err = {
+            let _armed = crate::array::fail_native_call_at(
+                "paged_verify_layer",
+                "injected single-lane verify failure",
+            );
+            match HybridSchedulerBackend::run_scheduled_verify(
+                &mut inner,
+                std::slice::from_ref(&row),
+            ) {
+                Ok(_) => panic!("mid-forward verify layer flush failure must return Err"),
+                Err(err) => err,
+            }
+        };
+        assert!(
+            err.reason.contains("injected single-lane verify failure"),
+            "unexpected error: {}",
+            err.reason
+        );
+        assert!(
+            inner.dflash2_states.seq_lanes[&1].open.is_none(),
+            "failed single-lane verify must not leave lane.open set"
+        );
+
+        // Every linear layer's live cache slot must alias the committed GDN blob
+        // (not the dirty scratch/spare blob) with bit-identical committed state.
+        HybridSchedulerBackend::activate_paged_seq(&mut inner, 1)?;
+        {
+            let gdn = inner.dflash2_states.seq_lanes[&1]
+                .gdn
+                .as_ref()
+                .expect("packed gdn");
+            let caches = inner.caches.as_ref().expect("caches");
+            for (idx, &layer) in gdn.layers.iter().enumerate() {
+                let super::super::layer_cache::Qwen3_5LayerCache::Linear(arrays) = &caches[layer]
+                else {
+                    panic!("layer {layer} is not linear");
+                };
+                let conv = arrays.get(0).expect("conv");
+                let rec = arrays.get(1).expect("recurrent");
+                let row = idx as i64;
+                let committed_conv = gdn.conv.slice_axis(0, row, row + 1)?;
+                let committed_rec = gdn.recurrent.slice_axis(0, row, row + 1)?;
+                MxArray::eval_arrays(&[conv, rec, &committed_conv, &committed_rec])?;
+                assert!(
+                    unsafe {
+                        mlx_sys::mlx_array_aliases(conv.as_raw_ptr(), committed_conv.as_raw_ptr())
+                    },
+                    "layer {layer} conv slot must alias committed gdn.conv row after mid-forward failure"
+                );
+                assert!(
+                    unsafe {
+                        mlx_sys::mlx_array_aliases(rec.as_raw_ptr(), committed_rec.as_raw_ptr())
+                    },
+                    "layer {layer} recurrent slot must alias committed gdn.recurrent row after mid-forward failure"
+                );
+                assert_eq!(bits(conv)?, before_gdn[idx].0, "layer {layer} conv bits");
+                assert_eq!(
+                    bits(rec)?,
+                    before_gdn[idx].1,
+                    "layer {layer} recurrent bits"
+                );
+            }
+        }
+
+        // Retrying the verify step must succeed and match a clean twin bit-for-bit.
+        let retry_logits = HybridSchedulerBackend::run_scheduled_verify(&mut inner, &[row])?;
+        let clean_logits = HybridSchedulerBackend::run_scheduled_verify(&mut clean, &[clean_row])?;
+        assert_eq!(
+            bits(&retry_logits)?,
+            bits(&clean_logits)?,
+            "retry after restored committed GDN views must match clean twin bit-for-bit"
+        );
+        for res in HybridSchedulerBackend::commit_scheduled_verify(
+            &mut inner,
+            &[ScheduledVerifyCommit { seq_id: 1, keep: 1 }],
+        )? {
+            res?;
+        }
+        for res in HybridSchedulerBackend::commit_scheduled_verify(
+            &mut clean,
+            &[ScheduledVerifyCommit { seq_id: 1, keep: 1 }],
+        )? {
+            res?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dflash2_propose_batch_flush_failure_restores_handles_and_clears_drafted()
+    -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_propose_batch_flush_failure_restores_handles_and_clears_drafted",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledProposalRequest};
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9912;
+        let prompts = lane_prompts();
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let mut inner = tiny_paged_int8_dflash_inner(seed);
+        let mut solo_inner = tiny_paged_int8_dflash_inner(seed);
+        let mut anchors = Vec::new();
+        for (seq, p) in &prompts {
+            for (t_idx, target) in [&mut inner, &mut solo_inner].into_iter().enumerate() {
+                let base = scheduled_prime(target, *seq, p)?;
+                let resumed = base.effective_cached_prefix_len();
+                assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                    target,
+                    *seq,
+                    resumed as u32
+                )?);
+                let logits = scheduled_last_slice(target, *seq, p, &base, resumed)?;
+                if t_idx == 0 {
+                    anchors.push((*seq, argmax_rows(&logits)?[0]));
+                }
+            }
+        }
+
+        let ring_ptrs = |target: &Qwen35Inner, seq: u32| -> Vec<usize> {
+            let mut arrays = Vec::new();
+            target.dflash2_states.seq_lanes[&seq]
+                .ring
+                .collect_arrays(&mut arrays);
+            arrays
+                .into_iter()
+                .map(|a| a.as_raw_ptr() as usize)
+                .collect()
+        };
+        let before_ptrs: Vec<Vec<usize>> = anchors
+            .iter()
+            .map(|&(seq, _)| ring_ptrs(&inner, seq))
+            .collect();
+        assert!(
+            before_ptrs.iter().all(|ptrs| !ptrs.is_empty()),
+            "rings must hold allocated K/V handles before propose_batch"
+        );
+
+        let batch_out = {
+            let _armed = crate::array::fail_native_call_at(
+                "scheduled_dflash2_propose_batch",
+                "injected propose batch barrier failure",
+            );
+            let mut rng0 = rand::rng();
+            let mut rng1 = rand::rng();
+            let mut reqs = vec![
+                ScheduledProposalRequest {
+                    seq_id: anchors[0].0,
+                    anchor: anchors[0].1,
+                    max_drafts: DFLASH2_DRAFT_PROPOSALS,
+                    params: &params,
+                    rng: &mut rng0,
+                    confidence: false,
+                },
+                ScheduledProposalRequest {
+                    seq_id: anchors[1].0,
+                    anchor: anchors[1].1,
+                    max_drafts: DFLASH2_DRAFT_PROPOSALS,
+                    params: &params,
+                    rng: &mut rng1,
+                    confidence: false,
+                },
+            ];
+            HybridSchedulerBackend::propose_scheduled_batch(&mut inner, &mut reqs)
+        };
+        assert_eq!(batch_out.len(), 2);
+        for (idx, (res, &(seq, anchor))) in batch_out.into_iter().zip(&anchors).enumerate() {
+            let Err(err) = res else {
+                panic!("submitted lane {idx} must fail when barrier submission throws");
+            };
+            assert!(
+                err.reason
+                    .contains("injected propose batch barrier failure"),
+                "lane {idx} unexpected error: {}",
+                err.reason
+            );
+            assert!(
+                inner.dflash2_states.seq_lanes[&seq].drafted.is_none(),
+                "lane {idx} must clear lane.drafted on barrier failure"
+            );
+            assert_eq!(
+                ring_ptrs(&inner, seq),
+                before_ptrs[idx],
+                "lane {idx} must restore exact pre-propose ring handles on barrier failure"
+            );
+            let mut rng_a = rand::rng();
+            let mut rng_b = rand::rng();
+            let mut retry_prop = HybridSchedulerBackend::propose_scheduled(
+                &mut inner,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng_a,
+                false,
+            )?;
+            let mut solo_prop = HybridSchedulerBackend::propose_scheduled(
+                &mut solo_inner,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng_b,
+                false,
+            )?;
+            retry_prop.materialize_draft_ids()?;
+            solo_prop.materialize_draft_ids()?;
+            assert_eq!(
+                retry_prop.draft_ids, solo_prop.draft_ids,
+                "solo retry after barrier failure lane {idx}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dflash2_propose_batch_single_eligible_lane_barrier_failure_restores_handles()
+    -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_propose_batch_single_eligible_lane_barrier_failure_restores_handles",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledProposalRequest};
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9917;
+        let prompt = wave_prompt(1, 40);
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let mut inner = lanes_inner(seed, false, 1);
+        let mut solo_inner = lanes_inner(seed, false, 1);
+        let mut anchor = 0u32;
+        for (t_idx, target) in [&mut inner, &mut solo_inner].into_iter().enumerate() {
+            let base = scheduled_prime(target, 1, &prompt)?;
+            let resumed = base.effective_cached_prefix_len();
+            assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                target,
+                1,
+                resumed as u32
+            )?);
+            let logits = scheduled_last_slice(target, 1, &prompt, &base, resumed)?;
+            if t_idx == 0 {
+                anchor = argmax_rows(&logits)?[0];
+            }
+        }
+
+        let ring_ptrs = |target: &Qwen35Inner, seq: u32| -> Vec<usize> {
+            let mut arrays = Vec::new();
+            target.dflash2_states.seq_lanes[&seq]
+                .ring
+                .collect_arrays(&mut arrays);
+            arrays
+                .into_iter()
+                .map(|a| a.as_raw_ptr() as usize)
+                .collect()
+        };
+        let before_ptrs = ring_ptrs(&inner, 1);
+        assert!(
+            !before_ptrs.is_empty(),
+            "ring must hold allocated K/V handles before propose_batch"
+        );
+
+        // Two requests enter `propose_batch`, but seq 999 has no lane, leaving
+        // exactly 1 eligible lane (`chunk.len() == 1`). Barrier failure must
+        // still restore its exact pre-propose ring handles.
+        let batch_out = {
+            let _armed = crate::array::fail_native_call_at(
+                "scheduled_dflash2_propose_batch",
+                "injected singleton propose batch barrier failure",
+            );
+            let mut rng0 = rand::rng();
+            let mut rng1 = rand::rng();
+            let mut reqs = vec![
+                ScheduledProposalRequest {
+                    seq_id: 999,
+                    anchor,
+                    max_drafts: DFLASH2_DRAFT_PROPOSALS,
+                    params: &params,
+                    rng: &mut rng0,
+                    confidence: false,
+                },
+                ScheduledProposalRequest {
+                    seq_id: 1,
+                    anchor,
+                    max_drafts: DFLASH2_DRAFT_PROPOSALS,
+                    params: &params,
+                    rng: &mut rng1,
+                    confidence: false,
+                },
+            ];
+            HybridSchedulerBackend::propose_scheduled_batch(&mut inner, &mut reqs)
+        };
+        assert_eq!(batch_out.len(), 2);
+        assert!(
+            batch_out[0].is_err(),
+            "missing lane must fail independently"
+        );
+        let Err(err) = &batch_out[1] else {
+            panic!("single eligible lane must fail when barrier submission throws");
+        };
+        assert!(
+            err.reason
+                .contains("injected singleton propose batch barrier failure"),
+            "unexpected singleton barrier error: {}",
+            err.reason
+        );
+        assert!(
+            inner.dflash2_states.seq_lanes[&1].drafted.is_none(),
+            "single eligible lane must clear lane.drafted on barrier failure"
+        );
+        assert_eq!(
+            ring_ptrs(&inner, 1),
+            before_ptrs,
+            "single eligible lane must restore exact pre-propose ring handles on barrier failure"
+        );
+
+        let mut rng_a = rand::rng();
+        let mut rng_b = rand::rng();
+        let mut retry_prop = HybridSchedulerBackend::propose_scheduled(
+            &mut inner,
+            1,
+            anchor,
+            DFLASH2_DRAFT_PROPOSALS,
+            &params,
+            &mut rng_a,
+            false,
+        )?;
+        let mut solo_prop = HybridSchedulerBackend::propose_scheduled(
+            &mut solo_inner,
+            1,
+            anchor,
+            DFLASH2_DRAFT_PROPOSALS,
+            &params,
+            &mut rng_b,
+            false,
+        )?;
+        retry_prop.materialize_draft_ids()?;
+        solo_prop.materialize_draft_ids()?;
+        assert_eq!(
+            retry_prop.draft_ids, solo_prop.draft_ids,
+            "solo retry after 1-eligible-lane barrier failure must match solo reference"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dflash2_five_lane_propose_batch_restores_fifth_lane_ring_handles() -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_five_lane_propose_batch_restores_fifth_lane_ring_handles",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{HybridSchedulerBackend, ScheduledProposalRequest};
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9913;
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let mut batch_inner = lanes_inner(seed, false, 5);
+        let mut solo_inner = lanes_inner(seed, false, 5);
+        let mut anchors = Vec::with_capacity(5);
+        for seq in 1..=5u32 {
+            let p = wave_prompt(seq, 40);
+            for (t_idx, target) in [&mut batch_inner, &mut solo_inner].into_iter().enumerate() {
+                let base = scheduled_prime(target, seq, &p)?;
+                let resumed = base.effective_cached_prefix_len();
+                assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                    target,
+                    seq,
+                    resumed as u32
+                )?);
+                let logits = scheduled_last_slice(target, seq, &p, &base, resumed)?;
+                if t_idx == 0 {
+                    anchors.push((seq, argmax_rows(&logits)?[0]));
+                }
+            }
+        }
+
+        let ring_ptrs = |target: &Qwen35Inner, seq: u32| -> Vec<usize> {
+            let mut arrays = Vec::new();
+            target.dflash2_states.seq_lanes[&seq]
+                .ring
+                .collect_arrays(&mut arrays);
+            arrays
+                .into_iter()
+                .map(|a| a.as_raw_ptr() as usize)
+                .collect()
+        };
+
+        let mut solo_ids = Vec::with_capacity(5);
+        for &(seq, anchor) in &anchors {
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut solo_inner,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            solo_ids.push(prop.draft_ids);
+        }
+
+        let before_ptrs: Vec<Vec<usize>> = anchors
+            .iter()
+            .map(|&(seq, _)| ring_ptrs(&batch_inner, seq))
+            .collect();
+        assert!(
+            before_ptrs.iter().all(|ptrs| !ptrs.is_empty()),
+            "all 5 lanes must have allocated ring handles before propose_batch"
+        );
+
+        let mut rngs: Vec<_> = (0..5).map(|_| rand::rng()).collect();
+        let mut reqs: Vec<ScheduledProposalRequest<'_>> = anchors
+            .iter()
+            .zip(rngs.iter_mut())
+            .map(|(&(seq_id, anchor), rng)| ScheduledProposalRequest {
+                seq_id,
+                anchor,
+                max_drafts: DFLASH2_DRAFT_PROPOSALS,
+                params: &params,
+                rng,
+                confidence: false,
+            })
+            .collect();
+        let batch_out =
+            HybridSchedulerBackend::propose_scheduled_batch(&mut batch_inner, &mut reqs);
+        assert_eq!(batch_out.len(), 5);
+        for (idx, res) in batch_out.into_iter().enumerate() {
+            let mut prop = res?;
+            prop.materialize_draft_ids()?;
+            assert_eq!(prop.draft_ids, solo_ids[idx], "5-lane batch vs solo {idx}");
+        }
+
+        // The 5th lane must have mutated ring handles during propose AND kept
+        // its pre-propose snapshot so `restore_scheduled_draft_handles` restores
+        // the exact committed handles cleanly!
+        let fifth_seq = anchors[4].0;
+        assert_ne!(
+            ring_ptrs(&batch_inner, fifth_seq),
+            before_ptrs[4],
+            "5th lane ring handles should advance during propose_batch"
+        );
+        for (idx, &(seq, _)) in anchors.iter().enumerate() {
+            HybridSchedulerBackend::restore_scheduled_draft_handles(&mut batch_inner, seq);
+            assert!(
+                batch_inner.dflash2_states.seq_lanes[&seq].drafted.is_none(),
+                "lane {idx} drafted proposals must be cleared on restore"
+            );
+            assert_eq!(
+                ring_ptrs(&batch_inner, seq),
+                before_ptrs[idx],
+                "lane {idx} (including 5th lane) must restore exact pre-propose ring handles"
+            );
+        }
+
+        for (idx, &(seq, anchor)) in anchors.iter().enumerate() {
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut batch_inner,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            assert_eq!(
+                prop.draft_ids, solo_ids[idx],
+                "solo retry after 5-lane restore lane {idx}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dflash2_append_committed_taps_batch_preserves_committed_and_untouched_lanes()
+    -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_append_committed_taps_batch_preserves_committed_and_untouched_lanes",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
+        };
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9914;
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let setup_three = || -> Result<(Qwen35Inner, Vec<(u32, u32, u32)>)> {
+            let mut inner = lanes_inner(seed, false, 3);
+            let mut lanes = Vec::with_capacity(3);
+            for seq in 1..=3u32 {
+                let p = wave_prompt(seq, 40);
+                let base = scheduled_prime(&mut inner, seq, &p)?;
+                let resumed = base.effective_cached_prefix_len();
+                assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                    &mut inner,
+                    seq,
+                    resumed as u32
+                )?);
+                let logits = scheduled_last_slice(&mut inner, seq, &p, &base, resumed)?;
+                let anchor = argmax_rows(&logits)?[0];
+                lanes.push((seq, anchor, p.len() as u32));
+            }
+            Ok((inner, lanes))
+        };
+
+        let (mut faulted, lanes) = setup_three()?;
+        let (mut clean, _) = setup_three()?;
+        let mut verify_rows = Vec::with_capacity(3);
+        for &(seq, anchor, pos) in &lanes {
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut faulted,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut clean,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut clean,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            let mut tokens = Vec::with_capacity(DFLASH2_VERIFY_ROWS);
+            tokens.push(anchor);
+            tokens.extend(prop.draft_ids.iter().map(|&id| id as u32));
+            verify_rows.push(ScheduledVerifyRow {
+                seq_id: seq,
+                first_position: pos,
+                tokens,
+                speculative: true,
+            });
+        }
+
+        let f_logits = HybridSchedulerBackend::run_scheduled_verify(&mut faulted, &verify_rows)?;
+        f_logits.eval();
+        let c_logits = HybridSchedulerBackend::run_scheduled_verify(&mut clean, &verify_rows)?;
+        c_logits.eval();
+
+        // Corrupt lane 2's ring buffer so `append_batched` succeeds completely on
+        // lane 1, fails on lane 2, and leaves lane 3 untouched for solo retry.
+        super::super::dflash2::DFlash2Model::corrupt_window_buffer_for_test(
+            &mut faulted
+                .dflash2_states
+                .seq_lanes
+                .get_mut(&2)
+                .expect("lane 2")
+                .ring,
+            0,
+        );
+
+        let commits = [
+            ScheduledVerifyCommit { seq_id: 1, keep: 3 },
+            ScheduledVerifyCommit { seq_id: 2, keep: 4 },
+            ScheduledVerifyCommit { seq_id: 3, keep: 2 },
+        ];
+        for res in HybridSchedulerBackend::commit_scheduled_verify(&mut clean, &commits)? {
+            res?;
+        }
+        let faulted_results =
+            HybridSchedulerBackend::commit_scheduled_verify(&mut faulted, &commits)?;
+        assert_eq!(faulted_results.len(), 3);
+        assert!(
+            faulted_results[0].is_ok(),
+            "already-committed lane 1 must stay Ok(()), got {:?}",
+            faulted_results[0]
+        );
+        assert!(
+            faulted_results[1].is_err(),
+            "corrupted lane 2 must return Err"
+        );
+        assert!(
+            faulted_results[2].is_ok(),
+            "untouched lane 3 must succeed via solo retry, got {:?}",
+            faulted_results[2]
+        );
+
+        assert!(
+            faulted.dflash2_states.seq_lanes.contains_key(&1),
+            "committed lane 1 must keep its draft owner"
+        );
+        assert!(
+            !faulted.dflash2_states.seq_lanes.contains_key(&2),
+            "failed lane 2 must discard its stale draft owner"
+        );
+        assert!(
+            faulted.dflash2_states.seq_lanes.contains_key(&3),
+            "retried lane 3 must keep its draft owner"
+        );
+
+        for (seq, expected_pos) in [(1u32, 43i32), (3u32, 42i32)] {
+            assert_eq!(
+                faulted.dflash2_states.seq_lanes[&seq].next_position, expected_pos,
+                "lane {seq} next_position"
+            );
+            let got_ring = ring_state(&faulted.dflash2_states.seq_lanes[&seq].ring)?;
+            let want_ring = ring_state(&clean.dflash2_states.seq_lanes[&seq].ring)?;
+            assert_ring_close(
+                &got_ring,
+                &want_ring,
+                &format!("partial-batch-failure preserved lane {seq}"),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_dflash2_append_batch_flush_failure_restores_wrapped_rollbacks_and_recovers()
+    -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "scheduled_dflash2_append_batch_flush_failure_restores_wrapped_rollbacks_and_recovers",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::{
+            HybridSchedulerBackend, ScheduledVerifyCommit, ScheduledVerifyRow,
+        };
+        let _ctx = StreamContext::new(Stream::generation());
+        let seed = 0x5_9919;
+        let params = crate::engine::extract_chat_params(&crate::engine::types::ChatConfig {
+            temperature: Some(0.0),
+            ..Default::default()
+        });
+
+        let setup_three = || -> Result<(Qwen35Inner, Vec<(u32, u32, u32)>)> {
+            let mut inner = lanes_inner(seed, false, 3);
+            let mut lanes = Vec::with_capacity(3);
+            for seq in 1..=3u32 {
+                let p = wave_prompt(seq, 40);
+                let base = scheduled_prime(&mut inner, seq, &p)?;
+                let resumed = base.effective_cached_prefix_len();
+                assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                    &mut inner,
+                    seq,
+                    resumed as u32
+                )?);
+                let logits = scheduled_last_slice(&mut inner, seq, &p, &base, resumed)?;
+                let anchor = argmax_rows(&logits)?[0];
+                lanes.push((seq, anchor, p.len() as u32));
+            }
+            Ok((inner, lanes))
+        };
+
+        let (mut faulted, lanes) = setup_three()?;
+        let (mut clean, _) = setup_three()?;
+        let mut verify_rows = Vec::with_capacity(3);
+        for &(seq, anchor, pos) in &lanes {
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut faulted,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            assert!(HybridSchedulerBackend::reserve_scheduled_speculation(
+                &mut clean,
+                seq,
+                DFLASH2_VERIFY_ROWS
+            )?);
+            let mut rng = rand::rng();
+            let mut prop = HybridSchedulerBackend::propose_scheduled(
+                &mut clean,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            prop.materialize_draft_ids()?;
+            let mut tokens = Vec::with_capacity(DFLASH2_VERIFY_ROWS);
+            tokens.push(anchor);
+            tokens.extend(prop.draft_ids.iter().map(|&id| id as u32));
+            verify_rows.push(ScheduledVerifyRow {
+                seq_id: seq,
+                first_position: pos,
+                tokens,
+                speculative: true,
+            });
+        }
+
+        let f_logits = HybridSchedulerBackend::run_scheduled_verify(&mut faulted, &verify_rows)?;
+        f_logits.eval();
+        let c_logits = HybridSchedulerBackend::run_scheduled_verify(&mut clean, &verify_rows)?;
+        c_logits.eval();
+
+        let commits = [
+            ScheduledVerifyCommit { seq_id: 1, keep: 3 },
+            ScheduledVerifyCommit { seq_id: 2, keep: 4 },
+            ScheduledVerifyCommit { seq_id: 3, keep: 2 },
+        ];
+        // Confirm all three lanes are genuinely wrapped and will overwrite live
+        // ring slots during the batched append.
+        for commit in &commits {
+            let ring = &faulted.dflash2_states.seq_lanes[&commit.seq_id].ring;
+            assert_eq!(ring.logical_len(), 40);
+            let probe = ring.snapshot_for_append_lazy(commit.keep)?;
+            let mut saved = Vec::new();
+            probe.collect_saved_arrays(&mut saved);
+            assert!(
+                !saved.is_empty(),
+                "lane {} must be wrapped with overwritten live slots",
+                commit.seq_id
+            );
+        }
+
+        // Clean twin commits through the batched append + flush barrier without rollback.
+        let _ = crate::array::take_waited_evals();
+        for res in HybridSchedulerBackend::commit_scheduled_verify(&mut clean, &commits)? {
+            res?;
+        }
+        let clean_waited = crate::array::take_waited_evals();
+        assert_eq!(
+            clean_waited
+                .iter()
+                .filter(|ctx| ctx.as_str() == "dflash2::snapshot_for_append_batch")
+                .count(),
+            1,
+            "clean batched commit must materialize wrapped rollbacks in one batch barrier: {clean_waited:?}"
+        );
+        assert!(
+            !clean_waited
+                .iter()
+                .any(|ctx| ctx.as_str() == "dflash2::restore_append_rollback"),
+            "clean batched commit must not roll back: {clean_waited:?}"
+        );
+
+        // Inject a failure at `"scheduled_dflash2_append_batch"` (after `append_batched`
+        // mutates wrapped ring buffers and before `rollbacks` are dropped): every lane
+        // must restore its wrapped rollback snapshot and recover cleanly via solo append.
+        let _ = crate::array::take_waited_evals();
+        let faulted_results = {
+            let _armed = crate::array::fail_native_call_at(
+                "scheduled_dflash2_append_batch",
+                "injected_scheduled_dflash2_append_batch_failure",
+            );
+            HybridSchedulerBackend::commit_scheduled_verify(&mut faulted, &commits)?
+        };
+        let faulted_waited = crate::array::take_waited_evals();
+        assert_eq!(
+            faulted_waited
+                .iter()
+                .filter(|ctx| ctx.as_str() == "dflash2::snapshot_for_append_batch")
+                .count(),
+            1,
+            "faulted batched commit must materialize wrapped rollbacks once: {faulted_waited:?}"
+        );
+        assert_eq!(
+            faulted_waited
+                .iter()
+                .filter(|ctx| ctx.as_str() == "dflash2::restore_append_rollback")
+                .count(),
+            3,
+            "failing scheduled_dflash2_append_batch must restore all 3 wrapped rollbacks while still live: {faulted_waited:?}"
+        );
+
+        assert_eq!(faulted_results.len(), 3);
+        for (idx, res) in faulted_results.into_iter().enumerate() {
+            assert!(
+                res.is_ok(),
+                "lane {} must recover via rollback + solo append, got {:?}",
+                idx + 1,
+                res
+            );
+        }
+
+        for ((seq, expected_pos), &(_, anchor, _)) in [(1u32, 43i32), (2u32, 44i32), (3u32, 42i32)]
+            .into_iter()
+            .zip(&lanes)
+        {
+            assert_eq!(
+                faulted.dflash2_states.seq_lanes[&seq].next_position, expected_pos,
+                "recovered lane {seq} next_position"
+            );
+            let got_ring = ring_state(&faulted.dflash2_states.seq_lanes[&seq].ring)?;
+            let want_ring = ring_state(&clean.dflash2_states.seq_lanes[&seq].ring)?;
+            assert_ring_close(
+                &got_ring,
+                &want_ring,
+                &format!("append-batch-flush-failure recovered lane {seq}"),
+            );
+            let mut rng = rand::rng();
+            let mut next_prop = HybridSchedulerBackend::propose_scheduled(
+                &mut faulted,
+                seq,
+                anchor,
+                DFLASH2_DRAFT_PROPOSALS,
+                &params,
+                &mut rng,
+                false,
+            )?;
+            next_prop.materialize_draft_ids()?;
+            assert_eq!(
+                next_prop.draft_ids.len(),
+                DFLASH2_DRAFT_PROPOSALS,
+                "recovered lane {seq} must propose cleanly on the next cycle"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_slice_already_synchronized_is_truthful_across_slice_kinds() -> Result<()> {
+        if crate::test_support::paged_prefill_unsupported(
+            "prefill_slice_already_synchronized_is_truthful_across_slice_kinds",
+        ) {
+            return Ok(());
+        }
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        let _ctx = StreamContext::new(Stream::generation());
+        let tokens = wave_prompt(1, 40);
+
+        // 1. Draft-lane scheduled slices: Unread intermediate slice syncs & clears
+        // cache at its very end (-> true); final/replay Read slice leaves logits
+        // lazy without trailing sync (-> false).
+        let mut draft_inner = lanes_inner(0x5_9915, false, 1);
+        assert!(
+            !HybridSchedulerBackend::prefill_slice_already_synchronized(&draft_inner),
+            "must start false before any slice runs"
+        );
+        let base = scheduled_prime(&mut draft_inner, 1, &tokens)?;
+        let resumed = base.effective_cached_prefix_len();
+        assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+            &mut draft_inner,
+            1,
+            resumed as u32
+        )?);
+        let mid = scheduled_slice(&mut draft_inner, 1, &tokens, &base, resumed, 24)?;
+        assert!(mid.is_none(), "intermediate draft-lane slice is Unread");
+        assert!(
+            HybridSchedulerBackend::prefill_slice_already_synchronized(&draft_inner),
+            "Unread draft-lane slice actually ran synchronize_and_clear_cache_checked at end"
+        );
+        let final_logits = scheduled_slice(&mut draft_inner, 1, &tokens, &base, 24, tokens.len())?;
+        assert!(
+            final_logits.is_some(),
+            "final/replay Read slice returns logits"
+        );
+        assert!(
+            !HybridSchedulerBackend::prefill_slice_already_synchronized(&draft_inner),
+            "Read final/replay slice does not execute trailing synchronize_and_clear_cache_checked"
+        );
+
+        // 2. Ordinary dense (no draft) intermediate slice takes `ChunkOutput::Read`
+        // inside `run_paged_prefill_chunk_with_size`, so its final chunk bypasses
+        // trailing sync and must report `false`.
+        let mut plain_inner = lanes_inner(0x5_9916, false, 1);
+        plain_inner.dflash2 = None;
+        let plain_base = scheduled_prime(&mut plain_inner, 1, &tokens)?;
+        let plain_resumed = plain_base.effective_cached_prefix_len();
+        let _ = scheduled_slice(&mut plain_inner, 1, &tokens, &plain_base, plain_resumed, 24)?;
+        assert!(
+            !HybridSchedulerBackend::prefill_slice_already_synchronized(&plain_inner),
+            "ordinary dense slice without trailing sync must report false"
+        );
+
+        // 3. Releasing speculation or recurrent state must reset the per-model
+        // synchronized latch to false so stale state never leaks across turns.
+        for release_spec in [true, false] {
+            let mut rel_inner = lanes_inner(0x5_9918 + u64::from(release_spec), false, 1);
+            let rel_base = scheduled_prime(&mut rel_inner, 1, &tokens)?;
+            let rel_resumed = rel_base.effective_cached_prefix_len();
+            assert!(HybridSchedulerBackend::begin_scheduled_speculation(
+                &mut rel_inner,
+                1,
+                rel_resumed as u32
+            )?);
+            let mid = scheduled_slice(&mut rel_inner, 1, &tokens, &rel_base, rel_resumed, 24)?;
+            assert!(mid.is_none());
+            assert!(HybridSchedulerBackend::prefill_slice_already_synchronized(
+                &rel_inner
+            ));
+            if release_spec {
+                HybridSchedulerBackend::release_scheduled_speculation(&mut rel_inner, 1);
+            } else {
+                HybridSchedulerBackend::release_scheduled_recurrent_for(&mut rel_inner, 1);
+            }
+            assert!(
+                !HybridSchedulerBackend::prefill_slice_already_synchronized(&rel_inner),
+                "release hook (release_spec={release_spec}) must clear prefill_slice_already_synchronized"
+            );
+        }
+        Ok(())
     }
 }
 

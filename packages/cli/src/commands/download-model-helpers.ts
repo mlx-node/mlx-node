@@ -5,6 +5,7 @@ import type { ListFileEntry } from '@huggingface/hub';
 import { MODEL_FAMILY_DATA, type ModelFamilyData } from '@mlx-node/lm/family-data';
 import { readGgufArchitecture } from '@mlx-node/lm/model-detection';
 import {
+  ggufProjectorChecksParent,
   ggufSplitPart,
   isGgufCompanionName,
   isGgufProjectorName,
@@ -138,12 +139,21 @@ export interface GgufProjectorPlan {
     readonly tied: readonly string[];
     readonly unranked: readonly string[];
   }[];
+  /**
+   * Weights whose selection already includes multiple tied projectors at the best precision in the matched folder:
+   * downloading all of them would leave an ambiguous checkpoint the native loader refuses.
+   */
+  readonly conflicts: readonly {
+    readonly weight: string;
+    readonly tied: readonly string[];
+  }[];
 }
 
 /**
- * The vision projector each GGUF target's loader pairs from its own repo folder ({@link pickGgufProjector}), added to
- * the selection unless the selection already holds a projector in that folder. `architectures[i]` is the header
- * architecture of `targets[i]`.
+ * The vision projector each GGUF target's loader pairs from its own repo folder (or its parent folder when
+ * {@link ggufProjectorChecksParent} is true and the weight's folder holds no compatible ranked projector;
+ * {@link pickGgufProjector}), added to the selection unless the selection already holds a compatible projector in the
+ * matched folder. `architectures[i]` is the header architecture of `targets[i]`.
  */
 export function planGgufProjectors(
   targets: readonly (readonly string[])[],
@@ -153,32 +163,81 @@ export function planGgufProjectors(
 ): GgufProjectorPlan {
   const add: { path: string; weight: string }[] = [];
   const without: { weight: string; tied: readonly string[]; unranked: readonly string[] }[] = [];
+  const conflicts: { weight: string; tied: readonly string[] }[] = [];
   const taken = new Set<string>();
-  for (const [index, target] of targets.entries()) {
-    const weight = target[0];
-    const folder = dirname(weight);
+  const inspectFolder = (folder: string, arch: string, weight: string) => {
     const inFolder = (path: string): boolean => dirname(path) === folder;
-    if (selectedPaths.some((path) => inFolder(path) && isGgufProjectorName(basename(path)))) continue;
+    const selectedInFolder = [
+      ...new Set(selectedPaths.filter((path) => inFolder(path) && isGgufProjectorName(basename(path)))),
+    ];
+    if (selectedInFolder.length > 0) {
+      const selectedChoice = pickGgufProjector(
+        arch,
+        basename(weight),
+        selectedInFolder.map((path) => basename(path)),
+      );
+      if (selectedChoice === undefined) return { kind: 'unsupported' as const };
+      if (selectedChoice.name !== undefined) {
+        return { kind: 'already-selected' as const };
+      }
+      if (selectedChoice.tied.length > 0) {
+        const tied = selectedChoice.tied.map(
+          (name) => selectedInFolder.find((path) => basename(path) === name) ?? name,
+        );
+        return { kind: 'selected-tie' as const, tied };
+      }
+    }
     const siblings = repoPaths.filter(inFolder);
     const choice = pickGgufProjector(
-      architectures[index],
+      arch,
       basename(weight),
       siblings.map((path) => basename(path)),
     );
-    if (choice === undefined) continue;
+    if (choice === undefined) return { kind: 'unsupported' as const };
     const path = siblings.find((sibling) => basename(sibling) === choice.name);
-    if (path === undefined) {
-      const unranked =
-        choice.tied.length > 0
-          ? []
-          : siblings.map((sibling) => basename(sibling)).filter((name) => isGgufProjectorName(name));
-      without.push({ weight, tied: choice.tied, unranked });
-    } else if (!taken.has(path)) {
-      taken.add(path);
-      add.push({ path, weight });
+    if (path !== undefined) return { kind: 'picked' as const, path };
+    const unranked =
+      choice.tied.length > 0
+        ? []
+        : siblings.map((sibling) => basename(sibling)).filter((name) => isGgufProjectorName(name));
+    return { kind: 'none' as const, tied: choice.tied, unranked };
+  };
+  for (const [index, target] of targets.entries()) {
+    const weight = target[0];
+    const arch = architectures[index];
+    const folder = dirname(weight);
+    let result = inspectFolder(folder, arch, weight);
+    if (result.kind === 'none' && result.tied.length === 0 && ggufProjectorChecksParent(arch) && folder !== '.') {
+      const parentFolder = dirname(folder);
+      if (parentFolder !== folder) {
+        const parentResult = inspectFolder(parentFolder, arch, weight);
+        if (parentResult.kind === 'none') {
+          result =
+            parentResult.tied.length > 0
+              ? parentResult
+              : {
+                  kind: 'none' as const,
+                  tied: [],
+                  unranked: [...new Set([...result.unranked, ...parentResult.unranked])],
+                };
+        } else {
+          result = parentResult;
+        }
+      }
+    }
+    if (result.kind === 'already-selected' || result.kind === 'unsupported') continue;
+    if (result.kind === 'selected-tie') {
+      conflicts.push({ weight, tied: result.tied });
+    } else if (result.kind === 'picked') {
+      if (!taken.has(result.path)) {
+        taken.add(result.path);
+        add.push({ path: result.path, weight });
+      }
+    } else {
+      without.push({ weight, tied: result.tied, unranked: result.unranked });
     }
   }
-  return { add, without };
+  return { add, without, conflicts };
 }
 
 /**
@@ -195,14 +254,16 @@ export async function globSetLacksProjector(
   const globs = globPatterns.map(globToRegex);
   const selected = remotePaths.filter((path) => matchesAnyGlob(basename(path), globs) || matchesAnyGlob(path, globs));
   const local = new Set(localFiles);
+  const hasLocal = (path: string): boolean =>
+    path.includes('/') ? local.has(path) || existsSync(join(outputDir, path)) : local.has(path);
   for (const weight of selected) {
     const name = basename(weight);
     if (!name.toLowerCase().endsWith('.gguf') || isGgufCompanionName(name)) continue;
     if ((ggufSplitPart(name)?.part ?? 1) !== 1) continue;
     const architecture = await readGgufArchitecture(join(outputDir, weight)).catch(() => undefined);
     if (architecture === undefined) continue;
-    const { add } = planGgufProjectors([[weight]], [architecture], remotePaths, selected);
-    if (add.some(({ path }) => !local.has(basename(path)))) return true;
+    const { add, conflicts } = planGgufProjectors([[weight]], [architecture], remotePaths, selected);
+    if (conflicts.length > 0 || add.some(({ path }) => !hasLocal(path))) return true;
   }
   return false;
 }

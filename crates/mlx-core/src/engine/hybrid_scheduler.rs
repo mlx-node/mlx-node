@@ -518,11 +518,27 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     fn supports_adaptive_scheduled_speculation(&self) -> bool {
         false
     }
+    /// Whether adaptive scheduled speculation also supports non-greedy (sampled)
+    /// turns (e.g. Inkling-2-Mini's `AdaptiveDraftDepth` EMA), rather than being
+    /// limited to greedy-only `ScheduledVerificationBudget` calibration.
+    fn supports_sampled_adaptive_scheduled_speculation(&self) -> bool {
+        false
+    }
     /// Whether a scheduled-eligible speculative chat turn with these resolved
     /// parameters must use the exclusive whole-turn speculative lane instead of
     /// the multi-lane scheduled verifier (e.g. Inkling-2-Mini DFlash2 greedy
     /// verify-tree / SAM turns, which run in the whole-turn stepper).
     fn speculative_turn_requires_exclusive_lane(
+        &self,
+        _params: &engine::params::ChatParams,
+    ) -> bool {
+        false
+    }
+    /// Whether a turn where [`Self::speculative_turn_requires_exclusive_lane`]
+    /// returns `true` can safely fall back to the multi-lane scheduled verifier
+    /// when concurrent turns are active or pending (e.g. Inkling-2-Mini DFlash2
+    /// `Auto` mode falls back under concurrency while `Always` stays exclusive).
+    fn speculative_turn_exclusive_allows_concurrent_fallback(
         &self,
         _params: &engine::params::ChatParams,
     ) -> bool {
@@ -649,6 +665,38 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     fn run_scheduled_verify(&mut self, _rows: &[ScheduledVerifyRow]) -> Result<MxArray> {
         Err(Error::from_reason("scheduled verification is unavailable"))
     }
+    /// Whether [`Self::run_scheduled_verify_device`] can consume device-resident
+    /// draft token IDs (`[L]` Int32 per speculative lane) without a pre-verify
+    /// GPU→CPU draft sync, booking placeholder KV records that
+    /// [`Self::patch_scheduled_verify_tokens`] overwrites after the single verify sync.
+    fn supports_device_scheduled_verify(&self) -> bool {
+        false
+    }
+    /// Whether [`Self::run_scheduled_verify_device`] supports `greedy_argmax = true`,
+    /// returning `[total_rows]` Int32 argmax token IDs directly instead of full
+    /// `[total_rows, vocab]` logits.
+    fn supports_greedy_scheduled_verify(&self) -> bool {
+        false
+    }
+    /// Execute a packed verify wave, optionally consuming per-lane device-resident
+    /// draft IDs (`device_draft_ids[i]`: `Some(&[L_i] Int32)` for device lanes whose
+    /// `rows[i].tokens` carry `[anchor, 0, ...]` placeholders of length `1 + L_i`, or
+    /// `None` for host-token rows) and optionally returning `[total_rows]` Int32 argmax
+    /// IDs directly when `greedy_argmax` is `true`.
+    fn run_scheduled_verify_device(
+        &mut self,
+        rows: &[ScheduledVerifyRow],
+        _device_draft_ids: &[Option<&MxArray>],
+        _greedy_argmax: bool,
+    ) -> Result<MxArray> {
+        self.run_scheduled_verify(rows)
+    }
+    /// Patch the trailing placeholder verify token records of `seq_id` with real
+    /// host token IDs (`[anchor, draft_0, ...]`) after the single verify sync and
+    /// before [`Self::commit_scheduled_verify`].
+    fn patch_scheduled_verify_tokens(&mut self, _seq_id: SeqId, _tokens: &[u32]) -> Result<()> {
+        Ok(())
+    }
     fn commit_scheduled_verify(
         &mut self,
         _rows: &[ScheduledVerifyCommit],
@@ -704,6 +752,13 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
         );
         self.paged_prefill(&source[start..end], &prefix, generation_stream)
             .map(Some)
+    }
+    /// Whether [`Self::run_scheduled_prefill_pass`] / [`Self::run_scheduled_prefill_slice`]
+    /// already synchronizes the GPU stream and clears the MLX cache before returning a
+    /// completed prefill slice (e.g. `qwen3_5`'s `paged_forward.rs`). Backends that return
+    /// `true` skip the duplicate `synchronize_and_clear_cache_checked` in the scheduler loop.
+    fn prefill_slice_already_synchronized(&self) -> bool {
+        false
     }
     /// Whether `seq_id`'s contended prefill units run in passes of a few
     /// layers (Splash `PassCommand`), decode steps between them.
@@ -803,7 +858,9 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
         )
     }
     /// One poll of a parked restore; `uploads` is the pass's upload budget,
-    /// shared by every restore the pass polls.
+    /// shared by every restore the pass polls. `prompt_tokens` is the turn's
+    /// active prefill/replay token sequence (`preemption_replay.tokens` when
+    /// `is_preemption_replay` is true, else the original prompt).
     fn poll_scheduled_restore(
         &mut self,
         _seq_id: SeqId,
@@ -822,7 +879,9 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     }
     /// The landing of a restore whose data is in place, run with the
     /// turn's sequence active and its admission context installed;
-    /// `Ok(None)` leaves it parked.
+    /// `Ok(None)` leaves it parked. `prompt_tokens` is the turn's active
+    /// prefill/replay token sequence (`preemption_replay.tokens` when
+    /// `is_preemption_replay` is true, else the original prompt).
     fn land_scheduled_restore(
         &mut self,
         _seq_id: SeqId,
@@ -1828,6 +1887,7 @@ struct TurnRoute {
     newly_assigned: bool,
     arrival: Arrival,
     extra_breaks: Vec<u32>,
+    allow_concurrent_speculative: bool,
 }
 
 struct PreparedDecodeRow {
@@ -2107,8 +2167,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         };
         turn.payload.profiler.end_prefill();
         if end < source_len {
-            if let Err(error) =
-                crate::array::memory::synchronize_and_clear_cache_checked("scheduled_prefill_slice")
+            if !self.inner.prefill_slice_already_synchronized()
+                && let Err(error) = crate::array::memory::synchronize_and_clear_cache_checked(
+                    "scheduled_prefill_slice",
+                )
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -2137,8 +2199,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .as_ref()
             .is_some_and(|replay| replay.suppress_sample)
         {
-            if let Err(error) =
-                crate::array::memory::synchronize_and_clear_cache_checked("scheduled_replay_slice")
+            if !self.inner.prefill_slice_already_synchronized()
+                && let Err(error) = crate::array::memory::synchronize_and_clear_cache_checked(
+                    "scheduled_replay_slice",
+                )
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -3092,9 +3156,47 @@ pub(crate) fn next_command_pages<P>(
         .sum()
 }
 
+struct PrefillBreakPlan {
+    breaks: Vec<u32>,
+    whole: bool,
+    exact: bool,
+}
+
+fn plan_prefill_breaks<B: HybridSchedulerBackend>(
+    inner: &B,
+    seq_id: SeqId,
+    cached_prefix: u32,
+    prompt_tokens: u32,
+    extra_breaks: Vec<u32>,
+) -> PrefillBreakPlan {
+    let whole = inner.scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix);
+    if let Some(ends) = inner.scheduler_prefill_ends(seq_id, prompt_tokens, cached_prefix)
+        && ends.last() == Some(&prompt_tokens)
+        && ends.first().is_some_and(|&end| end > cached_prefix)
+        && ends.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return PrefillBreakPlan {
+            breaks: ends,
+            whole,
+            exact: true,
+        };
+    }
+    let slice = if whole {
+        u32::MAX
+    } else {
+        inner.scheduler_prefill_slice_tokens()
+    };
+    PrefillBreakPlan {
+        breaks: prefill_slice_ends(cached_prefix, prompt_tokens, slice, extra_breaks),
+        whole,
+        exact: false,
+    }
+}
+
 /// The pinned prefill ends of one prompt and whether the family runs each
 /// slice as one step outside the budget: the family's own ends when it fixes
 /// them, else the slice grid (for a whole prompt the one end `prompt`).
+#[cfg(test)]
 pub(crate) fn prefill_breaks<B: HybridSchedulerBackend>(
     inner: &B,
     seq_id: SeqId,
@@ -3102,23 +3204,8 @@ pub(crate) fn prefill_breaks<B: HybridSchedulerBackend>(
     prompt_tokens: u32,
     extra_breaks: Vec<u32>,
 ) -> (Vec<u32>, bool) {
-    let whole = inner.scheduler_whole_prompt_prefill(prompt_tokens, cached_prefix);
-    if let Some(ends) = inner.scheduler_prefill_ends(seq_id, prompt_tokens, cached_prefix)
-        && ends.last() == Some(&prompt_tokens)
-        && ends.first().is_some_and(|&end| end > cached_prefix)
-        && ends.windows(2).all(|pair| pair[0] < pair[1])
-    {
-        return (ends, whole);
-    }
-    let slice = if whole {
-        u32::MAX
-    } else {
-        inner.scheduler_prefill_slice_tokens()
-    };
-    (
-        prefill_slice_ends(cached_prefix, prompt_tokens, slice, extra_breaks),
-        whole,
-    )
+    let plan = plan_prefill_breaks(inner, seq_id, cached_prefix, prompt_tokens, extra_breaks);
+    (plan.breaks, plan.whole)
 }
 
 /// A final prefill slice's sampling distribution as the one row the dense
@@ -3151,13 +3238,16 @@ pub(crate) fn repin_whole_prefills<'a, B: HybridSchedulerBackend, P: 'a>(
             continue;
         }
         let extra_breaks = std::mem::take(&mut turn.pinned_prefill_breaks);
-        (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) = prefill_breaks(
+        let plan = plan_prefill_breaks(
             inner,
             turn.seq_id,
             turn.num_computed_tokens,
             turn.prompt_tokens,
             extra_breaks,
         );
+        turn.pinned_prefill_breaks = plan.breaks;
+        turn.whole_prompt_prefill = plan.whole;
+        turn.exact_prefill_breaks = plan.exact;
     }
 }
 
@@ -3272,6 +3362,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
     }
 
+    fn chat_owner_id(command: &ChatCmd) -> Option<&str> {
+        Self::chat_config(command).map(|config| config.cache_owner_id.as_deref().unwrap_or(""))
+    }
+
     fn chat_has_explicit_owner(command: &ChatCmd) -> bool {
         Self::chat_config(command)
             .and_then(|config| config.cache_owner_id.as_deref())
@@ -3335,34 +3429,62 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .is_some_and(|speculative| speculative.admits_streaming(streaming))
             && params.mtp_adaptive_depth
             && (!self.inner.supports_adaptive_scheduled_speculation()
-                || !crate::sampling::is_greedy_temperature(
-                    params
-                        .sampling_config
-                        .and_then(|config| config.temperature)
-                        .unwrap_or(1.0),
-                ))
+                || (!self.inner.supports_sampled_adaptive_scheduled_speculation()
+                    && !crate::sampling::is_greedy_temperature(
+                        params
+                            .sampling_config
+                            .and_then(|config| config.temperature)
+                            .unwrap_or(1.0),
+                    )))
     }
 
+    #[cfg(test)]
     fn speculative_turn_requires_exclusive_lane(
         &self,
         params: &engine::params::ChatParams,
         streaming: bool,
+    ) -> bool {
+        self.speculative_turn_requires_exclusive_lane_with_concurrency(params, streaming, false)
+    }
+
+    fn speculative_turn_requires_exclusive_lane_with_concurrency(
+        &self,
+        params: &engine::params::ChatParams,
+        streaming: bool,
+        concurrent_demand: bool,
     ) -> bool {
         self.inner
             .execution_plan()
             .speculative
             .is_some_and(|speculative| speculative.admits_streaming(streaming))
             && self.inner.speculative_turn_requires_exclusive_lane(params)
+            && !(concurrent_demand
+                && self
+                    .inner
+                    .speculative_turn_exclusive_allows_concurrent_fallback(params))
     }
 
+    #[cfg(test)]
     fn chat_requires_barrier(&self, command: &ChatCmd) -> bool {
+        self.chat_requires_barrier_with_concurrency(command, false)
+    }
+
+    fn chat_requires_barrier_with_concurrency(
+        &self,
+        command: &ChatCmd,
+        concurrent_demand: bool,
+    ) -> bool {
         if Self::chat_config(command).is_some_and(|config| {
             let streaming = Self::chat_is_streaming(command);
             config.enable_mtp == Some(true)
                 && (self.speculation_requires_exclusive_lane(streaming) || {
                     let params = self.inner.resolve_params(config);
                     self.adaptive_requires_exclusive_lane(&params, streaming)
-                        || self.speculative_turn_requires_exclusive_lane(&params, streaming)
+                        || self.speculative_turn_requires_exclusive_lane_with_concurrency(
+                            &params,
+                            streaming,
+                            concurrent_demand,
+                        )
                 })
         }) {
             return true;
@@ -3393,16 +3515,36 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         has_media || (is_continue && !owner_known)
     }
 
+    fn pending_control_uses_owner(&self, owner_id: &str) -> bool {
+        self.scheduler
+            .pending_exclusives()
+            .map(|queued| &queued.command)
+            .chain(self.scheduler.pending_barriers())
+            .any(|command| {
+                command
+                    .as_chat()
+                    .and_then(Self::chat_owner_id)
+                    .is_some_and(|control_owner| control_owner == owner_id)
+            })
+    }
+
+    /// Whether a global fence (`ResetCaches` or any non-chat barrier) is
+    /// already waiting in `self.scheduler`'s control queues. Owner-specific
+    /// exclusive chat turns (e.g. image barriers) are NOT global fences, so
+    /// unrelated idle `ReleaseCacheOwner` commands may still drain ahead of
+    /// them.
+    fn has_global_control_fence(&self) -> bool {
+        self.scheduler.pending_barriers().next().is_some()
+            || self.scheduler.pending_exclusives().any(|queued| {
+                matches!(
+                    queued.command.as_chat(),
+                    None | Some(ChatCmd::ResetCaches { .. })
+                )
+            })
+    }
+
     fn cache_owner_release_blocked(&self, owner_id: &str) -> bool {
-        let Some(&seq_id) = self.owner_sequences.get(owner_id) else {
-            return false;
-        };
-        self.scheduler.contains_seq(seq_id)
-            || self
-                .prepared_waiting
-                .iter()
-                .chain(&self.held)
-                .any(|prepared| prepared.owner_id == owner_id)
+        self.pending_control_uses_owner(owner_id) || self.owner_has_in_flight_turn(owner_id)
     }
 
     fn release_cache_owner_with<F>(&mut self, owner_id: &str, release: F) -> Result<()>
@@ -3483,7 +3625,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
     }
 
-    fn prepare_chat(&mut self, command: ChatCmd, arrival: Arrival) -> Option<Box<PreparedTurn>> {
+    fn prepare_chat(
+        &mut self,
+        command: ChatCmd,
+        arrival: Arrival,
+        allow_concurrent_speculative: bool,
+    ) -> Option<Box<PreparedTurn>> {
         let (messages, config, response, cancelled, kind, guard) = match command {
             ChatCmd::SessionStart {
                 messages,
@@ -3647,6 +3794,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 newly_assigned,
                 arrival,
                 extra_breaks: Vec::new(),
+                allow_concurrent_speculative,
             },
         )
     }
@@ -3666,6 +3814,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             newly_assigned,
             arrival,
             extra_breaks,
+            allow_concurrent_speculative,
         } = route;
         let streaming = matches!(response, ScheduledReply::Stream(_));
         // `chat_requires_barrier` already routes Barrier-lane speculation to
@@ -3682,7 +3831,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 engine::plan::DecoderPlan::Speculative(_)
             ) && (self.speculation_requires_exclusive_lane(streaming)
                 || self.adaptive_requires_exclusive_lane(&admitted.params, streaming)
-                || self.speculative_turn_requires_exclusive_lane(&admitted.params, streaming)))
+                || self.speculative_turn_requires_exclusive_lane_with_concurrency(
+                    &admitted.params,
+                    streaming,
+                    allow_concurrent_speculative,
+                )))
         {
             if newly_assigned {
                 self.owner_sequences.remove(&owner_id);
@@ -6180,13 +6333,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     }
                     extra_breaks.sort_unstable();
                     extra_breaks.dedup();
-                    (leader.pinned_prefill_breaks, leader.whole_prompt_prefill) = prefill_breaks(
+                    let plan = plan_prefill_breaks(
                         inner,
                         leader.seq_id,
                         leader.num_computed_tokens,
                         target,
                         extra_breaks,
                     );
+                    leader.pinned_prefill_breaks = plan.breaks;
+                    leader.whole_prompt_prefill = plan.whole;
+                    leader.exact_prefill_breaks = plan.exact;
                 }
             }
         }
@@ -6752,8 +6908,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.inner
                 .extra_prefill_breaks_for(seq_id, prompt_len, cached_prefix);
         extra_breaks.extend(pinned_breaks);
-        let (breaks, whole_prompt_prefill) =
-            prefill_breaks(&self.inner, seq_id, cached_prefix, prompt_len, extra_breaks);
+        let break_plan =
+            plan_prefill_breaks(&self.inner, seq_id, cached_prefix, prompt_len, extra_breaks);
         let turn_cancelled = Arc::clone(&cancelled);
         let draft_allowance = if payload.scheduled_speculation.is_some() {
             payload.params.mtp_depth as u32
@@ -6765,7 +6921,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             seq_id,
             admitted.tokens,
             payload.prefix.effective_cached_prefix_len() as u32,
-            breaks,
+            break_plan.breaks,
             Some(cancelled),
             payload,
         ) {
@@ -6792,7 +6948,8 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         .with_recurrent_state_reservation(reservation_state_bytes)
         .with_scheduled_state_reservation(scheduled_state_bytes);
         turn.decode_draft_allowance = draft_allowance;
-        turn.whole_prompt_prefill = whole_prompt_prefill;
+        turn.whole_prompt_prefill = break_plan.whole;
+        turn.exact_prefill_breaks = break_plan.exact;
         repin_whole_prefills(&self.inner, self.scheduler.turns_mut());
         turn.submitted_order = order;
         turn.overtaken = overtaken;
@@ -6963,11 +7120,18 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 let Some(restore) = self.pending_restores.get_mut(&seq_id) else {
                     continue;
                 };
+                let effective_tokens = turn
+                    .payload
+                    .preemption_replay
+                    .as_ref()
+                    .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
+                        replay.tokens.as_slice()
+                    });
                 self.inner.poll_scheduled_restore(
                     seq_id,
                     restore,
                     &mut self.restore_uploads,
-                    &turn.payload.prompt_tokens,
+                    effective_tokens,
                     self.owner_states
                         .get(&turn.payload.owner_id)
                         .map(B::owner_tokens)
@@ -7065,13 +7229,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         turn.payload
             .profiler
             .set_prompt_tokens(restored.profiler_prefill_tokens);
-        (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) = prefill_breaks(
+        let plan = plan_prefill_breaks(
             &self.inner,
             seq_id,
             turn.num_computed_tokens,
             turn.prompt_tokens,
             restored.extra_prefill_breaks,
         );
+        turn.pinned_prefill_breaks = plan.breaks;
+        turn.whole_prompt_prefill = plan.whole;
+        turn.exact_prefill_breaks = plan.exact;
         if let Err(error) =
             self.scheduler
                 .wake_from_ssd(seq_id, restored.bytes_restored, restored.wait)
@@ -7181,9 +7348,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             .get(&turn.payload.owner_id)
             .map(B::owner_tokens)
             .unwrap_or_default();
+        let effective_tokens = turn
+            .payload
+            .preemption_replay
+            .as_ref()
+            .map_or(turn.payload.prompt_tokens.as_slice(), |replay| {
+                replay.tokens.as_slice()
+            });
         let landed = land(
             inner,
-            &turn.payload.prompt_tokens,
+            effective_tokens,
             history,
             turn.payload.preemption_replay.is_some(),
         );
@@ -7226,8 +7400,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.inner.scheduler_prefill_slice_tokens(),
         ) {
             Ok(replay) => {
-                (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) =
-                    prefill_breaks(&self.inner, turn.seq_id, 0, turn.prompt_tokens, Vec::new());
+                let plan = plan_prefill_breaks(
+                    &self.inner,
+                    turn.seq_id,
+                    0,
+                    turn.prompt_tokens,
+                    Vec::new(),
+                );
+                turn.pinned_prefill_breaks = plan.breaks;
+                turn.whole_prompt_prefill = plan.whole;
+                turn.exact_prefill_breaks = plan.exact;
                 replay
             }
             Err(error) => {
@@ -7560,13 +7742,16 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let extra_breaks =
             self.inner
                 .extra_prefill_breaks_for(turn.seq_id, target, turn.num_computed_tokens);
-        (turn.pinned_prefill_breaks, turn.whole_prompt_prefill) = prefill_breaks(
+        let plan = plan_prefill_breaks(
             &self.inner,
             turn.seq_id,
             turn.num_computed_tokens,
             target,
             extra_breaks,
         );
+        turn.pinned_prefill_breaks = plan.breaks;
+        turn.whole_prompt_prefill = plan.whole;
+        turn.exact_prefill_breaks = plan.exact;
         let Some(replay) = turn.payload.preemption_replay.as_mut() else {
             self.fail_preempted(
                 turn,
@@ -7794,7 +7979,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     || !self.inner.scheduler_cache_available()
                     || !(Self::chat_has_explicit_owner(chat)
                         || self.ownerless_speculation_is_scheduled(chat))
-                    || self.chat_requires_barrier(chat)
+                    || self.chat_requires_barrier_with_concurrency(chat, true)
                     || self.held.iter().any(|prepared| prepared.owner_id == owner)
             }
         }
@@ -7844,6 +8029,306 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             self.charge_prefix(started);
         }
         deferred
+    }
+
+    /// Whether `owner_id` already has a turn in flight (active/waiting in
+    /// `self.scheduler`, waiting for memory in `self.prepared_waiting`, or
+    /// coalescing in `self.held`).
+    fn owner_has_in_flight_turn(&self, owner_id: &str) -> bool {
+        self.owner_sequences
+            .get(owner_id)
+            .copied()
+            .is_some_and(|seq_id| self.scheduler.contains_seq(seq_id))
+            || self
+                .scheduler
+                .turns()
+                .any(|turn| turn.payload.owner_id == owner_id)
+            || self
+                .prepared_waiting
+                .iter()
+                .chain(&self.held)
+                .any(|prepared| prepared.owner_id == owner_id)
+    }
+
+    /// Whether admitting `chat` at `self.pending[pending_idx]` faces concurrent
+    /// chat demand from a distinct peer (active/waiting/prepared/held turn of a
+    /// different owner, or another distinct-owner chat queued in `self.pending`).
+    /// Non-chat commands (e.g. `ReleaseCacheOwner`, `ResetCaches`) and active or
+    /// queued turns belonging to the same owner do not trigger fallback.
+    fn has_concurrent_chat_demand(&self, pending_idx: usize, chat: &ChatCmd) -> bool {
+        let my_owner = Self::chat_config(chat)
+            .and_then(|config| config.cache_owner_id.as_deref())
+            .unwrap_or_default();
+        let is_distinct_active = |other_owner: &str| my_owner.is_empty() || other_owner != my_owner;
+        if self
+            .scheduler
+            .turns()
+            .any(|turn| is_distinct_active(&turn.payload.owner_id))
+            || self
+                .prepared_waiting
+                .iter()
+                .chain(&self.held)
+                .any(|prepared| is_distinct_active(&prepared.owner_id))
+        {
+            return true;
+        }
+        self.pending.iter().enumerate().any(|(j, queued)| {
+            j != pending_idx
+                && queued.as_chat().is_some_and(|other| {
+                    Self::chat_config(other).is_some_and(|cfg| {
+                        let other_owner = cfg.cache_owner_id.as_deref().unwrap_or_default();
+                        !other_owner.is_empty() && other_owner != my_owner
+                    })
+                })
+        })
+    }
+
+    /// Drain any unblocked `ChatCmd::ReleaseCacheOwner` commands from
+    /// `self.pending`, even while ordinary admission is paused behind a pending
+    /// owner-scoped exclusive chat command, deferred memory admission, lane
+    /// capacity, or prefix budget. Preserves per-owner FIFO order (never
+    /// overtaking an earlier queued command for the same owner) and stops at a
+    /// global reset or non-chat barrier — whether already promoted into
+    /// `self.scheduler`'s control queues or still queued in `self.pending`.
+    fn drain_ready_cache_owner_releases(&mut self) {
+        if self.has_global_control_fence() {
+            return;
+        }
+        let mut blocked_owners: HashSet<String> = HashSet::new();
+        let mut idx = 0usize;
+        while idx < self.pending.len() {
+            let Some(command) = self.pending.get(idx) else {
+                break;
+            };
+            match command.as_chat() {
+                Some(ChatCmd::ReleaseCacheOwner { owner_id, .. }) => {
+                    if blocked_owners.contains(owner_id)
+                        || self.cache_owner_release_blocked(owner_id)
+                    {
+                        blocked_owners.insert(owner_id.clone());
+                        idx += 1;
+                        continue;
+                    }
+                    let Some(Queued { command, .. }) = self.pending.remove(idx) else {
+                        break;
+                    };
+                    if let Ok(ChatCmd::ReleaseCacheOwner { owner_id, reply }) = command.into_chat()
+                    {
+                        let _ = reply.send(self.release_cache_owner_now(&owner_id));
+                    }
+                }
+                Some(ChatCmd::ResetCaches { .. }) | None => break,
+                Some(chat) => {
+                    if let Some(owner_id) = Self::chat_owner_id(chat) {
+                        blocked_owners.insert(owner_id.to_owned());
+                    }
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    /// Admit ready commands from `self.pending` into scheduled lanes or
+    /// exclusive/barrier control slots. Returns `true` when any command was
+    /// blocked on lane capacity, same-owner ordering, or held starts.
+    fn admit_pending(
+        &mut self,
+        deferred: &mut bool,
+        mut wired: Option<&mut crate::stream::WiredUse>,
+    ) -> bool {
+        let mut lanes_or_held = false;
+        let mut blocked_owners: HashSet<String> = HashSet::new();
+        let mut idx = 0usize;
+        while !*deferred && !self.scheduler.has_pending_control() && idx < self.pending.len() {
+            let Some(command) = self.pending.get(idx) else {
+                break;
+            };
+            match command.as_chat() {
+                Some(ChatCmd::ReleaseCacheOwner { owner_id, .. }) => {
+                    if blocked_owners.contains(owner_id)
+                        || self.cache_owner_release_blocked(owner_id)
+                    {
+                        blocked_owners.insert(owner_id.clone());
+                        idx += 1;
+                        continue;
+                    }
+                    let Some(Queued { command, .. }) = self.pending.remove(idx) else {
+                        break;
+                    };
+                    if let Ok(ChatCmd::ReleaseCacheOwner { owner_id, reply }) = command.into_chat()
+                    {
+                        let _ = reply.send(self.release_cache_owner_now(&owner_id));
+                    }
+                }
+                Some(ChatCmd::ResetCaches { .. }) => {
+                    if idx > 0 {
+                        break;
+                    }
+                    let must_wait_for_legacy_owner = self.scheduler.has_work();
+                    if must_wait_for_legacy_owner || self.waits_behind_held(command) {
+                        lanes_or_held = true;
+                        break;
+                    }
+                    if self.scheduler.waiting_len() + self.scheduler.running_len()
+                        >= self.scheduler.max_num_seqs()
+                    {
+                        lanes_or_held = true;
+                        break;
+                    }
+                    if !self.prefix_unit_allowed() {
+                        break;
+                    }
+                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                        break;
+                    };
+                    if self.scheduler.has_work() {
+                        mark(command_progress(&command), Waiting::Slot);
+                    }
+                    self.scheduler
+                        .enqueue_exclusive(Queued { command, arrival });
+                    break;
+                }
+                Some(chat) => {
+                    let concurrent_demand = self.has_concurrent_chat_demand(idx, chat);
+                    let is_explicit_scheduled = !Self::force_serial()
+                        && self.enabled
+                        && self.inner.scheduler_cache_available()
+                        && Self::chat_has_explicit_owner(chat)
+                        && !self.chat_requires_barrier_with_concurrency(chat, concurrent_demand);
+                    if is_explicit_scheduled {
+                        let owner = Self::chat_config(chat)
+                            .and_then(|config| config.cache_owner_id.as_deref())
+                            .unwrap_or_default();
+                        let owner_active_fallback = concurrent_demand
+                            && self.chat_requires_barrier_with_concurrency(chat, false)
+                            && self.owner_has_in_flight_turn(owner);
+                        if blocked_owners.contains(owner)
+                            || self.held.iter().any(|prepared| prepared.owner_id == owner)
+                            || owner_active_fallback
+                        {
+                            blocked_owners.insert(owner.to_owned());
+                            lanes_or_held = true;
+                            idx += 1;
+                            continue;
+                        }
+                        if self.scheduler.waiting_len() + self.scheduler.running_len()
+                            >= self.scheduler.max_num_seqs()
+                        {
+                            lanes_or_held = true;
+                            break;
+                        }
+                        // Before its render: a start the pass's prefix budget defers
+                        // stays queued, never tokenized and never refused.
+                        if !self.prefix_unit_allowed() {
+                            break;
+                        }
+                        let Some(Queued { command, arrival }) = self.pending.remove(idx) else {
+                            break;
+                        };
+                        if let Ok(chat) = command.into_chat() {
+                            if let Some(wired) = wired.as_mut() {
+                                wired.mark();
+                            }
+                            let started = self.prefix_clock();
+                            if let Some(prepared) =
+                                self.prepare_chat(chat, arrival, concurrent_demand)
+                            {
+                                *deferred = self.start_prepared(prepared);
+                            }
+                            self.charge_prefix(started);
+                        }
+                    } else {
+                        // Serial, ownerless/legacy-drain, or exclusive-lane barrier chat:
+                        // must not overtake any earlier skipped per-owner command.
+                        if idx > 0 {
+                            break;
+                        }
+                        let must_wait_for_legacy_owner =
+                            Self::chat_requires_legacy_owner_drain(chat)
+                                && self.scheduler.has_work();
+                        if must_wait_for_legacy_owner || self.waits_behind_held(command) {
+                            lanes_or_held = true;
+                            break;
+                        }
+                        if self.scheduler.waiting_len() + self.scheduler.running_len()
+                            >= self.scheduler.max_num_seqs()
+                        {
+                            lanes_or_held = true;
+                            break;
+                        }
+                        // Before its render: a start the pass's prefix budget defers
+                        // stays queued, never tokenized and never refused.
+                        if !self.prefix_unit_allowed() {
+                            break;
+                        }
+                        let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                            break;
+                        };
+                        if Self::force_serial() || !self.enabled {
+                            if self.scheduler.has_work() {
+                                mark(command_progress(&command), Waiting::Slot);
+                            }
+                            self.scheduler
+                                .enqueue_exclusive(Queued { command, arrival });
+                            break;
+                        }
+                        if let Ok(chat) = command.into_chat() {
+                            if !self.inner.scheduler_cache_available()
+                                || !(Self::chat_has_explicit_owner(&chat)
+                                    || self.ownerless_speculation_is_scheduled(&chat))
+                                || self.chat_requires_barrier_with_concurrency(
+                                    &chat,
+                                    concurrent_demand,
+                                )
+                            {
+                                if self.scheduler.has_work() {
+                                    mark(chat.progress(), Waiting::Slot);
+                                }
+                                self.scheduler.enqueue_exclusive(Queued {
+                                    command: ModelCommand::from_chat(chat),
+                                    arrival,
+                                });
+                                break;
+                            }
+                            if let Some(wired) = wired.as_mut() {
+                                wired.mark();
+                            }
+                            let started = self.prefix_clock();
+                            if let Some(prepared) =
+                                self.prepare_chat(chat, arrival, concurrent_demand)
+                            {
+                                *deferred = self.start_prepared(prepared);
+                            }
+                            self.charge_prefix(started);
+                        }
+                    }
+                }
+                None => {
+                    if idx > 0 {
+                        break;
+                    }
+                    if self.waits_behind_held(command) {
+                        lanes_or_held = true;
+                        break;
+                    }
+                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
+                        break;
+                    };
+                    if Self::force_serial() || !self.enabled {
+                        if self.scheduler.has_work() {
+                            mark(command_progress(&command), Waiting::Slot);
+                        }
+                        self.scheduler
+                            .enqueue_exclusive(Queued { command, arrival });
+                        break;
+                    }
+                    self.scheduler.enqueue_barrier(command);
+                    break;
+                }
+            }
+        }
+        self.drain_ready_cache_owner_releases();
+        lanes_or_held
     }
 
     pub(crate) fn drive(
@@ -7940,185 +8425,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         {
             self.process_deferred_cleanup(&blocked_owner_id);
         }
-        let mut lanes_or_held = false;
-        let mut blocked_owners: HashSet<String> = HashSet::new();
-        let mut idx = 0usize;
-        while !deferred && !self.scheduler.has_pending_control() && idx < self.pending.len() {
-            let Some(command) = self.pending.get(idx) else {
-                break;
-            };
-            match command.as_chat() {
-                Some(ChatCmd::ReleaseCacheOwner { owner_id, .. }) => {
-                    if blocked_owners.contains(owner_id)
-                        || self.cache_owner_release_blocked(owner_id)
-                    {
-                        blocked_owners.insert(owner_id.clone());
-                        idx += 1;
-                        continue;
-                    }
-                    let Some(Queued { command, .. }) = self.pending.remove(idx) else {
-                        break;
-                    };
-                    if let Ok(ChatCmd::ReleaseCacheOwner { owner_id, reply }) = command.into_chat()
-                    {
-                        let _ = reply.send(self.release_cache_owner_now(&owner_id));
-                    }
-                }
-                Some(ChatCmd::ResetCaches { .. }) => {
-                    if idx > 0 {
-                        break;
-                    }
-                    let must_wait_for_legacy_owner = self.scheduler.has_work();
-                    if must_wait_for_legacy_owner || self.waits_behind_held(command) {
-                        lanes_or_held = true;
-                        break;
-                    }
-                    if self.scheduler.waiting_len() + self.scheduler.running_len()
-                        >= self.scheduler.max_num_seqs()
-                    {
-                        lanes_or_held = true;
-                        break;
-                    }
-                    if !self.prefix_unit_allowed() {
-                        break;
-                    }
-                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
-                        break;
-                    };
-                    if self.scheduler.has_work() {
-                        mark(command_progress(&command), Waiting::Slot);
-                    }
-                    self.scheduler
-                        .enqueue_exclusive(Queued { command, arrival });
-                    break;
-                }
-                Some(chat) => {
-                    let is_explicit_scheduled = !Self::force_serial()
-                        && self.enabled
-                        && self.inner.scheduler_cache_available()
-                        && Self::chat_has_explicit_owner(chat)
-                        && !self.chat_requires_barrier(chat);
-                    if is_explicit_scheduled {
-                        let owner = Self::chat_config(chat)
-                            .and_then(|config| config.cache_owner_id.as_deref())
-                            .unwrap_or_default();
-                        if blocked_owners.contains(owner)
-                            || self.held.iter().any(|prepared| prepared.owner_id == owner)
-                        {
-                            blocked_owners.insert(owner.to_owned());
-                            lanes_or_held = true;
-                            idx += 1;
-                            continue;
-                        }
-                        if self.scheduler.waiting_len() + self.scheduler.running_len()
-                            >= self.scheduler.max_num_seqs()
-                        {
-                            lanes_or_held = true;
-                            break;
-                        }
-                        // Before its render: a start the pass's prefix budget defers
-                        // stays queued, never tokenized and never refused.
-                        if !self.prefix_unit_allowed() {
-                            break;
-                        }
-                        let Some(Queued { command, arrival }) = self.pending.remove(idx) else {
-                            break;
-                        };
-                        if let Ok(chat) = command.into_chat() {
-                            if let Some(wired) = wired.as_mut() {
-                                wired.mark();
-                            }
-                            let started = self.prefix_clock();
-                            if let Some(prepared) = self.prepare_chat(chat, arrival) {
-                                deferred = self.start_prepared(prepared);
-                            }
-                            self.charge_prefix(started);
-                        }
-                    } else {
-                        // Serial, ownerless/legacy-drain, or exclusive-lane barrier chat:
-                        // must not overtake any earlier skipped per-owner command.
-                        if idx > 0 {
-                            break;
-                        }
-                        let must_wait_for_legacy_owner =
-                            Self::chat_requires_legacy_owner_drain(chat)
-                                && self.scheduler.has_work();
-                        if must_wait_for_legacy_owner || self.waits_behind_held(command) {
-                            lanes_or_held = true;
-                            break;
-                        }
-                        if self.scheduler.waiting_len() + self.scheduler.running_len()
-                            >= self.scheduler.max_num_seqs()
-                        {
-                            lanes_or_held = true;
-                            break;
-                        }
-                        // Before its render: a start the pass's prefix budget defers
-                        // stays queued, never tokenized and never refused.
-                        if !self.prefix_unit_allowed() {
-                            break;
-                        }
-                        let Some(Queued { command, arrival }) = self.pending.pop_front() else {
-                            break;
-                        };
-                        if Self::force_serial() || !self.enabled {
-                            if self.scheduler.has_work() {
-                                mark(command_progress(&command), Waiting::Slot);
-                            }
-                            self.scheduler
-                                .enqueue_exclusive(Queued { command, arrival });
-                            break;
-                        }
-                        if let Ok(chat) = command.into_chat() {
-                            if !self.inner.scheduler_cache_available()
-                                || !(Self::chat_has_explicit_owner(&chat)
-                                    || self.ownerless_speculation_is_scheduled(&chat))
-                                || self.chat_requires_barrier(&chat)
-                            {
-                                if self.scheduler.has_work() {
-                                    mark(chat.progress(), Waiting::Slot);
-                                }
-                                self.scheduler.enqueue_exclusive(Queued {
-                                    command: ModelCommand::from_chat(chat),
-                                    arrival,
-                                });
-                                break;
-                            }
-                            if let Some(wired) = wired.as_mut() {
-                                wired.mark();
-                            }
-                            let started = self.prefix_clock();
-                            if let Some(prepared) = self.prepare_chat(chat, arrival) {
-                                deferred = self.start_prepared(prepared);
-                            }
-                            self.charge_prefix(started);
-                        }
-                    }
-                }
-                None => {
-                    if idx > 0 {
-                        break;
-                    }
-                    if self.waits_behind_held(command) {
-                        lanes_or_held = true;
-                        break;
-                    }
-                    let Some(Queued { command, arrival }) = self.pending.pop_front() else {
-                        break;
-                    };
-                    if Self::force_serial() || !self.enabled {
-                        if self.scheduler.has_work() {
-                            mark(command_progress(&command), Waiting::Slot);
-                        }
-                        self.scheduler
-                            .enqueue_exclusive(Queued { command, arrival });
-                        break;
-                    }
-                    self.scheduler.enqueue_barrier(command);
-                    break;
-                }
-            }
-        }
+        let lanes_or_held = self.admit_pending(&mut deferred, wired.as_mut());
 
         let waiting = if lanes_or_held || deferred {
             Waiting::Slot
@@ -8340,6 +8647,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 newly_assigned: true,
                 arrival,
                 extra_breaks: breaks,
+                allow_concurrent_speculative: false,
             },
         ) {
             self.start_prepared(prepared);
@@ -9053,8 +9361,19 @@ pub(crate) mod tests {
         state.inner.cached_rope_deltas = Some(3);
         let (command, _rx) = sync_start(mtp_config());
         assert!(
-            state.chat_requires_barrier(&command),
-            "an image context keeps the whole turn"
+            !state.chat_requires_barrier(&command),
+            "barrier seq 0's cached_rope_deltas must not force fresh text starts onto the barrier"
+        );
+        let (cont_tx, _cont_rx) = tokio::sync::oneshot::channel();
+        let cont = ChatCmd::SessionContinue {
+            messages: Vec::new(),
+            config: mtp_config(),
+            reply: cont_tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(
+            state.chat_requires_barrier(&cont),
+            "continuing an image context on barrier seq 0 stays on the barrier"
         );
     }
 
@@ -9448,6 +9767,7 @@ pub(crate) mod tests {
                         mark: state.timeline,
                     },
                     extra_breaks: Vec::new(),
+                    allow_concurrent_speculative: false,
                 },
             );
             if expect_barrier {
@@ -9631,6 +9951,947 @@ pub(crate) mod tests {
                 false,
                 "dspark-only-greedy-default-adaptive",
             );
+            check_turn(
+                &mut dspark_state,
+                ChatConfig {
+                    temperature: Some(0.8),
+                    ..base_greedy.clone()
+                },
+                streaming,
+                false,
+                "dspark-only-sampled-default-adaptive",
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn inkling2_dflash2_auto_verify_tree_concurrency_fallback_and_always_exclusive() {
+        use crate::models::inkling2::dflash2::{
+            Inkling2VerifyTreeMode, TEST_VERIFY_TREE_MODE_OVERRIDE,
+        };
+        use crate::models::inkling2::scheduler::tests::build_synthetic_dflash2_inner_with_window;
+
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+
+        struct ModeGuard(Option<Inkling2VerifyTreeMode>);
+        impl ModeGuard {
+            fn set(mode: Inkling2VerifyTreeMode) -> Self {
+                let prev = TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.replace(Some(mode)));
+                Self(prev)
+            }
+        }
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
+        let make_state = || {
+            let inner = build_synthetic_dflash2_inner_with_window(256, None, 64, 4);
+            HybridSchedulerState::new(inner).expect("dflash2 scheduler")
+        };
+        let greedy_cfg = |owner: &str| ChatConfig {
+            enable_mtp: Some(true),
+            max_new_tokens: Some(16),
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            top_k: Some(0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            cache_owner_id: Some(owner.to_string()),
+            ..ChatConfig::default()
+        };
+
+        // 1. Solo Auto greedy DFlash2 still takes the exclusive lane.
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let (cmd, _rx) = sync_start(greedy_cfg("solo-auto"));
+            assert!(state.chat_requires_barrier(&cmd));
+            state.receive(ModelCommand::from_chat(cmd));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "solo Auto greedy DFlash2 must take exclusive control lane"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                0,
+                "solo Auto turn must not enter scheduled multi-lane queue"
+            );
+        }
+
+        // 2. Solo Auto greedy DFlash2 followed by non-chat ReleaseCacheOwner does NOT
+        //    falsely trigger concurrent fallback.
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let (cmd, _rx) = sync_start(greedy_cfg("solo-with-release"));
+            let (rel_tx, _rel_rx) = tokio::sync::oneshot::channel();
+            state.receive(ModelCommand::from_chat(cmd));
+            state.receive(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "idle-other".to_string(),
+                reply: rel_tx,
+            }));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "non-chat command behind solo Auto must not trigger concurrent fallback"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                0
+            );
+        }
+
+        // 3. 2+ pending distinct-owner Auto greedy DFlash2 turns fall back to scheduled
+        //    multi-lane admission (NOT exclusive!).
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let (cmd1, _rx1) = sync_start(greedy_cfg("auto-lane-1"));
+            let (cmd2, _rx2) = sync_start(greedy_cfg("auto-lane-2"));
+            let (cmd3, _rx3) = streaming_start(greedy_cfg("auto-lane-3"));
+            state.receive(ModelCommand::from_chat(cmd1));
+            state.receive(ModelCommand::from_chat(cmd2));
+            state.receive(ModelCommand::from_chat(cmd3));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                !state.scheduler.has_pending_control(),
+                "concurrent Auto greedy DFlash2 turns must not enqueue exclusive barrier"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                3,
+                "all 3 concurrent Auto greedy DFlash2 turns must be admitted onto scheduled lanes"
+            );
+        }
+
+        // 4. Always mode STILL forces exclusive lane even with 2+ pending turns.
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Always);
+            let mut state = make_state();
+            let (cmd1, _rx1) = sync_start(greedy_cfg("always-lane-1"));
+            let (cmd2, _rx2) = sync_start(greedy_cfg("always-lane-2"));
+            assert!(
+                state.chat_requires_barrier_with_concurrency(&cmd1, true),
+                "Always mode must ignore concurrent fallback"
+            );
+            state.receive(ModelCommand::from_chat(cmd1));
+            state.receive(ModelCommand::from_chat(cmd2));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "Always mode must stay on exclusive lane even with 2+ pending turns"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                0
+            );
+            assert_eq!(
+                state.pending.len(),
+                1,
+                "second Always turn must remain queued behind the first exclusive turn"
+            );
+
+            // 5. Direct `prepare_chat` / `prepare_admitted` guard:
+            //    - Auto with `allow_concurrent_speculative=false` MUST still reject.
+            //    - Auto with `allow_concurrent_speculative=true` MUST accept.
+            //    - Always with `allow_concurrent_speculative=true` MUST still reject.
+            let arrival = Arrival {
+                at: Instant::now(),
+                mark: state.timeline,
+            };
+            let (always_cmd, mut always_rx) = sync_start(greedy_cfg("always-direct"));
+            assert!(
+                state.prepare_chat(always_cmd, arrival, true).is_none(),
+                "prepare_admitted must reject Always even if allow_concurrent_speculative=true"
+            );
+            assert!(matches!(always_rx.try_recv(), Ok(Err(_))));
+        }
+        {
+            let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+            let mut state = make_state();
+            let arrival = Arrival {
+                at: Instant::now(),
+                mark: state.timeline,
+            };
+            let (solo_cmd, mut solo_rx) = sync_start(greedy_cfg("auto-direct-solo"));
+            assert!(
+                state.prepare_chat(solo_cmd, arrival, false).is_none(),
+                "prepare_admitted must reject leaked solo Auto turn when allow_concurrent_speculative=false"
+            );
+            assert!(matches!(solo_rx.try_recv(), Ok(Err(_))));
+
+            let (conc_cmd, _conc_rx) = sync_start(greedy_cfg("auto-direct-concurrent"));
+            assert!(
+                state.prepare_chat(conc_cmd, arrival, true).is_some(),
+                "prepare_admitted must admit concurrently routed Auto turn when allow_concurrent_speculative=true"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn inkling2_dflash2_auto_same_owner_continuation_waits_without_rejection() {
+        use crate::models::inkling2::dflash2::{
+            Inkling2VerifyTreeMode, TEST_VERIFY_TREE_MODE_OVERRIDE,
+        };
+        use crate::models::inkling2::model::Inkling2Inner;
+        use crate::models::inkling2::scheduler::tests::build_synthetic_dflash2_inner_with_window;
+        use crate::tokenizer::ChatMessage;
+
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+
+        struct ModeGuard(Option<Inkling2VerifyTreeMode>);
+        impl ModeGuard {
+            fn set(mode: Inkling2VerifyTreeMode) -> Self {
+                let prev = TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.replace(Some(mode)));
+                Self(prev)
+            }
+        }
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
+        let _mode = ModeGuard::set(Inkling2VerifyTreeMode::Auto);
+        let make_state = || {
+            let inner = build_synthetic_dflash2_inner_with_window(256, None, 64, 4);
+            HybridSchedulerState::new(inner).expect("dflash2 scheduler")
+        };
+        let user_msg = |text: &str| {
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: text.to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            }]
+        };
+        let ar_cfg = |owner: &str| ChatConfig {
+            enable_mtp: Some(false),
+            reuse_cache: Some(true),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            cache_owner_id: Some(owner.to_string()),
+            ..ChatConfig::default()
+        };
+        let greedy_auto_cfg = |owner: &str| ChatConfig {
+            enable_mtp: Some(true),
+            reuse_cache: Some(true),
+            max_new_tokens: Some(4),
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            top_k: Some(0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            cache_owner_id: Some(owner.to_string()),
+            ..ChatConfig::default()
+        };
+        let make_start = |owner: &str, text: &str, config: ChatConfig| {
+            let _ = owner;
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let cmd = ChatCmd::SessionStart {
+                messages: user_msg(text),
+                config,
+                reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            (cmd, rx)
+        };
+        let make_continue = |text: &str, config: ChatConfig| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let cmd = ChatCmd::SessionContinue {
+                messages: user_msg(text),
+                config,
+                reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            (cmd, rx)
+        };
+        let drive_until_idle = |state: &mut HybridSchedulerState<Inkling2Inner>| {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for _ in 0..128 {
+                if !state.scheduler.has_work()
+                    && state.pending.is_empty()
+                    && state.prepared_waiting.is_none()
+                    && state.held.is_empty()
+                {
+                    break;
+                }
+                assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            }
+            assert!(
+                !state.scheduler.has_work()
+                    && state.pending.is_empty()
+                    && state.prepared_waiting.is_none()
+                    && state.held.is_empty(),
+                "scheduler did not drain cleanly"
+            );
+        };
+
+        // Case 1: Owner A has a scheduled AR turn in flight (no distinct peer), and submits a
+        // same-owner full-depth greedy DFlash2 Auto continuation. `has_concurrent_chat_demand`
+        // must return `false`, queueing it behind A's active turn instead of rejecting it.
+        {
+            let mut state = make_state();
+            let (cmd_a1, mut rx_a1) = make_start("owner-a", "turn one", ar_cfg("owner-a"));
+            state.receive(ModelCommand::from_chat(cmd_a1));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                1,
+                "owner A's scheduled AR turn must be in flight"
+            );
+
+            let (cmd_a2, mut rx_a2) = make_continue("turn two", greedy_auto_cfg("owner-a"));
+            assert!(
+                !state.has_concurrent_chat_demand(0, &cmd_a2),
+                "in-flight turn of the same owner must NOT count as concurrent peer demand"
+            );
+            state.receive(ModelCommand::from_chat(cmd_a2));
+            state.admit_pending(&mut deferred, None);
+            assert!(
+                state.scheduler.has_pending_control(),
+                "solo same-owner greedy Auto continuation must queue on exclusive lane behind owner A's active turn"
+            );
+            assert!(
+                rx_a2.try_recv().is_err(),
+                "same-owner continuation must wait cleanly and never be rejected while owner A is in flight"
+            );
+
+            drive_until_idle(&mut state);
+            assert!(
+                matches!(rx_a1.try_recv(), Ok(Ok(_))),
+                "owner A's initial AR turn must succeed"
+            );
+            assert!(
+                matches!(rx_a2.try_recv(), Ok(Ok(_))),
+                "owner A's greedy DFlash2 Auto continuation must succeed after turn 1 completes"
+            );
+        }
+
+        // Case 2: Owner A has a scheduled AR turn in flight, and BOTH a same-owner greedy
+        // DFlash2 Auto continuation AND a distinct peer B arrive together. Owner B must overlap
+        // concurrently with A on scheduled lanes, while owner A's continuation waits cleanly
+        // until A finishes (never rejected with "already has an in-flight scheduled turn").
+        {
+            let mut state = make_state();
+            let (cmd_a1, mut rx_a1) = make_start("owner-a", "turn one", ar_cfg("owner-a"));
+            state.receive(ModelCommand::from_chat(cmd_a1));
+            let mut deferred = false;
+            state.admit_pending(&mut deferred, None);
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                1
+            );
+
+            let (cmd_a2, mut rx_a2) = make_continue("turn two", greedy_auto_cfg("owner-a"));
+            let (cmd_b, mut rx_b) =
+                make_start("owner-b", "peer b turn", greedy_auto_cfg("owner-b"));
+            state.receive(ModelCommand::from_chat(cmd_a2));
+            state.receive(ModelCommand::from_chat(cmd_b));
+            state.admit_pending(&mut deferred, None);
+
+            assert!(
+                !state.scheduler.has_pending_control(),
+                "owner A's deferred continuation must not enqueue a control barrier blocking peer B"
+            );
+            assert_eq!(
+                state.scheduler.waiting_len() + state.scheduler.running_len(),
+                2,
+                "distinct peer B must admit immediately and overlap concurrently with owner A"
+            );
+            assert_eq!(
+                state.pending.len(),
+                1,
+                "owner A's continuation must stay queued while owner A's first turn is still in flight"
+            );
+            assert!(
+                rx_a2.try_recv().is_err(),
+                "owner A's continuation must NOT be rejected while owner A is in flight"
+            );
+
+            drive_until_idle(&mut state);
+            assert!(
+                matches!(rx_a1.try_recv(), Ok(Ok(_))),
+                "owner A's initial AR turn must succeed"
+            );
+            assert!(
+                matches!(rx_b.try_recv(), Ok(Ok(_))),
+                "distinct peer B must succeed"
+            );
+            assert!(
+                matches!(rx_a2.try_recv(), Ok(Ok(_))),
+                "owner A's continuation must admit and succeed after owner A's first turn completes"
+            );
+        }
+    }
+
+    #[test]
+    fn inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive() {
+        use std::collections::HashMap;
+
+        use crate::array::DType;
+        use crate::disk_tier::DiskTierOptions;
+        use crate::models::gemma4::dspark_decode::tests::tiny_qwen_tokenizer;
+        use crate::models::inkling2::config::Inkling2Config;
+        use crate::models::inkling2::dspark::{
+            Inkling2DsparkDraftConfig, Inkling2DsparkModel, Inkling2MarkovHead,
+        };
+        use crate::models::inkling2::kv_cache::{Inkling2PagedConfig, default_inkling2_kv_format};
+        use crate::models::inkling2::model::{
+            Inkling2Inner, default_decode_share, next_inkling2_model_id,
+        };
+        use crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkStates;
+        use crate::models::quantized_linear::LinearProj;
+        use crate::models::qwen3_5::config::Qwen3_5Config;
+        use crate::models::qwen3_5::dflash2::tiny_dflash2_model_with_block;
+        use crate::nn::{Embedding, Linear, RoPE};
+        use crate::transformer::Activations;
+        use mlx_paged_attn::CacheRecency;
+
+        if crate::test_support::paged_prefill_unsupported(
+            "inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive",
+        ) {
+            return;
+        }
+
+        let make_inkling2 = |with_dflash2: bool, with_dspark: bool| {
+            let d = 256usize;
+            let vocab = 64usize;
+            let unpadded_vocab = 60usize;
+            let rank = 16usize;
+            let emb_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
+            let lm_w = MxArray::zeros(&[vocab as i64, d as i64], Some(DType::BFloat16)).unwrap();
+            let out_q = MxArray::zeros(&[1, d as i64], Some(DType::Float32)).unwrap();
+            let dflash2 = with_dflash2.then(|| {
+                let draft_target = Qwen3_5Config {
+                    rope_scaling: None,
+                    qwen35_gguf_gdn_layout: None,
+                    kv_format: None,
+                    vocab_size: vocab as i32,
+                    hidden_size: d as i32,
+                    num_layers: 4,
+                    num_heads: 2,
+                    num_kv_heads: 1,
+                    intermediate_size: 512,
+                    rms_norm_eps: 1e-6,
+                    head_dim: 128,
+                    tie_word_embeddings: false,
+                    attention_bias: false,
+                    max_position_embeddings: 256,
+                    pad_token_id: 0,
+                    eos_token_id: 2,
+                    bos_token_id: 1,
+                    linear_num_value_heads: 2,
+                    linear_num_key_heads: 2,
+                    linear_key_head_dim: 8,
+                    linear_value_head_dim: 8,
+                    linear_conv_kernel_dim: 4,
+                    full_attention_interval: 4,
+                    partial_rotary_factor: 0.25,
+                    rope_theta: 10_000.0,
+                    paged_cache_memory_mb: None,
+                    paged_block_size: None,
+                    n_mtp_layers: 0,
+                };
+                tiny_dflash2_model_with_block(&draft_target, 7).expect("tiny DFlash2 draft")
+            });
+            let dspark = with_dspark.then(|| Inkling2DsparkModel {
+                config: Inkling2DsparkDraftConfig {
+                    hidden_size: d,
+                    intermediate_size: d,
+                    num_hidden_layers: 1,
+                    num_attention_heads: 2,
+                    num_key_value_heads: 1,
+                    head_dim: 128,
+                    rope_theta: 1_000_000.0,
+                    rms_norm_eps: 1e-6,
+                    vocab_size: vocab,
+                    unpadded_vocab_size: unpadded_vocab,
+                    block_size: 8,
+                    target_layer_ids: vec![0, 1],
+                    markov_rank: rank,
+                    sliding_window: 64,
+                    sliding_window_pattern: vec![true],
+                    final_logit_softcapping: 30.0,
+                    max_position_embeddings: 256,
+                },
+                layers: Vec::new(),
+                output_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                mask_embd: MxArray::zeros(&[1, d as i64], Some(DType::BFloat16)).unwrap(),
+                fuse_alpha: vec![vec![0.5, 0.5], vec![0.5, 0.5]],
+                markov_head: Inkling2MarkovHead {
+                    markov_rank: rank,
+                    dflare_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                    markov_w1: MxArray::zeros(&[vocab as i64, rank as i64], Some(DType::BFloat16))
+                        .unwrap(),
+                    rnn_bias_f32: MxArray::zeros(&[1, (3 * rank) as i64], Some(DType::Float32))
+                        .unwrap(),
+                    rnn_proj_rec_w_t: MxArray::zeros(
+                        &[(2 * rank) as i64, (3 * rank) as i64],
+                        Some(DType::BFloat16),
+                    )
+                    .unwrap(),
+                    rnn_proj_ctx_w_t: MxArray::zeros(
+                        &[(2 * d) as i64, (3 * rank) as i64],
+                        Some(DType::BFloat16),
+                    )
+                    .unwrap(),
+                    fold_weight_q8: None,
+                    fold_weight_t: None,
+                    fold_bias: MxArray::zeros(&[1, vocab as i64], Some(DType::BFloat16)).unwrap(),
+                    one_scalar: MxArray::scalar_float(1.0).unwrap(),
+                },
+                rope: RoPE::new(128, Some(false), Some(1_000_000.0), Some(1.0)),
+            });
+            let mut inner = Inkling2Inner {
+                config: Inkling2Config {
+                    model_type: "inkling2".to_string(),
+                    hidden_size: d,
+                    num_hidden_layers: 2,
+                    num_physical_layers: Some(2),
+                    num_attention_heads: 2,
+                    num_key_value_heads: 1,
+                    head_dim: 128,
+                    value_head_dim: None,
+                    vocab_size: vocab,
+                    padded_vocab_size: Some(vocab),
+                    unpadded_vocab_size: Some(unpadded_vocab),
+                    rms_norm_eps: 1e-6,
+                    max_position_embeddings: 256,
+                    sliding_window: 64,
+                    sliding_window_pattern: vec![true, false],
+                    local_layer_ids: vec![0],
+                    sconv_kernel_size: 4,
+                    n_layers_per_attn_res_block: 2,
+                    d_rel: 16,
+                    rel_extent: 64,
+                    qk_l2_clip_threshold: 16.0,
+                    rel_l2_clip_threshold: 8.0,
+                    log_scaling_n_floor: 4,
+                    log_scaling_alpha: 0.25,
+                    num_experts: 4,
+                    num_experts_per_tok: 2,
+                    moe_intermediate_size: Some(64),
+                    intermediate_size: Some(64),
+                    route_scale: 1.0,
+                    mlp_gate_softcap: 15.0,
+                    mlp_up_softcap: 15.0,
+                    final_logit_softcapping: 30.0,
+                    loop_config: None,
+                    vision_config: None,
+                    dspark_config: None,
+                    eos_token_id: 2,
+                    pad_token_id: 0,
+                    gate_up_interleaved: false,
+                },
+                embed_tokens: Embedding::from_weight(&emb_w).unwrap(),
+                embed_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                layers: Vec::new(),
+                output_res_query_t: out_q.transpose(None).unwrap(),
+                output_res_query: out_q,
+                output_norm: MxArray::ones(&[d as i64], Some(DType::Float32)).unwrap(),
+                lm_head: LinearProj::Standard(Linear::from_weights(&lm_w, None).unwrap()),
+                lm_head_bf16_unpadded: None,
+                vision_encoder: None,
+                tokenizer: Some(tiny_qwen_tokenizer()),
+                dspark,
+                dflash2,
+                dflash2_identity: None,
+                dspark_turn_contexts: HashMap::new(),
+                cuda_dflash2_ctx: None,
+                cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
+                cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(
+                ),
+                cuda_dspark_ctx: None,
+                scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
+                paged: None,
+                flat_cache: None,
+                cuda_cache: None,
+                cuda_kv_format: crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat::Bf16,
+                cached_token_history: Vec::new(),
+                cached_image_key: None,
+                turn_cancel: None,
+                model_id: next_inkling2_model_id(),
+                memory_plan: None,
+                memory_registration: None,
+                wired: None,
+                cache_recency: Arc::new(CacheRecency::new()),
+                decode_share: default_decode_share(),
+                max_context: None,
+                activations: Activations::Auto,
+                disk_options: DiskTierOptions::default(),
+                prefill_runs: HashMap::new(),
+            };
+            inner
+                .enable_paged(Inkling2PagedConfig {
+                    kv_format: default_inkling2_kv_format(),
+                    block_size: 32,
+                    max_model_len: 128,
+                    max_chunk: 64,
+                    max_concurrent_sequences: 4,
+                    gpu_memory_mb: None,
+                })
+                .expect("enable_paged");
+            inner
+        };
+
+        // 1. Inkling2 (Bundled DSpark: `dflash2=None, dspark=Some`): `mtp_adaptive_depth=true` +
+        //    sampled temperature must stay on multi-lane scheduled verifier.
+        let inkling2_dspark = make_inkling2(false, true);
+        assert!(inkling2_dspark.supports_adaptive_scheduled_speculation());
+        assert!(inkling2_dspark.supports_sampled_adaptive_scheduled_speculation());
+        let mut inkling_state =
+            HybridSchedulerState::new(inkling2_dspark).expect("inkling2 dspark scheduler");
+
+        // 2. Inkling2 (DFlash2: `dflash2=Some`): scheduled DFlash2 does not run `AdaptiveDraftDepth`
+        //    EMA, so `supports_sampled_adaptive_scheduled_speculation() == false` (even when `dspark`
+        //    is also populated); explicit `mtp_adaptive_depth=true` sampled turns stay exclusive on
+        //    the whole-turn break-even policy, while default `mtp_adaptive_depth=None` resolves
+        //    `false` and stays scheduled.
+        let inkling2_dflash2 = make_inkling2(true, false);
+        assert!(inkling2_dflash2.supports_adaptive_scheduled_speculation());
+        assert!(!inkling2_dflash2.supports_sampled_adaptive_scheduled_speculation());
+        assert!(
+            !make_inkling2(true, true).supports_sampled_adaptive_scheduled_speculation(),
+            "DFlash2 takes precedence over Bundled DSpark and must not advertise sampled adaptive scheduled speculation"
+        );
+        let mut inkling_dflash2_state =
+            HybridSchedulerState::new(inkling2_dflash2).expect("inkling2 dflash2 scheduler");
+
+        // 3. Qwen3.5 (DFlash2): `supports_sampled_adaptive_scheduled_speculation() == false`,
+        //    so sampled + `mtp_adaptive_depth=true` MUST remain on the exclusive lane.
+        let qwen35 = crate::models::qwen3_5::dflash2_decode::paged_dflash2_tests::tiny_paged_int8_dflash_inner(
+            0xDFA5_3506,
+        );
+        assert!(!qwen35.supports_sampled_adaptive_scheduled_speculation());
+        let mut qwen_state = HybridSchedulerState::new(qwen35).expect("qwen35 scheduler");
+
+        let make_admitted =
+            |plan: TurnPlan,
+             config: ChatConfig,
+             params: crate::engine::params::ChatParams,
+             thinking: crate::engine::backend::ThinkingSetup| {
+                engine::session::AdmittedPagedTurn {
+                    tokenizer: tiny_qwen_tokenizer(),
+                    eos_id: 2,
+                    close: engine::backend::ThinkEndResolution {
+                        think_end_id: None,
+                        think_end_str: None,
+                        thinking_end: Arc::from(Vec::new()),
+                        think_end_extra_ids: Vec::new(),
+                        think_open_id: None,
+                    },
+                    config,
+                    params,
+                    thinking,
+                    template_thinking_enabled: false,
+                    tokens: vec![1, 2, 3, 4],
+                    prefix_breakpoints: Vec::new(),
+                    images: Vec::new(),
+                    audio: Vec::new(),
+                    plan,
+                }
+            };
+
+        for temperature in [Some(0.8), Some(1.0), None] {
+            // Bundled DSpark resolves `mtp_adaptive_depth = true` by default when `mtp_depth` is None.
+            let cfg = ChatConfig {
+                enable_mtp: Some(true),
+                temperature,
+                max_new_tokens: Some(16),
+                cache_owner_id: Some("sampled-adaptive".to_string()),
+                ..ChatConfig::default()
+            };
+            let explicit_adaptive_cfg = ChatConfig {
+                mtp_adaptive_depth: Some(true),
+                ..cfg.clone()
+            };
+            let inkling_params = inkling_state.inner.resolve_params(&cfg);
+            assert!(
+                inkling_params.mtp_adaptive_depth,
+                "Bundled DSpark with mtp_depth=None must resolve mtp_adaptive_depth=true"
+            );
+            let df2_default_params = inkling_dflash2_state.inner.resolve_params(&cfg);
+            assert!(
+                !df2_default_params.mtp_adaptive_depth,
+                "Inkling2 DFlash2 with mtp_adaptive_depth=None must resolve mtp_adaptive_depth=false"
+            );
+            let df2_adaptive_params = inkling_dflash2_state
+                .inner
+                .resolve_params(&explicit_adaptive_cfg);
+            assert!(
+                df2_adaptive_params.mtp_adaptive_depth,
+                "Inkling2 DFlash2 with explicit mtp_adaptive_depth=Some(true) must preserve true"
+            );
+            let mut qwen_params = qwen_state.inner.resolve_params(&cfg);
+            qwen_params.mtp_adaptive_depth = true;
+
+            for streaming in [false, true] {
+                let (cmd, _keep): (ChatCmd, Box<dyn std::any::Any>) = if streaming {
+                    let (c, rx) = streaming_start(cfg.clone());
+                    (c, Box::new(rx))
+                } else {
+                    let (c, rx) = sync_start(cfg.clone());
+                    (c, Box::new(rx))
+                };
+                let (explicit_cmd, _keep_explicit): (ChatCmd, Box<dyn std::any::Any>) = if streaming
+                {
+                    let (c, rx) = streaming_start(explicit_adaptive_cfg.clone());
+                    (c, Box::new(rx))
+                } else {
+                    let (c, rx) = sync_start(explicit_adaptive_cfg.clone());
+                    (c, Box::new(rx))
+                };
+
+                // (a) Inkling2 Bundled DSpark: sampled + adaptive stays scheduled.
+                assert!(
+                    !inkling_state.adaptive_requires_exclusive_lane(&inkling_params, streaming),
+                    "Inkling2 Bundled DSpark sampled adaptive (temp={temperature:?}, streaming={streaming}) must stay scheduled"
+                );
+                assert!(
+                    !inkling_state.chat_requires_barrier(&cmd),
+                    "Inkling2 Bundled DSpark sampled adaptive (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                );
+                assert!(
+                    !inkling_state.chat_requires_barrier(&explicit_cmd),
+                    "Inkling2 Bundled DSpark explicit mtp_adaptive_depth=true sampled (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                );
+                let inkling_plan = TurnPlan::resolve(
+                    inkling_state.inner.execution_plan(),
+                    TurnRequest {
+                        is_delta: false,
+                        input_media: MediaCapabilities::NONE,
+                        context_media: MediaCapabilities::NONE,
+                        speculative_requested: true,
+                        streaming,
+                    },
+                );
+                let inkling_thinking = inkling_state.inner.thinking_setup(&cfg);
+                let inkling_admitted = make_admitted(
+                    inkling_plan,
+                    cfg.clone(),
+                    inkling_params.clone(),
+                    inkling_thinking,
+                );
+                let (ink_tx, _ink_rx) = tokio::sync::oneshot::channel();
+                let (ink_stx, _ink_srx) = crate::model_thread::stream_channel(4);
+                let ink_seq = inkling_state.next_seq_id;
+                inkling_state.next_seq_id = inkling_state.next_seq_id.saturating_add(1);
+                let ink_owner = format!("ink-{temperature:?}-{streaming}");
+                inkling_state
+                    .owner_sequences
+                    .insert(ink_owner.clone(), ink_seq);
+                let ink_prepared = inkling_state.prepare_admitted(
+                    inkling_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(ink_stx)
+                        } else {
+                            ScheduledReply::Sync(ink_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: ink_owner.clone(),
+                        seq_id: ink_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: inkling_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    ink_prepared.is_some(),
+                    "Inkling2 Bundled DSpark sampled adaptive (temp={temperature:?}, streaming={streaming}) must be admitted by prepare_admitted"
+                );
+                inkling_state.owner_sequences.remove(&ink_owner);
+                inkling_state.owner_states.remove(&ink_owner);
+
+                // (b) Inkling2 DFlash2 + default `mtp_adaptive_depth=None` (resolves `false`): scheduled.
+                assert!(
+                    !inkling_dflash2_state
+                        .adaptive_requires_exclusive_lane(&df2_default_params, streaming),
+                    "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must stay scheduled"
+                );
+                assert!(
+                    !inkling_dflash2_state.chat_requires_barrier(&cmd),
+                    "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                );
+                let df2_plan = TurnPlan::resolve(
+                    inkling_dflash2_state.inner.execution_plan(),
+                    TurnRequest {
+                        is_delta: false,
+                        input_media: MediaCapabilities::NONE,
+                        context_media: MediaCapabilities::NONE,
+                        speculative_requested: true,
+                        streaming,
+                    },
+                );
+                let df2_default_admitted = make_admitted(
+                    df2_plan,
+                    cfg.clone(),
+                    df2_default_params.clone(),
+                    inkling_dflash2_state.inner.thinking_setup(&cfg),
+                );
+                let (df2_d_tx, _df2_d_rx) = tokio::sync::oneshot::channel();
+                let (df2_d_stx, _df2_d_srx) = crate::model_thread::stream_channel(4);
+                let df2_d_seq = inkling_dflash2_state.next_seq_id;
+                inkling_dflash2_state.next_seq_id =
+                    inkling_dflash2_state.next_seq_id.saturating_add(1);
+                let df2_d_owner = format!("ink-df2-def-{temperature:?}-{streaming}");
+                inkling_dflash2_state
+                    .owner_sequences
+                    .insert(df2_d_owner.clone(), df2_d_seq);
+                let df2_d_prepared = inkling_dflash2_state.prepare_admitted(
+                    df2_default_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(df2_d_stx)
+                        } else {
+                            ScheduledReply::Sync(df2_d_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: df2_d_owner.clone(),
+                        seq_id: df2_d_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: inkling_dflash2_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    df2_d_prepared.is_some(),
+                    "Inkling2 DFlash2 sampled default (temp={temperature:?}, streaming={streaming}) must be admitted by prepare_admitted"
+                );
+                inkling_dflash2_state.owner_sequences.remove(&df2_d_owner);
+                inkling_dflash2_state.owner_states.remove(&df2_d_owner);
+
+                // (c) Inkling2 DFlash2 + explicit `mtp_adaptive_depth=Some(true)`: exclusive.
+                assert!(
+                    inkling_dflash2_state
+                        .adaptive_requires_exclusive_lane(&df2_adaptive_params, streaming),
+                    "Inkling2 DFlash2 sampled explicit mtp_adaptive_depth=true (temp={temperature:?}, streaming={streaming}) must remain exclusive"
+                );
+                assert!(
+                    inkling_dflash2_state.chat_requires_barrier(&explicit_cmd),
+                    "Inkling2 DFlash2 sampled explicit mtp_adaptive_depth=true (temp={temperature:?}, streaming={streaming}) must require barrier"
+                );
+                let df2_adaptive_admitted = make_admitted(
+                    df2_plan,
+                    explicit_adaptive_cfg.clone(),
+                    df2_adaptive_params.clone(),
+                    inkling_dflash2_state
+                        .inner
+                        .thinking_setup(&explicit_adaptive_cfg),
+                );
+                let (df2_a_tx, _df2_a_rx) = tokio::sync::oneshot::channel();
+                let (df2_a_stx, _df2_a_srx) = crate::model_thread::stream_channel(4);
+                let df2_a_seq = inkling_dflash2_state.next_seq_id;
+                inkling_dflash2_state.next_seq_id =
+                    inkling_dflash2_state.next_seq_id.saturating_add(1);
+                let df2_a_owner = format!("ink-df2-adap-{temperature:?}-{streaming}");
+                inkling_dflash2_state
+                    .owner_sequences
+                    .insert(df2_a_owner.clone(), df2_a_seq);
+                let df2_a_prepared = inkling_dflash2_state.prepare_admitted(
+                    df2_adaptive_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(df2_a_stx)
+                        } else {
+                            ScheduledReply::Sync(df2_a_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: df2_a_owner.clone(),
+                        seq_id: df2_a_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: inkling_dflash2_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    df2_a_prepared.is_none(),
+                    "Inkling2 DFlash2 sampled explicit mtp_adaptive_depth=true (temp={temperature:?}, streaming={streaming}) must be rejected by prepare_admitted"
+                );
+
+                // (d) Qwen3.5 (DFlash2): sampled + adaptive must remain exclusive.
+                assert!(
+                    qwen_state.adaptive_requires_exclusive_lane(&qwen_params, streaming),
+                    "Qwen3.5 sampled adaptive (temp={temperature:?}, streaming={streaming}) must remain exclusive"
+                );
+                let qwen_plan = TurnPlan::resolve(
+                    qwen_state.inner.execution_plan(),
+                    TurnRequest {
+                        is_delta: false,
+                        input_media: MediaCapabilities::NONE,
+                        context_media: MediaCapabilities::NONE,
+                        speculative_requested: true,
+                        streaming,
+                    },
+                );
+                let qwen_thinking = qwen_state.inner.thinking_setup(&cfg);
+                let qwen_admitted =
+                    make_admitted(qwen_plan, cfg.clone(), qwen_params.clone(), qwen_thinking);
+                let (q_tx, _q_rx) = tokio::sync::oneshot::channel();
+                let (q_stx, _q_srx) = crate::model_thread::stream_channel(4);
+                let q_seq = qwen_state.next_seq_id;
+                qwen_state.next_seq_id = qwen_state.next_seq_id.saturating_add(1);
+                let q_owner = format!("qwen-{temperature:?}-{streaming}");
+                qwen_state.owner_sequences.insert(q_owner.clone(), q_seq);
+                let qwen_prepared = qwen_state.prepare_admitted(
+                    qwen_admitted,
+                    TurnRoute {
+                        response: if streaming {
+                            ScheduledReply::Stream(q_stx)
+                        } else {
+                            ScheduledReply::Sync(q_tx)
+                        },
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        owner_id: q_owner.clone(),
+                        seq_id: q_seq,
+                        newly_assigned: true,
+                        arrival: Arrival {
+                            at: Instant::now(),
+                            mark: qwen_state.timeline,
+                        },
+                        extra_breaks: Vec::new(),
+                        allow_concurrent_speculative: false,
+                    },
+                );
+                assert!(
+                    qwen_prepared.is_none(),
+                    "Qwen3.5 sampled adaptive (temp={temperature:?}, streaming={streaming}) must be rejected by prepare_admitted"
+                );
+            }
         }
     }
 
@@ -15436,6 +16697,7 @@ mod coalesce_tests {
         max_num_seqs: usize,
         block_size: u32,
         prefill_slice: u32,
+        explicit_prefill_ends: Option<Vec<u32>>,
         measured: bool,
         coalesce_min_tokens: Option<u32>,
         governor: &'static Governor,
@@ -15500,6 +16762,7 @@ mod coalesce_tests {
                 max_num_seqs,
                 block_size: 32,
                 prefill_slice: 4096,
+                explicit_prefill_ends: None,
                 measured,
                 coalesce_min_tokens,
                 governor,
@@ -15846,6 +17109,14 @@ mod coalesce_tests {
         }
         fn scheduler_prefill_slice_tokens(&self) -> u32 {
             self.prefill_slice
+        }
+        fn scheduler_prefill_ends(
+            &self,
+            _seq_id: SeqId,
+            _prompt_tokens: u32,
+            _cached_prefix: u32,
+        ) -> Option<Vec<u32>> {
+            self.explicit_prefill_ends.clone()
         }
         fn measured_prefill_cut(&self) -> Option<MeasuredConfig> {
             self.measured.then_some(MeasuredConfig {
@@ -16356,6 +17627,7 @@ mod coalesce_tests {
                         mark: state.timeline,
                     },
                     extra_breaks: Vec::new(),
+                    allow_concurrent_speculative: false,
                 },
             )
             .expect("prepare_admitted");
@@ -17578,6 +18850,412 @@ mod coalesce_tests {
                     .any(|a| a.tokens.len() == 13_632 && a.kind == PublishedKind::OrdinaryHead),
                 "leader must still publish static structural OrdinaryHead at 13632"
             );
+        }
+    }
+
+    #[test]
+    fn plan_prefill_breaks_marks_exact_only_for_scheduler_prefill_ends() {
+        let (mut backend, _io) = CoalesceMockBackend::new(4, false, None);
+        backend.prefill_slice = 1024;
+        backend.rolling_interval = 0;
+
+        // Default fixed chunking (`scheduler_prefill_ends` -> `None`) must NOT
+        // mark `exact`, keeping `.min(budget)` slicing for non-pinned families.
+        let default_plan = plan_prefill_breaks(&backend, 1, 0, 2500, Vec::new());
+        assert_eq!(default_plan.breaks, vec![1024, 2048, 2500]);
+        assert!(!default_plan.whole);
+        assert!(!default_plan.exact);
+
+        // Explicit `scheduler_prefill_ends` -> `Some(ends)` marks `exact = true`
+        // both in `plan_prefill_breaks` and on admitted `TurnState`.
+        backend.explicit_prefill_ends = Some(vec![736, 1760, 2500]);
+        let exact_plan = plan_prefill_breaks(&backend, 1, 0, 2500, Vec::new());
+        assert_eq!(exact_plan.breaks, vec![736, 1760, 2500]);
+        assert!(!exact_plan.whole);
+        assert!(exact_plan.exact);
+
+        let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+        let (prepared, _cancel, _reply) =
+            make_prepared(&mut state, "exact-owner", shared_prompt(1000, 2500, 1));
+        let seq_id = prepared.seq_id;
+        assert!(!state.start_prepared(prepared));
+        let turn = state
+            .scheduler
+            .turns()
+            .find(|t| t.seq_id == seq_id)
+            .expect("admitted turn");
+        assert!(turn.exact_prefill_breaks);
+        assert_eq!(turn.pinned_prefill_breaks, vec![736, 1760, 2500]);
+    }
+
+    #[test]
+    fn release_cache_owner_drains_idle_owners_while_exclusive_barrier_is_pending() {
+        let make_msg = |text: &str, with_image: bool| ChatMessage {
+            role: "user".to_string(),
+            content: text.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: with_image.then(|| vec![napi::bindgen_prelude::Uint8Array::new(vec![1, 2, 3])]),
+            audio: None,
+        };
+        let make_owner_cfg = |owner: &str| ChatConfig {
+            cache_owner_id: Some(owner.to_string()),
+            reuse_cache: Some(true),
+            max_new_tokens: Some(4),
+            ..tiny_turn_config(None, 4)
+        };
+
+        // Part A: An active scheduled lane is running when an image barrier enters
+        // `exclusive_lane` (`has_pending_control() == true`). Idle owners must be
+        // released immediately — both on the pass that enqueues the barrier and on
+        // subsequent passes while waiting for the active lane to drain — while:
+        //   - the still-running owner,
+        //   - the pending barrier command's own owner,
+        //   - an owner queued behind an earlier pending turn for that same owner,
+        //   - an owner queued behind an earlier pending `ResetCaches`
+        // all remain safely blocked.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, _r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(13_656, 14_500, 1));
+            assert!(!state.start_prepared(p_active));
+
+            for (owner, seq_id) in [
+                ("owner-idle-same-pass", 900u32),
+                ("owner-idle-later", 901u32),
+                ("owner-barrier", 902u32),
+                ("owner-queued-turn", 903u32),
+                ("owner-behind-reset", 904u32),
+            ] {
+                state.owner_sequences.insert(owner.to_string(), seq_id);
+                state.owner_states.insert(owner.to_string(), vec![1, 2, 3]);
+                state.inner.seq_committed.insert(seq_id, 128);
+            }
+
+            // Pass 1: Image barrier for "owner-barrier" followed immediately by
+            // ReleaseCacheOwner("owner-idle-same-pass") in the same batch.
+            let (img_reply, _img_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::SessionStart {
+                messages: vec![make_msg("describe image", true)],
+                config: make_owner_cfg("owner-barrier"),
+                reply: img_reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }))
+            .unwrap();
+            let (rel_same_tx, mut rel_same_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-same-pass".to_string(),
+                reply: rel_same_tx,
+            }))
+            .unwrap();
+
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(
+                state.scheduler.has_pending_control(),
+                "image barrier must be waiting in exclusive_lane behind active lane"
+            );
+            assert!(
+                matches!(rel_same_rx.try_recv(), Ok(Ok(()))),
+                "idle owner queued behind a newly-enqueued exclusive barrier must release on the same pass"
+            );
+            assert!(!state.owner_sequences.contains_key("owner-idle-same-pass"));
+            assert!(!state.owner_states.contains_key("owner-idle-same-pass"));
+            assert!(!state.inner.seq_committed.contains_key(&900));
+            assert!(
+                state.cache_owner_release_blocked("owner-barrier"),
+                "pending exclusive barrier's own owner must be marked release-blocked"
+            );
+            assert!(
+                state.cache_owner_release_blocked("owner-active"),
+                "still-running lane owner must be marked release-blocked"
+            );
+
+            // Pass 2: While `has_pending_control()` is ALREADY true and `owner-active`
+            // is still running, queue releases for all blocked/unblocked cases.
+            let (rel_active_tx, mut rel_active_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-active".to_string(),
+                reply: rel_active_tx,
+            }))
+            .unwrap();
+            let (rel_barrier_tx, mut rel_barrier_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-barrier".to_string(),
+                reply: rel_barrier_tx,
+            }))
+            .unwrap();
+            let (cont_tx, _cont_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::SessionContinue {
+                messages: vec![make_msg("continue before release", false)],
+                config: make_owner_cfg("owner-queued-turn"),
+                reply: cont_tx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }))
+            .unwrap();
+            let (rel_queued_tx, mut rel_queued_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-queued-turn".to_string(),
+                reply: rel_queued_tx,
+            }))
+            .unwrap();
+            let (rel_idle_later_tx, mut rel_idle_later_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-later".to_string(),
+                reply: rel_idle_later_tx,
+            }))
+            .unwrap();
+            let (reset_tx, _reset_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ResetCaches {
+                reply: reset_tx,
+            }))
+            .unwrap();
+            let (rel_behind_reset_tx, mut rel_behind_reset_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-behind-reset".to_string(),
+                reply: rel_behind_reset_tx,
+            }))
+            .unwrap();
+
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(
+                state.scheduler.has_pending_control(),
+                "image barrier must still be waiting while active lane continues prefilling"
+            );
+            assert!(
+                matches!(rel_idle_later_rx.try_recv(), Ok(Ok(()))),
+                "idle owner must release immediately while exclusive barrier is pending"
+            );
+            assert!(!state.owner_sequences.contains_key("owner-idle-later"));
+            assert!(!state.owner_states.contains_key("owner-idle-later"));
+            assert!(!state.inner.seq_committed.contains_key(&901));
+
+            assert!(
+                rel_active_rx.try_recv().is_err(),
+                "still-running owner's release must stay blocked"
+            );
+            assert!(state.owner_sequences.contains_key("owner-active"));
+
+            assert!(
+                rel_barrier_rx.try_recv().is_err(),
+                "pending barrier's own owner release must stay blocked"
+            );
+            assert_eq!(state.owner_sequences.get("owner-barrier"), Some(&902));
+            assert!(state.owner_states.contains_key("owner-barrier"));
+            assert!(state.inner.seq_committed.contains_key(&902));
+
+            assert!(
+                rel_queued_rx.try_recv().is_err(),
+                "release behind an earlier queued turn for the same owner must stay blocked"
+            );
+            assert_eq!(state.owner_sequences.get("owner-queued-turn"), Some(&903));
+            assert!(state.owner_states.contains_key("owner-queued-turn"));
+            assert!(state.inner.seq_committed.contains_key(&903));
+
+            assert!(
+                rel_behind_reset_rx.try_recv().is_err(),
+                "release queued behind ResetCaches must not cross the reset barrier"
+            );
+            assert_eq!(state.owner_sequences.get("owner-behind-reset"), Some(&904));
+            assert!(state.owner_states.contains_key("owner-behind-reset"));
+            assert!(state.inner.seq_committed.contains_key(&904));
+        }
+
+        // Part B: A brand-new barrier owner (not yet present in `owner_sequences`)
+        // must ALSO block a later `ReleaseCacheOwner` so the release cannot resolve
+        // prematurely as a no-op before the barrier turn runs and populates the cache.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, _r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(13_656, 14_500, 1));
+            assert!(!state.start_prepared(p_active));
+
+            let (img_reply, _img_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::SessionStart {
+                messages: vec![make_msg("brand new barrier owner", true)],
+                config: make_owner_cfg("owner-brand-new"),
+                reply: img_reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }))
+            .unwrap();
+            let (rel_new_tx, mut rel_new_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-brand-new".to_string(),
+                reply: rel_new_tx,
+            }))
+            .unwrap();
+
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(state.scheduler.has_pending_control());
+            assert!(!state.owner_sequences.contains_key("owner-brand-new"));
+            assert!(
+                state.cache_owner_release_blocked("owner-brand-new"),
+                "brand-new owner pending in exclusive_lane must still block ReleaseCacheOwner"
+            );
+            assert!(
+                rel_new_rx.try_recv().is_err(),
+                "ReleaseCacheOwner for a brand-new barrier owner must wait until after the barrier runs"
+            );
+        }
+
+        // Part C1: Once `ResetCaches` has already been promoted into `exclusive_lane`,
+        // a later `ReleaseCacheOwner` for even an idle owner MUST stay fenced behind it
+        // rather than overtaking the global reset.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, mut r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(1000, 3000, 1));
+            assert!(!state.start_prepared(p_active));
+
+            state
+                .owner_sequences
+                .insert("owner-idle-after-promoted-reset".to_string(), 910);
+            state
+                .owner_states
+                .insert("owner-idle-after-promoted-reset".to_string(), vec![4, 5, 6]);
+            state.inner.seq_committed.insert(910, 64);
+
+            let (reset_tx, mut reset_rx) = tokio::sync::oneshot::channel();
+            state.scheduler.enqueue_exclusive(Queued {
+                command: ModelCommand::from_chat(ChatCmd::ResetCaches { reply: reset_tx }),
+                arrival: Arrival {
+                    at: Instant::now(),
+                    mark: state.timeline,
+                },
+            });
+            let (rel_tx, mut rel_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-after-promoted-reset".to_string(),
+                reply: rel_tx,
+            }))
+            .unwrap();
+
+            // Pass 1: active lane prefills 0..2048; promoted ResetCaches fences ReleaseCacheOwner.
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(state.has_global_control_fence());
+            assert!(reset_rx.try_recv().is_err());
+            assert!(
+                rel_rx.try_recv().is_err(),
+                "ReleaseCacheOwner must not overtake a promoted ResetCaches in exclusive_lane"
+            );
+            assert_eq!(
+                state.owner_sequences.get("owner-idle-after-promoted-reset"),
+                Some(&910)
+            );
+            assert!(
+                state
+                    .owner_states
+                    .contains_key("owner-idle-after-promoted-reset")
+            );
+            assert!(state.inner.seq_committed.contains_key(&910));
+
+            let mut reset_done = false;
+            let mut rel_done = false;
+            for _ in 0..8 {
+                if !state.has_turns() {
+                    break;
+                }
+                assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+                if !reset_done && matches!(reset_rx.try_recv(), Ok(Ok(()))) {
+                    reset_done = true;
+                }
+                if !rel_done && matches!(rel_rx.try_recv(), Ok(Ok(()))) {
+                    assert!(
+                        reset_done,
+                        "ReleaseCacheOwner resolved before promoted ResetCaches!"
+                    );
+                    rel_done = true;
+                }
+            }
+            assert!(!state.has_turns());
+            assert!(matches!(r_active.try_recv(), Ok(Ok(_))));
+            assert!(reset_done && rel_done);
+        }
+
+        // Part C2: A non-chat barrier (e.g. `ModelCommand::SchedulerStats`) promoted
+        // into `scheduler.barriers` via `admit_pending` also fences later idle
+        // `ReleaseCacheOwner` commands until the barrier executes.
+        {
+            let (backend, _io) = CoalesceMockBackend::new(4, false, None);
+            let mut state = HybridSchedulerState::new(backend).expect("scheduler");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let (p_active, _c_active, mut r_active) =
+                make_prepared(&mut state, "owner-active", shared_prompt(1000, 3000, 1));
+            assert!(!state.start_prepared(p_active));
+
+            state
+                .owner_sequences
+                .insert("owner-idle-after-barrier".to_string(), 911);
+            state
+                .owner_states
+                .insert("owner-idle-after-barrier".to_string(), vec![7, 8, 9]);
+            state.inner.seq_committed.insert(911, 64);
+
+            let (stats_tx, mut stats_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::scheduler_stats(stats_tx)).unwrap();
+            let (rel_tx, mut rel_rx) = tokio::sync::oneshot::channel();
+            tx.send(ModelCommand::from_chat(ChatCmd::ReleaseCacheOwner {
+                owner_id: "owner-idle-after-barrier".to_string(),
+                reply: rel_tx,
+            }))
+            .unwrap();
+
+            // Pass 1: SchedulerStats promotes to `scheduler.barriers` while active lane
+            // prefills 0..2048; idle ReleaseCacheOwner behind it stays fenced.
+            assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+            assert!(state.has_global_control_fence());
+            assert!(stats_rx.try_recv().is_err());
+            assert!(
+                rel_rx.try_recv().is_err(),
+                "ReleaseCacheOwner must not overtake a promoted non-chat barrier"
+            );
+            assert_eq!(
+                state.owner_sequences.get("owner-idle-after-barrier"),
+                Some(&911)
+            );
+            assert!(state.owner_states.contains_key("owner-idle-after-barrier"));
+            assert!(state.inner.seq_committed.contains_key(&911));
+
+            let mut stats_done = false;
+            let mut rel_done = false;
+            for _ in 0..8 {
+                if !state.has_turns() {
+                    break;
+                }
+                assert!(matches!(state.drive(&mut rx), LoopControl::Continue));
+                if !stats_done && matches!(stats_rx.try_recv(), Ok(Ok(_))) {
+                    stats_done = true;
+                }
+                if !rel_done && matches!(rel_rx.try_recv(), Ok(Ok(()))) {
+                    assert!(
+                        stats_done,
+                        "ReleaseCacheOwner resolved before promoted non-chat barrier!"
+                    );
+                    rel_done = true;
+                }
+            }
+            assert!(!state.has_turns());
+            assert!(matches!(r_active.try_recv(), Ok(Ok(_))));
+            assert!(stats_done && rel_done);
+            assert!(
+                !state
+                    .owner_sequences
+                    .contains_key("owner-idle-after-barrier")
+            );
+            assert!(!state.owner_states.contains_key("owner-idle-after-barrier"));
+            assert!(!state.inner.seq_committed.contains_key(&911));
         }
     }
 }

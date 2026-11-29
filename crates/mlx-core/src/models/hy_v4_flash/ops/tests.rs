@@ -965,7 +965,8 @@ fn bf16_lm_head_and_f32_head_weights_row_invariant() {
                     .transpose(Some(&[1, 0]))
                     .unwrap(),
             );
-            let x_all = arr(&rng.vec_f32(16 * k, 1.0), &[16, k]);
+            let x_all = arr(&rng.vec_f32(32 * k, 1.0), &[32, k]);
+            // M = 1..=5 stay on scalar decode: bitwise identical to M = 1.
             assert_row_invariant(
                 |r| head_logits(&slice_axis(&x_all, false, r, r + 1), &head).unwrap(),
                 |m| {
@@ -979,13 +980,44 @@ fn bf16_lm_head_and_f32_head_weights_row_invariant() {
                         &got,
                         &xm.matmul(&wt).unwrap(),
                         1e-4,
-                        &format!("bf16_head V={v} K={k} M={m}"),
+                        &format!("bf16_head scalar V={v} K={k} M={m}"),
                     );
                     got
                 },
-                &[1, 2, 4, 7, 16],
-                &format!("bf16_lm_head ({v},{k})"),
+                &[1, 2, 4, 5],
+                &format!("bf16_lm_head scalar ({v},{k})"),
             );
+            // M = 6..=32 stay on 2-MMA hi+lo NAX: bitwise identical across 6..=32
+            // and tightly matching FP32 reference and M=1 scalar.
+            let y32 = head_logits(&x_all, &head).unwrap();
+            let bits32 = read_bits(&y32);
+            let want32 = x_all.matmul(&wt).unwrap();
+            assert_err(
+                &y32,
+                &want32,
+                1e-4,
+                &format!("bf16_head hilo V={v} K={k} M=32"),
+            );
+            let y1_0 = head_logits(&slice_axis(&x_all, false, 0, 1), &head).unwrap();
+            assert_err(
+                &slice_axis(&y32, false, 0, 1),
+                &y1_0,
+                1e-4,
+                &format!("bf16_head hilo vs scalar V={v} K={k}"),
+            );
+            for &m in &[6usize, 7, 12, 16, 24, 32] {
+                let xm = slice_axis(&x_all, false, 0, m);
+                let got = head_logits(&xm, &head).unwrap();
+                assert_eq!(
+                    (shape(&got), got.dtype().unwrap()),
+                    (vec![m as i64, v as i64], DType::Float32)
+                );
+                assert_eq!(
+                    read_bits(&got),
+                    &bits32[..m * v],
+                    "bf16_lm_head hilo ({v},{k}) M={m} vs M=32"
+                );
+            }
         }
     }
 
@@ -1845,5 +1877,899 @@ fn affine4_dense_decode_row_invariant_and_codex_counterexample() {
             &[2, 3, 4, 5, 8],
             &format!("affine4 ({n},{k})"),
         );
+    }
+}
+
+#[test]
+fn decode_kernels_m_up_to_32_parity_and_bitwise_row_invariant() {
+    if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        assert_ne!(std::env::var("MLX_TEST_REQUIRE_METAL").as_deref(), Ok("1"));
+        return;
+    }
+    crate::models::hy_v4_flash::exact_f32();
+    let mut rng = Rng::new(0x5232_0001);
+    let ms = [1usize, 6, 17, 24, 32];
+
+    // 1. bf16_lm_head (FAST_K = 256 -> 2-MMA hi+lo NAX for M=6..=32, non-FAST_K = 132 -> scalar).
+    for &(v, k) in &[(73usize, 256usize), (67, 132)] {
+        let w_f32 = arr(&rng.vec_f32(v * k, 0.5), &[v, k]);
+        let w_bf16 = as_dt(&w_f32, DType::BFloat16);
+        let w_dense = Dense::Array(w_bf16.clone());
+        let w_ref = as_dt(&w_bf16, DType::Float32);
+        let x_all = arr(&rng.vec_f32(32 * k, 0.75), &[32, k]);
+        let want_all = read_f32(
+            &x_all
+                .matmul(&w_ref.transpose(Some(&[1, 0])).unwrap())
+                .unwrap(),
+        );
+        let call = |x: &MxArray| {
+            try_bf16_lm_head(x, &w_dense)
+                .unwrap()
+                .expect("bf16_lm_head")
+        };
+        let solo: Vec<(Vec<f32>, Vec<u32>)> = (0..32)
+            .map(|r| {
+                let y1 = call(&slice_axis(&x_all, false, r, r + 1));
+                let vals = read_f32(&y1);
+                assert!(
+                    max_abs_err(&vals, &want_all[r * v..(r + 1) * v]) <= 2e-4,
+                    "bf16_lm_head ({v},{k}) r={r}"
+                );
+                (vals, read_bits(&y1))
+            })
+            .collect();
+        // M = 1..=5: 100% bitwise identical to M = 1 scalar.
+        for &m in &[1usize, 2, 4, 5] {
+            let ym = call(&slice_axis(&x_all, false, 0, m));
+            let bits = read_bits(&ym);
+            for r in 0..m {
+                assert_eq!(
+                    &bits[r * v..(r + 1) * v],
+                    solo[r].1.as_slice(),
+                    "bf16_lm_head scalar ({v},{k}) M={m} r={r}"
+                );
+            }
+        }
+        // M = 6..=32: 100% bitwise identical across M = 6, 12, 17, 24, 32, and
+        // <= 1e-4 vs M = 1 scalar (and <= 2e-4 vs FP32 matmul).
+        let y32 = call(&x_all);
+        let f32_32 = read_f32(&y32);
+        let bits32 = read_bits(&y32);
+        for r in 0..32 {
+            let err_s = max_abs_err(&f32_32[r * v..(r + 1) * v], &solo[r].0);
+            assert!(
+                err_s <= 1e-4,
+                "bf16_lm_head ({v},{k}) M=32 vs M=1 r={r}: {err_s:e}"
+            );
+            let err_ref = max_abs_err(&f32_32[r * v..(r + 1) * v], &want_all[r * v..(r + 1) * v]);
+            assert!(
+                err_ref <= 2e-4,
+                "bf16_lm_head ({v},{k}) M=32 vs ref r={r}: {err_ref:e}"
+            );
+        }
+        for &m in &[6usize, 12, 17, 24, 32] {
+            let ym = call(&slice_axis(&x_all, false, 0, m));
+            let bits = read_bits(&ym);
+            assert_eq!(
+                bits.as_slice(),
+                &bits32[..m * v],
+                "bf16_lm_head hilo ({v},{k}) M={m} vs M=32"
+            );
+        }
+    }
+
+    // 2. router_mv (f32 and f16 weights, FAST_K = 512 and non-FAST_K = 192).
+    for &(e, k, f16_w) in &[(64usize, 512usize, false), (45, 192, true)] {
+        let w_f32 = arr(&rng.vec_f32(e * k, 0.5), &[e, k]);
+        let w_arr = if f16_w {
+            as_dt(&w_f32, DType::Float16)
+        } else {
+            w_f32
+        };
+        let w_ref = as_dt(&w_arr, DType::Float32);
+        let router = Dense::Array(w_arr);
+        let x_all = arr(&rng.vec_f32(32 * k, 0.75), &[32, k]);
+        let want_all = read_f32(
+            &x_all
+                .matmul(&w_ref.transpose(Some(&[1, 0])).unwrap())
+                .unwrap(),
+        );
+        let call = |x: &MxArray| try_router_mv(x, &router).unwrap().expect("router_mv");
+        let solo: Vec<Vec<u32>> = (0..32)
+            .map(|r| {
+                let y1 = call(&slice_axis(&x_all, false, r, r + 1));
+                assert!(
+                    max_abs_err(&read_f32(&y1), &want_all[r * e..(r + 1) * e]) <= 5e-4,
+                    "router_mv ({e},{k},f16={f16_w}) r={r}"
+                );
+                read_bits(&y1)
+            })
+            .collect();
+        for &m in &ms {
+            let ym = call(&slice_axis(&x_all, false, 0, m));
+            let bits = read_bits(&ym);
+            for r in 0..m {
+                assert_eq!(
+                    &bits[r * e..(r + 1) * e],
+                    solo[r].as_slice(),
+                    "router_mv ({e},{k},f16={f16_w}) M={m} r={r}"
+                );
+            }
+        }
+    }
+
+    // 3. q8_grouped_decode (K=192, K=512 gated, K=128 general) and q8_grouped_k192_rope.
+    let grouped_f32_ref = |w: &Dense, x_mgh: &MxArray, g: usize, n: usize, k: usize| -> MxArray {
+        let wf = w
+            .f32()
+            .unwrap()
+            .reshape(&[g as i64, n as i64, k as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1]))
+            .unwrap();
+        let xg = x_mgh.transpose(Some(&[1, 0, 2])).unwrap();
+        xg.matmul(&wf).unwrap().transpose(Some(&[1, 0, 2])).unwrap()
+    };
+    for &(g, n, k, gated) in &[
+        (4usize, 32usize, 192usize, false),
+        (4, 32, 512, true),
+        (4, 24, 128, false),
+    ] {
+        let q8 = make_sym_q8(&mut rng, g * n, k, 0.25);
+        let (qw, qs, qb) = q8.qmm_parts().unwrap();
+        assert!(qb.is_none());
+        let x_all = arr(&rng.vec_f32(32 * g * k, 0.75), &[32, g, k]);
+        let gate_all = gated.then(|| arr(&rng.vec_f32(32 * g * n, 1.0), &[32, g * n]));
+        let want_base = grouped_f32_ref(&q8, &x_all, g, n, k);
+        let want_all = if let Some(ref ga) = gate_all {
+            let sig = Activations::sigmoid(ga).unwrap();
+            read_f32(
+                &want_base
+                    .reshape(&[32, (g * n) as i64])
+                    .unwrap()
+                    .mul(&sig)
+                    .unwrap(),
+            )
+        } else {
+            read_f32(&want_base)
+        };
+        let call = |lo: usize, len: usize| {
+            let xs = slice_axis(&x_all, false, lo, lo + len);
+            let gs = gate_all
+                .as_ref()
+                .map(|ga| slice_axis(ga, false, lo, lo + len));
+            let g_ptr = gs
+                .as_ref()
+                .map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+            let h = unsafe {
+                mlx_sys::mlx_hy4_q8_grouped_decode(
+                    xs.as_raw_ptr(),
+                    qw.as_raw_ptr(),
+                    qs.as_raw_ptr(),
+                    std::ptr::null_mut(),
+                    g_ptr,
+                )
+            };
+            assert!(!h.is_null(), "q8_grouped_decode ({g},{n},{k}) len={len}");
+            MxArray::from_handle(h, "test q8_grouped_decode").unwrap()
+        };
+        let row_elems = g * n;
+        let solo: Vec<Vec<u32>> = (0..32)
+            .map(|r| {
+                let y1 = call(r, 1);
+                let err = max_abs_err(
+                    &read_f32(&y1),
+                    &want_all[r * row_elems..(r + 1) * row_elems],
+                );
+                assert!(
+                    err <= 5e-4,
+                    "q8_grouped_decode ({g},{n},{k},gated={gated}) r={r}: max_abs={err:e}"
+                );
+                read_bits(&y1)
+            })
+            .collect();
+        for &m in &ms {
+            let ym = call(0, m);
+            let bits = read_bits(&ym);
+            for r in 0..m {
+                assert_eq!(
+                    &bits[r * row_elems..(r + 1) * row_elems],
+                    solo[r].as_slice(),
+                    "q8_grouped_decode ({g},{n},{k},gated={gated}) M={m} r={r}"
+                );
+            }
+        }
+    }
+
+    // 4. q8_grouped_k192_rope at M = 1, 6, 17, 24, 32.
+    {
+        let (heads, n, rd) = (4usize, 64usize, 64usize);
+        let kb = make_sym_q8(&mut rng, heads * n, 192, 0.25);
+        let x_all = arr(
+            &rng.vec_f32(32 * heads * (192 + rd), 0.75),
+            &[32, heads, 192 + rd],
+        );
+        let pos_v: Vec<f32> = (0..32).map(|i| (10 + i * 3) as f32).collect();
+        let pos_all = arr(&pos_v, &[32]);
+        let inv = rope_inv_freqs(&inv_freqs(rd, 10000.0, None)).unwrap();
+        let call = |lo: usize, len: usize| {
+            let xs = slice_axis(&x_all, false, lo, lo + len);
+            let ps = slice_axis(&pos_all, false, lo, lo + len);
+            try_q8_grouped_k192_rope(&xs, &kb, heads as i64, &ps, &inv)
+                .unwrap()
+                .expect("q8_grouped_k192_rope")
+        };
+        let x_nope = x_all.slice(&[0, 0, 0], &[32, heads as i64, 192]).unwrap();
+        let x_pe = x_all
+            .slice(&[0, 0, 192], &[32, heads as i64, (192 + rd) as i64])
+            .unwrap();
+        let ref_nope = grouped_f32_ref(&kb, &x_nope, heads, n, 192);
+        let ref_pe = fast_rope_with_pos(&x_pe, &inv, &pos_all).unwrap();
+        let want_all = read_f32(&MxArray::concatenate(&ref_nope, &ref_pe, -1).unwrap());
+        let row_elems = heads * (n + rd);
+        let solo: Vec<Vec<u32>> = (0..32)
+            .map(|r| {
+                let y1 = call(r, 1);
+                let err = max_abs_err(
+                    &read_f32(&y1),
+                    &want_all[r * row_elems..(r + 1) * row_elems],
+                );
+                assert!(err <= 5e-4, "q8_grouped_k192_rope r={r}: max_abs={err:e}");
+                read_bits(&y1)
+            })
+            .collect();
+        for &m in &ms {
+            let ym = call(0, m);
+            let bits = read_bits(&ym);
+            for r in 0..m {
+                assert_eq!(
+                    &bits[r * row_elems..(r + 1) * row_elems],
+                    solo[r].as_slice(),
+                    "q8_grouped_k192_rope M={m} r={r}"
+                );
+            }
+        }
+    }
+
+    // 5. q8_dense_decode, affine4_dense_decode, f32_head_weights at M = 1, 6, 17, 24, 32.
+    {
+        let (n, k) = (53usize, 256usize);
+        let q8 = make_sym_q8(&mut rng, n, k, 0.25);
+        let (qw, qs, _) = q8.qmm_parts().unwrap();
+        let x_all = arr(&rng.vec_f32(32 * k, 0.75), &[32, k]);
+        let call_q8 = |x: &MxArray| {
+            let h = unsafe {
+                mlx_sys::mlx_hy4_q8_dense_decode(
+                    x.as_raw_ptr(),
+                    qw.as_raw_ptr(),
+                    qs.as_raw_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(!h.is_null(), "q8_dense_decode M<=32");
+            MxArray::from_handle(h, "test q8_dense_decode").unwrap()
+        };
+        assert_row_invariant(
+            |r| call_q8(&slice_axis(&x_all, false, r, r + 1)),
+            |m| call_q8(&slice_axis(&x_all, false, 0, m)),
+            &[6, 17, 24, 32],
+            "q8_dense_decode",
+        );
+
+        let q4 = quantize_affine4_array(&arr(&rng.vec_f32(n * k, 0.25), &[n, k])).unwrap();
+        let Dense::Qmm4 { w, scales, biases } = q4 else {
+            unreachable!()
+        };
+        assert_row_invariant(
+            |r| {
+                try_affine4_dense_decode(&slice_axis(&x_all, false, r, r + 1), &w, &scales, &biases)
+                    .unwrap()
+                    .unwrap()
+            },
+            |m| {
+                try_affine4_dense_decode(&slice_axis(&x_all, false, 0, m), &w, &scales, &biases)
+                    .unwrap()
+                    .unwrap()
+            },
+            &[6, 17, 24, 32],
+            "affine4_dense_decode",
+        );
+
+        let hw = Dense::Array(arr(&rng.vec_f32(16 * k, 0.5), &[16, k]));
+        assert_row_invariant(
+            |r| {
+                try_f32_head_weights(&slice_axis(&x_all, false, r, r + 1), &hw, 0.25)
+                    .unwrap()
+                    .unwrap()
+            },
+            |m| {
+                try_f32_head_weights(&slice_axis(&x_all, false, 0, m), &hw, 0.25)
+                    .unwrap()
+                    .unwrap()
+            },
+            &[6, 17, 24, 32],
+            "f32_head_weights",
+        );
+    }
+
+    // 6. affine4_routed_decode at M = 1, 6, 17, 24, 32 (exercises dd_tg_size = 128, 256, 512
+    //    AND dedup-off at M=1 and n_assign > 512!).
+    {
+        let (e, k, m_ff, h_out) = (24usize, 128usize, 128usize, 64usize);
+        let stack_q4 = |rng: &mut Rng, rows: usize, cols: usize| {
+            let (mut ws, mut ss, mut bs, mut deqs) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mode = std::ffi::CString::new("affine").unwrap();
+            for _ in 0..e {
+                let q4 =
+                    quantize_affine4_array(&arr(&rng.vec_f32(rows * cols, 0.25), &[rows, cols]))
+                        .unwrap();
+                let Dense::Qmm4 { w, scales, biases } = q4 else {
+                    unreachable!()
+                };
+                let (sf, bf) = (
+                    as_dt(&scales, DType::Float32),
+                    as_dt(&biases, DType::Float32),
+                );
+                let dh = unsafe {
+                    mlx_sys::mlx_dequantize(
+                        w.as_raw_ptr(),
+                        sf.as_raw_ptr(),
+                        bf.as_raw_ptr(),
+                        64,
+                        4,
+                        DType::Float32 as i32,
+                        mode.as_ptr(),
+                    )
+                };
+                deqs.push(MxArray::from_handle(dh, "deq").unwrap());
+                ws.push(w);
+                ss.push(scales);
+                bs.push(biases);
+            }
+            (
+                MxArray::stack(ws.iter().collect(), Some(0)).unwrap(),
+                MxArray::stack(ss.iter().collect(), Some(0)).unwrap(),
+                MxArray::stack(bs.iter().collect(), Some(0)).unwrap(),
+                MxArray::stack(deqs.iter().collect(), Some(0)).unwrap(),
+            )
+        };
+        let (wg, sg, bg, wg_ref) = stack_q4(&mut rng, m_ff, k);
+        let (wu, su, bu, wu_ref) = stack_q4(&mut rng, m_ff, k);
+        let (wd, sd, bd, wd_ref) = stack_q4(&mut rng, h_out, m_ff);
+        let x_all = arr(&rng.vec_f32(32 * k, 0.75), &[32, k]);
+        let limit = 10.0f32;
+
+        // Test top = 16 (n_assign up to 512 -> exercises dd_tg_size = 128, 256, 512)
+        // and top = 20 (at M=32 n_assign = 640 > 512 -> exercises non-dedup multi-row!).
+        for &top in &[16usize, 20usize] {
+            let mut slots_v = Vec::with_capacity(32 * top);
+            let mut weights_v = Vec::with_capacity(32 * top);
+            for r in 0..32 {
+                let mut picked: Vec<u32> = (0..top).map(|t| ((r * 3 + t * 5) % e) as u32).collect();
+                picked.sort_unstable();
+                slots_v.extend_from_slice(&picked);
+                for t in 0..top {
+                    weights_v.push(0.05 + 0.01 * (((r + t) % 7) as f32));
+                }
+            }
+            let sl_all = MxArray::from_uint32(&slots_v, &[32, top as i64]).unwrap();
+            let wt_all = arr(&weights_v, &[32, top]);
+
+            let call = |lo: usize, len: usize| {
+                affine4_routed_decode(
+                    &slice_axis(&x_all, false, lo, lo + len),
+                    &slice_axis(&sl_all, false, lo, lo + len),
+                    &slice_axis(&wt_all, false, lo, lo + len),
+                    &wg,
+                    &sg,
+                    &bg,
+                    &wu,
+                    &su,
+                    &bu,
+                    &wd,
+                    &sd,
+                    &bd,
+                    limit,
+                )
+                .unwrap()
+                .expect("affine4_routed_decode M<=32")
+            };
+
+            // Compute pure-MLX FP32 reference for all 32 rows.
+            let x_f = read_f32(&x_all);
+            let wg_f = read_f32(&wg_ref);
+            let wu_f = read_f32(&wu_ref);
+            let wd_f = read_f32(&wd_ref);
+            let mut want = vec![0.0f32; 32 * h_out];
+            for r in 0..32 {
+                for t in 0..top {
+                    let ex = slots_v[r * top + t] as usize;
+                    let wgt = weights_v[r * top + t];
+                    let mut hid = vec![0.0f32; m_ff];
+                    for j in 0..m_ff {
+                        let (mut gv, mut uv) = (0.0f32, 0.0f32);
+                        for c in 0..k {
+                            let xv = x_f[r * k + c];
+                            gv += xv * wg_f[(ex * m_ff + j) * k + c];
+                            uv += xv * wu_f[(ex * m_ff + j) * k + c];
+                        }
+                        gv = gv.min(limit);
+                        uv = uv.clamp(-limit, limit);
+                        hid[j] = (gv / (1.0 + (-gv).exp())) * uv;
+                    }
+                    for o in 0..h_out {
+                        let mut acc = 0.0f32;
+                        for j in 0..m_ff {
+                            acc += hid[j] * wd_f[(ex * h_out + o) * m_ff + j];
+                        }
+                        want[r * h_out + o] += acc * wgt;
+                    }
+                }
+            }
+
+            let solo: Vec<Vec<u32>> = (0..32)
+                .map(|r| {
+                    let y1 = call(r, 1);
+                    assert!(
+                        max_abs_err(&read_f32(&y1), &want[r * h_out..(r + 1) * h_out]) <= 5e-4,
+                        "affine4_routed_decode top={top} r={r}"
+                    );
+                    read_bits(&y1)
+                })
+                .collect();
+            for &m in &ms {
+                let ym = call(0, m);
+                let bits = read_bits(&ym);
+                for r in 0..m {
+                    assert_eq!(
+                        &bits[r * h_out..(r + 1) * h_out],
+                        solo[r].as_slice(),
+                        "affine4_routed_decode top={top} M={m} r={r}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bf16_routed_decode_split_fused_asymmetric_clamp_and_row_invariant() {
+    if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        assert_ne!(std::env::var("MLX_TEST_REQUIRE_METAL").as_deref(), Ok("1"));
+        return;
+    }
+    crate::models::hy_v4_flash::exact_f32();
+    let mut rng = Rng::new(0xBF16_0001);
+    let limit = 10.0f32;
+
+    // Test both FAST_K/FAST_M (K=256, M=256, H=64) and non-FAST (K=132, M=76, odd H=37).
+    for &(e, k, m_ff, h_out) in &[(20usize, 256usize, 256usize, 64usize), (20, 132, 76, 37)] {
+        // Use large amplitude so gate/up pre-activations deliberately exceed +10 AND -10!
+        let wg_bf16 = as_dt(
+            &arr(&rng.vec_f32(e * m_ff * k, 1.8), &[e, m_ff, k]),
+            DType::BFloat16,
+        );
+        let wu_bf16 = as_dt(
+            &arr(&rng.vec_f32(e * m_ff * k, 1.8), &[e, m_ff, k]),
+            DType::BFloat16,
+        );
+        let wd_bf16 = as_dt(
+            &arr(&rng.vec_f32(e * h_out * m_ff, 0.25), &[e, h_out, m_ff]),
+            DType::BFloat16,
+        );
+        // Fused [E, 2*M, K] where [:M] = gate, [M:] = up.
+        let wgu_fused = MxArray::concatenate(&wg_bf16, &wu_bf16, 1).unwrap();
+
+        let wg_f = read_f32(&as_dt(&wg_bf16, DType::Float32));
+        let wu_f = read_f32(&as_dt(&wu_bf16, DType::Float32));
+        let wd_f = read_f32(&as_dt(&wd_bf16, DType::Float32));
+        let x_all = arr(&rng.vec_f32(32 * k, 2.5), &[32, k]);
+        let x_f = read_f32(&x_all);
+
+        for &top in &[3usize, 16usize] {
+            let mut slots_v = Vec::with_capacity(32 * top);
+            let mut weights_v = Vec::with_capacity(32 * top);
+            for r in 0..32 {
+                let mut picked: Vec<u32> = (0..top).map(|t| ((r * 3 + t * 4) % e) as u32).collect();
+                picked.sort_unstable();
+                slots_v.extend_from_slice(&picked);
+                for t in 0..top {
+                    weights_v.push(0.1 + 0.02 * (((r + t) % 5) as f32));
+                }
+            }
+            let sl_all = MxArray::from_uint32(&slots_v, &[32, top as i64]).unwrap();
+            let wt_all = arr(&weights_v, &[32, top]);
+
+            // Pure-FP32 reference with ASYMMETRIC clamp AND check symmetric clamp diverges!
+            let mut want = vec![0.0f32; 32 * h_out];
+            let mut sym_want = vec![0.0f32; 32 * h_out];
+            let mut saw_neg_gate_past_lim = false;
+            let mut saw_pos_gate_past_lim = false;
+            let mut saw_neg_up_past_lim = false;
+            let mut saw_pos_up_past_lim = false;
+            for r in 0..32 {
+                for t in 0..top {
+                    let ex = slots_v[r * top + t] as usize;
+                    let wgt = weights_v[r * top + t];
+                    let mut hid = vec![0.0f32; m_ff];
+                    let mut hid_sym = vec![0.0f32; m_ff];
+                    for j in 0..m_ff {
+                        let (mut gv, mut uv) = (0.0f32, 0.0f32);
+                        for c in 0..k {
+                            let xv = x_f[r * k + c];
+                            gv += xv * wg_f[(ex * m_ff + j) * k + c];
+                            uv += xv * wu_f[(ex * m_ff + j) * k + c];
+                        }
+                        if gv < -limit - 2.0 {
+                            saw_neg_gate_past_lim = true;
+                        }
+                        if gv > limit + 2.0 {
+                            saw_pos_gate_past_lim = true;
+                        }
+                        if uv < -limit - 2.0 {
+                            saw_neg_up_past_lim = true;
+                        }
+                        if uv > limit + 2.0 {
+                            saw_pos_up_past_lim = true;
+                        }
+                        let ga = gv.min(limit);
+                        let gs = gv.clamp(-limit, limit);
+                        let uc = uv.clamp(-limit, limit);
+                        hid[j] = (ga / (1.0 + (-ga).exp())) * uc;
+                        hid_sym[j] = (gs / (1.0 + (-gs).exp())) * uc;
+                    }
+                    for o in 0..h_out {
+                        let (mut acc, mut acc_s) = (0.0f32, 0.0f32);
+                        for j in 0..m_ff {
+                            let wv = wd_f[(ex * h_out + o) * m_ff + j];
+                            acc += hid[j] * wv;
+                            acc_s += hid_sym[j] * wv;
+                        }
+                        want[r * h_out + o] += acc * wgt;
+                        sym_want[r * h_out + o] += acc_s * wgt;
+                    }
+                }
+            }
+            assert!(
+                saw_neg_gate_past_lim
+                    && saw_pos_gate_past_lim
+                    && saw_neg_up_past_lim
+                    && saw_pos_up_past_lim,
+                "test inputs must exercise both sides of ±limit"
+            );
+            assert!(
+                max_abs_err(&want, &sym_want) > 1e-4,
+                "asymmetric vs symmetric clamp must differ noticeably"
+            );
+
+            let call_split = |lo: usize, len: usize| {
+                try_bf16_routed_decode(
+                    &slice_axis(&x_all, false, lo, lo + len),
+                    &slice_axis(&sl_all, false, lo, lo + len),
+                    &slice_axis(&wt_all, false, lo, lo + len),
+                    &wg_bf16,
+                    Some(&wu_bf16),
+                    &wd_bf16,
+                    limit,
+                )
+                .unwrap()
+                .expect("bf16_routed_decode split")
+            };
+            let call_fused = |lo: usize, len: usize| {
+                try_bf16_routed_decode(
+                    &slice_axis(&x_all, false, lo, lo + len),
+                    &slice_axis(&sl_all, false, lo, lo + len),
+                    &slice_axis(&wt_all, false, lo, lo + len),
+                    &wgu_fused,
+                    None,
+                    &wd_bf16,
+                    limit,
+                )
+                .unwrap()
+                .expect("bf16_routed_decode fused")
+            };
+
+            let solo: Vec<Vec<u32>> = (0..32)
+                .map(|r| {
+                    let ys = call_split(r, 1);
+                    let yf = call_fused(r, 1);
+                    let bs = read_bits(&ys);
+                    let bf = read_bits(&yf);
+                    assert_eq!(
+                        bs, bf,
+                        "bf16 ({k},{m_ff},{h_out}) top={top} r={r} split vs fused"
+                    );
+                    let err = max_abs_err(&read_f32(&ys), &want[r * h_out..(r + 1) * h_out]);
+                    assert!(
+                        err <= 2e-3,
+                        "bf16 ({k},{m_ff},{h_out}) top={top} r={r}: max_abs={err:e}"
+                    );
+                    bs
+                })
+                .collect();
+
+            for &m in &[1usize, 6, 12, 24, 32] {
+                let ys = call_split(0, m);
+                let yf = call_fused(0, m);
+                let bs = read_bits(&ys);
+                let bf = read_bits(&yf);
+                assert_eq!(
+                    bs, bf,
+                    "bf16 ({k},{m_ff},{h_out}) top={top} M={m} split vs fused"
+                );
+                for r in 0..m {
+                    assert_eq!(
+                        &bs[r * h_out..(r + 1) * h_out],
+                        solo[r].as_slice(),
+                        "bf16 ({k},{m_ff},{h_out}) top={top} M={m} r={r} row-invariance"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn q8_prefill_hilo_kernels_parity_and_bitwise_row_invariant() {
+    if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        assert_ne!(std::env::var("MLX_TEST_REQUIRE_METAL").as_deref(), Ok("1"));
+        return;
+    }
+    crate::models::hy_v4_flash::exact_f32();
+    let mut rng = Rng::new(0x4849_4C4F);
+    let hilo_ms = [6usize, 12, 18, 24, 32];
+
+    // 1. q8_dense_prefill_hilo (and RowKind::Decode dispatch via moe::qlinear_for).
+    for &(n, k) in &[(73usize, 192usize), (256, 512)] {
+        let q8 = make_sym_q8(&mut rng, n, k, 0.5 / (k as f32).sqrt());
+        let (qw, qs, _) = q8.qmm_parts().unwrap();
+        let wt = q8.f32().unwrap().transpose(Some(&[1, 0])).unwrap();
+        let x_all = arr(&rng.vec_f32(32 * k, 1.0), &[32, k]);
+        let ref_all = read_f32(&x_all.matmul(&wt).unwrap());
+
+        let call_hilo = |m: usize| {
+            let xm = slice_axis(&x_all, false, 0, m);
+            let h = unsafe {
+                mlx_sys::mlx_hy4_q8_dense_prefill_hilo(
+                    xm.as_raw_ptr(),
+                    qw.as_raw_ptr(),
+                    qs.as_raw_ptr(),
+                    std::ptr::null_mut(),
+                    false,
+                )
+            };
+            assert!(!h.is_null(), "q8_dense_prefill_hilo ({n},{k}) M={m}");
+            MxArray::from_handle(h, "test q8_dense_prefill_hilo").unwrap()
+        };
+
+        let y32 = call_hilo(32);
+        let bits32 = read_bits(&y32);
+        let err32 = max_abs_err(&read_f32(&y32), &ref_all);
+        assert!(
+            err32 <= 1e-4,
+            "q8_dense_prefill_hilo ({n},{k}) M=32 max_abs={err32:e}"
+        );
+        for &m in &hilo_ms {
+            let ym = call_hilo(m);
+            assert_eq!(
+                read_bits(&ym),
+                &bits32[..m * n],
+                "q8_dense_prefill_hilo ({n},{k}) M={m} vs M=32"
+            );
+            // Decode dispatch uses hi+lo for M=6..=32 (bitwise identical to direct call).
+            let via_dec = crate::models::hy_v4_flash::moe::qlinear_for(
+                &slice_axis(&x_all, false, 0, m),
+                &q8,
+                crate::models::hy_v4_flash::moe::RowKind::Decode,
+            )
+            .unwrap();
+            assert_eq!(
+                read_bits(&via_dec),
+                &bits32[..m * n],
+                "qlinear_for Decode ({n},{k}) M={m}"
+            );
+        }
+        // M = 1..=5 stay on scalar decode and are bitwise invariant within 1..=5.
+        assert_row_invariant(
+            |r| {
+                crate::models::hy_v4_flash::moe::qlinear_for(
+                    &slice_axis(&x_all, false, r, r + 1),
+                    &q8,
+                    crate::models::hy_v4_flash::moe::RowKind::Decode,
+                )
+                .unwrap()
+            },
+            |m| {
+                crate::models::hy_v4_flash::moe::qlinear_for(
+                    &slice_axis(&x_all, false, 0, m),
+                    &q8,
+                    crate::models::hy_v4_flash::moe::RowKind::Decode,
+                )
+                .unwrap()
+            },
+            &[1, 2, 4, 5],
+            &format!("qlinear_for Decode scalar ({n},{k})"),
+        );
+    }
+
+    // 2. q8_grouped_prefill_hilo (K=192 and K=512) and q8_grouped_prefill_gated_hilo (K=512).
+    let grouped_f32_ref = |w: &Dense, x_mgh: &MxArray, g: usize, n: usize, k: usize| -> MxArray {
+        let wf = w
+            .f32()
+            .unwrap()
+            .reshape(&[g as i64, n as i64, k as i64])
+            .unwrap()
+            .transpose(Some(&[0, 2, 1]))
+            .unwrap();
+        let xg = x_mgh.transpose(Some(&[1, 0, 2])).unwrap();
+        xg.matmul(&wf).unwrap().transpose(Some(&[1, 0, 2])).unwrap()
+    };
+    for &(g, n, k, gated) in &[
+        (4usize, 64usize, 192usize, false),
+        (4, 32, 512, false),
+        (4, 32, 512, true),
+    ] {
+        let q8 = make_sym_q8(&mut rng, g * n, k, 0.5 / (k as f32).sqrt());
+        let (qw, qs, _) = q8.qmm_parts().unwrap();
+        let x_all = arr(&rng.vec_f32(32 * g * k, 1.0), &[32, g, k]);
+        let gate_all = gated.then(|| arr(&rng.vec_f32(32 * g * n, 1.0), &[32, g * n]));
+        let want_base = grouped_f32_ref(&q8, &x_all, g, n, k);
+        let want_all = if let Some(ref ga) = gate_all {
+            let sig = Activations::sigmoid(ga).unwrap();
+            read_f32(
+                &want_base
+                    .reshape(&[32, (g * n) as i64])
+                    .unwrap()
+                    .mul(&sig)
+                    .unwrap(),
+            )
+        } else {
+            read_f32(&want_base)
+        };
+        let row_elems = g * n;
+        let call_hilo = |m: usize| {
+            let xm = slice_axis(&x_all, false, 0, m);
+            let h = if let Some(ref ga) = gate_all {
+                let gm = slice_axis(ga, false, 0, m);
+                unsafe {
+                    mlx_sys::mlx_hy4_q8_grouped_prefill_gated_hilo(
+                        xm.as_raw_ptr(),
+                        qw.as_raw_ptr(),
+                        qs.as_raw_ptr(),
+                        std::ptr::null_mut(),
+                        gm.as_raw_ptr(),
+                        false,
+                    )
+                }
+            } else {
+                unsafe {
+                    mlx_sys::mlx_hy4_q8_grouped_prefill_hilo(
+                        xm.as_raw_ptr(),
+                        qw.as_raw_ptr(),
+                        qs.as_raw_ptr(),
+                        std::ptr::null_mut(),
+                        false,
+                    )
+                }
+            };
+            assert!(
+                !h.is_null(),
+                "q8_grouped_prefill_hilo ({g},{n},{k},gated={gated}) M={m}"
+            );
+            MxArray::from_handle(h, "test q8_grouped_prefill_hilo").unwrap()
+        };
+
+        let y32 = call_hilo(32);
+        let bits32 = read_bits(&y32);
+        let err32 = max_abs_err(&read_f32(&y32), &want_all);
+        assert!(
+            err32 <= 1e-4,
+            "q8_grouped_prefill_hilo ({g},{n},{k},gated={gated}) M=32 max_abs={err32:e}"
+        );
+        for &m in &hilo_ms {
+            let ym = call_hilo(m);
+            assert_eq!(
+                read_bits(&ym),
+                &bits32[..m * row_elems],
+                "q8_grouped_prefill_hilo ({g},{n},{k},gated={gated}) M={m} vs M=32"
+            );
+            if !gated {
+                let via_dec = crate::models::hy_v4_flash::attention::grouped_mm_t_mgh_out_for(
+                    &q8,
+                    &slice_axis(&x_all, false, 0, m),
+                    g as i64,
+                    false,
+                    crate::models::hy_v4_flash::moe::RowKind::Decode,
+                )
+                .unwrap();
+                assert_eq!(
+                    read_bits(&via_dec),
+                    &bits32[..m * row_elems],
+                    "grouped_mm_t_mgh_out_for Decode ({g},{n},{k}) M={m}"
+                );
+            }
+        }
+    }
+
+    // 3. q8_dual_down_prefill_hilo (limit = 0.0 and 10.0) + try_q8_dual_down_add Decode dispatch.
+    for &(n, k) in &[(71usize, 192usize), (256, 512)] {
+        let sc = 0.5 / (k as f32).sqrt();
+        let w_up = make_sym_q8(&mut rng, n, k, sc);
+        let w_sd = make_sym_q8(&mut rng, n, k, sc);
+        let (wu_q, wu_s, _) = w_up.qmm_parts().unwrap();
+        let (ws_q, ws_s, _) = w_sd.qmm_parts().unwrap();
+        let wf_up = w_up.f32().unwrap().transpose(Some(&[1, 0])).unwrap();
+        let wf_sd = w_sd.f32().unwrap().transpose(Some(&[1, 0])).unwrap();
+        let rl_all = arr(&rng.vec_f32(32 * k, 1.0), &[32, k]);
+        let sgu_all = arr(&rng.vec_f32(32 * 2 * k, 1.5), &[32, 2 * k]);
+        let ki = k as i64;
+        for lim in [0.0f32, 10.0f32] {
+            let sg = sgu_all.slice(&[0, 0], &[32, ki]).unwrap();
+            let su = sgu_all.slice(&[0, ki], &[32, 2 * ki]).unwrap();
+            let act = if lim > 0.0 {
+                Activations::swiglu_clamped_compiled(&sg, &su, lim).unwrap()
+            } else {
+                Activations::swiglu_compiled(&sg, &su).unwrap()
+            };
+            let want_all = read_f32(
+                &rl_all
+                    .matmul(&wf_up)
+                    .unwrap()
+                    .add(&act.matmul(&wf_sd).unwrap())
+                    .unwrap(),
+            );
+            let call_hilo = |m: usize| {
+                let rl = slice_axis(&rl_all, false, 0, m);
+                let sgu = slice_axis(&sgu_all, false, 0, m);
+                let h = unsafe {
+                    mlx_sys::mlx_hy4_q8_dual_down_prefill_hilo(
+                        rl.as_raw_ptr(),
+                        sgu.as_raw_ptr(),
+                        wu_q.as_raw_ptr(),
+                        wu_s.as_raw_ptr(),
+                        ws_q.as_raw_ptr(),
+                        ws_s.as_raw_ptr(),
+                        lim,
+                    )
+                };
+                assert!(
+                    !h.is_null(),
+                    "q8_dual_down_prefill_hilo ({n},{k}) lim={lim} M={m}"
+                );
+                MxArray::from_handle(h, "test q8_dual_down_prefill_hilo").unwrap()
+            };
+
+            let y32 = call_hilo(32);
+            let bits32 = read_bits(&y32);
+            let err32 = max_abs_err(&read_f32(&y32), &want_all);
+            assert!(
+                err32 <= 1e-4,
+                "q8_dual_down_prefill_hilo ({n},{k}) lim={lim} M=32 max_abs={err32:e}"
+            );
+            for &m in &hilo_ms {
+                let ym = call_hilo(m);
+                assert_eq!(
+                    read_bits(&ym),
+                    &bits32[..m * n],
+                    "q8_dual_down_prefill_hilo ({n},{k}) lim={lim} M={m} vs M=32"
+                );
+                let via_try = try_q8_dual_down_add(
+                    &slice_axis(&rl_all, false, 0, m),
+                    &slice_axis(&sgu_all, false, 0, m),
+                    &w_up,
+                    &w_sd,
+                    lim,
+                    true,
+                )
+                .unwrap()
+                .expect("try_q8_dual_down_add hilo");
+                assert_eq!(
+                    read_bits(&via_try),
+                    &bits32[..m * n],
+                    "try_q8_dual_down_add Decode ({n},{k}) lim={lim} M={m}"
+                );
+            }
+        }
     }
 }

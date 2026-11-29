@@ -2498,8 +2498,9 @@ describe('the New Work screen: a mode picked before the first message', () => {
 });
 
 describe('files on the shared New screen', () => {
-  it('a picture attached in Chat blocks Send in Work with the Work sentence, and the + row says text files and PDFs', async () => {
+  it('a picture attached in Chat carries over to Work on an image model, sends in Work, and blocks on a text-only model', async () => {
     chooseFolder({ kind: 'folder', path: FOLDER });
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUg==';
     writeAttachments(NEW_PLACE, [
       {
         id: 'mode-pic',
@@ -2507,14 +2508,18 @@ describe('files on the shared New screen', () => {
         name: 'shot.png',
         mediaType: 'image/png',
         bytes: 16,
-        dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==',
+        dataUrl: `data:image/png;base64,${pngBase64}`,
       },
     ]);
-    const vision: ChatHostState = {
+    const visionHost = (images: boolean): ChatHostState => ({
       ...READY_CHAT_HOST,
-      models: [{ ...READY_CHAT_HOST.models[0]!, images: true }],
-    };
-    await open('/chat?mode=chat', (text) => text.includes(CHAT.heroChatTitle), { host: vision });
+      models: [{ ...READY_CHAT_HOST.models[0]!, images }],
+    });
+    await open('/chat?mode=chat', (text) => text.includes(CHAT.heroChatTitle), {
+      host: visionHost(true),
+      routes: { 'POST /chat/conversations': { conversation: info('w-pic'), turnId: 't1' } },
+      conversations: { 'w-pic': sync('w-pic') },
+    });
     const form = (): HTMLFormElement =>
       page!.container.querySelector<HTMLFormElement>(`form[aria-label="${CHAT.composerLabel}"]`)!;
     const area = form().querySelector('textarea')!;
@@ -2524,15 +2529,54 @@ describe('files on the shared New screen', () => {
     });
     const send = (): HTMLButtonElement => [...form().querySelectorAll('button')].at(-1)!;
     expect(send().disabled).toBe(false);
-    expect(shown(form())).not.toContain(CHAT.attach.chipWork);
+    expect(shown(form())).not.toContain(CHAT.attach.chipModel);
+
+    // Switch to Work on an image model: the picture stays sendable and the + menu has no restriction note.
     click(buttonIn(page!.container, CHAT.modeWork));
     await waitFor(() => shown().includes(CHAT.heroWorkTitle));
-    expect(shown(form())).toContain(CHAT.attach.chipWork);
-    expect(shown(form())).toContain(CHAT.attach.blockedWork);
+    expect(shown(form())).toContain('shot.png');
+    expect(shown(form())).not.toContain(CHAT.attach.chipModel);
+    expect(shown(form())).not.toContain(CHAT.attach.blockedModel);
+    expect(send().disabled).toBe(false);
+    click(buttonIn(form(), CHAT.tools));
+    await waitFor(() => byRole(document.body, 'menu', CHAT.tools) !== null);
+    const visionRow = byRole(document.body, 'menuitem', CHAT.attach.row)!;
+    expect(visionRow.getAttribute('aria-describedby')).toBeNull();
+    click(buttonIn(form(), CHAT.tools));
+    await waitFor(() => byRole(document.body, 'menu', CHAT.tools) === null);
+
+    // Switch to a text-only model in Work: the chip stays with chipModel, Send is off, and + menu says noteNoImages.
+    act(() => api!.emitChatHost({ type: 'state', state: visionHost(false) }));
+    await waitFor(() => shown(form()).includes(CHAT.attach.chipModel));
+    expect(shown(form())).toContain(CHAT.attach.blockedModel);
     expect(send().disabled).toBe(true);
     click(buttonIn(form(), CHAT.tools));
     await waitFor(() => byRole(document.body, 'menu', CHAT.tools) !== null);
-    const row = byRole(document.body, 'menuitem', CHAT.attach.row)!;
-    expect(row.textContent).toContain(CHAT.attach.noteWorkPdf);
+    const blindRow = byRole(document.body, 'menuitem', CHAT.attach.row)!;
+    expect(blindRow.textContent).toContain(CHAT.attach.noteNoImages);
+    click(buttonIn(form(), CHAT.tools));
+    await waitFor(() => byRole(document.body, 'menu', CHAT.tools) === null);
+
+    // Picking a PNG on a text-only model in Work refuses it with imageModel.
+    const picker = page!.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const picked = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'picked.png', { type: 'image/png' });
+    Object.defineProperty(picker, 'files', { value: [picked], configurable: true });
+    act(() => {
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await waitFor(() => shown(form()).includes(fill(CHAT.attach.errors.imageModel, { name: 'picked.png' })));
+
+    // Switch back to an image model in Work and send: the POST carries mode 'work' and the image attachment.
+    act(() => api!.emitChatHost({ type: 'state', state: visionHost(true) }));
+    await waitFor(() => !send().disabled);
+    click(send());
+    await waitFor(() => calls.some((c) => c.method === 'POST' && pathOf(c) === '/chat/conversations'));
+    const posted = calls.find((c) => c.method === 'POST' && pathOf(c) === '/chat/conversations')!;
+    expect(posted.body).toMatchObject({
+      mode: 'work',
+      cwd: FOLDER,
+      text: 'What is on it?',
+      attachments: [{ kind: 'image', mediaType: 'image/png', data: pngBase64 }],
+    });
   });
 });

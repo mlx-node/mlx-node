@@ -15,6 +15,7 @@ import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, sep } from 'node:path';
 
 import type { ListFileEntry } from '@huggingface/hub';
+import { isGgufProjectorName } from '@mlx-node/lm/model-discovery';
 
 import {
   DOWNLOAD_COMPLETE_MARKER,
@@ -261,7 +262,7 @@ export async function recordInstalled(dir: string, record: DownloadCompletion, c
 }
 
 /** The folder part of a catalog path: `''` at the root. */
-function catalogFolder(path: string): string {
+export function catalogFolder(path: string): string {
   const at = path.lastIndexOf('/');
   return at < 0 ? '' : path.slice(0, at);
 }
@@ -270,8 +271,10 @@ function catalogFolder(path: string): string {
  * The mode of a Locate. `shared` when every used weight-like file is on the disk of the models folder: the app gives
  * each a second name, and the engine reads beside the app's names. Otherwise `linked`, which the engine can use only
  * when it finds everything beside the real weights: each weight-like file keeps its catalog name (`name` otherwise,
- * the Hugging Face cache case), the weight-like files of one catalog folder are in one real folder, and every wanted
- * file of the primary weights' catalog folder is used from that real folder (`sibling` otherwise, naming the file).
+ * the Hugging Face cache case), the weight-like files of one catalog folder are in one real folder, every wanted
+ * file of the primary weights' catalog folder is used from that real folder, and any wanted vision projector in the
+ * parent of the primary weights' catalog folder is used beside the real weights or in their parent folder (`sibling`
+ * otherwise, naming the file).
  */
 export function pickMode(
   used: readonly Pick<LocateUse, 'path' | 'realPath' | 'fingerprint'>[],
@@ -295,11 +298,26 @@ export function pickMode(
   }
   const primaryFolder = catalogFolder(primary);
   const beside = realFolders.get(primaryFolder);
+  const parentFolder = primaryFolder === '' ? undefined : catalogFolder(primaryFolder);
+  const besideParent = beside === undefined || parentFolder === undefined ? undefined : dirname(beside);
   for (const path of wanted) {
-    if (catalogFolder(path) !== primaryFolder) continue;
-    const item = used.find((candidate) => candidate.path === path);
-    if (item === undefined || dirname(item.realPath) !== beside || basename(item.realPath) !== basename(path)) {
-      return { refuse: 'sibling', file: basename(path) };
+    const folder = catalogFolder(path);
+    if (folder === primaryFolder) {
+      const item = used.find((candidate) => candidate.path === path);
+      if (item === undefined || dirname(item.realPath) !== beside || basename(item.realPath) !== basename(path)) {
+        return { refuse: 'sibling', file: basename(path) };
+      }
+      continue;
+    }
+    if (parentFolder !== undefined && folder === parentFolder && isGgufProjectorName(basename(path))) {
+      const item = used.find((candidate) => candidate.path === path);
+      if (
+        item === undefined ||
+        (dirname(item.realPath) !== besideParent && dirname(item.realPath) !== beside) ||
+        basename(item.realPath) !== basename(path)
+      ) {
+        return { refuse: 'sibling', file: basename(path) };
+      }
     }
   }
   return { mode: 'linked' };

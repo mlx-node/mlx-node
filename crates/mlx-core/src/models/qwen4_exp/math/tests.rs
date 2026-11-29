@@ -747,3 +747,1101 @@ mod pass_length_tests {
         );
     }
 }
+
+mod splash_kernel_upgrade_tests {
+    use super::super::super::weights::Weight;
+    use super::super::*;
+    use std::sync::Arc;
+
+    fn xorshift(mut seed: u32) -> impl FnMut() -> u32 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        }
+    }
+
+    fn bf16_rows(
+        rows: i64,
+        width: i64,
+        scale: f32,
+        shift: f32,
+        next: &mut impl FnMut() -> u32,
+    ) -> MxArray {
+        let values: Vec<f32> = (0..rows * width)
+            .map(|_| (next() % 1024) as f32 * scale - shift)
+            .collect();
+        MxArray::from_float32(&values, &[1, rows, width])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+    }
+
+    fn q8_bank_scaled(
+        n: usize,
+        k: usize,
+        inv_scale: f32,
+        next: &mut impl FnMut() -> u32,
+    ) -> Weight {
+        let codes: Vec<u32> = (0..n * k / 4).map(|_| next()).collect();
+        let scales: Vec<f32> = (0..n * k / 32)
+            .map(|_| (next() % 97 + 1) as f32 / inv_scale)
+            .collect();
+        let biases: Vec<f32> = scales
+            .iter()
+            .map(|s| -s * (64 + next() % 129) as f32)
+            .collect();
+        Weight {
+            values: MxArray::from_uint32(&codes, &[n as i64, (k / 4) as i64]).unwrap(),
+            dense_bf16: None,
+            scales: Some(
+                MxArray::from_float32(&scales, &[n as i64, (k / 32) as i64])
+                    .unwrap()
+                    .astype(DType::Float16)
+                    .unwrap(),
+            ),
+            biases: Some(
+                MxArray::from_float32(&biases, &[n as i64, (k / 32) as i64])
+                    .unwrap()
+                    .astype(DType::Float16)
+                    .unwrap(),
+            ),
+            group: 32,
+            bits: 8,
+            mode: "affine".into(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        }
+    }
+
+    fn q8_bank(n: usize, k: usize, next: &mut impl FnMut() -> u32) -> Weight {
+        q8_bank_scaled(n, k, 16384., next)
+    }
+
+    fn expert_banks_dims(
+        experts: usize,
+        h: usize,
+        m: usize,
+        gate_bits: usize,
+        down_bits: usize,
+        next: &mut impl FnMut() -> u32,
+    ) -> ([Arc<Weight>; 3], [Arc<Weight>; 3]) {
+        // Realistic zero-centered Qwen3.8-Flash-Next weight distributions (~1/sqrt(K))
+        // so gate/up/SwiGLU/down activations have real transformer O(1..3) magnitudes.
+        let mut bank = |e: usize, n: usize, k: usize, bits: usize, affine: bool| {
+            let values: Vec<u32> = (0..e * n * k * bits / 32).map(|_| next()).collect();
+            let q_mid = ((1u32 << bits) as f32 - 1.0) * 0.5;
+            let (scales, biases) = if affine {
+                let target_std = 1.0 / (k as f32).sqrt();
+                let q_std = ((1u32 << bits) as f32) / 3.464;
+                let base_s = target_std / q_std;
+                let count = e * n * k / 32;
+                let mut s_vals = Vec::with_capacity(count);
+                let mut b_vals = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let s = base_s * (0.5 + (next() % 100) as f32 / 100.0);
+                    let sf = half::f16::from_f32(s);
+                    let bf = half::f16::from_f32(-sf.to_f32() * q_mid);
+                    s_vals.push(sf.to_bits());
+                    b_vals.push(bf.to_bits());
+                }
+                (
+                    MxArray::from_float16(&s_vals, &[(e * n) as i64, (k / 32) as i64]).unwrap(),
+                    MxArray::from_float16(&b_vals, &[(e * n) as i64, (k / 32) as i64]).unwrap(),
+                )
+            } else {
+                // K-quant (`q4k`/`q5k`): `w = (d * sc) * q - (dmin * m)`.
+                // Set `m == sc` and `dmin ~= d * q_mid` so each group is zero-centered.
+                let target_std = 1.0 / (k as f32).sqrt();
+                let q_std = ((1u32 << bits) as f32) / 3.464;
+                let base_d = target_std / (q_std * 8.0);
+                let n_groups = e * n * (k / 32);
+                let mut sm_vals = Vec::with_capacity(n_groups * 2);
+                for _ in 0..n_groups {
+                    let sc = (next() % 15 + 1) as u8;
+                    let m_code = sc;
+                    sm_vals.push(sc);
+                    sm_vals.push(m_code);
+                }
+                let n_super = e * n * (k / 256);
+                let mut dm_vals = Vec::with_capacity(n_super * 2);
+                for _ in 0..n_super {
+                    let d = base_d * (0.5 + (next() % 100) as f32 / 100.0);
+                    let df = half::f16::from_f32(d);
+                    let dmin = half::f16::from_f32(df.to_f32() * q_mid);
+                    dm_vals.push(df.to_bits());
+                    dm_vals.push(dmin.to_bits());
+                }
+                (
+                    MxArray::from_uint8(&sm_vals, &[(e * n) as i64, (k / 16) as i64]).unwrap(),
+                    MxArray::from_float16(&dm_vals, &[(e * n) as i64, (k / 128) as i64]).unwrap(),
+                )
+            };
+            Arc::new(Weight {
+                dense_bf16: None,
+                values: MxArray::from_uint32(&values, &[(e * n) as i64, (k * bits / 32) as i64])
+                    .unwrap(),
+                scales: Some(scales),
+                biases: Some(biases),
+                group: 32,
+                bits: bits as i32,
+                mode: if affine {
+                    "affine"
+                } else if bits == 4 {
+                    "q4k"
+                } else {
+                    "q5k"
+                }
+                .into(),
+                q8_symmetric_128: false,
+                qlinear: None,
+            })
+        };
+        (
+            [
+                bank(experts, m, h, gate_bits, false),
+                bank(experts, m, h, gate_bits, false),
+                bank(experts, h, m, down_bits, true),
+            ],
+            [
+                bank(1, m, h, 8, true),
+                bank(1, m, h, 8, true),
+                bank(1, h, m, 8, true),
+            ],
+        )
+    }
+
+    fn row_slice(a: &MxArray, j: i64) -> MxArray {
+        a.slice_axis(1, j, j + 1).unwrap()
+    }
+
+    fn gate_row(a: &MxArray, j: i64) -> MxArray {
+        row_slice(a, j)
+            .astype(DType::Float32)
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap()
+    }
+
+    fn stack_rows(parts: &[MxArray]) -> MxArray {
+        MxArray::concatenate_many(parts.iter().collect(), Some(1)).unwrap()
+    }
+
+    fn f32_bits(a: &MxArray) -> Vec<u32> {
+        a.astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    }
+
+    fn bf16_ulp_dist(a: f32, b: f32) -> u32 {
+        let to_ord = |v: f32| -> u16 {
+            let bits = ((v.to_bits() + 0x7fff + ((v.to_bits() >> 16) & 1)) >> 16) as u16;
+            if (bits & 0x8000) != 0 {
+                !bits
+            } else {
+                bits | 0x8000
+            }
+        };
+        to_ord(a).abs_diff(to_ord(b)) as u32
+    }
+
+    fn assert_close_bf16(got: &MxArray, want: &MxArray, max_tol: f32, what: &str) {
+        let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let w = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert_eq!(g.len(), w.len(), "{what}: length mismatch");
+        let mut max_diff = 0.0f32;
+        let mut max_rel = 0.0f32;
+        let mut max_ulp = 0u32;
+        let mut worst_idx = 0usize;
+        for (i, (&gv, &wv)) in g.iter().zip(w.iter()).enumerate() {
+            assert!(
+                gv.is_finite() && wv.is_finite(),
+                "{what}: non-finite at {i}: got={gv} want={wv}"
+            );
+            let d = (gv - wv).abs();
+            let rel = d / wv.abs().max(1.0);
+            let ulp = bf16_ulp_dist(gv, wv);
+            if d > max_diff {
+                max_diff = d;
+                worst_idx = i;
+            }
+            if rel > max_rel {
+                max_rel = rel;
+            }
+            if ulp > max_ulp {
+                max_ulp = ulp;
+            }
+        }
+        assert!(
+            max_diff <= max_tol,
+            "{what}: max_abs_diff={max_diff} > {max_tol} at {worst_idx} (got={} want={}, max_rel={max_rel:.5}, max_ulp={max_ulp})",
+            g[worst_idx],
+            w[worst_idx]
+        );
+    }
+
+    /// Upgrade 1: Deleting the scalar `ROWS > 4` fallback and tiling `TILE ∈ {1, 4}`
+    /// preserves 0-ULP bit-exact parity across ALL `R = 1..=16` for `dense_decode_rows`,
+    /// `mixer_act_rows`, and `hyper_up_rows`.
+    #[test]
+    fn tiled_decode_rows_preserve_m1_bits_up_to_16() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        let mut next = xorshift(0x51a7_beef);
+        let dense_w = q8_bank(320, 2560, &mut next);
+        let tail_w = q8_bank(20, 288, &mut next);
+        let down = q8_bank(320, 10240, &mut next);
+        let up = q8_bank(10240, 320, &mut next);
+
+        for r in [1i64, 2, 3, 4, 5, 7, 8, 9, 11, 16] {
+            for (tag, w, k) in [("fast", &dense_w, 2560i64), ("tail", &tail_w, 288i64)] {
+                let x = bf16_rows(r, k, 1. / 256., 2., &mut next);
+                let (s, b) = (w.scales.as_ref().unwrap(), w.biases.as_ref().unwrap());
+                let singles: Vec<MxArray> = (0..r)
+                    .map(|j| {
+                        crate::kernels::qwen4::metal::dense_decode(
+                            &row_slice(&x, j),
+                            &w.values,
+                            s,
+                            b,
+                        )
+                        .unwrap()
+                        .unwrap()
+                    })
+                    .collect();
+                let got = rows::dense_decode(w, &x).unwrap().unwrap();
+                assert_eq!(
+                    f32_bits(&got),
+                    f32_bits(&stack_rows(&singles)),
+                    "dense_decode_rows {tag} R={r} must be 0-ULP bit-exact to M=1"
+                );
+            }
+
+            let mix_x = bf16_rows(r, 10240, 1. / 256., 2., &mut next);
+            let (ds, db) = (down.scales.as_ref().unwrap(), down.biases.as_ref().unwrap());
+            let mix_singles: Vec<MxArray> = (0..r)
+                .map(|j| {
+                    crate::kernels::qwen4::metal::decode_mixer_act(
+                        &row_slice(&mix_x, j),
+                        &down.values,
+                        ds,
+                        db,
+                    )
+                    .unwrap()
+                    .unwrap()
+                })
+                .collect();
+            let mix_got = rows::mixer_act(&down, &mix_x).unwrap().unwrap();
+            assert_eq!(
+                f32_bits(&mix_got),
+                f32_bits(&stack_rows(&mix_singles)),
+                "mixer_act_rows R={r} must be 0-ULP bit-exact to M=1"
+            );
+
+            let hu_x = bf16_rows(r, 320, 1. / 64., 8., &mut next);
+            let normed = bf16_rows(r, 10240, 1. / 128., 4., &mut next);
+            let (us, ub) = (up.scales.as_ref().unwrap(), up.biases.as_ref().unwrap());
+            let hu_singles: Vec<MxArray> = (0..r)
+                .map(|j| {
+                    crate::kernels::qwen4::metal::hyper_up(
+                        &row_slice(&hu_x, j),
+                        &up.values,
+                        us,
+                        ub,
+                        &row_slice(&normed, j),
+                    )
+                    .unwrap()
+                    .unwrap()
+                })
+                .collect();
+            let hu_got = rows::hyper_up(&up, &hu_x, &normed).unwrap().unwrap();
+            assert_eq!(
+                f32_bits(&hu_got),
+                f32_bits(&stack_rows(&hu_singles)),
+                "hyper_up_rows R={r} must be 0-ULP bit-exact to M=1"
+            );
+        }
+    }
+
+    /// Upgrade 1+3 Zero-JIT `pipeline_counter` test: warm `R=1` & `R=2`, then step
+    /// `R ∈ {3, 4, 5, 7, 8, 9, 11, 16}` across `dense_decode_rows`, `mixer_act_rows`,
+    /// `hyper_up_rows`, `routed_shared_experts_rows` -> assert 0 new JIT pipelines
+    /// built for `R = 3..16`!
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn row_batched_kernels_build_zero_new_jit_pipelines_for_r_3_to_16() {
+        const NAME: &str = "models::qwen4_exp::math::tests::splash_kernel_upgrade_tests::row_batched_kernels_build_zero_new_jit_pipelines_for_r_3_to_16";
+        if !crate::engine::persistence::compiled_forward_backend_available()
+            || !crate::test_support::in_own_process(NAME)
+        {
+            return;
+        }
+        assert!(
+            crate::engine::pipeline_counter::install(),
+            "pipeline counter must install in isolated test process"
+        );
+        let mut next = xorshift(0x1234_5678);
+        let dense_w = q8_bank(640, 2560, &mut next);
+        let down = q8_bank(320, 10240, &mut next);
+        let up = q8_bank(10240, 320, &mut next);
+        let experts = 12usize;
+        let (banks, shared) = expert_banks_dims(experts, 2560, 640, 4, 5, &mut next);
+
+        let all_rs = [1i64, 2, 3, 4, 5, 7, 8, 9, 11, 16];
+        struct PassInputs {
+            r: i64,
+            x_2560: MxArray,
+            x_10240: MxArray,
+            x_320: MxArray,
+            normed: MxArray,
+            ids: MxArray,
+            scores: MxArray,
+            shared_gate: MxArray,
+        }
+        let passes: Vec<PassInputs> = all_rs
+            .iter()
+            .map(|&r| {
+                let x_2560 = bf16_rows(r, 2560, 1. / 256., 2., &mut next);
+                let x_10240 = bf16_rows(r, 10240, 1. / 256., 2., &mut next);
+                let x_320 = bf16_rows(r, 320, 1. / 64., 8., &mut next);
+                let normed = bf16_rows(r, 10240, 1. / 128., 4., &mut next);
+                let raw_ids: Vec<u32> = (0..r * 10).map(|i| (i as u32) % experts as u32).collect();
+                let ids = MxArray::from_uint32(&raw_ids, &[r * 10]).unwrap();
+                let raw_scores: Vec<f32> = (0..r * 10)
+                    .map(|_| (next() % 19 + 1) as f32 / 100.)
+                    .collect();
+                let scores = MxArray::from_float32(&raw_scores, &[1, r, 10])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let shared_gate = bf16_rows(r, 1, 1. / 64., 8., &mut next);
+                MxArray::eval_arrays(&[
+                    &x_2560,
+                    &x_10240,
+                    &x_320,
+                    &normed,
+                    &ids,
+                    &scores,
+                    &shared_gate,
+                ])
+                .unwrap();
+                PassInputs {
+                    r,
+                    x_2560,
+                    x_10240,
+                    x_320,
+                    normed,
+                    ids,
+                    scores,
+                    shared_gate,
+                }
+            })
+            .collect();
+
+        // Eval weights up front so only dispatch pipelines are counted.
+        MxArray::eval_arrays(&[
+            &dense_w.values,
+            dense_w.scales.as_ref().unwrap(),
+            dense_w.biases.as_ref().unwrap(),
+            &down.values,
+            down.scales.as_ref().unwrap(),
+            down.biases.as_ref().unwrap(),
+            &up.values,
+            up.scales.as_ref().unwrap(),
+            up.biases.as_ref().unwrap(),
+        ])
+        .unwrap();
+
+        let run_dense_mix_hu = |p: &PassInputs| {
+            let a = rows::dense_decode(&dense_w, &p.x_2560).unwrap().unwrap();
+            let b = rows::mixer_act(&down, &p.x_10240).unwrap().unwrap();
+            let c = rows::hyper_up(&up, &p.x_320, &p.normed).unwrap().unwrap();
+            MxArray::eval_arrays(&[&a, &b, &c]).unwrap();
+        };
+        let run_moe = |p: &PassInputs| {
+            let o = rows::routed_shared_experts(
+                &p.x_2560,
+                &p.ids,
+                &p.scores,
+                &banks,
+                &shared,
+                &p.shared_gate,
+            )
+            .unwrap()
+            .unwrap();
+            MxArray::eval_arrays(&[&o]).unwrap();
+        };
+
+        // Warm R=1 & R=2 for dense_decode/mixer_act/hyper_up (TILE in {1, 4}),
+        // and R=1..=4 for routed_shared_experts (SG_ROWS = min(R, 4)).
+        for p in &passes[..2] {
+            run_dense_mix_hu(p);
+        }
+        for p in &passes[..4] {
+            run_moe(p);
+        }
+
+        // Part 1: dense_decode_rows, mixer_act_rows, hyper_up_rows build ZERO pipelines for R=3..16.
+        let before_dmh = crate::engine::pipeline_counter::read().expect("installed");
+        let _ = mlx_metal::pipeline_counter::drain_serving();
+        let mut created_dmh = Vec::new();
+        for p in &passes[2..] {
+            run_dense_mix_hu(p);
+            created_dmh.extend(
+                mlx_metal::pipeline_counter::drain_serving()
+                    .into_iter()
+                    .map(|c| format!("R={}:{}", p.r, c.name)),
+            );
+        }
+        let after_dmh = crate::engine::pipeline_counter::read().expect("installed");
+        assert_eq!(
+            after_dmh.created_serving - before_dmh.created_serving,
+            0,
+            "dense_decode/mixer_act/hyper_up built pipelines for R=3..16: {created_dmh:?}"
+        );
+
+        // Part 2: routed_shared_experts_rows warms once at R=5 (AOT Qwen4GroupedMoe
+        // on NAX, or the device-space gate down variant on non-NAX), then builds
+        // ZERO new pipelines (JIT or AOT) across R={7,8,9,11,16}.
+        let _ = mlx_metal::pipeline_counter::drain_serving();
+        let mut created_after_r5 = Vec::new();
+        let mut after_r5_count = 0u32;
+        for p in &passes[4..] {
+            let before_step = crate::engine::pipeline_counter::read().expect("installed");
+            run_moe(p);
+            let after_step = crate::engine::pipeline_counter::read().expect("installed");
+            let step_names: Vec<String> = mlx_metal::pipeline_counter::drain_serving()
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            if p.r >= 7 {
+                after_r5_count += after_step.created_serving - before_step.created_serving;
+                created_after_r5.extend(step_names);
+            }
+        }
+        assert_eq!(
+            after_r5_count, 0,
+            "routed_shared_experts_rows built extra pipelines after R=5 (R=7..16): {created_after_r5:?}"
+        );
+    }
+
+    /// Regression for odd-offset BF16 `shared_gate` slices (`offset() % 4 == 2`)
+    /// bound in Metal `constant` address space for `R = 1..=4`: both lazy and
+    /// already-evaluated `slice_axis(1, 1, 1 + r)` views must match a 0-offset
+    /// contiguous `shared_gate` bit-for-bit across `routed_shared_experts` and
+    /// `routed_shared_experts_rows`.
+    #[test]
+    fn routed_shared_experts_handles_odd_offset_bf16_shared_gate_slices() {
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+        let mut next = xorshift(0x0dd0_f5e7);
+        let experts = 12usize;
+        let (banks, shared) = expert_banks_dims(experts, 2560, 640, 4, 8, &mut next);
+
+        let wide_vals = [0.25f32, -6.84375, 1.75, -2.5, 3.125, -0.5, 0.875];
+        let wide_gate = MxArray::from_float32(&wide_vals, &[1, wide_vals.len() as i64, 1])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        MxArray::eval_arrays(&[&wide_gate]).unwrap();
+
+        for r in 1i64..=4 {
+            let x = bf16_rows(r, 2560, 1. / 256., 2., &mut next);
+            let raw_ids: Vec<u32> = (0..r * 10).map(|i| (i as u32) % experts as u32).collect();
+            let ids = MxArray::from_uint32(&raw_ids, &[r * 10]).unwrap();
+            let raw_scores: Vec<f32> = (0..r * 10)
+                .map(|_| (next() % 19 + 1) as f32 / 100.)
+                .collect();
+            let scores = MxArray::from_float32(&raw_scores, &[1, r, 10])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            // Reference: 0-offset contiguous gate holding `wide_vals[1..1+r]`.
+            let aligned_gate = MxArray::from_float32(&wide_vals[1..(1 + r as usize)], &[1, r, 1])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let want =
+                rows::routed_shared_experts(&x, &ids, &scores, &banks, &shared, &aligned_gate)
+                    .unwrap()
+                    .expect("aligned reference routed_shared_experts_rows");
+
+            // 1. Lazy odd-offset slice (offset is 0 before Slice::eval_gpu, 2 bytes after).
+            let lazy_odd_gate = wide_gate.slice_axis(1, 1, 1 + r).unwrap();
+            let got_lazy =
+                rows::routed_shared_experts(&x, &ids, &scores, &banks, &shared, &lazy_odd_gate)
+                    .unwrap()
+                    .expect("lazy odd-offset routed_shared_experts_rows");
+            assert_eq!(
+                f32_bits(&got_lazy),
+                f32_bits(&want),
+                "lazy odd-offset BF16 shared_gate slice R={r} must match aligned reference bit-for-bit"
+            );
+
+            // 2. Already-evaluated odd-offset slice (`offset() == 2`).
+            let eval_odd_gate = wide_gate.slice_axis(1, 1, 1 + r).unwrap();
+            MxArray::eval_arrays(&[&eval_odd_gate]).unwrap();
+            let got_eval =
+                rows::routed_shared_experts(&x, &ids, &scores, &banks, &shared, &eval_odd_gate)
+                    .unwrap()
+                    .expect("evaluated odd-offset routed_shared_experts_rows");
+            assert_eq!(
+                f32_bits(&got_eval),
+                f32_bits(&want),
+                "evaluated odd-offset BF16 shared_gate slice R={r} must match aligned reference bit-for-bit"
+            );
+
+            // Also verify the R=1 single-row entrypoint directly.
+            if r == 1 {
+                let got_single =
+                    routed_shared_experts(&x, &ids, &scores, &banks, &shared, &eval_odd_gate)
+                        .unwrap()
+                        .expect("evaluated odd-offset single-row routed_shared_experts");
+                assert_eq!(
+                    f32_bits(&got_single),
+                    f32_bits(&want),
+                    "single-row odd-offset BF16 shared_gate slice must match aligned reference bit-for-bit"
+                );
+            }
+        }
+    }
+
+    /// Upgrade 2: AOT `qwen4_q8_nax_m8` / `qwen4_q8_nax_m16` parity across
+    /// `R ∈ {3, 5, 7, 8, 9, 12, 16}` and all key Flash-Next shapes (including split-K
+    /// small-N shapes `320, 640` and non-split-K shapes `2560, 10240`).
+    #[test]
+    fn aot_dense_nax_m8_m16_matches_dense_decode() {
+        if !crate::engine::persistence::compiled_forward_backend_available()
+            || !unsafe { mlx_sys::mlx_metal_is_nax_available() }
+        {
+            return;
+        }
+        let mut next = xorshift(0xa07d_e5e5);
+        for (n, k) in [
+            (320usize, 10240usize),
+            (640, 2560),
+            (2560, 640),
+            (2560, 2560),
+            (10240, 320),
+        ] {
+            // Scale weights by ~1/sqrt(K) so outputs are realistic O(1..5) magnitudes.
+            let inv_scale = 16384. * ((k as f32) / 2560.).sqrt().max(1.);
+            let w = q8_bank_scaled(n, k, inv_scale, &mut next);
+            let (s, b) = (w.scales.as_ref().unwrap(), w.biases.as_ref().unwrap());
+            for r in [3i64, 5, 7, 8, 9, 12, 16] {
+                let x = bf16_rows(r, k as i64, 1. / 256., 2., &mut next);
+                let got = crate::kernels::qwen4::metal::dense_nax(&x, &w.values, s, b)
+                    .unwrap()
+                    .expect("AOT dense_nax must admit 64-aligned Q8_0 on NAX hardware");
+                let got_repeat = crate::kernels::qwen4::metal::dense_nax(&x, &w.values, s, b)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    f32_bits(&got),
+                    f32_bits(&got_repeat),
+                    "qwen4_dense_nax must be bit-deterministic for N={n} K={k} R={r}"
+                );
+                let want = crate::kernels::qwen4::metal::dense_decode_rows(&x, &w.values, s, b)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(*got.shape().unwrap(), [1, r, n as i64]);
+                assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                assert_close_bf16(
+                    &got,
+                    &want,
+                    0.125,
+                    &format!("qwen4_dense_nax N={n} K={k} R={r}"),
+                );
+                // Also exercise non-zero-offset sliced input (`offset % 16 != 0` possible).
+                if r == 7 && n == 640 {
+                    let wider = bf16_rows(r + 2, k as i64, 1. / 256., 2., &mut next);
+                    let sliced = wider.slice_axis(1, 1, 1 + r).unwrap();
+                    let got_s = crate::kernels::qwen4::metal::dense_nax(&sliced, &w.values, s, b)
+                        .unwrap()
+                        .unwrap();
+                    let want_s =
+                        crate::kernels::qwen4::metal::dense_decode_rows(&sliced, &w.values, s, b)
+                            .unwrap()
+                            .unwrap();
+                    assert_close_bf16(&got_s, &want_s, 0.125, "qwen4_dense_nax sliced R=7");
+                }
+            }
+        }
+    }
+
+    /// Upgrade 3: AOT `Qwen4GroupedMoe` parity across `R ∈ {5, 8, 9, 12, 16}`,
+    /// all 4 `(gate_bits, down_bits)` formats, both `BF16` and `F32` scores,
+    /// missing-slot sentinel `id == E`, halfway sigmoid `-6.84375`, and routing
+    /// patterns hitting `0, 1, 2, 3, 8, 9, 16` hits/expert.
+    #[test]
+    fn aot_grouped_moe_matches_single_row_reference() {
+        if !crate::engine::persistence::compiled_forward_backend_available()
+            || !unsafe { mlx_sys::mlx_metal_is_nax_available() }
+        {
+            return;
+        }
+        let mut next = xorshift(0x90e4_a077);
+        let experts = 24usize;
+
+        // 1. All 4 (gate_bits, down_bits) formats + BF16/F32 scores + missing sentinel + halfway sigmoid
+        //    across R ∈ {5, 8, 9, 12, 16} with explicit hit counts covering 0, 1, 2, 3, 8, 9, 16!
+        for (gate_bits, down_bits) in [(4usize, 5usize), (4, 8), (5, 5), (5, 8)] {
+            let (banks, shared) =
+                expert_banks_dims(experts, 2560, 640, gate_bits, down_bits, &mut next);
+            for r in [5i64, 8, 9, 12, 16] {
+                let x = bf16_rows(r, 2560, 1. / 256., 2., &mut next);
+                // Construct routing table exercising 0, 1, 2, 3, 8, 9, 16 hits/expert + sentinel E:
+                // - expert 0: hit on every row (R hits -> 5, 8, 9, 12, 16!)
+                // - expert 1: hit on min(R, 9) rows (hits 5, 8, 9)
+                // - expert 2: hit on min(R, 8) rows (hits 5, 8)
+                // - expert 3: hit on 3 rows (NAX threshold = 3)
+                // - expert 4: hit on 2 rows (COL threshold = 2)
+                // - expert 5: hit on 1 row  (COL threshold = 1)
+                // - expert 6: 0 hits (never assigned)
+                // - remaining slots: pseudo-random in 7..experts, plus sentinel E at row 1 slot 9!
+                let mut selected = vec![0u32; (r * 10) as usize];
+                for row in 0..r as usize {
+                    selected[row * 10] = 0;
+                    selected[row * 10 + 1] = if row < 9 {
+                        1
+                    } else {
+                        7 + (next() % (experts as u32 - 7))
+                    };
+                    selected[row * 10 + 2] = if row < 8 {
+                        2
+                    } else {
+                        7 + (next() % (experts as u32 - 7))
+                    };
+                    selected[row * 10 + 3] = if row < 3 {
+                        3
+                    } else {
+                        7 + (next() % (experts as u32 - 7))
+                    };
+                    selected[row * 10 + 4] = if row < 2 {
+                        4
+                    } else {
+                        7 + (next() % (experts as u32 - 7))
+                    };
+                    selected[row * 10 + 5] = if row < 1 {
+                        5
+                    } else {
+                        7 + (next() % (experts as u32 - 7))
+                    };
+                    for slot in 6..10 {
+                        selected[row * 10 + slot] = 7 + (next() % (experts as u32 - 7));
+                    }
+                }
+                // Missing-slot sentinels (`id == E`) on multiple rows
+                selected[10 + 9] = experts as u32;
+                selected[(r as usize - 1) * 10 + 7] = experts as u32;
+
+                let ids = MxArray::from_uint32(&selected, &[r * 10]).unwrap();
+                let gates: Vec<f32> = (0..r)
+                    .map(|j| {
+                        if j == 0 || j == r - 1 {
+                            -6.84375
+                        } else {
+                            (next() % 256) as f32 / 16. - 8.
+                        }
+                    })
+                    .collect();
+                let shared_gate = MxArray::from_float32(&gates, &[1, r, 1])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+
+                for score_type in [DType::BFloat16, DType::Float32] {
+                    let raw_scores: Vec<f32> = (0..r * 10)
+                        .map(|_| (next() % 19 + 1) as f32 / 100.)
+                        .collect();
+                    let scores = MxArray::from_float32(&raw_scores, &[1, r, 10])
+                        .unwrap()
+                        .astype(score_type)
+                        .unwrap();
+
+                    let singles: Vec<MxArray> = (0..r)
+                        .map(|j| {
+                            routed_shared_experts(
+                                &row_slice(&x, j),
+                                &ids.slice_axis(0, j * 10, j * 10 + 10).unwrap(),
+                                &row_slice(&scores, j),
+                                &banks,
+                                &shared,
+                                &gate_row(&shared_gate, j),
+                            )
+                            .unwrap()
+                            .expect("single-row routed/shared reference")
+                        })
+                        .collect();
+                    let want = stack_rows(&singles);
+                    let got = rows::routed_shared_experts(
+                        &x,
+                        &ids,
+                        &scores,
+                        &banks,
+                        &shared,
+                        &shared_gate,
+                    )
+                    .unwrap()
+                    .expect("row-batched grouped MoE must admit R>=5");
+                    assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                    assert_eq!(*got.shape().unwrap(), [1, r, 2560]);
+                    assert_close_bf16(
+                        &got,
+                        &want,
+                        0.125,
+                        &format!(
+                            "Qwen4GroupedMoe gate={gate_bits} down={down_bits} scores={score_type:?} R={r}"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 2. Synthetic dims with full E = 512 (exercises all 16 SGs of `qwen4_moe_group` +
+        //    runtime H=256, I=64 parameterization) verified against per-row R=1 calls!
+        let (banks_512, shared_512) = expert_banks_dims(512, 256, 64, 4, 8, &mut next);
+        let r = 11i64;
+        let x = bf16_rows(r, 256, 1. / 256., 2., &mut next);
+        let boundary_experts = [0u32, 1, 31, 32, 127, 255, 256, 480, 510, 511];
+        let mut selected = vec![0u32; (r * 10) as usize];
+        for row in 0..r as usize {
+            for slot in 0..10 {
+                selected[row * 10 + slot] = if slot < 3 {
+                    boundary_experts[slot]
+                } else {
+                    boundary_experts[(row + slot) % boundary_experts.len()]
+                };
+            }
+        }
+        selected[3 * 10 + 9] = 512; // missing sentinel at E=512
+        let ids = MxArray::from_uint32(&selected, &[r * 10]).unwrap();
+        let raw_scores: Vec<f32> = (0..r * 10)
+            .map(|_| (next() % 19 + 1) as f32 / 100.)
+            .collect();
+        let scores = MxArray::from_float32(&raw_scores, &[1, r, 10])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let gates: Vec<f32> = (0..r)
+            .map(|j| if j == 0 { -6.84375 } else { 0.5 })
+            .collect();
+        let shared_gate = MxArray::from_float32(&gates, &[1, r, 1])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        let pack22 = |x_in: &MxArray, ids_in: &MxArray, sc_in: &MxArray, sg_in: &MxArray| {
+            let [rg, ru, rd] = &banks_512;
+            let [sg, su, sd] = &shared_512;
+            let arrs: [&MxArray; 22] = [
+                x_in,
+                ids_in,
+                sc_in,
+                &rg.values,
+                rg.scales.as_ref().unwrap(),
+                rg.biases.as_ref().unwrap(),
+                &ru.values,
+                ru.scales.as_ref().unwrap(),
+                ru.biases.as_ref().unwrap(),
+                &rd.values,
+                rd.scales.as_ref().unwrap(),
+                rd.biases.as_ref().unwrap(),
+                &sg.values,
+                sg.scales.as_ref().unwrap(),
+                sg.biases.as_ref().unwrap(),
+                &su.values,
+                su.scales.as_ref().unwrap(),
+                su.biases.as_ref().unwrap(),
+                &sd.values,
+                sd.scales.as_ref().unwrap(),
+                sd.biases.as_ref().unwrap(),
+                sg_in,
+            ];
+            crate::kernels::qwen4::metal::grouped_moe(&arrs)
+                .unwrap()
+                .expect("mlx_qwen4_grouped_moe must admit E=512, H=256, I=64")
+        };
+
+        let got_512 = pack22(&x, &ids, &scores, &shared_gate);
+        let singles_512: Vec<MxArray> = (0..r)
+            .map(|j| {
+                pack22(
+                    &row_slice(&x, j),
+                    &ids.slice_axis(0, j * 10, j * 10 + 10).unwrap(),
+                    &row_slice(&scores, j),
+                    &gate_row(&shared_gate, j),
+                )
+            })
+            .collect();
+        assert_close_bf16(
+            &got_512,
+            &stack_rows(&singles_512),
+            0.125,
+            "Qwen4GroupedMoe E=512 H=256 I=64 R=11 vs R=1",
+        );
+
+        // 3. Extreme indirect dispatch paths:
+        //    (a) col_tiles == 0 (all active experts hit >= 3 times -> col_gu/col_dn indirect grid 0)
+        //    (b) nax_routed == 0 (every active expert hit <= 2 times -> only shared in nax_tiles)
+        for (tag, pattern) in [
+            (
+                "all-nax (col_tiles=0)",
+                (0..(r * 10) as usize)
+                    .map(|i| (i % 10) as u32)
+                    .collect::<Vec<u32>>(),
+            ),
+            (
+                "all-col (nax_routed=0)",
+                (0..(r * 10) as usize)
+                    .map(|i| (i as u32) % 512)
+                    .collect::<Vec<u32>>(),
+            ),
+        ] {
+            let pids = MxArray::from_uint32(&pattern, &[r * 10]).unwrap();
+            let got_p = pack22(&x, &pids, &scores, &shared_gate);
+            let singles_p: Vec<MxArray> = (0..r)
+                .map(|j| {
+                    pack22(
+                        &row_slice(&x, j),
+                        &pids.slice_axis(0, j * 10, j * 10 + 10).unwrap(),
+                        &row_slice(&scores, j),
+                        &gate_row(&shared_gate, j),
+                    )
+                })
+                .collect();
+            assert_close_bf16(
+                &got_p,
+                &stack_rows(&singles_p),
+                0.125,
+                &format!("Qwen4GroupedMoe E=512 {tag}"),
+            );
+        }
+    }
+
+    /// Regression for affine group-32 FP32 cancellation: a small running sum
+    /// (`0.25`) followed by a zero-contribution high-magnitude affine group
+    /// (`32` activations of `16`, alternating codes `1` and `255`, `scale = 256`,
+    /// `bias = -32768`, where `xsum * bias = -16777216` would wipe out `0.25`
+    /// if added to `acc` before cancelling `dot * scale`) must preserve `0.25`
+    /// bit-for-bit across unsplit dense NAX, split-K dense NAX, and grouped MoE NAX.
+    #[test]
+    fn affine_q8_cancellation_preserves_small_running_sum_in_dense_and_moe_nax() {
+        if !crate::engine::persistence::compiled_forward_backend_available()
+            || !unsafe { mlx_sys::mlx_metal_is_nax_available() }
+        {
+            return;
+        }
+        let h16 = |v: f32| half::f16::from_f32(v).to_bits();
+
+        // 1. Dense NAX: unsplit (`N=2048, K=64` -> splits=1) and split-K (`N=320, K=1024` -> splits=2),
+        //    exercising both `qwen4_q8_nax_m8` (`R=5`) and `qwen4_q8_nax_m16` (`R=9`).
+        for (tag, n, k) in [("unsplit", 2048usize, 64usize), ("split-k", 320, 1024)] {
+            let n_groups = k / 32;
+            let words_per_row = k / 4;
+            let mut w_words = vec![0u32; n * words_per_row];
+            let mut s_bits = vec![h16(0.0); n * n_groups];
+            let mut b_bits = vec![h16(0.0); n * n_groups];
+            for row in 0..n {
+                // Group 0: code[0] = 1, rest 0, scale = 1, bias = 0 -> contributes +0.25.
+                w_words[row * words_per_row] = 1u32;
+                s_bits[row * n_groups] = h16(1.0);
+                // Group 1: alternating codes 1 and 255, scale = 256, bias = -32768 -> net 0.0.
+                for j in 0..8 {
+                    w_words[row * words_per_row + 8 + j] = 0xff01_ff01u32;
+                }
+                s_bits[row * n_groups + 1] = h16(256.0);
+                b_bits[row * n_groups + 1] = h16(-32768.0);
+            }
+            let w = MxArray::from_uint32(&w_words, &[n as i64, words_per_row as i64]).unwrap();
+            let s = MxArray::from_float16(&s_bits, &[n as i64, n_groups as i64]).unwrap();
+            let b = MxArray::from_float16(&b_bits, &[n as i64, n_groups as i64]).unwrap();
+
+            for r in [5i64, 9] {
+                let mut x_vals = vec![0.0f32; (r as usize) * k];
+                for row in 0..r as usize {
+                    for col in 0..32 {
+                        x_vals[row * k + col] = 0.25;
+                    }
+                    for col in 32..64 {
+                        x_vals[row * k + col] = 16.0;
+                    }
+                }
+                let x = MxArray::from_float32(&x_vals, &[1, r, k as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let got = crate::kernels::qwen4::metal::dense_nax(&x, &w, &s, &b)
+                    .unwrap()
+                    .expect("dense_nax must admit cancellation fixture");
+                let out = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                assert_eq!(out.len(), (r as usize) * n);
+                for (i, &v) in out.iter().enumerate() {
+                    assert_eq!(
+                        v, 0.25,
+                        "dense_nax {tag} R={r} lost running sum 0.25 at idx {i}: got={v}"
+                    );
+                }
+            }
+        }
+
+        // 2. Grouped MoE NAX (`E=4, H=256, I=64, R=5, top_k=1`):
+        //    Exercises cancellation in BOTH `qwen4_moe_nax_gu` (shared Q8_0 + routed Q4_K)
+        //    and `qwen4_moe_nax_dn` (shared Q8_0 + routed Q8_0).
+        let (experts, h, m, r) = (4usize, 256usize, 64usize, 5i64);
+        let mut x_vals = vec![0.0f32; (r as usize) * h];
+        for row in 0..r as usize {
+            x_vals[row * h] = 1.0 / 256.0;
+            for col in 32..64 {
+                x_vals[row * h + col] = 16.0;
+            }
+        }
+        let x = MxArray::from_float32(&x_vals, &[1, r, h as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let ids = MxArray::from_uint32(&vec![0u32; r as usize], &[r]).unwrap();
+
+        // Routed Q4_K gate (`rg`) & up (`ru`): expert 0 has 5 hits -> NAX path.
+        let mut rg_w = vec![0u32; experts * m * (h * 4 / 32)];
+        let mut rg_s = vec![0u8; experts * m * (h / 16)];
+        let mut rg_b = vec![h16(0.0); experts * m * (h / 128)];
+        let mut ru_w = vec![0u32; experts * m * (h * 4 / 32)];
+        let mut ru_s = vec![0u8; experts * m * (h / 16)];
+        let mut ru_b = vec![h16(0.0); experts * m * (h / 128)];
+        for c in 0..m {
+            // Super-block 0 shared (d = 64, dmin = 448):
+            //   group 0: sc = 8 (gate) / 1 (up), m = 0 -> gate = 16.0, up = 0.25 (c<32) / 1.0 (c>=32)
+            //   group 1: sc = 63, m = 63, q4 = 0,14 alternating -> dot*sc = 14450688, xsum*bi = -14450688
+            rg_b[c * 2] = h16(64.0);
+            rg_b[c * 2 + 1] = h16(448.0);
+            rg_s[c * 16] = 8;
+            rg_s[c * 16 + 2] = 63;
+            rg_s[c * 16 + 3] = 63;
+            rg_w[c * 32] = 8u32;
+            for j in 0..4 {
+                rg_w[c * 32 + 4 + j] = 0xe0e0_e0e0u32;
+            }
+
+            ru_b[c * 2] = h16(64.0);
+            ru_b[c * 2 + 1] = h16(448.0);
+            ru_s[c * 16] = 1;
+            ru_s[c * 16 + 2] = 63;
+            ru_s[c * 16 + 3] = 63;
+            ru_w[c * 32] = if c < 32 { 1u32 } else { 4u32 };
+            for j in 0..4 {
+                ru_w[c * 32 + 4 + j] = 0xe0e0_e0e0u32;
+            }
+        }
+        // Routed Q8_0 down (`rd`): group 0 dot = 4.0 * 0.0625 = 0.25, group 1 = net 0.0 cancellation.
+        let mut rd_w = vec![0u32; experts * h * (m / 4)];
+        let mut rd_s = vec![h16(0.0); experts * h * (m / 32)];
+        let mut rd_b = vec![h16(0.0); experts * h * (m / 32)];
+        for c in 0..h {
+            rd_w[c * 16] = 1u32;
+            rd_s[c * 2] = h16(0.0625);
+            for j in 0..8 {
+                rd_w[c * 16 + 8 + j] = 0xff01_ff01u32;
+            }
+            rd_s[c * 2 + 1] = h16(256.0);
+            rd_b[c * 2 + 1] = h16(-32768.0);
+        }
+
+        // Shared Q8_0 gate (`sg`), up (`su`), down (`sd`): exact same cancellation geometry.
+        let mut sg_w = vec![0u32; m * (h / 4)];
+        let mut sg_s = vec![h16(0.0); m * (h / 32)];
+        let mut sg_b = vec![h16(0.0); m * (h / 32)];
+        let mut su_w = vec![0u32; m * (h / 4)];
+        let mut su_s = vec![h16(0.0); m * (h / 32)];
+        let mut su_b = vec![h16(0.0); m * (h / 32)];
+        for c in 0..m {
+            sg_w[c * 64] = 64u32;
+            sg_s[c * 8] = h16(64.0);
+            for j in 0..8 {
+                sg_w[c * 64 + 8 + j] = 0xff01_ff01u32;
+            }
+            sg_s[c * 8 + 1] = h16(256.0);
+            sg_b[c * 8 + 1] = h16(-32768.0);
+
+            su_w[c * 64] = if c < 32 { 1u32 } else { 4u32 };
+            su_s[c * 8] = h16(64.0);
+            for j in 0..8 {
+                su_w[c * 64 + 8 + j] = 0xff01_ff01u32;
+            }
+            su_s[c * 8 + 1] = h16(256.0);
+            su_b[c * 8 + 1] = h16(-32768.0);
+        }
+        let mut sd_w = vec![0u32; h * (m / 4)];
+        let mut sd_s = vec![h16(0.0); h * (m / 32)];
+        let mut sd_b = vec![h16(0.0); h * (m / 32)];
+        for c in 0..h {
+            sd_w[c * 16] = 1u32;
+            sd_s[c * 2] = h16(0.0625);
+            for j in 0..8 {
+                sd_w[c * 16 + 8 + j] = 0xff01_ff01u32;
+            }
+            sd_s[c * 2 + 1] = h16(256.0);
+            sd_b[c * 2 + 1] = h16(-32768.0);
+        }
+
+        let rg_w_a = MxArray::from_uint32(&rg_w, &[(experts * m) as i64, 32]).unwrap();
+        let rg_s_a = MxArray::from_uint8(&rg_s, &[(experts * m) as i64, 16]).unwrap();
+        let rg_b_a = MxArray::from_float16(&rg_b, &[(experts * m) as i64, 2]).unwrap();
+        let ru_w_a = MxArray::from_uint32(&ru_w, &[(experts * m) as i64, 32]).unwrap();
+        let ru_s_a = MxArray::from_uint8(&ru_s, &[(experts * m) as i64, 16]).unwrap();
+        let ru_b_a = MxArray::from_float16(&ru_b, &[(experts * m) as i64, 2]).unwrap();
+        let rd_w_a = MxArray::from_uint32(&rd_w, &[(experts * h) as i64, 16]).unwrap();
+        let rd_s_a = MxArray::from_float16(&rd_s, &[(experts * h) as i64, 2]).unwrap();
+        let rd_b_a = MxArray::from_float16(&rd_b, &[(experts * h) as i64, 2]).unwrap();
+        let sg_w_a = MxArray::from_uint32(&sg_w, &[m as i64, 64]).unwrap();
+        let sg_s_a = MxArray::from_float16(&sg_s, &[m as i64, 8]).unwrap();
+        let sg_b_a = MxArray::from_float16(&sg_b, &[m as i64, 8]).unwrap();
+        let su_w_a = MxArray::from_uint32(&su_w, &[m as i64, 64]).unwrap();
+        let su_s_a = MxArray::from_float16(&su_s, &[m as i64, 8]).unwrap();
+        let su_b_a = MxArray::from_float16(&su_b, &[m as i64, 8]).unwrap();
+        let sd_w_a = MxArray::from_uint32(&sd_w, &[h as i64, 16]).unwrap();
+        let sd_s_a = MxArray::from_float16(&sd_s, &[h as i64, 2]).unwrap();
+        let sd_b_a = MxArray::from_float16(&sd_b, &[h as i64, 2]).unwrap();
+
+        let scores_zero = MxArray::zeros(&[1, r, 1], Some(DType::BFloat16)).unwrap();
+        let scores_one = MxArray::ones(&[1, r, 1], Some(DType::BFloat16)).unwrap();
+        let gate_on = MxArray::from_float32(&vec![100.0f32; r as usize], &[1, r, 1])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let gate_off = MxArray::from_float32(&vec![-100.0f32; r as usize], &[1, r, 1])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        for (tag, sc, sg_in) in [
+            ("shared-nax", &scores_zero, &gate_on),
+            ("routed-nax", &scores_one, &gate_off),
+        ] {
+            let arrs: [&MxArray; 22] = [
+                &x, &ids, sc, &rg_w_a, &rg_s_a, &rg_b_a, &ru_w_a, &ru_s_a, &ru_b_a, &rd_w_a,
+                &rd_s_a, &rd_b_a, &sg_w_a, &sg_s_a, &sg_b_a, &su_w_a, &su_s_a, &su_b_a, &sd_w_a,
+                &sd_s_a, &sd_b_a, sg_in,
+            ];
+            let got = crate::kernels::qwen4::metal::grouped_moe(&arrs)
+                .unwrap()
+                .expect("grouped_moe must admit cancellation fixture");
+            let out = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert_eq!(out.len(), (r as usize) * h);
+            for (i, &v) in out.iter().enumerate() {
+                assert_eq!(
+                    v, 0.25,
+                    "Qwen4GroupedMoe {tag} lost running sum 0.25 at idx {i}: got={v}"
+                );
+            }
+        }
+    }
+}

@@ -56,9 +56,67 @@ impl RouteGuard {
     }
 }
 
+/// Device-route execution mode for the active forward pass.
+#[derive(Default)]
+pub(super) enum DeviceRouteMode {
+    /// Host-routed execution.
+    #[default]
+    Off,
+    /// Checked tentative replay transaction for partial-slot banks (or direct fill in progress).
+    Tentative(Vec<(usize, MxArray)>),
+    /// Direct-mode identity-ready bypass: every layer `0..num_hidden_layers` holds all
+    /// experts in identity order, so route misses are impossible. Skips `snapshot()`,
+    /// route tape concat/readback, and 48 HashSet commits.
+    DirectIdentity,
+}
+
+impl DeviceRouteMode {
+    pub(super) fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        !self.is_off()
+    }
+
+    pub(super) fn is_direct_identity(&self) -> bool {
+        matches!(self, Self::DirectIdentity)
+    }
+
+    pub(super) fn tentative(&self) -> Option<&[(usize, MxArray)]> {
+        match self {
+            Self::Tentative(routes) => Some(routes.as_slice()),
+            Self::Off | Self::DirectIdentity => None,
+        }
+    }
+
+    pub(super) fn take_tentative(&mut self) -> Option<Vec<(usize, MxArray)>> {
+        match std::mem::replace(self, Self::Off) {
+            Self::Tentative(routes) => Some(routes),
+            Self::Off | Self::DirectIdentity => None,
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        layer: usize,
+        selected: &MxArray,
+        lost_msg: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Tentative(routes) => {
+                routes.push((layer, selected.reshape(&[-1])?));
+                Ok(())
+            }
+            Self::DirectIdentity => Ok(()),
+            Self::Off => Err(Error::from_reason(lost_msg)),
+        }
+    }
+}
+
 impl Decoder {
     pub(in super::super) fn deferred_state_submission(&self) -> bool {
-        self.device_routes.is_some()
+        self.device_routes.is_active()
     }
 
     pub(super) fn deferred_forward_completion(&self) -> bool {
@@ -70,7 +128,7 @@ impl Decoder {
     }
 
     pub(super) fn async_device_prefill(&self) -> bool {
-        self.device_routes.is_some()
+        self.device_routes.is_active()
     }
 
     /// TrackP12Prefill.sortedMoE's device-only route/sort/indirect execution,
@@ -103,10 +161,11 @@ impl Decoder {
         let output = output.reshape(&[tokens * top as i64, self.config.hidden_size as i64])?;
         let reduced = math::combine_expert_rows(&output, scores, Some(&inverse), top)?;
         self.weights.finish_expert_slots(layer, &reduced)?;
-        self.device_routes
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 tentative prefill lost its route tape"))?
-            .push((layer, selected.reshape(&[-1])?));
+        self.device_routes.record(
+            layer,
+            selected,
+            "Qwen4 tentative prefill lost its route tape",
+        )?;
         Ok(reduced)
     }
 
@@ -123,7 +182,7 @@ impl Decoder {
             || embeddings.is_some()
             || !self.gguf()
             || self.verification.is_some()
-            || self.device_routes.is_some()
+            || self.device_routes.is_active()
             || self.config.hidden_size != 2560
             || self.config.moe_intermediate_size != 640
             || self.config.num_experts_per_tok != 10
@@ -137,13 +196,63 @@ impl Decoder {
             return self.prefill_group_inner(windows, next, embeddings, project);
         }
         self.weights.complete_device_readers()?;
+        let direct_identity = self
+            .weights
+            .direct_identity_ready(self.config.num_hidden_layers);
+        if direct_identity {
+            // Direct mode with every layer identity-ready: route misses cannot happen.
+            // Skip `snapshot()`, route tape concat/readback, and 48 HashSet commits.
+            self.device_routes = DeviceRouteMode::DirectIdentity;
+            let tentative = self.prefill_group_inner(windows, next, embeddings, project);
+            self.device_routes = DeviceRouteMode::Off;
+            let output = match tentative {
+                Ok(out) => out,
+                Err(err) => {
+                    crate::array::synchronize();
+                    return Err(err);
+                }
+            };
+            let streams = std::mem::take(&mut self.group_streams);
+            let flush_res = (|| -> Result<()> {
+                if let Some(adapter) = &mut self.paged {
+                    adapter
+                        .async_eval_pending_pool_writes()
+                        .map_err(Error::from_reason)?;
+                }
+                let mut flush_list = Vec::new();
+                if !project {
+                    flush_list.push(&output);
+                }
+                flush_list.extend(streams.iter());
+                flush_list.extend(self.pending_state_arrays());
+                if let Some(taps) = &self.hidden_taps {
+                    flush_list.extend(taps.last_pass_arrays().iter());
+                }
+                if !flush_list.is_empty() {
+                    MxArray::flush_graph_barrier_with_context(
+                        &flush_list,
+                        "qwen4::prefill_device_routes::direct",
+                    )?;
+                }
+                Ok(())
+            })();
+            self.group_streams = streams;
+            if let Err(err) = flush_res {
+                crate::array::synchronize();
+                return Err(err);
+            }
+            #[cfg(test)]
+            self.tentative_commits.push(windows.len());
+            return Ok(output);
+        }
+        // Partial-slot or direct-fill-in-progress: keep checked tentative replay untouched.
         // Only a one-window pass replays a miss; a group of more is an error.
         let base = (windows.len() == 1).then(|| self.snapshot());
-        self.device_routes = Some(Vec::with_capacity(
+        self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(
             self.config.num_hidden_layers * windows.len(),
         ));
         let tentative = self.prefill_group_inner(windows, next, embeddings, project);
-        let routes = self.device_routes.take();
+        let routes = self.device_routes.take_tentative();
         let output = tentative?;
         let Some(routes) = routes else {
             if windows.len() > 1 {
@@ -191,6 +300,9 @@ impl Decoder {
         let mut completed = outputs.to_vec();
         completed.push(&tape);
         completed.extend(self.pending_state_arrays());
+        if let Some(taps) = &self.hidden_taps {
+            completed.extend(taps.last_pass_arrays().iter());
+        }
         MxArray::eval_arrays_with_context(&completed, "qwen4::prefill_device_routes::commit")?;
         if let Some(adapter) = &mut self.paged {
             adapter
@@ -248,7 +360,7 @@ impl Decoder {
     }
 
     pub(super) fn decode_submit_span(&self) -> usize {
-        if self.device_routes.is_some()
+        if self.device_routes.is_active()
             || (super::super::cuda_qwen4_fast_enabled() && self.weights.plan.direct)
         {
             self.config.num_hidden_layers
@@ -261,7 +373,7 @@ impl Decoder {
         // On CUDA direct decode: submit Layer 0 immediately so GPU overlaps
         // with Layer 1's 16 PLE rows, then Layer 3 so GPU stays fed while
         // Layers 4..11 build, then every 12 layers (5 async batches vs 16).
-        if self.device_routes.is_none()
+        if self.device_routes.is_off()
             && super::super::cuda_qwen4_fast_enabled()
             && self.weights.plan.direct
         {
@@ -269,10 +381,16 @@ impl Decoder {
                 || completed_layers == 4
                 || completed_layers.is_multiple_of(12);
         }
-        // Match the upstream overlap schedule: start the first two layers,
-        // then submit groups of three while building the rest of this token.
-        // Ordinary decoding retains its per-layer submission and short waits.
-        let async_direct = self.device_routes.is_some();
+        // On Metal direct identity-ready decode: submit right after Layer 0 so
+        // GPU starts immediately while CPU processes Layer 1 PLE, then every 8
+        // layers (6 flushes instead of 16/48).
+        if self.device_routes.is_direct_identity() {
+            return matches!(completed_layers, 1 | 9 | 17 | 25 | 33 | 41);
+        }
+        // Match the upstream overlap schedule for partial-slot tentative passes:
+        // start the first two layers, then submit groups of three while building
+        // the rest of this token. Ordinary decoding retains per-layer submission.
+        let async_direct = self.device_routes.is_active();
         !async_direct || (completed_layers >= 2 && (completed_layers - 2).is_multiple_of(3))
     }
 
@@ -283,7 +401,7 @@ impl Decoder {
         scores: &MxArray,
         layer: usize,
     ) -> Result<Option<MxArray>> {
-        if self.device_routes.is_none() {
+        if self.device_routes.is_off() {
             return Ok(None);
         }
         let shared = ["gate", "up", "down"].map(|part| {
@@ -308,10 +426,11 @@ impl Decoder {
             return Ok(None);
         };
         self.weights.finish_expert_slots(layer, &out)?;
-        self.device_routes
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 tentative decode lost its route tape"))?
-            .push((layer, selected.reshape(&[-1])?));
+        self.device_routes.record(
+            layer,
+            selected,
+            "Qwen4 tentative decode lost its route tape",
+        )?;
         #[cfg(test)]
         {
             self.fused_shared_layers += 1;
@@ -334,7 +453,7 @@ impl Decoder {
             && self.config.num_experts_per_tok == 10
             && self
                 .weights
-                .device_slots_ready(self.config.num_hidden_layers)
+                .direct_identity_ready(self.config.num_hidden_layers)
     }
 
     /// `tentative_shared_experts` over the `[1, R, H]` verify rows.
@@ -345,7 +464,7 @@ impl Decoder {
         scores: &MxArray,
         layer: usize,
     ) -> Result<Option<MxArray>> {
-        if self.device_routes.is_none() || x.dtype()? != DType::BFloat16 {
+        if self.device_routes.is_off() || x.dtype()? != DType::BFloat16 {
             return Ok(None);
         }
         let shared = ["gate", "up", "down"].map(|part| {
@@ -370,10 +489,11 @@ impl Decoder {
             return Ok(None);
         };
         self.weights.finish_expert_slots(layer, &out)?;
-        self.device_routes
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 tentative verify lost its route tape"))?
-            .push((layer, selected.reshape(&[-1])?));
+        self.device_routes.record(
+            layer,
+            selected,
+            "Qwen4 tentative verify lost its route tape",
+        )?;
         Ok(Some(out))
     }
 
@@ -384,7 +504,7 @@ impl Decoder {
         scores: &MxArray,
         layer: usize,
     ) -> Result<Option<MxArray>> {
-        if self.device_routes.is_none() {
+        if self.device_routes.is_off() {
             return Ok(None);
         }
         let Some((banks, local)) = self.weights.device_expert_slots(layer, selected)? else {
@@ -394,10 +514,11 @@ impl Decoder {
             return Ok(None);
         };
         self.weights.finish_expert_slots(layer, &out)?;
-        self.device_routes
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Qwen4 tentative decode lost its route tape"))?
-            .push((layer, selected.reshape(&[-1])?));
+        self.device_routes.record(
+            layer,
+            selected,
+            "Qwen4 tentative decode lost its route tape",
+        )?;
         Ok(Some(out))
     }
 
@@ -433,6 +554,54 @@ impl Decoder {
             .live
             .route_tries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self
+            .weights
+            .direct_identity_ready(self.config.num_hidden_layers)
+        {
+            // Direct mode with every layer identity-ready: skip `snapshot()`,
+            // route tape concat/readback, 48 HashSet commits, and double KV sync.
+            self.device_routes = DeviceRouteMode::DirectIdentity;
+            let pass = self.decode_pass(token, &[], None, self.paged.is_some(), project);
+            self.device_routes = DeviceRouteMode::Off;
+            self.layer_inputs = None;
+            let out = match pass {
+                Ok(LayerPass::Done(out)) => out,
+                Ok(LayerPass::Stopped { at }) => {
+                    crate::array::synchronize();
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 direct decode pass stopped before layer {at}"
+                    )));
+                }
+                Err(err) => {
+                    crate::array::synchronize();
+                    return Err(err);
+                }
+            };
+            let flush_res = (|| -> Result<()> {
+                if let Some(adapter) = &mut self.paged {
+                    adapter
+                        .async_eval_pending_pool_writes()
+                        .map_err(Error::from_reason)?;
+                }
+                let mut state_and_taps = self.pending_state_arrays();
+                if let Some(taps) = &self.hidden_taps {
+                    state_and_taps.extend(taps.last_pass_arrays().iter());
+                }
+                if !state_and_taps.is_empty() {
+                    MxArray::flush_graph_barrier_with_context(
+                        &state_and_taps,
+                        "qwen4::device_routes::direct",
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = flush_res {
+                crate::array::synchronize();
+                return Err(err);
+            }
+            let _ = self.route_guard.record(0);
+            return Ok(out);
+        }
         let base = self.snapshot();
         let result = self.device_token(&base, token, project);
         self.weights.end_preloads();
@@ -463,7 +632,7 @@ impl Decoder {
     ) -> Result<(MxArray, u64)> {
         let layers = self.config.num_hidden_layers;
         let top = self.config.num_experts_per_tok;
-        self.device_routes = Some(Vec::with_capacity(layers));
+        self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(layers));
         let tentative = self.decode_pass(token, &[], None, self.paged.is_some(), project);
         let mut pass = self.check_device_pass(tentative)?;
         let mut rerun = 0;
@@ -525,7 +694,7 @@ impl Decoder {
                 .replayed_layers
                 .fetch_add(built as u64, std::sync::atomic::Ordering::Relaxed);
             self.layer_inputs = Some(inputs);
-            self.device_routes = Some(Vec::with_capacity(layers - from));
+            self.device_routes = DeviceRouteMode::Tentative(Vec::with_capacity(layers - from));
             let tentative = self.decode_layers(from, x, token, project);
             pass = self.check_device_pass(tentative)?;
         }
@@ -536,7 +705,7 @@ impl Decoder {
     /// groups submitted before this one) until one is still in flight.
     /// True when a finished entry names an expert with no slot.
     pub(super) fn routes_missed(&mut self, upto: usize, polled: &mut usize) -> Result<bool> {
-        let Some(routes) = &self.device_routes else {
+        let Some(routes) = self.device_routes.tentative() else {
             return Ok(false);
         };
         let mut missed = false;
@@ -581,7 +750,7 @@ impl Decoder {
     /// and read the tape back. A stopped pass keeps its work in flight: it
     /// reads the finished entries of its tape, which hold its miss.
     fn check_device_pass(&mut self, tentative: Result<LayerPass>) -> Result<CheckedPass> {
-        let routes = self.device_routes.take();
+        let routes = self.device_routes.take_tentative();
         let inputs = self.layer_inputs.take();
         let pass = tentative?;
         let routes = routes
@@ -606,6 +775,9 @@ impl Decoder {
         // the tape explicitly, so one readback validates all layers at once.
         let mut completed = vec![&out, &tape];
         completed.extend(self.pending_state_arrays());
+        if let Some(taps) = &self.hidden_taps {
+            completed.extend(taps.last_pass_arrays().iter());
+        }
         MxArray::eval_arrays_with_context(&completed, "qwen4::device_routes::commit")?;
         // A deferred final layer can leave its page write lazy. Complete it
         // before validating routes, releasing readers, or publishing output.

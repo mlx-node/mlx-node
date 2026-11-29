@@ -496,6 +496,8 @@ pub(super) fn assert_same_decoder_state(
     b: &mut decoder::Decoder,
     what: &str,
 ) {
+    a.settle_metal_pending_gdn().unwrap();
+    b.settle_metal_pending_gdn().unwrap();
     assert_eq!(a.history, b.history, "{what}: history");
     assert_eq!(a.positions, b.positions, "{what}: positions");
     for (layer, (x, y)) in a.caches.iter().zip(&b.caches).enumerate() {
@@ -598,6 +600,7 @@ pub(super) struct DecoderStateSnapshot {
 }
 
 pub(super) fn snapshot_decoder_state(d: &mut decoder::Decoder) -> DecoderStateSnapshot {
+    d.settle_metal_pending_gdn().unwrap();
     let history = d.history.clone();
     let positions = d.positions.clone();
     let caches = d

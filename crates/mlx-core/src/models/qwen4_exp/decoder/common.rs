@@ -285,6 +285,34 @@ impl LayerCache {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CANCEL_AFTER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in super::super) struct CancelAfterChecksGuard(usize);
+
+#[cfg(test)]
+impl Drop for CancelAfterChecksGuard {
+    fn drop(&mut self) {
+        TEST_CANCEL_AFTER_CHECKS.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Test-only guard: after `after` passing `check_cancelled` calls on this
+/// thread (with `decode_pass == false`), trips `self.cancelled` to `true` so
+/// the next `check_cancelled` call triggers the real cancellation error path.
+#[cfg(test)]
+pub(in super::super) fn trip_cancel_after_checks(after: usize) -> CancelAfterChecksGuard {
+    let prev = TEST_CANCEL_AFTER_CHECKS.with(|cell| {
+        let prev = cell.get();
+        cell.set(after);
+        prev
+    });
+    CancelAfterChecksGuard(prev)
+}
+
 impl Decoder {
     /// Cached FP32 `(scale, dt)` for GDN layer `i`.
     pub(in super::super) fn gdn_scale_dt(
@@ -317,7 +345,7 @@ impl Decoder {
     }
 
     pub(super) fn rope(&self, x: &MxArray, pos: usize) -> Result<MxArray> {
-        if !self.scope.is_empty() || self.positions.is_empty() {
+        if !self.scope.is_empty() || !self.has_media_rope() {
             return math::rope(
                 x,
                 pos,
@@ -425,6 +453,19 @@ impl Decoder {
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
             return Err(Error::from_reason("prefill cancelled"));
+        }
+        #[cfg(test)]
+        if let Some(flag) = &self.cancelled {
+            TEST_CANCEL_AFTER_CHECKS.with(|cell| {
+                let rem = cell.get();
+                if rem > 0 {
+                    let next = rem - 1;
+                    cell.set(next);
+                    if next == 0 {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
         }
         Ok(())
     }
@@ -756,8 +797,7 @@ impl Decoder {
         #[cfg(test)]
         self.submit_log.borrow_mut().push(context.to_owned());
         if crate::engine::persistence::compiled_forward_backend_available() {
-            MxArray::async_eval_arrays(arrays);
-            Ok(())
+            MxArray::flush_graph_barrier_with_context(arrays, context)
         } else if super::super::cuda_qwen4_fast_enabled() {
             Self::cuda_async_eval(arrays);
             Ok(())

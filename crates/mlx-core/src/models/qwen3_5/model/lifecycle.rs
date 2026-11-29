@@ -140,6 +140,8 @@ impl Qwen35Inner {
             cached_image_key: None,
             cached_paged_image_token_positions: Vec::new(),
             cached_rope_deltas: None,
+            dflash2_decode_boundary_tracker: None,
+            dflash2_turn_end_snapshot: None,
             model_id,
             clef_compiled_decide_disabled: false,
             clef_compiled_decide_shapes: std::collections::HashSet::new(),
@@ -157,6 +159,9 @@ impl Qwen35Inner {
             scheduled_recurrent: RecurrentStateTable::new(HYBRID_LIVE_STATE_UNITS),
             scheduled_mtp: Default::default(),
             active_scheduled_seq: None,
+            parked_barrier_session: None,
+            pending_image_dflash2_restore: None,
+            live_image_ar_turn: false,
             paged_mtp_last_rollback_unemitted: 0,
             paged_mtp_gdn_rewinds: 0,
             paged_mtp_gdn_invalidations: 0,
@@ -840,6 +845,11 @@ impl Qwen35Inner {
             RecurrentStateTable::new(self.scheduled_recurrent.max_live_units());
         self.scheduled_mtp = Default::default();
         self.active_scheduled_seq = None;
+        self.parked_barrier_session = None;
+        if let Some(staged) = self.pending_image_dflash2_restore.take() {
+            crate::models::qwen3_5::dflash2_turn::return_staged_parked_restore(self, staged);
+        }
+        self.live_image_ar_turn = false;
         self.clear_reuse_state();
         Ok(())
     }
@@ -852,6 +862,11 @@ impl Qwen35Inner {
             }
         }
         self.caches = None;
+        self.parked_barrier_session = None;
+        if let Some(staged) = self.pending_image_dflash2_restore.take() {
+            crate::models::qwen3_5::dflash2_turn::return_staged_parked_restore(self, staged);
+        }
+        self.live_image_ar_turn = false;
         self.clairic_cache.clear();
         self.dflash2_context = None;
         self.dflash2_turn_state = None;
@@ -870,6 +885,74 @@ impl Qwen35Inner {
         self.mtp_draft_attempted = 0;
         self.mtp_gated_turns = 0;
         Ok(())
+    }
+
+    /// Stash barrier seq 0's complete live session state before any scheduled
+    /// sequence (`seq_id != 0`) installs its owner history or takes over
+    /// `self.caches`. Idempotent while already parked or while a scheduled
+    /// sequence is active.
+    pub(super) fn park_barrier_session_if_needed(&mut self) {
+        if self.active_scheduled_seq.is_some() || self.parked_barrier_session.is_some() {
+            return;
+        }
+        // Snapshot barrier seq 0's GDN history checkpoint while its live caches,
+        // history, and active_seq == 0 still agree (for any non-live lookup).
+        if dense_paged_linear_caches_ready(&self.config, self.caches.as_deref())
+            && self.gdn_last_history_checkpoint.is_none()
+            && !self.cached_token_history.is_empty()
+            && self.paged_adapter.as_ref().is_none_or(|adapter| {
+                adapter.active_seq_id() == Some(0)
+                    && adapter.request_tokens().len() == self.cached_token_history.len()
+            })
+        {
+            let _ = self.remember_dense_gdn_history_checkpoint();
+        }
+        self.parked_barrier_session = Some(ParkedBarrierSession {
+            caches: self.caches.take(),
+            cached_token_history: std::mem::take(&mut self.cached_token_history),
+            cached_image_key: self.cached_image_key.take(),
+            cached_paged_image_token_positions: std::mem::take(
+                &mut self.cached_paged_image_token_positions,
+            ),
+            cached_rope_deltas: self.cached_rope_deltas.take(),
+            dflash2_context: self.dflash2_context.take(),
+            gdn_last_history_checkpoint: self.gdn_last_history_checkpoint.take(),
+            active_cache_owner_id: std::mem::take(&mut self.active_cache_owner_id),
+            gdn_root_cache_owner_id: self.gdn_root_cache_owner_id.take(),
+            gdn_root_cache_owner_is_explicit: std::mem::take(
+                &mut self.gdn_root_cache_owner_is_explicit,
+            ),
+            paged_gdn_state_dirty: std::mem::take(&mut self.paged_gdn_state_dirty),
+        });
+    }
+
+    /// Restore barrier seq 0's stashed live session state before barrier
+    /// admission (`execute_chat_barrier` / whole-turn barrier entry). Also
+    /// re-activates seq 0 in `paged_adapter` when seq 0 has a live table parked
+    /// there so probes and `SessionContinue` see seq 0's intact session.
+    pub(super) fn restore_barrier_session_if_parked(&mut self) {
+        if self.active_scheduled_seq.is_some() {
+            let _ = self.park_active_scheduled_recurrent();
+        }
+        if let Some(parked) = self.parked_barrier_session.take() {
+            self.caches = parked.caches;
+            self.cached_token_history = parked.cached_token_history;
+            self.cached_image_key = parked.cached_image_key;
+            self.cached_paged_image_token_positions = parked.cached_paged_image_token_positions;
+            self.cached_rope_deltas = parked.cached_rope_deltas;
+            self.dflash2_context = parked.dflash2_context;
+            self.gdn_last_history_checkpoint = parked.gdn_last_history_checkpoint;
+            self.active_cache_owner_id = parked.active_cache_owner_id;
+            self.gdn_root_cache_owner_id = parked.gdn_root_cache_owner_id;
+            self.gdn_root_cache_owner_is_explicit = parked.gdn_root_cache_owner_is_explicit;
+            self.paged_gdn_state_dirty = parked.paged_gdn_state_dirty;
+        }
+        if let Some(adapter) = self.paged_adapter.as_mut()
+            && adapter.active_seq_id() != Some(0)
+            && adapter.block_table_for(0).is_some()
+        {
+            let _ = adapter.activate_request(0);
+        }
     }
 
     /// Move the serially active request's GDN state back to the request table.
@@ -946,7 +1029,11 @@ impl Qwen35Inner {
             )));
         }
         if self.active_scheduled_seq.is_none() {
-            // The scheduled sequence is about to replace the live caches.
+            // The scheduled sequence is about to borrow `self.caches`. Stash
+            // barrier seq 0's complete live session state (caches, history,
+            // image metadata, draft ring, history checkpoint) before activating
+            // the scheduled slot so barrier continuations stay intact.
+            self.park_barrier_session_if_needed();
             self.drop_live_dflash2_window("activate_scheduled");
         }
         self.park_active_scheduled_recurrent()?;
@@ -1173,11 +1260,6 @@ impl Qwen35Inner {
                 "Qwen3.5 batched decode requires at least one row",
             ));
         }
-        if self.cached_rope_deltas.unwrap_or(0) != 0 {
-            return Err(Error::from_reason(
-                "Qwen3.5 batched decode does not admit image-derived M-RoPE state",
-            ));
-        }
         if self.is_moe()
             && let [(seq_id, token_id)] = rows
         {
@@ -1316,11 +1398,6 @@ impl Qwen35Inner {
         token: u32,
         position: u32,
     ) -> Result<(MxArray, Vec<Qwen3_5LayerCache>)> {
-        if self.cached_rope_deltas.unwrap_or(0) != 0 {
-            return Err(Error::from_reason(
-                "Qwen3.5 batched decode does not admit image-derived M-RoPE state",
-            ));
-        }
         self.park_active_scheduled_recurrent()?;
         let row = [(seq_id, token)];
         self.validate_scheduled_decode_residency(&row)?;
@@ -1393,6 +1470,12 @@ impl Qwen35Inner {
         self.cached_image_key = None;
         self.cached_paged_image_token_positions.clear();
         self.cached_rope_deltas = None;
+        if let Some(tracker) = self.dflash2_decode_boundary_tracker.take() {
+            self.dflash2_states
+                .idle_lane
+                .give_window(Some(tracker.lane_window));
+        }
+        self.dflash2_turn_end_snapshot = None;
     }
 
     /// The live GDN state agrees with its tokens.
@@ -1419,6 +1502,12 @@ impl Qwen35Inner {
         self.cached_image_key = None;
         self.cached_paged_image_token_positions.clear();
         self.cached_rope_deltas = None;
+        if let Some(tracker) = self.dflash2_decode_boundary_tracker.take() {
+            self.dflash2_states
+                .idle_lane
+                .give_window(Some(tracker.lane_window));
+        }
+        self.dflash2_turn_end_snapshot = None;
         self.gdn_prefix_checkpoints.clear();
         self.gdn_last_history_checkpoint = None;
         self.gdn_in_use.clear();
@@ -1461,7 +1550,14 @@ impl Qwen35Inner {
         }
         self.caches = None;
         self.idle_dflash2_lane();
+        if let Some(staged) = self.pending_image_dflash2_restore.take() {
+            crate::models::qwen3_5::dflash2_turn::return_staged_parked_restore(self, staged);
+        }
+        self.live_image_ar_turn = false;
         let seq = self.active_scheduled_seq.unwrap_or(0);
+        if self.active_scheduled_seq.is_none() {
+            self.parked_barrier_session = None;
+        }
         self.dflash2_states.end_turn(seq);
         self.clear_reuse_state();
     }

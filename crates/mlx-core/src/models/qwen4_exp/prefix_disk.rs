@@ -8,11 +8,10 @@ use std::sync::{Arc, Mutex, Weak};
 #[cfg(test)]
 use std::time::Instant;
 
-#[cfg(test)]
-use mlx_paged_attn::ColdGroup;
-use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey};
+use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey, ColdGroup};
 use napi::Result;
 
+use super::media::MediaDigest;
 use super::prefix_state::{BLOCK_ROWS, Cell, DraftCell, LayerCell, Segment};
 use crate::array::MxArray;
 use crate::disk_tier::DiskTier;
@@ -28,8 +27,11 @@ pub(super) use crate::disk_tier::prefix_disk::{Closer, QUEUE_BYTES};
 pub(super) use crate::disk_tier::prefix_disk::{DELAY, MINIMUM_ROWS};
 
 /// Payload format of a state and a segment object.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 const MAGIC: &[u8; 4] = b"Q4PS";
+/// Upper bound on encoded `media_digests` per state (`IMAGE_LIMITS.max_images` is 4)
+/// so corrupted disk payloads cannot allocate unbounded vectors during decode.
+const MAX_MEDIA_DIGESTS: usize = 16;
 
 /// Counters of the stored states and of their disk tier, read by
 /// `residencyInfo`.
@@ -107,22 +109,69 @@ pub(super) fn chain(
 }
 
 // ---------------------------------------------------------------------------
-// Codec: header (magic, format, grid, layers, draft flag, each layer's
-// pooled indexer blocks) + shared binary_codec arrays (BF16/F16/F32).
+// Codec: header (magic, format, grid, layers, draft flag, media metadata,
+// each layer's pooled indexer blocks) + shared binary_codec arrays (BF16/F16/F32).
 // ---------------------------------------------------------------------------
+
+struct MediaHeaderRef<'a> {
+    is_media: bool,
+    rope_delta: i64,
+    media_prompt_len: usize,
+    media_digests: &'a [MediaDigest],
+}
+
+impl MediaHeaderRef<'static> {
+    const NONE: Self = Self {
+        is_media: false,
+        rope_delta: 0,
+        media_prompt_len: 0,
+        media_digests: &[],
+    };
+}
+
+struct DecodedHeader {
+    grid: usize,
+    index_blocks: Vec<usize>,
+    draft: bool,
+    is_media: bool,
+    rope_delta: i64,
+    media_prompt_len: usize,
+    media_digests: Vec<MediaDigest>,
+}
 
 fn encode_to<S: Sink>(
     out: &mut Writer<S>,
     grid: usize,
     index_blocks: &[usize],
     draft: bool,
+    media: MediaHeaderRef<'_>,
     arrays: &[Option<&MxArray>],
 ) -> Result<bool> {
+    if media.media_digests.len() > MAX_MEDIA_DIGESTS {
+        return Ok(false);
+    }
+    if media.is_media && draft {
+        return Ok(false);
+    }
+    if !media.is_media
+        && (media.rope_delta != 0 || media.media_prompt_len != 0 || !media.media_digests.is_empty())
+    {
+        return Ok(false);
+    }
     out.put(MAGIC);
     out.u32(FORMAT);
     out.u64(grid as u64);
     out.u32(index_blocks.len() as u32);
     out.u8(u8::from(draft));
+    out.u8(u8::from(media.is_media));
+    out.u64(media.rope_delta as u64);
+    out.u64(media.media_prompt_len as u64);
+    out.u32(media.media_digests.len() as u32);
+    for words in media.media_digests {
+        for &word in words {
+            out.u64(word);
+        }
+    }
     for &blocks in index_blocks {
         out.u64(blocks as u64);
     }
@@ -133,17 +182,15 @@ fn encode(
     grid: usize,
     index_blocks: &[usize],
     draft: bool,
+    media: MediaHeaderRef<'_>,
     arrays: &[Option<&MxArray>],
 ) -> Result<Option<Vec<u8>>> {
     let mut out = Writer(Vec::new());
-    let encoded = encode_to(&mut out, grid, index_blocks, draft, arrays)?;
+    let encoded = encode_to(&mut out, grid, index_blocks, draft, media, arrays)?;
     Ok(encoded.then(|| out.into_inner()))
 }
 
-type Decoded = (usize, Vec<usize>, bool, Vec<Option<MxArray>>);
-
-fn decode(bytes: &[u8], arrays: usize, padded: bool) -> Option<Decoded> {
-    let mut reader = Reader::new(bytes);
+fn decode_header(reader: &mut Reader<'_>, bytes_len: usize) -> Option<DecodedHeader> {
     if reader.take(4)? != MAGIC || reader.u32()? != FORMAT {
         return None;
     }
@@ -154,14 +201,43 @@ fn decode(bytes: &[u8], arrays: usize, padded: bool) -> Option<Decoded> {
         1 => true,
         _ => return None,
     };
-    if layers > bytes.len() / 8 {
+    let is_media = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let rope_delta = reader.u64()? as i64;
+    let media_prompt_len = reader.usize()?;
+    let digests_len = reader.u32()? as usize;
+    if digests_len > MAX_MEDIA_DIGESTS {
+        return None;
+    }
+    if !is_media && (rope_delta != 0 || media_prompt_len != 0 || digests_len != 0) {
+        return None;
+    }
+    if is_media && draft {
+        return None;
+    }
+    let mut media_digests = Vec::with_capacity(digests_len);
+    for _ in 0..digests_len {
+        let words = [reader.u64()?, reader.u64()?, reader.u64()?, reader.u64()?];
+        media_digests.push(words);
+    }
+    if layers > bytes_len / 8 {
         return None;
     }
     let index_blocks = (0..layers)
         .map(|_| reader.usize())
         .collect::<Option<Vec<_>>>()?;
-    let out = reader.arrays(arrays, true)?;
-    (padded || reader.at_end()).then_some((grid, index_blocks, draft, out))
+    Some(DecodedHeader {
+        grid,
+        index_blocks,
+        draft,
+        is_media,
+        rope_delta,
+        media_prompt_len,
+        media_digests,
+    })
 }
 
 fn cell_arrays(cell: &Cell) -> (Vec<Option<&MxArray>>, Vec<usize>) {
@@ -181,6 +257,15 @@ fn cell_arrays(cell: &Cell) -> (Vec<Option<&MxArray>>, Vec<usize>) {
     (arrays, blocks)
 }
 
+fn cell_media_header(cell: &Cell) -> MediaHeaderRef<'_> {
+    MediaHeaderRef {
+        is_media: cell.is_media(),
+        rope_delta: cell.rope_delta,
+        media_prompt_len: cell.media_prompt_len,
+        media_digests: &cell.media_digests,
+    }
+}
+
 /// A state's bytes written into `into`, zeros after them to its end, so a
 /// state record is one fixed span whatever its row and a reused buffer
 /// carries nothing of the last state. False when they do not fit or a dtype
@@ -188,7 +273,14 @@ fn cell_arrays(cell: &Cell) -> (Vec<Option<&MxArray>>, Vec<usize>) {
 pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
     let (arrays, blocks) = cell_arrays(cell);
     let mut out = Writer(Span::new(into));
-    if !encode_to(&mut out, cell.grid, &blocks, cell.draft.is_some(), &arrays)? {
+    if !encode_to(
+        &mut out,
+        cell.grid,
+        &blocks,
+        cell.draft.is_some(),
+        cell_media_header(cell),
+        &arrays,
+    )? {
         return Ok(false);
     }
     Ok(out.into_inner().finish_zeroed())
@@ -198,26 +290,39 @@ pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
 #[cfg(test)]
 pub(super) fn encoded_len(cell: &Cell) -> usize {
     let (arrays, blocks) = cell_arrays(cell);
-    encode(cell.grid, &blocks, cell.draft.is_some(), &arrays)
-        .unwrap()
-        .unwrap()
-        .len()
+    encode(
+        cell.grid,
+        &blocks,
+        cell.draft.is_some(),
+        cell_media_header(cell),
+        &arrays,
+    )
+    .unwrap()
+    .unwrap()
+    .len()
 }
 
 /// The state of [`encode_cell_into`] with `segments` as its draft passes;
-/// `None` when the bytes are not a state of `layers` layers.
+/// `None` when the bytes are not a state of `layers` layers. Media states
+/// carry no inline MTP draft history even when `lane_has_mtp` is true.
 pub(super) fn decode_cell(
     bytes: &[u8],
     layers: usize,
-    draft: bool,
+    lane_has_mtp: bool,
     segments: Vec<Segment>,
 ) -> Option<Cell> {
-    let arrays = layers * 3 + if draft { 2 } else { 0 };
-    let (grid, blocks, has_draft, mut arrays) = decode(bytes, arrays, true)?;
-    if blocks.len() != layers || has_draft != draft {
+    let mut reader = Reader::new(bytes);
+    let header = decode_header(&mut reader, bytes.len())?;
+    let expected_draft = lane_has_mtp && !header.is_media;
+    if header.index_blocks.len() != layers || header.draft != expected_draft {
         return None;
     }
-    let draft = if draft {
+    if !header.draft && !segments.is_empty() {
+        return None;
+    }
+    let expected_arrays = layers * 3 + if header.draft { 2 } else { 0 };
+    let mut arrays = reader.arrays(expected_arrays, true)?;
+    let draft = if header.draft {
         let seed = arrays.pop()??;
         let waiting = arrays.pop()?;
         Some(DraftCell {
@@ -229,7 +334,8 @@ pub(super) fn decode_cell(
         None
     };
     let mut arrays = arrays.into_iter();
-    let layers = blocks
+    let layers = header
+        .index_blocks
         .into_iter()
         .map(|index_blocks| {
             Some(LayerCell {
@@ -241,9 +347,13 @@ pub(super) fn decode_cell(
         })
         .collect::<Option<Vec<_>>>()?;
     Some(Cell {
-        grid,
+        grid: header.grid,
         layers,
         draft,
+        is_media: header.is_media,
+        rope_delta: header.rope_delta,
+        media_digests: header.media_digests,
+        media_prompt_len: header.media_prompt_len,
     })
 }
 
@@ -252,6 +362,7 @@ fn encode_segment(grid: usize, segment: &Segment) -> Result<Option<Vec<u8>>> {
         grid,
         &[],
         false,
+        MediaHeaderRef::NONE,
         &[
             Some(&segment.keys),
             Some(&segment.values),
@@ -261,8 +372,13 @@ fn encode_segment(grid: usize, segment: &Segment) -> Result<Option<Vec<u8>>> {
 }
 
 fn decode_segment(bytes: &[u8]) -> Option<(usize, Segment)> {
-    let (grid, blocks, draft, arrays) = decode(bytes, 3, false)?;
-    if !blocks.is_empty() || draft {
+    let mut reader = Reader::new(bytes);
+    let header = decode_header(&mut reader, bytes.len())?;
+    if !header.index_blocks.is_empty() || header.draft || header.is_media {
+        return None;
+    }
+    let arrays = reader.arrays(3, true)?;
+    if !reader.at_end() {
         return None;
     }
     let mut arrays = arrays.into_iter();
@@ -273,7 +389,7 @@ fn decode_segment(bytes: &[u8]) -> Option<(usize, Segment)> {
     };
     let ready = [&segment.keys, &segment.values, &segment.index];
     MxArray::eval_arrays(&ready).ok()?;
-    Some((grid, segment))
+    Some((header.grid, segment))
 }
 
 // ---------------------------------------------------------------------------
@@ -316,7 +432,8 @@ impl PrefixCodec for Qwen4Codec {
 
     fn geometry(&self) -> String {
         format!(
-            "qwen4-cell {} {} {} {}\n",
+            "qwen4-cell-v{} {} {} {} {}\n",
+            FORMAT,
             self.layers,
             self.grid,
             self.span,
@@ -337,9 +454,11 @@ impl PrefixCodec for Qwen4Codec {
     }
 
     fn state_matches_lane(&self, cell: &Cell, _row: usize) -> bool {
+        let expected_draft = self.has_mtp && !cell.is_media();
         cell.grid == self.grid
             && cell.layers.len() == self.layers
-            && cell.draft.is_some() == self.has_mtp
+            && cell.draft.is_some() == expected_draft
+            && cell.media_digests.len() <= MAX_MEDIA_DIGESTS
     }
 
     fn state_segment_count(&self, cell: &Cell) -> usize {
@@ -449,6 +568,10 @@ impl Disk {
         self.0.take_skip()
     }
 
+    pub(super) fn skips(&self) -> bool {
+        self.0.skips()
+    }
+
     pub(super) fn start(
         &mut self,
         seq: SeqId,
@@ -533,11 +656,98 @@ impl Disk {
         self.0.discard(store, id);
     }
 
+    /// Pure in-memory check (zero disk I/O) that `entry` has a landed disk
+    /// copy whose state object, full SSD KV block chain, and any required
+    /// `HybridDraft` segments are still intact in the cold-cache index.
+    pub(super) fn entry_ssd_intact(&self, entry: &crate::disk_tier::store::Entry<Cell>) -> bool {
+        let Some(copy) = entry.disk().filter(|copy| copy.landed && !copy.chain_owed) else {
+            return false;
+        };
+        if !self
+            .0
+            .manager
+            .contains_in(&copy.key, ColdGroup::DFlash2State)
+        {
+            return false;
+        }
+        let is_media = entry.ram().map_or_else(
+            || super::prefix_state::is_media_extra_keys(entry.extra_keys()),
+            Cell::is_media,
+        );
+        let expect_draft = self.0.codec.has_mtp && !is_media;
+        self.0
+            .chain_whole(
+                entry.tokens(),
+                entry.extra_keys(),
+                entry.salt(),
+                entry.depth(),
+                false,
+                &|_| false,
+                expect_draft.then_some(self.0.codec.grid),
+            )
+            .is_some()
+    }
+
+    pub(super) fn note_restored(&self) {
+        self.0.restored();
+    }
+
     pub(super) fn adopt(&mut self, store: &mut Store, config: &super::config::Config) -> u64 {
+        if !self.0.closer.tier.persistent || store.entries().next().is_some() {
+            return 0;
+        }
+        let tier = Arc::clone(&self.0.closer.tier);
+        let spans = self.0.codec.spans();
+        let geometry = self.0.codec.geometry();
         let (grid, has_mtp) = (self.0.codec.grid, self.0.codec.has_mtp);
-        self.0.adopt(store, |row| {
-            super::memory::state_bytes(config, row as u64, grid as u64, has_mtp)
-        })
+        let fp = self.0.fingerprint;
+        let manager = Arc::clone(&self.0.manager);
+        let codec = &self.0.codec;
+        let adopted =
+            crate::disk_tier::state_disk::adopt_states(store, &tier, &spans, &geometry, |label| {
+                let row = label.tokens.len();
+                let is_media = super::prefix_state::is_media_extra_keys(&label.extra_keys);
+                let expect_draft = has_mtp && !is_media;
+                if expect_draft {
+                    let lineage = crate::disk_tier::store::Lineage {
+                        tokens: &label.tokens,
+                        extra_keys: &label.extra_keys,
+                        salt: label.salt,
+                    };
+                    let draft_chain = crate::disk_tier::state_disk::lineage_keys(
+                        ColdGroup::HybridDraft,
+                        fp,
+                        lineage,
+                        BLOCK_ROWS as u32,
+                    );
+                    let count = codec.expected_segment_count(row, grid);
+                    for k in 0..count {
+                        let key = crate::disk_tier::binary_codec::draft_segment_key(
+                            fp,
+                            &draft_chain,
+                            &label.tokens,
+                            BLOCK_ROWS,
+                            grid,
+                            k,
+                        )?;
+                        if !manager.contains_in(&key, ColdGroup::HybridDraft) {
+                            return None;
+                        }
+                    }
+                }
+                Some((
+                    super::memory::state_bytes(config, row as u64, grid as u64, expect_draft),
+                    u32::try_from(row).ok()?,
+                ))
+            });
+        self.0
+            .telemetry
+            .adopted
+            .fetch_add(adopted, Ordering::Relaxed);
+        if adopted > 0 {
+            tracing::info!("qwen4_exp: took back {adopted} stored states from the SSD cache");
+        }
+        adopted
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -560,24 +770,22 @@ impl Disk {
             .0
             .read_state(store, key, row, extra_keys, segment_keys, bound)
         {
-            DiskRead::State(cell) => {
-                self.0.restored();
-                Read::Cell(cell)
-            }
-            DiskRead::Busy => Read::Busy,
+            DiskRead::State(cell) => Read::Cell(cell),
+            DiskRead::Busy | DiskRead::Io => Read::Busy,
             DiskRead::Failed => Read::Failed,
         }
     }
 }
 
 /// Everything that changes a stored state's or block's bits: the model and
-/// its checkpoint files, the config (quant and KV format included), the
-/// page layout, the prefill window and its halving, the assistant opening,
-/// the draft head, the GPU generation and this format.
+/// its checkpoint files, any attached vision projector, the config (quant and
+/// KV format included), the page layout, the prefill window and its halving,
+/// the assistant opening, the draft head, the GPU generation and this format.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fingerprint(
     checkpoint: &str,
     auxiliary: Option<&std::path::Path>,
+    vision_identity: Option<&str>,
     config: &super::config::Config,
     pool: &mlx_paged_attn::LayerKVPool,
     window: usize,
@@ -587,9 +795,13 @@ pub(super) fn fingerprint(
 ) -> Option<ColdCacheFingerprint> {
     let mut parts: Vec<Vec<u8>> = vec![
         b"qwen4_exp".to_vec(),
-        b"qwen4-prefix-v3".to_vec(),
+        b"qwen4-prefix-v4".to_vec(),
         checkpoint.as_bytes().to_vec(),
     ];
+    if let Some(vision) = vision_identity {
+        parts.push(b"vision".to_vec());
+        parts.push(vision.as_bytes().to_vec());
+    }
     if let Some(dir) = auxiliary {
         parts.push(b"auxiliary".to_vec());
         let mut names: Vec<String> = std::fs::read_dir(dir)

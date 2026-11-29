@@ -22,13 +22,13 @@ use super::indexer::{IndexerGeometry, TokTail};
 use super::paged::{BLOCK, PAGE_DTYPE, PageGeometry};
 use super::prefill::BLOCK_ROWS;
 use super::prefix_state::{DraftState, OpenRows, PrefixState, Segment, StateLayer};
-use crate::array::MxArray;
-use crate::disk_tier::binary_codec::{Reader, Sink, Span, Writer};
+use crate::array::{DType, MxArray};
+use crate::disk_tier::binary_codec::{DTYPE_F16, DTYPE_F32, RawArray, Reader, Sink, Span, Writer};
 
 const STATE_MAGIC: &[u8; 4] = b"HY4S";
 const SEGMENT_MAGIC: &[u8; 4] = b"HY4G";
-/// Payload format of a state and a segment object.
-pub const FORMAT: u32 = 1;
+/// Payload format of a state and a segment object (v3 adds bounded `TokTail::recent_group_pos` alongside multimodal media metadata + `open_pos`).
+pub const FORMAT: u32 = 3;
 
 /// The cold layout of one block of the pool `g` describes.
 pub fn block_layout(g: &PageGeometry) -> ColdCacheLayout {
@@ -111,6 +111,18 @@ pub struct DraftShape {
     pub dim: i64,
 }
 
+impl DraftShape {
+    /// Exact encoded byte length of one valid `HY4G` MTP draft segment for `self`.
+    pub fn segment_encoded_bytes(&self) -> u64 {
+        let per = BLOCK_ROWS / self.index.kpool.max(1);
+        // Header: magic (4) + format (4) + rows (8) + array count (4) +
+        // 2 * 2D array descriptors (present + code + ndim + 2 * u64 = 19 bytes each).
+        let header = 4 + 4 + 8 + 4 + 2 * (3 + 2 * 8);
+        let data = BLOCK_ROWS * self.width as usize * 2 + per * self.index.head_dim * 2;
+        (header + data) as u64
+    }
+}
+
 impl StateShape {
     /// The states of `cfg`'s trunk, with the MTP layer's draft when `mtp`.
     pub fn of(cfg: &HyV4FlashConfig, mtp: bool) -> Result<Self> {
@@ -140,16 +152,21 @@ impl StateShape {
     }
 
     /// The bytes one state record spans: room for the most rows any
-    /// state of this shape holds.
+    /// state of this shape holds (including media header + per-layer open_pos
+    /// and bounded `recent_group_pos`).
     pub fn span_bytes(&self) -> u64 {
         let arrays = self.layers.len() + if self.draft.is_some() { 4 } else { 0 };
-        let mut bytes = 64 + self.layers.len() * 9 + arrays * (3 + 2 * 8);
+        let media_header = 1 + 8 + 8 + 4 + super::media::MAX_MEDIA_DIGESTS * 32;
+        let mut bytes = 64 + media_header + self.layers.len() * (9 + 25) + arrays * (3 + 2 * 8);
         for l in &self.layers {
             bytes += match l {
                 LayerShape::Window { window, width } => {
                     (window + WINDOW_SLACK) * *width as usize * 2
                 }
-                LayerShape::Tail(g) => tail_keep(g) * g.head_dim * 4,
+                LayerShape::Tail(g) => {
+                    let recent_hdr = 4 + super::indexer::max_recent_group_pos(g) * 32;
+                    recent_hdr + tail_keep(g) * g.head_dim * 4
+                }
             };
         }
         if let Some(d) = &self.draft {
@@ -158,6 +175,27 @@ impl StateShape {
                 + open / d.index.kpool.max(1) * d.index.head_dim * 2
                 + tail_keep(&d.index) * d.index.head_dim * 4
                 + d.dim as usize * 4;
+        }
+        bytes as u64
+    }
+
+    /// The bytes one trunk-only (no MTP draft) state record spans: used for
+    /// multimodal checkpoints which persist `draft: None` and 0 draft segments
+    /// even when native MTP is loaded.
+    pub fn trunk_span_bytes(&self) -> u64 {
+        let arrays = self.layers.len();
+        let media_header = 1 + 8 + 8 + 4 + super::media::MAX_MEDIA_DIGESTS * 32;
+        let mut bytes = 64 + media_header + self.layers.len() * (9 + 25) + arrays * (3 + 2 * 8);
+        for l in &self.layers {
+            bytes += match l {
+                LayerShape::Window { window, width } => {
+                    (window + WINDOW_SLACK) * *width as usize * 2
+                }
+                LayerShape::Tail(g) => {
+                    let recent_hdr = 4 + super::indexer::max_recent_group_pos(g) * 32;
+                    recent_hdr + tail_keep(g) * g.head_dim * 4
+                }
+            };
         }
         bytes as u64
     }
@@ -172,6 +210,17 @@ impl StateShape {
             super::persist::segments_at(row) as u64 * segment_bytes
         });
         self.span_bytes().saturating_add(segments)
+    }
+
+    /// Resident RAM bytes a decoded state at `row` holds, taking media
+    /// classification into account: multimodal checkpoints omit native MTP
+    /// draft open rows, tail, seed, and segments.
+    pub fn resident_bytes_for(&self, row: usize, is_media: bool) -> u64 {
+        if is_media {
+            self.trunk_span_bytes()
+        } else {
+            self.resident_bytes_at(row)
+        }
     }
 }
 
@@ -205,17 +254,54 @@ fn state_arrays(s: &PrefixState) -> Vec<Option<&MxArray>> {
 }
 
 fn encode_state_to<S: Sink>(out: &mut Writer<S>, s: &PrefixState) -> Result<bool> {
+    if s.media_digests.len() > super::media::MAX_MEDIA_DIGESTS {
+        return Ok(false);
+    }
     out.put(STATE_MAGIC);
     out.u32(FORMAT);
     out.u64(s.row as u64);
     out.u32(s.layers.len() as u32);
+    out.u8(u8::from(s.is_media()));
+    out.u64(s.rope_delta as u64);
+    out.u64(s.media_prompt_len as u64);
+    out.u32(s.media_digests.len() as u32);
+    for digest in &s.media_digests {
+        for &word in digest {
+            out.u64(word);
+        }
+    }
     for l in &s.layers {
-        let (kind, len) = match l {
-            StateLayer::Window(r) => (0, r.len()),
-            StateLayer::Tail(t) => (1, t.len()),
-        };
-        out.u8(kind);
-        out.u64(len as u64);
+        match l {
+            StateLayer::Window(r) => {
+                out.u8(0);
+                out.u64(r.len() as u64);
+            }
+            StateLayer::Tail(t) => {
+                out.u8(1);
+                out.u64(t.len() as u64);
+                match t.open_pos() {
+                    Some([p0, p1, p2]) => {
+                        out.u8(1);
+                        out.u64(p0 as u64);
+                        out.u64(p1 as u64);
+                        out.u64(p2 as u64);
+                    }
+                    None => out.u8(0),
+                }
+                let recent = t.recent_group_pos();
+                let max_recent = super::indexer::max_recent_group_pos_for(t.kpool(), t.keep());
+                if recent.len() > max_recent {
+                    return Ok(false);
+                }
+                out.u32(recent.len() as u32);
+                for &(gid, [p0, p1, p2]) in recent {
+                    out.u64(gid as u64);
+                    out.u64(p0 as u64);
+                    out.u64(p1 as u64);
+                    out.u64(p2 as u64);
+                }
+            }
+        }
     }
     match &s.draft {
         Some(d) => {
@@ -238,6 +324,348 @@ pub fn encode_state_into(s: &PrefixState, into: &mut [u8]) -> Result<bool> {
     Ok(out.into_inner().finish_zeroed())
 }
 
+fn valid_window_raw(raw: Option<&RawArray<'_>>, window: usize, width: i64, len: usize) -> bool {
+    if width <= 0 || window + WINDOW_SLACK == 0 {
+        return false;
+    }
+    let held = match raw {
+        None => 0,
+        Some(raw) => match raw.shape.as_slice() {
+            &[n, w] if raw.code == DTYPE_F16 && w == width && n > 0 => match usize::try_from(n) {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+            _ => return false,
+        },
+    };
+    (len == 0 || held > 0)
+        && held <= window + WINDOW_SLACK
+        && held <= len
+        && held >= len.min(window)
+}
+
+fn valid_tail_raw(raw: Option<&RawArray<'_>>, g: &IndexerGeometry, len: usize) -> bool {
+    if g.kpool == 0 {
+        return false;
+    }
+    let Ok(width) = i64::try_from(g.head_dim) else {
+        return false;
+    };
+    if width <= 0 {
+        return false;
+    }
+    let held = match raw {
+        None => 0,
+        Some(raw) => match raw.shape.as_slice() {
+            &[n, w] if raw.code == DTYPE_F32 && w == width && n > 0 => match usize::try_from(n) {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+            _ => return false,
+        },
+    };
+    let open = len % g.kpool;
+    held <= tail_keep(g) && held <= len && held >= open
+}
+
+fn eval_decoded_arrays(arrays: &[&MxArray]) -> Result<()> {
+    #[cfg(test)]
+    if let Some(reason) = test_hooks::eval_fault() {
+        return Err(napi::Error::from_reason(reason));
+    }
+    if !arrays.is_empty() {
+        MxArray::eval_arrays(arrays)?;
+    }
+    Ok(())
+}
+
+/// Decodes [`encode_state_into`] bytes for `shape` and whole draft `segments`,
+/// optionally enforcing `expected_row` during host-side header validation.
+///
+/// - `Ok(Some(state))`: valid payload decoded and materialized into MLX arrays.
+/// - `Ok(None)`: confirmed invalid/corrupt payload (magic, version, row, framing,
+///   layer kind, dtype, shape, bounds, or truncation), detected purely on the host
+///   before any MLX allocation.
+/// - `Err(e)`: transient MLX runtime allocation, cast, or `eval_arrays` failure
+///   on a structurally valid payload.
+pub(crate) fn try_decode_state_at(
+    bytes: &[u8],
+    shape: &StateShape,
+    expected_row: Option<usize>,
+    segments: Vec<Arc<Segment>>,
+) -> Result<Option<PrefixState>> {
+    #[cfg(test)]
+    test_hooks::record_decode_state_call();
+
+    // Phase 1: Pure host payload validation (ZERO MLX calls).
+    let mut r = Reader::new(bytes);
+    if r.take(4) != Some(STATE_MAGIC.as_slice()) || r.u32() != Some(FORMAT) {
+        return Ok(None);
+    }
+    let Some(row) = r.usize() else {
+        return Ok(None);
+    };
+    if row == 0
+        || !row.is_multiple_of(BLOCK_ROWS)
+        || expected_row.is_some_and(|want| row != want)
+        || r.u32().map(|n| n as usize) != Some(shape.layers.len())
+    {
+        return Ok(None);
+    }
+    let is_media = match r.u8() {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return Ok(None),
+    };
+    let Some(rope_delta_raw) = r.u64() else {
+        return Ok(None);
+    };
+    let rope_delta = rope_delta_raw as i64;
+    let Some(media_prompt_len) = r.usize() else {
+        return Ok(None);
+    };
+    let Some(digests_len) = r.u32().map(|n| n as usize) else {
+        return Ok(None);
+    };
+    if digests_len > super::media::MAX_MEDIA_DIGESTS || is_media != (digests_len > 0) {
+        return Ok(None);
+    }
+    let mut media_digests = Vec::with_capacity(digests_len);
+    for _ in 0..digests_len {
+        let (Some(w0), Some(w1), Some(w2), Some(w3)) = (r.u64(), r.u64(), r.u64(), r.u64()) else {
+            return Ok(None);
+        };
+        media_digests.push([w0, w1, w2, w3]);
+    }
+    let mut layer_open_pos: Vec<(Option<[i64; 3]>, Vec<(usize, [i64; 3])>)> =
+        Vec::with_capacity(shape.layers.len());
+    for l in &shape.layers {
+        let expected_kind = match l {
+            LayerShape::Window { .. } => 0u8,
+            LayerShape::Tail(_) => 1u8,
+        };
+        if r.u8() != Some(expected_kind) || r.usize() != Some(row) {
+            return Ok(None);
+        }
+        let meta = match l {
+            LayerShape::Window { .. } => (None, Vec::new()),
+            LayerShape::Tail(g) => {
+                let open_pos = match r.u8() {
+                    Some(0) => None,
+                    Some(1) => {
+                        let (Some(p0), Some(p1), Some(p2)) = (r.u64(), r.u64(), r.u64()) else {
+                            return Ok(None);
+                        };
+                        Some([p0 as i64, p1 as i64, p2 as i64])
+                    }
+                    _ => return Ok(None),
+                };
+                let Some(recent_len) = r.u32().map(|n| n as usize) else {
+                    return Ok(None);
+                };
+                if g.kpool == 0 || recent_len > super::indexer::max_recent_group_pos(g) {
+                    return Ok(None);
+                }
+                let max_groups = row / g.kpool;
+                let mut recent = Vec::with_capacity(recent_len);
+                for _ in 0..recent_len {
+                    let (Some(gid), Some(p0), Some(p1), Some(p2)) =
+                        (r.usize(), r.u64(), r.u64(), r.u64())
+                    else {
+                        return Ok(None);
+                    };
+                    if gid >= max_groups {
+                        return Ok(None);
+                    }
+                    recent.push((gid, [p0 as i64, p1 as i64, p2 as i64]));
+                }
+                (open_pos, recent)
+            }
+        };
+        layer_open_pos.push(meta);
+    }
+    let draft_hdr = match r.u8() {
+        Some(0) => None,
+        Some(1) => match (r.usize(), r.usize()) {
+            (Some(whole), Some(m)) => Some((whole, m)),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let expected_draft = shape.draft.is_some() && !is_media;
+    if draft_hdr.is_some() != expected_draft {
+        return Ok(None);
+    }
+    if draft_hdr.is_none() && !segments.is_empty() {
+        return Ok(None);
+    }
+    let count = shape.layers.len() + if draft_hdr.is_some() { 4 } else { 0 };
+    let Some(raw_arrays) = r.raw_arrays(count, false) else {
+        return Ok(None);
+    };
+    let mut raw_iter = raw_arrays.into_iter();
+    let mut layer_raws = Vec::with_capacity(shape.layers.len());
+    for l in &shape.layers {
+        let Some(raw) = raw_iter.next() else {
+            return Ok(None);
+        };
+        let valid = match l {
+            LayerShape::Window { window, width } => {
+                valid_window_raw(raw.as_ref(), *window, *width, row)
+            }
+            LayerShape::Tail(g) => valid_tail_raw(raw.as_ref(), g, row),
+        };
+        if !valid {
+            return Ok(None);
+        }
+        layer_raws.push(raw);
+    }
+    let draft_raws = match (draft_hdr, &shape.draft) {
+        (Some((whole, m)), Some(ds)) => {
+            if ds.index.kpool == 0
+                || !BLOCK_ROWS.is_multiple_of(ds.index.kpool)
+                || ds.width <= 0
+                || ds.dim <= 0
+                || ds.index.head_dim == 0
+            {
+                return Ok(None);
+            }
+            let Ok(head_dim) = i64::try_from(ds.index.head_dim) else {
+                return Ok(None);
+            };
+            let (Some(kv_raw), Some(pooled_raw), Some(tail_raw), Some(Some(seed_raw))) = (
+                raw_iter.next(),
+                raw_iter.next(),
+                raw_iter.next(),
+                raw_iter.next(),
+            ) else {
+                return Ok(None);
+            };
+            if m.checked_add(1) != Some(row) || whole != segments.len() || whole != m / BLOCK_ROWS {
+                return Ok(None);
+            }
+            let per = (BLOCK_ROWS / ds.index.kpool) as i64;
+            for seg in &segments {
+                let kv_ok = seg.kv.dtype().ok() == Some(DType::Float16)
+                    && seg.kv.shape().ok().as_deref() == Some(&[BLOCK_ROWS as i64, ds.width][..]);
+                let pooled_ok = seg.pooled.dtype().ok() == Some(DType::Float16)
+                    && seg.pooled.shape().ok().as_deref() == Some(&[per, head_dim][..]);
+                if !kv_ok || !pooled_ok {
+                    return Ok(None);
+                }
+            }
+            let open_rows = m - whole * BLOCK_ROWS;
+            let closed_open = open_rows / ds.index.kpool;
+            let open_raw = if open_rows == 0 {
+                if kv_raw.is_some() || pooled_raw.is_some() {
+                    return Ok(None);
+                }
+                None
+            } else {
+                let Some(kv) = kv_raw else {
+                    return Ok(None);
+                };
+                if kv.code != DTYPE_F16 || kv.shape.as_slice() != [open_rows as i64, ds.width] {
+                    return Ok(None);
+                }
+                let pooled = if closed_open > 0 {
+                    let Some(p) = pooled_raw else {
+                        return Ok(None);
+                    };
+                    if p.code != DTYPE_F16 || p.shape.as_slice() != [closed_open as i64, head_dim] {
+                        return Ok(None);
+                    }
+                    Some(p)
+                } else {
+                    if pooled_raw.is_some() {
+                        return Ok(None);
+                    }
+                    None
+                };
+                Some((kv, pooled))
+            };
+            if seed_raw.code != DTYPE_F32 || seed_raw.shape.as_slice() != [1, ds.dim] {
+                return Ok(None);
+            }
+            if !valid_tail_raw(tail_raw.as_ref(), &ds.index, m) {
+                return Ok(None);
+            }
+            Some((ds, m, open_raw, tail_raw, seed_raw))
+        }
+        (None, _) => None,
+        _ => return Ok(None),
+    };
+    if raw_iter.next().is_some() {
+        return Ok(None);
+    }
+
+    // Phase 2: MLX allocation, cast, and evaluation (all failures are transient MLX errors).
+    #[cfg(test)]
+    test_hooks::record_decode_state_phase2_call();
+    let mut layers = Vec::with_capacity(shape.layers.len());
+    for ((l, raw), (open_pos, recent_pos)) in
+        shape.layers.iter().zip(layer_raws).zip(layer_open_pos)
+    {
+        let rows = raw.map(|a| a.to_mx_array()).transpose()?;
+        layers.push(match l {
+            LayerShape::Window { window, width } => StateLayer::Window(
+                WindowRingSnapshot::of_rows(*window, WINDOW_SLACK, *width, rows, row)?,
+            ),
+            LayerShape::Tail(g) => {
+                let mut t = TokTail::of_rows(g, rows, row)?;
+                t.set_open_pos(open_pos);
+                if !recent_pos.is_empty() {
+                    t.set_recent_group_pos(recent_pos);
+                }
+                StateLayer::Tail(t)
+            }
+        });
+    }
+    let draft = match draft_raws {
+        Some((ds, m, open_raw, tail_raw, seed_raw)) => {
+            let open = match open_raw {
+                Some((kv_raw, pooled_raw)) => Some(OpenRows {
+                    kv: kv_raw.to_mx_array()?,
+                    pooled: pooled_raw.map(|a| a.to_mx_array()).transpose()?,
+                }),
+                None => None,
+            };
+            let tail_arr = tail_raw.map(|a| a.to_mx_array()).transpose()?;
+            let seed = seed_raw.to_mx_array()?;
+            Some(DraftState {
+                segments,
+                open,
+                tail: TokTail::of_rows(&ds.index, tail_arr, m)?,
+                seed,
+            })
+        }
+        None => None,
+    };
+    let state = PrefixState {
+        row,
+        layers,
+        draft,
+        rope_delta,
+        media_digests,
+        media_prompt_len,
+    };
+    let live = state_arrays(&state);
+    let live: Vec<&MxArray> = live.into_iter().flatten().collect();
+    eval_decoded_arrays(&live)?;
+    Ok(Some(state))
+}
+
+/// The state of [`encode_state_into`] of a load of `shape`, its draft's
+/// whole segments `segments`: `Ok(None)` for corrupt/invalid bytes, `Err` for
+/// transient MLX materialization/evaluation failure.
+pub fn try_decode_state(
+    bytes: &[u8],
+    shape: &StateShape,
+    segments: Vec<Arc<Segment>>,
+) -> Result<Option<PrefixState>> {
+    try_decode_state_at(bytes, shape, None, segments)
+}
+
 /// The state of [`encode_state_into`] of a load of `shape`, its draft's
 /// whole segments `segments`; `None` for bytes that are not one.
 pub fn decode_state(
@@ -245,82 +673,7 @@ pub fn decode_state(
     shape: &StateShape,
     segments: Vec<Arc<Segment>>,
 ) -> Option<PrefixState> {
-    let mut r = Reader::new(bytes);
-    if r.take(4)? != STATE_MAGIC || r.u32()? != FORMAT {
-        return None;
-    }
-    let row = r.usize()?;
-    if row == 0 || !row.is_multiple_of(BLOCK_ROWS) || r.u32()? as usize != shape.layers.len() {
-        return None;
-    }
-    for _ in &shape.layers {
-        let _kind = r.u8()?;
-        if r.usize()? != row {
-            return None;
-        }
-    }
-    let draft = match r.u8()? {
-        0 => None,
-        1 => Some((r.usize()?, r.usize()?)),
-        _ => return None,
-    };
-    if draft.is_some() != shape.draft.is_some() {
-        return None;
-    }
-    let count = shape.layers.len() + if draft.is_some() { 4 } else { 0 };
-    let mut arrays = r.arrays(count, false)?.into_iter();
-    let mut layers = Vec::with_capacity(shape.layers.len());
-    for l in &shape.layers {
-        let rows = arrays.next()?;
-        layers.push(match l {
-            LayerShape::Window { window, width } => StateLayer::Window(
-                WindowRingSnapshot::of_rows(*window, WINDOW_SLACK, *width, rows, row).ok()?,
-            ),
-            LayerShape::Tail(g) => StateLayer::Tail(TokTail::of_rows(g, rows, row).ok()?),
-        });
-    }
-    let draft = match (draft, &shape.draft) {
-        (Some((whole, m)), Some(ds)) => {
-            let (kv, pooled, tail, seed) = (
-                arrays.next()?,
-                arrays.next()?,
-                arrays.next()?,
-                arrays.next()??,
-            );
-            if m + 1 != row || whole != segments.len() || whole != m / BLOCK_ROWS {
-                return None;
-            }
-            let open_rows = m - whole * BLOCK_ROWS;
-            let open = match kv {
-                Some(kv) if open_rows > 0 && kv.shape_at(0).ok()? as usize == open_rows => {
-                    Some(OpenRows { kv, pooled })
-                }
-                None if open_rows == 0 => None,
-                _ => return None,
-            };
-            if seed.shape().ok()?.as_ref() != [1, ds.dim] {
-                return None;
-            }
-            Some(DraftState {
-                segments,
-                open,
-                tail: TokTail::of_rows(&ds.index, tail, m).ok()?,
-                seed,
-            })
-        }
-        (None, None) => None,
-        _ => return None,
-    };
-    if arrays.next().is_some() {
-        return None;
-    }
-    let state = PrefixState { row, layers, draft };
-    let live = state_arrays(&state);
-    let live: Vec<&MxArray> = live.into_iter().flatten().collect();
-    if !live.is_empty() {
-        MxArray::eval_arrays(&live).ok()?;
-    }
-    Some(state)
+    try_decode_state(bytes, shape, segments).ok().flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -337,23 +690,115 @@ pub fn encode_segment(s: &Segment) -> Result<Option<Vec<u8>>> {
     Ok(ok.then(|| out.into_inner()))
 }
 
+/// The inverse of [`encode_segment`] for the draft of `shape`: `Ok(None)` for
+/// confirmed invalid/corrupt bytes, `Err` for transient MLX materialization or
+/// evaluation failure.
+pub fn try_decode_segment(bytes: &[u8], shape: &DraftShape) -> Result<Option<Segment>> {
+    // Phase 1: Pure host payload validation (ZERO MLX calls).
+    let mut r = Reader::new(bytes);
+    if r.take(4) != Some(SEGMENT_MAGIC.as_slice())
+        || r.u32() != Some(FORMAT)
+        || r.usize() != Some(BLOCK_ROWS)
+    {
+        return Ok(None);
+    }
+    let Some(raw_arrays) = r.raw_arrays(2, false) else {
+        return Ok(None);
+    };
+    let mut raw_iter = raw_arrays.into_iter();
+    let (Some(Some(kv_raw)), Some(Some(pooled_raw))) = (raw_iter.next(), raw_iter.next()) else {
+        return Ok(None);
+    };
+    if !r.at_end() {
+        return Ok(None);
+    }
+    if shape.index.kpool == 0
+        || !BLOCK_ROWS.is_multiple_of(shape.index.kpool)
+        || shape.width <= 0
+        || shape.index.head_dim == 0
+    {
+        return Ok(None);
+    }
+    let Ok(head_dim) = i64::try_from(shape.index.head_dim) else {
+        return Ok(None);
+    };
+    let per = (BLOCK_ROWS / shape.index.kpool) as i64;
+    let fits = kv_raw.code == DTYPE_F16
+        && kv_raw.shape.as_slice() == [BLOCK_ROWS as i64, shape.width]
+        && pooled_raw.code == DTYPE_F16
+        && pooled_raw.shape.as_slice() == [per, head_dim];
+    if !fits {
+        return Ok(None);
+    }
+
+    // Phase 2: MLX allocation and evaluation (all failures are transient MLX errors).
+    let kv = kv_raw.to_mx_array()?;
+    let pooled = pooled_raw.to_mx_array()?;
+    eval_decoded_arrays(&[&kv, &pooled])?;
+    Ok(Some(Segment { kv, pooled }))
+}
+
 /// The inverse of [`encode_segment`] for the draft of `shape`.
 pub fn decode_segment(bytes: &[u8], shape: &DraftShape) -> Option<Segment> {
-    let mut r = Reader::new(bytes);
-    if r.take(4)? != SEGMENT_MAGIC || r.u32()? != FORMAT || r.usize()? != BLOCK_ROWS {
-        return None;
+    try_decode_segment(bytes, shape).ok().flatten()
+}
+
+#[cfg(test)]
+pub(crate) use self::test_hooks::{
+    TestEvalFaultGuard, test_decode_state_calls, test_decode_state_phase2_calls,
+};
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static DECODE_STATE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static DECODE_STATE_PHASE2_CALLS: Cell<usize> = const { Cell::new(0) };
+        static EVAL_FAULT: RefCell<Option<String>> = const { RefCell::new(None) };
     }
-    let mut arrays = r.arrays(2, false)?.into_iter();
-    let (kv, pooled) = (arrays.next()??, arrays.next()??);
-    if !r.at_end() {
-        return None;
+
+    pub(super) fn record_decode_state_call() {
+        DECODE_STATE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     }
-    let per = (BLOCK_ROWS / shape.index.kpool.max(1)) as i64;
-    let fits = kv.shape().ok()?.as_ref() == [BLOCK_ROWS as i64, shape.width]
-        && pooled.shape().ok()?.as_ref() == [per, shape.index.head_dim as i64];
-    if !fits {
-        return None;
+
+    pub(super) fn record_decode_state_phase2_call() {
+        DECODE_STATE_PHASE2_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     }
-    MxArray::eval_arrays(&[&kv, &pooled]).ok()?;
-    Some(Segment { kv, pooled })
+
+    pub(super) fn eval_fault() -> Option<String> {
+        EVAL_FAULT.with(|slot| slot.borrow().clone())
+    }
+
+    /// Number of times `try_decode_state_at` has been entered on the current
+    /// thread (used to assert early fallbacks skip decoding/MLX allocation).
+    pub(crate) fn test_decode_state_calls() -> usize {
+        DECODE_STATE_CALLS.with(Cell::get)
+    }
+
+    /// Number of times `try_decode_state_at` passed Phase 1 host validation and
+    /// entered Phase 2 MLX allocation on the current thread.
+    pub(crate) fn test_decode_state_phase2_calls() -> usize {
+        DECODE_STATE_PHASE2_CALLS.with(Cell::get)
+    }
+
+    /// Thread-local RAII fault injector forcing `eval_decoded_arrays` inside
+    /// `try_decode_state` / `try_decode_segment` to return a transient MLX
+    /// evaluation error while armed.
+    pub(crate) struct TestEvalFaultGuard {
+        prev: Option<String>,
+    }
+
+    impl TestEvalFaultGuard {
+        pub(crate) fn arm(reason: impl Into<String>) -> Self {
+            let prev = EVAL_FAULT.with(|slot| slot.borrow_mut().replace(reason.into()));
+            Self { prev }
+        }
+    }
+
+    impl Drop for TestEvalFaultGuard {
+        fn drop(&mut self) {
+            EVAL_FAULT.with(|slot| *slot.borrow_mut() = self.prev.take());
+        }
+    }
 }

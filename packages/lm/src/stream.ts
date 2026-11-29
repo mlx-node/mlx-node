@@ -862,7 +862,7 @@ export class Qwen4ExpModel extends makeStreamingModel(Qwen4ExpModelNative, FAMIL
 /** DeepSeek-V4.1 Flash GGUF with SSD-streamed experts (text-only). */
 export class DeepseekV41Model extends makeStreamingModel(DeepseekV41ModelNative, FAMILY_ROWS.deepseek_v41.streamOpts) {}
 
-/** Hy4-flash GGUF with SSD-streamed experts (text-only). */
+/** Hy4-flash GGUF with SSD-streamed experts and vision support. */
 export class HyV4FlashModel extends makeStreamingModel(HyV4FlashModelNative, FAMILY_ROWS.hy_v4_flash.streamOpts) {}
 
 /** Inkling-2-Mini hybrid SWA/Global + ShortConv + Looped MoE model with vision support. */
@@ -952,7 +952,7 @@ const FAMILY_WRAPPERS = {
   qwen3_5_moe: { wrapper: Qwen35MoeModel, native: Qwen35MoeModelNative, vision: true },
   qwen4_exp: { wrapper: Qwen4ExpModel, native: Qwen4ExpModelNative, vision: true },
   deepseek_v41: { wrapper: DeepseekV41Model, native: DeepseekV41ModelNative },
-  hy_v4_flash: { wrapper: HyV4FlashModel, native: HyV4FlashModelNative },
+  hy_v4_flash: { wrapper: HyV4FlashModel, native: HyV4FlashModelNative, vision: true },
   inkling2: { wrapper: Inkling2Model, native: Inkling2ModelNative, vision: true },
   lfm2: { wrapper: Lfm2Model, native: Lfm2ModelNative },
   // `lfm2_moe` loads through `lfm2`'s wrapper — there is no `Lfm2MoeModel`

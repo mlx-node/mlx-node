@@ -2067,6 +2067,24 @@ impl DsparkProposal {
         Ok(())
     }
 
+    /// Back-fill `draft_ids` from `device_draft_ids` and drop the device ID
+    /// handle while leaving `device_draft_sparse` intact on the device so
+    /// device-side acceptance (`submit_sampled_rows` / `submit_dense_sampled_lane`)
+    /// can consume the sparse rows directly without a GPU→CPU→GPU bounce.
+    pub fn materialize_draft_ids_only(&mut self) -> Result<()> {
+        let Some(ids) = self.device_draft_ids.take() else {
+            return Ok(());
+        };
+        let host = ids.to_int32()?;
+        self.draft_ids = host.as_ref().to_vec();
+        if self.draft_ids.iter().any(|&id| id < 0) {
+            return Err(Error::from_reason(
+                "device draft has no positive probability mass",
+            ));
+        }
+        Ok(())
+    }
+
     /// Put `tokens` in place of the first proposals: the end tokens a
     /// thinking cut drafts. Their keep probability is 1, so an adaptive
     /// verification budget never cuts them; the distributions stay, one per
@@ -2522,5 +2540,48 @@ mod tests {
         proposal.device_draft_ids =
             Some(MxArray::from_int32(&[1, 2, 3, 4], &[2, 2]).expect("device ids"));
         assert!(proposal.draft_len().is_err());
+    }
+
+    #[test]
+    fn materialize_draft_ids_only_preserves_device_draft_sparse_and_rejects_negative() {
+        use super::DeviceSparseRows;
+
+        let sparse_ids = MxArray::from_int32(&[10, 11, 12, 13], &[2, 2]).expect("sparse ids");
+        let sparse_probs =
+            MxArray::from_float32(&[0.7, 0.3, 0.6, 0.4], &[2, 2]).expect("sparse probs");
+        let sparse_ids_ptr = sparse_ids.as_raw_ptr();
+        let sparse_probs_ptr = sparse_probs.as_raw_ptr();
+
+        let mut proposal = host_proposal(Vec::new());
+        proposal.device_draft_ids = Some(MxArray::from_int32(&[10, 12], &[2]).expect("device ids"));
+        proposal.device_draft_sparse = Some(DeviceSparseRows {
+            ids: sparse_ids,
+            probs: sparse_probs,
+            vocab_size: 32,
+        });
+
+        proposal.materialize_draft_ids_only().unwrap();
+        assert_eq!(proposal.draft_ids, vec![10, 12]);
+        assert!(proposal.device_draft_ids.is_none());
+        assert!(
+            proposal.draft_sparse_dists.is_empty(),
+            "materialize_draft_ids_only must not bounce device_draft_sparse to host"
+        );
+        let kept_sparse = proposal
+            .device_draft_sparse
+            .as_ref()
+            .expect("device_draft_sparse must remain intact on device");
+        assert_eq!(kept_sparse.ids.as_raw_ptr(), sparse_ids_ptr);
+        assert_eq!(kept_sparse.probs.as_raw_ptr(), sparse_probs_ptr);
+
+        // Idempotent no-op when called again.
+        proposal.materialize_draft_ids_only().unwrap();
+        assert_eq!(proposal.draft_ids, vec![10, 12]);
+        assert!(proposal.device_draft_sparse.is_some());
+
+        // Rejects negative device draft IDs.
+        let mut bad = host_proposal(Vec::new());
+        bad.device_draft_ids = Some(MxArray::from_int32(&[10, -1], &[2]).expect("bad device ids"));
+        assert!(bad.materialize_draft_ids_only().is_err());
     }
 }
