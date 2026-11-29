@@ -4,9 +4,13 @@ name: Desktop Release
 # while codesign/notarytool/stapler are macOS-only and Authenticode signing runs
 # on Windows. This is a separate workflow rather than jobs in ci.yml because it
 # needs Apple and SSL.com signing secrets that no PR-triggered job should ever
-# be able to read. `windows` and `macos` build and sign in parallel; `publish`
-# (`ubuntu-latest`) downloads and verifies all assets, publishes the GitHub
-# Release, and bumps the Homebrew cask; `winget` submits the WinGet update.
+# be able to read. `windows` and `macos` build and sign in parallel; `linux`
+# builds the Linux ARM64 (DGX Spark) `.deb` and its update feed, and
+# `linux-smoke` installs and launches that exact file on a fresh Ubuntu 24.04.
+# Neither Linux job uses the `desktop-release` environment or any secret beyond
+# GITHUB_TOKEN. `publish` (`ubuntu-latest`) waits for all four, downloads and
+# verifies all seven assets, publishes the GitHub Release, and bumps the
+# Homebrew cask; `winget` submits the WinGet update.
 #
 # `dry_run` builds, packages and signs but does NOT notarize or publish. That path
 # needs only CSC_LINK + CSC_KEY_PASSWORD, so the pipeline is exercisable before the
@@ -1447,9 +1451,455 @@ jobs:
         if: always()
         run: security delete-keychain "$KEYCHAIN" || true
 
+  linux:
+    name: Package Linux ARM64
+    # Same image and CUDA 13.0 SBSA toolchain as ci.yml `build-linux-arm64`. No GPU,
+    # no environment and no secret beyond GITHUB_TOKEN, so it also runs in a dry run
+    # from a branch the `desktop-release` environment refuses.
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+    outputs:
+      commit: ${{ steps.commit.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      linux_deb_name: ${{ steps.version.outputs.linux_deb_name }}
+      deb_sha256: ${{ steps.hashes.outputs.deb_sha256 }}
+      manifest_sha256: ${{ steps.hashes.outputs.manifest_sha256 }}
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      CMAKE_GENERATOR: Ninja
+      # Cap parallel nvcc CUTLASS compilations on the 4-vCPU / 16 GB runner; the
+      # `cmake` crate passes `--parallel` from CARGO_BUILD_JOBS, so set both.
+      CARGO_BUILD_JOBS: '3'
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      CUDA_PATH: /usr/local/cuda-13.0
+      CUDA_HOME: /usr/local/cuda-13.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.dry_run && github.sha || (inputs.release_tag && format('refs/tags/{0}', inputs.release_tag)) || github.ref }}
+          submodules: recursive
+
+      - name: Record checked-out commit
+        id: commit
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve checked-out commit SHA: $SHA"
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'yarn'
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          target: aarch64-unknown-linux-gnu
+          cache: false
+          rustflags: ''
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          prefix-key: v2-rust
+          shared-key: linux-arm64-release
+
+      - name: Cache prebuilt MLX
+        uses: actions/cache@v6
+        with:
+          path: .mlx-prebuilt
+          key: mlx-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/mlx-sys/mlx-prebuilt.json') }}
+
+      # The CUDA part is ci.yml `build-linux-arm64` verbatim (no libnccl-dev, so the
+      # addon carries no NCCL dependency). The second apt line adds the shared
+      # libraries the Electron binary links, which it needs even when run as Node
+      # for the packaged probes, plus dbus for those probes.
+      - name: Install Linux CUDA 13.0 SBSA toolchain & build dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          curl -fsSL --retry 3 -o /tmp/cuda-keyring.deb \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ \
+            ninja-build \
+            libblas-dev \
+            liblapack-dev \
+            liblapacke-dev \
+            libcudnn9-dev-cuda-13 \
+            cuda-compiler-13-0 \
+            cuda-libraries-dev-13-0
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-0 libnss3 libasound2 libgbm1 libcups2 libxss1 libxtst6 libnotify4 \
+            libatspi2.0-0 libsecret-1-0 libxkbcommon0 libdrm2 dbus
+          cmake_ok=false
+          if command -v cmake >/dev/null 2>&1; then
+            cmake_ver="$(cmake --version | awk 'NR==1 {print $3}')"
+            if [ -n "$cmake_ver" ] && awk -v v="$cmake_ver" 'BEGIN { split(v, a, /[^0-9]+/); exit !((a[1] + 0) > 3 || ((a[1] + 0) == 3 && (a[2] + 0) >= 25)) }'; then
+              cmake_ok=true
+            fi
+          fi
+          if [ "$cmake_ok" != true ]; then
+            cmake_version="3.31.6"
+            cmake_dir="/usr/local/cmake-${cmake_version}"
+            curl -fsSL --retry 3 -o /tmp/cmake.tar.gz \
+              "https://github.com/Kitware/CMake/releases/download/v${cmake_version}/cmake-${cmake_version}-linux-aarch64.tar.gz"
+            sudo rm -rf "$cmake_dir"
+            sudo mkdir -p "$cmake_dir"
+            sudo tar -xzf /tmp/cmake.tar.gz --strip-components=1 -C "$cmake_dir"
+            rm -f /tmp/cmake.tar.gz
+            export PATH="$cmake_dir/bin:$PATH"
+            echo "$cmake_dir/bin" >> "$GITHUB_PATH"
+          fi
+          export PATH="/usr/local/cuda-13.0/bin:$PATH"
+          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+          nvcc --version
+          cmake --version
+
+      # The addon's NEEDED list includes the driver library `libcuda.so.1`, which no
+      # toolkit package installs and this GPU-less runner has no driver for. The
+      # toolkit's link stub exports the driver API and reports no device, which is
+      # enough for the core-addon probe to load the addon (expected backend: cpu).
+      # Used only through --driver-lib-dir; nothing ships it.
+      - name: Stand in for the NVIDIA driver library
+        id: driver
+        run: |
+          set -euo pipefail
+          stub=/usr/local/cuda-13.0/targets/sbsa-linux/lib/stubs/libcuda.so
+          [ -f "$stub" ] || { echo "::error::CUDA driver stub not found at $stub"; exit 1; }
+          dir="$RUNNER_TEMP/cuda-driver-stub"
+          mkdir -p "$dir"
+          ln -sf "$stub" "$dir/libcuda.so.1"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      # Only used when build.rs falls back to the source cmake build (MLX's
+      # FetchContent pulls from github.com).
+      - name: Configure GitHub token for CMake downloads
+        run: |
+          echo "machine github.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
+          echo "machine objects.githubusercontent.com login x-access-token password ${{ secrets.GITHUB_TOKEN }}" >> ~/.netrc
+          chmod 600 ~/.netrc
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Resolve release version
+        id: version
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: yarn oxnode packages/desktop/scripts/check-release.ts resolve --tag "$TAG" --manifest packages/desktop/package.json
+
+      - name: Verify release tag is publishable
+        if: inputs.dry_run != true
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            echo "::error::A release tag is required for publication"
+            exit 1
+          fi
+          TAG_COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+            echo "::error::The checkout ($HEAD_COMMIT) does not match release tag $TAG ($TAG_COMMIT)"
+            exit 1
+          fi
+          set +e
+          rel_out="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1)"
+          rel_exit=$?
+          set -e
+          if [ "$rel_exit" -eq 0 ]; then
+            echo "::error::Release $TAG is already published; refusing to rebuild or modify a public release"
+            exit 1
+          elif ! grep -Eq 'HTTP 404|"status":[[:space:]]*"404"' <<< "$rel_out"; then
+            printf '%s\n' "$rel_out"
+            echo "::error::Failed to check release state for $TAG"
+            exit 1
+          fi
+
+      # A fresh build, like the macOS job: the addon and its NVRTC headers must come
+      # from one build of this commit.
+      - name: Build native + TypeScript
+        run: yarn build
+
+      - name: Build dashboard UI
+        run: yarn workspace @mlx-node/dashboard build:ui
+
+      - name: Fetch prebuilt mlx-agent
+        run: yarn oxnode packages/desktop/scripts/fetch-agent.ts
+
+      - name: Show free disk space
+        run: df -h
+
+      # `--release` is the Linux twin of macOS `--sign` without signing: it requires
+      # the bundled agent, stamps `autoUpdates: true` and writes app-update.yml. It is
+      # passed in dry runs too, so a dry run packages exactly what a release would.
+      - name: Package Linux ARM64 (.deb)
+        id: package
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          DRIVER_LIB_DIR: ${{ steps.driver.outputs.dir }}
+        run: |
+          set -euo pipefail
+          yarn oxnode packages/desktop/scripts/package-linux.ts --app-version "$APP_VERSION" --release \
+            --driver-lib-dir "$DRIVER_LIB_DIR"
+          RESULT=packages/desktop/out/linux-package-result.json
+          [ -f "$RESULT" ] || { echo "::error::packaging produced no $RESULT"; exit 1; }
+          APP="$(node -p "require('./$RESULT').appPath")"
+          DEB="$(node -p "require('./$RESULT').debPath")"
+          [ -x "$APP/portato" ] || { echo "::error::$APP is not a packaged Portato app"; exit 1; }
+          [ -s "$DEB" ] || { echo "::error::missing or empty $DEB"; exit 1; }
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          echo "deb=$DEB" >> "$GITHUB_OUTPUT"
+
+      - name: Verify bundle
+        env:
+          APP: ${{ steps.package.outputs.app }}
+          DRIVER_LIB_DIR: ${{ steps.driver.outputs.dir }}
+        run: |
+          dbus-run-session -- yarn oxnode packages/desktop/scripts/verify-linux-bundle.ts "$APP" --runtime \
+            --driver-lib-dir "$DRIVER_LIB_DIR"
+
+      - name: Validate Linux artifact versions
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+          APP: ${{ steps.package.outputs.app }}
+          DEB: ${{ steps.package.outputs.deb }}
+        run: |
+          yarn oxnode packages/desktop/scripts/check-release.ts verify-linux \
+            --tag "$TAG" --manifest packages/desktop/package.json --app "$APP" --deb "$DEB"
+
+      - name: Generate update manifest
+        id: update
+        env:
+          DEB: ${{ steps.package.outputs.deb }}
+          STAGING_PERCENTAGE: ${{ inputs.staging_percentage || vars.DESKTOP_UPDATE_STAGING_PERCENTAGE || '100' }}
+        run: yarn oxnode packages/desktop/scripts/generate-update.ts --deb "$DEB" --staging-percentage "$STAGING_PERCENTAGE"
+
+      - name: Compute Linux artifact SHA-256 digests
+        id: hashes
+        env:
+          DEB: ${{ steps.package.outputs.deb }}
+          MANIFEST: ${{ steps.update.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          hash_artifact() {
+            local key="$1"
+            local path="$2"
+            if [ ! -f "$path" ] || [ ! -s "$path" ]; then
+              echo "::error::Missing or empty Linux artifact for $key: $path"
+              exit 1
+            fi
+            local digest
+            digest="$(sha256sum "$path" | cut -d' ' -f1)"
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid SHA-256 digest for $path: $digest"
+              exit 1
+            fi
+            echo "${key}=${digest}" >> "$GITHUB_OUTPUT"
+          }
+          hash_artifact deb_sha256 "$DEB"
+          hash_artifact manifest_sha256 "$MANIFEST"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mlx-node-desktop-linux-arm64
+          path: |
+            ${{ steps.package.outputs.deb }}
+            ${{ steps.update.outputs.manifest }}
+          if-no-files-found: error
+
+  linux-smoke:
+    name: Install and launch Linux ARM64
+    # A fresh Ubuntu 24.04 (the DGX OS base) with only the CUDA runtime libraries:
+    # installs the exact .deb `publish` will upload, checks the installed tree, and
+    # launches the app headless with its real Chromium sandbox.
+    needs: linux
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.linux.outputs.commit }}
+
+      - name: Verify checkout matches the build commit
+        env:
+          EXPECTED_SHA: ${{ needs.linux.outputs.commit }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$HEAD_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Smoke checkout ($HEAD_SHA) does not match the Linux build commit ($EXPECTED_SHA)"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'yarn'
+
+      # Only to run the verify script; nothing is built here.
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Download the Linux ARM64 artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mlx-node-desktop-linux-arm64
+          path: ${{ runner.temp }}/linux
+
+      - name: Verify artifact digests
+        env:
+          DEB_NAME: ${{ needs.linux.outputs.linux_deb_name }}
+          DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+          MANIFEST_SHA256: ${{ needs.linux.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          check() {
+            local path="$1"
+            local expected="$2"
+            [ -s "$path" ] || { echo "::error::Missing or empty $path"; exit 1; }
+            local actual
+            actual="$(sha256sum "$path" | cut -d' ' -f1)"
+            [ "$actual" = "$expected" ] || { echo "::error::SHA-256 mismatch for $path: expected $expected, got $actual"; exit 1; }
+            echo "Verified $path ($actual)"
+          }
+          check "$RUNNER_TEMP/linux/$DEB_NAME" "$DEB_SHA256"
+          check "$RUNNER_TEMP/linux/latest-linux-arm64.yml" "$MANIFEST_SHA256"
+
+      # Stand-in for DGX OS's system CUDA: runtime libraries only, no dev packages,
+      # no GPU. cuda-compat supplies a real `libcuda.so.1` for the loader (it finds
+      # no device here); the package links it but the device's driver provides it.
+      - name: Install the CUDA 13.0 runtime and launch tools
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          curl -fsSL --retry 3 -o /tmp/cuda-keyring.deb \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-libraries-13-0 libcudnn9-cuda-13 cuda-compat-13-0 xvfb dbus desktop-file-utils
+          if [ ! -e /usr/local/cuda ]; then
+            echo "::notice::/usr/local/cuda is missing after installing the runtime; linking it to /usr/local/cuda-13.0 as DGX OS does"
+            sudo ln -s /usr/local/cuda-13.0 /usr/local/cuda
+          fi
+          [ -d /usr/local/cuda/lib64 ] || { echo "::error::/usr/local/cuda/lib64 does not exist"; exit 1; }
+          [ -e /usr/local/cuda-13.0/compat/libcuda.so.1 ] \
+            || { echo "::error::cuda-compat-13-0 did not install /usr/local/cuda-13.0/compat/libcuda.so.1"; exit 1; }
+
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor; the
+      # package's profile is what lets Chromium's sandbox start there. Turn the
+      # restriction on if the image has it off, so that path is the one under test.
+      - name: Enable the AppArmor user-namespace restriction
+        id: userns
+        run: |
+          set -euo pipefail
+          key=kernel.apparmor_restrict_unprivileged_userns
+          if ! value="$(sysctl -n "$key" 2>/dev/null)"; then
+            echo "::notice::$key does not exist on this kernel; the AppArmor profile path is not under test"
+            echo "restricted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$key=$value"
+          if [ "$value" != "1" ]; then
+            echo "::notice::$key was $value; setting it to 1"
+            sudo sysctl -w "$key=1"
+          fi
+          echo "restricted=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install the package with apt
+        env:
+          DEB_NAME: ${{ needs.linux.outputs.linux_deb_name }}
+        run: sudo apt-get install -y "$RUNNER_TEMP/linux/$DEB_NAME"
+
+      - name: Check the installed tree
+        env:
+          DEB_NAME: ${{ needs.linux.outputs.linux_deb_name }}
+          RESTRICTED: ${{ steps.userns.outputs.restricted }}
+        run: |
+          set -euo pipefail
+          expected="$(dpkg-deb -f "$RUNNER_TEMP/linux/$DEB_NAME" Version)"
+          installed="$(dpkg-query -W -f='${Version}' portato)"
+          [ "$installed" = "$expected" ] || { echo "::error::installed portato $installed, expected $expected"; exit 1; }
+          [ "$(readlink -f /usr/bin/portato)" = /opt/Portato/portato ] \
+            || { echo "::error::/usr/bin/portato does not resolve to /opt/Portato/portato"; exit 1; }
+          desktop-file-validate /usr/share/applications/portato.desktop
+          ls -l /opt/Portato/chrome-sandbox
+          for binary in /opt/Portato/portato /opt/Portato/resources/native/mlx-core.linux-arm64-gnu.node; do
+            out="$(LD_LIBRARY_PATH=/usr/local/cuda-13.0/compat ldd "$binary")"
+            printf '%s\n' "$out"
+            if grep -Fq 'not found' <<< "$out"; then
+              echo "::error::$binary has unresolved shared libraries"
+              exit 1
+            fi
+          done
+          if [ "$RESTRICTED" = "true" ]; then
+            [ -f /etc/apparmor.d/portato ] || { echo "::error::postinst did not install /etc/apparmor.d/portato"; exit 1; }
+            sudo aa-status | grep -Fq portato || { echo "::error::the portato AppArmor profile is not loaded"; exit 1; }
+          fi
+
+      - name: Verify the installed bundle
+        run: |
+          dbus-run-session -- yarn oxnode packages/desktop/scripts/verify-linux-bundle.ts /opt/Portato --runtime \
+            --driver-lib-dir /usr/local/cuda-13.0/compat
+
+      # A fresh HOME has no models, so INFERENCE is not started; the addon was
+      # exercised by the step above. The Chromium sandbox stays on.
+      - name: Launch headless and quit
+        run: |
+          set -euo pipefail
+          SMOKE_HOME="$(mktemp -d)"
+          echo "SMOKE_HOME=$SMOKE_HOME" >> "$GITHUB_ENV"
+          LOG="$RUNNER_TEMP/portato-smoke.log"
+          set +e
+          env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME HOME="$SMOKE_HOME" MLX_DESKTOP_SMOKE=1 \
+            timeout --signal=KILL 180 dbus-run-session -- xvfb-run -a /usr/bin/portato >"$LOG" 2>&1
+          code=$?
+          set -e
+          cat "$LOG"
+          [ "$code" -eq 0 ] || { echo "::error::Portato exited with $code"; exit 1; }
+          grep -Fq '[mlx] smoke: control panel brokered' "$LOG" || { echo "::error::Control Panel never became ready"; exit 1; }
+          if grep -Fq -e '[mlx] failed to start' -e 'control panel broker-failed' -e 'control panel control-panel-gave-up' "$LOG"; then
+            echo "::error::Portato reported a startup failure"
+            exit 1
+          fi
+          test -s "$SMOKE_HOME/.config/mlx-node/settings.json" \
+            || { echo "::error::Portato did not write its settings on quit"; exit 1; }
+
+      - name: Uninstall and check nothing is left
+        run: |
+          set -euo pipefail
+          sudo apt-get remove -y portato
+          for path in /opt/Portato /usr/bin/portato /etc/apparmor.d/portato /usr/share/applications/portato.desktop; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+              echo "::error::$path is still present after apt-get remove"
+              exit 1
+            fi
+          done
+          test -s "$SMOKE_HOME/.config/mlx-node/settings.json" \
+            || { echo "::error::uninstall removed the user's settings"; exit 1; }
+
   publish:
     name: Publish desktop release
-    needs: [windows, macos]
+    needs: [windows, macos, linux, linux-smoke]
     runs-on: ubuntu-latest
     environment: desktop-release
     outputs:
@@ -1461,21 +1911,22 @@ jobs:
       contents: write
       actions: read
     steps:
-      # Require both builders to agree on one commit SHA BEFORE checking out or
+      # Require all builders to agree on one commit SHA BEFORE checking out or
       # running any repository code (including Yarn).
       - name: Verify build jobs produced the same commit
         id: target
         env:
           WINDOWS_COMMIT: ${{ needs.windows.outputs.commit }}
           MACOS_COMMIT: ${{ needs.macos.outputs.commit }}
+          LINUX_COMMIT: ${{ needs.linux.outputs.commit }}
         run: |
           set -euo pipefail
-          if [[ ! "$WINDOWS_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$MACOS_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid build commit SHA: windows=$WINDOWS_COMMIT macos=$MACOS_COMMIT"
+          if [[ ! "$WINDOWS_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$MACOS_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$LINUX_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid build commit SHA: windows=$WINDOWS_COMMIT macos=$MACOS_COMMIT linux=$LINUX_COMMIT"
             exit 1
           fi
-          if [ "$WINDOWS_COMMIT" != "$MACOS_COMMIT" ]; then
-            echo "::error::Build jobs checked out different commits: windows=$WINDOWS_COMMIT macos=$MACOS_COMMIT"
+          if [ "$WINDOWS_COMMIT" != "$MACOS_COMMIT" ] || [ "$LINUX_COMMIT" != "$MACOS_COMMIT" ]; then
+            echo "::error::Build jobs checked out different commits: windows=$WINDOWS_COMMIT macos=$MACOS_COMMIT linux=$LINUX_COMMIT"
             exit 1
           fi
           echo "sha=$WINDOWS_COMMIT" >> "$GITHUB_OUTPUT"
@@ -1536,6 +1987,12 @@ jobs:
           name: mlx-node-desktop-windows-arm64
           path: packages/desktop/out/release-artifacts/windows
 
+      - name: Download the Linux ARM64 artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mlx-node-desktop-linux-arm64
+          path: packages/desktop/out/release-artifacts/linux
+
       - name: Verify cross-platform commits, versions, and artifact digests
         id: verify
         env:
@@ -1554,6 +2011,11 @@ jobs:
           MACOS_ZIP_SHA256: ${{ needs.macos.outputs.zip_sha256 }}
           MACOS_BLOCKMAP_SHA256: ${{ needs.macos.outputs.blockmap_sha256 }}
           MACOS_MANIFEST_SHA256: ${{ needs.macos.outputs.manifest_sha256 }}
+          LINUX_COMMIT: ${{ needs.linux.outputs.commit }}
+          LINUX_VERSION: ${{ needs.linux.outputs.version }}
+          LINUX_DEB_NAME_IN: ${{ needs.linux.outputs.linux_deb_name }}
+          LINUX_DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+          LINUX_MANIFEST_SHA256: ${{ needs.linux.outputs.manifest_sha256 }}
         run: |
           set -euo pipefail
           HEAD_SHA="$(git rev-parse HEAD)"
@@ -1561,8 +2023,8 @@ jobs:
             echo "::error::Failed to resolve publish checkout commit SHA: $HEAD_SHA"
             exit 1
           fi
-          if [ "$WINDOWS_COMMIT" != "$HEAD_SHA" ] || [ "$MACOS_COMMIT" != "$HEAD_SHA" ]; then
-            echo "::error::Cross-platform commit mismatch: publish=$HEAD_SHA windows=$WINDOWS_COMMIT macos=$MACOS_COMMIT"
+          if [ "$WINDOWS_COMMIT" != "$HEAD_SHA" ] || [ "$MACOS_COMMIT" != "$HEAD_SHA" ] || [ "$LINUX_COMMIT" != "$HEAD_SHA" ]; then
+            echo "::error::Cross-platform commit mismatch: publish=$HEAD_SHA windows=$WINDOWS_COMMIT macos=$MACOS_COMMIT linux=$LINUX_COMMIT"
             exit 1
           fi
 
@@ -1574,21 +2036,27 @@ jobs:
           dmg_name=""
           zip_name=""
           windows_installer_name=""
+          linux_deb_name=""
           while IFS='=' read -r key val; do
             case "$key" in
               version) version="$val" ;;
               dmg_name) dmg_name="$val" ;;
               zip_name) zip_name="$val" ;;
               windows_installer_name) windows_installer_name="$val" ;;
+              linux_deb_name) linux_deb_name="$val" ;;
             esac
           done < "$RESOLVED"
-          if [ -z "$version" ] || [ -z "$dmg_name" ] || [ -z "$zip_name" ] || [ -z "$windows_installer_name" ]; then
+          if [ -z "$version" ] || [ -z "$dmg_name" ] || [ -z "$zip_name" ] || [ -z "$windows_installer_name" ] || [ -z "$linux_deb_name" ]; then
             echo "::error::check-release.ts resolve did not emit all expected outputs"
             exit 1
           fi
 
-          if [ "$WINDOWS_VERSION" != "$version" ] || [ "$MACOS_VERSION" != "$version" ]; then
-            echo "::error::Cross-platform version mismatch: resolved=$version windows=$WINDOWS_VERSION macos=$MACOS_VERSION"
+          if [ "$WINDOWS_VERSION" != "$version" ] || [ "$MACOS_VERSION" != "$version" ] || [ "$LINUX_VERSION" != "$version" ]; then
+            echo "::error::Cross-platform version mismatch: resolved=$version windows=$WINDOWS_VERSION macos=$MACOS_VERSION linux=$LINUX_VERSION"
+            exit 1
+          fi
+          if [ "$LINUX_DEB_NAME_IN" != "$linux_deb_name" ]; then
+            echo "::error::Linux package name mismatch: resolved=$linux_deb_name linux=$LINUX_DEB_NAME_IN"
             exit 1
           fi
           if [ "$WINDOWS_INSTALLER_NAME_IN" != "$windows_installer_name" ] || [ "$MACOS_WINDOWS_INSTALLER_NAME" != "$windows_installer_name" ]; then
@@ -1609,6 +2077,8 @@ jobs:
           BLOCKMAP="packages/desktop/out/release-artifacts/update/${zip_name}.blockmap"
           MANIFEST="packages/desktop/out/release-artifacts/update/latest-mac.yml"
           WINDOWS_INSTALLER="packages/desktop/out/release-artifacts/windows/$windows_installer_name"
+          LINUX_DEB="packages/desktop/out/release-artifacts/linux/$linux_deb_name"
+          LINUX_MANIFEST="packages/desktop/out/release-artifacts/linux/latest-linux-arm64.yml"
 
           verify_artifact() {
             local label="$1"
@@ -1637,6 +2107,8 @@ jobs:
           verify_artifact "macOS blockmap" "$BLOCKMAP" "$MACOS_BLOCKMAP_SHA256"
           verify_artifact "macOS update manifest" "$MANIFEST" "$MACOS_MANIFEST_SHA256"
           verify_artifact "Windows installer" "$WINDOWS_INSTALLER" "$WINDOWS_INSTALLER_SHA256"
+          verify_artifact "Linux package" "$LINUX_DEB" "$LINUX_DEB_SHA256"
+          verify_artifact "Linux update manifest" "$LINUX_MANIFEST" "$LINUX_MANIFEST_SHA256"
 
           {
             echo "version=$version"
@@ -1647,6 +2119,8 @@ jobs:
             echo "blockmap=$BLOCKMAP"
             echo "manifest=$MANIFEST"
             echo "windows_installer=$WINDOWS_INSTALLER"
+            echo "linux_deb=$LINUX_DEB"
+            echo "linux_manifest=$LINUX_MANIFEST"
             echo "dmg_sha256=${MACOS_DMG_SHA256,,}"
           } >> "$GITHUB_OUTPUT"
 
@@ -1669,11 +2143,13 @@ jobs:
           BLOCKMAP: ${{ steps.verify.outputs.blockmap }}
           MANIFEST: ${{ steps.verify.outputs.manifest }}
           WINDOWS_INSTALLER: ${{ steps.verify.outputs.windows_installer }}
+          LINUX_DEB: ${{ steps.verify.outputs.linux_deb }}
+          LINUX_MANIFEST: ${{ steps.verify.outputs.linux_manifest }}
         run: |
           set -euo pipefail
           yarn oxnode packages/desktop/scripts/publish-release.ts publish --tag "$RELEASE_TAG" \
             --dmg "$DMG" --zip "$ZIP" --blockmap "$BLOCKMAP" --manifest "$MANIFEST" \
-            --windows-installer "$WINDOWS_INSTALLER"
+            --windows-installer "$WINDOWS_INSTALLER" --linux-deb "$LINUX_DEB" --linux-manifest "$LINUX_MANIFEST"
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       # Scoped only to this step (not job-level env) so earlier steps never see
