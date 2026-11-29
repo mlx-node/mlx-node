@@ -38,6 +38,7 @@ import { describe, expect, it } from 'vite-plus/test';
 import { loadManifest, readBundleFile, readChatSkill } from '../../dashboard/src/chat/skills/manifest.js';
 import {
   isNonRuntimeFile,
+  LINUX_RUNTIME_BUILD_FILES,
   pruneExcludedNested,
   RUNTIME_BUILD_FILES,
   runtimeBuildFiles,
@@ -139,6 +140,9 @@ describe('runtime build assets', () => {
       'iconTemplate@2x.png',
       'icon.icns',
       'icon.ico',
+      'icon.png',
+      'tray.png',
+      'tray@2x.png',
       'make-icons.ts',
       'tray-icon-source.png',
     ]) {
@@ -183,6 +187,22 @@ describe('runtime build assets', () => {
     }
   });
 
+  it('stages the colored Linux tray and window icons without the macOS template or build-only inputs', () => {
+    const root = mkdtempSync(join(tmpdir(), 'mlx-desktop-build-linux-'));
+    const desktop = join(root, 'desktop');
+    const stage = join(root, 'stage');
+    try {
+      seedBuildDir(desktop);
+
+      stageRuntimeBuildFiles(desktop, stage, 'linux');
+
+      expect(readdirSync(join(stage, 'build')).sort()).toEqual(['icon.png', 'tray.png', 'tray@2x.png']);
+      expect(runtimeBuildFiles('linux')).toEqual(LINUX_RUNTIME_BUILD_FILES);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('forwards platform from stageApp so win32 stages icon.ico while default/darwin stays unchanged', () => {
     const root = mkdtempSync(join(tmpdir(), 'mlx-desktop-stage-platform-'));
     try {
@@ -208,6 +228,10 @@ describe('runtime build assets', () => {
         ['icon.ico', 'iconTemplate.png', 'iconTemplate@2x.png'].sort(),
       );
       expect(readFileSync(join(winStage, 'build', 'icon.ico'), 'utf8')).toBe('icon.ico');
+
+      const linuxStage = join(root, 'stage-linux');
+      stageApp({ repoRoot: root, desktopDir: desktop, stageDir: linuxStage, roots: ['fixture'], platform: 'linux' });
+      expect(readdirSync(join(linuxStage, 'build')).sort()).toEqual(['icon.png', 'tray.png', 'tray@2x.png']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

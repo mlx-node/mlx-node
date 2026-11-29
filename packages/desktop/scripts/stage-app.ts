@@ -24,17 +24,21 @@ import { APP_NAME } from '../src/app-name.js';
 
 export const RUNTIME_BUILD_FILES = ['iconTemplate.png', 'iconTemplate@2x.png'] as const;
 export const WINDOWS_RUNTIME_BUILD_FILES = ['icon.ico', 'iconTemplate.png', 'iconTemplate@2x.png'] as const;
+export const LINUX_RUNTIME_BUILD_FILES = ['icon.png', 'tray.png', 'tray@2x.png'] as const;
 
 export function runtimeBuildFiles(platform: NodeJS.Platform = 'darwin'): readonly string[] {
-  return platform === 'win32' ? WINDOWS_RUNTIME_BUILD_FILES : RUNTIME_BUILD_FILES;
+  if (platform === 'win32') return WINDOWS_RUNTIME_BUILD_FILES;
+  if (platform === 'linux') return LINUX_RUNTIME_BUILD_FILES;
+  return RUNTIME_BUILD_FILES;
 }
 
 /**
  * Only the runtime icon files are opened by the running app (`iconTemplate*.png`
- * for the macOS menu bar, plus `icon.ico` on Windows for the tray and window
- * icon). `icon.icns` is installed by Electron Packager on macOS, while the
- * generator, its ignored iconset, and the Store `msix/` tiles are build inputs
- * that do not belong in the staged app directory.
+ * for the macOS menu bar, `icon.ico` on Windows for the tray and window icon,
+ * and on Linux `tray*.png` for the tray plus `icon.png` for the window, which
+ * Electron Packager does not set there). `icon.icns` is installed by Electron
+ * Packager on macOS, while the generator, its ignored iconset, and the Store
+ * `msix/` tiles are build inputs that do not belong in the staged app directory.
  */
 export function stageRuntimeBuildFiles(
   desktopDir: string,
