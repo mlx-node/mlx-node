@@ -9261,13 +9261,13 @@ mod kquant_tiled_tests {
     /// Whether the row-major and Tiled64 forwards were verified to dispatch
     /// bit-identical kernels at this M. The pairing is gen-dependent below
     /// the GEMM limit — row-major picks `qmv_wide` only on gen-15+ (qmv
-    /// below) and `qmv_sg8` / `qmm_m8_nax` on gen-17, while the tiled side
+    /// below) and `qmv_sg8` / `qmm_m8_nax` on gen-17+, while the tiled side
     /// always runs `qmv_t64` / `qmv_wide_t64` / its own M = 8 NAX tier — so
-    /// only gen-17, the architecture these asserts were calibrated on, takes
+    /// gen-17+ (the generation class these asserts were calibrated on) takes
     /// the exact arm; M = 1 and M = 8 differ there too. The CPU reference
     /// is bit-identical on every device.
     fn same_kernel_for_m(m: i64) -> bool {
-        !gpu() || (gpu_gen() == 17 && matches!(m, 3 | 16 | 64))
+        !gpu() || (gpu_gen() >= 17 && matches!(m, 3 | 16 | 64))
     }
 
     /// Tiling and un-tiling round-trip every K-quant mode's three arrays
@@ -9462,7 +9462,7 @@ mod kquant_tiled_tests {
             let ours = tiled.forward(&a).unwrap();
             let reference = row_major.forward(&a).unwrap();
             // The GPU M=3 (qmv_wide) and M>=16 (qmm) routes are the same
-            // kernel in both layouts on gen-17 where the pairing was
+            // kernel in both layouts on gen-17+ where the pairing was
             // calibrated; M=1 and M=8 change kernels on the GPU, and the
             // CPU reference is always bit-identical.
             let same_kernel = same_kernel_for_m(m);
@@ -9590,8 +9590,8 @@ mod kquant_tiled_tests {
         assert!(merged.is_kquant_tiled());
         let merged_rm = a_rm.concat_rows(&b_rm).unwrap().unwrap();
         let xa = x(3, k, 5);
-        // M=3 pairs qmv_wide with qmv_wide_t64 only on gen-17 where the
-        // pairing was calibrated; other GPUs can run qmv against the tiled
+        // M=3 pairs qmv_wide with qmv_wide_t64 on gen-17+ where the
+        // pairing was calibrated; older GPUs can run qmv against the tiled
         // wide kernel, which only agrees within tolerance.
         if same_kernel_for_m(3) {
             assert_eq!(
