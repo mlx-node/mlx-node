@@ -1572,7 +1572,8 @@ jobs:
       # toolkit package installs and this GPU-less runner has no driver for. The
       # toolkit's link stub exports the driver API and reports no device, which is
       # enough for the core-addon probe to load the addon (expected backend: cpu).
-      # Used only through --driver-lib-dir; nothing ships it.
+      # Used only through --driver-lib-dir, as the packaged probes' LD_LIBRARY_PATH;
+      # nothing ships it.
       - name: Stand in for the NVIDIA driver library
         id: driver
         run: |

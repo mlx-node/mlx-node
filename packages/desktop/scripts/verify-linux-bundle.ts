@@ -11,7 +11,7 @@
  *
  * `--runtime` then runs the packaged Electron as Node: the CLI launcher, the bundled agent, the download commands,
  * the native modules, and a load of the core addon. `--driver-lib-dir` names where `libcuda.so.1` lives on a machine
- * without the NVIDIA driver; the addon links it and cannot load otherwise.
+ * without the NVIDIA driver; the addon links it and cannot load otherwise, so every one of those probes gets it.
  *
  * Everything above `main()` is pure: text or bytes in, verdict out. Only `main()` reads the tree and runs `readelf`,
  * which is Linux binutils: on any other host the gate fails, saying so.
@@ -393,7 +393,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv): Pro
     const executable = join(appDir, LINUX_EXECUTABLE);
     const resourcesDir = join(appDir, 'resources');
     try {
-      await verifyBundledCli({ executable, resourcesDir, addonFile: LINUX_ADDON, platform: 'linux' });
+      await verifyBundledCli({ executable, resourcesDir, addonFile: LINUX_ADDON, platform: 'linux', driverLibraryDir });
       note('ok', 'CLI launcher, bundled agent, download commands, native modules');
     } catch (error) {
       note('FAIL', `CLI and native modules: ${error instanceof Error ? error.message : String(error)}`);

@@ -75,6 +75,27 @@ export function packagedRuntimeProbeEnv(
 }
 
 /**
+ * `LD_LIBRARY_PATH` for a probe subprocess on Linux when `driverLibraryDir` stands in for the NVIDIA driver, and
+ * nothing otherwise. The Linux addon links `libcuda.so.1`, so on a GPU-less build or smoke runner every process that
+ * can load it needs this; the shipped app and its CLI launcher never set it.
+ */
+export function driverLibraryEnv(
+  platform: NodeJS.Platform,
+  driverLibraryDir: string | undefined,
+): Record<string, string> {
+  return platform === 'linux' && driverLibraryDir !== undefined ? { LD_LIBRARY_PATH: driverLibraryDir } : {};
+}
+
+/** The environment of the packaged CLI subprocesses `verifyBundledCli` runs through the launcher. */
+export function bundledCliProbeEnv(
+  home: string,
+  platform: NodeJS.Platform,
+  driverLibraryDir?: string,
+): Record<string, string> {
+  return { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home, ...driverLibraryEnv(platform, driverLibraryDir) };
+}
+
+/**
  * Build an inline ESM smoke script that verifies every packaged native addon
  * and PDF rendering runtime asset inside `appDir`:
  *   1. `@napi-rs/keyring` loads and instantiates `AsyncEntry`
@@ -214,6 +235,17 @@ export interface PackagedNativeRuntimeOptions {
   appDir: string;
   home: string;
   platform?: NodeJS.Platform;
+  /** Linux only: where `libcuda.so.1` lives on a machine without the NVIDIA driver. */
+  driverLibraryDir?: string;
+}
+
+/** The native runtime probe's environment. */
+export function packagedNativeRuntimeEnv(options: PackagedNativeRuntimeOptions): Record<string, string> {
+  const platform = options.platform ?? process.platform;
+  return {
+    ...packagedRuntimeProbeEnv(options.home, platform),
+    ...driverLibraryEnv(platform, options.driverLibraryDir),
+  };
 }
 
 /** Run an inline ESM probe inside the packaged Electron binary as Node; `accept` picks its `ok:` line. */
@@ -252,12 +284,11 @@ function runPackagedProbe(
 
 /** Run the native runtime smoke probe inside the packaged Electron binary as Node. */
 export function verifyPackagedNativeRuntime(options: PackagedNativeRuntimeOptions): void {
-  const platform = options.platform ?? process.platform;
   runPackagedProbe(
     'Packaged native runtime',
     options.executable,
     buildPackagedRuntimeProbeScript(options.appDir),
-    packagedRuntimeProbeEnv(options.home, platform),
+    packagedNativeRuntimeEnv(options),
     (output) => (output.startsWith('ok:') ? output : null),
   );
 }
@@ -276,7 +307,7 @@ export function packagedCoreAddonProbeEnv(
   return {
     ...packagedRuntimeProbeEnv(home, 'linux', hostEnv),
     MLX_CORE_NATIVE_LIBRARY_PATH: addon,
-    ...(driverLibraryDir === undefined ? {} : { LD_LIBRARY_PATH: driverLibraryDir }),
+    ...driverLibraryEnv('linux', driverLibraryDir),
   };
 }
 
@@ -340,6 +371,8 @@ export interface BundledCliLayout {
   resourcesDir: string;
   addonFile: string;
   platform: NodeJS.Platform;
+  /** Linux only: where `libcuda.so.1` lives on a machine without the NVIDIA driver. */
+  driverLibraryDir?: string;
 }
 
 /** The launcher configuration the packaged app would write, for a packaged layout and a scratch home. */
@@ -362,8 +395,9 @@ export async function verifyBundledCli(layout: BundledCliLayout): Promise<void> 
     const path = await launcher.prepare();
     // --version enters the full agent runtime before exiting, so missing lazy
     // dependencies and native runtime incompatibilities cannot hide behind help.
+    const env = bundledCliProbeEnv(home, layout.platform, layout.driverLibraryDir);
     const version = execFileSync(path, ['agent', '--version'], {
-      env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home, MLX_AGENT_HOME: join(home, 'agent') },
+      env: { ...env, MLX_AGENT_HOME: join(home, 'agent') },
       encoding: 'utf8',
       timeout: 30_000,
       maxBuffer: 256 * 1024,
@@ -373,7 +407,7 @@ export async function verifyBundledCli(layout: BundledCliLayout): Promise<void> 
     // credentials or downloading anything. delegate --help never imports it.
     for (const args of [['download'], ['download', 'model'], ['download', 'dataset']]) {
       const help = execFileSync(path, [...args, '--help'], {
-        env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home },
+        env,
         encoding: 'utf8',
         timeout: 30_000,
         maxBuffer: 256 * 1024,
@@ -385,6 +419,7 @@ export async function verifyBundledCli(layout: BundledCliLayout): Promise<void> 
       appDir: join(resources, 'app'),
       home,
       platform: layout.platform,
+      driverLibraryDir: layout.driverLibraryDir,
     });
     console.log(
       `packaged CLI and native runtime verified without global Node/mlx (agent ${version}, Keyring, Canvas, pdfjs-dist, Clairic PDF)`,

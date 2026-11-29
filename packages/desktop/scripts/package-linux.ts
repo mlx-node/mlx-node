@@ -6,7 +6,8 @@
  *
  * `--release` is the Linux twin of macOS `--sign` without the signing: the bundled agent is required, the app is
  * stamped `autoUpdates: true`, and `resources/app-update.yml` is written. `--driver-lib-dir <dir>` names where
- * `libcuda.so.1` lives on a build machine without the NVIDIA driver, for the core-addon probe only.
+ * `libcuda.so.1` lives on a build machine without the NVIDIA driver; every packaged probe that can load the addon
+ * gets it as `LD_LIBRARY_PATH`, and nothing ships it.
  *
  * Nothing CUDA is bundled: the addon links the device's system CUDA through RUNPATH `/usr/local/cuda/lib64`, and
  * NVRTC reads the three header trees from `include/` beside the addon. The app directory and the `.deb` paths are
@@ -206,7 +207,13 @@ async function main(): Promise<void> {
 
   const resources = join(appPath, 'resources');
   const executable = join(appPath, LINUX_EXECUTABLE);
-  await verifyBundledCli({ executable, resourcesDir: resources, addonFile: LINUX_ADDON, platform: 'linux' });
+  await verifyBundledCli({
+    executable,
+    resourcesDir: resources,
+    addonFile: LINUX_ADDON,
+    platform: 'linux',
+    driverLibraryDir,
+  });
   const home = mkdtempSync(join(tmpdir(), 'mlx-linux-core-check-'));
   try {
     const backend = verifyPackagedCoreAddon({

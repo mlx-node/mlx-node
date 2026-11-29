@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -8,9 +8,13 @@ import {
   buildPackagedCoreAddonProbeScript,
   buildPackagedRuntimeProbeScript,
   bundledCliConfig,
+  bundledCliProbeEnv,
+  driverLibraryEnv,
   hasAgentVersionBanner,
   packagedCoreAddonProbeEnv,
+  packagedNativeRuntimeEnv,
   packagedRuntimeProbeEnv,
+  verifyBundledCli,
   verifyPackagedCoreAddon,
   verifyPackagedNativeRuntime,
 } from '../scripts/verify-cli.js';
@@ -274,5 +278,119 @@ describe('verifyPackagedCoreAddon', () => {
     const script = buildPackagedCoreAddonProbeScript('/opt/Portato/resources/app');
     expect(script).toContain('const appDir = realpathSync(resolve("/opt/Portato/resources/app"));');
     expect(script).toContain('resolved outside packaged appDir');
+  });
+});
+
+describe('driver library directory on GPU-less Linux runners', () => {
+  const dir = '/tmp/cuda-driver-stub';
+
+  it('reaches the loader only on Linux and only when a directory is given', () => {
+    expect(driverLibraryEnv('linux', dir)).toEqual({ LD_LIBRARY_PATH: dir });
+    expect(driverLibraryEnv('linux', undefined)).toEqual({});
+    expect(driverLibraryEnv('darwin', dir)).toEqual({});
+    expect(driverLibraryEnv('win32', dir)).toEqual({});
+  });
+
+  it('is part of the CLI and native-runtime probe environments on Linux', () => {
+    expect(bundledCliProbeEnv('/tmp/home', 'linux', dir)).toEqual({
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      HOME: '/tmp/home',
+      LD_LIBRARY_PATH: dir,
+    });
+    expect(bundledCliProbeEnv('/tmp/home', 'linux')).toEqual({
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      HOME: '/tmp/home',
+    });
+    expect(bundledCliProbeEnv('/tmp/home', 'darwin', dir)).not.toHaveProperty('LD_LIBRARY_PATH');
+    expect(
+      packagedNativeRuntimeEnv({
+        executable: '/x',
+        appDir: '/a',
+        home: '/tmp/home',
+        platform: 'linux',
+        driverLibraryDir: dir,
+      }),
+    ).toEqual({
+      ELECTRON_RUN_AS_NODE: '1',
+      HOME: '/tmp/home',
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      LD_LIBRARY_PATH: dir,
+    });
+    expect(
+      packagedNativeRuntimeEnv({
+        executable: '/x',
+        appDir: '/a',
+        home: '/tmp/home',
+        platform: 'darwin',
+        driverLibraryDir: dir,
+      }),
+    ).not.toHaveProperty('LD_LIBRARY_PATH');
+  });
+
+  /**
+   * Runs the real launcher and `verifyBundledCli` against a stand-in executable that logs the `LD_LIBRARY_PATH` each
+   * subprocess saw: every one that can load the addon must get the directory. The launcher's own `delegate --help`
+   * check inherits the host environment, as in the app.
+   */
+  function runVerifyBundledCli(platform: NodeJS.Platform, driverLibraryDir: string | undefined): Promise<string[]> {
+    const root = mkdtempSync(join(tmpdir(), 'mlx-verify-cli-env-'));
+    const resources = join(root, 'resources');
+    const log = join(root, 'calls.log');
+    const executable = join(root, 'portato');
+    mkdirSync(join(resources, 'app', 'node_modules', '@mlx-node', 'cli', 'dist'), { recursive: true });
+    mkdirSync(join(resources, 'native'), { recursive: true });
+    writeFileSync(join(resources, 'app', 'node_modules', '@mlx-node', 'cli', 'dist', 'cli.js'), '');
+    writeFileSync(join(resources, 'native', 'addon.node'), '');
+    writeFileSync(
+      executable,
+      [
+        '#!/bin/sh',
+        `if [ "$1" = "--input-type=module" ]; then cmd=native-runtime; else shift; cmd="$*"; fi`,
+        `printf '%s|%s\\n' "$cmd" "\${LD_LIBRARY_PATH:-}" >> ${JSON.stringify(log)}`,
+        'case "$cmd" in',
+        "  'delegate --help') echo 'Usage: mlx delegate'; echo 'mlx delegate github' ;;",
+        "  'agent --version') echo '1.2.3' ;;",
+        "  native-runtime) echo 'ok:4x4' ;;",
+        "  *) echo 'Usage: mlx'" + ' ;;',
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(executable, 0o755);
+    return verifyBundledCli({
+      executable,
+      resourcesDir: resources,
+      addonFile: 'addon.node',
+      platform,
+      driverLibraryDir,
+    })
+      .then(() => readFileSync(log, 'utf8').trim().split('\n'))
+      .finally(() => rmSync(root, { recursive: true, force: true }));
+  }
+
+  it.skipIf(process.platform === 'win32')(
+    'reaches agent --version, every download --help, and the native runtime probe on Linux',
+    async () => {
+      const calls = await runVerifyBundledCli('linux', dir);
+      expect(calls).toEqual([
+        `delegate --help|${process.env.LD_LIBRARY_PATH ?? ''}`,
+        `agent --version|${dir}`,
+        `download --help|${dir}`,
+        `download model --help|${dir}`,
+        `download dataset --help|${dir}`,
+        `native-runtime|${dir}`,
+      ]);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')('is absent without a directory and on macOS', async () => {
+    for (const [platform, driverLibraryDir] of [
+      ['linux', undefined],
+      ['darwin', dir],
+    ] as const) {
+      const calls = await runVerifyBundledCli(platform, driverLibraryDir);
+      expect(calls.slice(1).every((call) => call.endsWith('|'))).toBe(true);
+      expect(calls).toHaveLength(6);
+    }
   });
 });
