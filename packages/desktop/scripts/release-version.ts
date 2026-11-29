@@ -110,6 +110,37 @@ export function versionFromWindowsMsixPath(path: string): string | null {
   return match !== null && SEMVER.test(match[1]) ? match[1] : null;
 }
 
+/** Linux ARM64 Debian package (DGX Spark). */
+export function linuxDebFileName(version: string): string {
+  return `Portato-${assertSemver('version', version)}-linux-arm64.deb`;
+}
+
+export function versionFromLinuxDebPath(path: string): string | null {
+  const match = /^Portato-(.+)-linux-arm64\.deb$/.exec(artifactBaseName(path));
+  return match !== null && SEMVER.test(match[1]) ? match[1] : null;
+}
+
+/**
+ * The `.deb` control `Version` for a semver release. dpkg sorts `~` before everything, so
+ * `0.0.26~rc.1` precedes `0.0.26` the way semver says it should; a `-` would instead be read as a
+ * Debian revision separator.
+ */
+export function debPackageVersion(version: string): string {
+  assertSemver('version', version);
+  const plus = version.indexOf('+');
+  const core = plus === -1 ? version : version.slice(0, plus);
+  const build = plus === -1 ? '' : version.slice(plus);
+  const dash = core.indexOf('-');
+  const prerelease = dash === -1 ? '' : core.slice(dash + 1);
+  if (prerelease.includes('-') || build.includes('-')) {
+    throw new ReleaseVersionError(
+      `Debian package version cannot carry a hyphen inside ${JSON.stringify(version)}`,
+      'use prerelease and build identifiers without hyphens (e.g. -rc.1) so dpkg does not read a Debian revision',
+    );
+  }
+  return dash === -1 ? version : `${core.slice(0, dash)}~${prerelease}${build}`;
+}
+
 const MSIX_MAX_PART = 65535;
 const MSIX_MAX_SEMVER_MAJOR = MSIX_MAX_PART - 1;
 
@@ -183,6 +214,8 @@ export interface ReleaseVersions {
   windowsInstaller?: string | null;
   /** Parsed out of the Windows MSIX package, when that job has produced it. */
   windowsMsix?: string | null;
+  /** Parsed out of the Linux `.deb` filename, when that job has produced it. */
+  linuxDeb?: string | null;
 }
 
 /**
@@ -230,6 +263,11 @@ export function assertVersionsAgree(versions: ReleaseVersions): string {
       label: 'Windows MSIX filename',
       value: versions.windowsMsix ?? null,
       remedy: 'the Windows MSIX must match the version of the app it holds',
+    },
+    {
+      label: 'Linux .deb filename',
+      value: versions.linuxDeb ?? null,
+      remedy: 'the Linux .deb must match the version of the app it holds',
     },
   ];
 
