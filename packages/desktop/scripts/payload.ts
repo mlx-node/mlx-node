@@ -204,7 +204,7 @@ export const APP_PDFJS_RUNTIME_DIRS = [
   'node_modules/pdfjs-dist/standard_fonts',
 ] as const;
 
-function hasNonEmptyRegularFile(dir: string): boolean {
+export function hasNonEmptyRegularFile(dir: string): boolean {
   const stack: string[] = [dir];
   for (let current = stack.pop(); current !== undefined; current = stack.pop()) {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
