@@ -1,6 +1,7 @@
 /** @vitest-environment happy-dom */
 
 import { Storage } from 'happy-dom';
+import { MotionGlobalConfig } from 'motion/react';
 import {
   act,
   createElement,
@@ -398,6 +399,7 @@ describe('page swap', () => {
     expect(seen.at(-1)).toEqual({ pathname: '/chat', search: '?c=conv-2', c: 'conv-2' });
 
     seen.length = 0;
+    const releaseExit = holdPageExit();
     await act(async () => go!('/engine'));
     expect(location).toBe('/engine');
     expect(search).toBe('');
@@ -413,6 +415,7 @@ describe('page swap', () => {
     expect(container.textContent).toContain('chat:conv-2');
     expect(container.textContent).not.toContain('chat:none');
 
+    releaseExit();
     await waitFor(() => container.textContent?.includes('Engine probe') === true, 3_000);
     expect(
       seen.every((entry) => entry.pathname === '/chat' && entry.search === '?c=conv-2' && entry.c === 'conv-2'),
@@ -429,6 +432,24 @@ describe('page swap', () => {
       if (animateDescriptor !== undefined) Object.defineProperty(Element.prototype, 'animate', animateDescriptor);
       skipAnimations(previous);
     });
+  }
+
+  /**
+   * Stops Motion's clock until the returned release: frames still run, but a page exit started meanwhile makes no
+   * progress, so the old page is still leaving at every step before the release. Without it a case races the exit's
+   * 180 ms of wall clock, which a loaded runner spends inside one `act()`.
+   */
+  function holdPageExit(): () => void {
+    const previous = MotionGlobalConfig.useManualTiming;
+    MotionGlobalConfig.useManualTiming = true;
+    let held = true;
+    const release = (): void => {
+      if (!held) return;
+      held = false;
+      MotionGlobalConfig.useManualTiming = previous;
+    };
+    onTestFinished(release);
+    return release;
   }
 
   function chatConvInfo(id: string, over: Partial<ConversationInfo> = {}): ConversationInfo {
@@ -689,6 +710,7 @@ describe('page swap', () => {
     await waitFor(() => promptPosted && composer.value === '');
 
     const engineLink = sections(container).querySelector<HTMLAnchorElement>('a[href="/engine"]');
+    const releaseExit = holdPageExit();
     await act(async () => engineLink?.click());
     expect(location).toBe('/engine');
     expect(search).toBe('');
@@ -705,6 +727,7 @@ describe('page swap', () => {
     expect(search).toBe(`?c=${convId}`);
     const returnedBox = byRole(container, 'textbox', CHAT.composerLabel) as HTMLTextAreaElement;
     expect(returnedBox).toBe(composer);
+    releaseExit();
     await waitFor(() => returnedBox.value === 'Keep this prompt');
 
     await act(async () => {
@@ -787,6 +810,7 @@ describe('page swap', () => {
     await waitFor(() => promptPosted && composer.value === '');
 
     const engineLink = sections(container).querySelector<HTMLAnchorElement>('a[href="/engine"]');
+    const releaseExit = holdPageExit();
     await act(async () => engineLink?.click());
     expect(location).toBe('/engine');
     expect(search).toBe('');
@@ -809,6 +833,7 @@ describe('page swap', () => {
     expect(search).toBe('');
     expect(container.textContent).not.toContain('The inference process, live.');
 
+    releaseExit();
     await waitFor(() => container.textContent?.includes('The inference process, live.') === true, 3_000);
     expect(location).toBe('/engine');
     expect(search).toBe('');
@@ -908,6 +933,7 @@ describe('page swap', () => {
     expect(container.textContent).not.toContain(modelName);
 
     const engineLink = sections(container).querySelector<HTMLAnchorElement>('a[href="/engine"]');
+    const releaseExit = holdPageExit();
     await act(async () => engineLink?.click());
     expect(location).toBe('/engine');
     expect(search).toBe('');
@@ -920,6 +946,7 @@ describe('page swap', () => {
     expect(location).toBe('/engine');
     expect(search).toBe('');
 
+    releaseExit();
     await waitFor(() => container.textContent?.includes('The inference process, live.') === true, 3_000);
     expect(location).toBe('/engine');
     expect(search).toBe('');
