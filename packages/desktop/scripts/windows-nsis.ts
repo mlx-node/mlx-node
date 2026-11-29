@@ -61,6 +61,15 @@ export const WINDOWS_EXECUTABLE_NAME = `${APP_NAME}.exe`;
 /** Windows keeps a handle on a just-run or just-written exe (AV scan, process teardown); rmSync retries EPERM/EBUSY only with maxRetries. */
 const STAGE_DIR_REMOVE = { recursive: true, force: true, maxRetries: 10, retryDelay: 250 } as const;
 
+/** The stage dir sits outside appPath and is never packaged, so a handle that outlives the retries must not fail the build. */
+function removeStageDirBestEffort(stageDir: string): void {
+  try {
+    rmSync(stageDir, STAGE_DIR_REMOVE);
+  } catch (error) {
+    console.warn(`WARNING: could not remove NSIS stage dir ${stageDir}: ${(error as Error).message}`);
+  }
+}
+
 /**
  * Compact PowerShell script (passed via `-EncodedCommand` with `$env:PI` = `$INSTDIR`
  * and `$env:PE` = `${APP_EXE}`) that exits 42 iff at least one running instance of
@@ -763,7 +772,7 @@ export function buildWindowsUninstaller(options: BuildWindowsUninstallerOptions)
     }
     return { uninstallerPath };
   } finally {
-    rmSync(stageDir, STAGE_DIR_REMOVE);
+    removeStageDirBestEffort(stageDir);
   }
 }
 
@@ -830,7 +839,7 @@ export function buildWindowsInstaller(options: BuildWindowsInstallerOptions): {
     writeFileSync(scriptPath, script, 'utf8');
     execFileSync(makensis, ['/V3', '/INPUTCHARSET', 'UTF8', scriptPath], { stdio: 'inherit' });
   } finally {
-    rmSync(stageDir, STAGE_DIR_REMOVE);
+    removeStageDirBestEffort(stageDir);
   }
 
   const verified = verifyWindowsInstaller({ installerPath, expectedVersion: options.version });
