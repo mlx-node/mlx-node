@@ -8,10 +8,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
-import {
-  DEFAULT_SSE_DRAIN_TIMEOUT_MS,
-  resolveSSEDrainTimeoutMs,
-} from '../../packages/server/src/streaming.js';
+import { DEFAULT_SSE_DRAIN_TIMEOUT_MS, resolveSSEDrainTimeoutMs } from '../../packages/server/src/streaming.js';
 
 const ENV = 'MLX_SSE_DRAIN_TIMEOUT_MS';
 const saved = process.env[ENV];
@@ -49,7 +46,7 @@ describe('resolveSSEDrainTimeoutMs', () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts Node\'s max timer delay and rejects anything above it', () => {
+  it("accepts Node's max timer delay and rejects anything above it", () => {
     process.env[ENV] = '2147483647';
     expect(resolveSSEDrainTimeoutMs()).toBe(2_147_483_647);
     vi.spyOn(console, 'warn').mockImplementation(() => {});

@@ -724,12 +724,12 @@ mod pass_length_tests {
         };
         run(&passes[0]);
         let first = crate::engine::pipeline_counter::read().expect("installed");
-        let _ = mlx_metal::pipeline_counter::drain_serving();
+        let _ = ::metal::pipeline_counter::drain_serving();
         let mut created = Vec::new();
         for pass in &passes[1..] {
             run(pass);
             created.extend(
-                mlx_metal::pipeline_counter::drain_serving()
+                ::metal::pipeline_counter::drain_serving()
                     .into_iter()
                     .map(|c| c.name),
             );
@@ -1189,12 +1189,12 @@ mod splash_kernel_upgrade_tests {
 
         // Part 1: dense_decode_rows, mixer_act_rows, hyper_up_rows build ZERO pipelines for R=3..16.
         let before_dmh = crate::engine::pipeline_counter::read().expect("installed");
-        let _ = mlx_metal::pipeline_counter::drain_serving();
+        let _ = ::metal::pipeline_counter::drain_serving();
         let mut created_dmh = Vec::new();
         for p in &passes[2..] {
             run_dense_mix_hu(p);
             created_dmh.extend(
-                mlx_metal::pipeline_counter::drain_serving()
+                ::metal::pipeline_counter::drain_serving()
                     .into_iter()
                     .map(|c| format!("R={}:{}", p.r, c.name)),
             );
@@ -1209,14 +1209,14 @@ mod splash_kernel_upgrade_tests {
         // Part 2: routed_shared_experts_rows warms once at R=5 (AOT Qwen4GroupedMoe
         // on NAX, or the device-space gate down variant on non-NAX), then builds
         // ZERO new pipelines (JIT or AOT) across R={7,8,9,11,16}.
-        let _ = mlx_metal::pipeline_counter::drain_serving();
+        let _ = ::metal::pipeline_counter::drain_serving();
         let mut created_after_r5 = Vec::new();
         let mut after_r5_count = 0u32;
         for p in &passes[4..] {
             let before_step = crate::engine::pipeline_counter::read().expect("installed");
             run_moe(p);
             let after_step = crate::engine::pipeline_counter::read().expect("installed");
-            let step_names: Vec<String> = mlx_metal::pipeline_counter::drain_serving()
+            let step_names: Vec<String> = ::metal::pipeline_counter::drain_serving()
                 .into_iter()
                 .map(|c| c.name)
                 .collect();

@@ -308,7 +308,10 @@ describe('catalogWithState filters platform-specific builds to match catalogTarg
       for (const [platform, expectedIds, gpu] of cases) {
         const items = catalogWithState(modelsDir, platform);
         const hy4 = items.find((item) => item.label === 'Hy4-flash')!;
-        expect(hy4.builds.map((b) => b.id), platform).toEqual(expectedIds);
+        expect(
+          hy4.builds.map((b) => b.id),
+          platform,
+        ).toEqual(expectedIds);
         expect(
           hy4.builds.map((b) => b.minGpuMemoryGb),
           platform,

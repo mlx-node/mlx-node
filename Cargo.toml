@@ -34,15 +34,48 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 unicode-width = "0.2.2"
 unicode-ident = "1.0.24"
 unicode-normalization = "0.1.25"
-rust_xlsxwriter = "0.102.0"
+rust_xlsxwriter = "0.104.0"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
-base64 = "0.22"
+base64 = "0.23"
 base64-simd = "0.8.0"
 bigdecimal = "0.4.11"
 fancy-regex = "0.20.2"
 llguidance = { version = "1.9.1", default-features = false, features = ["lark", "rayon", "jsonschema_validation"] }
 toktrie = "1.9.1"
+safetensors = "0.8"
+rustix = { version = "1.1.4", features = ["fs"] }
+
+# macOS
+coreaudio-rs = "0.14.2"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "block2", "objc2"] }
+foreign-types = "0.5"
+objc2 = "0.6.4"
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "bitflags",
+  "dispatch2",
+  "MTLAllocation",
+  "MTLBlitCommandEncoder",
+  "MTLBuffer",
+  "MTLCommandBuffer",
+  "MTLCommandEncoder",
+  "MTLCommandQueue",
+  "MTLComputeCommandEncoder",
+  "MTLComputePipeline",
+  "MTLDevice",
+  "MTLLibrary",
+  "MTLResidencySet",
+  "MTLResource",
+  "MTLTypes",
+] }
+
+# Windows
+windows-sys = "0.61"
 
 # NAPI-RS
 napi = { version = "3.12", features = ["napi10", "async", "tokio_fs", "serde-json"] }
@@ -51,6 +84,7 @@ napi-build = "2.4"
 
 # Workspace packages
 mlx-sys = { path = "crates/mlx-sys" }
+mlx-metal = { path = "crates/mlx-metal" }
 mlx-paged-attn = { path = "crates/mlx-paged-attn" }
 mlx-db = { path = "crates/mlx-db" }
 mlx-tts = { path = "crates/mlx-tts" }
