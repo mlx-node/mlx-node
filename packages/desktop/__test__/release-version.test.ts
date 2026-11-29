@@ -16,11 +16,14 @@ import { describe, expect, it } from 'vite-plus/test';
 import {
   assertSemver,
   assertVersionsAgree,
+  debPackageVersion,
   dmgFileName,
+  linuxDebFileName,
   msixPackageVersion,
   ReleaseVersionError,
   type ReleaseVersions,
   versionFromDmgPath,
+  versionFromLinuxDebPath,
   versionFromTag,
   updateZipFileName,
   versionFromUpdateZipPath,
@@ -178,6 +181,37 @@ describe('Windows installer release versions', () => {
     expect(versionFromWindowsInstallerPath('Portato-0.0.14-win32-x64-setup.exe')).toBeNull();
     expect(versionFromWindowsInstallerPath('Portato-nightly-win32-arm64-setup.exe')).toBeNull();
     expect(() => windowsInstallerFileName('nightly')).toThrow();
+  });
+});
+
+describe('Linux .deb release versions', () => {
+  it('round-trips a .deb path and checks the version against the other artifacts', () => {
+    expect(linuxDebFileName('0.0.26')).toBe('Portato-0.0.26-linux-arm64.deb');
+    expect(versionFromLinuxDebPath(`/home/runner/out/${linuxDebFileName('0.0.26')}`)).toBe('0.0.26');
+    expect(versionFromLinuxDebPath(linuxDebFileName('0.0.26-rc.1'))).toBe('0.0.26-rc.1');
+    expect(assertVersionsAgree({ ...AGREED, linuxDeb: '0.0.9' })).toBe('0.0.9');
+    expect(() => assertVersionsAgree({ ...AGREED, linuxDeb: '0.0.8' })).toThrow(/Linux \.deb filename/);
+  });
+
+  it('rejects other platforms, architectures, extensions, and invalid versions', () => {
+    expect(versionFromLinuxDebPath('Portato-0.0.26-linux-x64.deb')).toBeNull();
+    expect(versionFromLinuxDebPath('Portato-0.0.26-darwin-arm64.deb')).toBeNull();
+    expect(versionFromLinuxDebPath('Portato-0.0.26-linux-arm64.rpm')).toBeNull();
+    expect(versionFromLinuxDebPath('Portato-0.0.26-linux-arm64.AppImage')).toBeNull();
+    expect(versionFromLinuxDebPath('Portato-nightly-linux-arm64.deb')).toBeNull();
+    expect(versionFromLinuxDebPath('Portato-0.01.0-linux-arm64.deb')).toBeNull();
+    expect(versionFromLinuxDebPath('portato_0.0.26_arm64.deb')).toBeNull();
+    expect(() => linuxDebFileName('nightly')).toThrow(ReleaseVersionError);
+  });
+
+  it('maps semver to a Debian version that dpkg orders the same way', () => {
+    expect(debPackageVersion('0.0.26')).toBe('0.0.26');
+    expect(debPackageVersion('0.0.26-rc.1')).toBe('0.0.26~rc.1');
+    expect(debPackageVersion('0.0.26+build.7')).toBe('0.0.26+build.7');
+    expect(debPackageVersion('0.0.26-rc.1+build.7')).toBe('0.0.26~rc.1+build.7');
+    expect(() => debPackageVersion('0.0.26-rc-1')).toThrow(ReleaseVersionError);
+    expect(() => debPackageVersion('0.0.26+build-7')).toThrow(ReleaseVersionError);
+    expect(() => debPackageVersion('nightly')).toThrow(ReleaseVersionError);
   });
 });
 

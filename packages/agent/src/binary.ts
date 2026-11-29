@@ -166,13 +166,16 @@ export function readAgentTag(bin: string): string | undefined {
 }
 
 /**
- * The binary bundled in the packaged desktop app: walk up to the `Contents/Resources/app` anchor; the release binary
- * sits at `Contents/Resources/native/mlx-agent`.
+ * The binary bundled in the packaged desktop app: walk up to the app directory (`Contents/Resources/app` on macOS,
+ * `resources/app` in an Electron Linux or Windows layout); the release binary sits in `native/` beside it.
  */
 export function findBundledAppBinary(start: string = fileURLToPath(import.meta.url)): string | undefined {
   let dir = dirname(start);
   for (let i = 0; i < 12; i++) {
-    if (dir.endsWith(join('Contents', 'Resources', 'app'))) {
+    if (
+      dir.endsWith(join('Contents', 'Resources', 'app')) ||
+      (basename(dir) === 'app' && basename(dirname(dir)) === 'resources')
+    ) {
       const candidate = join(dir, '..', 'native', agentBinName());
       return existsSync(candidate) ? candidate : undefined;
     }

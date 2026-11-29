@@ -2,7 +2,14 @@ import { statSync } from 'node:fs';
 import { basename } from 'node:path';
 
 import { waitForReleaseCI } from './release-ci.js';
-import { dmgFileName, updateZipFileName, versionFromTag, windowsInstallerFileName } from './release-version.js';
+import {
+  dmgFileName,
+  linuxDebFileName,
+  updateZipFileName,
+  versionFromTag,
+  windowsInstallerFileName,
+} from './release-version.js';
+import { LINUX_UPDATE_MANIFEST_NAME, UPDATE_MANIFEST_NAME } from './update-artifacts.js';
 
 type GitHub = (args: string[]) => string;
 interface Release {
@@ -59,12 +66,22 @@ export async function publishDesktopRelease(
 ): Promise<void> {
   const version = versionFromTag(tag);
   const zip = updateZipFileName(version);
-  const expected = [dmgFileName(version), zip, `${zip}.blockmap`, 'latest-mac.yml', windowsInstallerFileName(version)];
+  const expected = [
+    dmgFileName(version),
+    zip,
+    `${zip}.blockmap`,
+    UPDATE_MANIFEST_NAME,
+    windowsInstallerFileName(version),
+    linuxDebFileName(version),
+    LINUX_UPDATE_MANIFEST_NAME,
+  ];
   if (
     files.length !== expected.length ||
     expected.some((name) => files.filter((file) => basename(file) === name).length !== 1)
   ) {
-    throw new Error('Publication requires the matching DMG, macOS update files, and Windows ARM64 installer');
+    throw new Error(
+      'Publication requires the matching DMG, macOS update files, Windows ARM64 installer, and Linux ARM64 .deb with its update feed',
+    );
   }
   const assets = files.map((file) => {
     const stat = statSync(file);
@@ -77,7 +94,8 @@ export async function publishDesktopRelease(
   // Check after uploads, then re-read the draft/assets after any CI wait.
   await waitForReleaseCI(commit, github);
   // Re-read after upload. A failed/partial upload must never expose a release
-  // lacking latest-mac.yml, and reruns may only replace files on a draft.
+  // lacking latest-mac.yml or latest-linux-arm64.yml (installed clients read
+  // them from the latest release), and reruns may only replace files on a draft.
   const release = readRelease(tag, github);
   assertDraft(tag, release);
   for (const expected of assets) {

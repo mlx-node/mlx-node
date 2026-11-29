@@ -14,6 +14,8 @@ const { positionals, values } = parseArgs({
     blockmap: { type: 'string' },
     manifest: { type: 'string' },
     'windows-installer': { type: 'string' },
+    'linux-deb': { type: 'string' },
+    'linux-manifest': { type: 'string' },
   },
 });
 const tag = values.tag;
@@ -36,16 +38,26 @@ if (positionals[0] === 'prepare') {
   values.zip &&
   values.blockmap &&
   values.manifest &&
-  values['windows-installer']
+  values['windows-installer'] &&
+  values['linux-deb'] &&
+  values['linux-manifest']
 ) {
   await publishDesktopRelease(
     tag,
     commit,
-    [values.dmg, values.zip, values.blockmap, values.manifest, values['windows-installer']],
+    [
+      values.dmg,
+      values.zip,
+      values.blockmap,
+      values.manifest,
+      values['windows-installer'],
+      values['linux-deb'],
+      values['linux-manifest'],
+    ],
     github,
   );
 } else {
   throw new Error(
-    'usage: publish-release.ts <prepare|publish> --tag <tag> [--dmg <dmg> --zip <zip> --blockmap <blockmap> --manifest <manifest> --windows-installer <exe>]',
+    'usage: publish-release.ts <prepare|publish> --tag <tag> [--dmg <dmg> --zip <zip> --blockmap <blockmap> --manifest <manifest> --windows-installer <exe> --linux-deb <deb> --linux-manifest <latest-linux-arm64.yml>]',
   );
 }

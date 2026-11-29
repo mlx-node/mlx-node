@@ -1,5 +1,5 @@
 /**
- * Generate the macOS, Windows, and Microsoft Store MSIX app icons.
+ * Generate the macOS, Windows, Linux, and Microsoft Store MSIX app icons.
  *
  * App icons use `portato-logo-source.png` (canonical 1024x1024 Portato mascot +
  * wordmark), with the mascot emblem extracted onto a warm `#F1F2EC` tile:
@@ -25,6 +25,8 @@
  *     icon.ico                        Windows multi-resolution PNG-in-ICO, 16..256
  *     msix/*.png                      Microsoft Store MSIX visual tile & splash assets
  *     iconTemplate.png / @2x          menu bar, black + alpha, macOS recolours it
+ *     icon.png                        Linux window and launcher icon, 512px square tile
+ *     tray.png / tray@2x.png          Linux tray, 24px / 48px square tile (a black template vanishes on a dark panel)
  *
  * Run from the repository root:
  *
@@ -1194,6 +1196,12 @@ function main(): void {
     return png;
   };
 
+  const linuxOutputs = [
+    { name: 'icon.png', png: getWindowsSquarePng(512) },
+    { name: 'tray.png', png: getWindowsSquarePng(24) },
+    { name: 'tray@2x.png', png: getWindowsSquarePng(48) },
+  ];
+
   const icoEntries: IcoEntry[] = ICO_SIZES.map((size) => ({ size, png: getWindowsSquarePng(size) }));
   const icoBuffer = encodeIco(icoEntries);
   validateIco(icoBuffer, ICO_SIZES);
@@ -1249,6 +1257,12 @@ function main(): void {
   writeFileSync(tray1xPath, tray1xPng);
   writeFileSync(tray2xPath, tray2xPng);
   loggedOutputs.push(tray1xPath, tray2xPath);
+
+  for (const output of linuxOutputs) {
+    const outPath = join(HERE, output.name);
+    writeFileSync(outPath, output.png);
+    loggedOutputs.push(outPath);
+  }
 
   for (const path of loggedOutputs) {
     console.log(`${relative(REPO_ROOT, path)}  ${statSync(path).size.toLocaleString('en-US')} bytes`);

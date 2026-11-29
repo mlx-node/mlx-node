@@ -30,6 +30,7 @@ import {
   clipboard,
   Menu,
   screen,
+  shell,
   utilityProcess,
   type MenuItemConstructorOptions,
   type WebContents,
@@ -64,6 +65,7 @@ import {
   type Rect,
   type WindowBounds,
 } from './settings.js';
+import { createSmokeObserver, isSmokeRun } from './smoke.js';
 import {
   createSupervisorStateWriter,
   projectSupervisorState,
@@ -79,7 +81,9 @@ import {
   createDesktopUpdater,
   createNoopUpdateClient,
   isWindowsStoreRuntime,
+  LinuxFeedUpdater,
   presentUpdate,
+  releasePageUrl,
   type DesktopUpdater,
 } from './updates.js';
 import { createControlPanelWindowManager, type ControlPanelWindowManager } from './window.js';
@@ -220,7 +224,10 @@ function wire(): void {
 
 async function bootstrap(): Promise<void> {
   const isDarwin = process.platform === 'darwin';
+  const isLinux = process.platform === 'linux';
   const windowsStore = isWindowsStoreRuntime();
+  const smoke = isSmokeRun();
+  const observeSmoke = smoke ? createSmokeObserver({ log: (line) => console.log(line), quit: () => app.quit() }) : null;
 
   // Captured as well as passed: AppPaths derives per-file locations from it
   // but keeps no handle to the directory, and the CA bundle needs one.
@@ -319,17 +326,21 @@ async function bootstrap(): Promise<void> {
     }
   }
   if (quitting) return;
+  const updateEnabled = canAutoUpdate({
+    packaged: app.isPackaged,
+    enabled: autoUpdates,
+    platform: process.platform,
+    arch: process.arch,
+    version: app.getVersion(),
+    windowsStore,
+  });
+  // Linux is notify-only: the feed is checked, and the tray links the release page for `apt install`.
+  const linuxFeed = isLinux && updateEnabled ? new LinuxFeedUpdater() : null;
   updates = createDesktopUpdater({
-    enabled: canAutoUpdate({
-      packaged: app.isPackaged,
-      enabled: autoUpdates,
-      platform: process.platform,
-      arch: process.arch,
-      version: app.getVersion(),
-      windowsStore,
-    }),
-    native: isDarwin ? new electronUpdater.MacUpdater() : createNoopUpdateClient(),
+    enabled: updateEnabled,
+    native: isDarwin ? new electronUpdater.MacUpdater() : (linuxFeed ?? createNoopUpdateClient()),
     squirrel: isDarwin ? autoUpdater : { on: () => {} },
+    ...(isLinux ? { notifyOnly: true, isSystemSupported: () => true } : {}),
     systemVersion: process.getSystemVersion(),
     onChange: refreshUpdates,
     requestQuit: () => app.quit(),
@@ -473,6 +484,7 @@ async function bootstrap(): Promise<void> {
       },
     }),
     report: (event) => {
+      observeSmoke?.(event);
       if (event.type === 'brokered') return;
       console.error(`[mlx] control panel ${event.type}:`, event);
     },
@@ -516,7 +528,9 @@ async function bootstrap(): Promise<void> {
   tray = createTray({
     iconPath: paths.trayIcon,
     showInDock: () => settings.showInDock,
-    appUpdate: windowsStore ? () => null : () => presentUpdate(updates?.status() ?? 'disabled', updates?.progress()),
+    appUpdate: windowsStore
+      ? () => null
+      : () => presentUpdate(updates?.status() ?? 'disabled', updates?.progress(), updates?.availableVersion()),
     agentUpdate: windowsStore
       ? () => null
       : () => presentAgentUpdate(agentUpdates?.status() ?? 'idle', agentUpdates?.latest() ?? null),
@@ -547,8 +561,10 @@ async function bootstrap(): Promise<void> {
     },
   });
   refreshTray();
-  updates.start();
-  agentUpdates?.start();
+  if (!smoke) {
+    updates.start();
+    agentUpdates?.start();
+  }
 
   // Auto-start is gated on there being something to serve: a fresh install
   // has no models, and forking INFERENCE there is a guaranteed
@@ -626,7 +642,12 @@ function refreshTray(): void {
 
 function updateApp(): void {
   if (quitting) return;
-  if (updates?.status() === 'ready') updates.restartAndInstall();
+  const available = updates?.status() === 'available' ? updates.availableVersion() : null;
+  if (available !== null) {
+    void shell.openExternal(releasePageUrl(available)).catch((error: unknown) => {
+      console.error('[mlx] update:', error);
+    });
+  } else if (updates?.status() === 'ready') updates.restartAndInstall();
   else updates?.check();
 }
 

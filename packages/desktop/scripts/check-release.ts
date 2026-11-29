@@ -4,11 +4,12 @@
  *   check-release.ts resolve --tag <tag> --manifest <package.json>
  *   check-release.ts verify  --tag <tag> --manifest <package.json> --app <.app> [--dmg <dmg>] [--zip <zip>] [--windows-installer <exe>]
  *   check-release.ts verify-windows --tag <tag> --manifest <package.json> --app <packaged-dir> --installer <exe> [--msix <msix>]
+ *   check-release.ts verify-linux --tag <tag> --manifest <package.json> --app <packaged-dir> --deb <deb>
  *
  * `resolve` runs BEFORE the ~16-minute build so a stale manifest costs a minute
  * instead of a full release cycle, and emits `version`, `dmg_name`, `zip_name`,
- * `windows_installer_name`, and `windows_msix_name` to `$GITHUB_OUTPUT` so every
- * later step reads one value rather than re-deriving it.
+ * `windows_installer_name`, `windows_msix_name`, and `linux_deb_name` to
+ * `$GITHUB_OUTPUT` so every later step reads one value rather than re-deriving it.
  *
  * `verify` runs after the artifacts exist and re-checks the same thing against
  * what was actually produced — the plist inside the `.app` and the artifact filenames.
@@ -23,13 +24,17 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { verifyLinuxDeb } from './linux-deb.js';
+import { readPackagedLinuxApp } from './linux-payload.js';
 import { PayloadError } from './payload.js';
 import {
   assertVersionsAgree,
   dmgFileName,
+  linuxDebFileName,
   ReleaseVersionError,
   updateZipFileName,
   versionFromDmgPath,
+  versionFromLinuxDebPath,
   versionFromTag,
   versionFromUpdateZipPath,
   versionFromWindowsInstallerPath,
@@ -52,13 +57,14 @@ const { positionals, values } = parseArgs({
     installer: { type: 'string', default: '' },
     'windows-installer': { type: 'string', default: '' },
     msix: { type: 'string', default: '' },
+    deb: { type: 'string', default: '' },
   },
 });
 
 const command = positionals[0];
-if (command !== 'resolve' && command !== 'verify' && command !== 'verify-windows') {
+if (command !== 'resolve' && command !== 'verify' && command !== 'verify-windows' && command !== 'verify-linux') {
   console.error(
-    'usage: check-release.ts <resolve|verify|verify-windows> --tag <tag> --manifest <package.json> [--app <path>] [--dmg <dmg>] [--zip <zip>] [--installer <exe>] [--windows-installer <exe>] [--msix <msix>]',
+    'usage: check-release.ts <resolve|verify|verify-windows|verify-linux> --tag <tag> --manifest <package.json> [--app <path>] [--dmg <dmg>] [--zip <zip>] [--installer <exe>] [--windows-installer <exe>] [--msix <msix>] [--deb <deb>]',
   );
   process.exit(2);
 }
@@ -81,7 +87,14 @@ let tag: string | null = null;
 try {
   // Empty means "not a release build", not "a tag we failed to read".
   tag = values.tag.trim() === '' ? null : versionFromTag(values.tag);
-  const version = command === 'resolve' ? resolve() : command === 'verify' ? verify() : verifyWindows();
+  const version =
+    command === 'resolve'
+      ? resolve()
+      : command === 'verify'
+        ? verify()
+        : command === 'verify-windows'
+          ? verifyWindows()
+          : verifyLinux();
   console.log(`release version: ${version}`);
 } catch (err) {
   if (err instanceof ReleaseVersionError || err instanceof PayloadError) {
@@ -108,7 +121,7 @@ function resolve(): string {
   if (output !== undefined && output !== '') {
     appendFileSync(
       output,
-      `version=${version}\ndmg_name=${dmgFileName(version)}\nzip_name=${updateZipFileName(version)}\nwindows_installer_name=${windowsInstallerFileName(version)}\nwindows_msix_name=${windowsMsixFileName(version)}\n`,
+      `version=${version}\ndmg_name=${dmgFileName(version)}\nzip_name=${updateZipFileName(version)}\nwindows_installer_name=${windowsInstallerFileName(version)}\nwindows_msix_name=${windowsMsixFileName(version)}\nlinux_deb_name=${linuxDebFileName(version)}\n`,
     );
   }
   return version;
@@ -194,6 +207,31 @@ function verifyWindows(): string {
       runtimeFiles: app.runtimeFiles,
     });
   }
+  return version;
+}
+
+/** The release gate always checks a `--release` package: the agent and `app-update.yml` must be inside. */
+function verifyLinux(): string {
+  if (values.app === undefined) {
+    console.error('verify-linux needs --app');
+    process.exit(2);
+  }
+  const deb = values.deb.trim();
+  if (deb === '' || versionFromLinuxDebPath(deb) === null || !existsSync(deb)) {
+    console.error(`::error::Linux package ${deb} must exist and be named Portato-<version>-linux-arm64.deb`);
+    process.exit(1);
+  }
+  const app = readPackagedLinuxApp(values.app);
+  const version = assertVersionsAgree({
+    tag,
+    manifest,
+    bundleShort: app.version,
+    bundleVersion: app.version,
+    dmg: null,
+    zip: null,
+    linuxDeb: versionFromLinuxDebPath(deb),
+  });
+  verifyLinuxDeb({ debPath: deb, expectedVersion: version, release: true });
   return version;
 }
 

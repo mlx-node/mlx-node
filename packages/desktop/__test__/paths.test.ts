@@ -9,7 +9,9 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { LINUX_ADDON } from '../scripts/linux-payload.js';
 import { bundledAddonPath, NATIVE_FILES } from '../scripts/payload.js';
+import { LINUX_RUNTIME_BUILD_FILES } from '../scripts/stage-app.js';
 import { resolveAppPaths, type AppLayout } from '../src/main/paths.js';
 
 const DEV: AppLayout = {
@@ -154,5 +156,37 @@ describe('resolveAppPaths', () => {
     const expectedDev = join(DEV.appPath, 'build', 'icon.ico');
     expect(windowsDev.trayIcon).toBe(expectedDev);
     expect(windowsDev.windowIcon).toBe(expectedDev);
+  });
+
+  describe('Linux arm64', () => {
+    const LINUX: AppLayout = {
+      appPath: '/opt/Portato/resources/app',
+      resourcesPath: '/opt/Portato/resources',
+      packaged: true,
+      userData: '/home/x/.config/mlx-node',
+      platform: 'linux',
+      arch: 'arm64',
+    };
+
+    it('loads the Linux addon from where package-linux.ts stages it', () => {
+      expect(resolveAppPaths(LINUX).nativeAddon).toBe(join('/opt/Portato/resources/native', LINUX_ADDON));
+      expect(resolveAppPaths({ ...DEV, platform: 'linux', arch: 'arm64' }).nativeAddon).toBe(
+        join('/repo/packages/core', LINUX_ADDON),
+      );
+    });
+
+    it('owns no CUDA runtime: the addon links the system CUDA', () => {
+      expect(resolveAppPaths(LINUX).nativeRuntimeDir).toBeNull();
+    });
+
+    it('uses the colored tray icon and sets the window icon', () => {
+      const paths = resolveAppPaths(LINUX);
+      expect(paths.trayIcon).toBe(join(LINUX.appPath, 'build', 'tray.png'));
+      expect(paths.windowIcon).toBe(join(LINUX.appPath, 'build', 'icon.png'));
+      // Both must be files stage-app.ts copies into the Linux app.
+      for (const icon of [paths.trayIcon, paths.windowIcon!]) {
+        expect(LINUX_RUNTIME_BUILD_FILES).toContain(icon.slice(join(LINUX.appPath, 'build').length + 1));
+      }
+    });
   });
 });

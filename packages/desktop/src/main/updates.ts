@@ -1,5 +1,8 @@
+import electronUpdater from 'electron-updater';
 import type { AppUpdater } from 'electron-updater';
+import type { AppAdapter } from 'electron-updater/out/AppAdapter.js';
 
+import { APP_NAME } from '../app-name.js';
 import type { CompleteQuit } from './quit.js';
 
 export const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1_000;
@@ -11,6 +14,7 @@ export type UpdateStatus =
   | 'checking'
   | 'downloading'
   | 'current'
+  | 'available'
   | 'ready'
   | 'installing'
   | 'error';
@@ -20,7 +24,11 @@ export interface UpdatePresentation {
   enabled: boolean;
 }
 
-export function presentUpdate(status: UpdateStatus, percent: number | null = null): UpdatePresentation {
+export function presentUpdate(
+  status: UpdateStatus,
+  percent: number | null = null,
+  available: string | null = null,
+): UpdatePresentation {
   switch (status) {
     case 'disabled':
       return { label: 'Updates Unavailable in This Build', enabled: false };
@@ -32,6 +40,8 @@ export function presentUpdate(status: UpdateStatus, percent: number | null = nul
       return { label: percent === null ? 'Downloading Update…' : `Downloading Update… ${percent}%`, enabled: false };
     case 'current':
       return { label: 'Up to Date — Check Again…', enabled: true };
+    case 'available':
+      return { label: available === null ? 'Download Update…' : `Download ${APP_NAME} ${available}…`, enabled: true };
     case 'ready':
       return { label: 'Restart to Update…', enabled: true };
     case 'installing':
@@ -46,7 +56,10 @@ export function isWindowsStoreRuntime(proc: { platform?: string; windowsStore?: 
   return proc.platform === 'win32' && proc.windowsStore === true;
 }
 
-/** Only signed, packaged stable builds participate in the public release feed. */
+/**
+ * Only packaged stable release builds participate in the public release feed: signed macOS arm64, and the Linux arm64
+ * `.deb` (DGX Spark).
+ */
 export function canAutoUpdate(options: {
   packaged: boolean;
   enabled: boolean;
@@ -59,7 +72,7 @@ export function canAutoUpdate(options: {
     options.packaged &&
     options.enabled &&
     options.windowsStore !== true &&
-    options.platform === 'darwin' &&
+    (options.platform === 'darwin' || options.platform === 'linux') &&
     options.arch === 'arm64' &&
     STABLE_VERSION.test(options.version)
   );
@@ -82,6 +95,8 @@ export function isMacUpdateSupported(systemVersion: string, minimumSystemVersion
 export interface DesktopUpdater {
   status(): UpdateStatus;
   progress(): number | null;
+  /** The newer version a notify-only updater found, while its status is `available`. */
+  availableVersion(): string | null;
   start(): void;
   check(): void;
   restartAndInstall(): void;
@@ -103,13 +118,13 @@ export interface UpdateClient extends Pick<
 > {
   checkForUpdates(): Promise<{ downloadPromise?: Promise<unknown> | null } | null>;
   on(event: 'error', listener: (error: Error) => void): unknown;
-  on(event: 'update-available', listener: () => void): unknown;
+  on(event: 'update-available', listener: (info?: { version?: string }) => void): unknown;
   on(event: 'update-not-available', listener: () => void): unknown;
   on(event: 'update-downloaded', listener: () => void): unknown;
   on(event: 'download-progress', listener: (progress: { percent: number }) => void): unknown;
 }
 
-/** No-op update client used on non-macOS hosts so `MacUpdater` is never constructed there. */
+/** No-op update client used where no updater applies, so `MacUpdater` is never constructed there. */
 export function createNoopUpdateClient(): UpdateClient {
   return {
     autoDownload: false,
@@ -131,12 +146,24 @@ export function createDesktopUpdater(options: {
   native: UpdateClient;
   /** Electron's native staging event is later than MacUpdater's download event. */
   squirrel: { on(event: 'update-downloaded', listener: () => void): unknown };
+  /**
+   * Check the feed and report a newer version as `available`, but never download or install it (Linux, where the
+   * user installs the `.deb` with apt). Default false.
+   */
+  notifyOnly?: boolean;
+  /** Whether this system meets the feed's `minimumSystemVersion`. Default: the macOS version comparison. */
+  isSystemSupported?: (minimumSystemVersion: string | undefined) => boolean;
   onChange(): void;
   requestQuit(): void;
   report(error: unknown): void;
 }): DesktopUpdater {
+  const notifyOnly = options.notifyOnly ?? false;
+  const isSystemSupported =
+    options.isSystemSupported ??
+    ((minimumSystemVersion: string | undefined) => isMacUpdateSupported(options.systemVersion, minimumSystemVersion));
   let status: UpdateStatus = options.enabled ? 'idle' : 'disabled';
   let percent: number | null = null;
+  let available: string | null = null;
   let started = false;
   let stopped = false;
   let inFlight = false;
@@ -192,12 +219,12 @@ export function createDesktopUpdater(options: {
   if (options.enabled) {
     // Provider/cache configuration comes from Resources/app-update.yml, staged
     // before signing. Stable clients never opt into prereleases or downgrades.
-    options.native.autoDownload = true;
-    options.native.autoInstallOnAppQuit = true;
+    options.native.autoDownload = !notifyOnly;
+    options.native.autoInstallOnAppQuit = !notifyOnly;
     options.native.allowPrerelease = false;
     options.native.allowDowngrade = false;
     options.native.isUpdateSupported = (info) =>
-      STABLE_VERSION.test(info.version) && isMacUpdateSupported(options.systemVersion, info.minimumSystemVersion);
+      STABLE_VERSION.test(info.version) && isSystemSupported(info.minimumSystemVersion);
     options.squirrel.on('update-downloaded', () => {
       squirrelReady = true;
       finishInstall();
@@ -205,8 +232,14 @@ export function createDesktopUpdater(options: {
     // Keep the error listener through shutdown: an in-flight native download
     // can still fail after stop(), and an unhandled 'error' terminates MAIN.
     options.native.on('error', failed);
-    options.native.on('update-available', () => {
-      if (status === 'checking') change('downloading');
+    options.native.on('update-available', (info) => {
+      if (status !== 'checking') return;
+      if (!notifyOnly) {
+        change('downloading');
+        return;
+      }
+      available = info?.version ?? null;
+      change('available');
     });
     options.native.on('update-not-available', () => {
       if (status === 'checking') change('current');
@@ -224,11 +257,12 @@ export function createDesktopUpdater(options: {
   }
 
   function check(): void {
-    if (stopped || !options.enabled || inFlight || !['idle', 'current', 'error'].includes(status)) return;
+    if (stopped || !options.enabled || inFlight || !['idle', 'current', 'available', 'error'].includes(status)) return;
     // Set this before calling Electron. Overlapping checks download the same
     // archive twice, including when a manual check races the interval timer.
     change('checking');
     percent = null;
+    available = null;
     lastError = undefined;
     squirrelReady = false;
     inFlight = true;
@@ -249,6 +283,7 @@ export function createDesktopUpdater(options: {
   return {
     status: () => status,
     progress: () => percent,
+    availableVersion: () => available,
     start(): void {
       if (started || stopped || !options.enabled) return;
       started = true;
@@ -282,4 +317,31 @@ export function createDesktopUpdater(options: {
       return true;
     },
   };
+}
+
+/** The GitHub release page a notify-only update points the user at. */
+export function releasePageUrl(version: string): string {
+  return `https://github.com/mlx-node/mlx-node/releases/tag/v${version}`;
+}
+
+/**
+ * The Linux update client: electron-updater's provider, staging and version rules read `latest-linux-arm64.yml` from
+ * the latest release, and nothing is ever downloaded or installed. DebUpdater would verify the `.deb` in the user's
+ * cache and then hand that same user-writable path to `pkexec dpkg -i`, so another process of the same user could swap
+ * the file in between and have root run its maintainer scripts.
+ */
+export class LinuxFeedUpdater extends electronUpdater.AppUpdater {
+  constructor(app?: AppAdapter) {
+    super(undefined, app);
+    this.autoDownload = false;
+    this.autoInstallOnAppQuit = false;
+  }
+
+  protected doDownloadUpdate(): Promise<never> {
+    return Promise.reject(new Error('Linux updates are installed with apt; the app never downloads them'));
+  }
+
+  quitAndInstall(): void {
+    throw new Error('Linux updates are installed with apt; the app never installs them');
+  }
 }

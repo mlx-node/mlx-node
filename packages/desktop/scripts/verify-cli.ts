@@ -3,8 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 
-import { APP_NAME } from '../src/app-name.js';
-import { createCliLauncher } from '../src/cli-launcher.js';
+import { createCliLauncher, type DesktopCliConfig } from '../src/cli-launcher.js';
 
 function hasDigits(value: string): boolean {
   if (value.length === 0) return false;
@@ -73,6 +72,27 @@ export function packagedRuntimeProbeEnv(
     HOME: home,
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
   };
+}
+
+/**
+ * `LD_LIBRARY_PATH` for a probe subprocess on Linux when `driverLibraryDir` stands in for the NVIDIA driver, and
+ * nothing otherwise. The Linux addon links `libcuda.so.1`, so on a GPU-less build or smoke runner every process that
+ * can load it needs this; the shipped app and its CLI launcher never set it.
+ */
+export function driverLibraryEnv(
+  platform: NodeJS.Platform,
+  driverLibraryDir: string | undefined,
+): Record<string, string> {
+  return platform === 'linux' && driverLibraryDir !== undefined ? { LD_LIBRARY_PATH: driverLibraryDir } : {};
+}
+
+/** The environment of the packaged CLI subprocesses `verifyBundledCli` runs through the launcher. */
+export function bundledCliProbeEnv(
+  home: string,
+  platform: NodeJS.Platform,
+  driverLibraryDir?: string,
+): Record<string, string> {
+  return { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home, ...driverLibraryEnv(platform, driverLibraryDir) };
 }
 
 /**
@@ -215,57 +235,169 @@ export interface PackagedNativeRuntimeOptions {
   appDir: string;
   home: string;
   platform?: NodeJS.Platform;
+  /** Linux only: where `libcuda.so.1` lives on a machine without the NVIDIA driver. */
+  driverLibraryDir?: string;
 }
 
-/** Run the native runtime smoke probe inside the packaged Electron binary as Node. */
-export function verifyPackagedNativeRuntime(options: PackagedNativeRuntimeOptions): void {
+/** The native runtime probe's environment. */
+export function packagedNativeRuntimeEnv(options: PackagedNativeRuntimeOptions): Record<string, string> {
   const platform = options.platform ?? process.platform;
-  const script = buildPackagedRuntimeProbeScript(options.appDir);
+  return {
+    ...packagedRuntimeProbeEnv(options.home, platform),
+    ...driverLibraryEnv(platform, options.driverLibraryDir),
+  };
+}
+
+/** Run an inline ESM probe inside the packaged Electron binary as Node; `accept` picks its `ok:` line. */
+function runPackagedProbe(
+  label: string,
+  executable: string,
+  script: string,
+  env: Record<string, string>,
+  accept: (output: string) => string | null,
+): string {
   try {
-    const output = execFileSync(options.executable, ['--input-type=module', '-e', script], {
-      env: packagedRuntimeProbeEnv(options.home, platform),
+    const output = execFileSync(executable, ['--input-type=module', '-e', script], {
+      env,
       encoding: 'utf8',
       timeout: 60_000,
       maxBuffer: 1024 * 1024,
     }).trim();
-    if (!output.startsWith('ok:')) {
-      throw new Error(`Packaged native runtime probe returned unexpected output: ${output}`);
+    const line = accept(output);
+    if (line === null) {
+      throw new Error(`${label} probe returned unexpected output: ${output}`);
     }
+    return line;
   } catch (error) {
     const stderr =
       typeof error === 'object' && error !== null && 'stderr' in error
         ? String((error as { stderr?: string | Buffer }).stderr ?? '').trim()
         : '';
     if (stderr !== '') {
-      throw new Error(
-        `Packaged native runtime probe failed: ${error instanceof Error ? error.message : String(error)}\n${stderr}`,
-        { cause: error },
-      );
+      throw new Error(`${label} probe failed: ${error instanceof Error ? error.message : String(error)}\n${stderr}`, {
+        cause: error,
+      });
     }
     throw error;
   }
 }
 
+/** Run the native runtime smoke probe inside the packaged Electron binary as Node. */
+export function verifyPackagedNativeRuntime(options: PackagedNativeRuntimeOptions): void {
+  runPackagedProbe(
+    'Packaged native runtime',
+    options.executable,
+    buildPackagedRuntimeProbeScript(options.appDir),
+    packagedNativeRuntimeEnv(options),
+    (output) => (output.startsWith('ok:') ? output : null),
+  );
+}
+
+/**
+ * The core-addon probe's environment: the isolated probe environment plus the one override the app itself sets
+ * (`MLX_CORE_NATIVE_LIBRARY_PATH`, read by the staged core loader). `driverLibraryDir` names where `libcuda.so.1`
+ * lives on a machine without the NVIDIA driver; the app never sets it.
+ */
+export function packagedCoreAddonProbeEnv(
+  home: string,
+  addon: string,
+  driverLibraryDir?: string,
+  hostEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return {
+    ...packagedRuntimeProbeEnv(home, 'linux', hostEnv),
+    MLX_CORE_NATIVE_LIBRARY_PATH: addon,
+    ...driverLibraryEnv('linux', driverLibraryDir),
+  };
+}
+
+/** Load `@mlx-node/core` from the packaged app and ask the addon which backend it found. */
+export function buildPackagedCoreAddonProbeScript(appDir: string): string {
+  return `
+import { realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join, resolve, sep } from 'node:path';
+
+const appDir = realpathSync(resolve(${JSON.stringify(appDir)}));
+const appPrefix = appDir.endsWith(sep) ? appDir : appDir + sep;
+const req = createRequire(join(appDir, 'package.json'));
+const entry = realpathSync(req.resolve('@mlx-node/core'));
+if (!entry.startsWith(appPrefix)) {
+  throw new Error(\`@mlx-node/core resolved outside packaged appDir (\${appDir}): \${entry}\`);
+}
+const core = req('@mlx-node/core');
+if (typeof core.getRuntimeCapabilities !== 'function') {
+  throw new Error('@mlx-node/core loaded without getRuntimeCapabilities: the native binding did not load');
+}
+const caps = core.getRuntimeCapabilities();
+process.stdout.write(\`ok:\${caps.backend}\\n\`);
+`;
+}
+
+export interface PackagedCoreAddonOptions {
+  executable: string;
+  appDir: string;
+  addon: string;
+  home: string;
+  driverLibraryDir?: string;
+}
+
+/**
+ * Load the packaged Linux addon (all of its NEEDED libraries must resolve) and query the backend. A runner has no
+ * GPU, so `cpu` is the expected answer there and `cuda` on a DGX Spark; anything else, or an abort, fails.
+ */
+export function verifyPackagedCoreAddon(options: PackagedCoreAddonOptions): string {
+  const line = runPackagedProbe(
+    'Packaged core addon',
+    options.executable,
+    buildPackagedCoreAddonProbeScript(options.appDir),
+    packagedCoreAddonProbeEnv(options.home, options.addon, options.driverLibraryDir),
+    // The addon may log while it loads; the probe's verdict is its last line.
+    (output) => {
+      const last = output.split('\n').pop() ?? '';
+      return last.startsWith('ok:') ? last : null;
+    },
+  );
+  const backend = line.slice('ok:'.length);
+  if (backend !== 'cuda' && backend !== 'cpu') {
+    throw new Error(`The packaged core addon reported an unexpected backend: ${backend}`);
+  }
+  return backend;
+}
+
+/** Where `verifyBundledCli` finds the packaged executable, resources and addon. */
+export interface BundledCliLayout {
+  executable: string;
+  resourcesDir: string;
+  addonFile: string;
+  platform: NodeJS.Platform;
+  /** Linux only: where `libcuda.so.1` lives on a machine without the NVIDIA driver. */
+  driverLibraryDir?: string;
+}
+
+/** The launcher configuration the packaged app would write, for a packaged layout and a scratch home. */
+export function bundledCliConfig(layout: BundledCliLayout, home: string): DesktopCliConfig {
+  return {
+    executable: layout.executable,
+    entry: join(layout.resourcesDir, 'app', 'node_modules', '@mlx-node', 'cli', 'dist', 'cli.js'),
+    nativeAddon: join(layout.resourcesDir, 'native', layout.addonFile),
+    modelsDir: join(home, 'models'),
+  };
+}
+
 /** Exercise the packaged CLI through the same launcher used by coding agents. */
-export async function verifyBundledCli(appPath: string): Promise<void> {
+export async function verifyBundledCli(layout: BundledCliLayout): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), 'mlx-cli-package-check-'));
-  const resources = join(appPath, 'Contents', 'Resources');
+  const resources = layout.resourcesDir;
   try {
-    const executable = join(appPath, 'Contents', 'MacOS', APP_NAME);
-    const launcher = createCliLauncher(
-      {
-        executable,
-        entry: join(resources, 'app', 'node_modules', '@mlx-node', 'cli', 'dist', 'cli.js'),
-        nativeAddon: join(resources, 'native', 'mlx-core.darwin-arm64.node'),
-        modelsDir: join(home, 'models'),
-      },
-      home,
-    );
+    const executable = layout.executable;
+    const launcher = createCliLauncher(bundledCliConfig(layout, home), home, layout.platform);
     const path = await launcher.prepare();
     // --version enters the full agent runtime before exiting, so missing lazy
     // dependencies and native runtime incompatibilities cannot hide behind help.
+    const env = bundledCliProbeEnv(home, layout.platform, layout.driverLibraryDir);
     const version = execFileSync(path, ['agent', '--version'], {
-      env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home, MLX_AGENT_HOME: join(home, 'agent') },
+      env: { ...env, MLX_AGENT_HOME: join(home, 'agent') },
       encoding: 'utf8',
       timeout: 30_000,
       maxBuffer: 256 * 1024,
@@ -275,7 +407,7 @@ export async function verifyBundledCli(appPath: string): Promise<void> {
     // credentials or downloading anything. delegate --help never imports it.
     for (const args of [['download'], ['download', 'model'], ['download', 'dataset']]) {
       const help = execFileSync(path, [...args, '--help'], {
-        env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: home },
+        env,
         encoding: 'utf8',
         timeout: 30_000,
         maxBuffer: 256 * 1024,
@@ -286,7 +418,8 @@ export async function verifyBundledCli(appPath: string): Promise<void> {
       executable,
       appDir: join(resources, 'app'),
       home,
-      platform: 'darwin',
+      platform: layout.platform,
+      driverLibraryDir: layout.driverLibraryDir,
     });
     console.log(
       `packaged CLI and native runtime verified without global Node/mlx (agent ${version}, Keyring, Canvas, pdfjs-dist, Clairic PDF)`,

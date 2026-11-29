@@ -21,6 +21,8 @@ import { dirname, join } from 'node:path';
  * fine and cannot find its addon.
  */
 const ADDON_FILE = 'mlx-core.darwin-arm64.node';
+/** Duplicated from `scripts/linux-payload.ts`'s `LINUX_ADDON`, kept honest by the same kind of test. */
+const LINUX_ARM64_ADDON_FILE = 'mlx-core.linux-arm64-gnu.node';
 
 /** The Electron-supplied facts this depends on. See `app.getPath` / `app.getAppPath`. */
 export interface AppLayout {
@@ -83,14 +85,23 @@ export interface AppPaths {
    * this whole app is built to avoid.
    */
   nativeAddon: string;
-  /** Packaged Windows CUDA runtime root; null where no app-owned CUDA runtime exists. */
+  /**
+   * Packaged Windows CUDA runtime root; null where no app-owned CUDA runtime exists (macOS, and Linux, where the
+   * addon links the system CUDA through its RUNPATH).
+   */
   nativeRuntimeDir: string | null;
   /** Per-generation `MLX_INFERENCE_TRACE_FILE` directory. Created by the supervisor. */
   traceDir: string;
   settingsFile: string;
-  /** The menubar / system tray icon (`icon.ico` on Windows; `iconTemplate.png` elsewhere). */
+  /**
+   * The menubar / system tray icon: `icon.ico` on Windows, the colored `tray.png` (with `tray@2x.png` beside it) on
+   * Linux, where a black template vanishes on a dark panel, and `iconTemplate.png` on macOS.
+   */
   trayIcon: string;
-  /** The Control Panel window icon (`icon.ico` on Windows; `null` elsewhere where the OS uses the bundle icon). */
+  /**
+   * The Control Panel window icon: `icon.ico` on Windows, `icon.png` on Linux (Electron Packager sets none there),
+   * `null` on macOS where the OS uses the bundle icon.
+   */
   windowIcon: string | null;
   /** Preload for the Control Panel window. `.cjs`: a sandboxed preload cannot be ESM. */
   controlPanelPreload: string;
@@ -99,8 +110,13 @@ export interface AppPaths {
 export function resolveAppPaths(layout: AppLayout): AppPaths {
   const { appPath, resourcesPath, packaged, userData } = layout;
   const windows = layout.platform === 'win32';
+  const linux = layout.platform === 'linux';
   const windowsArm64 = windows && layout.arch === 'arm64';
-  const addon = windowsArm64 ? 'mlx-core.win32-arm64-msvc.node' : ADDON_FILE;
+  const addon = windowsArm64
+    ? 'mlx-core.win32-arm64-msvc.node'
+    : linux && layout.arch === 'arm64'
+      ? LINUX_ARM64_ADDON_FILE
+      : ADDON_FILE;
   const nativeAddon = packaged ? join(resourcesPath, 'native', addon) : join(appPath, '..', 'core', addon);
   const windowsIcon = join(appPath, 'build', 'icon.ico');
   return {
@@ -125,8 +141,12 @@ export function resolveAppPaths(layout: AppLayout): AppPaths {
     nativeRuntimeDir: packaged && windowsArm64 ? dirname(nativeAddon) : null,
     traceDir: join(userData, 'traces'),
     settingsFile: join(userData, 'settings.json'),
-    trayIcon: windows ? windowsIcon : join(appPath, 'build', 'iconTemplate.png'),
-    windowIcon: windows ? windowsIcon : null,
+    trayIcon: windows
+      ? windowsIcon
+      : linux
+        ? join(appPath, 'build', 'tray.png')
+        : join(appPath, 'build', 'iconTemplate.png'),
+    windowIcon: windows ? windowsIcon : linux ? join(appPath, 'build', 'icon.png') : null,
     controlPanelPreload: join(appPath, 'dist', 'preload', 'index.cjs'),
   };
 }
