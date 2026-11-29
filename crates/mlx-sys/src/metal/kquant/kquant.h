@@ -47,7 +47,12 @@ inline constexpr short get_bytes_per_pack() {
   return power_of_2_bits ? (wsize / 8) : (bits == 5 ? 5 : 3);
 }
 
-template <typename T, typename U, int values_per_thread, int bits>
+template <
+    typename T,
+    typename U,
+    int values_per_thread,
+    int bits,
+    bool fp32_sum = false>
 inline U load_vector(const device T* x, thread U* x_thread) {
   // bits == 1 is the grid formats' one-word unit; their callers take the
   // KQ_GRID arm and never reach the code paths below.
@@ -85,7 +90,11 @@ inline U load_vector(const device T* x, thread U* x_thread) {
 
   else if (bits == 4) {
     for (int i = 0; i < values_per_thread; i += 4) {
-      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      if constexpr (fp32_sum) {
+        sum += U(x[i]) + U(x[i + 1]) + U(x[i + 2]) + U(x[i + 3]);
+      } else {
+        sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      }
       x_thread[i] = x[i];
       x_thread[i + 1] = x[i + 1] / 16.0f;
       x_thread[i + 2] = x[i + 2] / 256.0f;
@@ -1743,7 +1752,11 @@ template <
       for (int c = 0; c < span / chunk; ++c) {
         U x_thread[chunk];
         const int k0 = g * span + c * chunk;
-        const U sum = load_vector<T, U, chunk, bits>(xu + k0, x_thread);
+        // Affine contracts (a4g64) match upstream MLX #4516 FP32 sum
+        // accumulation so M=1 decode agrees with M>=2 qmv_wide_t64 / NAX tiers;
+        // K-quant modes keep pre-#4516 load_vector for golden stability.
+        const U sum = load_vector<T, U, chunk, bits, kind == KQ_AFFINE>(
+            xu + k0, x_thread);
         acc += qdot<U, chunk, bits, nonlinear>(
             wu + k0 * bits / 8, x_thread, scale, bias, sum);
       }

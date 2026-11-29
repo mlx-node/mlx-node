@@ -286,7 +286,7 @@ mlx_array* mlx_fused_transformer_block_forward(
 
   // 7. Scaled dot-product attention
   std::string mask_mode = use_causal && seq_len > 1 ? "causal" : "";
-  auto attn_output = fast::scaled_dot_product_attention(queries, keys, values, attn_scale, mask_mode, {}, std::nullopt, {});
+  auto attn_output = fast::scaled_dot_product_attention(queries, keys, values, attn_scale, -1, mask_mode, {}, std::nullopt, false, {});
   {
     CudaGraphsEvalReadLock graphs_eval_lock;
     attn_output.eval();  // Force GPU sync after SDPA to prevent timeout
@@ -494,7 +494,7 @@ mlx_array* mlx_fused_attention_output(
         // SDPA - determine mask mode (valid modes: "causal", "array", or "" for none)
         std::string mask_mode = (use_causal && q_len > 1) ? "causal" : "";
         auto attn_output = mlx::core::fast::scaled_dot_product_attention(
-            *queries, *keys, *values, attn_scale, mask_mode
+            *queries, *keys, *values, attn_scale, -1, mask_mode
         );
         if (eval_attention) {
             CudaGraphsEvalReadLock graphs_eval_lock;

@@ -5,12 +5,13 @@
 //! F32 graph bit for bit.
 
 use crate::affine_mixed_support::*;
-use crate::kquant_support::assert_identical;
+use crate::kquant_support::{assert_identical, gpu_gen};
 
 #[cfg(target_os = "macos")]
 #[test]
 fn mixed_affine_shapeless_replay_matches_eager_and_promoted() {
     assert!(metal_available(), "this test needs Metal");
+    let arch_gen = gpu_gen();
     let mut cases = 0;
     for (si, &(n, k)) in [(136i64, 768i64), (2048, 768), (96, 128), (512, 5120)]
         .iter()
@@ -25,11 +26,18 @@ fn mixed_affine_shapeless_replay_matches_eager_and_promoted() {
                 let (replayed, eager) = shapeless_replay(&trace_x, &x, &w, gs, bits);
                 assert_identical(&format!("{ctx} replay vs eager"), replayed, eager);
                 let (replayed, _) = shapeless_replay(&trace_x, &x, &w, gs, bits);
-                assert_identical(
-                    &format!("{ctx} replay vs promoted"),
-                    replayed,
-                    promoted(&x, &w, gs, bits),
-                );
+                let native = arch_gen >= 15
+                    && gs == 32
+                    && bits == 8
+                    && k != 64
+                    && k != 128
+                    && (2..=8).contains(&m);
+                let reference = if native {
+                    promoted_qmv_wide(&x, &w, gs, bits)
+                } else {
+                    promoted(&x, &w, gs, bits)
+                };
+                assert_identical(&format!("{ctx} replay vs promoted"), replayed, reference);
                 cases += 1;
             }
         }

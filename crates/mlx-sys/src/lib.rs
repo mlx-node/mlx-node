@@ -704,10 +704,13 @@ unsafe extern "C-unwind" {
         out_available: *mut bool,
     ) -> i32;
     /// Mirror of MLX's D=256 Metal routing (inference, GPU stream) in
-    /// `mlx_stream.cpp`; re-check it on every MLX bump.
+    /// `metal/mlx_stream_metal.cpp`; re-check it on every MLX bump.
+    /// `batch_heads` is `batch * num_query_heads` (gates upstream #4893's
+    /// half-precision `512 <= qL < 1024` fused path when `batch_heads >= 8`).
     /// Uses the same 0/-1 fallible-output contract as the capability probe.
     pub fn mlx_metal_d256_full_sdpa_would_use(
         effective_dtype_is_float32: bool,
+        batch_heads: i64,
         query_head_dim: i32,
         value_head_dim: i32,
         query_length: i32,

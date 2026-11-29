@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -115,7 +116,7 @@ std::vector<array> segmented_fallback(std::vector<array> inputs, float scale,
   auto keys = concatenate({pk, nk}, 2, stream);
   auto values = concatenate({pv, nv}, 2, stream);
   return {fast::scaled_dot_product_attention(
-      inputs[0], keys, values, scale, causal ? "causal" : "", std::nullopt,
+      inputs[0], keys, values, scale, -1, causal ? "causal" : "", std::nullopt,
       std::nullopt, false, stream)};
 }
 
@@ -203,10 +204,15 @@ bool tile_route_enabled(SegmentedTileMode mode, int total_length) {
   return min_keys > 0 && total_length >= min_keys;
 }
 
+inline int get_env_int(const char *name, int default_val) {
+  const char *str = std::getenv(name);
+  return str ? std::atoi(str) : default_val;
+}
+
 // Under MLX_METAL_COMMAND_TRACE (any value >= 1, the fork's command-trace
 // diagnostic), the calibration result is printed once.
 bool route_log_enabled() {
-  static const bool enabled = env::get_var("MLX_METAL_COMMAND_TRACE", 0) >= 1;
+  static const bool enabled = get_env_int("MLX_METAL_COMMAND_TRACE", 0) >= 1;
   return enabled;
 }
 
@@ -251,7 +257,7 @@ Pipelines get_pipelines(metal::Device &device, int query_length, int gqa_factor,
   const int partitions =
       two_pass ? sdpa_vector_partition_count(device_class, total_length,
                                              gqa_factor * query_length,
-                                             env::get_var("MLX_SDPA_BLOCKS", 0))
+                                             get_env_int("MLX_SDPA_BLOCKS", 0))
                : 32;
   const auto kernel = two_pass ? two_pass_1_kernel(quantized)
                                : one_pass_kernel(quantized);
@@ -504,7 +510,7 @@ TileVerifyLaunch tile_verify_launch(metal::Device &device, int rows, int gqa,
     launch.plan.supported = false;
   }
   launch.partitions = segmented_verify_tile_partitions(
-      total_length, tile_n, env::get_var("MLX_SDPA_BLOCKS", 0));
+      total_length, tile_n, get_env_int("MLX_SDPA_BLOCKS", 0));
   return launch;
 }
 
@@ -552,7 +558,7 @@ NaxVerifyLaunch nax_verify_launch(metal::Device &device, int rows, int gqa,
     return launch;
   }
   launch.fp32_reduction =
-      env::get_var("MLX_SEGMENTED_NAX_FP32_REDUCTION", 0) == 1;
+      get_env_int("MLX_SEGMENTED_NAX_FP32_REDUCTION", 0) == 1;
   launch.stage1 = launch.fp32_reduction
       ? fast::paged::get_prebuilt_kernel(
           device, "segmented_sdpa", "NAX FP32 reduction precision",
@@ -566,7 +572,7 @@ NaxVerifyLaunch nax_verify_launch(metal::Device &device, int rows, int gqa,
   }
   if (launch.plan.supported &&
       (launch.fp32_reduction ||
-       env::get_var("MLX_SEGMENTED_SDPA_REDUCE_256", 0) == 1)) {
+       get_env_int("MLX_SEGMENTED_SDPA_REDUCE_256", 0) == 1)) {
     auto* reduced = fast::paged::get_prebuilt_kernel(
         device, "segmented_sdpa", "NAX split reduction",
         launch.fp32_reduction
@@ -582,9 +588,9 @@ NaxVerifyLaunch nax_verify_launch(metal::Device &device, int rows, int gqa,
     launch.plan.stage2_threads = 256;
   }
   launch.partitions = segmented_verify_nax_partitions(
-      total_length, tile_n, env::get_var("MLX_SDPA_BLOCKS", 0),
-      env::get_var("MLX_SEGMENTED_NAX_512_KEYS", 0) == 1,
-      env::get_var("MLX_SEGMENTED_NAX_EXACT_SPLITS", 0) == 1,
+      total_length, tile_n, get_env_int("MLX_SDPA_BLOCKS", 0),
+      get_env_int("MLX_SEGMENTED_NAX_512_KEYS", 0) == 1,
+      get_env_int("MLX_SEGMENTED_NAX_EXACT_SPLITS", 0) == 1,
       launch.plan.supported && launch.plan.stage2_threads == 256);
   return launch;
 }
@@ -851,9 +857,9 @@ void encode_block_verify(metal::CommandEncoder &encoder,
                             sums, maxs, launch.fp32_reduction ? float32 : bfloat16);
   bridge_testing::record(launch.counter);
   if (launch.tensor_ops && launch.stage2_threads == 256 &&
-      env::get_var("MLX_SEGMENTED_NAX_EXACT_SPLITS", 0) == 1 &&
-      env::get_var("MLX_SEGMENTED_NAX_512_KEYS", 0) == 1 &&
-      env::get_var("MLX_SDPA_BLOCKS", 0) <= 0)
+      get_env_int("MLX_SEGMENTED_NAX_EXACT_SPLITS", 0) == 1 &&
+      get_env_int("MLX_SEGMENTED_NAX_512_KEYS", 0) == 1 &&
+      get_env_int("MLX_SDPA_BLOCKS", 0) <= 0)
     bridge_testing::record("segmented_sdpa_nax_exact_splits");
   if (launch.fp32_reduction)
     bridge_testing::record("segmented_sdpa_nax_fp32_reduction");
@@ -879,12 +885,12 @@ void encode_block_verify(metal::CommandEncoder &encoder,
   const uint64_t flat_width = uint64_t{static_cast<uint32_t>(kv_heads)} *
                               static_cast<uint32_t>(partitions);
   const bool flat_grid = launch.tensor_ops &&
-      env::get_var("MLX_SEGMENTED_NAX_FLAT_GRID", 0) == 1 &&
+      get_env_int("MLX_SEGMENTED_NAX_FLAT_GRID", 0) == 1 &&
       flat_width <= std::numeric_limits<uint32_t>::max();
   if (launch.tensor_ops) {
     encoder.set_bytes(int(flat_grid), 20);
     if (flat_grid) bridge_testing::record("segmented_sdpa_nax_flat_grid");
-    const int page_splits = env::get_var("MLX_SEGMENTED_NAX_PAGE_SPLITS", 0) == 1;
+    const int page_splits = get_env_int("MLX_SEGMENTED_NAX_PAGE_SPLITS", 0) == 1;
     encoder.set_bytes(page_splits, 21);
     if (page_splits) bridge_testing::record("segmented_sdpa_nax_page_splits");
   }

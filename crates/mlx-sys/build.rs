@@ -837,6 +837,11 @@ fn portable_cmake_defines(
             // toolkit's absolute build-machine paths.
             define("MLX_CUDA_BIN_DIR", ".");
             define("MLX_CUDNN_BIN_DIR", ".");
+            // MLX #5003 only sets CMAKE_INSTALL_BINDIR="." when Python bindings
+            // are ON, otherwise installing openblas.dll into bin/. Pin it back
+            // to the install root so export_prebuilt and windows-runtime-select.ts
+            // keep finding <dst>/openblas.dll.
+            define("CMAKE_INSTALL_BINDIR", ".");
             // CUTLASS 4.4 fails to parse with MSVC's strict mode in C++20.
             // https://github.com/NVIDIA/cutlass/issues/3065
             define("CMAKE_CUDA_FLAGS", "-Xcompiler=/permissive,/EHsc");
@@ -2283,19 +2288,14 @@ fn main() -> io::Result<()> {
         build_bridge_preambles(&mut bridge, &mlx_dir, &src_dir, &out_dir_path)?;
     }
 
+    // MLX itself is built with `CMAKE_CXX_STANDARD 20`; its public headers use
+    // C++20-only constructs (e.g. `std::atomic<int>::notify_all()` in
+    // scheduler.h and defaulted `operator==` in device.h / stream.h). Build
+    // the C++ bridge in C++20 on every platform so it matches MLX's headers
+    // and resolves the same overloads MLX compiled against.
+    bridge.std("c++20");
     if is_macos {
-        // macOS keeps C++17 (its clang accepts MLX's defaulted operator==
-        // under C++17). Unchanged from the original build to guarantee no
-        // codegen drift on the macOS path.
-        bridge.std("c++17");
         bridge.compiler("clang++");
-    } else {
-        // MLX itself is built with `CMAKE_CXX_STANDARD 20`; its public headers
-        // use C++20-only constructs (e.g. defaulted `operator==` in device.h /
-        // stream.h). GCC enforces the standard strictly, so the bridge must
-        // match C++20 to consume those headers and to resolve the same
-        // `slice_update` overloads MLX compiled against.
-        bridge.std("c++20");
     }
 
     if include_generated.exists() {

@@ -295,9 +295,8 @@ const NAX_TF32_TOL: f32 = 3e-3;
 // A two-sided band, not a one-sided ceiling: the tf32 control must keep showing
 // a gap of its own, or NAX_TF32_TOL is over-generous and wants re-measuring.
 // The floor is asserted whenever `nax_tf32_active()` says the float32 shapes
-// really are on the tensor op, matching the AFFINE_BF16_GAP_FLOOR assert below;
-// off a NAX device, or under MLX_ENABLE_TF32=0, the gap is legitimately zero
-// and the run says so instead of failing.
+// really are on the tensor op; off a NAX device, or under MLX_ENABLE_TF32=0,
+// the gap is legitimately zero and the run says so instead of failing.
 const AFFINE_TF32_GAP_FLOOR: f32 = 1e-6;
 const AFFINE_TF32_GAP_CEILING: f32 = 1e-2;
 
@@ -339,10 +338,11 @@ const NAX_TF32_GAP_FLOOR: f32 = 5e-5;
 // whose bias is an independent `-dmin * m`, sit at 6.1e-4 and 4.7e-4. On
 // float16 all three are at or below 2.4e-6.
 //
-// None of this is K-quant specific: `load_vector` and `qdot` are byte-identical
-// to MLX's affine versions in `quantized.h`, and
-// `affine_shows_the_same_bfloat16_vector_gap` measures 2.6e-2 on affine 4-bit
-// weights arranged the same way — a wider gap than any K-quant here.
+// Vendored `kquant.h` intentionally retains pre-`#4516` `load_vector` for
+// K-quant golden stability, so `F16_STORE_TOL` and `BF16_STORE_TOL` stay
+// unchanged here. Upstream MLX fixed both Metal (`#4516`) and CPU (`#4803`)
+// affine bfloat16 `qmv` accumulation to float32, which
+// `affine_shows_the_same_bfloat16_vector_gap` now pins at `F32_TOL`.
 const F16_STORE_TOL: f32 = 1e-3;
 const BF16_STORE_TOL: f32 = 3e-2;
 
@@ -365,13 +365,6 @@ const BF16_TILE_TOL: f32 = 3e-2;
 // caught independently of single-pass `qmm_t`.
 const F16_SPLITK_TOL: f32 = 6e-3;
 const BF16_SPLITK_TOL: f32 = 4e-2;
-
-// The affine control below must keep showing a bfloat16 gap of its own,
-// otherwise the two constants above are over-generous and want re-measuring.
-// It is a measurement, not a gate, so its ceiling is only there to catch a
-// blow-up: it measured 2.6e-2 and is not held to the K-quant tolerance.
-const AFFINE_BF16_GAP_FLOOR: f32 = 1e-4;
-const AFFINE_BF16_GAP_CEILING: f32 = 1e-1;
 
 /// 0 = CPU, 1 = GPU, matching `to_device_helper` in
 /// `crates/mlx-sys/src/mlx_stream.cpp:28`.
@@ -2041,29 +2034,17 @@ fn portable_prefill_tiles_match_cpu() {
     }
 }
 
-/// The control for the bfloat16 tolerances above.
+/// Regression guard for upstream MLX's affine bfloat16 `qmv` FP32 accumulation.
 ///
-/// `load_vector` and `qdot` in `kquant.h` are byte-identical to the affine
-/// versions in `quantized.h`, so the bfloat16 rounding of `Sum(x_i)` that
-/// widens the K-quant vector kernels is a property of MLX's affine kernel
-/// shape, not of the K-quant decode. This runs the same `qmv` comparison on
-/// affine 4-bit weights biased the way q6k's are — `bias = -7.5 * scale`
-/// against 4-bit codes centred on 7.5, the analogue of q6k's
-/// `bias = -32 * scale` against 6-bit codes centred on 32 — and asserts the
-/// same order of gap appears without any K-quant code in the path.
-///
-/// Read this as presence-of-mechanism, not as a magnitude comparison. A single
-/// constant `(scale, bias)` makes the whole row cancel, so this control peaks
-/// ~10x lower than the q6k case and its *relative* gap is inflated by the
-/// smaller denominator; on absolute error it is the smaller of the two. A
-/// shape-matched control (affine 6-bit / group 32, per-group scales,
-/// `bias = -32 * scale`) peaks alongside q6k and still measures ~2.4x wider,
-/// which is what actually rules out a K-quant-specific defect. It is not in
-/// the suite because affine instantiates no group-16 variant, so the closest
-/// match still differs in group size.
-///
-/// If MLX ever makes that partial sum exact, this fails and the two
-/// `*_STORE_TOL` constants want re-measuring rather than keeping.
+/// Originally this test pinned that affine `qmv` exhibited the same ~2.6e-2
+/// bfloat16 `Sum(x_i)` rounding gap as `kquant.h`'s `load_vector` when
+/// `bias = -7.5 * scale` cancels 4-bit codes centred on 7.5. Upstream MLX
+/// subsequently fixed both Metal (`#4516`) and CPU (`#4803`) affine bfloat16
+/// `qmv` accumulation to exact float32, collapsing this GPU-vs-CPU gap to
+/// float32 rounding noise (`<= F32_TOL`). Vendored `kquant.h` intentionally
+/// keeps pre-`#4516` `load_vector` for K-quant golden stability, so
+/// `BF16_STORE_TOL` / `F16_STORE_TOL` above remain unchanged while this guard
+/// ensures upstream `#4516`/`#4803` FP32 accumulation does not regress.
 #[test]
 fn affine_shows_the_same_bfloat16_vector_gap() {
     let _dev = crate::DefaultDeviceGuard::save();
@@ -2085,15 +2066,13 @@ fn affine_shows_the_same_bfloat16_vector_gap() {
         .expect("affine biases");
     let x = activation(&[1, K], 131, DType::BFloat16);
 
-    let gap = compare_devices(
-        "qmv bf16 affine 4/64 (control)",
-        AFFINE_BF16_GAP_CEILING,
-        || quantized_matmul_handle(&x, &w, &s, Some(&b), true, 64, 4, "affine"),
-    );
+    let gap = compare_devices("qmv bf16 affine 4/64 (FP32 accum)", F32_TOL, || {
+        quantized_matmul_handle(&x, &w, &s, Some(&b), true, 64, 4, "affine")
+    });
     assert!(
-        gap > AFFINE_BF16_GAP_FLOOR,
-        "affine's own bfloat16 qmv gap fell to {gap:e}; the K-quant bfloat16 \
-         tolerances were sized against it and need re-measuring"
+        gap <= F32_TOL,
+        "affine bfloat16 qmv GPU-vs-CPU gap {gap:e} exceeded F32_TOL ({F32_TOL:e}): \
+         upstream #4516/#4803 FP32 accumulation regressed"
     );
 }
 

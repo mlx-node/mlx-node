@@ -1302,7 +1302,7 @@ mlx_array* mlx_fast_scaled_dot_product_attention(mlx_array* queries,
       }
     }
     array result = fast::scaled_dot_product_attention(
-        *q, *k, *v, scale, mask_mode, mask_arr, std::nullopt);
+        *q, *k, *v, scale, -1, mask_mode, mask_arr, std::nullopt);
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
   } catch (const std::exception& e) {
     mlx_trace_native_error("fast_scaled_dot_product_attention", e.what());

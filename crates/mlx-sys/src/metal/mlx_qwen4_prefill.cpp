@@ -131,8 +131,12 @@ static mlx_array *qwen4_dense_prefill_impl(mlx_array *input, mlx_array *weight,
                           k == 2560 && (n == 640 || n == 1280);
       if (n < 2048 && (rows < 1024 || k < 8192) && !shared_shape)
         return nullptr;
-      // Same selection as QuantizedMatmul::qmm_splitk; it falls through to NAX
-      // only when there is one partition. Shape tails remain bounds checked.
+      // Upstream #4682 enabled qmm_splitk_nax (split_k=2) for single-batch
+      // M=1024, N=320, K=10240, while mlx_qwen4_dense_prefill intentionally
+      // stays single-pass so the fused mlx_qwen4_prefill_mixer_act kernel
+      // remains active. Keep the legacy simdgroup partition guard so smaller
+      // shapes that split K still fall through; shape tails remain bounds
+      // checked.
       int partitions =
           std::max(1, 512 / (((n + 31) / 32) * ((rows + 31) / 32)));
       partitions = std::min(partitions, k / 32);

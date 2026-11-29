@@ -6,6 +6,7 @@
 #include "mlx/primitives.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -3457,18 +3458,23 @@ int hy4_mla_pipeline_threads(const array &output) {
   if (!custom) {
     return 0;
   }
-  const std::string &key = custom->library_name();
+  const auto state = custom->state();
+  const auto &name = std::get<0>(state);
+  const auto &source = std::get<1>(state);
+  const auto source_hash = std::get<2>(state);
+  const auto compile_options = std::get<11>(state);
+  char key_suffix[48];
+  std::snprintf(key_suffix, sizeof(key_suffix), "_%zx_%d", source_hash,
+                compile_options);
+  const std::string key = name + key_suffix;
   if (auto found = cache.find(key); found != cache.end()) {
     return found->second;
   }
   int threads = 0;
   try {
-    const auto state = custom->state();
-    const auto &name = std::get<0>(state);
-    const auto &source = std::get<1>(state);
     auto &device = mlx::core::metal::device(custom->stream().device);
     auto *library = device.get_library(
-        key, mlx::core::CompileOptions(std::get<10>(state)),
+        key, mlx::core::fast::CompileOptions(compile_options),
         [&source] { return mlx::core::metal::utils() + source; });
     auto *pipeline = device.get_kernel(name, library);
     if (pipeline->threadExecutionWidth() == 32 &&

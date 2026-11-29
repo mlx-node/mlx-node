@@ -189,7 +189,9 @@ pub(crate) struct LivePrefillHeadroom {
 /// Whether MLX's pinned dispatcher picks a fused kernel for this causal
 /// geometry (q <= k) — decides whether the score-matrix fallback estimate
 /// applies. Conservative: `true` only where MLX fuses; some fused shapes
-/// (D=72/96, D=512, non-NAX square D=256) still report `false`.
+/// (D=72/96, D=512, non-NAX square D=256, and half-precision D=256 at
+/// `512 <= q < 1024` with `B*H >= 8` from MLX #4893, since FP32+TF32 still
+/// requires `q >= 1024`) still report `false`.
 /// `d256_full_sdpa_available` gates the D=256 NAX path; families without it
 /// (Gemma4's D=512 global attention) pass `false`.
 pub(crate) fn mlx_sdpa_uses_fused_kernel(
