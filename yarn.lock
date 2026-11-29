@@ -2849,24 +2849,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@oxc-project/runtime@npm:=0.158.0":
-  version: 0.158.0
-  resolution: "@oxc-project/runtime@npm:0.158.0"
-  checksum: 10c0/a9b6087a560f33bc2ac6d8ddd2dcedd3f93ea9f7ea9f09c150a8a1337e86d01b5e7f3f2c2d3f845133662b88d4efe10ece9f2ba4f3021b70c9aa86b9bd3efb66
-  languageName: node
-  linkType: hard
-
 "@oxc-project/runtime@npm:=0.159.0":
   version: 0.159.0
   resolution: "@oxc-project/runtime@npm:0.159.0"
   checksum: 10c0/6b520d670b9581f11ee35863f42c5d90d5b808c04d40672f4998bd6b953c98c5eff2eb247859d710bf077a01cbbf3525ac637d6eab5c21ee286034bc11481a16
-  languageName: node
-  linkType: hard
-
-"@oxc-project/types@npm:=0.158.0":
-  version: 0.158.0
-  resolution: "@oxc-project/types@npm:0.158.0"
-  checksum: 10c0/5cd53860f957f61e7abb45d681c825a232af203ad83c41372455b4e86dc18653b4a776e70622a15cfe6ceb9cf622893dfbb89496efebf736a04e996b2c0f4b8b
   languageName: node
   linkType: hard
 
@@ -4286,21 +4272,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@types/node@npm:*, @types/node@npm:>=20.0.0, @types/node@npm:^26.6.6":
+"@types/node@npm:*, @types/node@npm:>=20.0.0, @types/node@npm:@types/node@26.6.6, @types/node@npm:^26.6.6":
   version: 26.6.6
   resolution: "@types/node@npm:26.6.6"
   dependencies:
     undici-types: "npm:~8.9.0"
   checksum: 10c0/5cb63f644f6e85a257a9cd2403cbcbe196760e2a35fd3ec9fb8b5cff663e14cc832b198cc17b53f870a2e30900ed45a1fb3f53e6589aba26b8e8c484aa672053
-  languageName: node
-  linkType: hard
-
-"@types/node@npm:@types/node@26.6.11":
-  version: 26.6.11
-  resolution: "@types/node@npm:26.6.11"
-  dependencies:
-    undici-types: "npm:~8.9.0"
-  checksum: 10c0/9771f1140557ee98f65de05fdc50a4da8d0e602bbbedf206b41f679f95fb52c9a39d854ad813dc3e4f1fb9a4c22f1b4d324607eb299670c515d3ab093701e815
   languageName: node
   linkType: hard
 
@@ -4645,24 +4622,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@voidzero-dev/vite-plus-darwin-arm64@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-darwin-arm64@npm:1.6.0"
-  conditions: os=darwin & cpu=arm64
-  languageName: node
-  linkType: hard
-
 "@voidzero-dev/vite-plus-darwin-arm64@npm:1.8.0":
   version: 1.8.0
   resolution: "@voidzero-dev/vite-plus-darwin-arm64@npm:1.8.0"
   conditions: os=darwin & cpu=arm64
-  languageName: node
-  linkType: hard
-
-"@voidzero-dev/vite-plus-darwin-x64@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-darwin-x64@npm:1.6.0"
-  conditions: os=darwin & cpu=x64
   languageName: node
   linkType: hard
 
@@ -4673,24 +4636,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@voidzero-dev/vite-plus-linux-arm64-gnu@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-linux-arm64-gnu@npm:1.6.0"
-  conditions: os=linux & cpu=arm64 & libc=glibc
-  languageName: node
-  linkType: hard
-
 "@voidzero-dev/vite-plus-linux-arm64-gnu@npm:1.8.0":
   version: 1.8.0
   resolution: "@voidzero-dev/vite-plus-linux-arm64-gnu@npm:1.8.0"
   conditions: os=linux & cpu=arm64 & libc=glibc
-  languageName: node
-  linkType: hard
-
-"@voidzero-dev/vite-plus-linux-arm64-musl@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-linux-arm64-musl@npm:1.6.0"
-  conditions: os=linux & cpu=arm64 & libc=musl
   languageName: node
   linkType: hard
 
@@ -4701,24 +4650,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@voidzero-dev/vite-plus-linux-x64-gnu@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-linux-x64-gnu@npm:1.6.0"
-  conditions: os=linux & cpu=x64 & libc=glibc
-  languageName: node
-  linkType: hard
-
 "@voidzero-dev/vite-plus-linux-x64-gnu@npm:1.8.0":
   version: 1.8.0
   resolution: "@voidzero-dev/vite-plus-linux-x64-gnu@npm:1.8.0"
   conditions: os=linux & cpu=x64 & libc=glibc
-  languageName: node
-  linkType: hard
-
-"@voidzero-dev/vite-plus-linux-x64-musl@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-linux-x64-musl@npm:1.6.0"
-  conditions: os=linux & cpu=x64 & libc=musl
   languageName: node
   linkType: hard
 
@@ -4729,24 +4664,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@voidzero-dev/vite-plus-win32-arm64-msvc@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-win32-arm64-msvc@npm:1.6.0"
-  conditions: os=win32 & cpu=arm64
-  languageName: node
-  linkType: hard
-
 "@voidzero-dev/vite-plus-win32-arm64-msvc@npm:1.8.0":
   version: 1.8.0
   resolution: "@voidzero-dev/vite-plus-win32-arm64-msvc@npm:1.8.0"
   conditions: os=win32 & cpu=arm64
-  languageName: node
-  linkType: hard
-
-"@voidzero-dev/vite-plus-win32-x64-msvc@npm:1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-win32-x64-msvc@npm:1.6.0"
-  conditions: os=win32 & cpu=x64
   languageName: node
   linkType: hard
 
@@ -9243,20 +9164,20 @@ __metadata:
   languageName: node
   linkType: hard
 
-"vite@npm:@voidzero-dev/vite-plus-core@1.6.0":
-  version: 1.6.0
-  resolution: "@voidzero-dev/vite-plus-core@npm:1.6.0"
+"vite@npm:@voidzero-dev/vite-plus-core@8.3.8001":
+  version: 8.3.8001
+  resolution: "@voidzero-dev/vite-plus-core@npm:8.3.8001"
   dependencies:
-    "@oxc-project/runtime": "npm:=0.158.0"
-    "@oxc-project/types": "npm:=0.158.0"
-    "@voidzero-dev/vite-plus-darwin-arm64": "npm:1.6.0"
-    "@voidzero-dev/vite-plus-darwin-x64": "npm:1.6.0"
-    "@voidzero-dev/vite-plus-linux-arm64-gnu": "npm:1.6.0"
-    "@voidzero-dev/vite-plus-linux-arm64-musl": "npm:1.6.0"
-    "@voidzero-dev/vite-plus-linux-x64-gnu": "npm:1.6.0"
-    "@voidzero-dev/vite-plus-linux-x64-musl": "npm:1.6.0"
-    "@voidzero-dev/vite-plus-win32-arm64-msvc": "npm:1.6.0"
-    "@voidzero-dev/vite-plus-win32-x64-msvc": "npm:1.6.0"
+    "@oxc-project/runtime": "npm:=0.159.0"
+    "@oxc-project/types": "npm:=0.159.0"
+    "@voidzero-dev/vite-plus-darwin-arm64": "npm:1.8.0"
+    "@voidzero-dev/vite-plus-darwin-x64": "npm:1.8.0"
+    "@voidzero-dev/vite-plus-linux-arm64-gnu": "npm:1.8.0"
+    "@voidzero-dev/vite-plus-linux-arm64-musl": "npm:1.8.0"
+    "@voidzero-dev/vite-plus-linux-x64-gnu": "npm:1.8.0"
+    "@voidzero-dev/vite-plus-linux-x64-musl": "npm:1.8.0"
+    "@voidzero-dev/vite-plus-win32-arm64-msvc": "npm:1.8.0"
+    "@voidzero-dev/vite-plus-win32-x64-msvc": "npm:1.8.0"
     fsevents: "npm:~2.3.3"
     lightningcss: "npm:^1.33.0"
     postcss: "npm:^8.5.32"
@@ -9345,7 +9266,7 @@ __metadata:
       optional: true
     yaml:
       optional: true
-  checksum: 10c0/f807c7c4c561d3c13885f087565a36d4a18a980a3fdcc23c50c8f976ee694fbbb7e055364bca119831b22ab98c52d62738cdfc67fd6c9c75b02bd9fb85ac8e5c
+  checksum: 10c0/b73ecbc1e0e33fe0d3976b003f9d179e44bec8e71dac335639267986e6c33588772b568fd9933883a2aa63cdd39d028df7b246e16b7751da6c22f62ed9130f11
   languageName: node
   linkType: hard
 
