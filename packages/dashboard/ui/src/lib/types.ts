@@ -304,7 +304,7 @@ export interface CacheExcludedBucket {
 export interface CacheScope {
   /** Canonical cache root every `trend` row is filtered to. */
   root: string;
-  /** Trace retention, i.e. the real width of the trend window. */
+  /** Width of the trend window in local days; older traces are kept but not counted here. */
   trendWindowDays: number;
   /** Turns recorded before cache attribution existed — excluded, not lost. */
   legacy: CacheExcludedBucket;
@@ -1078,7 +1078,7 @@ export interface MetricsRange {
   to: number | null;
 }
 
-// GET /api/metrics/models  — no params. Whole retention window.
+// GET /api/metrics/models: no params. All stored traces.
 // Order: firstTs ascending, then model. A model's index here is its color index on every page.
 export interface MetricsModels {
   models: Array<{
@@ -1198,6 +1198,50 @@ export interface MetricsTimeseries {
     coldMisses: number;
     concurrencyPeak: number | null;
   }>;
+}
+
+/** One local day that has at least one trace row. */
+export interface TokenDay {
+  /** Local date, `YYYY-MM-DD` (SQLite 'localtime', the zone of the worker process). */
+  day: string;
+  /** cached + input + output. */
+  tokens: number;
+  cached: number;
+  /** Prompt tokens net of the cached prefix (NET_INPUT_SQL). */
+  input: number;
+  /** Includes `reasoning`. */
+  output: number;
+  reasoning: number;
+  /** Every outcome. */
+  turns: number;
+  /** Longest ok turn of the day, ms; null when the day has no ok turn with a duration. */
+  longestMs: number | null;
+  /** `ts` (end of dispatch, epoch ms) of that turn. */
+  longestTs: number | null;
+}
+
+// GET /api/metrics/token-activity
+export interface TokenActivity {
+  /** The worker's local date when it answered. */
+  today: string;
+  /** Oldest local day with a trace row; null when there are no rows. */
+  firstDay: string | null;
+  /** `start` is the Monday 52 weeks before the Monday of this week. */
+  grid: { start: string; weeks: 53; weekStart: 'monday' };
+  /** Days from `grid.start` through `today` that have rows, oldest first. A day that is not listed has 0 tokens. */
+  days: TokenDay[];
+  /** Tokens of all days before `grid.start`: the start value of the cumulative view. */
+  before: number;
+  stats: {
+    lifetime: { tokens: number; turns: number; activeDays: number };
+    peak: { day: string; tokens: number } | null;
+    longestTurn: { ms: number; ts: number; day: string } | null;
+    longestStreak: { days: number; from: string; to: string } | null;
+    /** `days` is 0 when neither today nor yesterday has tokens. */
+    currentStreak: { days: number; activeToday: boolean };
+    /** Newest day with tokens > 0. */
+    lastActiveDay: string | null;
+  };
 }
 
 export interface Histogram {

@@ -28,6 +28,7 @@ CONTROL PANEL  utilityProcess               no native addon
                   ChatService: one mlx-agent per mode (ACP over stdio)
                     ├─ Chat agent ─ mlx_web (stdio MCP: web_search, web_fetch)
                     └─ Work agent ─ shell, files, the user's MCP servers and hooks
+                  GithubService: gh (sign-in check, link lookups)
     worker thread DashboardDb + every synchronous FS walk
                   (both session homes: ~/.mlx-agent and ~/.mlx-node/chat/chat-agent)
   ⟵ MessagePort ⟶ Control Panel renderer   (MAIN brokers the port once, then leaves)
@@ -41,7 +42,8 @@ made during a heavy query returns in 0.2 ms instead of 296 ms.
 Route ownership is data on the route (`mainRoute` / `workerRoute`), so a new route
 cannot silently land on the wrong thread. The transport thread keeps the five download
 routes (the Update plan is one), the catalog update check, the two coding-agent action
-routes and `/api/runtime/live`: network I/O, progress events and the live snapshot must never
+routes, the three GitHub CLI routes (`/api/github/*`: `gh` is a child process that talks to the network) and
+`/api/runtime/live`: network I/O, progress events and the live snapshot must never
 queue behind a synchronous query. `/api/runtime/live` lists the runtime directory and
 reads each small heartbeat file and `supervisor.json` with async fs; none of the others
 touches the database.
@@ -58,11 +60,18 @@ text is never written, logged or rendered as HTML by the app.
 
 What the Control Panel spawns, and nothing else:
 
-| Process    | Started                        | cwd                                                            | `HOME` / `GROK_HOME`                                | Environment                                                                                                                                                                  |
-| ---------- | ------------------------------ | -------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Chat agent | first Chat send, on demand     | an empty app folder                                            | an empty app folder / `~/.mlx-node/chat/chat-agent` | built from nothing: no inherited variable, no key; no shell tool                                                                                                             |
-| `mlx_web`  | by the Chat agent, per session | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                        |
-| Work agent | first Work send, on demand     | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals and grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, plus the selected providers' keys; the login shell's `PATH` first |
+| Process    | Started                                                                                                                                                                                                                                                                                                                                                                                                    | cwd                                                            | `HOME` / `GROK_HOME`                                | Environment                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chat agent | first Chat send, on demand                                                                                                                                                                                                                                                                                                                                                                                 | an empty app folder                                            | an empty app folder / `~/.mlx-node/chat/chat-agent` | built from nothing: no inherited variable, no key; no shell tool                                                                                                                                                                                                                                                                                                                                                                            |
+| `mlx_web`  | by the Chat agent, per session                                                                                                                                                                                                                                                                                                                                                                             | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
+| Work agent | first Work send, on demand                                                                                                                                                                                                                                                                                                                                                                                 | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals and grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, plus the selected providers' keys; the login shell's `PATH` first                                                                                                                                                                                                                                                                |
+| `gh`       | the sign-in check (`gh --version` and `gh auth status`): Settings, Coding, and a conversation's first link lookup when no sign-in state is kept; at most once per 30 minutes (1 minute after a failed check), or on Recheck. A link lookup (`gh api`): a conversation that shows a github.com pull request, issue, commit or security advisory link; one per link, at most 4 at once, only while signed in | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, the login shell's `PATH` first, `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` and the proxy and CA variables when the app's own environment has them, `LC_ALL=C`, `NO_COLOR`, `GH_PROMPT_DISABLED`, both `GH_NO_…UPDATE_NOTIFIER`, `GH_TELEMETRY=false`; no `GH_TOKEN` / `GITHUB_TOKEN`, no provider key; no shell, stdin closed, own process group, killed at its deadline (3 s, 10 s, 6 s) |
+
+- Only `owner/repo` and a number, a commit id or an advisory id reach a `gh` argument, each through `parseRefKey`
+  (`src/github/ref.ts`); message text never does. Answers stay in memory.
+- Only `PATH` is read from the login shell. A sign-in that lives in `GH_TOKEN`, or a `gh` config folder
+  (`GH_CONFIG_DIR`, `XDG_CONFIG_HOME`) exported only from a shell rc file, is not seen by the desktop app: Settings
+  then reads "Signed out" although `gh` works in a terminal.
 
 The Work agent is `mlx agent` as in a terminal: it runs shell commands in the chosen folder, and the user's own MCP
 servers, hooks and shell commands can read the provider keys in its environment. The page says so.
@@ -80,8 +89,8 @@ Nothing else of the login env is taken, so a key an rc file exports never reache
 pending answer, at most the 5 s limit. A shell that fails, prints no `PATH` or runs past 5 s (its process group is
 killed) leaves the inherited `PATH`, with one `[work] login shell …` line in the log.
 
-Work also loads the user's Claude Code setup, as `mlx agent` in a terminal does. The gear's Settings has one switch for
-it, **Claude Code in Work** (default on; `ui/src/shell/settings-popover.tsx`), kept in
+Work also loads the user's Claude Code setup, as `mlx agent` in a terminal does. Settings, Coding has one switch for
+it, **Claude Code in Work** (default on; `ui/src/pages/settings/coding.tsx`), kept in
 `~/.mlx-node/chat/work-settings.json` (`{"version":1,"claudeCode":bool}`, 0600; anything else reads as on) and read
 through `GET`/`PUT /api/chat/work/settings`. Off sets `CLAUDE_CODE_OFF_ENV` (`src/chat/agent/env.ts`) over any
 inherited value, each `false`: `GROK_CLAUDE_HOOKS_ENABLED`, `_SKILLS_` (skills and commands), `_AGENTS_`
@@ -289,25 +298,26 @@ Thirteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine;
 | `⌘1`      | Overview                                                                      |
 | `⌘2`      | Chat                                                                          |
 | `⌘3`      | System One                                                                    |
-| `⌘4`…`⌘9` | Sessions, Metrics, Engine, Cache, Models, Coding Agents                       |
+| `⌘4`…`⌘9` | Sessions, Metrics, Engine, Cache, Models, Web Search                          |
+| `⌘,`      | Settings                                                                      |
 | `⌘⇧O`     | A new conversation in the last used mode                                      |
 | `⌘K`      | The command palette (it also lists the 20 newest conversations of both modes) |
 
-| Route            | Page           | What it shows                                                                                                                                                                                                                                                                                                                          | Data                                                                                                         |
-| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `/`              | Overview       | Live engine panel and health list; "Last 24 hours" tiles (each opens a detail panel in place); turns per hour; storage tiles; latest turns                                                                                                                                                                                             | live channel, `/metrics/summary`, `/metrics/timeseries`, `/metrics/turns`, `/models`, `/cache`, `/downloads` |
-| `/chat`          | Chat           | Chat and Work: the conversation list (search over both modes), the thread, the composer: the + menu (files and photos, web search, crawler), model picker, (Work) folder chip (bar once set); Work's permission and plan cards. `?c=<id>` opens a conversation, `?mode=chat\|work` the New screen. See [Chat and Work](#chat-and-work) | `/chat/*` routes, the Chat host and conversation streams, live channel                                       |
-| `/system-one`    | System One     | Structured extraction (Clairic) and calibrated decisions (CLEF): visual field/rubric builders, live routing thresholds, batch evaluation studio, saved specs, run history, and copyable `/v1/systemone` API snippets                                                                                                                   | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                   |
-| `/sessions`      | Sessions       | `mlx agent` sessions and the app's conversations (tagged Chat or Work): search, directory filter, live filter, summary tiles, sortable table                                                                                                                                                                                           | `/sessions`                                                                                                  |
-| `/sessions/:id`  | Session detail | Activity tab (session totals, per-turn charts, turn inspector with an agent timeline (one lane per agent, handoffs, replay; live while the turn runs), subagents) and Transcript tab (turn groups, find); a live session shows its open thinking block and running tool                                                                | `/sessions/:id`, `/sessions/:id/timeline`                                                                    |
-| `/metrics`       | Metrics        | Six tabs: Summary · Speed · Usage · Speculation · Failures · Turns. One header with range and model filter; only the open tab queries. KPI tiles pick the main chart; `?detail=` opens a tile's panel                                                                                                                                  | the six `/metrics/*` routes                                                                                  |
-| `/engine`        | Engine         | Live part: "Now" ticker, output rate, memory, turns in flight, loaded models, KV block pool. History part (1h · 6h · 24h · 7d): busy time, time by phase, output rate, memory, decode batch size, model loads, processes, supervisor                                                                                                   | live channel, `/runtime/series`, `/models`                                                                   |
-| `/cache`         | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                           | `/cache`, `/cache/prefix`                                                                                    |
-| `/models`        | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                            | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`           |
-| `/coding-agents` | Coding Agents  | The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                                                                                                                                                   | `/coding-agents`                                                                                             |
-| `/providers`     | Web Search     | "Now" summary of what Chat and Work get; the search provider choice (one of the configured Exa, DeepSeek, Brave, or Off) and the crawler choice (Firecrawl or Off), with the skills each installs; one key card per provider (save, check, replace, remove; the key is never shown after entry)                                        | `/providers`                                                                                                 |
-| `/fonts`         | Fonts          | Font and text size for reading text, code and the interface; opened from the gear or ⌘K                                                                                                                                                                                                                                                | `localStorage`, `queryLocalFonts()`                                                                          |
-| `/welcome`       | Onboarding     | First run: pick and download a model, then set up coding agents. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                    | `/models`, `/catalog`, `/downloads`, `/coding-agents`                                                        |
+| Route            | Page           | What it shows                                                                                                                                                                                                                                                                                                                          | Data                                                                                                                                    |
+| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `/`              | Overview       | Live engine panel and health list; token activity (five lifetime tiles and a 53-week day grid, see [Token activity](#token-activity)); "Last 24 hours" tiles (each opens a detail panel in place); turns per hour; storage tiles; latest turns                                                                                         | live channel, `/metrics/summary`, `/metrics/timeseries`, `/metrics/token-activity`, `/metrics/turns`, `/models`, `/cache`, `/downloads` |
+| `/chat`          | Chat           | Chat and Work: the conversation list (search over both modes), the thread, the composer: the + menu (files and photos, web search, crawler), model picker, (Work) folder chip (bar once set); Work's permission and plan cards. `?c=<id>` opens a conversation, `?mode=chat\|work` the New screen. See [Chat and Work](#chat-and-work) | `/chat/*` routes, the Chat host and conversation streams, live channel                                                                  |
+| `/system-one`    | System One     | Structured extraction (Clairic) and calibrated decisions (CLEF): visual field/rubric builders, live routing thresholds, batch evaluation studio, saved specs, run history, and copyable `/v1/systemone` API snippets                                                                                                                   | `/systemone/*` routes, `/models`, `/catalog`, live channel                                                                              |
+| `/sessions`      | Sessions       | `mlx agent` sessions and the app's conversations (tagged Chat or Work): search, directory filter, live filter, summary tiles, sortable table                                                                                                                                                                                           | `/sessions`                                                                                                                             |
+| `/sessions/:id`  | Session detail | Activity tab (session totals, per-turn charts, turn inspector with an agent timeline (one lane per agent, handoffs, replay; live while the turn runs), subagents) and Transcript tab (turn groups, find); a live session shows its open thinking block and running tool                                                                | `/sessions/:id`, `/sessions/:id/timeline`                                                                                               |
+| `/metrics`       | Metrics        | Six tabs: Summary · Speed · Usage · Speculation · Failures · Turns. One header with range and model filter; only the open tab queries. KPI tiles pick the main chart; `?detail=` opens a tile's panel                                                                                                                                  | the six `/metrics/*` routes                                                                                                             |
+| `/engine`        | Engine         | Live part: "Now" ticker, output rate, memory, turns in flight, loaded models, KV block pool. History part (1h · 6h · 24h · 7d): busy time, time by phase, output rate, memory, decode batch size, model loads, processes, supervisor                                                                                                   | live channel, `/runtime/series`, `/models`                                                                                              |
+| `/cache`         | Cache          | Model caches (one folder per model identity under `prefix-cache/`: size, files, last use, lock; delete an idle one); cold-tier usage against quota, objects by age with an eviction preview, hit / miss trend, bytes written and restored, cold-tier health counters; evict older, clear all                                           | `/cache`, `/cache/prefix`                                                                                                               |
+| `/models`        | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                            | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                      |
+| `/coding-agents` | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                        | `/coding-agents`                                                                                                                        |
+| `/providers`     | Web Search     | "Now" summary of what Chat and Work get; the search provider choice (one of the configured Exa, DeepSeek, Brave, or Off) and the crawler choice (Firecrawl or Off), with the skills each installs; one key card per provider (save, check, replace, remove; the key is never shown after entry)                                        | `/providers`                                                                                                                            |
+| `/settings`      | Settings       | Three tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Coding (the GitHub CLI sign-in state with Recheck, Claude Code in Work), Data (the three folders). Last sidebar item of Manage; `⌘,`                                                                 | `localStorage`, `queryLocalFonts()`, `/github/auth`, `/chat/work/settings`, `/health`                                                   |
+| `/welcome`       | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                            | `/models`, `/catalog`, `/downloads`                                                                                                     |
 
 A models folder that is a link to a missing target (a folder on a disk that is not connected) is not an empty
 library: `GET /api/models` answers 503 `models-dir-unavailable` with "The models folder … is a link to …, which is not
@@ -361,11 +371,14 @@ The Phase badge and the Progress text follow the native phase of the turn (`arc-
 The Cache page opens with one disk cache line: the switch the running engine's host resolved (`persistPagedCache`
 of its heartbeat: On, Off, or Unknown for an engine started before the field), the most one turn's capture walk may
 write (`coldCapture`: up to N prefix blocks, or "the whole prompt" from 63,125 blocks, and the walk's time cap; a
-walk the time cap ends early is picked up by the next turn; nothing for an older engine), and how many recorded
-turns ran with the tier on (`scope.enabledTurns`) and off (`scope.disabledTurns`). The turn counts cover every
+walk the time cap ends early is picked up by the next turn; nothing for an older engine), and how many turns of the
+last 30 days ran with the tier on (`scope.enabledTurns`) and off (`scope.disabledTurns`). The turn counts cover every
 cache folder, not only the one the page shows. A Qwen3.5 dense or MoE, Flash Next or Hy4-flash turn counts by its own disk
 cache, the SSD state tier its trace row carries as `stateTier`: on when `persistent`, off when `temp` or `off`. When more than one
 engine runs, the line names the one it reads.
+Every trace number on the page (this line, the hit / miss trend, the excluded buckets and the health counters) covers
+the last 30 local days, today included: `CACHE_TREND_WINDOW_DAYS` in `src/api/handlers/cache.ts`, sent as
+`scope.trendWindowDays`. Trace rows are kept forever, so the bound is in the queries themselves.
 Neither the switch nor the turn counts prove a write: a turn with the tier on may write nothing. The written side is
 the rest of the page (bytes and blocks on disk, restores).
 
@@ -408,6 +421,7 @@ Where the numbers come from:
 | Number                                                                      | Source                                                                                                 |
 | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | Turn counts, tokens, latency, speed, failures                               | trace records (`traces` table). Percentiles are nearest-rank, computed in JS on the database worker    |
+| Token activity (Overview)                                                   | trace records, all of them: per-day totals that the database worker keeps in memory between calls      |
 | Speculation (MTP) acceptance                                                | the MTP fields of trace records with `outcome = 'ok'`                                                  |
 | Memory, busy time, time by phase, output rate, batch size, loads, processes | the runtime series (`runtime_*` tables)                                                                |
 | Anything labelled "now" or "live"                                           | the live channel (heartbeat files + `desktop/supervisor.json`), never the index                        |
@@ -786,6 +800,47 @@ Delete in Local models removes a loadable folder for good (a link row loses only
 Clean up & update only unlinks a link or moves an entry to the Trash, and a held folder (another build, a working
 model) gets only Show in Local models. Update and Delete can reach the same folder; a Delete during an Update makes the Update stop.
 
+### Token activity
+
+The Overview's Token activity block sits between the Engine and Health row and "Last 24 hours". It reads
+`GET /api/metrics/token-activity` (no query parameters): five tiles over all stored history (Lifetime tokens, Peak day,
+Longest turn, Longest streak, Current streak) and a grid of the last 53 weeks, one cell per local day.
+
+The grid is `ui/src/components/arc-x/activity-terrain/`, adapted from the Arc Pro `activity-terrain` block (origin in
+`ui/src/components/arc/PROVENANCE.md`). Every visit starts in the Top view (a flat heatmap) and the Daily view; 3D,
+Weekly and Cumulative are one click away and not stored. The hover readout is a layer on `document.body`, because the
+Top view is shorter than the readout and `Panel` clips its content.
+
+| Word           | Rule                                                                                                                                                                         |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tokens         | cached + new input + output of a trace row (`cached_tokens`, `NET_INPUT_SQL`, `output_tokens`; reasoning is part of output), for every outcome. The total of Metrics > Usage |
+| Turn           | one trace row (one dispatch), any outcome                                                                                                                                    |
+| Longest turn   | the largest `duration_ms` of an `ok` row. Its day is the local day of its `ts`, the end of the dispatch, so a turn that crosses midnight belongs to the day it ended         |
+| Active day     | a local day with more than 0 tokens                                                                                                                                          |
+| Peak day       | the day with the most tokens; the newest wins a tie                                                                                                                          |
+| Longest streak | the longest run of consecutive active days; the newest run wins a tie                                                                                                        |
+| Current streak | the run that ends today; while today has no tokens yet, the run that ends yesterday; else 0                                                                                  |
+| Week           | Monday to Sunday, whatever the locale. The grid starts on the Monday 52 weeks before this week's Monday (`grid.start`), so today is in its last column                       |
+| Day            | the local date of `ts` in the zone of the database worker (SQLite `'localtime'`, the rule of the `day` bucket). After a zone change, old rows group by the new zone          |
+
+The answer (`TokenActivity` in `ui/src/lib/types.ts`) lists only the days that have rows, from `grid.start` through
+`today`; a day that is not listed has 0 tokens. `before` is the token total of every day before `grid.start`, so the
+Cumulative view starts from it and ends at the lifetime total. `firstDay` is the oldest day with a row: the grid draws
+the days before it as not recorded, which is not the same as 0. Rows with no timestamp (`ts` 0) are skipped. A row
+dated after today (a clock that was set ahead) is left out until its day comes. The rules are pure functions in
+`src/api/token-activity-rules.ts`.
+
+One grouped scan over every row gives the per-day totals, and the database worker keeps them in memory. A later call
+reads only the rows with a larger `id` (an AUTOINCREMENT key, so a new row always has one, whatever its `ts`). When
+the row count shows a delete (a trace file that vanished or was rewritten), or the zone changed, it scans again. On a
+synthetic index of 1,000,000 rows the scan took 0.52 s and a call after it 4 ms.
+
+Trace JSONL is never pruned, so this history only grows: about 120 MB, 80k rows and 1,450 files a year (30 days on one
+machine: 10 MB, 6,600 rows, 119 files). Every ingest pass lists and stats each trace file, and a schema bump or a
+damaged index reads all of them again. A deleted trace file, or a missing `metrics/traces` folder, still removes its
+rows, so the lifetime numbers can go down. Earlier builds deleted trace files after 30 days, so on an existing install
+the history starts where that prune left it.
+
 ### Locate
 
 **Locate…** sits beside Install on the card of a build that has nothing in its folder (and in the Onboarding dock under
@@ -866,11 +921,51 @@ Not supported: copying or moving weights into the models folder, an older versio
 the current catalog file passes, unless the folder has this app's install record), picking a single file, a search
 deeper than the direct child folders, models that are not in the catalog, and updating a located model in place.
 
+### Settings
+
+`/settings` (`ui/src/pages/settings.tsx`) is the tenth sidebar item, last in Manage, and `⌘,` opens it. `⌘K` has
+**Settings**, **Fonts** (the Appearance tab) and **Coding settings** (`?section=coding`). The sidebar footer holds only
+the engine status link: the gear and its popover are gone, and so is the `/fonts` route. Three tabs, the open one in
+`?section=`: `appearance` (the default, written as no param; any unknown value reads as it), `coding`, `data`. Only the
+open tab is mounted. Every setting applies at once, with no Save. The page draws its labels and controls in the stock
+interface font and size, so a font change never moves them.
+
+| Tab        | Group  | Setting                                                                                  | Kept in                                                      |
+| ---------- | ------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Appearance | Colors | **Theme**: System, Light, Dark                                                           | `localStorage` `mlx-node:theme:v1`                           |
+| Appearance | Colors | **Model colors**: Reset colors (the row then reads "Model colors reset")                 | `localStorage` `mlx-node:model-colors:v1`                    |
+| Appearance | Fonts  | Reading text, Code, Interface: a font and a size each; Reset fonts (see [Fonts](#fonts)) | `localStorage` `mlx-node:fonts:v1`                           |
+| Coding     | GitHub | The GitHub CLI sign-in state and **Recheck** (below); what the link chips use            | the host's memory only                                       |
+| Coding     | Work   | **Claude Code in Work** (see [Where it runs](#where-it-runs))                            | `~/.mlx-node/chat/work-settings.json`, `/chat/work/settings` |
+| Data       | Data   | The Models, Traces and Runtime folders, read only, each with a copy button               | `GET /health`                                                |
+
+Coding, GitHub (`ui/src/pages/settings/coding.tsx`) reads `GET /api/github/auth`: the host's cached state, or a new
+check when it has none. The section says what the data is for: Portato asks `gh` for the title and state of pull
+request, issue, commit and security advisory links, sends only the repository and the number, commit id or advisory
+id, never message text, and saves nothing. The group head is a badge and one sentence, in one polite live region:
+
+| State (`kind` / `reason`)                             | Badge               | Then                                                                                   |
+| ----------------------------------------------------- | ------------------- | -------------------------------------------------------------------------------------- |
+| `signed-in`                                           | Signed in           | "Links show their title and state."                                                    |
+| `signed-out` / `no-account`                           | Signed out          | `gh auth login --hostname github.com` to run in a terminal (copy button), then recheck |
+| `signed-out` / `bad-token` (only GitHub's `HTTP 401`) | Signed out, warning | the saved sign-in for the login no longer works; the same command                      |
+| `not-installed` (no `gh` on `PATH`)                   | Not installed       | a link to `https://cli.github.com`                                                     |
+| `outdated` (`gh auth status` has no `--json`)         | Update needed       | the same link                                                                          |
+| `error` / `timeout`, `failed`, `unreadable`           | Check failed        | for `failed` and `unreadable`, `gh auth status --hostname github.com` to run           |
+
+The rows under it: Account ("{login} on github.com"), Command (the `gh` path, with copy), Version, and Last checked (a
+clock time, "Kept for 30 minutes", or for an `error` "Tried again after 1 minute"). **Recheck** posts
+`POST /api/github/auth/recheck`: the host runs a check that starts after the click (one already running is waited for
+and its answer dropped), clears its link cache, and the page clears its own, so open chips ask again. After
+`gh auth login` in a terminal, Recheck never shows the old "Signed out". When the host does not answer, the group
+says "Could not reach the app. Try again." and keeps the last state it had. No toast: the button and the rows confirm
+in place.
+
 ### Fonts
 
-`/fonts` sets a font and a size for three roles. It has no sidebar item: the gear popover's **Fonts** block and `⌘K`
-**Fonts** open it. **Reset fonts** in its header, or in `⌘K` on any page (with the toast "Fonts reset"), puts back
-the defaults. Every change applies at once to every window, with no Save.
+The Fonts group of Settings, Appearance (`ui/src/pages/settings/fonts-section.tsx`) sets a font and a size for
+three roles; `⌘K` **Fonts** opens it. **Reset fonts** beside its heading, or in `⌘K` on any page (with the toast
+"Fonts reset"), puts back the defaults. Every change applies at once to every window, with no Save.
 
 | Role         | Default                 | Size        | Covers                                                                                                                                         |
 | ------------ | ----------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -884,12 +979,95 @@ the defaults. Every change applies at once to every window, with no Save.
   and interface, and fixed-width ones for code. A stored font that is not installed stays stored and shows as
   "(not installed)"; text falls back to the role's built-in font.
 - The values live in `localStorage` (`mlx-node:fonts:v1`) and are written on `<html>` before the first frame; with
-  nothing stored nothing is written. The page draws its own labels and controls in the stock interface font and size,
+  nothing stored nothing is written. Settings draws its own labels and controls in the stock interface font and size,
   so a symbol font can always be undone there.
 - The two boot screens ("Starting Portato…", "Opening your workspace…") use one fixed `system-ui` font that no
   setting reaches.
 - MAIN sets no permission handler, so Electron grants `local-fonts`. A handler added later must allow `local-fonts`,
   or the list comes back empty with no error (`packages/desktop/__test__/permission-guard.test.ts`).
+
+### GitHub links
+
+A github.com address in a conversation draws as a chip, as on GitHub. It shows at once from the address alone (parse
+only, no network): `[kind icon] owner/repo#91`. When the GitHub CLI answers it becomes rich: `[state icon]
+owner/repo#91 Title`. It stays parse only while `gh` is missing or not signed in, and for a link whose lookup failed.
+An answer that finds `gh` missing or not signed in turns the chips already rich back to parse only at once.
+
+| Address path (`https:` or `http:`, host `github.com` or `www.github.com`, no port or user)      | Kind       | Label                            | Rich data (`gh api`, GET)                                          |
+| ----------------------------------------------------------------------------------------------- | ---------- | -------------------------------- | ------------------------------------------------------------------ |
+| `/{owner}/{repo}/pull/{n}`, also with `/files`, `/commits`, `/checks` or `/changes`             | `pull`     | `owner/repo#n`                   | `repos/{o}/{r}/issues/{n}`: title, state, draft, merged            |
+| `/{owner}/{repo}/issues/{n}`                                                                    | `issue`    | `owner/repo#n`                   | the same endpoint: title, state, state reason                      |
+| `/{owner}/{repo}/commit/{sha}` or `/{owner}/{repo}/pull/{n}/commits/{sha}` (7 to 40 hex digits) | `commit`   | `owner/repo@abc1234`             | `repos/{o}/{r}/commits/{sha}`: the first line of the message       |
+| `/{owner}/{repo}/security/advisories/{GHSA id}`                                                 | `advisory` | `owner/repo GHSA-xxxx-xxxx-xxxx` | `repos/{o}/{r}/security-advisories/{id}`: summary, severity, state |
+
+- The issues endpoint answers both pull requests and issues, so a `/pull/9` that GitHub says is an issue draws an
+  issue icon: the rich icon follows the answer, not the address.
+- A commit opened from a pull request's Commits tab (`/pull/{n}/commits/{sha}`) is a commit chip with the key of
+  `/commit/{sha}`, and opens the address as written; `/pull/{n}/commits` with no sha is the pull request. The
+  repository's commits endpoint answers such a commit even when it came from a fork.
+- A repository security advisory is read from the repository endpoint, which also answers an unpublished advisory the
+  account may see; never from the global `advisories/{id}`, which holds only published, reviewed ones. The id is
+  `GHSA-` and three groups of 4 characters of `23456789cfghjmpqrvwx`, in that case. `github.com/advisories/GHSA-…`
+  (the global database) names no repository and stays an ordinary link. An advisory the account may not see (404, or
+  403 for a token with no right to read advisories) is a plain chip.
+- Everything else stays an ordinary link: other hosts (gists, `api.github.com`, `raw.githubusercontent.com`, GitHub
+  Enterprise), `/pulls`, `/issues/new`, `/pull/new/…`, deeper paths (`/pull/{n}/commits/{sha}/…` too), `.patch`
+  and `.diff` addresses, `/compare`, `/tree`, `/blob`, discussions, releases, Actions, a repository or user page,
+  `/security/policy`, and any part with `%`.
+- Where: the sent message (`ui/src/components/github-text.tsx` inside `ExpandableText`: an address ends before the
+  first character above U+007F and before trailing `. , ; : ! ? ' " ) ] > }`, at most 50 chips a message) and answer
+  links (`ui/src/components/arc-x/chat-markdown/md-nodes.tsx` `Link`) in Chat, Work and the Sessions transcript. A bare
+  address is a full chip; a link with its own words keeps them and gets a compact chip after them, in place of the
+  ` (host)` suffix. The chip keeps the link rule of its place: the user's own address always opens; in Chat an
+  answer's chip opens only when `ui/src/lib/link-rule.ts` lets `github.com` open, else it is a `span` with the same
+  look. No chip in code, tool output, image links, link words, or a link that is still arriving, and no lookup while
+  an answer streams.
+- Looks (`ui/src/components/arc-x/github-chip/`): the chip is 2 px shorter than the line (`calc(1lh - 2px)`),
+  top-aligned and moved down 1 px, so it never changes the line height `ExpandableText` measures. It is an offset,
+  not block margins, so `ExpandableText`'s first- and last-child margin reset leaves the first chip of a message in
+  line with the others. Pull request: open (green), draft (muted), merged (violet), closed (red). Issue: open
+  (green), completed (violet), not planned (muted). Advisory: a shield whose shape is the state (triage, draft,
+  published, closed, withdrawn) and whose color is the severity (critical and high red, moderate amber, low and none
+  neutral; closed and withdrawn muted), and in rich form the severity word (Critical, High, Moderate for the API's
+  `medium`, Low) and a dot before the summary. A tooltip and visually hidden words name the state, so color never
+  carries it alone. The upgrade swaps the icon and fades the title in; the width is not animated, and nothing moves
+  with reduced motion.
+- Page store (`ui/src/lib/github-refs.ts`): each chip asks for its own key; the keys of one 50 ms burst (one
+  `setTimeout`, no interval) go out together, 12 per `GET /api/github/refs`, at most 2 requests at once. Answers live
+  for the page (at most 2,000 keys). A rich answer holds 5 minutes; a `null` answer, and a failed request, count as
+  an answer and hold 1 minute (a `null` may be a lookup still running past the host's 12 s wait, which the host then
+  answers from its cache). A chip that mounts after its key's answer runs out asks again, and a chip still on screen
+  asks again when its `null` runs out (one more `setTimeout` for the whole store), so a link is asked at most once a
+  minute. An answer whose `auth` is `signed-out`, `not-installed` or `outdated` turns every rich entry into a `null`
+  one, so open chips go parse only at once and ask again a minute later; an `error` answer keeps them. Recheck and a
+  new connection clear the store.
+- Host (`src/github/service.ts`): lookups run only while the cached sign-in state is `signed-in`; otherwise every
+  answer is `null` and no `gh` runs. One process per link, shared by the requests that want it at the same time (a
+  pull request and an issue of one number, and two spellings of one repository, share one), at most 4 at once and 64
+  waiting (past that the link answers `null`, not kept); a 6 s deadline per process, and each link of a request waits
+  at most 12 s (the lookup goes on and fills the cache). At most 1,000 answers, the oldest leaving first. A lookup
+  that started before a Recheck answers its caller but is not kept. A sign-in check that finds a different login, or
+  no usable sign-in (signed out, a refused token, `gh` too old, or no `gh` on `PATH`), empties the answers as Recheck
+  does, so signing back in looks up again; a check that ends in a timeout or a network failure keeps them.
+
+| Answer of one lookup                                                                       | Chip  | Kept                                         |
+| ------------------------------------------------------------------------------------------ | ----- | -------------------------------------------- |
+| an open or draft pull request, an open issue, an advisory in triage or draft               | rich  | 5 min                                        |
+| a merged or closed pull request, a closed issue, a published, closed or withdrawn advisory | rich  | 60 min                                       |
+| a commit                                                                                   | rich  | 24 h                                         |
+| HTTP 404, 410, 422 (missing, or not visible to the account)                                | plain | 10 min                                       |
+| HTTP 403, 429 (forbidden, SSO, rate limit)                                                 | plain | 5 min                                        |
+| HTTP 401, exit code 4 (needs a sign-in), or `gh` could not start                           | plain | not kept; the sign-in state is checked again |
+| any other error, a timeout, output that does not read                                      | plain | 60 s                                         |
+
+- The sign-in check (`src/github/parse.ts`, JSON with every field checked, no text scraping) is kept 30 minutes, an
+  `error` 1 minute. `gh auth status --json` gives a refused token and a network failure the same `state: "error"`:
+  only GitHub's `HTTP 401` text reads as a refused token (`signed-out` / `bad-token`); a refused connection, DNS, a
+  proxy or TLS is `error` / `failed`, so an app opened offline gets its rich chips back a minute after the network
+  does. `outdated` is a `gh` whose `auth status` has no `--json` (`unknown flag` on stderr). The check does not pass
+  `--no-refresh`, so like `gh auth status` in a terminal it may refresh an expiring token in `gh`'s own store.
+- Wire types: `ui/src/lib/github-types.ts`; the host's copy `src/github/types.ts` is pinned equal by type in
+  `__test__/github-routes.test.ts`.
 
 ## Chat and Work
 
@@ -973,7 +1151,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   PDF pages, and on the first `session/prompt` of a turn only (a Work continue sends text only). No block carries
   `_meta`. The agent shows a file to the model as `<file_contents path="/attached/<name>">` with numbered lines.
   - `⌘U` works from the text field, with the `+` menu open (the menu closes) and while a tooltip shows; not while a
-    dialog is open (Rename, Permission, Confirm, Settings, the palette), not while the `+` is disabled, and not with 4
+    dialog is open (Rename, Permission, Confirm, the palette), not while the `+` is disabled, and not with 4
     files held. The picker is one hidden `<input type="file" multiple>` with no `accept`; after it closes or is
     cancelled the focus goes back to the text field. Paste takes files only when the clipboard has no plain text.
   - Row note: a model that does not see images (Chat or Work): "Text files only. This model cannot see images or PDF
@@ -2666,17 +2844,17 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
 
 All state lives on disk; SQLite is only an index.
 
-| Source                                         | Location                                                                                            | Written by                      | Kept                       |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------- | -------------------------- |
-| Trace records (v2)                             | `~/.mlx-node/metrics/traces/<date>-<pid>.jsonl`                                                     | inference process, one per turn | 30 days                    |
-| Runtime series                                 | `~/.mlx-node/metrics/runtime/<date>-<pid>.jsonl`                                                    | inference process sampler       | 14 days                    |
-| Heartbeat                                      | `~/.mlx-node/metrics/runtime/live-<pid>.json`                                                       | inference process sampler       | while the process runs     |
-| Supervisor state                               | `~/.mlx-node/desktop/supervisor.json`                                                               | desktop MAIN process            | latest only                |
-| Disposable SQLite index                        | `~/.mlx-node/dashboard.db`                                                                          | Control Panel database worker   | rebuilt when needed        |
-| Local models                                   | `--models-dir` → `MLX_MODELS_DIR` → `modelsDir` in `~/.mlx-node/config.json` → `~/.mlx-node/models` | downloads, `mlx convert`        | —                          |
-| Cold tier (paged prefix blocks)                | `~/.mlx-node/cache/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                 |
-| Stored states (Qwen3.5, Flash Next, Hy4-flash) | `~/.mlx-node/cache/prefix-cache/<namespace>/` (`--cache-dir` override)                              | inference process               | 14 days unused, root limit |
-| `mlx agent` sessions                           | `<agentHome>/sessions/<encoded cwd>/<id>/` (`agentHome` = `MLX_AGENT_HOME` or `~/.mlx-agent`)       | `mlx agent`                     | —                          |
+| Source                                         | Location                                                                                            | Written by                      | Kept                                       |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------ |
+| Trace records (v2)                             | `~/.mlx-node/metrics/traces/<date>-<pid>.jsonl`                                                     | inference process, one per turn | not pruned (about 120 MB, 80k rows a year) |
+| Runtime series                                 | `~/.mlx-node/metrics/runtime/<date>-<pid>.jsonl`                                                    | inference process sampler       | 14 days                                    |
+| Heartbeat                                      | `~/.mlx-node/metrics/runtime/live-<pid>.json`                                                       | inference process sampler       | while the process runs                     |
+| Supervisor state                               | `~/.mlx-node/desktop/supervisor.json`                                                               | desktop MAIN process            | latest only                                |
+| Disposable SQLite index                        | `~/.mlx-node/dashboard.db`                                                                          | Control Panel database worker   | rebuilt when needed                        |
+| Local models                                   | `--models-dir` → `MLX_MODELS_DIR` → `modelsDir` in `~/.mlx-node/config.json` → `~/.mlx-node/models` | downloads, `mlx convert`        | —                                          |
+| Cold tier (paged prefix blocks)                | `~/.mlx-node/cache/paged/v1/` (`MLX_COLD_CACHE_DIR` override)                                       | inference process               | quota, LRU                                 |
+| Stored states (Qwen3.5, Flash Next, Hy4-flash) | `~/.mlx-node/cache/prefix-cache/<namespace>/` (`--cache-dir` override)                              | inference process               | 14 days unused, root limit                 |
+| `mlx agent` sessions                           | `<agentHome>/sessions/<encoded cwd>/<id>/` (`agentHome` = `MLX_AGENT_HOME` or `~/.mlx-agent`)       | `mlx agent`                     | —                                          |
 
 Chat and Work add, under `~/.mlx-node/chat` (0700):
 
@@ -2871,12 +3049,17 @@ sample to `runtime_samples` (`loading_ms`, `waiting_ms`, `prepare_ms`, `prefill_
 `rate_out_tokens`, `rate_out_ms`, `rate_prefill_tokens`, `rate_prefill_ms`; NULL for a record that predates them).
 
 Ingest runs on boot, then every 30 s, after a finished turn (see the live channel) and on `POST /api/ingest`. It reads
-only the tail appended since the last read of each file. Files past retention are pruned after ingest.
+only the tail appended since the last read of each file. Runtime series files older than 14 days are pruned after
+ingest; trace files are never pruned (see [Token activity](#token-activity)).
 
 ## Live channel
 
-Live state is pushed over the same port; no page polls for it. The one timer that reads data is the Coding Agents
-page, which re-reads `GET /api/coding-agents` every 30 s while the window is visible (and on window focus). The Chat
+Live state is pushed over the same port; no page polls for it. Two timers read data. The Coding Agents page (hidden
+for now, see [Pages](#pages)) re-reads `GET /api/coding-agents` every 30 s while the window is visible (and on window
+focus). The Overview's token activity checks the local date 2 s after local midnight and at least every 10 min (a
+sleep, a clock or a time zone change moves midnight), and re-reads `GET /api/metrics/token-activity` when the date has
+turned, then once a minute while the answer's `today` is still behind the local date (a failed reload, or a worker
+whose day has not turned yet). The Chat
 load card and the thread's wait line (`components/wait-clock.tsx`) have a 1 s clock while they are shown, and so do a
 running helper's rows (the rail, the thread row and the run card: `useNow` in the same file); it changes only their
 elapsed-time and quiet-time text (the kernel step count, the engine's request phases and the helper's numbers come
@@ -3387,12 +3570,13 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/metrics/models`                 | GET          | worker    | Model keys in first-seen order (color registry seed, model filter)                                                                                                                                                                                                                                                                                                                                                                                              |
 | `/api/metrics/summary`                | GET          | worker    | Totals, latency quantiles, per model, finish reasons, failures, endpoints, dispatches; `previous` = the window of equal length before `from`; totals carry `decodeRatedTokens/Ms` (Decode speed = Σ(n−1) ÷ Σ decode ms) and `prefillRatedTokens/Ms` (rows of 256+ computed tokens)                                                                                                                                                                              |
 | `/api/metrics/timeseries`             | GET          | worker    | Per-bucket series, optionally per model                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `/api/metrics/token-activity`         | GET          | worker    | Tokens per local day from `grid.start` (the Monday 52 weeks before this week's) through `today`, `before` (the tokens of all earlier days), lifetime stats (tokens, peak day, longest turn, streaks); no query parameters. See [Token activity](#token-activity)                                                                                                                                                                                                |
 | `/api/metrics/distributions`          | GET          | worker    | Histograms with bins chosen by the API                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `/api/metrics/speculative`            | GET          | worker    | MTP per model (acceptance per draft position; `decodeWith` / `decodeWithout` = `{tokens, ms}` sums for decode speed with and without MTP) and a trend                                                                                                                                                                                                                                                                                                           |
 | `/api/metrics/turns`                  | GET          | worker    | Turns, newest first; cursor paging (`beforeTs` + `beforeTraceId`), `limit` ≤ 2000, `traceId`, `outcome`                                                                                                                                                                                                                                                                                                                                                         |
 | `/api/runtime/series`                 | GET          | worker    | `from`, `to`, `bucketMs` (5 s … 1 h) → points (per bucket: samples, memory, in flight, `busyMs`, turn and token deltas, `phaseMs: { loading, waiting, prepare, prefill, decode, running }`, `rateOutTokens`, `rateOutMs`, `ratePrefillTokens`, `ratePrefillMs`; the work fields are sums, 0 for samples that predate them), scheduler deltas, processes, loads                                                                                                  |
 | `/api/runtime/live`                   | GET          | transport | `RuntimeLive` snapshot: status, supervisor, processes                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `/api/cache`                          | GET / DELETE | worker    | Cold-tier scan and daily trend (`trend[].t`, local day start) / clear all or evict older-than-N-days                                                                                                                                                                                                                                                                                                                                                            |
+| `/api/cache`                          | GET / DELETE | worker    | Cold-tier scan and daily trend over the last 30 local days (`trend[].t`, local day start) / clear all or evict older-than-N-days                                                                                                                                                                                                                                                                                                                                |
 | `/api/cache/prefix`                   | GET          | worker    | Model caches per folder: `roots[]` (`namespaces`, `volume`, `readError`, `engines` with their limit), `counting`, `canLock`                                                                                                                                                                                                                                                                                                                                     |
 | `/api/cache/prefix/:namespace`        | DELETE       | worker    | Body `{root, openedMs}` → one step `{removed, freedBytes, done, left, directoryRemoved}`; repeat until `done`. 400, 403, 404, 409 `held`/`changed`/`moved`/`no-lock-check`                                                                                                                                                                                                                                                                                      |
 | `/api/ingest`                         | POST         | worker    | Trigger an incremental rescan                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -3402,6 +3586,9 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/sessions/:id/pictures/:call/:n` | GET          | worker    | `{mediaType, data}`: the `n`-th picture (from 0) a tool call read, from `updates.jsonl` with rewinds applied; 404 unknown session, call or index, 415 not png / jpeg / webp / gif, 413 past 4 MiB                                                                                                                                                                                                                                                               |
 | `/api/sessions/:id`                   | PATCH        | worker    | Body `{title}` → `{id, title}`; 400 bad title, 404, 409 live/recent/changed                                                                                                                                                                                                                                                                                                                                                                                     |
 | `/api/sessions/:id`                   | DELETE       | worker    | `{deleted: [id, ...children]}`; 404, 409 when it or any child is live                                                                                                                                                                                                                                                                                                                                                                                           |
+| `/api/github/auth`                    | GET          | transport | `GhAuthState`: `kind` (`signed-in`, `signed-out`, `not-installed`, `outdated`, `error`), `reason`, `login`, `path`, `version`, `checkedAt`; from the cache (30 min, 1 min for `error`) or a new check. 503 with no service. See [GitHub links](#github-links)                                                                                                                                                                                                   |
+| `/api/github/auth/recheck`            | POST         | transport | No body (400). A sign-in check that starts after the call; clears the link cache; the same answer                                                                                                                                                                                                                                                                                                                                                               |
+| `/api/github/refs`                    | GET          | transport | `?ref=<owner/repo/kind/id>` repeated, 1 to 12 (else 400) → `{auth, refs}`: `refs` keyed by the exact strings sent, one entry per distinct string the scanner takes; `null` or no entry: the plain chip                                                                                                                                                                                                                                                          |
 
 `/api/sessions`, `/api/sessions/:id` and its timeline read both session homes. `origin` is `agent`, `chat` (the Chat
 home) or `work` (an agent-home session the Work index `~/.mlx-node/chat/conversations.json` names). `resumeCommand` is

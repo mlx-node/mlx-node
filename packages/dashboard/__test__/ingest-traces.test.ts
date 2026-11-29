@@ -502,37 +502,26 @@ describe('ingestTraces', () => {
     expect(dash.db.select().from(traces).all()).toHaveLength(2);
   });
 
-  it('prunes files older than retentionDays', async () => {
+  // The token history reads every trace ever written, so age alone never removes a file or its rows.
+  it('keeps a file older than 30 days and its rows', async () => {
     cpSync(FIXTURE_TRACES, dir, { recursive: true });
     const oldFile = join(dir, '2026-05-01-11111.jsonl');
     writeFileSync(oldFile, traceLine('trace-old'));
     const oldSec = (Date.now() - 60 * DAY_MS) / 1000;
     utimesSync(oldFile, oldSec, oldSec);
 
-    const res = await ingestTraces(dash, dir, { retentionDays: 30 });
-    expect(res.pruned).toBe(1);
-    expect(res.files).toBe(1);
-    expect(existsSync(oldFile)).toBe(false);
-    expect(dash.db.select().from(traces).where(eq(traces.traceId, 'trace-old')).all()).toHaveLength(0);
-    expect(dash.db.select().from(traces).all()).toHaveLength(3);
-  });
+    const res = await ingestTraces(dash, dir);
+    expect(res.pruned).toBe(0);
+    expect(res.files).toBe(2);
+    expect(existsSync(oldFile)).toBe(true);
+    expect(dash.db.select().from(traces).where(eq(traces.traceId, 'trace-old')).all()).toHaveLength(1);
+    expect(dash.db.select().from(traces).all()).toHaveLength(4);
 
-  // Finding 8: pruning a file must delete its DB rows in the same operation.
-  it('deletes a pruned file rows, not just the file', async () => {
-    cpSync(FIXTURE_TRACES, dir, { recursive: true });
-    await ingestTraces(dash, dir);
-    expect(dash.db.select().from(traces).all()).toHaveLength(3);
-
-    // Age the ingested fixture file past retention, then re-ingest.
-    const fixtureFile = join(dir, '2026-07-01-99999.jsonl');
-    const oldSec = (Date.now() - 60 * DAY_MS) / 1000;
-    utimesSync(fixtureFile, oldSec, oldSec);
-
-    const res = await ingestTraces(dash, dir, { retentionDays: 30 });
-    expect(res.pruned).toBe(1);
-    expect(existsSync(fixtureFile)).toBe(false);
-    // The rows it produced are gone with it — no orphaned telemetry.
-    expect(dash.db.select().from(traces).all()).toHaveLength(0);
+    // A later pass over the same aged file still keeps it.
+    const again = await ingestTraces(dash, dir);
+    expect(again.pruned).toBe(0);
+    expect(existsSync(oldFile)).toBe(true);
+    expect(dash.db.select().from(traces).all()).toHaveLength(4);
   });
 
   // Finding 8: rows whose source file vanished by other means are reconciled.
@@ -684,13 +673,13 @@ describe('ingestTraces', () => {
     expect(dash.db.select().from(traces).where(eq(traces.traceId, 'trace-B')).all()).toHaveLength(1);
   });
 
-  // F2: the 30-day prune must never follow a SYMLINKED trace root and delete
-  // external files in the link target. `statSync`/`unlinkSync` follow symlinks, so
-  // a relocated-metrics symlink pointing at an external dir would let the prune age
-  // out and delete real external *.jsonl. The no-follow root guard skips the whole
-  // pass (prunes nothing, ingests nothing) rather than reaching through the link.
-  it('never prunes through a symlinked trace root (no external deletion)', async () => {
-    // An external dir OUTSIDE any managed root, holding a victim old enough to prune.
+  // F2: the scan must never follow a SYMLINKED trace root. `readdirSync`, `statSync`
+  // and `openSync` follow symlinks, so a relocated-metrics symlink pointing at an
+  // external dir would index (and reconcile against) the external *.jsonl. The
+  // no-follow root guard skips the whole pass (ingests nothing) rather than reaching
+  // through the link.
+  it('skips a symlinked trace root: nothing is read through the link and the target is untouched', async () => {
+    // An external dir OUTSIDE any managed root, holding an old trace file.
     const external = join(base, 'external-target');
     mkdirSync(external, { recursive: true });
     const victim = join(external, '2026-01-01-victim.jsonl');
@@ -703,13 +692,14 @@ describe('ingestTraces', () => {
     const linkRoot = join(base, 'traces-link');
     symlinkSync(external, linkRoot);
 
-    const res = await ingestTraces(dash, linkRoot, { retentionDays: 30 });
+    const res = await ingestTraces(dash, linkRoot);
 
-    // The external victim survives untouched and nothing was pruned/ingested.
+    // The external file survives untouched and nothing was ingested.
     expect(existsSync(victim)).toBe(true);
     expect(res.pruned).toBe(0);
     expect(res.files).toBe(0);
     expect(res.records).toBe(0);
+    expect(dash.db.select().from(traces).all()).toHaveLength(0);
   });
 
   // Finding #7: a trace_id is globally UNIQUE (independent of source_file). When a
@@ -767,7 +757,7 @@ describe('ingestTraces', () => {
 
     chmodSync(dir, 0o000);
     try {
-      const res = await ingestTraces(dash, dir, { retentionDays: 30 });
+      const res = await ingestTraces(dash, dir);
       expect(res.files).toBe(0);
       expect(res.records).toBe(0);
       expect(res.pruned).toBe(0);
@@ -789,14 +779,14 @@ describe('ingestTraces', () => {
     mkdirSync(dir, { recursive: true });
     const file = join(dir, 'a.jsonl');
     writeFileSync(file, traceLine('trace-A'));
-    await ingestTraces(dash, dir, { retentionDays: 30 });
+    await ingestTraces(dash, dir);
     expect(dash.db.select().from(traces).all()).toHaveLength(1);
     expect(dash.db.select().from(traceFiles).all()).toHaveLength(1);
 
     unlinkSync(file);
     mkdirSync(file); // a DIRECTORY now shadows the indexed name
 
-    const res = await ingestTraces(dash, dir, { retentionDays: 30 });
+    const res = await ingestTraces(dash, dir);
     expect(res.files).toBe(0);
     expect(res.pruned).toBe(0);
     expect(dash.db.select().from(traces).all()).toHaveLength(0);
@@ -816,7 +806,7 @@ describe('ingestTraces', () => {
     mkdirSync(dir, { recursive: true });
     symlinkSync(target, join(dir, 'b.jsonl'));
 
-    const res = await ingestTraces(dash, dir, { retentionDays: 30 });
+    const res = await ingestTraces(dash, dir);
     expect(res.files).toBe(1);
     expect(res.records).toBe(1);
     const rows = dash.db.select().from(traces).where(eq(traces.traceId, 'trace-sym')).all();
@@ -832,7 +822,7 @@ describe('ingestTraces', () => {
     writeFileSync(join(dir, 'good.jsonl'), traceLine('trace-good'));
     mkdirSync(join(dir, 'bogus.jsonl'));
 
-    const res = await ingestTraces(dash, dir, { retentionDays: 30 });
+    const res = await ingestTraces(dash, dir);
     expect(res.files).toBe(1);
     expect(res.records).toBe(1);
     const rows = dash.db.select().from(traces).all();
@@ -861,7 +851,7 @@ describe('ingestTraces', () => {
 
     chmodSync(dir, 0o600); // readable, NOT searchable: readdir lists, child stat EACCES
     try {
-      const res = await ingestTraces(dash, dir, { retentionDays: 30 });
+      const res = await ingestTraces(dash, dir);
       expect(res.files).toBe(0);
       expect(res.pruned).toBe(0);
       expect(dash.db.select().from(traces).all()).toHaveLength(1);

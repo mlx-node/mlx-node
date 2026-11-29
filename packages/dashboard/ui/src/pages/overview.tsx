@@ -10,7 +10,7 @@ import { DataTable, type DataColumn } from '../components/arc-x/data-table/data-
 import { KeyValue } from '../components/arc-x/key-value/key-value';
 import { KpiDrilldown } from '../components/arc-x/kpi-drilldown/kpi-drilldown';
 import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-dot';
-import { EngineStateBadge, LiveTurnList } from '../components/arc-x/live-turn-row/live-turn-row';
+import { LiveTurnList } from '../components/arc-x/live-turn-row/live-turn-row';
 import { ModelBadge } from '../components/arc-x/model-badge/model-badge';
 import { NumberValue } from '../components/arc-x/number-value/number-value';
 import { Panel } from '../components/arc-x/panel/panel';
@@ -40,6 +40,7 @@ import {
   formatRate,
   formatRelativeTime,
   formatTps,
+  NO_VALUE,
 } from '../lib/format';
 import { healthChecks, type CheckTone } from '../lib/health-checks';
 import { useHeld } from '../lib/held';
@@ -79,6 +80,7 @@ import { Page, PageGrid, PageHeader } from '../shell/page';
 import { TurnRowFor } from './engine/flight-section';
 import { kpiDetail, kpiDetailLoading } from './metrics/kpi-detail';
 import { modelPaint, PENDING_DELTA } from './metrics/shared';
+import { TokenActivity } from './overview/token-activity';
 
 const STATUS_DOT: Record<EngineStatus, { tone: LiveDotProps['tone']; pulse: boolean; label: string }> = {
   running: { tone: 'success', pulse: true, label: 'Running' },
@@ -281,7 +283,10 @@ function ProcessBody({
   history: ReturnType<typeof useLiveHistory>;
 }): ReactElement {
   const state = engineState(process);
-  const output = rateText(process.rates.outputTps);
+  // A null rate means no lane decoded in its window: with none decoding now nothing came out, so 0 is true. A lane
+  // that decodes before the window holds its time has no rate yet.
+  const output =
+    process.rates.outputTps === null && state.lanes.decode === 0 ? formatNumber(0) : rateText(process.rates.outputTps);
   const prefill = rateText(process.rates.prefillTps);
   const stack = useMemo(() => stackPoints(history, process.pid), [history, process.pid]);
   const inFlight = sum(process.models.map((model) => model.inFlight));
@@ -292,8 +297,9 @@ function ProcessBody({
   const running = process.status === 'running';
   return (
     <>
-      <div ref={body} className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <EngineStateBadge state={state.key} live={running} />
+      {/* Baseline, not center: the items differ in size. The strip has no text, so its bottom edge (its zero line)
+          sits on the shared baseline, which centers it on the rate's digits. */}
+      <div ref={body} className="flex flex-wrap items-baseline gap-x-4 gap-y-2">
         {/* The rate covers the last 10 s: quiet while no lane decodes now. */}
         <span
           role="group"
@@ -304,7 +310,11 @@ function ProcessBody({
           )}
         >
           <span className="tabular-nums" data-stat-value="">
-            <NumberValue text={output} />
+            {output === null ? (
+              <span className="font-sans text-body text-secondary">{NO_VALUE}</span>
+            ) : (
+              <NumberValue text={output} />
+            )}
           </span>
           <Tooltip content={METRIC.outputRate.tip}>
             <span className="font-sans text-body text-secondary" tabIndex={0}>
@@ -569,7 +579,7 @@ export default function Overview(): ReactElement {
     <Page busy={summaryState.loading || seriesState.loading}>
       <PageHeader
         title="Overview"
-        description="Inference status and the last 24 hours."
+        description="Inference status, token activity over the year and the last 24 hours."
         actions={
           models.data !== undefined && models.error === undefined && models.data.models.length === 0 ? (
             <ButtonLink to="/welcome" variant="primary">
@@ -599,6 +609,7 @@ export default function Overview(): ReactElement {
             }))}
           />
         </Panel>
+        <TokenActivity />
         <KpiDrilldown
           className="col-span-12"
           label="Last 24 hours"

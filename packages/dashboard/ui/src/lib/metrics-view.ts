@@ -33,8 +33,7 @@ import {
 type TsPoint = MetricsTimeseries['points'][number];
 
 /** The one hint every empty metrics region shares. */
-export const RECORD_HINT =
-  'Turns are recorded when a client uses the local server. Records older than 30 days are removed.';
+export const RECORD_HINT = 'Turns are recorded when a client uses the local server.';
 
 export type MetricsTab = 'summary' | 'speed' | 'usage' | 'speculation' | 'failures' | 'turns';
 export type KpiKey = 'decode' | 'ttft' | 'turns' | 'tokens' | 'failed';

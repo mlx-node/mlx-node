@@ -234,8 +234,8 @@ describe('shell navigation', () => {
       'Engine',
       'Cache',
       'Models',
-      'Coding Agents',
       'Web Search',
+      'Settings',
     ]);
     expect(current(container)).toEqual(['Engine']);
   });
@@ -1922,14 +1922,6 @@ describe('keyboard', () => {
     expect(page!.text()).toContain('Metrics probe page');
   });
 
-  it('⌘9 goes to Coding Agents, the ninth nav item', async () => {
-    const { container } = await mount('/engine', 'The inference process, live.');
-    const link = sections(container).querySelector<HTMLAnchorElement>('a[href="/coding-agents"]');
-    expect((link?.textContent ?? '').trim()).toBe('Coding Agents');
-    await press('9');
-    expect(location).toBe('/coding-agents');
-  });
-
   it('⌘⇧O opens a new conversation in the last used mode from any page', async () => {
     localStorage.setItem('mlx-node:chat-mode:v1', 'work');
     await mount('/engine', 'The inference process, live.');
@@ -2078,95 +2070,6 @@ describe('status footer', () => {
     api!();
     api = stubApi({ '/downloads': { jobs: [] } });
     await waitFor(() => !banner() && status() === 'Control Panel ready');
-  });
-});
-
-describe('settings popover', () => {
-  it('links to the Web Search page and closes on the way', async () => {
-    const { container } = await mount('/engine', 'The inference process, live.');
-    await act(async () => byRole(container, 'button', 'Settings')?.click());
-    await waitFor(() => document.querySelector('[aria-label="Settings"] a[href="/providers"]') !== null);
-    const link = document.querySelector<HTMLAnchorElement>('[aria-label="Settings"] a[href="/providers"]')!;
-    expect(link.textContent).toBe('Open Web Search settings');
-    expect(link.closest('[aria-label="Settings"]')?.textContent).toContain('Web search');
-    await act(async () => link.click());
-    expect(location).toBe('/providers');
-    await waitFor(() => document.querySelector('[aria-label="Settings"] a[href="/providers"]') === null);
-  });
-
-  it('separates its blocks with a rule in --border, which shows on the raised surface in both themes', async () => {
-    const { container } = await mount('/engine', 'The inference process, live.');
-    await act(async () => byRole(container, 'button', 'Settings')?.click());
-    await waitFor(() => document.querySelector('[aria-label="Settings"] hr') !== null);
-    expect(document.querySelector('[aria-label="Settings"] hr')?.getAttribute('data-tone')).toBe('strong');
-    const rules = cssRules('components/arc-x/rule/rule.module.css');
-    expect(cssValue(rules, '.root', 'background')).toBe('var(--border-subtle)');
-    expect(cssValue(rules, ".root[data-tone='strong']", 'background')).toBe('var(--border)');
-  });
-});
-
-describe('settings data paths', () => {
-  const HEALTH = {
-    status: 'ok',
-    modelsDir: '/Users/someone/.mlx-node/models',
-    tracesDir: '/Users/someone/.mlx-node/metrics/traces',
-    runtimeDir: '/Users/someone/.mlx-node/runtime',
-    homeDir: '/Users/someone',
-  };
-
-  it('shows where the data lives, each path in full on hover and copyable', async () => {
-    const { container } = await mount('/engine', 'The inference process, live.', { '/health': HEALTH });
-    await act(async () => byRole(container, 'button', 'Settings')?.click());
-    await waitFor(() => document.querySelector('[aria-label="Settings"] [title="' + HEALTH.tracesDir + '"]') !== null);
-    const settings = [...document.querySelectorAll('[aria-label="Settings"]')].find(
-      (el) => el.querySelector('hr') !== null,
-    )!;
-    expect(settings.textContent).toContain('Data');
-    for (const path of [HEALTH.modelsDir, HEALTH.tracesDir, HEALTH.runtimeDir]) {
-      expect(settings.querySelector('[title="' + path + '"]')).not.toBeNull();
-    }
-    // Short enough for the value column, so only one cut shows and the folder name stays.
-    const traces = settings.querySelector('[title="' + HEALTH.tracesDir + '"]')!.textContent!;
-    expect(traces.length).toBeLessThanOrEqual(23);
-    expect(traces.endsWith('traces')).toBe(true);
-    expect(allByRole(settings, 'button').filter((button) => accessibleName(button).startsWith('Copy')).length).toBe(3);
-  });
-
-  it('shows each path under the home folder as ~/… and copies the full path', async () => {
-    const writeText = vi.fn(() => Promise.resolve());
-    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-    onTestFinished(() => {
-      if (original === undefined) Reflect.deleteProperty(navigator, 'clipboard');
-      else Object.defineProperty(navigator, 'clipboard', original);
-    });
-    const { container } = await mount('/engine', 'The inference process, live.', { '/health': HEALTH });
-    await act(async () => byRole(container, 'button', 'Settings')?.click());
-    const shown = (path: string): string =>
-      document.querySelector('[aria-label="Settings"] [title="' + path + '"]')?.textContent ?? '';
-    await waitFor(() => shown(HEALTH.modelsDir) === '~/.mlx-node/models');
-    expect(shown(HEALTH.runtimeDir)).toBe('~/.mlx-node/runtime');
-    expect(shown(HEALTH.tracesDir).startsWith('~/')).toBe(true);
-    const settings = [...document.querySelectorAll('[aria-label="Settings"]')].find(
-      (el) => el.querySelector('hr') !== null,
-    )!;
-    expect(settings.textContent).not.toContain('/Users/someone');
-    await act(async () => byRole(settings, 'button', 'Copy Models')?.click());
-    expect(writeText).toHaveBeenCalledWith(HEALTH.modelsDir);
-  });
-
-  it('leaves the Data block out when the paths cannot be read', async () => {
-    const { container } = await mount('/engine', 'The inference process, live.');
-    await act(async () => byRole(container, 'button', 'Settings')?.click());
-    await waitFor(() => document.querySelector('[aria-label="Settings"] hr') !== null);
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    });
-    const settings = [...document.querySelectorAll('[aria-label="Settings"]')].find(
-      (el) => el.querySelector('hr') !== null,
-    );
-    expect(settings?.textContent).toContain('Model colors');
-    expect(settings?.textContent).not.toContain('Traces');
   });
 });
 

@@ -5,7 +5,6 @@ import { LiveDot, type LiveDotProps } from '../components/arc-x/live-dot/live-do
 import { LiveLabel } from '../components/arc-x/live-label/live-label';
 import { SwapText } from '../components/arc-x/swap-text/swap-text';
 import { Tooltip } from '../components/arc/tooltip/tooltip';
-import { SettingsPopover } from './settings-popover';
 import styles from './sidebar.module.css';
 import type { ShellStatus } from './use-shell-status';
 
@@ -72,11 +71,9 @@ export function footerLine(status: ShellStatus): FooterLine {
 export interface StatusFooterProps {
   status: ShellStatus;
   rail: boolean;
-  settingsOpen: boolean;
-  onSettingsOpenChange: (open: boolean) => void;
 }
 
-export function StatusFooter({ status, rail, settingsOpen, onSettingsOpenChange }: StatusFooterProps): ReactElement {
+export function StatusFooter({ status, rail }: StatusFooterProps): ReactElement {
   const line = footerLine(status);
   const name = line.line2 === null ? line.line1 : `${line.line1}, ${line.line2}`;
   const dot = <LiveDot tone={line.tone} pulse={line.pulse} label={line.line1} />;
@@ -104,7 +101,6 @@ export function StatusFooter({ status, rail, settingsOpen, onSettingsOpenChange 
       ) : (
         link
       )}
-      <SettingsPopover open={settingsOpen} onOpenChange={onSettingsOpenChange} rail={rail} />
     </footer>
   );
 }

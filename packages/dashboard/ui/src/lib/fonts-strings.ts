@@ -1,4 +1,4 @@
-/** Words of the Fonts page, its popover block and its palette items. `{x}` is filled by `fill()` in `chat-strings.ts`. */
+/** Words of the Fonts part of Settings and its palette items. `{x}` is filled by `fill()` in `chat-strings.ts`. */
 export const FONTS = {
   title: 'Fonts',
   description: 'Choose the font and text size for answers, code and the interface.',
@@ -41,7 +41,6 @@ export const FONTS = {
   codeSample:
     "function fits(text: string, width = 80): boolean {\n  return text.length <= width && text !== 'Il1 O0';\n}",
   uiSample: { title: 'Sessions', line: '12 turns today · 3.2 s median', time: 'Updated 2 minutes ago' },
-  popover: { label: 'Fonts', link: 'Open font settings' },
   goTo: {
     label: 'Fonts',
     description: 'Font and text size',

@@ -34,8 +34,8 @@ the design system, the dev harness, `persistPagedCache`, and the env vars.
   `src/api/routes.ts`.
 - **`node:sqlite` + Drizzle ORM** index over metric traces and the runtime series.
 - **Live push.** A `watch` request over the port gets `live` events: heartbeat snapshots and "new data" after a
-  finished turn. No page polls for live state; the one timer re-reads the Coding Agents status every 30 s
-  while the window is visible.
+  finished turn. No page polls for live state; timers re-read the Coding Agents status every 30 s while the
+  window is visible, and the Overview's token activity at local midnight.
 - **Chat and Work.** `src/chat/` starts the bundled `mlx-agent` on demand, one process per mode, over ACP on stdio.
   Chat has no shell, an empty `HOME` and the app's `mlx_web` search / fetch tools; Work runs in a folder the user
   chooses, with the real `HOME` and `~/.mlx-agent`, and asks through a card in the page before a command or an edit that no saved grant allows.

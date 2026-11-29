@@ -27,7 +27,8 @@ import { useStaticMotion } from '../components/arc-x/motion/use-static-motion';
 import { mutate } from '../lib/api';
 import { errMessage } from '../lib/errors';
 import { FONTS } from '../lib/fonts-strings';
-import { ensureModelColors } from '../lib/model-colors';
+import { ensureModelColors, resetModelColors } from '../lib/model-colors';
+import { SETTINGS } from '../lib/settings-strings';
 import { toast } from '../lib/toast';
 import type { MetricsModels, ModelsResponse } from '../lib/types';
 import { reloadMountedQueries, useJson } from '../lib/use-api';
@@ -43,7 +44,6 @@ import { type Hotkey, focusPageSearch, useHotkeys } from './hotkeys';
 import { type LiveLocation, readLiveLocation } from './live-location';
 import { NAV_ROUTES } from './routes';
 import { ScrollRootContext, useScrollMemory } from './scroll-root';
-import { resetColorsWithToast } from './settings-popover';
 import { Sidebar } from './sidebar';
 import { TitleBar } from './title-bar';
 import { useShellStatus } from './use-shell-status';
@@ -59,6 +59,11 @@ type SidebarPreference = 'expanded' | 'rail';
 function resetFontsWithToast(): void {
   resetFonts();
   toast.success(FONTS.resetDone);
+}
+
+function resetColorsWithToast(): void {
+  resetModelColors();
+  toast.success(SETTINGS.colors.resetDone);
 }
 
 function readSidebarPreference(): SidebarPreference {
@@ -288,7 +293,6 @@ export function AppShell(): ReactElement {
   }, [rail, still, width]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [main, setMain] = useState<HTMLElement | null>(null);
 
   const refresh = useCallback(async () => {
@@ -316,6 +320,7 @@ export function AppShell(): ReactElement {
   );
   const navigateTo = useCallback((to: string) => void navigate(to), [navigate]);
 
+  const onSettings = location.pathname === '/settings';
   const hotkeys = useMemo<Hotkey[]>(
     () => [
       { key: 'k', meta: true, allowInInput: true, run: () => setPaletteOpen((open) => !open) },
@@ -327,10 +332,18 @@ export function AppShell(): ReactElement {
       })),
       { key: 'o', meta: true, shift: true, allowInInput: true, run: () => void navigate(`/chat?mode=${storedMode()}`) },
       { key: 'b', meta: true, allowInInput: true, run: () => (narrow ? undefined : toggleSidebar()) },
-      { key: ',', meta: true, allowInInput: true, run: () => setSettingsOpen(true) },
+      {
+        key: ',',
+        meta: true,
+        allowInInput: true,
+        // Already there: a second navigation would drop the open tab's `?section=`.
+        run: () => {
+          if (!onSettings) void navigate('/settings');
+        },
+      },
       { key: '/', run: () => focusPageSearch() },
     ],
-    [navigate, narrow, toggleSidebar],
+    [navigate, narrow, toggleSidebar, onSettings],
   );
   useHotkeys(hotkeys);
 
@@ -388,7 +401,7 @@ export function AppShell(): ReactElement {
           onToggleSidebar={toggleSidebar}
           onSearch={() => setPaletteOpen(true)}
         />
-        <Sidebar status={status} rail={rail} settingsOpen={settingsOpen} onSettingsOpenChange={setSettingsOpen} />
+        <Sidebar status={status} rail={rail} />
         <main ref={setMain} data-scroll-root="" tabIndex={-1} className={styles.main} id="content">
           <ConnectionBanner connected={status.connected} />
           <PageFrame pathname={location.pathname} onSwap={afterSwap} />

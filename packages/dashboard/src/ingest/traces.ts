@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, unlinkSync, type Stats } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 
 import { eq, isNotNull } from 'drizzle-orm';
@@ -32,15 +32,6 @@ const ENDPOINTS = ['messages', 'responses', 'systemone', 'other'];
 const DISPATCHES = ['start', 'continue', 'continue_tool'];
 const STATE_TIER_MODES = ['persistent', 'temp', 'off'];
 const MTP_ACCEPT_BY_POS_MAX = 16;
-
-const DAY_MS = 86_400_000;
-
-/**
- * How far back trace JSONL (and therefore every row derived from it) is kept.
- * Exported so the API can LABEL the cache trend with its real window instead of
- * letting it read as all-time, and so the two can never drift apart.
- */
-export const TRACE_RETENTION_DAYS = 30;
 
 function numOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -168,45 +159,38 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
 /**
  * Ingest every trace JSONL under `dir` into the SQLite index. Each line is an
  * independent `MetricsTraceRecord`; malformed lines are skipped. Inserts are
- * idempotent on `trace_id`. Files whose mtime is older than `retentionDays` are
- * unlinked AND their rows deleted (JSONL is the source of truth, so the on-disk
- * retention drives it). Rows whose backing file no longer exists are reconciled
- * away so expired telemetry is never stored indefinitely.
+ * idempotent on `trace_id`. Trace files are never deleted here, whatever their
+ * age: JSONL is the source of truth and the token history reads all of it. Rows
+ * whose backing file no longer exists are reconciled away, so the index never
+ * holds a row the files do not. `pruned` is always 0.
  */
-export async function ingestTraces(
-  dash: DashboardDb,
-  dir?: string,
-  opts?: { retentionDays?: number },
-): Promise<TraceIngestResult> {
+export async function ingestTraces(dash: DashboardDb, dir?: string): Promise<TraceIngestResult> {
   const { db, sqlite } = dash;
   const traceDir = dir ?? metricsTraceDir();
-  const retentionDays = opts?.retentionDays ?? TRACE_RETENTION_DAYS;
-  const cutoff = Date.now() - retentionDays * DAY_MS;
 
   let files = 0;
   let records = 0;
-  let pruned = 0;
   const warnings: string[] = [];
   if (!existsSync(traceDir)) {
     // A vanished trace directory means zero live source files: run the same
-    // retention reconciliation the non-empty path does, against an empty live
-    // set, so deleting the dir never leaves ingested rows visible forever. Rows
-    // with a NULL source_file predate tracking and are left untouched.
+    // reconciliation the non-empty path does, against an empty live set, so
+    // deleting the dir never leaves ingested rows visible forever. Rows with a
+    // NULL source_file predate tracking and are left untouched.
     db.delete(traces).where(isNotNull(traces.sourceFile)).run();
     // No live files means no valid watermarks; clear them so a recreated dir is
     // re-ingested from scratch and the table never tracks vanished files.
     db.delete(traceFiles).run();
-    return { files, records, pruned, warnings };
+    return { files, records, pruned: 0, warnings };
   }
 
   // No-follow root guard (same lstat stance as `download.ts` `assertRealDirOrAbsent`):
-  // the prune below enumerates with `readdirSync`, ages entries with `statSync`, and
-  // deletes with `unlinkSync` — all of which FOLLOW symlinks. If `traceDir` itself is
-  // a symlink (or any non-directory), a relocated-metrics link could redirect the
-  // 30-day prune onto an EXTERNAL target and delete real files there. This is
-  // best-effort background work, so rather than throw we skip the whole pass (prune
-  // nothing, ingest nothing) and leave everything untouched; a real directory behaves
-  // exactly as before.
+  // the scan below lists with `readdirSync` and stats and opens entries with
+  // `statSync` / `openSync`, all of which FOLLOW symlinks. If `traceDir` itself is a
+  // symlink (or any non-directory), a relocated-metrics link would make the index
+  // read, and reconcile against, the files of an EXTERNAL target. This is
+  // best-effort background work, so rather than throw we skip the whole pass (ingest
+  // nothing, reconcile nothing) and leave everything untouched; a real directory
+  // behaves exactly as before.
   //
   // The stat itself can still fail after `existsSync` said yes — another process
   // removing `~/.mlx-node/metrics` mid-pass, or the parent turning unsearchable —
@@ -217,10 +201,10 @@ export async function ingestTraces(
     rootStat = lstatSync(traceDir);
   } catch (err) {
     warnings.push(`${traceDir}: trace root could not be read; scan skipped (${String(err)})`);
-    return { files, records, pruned, warnings };
+    return { files, records, pruned: 0, warnings };
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    return { files, records, pruned, warnings };
+    return { files, records, pruned: 0, warnings };
   }
 
   // Reconcile rows whose backing file has vanished (renamed or manually deleted)
@@ -242,7 +226,7 @@ export async function ingestTraces(
     entries = readdirSync(traceDir);
   } catch (err) {
     warnings.push(`${traceDir}: trace root could not be listed; scan skipped (${String(err)})`);
-    return { files, records, pruned, warnings };
+    return { files, records, pruned: 0, warnings };
   }
 
   const kinds = statJsonlEntries(traceDir, entries);
@@ -266,23 +250,10 @@ export async function ingestTraces(
 
   for (const [name, stat] of kinds) {
     // An entry that is not a regular file was left out of `liveFiles` above and
-    // must never reach the prune or the read. An unstattable one stays live and
-    // is retried next pass.
+    // must never reach the read. An unstattable one stays live and is retried
+    // next pass.
     if (stat === null || !stat.isFile()) continue;
     const filePath = join(traceDir, name);
-
-    if (stat.mtimeMs < cutoff) {
-      try {
-        unlinkSync(filePath);
-      } catch {
-        // A file we cannot remove is still the source of truth: its rows stay.
-        continue;
-      }
-      pruned++;
-      db.delete(traces).where(eq(traces.sourceFile, name)).run();
-      db.delete(traceFiles).where(eq(traceFiles.name, name)).run();
-      continue;
-    }
 
     let increment;
     try {
@@ -326,5 +297,5 @@ export async function ingestTraces(
     }
   }
 
-  return { files, records, pruned, warnings };
+  return { files, records, pruned: 0, warnings };
 }

@@ -1,15 +1,4 @@
-import {
-  BellRing,
-  CircleHelp,
-  Cpu,
-  FilePen,
-  FileText,
-  Folder,
-  RotateCw,
-  Search,
-  SquareTerminal,
-  Workflow,
-} from 'lucide-react';
+import { BellRing, CircleHelp, Cpu, FilePen, FileText, Folder, RotateCw, Search, Workflow } from 'lucide-react';
 import {
   createContext,
   memo,
@@ -140,6 +129,7 @@ import { AgentControls, type AgentHandlers } from './arc-x/agent-controls/agent-
 import { AgentList } from './arc-x/agent-list/agent-list';
 import { AgentRow } from './arc-x/agent-row/agent-row';
 import { AttachmentStrip, sentChips } from './arc-x/attachment-strip/attachment-strip';
+import { CommandMark } from './arc-x/brand-mark/brand-mark';
 import { ButtonLink } from './arc-x/button-link/button-link';
 import { ChatMarkdown, type LinkRule } from './arc-x/chat-markdown/chat-markdown';
 import { CodePanel } from './arc-x/code-panel/code-panel';
@@ -169,6 +159,7 @@ import { ExpandableText } from './arc/expandable-text/expandable-text';
 import { AllowedCard, HelperMarkLists, MarkLine } from './chat-permission-marks';
 import { MessageText, SENT_TEXT_STYLE } from './command-text';
 import { CompactionMark } from './compaction-mark';
+import { GithubText } from './github-text';
 import { RecapRow } from './history-mark';
 import { NoteRow } from './note-row';
 import { NoticeRow } from './notice-row';
@@ -710,8 +701,7 @@ function WebRow(props: {
   );
 }
 
-const WORK_ICONS: Record<WorkCall['kind'], ReactNode> = {
-  run: <SquareTerminal size={14} strokeWidth={1.75} />,
+const WORK_ICONS: Record<Exclude<WorkCall['kind'], 'run'>, ReactNode> = {
   edit: <FilePen size={14} strokeWidth={1.75} />,
   read: <FileText size={14} strokeWidth={1.75} />,
   list: <Folder size={14} strokeWidth={1.75} />,
@@ -1041,7 +1031,7 @@ function WorkRow(props: {
     <ToolCall
       name={name}
       nameStyle="word"
-      icon={WORK_ICONS[call.kind]}
+      icon={call.kind === 'run' ? <CommandMark command={call.command ?? call.title} /> : WORK_ICONS[call.kind]}
       title={call.title}
       detail={
         blocked !== undefined
@@ -1527,7 +1517,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
               <div className="grid gap-2">
                 {entry.text !== '' ? (
                   <ExpandableText lines={12} style={SENT_TEXT_STYLE}>
-                    {entry.text}
+                    <GithubText text={entry.text} />
                   </ExpandableText>
                 ) : null}
                 <AttachmentStrip readOnly items={sentChips(entry.attachments)} />

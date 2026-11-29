@@ -6,7 +6,7 @@
 }
 
 .base {
-  stroke: color-mix(in oklab, var(--text-secondary) 24%, transparent);
+  stroke: var(--border);
   stroke-width: 1;
 }
 

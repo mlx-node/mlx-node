@@ -1,13 +1,13 @@
 import { ExternalLink, Info, TriangleAlert } from 'lucide-react';
 import { type ReactElement, useEffect, useRef, useState } from 'react';
 
+import { ProviderMark } from '../../components/arc-x/brand-mark/brand-mark';
 import { ConfirmPopover } from '../../components/arc-x/confirm-popover/confirm-popover';
 import { LiveLabel } from '../../components/arc-x/live-label/live-label';
 import { MorphLoader } from '../../components/arc-x/morph-loader/morph-loader';
 import { Panel } from '../../components/arc-x/panel/panel';
 import { Rule } from '../../components/arc-x/rule/rule';
 import { SecretField } from '../../components/arc-x/secret-field/secret-field';
-import { SiteMark } from '../../components/arc-x/site-mark/site-mark';
 import { SwapCell } from '../../components/arc-x/swap-cell/swap-cell';
 import { Badge } from '../../components/arc/badge/badge';
 import { Button } from '../../components/arc/button/button';
@@ -321,7 +321,7 @@ export function ProviderCard(props: ProviderCardProps): ReactElement {
       <div ref={root} className="grid gap-3">
         <div className="grid gap-1">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <SiteMark host={p.id} letter={name} size={20} />
+            <ProviderMark id={p.id} size={20} />
             <h3 className="m-0 text-strong font-medium text-foreground">{name}</h3>
             {PROVIDERS.roles[p.id].map((role) => (
               <Badge key={role} size="sm" outline>

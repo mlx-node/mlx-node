@@ -33,7 +33,7 @@ interface OnboardingProps {
   renderDownload: (build: CatalogBuildItem, entry: CatalogItem, modelName: string) => ReactNode;
 }
 
-const STEPS = ['Choose a model', 'Download', 'Set up coding agents'] as const;
+const STEPS = ['Choose a model', 'Download', 'Start a chat'] as const;
 
 /** The folder of `build` is in the way of its install. */
 function blocked(build: CatalogBuildItem): boolean {
@@ -297,9 +297,9 @@ export default function Onboarding({
                         size="lg"
                         className="w-full"
                         disabled={!canFinish}
-                        onClick={() => finish('/coding-agents')}
+                        onClick={() => finish('/chat')}
                       >
-                        Set up coding agents
+                        Start a chat
                         <ArrowRight size={16} aria-hidden="true" />
                       </Button>
                       <Button variant="ghost" size="sm" disabled={!canFinish} onClick={() => finish('/')}>

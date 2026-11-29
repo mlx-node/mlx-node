@@ -65,4 +65,28 @@ export const motionX = {
   },
   /** x positions both paths are resampled to before a line reshape. */
   morphSamples: 48,
+  /** The canvas springs of the activity terrain. A 3D chart and its camera keep the longer chart timings. */
+  terrain: {
+    rise: { type: 'spring', visualDuration: 0.7, bounce: 0 },
+    camera: { type: 'spring', visualDuration: 0.9, bounce: 0 },
+    back: { type: 'spring', visualDuration: 0.5, bounce: 0 },
+    frame: { type: 'spring', visualDuration: 0.6, bounce: 0 },
+    zoom: { type: 'spring', visualDuration: motionTokens.duration.considered, bounce: 0 },
+    reshape: motionTokens.spring.smooth,
+    lift: motionTokens.spring.snappy,
+    dim: motionTokens.spring.smooth,
+    panel: motionTokens.spring.snappy,
+    /** Seconds a wave takes to cross the grid: first fill, a layer change with no origin, a ripple from a cell. */
+    wave: { intro: 0.8, sweep: 0.32, ripple: 0.36 },
+  },
 } as const;
+
+/** Motion's mapping of a spring's duration and bounce to its constants, so a canvas spring matches the DOM ones. */
+export function springCoefficients(spring: { readonly visualDuration: number; readonly bounce: number }): {
+  k: number;
+  c: number;
+} {
+  const root = (2 * Math.PI) / (spring.visualDuration * 1.2);
+  const k = root * root;
+  return { k, c: 2 * Math.min(1, Math.max(0.05, 1 - spring.bounce)) * Math.sqrt(k) };
+}

@@ -1,6 +1,5 @@
 import {
   Boxes,
-  Bot,
   Cpu,
   Globe,
   HardDrive,
@@ -9,6 +8,7 @@ import {
   MessageCircle,
   MessagesSquare,
   ScanSearch,
+  Settings as SettingsIcon,
   TrendingUp,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
@@ -17,13 +17,13 @@ import Cache from '../pages/cache';
 import Chat from '../pages/chat';
 import CodingAgents from '../pages/coding-agents';
 import Engine from '../pages/engine';
-import Fonts from '../pages/fonts';
 import Metrics from '../pages/metrics';
 import Models from '../pages/models';
 import Overview from '../pages/overview';
 import Providers from '../pages/providers';
 import SessionDetail from '../pages/session-detail';
 import Sessions from '../pages/sessions';
+import Settings from '../pages/settings';
 import SystemOne from '../pages/system-one';
 
 export type NavSection = 'top' | 'observe' | 'manage';
@@ -41,7 +41,7 @@ export interface AppRoute {
     | 'models'
     | 'coding-agents'
     | 'providers'
-    | 'fonts';
+    | 'settings';
   path: string;
   label: string;
   /** Present on nav items only. */
@@ -64,16 +64,10 @@ export const APP_ROUTES: readonly AppRoute[] = [
   { id: 'engine', path: '/engine', label: 'Engine', icon: Cpu, section: 'observe', element: Engine },
   { id: 'cache', path: '/cache', label: 'Cache', icon: HardDrive, section: 'observe', element: Cache },
   { id: 'models', path: '/models', label: 'Models', icon: Boxes, section: 'manage', element: Models },
-  {
-    id: 'coding-agents',
-    path: '/coding-agents',
-    label: 'Coding Agents',
-    icon: Bot,
-    section: 'manage',
-    element: CodingAgents,
-  },
+  // Hidden until it is feature complete: no icon, so no sidebar item, palette entry or key; the route stays.
+  { id: 'coding-agents', path: '/coding-agents', label: 'Coding Agents', element: CodingAgents },
   { id: 'providers', path: '/providers', label: 'Web Search', icon: Globe, section: 'manage', element: Providers },
-  { id: 'fonts', path: '/fonts', label: 'Fonts', element: Fonts },
+  { id: 'settings', path: '/settings', label: 'Settings', icon: SettingsIcon, section: 'manage', element: Settings },
 ];
 
 export const NAV_SECTIONS: ReadonlyArray<{ id: NavSection; label: string | null }> = [

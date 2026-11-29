@@ -330,56 +330,6 @@
   white-space: nowrap;
 }
 
-.settings {
-  display: grid;
-  width: 288px;
-  box-sizing: border-box;
-  padding: 12px;
-  gap: 12px;
-}
-
-.settingsBlock {
-  display: grid;
-  gap: 6px;
-}
-
-.settingsLabel {
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
-}
-
-/* Arc SegmentedControl sizes to its labels; here its root, track and segments share the popover width. */
-.settingsTheme {
-  width: 100%;
-}
-
-.settingsTheme > * {
-  flex: 1 1 auto;
-}
-
-.settingsTheme button {
-  flex: 1 1 0;
-}
-
-.settingsRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.settingsTitle {
-  font-size: var(--text-sm);
-  font-weight: 500;
-}
-
-.settingsCaption {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
-  line-height: 1.45;
-}
-
 /* The width jumps and the labels switch: same specificity as the moving rules above, so these win by order. */
 @media (prefers-reduced-motion: reduce) {
   .root[data-mode='rail'] .label,

@@ -152,7 +152,7 @@ describe('TurnDrawer', () => {
       createElement(MemoryRouter, { initialEntries: ['/?turn=gone'] }, createElement(Harness, { known: [] })),
       () => drawerText().includes('Turn not found'),
     );
-    expect(drawerText()).toContain('It may be older than 30 days.');
+    expect(drawerText()).toContain('Its record is no longer on disk.');
     expect(calls.some((path) => path.includes('traceId=gone'))).toBe(true);
   });
 

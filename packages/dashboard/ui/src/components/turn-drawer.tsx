@@ -334,7 +334,7 @@ export function TurnDrawer({
         {error !== undefined ? (
           <EmptyState title="Could not load the turn" description={error} />
         ) : state === 'missing' ? (
-          <EmptyState title="Turn not found" description="It may be older than 30 days." />
+          <EmptyState title="Turn not found" description="Its record is no longer on disk." />
         ) : (
           <TurnBody row={shown} loading={state === 'loading'} />
         )}

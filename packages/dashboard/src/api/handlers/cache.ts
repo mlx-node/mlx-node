@@ -1,11 +1,19 @@
 import { canonicalCacheRoot, coldTierRestoreFamilyList } from '@mlx-node/agent/catalog';
 
 import { scanColdCache, clearColdCache, coldCacheRoot, evictOlderThan } from '../../cache.js';
-import { TRACE_RETENTION_DAYS } from '../../ingest/traces.js';
 import type { ApiPaths, ApiRequest, WorkerApiContext } from '../context.js';
 import { requireBody, toInt } from '../context.js';
 import { ApiError } from '../errors.js';
 import { bucketSql } from '../sql.js';
+
+/** Local days the trend, the excluded buckets and the health counters cover: the Cache page's "last 30 days". */
+export const CACHE_TREND_WINDOW_DAYS = 30;
+
+/** Local midnight that opens the window: the first day of the UI's `alignedRange('30d')`. */
+function trendWindowStart(now: number): number {
+  const today = new Date(now);
+  return new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1 - CACHE_TREND_WINDOW_DAYS).getTime();
+}
 
 /**
  * Cold-tier view for ONE cache root: the on-disk scan, the trace-derived trend
@@ -29,10 +37,9 @@ import { bucketSql } from '../sql.js';
  *  - `legacy` — written before the agent recorded a root (`cold_enabled` NULL).
  *    Counting these into the shown cache IS the original bug; dropping them
  *    without a word makes a real 16K-lookup history vanish next to a root path
- *    the user is staring at. The bucket is bounded and self-clearing: trace
- *    JSONL is pruned at {@link TRACE_RETENTION_DAYS} days and the rows go with
- *    it, so it empties on its own once the recording build has shipped that
- *    long.
+ *    the user is staring at. The bucket is bounded and self-clearing: it only
+ *    counts the last {@link CACHE_TREND_WINDOW_DAYS} local days, so it empties
+ *    on its own once the recording build has shipped that long.
  *  - `otherRoots` — genuinely a different cache directory. A different user
  *    story from `legacy`, so a different line.
  *  - `unattributed` — the tier was ON (`cold_enabled` truthy) but the turn
@@ -83,6 +90,10 @@ import { bucketSql } from '../sql.js';
  *    "restored and silently re-derived" agree on hits, cached tokens,
  *    corruptions and the emitted text alike.
  *
+ * Every query reads the last {@link CACHE_TREND_WINDOW_DAYS} local days only.
+ * Trace rows are kept forever, so without that bound every number here would
+ * silently become all-time.
+ *
  * The two families reduce differently and must not be swapped. `*Total` fields
  * are per-process cumulative counters reduced with MAX (see below); declines
  * have no total and are SUMMED, because unlike a corruption a decline has a
@@ -98,6 +109,7 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
   // their own environments, and on macOS `/tmp` → `/private/tmp` alone makes
   // two identical-looking spellings unequal.
   const scopeRoot = canonicalCacheRoot(requestedRoot);
+  const since = trendWindowStart(Date.now());
   // Local-day buckets on the same epoch-ms axis every other page uses.
   const trend = ctx.dash.sqlite
     .prepare(
@@ -105,9 +117,9 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
               COALESCE(SUM(cold_hits), 0) AS hits, COALESCE(SUM(cold_misses), 0) AS misses,
               COALESCE(SUM(cold_bytes_written), 0) AS bytesWritten,
               COALESCE(SUM(cold_bytes_restored), 0) AS bytesRestored
-       FROM traces WHERE ts > 0 AND cold_root = ? GROUP BY t ORDER BY t`,
+       FROM traces WHERE ts >= ? AND cold_root = ? GROUP BY t ORDER BY t`,
     )
-    .all(scopeRoot)
+    .all(since, scopeRoot)
     .map((row) => ({
       t: toInt(row.t),
       hits: toInt(row.hits),
@@ -140,9 +152,9 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
                     WHEN state_tier = 'persistent' THEN 1 END) AS enabledTurns,
          COALESCE(SUM(CASE WHEN cold_root IS NULL THEN cold_sidecar_capture_reached END), 0)
            AS unrootedSidecarCaptures
-       FROM traces WHERE ts > 0 AND outcome = 'ok'`,
+       FROM traces WHERE ts >= ? AND outcome = 'ok'`,
     )
-    .get(scopeRoot, scopeRoot, scopeRoot);
+    .get(scopeRoot, scopeRoot, scopeRoot, since);
 
   // Cumulative counters use MAX, not SUM: each process's total restarts at 0
   // when its tier opens, so summing across processes double-counts. We only
@@ -167,16 +179,16 @@ export function handleCacheGet(ctx: WorkerApiContext): unknown {
               COALESCE(SUM(cold_sidecar_enqueued), 0) AS sidecarEnqueued,
               COALESCE(SUM(cold_sidecar_queue_drops), 0) AS sidecarQueueDrops,
               COALESCE(SUM(cold_sidecar_installed), 0) AS sidecarInstalled
-       FROM traces WHERE ts > 0 AND cold_root = ?`,
+       FROM traces WHERE ts >= ? AND cold_root = ?`,
     )
-    .get(scopeRoot);
+    .get(since, scopeRoot);
 
   return {
     disk,
     trend,
     scope: {
       root: scopeRoot,
-      trendWindowDays: TRACE_RETENTION_DAYS,
+      trendWindowDays: CACHE_TREND_WINDOW_DAYS,
       legacy: {
         turns: toInt(excluded?.legacyTurns),
         hits: toInt(excluded?.legacyHits),

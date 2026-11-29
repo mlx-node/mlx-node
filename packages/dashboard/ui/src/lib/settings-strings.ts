@@ -1,0 +1,93 @@
+/** Words of the Settings page (the Fonts part is in `fonts-strings.ts`). `{x}` is filled by `fill()` in `chat-strings.ts`. */
+export const SETTINGS = {
+  title: 'Settings',
+  tabs: {
+    label: 'Settings sections',
+    appearance: 'Appearance',
+    coding: 'Coding',
+    data: 'Data',
+  },
+  colors: {
+    title: 'Colors',
+    theme: 'Theme',
+    themes: { system: 'System', light: 'Light', dark: 'Dark' },
+    modelColors: 'Model colors',
+    modelColorsNote: 'Colors follow each model across pages. Reset reassigns them.',
+    reset: 'Reset colors',
+    resetDone: 'Model colors reset',
+  },
+  github: {
+    title: 'GitHub',
+    description:
+      'Portato asks the GitHub CLI (gh) for the title and state of pull request, issue, commit and security advisory links in conversations. It sends the repository and the number, commit id or advisory id, never message text, and saves nothing.',
+    recheck: 'Recheck',
+    checking: 'Checking',
+    group: 'GitHub CLI',
+    badges: {
+      checking: 'Checking',
+      signedIn: 'Signed in',
+      signedOut: 'Signed out',
+      notInstalled: 'Not installed',
+      outdated: 'Update needed',
+      failed: 'Check failed',
+    },
+    sentences: {
+      checking: 'Asking the GitHub CLI.',
+      signedIn: 'Links show their title and state.',
+      noAccount:
+        'No account is signed in for github.com, so links show no title or state. Run this in a terminal, then recheck.',
+      badToken:
+        'The saved sign-in for {login} no longer works, so links show no title or state. Sign in again in a terminal, then recheck.',
+      badTokenNoLogin:
+        'The saved sign-in no longer works, so links show no title or state. Sign in again in a terminal, then recheck.',
+      notInstalled:
+        'Portato did not find gh on your PATH, so links show no title or state. Install it, sign in, then recheck.',
+      outdated:
+        'This GitHub CLI is too old for the sign-in check, so links show no title or state. Update it, then recheck.',
+      timeout:
+        'The check timed out. Links show no title or state until a check works. Check your connection, then recheck.',
+      failed:
+        'The GitHub CLI could not finish the check. Links show no title or state until a check works. Check your connection, or run this in a terminal to see why.',
+      unreadable:
+        'Portato could not read the answer of the GitHub CLI. Links show no title or state until a check works.',
+      unreachable: 'Could not reach the app. Try again.',
+    },
+    loginCommand: 'gh auth login --hostname github.com',
+    statusCommand: 'gh auth status --hostname github.com',
+    copyCommand: 'Copy command',
+    getCli: 'Get the GitHub CLI',
+    getCliUrl: 'https://cli.github.com',
+    rows: {
+      label: 'GitHub CLI',
+      account: 'Account',
+      accountValue: '{login} on github.com',
+      command: 'Command',
+      version: 'Version',
+      checked: 'Last checked',
+      kept: 'Kept for 30 minutes',
+      retried: 'Tried again after 1 minute',
+    },
+  },
+  work: {
+    title: 'Work',
+    claudeCode: 'Claude Code in Work',
+    on: 'Work loads your Claude Code plugins, hooks, skills, agents and MCP servers, as in a terminal.',
+    off: 'Work skips your Claude Code plugins, hooks, skills, agents, rules and MCP servers.',
+    unavailable: 'Work settings are not available right now.',
+    saveFailed: 'Could not save the Claude Code setting',
+  },
+  data: {
+    title: 'Data',
+    description: 'Where Portato keeps its files.',
+    label: 'Data',
+    models: 'Models',
+    traces: 'Traces',
+    runtime: 'Runtime',
+    unavailable: 'The folders are not available right now.',
+  },
+  goToCoding: {
+    label: 'Coding settings',
+    description: 'GitHub CLI sign-in and Claude Code in Work',
+    keywords: ['settings', 'github', 'gh', 'sign in', 'pull request', 'security advisory', 'claude code'],
+  },
+} as const;

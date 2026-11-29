@@ -32,6 +32,7 @@ export function LiveDot({
       className={cn(styles.root, className)}
       data-tone={tone}
       data-size={size}
+      data-label={showLabel ? '' : undefined}
       role={showLabel ? undefined : 'img'}
       aria-label={showLabel ? undefined : label}
     >

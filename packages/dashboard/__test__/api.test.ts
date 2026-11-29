@@ -9,6 +9,7 @@
  */
 
 import {
+  appendFileSync,
   chmodSync,
   cpSync,
   existsSync,
@@ -33,19 +34,21 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, expectTyp
 
 import type { ApiContext } from '../src/api/context.js';
 import { dispatch, isApiPath } from '../src/api/dispatch.js';
+import { CACHE_TREND_WINDOW_DAYS } from '../src/api/handlers/cache.js';
 import type { RuntimeSeries as WorkerSeries } from '../src/api/handlers/runtime.js';
+import type { TokenActivity as WorkerTokenActivity } from '../src/api/handlers/token-activity.js';
 import { quantilesOf } from '../src/api/quantiles.js';
 import { ROUTES } from '../src/api/routes.js';
 import { CodingAgentsService } from '../src/coding-agents.js';
 import { openDashboardDb } from '../src/db/open.js';
 import { DownloadConflictError, DownloadsClosedError } from '../src/download.js';
-import { ingestTraces, TRACE_RETENTION_DAYS } from '../src/ingest/traces.js';
+import { ingestTraces } from '../src/ingest/traces.js';
 import { createRpcClient } from '../src/rpc/client.js';
 import { serveRuntimeOverPort } from '../src/rpc/host.js';
 import { bindEventTargetPort } from '../src/rpc/port.js';
 import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js';
 import { turnPhases } from '../ui/src/lib/metrics-view.js';
-import type { MetricsTotals, RuntimeSeries, TurnRow } from '../ui/src/lib/types.js';
+import type { MetricsTotals, RuntimeSeries, TokenActivity, TurnRow } from '../ui/src/lib/types.js';
 import { createTestClient, type TestClient } from './helpers/api-client.js';
 
 const FIXTURE_TRACES = fileURLToPath(new URL('./fixtures/traces', import.meta.url));
@@ -70,10 +73,10 @@ function ggufHeader(architecture: string): Buffer {
   return Buffer.concat([header, string('general.architecture'), stringType, string(architecture)]);
 }
 
-/** Start of the local calendar day holding `ms`. */
-function localDayStart(ms: number): number {
-  const d = new Date(ms);
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+/** `hour`:`minute` local time on the local day `days` from today (negative is earlier). */
+function localDayAt(days: number, hour = 0, minute = 0): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, hour, minute).getTime();
 }
 
 /** 64-char lowercase-hex cold-cache block filename. */
@@ -932,6 +935,184 @@ describe('dashboard api — metrics', () => {
   });
 });
 
+describe('dashboard api — token activity', () => {
+  /** `YYYY-MM-DD` of an epoch ms in local time, built here so the test does not read the handler's own helper. */
+  function localYmd(ms: number): string {
+    const d = new Date(ms);
+    return `${String(d.getFullYear())}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function turn(rec: Record<string, unknown>): string {
+    return `${JSON.stringify({ v: 2, pid: 1, model: 'm', outcome: 'ok', endpoint: 'messages', dispatch: 'start', stream: true, finishReason: 'stop', ...rec })}\n`;
+  }
+
+  beforeEach(() => {
+    for (const n of readdirSync(tracesDir)) if (n.endsWith('.jsonl')) unlinkSync(join(tracesDir, n));
+  });
+
+  it('serves the UI contract: days, before, and lifetime stats from every row', async () => {
+    expectTypeOf<TokenActivity>().branded.toEqualTypeOf<WorkerTokenActivity>();
+
+    const now = Date.now();
+    const dayA = localDayAt(-2, 10);
+    const dayB = localDayAt(-1, 11);
+    // Never in the future, never before today's midnight.
+    const today = Math.max(localDayAt(0), now - 60_000);
+    const old = localDayAt(-400, 12);
+    writeFileSync(
+      join(tracesDir, 'a.jsonl'),
+      [
+        // Day A: two ok turns. The second's cached count is larger than its prompt, so its new input is 0.
+        turn({
+          traceId: 'a1',
+          ts: dayA,
+          promptTokens: 100,
+          cachedTokens: 30,
+          outputTokens: 50,
+          reasoningTokens: 5,
+          durationMs: 2000,
+        }),
+        turn({
+          traceId: 'a2',
+          ts: dayA + 3_600_000,
+          promptTokens: 10,
+          cachedTokens: 20,
+          outputTokens: 1,
+          durationMs: 500,
+        }),
+        // Day B: the error counts in tokens and turns, never in the longest turn.
+        turn({
+          traceId: 'b1',
+          ts: dayB - 3_600_000,
+          outcome: 'error',
+          errorKind: 'exception',
+          promptTokens: 1000,
+          outputTokens: 0,
+          durationMs: 99_999,
+        }),
+        turn({ traceId: 'b2', ts: dayB, promptTokens: 40, cachedTokens: 0, outputTokens: 10, durationMs: 300.5 }),
+        // Today: a cancelled turn with no token counts and an ok turn.
+        turn({ traceId: 'c1', ts: today, outcome: 'cancelled', durationMs: 50 }),
+        turn({ traceId: 'c2', ts: today, promptTokens: 4, cachedTokens: 1, outputTokens: 2, durationMs: 40 }),
+        // Before the grid: in `before` and the lifetime, not in `days`.
+        turn({ traceId: 'old', ts: old, promptTokens: 7000, cachedTokens: 0, outputTokens: 0, durationMs: 10 }),
+        // No timestamp: stored as ts 0 and skipped.
+        turn({ traceId: 'no-ts', promptTokens: 123_456, outputTokens: 1, durationMs: 1_000_000 }),
+      ].join(''),
+    );
+    await ingest();
+
+    const body = await get<TokenActivity>('/api/metrics/token-activity');
+
+    const todayText = localYmd(now);
+    expect(body.today).toBe(todayText);
+    expect(body.firstDay).toBe(localYmd(old));
+    const nowDate = new Date(now);
+    const mondayOffset = (nowDate.getDay() + 6) % 7;
+    const start = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - mondayOffset - 364);
+    expect(body.grid).toEqual({ start: localYmd(start.getTime()), weeks: 53, weekStart: 'monday' });
+    expect(body.before).toBe(7000);
+    expect(body.days).toEqual([
+      {
+        day: localYmd(dayA),
+        tokens: 30 + 20 + 70 + 0 + 50 + 1,
+        cached: 50,
+        input: 70,
+        output: 51,
+        reasoning: 5,
+        turns: 2,
+        longestMs: 2000,
+        longestTs: dayA,
+      },
+      {
+        day: localYmd(dayB),
+        tokens: 1000 + 40 + 10,
+        cached: 0,
+        input: 1040,
+        output: 10,
+        reasoning: 0,
+        turns: 2,
+        longestMs: 300.5,
+        longestTs: dayB,
+      },
+      {
+        day: todayText,
+        tokens: 1 + 3 + 2,
+        cached: 1,
+        input: 3,
+        output: 2,
+        reasoning: 0,
+        turns: 2,
+        longestMs: 40,
+        longestTs: today,
+      },
+    ]);
+    expect(body.stats.lifetime).toEqual({ tokens: 7000 + 171 + 1050 + 6, turns: 7, activeDays: 4 });
+    expect(body.stats.peak).toEqual({ day: localYmd(old), tokens: 7000 });
+    expect(body.stats.longestTurn).toEqual({ ms: 2000, ts: dayA, day: localYmd(dayA) });
+    expect(body.stats.longestStreak).toEqual({ days: 3, from: localYmd(dayA), to: todayText });
+    expect(body.stats.currentStreak).toEqual({ days: 3, activeToday: true });
+    expect(body.stats.lastActiveDay).toBe(todayText);
+    // The cumulative view ends at the lifetime total.
+    expect(body.before + body.days.reduce((sum, d) => sum + d.tokens, 0)).toBe(body.stats.lifetime.tokens);
+  });
+
+  // The handler keeps per-day totals between calls and reads only rows with a newer id; a delete makes it start over.
+  it('folds rows added between calls, of any age, and starts over after a delete', async () => {
+    const day = localDayAt(-3, 10);
+    const today = Math.max(localDayAt(0), Date.now() - 60_000);
+    writeFileSync(
+      join(tracesDir, 'a.jsonl'),
+      turn({ traceId: 'a1', ts: day, promptTokens: 10, outputTokens: 5, durationMs: 100 }),
+    );
+    await ingest();
+    const first = await get<TokenActivity>('/api/metrics/token-activity');
+    expect(first.stats.lifetime).toEqual({ tokens: 15, turns: 1, activeDays: 1 });
+
+    appendFileSync(
+      join(tracesDir, 'a.jsonl'),
+      turn({ traceId: 'a2', ts: today, promptTokens: 1, outputTokens: 1, durationMs: 10 }),
+    );
+    // A new file whose row lands on the older day, with that day's longest turn.
+    writeFileSync(
+      join(tracesDir, 'b.jsonl'),
+      turn({ traceId: 'b1', ts: day + 3_600_000, promptTokens: 100, outputTokens: 0, durationMs: 9000 }),
+    );
+    await ingest();
+    const grown = await get<TokenActivity>('/api/metrics/token-activity');
+    expect(grown.days.map((d) => [d.day, d.tokens, d.turns, d.longestMs, d.longestTs])).toEqual([
+      [localYmd(day), 115, 2, 9000, day + 3_600_000],
+      [localYmd(today), 2, 1, 10, today],
+    ]);
+    expect(grown.stats.lifetime).toEqual({ tokens: 117, turns: 3, activeDays: 2 });
+
+    unlinkSync(join(tracesDir, 'b.jsonl'));
+    await ingest();
+    const shrunk = await get<TokenActivity>('/api/metrics/token-activity');
+    expect(shrunk.days.map((d) => [d.day, d.tokens, d.turns, d.longestMs, d.longestTs])).toEqual([
+      [localYmd(day), 15, 1, 100, day],
+      [localYmd(today), 2, 1, 10, today],
+    ]);
+    expect(shrunk.stats.lifetime).toEqual({ tokens: 17, turns: 2, activeDays: 2 });
+  });
+
+  it('answers an empty history', async () => {
+    await ingest();
+    const body = await get<TokenActivity>('/api/metrics/token-activity');
+    expect(body.firstDay).toBeNull();
+    expect(body.days).toEqual([]);
+    expect(body.before).toBe(0);
+    expect(body.stats).toEqual({
+      lifetime: { tokens: 0, turns: 0, activeDays: 0 },
+      peak: null,
+      longestTurn: null,
+      longestStreak: null,
+      currentStreak: { days: 0, activeToday: false },
+      lastActiveDay: null,
+    });
+  });
+});
+
 describe('dashboard api — runtime series', () => {
   const T = Date.UTC(2026, 10, 10, 12, 0, 0);
   let runtimeDir: string;
@@ -1367,7 +1548,7 @@ describe('dashboard api — cache trend scoping', () => {
     writeTraceFile('2026-07-20-1.jsonl', [
       {
         traceId: 'mine-1',
-        ts: Date.UTC(2026, 6, 20, 10),
+        ts: localDayAt(-10, 10),
         coldHits: 7,
         coldMisses: 2,
         coldBytesWritten: 100,
@@ -1407,7 +1588,7 @@ describe('dashboard api — cache trend scoping', () => {
       },
       {
         traceId: 'mine-2',
-        ts: Date.UTC(2026, 6, 21, 10),
+        ts: localDayAt(-9, 10),
         coldHits: 4,
         coldMisses: 1,
         coldBytesWritten: 50,
@@ -1435,7 +1616,7 @@ describe('dashboard api — cache trend scoping', () => {
       },
       {
         traceId: 'other-root-1',
-        ts: Date.UTC(2026, 6, 20, 11),
+        ts: localDayAt(-10, 11),
         coldHits: 9999,
         coldMisses: 7,
         coldRoot: '/some/other/cache/mlx-paged-v1',
@@ -1458,7 +1639,7 @@ describe('dashboard api — cache trend scoping', () => {
       },
       // No coldRoot AND no coldEnabled: written by a build that predates
       // attribution. Not "the tier was off" — genuinely unknown.
-      { traceId: 'legacy-1', ts: Date.UTC(2026, 6, 19, 10), coldHits: 5000, coldMisses: 11 },
+      { traceId: 'legacy-1', ts: localDayAt(-11, 10), coldHits: 5000, coldMisses: 11 },
       // Tier explicitly off this turn: known, attributable, and zero — for
       // every BLOCK counter. The sidecar capture is the exception and the
       // reason this row carries one: `record_capture_reached()` is the first
@@ -1468,7 +1649,7 @@ describe('dashboard api — cache trend scoping', () => {
       // no tier to name a root from.
       {
         traceId: 'disabled-1',
-        ts: Date.UTC(2026, 6, 20, 12),
+        ts: localDayAt(-10, 12),
         coldHits: 0,
         coldMisses: 0,
         coldEnabled: false,
@@ -1479,18 +1660,18 @@ describe('dashboard api — cache trend scoping', () => {
       // on, temporary as off.
       {
         traceId: 'state-persistent-1',
-        ts: Date.UTC(2026, 6, 20, 12),
+        ts: localDayAt(-10, 12),
         coldEnabled: false,
         stateTier: 'persistent',
       },
-      { traceId: 'state-temp-1', ts: Date.UTC(2026, 6, 20, 12), coldEnabled: false, stateTier: 'temp' },
+      { traceId: 'state-temp-1', ts: localDayAt(-10, 12), coldEnabled: false, stateTier: 'temp' },
       // The partition hole: tier ON, root NULL. Matches none of `cold_root = ?`,
       // `cold_root IS NULL AND cold_enabled IS NULL`, `cold_root <> ?`, or
       // `cold_enabled = 0` — so before the fourth bucket these 777 hits were
       // reported by nothing at all.
       {
         traceId: 'orphan-1',
-        ts: Date.UTC(2026, 6, 20, 13),
+        ts: localDayAt(-10, 13),
         coldHits: 777,
         coldMisses: 5,
         coldEnabled: true,
@@ -1506,10 +1687,7 @@ describe('dashboard api — cache trend scoping', () => {
     expect(totals(body)).toEqual({ hits: 11, misses: 3 });
     expect(body.scope.root).toBe(canonicalCacheRootPath);
     // Two local days, two rows — neither the other root's day nor the legacy day.
-    expect(body.trend.map((r) => r.t)).toEqual([
-      localDayStart(Date.UTC(2026, 6, 20, 10)),
-      localDayStart(Date.UTC(2026, 6, 21, 10)),
-    ]);
+    expect(body.trend.map((r) => r.t)).toEqual([localDayAt(-10), localDayAt(-9)]);
     expect(body.trend.reduce((a, r) => a + r.bytesRestored, 0)).toBe(1100);
     expect(body.trend.reduce((a, r) => a + r.bytesWritten, 0)).toBe(150);
   });
@@ -1517,13 +1695,13 @@ describe('dashboard api — cache trend scoping', () => {
   // The decision, pinned: a NULL-root row is EXCLUDED from the shown cache's
   // rate (counting it is the original defect) but REPORTED in its own bucket
   // (dropping it silently would make a real history vanish next to a root path
-  // the user is staring at). It is bounded — trace JSONL retention prunes it —
+  // the user is staring at). It is bounded (only the last 30 local days count),
   // so the bucket empties on its own.
   it('excludes legacy NULL-root rows from the rate but reports them as their own bucket', async () => {
     const body = (await (await api.fetch('/api/cache')).json()) as CacheBody;
     expect(totals(body).hits).toBe(11);
     expect(body.scope.legacy).toEqual({ turns: 1, hits: 5000, misses: 11 });
-    expect(body.scope.trendWindowDays).toBe(TRACE_RETENTION_DAYS);
+    expect(body.scope.trendWindowDays).toBe(CACHE_TREND_WINDOW_DAYS);
     // A turn that ran with the tier OFF is a different story from an
     // unattributable one, and must not be folded into `legacy`.
     // Mutation: count qwen3_5 turns by `cold_enabled` alone → disabled 3, enabled 4 → red.
@@ -1549,7 +1727,7 @@ describe('dashboard api — cache trend scoping', () => {
       ['error', 'cancelled']
         .map(
           (outcome, i) =>
-            `${JSON.stringify({ v: 2, traceId: `failed-${i}`, ts: Date.UTC(2026, 6, 22), model: 'm', outcome, endpoint: 'messages', dispatch: 'start', stream: true })}\n`,
+            `${JSON.stringify({ v: 2, traceId: `failed-${i}`, ts: localDayAt(-8), model: 'm', outcome, endpoint: 'messages', dispatch: 'start', stream: true })}\n`,
         )
         .join(''),
     );
@@ -1722,16 +1900,57 @@ describe('dashboard api — cache trend scoping', () => {
     expect(body.health.sidecarCaptureReached).toBe(10);
   });
 
-  // TRACE_RETENTION_DAYS is exported precisely so the window the UI prints and
-  // the window the pruner enforces can never drift. Asserting the literal 30
-  // passes whether `api.ts` imports the constant or hardcodes it, which defeats
+  // CACHE_TREND_WINDOW_DAYS is exported precisely so the window the UI prints and
+  // the window the queries enforce can never drift. Asserting the literal 30
+  // passes whether the handler uses the constant or hardcodes it, which defeats
   // the point — so pin the COUPLING: whatever the constant says, the payload
   // says.
-  it('reports the trend window as the trace retention constant, not a copy of it', async () => {
+  it('reports the trend window as the window constant, not a copy of it', async () => {
     const body = (await (await api.fetch('/api/cache')).json()) as CacheBody;
-    expect(body.scope.trendWindowDays).toBe(TRACE_RETENTION_DAYS);
+    expect(body.scope.trendWindowDays).toBe(CACHE_TREND_WINDOW_DAYS);
     // Guard the guard: a constant that went 0/NaN would make the assert vacuous.
-    expect(TRACE_RETENTION_DAYS).toBeGreaterThan(0);
+    expect(CACHE_TREND_WINDOW_DAYS).toBeGreaterThan(0);
+  });
+
+  // Trace rows are kept forever, so the 30-day window is the queries' own bound.
+  // The window is the 30 local days the page draws (today and the 29 before it),
+  // so a row from the evening before its first day is out, and every bucket
+  // (trend, excluded, health) drops it alike.
+  it('leaves rows older than the 30-day window out of every number', async () => {
+    const before = (await (await api.fetch('/api/cache')).json()) as CacheBody;
+    const old = (traceId: string, ts: number): Record<string, unknown> => ({
+      traceId,
+      ts,
+      coldHits: 40_000,
+      coldMisses: 400,
+      coldRoot: canonicalCacheRootPath,
+      coldEnabled: true,
+      coldCorruptions: 4,
+      coldCorruptionsTotal: 44,
+      coldWriteErrors: 4,
+      coldSidecarInstalled: 4,
+    });
+    writeTraceFile('2026-06-01-old.jsonl', [
+      old('old-40-days', localDayAt(-40, 10)),
+      old('old-eve', localDayAt(-CACHE_TREND_WINDOW_DAYS, 23, 30)),
+      { traceId: 'old-legacy', ts: localDayAt(-40, 11), coldHits: 7000, coldMisses: 70 },
+      { traceId: 'old-other', ts: localDayAt(-40, 12), coldHits: 8000, coldRoot: '/some/other/cache/mlx-paged-v1' },
+      { traceId: 'old-disabled', ts: localDayAt(-40, 13), coldEnabled: false },
+    ]);
+    await ingest();
+    const after = (await (await api.fetch('/api/cache')).json()) as CacheBody;
+    expect(after.trend).toEqual(before.trend);
+    expect(after.scope).toEqual(before.scope);
+    expect(after.health).toEqual(before.health);
+
+    // The first minute of the window's first day is in.
+    writeTraceFile('2026-06-02-edge.jsonl', [
+      { ...old('first-day', localDayAt(1 - CACHE_TREND_WINDOW_DAYS, 0, 1)), coldHits: 3, coldMisses: 1 },
+    ]);
+    await ingest();
+    const edge = (await (await api.fetch('/api/cache')).json()) as CacheBody;
+    expect(totals(edge)).toEqual({ hits: 14, misses: 4 });
+    expect(edge.trend[0].t).toBe(localDayAt(1 - CACHE_TREND_WINDOW_DAYS));
   });
 
   // F5: the UI must not carry a fifth hardcoded copy of the allowlist, so the
@@ -1807,7 +2026,7 @@ describe('dashboard api — production cache root (no explicit cacheRoot)', () =
         durationMs: 1,
         finishReason: 'stop',
         traceId: 'default-root-1',
-        ts: Date.UTC(2026, 6, 22, 9),
+        ts: localDayAt(-8, 9),
         coldHits: 23,
         coldMisses: 5,
         coldEnabled: true,

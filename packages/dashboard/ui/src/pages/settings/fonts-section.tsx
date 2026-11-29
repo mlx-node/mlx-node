@@ -1,15 +1,15 @@
 import { type CSSProperties, type ReactElement, type ReactNode, useId, useMemo, useState } from 'react';
 
-import { ChatMarkdown } from '../components/arc-x/chat-markdown/chat-markdown';
-import { CodePanel } from '../components/arc-x/code-panel/code-panel';
-import { CompactField } from '../components/arc-x/compact-field/compact-field';
-import { Button } from '../components/arc/button/button';
-import { Combobox } from '../components/arc/combobox/combobox';
-import { NumberField } from '../components/arc/number-field/number-field';
-import { fill } from '../lib/chat-strings';
-import { FONTS } from '../lib/fonts-strings';
-import { fontOptions, type LocalFontList, missingFamily, useLocalFonts } from '../lib/local-fonts';
-import { Page, PageHeader } from '../shell/page';
+import { ChatMarkdown } from '../../components/arc-x/chat-markdown/chat-markdown';
+import { CodePanel } from '../../components/arc-x/code-panel/code-panel';
+import { CompactField } from '../../components/arc-x/compact-field/compact-field';
+import { Button } from '../../components/arc/button/button';
+import { Combobox } from '../../components/arc/combobox/combobox';
+import { NumberField } from '../../components/arc/number-field/number-field';
+import { fill } from '../../lib/chat-strings';
+import { FONTS } from '../../lib/fonts-strings';
+import { fontOptions, type LocalFontList, missingFamily, useLocalFonts } from '../../lib/local-fonts';
+import { PageSection } from '../../shell/page';
 import {
   FONT_DEFAULTS,
   FONT_LIMITS,
@@ -18,12 +18,10 @@ import {
   type FontSettings,
   fontProperties,
   isDefaultFonts,
-  stockTypeProperties,
   useFonts,
-} from '../theme/fonts';
-import styles from './fonts.module.css';
+} from '../../theme/fonts';
+import styles from './settings.module.css';
 
-const ZONE_STYLE = stockTypeProperties() as CSSProperties;
 const READING_LINKS = { mode: 'work' } as const;
 
 function isFontFamily(value: string): value is FontFamily {
@@ -42,7 +40,15 @@ function fontNote(role: FontRole, family: FontFamily, list: LocalFontList): stri
   return fill(FONTS.missing, { family: missing, fallback: FONTS.fallbackName[role] });
 }
 
-function Row({ kind, label, children }: { kind: 'font' | 'size' | 'sample'; label: string; children: ReactNode }) {
+export function Row({
+  kind,
+  label,
+  children,
+}: {
+  kind: 'font' | 'size' | 'sample' | 'control';
+  label: string;
+  children: ReactNode;
+}): ReactElement {
   return (
     <div className={styles.row} data-row={kind}>
       <span className={styles.rowLabel}>{label}</span>
@@ -69,9 +75,9 @@ function FontGroup({ role, settings, list, onChange, sample }: GroupProps): Reac
   return (
     <section className={styles.group} aria-labelledby={titleId}>
       <div className={styles.groupHead}>
-        <h2 id={titleId} className={styles.groupTitle}>
+        <h3 id={titleId} className={styles.groupTitle}>
           {group.title}
-        </h2>
+        </h3>
         <p className={styles.groupDescription}>{group.description}</p>
       </div>
       <Row kind="font" label={FONTS.rows.font}>
@@ -127,7 +133,8 @@ function InterfaceSample({ settings }: { settings: FontSettings }): ReactElement
   );
 }
 
-export default function Fonts(): ReactElement {
+/** The Fonts part of Settings, Appearance: three groups, each a font, a size and a sample. */
+export function FontsSection(): ReactElement {
   const { settings, setFont, resetFonts } = useFonts();
   const list = useLocalFonts();
   const atDefaults = isDefaultFonts(settings);
@@ -144,47 +151,39 @@ export default function Fonts(): ReactElement {
   };
 
   return (
-    <div className={styles.zone} style={ZONE_STYLE}>
-      <Page width="reading">
-        <PageHeader
-          title={FONTS.title}
-          description={FONTS.description}
-          actions={
-            <Button
-              variant="secondary"
-              className={styles.reset}
-              aria-disabled={atDefaults || undefined}
-              onClick={reset}
-            >
-              {FONTS.reset}
-            </Button>
-          }
-        />
-        <div role="status" aria-live="polite" className="sr-only">
-          {resetDone && atDefaults ? FONTS.resetDone : ''}
-        </div>
-        <FontGroup
-          role="reading"
-          settings={settings}
-          list={list}
-          onChange={change}
-          sample={<ChatMarkdown text={FONTS.readingSample} links={READING_LINKS} />}
-        />
-        <FontGroup
-          role="code"
-          settings={settings}
-          list={list}
-          onChange={change}
-          sample={<CodePanel code={FONTS.codeSample} />}
-        />
-        <FontGroup
-          role="ui"
-          settings={settings}
-          list={list}
-          onChange={change}
-          sample={<InterfaceSample settings={settings} />}
-        />
-      </Page>
-    </div>
+    <PageSection
+      title={FONTS.title}
+      description={FONTS.description}
+      actions={
+        <Button variant="secondary" className={styles.reset} aria-disabled={atDefaults || undefined} onClick={reset}>
+          {FONTS.reset}
+        </Button>
+      }
+    >
+      <div role="status" aria-live="polite" className="sr-only">
+        {resetDone && atDefaults ? FONTS.resetDone : ''}
+      </div>
+      <FontGroup
+        role="reading"
+        settings={settings}
+        list={list}
+        onChange={change}
+        sample={<ChatMarkdown text={FONTS.readingSample} links={READING_LINKS} />}
+      />
+      <FontGroup
+        role="code"
+        settings={settings}
+        list={list}
+        onChange={change}
+        sample={<CodePanel code={FONTS.codeSample} />}
+      />
+      <FontGroup
+        role="ui"
+        settings={settings}
+        list={list}
+        onChange={change}
+        sample={<InterfaceSample settings={settings} />}
+      />
+    </PageSection>
   );
 }

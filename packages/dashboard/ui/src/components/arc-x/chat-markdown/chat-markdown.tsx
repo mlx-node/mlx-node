@@ -77,9 +77,16 @@ function MarkdownBody(props: ChatMarkdownProps): ReactElement {
   const imagesAsAlt = props.images === 'alt';
   // Keyed on what the rule means, so a caller's `{ mode: 'work' }` literal does not redraw every node.
   const hosts = links.mode === 'chat' ? links.hosts : null;
+  const settled = !streaming;
   const chat = useMemo<ChatMd>(
-    () => ({ links: hosts === null ? { mode: 'work' } : { mode: 'chat', hosts }, citations, onCite, imagesAsAlt }),
-    [hosts, citations, onCite, imagesAsAlt],
+    () => ({
+      links: hosts === null ? { mode: 'work' } : { mode: 'chat', hosts },
+      citations,
+      onCite,
+      imagesAsAlt,
+      settled,
+    }),
+    [hosts, citations, onCite, imagesAsAlt, settled],
   );
   const latest = useMemo(() => visibleText(props.text), [props.text]);
   const content = usePacedText(latest, streaming);

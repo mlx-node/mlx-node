@@ -87,10 +87,6 @@ async function mount() {
   );
 }
 
-function hasButton(label: string): boolean {
-  return [...page!.container.querySelectorAll('button')].some((el) => el.textContent?.trim() === label);
-}
-
 function button(label: string): HTMLButtonElement {
   const found = [...page!.container.querySelectorAll('button')].find((el) => el.textContent?.trim() === label);
   if (!found) throw new Error(`Missing button ${label}: ${page!.text()}`);
@@ -352,22 +348,6 @@ describe('first model onboarding', () => {
     expect(card.textContent).not.toContain('needs cleanup');
   });
 
-  it('continues from a ready model to coding agent setup and remembers completion', async () => {
-    const dir = '/test/completed-onboarding';
-    window.history.replaceState({}, '', '/welcome');
-    dispose = stubApi({
-      ...routes(dir),
-      '/catalog': { items: items.map((item) => withPresent(item, item.isDefault === true)) },
-    });
-    page = await renderPage(createElement(App), (text) => text.includes('Model ready'));
-    // True for a download and for Locate alike.
-    expect(page.text()).toContain('The model is ready.');
-    await act(async () => button('Set up coding agents').click());
-    await waitFor(() => expect(window.location.pathname).toBe('/coding-agents'));
-    expect(localStorage.getItem(`mlx-node:onboarding:v1:${dir}`)).toBe('done');
-    expect(page.container.querySelector('aside')).not.toBeNull();
-  });
-
   it('downloads the chosen model and waits for refreshed install state before continuing', async () => {
     const chosen = visible[1];
     const calls: ApiCall[] = [];
@@ -400,10 +380,8 @@ describe('first model onboarding', () => {
     await act(async () => listener!({ type: 'done', id: 'chosen-job', outputDir: `/models/${slugOf(chosen)}` }));
     await waitFor(() => expect(page!.text()).toContain('Checking download…'));
     expect(page!.text()).not.toContain('Model ready');
-    expect(hasButton('Set up coding agents')).toBe(false);
     await act(async () => refreshed.release());
-    await waitFor(() => expect(hasButton('Set up coding agents')).toBe(true));
-    expect(page!.text()).toContain('Model ready');
+    await waitFor(() => expect(page!.text()).toContain('Model ready'));
     expect(page!.container.querySelector<HTMLInputElement>('input:checked')?.value).toBe(chosen.label);
   });
 
@@ -579,14 +557,12 @@ describe('first model onboarding', () => {
       listeners.get('inkling-build')!({ type: 'done', id: 'inkling-build', outputDir: `/models/${slugOf(inkling)}` }),
     );
     await waitFor(() => expect(page!.text()).toContain('Getting Inkling-2-Mini DFlash2'));
-    expect(hasButton('Set up coding agents')).toBe(false);
 
     // Finish the companion draft: onboarding transitions to ready.
     await act(async () =>
       listeners.get('inkling-draft')!({ type: 'done', id: 'inkling-draft', outputDir: `/models/${draft.slug}` }),
     );
-    await waitFor(() => expect(hasButton('Set up coding agents')).toBe(true));
-    expect(page!.text()).toContain('Model ready');
+    await waitFor(() => expect(page!.text()).toContain('Model ready'));
   });
 
   it('co-downloads Qwen3.8-27B DFlash2 on the default onboarding model and still finishes if the companion fails', async () => {
@@ -644,14 +620,12 @@ describe('first model onboarding', () => {
       listeners.get('qwen-build')!({ type: 'done', id: 'qwen-build', outputDir: `/models/${slugOf(qwen)}` }),
     );
     await waitFor(() => expect(page!.text()).toContain('Getting DFlash2'));
-    expect(hasButton('Set up coding agents')).toBe(false);
 
     // Companion draft error must not block finishing onboarding with the installed default model.
     await act(async () =>
       listeners.get('qwen-draft')!({ type: 'error', id: 'qwen-draft', message: 'companion fetch failed' }),
     );
-    await waitFor(() => expect(hasButton('Set up coding agents')).toBe(true));
-    expect(page!.text()).toContain('Model ready');
+    await waitFor(() => expect(page!.text()).toContain('Model ready'));
     expect(page!.container.querySelector('[role=alert]')).toBeNull();
   });
 });

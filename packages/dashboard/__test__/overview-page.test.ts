@@ -7,7 +7,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import type { ApiCall } from '../src/runtime.js';
-import type { ModelsResponse, RuntimeLive } from '../ui/src/lib/types.js';
+import type { ModelsResponse, RuntimeLive, TokenActivity } from '../ui/src/lib/types.js';
 import Overview from '../ui/src/pages/overview.js';
 import {
   busyTotals,
@@ -65,6 +65,57 @@ const GGUF_MODELS: ModelsResponse = {
   dir: '/models',
 };
 
+/** Three recorded days in the 53-week grid: parts add up to `tokens`, stats agree with the days. */
+const TOKEN_ACTIVITY: TokenActivity = {
+  today: '2026-11-25',
+  firstDay: '2026-10-30',
+  grid: { start: '2025-11-24', weeks: 53, weekStart: 'monday' },
+  days: [
+    {
+      day: '2026-10-30',
+      tokens: 412_000,
+      cached: 280_000,
+      input: 92_000,
+      output: 40_000,
+      reasoning: 8_000,
+      turns: 31,
+      longestMs: 48_200,
+      longestTs: Date.UTC(2026, 9, 30, 14, 5),
+    },
+    {
+      day: '2026-11-12',
+      tokens: 883_600,
+      cached: 610_000,
+      input: 190_000,
+      output: 83_600,
+      reasoning: 21_000,
+      turns: 58,
+      longestMs: 125_000,
+      longestTs: Date.UTC(2026, 10, 12, 9, 40),
+    },
+    {
+      day: '2026-11-25',
+      tokens: 1_238_402,
+      cached: 812_000,
+      input: 310_112,
+      output: 116_290,
+      reasoning: 30_000,
+      turns: 42,
+      longestMs: 20_460_000,
+      longestTs: Date.UTC(2026, 10, 25, 13, 5),
+    },
+  ],
+  before: 0,
+  stats: {
+    lifetime: { tokens: 2_534_002, turns: 131, activeDays: 3 },
+    peak: { day: '2026-11-25', tokens: 1_238_402 },
+    longestTurn: { ms: 20_460_000, ts: Date.UTC(2026, 10, 25, 13, 5), day: '2026-11-25' },
+    longestStreak: { days: 1, from: '2026-11-25', to: '2026-11-25' },
+    currentStreak: { days: 1, activeToday: true },
+    lastActiveDay: '2026-11-25',
+  },
+};
+
 function routes(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     '/metrics/summary': summary(),
@@ -73,6 +124,7 @@ function routes(overrides: Record<string, unknown> = {}): Record<string, unknown
     '/models': GGUF_MODELS,
     '/cache': cacheResponse(),
     '/downloads': { jobs: [] },
+    '/metrics/token-activity': TOKEN_ACTIVITY,
     ...overrides,
   };
 }

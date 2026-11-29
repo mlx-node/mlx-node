@@ -16,8 +16,6 @@ import type { ShellStatus } from './use-shell-status';
 export interface SidebarProps {
   status: ShellStatus;
   rail: boolean;
-  settingsOpen: boolean;
-  onSettingsOpenChange: (open: boolean) => void;
 }
 
 interface Badge {
@@ -102,7 +100,7 @@ function NavItem({ route, badge, rail }: { route: AppRoute; badge: Badge | null;
 }
 
 /** Nav items in three sections, then the live status footer. */
-export function Sidebar({ status, rail, settingsOpen, onSettingsOpenChange }: SidebarProps): ReactElement {
+export function Sidebar({ status, rail }: SidebarProps): ReactElement {
   // Labels fade only after a mode switch, never on the first paint.
   const [shownRail, setShownRail] = useState(rail);
   const [switched, setSwitched] = useState(false);
@@ -142,12 +140,7 @@ export function Sidebar({ status, rail, settingsOpen, onSettingsOpenChange }: Si
           </LayoutGroup>
         </nav>
       </div>
-      <StatusFooter
-        status={status}
-        rail={rail}
-        settingsOpen={settingsOpen}
-        onSettingsOpenChange={onSettingsOpenChange}
-      />
+      <StatusFooter status={status} rail={rail} />
     </aside>
   );
 }

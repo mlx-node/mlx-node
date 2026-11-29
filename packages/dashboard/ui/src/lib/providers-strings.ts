@@ -3,8 +3,6 @@ export const PROVIDERS = {
   nav: 'Web Search',
   description: 'Search and crawl providers for Chat and Work. Keys are kept in the macOS Keychain.',
   checkAll: 'Check all keys',
-  settingsLink: 'Open Web Search settings',
-  settingsLabel: 'Web search',
   commandGroup: 'Web Search',
   names: { exa: 'Exa', deepseek: 'DeepSeek', brave: 'Brave', firecrawl: 'Firecrawl' },
   roles: {

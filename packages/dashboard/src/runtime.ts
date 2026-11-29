@@ -47,6 +47,7 @@ import type { GitDeps } from './chat/work-git.js';
 import { CodingAgentsService } from './coding-agents.js';
 import type { CodingAgentsOptions } from './coding-agents.js';
 import { DownloadManager, type DownloadEvent } from './download.js';
+import { GithubService, type GithubDeps } from './github/service.js';
 import { createLiveWatcher, type LiveEvent } from './live.js';
 import { defaultModelsDir } from './models.js';
 import {
@@ -163,6 +164,8 @@ export interface DashboardRuntimeOptions {
   moveToTrash?: (path: string) => Promise<void>;
   /** Host GPU capability probe for `GET /api/host` (tests / dev harness). Default: out-of-process probe on non-darwin hosts. */
   probeHostGpu?: () => Promise<CatalogGpuInfo | undefined>;
+  /** Tests: how the GitHub routes find and run `gh`, and their clock. Default: the real `gh` with Work's env and `PATH`. */
+  github?: Partial<GithubDeps>;
 }
 
 /** One API call, addressed the way `fetch` would address it. */
@@ -384,6 +387,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       return chatOpts.workPath === undefined ? readPathEnv(base) : chatOpts.workPath(base, workHome);
     },
   });
+  const github = new GithubService({ base: workBase, home: workHome, loginPath: workLoginPath, ...opts.github });
   const readEndpoint = chatOpts.readEndpoint ?? (() => readDesktopEndpoint());
   const chat = new ChatService({
     paths,
@@ -442,6 +446,7 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
     chat,
     providers,
     systemone,
+    github,
     hostGpu,
   };
 
