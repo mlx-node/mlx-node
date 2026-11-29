@@ -1,4 +1,4 @@
-# Golden values of bridge outputs, one route per line. native: proven bit-identical to the MLX fork (pin 053e43fec). promoted: MLX's own F32 QuantizedMatmul graph, re-captured on pin bcad39304 after upstream 494c8a6c9.
+# Golden values of bridge outputs, one route per line. native: proven bit-identical to the MLX fork (pin 053e43fec). promoted: MLX's own F32 QuantizedMatmul graph, re-captured on pin 84be893fe after upstream bff10220c (#4682), ba8c005c1 (#4787), 6d38ff93d (#4860), and 5cabdf509 (#4890).
 # One line per case in the gate test's order: first 6 bytes of SHA-256 over dtype, shape and output bytes, base64url, then the route.
 applegpu_g17s = machine
 applegpu_g14d = route
@@ -55,20 +55,20 @@ xy4RPg8n promoted
 xy4RPg8n promoted
 3Ljf31rv promoted
 3Ljf31rv promoted
-ar60g0v6 promoted
-ar60g0v6 promoted
+-BUvAcQv promoted
+-BUvAcQv promoted
 YIqRzM_8 promoted
 YIqRzM_8 promoted
 t2FQ8Y8H promoted
 t2FQ8Y8H promoted
-xUAznE03 promoted
-xUAznE03 promoted
-xUAznE03 promoted
-xUAznE03 promoted
-ezXdbi2P promoted
-ezXdbi2P promoted
-OxYNpeIa promoted
-OxYNpeIa promoted
+YMsBrUDO promoted
+YMsBrUDO promoted
+YMsBrUDO promoted
+YMsBrUDO promoted
+AtlyKLXc promoted
+AtlyKLXc promoted
+vrNSuqTo promoted
+vrNSuqTo promoted
 vpkqdS9o promoted
 vpkqdS9o promoted
 ltcKugQf promoted
@@ -103,8 +103,8 @@ RDuTeGxt promoted
 RDuTeGxt promoted
 htela52q promoted
 htela52q promoted
-u3i1ZAsK promoted
-u3i1ZAsK promoted
+4JChbplJ promoted
+4JChbplJ promoted
 xUiuhJ_r promoted
 xUiuhJ_r promoted
 dBahxcKq promoted
@@ -113,7 +113,7 @@ dkp3zJpR promoted
 dkp3zJpR promoted
 dkp3zJpR promoted
 dkp3zJpR promoted
-6QGtnmrE promoted
-6QGtnmrE promoted
-YFFaQ2X8 promoted
-YFFaQ2X8 promoted
+-Z6_29ei promoted
+-Z6_29ei promoted
+sKm1-QTu promoted
+sKm1-QTu promoted
