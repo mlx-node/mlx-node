@@ -360,7 +360,12 @@ if (sign) {
 rmSync(STAGE, { recursive: true, force: true });
 
 // Validate the final (including signed) artifact before advertising its path.
-await verifyBundledCli(appPath);
+await verifyBundledCli({
+  executable: join(appPath, 'Contents', 'MacOS', APP_NAME),
+  resourcesDir: resources,
+  addonFile: NATIVE_FILES[0],
+  platform: 'darwin',
+});
 
 // One canonical path for everything downstream. The release workflow used to
 // spell `out/Portato.app` in four places; packager puts the bundle inside a
