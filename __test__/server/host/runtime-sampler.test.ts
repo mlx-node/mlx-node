@@ -697,7 +697,7 @@ describe('runtime sampler', () => {
       },
     });
     await landed();
-    expect(readLive().stateCache).toEqual({ dir: '/x', limitBytes: 123 });
+    expect(readLive().stateCache).toEqual({ dir: resolve('/x'), limitBytes: 123 });
   });
 
   it('the heartbeat carries a relative cache dir as an absolute one', async () => {

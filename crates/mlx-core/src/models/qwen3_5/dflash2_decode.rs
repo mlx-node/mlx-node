@@ -815,6 +815,11 @@ impl Qwen35DFlash2Stepper<'_> {
         let (logits, taps) = match result {
             Ok(output) => output,
             Err(error) => {
+                if let (Some(gdn_blobs), Some(caches)) =
+                    (self.gdn_blobs.as_ref(), self.inner.caches.as_mut())
+                {
+                    let _ = gdn_blobs.apply_views(caches);
+                }
                 let _ =
                     crate::engine::spec_paged::SpecPagedCache::commit_cycle(self, seq, ticket, 0);
                 return Err(error);
@@ -839,6 +844,11 @@ impl Qwen35DFlash2Stepper<'_> {
                 match self.patch_device_rows(ids, drafted) {
                     Ok(ids) => ids,
                     Err(error) => {
+                        if let (Some(gdn_blobs), Some(caches)) =
+                            (self.gdn_blobs.as_ref(), self.inner.caches.as_mut())
+                        {
+                            let _ = gdn_blobs.apply_views(caches);
+                        }
                         let _ = crate::engine::spec_paged::SpecPagedCache::commit_cycle(
                             self, seq, ticket, 0,
                         );
@@ -1496,8 +1506,13 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
         timeline::mark(Mark::CommitKv);
         // When tracking full-block boundaries for turn-end image state capture,
         // snapshot the exact GDN state at the crossed block boundary BEFORE
-        // `retain` swaps parity — right now `self.inner.caches` holds the
-        // post-fold settled GDN state at `prev`.
+        // `retain_from_caches` swaps parity / advances cells — right now
+        // `self.inner.caches` holds the post-fold settled GDN state at `prev`.
+        let caches = self
+            .inner
+            .caches
+            .as_deref()
+            .ok_or_else(|| Error::from_reason("Qwen3.8 DFlash2 target caches are absent"))?;
         let crossed_boundary = self.boundary_tracker.as_ref().and_then(|tracker| {
             let prev = tracker.committed_len;
             let next = prev + keep;
@@ -1506,10 +1521,6 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
         });
         let boundary_linear = if let Some((_, _, delta)) = crossed_boundary {
             let gdn_blobs = self.gdn_blobs.as_ref().ok_or_else(missing_cells)?;
-            let caches =
-                self.inner.caches.as_deref().ok_or_else(|| {
-                    Error::from_reason("Qwen3.8 DFlash2 target caches are absent")
-                })?;
             Some(gdn_blobs.snapshot_after_prefix(caches, &tape, delta)?)
         } else {
             None
@@ -1517,7 +1528,7 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
         self.gdn_blobs
             .as_mut()
             .ok_or_else(missing_cells)?
-            .retain(&tape, keep)?;
+            .retain_from_caches(&tape, keep, caches)?;
         timeline::mark(Mark::CommitGdn);
         let track_boundary = self.boundary_tracker.is_some();
         let fused_keep =
@@ -1642,6 +1653,9 @@ impl DsparkStepper for Qwen35DFlash2Stepper<'_> {
 
     fn eval_boundary(&self, token: &MxArray) {
         if self.inner.is_moe() {
+            if !crate::accelerator::supports_async_overlap() {
+                return;
+            }
             let mut arrays: Vec<&MxArray> = Vec::new();
             crate::models::forward::CollectCacheArrays::collect_arrays(
                 &self.inner.caches,
@@ -4142,13 +4156,16 @@ pub(crate) mod paged_dflash2_tests {
         Ok(())
     }
 
-    /// A draft uses the pool on Metal and the speculative flat lane off
-    /// Metal. Mutation L1 (requiring a pool in both cases) turns this red.
+    /// A draft uses the pool when a GPU paged backend (Metal or CUDA) is active
+    /// and the speculative flat lane when no pool is attached. Mutation L1
+    /// (requiring a pool in both cases) turns this red.
     #[test]
     fn dflash2_companion_selects_pool_or_flat_backend() {
         use crate::engine::backend::ChatBackend;
         use crate::engine::plan::{MediaCapabilities, TurnPath, TurnPlan, TurnRequest};
-        if super::tests::metal_is_default_device() {
+        if crate::engine::persistence::paged_kv_backend_available()
+            && unsafe { mlx_sys::mlx_default_device() } == 1
+        {
             let inner = tiny_paged_int8_dflash_inner(0x5_8008);
             inner
                 .require_dflash2_pool()

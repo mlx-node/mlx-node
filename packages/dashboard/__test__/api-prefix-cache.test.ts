@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +15,51 @@ import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js
 const NS_A = '0123456789abcdef0123456789abcdef';
 const NS_B = 'fedcba9876543210fedcba9876543210';
 const DARWIN = process.platform === 'darwin';
+const WIN32 = process.platform === 'win32';
+const WIN_LOCKFILEEX_PS = [
+  'Add-Type -TypeDefinition @"',
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'using Microsoft.Win32.SafeHandles;',
+  'public static class ApiTestWinLock {',
+  '  [StructLayout(LayoutKind.Sequential)]',
+  '  public struct OVERLAPPED { public IntPtr a; public IntPtr b; public uint c; public uint d; public IntPtr e; }',
+  '  [DllImport("kernel32.dll", SetLastError = true)]',
+  '  public static extern bool LockFileEx(SafeFileHandle h, uint flags, uint reserved, uint lo, uint hi, ref OVERLAPPED ov);',
+  '  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
+  '  public static extern SafeFileHandle CreateFileW(string p, uint access, uint share, IntPtr sa, uint disp, uint attrs, IntPtr tmpl);',
+  '}',
+  '"@',
+  '$h = [ApiTestWinLock]::CreateFileW($args[0], [uint32]0xC0000000L, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x80, [IntPtr]::Zero)',
+  'if ($h.IsInvalid) { exit 4 }',
+  '$ov = New-Object ApiTestWinLock+OVERLAPPED',
+  'if (-not [ApiTestWinLock]::LockFileEx($h, [uint32]3, [uint32]0, [uint32]1, [uint32]0, [ref]$ov)) { $h.Dispose(); exit 3 }',
+  '[Console]::Out.WriteLine("ok")',
+  '[Console]::Out.Flush()',
+  '[Console]::In.ReadLine() | Out-Null',
+  '$h.Dispose()',
+].join('\n');
+
+function winLockFileEx(path: string): Promise<{ result: 'ok' | number; release: () => Promise<void> }> {
+  const script = join(base, `win-lock-${String(Math.random()).slice(2)}.ps1`);
+  writeFileSync(script, WIN_LOCKFILEEX_PS);
+  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, path], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const exited = new Promise<number>((resolve) => child.once('exit', (code) => resolve(code ?? -1)));
+  const release = async (): Promise<void> => {
+    child.stdin.end();
+    await exited;
+  };
+  return new Promise((resolve) => {
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += chunk.toString();
+      if (out.includes('ok')) resolve({ result: 'ok', release });
+    });
+    void exited.then((code) => resolve({ result: code, release }));
+  });
+}
 
 let base: string;
 let root: string;
@@ -204,6 +250,30 @@ describe('DELETE /api/cache/prefix/:namespace', () => {
     expect(done).toMatchObject({ ok: true, body: { removed: 1, done: true, directoryRemoved: true } });
     expect(existsSync(dir)).toBe(false);
   });
+
+  it.runIf(WIN32)(
+    'reports live LockFileEx state on GET with canLock=false and refuses DELETE with 409 no-lock-check on Windows',
+    { timeout: 15_000 },
+    async () => {
+      const dir = namespace(root, NS_A, { a: 1 });
+      const winLock = await winLockFileEx(join(dir, 'lock'));
+      try {
+        expect(winLock.result).toBe('ok');
+        const whileHeld = await list();
+        expect(whileHeld.canLock).toBe(false);
+        expect(whileHeld.roots[0]!.namespaces.find((ns) => ns.namespace === NS_A)?.lock).toBe('held');
+      } finally {
+        await winLock.release();
+      }
+      const afterRelease = await list();
+      expect(afterRelease.canLock).toBe(false);
+      expect(afterRelease.roots[0]!.namespaces.find((ns) => ns.namespace === NS_A)?.lock).toBe('free');
+
+      const refused = await remove(NS_A, { root, openedMs: openedOf(dir) });
+      expect(refused).toMatchObject({ ok: false, status: 409, reason: 'no-lock-check' });
+      expect(readdirSync(dir).sort()).toEqual(['a', 'lock']);
+    },
+  );
 
   it('refuses a body without the listed open time', async () => {
     const dir = namespace(root, NS_A, { a: 1 });

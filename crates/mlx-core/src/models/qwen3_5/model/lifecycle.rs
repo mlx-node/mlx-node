@@ -655,12 +655,21 @@ impl Qwen35Inner {
         }
     }
 
-    /// Metal verifies DFlash2 on the block-paged pool with the fused GDN
-    /// kernel, so a pool load refuses an off-contract GDN layer before its
-    /// first prefill. Off-Metal dense loads use the eager flat lane; MoE has
-    /// no flat DFlash2 lane and refuses any pool-less load.
+    /// Paged DFlash2 verifies on the block-paged pool with the fused deferred
+    /// GDN kernel (Metal complete kernel or CUDA `prepare_batched` +
+    /// `fused_step_deferred`), so a pool load refuses an off-contract GDN layer
+    /// before its first prefill. Dense loads without a pool use the eager flat
+    /// lane; MoE DFlash2 currently requires Metal (`supports_moe_dflash2`).
     pub(crate) fn require_dflash2_pool(&self) -> Result<()> {
         if self.is_moe() {
+            if self.dflash2.is_some()
+                && !crate::engine::persistence::compiled_forward_backend_available()
+            {
+                return Err(Error::from_reason(
+                    "Qwen3.5 MoE DFlash2 currently requires Metal; load without the companion \
+                     (autoLoadDraft: false)",
+                ));
+            }
             if self.dflash2.is_some() {
                 for (index, layer) in self.layers.iter().enumerate() {
                     if let crate::models::qwen3_5::decoder_layer::AttentionType::Linear(gdn) =

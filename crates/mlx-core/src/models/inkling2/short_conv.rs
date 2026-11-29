@@ -253,22 +253,19 @@ pub fn dynamic_short_conv(
     }
 }
 
-/// Fused Metal `k = 4` causal ShortConv (static when `dyn_taps` is `None`, dynamic global when
-/// `Some`), updating `history` in place. Falls back to the pure-MLX implementation on non-Metal
-/// devices or when `kernel_size != 4`.
+/// Fused GPU (Metal or CUDA) `k = 4` causal ShortConv (static when `dyn_taps` is `None`, dynamic
+/// global when `Some`), updating `history` in place. Falls back to the pure-MLX implementation on
+/// CPU or when `kernel_size != 4`.
 pub fn fused_short_conv_k4(
     x: &MxArray,
     weight: &MxArray,
     dyn_taps: Option<&MxArray>,
     history: &mut MxArray,
 ) -> Result<MxArray> {
-    #[cfg(target_os = "macos")]
-    {
-        if unsafe { mlx_sys::mlx_metal_is_available() } && weight.shape_at(1)? == 4 {
-            let (y, hist_out) = super::kernels::inkling2_sconv_k4(x, weight, history, dyn_taps)?;
-            *history = hist_out;
-            return Ok(y);
-        }
+    if crate::engine::persistence::paged_kv_backend_available() && weight.shape_at(1)? == 4 {
+        let (y, hist_out) = super::kernels::inkling2_sconv_k4(x, weight, history, dyn_taps)?;
+        *history = hist_out;
+        return Ok(y);
     }
     match dyn_taps {
         Some(dyn_t) => dynamic_short_conv(x, weight, dyn_t, history),
@@ -974,7 +971,6 @@ pub fn fused_short_conv_ragged_taped(
     )
 }
 
-#[cfg(target_os = "macos")]
 fn record_ragged_tapes(
     x: &MxArray,
     histories: &[&mut MxArray],
@@ -1003,7 +999,6 @@ fn record_ragged_tapes(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn prepare_cu_seqlens(
     num_seqs: usize,
     cu_seqlens_q: &[usize],
@@ -1021,7 +1016,6 @@ fn prepare_cu_seqlens(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn write_back_ragged_histories(
     histories: &mut [&mut MxArray],
     hist_out: MxArray,
@@ -1040,7 +1034,6 @@ fn write_back_ragged_histories(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn dispatch_ragged_history<R>(
     histories: &mut [&mut MxArray],
     channels: i64,
@@ -1058,7 +1051,6 @@ fn dispatch_ragged_history<R>(
     Ok(res)
 }
 
-#[cfg(target_os = "macos")]
 fn dispatch_ragged_kv_histories<R>(
     k_histories: &mut [&mut MxArray],
     v_histories: &mut [&mut MxArray],
@@ -1093,7 +1085,7 @@ pub fn fused_short_conv_ragged_residual_taped_tree(
     res_b: Option<&MxArray>,
     histories: &mut [&mut MxArray],
     cu_seqlens_q: &[usize],
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] cu_seqlens_arr: Option<&MxArray>,
+    cu_seqlens_arr: Option<&MxArray>,
     mut tapes: Option<&mut [&mut Option<StreamShortConvTape>]>,
     tree_rows: Option<&MxArray>,
 ) -> Result<MxArray> {
@@ -1105,11 +1097,12 @@ pub fn fused_short_conv_ragged_residual_taped_tree(
         )));
     }
     let c = x.shape_at(1)?;
-    #[cfg(target_os = "macos")]
     let all_non_empty = (0..num_seqs).all(|s| cu_seqlens_q[s + 1] > cu_seqlens_q[s]);
 
-    #[cfg(target_os = "macos")]
-    if unsafe { mlx_sys::mlx_metal_is_available() } && weight.shape_at(1)? == 4 && all_non_empty {
+    if crate::engine::persistence::paged_kv_backend_available()
+        && weight.shape_at(1)? == 4
+        && all_non_empty
+    {
         record_ragged_tapes(x, histories, cu_seqlens_q, c, tapes)?;
         if num_seqs == 1 && res_a.is_none() && res_b.is_none() {
             let (y, hist_out) = super::kernels::inkling2_sconv_k4_tree(
@@ -1141,7 +1134,7 @@ pub fn fused_short_conv_ragged_residual_taped_tree(
 
     if tree_rows.is_some() {
         return Err(Error::from_reason(
-            "fused_short_conv_ragged_residual_taped_tree: tree_rows requires Metal k=4 kernel",
+            "fused_short_conv_ragged_residual_taped_tree: tree_rows requires GPU (Metal or CUDA) k=4 kernel",
         ));
     }
 
@@ -1247,7 +1240,7 @@ pub fn fused_short_conv_kv_prep_taped_tree(
     k_histories: &mut [&mut MxArray],
     v_histories: &mut [&mut MxArray],
     cu_seqlens_q: &[usize],
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] cu_seqlens_arr: Option<&MxArray>,
+    cu_seqlens_arr: Option<&MxArray>,
     k_tapes: Option<&mut [&mut Option<StreamShortConvTape>]>,
     v_tapes: Option<&mut [&mut Option<StreamShortConvTape>]>,
     num_kv_heads: usize,
@@ -1262,13 +1255,10 @@ pub fn fused_short_conv_kv_prep_taped_tree(
             "fused_short_conv_kv_prep_taped: invalid sequence count",
         ));
     }
-    #[cfg(target_os = "macos")]
     let kv_dim = (num_kv_heads * head_dim) as i64;
-    #[cfg(target_os = "macos")]
     let all_non_empty = (0..num_seqs).all(|s| cu_seqlens_q[s + 1] > cu_seqlens_q[s]);
 
-    #[cfg(target_os = "macos")]
-    if unsafe { mlx_sys::mlx_metal_is_available() }
+    if crate::engine::persistence::paged_kv_backend_available()
         && k_weight.shape_at(1)? == 4
         && v_weight.shape_at(1)? == 4
         && all_non_empty
@@ -1308,7 +1298,7 @@ pub fn fused_short_conv_kv_prep_taped_tree(
 
     if tree_rows.is_some() {
         return Err(Error::from_reason(
-            "fused_short_conv_kv_prep_taped_tree: tree_rows requires Metal k=4 kernel",
+            "fused_short_conv_kv_prep_taped_tree: tree_rows requires GPU (Metal or CUDA) k=4 kernel",
         ));
     }
 
@@ -1340,7 +1330,7 @@ pub fn fused_short_conv_kv_prep_taped(
     k_histories: &mut [&mut MxArray],
     v_histories: &mut [&mut MxArray],
     cu_seqlens_q: &[usize],
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] cu_seqlens_arr: Option<&MxArray>,
+    cu_seqlens_arr: Option<&MxArray>,
     k_tapes: Option<&mut [&mut Option<StreamShortConvTape>]>,
     v_tapes: Option<&mut [&mut Option<StreamShortConvTape>]>,
     num_kv_heads: usize,
@@ -1371,7 +1361,6 @@ pub fn fused_short_conv_kv_prep_taped(
 
 /// Fused K+V ShortConv + K L2-clip + V RMSNorm + in-place PagedKVWrite (INT8-KTM & BF16)
 /// with optional speculative verify `tree_rows`.
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fused_short_conv_kv_prep_paged_taped_tree(
     k_raw: &MxArray,
@@ -1405,11 +1394,9 @@ pub fn fused_short_conv_kv_prep_paged_taped_tree(
             "fused_short_conv_kv_prep_paged_taped: invalid sequence count",
         ));
     }
-    #[cfg(target_os = "macos")]
     let kv_dim = (num_kv_heads * head_dim) as i64;
-    #[cfg(target_os = "macos")]
     let all_non_empty = (0..num_seqs).all(|s| cu_seqlens_q[s + 1] > cu_seqlens_q[s]);
-    if !unsafe { mlx_sys::mlx_metal_is_available() }
+    if !crate::engine::persistence::paged_kv_backend_available()
         || k_raw.dtype()? != DType::BFloat16
         || v_raw.dtype()? != DType::BFloat16
         || k_weight.shape_at(1)? != 4
@@ -1459,9 +1446,8 @@ pub fn fused_short_conv_kv_prep_paged_taped_tree(
 /// Fused K+V ShortConv + K L2-clip + V RMSNorm + in-place PagedKVWrite (INT8-KTM & BF16)
 /// for `N >= 1` packed sequences with zero intermediate `[T, H_kv, D]` DRAM roundtrip.
 ///
-/// Returns `Ok(Some((k_pool', v_pool', k_scale', v_scale')))` when the fused Metal kernel
+/// Returns `Ok(Some((k_pool', v_pool', k_scale', v_scale')))` when the fused GPU kernel
 /// executed, or `Ok(None)` when the caller should fall back to separate `kv_prep` + `PagedKVWrite`.
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fused_short_conv_kv_prep_paged_taped(
     k_raw: &MxArray,

@@ -5790,6 +5790,51 @@ unsafe extern "C-unwind" {
     -> *mut mlx_array;
     pub fn mlx_array_ensure_cuda_device(arr: *mut mlx_array) -> *mut mlx_array;
     pub fn mlx_array_cuda_host_bytes(arr: *mut mlx_array) -> usize;
+    /// External zero-initialized CUDA device KV plane allocated directly via
+    /// `cudaMallocAsync`/`cudaMalloc` (outside `cu::allocator()`, so MLX's
+    /// `active_memory_` does not double-count `LayerKVPool`). Returns null on
+    /// non-CUDA builds, invalid shape/dtype, or allocation failure.
+    pub fn mlx_array_alloc_cuda_kv_plane(
+        shape: *const i64,
+        ndim: usize,
+        dtype_code: i32,
+    ) -> *mut mlx_array;
+    /// Synchronized device-to-device byte copy between CUDA KV plane arrays.
+    pub fn mlx_cuda_kv_copy_d2d(
+        dst: *mut mlx_array,
+        dst_byte_offset: usize,
+        src: *const mlx_array,
+        src_byte_offset: usize,
+        nbytes: usize,
+    ) -> bool;
+    /// Batched, synchronized device-to-device byte copies between CUDA KV plane
+    /// arrays, executed in order on the dedicated CUDA alloc/copy stream.
+    pub fn mlx_cuda_kv_copy_d2d_batch(
+        dsts: *const *mut mlx_array,
+        dst_offsets: *const usize,
+        srcs: *const *const mlx_array,
+        src_offsets: *const usize,
+        nbytes: *const usize,
+        count: usize,
+    ) -> bool;
+    /// Batched, synchronized device-to-host byte copies from CUDA KV plane
+    /// arrays into caller-owned host buffers.
+    pub fn mlx_cuda_kv_copy_d2h_batch(
+        srcs: *const *const mlx_array,
+        src_offsets: *const usize,
+        host_dsts: *const *mut std::ffi::c_void,
+        nbytes: *const usize,
+        count: usize,
+    ) -> bool;
+    /// Batched, synchronized host-to-device byte copies from caller-owned host
+    /// buffers into CUDA KV plane arrays.
+    pub fn mlx_cuda_kv_copy_h2d_batch(
+        dsts: *const *mut mlx_array,
+        dst_offsets: *const usize,
+        host_srcs: *const *const std::ffi::c_void,
+        nbytes: *const usize,
+        count: usize,
+    ) -> bool;
     /// Native Metal allocation with a CPU-visible pointer and a last-array
     /// lease (`mlx_array_alloc.cpp`). Null on unsupported builds or failure;
     /// `release_fn(ctx)` is not invoked on a null return.

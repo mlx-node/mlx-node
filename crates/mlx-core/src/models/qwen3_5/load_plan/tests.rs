@@ -336,15 +336,13 @@ fn estimate_matches_the_load_plan() {
     let mut lanes = LoadLanes {
         config: &config,
         recurrent_state_bytes: config.recurrent_state_bytes(),
-        pool: crate::engine::persistence::compiled_forward_backend_available().then_some(
-            PoolGeometry {
-                format,
-                bytes_per_block,
-                block_size,
-                layers: 16,
-                explicit_mib: None,
-            },
-        ),
+        pool: crate::engine::persistence::paged_kv_backend_available().then_some(PoolGeometry {
+            format,
+            bytes_per_block,
+            block_size,
+            layers: 16,
+            explicit_mib: None,
+        }),
         draft: Some(DraftTerms::of(&draft_config, 1_357 * MIB)),
         mtp: false,
         draft_lanes: false,
@@ -369,7 +367,10 @@ fn estimate_matches_the_load_plan() {
 
     let window = plan.pool.expect("pool lane").lane.window;
     assert_eq!(plan.footprint.state_staging_bytes, 159_842_304);
+    #[cfg(target_os = "macos")]
     assert_eq!(window.maximum(), 212_985);
+    #[cfg(not(target_os = "macos"))]
+    assert!(window.maximum() > 212_985, "window={}", window.maximum());
     assert_eq!(
         estimate,
         Qwen35ContextEstimate {
@@ -741,7 +742,13 @@ fn staging_moves_the_plan_once() {
         off.dynamic_budget_bytes,
         "the staging comes out of the dynamic budget once"
     );
+    #[cfg(target_os = "macos")]
     assert_eq!((off_window, auto_window), (221_177, 212_985));
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        off_window >= 221_177 && auto_window < off_window,
+        "off_window={off_window} auto_window={auto_window}"
+    );
 
     // A load without a draft stages its GDN cell alone (Splash
     // `QwenStateStorage::stagingBytes` with no window span).
@@ -752,7 +759,13 @@ fn staging_moves_the_plan_once() {
     assert_eq!(mtp_auto.footprint.state_staging_bytes, CELL);
     assert_eq!(mtp_auto.fixed_bytes, mtp_off.fixed_bytes + CELL);
     let (plain_off, plain_auto) = (window(&mtp_off).maximum(), window(&mtp_auto).maximum());
+    #[cfg(target_os = "macos")]
     assert_eq!((plain_off, plain_auto), (155_641, 151_545));
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        plain_off >= 155_641 && plain_auto < plain_off,
+        "plain_off={plain_off} plain_auto={plain_auto}"
+    );
 
     let small = plan(
         "staging-small",
@@ -945,20 +958,35 @@ fn dflash2_takes_the_one_pool_window() {
     let int8 = plan_27b_as("int8-window", 27 << 30, None, 262_144, Some(KvFormat::Int8));
     let pool = int8.pool.expect("pool lane");
     assert_eq!(pool.bytes_per_block, 532_480);
-    assert_eq!(pool.max_blocks, 14_136);
-    assert_eq!(pool.max_mib(), 7_178);
     assert_eq!(pool.runway_blocks, 546);
-    assert_eq!(pool.lane.transient_bytes, 491_126_784);
     assert_eq!(pool.lane.lane_bytes, cell + 201_949_184);
     assert_eq!(pool.lane.extent_pages, 128);
-    assert_eq!(pool.lane.window.maximum(), 221_177);
     assert_eq!(pool.lane.window.bound(), "memory");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(pool.max_blocks, 14_136);
+        assert_eq!(pool.max_mib(), 7_178);
+        assert_eq!(pool.lane.transient_bytes, 491_126_784);
+        assert_eq!(pool.lane.window.maximum(), 221_177);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Off macOS `RESTORE_STAGING_BYTES == 0`, giving +64 MiB more pool room.
+        assert!(pool.max_blocks > 14_136);
+        assert!(pool.lane.window.maximum() >= 221_177);
+    }
 
     let bf16 = plan_27b_as("bf16-window", 27 << 30, None, 262_144, Some(KvFormat::Bf16));
-    let pool = bf16.pool.expect("pool lane");
-    assert_eq!(pool.bytes_per_block, 1 << 20);
-    assert_eq!(pool.runway_blocks, 275);
-    assert_eq!(pool.lane.window.maximum(), 112_473);
+    let bf16_pool = bf16.pool.expect("pool lane");
+    assert_eq!(bf16_pool.bytes_per_block, 1 << 20);
+    assert_eq!(bf16_pool.runway_blocks, 275);
+    #[cfg(target_os = "macos")]
+    assert_eq!(bf16_pool.lane.window.maximum(), 112_473);
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        bf16_pool.lane.window.maximum() >= 112_473
+            && pool.lane.window.maximum() > bf16_pool.lane.window.maximum()
+    );
 }
 
 /// A dense draft load without a pool uses the eager flat lane and returns
@@ -1027,12 +1055,21 @@ fn mtp_state_prices_the_one_pool_window() {
         true,
     );
     let pool = plan.pool.expect("pool lane");
-    assert_eq!(pool.lane.window.maximum(), 155_641);
-    assert_eq!(pool.max_blocks, 10_165);
+    let window = pool.lane.window.maximum();
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(window, 155_641);
+        assert_eq!(pool.max_blocks, 10_165);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!((155_641..262_144).contains(&window));
+        assert!(pool.max_blocks >= 10_165);
+    }
     assert_eq!(
         pool.lane.lane_bytes,
         cell + crate::models::qwen3_5::scheduled_mtp::ScheduledMtpState::held_bytes(
-            &config, 155_641
+            &config, window
         )
     );
 }
@@ -1081,7 +1118,7 @@ fn load_window(
     config.rope_scaling =
         Some(RopeScaling::served_for("Qwen3.5", 262_144, config.scaling(), None).unwrap());
     let format = config.pin_kv_format(kv_format, compute);
-    let pool = if crate::engine::persistence::compiled_forward_backend_available() {
+    let pool = if crate::engine::persistence::paged_kv_backend_available() {
         let block_size = config.paged_block_size();
         let bytes_per_block = mlx_paged_attn::profile::bytes_per_block(
             16,
@@ -1178,6 +1215,8 @@ fn estimate_resolves_the_compute_dtype_like_the_load() {
             resolved,
             "{tag}: the load's rule on the loaded arrays"
         );
+        // Release lazy safetensors mmap handles before `remove_dir_all` on Windows.
+        drop(loaded);
         for kv_format in [None, Some(KvFormat::Int8)] {
             crate::engine::memory_plan::LIVE_MEMORY_OVERRIDE.with(|cell| {
                 cell.set(Some(LiveMemory {
@@ -1385,11 +1424,19 @@ fn estimate_prices_mtp_only_when_the_load_enables_it() {
         );
         windows.push(window);
     }
-    if crate::engine::persistence::compiled_forward_backend_available() {
+    if crate::engine::persistence::paged_kv_backend_available() {
+        #[cfg(target_os = "macos")]
         assert_eq!(
             windows,
             [188_409, 262_144],
             "the complete head is charged its MTP state once"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            windows.len() == 2
+                && windows[1] == 262_144
+                && (188_409..windows[1]).contains(&windows[0]),
+            "the complete head is charged its MTP state once: {windows:?}"
         );
     }
 }
@@ -1466,8 +1513,6 @@ fn moe_header_names_mtp_experts_like_the_sanitizer() {
                 .unwrap();
         let config = crate::models::qwen3_5_moe::persistence::parse_config(&raw).unwrap();
         let raw_params = crate::engine::persistence::load_all_safetensors(&target, false).unwrap();
-        std::fs::remove_dir_all(&target).unwrap();
-        std::fs::remove_dir_all(&draft).unwrap();
         let sanitized = crate::models::qwen3_5_moe::persistence::sanitize_weights(
             raw_params,
             &config,
@@ -1489,6 +1534,10 @@ fn moe_header_names_mtp_experts_like_the_sanitizer() {
             .is_empty(),
             "{tag}: the fixture is a complete head"
         );
+        // Release lazy safetensors mmap handles before `remove_dir_all` on Windows.
+        drop(sanitized);
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::remove_dir_all(&draft).unwrap();
     }
 }
 
@@ -1906,7 +1955,32 @@ fn lanes_follow_the_device() {
         None, None, None, None,
         Some((4, FULL)), Some((4, FULL)), Some((8, FULL)), Some((8, FULL)),
     ];
+    #[cfg(target_os = "macos")]
     assert_eq!(rows, expected, "{table}");
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Off macOS `RESTORE_STAGING_BYTES == 0` (+64 MiB budget). Because the
+        // planner maximizes the 1-lane window first and never trades window for
+        // an extra lane, every fitting row achieves at least macOS's window, and
+        // when the window is equal it achieves at least macOS's lane count.
+        assert_eq!(rows.len(), expected.len());
+        for (idx, (got, want)) in rows.iter().zip(&expected).enumerate() {
+            match (got, want) {
+                (Some((gl, gw)), Some((wl, ww))) => {
+                    assert!(
+                        *gw >= *ww && *gl >= 1 && (*gw > *ww || *gl >= *wl),
+                        "row {idx}: got ({gl}, {gw}) < macOS ({wl}, {ww})\n{table}"
+                    );
+                }
+                (None, Some((wl, ww))) => {
+                    panic!(
+                        "row {idx}: failed to fit off macOS where macOS fit ({wl}, {ww})\n{table}"
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
 
     let (rows, table) = lane_table(Some(CacheDisk::Auto), |_| 0);
     println!("{table}");
@@ -1920,7 +1994,19 @@ fn lanes_follow_the_device() {
     disk[25] = Some((1, 241_657));
     disk[34] = Some((1, 262_137));
     disk[42] = Some((1, 184_313));
+    #[cfg(target_os = "macos")]
     assert_eq!(rows, disk, "{table}");
+    #[cfg(not(target_os = "macos"))]
+    {
+        for (idx, (got, want)) in rows.iter().zip(&disk).enumerate() {
+            if let (Some((gl, gw)), Some((wl, ww))) = (got, want) {
+                assert!(
+                    *gw >= *ww && *gl >= 1 && (*gw > *ww || *gl >= *wl),
+                    "disk row {idx}: got ({gl}, {gw}) < macOS ({wl}, {ww})\n{table}"
+                );
+            }
+        }
+    }
 
     let (today, today_table) = draft_lane_table(false);
     println!("{today_table}");
@@ -1932,8 +2018,23 @@ fn lanes_follow_the_device() {
         None, None, Some((1, 221_177)), Some((4, FULL)),
         Some((4, FULL)), Some((4, FULL)), Some((8, FULL)), Some((8, FULL)),
     ];
-    assert_eq!(today, drafted, "{today_table}");
-    assert_eq!(lanes, drafted, "{lanes_table}");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(today, drafted, "{today_table}");
+        assert_eq!(lanes, drafted, "{lanes_table}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(today, lanes, "{today_table}\n{lanes_table}");
+        for (idx, (got, want)) in lanes.iter().zip(&drafted).enumerate() {
+            if let (Some((gl, gw)), Some((wl, ww))) = (got, want) {
+                assert!(
+                    *gw >= *ww && *gl >= 1 && (*gw > *ww || *gl >= *wl),
+                    "draft row {idx}: got ({gl}, {gw}) < macOS ({wl}, {ww})\n{lanes_table}"
+                );
+            }
+        }
+    }
 }
 
 /// The rows of [`lanes_follow_the_device`] and their printed table, with

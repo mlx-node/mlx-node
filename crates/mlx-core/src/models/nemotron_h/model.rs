@@ -253,7 +253,7 @@ struct ConfiguredPagedPoolPlan {
 /// apply `load_time_pool_sizing`.
 fn configured_paged_pool_plan(config: &NemotronHConfig) -> Result<Option<ConfiguredPagedPoolPlan>> {
     if config.use_block_paged_cache == Some(false)
-        || !crate::engine::persistence::compiled_forward_backend_available()
+        || !crate::engine::persistence::paged_kv_backend_available()
     {
         return Ok(None);
     }
@@ -724,7 +724,7 @@ impl NemotronHInner {
             return Ok(());
         }
         if self.config.use_block_paged_cache == Some(false)
-            || !crate::engine::persistence::compiled_forward_backend_available()
+            || !crate::engine::persistence::paged_kv_backend_available()
         {
             return Ok(());
         }
@@ -2840,7 +2840,7 @@ mod scheduler_tests {
 
     use super::*;
     use crate::engine::backend::{ChunkSink, ThinkingSetup};
-    use crate::engine::persistence::compiled_forward_backend_available;
+    use crate::engine::persistence::paged_kv_backend_available;
     use crate::engine::plan::{MediaInputs, TurnPath, TurnPlan, TurnRequest};
     use crate::engine::types::{ChatConfig, ChatStreamChunk};
     use crate::stream::DeviceType;
@@ -3056,7 +3056,7 @@ mod scheduler_tests {
     /// Stacking and row-slicing a Mamba2State is an identity round trip.
     #[test]
     fn mamba_state_stack_rows_and_row_round_trip() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3095,7 +3095,7 @@ mod scheduler_tests {
     /// kernels, and the MoE routing over [N,1,H].
     #[test]
     fn batched_decode_equals_serial_t0() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3205,7 +3205,7 @@ mod scheduler_tests {
     /// The singleton wave delegates to the scalar path and stays identical.
     #[test]
     fn singleton_batched_decode_delegates_to_scalar() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3254,7 +3254,7 @@ mod scheduler_tests {
     /// T=0-identical to serial.
     #[test]
     fn row_exact_batched_decode_equals_serial_t0() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3372,7 +3372,7 @@ mod scheduler_tests {
     /// one token short.
     #[test]
     fn mid_cycle_length_stop_saves_a_history_matching_the_caches() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3415,7 +3415,7 @@ mod scheduler_tests {
     /// MUTATION: re-adding `active_seq_recurrent_survived = true` to that return.
     #[test]
     fn recurrent_survival_survives_a_second_activation() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3499,7 +3499,7 @@ mod scheduler_tests {
     /// the per-row activate + `run_paged_decode_step` loop.
     #[test]
     fn row_exact_batched_decode_unwinds_a_mid_batch_allocator_squeeze() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3605,7 +3605,7 @@ mod scheduler_tests {
     /// one cursor; the row-exact branch rejects it before mutating anything.
     #[test]
     fn row_exact_batched_decode_rejects_a_duplicate_sequence() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3743,7 +3743,7 @@ mod scheduler_tests {
     /// assertions fail.
     #[test]
     fn a_streaming_mtp_request_plans_autoregressive_and_still_streams() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3843,7 +3843,7 @@ mod scheduler_tests {
     /// MUTATION C: propagate the error instead of falling back — the unwrap panics.
     #[test]
     fn a_failed_seed_degrades_only_its_own_turn_and_leaves_the_head_armed() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -3955,7 +3955,7 @@ mod scheduler_tests {
     /// the `mtp_seed_failures` assertion fails.
     #[test]
     fn cancelled_prefill_seed_propagates_without_disarming_the_mtp_head() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -4091,7 +4091,7 @@ mod scheduler_tests {
     /// greedy argmaxes on the real checkpoint.
     #[test]
     fn preempted_resume_prefills_cold_and_matches_a_fresh_cold_prefill() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -4168,7 +4168,7 @@ mod scheduler_tests {
     /// adapter's `ContinuedLivePrefix` route ignores `skip_lookup` entirely.
     #[test]
     fn warm_continuation_keeps_its_kv_prefix_when_the_mamba_state_survived() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -4234,7 +4234,7 @@ mod scheduler_tests {
     /// `skip_lookup`, so the predicate edits alone cannot stop it.
     #[test]
     fn evicted_recurrent_row_with_a_live_adapter_request_reprepares_cold() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -4293,7 +4293,7 @@ mod scheduler_tests {
     /// full-prefix reconstruction.
     #[test]
     fn paged_prefill_refuses_a_prefix_without_a_live_mamba_state() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -4316,7 +4316,7 @@ mod scheduler_tests {
     /// hard-coded: it reads a process-wide `OnceLock` an earlier test may have forced.
     #[test]
     fn recurrent_slot_cap_refuses_a_new_row_at_capacity() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -4363,7 +4363,7 @@ mod scheduler_tests {
     /// Double-counting it would silently shrink the effective cap by one.
     #[test]
     fn scheduled_recurrent_units_counts_the_active_row_once() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }
@@ -4387,7 +4387,7 @@ mod scheduler_tests {
     /// `active_seq_recurrent_survived` still describes the PREVIOUS sequence.
     #[test]
     fn scheduled_recurrent_state_live_reads_the_pre_activation_truth() {
-        if !compiled_forward_backend_available() {
+        if !paged_kv_backend_available() {
             eprintln!("skipping (no Metal backend)");
             return;
         }

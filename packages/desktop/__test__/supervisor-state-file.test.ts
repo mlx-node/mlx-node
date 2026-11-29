@@ -185,4 +185,70 @@ describe('supervisor state file', () => {
     for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
     expect(existsSync(path)).toBe(false);
   });
+
+  it('retries transient win32 EPERM/EACCES/EBUSY rename failures and cleans up .tmp on exhaustion', async () => {
+    const path = join(dir, 'desktop', 'supervisor.json');
+    let renameCalls = 0;
+    let landed!: () => void;
+    const renameLanded = new Promise<void>((resolve) => {
+      landed = resolve;
+    });
+    const io: SupervisorStateWriterIo = {
+      mkdir,
+      writeFile,
+      rename: async (from, to) => {
+        renameCalls += 1;
+        if (renameCalls === 1) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+        if (renameCalls === 2) throw Object.assign(new Error('perm'), { code: 'EPERM' });
+        if (renameCalls === 3) throw Object.assign(new Error('access'), { code: 'EACCES' });
+        await rename(from, to);
+        landed();
+      },
+      unlink,
+    };
+    const writer = createSupervisorStateWriter(path, io, 'win32');
+    writer.write(projectSupervisorState(snapshot({ generation: 9 }), 1, 1));
+    await renameLanded;
+    expect(renameCalls).toBe(4);
+    expect((JSON.parse(readFileSync(path, 'utf8')) as SupervisorStateFile).generation).toBe(9);
+    expect(existsSync(`${path}.tmp`)).toBe(false);
+    await writer.dispose();
+
+    // Exhausted retries clean up the orphaned .tmp file without throwing.
+    let failCalls = 0;
+    const failingIo: SupervisorStateWriterIo = {
+      mkdir,
+      writeFile,
+      rename: async () => {
+        failCalls += 1;
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      },
+      unlink,
+    };
+    const failingWriter = createSupervisorStateWriter(path, failingIo, 'win32');
+    failingWriter.write(projectSupervisorState(snapshot({ generation: 10 }), 1, 2));
+    await failingWriter.dispose();
+    expect(failCalls).toBe(6);
+    expect(existsSync(`${path}.tmp`)).toBe(false);
+
+    // Off win32: no retry on EPERM (0 overhead).
+    let darwinCalls = 0;
+    const darwinWriter = createSupervisorStateWriter(
+      path,
+      {
+        mkdir,
+        writeFile,
+        rename: async () => {
+          darwinCalls += 1;
+          throw Object.assign(new Error('perm'), { code: 'EPERM' });
+        },
+        unlink,
+      },
+      'darwin',
+    );
+    darwinWriter.write(projectSupervisorState(snapshot({ generation: 11 }), 1, 3));
+    await darwinWriter.dispose();
+    expect(darwinCalls).toBe(1);
+    expect(existsSync(`${path}.tmp`)).toBe(false);
+  });
 });

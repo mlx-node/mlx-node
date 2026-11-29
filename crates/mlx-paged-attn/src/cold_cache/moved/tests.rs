@@ -158,6 +158,11 @@ fn a_host_block_lands_reads_back_and_keeps_a_set_time() {
         "the flush is the device's, not a plain sync"
     );
 
+    // NTFS FILETIME has 100ns resolution; keep sub-microsecond precision on
+    // Unix while remaining exact on Windows filesystems.
+    #[cfg(windows)]
+    let source_time = 1_700_000_000 * SECOND + 123_456_700;
+    #[cfg(not(windows))]
     let source_time = 1_700_000_000 * SECOND + 123_456_789;
     assert!(manager.set_modified(&first.key, source_time));
     assert_eq!(file_time(&dir.0, &first.key), source_time);

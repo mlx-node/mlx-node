@@ -134,13 +134,10 @@ impl Gemma4Inner {
         // Cache dtype: BFloat16 (Gemma4's production dtype). KV-shared layers
         // are aliases and do not consume physical pool slots; they resolve to
         // their anchor's group ordinal through `compute_layer_kinds`.
-        // The block-paged KV path uses Metal-only kernels; on a non-Metal
-        // backend (the CUDA/Linux build) its write/gather methods are throwing
-        // stubs. Force flat eager there by leaving the adapter None, so the
-        // `paged_adapter.is_some()` routing falls through to the flat path.
-        // macOS is unaffected — the probe is always true, so the default wins.
+        // Block-paged KV defaults to ON on Metal and CUDA GPU backends; on
+        // CPU-only builds leave the coordinator None so flat eager fallback runs.
         let kv_cache_coordinator = if config.use_block_paged_cache.unwrap_or(true)
-            && crate::engine::persistence::compiled_forward_backend_available()
+            && crate::engine::persistence::paged_kv_backend_available()
         {
             let block_size = config.paged_block_size.unwrap_or(16);
             let kv_cache_specs =

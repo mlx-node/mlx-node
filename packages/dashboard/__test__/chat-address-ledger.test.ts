@@ -4,7 +4,12 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { AddressLedger, scanAddresses, writeLedgerFile } from '../src/chat/agent/address-ledger.js';
+import {
+  AddressLedger,
+  renameSyncWithWinRetry,
+  scanAddresses,
+  writeLedgerFile,
+} from '../src/chat/agent/address-ledger.js';
 import { readWebToolResult, applyWebResult } from '../src/chat/agent/web-results.js';
 import { normalizeAddress, readLedgerFile } from '../src/chat/web/ledger-file.js';
 
@@ -178,7 +183,9 @@ describe('ledger file', () => {
     ledger.addUserText('Read https://Example.com/docs/ and https://releases.rs.');
     writeLedgerFile(path, ledger.members());
     expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(['https://example.com/docs', 'https://releases.rs']);
-    expect(statSync(path).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
     expect([...readLedgerFile(path)!]).toEqual(ledger.members());
     ledger.addPageText('https://next.example/x');
     writeLedgerFile(path, ledger.members());
@@ -191,5 +198,60 @@ describe('ledger file', () => {
     expect(readLedgerFile(join(dir, 'missing.json'))).toBeNull();
     expect(readLedgerFile('')).toBeNull();
     expect(readLedgerFile(dir)).toBeNull();
+  });
+
+  it('renameSyncWithWinRetry retries transient win32 errors with bounded backoff and does not retry off win32', () => {
+    for (const code of ['EPERM', 'EACCES', 'EBUSY'] as const) {
+      let calls = 0;
+      const waits: number[] = [];
+      renameSyncWithWinRetry(
+        'l.tmp',
+        'l.json',
+        () => {
+          calls += 1;
+          if (calls < 3) throw Object.assign(new Error(code), { code });
+        },
+        'win32',
+        (ms) => {
+          waits.push(ms);
+        },
+      );
+      expect(calls).toBe(3);
+      expect(waits).toEqual([2, 4]);
+    }
+
+    let exhausted = 0;
+    const waits: number[] = [];
+    expect(() =>
+      renameSyncWithWinRetry(
+        'l.tmp',
+        'l.json',
+        () => {
+          exhausted += 1;
+          throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+        },
+        'win32',
+        (ms) => {
+          waits.push(ms);
+        },
+      ),
+    ).toThrow('busy');
+    expect(exhausted).toBe(6);
+    expect(waits).toEqual([2, 4, 8, 12, 20]);
+
+    let darwinCalls = 0;
+    expect(() =>
+      renameSyncWithWinRetry(
+        'l.tmp',
+        'l.json',
+        () => {
+          darwinCalls += 1;
+          throw Object.assign(new Error('perm'), { code: 'EPERM' });
+        },
+        'darwin',
+        () => {},
+      ),
+    ).toThrow('perm');
+    expect(darwinCalls).toBe(1);
   });
 });

@@ -1664,7 +1664,7 @@ mod spec_paged_settle_tests {
     }
 
     fn maybe_tiny_inner_sized(full_blocks: u32) -> Option<MuseGlimmerInner> {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return None;
         }
         let config = tiny_paged_config();

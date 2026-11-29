@@ -16,6 +16,7 @@ import {
   lstatSync,
   opendirSync,
   openSync,
+  readSync,
   realpathSync,
   rmdirSync,
   type Stats,
@@ -125,13 +126,34 @@ const DELETE_DEADLINE_MS = 1000;
 const LOCK_FILE = 'lock';
 const NAMESPACE_LEN = 32;
 
-// `O_SHLOCK` / `O_EXLOCK` of darwin's <fcntl.h>: `open(2)` takes a `flock(2)` lock with the open. `fs.constants` has
-// neither, and other systems have no such flags, so the lock can be checked on darwin only.
+// On darwin, `open(2)` takes `flock(2)` locks with `O_SHLOCK` / `O_EXLOCK`, enabling both probing and
+// exclusive-lock deletion. On win32 (addon-free utilityProcess), `DiskTier` holds an exclusive `LockFileEx`
+// byte-range lock on `<ns>/lock`; a 1-byte `readSync` at offset 0 fails with `EBUSY` (`ERROR_LOCK_VIOLATION`)
+// even on a 0-byte file while held and succeeds without modifying `mtimeMs` when free, enabling read-only
+// lock probing while keeping dashboard deletion disabled until a native exclusive-lock helper exists.
 const O_SHLOCK = 0x10;
 const O_EXLOCK = 0x20;
+const WIN_PROBE_BUF = Buffer.alloc(1);
 
+/** True when no other process holds an exclusive `LockFileEx` lock on `fd`; false on `EBUSY`. */
+function probeWinLockFd(fd: number): boolean {
+  try {
+    readSync(fd, WIN_PROBE_BUF, 0, 1, 0);
+    return true;
+  } catch (err) {
+    if (busy(err)) return false;
+    throw err;
+  }
+}
+
+/** Whether this system can take an exclusive namespace lock for dashboard deletion. */
 export function canLockNamespaces(): boolean {
   return process.platform === 'darwin';
+}
+
+/** Whether this system can probe whether an engine holds `<dir>/lock` without mutating it. */
+export function canProbeLocks(): boolean {
+  return process.platform === 'darwin' || process.platform === 'win32';
 }
 
 /** `cache_root` of disk_tier.rs with no `--cache-dir`. */
@@ -157,6 +179,9 @@ function errCode(err: unknown): string | undefined {
 
 function busy(err: unknown): boolean {
   const code = errCode(err);
+  if (process.platform === 'win32') {
+    return code === 'EBUSY' || code === 'EAGAIN' || code === 'EWOULDBLOCK';
+  }
   return code === 'EAGAIN' || code === 'EWOULDBLOCK';
 }
 
@@ -178,12 +203,28 @@ function isOwnDirectory(stat: Stats | undefined): stat is Stats {
   return stat !== undefined && stat.isDirectory() && !stat.isSymbolicLink() && ownedByMe(stat);
 }
 
-/** The state of `<dir>/lock`, by a shared non-blocking lock taken and let go at once. */
-export function probeLock(dir: string, canLock: boolean = canLockNamespaces()): PrefixLockState {
-  if (!canLock) return 'unknown';
+/** The state of `<dir>/lock`, by a shared non-blocking lock (darwin) or non-mutating LockFileEx read probe (win32). */
+export function probeLock(dir: string, canProbe: boolean = canProbeLocks()): PrefixLockState {
+  if (!canProbe) return 'unknown';
+  const path = join(dir, LOCK_FILE);
+  if (process.platform === 'win32') {
+    const lockStat = lstatOrUndefined(path);
+    if (lockStat === undefined || lockStat.isSymbolicLink() || !lockStat.isFile()) return 'unknown';
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, constants.O_RDONLY);
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== lockStat.dev || opened.ino !== lockStat.ino) return 'unknown';
+      return probeWinLockFd(fd) ? 'free' : 'held';
+    } catch (err) {
+      return busy(err) ? 'held' : 'unknown';
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
   let fd: number | undefined;
   try {
-    fd = openSync(join(dir, LOCK_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | O_SHLOCK);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | O_SHLOCK);
     return 'free';
   } catch (err) {
     return busy(err) ? 'held' : 'unknown';
@@ -197,9 +238,13 @@ const LOCK_NOT_FILE = 'Its lock is a link or a folder, not a file, so this is no
 
 /**
  * `take_lock` of disk_tier.rs: the exclusive lock of `<dir>/lock`. Never creates it: a folder without a regular `lock`
- * file is `not-a-cache`. The caller closes `fd` to let it go. Throws `held` when another holder has it.
+ * file is `not-a-cache`. The caller closes `fd` to let it go. Throws `held` when another holder has it, or
+ * `no-lock-check` on platforms where pure Node.js cannot take an OS exclusive lock.
  */
 export function takeNamespaceLock(dir: string): number {
+  if (!canLockNamespaces()) {
+    throw new PrefixCacheError('no-lock-check', 'The lock cannot be checked on this system.');
+  }
   const path = join(dir, LOCK_FILE);
   const lock = lstatOrUndefined(path);
   if (lock === undefined) throw new PrefixCacheError('not-a-cache', NO_LOCK);
@@ -398,7 +443,7 @@ export function scanPrefixCaches(
   const clock = opts.clock ?? Date.now;
   const deadline = clock() + (opts.deadlineMs ?? WALK_DEADLINE_MS);
   const late = (): boolean => clock() >= deadline;
-  const canLock = opts.canLock ?? canLockNamespaces();
+  const canProbe = opts.canLock ?? canProbeLocks();
   const namespacesMax = opts.namespacesMax ?? NAMESPACES_MAX;
   const rootEntriesMax = opts.rootEntriesMax ?? ROOT_ENTRIES_MAX;
   let budget = opts.budget ?? WALK_BUDGET;
@@ -448,7 +493,7 @@ export function scanPrefixCaches(
       const lockStat = lstatOrUndefined(join(path, LOCK_FILE));
       if (lockStat === undefined || !lockStat.isFile()) continue;
       const openedMs = lockStat.mtimeMs;
-      const lock = probeLock(path, canLock);
+      const lock = probeLock(path, canProbe);
       const key: WalkKey = { dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, openedMs };
       listed.add(path);
       let entry = walks.get(path);

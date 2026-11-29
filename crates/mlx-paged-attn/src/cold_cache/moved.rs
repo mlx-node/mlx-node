@@ -257,7 +257,13 @@ impl ColdCacheManager {
         if file.set_times(FileTimes::new().set_modified(when)).is_err() {
             return false;
         }
-        entry.last_access = modified;
+        drop(file);
+        // On platforms whose filesystem timestamp resolution is coarser than
+        // 1 ns (e.g. Windows NTFS 100 ns FILETIME), record the exact timestamp
+        // that `when` carried to disk so in-memory ordering matches reopen.
+        entry.last_access = when
+            .duration_since(UNIX_EPOCH)
+            .map_or(modified, |duration| duration.as_nanos());
         true
     }
 
@@ -337,3 +343,93 @@ impl ColdCacheManager {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use super::super::ColdLayerBlock;
+    use super::*;
+
+    #[test]
+    fn windows_set_modified_persists_ntfs_timestamp_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "mlx-cold-moved-win-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let fp = ColdCacheFingerprint::from_components([b"moved-win".as_slice()]);
+        let layout = ColdCacheLayout {
+            block_size: 16,
+            num_layers: 2,
+            num_kv_heads: 1,
+            head_size: 8,
+            cache_dtype: "Int8".to_string(),
+            key_bytes_per_layer: 160,
+            value_bytes_per_layer: 144,
+        };
+        let tokens: Vec<u32> = (0..16).collect();
+        let key = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &tokens, &[], 0, 0);
+        let blk = ColdCacheBlock {
+            key,
+            fingerprint: fp,
+            tokens,
+            layers: (0..2u8)
+                .map(|layer| ColdLayerBlock {
+                    keys: vec![layer; 160],
+                    values: vec![!layer; 144],
+                })
+                .collect(),
+            layout: layout.clone(),
+        };
+
+        let manager = ColdCacheManager::open_at(dir.clone(), 1 << 30, 0, 8).unwrap();
+        let (done, landed) = mpsc::channel();
+        assert_eq!(
+            manager.enqueue_tracked(
+                blk.clone(),
+                MakeRoom::Refuse,
+                Instant::now() + Duration::from_secs(10),
+                done,
+            ),
+            Ok(true)
+        );
+        assert!(matches!(
+            landed.recv_timeout(Duration::from_secs(10)),
+            Ok(Landed::Block { ok: true, .. })
+        ));
+
+        // 100ns-aligned NTFS FILETIME value.
+        let source_time: u128 = 1_700_000_000 * 1_000_000_000 + 123_456_700;
+        assert!(manager.set_modified(&key, source_time));
+        assert_eq!(manager.modified(&key), Some(source_time));
+        let disk_mtime = fs::metadata(dir.join(object_file_name(&key, ColdGroup::Kv)))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        assert_eq!(disk_mtime, source_time);
+        assert!(manager.flush_device());
+        assert!(manager.close(Duration::from_secs(10)));
+
+        let reopened = ColdCacheManager::open_at(dir, manager.total_bytes(), 0, 8).unwrap();
+        assert_eq!(reopened.modified(&key), Some(source_time));
+        assert_eq!(reopened.read_back(key, fp, &layout), Some(blk));
+    }
+}

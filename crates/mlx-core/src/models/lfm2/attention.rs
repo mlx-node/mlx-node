@@ -32,11 +32,10 @@ use napi::bindgen_prelude::*;
 /// text parity is an unreliable oracle). Flip to default-on once a gemma4-style
 /// paged-vs-flat gate exists on a stable checkpoint.
 fn paged_prefill_paged_attention_enabled() -> bool {
-    // Without a Metal backend (CUDA/Linux build) the C++ paged-attention
-    // kernel throws, so a cache-hit prefill must NOT dispatch it. Hard-close
-    // the path here so reuse-turn prefills stay on the device-agnostic SDPA
-    // fallback (`read_kv_range` + explicit mask).
-    if !crate::engine::persistence::compiled_forward_backend_available() {
+    // Without a paged GPU backend (Metal or CUDA) the C++ paged-attention
+    // kernel is unavailable, so keep cache-hit prefills on the device-agnostic
+    // SDPA fallback (`read_kv_range` + explicit mask).
+    if !crate::engine::persistence::paged_kv_backend_available() {
         return false;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();

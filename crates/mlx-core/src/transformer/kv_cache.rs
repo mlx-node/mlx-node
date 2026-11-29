@@ -26,20 +26,21 @@ impl KvFormat {
 
     /// The format a cache takes when none is requested: int8 (Splash
     /// `RuntimeResourcesConfig::kvFormat`) where the int8 kernels serve the
-    /// model — the Metal device, BF16 `compute` (the kernels take BF16
-    /// queries; Splash is BF16-only), a 256-wide head and whole GQA groups (a
-    /// paged read maps query head h to KV head h / gqa at any gqa) — and BF16
-    /// everywhere else.
+    /// model — a GPU device (Metal or CUDA), BF16 `compute` (the kernels take
+    /// BF16 queries; Splash is BF16-only), a 256-wide head and whole GQA
+    /// groups (a paged read maps query head h to KV head h / gqa at any gqa)
+    /// — and BF16 everywhere else.
     pub fn default_for_geometry(
         head_dim: i64,
         q_heads: i64,
         kv_heads: i64,
         compute: DType,
     ) -> Self {
-        let metal = unsafe { mlx_sys::mlx_metal_is_available() }
+        let gpu = (unsafe { mlx_sys::mlx_metal_is_available() }
+            || unsafe { mlx_sys::mlx_cuda_is_available() })
             && unsafe { mlx_sys::mlx_default_device() } == 1;
         let whole_groups = kv_heads > 0 && q_heads % kv_heads == 0;
-        if metal && compute == DType::BFloat16 && head_dim == 256 && whole_groups {
+        if gpu && compute == DType::BFloat16 && head_dim == 256 && whole_groups {
             Self::Int8
         } else {
             Self::Bf16
@@ -1076,13 +1077,10 @@ mod tests {
     /// at "122B".
     #[test]
     fn kv_format_default_is_int8_wherever_the_pool_reads_it() {
-        let metal = unsafe { mlx_sys::mlx_metal_is_available() }
+        let gpu = (unsafe { mlx_sys::mlx_metal_is_available() }
+            || unsafe { mlx_sys::mlx_cuda_is_available() })
             && unsafe { mlx_sys::mlx_default_device() } == 1;
-        let int8 = if metal {
-            KvFormat::Int8
-        } else {
-            KvFormat::Bf16
-        };
+        let int8 = if gpu { KvFormat::Int8 } else { KvFormat::Bf16 };
         let bf16 = DType::BFloat16;
         assert_eq!(
             KvFormat::default_for_geometry(256, 24, 4, bf16),

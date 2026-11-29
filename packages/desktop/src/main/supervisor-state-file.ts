@@ -12,6 +12,7 @@
 
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { resolveMlxNodeHome } from '@mlx-node/server/host/paths';
 
@@ -155,10 +156,40 @@ export interface SupervisorStateWriterIo {
 
 const DEFAULT_IO: SupervisorStateWriterIo = { mkdir, writeFile, rename, unlink };
 
+const WIN_RENAME_RETRY_DELAYS_MS = [2, 4, 8, 12, 20] as const;
+
+function isTransientWinRenameError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+async function renameWithWinRetry(
+  from: string,
+  to: string,
+  renameFn: (src: string, dst: string) => Promise<void>,
+  platform: NodeJS.Platform,
+): Promise<void> {
+  if (platform !== 'win32') {
+    await renameFn(from, to);
+    return;
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await renameFn(from, to);
+      return;
+    } catch (error) {
+      const delayMs = WIN_RENAME_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined || !isTransientWinRenameError(error)) throw error;
+      await sleep(delayMs);
+    }
+  }
+}
+
 /** Latest-wins writer: one async tmp + rename in flight; a newer state replaces any queued one. */
 export function createSupervisorStateWriter(
   path: string,
   io: SupervisorStateWriterIo = DEFAULT_IO,
+  platform: NodeJS.Platform = process.platform,
 ): { write(state: SupervisorStateFile): void; dispose(): Promise<void> } {
   const tmp = `${path}.tmp`;
   let next: SupervisorStateFile | null = null;
@@ -173,9 +204,10 @@ export function createSupervisorStateWriter(
         try {
           await io.mkdir(dirname(path), { recursive: true, mode: 0o700 });
           await io.writeFile(tmp, JSON.stringify(state));
-          await io.rename(tmp, path);
+          await renameWithWinRetry(tmp, path, io.rename, platform);
         } catch {
-          // Best effort: the next state retries.
+          // Best effort: the next state retries; clean up any orphaned temp file.
+          await io.unlink(tmp).catch(() => undefined);
         }
       }
     } finally {

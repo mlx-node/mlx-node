@@ -29,10 +29,12 @@ export function parseMaxCacheDisk(value: string): string {
 }
 
 /** An absolute directory, `~` expanded (Python `expanduser().absolute()`). */
-export function parseCacheDir(value: string): string {
+export function parseCacheDir(value: string, platform: NodeJS.Platform = process.platform): string {
   if (value.trim().length === 0) throw new Error(CACHE_DIR_ERROR);
   if (value === '~') return homedir();
-  if (value.startsWith('~/')) return join(homedir(), value.slice(2));
+  if (value.startsWith('~/') || (platform === 'win32' && value.startsWith('~\\'))) {
+    return join(homedir(), value.slice(2));
+  }
   return resolve(value);
 }
 

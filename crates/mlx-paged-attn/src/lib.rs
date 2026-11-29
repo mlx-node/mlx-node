@@ -30,6 +30,9 @@ mod prefix_registry;
 pub mod profile;
 mod recency;
 pub mod residency;
+#[doc(hidden)]
+#[cfg(windows)]
+pub mod win_security;
 
 #[cfg(target_os = "macos")]
 pub mod metal;

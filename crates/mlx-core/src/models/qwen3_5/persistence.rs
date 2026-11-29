@@ -6930,13 +6930,10 @@ mod tests {
     #[test]
     fn dense_load_pins_the_kv_format_for_the_compute_dtype() {
         use crate::transformer::KvFormat;
-        let metal = unsafe { mlx_sys::mlx_metal_is_available() }
+        let gpu = (unsafe { mlx_sys::mlx_metal_is_available() }
+            || unsafe { mlx_sys::mlx_cuda_is_available() })
             && unsafe { mlx_sys::mlx_default_device() } == 1;
-        let bf16_default = if metal {
-            KvFormat::Int8
-        } else {
-            KvFormat::Bf16
-        };
+        let bf16_default = if gpu { KvFormat::Int8 } else { KvFormat::Bf16 };
         let mut raw = json!({
             "hidden_size": 64,
             "num_hidden_layers": 4,

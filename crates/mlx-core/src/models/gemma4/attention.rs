@@ -1127,8 +1127,7 @@ impl Gemma4Attention {
             head_dim: self.head_dim as u64,
             block_size: adapter.block_size(),
             logical_full_attention_invocations: self.logical_full_attention_invocations,
-            graph_backend_available: crate::engine::persistence::compiled_forward_backend_available(
-            ),
+            graph_backend_available: crate::engine::persistence::paged_kv_backend_available(),
             direct_grouped_candidate: grouped_paged_candidate != "generic_v2",
             live_headroom_bytes: live_headroom,
             sdpa_failed_in_bucket: adapter.decode_sdpa_failed(context_bucket_end),
@@ -1362,7 +1361,7 @@ impl Gemma4Attention {
         // shared policy so a future batched caller cannot squeeze/broadcast
         // the wrong request shape.
         let graph_backend_available =
-            batch == 1 && crate::engine::persistence::compiled_forward_backend_available();
+            batch == 1 && crate::engine::persistence::paged_kv_backend_available();
         // The single point where the window enters cache-hit prefill. Both
         // entry points (`forward_paged` and `forward_paged_shared`) funnel
         // through this method, and a `SharedOnSliding` layer is handed its
@@ -3513,7 +3512,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn gemma4_cache_hit_prefill_operators_preserve_causal_values() -> Result<()> {
         use std::sync::{Arc, Mutex};
@@ -3521,8 +3519,8 @@ mod tests {
         use half::bf16;
         use mlx_paged_attn::{BlockAllocator, LayerKVPool, PagedAttentionConfig};
 
-        if !crate::engine::persistence::compiled_forward_backend_available() {
-            eprintln!("skipping Gemma4 paged-prefill operator parity without Metal");
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            eprintln!("skipping Gemma4 paged-prefill operator parity without GPU paged backend");
             return Ok(());
         }
 

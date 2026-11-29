@@ -292,7 +292,7 @@ fn precise_f32_rms_norm_bf16(x: &MxArray, weight: &MxArray, eps: f32) -> Result<
 }
 
 /// Classify a `SwitchProj` into one of the 5 Wave 2 `moe_forward_cuda` quantization formats.
-fn classify_cuda_moe_proj(
+pub(super) fn classify_cuda_moe_proj(
     proj: &SwitchProj,
     allow_q5k: bool,
 ) -> Result<Option<(&QuantizedSwitchLinear, MoeQuantMode)>> {
@@ -361,7 +361,7 @@ fn slice_stream_2d(stacked: &MxArray, idx: i64, t: i64, d: i64) -> Result<MxArra
 ///   `gf = h @ gain_forget_proj_t` -> `loop_blend_rms_norm_cuda` when declined (e.g. FP32
 ///   loop controller weights via `MLX_INKLING2_LOOP_BF16=0`).
 #[allow(clippy::too_many_arguments)]
-fn run_cuda_loop_ctrl_norm(
+pub(super) fn run_cuda_loop_ctrl_norm(
     dest: &MxArray,
     msg: &MxArray,
     down_w: &MxArray,
@@ -1660,6 +1660,7 @@ impl Inkling2Inner {
                         )?;
                     }
                 }
+                crate::engine::progress::with_turn_progress(|p| p.prefill_advanced(end as u32));
             } else {
                 last_logits = out.logits_or_tokens;
             }
@@ -1701,6 +1702,8 @@ impl Inkling2Inner {
         if self.is_turn_cancelled() {
             return Err(Error::from_reason("prefill cancelled"));
         }
+
+        crate::engine::progress::with_turn_progress(|p| p.prefill_advanced(total_len as u32));
 
         Ok((logits, merged_taps))
     }
@@ -2017,5 +2020,149 @@ mod tests {
             .to_int32()
             .unwrap();
         assert_eq!(argmax.as_ref(), vec![1i32; m].as_slice());
+    }
+
+    #[test]
+    fn prefill_cuda_tokens_advances_turn_progress_after_eval_and_not_on_cancel() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use mlx_paged_attn::CacheRecency;
+
+        use crate::disk_tier::DiskTierOptions;
+        use crate::engine::backend::ChatBackend;
+        use crate::engine::progress::{TurnProgress, install_turn_progress};
+        use crate::models::inkling2::cuda_kv::Inkling2CudaKvFormat;
+        use crate::models::inkling2::model::{default_decode_share, next_inkling2_model_id};
+        use crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkStates;
+        use crate::transformer::Activations;
+
+        let hidden = 64usize;
+        let vocab = 32usize;
+        let cfg_raw = serde_json::json!({
+            "model_type": "inkling2",
+            "hidden_size": hidden,
+            "num_hidden_layers": 1,
+            "num_physical_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "vocab_size": vocab,
+            "sliding_window": 16,
+            "n_layers_per_attn_res_block": 1
+        })
+        .to_string();
+        let config = Inkling2Config::from_json_str(&cfg_raw, true).expect("minimal Inkling2Config");
+
+        let emb_w =
+            MxArray::zeros(&[vocab as i64, hidden as i64], Some(DType::BFloat16)).expect("emb_w");
+        let embed_tokens = Embedding::from_weight(&emb_w).expect("embed_tokens");
+        let embed_norm = MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("embed_norm");
+        let output_res_query =
+            MxArray::zeros(&[1, hidden as i64], Some(DType::Float32)).expect("out_res_q");
+        let output_res_query_t = output_res_query.transpose(None).expect("out_res_q_t");
+        let output_norm =
+            MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("output_norm");
+        let lm_head = LinearProj::Standard(Linear::from_weights(&emb_w, None).expect("lm_head"));
+
+        let mut inner = Inkling2Inner {
+            config,
+            embed_tokens,
+            embed_norm,
+            layers: Vec::new(),
+            output_res_query,
+            output_res_query_t,
+            output_norm,
+            lm_head,
+            lm_head_bf16_unpadded: None,
+            vision_encoder: None,
+            tokenizer: None,
+            dspark: None,
+            dflash2: None,
+            dflash2_identity: None,
+            dspark_turn_contexts: HashMap::new(),
+            cuda_dflash2_ctx: None,
+            cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
+            cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(),
+            cuda_dspark_ctx: None,
+            scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
+            paged: None,
+            flat_cache: None,
+            cuda_cache: None,
+            cuda_kv_format: Inkling2CudaKvFormat::Bf16,
+            cached_token_history: Vec::new(),
+            cached_image_key: None,
+            turn_cancel: None,
+            model_id: next_inkling2_model_id(),
+            memory_plan: None,
+            memory_registration: None,
+            wired: None,
+            cache_recency: Arc::new(CacheRecency::new()),
+            decode_share: default_decode_share(),
+            max_context: None,
+            activations: Activations::Auto,
+            disk_options: DiskTierOptions::default(),
+            prefill_runs: HashMap::new(),
+        };
+
+        // 1. Pre-cancelled prefill must NOT advance `prefill_done`.
+        {
+            let progress = Arc::new(TurnProgress::new());
+            let _guard = install_turn_progress(Some(Arc::clone(&progress)));
+            progress.begin_prefill(16, 0);
+            inner.set_turn_cancel_flag(Some(Arc::new(AtomicBool::new(true))));
+            let mut cache = inner.new_cuda_cache().expect("cuda_cache");
+            let err = inner
+                .prefill_cuda_tokens(&[1u32; 16], None, &mut cache, None, None)
+                .err()
+                .expect("pre-cancelled prefill must fail");
+            assert!(err.to_string().contains("prefill cancelled"));
+            assert_eq!(progress.snapshot().prefill_done, Some(0));
+            inner.set_turn_cancel_flag(None);
+        }
+
+        if !crate::kernels::inkling2::available() {
+            return;
+        }
+        inner
+            .ensure_cuda_device_weights()
+            .expect("promote synthetic weights to CUDA device");
+
+        // 2. Single-chunk CUDA prefill advances `prefill_done` to `total_len` after final eval.
+        {
+            let progress = Arc::new(TurnProgress::new());
+            let _guard = install_turn_progress(Some(Arc::clone(&progress)));
+            progress.begin_prefill(16, 4);
+            let mut cache = inner.new_cuda_cache().expect("cuda_cache");
+            let (logits, _) = inner
+                .prefill_cuda_tokens(&[1u32; 16], None, &mut cache, None, None)
+                .expect("single-chunk cuda prefill");
+            assert_eq!(logits.shape().unwrap().as_ref(), [1, vocab as i64]);
+            assert_eq!(cache.pos_offset, 16);
+            let snap = progress.snapshot();
+            assert_eq!(snap.prefill_total, Some(16));
+            assert_eq!(snap.prefill_done, Some(16));
+            assert_eq!(snap.cached_tokens, Some(4));
+        }
+
+        // 3. Multi-chunk CUDA prefill (> CUDA_PREFILL_CHUNK) advances across chunk boundaries and
+        //    reaches `total_len` after final eval.
+        {
+            let total = CUDA_PREFILL_CHUNK + 16;
+            let tokens = vec![1u32; total];
+            let progress = Arc::new(TurnProgress::new());
+            let _guard = install_turn_progress(Some(Arc::clone(&progress)));
+            progress.begin_prefill(total as u32, 0);
+            let mut cache = inner.new_cuda_cache().expect("cuda_cache");
+            let (logits, _) = inner
+                .prefill_cuda_tokens(&tokens, None, &mut cache, None, None)
+                .expect("multi-chunk cuda prefill");
+            assert_eq!(logits.shape().unwrap().as_ref(), [1, vocab as i64]);
+            assert_eq!(cache.pos_offset, total);
+            let snap = progress.snapshot();
+            assert_eq!(snap.prefill_total, Some(total as u32));
+            assert_eq!(snap.prefill_done, Some(total as u32));
+        }
     }
 }

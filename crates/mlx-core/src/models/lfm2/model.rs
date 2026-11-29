@@ -310,14 +310,10 @@ impl Lfm2Inner {
         // (greedy byte-equal + prefix-reuse byte-equal at BF16 against
         // real LFM2.5-1.2B weights). Callers can opt out with
         // `use_block_paged_cache: Some(false)`.
-        // The block-paged KV cache relies on Metal-only paged-attention
-        // kernels; on a non-Metal backend (the CUDA/Linux build) the paged
-        // writes/gathers hit throwing stubs. Force flat eager there by never
-        // building the adapter, mirroring how Qwen3.5 gates its Metal-only
-        // paths. macOS is unaffected — the backend probe is always true, so
-        // the `unwrap_or(true)` default still wins.
+        // Block-paged KV defaults to ON on Metal and CUDA GPU backends; on
+        // CPU-only hosts leave the adapter None so eager flat fallback wins.
         let want_paged = config.use_block_paged_cache.unwrap_or(true)
-            && crate::engine::persistence::compiled_forward_backend_available();
+            && crate::engine::persistence::paged_kv_backend_available();
         let paged_adapter = if want_paged {
             let attn_layer_count = config.full_attn_idxs().len() as u32;
             if attn_layer_count == 0 {
@@ -2858,7 +2854,7 @@ mod paged_adapter_construction_tests {
     fn test_lfm2_inner_paged_adapter_when_flag_is_none_default_on_macos() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -2889,7 +2885,7 @@ mod paged_adapter_construction_tests {
     fn test_lfm2_inner_constructs_paged_adapter_when_flag_is_true() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -3034,7 +3030,7 @@ mod paged_adapter_construction_tests {
     fn test_lfm2_paged_turn_sync_core_smoke_via_helpers() {
         // Block-paged needs the Metal backend; on a non-Metal build the
         // adapter is gated off (None) and there is nothing to exercise.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -3173,7 +3169,7 @@ mod paged_adapter_construction_tests {
     /// element-for-element against the N=1 serial result.
     #[test]
     fn test_lfm2_row_exact_decode_wave_matches_serial_rows() {
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }
@@ -3272,7 +3268,7 @@ mod paged_adapter_construction_tests {
     fn test_lfm2_inner_rejects_all_conv_with_paged_flag() {
         // The all-conv rejection is a paged-path guard; it only runs when the
         // adapter is built, which needs the Metal backend. Skip elsewhere.
-        if !crate::engine::persistence::compiled_forward_backend_available() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             eprintln!("skipping (paged backend unavailable without Metal)");
             return;
         }

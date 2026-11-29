@@ -52,6 +52,30 @@ import { WORK, type LoadSpan, type WorkLedger, type WorkRates, type WorkTotals }
 import type { ColdCaptureBudget } from './persist-cache.js';
 import { isProcessAlive } from './temp-root.js';
 
+const WIN_RENAME_RETRY_DELAYS_MS = [2, 4, 8, 12, 20] as const;
+
+function isTransientWinRenameError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+async function renameWithWinRetry(from: string, to: string): Promise<void> {
+  if (process.platform !== 'win32') {
+    await rename(from, to);
+    return;
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const delayMs = WIN_RENAME_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined || !isTransientWinRenameError(error)) throw error;
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs));
+    }
+  }
+}
+
 export const HEARTBEAT_BUSY_MS = 1000;
 export const HEARTBEAT_IDLE_MS = 5000;
 export const SAMPLE_BUSY_MS = 5000;
@@ -1020,9 +1044,10 @@ class Sampler implements RuntimeSampler {
           this.liveDirReady = true;
         }
         await writeFile(tmp, body);
-        await rename(tmp, path);
+        await renameWithWinRetry(tmp, path);
       } catch {
         this.liveDirReady = false;
+        await unlink(tmp).catch(() => undefined);
       } finally {
         this.liveWrite = null;
       }
@@ -1113,6 +1138,7 @@ class Sampler implements RuntimeSampler {
       await this.trace.close();
       if (this.liveWrite !== null) await this.liveWrite;
       await unlink(this.livePath()).catch(() => undefined);
+      await unlink(`${this.livePath()}.tmp`).catch(() => undefined);
     } finally {
       running = false;
     }

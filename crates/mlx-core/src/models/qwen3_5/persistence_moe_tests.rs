@@ -159,9 +159,10 @@ fn moe_kv_format_follows_the_geometry_default_and_explicit_format() {
         default.kv_format_for(DType::BFloat16),
         KvFormat::default_for_geometry(256, 16, 2, DType::BFloat16)
     );
-    let metal = unsafe { mlx_sys::mlx_metal_is_available() }
+    let gpu = (unsafe { mlx_sys::mlx_metal_is_available() }
+        || unsafe { mlx_sys::mlx_cuda_is_available() })
         && unsafe { mlx_sys::mlx_default_device() } == 1;
-    if metal {
+    if gpu {
         assert_eq!(default.kv_format_for(DType::BFloat16), KvFormat::Int8);
     }
     for (value, format) in [("bf16", KvFormat::Bf16), ("int8", KvFormat::Int8)] {
@@ -187,9 +188,10 @@ fn moe_dflash2_lane_prices_the_default_format() {
     use crate::array::DType;
     use crate::engine::memory_plan::KvLayout;
     use crate::transformer::KvFormat;
-    let metal = unsafe { mlx_sys::mlx_metal_is_available() }
+    let gpu = (unsafe { mlx_sys::mlx_metal_is_available() }
+        || unsafe { mlx_sys::mlx_cuda_is_available() })
         && unsafe { mlx_sys::mlx_default_device() } == 1;
-    if !metal {
+    if !gpu {
         return;
     }
     let raw = json!({
@@ -463,7 +465,8 @@ fn residual_stream_dtype_prefers_the_loaded_norm_over_a_stale_declaration() {
 fn moe_load_pins_the_kv_format_for_the_compute_dtype() {
     use super::settle_compute_dtype;
     use crate::transformer::KvFormat;
-    let metal = unsafe { mlx_sys::mlx_metal_is_available() }
+    let gpu = (unsafe { mlx_sys::mlx_metal_is_available() }
+        || unsafe { mlx_sys::mlx_cuda_is_available() })
         && unsafe { mlx_sys::mlx_default_device() } == 1;
     let mut raw = serde_json::json!({
         "hidden_size": 64,
@@ -509,11 +512,7 @@ fn moe_load_pins_the_kv_format_for_the_compute_dtype() {
     };
 
     assert_eq!(settle(&raw, DType::Float16, None), KvFormat::Bf16, "f16");
-    let bf16_default = if metal {
-        KvFormat::Int8
-    } else {
-        KvFormat::Bf16
-    };
+    let bf16_default = if gpu { KvFormat::Int8 } else { KvFormat::Bf16 };
     assert_eq!(settle(&raw, DType::BFloat16, None), bf16_default, "bf16");
     assert_eq!(
         settle(&raw, DType::Float16, Some(KvFormat::Int8)),

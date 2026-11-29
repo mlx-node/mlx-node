@@ -107,26 +107,27 @@ fn metal_device() -> bool {
     if NO_METAL_POOL.with(std::cell::Cell::get) {
         return false;
     }
-    crate::engine::persistence::compiled_forward_backend_available()
+    crate::engine::persistence::paged_kv_backend_available()
 }
 
-/// Whether a Qwen3.5 load builds the block-paged pool: Splash runs only on
-/// Metal. A load off Metal (the CUDA preview) has no pool: training, eval
+/// Whether a Qwen3.5 load builds the block-paged pool (Metal or CUDA GPU
+/// backends). A load without a GPU paged backend has no pool: training, eval
 /// and calibration run on it, and its chat turns take the flat lane
 /// ([`qwen35_flat_lane_check`]).
 pub(crate) fn qwen35_pool_backend() -> bool {
     metal_device()
 }
 
-/// The flat autoregressive lane serves only a load off Metal (the paged
-/// kernels exist only on Metal). On Metal every turn runs on the pool.
+/// The flat autoregressive lane serves only a load without a GPU paged
+/// backend (Metal or CUDA). When a GPU paged backend is active, every turn
+/// runs on the pool.
 pub(crate) fn qwen35_flat_lane_check(label: &str) -> Result<()> {
     if !metal_device() {
         return Ok(());
     }
     Err(Error::from_reason(format!(
-        "{label}: the flat KV lane serves only loads off Metal; this load serves every turn \
-         from the block-paged pool"
+        "{label}: the flat KV lane serves only loads without a GPU paged backend; this load \
+         serves every turn from the block-paged pool"
     )))
 }
 
@@ -137,7 +138,7 @@ pub(crate) fn qwen35_no_pool_format(label: &str, format: KvFormat) -> Result<()>
         KvFormat::Bf16 => Ok(()),
         KvFormat::Int8 => Err(Error::from_reason(format!(
             "{label}: int8 K/V lives in the block-paged pool, which this load has none of (it \
-             needs Metal); load with kvFormat 'bf16'"
+             needs Metal or CUDA); load with kvFormat 'bf16'"
         ))),
     }
 }
@@ -690,14 +691,7 @@ pub(crate) fn pool_page(load: &PageInputs) -> PoolPage {
 
 /// Whether this GPU builds the in-place prefill attention pipelines.
 pub(crate) fn device_builds_tile() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        crate::transformer::paged_kv_cache_adapter::device_prefill_mpp_builds()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    crate::transformer::paged_kv_cache_adapter::device_prefill_mpp_builds()
 }
 
 /// What a load of a Qwen3.5 checkpoint would serve, priced before it loads.

@@ -1306,25 +1306,28 @@ fn real_mmproj_gguf_header_validation_and_discovery() {
     assert!(Hy4MmprojSpec::open(path, 2048).is_err());
 
     // Discovery in sibling directory AND parent directory (quant subfolder layout)
-    let tmp = Temp::new("mmproj-discover");
-    let variant = tmp.join("Q4_K_M");
-    std::fs::create_dir_all(&variant).unwrap();
-    let fake_model = variant.join("model-00001-of-00002.gguf");
-    std::fs::write(&fake_model, b"stub").unwrap();
-    let parent_link = tmp.join("mmproj-Hy4-flash-bf16.gguf");
-    std::os::unix::fs::symlink(path, &parent_link).unwrap();
+    #[cfg(unix)]
+    {
+        let tmp = Temp::new("mmproj-discover");
+        let variant = tmp.join("Q4_K_M");
+        std::fs::create_dir_all(&variant).unwrap();
+        let fake_model = variant.join("model-00001-of-00002.gguf");
+        std::fs::write(&fake_model, b"stub").unwrap();
+        let parent_link = tmp.join("mmproj-Hy4-flash-bf16.gguf");
+        std::os::unix::fs::symlink(path, &parent_link).unwrap();
 
-    let found = discover_hy4_mmproj(&fake_model, 3072)
-        .expect("should discover mmproj in parent dir for variant subfolder");
-    assert_eq!(found.fingerprint, spec.fingerprint);
+        let found = discover_hy4_mmproj(&fake_model, 3072)
+            .expect("should discover mmproj in parent dir for variant subfolder");
+        assert_eq!(found.fingerprint, spec.fingerprint);
 
-    // Same-tier tie in the same directory must fail closed (None)
-    let tie_link = tmp.join("mmproj-Hy4-flash-bf16-copy.gguf");
-    std::os::unix::fs::symlink(path, &tie_link).unwrap();
-    assert!(
-        discover_hy4_mmproj(&fake_model, 3072).is_none(),
-        "same-tier mmproj tie must fail closed"
-    );
+        // Same-tier tie in the same directory must fail closed (None)
+        let tie_link = tmp.join("mmproj-Hy4-flash-bf16-copy.gguf");
+        std::os::unix::fs::symlink(path, &tie_link).unwrap();
+        assert!(
+            discover_hy4_mmproj(&fake_model, 3072).is_none(),
+            "same-tier mmproj tie must fail closed"
+        );
+    }
 }
 
 // ============================================================================

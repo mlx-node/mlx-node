@@ -76,6 +76,43 @@ pub async fn load_from_dir(model_path: &str) -> Result<Inkling2Inner> {
     load_from_dir_with_paged_config(model_path, None).await
 }
 
+#[inline]
+fn inkling2_paged_backend_enabled_with(
+    paged_backend: bool,
+    metal_backend: bool,
+    force_flat_cuda_env: Option<&str>,
+) -> bool {
+    if !paged_backend {
+        return false;
+    }
+    if !metal_backend
+        && force_flat_cuda_env.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether Inkling-2-Mini should activate the block-paged KV runtime (Metal or CUDA).
+///
+/// Always enabled on Metal (`compiled_forward_backend_available()`); enabled on CUDA unless
+/// `MLX_INKLING2_FORCE_FLAT_CUDA=1|true|on|yes` forces the legacy flat `cuda_fast` path for A/B
+/// parity testing and benchmarking.
+#[inline]
+pub(crate) fn inkling2_paged_backend_enabled() -> bool {
+    let force_flat = std::env::var("MLX_INKLING2_FORCE_FLAT_CUDA").ok();
+    inkling2_paged_backend_enabled_with(
+        crate::engine::persistence::paged_kv_backend_available(),
+        crate::engine::persistence::compiled_forward_backend_available(),
+        force_flat.as_deref(),
+    )
+}
+
 /// Load an Inkling2 / Inkling-2-Mini inner model with an explicit [`Inkling2PagedConfig`] override.
 pub async fn load_from_dir_with_paged_config(
     model_path: &str,
@@ -200,12 +237,12 @@ pub(crate) async fn load_model_with_options(
                 gguf_vision_meta.as_ref(),
                 is_gguf,
             )?;
-            let metal_paged = crate::engine::persistence::compiled_forward_backend_available();
-            let cuda_fast = !metal_paged && inner.use_cuda_fast();
+            let paged_enabled = inkling2_paged_backend_enabled();
+            let cuda_fast = !paged_enabled && inner.use_cuda_fast();
             let (kv_format, cuda_kv_format) = resolve_effective_kv_format(
                 "Inkling2",
                 requested_kv_format.as_deref(),
-                metal_paged,
+                paged_enabled,
                 cuda_fast,
             )?;
             inner.cuda_kv_format = cuda_kv_format;
@@ -253,7 +290,7 @@ pub(crate) async fn load_model_with_options(
             // 3. Plan & allocate extent-grown Group 0 + Group 1 KV pools under Governor Ledger.
             // If an auto-discovered draft does not fit the KV/memory budget, step down cleanly
             // (`AutoDflash2 -> AutoDspark -> pure AR`) while keeping explicit drafts strict.
-            if metal_paged {
+            if paged_enabled {
                 struct KvPlanFallbackCtx<'a> {
                     inner: &'a mut Inkling2Inner,
                     extra_resident: Option<WeightsResident>,
@@ -275,7 +312,7 @@ pub(crate) async fn load_model_with_options(
                             start_under_growth_lock(memory_governor(), || {
                                 let live = live_memory().ok_or_else(|| {
                                     Error::from_reason(
-                                        "Inkling2 memory plan: Metal working set unavailable",
+                                        "Inkling2 memory plan: GPU working set unavailable",
                                     )
                                 })?;
                                 let plan = evaluate_inkling2_plan(
@@ -337,8 +374,9 @@ pub(crate) async fn load_model_with_options(
                     pool_guards.push(pool_guard);
                 }
 
-                let int8_queries = kv_format == crate::transformer::KvFormat::Int8
-                    && activations == Activations::Auto;
+                let int8_queries =
+                    super::paged_forward::resolved_int8_query_from(kv_format, activations)
+                        .is_some();
                 scheduled_lanes = pool_plan.lanes;
                 context_limits = Inkling2ContextLimits::from_parts(
                     trained_window,
@@ -915,8 +953,8 @@ fn load_sync(
     let (_draft_kind, _draft_resident) =
         load_inkling2_draft_into(&mut model, source_dir, asset_dir, is_gguf, None, None, true)?;
 
-    // Initialize block-paged hybrid KV runtime on Metal (default INT8 32-token KTM).
-    if crate::engine::persistence::compiled_forward_backend_available() {
+    // Initialize block-paged hybrid KV runtime on Metal or CUDA (default INT8 32-token KTM).
+    if inkling2_paged_backend_enabled() {
         let effective_cfg =
             paged_cfg.unwrap_or_else(|| Inkling2PagedConfig::default_for_config(&model.config));
         let mut rt = Inkling2PagedRuntime::new_with_recency(
@@ -960,7 +998,7 @@ fn materialize_and_promote_weights(inner: &mut Inkling2Inner) -> Result<WeightsR
 /// Active ONLY when CUDA is available AND `MLX_INKLING2_BF16_PROJ_Q8` is set to
 /// `1|true|on|yes` (default OFF -> 100% lossless BF16). Never touches macOS Metal.
 #[inline]
-fn bf16_proj_q8_cuda_enabled() -> bool {
+pub(super) fn bf16_proj_q8_cuda_enabled() -> bool {
     if !crate::accelerator::cuda_ops_available() {
         return false;
     }
@@ -8876,5 +8914,50 @@ mod tests {
             "dense o_proj with .scale=2.5 must produce 80.0, got {:?}",
             dense_y.as_ref()
         );
+    }
+
+    #[test]
+    fn inkling2_paged_backend_enabled_respects_force_flat_cuda_override() {
+        // CPU-only: always disabled.
+        assert!(!inkling2_paged_backend_enabled_with(false, false, None));
+        assert!(!inkling2_paged_backend_enabled_with(
+            false,
+            false,
+            Some("0")
+        ));
+
+        // Metal: always enabled even if `MLX_INKLING2_FORCE_FLAT_CUDA=1` is set.
+        assert!(inkling2_paged_backend_enabled_with(true, true, None));
+        assert!(inkling2_paged_backend_enabled_with(true, true, Some("1")));
+        assert!(inkling2_paged_backend_enabled_with(
+            true,
+            true,
+            Some("true")
+        ));
+
+        // CUDA (non-Metal): enabled by default; disabled by `1|true|on|yes`.
+        assert!(inkling2_paged_backend_enabled_with(true, false, None));
+        assert!(inkling2_paged_backend_enabled_with(true, false, Some("0")));
+        assert!(inkling2_paged_backend_enabled_with(
+            true,
+            false,
+            Some("false")
+        ));
+        assert!(!inkling2_paged_backend_enabled_with(true, false, Some("1")));
+        assert!(!inkling2_paged_backend_enabled_with(
+            true,
+            false,
+            Some("TRUE")
+        ));
+        assert!(!inkling2_paged_backend_enabled_with(
+            true,
+            false,
+            Some(" on ")
+        ));
+        assert!(!inkling2_paged_backend_enabled_with(
+            true,
+            false,
+            Some("yes")
+        ));
     }
 }

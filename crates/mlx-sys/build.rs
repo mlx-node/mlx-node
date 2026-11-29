@@ -2155,6 +2155,7 @@ fn main() -> io::Result<()> {
         };
         println!("cargo:rustc-link-lib=dylib={blas}");
         println!("cargo:rustc-link-lib=dylib=Psapi");
+        println!("cargo:rustc-link-lib=dylib=Advapi32");
         if build_cuda {
             let (cuda, cudnn) = windows_cuda_roots();
             let arch = if target_arch == "aarch64" {

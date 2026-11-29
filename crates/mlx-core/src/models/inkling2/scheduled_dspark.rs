@@ -1885,7 +1885,7 @@ mod unit_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::Arc;

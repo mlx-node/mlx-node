@@ -49,11 +49,11 @@ pub const INKLING2_DEFAULT_MAX_CONCURRENT_SEQS: u32 = 4;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const MIN_POOL_MEMORY_MB: u64 = mlx_paged_attn::MIN_GPU_MEMORY_MB as u64;
 
-/// Default KV format for Inkling-2-Mini: **INT8 32-token KTM** on Metal, BF16 elsewhere.
+/// Default KV format for Inkling-2-Mini: **INT8 32-token KTM** on Metal and CUDA GPU, BF16 elsewhere.
 pub fn default_inkling2_kv_format() -> KvFormat {
-    let metal_gpu = unsafe { mlx_sys::mlx_metal_is_available() }
+    let gpu_paged = crate::engine::persistence::paged_kv_backend_available()
         && unsafe { mlx_sys::mlx_default_device() } == 1;
-    if metal_gpu {
+    if gpu_paged {
         KvFormat::Int8
     } else {
         KvFormat::Bf16
@@ -1301,7 +1301,7 @@ mod tests {
 
     #[test]
     fn inkling2_coordinator_swa_pruning_and_spec_paged_rollback() {
-        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let cfg = mini_config();
@@ -1360,7 +1360,7 @@ mod tests {
 
     #[test]
     fn inkling2_short_session_partial_block_can_continue() {
-        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+        if !crate::engine::persistence::paged_kv_backend_available() {
             return;
         }
         let cfg = mini_config();

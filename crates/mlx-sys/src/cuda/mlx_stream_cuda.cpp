@@ -32,10 +32,18 @@ int32_t cuda_device_static_memory_info(
     bool* out_is_unified) {
 #ifdef MLX_NODE_CUDA_ENABLED
   try {
+    if (!mlx::core::cu::is_available()) {
+      return 0;
+    }
     int count = 0;
     if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) {
+      int device = 0;
+      if (cudaGetDevice(&device) != cudaSuccess || device < 0 ||
+          device >= count) {
+        device = 0;
+      }
       cudaDeviceProp prop{};
-      if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+      if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
         if (out_total) *out_total = static_cast<uint64_t>(prop.totalGlobalMem);
         if (out_is_unified) *out_is_unified = (prop.integrated != 0);
         return 1;
@@ -106,8 +114,12 @@ bool mlx_cuda_compute_capability(int32_t* out_major, int32_t* out_minor) {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
       return false;
     }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= count) {
+      dev = 0;
+    }
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
       return false;
     }
     if (out_major) *out_major = static_cast<int32_t>(prop.major);

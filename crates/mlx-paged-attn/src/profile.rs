@@ -30,7 +30,14 @@ impl std::fmt::Display for ProfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProfileError::MetalUnavailable => {
-                write!(f, "Metal device unavailable; cannot read MLX active memory")
+                #[cfg(target_os = "macos")]
+                {
+                    write!(f, "Metal device unavailable; cannot read MLX active memory")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    write!(f, "GPU device unavailable; cannot read MLX active memory")
+                }
             }
             ProfileError::InvalidShape(s) => write!(f, "invalid shape parameter: {s}"),
             ProfileError::LoadTimeBudgetExhausted {
@@ -147,9 +154,9 @@ pub fn compute_load_time_pool_sizing(
 }
 
 /// [`compute_load_time_pool_sizing`] on MLX's live active bytes, with this
-/// pool's restore staging (direct Metal allocations MLX does not count)
-/// added to `extra_reserved_bytes` (other pools' private buffers). Callers
-/// must fail closed on an error.
+/// pool's restore staging (direct Metal allocations MLX does not count; 0 off
+/// macOS) added to `extra_reserved_bytes` (other pools' private buffers).
+/// Callers must fail closed on an error.
 #[allow(clippy::too_many_arguments)]
 pub fn load_time_pool_sizing(
     requested_blocks: u32,
@@ -164,23 +171,18 @@ pub fn load_time_pool_sizing(
     let bpb = bytes_per_block(num_layers, num_kv_heads, head_size, block_size, dtype)?;
     let reserved = extra_reserved_bytes.saturating_add(crate::layer_kv_pool::RESTORE_STAGING_BYTES);
 
-    #[cfg(target_os = "macos")]
-    {
-        if !unsafe { mlx_sys::mlx_metal_is_available() } {
-            return Err(ProfileError::MetalUnavailable);
-        }
-        let mut active = 0u64;
-        if unsafe { mlx_sys::mlx_get_active_memory(&mut active) } != 0 {
-            return Err(ProfileError::MetalUnavailable);
-        }
-        compute_load_time_pool_sizing(requested_blocks, hard_budget_bytes, active, bpb, reserved)
+    // SAFETY: both backend probes catch C++ exceptions internally.
+    let gpu_available =
+        unsafe { mlx_sys::mlx_metal_is_available() || mlx_sys::mlx_cuda_is_available() };
+    if !gpu_available {
+        return Err(ProfileError::MetalUnavailable);
     }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (requested_blocks, hard_budget_bytes, bpb, reserved);
-        Err(ProfileError::MetalUnavailable)
+    let mut active = 0u64;
+    // SAFETY: writes one u64 through a valid pointer and returns 0 on success.
+    if unsafe { mlx_sys::mlx_get_active_memory(&mut active) } != 0 {
+        return Err(ProfileError::MetalUnavailable);
     }
+    compute_load_time_pool_sizing(requested_blocks, hard_budget_bytes, active, bpb, reserved)
 }
 
 #[cfg(test)]
@@ -285,5 +287,82 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains(&format!("hard budget={} B", 20 * gib)));
         assert!(message.contains(&format!("other pools/restore reserve={} B", 64 * mib)));
+    }
+
+    #[test]
+    fn ffi_memory_probes_report_real_host_and_gpu_capacity() {
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )) {
+            let mut total = 0u64;
+            let rc = unsafe { mlx_sys::mlx_total_system_memory(&mut total) };
+            assert_eq!(
+                rc, 0,
+                "mlx_total_system_memory should succeed on supported OS"
+            );
+            assert!(
+                total >= 1u64 << 30,
+                "expected >= 1 GiB physical RAM, got {total}"
+            );
+        }
+
+        let gpu_available =
+            unsafe { mlx_sys::mlx_metal_is_available() || mlx_sys::mlx_cuda_is_available() };
+        let mut working_set = 0u64;
+        let rc = unsafe { mlx_sys::mlx_max_recommended_working_set_size(&mut working_set) };
+        assert_eq!(rc, 0);
+        if gpu_available {
+            assert!(
+                working_set > 0,
+                "GPU host should report positive max_recommended_working_set_size"
+            );
+        } else {
+            assert_eq!(working_set, 0);
+        }
+    }
+
+    #[test]
+    fn load_time_pool_sizing_works_across_metal_and_cuda_backends() {
+        let mib = 1u64 << 20;
+        // Shape validation runs before GPU backend probing on every host.
+        assert!(matches!(
+            load_time_pool_sizing(16, 0, 8, 64, 16, MetalDtype::BFloat16, 8 << 30, 0),
+            Err(ProfileError::InvalidShape(_))
+        ));
+
+        let gpu_available =
+            unsafe { mlx_sys::mlx_metal_is_available() || mlx_sys::mlx_cuda_is_available() };
+        if !gpu_available {
+            assert_eq!(
+                load_time_pool_sizing(16, 32, 8, 64, 16, MetalDtype::BFloat16, 8 << 30, 0),
+                Err(ProfileError::MetalUnavailable)
+            );
+            return;
+        }
+
+        let mut active = 0u64;
+        assert_eq!(unsafe { mlx_sys::mlx_get_active_memory(&mut active) }, 0);
+        let staging = crate::layer_kv_pool::RESTORE_STAGING_BYTES;
+
+        // 32 layers, 8 kv heads, head_size 64, block_size 16, bf16 => 1 MiB per block.
+        let budget = active.saturating_add(staging).saturating_add(1024 * mib);
+        let sizing = load_time_pool_sizing(128, 32, 8, 64, 16, MetalDtype::BFloat16, budget, 0)
+            .expect("load_time_pool_sizing should succeed on Metal and CUDA");
+        assert_eq!(sizing.bytes_per_block, mib);
+        assert!(sizing.selected_blocks > 0 && sizing.selected_blocks <= 128);
+        assert_eq!(
+            sizing.selected_bytes,
+            u64::from(sizing.selected_blocks) * sizing.bytes_per_block
+        );
+        assert_eq!(sizing.hard_budget_bytes, budget);
+
+        // Exhausting the budget below one block fails with LoadTimeBudgetExhausted.
+        let exhausted = load_time_pool_sizing(128, 32, 8, 64, 16, MetalDtype::BFloat16, staging, 0);
+        assert!(
+            matches!(exhausted, Err(ProfileError::LoadTimeBudgetExhausted { .. })),
+            "expected LoadTimeBudgetExhausted, got {exhausted:?}"
+        );
     }
 }

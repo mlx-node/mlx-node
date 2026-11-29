@@ -29,7 +29,7 @@ pub struct RuntimeCapabilities {
     pub is_unified_memory: bool,
     /// Total usable device memory in bytes (or host RAM on CPU-only hosts).
     pub total_memory_bytes: f64,
-    /// Whether Metal paged KV attention is available on this host.
+    /// Whether block-paged KV attention is available on this host (Metal or CUDA).
     pub supports_paged_attention: bool,
     /// Whether fused Gated Delta Net (GDN) kernels are available on this host.
     pub supports_fused_gdn: bool,
@@ -54,7 +54,7 @@ pub fn get_runtime_capabilities() -> RuntimeCapabilities {
         backend: backend.to_string(),
         is_unified_memory: c.is_unified_memory,
         total_memory_bytes: c.total_device_bytes as f64,
-        supports_paged_attention: is_metal,
+        supports_paged_attention: is_metal || is_cuda,
         supports_fused_gdn: is_metal || is_cuda,
         supports_dense_dflash2: is_metal || is_cuda,
         supports_moe_dflash2: is_metal,
@@ -494,7 +494,7 @@ mod tests {
             }
             HostGpuBackend::Cuda => {
                 assert_eq!(rt.backend, "cuda");
-                assert!(!rt.supports_paged_attention);
+                assert!(rt.supports_paged_attention);
                 assert!(rt.supports_fused_gdn);
                 assert!(rt.supports_dense_dflash2);
                 assert!(!rt.supports_moe_dflash2);
