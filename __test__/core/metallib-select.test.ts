@@ -874,6 +874,29 @@ describe('selectPagedMetallib / assertPagedMetallibIntegrity', () => {
     );
   });
 
+  it('integrity gate: rejects a paged library carrying only pre-f32 split-K symbols (all or mixed dtypes)', () => {
+    const splitkF32 = [
+      'q4k_qmm_t_splitk_float_gs_32_b_4_alN_true_f32',
+      'q4k_qmm_t_splitk_t64_float16_t_gs_32_b_4_alN_true_f32',
+      'q4k_qmm_t_splitk_bfloat16_t_gs_32_b_4_alN_true_f32',
+      'q4k_qmm_t_splitk_t64_bfloat16_t_gs_32_b_4_alN_true_f32',
+      'a4g64_qmm_t_splitk_t64_bfloat16_t_gs_64_b_4_alN_true_f32',
+    ];
+    const oldSplitk = splitkF32.map((name) => name.replace(/_f32$/, ''));
+    const staleAll = pagedLibrary([...PREBUILT.filter((name) => !splitkF32.includes(name)), ...oldSplitk]);
+    expect(() => assertPagedMetallibIntegrity(staleAll, { path: 'x', minBytes: 1 })).toThrow(
+      new RegExp(`missing K-quant kernel\\(s\\) ${splitkF32.join(', ')}`),
+    );
+
+    // Mixed-version AIR units: BF16 carries `_f32`, while FP16 (or FP32) is stale.
+    for (const staleName of splitkF32.slice(0, 2)) {
+      const mixed = pagedLibrary([...PREBUILT.filter((name) => name !== staleName), staleName.replace(/_f32$/, '')]);
+      expect(() => assertPagedMetallibIntegrity(mixed, { path: 'x', minBytes: 1 })).toThrow(
+        new RegExp(`missing K-quant kernel\\(s\\) ${staleName}`),
+      );
+    }
+  });
+
   it('integrity gate: rejects a paged library without the segmented SDPA / mixed-affine kernels', () => {
     // The K-quant-only library of the previous build.
     expect(() => assertPagedMetallibIntegrity(pagedLibrary(KQUANT), { path: 'x', minBytes: 1 })).toThrow(

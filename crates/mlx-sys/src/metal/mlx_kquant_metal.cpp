@@ -35,6 +35,14 @@
 #include <string_view>
 #include <unordered_map>
 
+namespace mlx::core {
+// Declared in mlx/backend/metal/kernels.h, which pulls in <fmt/format.h>
+// (absent from the prebuilt MLX include tree).
+MTL::ComputePipelineState *get_steel_gemm_splitk_accum_kernel(
+    metal::Device &d, const std::string &kernel_name, const array &in,
+    const array &out, bool axbpy);
+} // namespace mlx::core
+
 namespace mlx::core::kquant {
 
 namespace {
@@ -239,7 +247,7 @@ std::string qmm_n(Mode m, Dtype t, bool batched) {
 }
 std::string qmm_t_splitk(Mode m, Dtype t, bool aligned_n, bool tiled = false) {
   return base(m, tiled ? "qmm_t_splitk_t64" : "qmm_t_splitk", t) +
-         aligned(aligned_n);
+         aligned(aligned_n) + "_f32";
 }
 std::string gather_qmm_t(Mode m, Dtype t, bool aligned_n) {
   return base(m, "gather_qmm_t", t) + aligned(aligned_n);
@@ -1272,13 +1280,11 @@ void qmm_splitk(const Operands &o, int M, int N, int K) {
   int k_partition_size = K / split_k;
   int split_k_partition_stride = M * N;
 
+  // Allocate a float32 buffer for the partial sums, so that each partition is
+  // rounded to the output type only once, after they're summed, as in
+  // steel_matmul_splitk and upstream quantized.cpp.
   auto &enc = metal::get_command_encoder(o.s);
-  auto temp_shape = o.out.shape();
-  if (temp_shape.size() == 1) {
-    temp_shape.insert(temp_shape.begin(), 1);
-  }
-  temp_shape.insert(temp_shape.begin(), split_k);
-  array intermediate(temp_shape, o.x.dtype(), nullptr, {});
+  array intermediate({split_k, M, N}, float32, nullptr, {});
   intermediate.set_data(allocator::malloc(intermediate.nbytes()));
   enc.add_temporary(intermediate);
 
@@ -1300,10 +1306,18 @@ void qmm_splitk(const Operands &o, int M, int N, int K) {
   enc.set_bytes(split_k_partition_stride, 9);
   enc.dispatch_threadgroups(grid_dims, group_dims);
 
-  ReductionPlan plan(ReductionOpType::ContiguousStridedReduce,
-                     {intermediate.shape(0)}, {intermediate.strides(0)});
-  strided_reduce_general_dispatch(intermediate, o.out, "sum", plan, {0}, enc,
-                                  o.d, o.s);
+  // Sum the partitions and cast to the output type.
+  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(o.out) + "_" +
+                     type_to_name(intermediate);
+  auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
+      o.d, accum_kname, intermediate, o.out, false);
+  enc.set_compute_pipeline_state(accum_kernel);
+  enc.set_input_array(intermediate, 0);
+  enc.set_output_array(o.out, 1);
+  enc.set_bytes(split_k, 2);
+  enc.set_bytes(split_k_partition_stride, 3);
+  enc.set_bytes(N, 4);
+  enc.dispatch_threads(MTL::Size(N, M, 1), get_block_dims(N, M, 1));
 }
 
 void gather_qmm(const Operands &o, const array &lhs_indices,

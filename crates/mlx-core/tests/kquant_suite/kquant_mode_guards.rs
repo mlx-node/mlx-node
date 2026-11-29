@@ -354,19 +354,15 @@ const BF16_STORE_TOL: f32 = 3e-2;
 const F16_TILE_TOL: f32 = 4e-3;
 const BF16_TILE_TOL: f32 = 3e-2;
 
-// `qmm_t_splitk` adds a second rounding on top of that tile rounding: it writes
-// each K-partition's partial sum into an intermediate array built with the
-// *activation* dtype (`array intermediate(temp_shape, x.dtype(), ...)`,
-// metal/quantized.cpp:1101) and only then reduces across partitions, so a
-// bfloat16 activation costs 8 bits of mantissa per partial where the CPU keeps
-// one float accumulator over the whole of K. This is the float16/bfloat16
-// analogue of what F32_DEEP_TOL covers for `qvm_split_k`.
-//
-// Measured over the six shapes (three modes x two alignments) at split_k = 8:
-// worst 1.1e-3 on float16 and 6.0e-3 on bfloat16, against 6.4e-4 and 5.1e-3 for
-// the same modes without split-K. Separate constants rather than reusing the
-// tile ones because folding the wider number in would quietly cut float16's
-// headroom from 6.2x to 3.6x and hide a regression in the partial store.
+// `qmm_t_splitk` keeps each K-partition's partial sum in a float32
+// intermediate buffer (`array intermediate({split_k, M, N}, float32, ...)`,
+// mirroring upstream MLX's `quantized.cpp`) and sums across partitions via
+// `steel_gemm_splitk_accum`, rounding to the output dtype only once. Compared
+// to single-pass `qmm_t`, the only additional difference is float32
+// reassociation across K partitions (each partition still uses the same
+// activation-dtype threadgroup tile rounding as `qmm_t`). Separate constants
+// remain here so a regression in the partial store or accumulation step is
+// caught independently of single-pass `qmm_t`.
 const F16_SPLITK_TOL: f32 = 6e-3;
 const BF16_SPLITK_TOL: f32 = 4e-2;
 
@@ -1868,13 +1864,13 @@ fn gather_qmm_rhs_nax_matches_cpu() {
 /// since neither truncates float16 or bfloat16 and both accumulate in float.
 ///
 /// The two `qmm_t_splitk` shapes are the exception that needs no such trick.
-/// `qmm_splitk` has no NAX branch at all (`metal/quantized.cpp:1057`), so they
-/// run the simdgroup kernel on every host including this one, and they are the
-/// only float16/bfloat16 `qmm_t` numbers in the suite that a NAX box actually
-/// exercises against the fallback code. They also cover a rounding step none of
-/// the shapes above reach — see `F16_SPLITK_TOL`. Production hits this path on
-/// an ordinary single-sequence bfloat16 prefill, where B == 1 and M clears
-/// `vector_limit`.
+/// `qmm_splitk` has no NAX branch at all, so they run the simdgroup kernel on
+/// every host including this one, and they are the only float16/bfloat16
+/// `qmm_t` numbers in the suite that a NAX box actually exercises against the
+/// fallback code. They also exercise the float32 partial-sum buffer and
+/// `steel_gemm_splitk_accum` epilogue — see `F16_SPLITK_TOL`. Production hits
+/// this path on an ordinary single-sequence bfloat16 prefill, where B == 1 and
+/// M clears `vector_limit`.
 #[test]
 fn gpu_matches_cpu_for_every_activation_dtype() {
     let _dev = crate::DefaultDeviceGuard::save();
@@ -1989,10 +1985,10 @@ fn gpu_matches_cpu_for_every_activation_dtype() {
 
             // M = 64 clears vector_limit and B == 1, so this is the split-K
             // path: split_k lands on 8 and each partition's partial sum is
-            // stored in the *activation* dtype (`intermediate` is built with
-            // `x.dtype()`, metal/quantized.cpp:1101) before a separate reduce
-            // adds them. `qmm_splitk` has no NAX branch at all, so these two
-            // run the simdgroup kernel on every host.
+            // stored in a float32 intermediate buffer before
+            // `steel_gemm_splitk_accum` sums the partitions and casts once to
+            // the output dtype. `qmm_splitk` has no NAX branch at all, so
+            // these two run the simdgroup kernel on every host.
             let xsk = activation(&[64, K], 149, dtype);
             compare_devices(
                 &format!("qmm_t_splitk alN_true {name} {m}"),

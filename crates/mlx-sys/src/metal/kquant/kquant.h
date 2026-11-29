@@ -2031,12 +2031,13 @@ template <
     const int BM = 32,
     const int BK = 32,
     const int BN = 32,
-    bool tiled = false>
+    bool tiled = false,
+    typename U = T>
 METAL_FUNC void kquant_qmm_t_impl(
     const device uint32_t* w,
     KQScales<float, bits, super_ratio, has_min, kind, scale_shift> scales,
     const device T* x,
-    device T* y,
+    device U* y,
     threadgroup T* Xs,
     threadgroup T* Ws,
     const constant int& K,
@@ -2066,7 +2067,7 @@ METAL_FUNC void kquant_qmm_t_impl(
 
   // Instantiate the appropriate BlockMMA and Loader
   using mma_t = mlx::steel::
-      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+      BlockMMA<T, U, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
   using loader_x_t =
       mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
   using loader_w_t = QuantizedBlockLoader<
@@ -2841,7 +2842,7 @@ template <
     const device uint8_t* scales [[buffer(1)]],
     const device float16_t* biases [[buffer(2)]],
     const device T* x [[buffer(3)]],
-    device T* y [[buffer(4)]],
+    device float* y [[buffer(4)]],
     const constant int& K [[buffer(5)]],
     const constant int& N [[buffer(6)]],
     const constant int& M [[buffer(7)]],
@@ -2882,7 +2883,8 @@ template <
       BM,
       BK,
       BN,
-      tiled>(
+      tiled,
+      float>(
       (const device uint32_t*)wl,
       KQScales<float, bits, super_ratio, has_min, kind, scale_shift>(
           scales, biases, k_start / group_size),

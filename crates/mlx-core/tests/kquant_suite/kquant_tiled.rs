@@ -888,3 +888,104 @@ fn tiled_shapeless_replay_matches_eager() {
         }
     }
 }
+
+/// Regression test for float32 split-K partials (`kquant_qmm_t_splitk` +
+/// `steel_gemm_splitk_accum`, mirroring upstream MLX PR #4641): on bfloat16
+/// activations, rounding each K-partition's partial sum to bf16 before
+/// reducing across partitions makes narrow (`split_k = 32`) and wide
+/// (`split_k = 2`) dispatches disagree on ~46-55% of elements. With float32
+/// partials rounded once in `steel_gemm_splitk_accum`, only a tiny fraction
+/// of outputs can flip by a last bit due to float32 reassociation.
+#[cfg(target_os = "macos")]
+#[test]
+fn qmm_splitk_bf16_partials_stay_float32() {
+    assert!(gpu_gen() >= 0, "no Metal device");
+    let kq = kquant("q4k");
+    let (k, m, n_narrow, n_wide) = (4096i64, 40i64, 256i64, 4096i64);
+    let w_wide = weights(kq, &[n_wide], k, 0x9100);
+    let slice_rows = |a: &MxArray| {
+        let cols = a.shape_at(1).expect("cols");
+        a.slice(&[0, 0], &[n_narrow, cols]).expect("slice rows")
+    };
+    let w_narrow = Weights {
+        w: slice_rows(&w_wide.w),
+        scales: slice_rows(&w_wide.scales),
+        biases: slice_rows(&w_wide.biases),
+    };
+    let t_wide = tiled(&w_wide, kq);
+    let t_narrow = tiled(&w_narrow, kq);
+    let x = activation(&[m, k], 0x9101, DType::BFloat16);
+
+    // Row-major: split_k = 32 (N = 256) vs split_k = 2 (N = 4096).
+    start_counting();
+    let (_, _, rm_narrow) =
+        read_output("rm narrow", quantized_matmul(&x, &w_narrow, true, kq, GPU));
+    assert_eq!(
+        family_count("qmm_t_splitk"),
+        1,
+        "row-major N={n_narrow} M={m} must take qmm_t_splitk"
+    );
+    stop_counting();
+
+    start_counting();
+    let (_, _, rm_wide) = read_output("rm wide", quantized_matmul(&x, &w_wide, true, kq, GPU));
+    assert_eq!(
+        family_count("qmm_t_splitk"),
+        1,
+        "row-major N={n_wide} M={m} must take qmm_t_splitk"
+    );
+    stop_counting();
+
+    // Tiled64: split_k = 32 (N = 256) vs split_k = 2 (N = 4096).
+    start_counting();
+    let (_, _, t_narrow_out) = read_output("t64 narrow", qmm_tiled(&x, &t_narrow, kq, GPU));
+    assert_eq!(
+        family_count("qmm_t_splitk_t64"),
+        1,
+        "tiled N={n_narrow} M={m} must take qmm_t_splitk_t64"
+    );
+    assert_no_row_major_route("t64 narrow splitk");
+    stop_counting();
+
+    start_counting();
+    let (_, _, t_wide_out) = read_output("t64 wide", qmm_tiled(&x, &t_wide, kq, GPU));
+    assert_eq!(
+        family_count("qmm_t_splitk_t64"),
+        1,
+        "tiled N={n_wide} M={m} must take qmm_t_splitk_t64"
+    );
+    assert_no_row_major_route("t64 wide splitk");
+    stop_counting();
+
+    // Same split count across layouts stays bit-identical.
+    assert_eq!(
+        t_narrow_out, rm_narrow,
+        "tiled qmm_t_splitk_t64 must match row-major qmm_t_splitk at N={n_narrow}"
+    );
+    assert_eq!(
+        t_wide_out, rm_wide,
+        "tiled qmm_t_splitk_t64 must match row-major qmm_t_splitk at N={n_wide}"
+    );
+
+    // Slice the matching first `n_narrow` columns from the wide (`split_k = 2`) output.
+    let mut wide_prefix = Vec::with_capacity((m * n_narrow) as usize);
+    for row in 0..m as usize {
+        let start = row * n_wide as usize;
+        wide_prefix.extend_from_slice(&t_wide_out[start..start + n_narrow as usize]);
+    }
+    let (worst, peak) = worst_abs(&t_narrow_out, &wide_prefix);
+    let differing = t_narrow_out
+        .iter()
+        .zip(&wide_prefix)
+        .filter(|(a, b)| a != b)
+        .count();
+    let total = t_narrow_out.len();
+    println!(
+        "  q4k qmm_t_splitk bf16 (split_k 32 vs 2): worst={worst:.3e} / peak={peak:.3e}, differing={differing}/{total} ({:.2}%)",
+        100.0 * differing as f64 / total as f64
+    );
+    assert!(
+        worst <= peak / 64.0 && differing * 20 <= total,
+        "q4k split_k=32 vs split_k=2 drifted (bf16 partial rounding regression?): worst {worst} of peak {peak}, {differing}/{total} differ"
+    );
+}

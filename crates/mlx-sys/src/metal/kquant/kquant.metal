@@ -140,11 +140,27 @@
   instantiate_kquant(mode, gather_qvm, type, group_size, bits, super_ratio, has_min, kind, shift) \
   instantiate_kquant(mode, gather_qmm_n, type, group_size, bits, super_ratio, has_min, kind, shift)
 
+// Float32-partial split-K ABI (`device float* y` summed by
+// `steel_gemm_splitk_accum`); the `_f32` suffix prevents a stale prebuilt
+// metallib with activation-dtype partials from loading silently.
+#define instantiate_kquant_qmm_splitk(mode, type, aligned, group_size, bits, super_ratio, has_min, kind, shift) \
+  instantiate_kernel( \
+      #mode "_qmm_t_splitk_" #type "_gs_" #group_size "_b_" #bits "_alN_" #aligned "_f32", \
+      kquant_qmm_t_splitk, \
+      type, \
+      group_size, \
+      bits, \
+      super_ratio, \
+      has_min, \
+      kind, \
+      shift, \
+      aligned)
+
 #define instantiate_kquant_all_aligned(mode, type, group_size, bits, super_ratio, has_min, kind, shift) \
   instantiate_kquant_aligned(mode, gather_qmm_t, type, true, group_size, bits, super_ratio, has_min, kind, shift) \
   instantiate_kquant_aligned(mode, gather_qmm_t, type, false, group_size, bits, super_ratio, has_min, kind, shift) \
-  instantiate_kquant_aligned(mode, qmm_t_splitk, type, true, group_size, bits, super_ratio, has_min, kind, shift) \
-  instantiate_kquant_aligned(mode, qmm_t_splitk, type, false, group_size, bits, super_ratio, has_min, kind, shift) \
+  instantiate_kquant_qmm_splitk(mode, type, true, group_size, bits, super_ratio, has_min, kind, shift) \
+  instantiate_kquant_qmm_splitk(mode, type, false, group_size, bits, super_ratio, has_min, kind, shift) \
   instantiate_kquant_aligned_batched(mode, qmm_t, type, true, 1, group_size, bits, super_ratio, has_min, kind, shift) \
   instantiate_kquant_aligned_batched(mode, qmm_t, type, true, 0, group_size, bits, super_ratio, has_min, kind, shift) \
   instantiate_kquant_aligned_batched(mode, qmm_t, type, false, 1, group_size, bits, super_ratio, has_min, kind, shift) \
@@ -215,7 +231,7 @@
       #mode "_qmm_t_t64_" #type "_gs_" #group_size "_b_" #bits "_alN_true_batch_0", \
       kquant_qmm_t, type, group_size, bits, super_ratio, has_min, kind, shift, true, 0, 32, 32, 32, true) \
   instantiate_kernel( \
-      #mode "_qmm_t_splitk_t64_" #type "_gs_" #group_size "_b_" #bits "_alN_true", \
+      #mode "_qmm_t_splitk_t64_" #type "_gs_" #group_size "_b_" #bits "_alN_true_f32", \
       kquant_qmm_t_splitk, type, group_size, bits, super_ratio, has_min, kind, shift, true, 32, 32, 32, true)
 
 #define instantiate_kquant_modes(mode, type, group_size, bits, super_ratio, has_min, kind, shift) \

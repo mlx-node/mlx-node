@@ -1811,20 +1811,30 @@ fn merged_draft_projections_match_separate_bits() {
             .is_some(),
         "the fused norm/rope kernel must serve the draft geometry"
     );
-    // Bitwise equality between the merged and separate projections
-    // holds only where the width change keeps the reduction order:
-    // below the GEMM limit that pairing was calibrated on gen-17
-    // (`qmv_t64` / `qmv_wide_t64` reduce each row identically at any
-    // width; the M = 8 NAX tier is the documented exception). Other
-    // GPUs pair different kernels at the merged width and differ in
-    // ulps — a draw can land either side of that marginal equality,
-    // as the CI VM GPU showed at T = 1. The CPU reference is
-    // bit-identical on every device.
-    let nax_exact = !unsafe { mlx_sys::mlx_metal_is_available() }
-        || unsafe { mlx_sys::mlx_gpu_architecture_gen() } == 17;
+    // Bitwise equality between the merged and separate projections holds
+    // only where the width change keeps the reduction order:
+    // - Above `model.merged_rows()` (T = 87), the merge is bypassed on
+    //   every GPU so separate and merged take the same projections.
+    // - With NAX (`is_nax_available()`, gen-17+ excluding `g17p` and not
+    //   dropping gen-18+): below both `model.merged_rows()` (the M = 8 NAX
+    //   tier, whose split-K follows N) and the split-K GEMM limit
+    //   (`mlx_test_kquant_qmv_vector_limit`), `qmv_wide_t64` reduces each
+    //   row identically at any width. At T = 1 (`qmv_t64`),
+    //   `tiled_qmv_rows` uses `N / 16 >= 16 * cores`, so widths
+    //   {1024, 4096, 6144, 8192} all share `rows = 8` only when
+    //   `cores >= 33`.
+    // - Non-NAX GPUs pair different kernels / split counts across the
+    //   merged widths and differ in ulps (bounded by `assert_bits_match`).
+    let nax_exact = unsafe { mlx_sys::mlx_metal_is_nax_available() };
+    let qmv_t64_exact = unsafe { mlx_sys::mlx_gpu_core_count() } >= 33;
+    let qmv_limit = i64::from(unsafe { mlx_sys::mlx_test_kquant_qmv_vector_limit(5120, 8192) });
     for (x, (per_layer, context)) in inputs.iter().zip(&want) {
         let seq = x.shape_at(1).unwrap();
-        let exact = nax_exact && seq != model.merged_rows();
+        let exact = seq > model.merged_rows()
+            || (nax_exact
+                && seq < model.merged_rows()
+                && seq < qmv_limit
+                && (seq != 1 || qmv_t64_exact));
         for (index, layer) in model.layers.iter().enumerate() {
             assert!(layer.attention.qkv_proj.is_some(), "q|k|v merge");
             assert!(layer.mlp.gate_up.is_some(), "gate|up merge");

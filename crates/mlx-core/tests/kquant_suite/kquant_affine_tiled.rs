@@ -544,7 +544,7 @@ fn affine_tiled_routes_match_exact_and_mlx() {
 /// split-K epilogue (kquant_m8_nax.h: fp32 partials, an atomic arrival
 /// counter, the last arriver summing in split order). `qmv_t64` reduces its
 /// k-splits inside the threadgroup, `qmv_wide_t64` does not split, and the
-/// GEMM's split-K goes through MLX's strided reduce. So the grid is one row
+/// GEMM's split-K sums float32 partials via `steel_gemm_splitk_accum`. So the grid is one row
 /// per kernel family — decode M = 1 in bf16 and f32 (two `qmv_t64`
 /// instantiations), `qmv_wide_t64` at M = 3, the three tensor-op tiers at
 /// M = 8 / 12 / 24, the GEMM at M = 39 (partial tile) and 64 — on the shapes
@@ -747,4 +747,79 @@ fn affine_register_default_shape_allowlist_and_optout() {
             );
         }
     }
+}
+
+/// Regression test for float32 split-K partials on the affine Tiled64 route
+/// (`a4g64@t64` `qmm_t_splitk_t64`, the DFlash2 draft mode): comparing
+/// `split_k = 32` (`N = 256`) against `split_k = 2` (`N = 4096`) at `M = 40`
+/// (clears `qmv_vector_limit` and the `M <= 32` NAX row tiers on every GPU
+/// without hitting the `M >= 65` NAX bypass). With bf16 partials this
+/// diverged on ~46-55% of elements; with float32 partials summed via
+/// `steel_gemm_splitk_accum`, differing elements stay well below 5%.
+#[cfg(target_os = "macos")]
+#[test]
+fn affine_qmm_splitk_bf16_partials_stay_float32() {
+    assert!(gpu_gen() >= 0, "no Metal device");
+    let kq = affine_kquant(4, 64);
+    let (k, m, n_narrow, n_wide) = (4096i64, 40i64, 256i64, 4096i64);
+    let w_wide = Affine::new(&kq, n_wide, k, 0x9200);
+    let slice_rows = |a: &MxArray| {
+        let cols = a.shape_at(1).expect("cols");
+        a.slice(&[0, 0], &[n_narrow, cols]).expect("slice rows")
+    };
+    let w_narrow = Weights {
+        w: slice_rows(&w_wide.arrays.w),
+        scales: slice_rows(&w_wide.arrays.scales),
+        biases: slice_rows(&w_wide.arrays.biases),
+    };
+    let t_wide = tiled(&w_wide.arrays, &kq);
+    let t_narrow = tiled(&w_narrow, &kq);
+    let x = activation(&[m, k], 0x9201, DType::BFloat16);
+
+    start_counting();
+    let (_, _, narrow_out) = read_output("a4g64 narrow", qmm_tiled(&x, &t_narrow, &kq, GPU));
+    assert_eq!(
+        family_count("qmm_t_splitk_t64"),
+        1,
+        "a4g64 N={n_narrow} M={m} must take qmm_t_splitk_t64"
+    );
+    assert_no_row_major_route("a4g64 narrow splitk");
+    stop_counting();
+
+    start_counting();
+    let (_, _, wide_out) = read_output("a4g64 wide", qmm_tiled(&x, &t_wide, &kq, GPU));
+    assert_eq!(
+        family_count("qmm_t_splitk_t64"),
+        1,
+        "a4g64 N={n_wide} M={m} must take qmm_t_splitk_t64"
+    );
+    assert_no_row_major_route("a4g64 wide splitk");
+    stop_counting();
+
+    let mut wide_prefix = Vec::with_capacity((m * n_narrow) as usize);
+    for row in 0..m as usize {
+        let start = row * n_wide as usize;
+        wide_prefix.extend_from_slice(&wide_out[start..start + n_narrow as usize]);
+    }
+    assert!(
+        narrow_out.iter().all(|&v| bf16(v).is_finite())
+            && wide_prefix.iter().all(|&v| bf16(v).is_finite()),
+        "a4g64 qmm_t_splitk_t64 produced non-finite output"
+    );
+    let (worst, peak) = worst_abs(&narrow_out, &wide_prefix);
+    assert!(peak > 0.0, "a4g64 qmm_t_splitk_t64 output was all zeros");
+    let differing = narrow_out
+        .iter()
+        .zip(&wide_prefix)
+        .filter(|(a, b)| a != b)
+        .count();
+    let total = narrow_out.len();
+    println!(
+        "  a4g64 qmm_t_splitk_t64 bf16 (split_k 32 vs 2): worst={worst:.3e} / peak={peak:.3e}, differing={differing}/{total} ({:.2}%)",
+        100.0 * differing as f64 / total as f64
+    );
+    assert!(
+        worst <= peak / 64.0 && differing * 20 <= total,
+        "a4g64 split_k=32 vs split_k=2 drifted (bf16 partial rounding regression?): worst {worst} of peak {peak}, {differing}/{total} differ"
+    );
 }

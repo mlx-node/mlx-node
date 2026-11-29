@@ -75,14 +75,22 @@ export const MIN_PAGED_METALLIB_BYTES = 4 * 1024 * 1024;
 
 /**
  * K-quant kernels metal/mlx_kquant_metal.cpp loads from paged_attn.metallib (it has
- * no JIT fallback): one per dtype, plus the function-constant sorted gather and
- * the bfloat16-only sg8 pair. A metallib without them builds fine and then
- * throws on the first GGUF K-quant matmul.
+ * no JIT fallback): one base kernel per dtype, float32-partial `_f32` split-K
+ * markers across all three per-dtype AIR units (`float`, `float16_t`, `bfloat16_t`)
+ * and all three split-K forms (row-major, Tiled64, affine Tiled64), the
+ * function-constant sorted gather, and the bfloat16-only sg8 pair. A metallib
+ * without them builds fine and then throws on the first GGUF K-quant matmul (or
+ * split-K prefill).
  */
 export const KQUANT_KERNEL_MARKERS = [
   'q4k_qmv_fast_float_gs_32_b_4_batch_0',
   'q6k_qmm_t_float16_t_gs_16_b_6_alN_true_batch_0',
   'iq3s_dequantize_bfloat16_t_gs_32_b_3',
+  'q4k_qmm_t_splitk_float_gs_32_b_4_alN_true_f32',
+  'q4k_qmm_t_splitk_t64_float16_t_gs_32_b_4_alN_true_f32',
+  'q4k_qmm_t_splitk_bfloat16_t_gs_32_b_4_alN_true_f32',
+  'q4k_qmm_t_splitk_t64_bfloat16_t_gs_32_b_4_alN_true_f32',
+  'a4g64_qmm_t_splitk_t64_bfloat16_t_gs_64_b_4_alN_true_f32',
   'q5k_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_5_bm_16_bn_32_bk_32_wm_1_wn_2',
   'q4k_qmv_sg8_bfloat16_t_gs_32_b_4',
   'kquant_qmv_sg8_prep_bfloat16_t_gs_16',
@@ -711,7 +719,11 @@ export function assertPagedMetallibIntegrity(metallib: Buffer, opts: { path: str
     );
   }
   assertMetallibComplete(metallib, opts.path);
-  const missing = [...KQUANT_KERNEL_MARKERS, ...KQUANT_NAX_KERNEL_MARKERS].filter((name) => !metallib.includes(name));
+  const missing = [...KQUANT_KERNEL_MARKERS, ...KQUANT_NAX_KERNEL_MARKERS].filter(
+    // Match exact NUL-delimited MTLB symbol names so versioned suffixes (e.g.
+    // `_f32` split-K) or prefix collisions cannot be satisfied by substrings.
+    (name) => !metallib.includes(`\0${name}\0`, 'latin1'),
+  );
   if (missing.length > 0) {
     throw new Error(
       `[build.ts metallib gate] ${opts.path} is missing K-quant kernel(s) ${missing.join(', ')} — ` +
