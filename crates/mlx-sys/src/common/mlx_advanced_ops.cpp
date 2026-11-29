@@ -183,7 +183,7 @@ static array transformer_block_forward_cached(
 
   // MLX SDPA: mask where true = attend (keep), false = mask out
   // NOTE: Do NOT call eval() here - this is called per-layer and would destroy pipelining
-  auto attn_output = fast::scaled_dot_product_attention(queries, keys_valid, values_valid, attn_scale, "", mask, std::nullopt, {});
+  auto attn_output = fast::scaled_dot_product_attention(queries, keys_valid, values_valid, attn_scale, -1, "", mask, std::nullopt, false, {});
 
   attn_output = transpose(attn_output, {0, 2, 1, 3});
   attn_output = reshape(attn_output, {batch, seq_len, n_heads * head_dim});
@@ -472,8 +472,8 @@ static array paddleocr_vl_block_forward_cached(
 
     // SDPA: causal for prefill, no mask for decode
     auto attn_output = (seq_len > 1)
-        ? fast::scaled_dot_product_attention(q_rotated, keys_valid, values_valid, attn_scale, "causal", std::nullopt, std::nullopt, {})
-        : fast::scaled_dot_product_attention(q_rotated, keys_valid, values_valid, attn_scale, "", std::nullopt, std::nullopt, {});
+        ? fast::scaled_dot_product_attention(q_rotated, keys_valid, values_valid, attn_scale, -1, "causal", std::nullopt, std::nullopt, false, {})
+        : fast::scaled_dot_product_attention(q_rotated, keys_valid, values_valid, attn_scale, -1, "", std::nullopt, std::nullopt, false, {});
 
     // Output projection + residual
     attn_output = transpose(attn_output, {0, 2, 1, 3});
@@ -561,7 +561,7 @@ static array paddleocr_vl_block_forward_batched(
 
     // Create left-padding-aware attention mask
     auto mask = create_batched_causal_mask(left_padding, seq_len, new_idx, prev_cache_idx);
-    auto attn_output = fast::scaled_dot_product_attention(q_rotated, keys_valid, values_valid, attn_scale, "", mask, std::nullopt, {});
+    auto attn_output = fast::scaled_dot_product_attention(q_rotated, keys_valid, values_valid, attn_scale, -1, "", mask, std::nullopt, false, {});
 
     // Output projection + residual
     attn_output = transpose(attn_output, {0, 2, 1, 3});

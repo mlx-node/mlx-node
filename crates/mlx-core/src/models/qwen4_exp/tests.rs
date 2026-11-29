@@ -6566,6 +6566,71 @@ fn reference_prefill_hc_mix_preserves_bf16_boundaries_and_views() {
     );
 }
 
+/// Invoke MLX's single-pass `qmm_nax` on F32-promoted operands by passing a
+/// `B = 2` batch (`[2, M, K]` x `[2, N, K_packed]`) and slicing batch 0.
+/// Upstream `dispatch_qmm_t` only calls `qmm_splitk` (and `#4682`'s
+/// `qmm_splitk_nax`) when `out.size() / M / N == 1`, so `B = 2` bypasses
+/// split-K and exercises plain single-pass `qmm_nax`.
+fn single_pass_qmm_nax_reference(
+    x: &MxArray,
+    w: &MxArray,
+    scales: &MxArray,
+    biases: &MxArray,
+    group_size: i32,
+    bits: i32,
+) -> MxArray {
+    use crate::array::DType;
+    let x32 = x.astype(DType::Float32).unwrap();
+    let x_b = MxArray::concatenate(&x32, &x32, 0).unwrap();
+    let s32 = scales.astype(DType::Float32).unwrap();
+    let b32 = biases.astype(DType::Float32).unwrap();
+    let w_b = MxArray::stack(vec![w, w], Some(0)).unwrap();
+    let s_b = MxArray::stack(vec![&s32, &s32], Some(0)).unwrap();
+    let b_b = MxArray::stack(vec![&b32, &b32], Some(0)).unwrap();
+    let handle = unsafe {
+        mlx_sys::mlx_quantized_matmul(
+            x_b.as_raw_ptr(),
+            w_b.as_raw_ptr(),
+            s_b.as_raw_ptr(),
+            b_b.as_raw_ptr(),
+            true,
+            group_size,
+            bits,
+            c"affine".as_ptr(),
+        )
+    };
+    MxArray::from_handle(handle, "single-pass qmm_nax reference")
+        .unwrap()
+        .slice_axis(0, 0, 1)
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap()
+}
+
+/// Check that single-pass `qmm_nax` output stays within BF16 rounding
+/// tolerance of `QuantizedLinear::forward` (which upstream `#4682` may route
+/// through `qmm_splitk_nax` with `split_k = 2`).
+fn assert_within_bf16_rounding(actual: &[f32], reference: &[f32], label: &str) {
+    assert_eq!(actual.len(), reference.len(), "{label}: length mismatch");
+    let mut max_abs = 0.0f32;
+    let mut worst_tol = 0.0f32;
+    for (&a, &r) in actual.iter().zip(reference.iter()) {
+        let diff = (a - r).abs();
+        // 1 BF16 ULP at magnitude `max(|a|, |r|)` is at most `mag / 128`,
+        // with a small floor for near-zero cancellation.
+        let tol = (a.abs().max(r.abs()) / 128.0).max(1e-3);
+        if diff > max_abs {
+            max_abs = diff;
+            worst_tol = tol;
+        }
+        assert!(
+            diff <= tol,
+            "{label}: actual={a} reference={r} diff={diff:e} > tol={tol:e}"
+        );
+    }
+    eprintln!("{label}: max |actual - splitk_ref| = {max_abs:.3e} (tol {worst_tol:.3e})");
+}
+
 #[test]
 fn reference_prefill_mixer_tile_preserves_affine8_projection() {
     use crate::array::DType;
@@ -6663,11 +6728,23 @@ fn reference_prefill_mixer_tile_preserves_affine8_projection() {
             &*expected_act.to_float32().unwrap(),
             "mixer epilogue rows={rows}"
         );
-        assert_eq!(
-            &*y.to_float32().unwrap(),
-            &*reference.forward(&x).unwrap().to_float32().unwrap(),
-            "mixer projection rows={rows}"
-        );
+        let y_vals = y.to_float32().unwrap();
+        let ref_vals = reference.forward(&x).unwrap().to_float32().unwrap();
+        if rows == 1 {
+            assert_eq!(&*y_vals, &*ref_vals, "mixer projection rows={rows}");
+        } else {
+            let single_pass = single_pass_qmm_nax_reference(&x, &w, &scales, &biases, 32, 8);
+            assert_eq!(
+                &*y_vals,
+                &*single_pass.to_float32().unwrap(),
+                "mixer projection single-pass qmm_nax rows={rows}"
+            );
+            assert_within_bf16_rounding(
+                &y_vals,
+                &ref_vals,
+                &format!("mixer projection rows={rows}"),
+            );
+        }
     }
 }
 
@@ -6943,10 +7020,18 @@ fn shared_prefill_preserves_q8_values_companions_and_row_tails() {
                     )
                 };
                 let actual = MxArray::from_handle(raw, "shared prefill test").unwrap();
+                let actual_vals = actual.to_float32().unwrap();
+                let single_pass = single_pass_qmm_nax_reference(&x, &w, &scales, &b, 32, 8);
                 assert_eq!(
-                    &*actual.to_float32().unwrap(),
-                    &*reference.forward(&x).unwrap().to_float32().unwrap(),
-                    "rows={rows} n={n} bias={offset}"
+                    &*actual_vals,
+                    &*single_pass.to_float32().unwrap(),
+                    "shared prefill single-pass qmm_nax rows={rows} n={n} bias={offset}"
+                );
+                let ref_vals = reference.forward(&x).unwrap().to_float32().unwrap();
+                assert_within_bf16_rounding(
+                    &actual_vals,
+                    &ref_vals,
+                    &format!("shared prefill rows={rows} n={n} bias={offset}"),
                 );
             }
             let short = x.slice_axis(1, 0, 511).unwrap();

@@ -80,14 +80,43 @@ pub fn ours(x: &MxArray, w: &Weights, gs: i32, bits: i32) -> *mut mlx_sys::mlx_a
 /// The graph the mixed op replaces: F32 x through MLX's affine
 /// quantized_matmul, then one cast to BF16.
 pub fn promoted(x: &MxArray, w: &Weights, gs: i32, bits: i32) -> *mut mlx_sys::mlx_array {
+    promoted_impl(x, w, gs, bits, false)
+}
+
+/// Same promoted F32 graph, using a zero-copy `[1, N, ...]` weight view so
+/// `non_batched` is false and MLX runs `_batch_0` `affine_qmv_wide` instead of
+/// `#4682` `qmm_splitk_nax` (NAX) or `#4787` `affine_qmv_mma` (pre-NAX).
+pub fn promoted_qmv_wide(x: &MxArray, w: &Weights, gs: i32, bits: i32) -> *mut mlx_sys::mlx_array {
+    promoted_impl(x, w, gs, bits, true)
+}
+
+fn promoted_impl(
+    x: &MxArray,
+    w: &Weights,
+    gs: i32,
+    bits: i32,
+    pin_qmv_wide: bool,
+) -> *mut mlx_sys::mlx_array {
     let x32 = x.astype(DType::Float32).expect("x f32");
+    let (w_arr, s_arr, b_arr) = if pin_qmv_wide {
+        (
+            Some(w.w.expand_dims(0).expect("w 3d")),
+            Some(w.scales.expand_dims(0).expect("s 3d")),
+            Some(w.biases.expand_dims(0).expect("b 3d")),
+        )
+    } else {
+        (None, None, None)
+    };
+    let w_ref = w_arr.as_ref().unwrap_or(&w.w);
+    let s_ref = s_arr.as_ref().unwrap_or(&w.scales);
+    let b_ref = b_arr.as_ref().unwrap_or(&w.biases);
     // SAFETY: every handle outlives the call; the F32 result is consumed here.
     unsafe {
         let y = mlx_sys::mlx_quantized_matmul(
             x32.as_raw_ptr(),
-            w.w.as_raw_ptr(),
-            w.scales.as_raw_ptr(),
-            w.biases.as_raw_ptr(),
+            w_ref.as_raw_ptr(),
+            s_ref.as_raw_ptr(),
+            b_ref.as_raw_ptr(),
             true,
             gs,
             bits,

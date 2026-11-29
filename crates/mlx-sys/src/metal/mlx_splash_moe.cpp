@@ -556,7 +556,9 @@ extern "C" bool mlx_test_sparse_input_budget_encoder() {
   try {
     using namespace mlx::core;
     auto &device = metal::device(Device::gpu);
-    if (std::get<1>(device.get_max_ops_mb_per_buffer()) != 1)
+    auto [default_ops, default_mb] = device.get_default_max_ops_mb_per_buffer();
+    (void)default_ops;
+    if (env::max_mb_per_buffer(default_mb) != 1)
       throw std::runtime_error("sparse budget test requires MLX_MAX_MB_PER_BUFFER=1 before process initialization");
     constexpr size_t Mi = size_t(1) << 20;
     constexpr size_t full = 4 * Mi;

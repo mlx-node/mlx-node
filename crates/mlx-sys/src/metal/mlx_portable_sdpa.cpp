@@ -37,13 +37,15 @@ MTL::ComputePipelineState* pipeline(Dtype dtype, bool align_q, bool align_k) {
         type + ",32,16,256,256,4,1," + type + ",float>;\n";
   });
   const bool no = false, causal = true;
+  const int no_window = -1;
   metal::MTLFCList constants = {
       {&align_q, MTL::DataType::DataTypeBool, 200},
       {&align_k, MTL::DataType::DataTypeBool, 201},
       {&no, MTL::DataType::DataTypeBool, 300},
       {&causal, MTL::DataType::DataTypeBool, 301},
       {&no, MTL::DataType::DataTypeBool, 302},
-      {&no, MTL::DataType::DataTypeBool, 303}};
+      {&no, MTL::DataType::DataTypeBool, 303},
+      {&no_window, MTL::DataType::DataTypeInt, 304}};
   auto* result = device.get_kernel(
       name, library, name + (align_q ? "_aq" : "_rq") +
                          (align_k ? "_ak" : "_rk"), constants);
@@ -62,7 +64,7 @@ class PortableD256SDPA : public Custom {
   PortableD256SDPA(Stream stream, float scale)
       : Custom(stream, [stream, scale](std::vector<array> inputs) {
           return std::vector<array>{scaled_dot_product_attention(
-              inputs[0], inputs[1], inputs[2], scale, "causal",
+              inputs[0], inputs[1], inputs[2], scale, -1, "causal",
               std::nullopt, std::nullopt, false, stream)};
         }), scale_(scale) {}
 

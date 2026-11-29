@@ -1,5 +1,6 @@
 #include "mlx_common.h"
 #include "mlx_kquant.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -154,7 +155,15 @@ int qsa_pipeline_threads(const array &output) {
       dynamic_cast<mlx::core::fast::CustomKernel *>(&output.primitive());
   if (!custom)
     return 0;
-  const std::string &key = custom->library_name();
+  const auto state = custom->state();
+  const auto &name = std::get<0>(state);
+  const auto &source = std::get<1>(state);
+  const auto source_hash = std::get<2>(state);
+  const auto compile_options = std::get<11>(state);
+  char key_suffix[48];
+  std::snprintf(key_suffix, sizeof(key_suffix), "_%zx_%d", source_hash,
+                compile_options);
+  const std::string key = name + key_suffix;
   std::lock_guard<std::mutex> lock(mutex);
   if (auto found = cache.find(key); found != cache.end())
     return found->second;
@@ -164,12 +173,9 @@ int qsa_pipeline_threads(const array &output) {
       --qsa_failing_probes;
       throw std::runtime_error("injected pipeline probe failure");
     }
-    const auto state = custom->state();
-    const auto &name = std::get<0>(state);
-    const auto &source = std::get<1>(state);
     auto &device = mlx::core::metal::device(custom->stream().device);
     auto *library = device.get_library(
-        key, mlx::core::CompileOptions(std::get<10>(state)),
+        key, mlx::core::fast::CompileOptions(compile_options),
         [&source] { return mlx::core::metal::utils() + source; });
     auto *pipeline = device.get_kernel(name, library);
     if (pipeline->threadExecutionWidth() == kQsaSimdWidth &&
