@@ -8,14 +8,14 @@
   vertical-align: middle;
 }
 
-/* The dot sits on the label's baseline, then moves up to the middle of the x-height. Centered on the line box, it would sit about 1.4 px high. */
+/* The dot sits on the label's baseline, then moves up to the middle of the cap height: labels start with a capital, and a dot on the x-height middle reads low. */
 .root[data-label] {
   align-items: baseline;
   vertical-align: baseline;
 }
 
 .root[data-label] > .dot {
-  translate: 0 calc(var(--dot-size) / 2 - 0.5ex);
+  translate: 0 calc(var(--dot-size) / 2 - 0.5cap);
 }
 
 .root[data-size='6'] {
