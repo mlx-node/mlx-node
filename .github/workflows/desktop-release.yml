@@ -969,19 +969,49 @@ jobs:
             # and preservation of non-manifested files.
             Set-Content -LiteralPath $unrelatedFile -Value 'keep-me' -NoNewline
             $uninstExe = Join-Path $smokeDir 'Uninstall.exe'
+            $uninstStart = Get-Date
             $uninstLauncher = Start-Process -FilePath $uninstExe -ArgumentList '/S' -PassThru
-            $deadline = (Get-Date).AddSeconds(60)
-            while ((Get-Date) -lt $deadline) {
-              if ($uninstLauncher.HasExited -and -not (Test-Path -LiteralPath $arpKey) -and -not (Test-Path -LiteralPath $uninstExe)) {
-                break
-              }
-              Start-Sleep -Milliseconds 500
-            }
-            if (-not $uninstLauncher.HasExited) {
+            $null = $uninstLauncher.Handle
+            if (-not $uninstLauncher.WaitForExit(60000)) {
               Stop-Process -Id $uninstLauncher.Id -Force -ErrorAction SilentlyContinue
               throw 'Silent NSIS uninstall launcher timed out after 60s'
             }
             if ($uninstLauncher.ExitCode -ne 0) { throw "Silent NSIS uninstall launcher failed with exit code $($uninstLauncher.ExitCode)" }
+            # The launcher only copies itself to %TEMP%, starts the copy with " _?=<dir>" and exits 0.
+            # The copy does the uninstall, which can outlast a fixed timeout on a slow runner, so
+            # wait for the copy itself and check its exit code.
+            $uninstChild = $null
+            $childSeen = $false
+            $findDeadline = (Get-Date).AddSeconds(30)
+            while (-not $childSeen -and (Get-Date) -lt $findDeadline) {
+              $found = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($uninstLauncher.Id)" |
+                Where-Object { $_.CommandLine -and $_.CommandLine.Contains(' _?=') })
+              if ($found.Count -gt 0) {
+                $childSeen = $true
+                try {
+                  $uninstChild = [System.Diagnostics.Process]::GetProcessById([int]$found[0].ProcessId)
+                  $null = $uninstChild.Handle
+                } catch {
+                  $uninstChild = $null
+                }
+              } else {
+                Start-Sleep -Milliseconds 100
+              }
+            }
+            if (-not $childSeen) { throw 'Silent NSIS uninstall launcher did not start its " _?=" temp copy' }
+            if ($null -ne $uninstChild) {
+              if (-not $uninstChild.WaitForExit(600000)) {
+                Stop-Process -Id $uninstChild.Id -Force -ErrorAction SilentlyContinue
+                throw 'Silent NSIS uninstall did not finish within 10 minutes'
+              }
+              if ($uninstChild.ExitCode -ne 0) {
+                $left = @(Get-ChildItem -LiteralPath $smokeDir -Recurse -File -Force -ErrorAction SilentlyContinue |
+                  Select-Object -First 20 | ForEach-Object { $_.FullName.Substring($smokeDir.Length + 1) })
+                Write-Host "Files left in ${smokeDir}: $($left -join ', ')"
+                throw "Silent NSIS uninstall failed with exit code $($uninstChild.ExitCode)"
+              }
+            }
+            Write-Host ('Silent NSIS uninstall finished in {0:N1}s' -f ((Get-Date) - $uninstStart).TotalSeconds)
             if (Test-Path -LiteralPath $uninstExe) { throw 'Uninstall.exe was not self-removed after silent uninstall' }
             if (Test-Path -LiteralPath (Join-Path $smokeDir 'Portato.exe')) { throw 'Portato.exe still exists after uninstall' }
             if (Test-Path -LiteralPath (Join-Path $smokeDir 'resources')) { throw 'resources directory still exists after uninstall' }

@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
@@ -199,6 +200,85 @@ describe('renderNsisScript', () => {
     expect(script).toContain('DeleteRegKey HKCU "${UNINSTALL_KEY}"');
     expect(script).toContain('RMDir "$INSTDIR"');
     expect(script).not.toContain('RMDir /r');
+  });
+
+  const uninstallerModes = [
+    { kind: 'build-uninstaller', uninstallerOutFile: 'C:\\out\\.nsis-uninst\\Uninstall.exe' },
+    { kind: 'installer', signedUninstallerPath: null, manifestPath: 'C:\\stage\\.portato-manifest.txt' },
+  ] as const;
+
+  it('makes the uninstaller copy exit 1 when Uninstall.exe survives, because the /S launcher always exits 0', () => {
+    for (const mode of uninstallerModes) {
+      const lines = renderNsisScript({ ...base, mode }).split('\r\n');
+      const del = lines.indexOf('  Delete "$INSTDIR\\Uninstall.exe"');
+      expect(del).toBeGreaterThan(lines.indexOf('Section "Uninstall"'));
+      expect(lines.slice(del, del + 5)).toEqual([
+        '  Delete "$INSTDIR\\Uninstall.exe"',
+        '  ${If} ${FileExists} "$INSTDIR\\Uninstall.exe"',
+        '    SetErrorLevel 1',
+        '  ${EndIf}',
+        '  RMDir "$INSTDIR"',
+      ]);
+    }
+  });
+
+  it('never shows a MessageBox in silent mode unless it has an /SD default', () => {
+    for (const mode of [
+      ...uninstallerModes,
+      { kind: 'installer', signedUninstallerPath: 'C:\\u\\Uninstall.exe', manifestPath: 'C:\\m.txt' },
+    ] as const) {
+      const lines = renderNsisScript({ ...base, mode }).split('\r\n');
+      const boxes = lines.flatMap((line, i) => (line.trimStart().startsWith('MessageBox ') ? [i] : []));
+      expect(boxes.length).toBeGreaterThan(0);
+      for (const i of boxes) {
+        expect({ line: lines[i], guard: lines[i - 1]!.trim() }).toEqual({
+          line: lines[i],
+          guard: '${IfNot} ${Silent}',
+        });
+      }
+    }
+  });
+});
+
+describe('desktop-release.yml Windows NSIS smoke test', () => {
+  const workflow = readFileSync(
+    fileURLToPath(new URL('../../../.github/workflows/desktop-release.yml', import.meta.url)),
+    'utf8',
+  ).split('\n');
+
+  /** The trimmed lines of the step that holds the first line equal to `text`. */
+  function stepLines(text: string): string[] {
+    const hit = workflow.findIndex((line) => line.trim() === text);
+    expect(hit, text).toBeGreaterThan(-1);
+    let start = hit;
+    while (!workflow[start]!.trimStart().startsWith('- ')) start--;
+    const indent = workflow[start]!.indexOf('-');
+    const end = workflow.findIndex(
+      (line, i) => i > start && line.trim() !== '' && line.length - line.trimStart().length <= indent,
+    );
+    return workflow.slice(start, end === -1 ? undefined : end).map((line) => line.trim());
+  }
+
+  it('waits for the " _?=" uninstaller copy and checks its exit code instead of a fixed 60 s poll', () => {
+    const step = stepLines('- name: Smoke-test silent NSIS install and uninstall');
+    const at = (text: string): number => {
+      const i = step.findIndex((line) => line.includes(text));
+      expect(i, text).toBeGreaterThan(-1);
+      return i;
+    };
+    const launcherExit = at('$uninstLauncher.WaitForExit(60000)');
+    const childLookup = at('ParentProcessId=$($uninstLauncher.Id)');
+    expect(at(".Contains(' _?=')")).toBe(childLookup + 1);
+    const childExit = at('$uninstChild.WaitForExit(600000)');
+    const childCode = at('if ($uninstChild.ExitCode -ne 0) {');
+    const selfRemoved = at("throw 'Uninstall.exe was not self-removed after silent uninstall'");
+    expect([
+      launcherExit < childLookup,
+      childLookup < childExit,
+      childExit < childCode,
+      childCode < selfRemoved,
+    ]).toEqual([true, true, true, true]);
+    expect(step.some((line) => line.includes('$uninstLauncher.HasExited -and'))).toBe(false);
   });
 });
 
