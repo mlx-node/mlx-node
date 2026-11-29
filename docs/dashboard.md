@@ -15,7 +15,9 @@ all data still comes from disk under `~/.mlx-node`.
 
 [Portato](../packages/desktop/README.md) downloads app updates in the
 background. Use **Restart to Update…** from the tray when ready, or **Check for Updates…**
-to check manually.
+to check manually. On DGX Spark (Linux arm64) the app installs with
+`sudo apt install ./Portato-<version>-linux-arm64.deb`, and an update installs only after
+**Restart to Update…**, which asks for an administrator password.
 
 ## Where it runs
 

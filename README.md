@@ -137,11 +137,11 @@ See [docs/training.md](docs/training.md) for GRPO, SFT, datasets, and checkpoint
 
 ## Platform support
 
-| Platform                        | Backend | Status                              |
-| ------------------------------- | ------- | ----------------------------------- |
-| macOS, Apple Silicon            | Metal   | Inference, training, and multimodal |
-| Linux aarch64, NVIDIA GB10      | CUDA    | Experimental, inference only        |
-| Windows ARM64, NVIDIA RTX Spark | CUDA    | Experimental, source build          |
+| Platform                        | Backend | Status                                       |
+| ------------------------------- | ------- | -------------------------------------------- |
+| macOS, Apple Silicon            | Metal   | Inference, training, and multimodal          |
+| Linux aarch64, NVIDIA GB10      | CUDA    | Experimental, inference only; Portato `.deb` |
+| Windows ARM64, NVIDIA RTX Spark | CUDA    | Experimental, source build                   |
 
 The npm `darwin-arm64` binary has a macOS 26.2 deployment target. It does not load on macOS 26.1 or older. It contains NAX kernels for M5-class GPUs. A local source build needs the macOS 26.2 SDK or newer and a deployment target of at least 26.2 (the default; `MACOSX_DEPLOYMENT_TARGET` can raise it). A lower target fails the build, because MLX would build without its NAX kernels.
 

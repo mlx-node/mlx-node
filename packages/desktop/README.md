@@ -3,6 +3,19 @@
 Install the signed DMG from [GitHub Releases](https://github.com/mlx-node/mlx-node/releases)
 by dragging Portato to Applications. The app requires Apple Silicon and macOS 26 or newer.
 
+On NVIDIA DGX Spark (Linux arm64, Ubuntu 24.04 based DGX OS), install the `.deb` from the
+same release:
+
+```bash
+sudo apt install ./Portato-<version>-linux-arm64.deb
+```
+
+It installs to `/opt/Portato` with a `portato` command, a launcher entry and an
+AppArmor profile that lets Chromium's sandbox start. CUDA is not bundled: the app uses
+the system CUDA 13 toolkit and cuDNN 9 under `/usr/local/cuda`, which DGX OS ships.
+Linux support is a preview, like the CUDA backend itself. `sudo apt remove portato`
+uninstalls it and leaves models and settings in place.
+
 ## Coding Agents
 
 Open **Coding Agents** in Portato to let other agents delegate GitHub
@@ -78,6 +91,10 @@ in the background. Use **Restart to Update…** in the tray or application menu 
 you are ready to stop inference and restart. A downloaded update also applies the
 next time you launch the app after quitting normally.
 
+On Linux the stable `.deb` build checks `latest-linux-arm64.yml` the same way, but installs
+only after **Restart to Update…**: `dpkg -i` asks for an administrator password, and a
+normal quit leaves the downloaded package for next time.
+
 The same menu offers **Check for Updates…**, download progress, and a retry action if
 an update fails. Models, sessions, and settings stay in their existing data directories.
 Development, unsigned, and prerelease builds do not check the public update feed.
@@ -93,6 +110,15 @@ The [desktop release workflow](../../.github/workflows/desktop-release.yml) prod
 - `Portato-<version>-darwin-arm64.zip` for automatic updates.
 - `Portato-<version>-darwin-arm64.zip.blockmap` for differential downloads.
 - `latest-mac.yml` with the update version, archive size/hash, minimum macOS, and rollout percentage.
+- `Portato-<version>-linux-arm64.deb` for NVIDIA DGX Spark: the Electron app under
+  `/opt/Portato`, the Linux addon with its NVRTC headers, and the bundled agent. It
+  depends on Electron's system libraries and BLAS/LAPACK, not on CUDA packages. The
+  `linux` job builds it on `ubuntu-22.04-arm` with
+  `yarn workspace @mlx-node/desktop package:linux --app-version <version> --release`
+  and runs `scripts/verify-linux-bundle.ts`; `linux-smoke` installs it on a fresh
+  `ubuntu-24.04-arm` with only the CUDA runtime libraries, launches it headless with
+  its sandbox, and removes it. Both run in a dry run from any branch.
+- `latest-linux-arm64.yml` with the `.deb` version, size/hash, and rollout percentage.
 - `Portato-<version>-win32-arm64-setup.exe`, a per-user Windows ARM64 NSIS
   installer (installs `Portato.exe`, the native addon, CUDA/cuDNN/OpenBLAS DLLs,
   and NVRTC headers to `%LOCALAPPDATA%\Programs\Portato` with Start Menu and
