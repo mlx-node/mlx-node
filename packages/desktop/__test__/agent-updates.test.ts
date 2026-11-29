@@ -135,10 +135,11 @@ describe('collectAgentUpdateResult', () => {
     const child = new EventEmitter();
     const stdout = new EventEmitter();
     const stderr = new EventEmitter();
-    const tap = Object.assign(child, { stdout, stderr }) as unknown as AgentUpdateChild & EventEmitter & {
-      stdout: EventEmitter;
-      stderr: EventEmitter;
-    };
+    const tap = Object.assign(child, { stdout, stderr }) as unknown as AgentUpdateChild &
+      EventEmitter & {
+        stdout: EventEmitter;
+        stderr: EventEmitter;
+      };
     return tap;
   }
 

@@ -118,7 +118,9 @@ export function collectAgentUpdateResult(child: AgentUpdateChild, expectStatus: 
         resolvePromise(JSON.parse(line) as AgentUpdateCheck);
       } catch (error) {
         reject(
-          new Error(`mlx agent update returned malformed status: ${error instanceof Error ? error.message : String(error)}`),
+          new Error(
+            `mlx agent update returned malformed status: ${error instanceof Error ? error.message : String(error)}`,
+          ),
         );
       }
     };

@@ -308,11 +308,7 @@ function buildWindowsToolEnv(extraEnv?: Record<string, string>): NodeJS.ProcessE
   return env;
 }
 
-async function execWindowsTool(
-  exe: string,
-  args: string[],
-  extraEnv?: Record<string, string>,
-): Promise<string> {
+async function execWindowsTool(exe: string, args: string[], extraEnv?: Record<string, string>): Promise<string> {
   const { stdout } = await execFileAsync(exe, args, {
     env: buildWindowsToolEnv(extraEnv),
     windowsHide: true,
@@ -328,11 +324,10 @@ async function runWindowsPowerShell(script: string, extraEnv: Record<string, str
   // (`pwsh`) PSModulePath cannot break `Get-Acl` with `FormatXmlUpdateException` (`CouldNotAutoloadMatchingModule`),
   // and no user or OneDrive module directory can shadow built-in cmdlets.
   const systemModules = join(windowsSystemRoot(), 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
-  return execWindowsTool(
-    windowsPowerShellPath(),
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-    { ...extraEnv, PSModulePath: systemModules },
-  );
+  return execWindowsTool(windowsPowerShellPath(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+    ...extraEnv,
+    PSModulePath: systemModules,
+  });
 }
 
 let cachedWindowsUserSid: Promise<string> | null = null;
