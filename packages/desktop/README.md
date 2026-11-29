@@ -12,7 +12,8 @@ sudo apt install ./Portato-<version>-linux-arm64.deb
 
 It installs to `/opt/Portato` with a `portato` command, a launcher entry and an
 AppArmor profile that lets Chromium's sandbox start. CUDA is not bundled: the app uses
-the system CUDA 13 toolkit and cuDNN 9 under `/usr/local/cuda`, which DGX OS ships.
+the system CUDA 13 and cuDNN 9 libraries, which DGX OS ships. The dynamic loader must
+find them; `ldconfig -p | grep -E 'libcudart.so.13|libcudnn.so.9'` shows both.
 Linux support is a preview, like the CUDA backend itself. `sudo apt remove portato`
 uninstalls it and leaves models and settings in place.
 
