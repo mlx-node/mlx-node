@@ -40,6 +40,7 @@ import {
   formatRate,
   formatRelativeTime,
   formatTps,
+  NO_VALUE,
 } from '../lib/format';
 import { healthChecks, type CheckTone } from '../lib/health-checks';
 import { useHeld } from '../lib/held';
@@ -282,7 +283,10 @@ function ProcessBody({
   history: ReturnType<typeof useLiveHistory>;
 }): ReactElement {
   const state = engineState(process);
-  const output = rateText(process.rates.outputTps);
+  // A null rate means no lane decoded in its window: with none decoding now nothing came out, so 0 is true. A lane
+  // that decodes before the window holds its time has no rate yet.
+  const output =
+    process.rates.outputTps === null && state.lanes.decode === 0 ? formatNumber(0) : rateText(process.rates.outputTps);
   const prefill = rateText(process.rates.prefillTps);
   const stack = useMemo(() => stackPoints(history, process.pid), [history, process.pid]);
   const inFlight = sum(process.models.map((model) => model.inFlight));
@@ -293,7 +297,9 @@ function ProcessBody({
   const running = process.status === 'running';
   return (
     <>
-      <div ref={body} className="flex flex-wrap items-center gap-x-4 gap-y-2">
+      {/* Baseline, not center: the items differ in size. The strip has no text, so its bottom edge (its zero line)
+          sits on the shared baseline, which centers it on the rate's digits. */}
+      <div ref={body} className="flex flex-wrap items-baseline gap-x-4 gap-y-2">
         <EngineStateBadge state={state.key} live={running} />
         {/* The rate covers the last 10 s: quiet while no lane decodes now. */}
         <span
@@ -305,7 +311,11 @@ function ProcessBody({
           )}
         >
           <span className="tabular-nums" data-stat-value="">
-            <NumberValue text={output} />
+            {output === null ? (
+              <span className="font-sans text-body text-secondary">{NO_VALUE}</span>
+            ) : (
+              <NumberValue text={output} />
+            )}
           </span>
           <Tooltip content={METRIC.outputRate.tip}>
             <span className="font-sans text-body text-secondary" tabIndex={0}>

@@ -8,6 +8,16 @@
   vertical-align: middle;
 }
 
+/* The dot sits on the label's baseline, then moves up to the middle of the x-height. Centered on the line box, it would sit about 1.4 px high. */
+.root[data-label] {
+  align-items: baseline;
+  vertical-align: baseline;
+}
+
+.root[data-label] > .dot {
+  translate: 0 calc(var(--dot-size) / 2 - 0.5ex);
+}
+
 .root[data-size='6'] {
   --dot-size: 6px;
 }
@@ -55,10 +65,11 @@
   white-space: nowrap;
 }
 
-/* The shimmer's text sits in an inline block that springs to a new label's width; clipped there, it ends with an ellipsis, not a cut letter. */
+/* The shimmer's text sits in an inline block that springs to a new label's width; clipped there, it ends with an ellipsis, not a cut letter. A clipping inline block sits on the baseline by its bottom edge, which adds a descender's height under the line, so it hangs from the line's top instead. */
 .root .label.label > span > span {
   max-width: 100%;
   overflow: hidden;
+  vertical-align: top;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
