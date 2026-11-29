@@ -19,6 +19,7 @@
     "build": "tsc -b",
     "icons": "oxnode build/make-icons.ts",
     "package": "oxnode scripts/package.ts",
+    "package:linux": "oxnode scripts/package-linux.ts",
     "package:windows": "oxnode scripts/package-windows.ts",
     "start": "electron .",
     "winget:manifests": "oxnode scripts/winget-manifest.ts"
