@@ -673,6 +673,8 @@ describe('the queue — a row the agent never got', () => {
       const page = new Page(svc, id);
       await until(() => page.state?.turn?.phase === 'running', 5_000);
       await svc.prompt(id, 'second', [], undefined, 'queue');
+      // The row is written after the reply, and the give-back writes nothing: the read at the end sees this write.
+      await until(() => storedRows(fake, id).length === 1);
       engine.script(() => ({ status: 404, json: {} }));
       writeFileSync(gate, '');
       await until(() => page.ends() === 2, 5_000);
