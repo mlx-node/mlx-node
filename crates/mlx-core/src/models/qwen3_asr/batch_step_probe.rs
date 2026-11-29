@@ -282,7 +282,7 @@ impl Probe {
         .unwrap();
         let (inner, _) = load_inner(Path::new(&model)).unwrap();
         assert!(
-            inner.text_decoder.packed.is_none(),
+            !inner.text_decoder.is_quantized,
             "the batch-step probe supports dense checkpoints only"
         );
         let config = &inner.text_decoder.config;
@@ -326,8 +326,11 @@ impl Probe {
         let inner = &self.inner;
         let decoder = &inner.text_decoder;
         let (samples, rate) = read_wav(path);
-        let native = resample_mono(&samples, rate, inner.feature_extractor.sample_rate());
-        let features = inner.feature_extractor.extract(&native).unwrap();
+        let native = resample_mono_cow(&samples, rate, inner.feature_extractor.sample_rate());
+        let features = inner
+            .feature_extractor
+            .extract_gpu(&native, inner.audio_tower.input_dtype())
+            .unwrap();
         let audio = inner.audio_tower.forward(features).unwrap();
         audio.eval();
         let embeddings = decoder
@@ -349,6 +352,7 @@ impl Probe {
             keys: keys.iter().cloned().map(Some).collect(),
             values: values.iter().cloned().map(Some).collect(),
             cache_idx: len,
+            min_kv_capacity: 0,
         };
         let mut reference = vec![first];
         let mut reference_bits = Vec::new();

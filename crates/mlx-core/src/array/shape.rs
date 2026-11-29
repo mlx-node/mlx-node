@@ -11,6 +11,28 @@ impl MxArray {
         MxArray::from_handle(handle, "array_reshape")
     }
 
+    /// Create a bounds-checked strided view over this array's flattened storage
+    /// with the given `shape`, element `strides`, and element `offset`.
+    pub fn as_strided(&self, shape: &[i64], strides: &[i64], offset: usize) -> Result<MxArray> {
+        if shape.len() != strides.len() {
+            return Err(Error::from_reason(format!(
+                "as_strided: shape length ({}) must match strides length ({})",
+                shape.len(),
+                strides.len()
+            )));
+        }
+        let handle = unsafe {
+            sys::mlx_array_as_strided(
+                self.handle.0,
+                shape.as_ptr(),
+                shape.len(),
+                strides.as_ptr(),
+                offset,
+            )
+        };
+        MxArray::from_handle(handle, "array_as_strided")
+    }
+
     #[napi]
     pub fn transpose(&self, axes: Option<&[i32]>) -> Result<MxArray> {
         let axes_vec = axes.unwrap_or_default();

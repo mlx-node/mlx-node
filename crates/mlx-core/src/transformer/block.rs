@@ -180,6 +180,7 @@ impl TransformerBlock {
 
     /// Cached `forward` that never evaluates inside the block, so a caller
     /// can build many layers as one lazy graph.
+    #[cfg(test)]
     pub(crate) fn forward_cached_without_attention_eval(
         &self,
         x: &MxArray,

@@ -8,6 +8,18 @@ pub struct mlx_array {
 }
 
 #[repr(C)]
+#[derive(Debug)]
+pub struct mlx_qwen3_fused_plan {
+    _unused: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct mlx_qwen3_tts_predictor_plan {
+    _unused: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct mlx_stream {
     pub index: i32,
@@ -106,6 +118,7 @@ unsafe extern "C-unwind" {
 
     // Shape-independent activation fusion; projection formats remain independent.
     pub fn mlx_swiglu_compiled(gate: *mut mlx_array, up: *mut mlx_array) -> *mut mlx_array;
+    pub fn mlx_swiglu_from_stacked(gate_up: *mut mlx_array) -> *mut mlx_array;
     pub fn mlx_swiglu_clamped_compiled(
         gate: *mut mlx_array,
         up: *mut mlx_array,
@@ -332,6 +345,29 @@ unsafe extern "C-unwind" {
         top_k: i32,
         seed: u64,
     ) -> *mut mlx_array;
+    /// Compile-safe keyed draw from a [1, V] logits row taking an explicit `[2]`
+    /// uint32 MLX key tensor, supporting greedy argmax (no F32 upcast) and
+    /// in-threadgroup top-p nucleus filtering on Metal.
+    pub fn mlx_array_sample_logits_with_key(
+        handle: *mut mlx_array,
+        key: *mut mlx_array,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+    ) -> *mut mlx_array;
+    /// Single-dispatch talker sampler: control-code masking + repetition penalty
+    /// + greedy / temperature + top_k + top_p + Threefry2x32 Gumbel-max draw.
+    pub fn mlx_array_sample_talker_logits(
+        logits: *mut mlx_array,
+        key: *mut mlx_array,
+        history: *mut mlx_array,
+        eos_id: i32,
+        valid_vocab: i32,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        rep_penalty: f32,
+    ) -> *mut mlx_array;
     /// macOS shared-memory draft sampling; both functions validate rank/dtype
     /// and wait for completion before reading. No pointer escapes the call.
     pub fn mlx_array_positive_probability_mass(handle: *mut mlx_array, out: *mut f64) -> bool;
@@ -547,6 +583,18 @@ unsafe extern "C-unwind" {
     pub fn mlx_gelu_approx(handle: *mut mlx_array) -> *mut mlx_array;
     // Compiled GELU exact: x * (1 + erf(x / sqrt(2))) * 0.5 (fused kernel)
     pub fn mlx_gelu_exact(handle: *mut mlx_array) -> *mut mlx_array;
+    // Compiled bias + GELU exact in x's native floating dtype (zero F32 upcast)
+    pub fn mlx_bias_gelu_exact(x: *mut mlx_array, bias: *mut mlx_array) -> *mut mlx_array;
+    // Power spectrum |rfft(x, axis)|^2 = re^2 + im^2 as float32 [..., n_fft/2 + 1]
+    pub fn mlx_fft_rfft_power(handle: *mut mlx_array, axis: i32) -> *mut mlx_array;
+    // Bounds-checked strided view of an array
+    pub fn mlx_array_as_strided(
+        handle: *mut mlx_array,
+        shape: *const i64,
+        ndim: usize,
+        strides: *const i64,
+        offset: usize,
+    ) -> *mut mlx_array;
     // Compiled GeGLU: gelu_approx(gate) * up (fused kernel)
     pub fn mlx_geglu(gate: *mut mlx_array, up: *mut mlx_array) -> *mut mlx_array;
     // Compiled logit softcap: tanh(x / softcap) * softcap (fused kernel)
@@ -1126,6 +1174,112 @@ unsafe extern "C-unwind" {
         out_kv_values: *mut *mut mlx_array, // [num_layers]
         out_cache_idx: *mut i32,            // Updated write position
     );
+
+    /// Create an opaque fused Qwen3 decode plan (pre-stacks QKV and Gate+Up,
+    /// pre-transposes dense weights, caches eps scalar).
+    pub fn mlx_qwen3_fused_plan_create(
+        embedding_weight: *mut mlx_array,
+        embedding_quant_scales: *mut mlx_array,
+        embedding_quant_biases: *mut mlx_array,
+        layer_weights: *const *mut mlx_array,
+        layer_quant_scales: *const *mut mlx_array,
+        layer_quant_biases: *const *mut mlx_array,
+        quant_group_size: i32,
+        quant_bits: i32,
+        quant_mode: *const std::ffi::c_char,
+        num_layers: i32,
+        final_norm_weight: *mut mlx_array,
+        lm_head_weight: *mut mlx_array,
+        lm_head_quant_scales: *mut mlx_array,
+        lm_head_quant_biases: *mut mlx_array,
+        tie_word_embeddings: bool,
+        hidden_size: i32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        intermediate_size: i32,
+        rope_theta: f32,
+        norm_eps: f32,
+    ) -> *mut mlx_qwen3_fused_plan;
+
+    /// Destroy an opaque fused Qwen3 decode plan.
+    pub fn mlx_qwen3_fused_plan_destroy(plan: *mut mlx_qwen3_fused_plan);
+
+    /// Execute one fused Qwen3 decode/prefill step using the prebuilt plan.
+    pub fn mlx_qwen3_fused_decode_step(
+        plan: *const mlx_qwen3_fused_plan,
+        input_ids: *mut mlx_array,
+        input_embeds: *mut mlx_array,
+        kv_keys_in: *const *mut mlx_array,
+        kv_values_in: *const *mut mlx_array,
+        cache_idx_in: i32,
+        rope_offsets: *mut mlx_array,
+        left_padding: *mut mlx_array,
+        last_token_only: bool,
+        kv_buffers_exclusive: bool,
+        min_kv_capacity: i32,
+        out_hidden: *mut *mut mlx_array,
+        out_logits: *mut *mut mlx_array,
+        out_kv_keys: *mut *mut mlx_array,
+        out_kv_values: *mut *mut mlx_array,
+        out_cache_idx: *mut i32,
+    ) -> bool;
+
+    /// Create an opaque fused Qwen3-TTS CodePredictor plan.
+    pub fn mlx_qwen3_tts_predictor_plan_create(
+        layer_weights: *const *mut mlx_array,
+        layer_quant_scales: *const *mut mlx_array,
+        layer_quant_biases: *const *mut mlx_array,
+        quant_group_size: i32,
+        quant_bits: i32,
+        quant_mode: *const std::ffi::c_char,
+        num_layers: i32,
+        final_norm_weight: *mut mlx_array,
+        hidden_size: i32,
+        num_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        intermediate_size: i32,
+        rope_theta: f32,
+        norm_eps: f32,
+        num_code_groups: i32,
+        vocab_size: i32,
+        lm_head_weights: *const *mut mlx_array,
+        lm_head_biases: *const *mut mlx_array,
+        lm_head_quant_scales: *const *mut mlx_array,
+        lm_head_quant_biases: *const *mut mlx_array,
+        proj_weight: *mut mlx_array,
+        proj_bias: *mut mlx_array,
+        proj_quant_scales: *mut mlx_array,
+        proj_quant_biases: *mut mlx_array,
+        codec_embedding: *mut mlx_array,
+        residual_embeddings: *const *mut mlx_array,
+        projected_codec_embedding: *mut mlx_array,
+        projected_residual_embeddings: *const *mut mlx_array,
+        projected_codec_input_dtype: i32,
+    ) -> *mut mlx_qwen3_tts_predictor_plan;
+
+    /// Destroy an opaque fused Qwen3-TTS CodePredictor plan.
+    pub fn mlx_qwen3_tts_predictor_plan_destroy(plan: *mut mlx_qwen3_tts_predictor_plan);
+
+    /// Execute all autoregressive Qwen3-TTS CodePredictor steps in one FFI call
+    /// using in-place KV row stores (zero Concatenate copies).
+    pub fn mlx_qwen3_tts_code_predictor_step(
+        plan: *const mlx_qwen3_tts_predictor_plan,
+        hidden: *mut mlx_array,
+        tok0: *mut mlx_array,
+        keys: *mut mlx_array,
+        kv_keys_in: *const *mut mlx_array,
+        kv_values_in: *const *mut mlx_array,
+        kv_buffers_exclusive: bool,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        out_all_codes: *mut *mut mlx_array,
+        out_summed_embed: *mut *mut mlx_array,
+        out_kv_keys: *mut *mut mlx_array,
+        out_kv_values: *mut *mut mlx_array,
+    ) -> bool;
 
 }
 
@@ -3958,6 +4112,58 @@ unsafe extern "C" {
         eps: *mut mlx_array,
         out_h: *mut *mut mlx_array,
         out_normed: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused SnakeBeta: `y = x + (sin(x * alpha)^2) * inv_beta` in F32 registers.
+    pub fn mlx_snake_beta(
+        x: *mut mlx_array,
+        alpha: *mut mlx_array,
+        inv_beta: *mut mlx_array,
+    ) -> *mut mlx_array;
+    /// Fused bias + SnakeBeta: `z = x + bias; y = snake_beta(z)` in F32 registers.
+    pub fn mlx_bias_snake_beta(
+        x: *mut mlx_array,
+        bias: *mut mlx_array,
+        alpha: *mut mlx_array,
+        inv_beta: *mut mlx_array,
+    ) -> *mut mlx_array;
+    /// Fused `h = x + (bias ? bias : 0) + residual` and `y = snake_beta(h)` in one kernel.
+    pub fn mlx_add_bias_residual_snake_beta(
+        x: *mut mlx_array,
+        bias: *mut mlx_array,
+        residual: *mut mlx_array,
+        alpha: *mut mlx_array,
+        inv_beta: *mut mlx_array,
+        out_h: *mut *mut mlx_array,
+        out_y: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused Metal `h = x + (bias ? bias : 0) + res` and `normed = LayerNorm(h)`.
+    pub fn mlx_fused_add_bias_layernorm(
+        x: *mut mlx_array,
+        bias: *mut mlx_array,
+        res: *mut mlx_array,
+        w: *mut mlx_array,
+        ln_bias: *mut mlx_array,
+        eps_f32: f32,
+        out_h: *mut *mut mlx_array,
+        out_normed: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused Metal overlap-add + streaming tail carry + optional bias for
+    /// CausalTransposeConv1d (`kernel == 2 * stride`).
+    pub fn mlx_causal_transpose_overlap_add(
+        y: *mut mlx_array,
+        tail: *mut mlx_array,
+        bias: *mut mlx_array,
+        out_emit: *mut *mut mlx_array,
+        out_tail: *mut *mut mlx_array,
+    ) -> bool;
+    /// Fused Metal causal im2col + streaming history update for dense CausalConv1d.
+    pub fn mlx_causal_im2col(
+        input: *mut mlx_array,
+        history: *mut mlx_array,
+        kernel: i32,
+        dilation: i32,
+        out_columns: *mut *mut mlx_array,
+        out_next_history: *mut *mut mlx_array,
     ) -> bool;
     /// Fused CUDA residual-add + PreciseF32 RMSNorm (BF16/FP16 I/O, FP32 weight).
     pub fn mlx_fused_add_rmsnorm_precise_f32_cuda(

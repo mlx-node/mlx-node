@@ -102,7 +102,7 @@ impl MLP {
         if self.is_quantized() {
             let gate = self.gate_proj.forward(x)?;
             let up = self.up_proj.forward(x)?;
-            let activated = Activations::silu(&gate)?.mul(&up)?;
+            let activated = Activations::swiglu_compiled(&gate, &up)?;
             return self.down_proj.forward(&activated);
         }
 

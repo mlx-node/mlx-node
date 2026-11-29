@@ -64,9 +64,26 @@ impl Causal {
         self.conv.forward(&x)
     }
 }
+const COMPILED_ELU_FN_ID: u64 = 0x7752_0000_0000_0001;
+
+fn elu_eager(x: &MxArray) -> Result<MxArray> {
+    let zero = MxArray::zeros(&[], Some(x.dtype()?))?;
+    x.less(&zero)?.where_(&x.exp()?.sub_scalar(1.)?, x)
+}
+
 fn elu(x: &MxArray) -> Result<MxArray> {
-    x.less(&MxArray::scalar_float(0.)?)?
-        .where_(&x.exp()?.sub_scalar(1.)?, x)
+    let mut build =
+        |inputs: &[MxArray]| -> Result<Vec<MxArray>> { Ok(vec![elu_eager(&inputs[0])?]) };
+    if let Some(mut out) = crate::compiled_graph::invoke_compiled_graph(
+        COMPILED_ELU_FN_ID,
+        &[x],
+        1,
+        /*shapeless=*/ true,
+        &mut build,
+    )? {
+        return Ok(out.remove(0));
+    }
+    elu_eager(x)
 }
 struct Residual {
     first: Causal,
@@ -87,9 +104,14 @@ struct Stage {
     residuals: Vec<Residual>,
     down: Causal,
 }
+struct RvqBook {
+    book: MxArray,
+    book_t: MxArray,
+    half_norm: MxArray,
+}
 struct Rvq {
     input: Conv1d,
-    books: Vec<MxArray>,
+    books: Vec<RvqBook>,
 }
 impl Rvq {
     fn load(w: &Weights, p: &str, count: usize) -> Result<Self> {
@@ -98,7 +120,17 @@ impl Rvq {
                 let p = format!("{p}.layers.{i}.codebook");
                 let sum = w.get(&format!("{p}.embed_sum"))?;
                 let usage = w.get(&format!("{p}.cluster_usage"))?;
-                sum.div(&usage.clip(Some(1e-5), None)?.reshape(&[-1, 1])?)
+                let book = sum.div(&usage.clip(Some(1e-5), None)?.reshape(&[-1, 1])?)?;
+                let book_t = book.transpose(Some(&[1, 0]))?;
+                let half_norm = book
+                    .square()?
+                    .sum(Some(&[-1]), Some(false))?
+                    .mul_scalar(0.5)?;
+                Ok(RvqBook {
+                    book,
+                    book_t,
+                    half_norm,
+                })
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -106,17 +138,20 @@ impl Rvq {
             books,
         })
     }
+    fn collect_derived<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        for entry in &self.books {
+            out.push(&entry.book);
+            out.push(&entry.book_t);
+            out.push(&entry.half_norm);
+        }
+    }
     fn encode(&self, x: &MxArray) -> Result<Vec<MxArray>> {
         let mut residual = self.input.forward(x)?.astype(DType::Float32)?;
-        let mut codes = Vec::new();
-        for book in &self.books {
-            let dot = residual.matmul(&book.transpose(Some(&[1, 0]))?)?;
-            let norm = book
-                .square()?
-                .sum(Some(&[-1]), Some(false))?
-                .mul_scalar(0.5)?;
-            let ids = norm.sub(&dot)?.argmin(-1, Some(false))?;
-            residual = residual.sub(&book.take(&ids, 0)?)?;
+        let mut codes = Vec::with_capacity(self.books.len());
+        for entry in &self.books {
+            let dot = residual.matmul(&entry.book_t)?;
+            let ids = entry.half_norm.sub(&dot)?.argmin(-1, Some(false))?;
+            residual = residual.sub(&entry.book.take(&ids, 0)?)?;
             codes.push(ids);
         }
         Ok(codes)
@@ -166,7 +201,16 @@ fn validate_encoder_frames(
     Ok(())
 }
 impl CodecEncoder {
+    #[cfg(test)]
     pub fn load(w: &Weights, config: &CodecConfig) -> Result<Self> {
+        let encoder = Self::load_deferred(w, config)?;
+        let mut derived = Vec::new();
+        encoder.collect_derived(&mut derived);
+        super::weights::eval_chunks(&derived)?;
+        Ok(encoder)
+    }
+
+    pub(super) fn load_deferred(w: &Weights, config: &CodecConfig) -> Result<Self> {
         let c: EncoderConfig = serde_json::from_value(
             config
                 .encoder_config
@@ -235,7 +279,11 @@ impl CodecEncoder {
                 1,
                 false,
             )?,
-            transformer: Decoder::load_encoder(w, "encoder.encoder_transformer", &c.transformer)?,
+            transformer: Decoder::load_encoder_deferred(
+                w,
+                "encoder.encoder_transformer",
+                &c.transformer,
+            )?,
             down: Causal::load(
                 w,
                 "encoder.downsample.conv",
@@ -257,6 +305,12 @@ impl CodecEncoder {
             transformer_stride: total,
             max_position_embeddings: c.transformer.max_position_embeddings,
         })
+    }
+
+    pub(super) fn collect_derived<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        self.transformer.collect_derived(out);
+        self.semantic.collect_derived(out);
+        self.acoustic.collect_derived(out);
     }
     pub fn validate_audio_length(
         &self,
@@ -300,7 +354,7 @@ impl CodecEncoder {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_audio_length;
+    use super::{DType, MxArray, elu, elu_eager, validate_audio_length};
 
     #[test]
     fn qwen3_tts_reference_context_uses_resampled_encoder_rows() {
@@ -316,5 +370,30 @@ mod tests {
         assert!(validate_audio_length(limit * 2 + 2, 48000, 24000, 960, 8000).is_err());
         assert!(validate_audio_length(usize::MAX, 1, u32::MAX, 960, 8000).is_err());
         assert!(validate_audio_length(1, 0, 24000, 960, 8000).is_err());
+    }
+
+    #[test]
+    fn qwen3_tts_compiled_elu_preserves_dtype_and_matches_eager() {
+        let vals = [-8.0f32, -2.0, -0.5, -1e-4, 0.0, 1e-4, 0.5, 2.0, 10.0, 100.0];
+        for dtype in [DType::Float32, DType::BFloat16] {
+            let x = MxArray::from_float32(&vals, &[1, 2, 5])
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+            let got = elu(&x).unwrap();
+            let want = elu_eager(&x).unwrap();
+            assert_eq!(got.dtype().unwrap(), dtype, "elu must preserve {dtype:?}");
+            assert_eq!(
+                got.astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap(),
+                want.astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap(),
+                "compiled elu mismatch for {dtype:?}"
+            );
+        }
     }
 }

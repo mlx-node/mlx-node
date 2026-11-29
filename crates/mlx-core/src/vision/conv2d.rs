@@ -110,6 +110,20 @@ impl Conv2d {
         Ok(output)
     }
 
+    /// Forward pass without adding bias (for callers fusing bias into a
+    /// downstream activation such as `bias_gelu_exact`).
+    pub fn forward_without_bias(&self, input: &MxArray) -> Result<MxArray> {
+        conv2d_forward(
+            input,
+            &self.weight,
+            None,
+            self.stride,
+            self.padding,
+            self.dilation,
+            self.groups,
+        )
+    }
+
     /// Get the weight tensor
     pub fn weight(&self) -> MxArray {
         (*self.weight).clone()
@@ -118,6 +132,11 @@ impl Conv2d {
     /// Get the bias tensor if present
     pub fn bias(&self) -> Option<MxArray> {
         self.bias.as_ref().map(|b| (**b).clone())
+    }
+
+    /// Borrow the bias tensor if present
+    pub fn bias_ref(&self) -> Option<&MxArray> {
+        self.bias.as_deref()
     }
 }
 

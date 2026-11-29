@@ -42,6 +42,10 @@ impl ConvTranspose1d {
         )
     }
 
+    pub fn bias(&self) -> Option<&MxArray> {
+        self.bias.as_ref()
+    }
+
     pub fn add_bias(&self, output: MxArray) -> Result<MxArray> {
         match &self.bias {
             Some(bias) => output.add(bias),

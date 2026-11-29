@@ -13,6 +13,13 @@ impl MxArray {
         MxArray::from_handle(handle, "array_log_softmax")
     }
 
+    /// Power spectrum `|rfft(self, axis)|^2 = re^2 + im^2` as `float32`
+    /// with shape `[..., n_fft / 2 + 1]` along `axis`.
+    pub fn rfft_power(&self, axis: i32) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_fft_rfft_power(self.handle.0, axis) };
+        MxArray::from_handle(handle, "fft_rfft_power")
+    }
+
     #[napi]
     pub fn exp(&self) -> Result<MxArray> {
         let handle = unsafe { sys::mlx_array_exp(self.handle.0) };

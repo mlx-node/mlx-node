@@ -583,6 +583,13 @@ impl MxArray {
     /// - Final output extraction
     #[napi]
     pub fn to_float32(&self) -> Result<Float32Array> {
+        Ok(self.to_float32_vec()?.into())
+    }
+
+    /// Copy entire array from GPU to CPU directly into a `Vec<f32>` in one copy
+    /// (avoiding the extra `Float32Array::to_vec()` copy when NAPI is not needed).
+    #[cfg_attr(test, track_caller)]
+    pub fn to_float32_vec(&self) -> Result<Vec<f32>> {
         let len = unsafe { sys::mlx_array_size(self.handle.0) };
         let mut buffer = vec![0f32; len];
         #[cfg(test)]
@@ -591,7 +598,7 @@ impl MxArray {
         #[cfg(test)]
         host_waits::end(watch);
         if ok {
-            Ok(buffer.into())
+            Ok(buffer)
         } else {
             Err(Error::from_reason("Failed to copy array to float32 buffer"))
         }

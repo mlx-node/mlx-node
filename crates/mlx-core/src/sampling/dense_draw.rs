@@ -41,6 +41,7 @@ pub(crate) fn sample_dense_distribution_array<R: Rng + ?Sized>(
 /// `top_k`-th largest when `0 < top_k < V`. Consumes one RNG word per call,
 /// as that function does, and draws the same token for the same word. Metal
 /// runs it as one kernel. Returns an int32 `[1, 1]` token.
+#[cfg(test)]
 pub(crate) fn sample_logits_array<R: Rng + ?Sized>(
     logits: &MxArray,
     temperature: f64,
@@ -56,6 +57,81 @@ pub(crate) fn sample_logits_array<R: Rng + ?Sized>(
         )
     };
     MxArray::from_handle(raw, "sample_logits")
+}
+
+/// Construct a `[2]` uint32 MLX key tensor from a 64-bit seed (`[high, low]`),
+/// matching `mlx_array_sample_logits` so compiled graphs can accept per-step
+/// keys as tensor inputs without freezing RNG state into the tape.
+#[allow(dead_code)]
+pub(crate) fn explicit_key_array(seed: u64) -> Result<MxArray> {
+    let words = [(seed >> 32) as u32, seed as u32];
+    MxArray::from_uint32(&words, &[2])
+}
+
+/// Construct an `[N, 2]` uint32 MLX key batch tensor from `N` 64-bit seeds.
+#[allow(dead_code)]
+pub(crate) fn explicit_keys_batch(seeds: &[u64]) -> Result<MxArray> {
+    let mut words = Vec::with_capacity(seeds.len() * 2);
+    for &seed in seeds {
+        words.push((seed >> 32) as u32);
+        words.push(seed as u32);
+    }
+    MxArray::from_uint32(&words, &[seeds.len() as i64, 2])
+}
+
+/// Compile-safe keyed draw from a `[1, V]` logits row taking an explicit `[2]`
+/// uint32 key array. Supports greedy (`temperature <= 1e-6`, no F32 upcast),
+/// `top_k`, and in-threadgroup `top_p` nucleus filtering on Metal.
+#[allow(dead_code)]
+pub(crate) fn sample_logits_with_key(
+    logits: &MxArray,
+    key: &MxArray,
+    temperature: f64,
+    top_k: i32,
+    top_p: f64,
+) -> Result<MxArray> {
+    let raw = unsafe {
+        mlx_sys::mlx_array_sample_logits_with_key(
+            logits.handle.0,
+            key.handle.0,
+            temperature as f32,
+            top_k,
+            top_p as f32,
+        )
+    };
+    MxArray::from_handle(raw, "sample_logits_with_key")
+}
+
+/// Single-dispatch talker sampler: masks control tokens (`j >= valid_vocab &&
+/// j != eos_id`), applies repetition penalty from `history` in registers, then
+/// performs greedy argmax or temperature + `top_k` + `top_p` + Threefry2x32
+/// Gumbel-max categorical draw.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn sample_talker_logits(
+    logits: &MxArray,
+    key: &MxArray,
+    history: Option<&MxArray>,
+    eos_id: i32,
+    valid_vocab: i32,
+    temperature: f64,
+    top_k: i32,
+    top_p: f64,
+    rep_penalty: f64,
+) -> Result<MxArray> {
+    let raw = unsafe {
+        mlx_sys::mlx_array_sample_talker_logits(
+            logits.handle.0,
+            key.handle.0,
+            history.map_or(std::ptr::null_mut(), |h| h.handle.0),
+            eos_id,
+            valid_vocab,
+            temperature as f32,
+            top_k,
+            top_p as f32,
+            rep_penalty as f32,
+        )
+    };
+    MxArray::from_handle(raw, "sample_talker_logits")
 }
 
 /// One completion boundary for a parallel or chained proposal. Keeping every
@@ -492,5 +568,270 @@ mod tests {
                 timings[0][3], timings[1][3], timings[2][3], timings[3][3],
             );
         }
+    }
+
+    #[test]
+    fn sample_logits_with_key_greedy_topk_topp_and_compiled_graph_rng() {
+        use crate::array::DType;
+        use crate::compiled_graph::{erase_compiled_graphs_matching, invoke_compiled_graph};
+
+        // 1. Greedy without F32 upcast on BF16 and F32 (lowest index on ties).
+        for dtype in [DType::BFloat16, DType::Float32] {
+            let logits = MxArray::from_float32(&[-1.0, 3.5, 3.5, 2.0, -5.0], &[1, 5])
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+            let key = explicit_key_array(123).unwrap();
+            let tok = sample_logits_with_key(&logits, &key, 0.0, 0, 1.0).unwrap();
+            assert_eq!(tok.shape().unwrap().as_ref(), &[1, 1]);
+            assert_eq!(tok.item_at_int32(0).unwrap(), 1);
+        }
+
+        // 2. Top-k + Top-p=0.9 parity vs composed apply_top_k + apply_top_p + sample_logits_array.
+        let mut rng_vals = StdRng::seed_from_u64(19);
+        for width in [7usize, 64, 2048, 4096, 4101] {
+            let row: Vec<f32> = (0..width)
+                .map(|i| {
+                    if i % 31 == 5 {
+                        5.5
+                    } else {
+                        (rng_vals.random::<f32>() - 0.5) * 4.0
+                    }
+                })
+                .collect();
+            for dtype in [DType::Float32, DType::BFloat16] {
+                let logits = MxArray::from_float32(&row, &[1, width as i64])
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                for (temp, top_k, top_p) in [(0.8, 0, 0.9), (0.9, 50, 0.9), (1.0, 10, 1.0)] {
+                    for seed in [11u64, 99, 1337] {
+                        let key = explicit_key_array(seed).unwrap();
+                        let got = sample_logits_with_key(&logits, &key, temp, top_k, top_p)
+                            .unwrap()
+                            .item_at_int32(0)
+                            .unwrap();
+
+                        let mut x = logits
+                            .astype(DType::Float32)
+                            .unwrap()
+                            .div_scalar(temp)
+                            .unwrap();
+                        if top_k > 0 && i64::from(top_k) < width as i64 {
+                            x = crate::sampling::apply_top_k(&x, top_k).unwrap();
+                        }
+                        if top_p > 0.0 && top_p < 1.0 {
+                            x = crate::sampling::apply_top_p(&x, top_p).unwrap();
+                        }
+                        let probs = crate::nn::Activations::softmax(&x, Some(-1))
+                            .unwrap()
+                            .reshape(&[-1])
+                            .unwrap();
+                        let mut ref_rng = StdRng::seed_from_u64(0);
+                        // Drive exact same seed via sample_logits_array on filtered logits
+                        let _ = &mut ref_rng;
+                        let ref_handle = unsafe {
+                            mlx_sys::mlx_array_sample_probabilities(probs.handle.0, seed)
+                        };
+                        let want = MxArray::from_handle(ref_handle, "ref_top_p")
+                            .unwrap()
+                            .item_at_int32(0)
+                            .unwrap();
+                        assert_eq!(
+                            got, want,
+                            "sample_logits_with_key mismatch width={width} {dtype:?} T={temp} k={top_k} p={top_p} seed={seed}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Compile-safety: changing explicit `[2]` uint32 keys inside a compiled
+        // graph must produce diverse draws (proving RNG is NOT frozen into the tape!).
+        let fn_id = 0xDFC1_0000_0000_0042u64;
+        let flat_logits = MxArray::from_float32(&vec![0.0f32; 256], &[1, 256]).unwrap();
+        let keys_batch = explicit_keys_batch(&(100u64..124u64).collect::<Vec<_>>()).unwrap();
+        assert_eq!(keys_batch.shape().unwrap().as_ref(), &[24, 2]);
+        let calls = std::cell::Cell::new(0usize);
+        let mut builder = |inputs: &[MxArray]| -> Result<Vec<MxArray>> {
+            calls.set(calls.get() + 1);
+            let tok = sample_logits_with_key(&inputs[0], &inputs[1], 1.0, 50, 0.9)?;
+            Ok(vec![tok])
+        };
+        let mut draws = Vec::new();
+        for i in 0..24i64 {
+            let key_i = keys_batch
+                .slice_axis(0, i, i + 1)
+                .unwrap()
+                .reshape(&[2])
+                .unwrap();
+            let out = invoke_compiled_graph(fn_id, &[&flat_logits, &key_i], 1, false, &mut builder)
+                .unwrap()
+                .expect("compiled graph invoke");
+            draws.push(out[0].item_at_int32(0).unwrap());
+        }
+        erase_compiled_graphs_matching(u64::MAX, fn_id);
+        assert_eq!(calls.get(), 1, "compiled graph must trace once and replay");
+        let unique: std::collections::HashSet<i32> = draws.iter().copied().collect();
+        assert!(
+            unique.len() >= 10,
+            "compiled sample_logits_with_key must not freeze RNG (got {draws:?})"
+        );
+    }
+
+    #[test]
+    fn sample_talker_logits_matches_unfused_mask_rep_penalty_and_nucleus() {
+        use crate::array::DType;
+
+        let vocab = 3072usize;
+        let valid_vocab = 2048i32;
+        let eos_id = 2150i32;
+        let mut rng_vals = StdRng::seed_from_u64(314);
+        let raw_logits: Vec<f32> = (0..vocab)
+            .map(|i| {
+                // Make control tokens artificially high to prove masking suppresses them,
+                // while keeping eos_id competitive.
+                if i >= valid_vocab as usize && i != eos_id as usize {
+                    25.0
+                } else if i == eos_id as usize {
+                    3.2
+                } else {
+                    (rng_vals.random::<f32>() - 0.5) * 6.0
+                }
+            })
+            .collect();
+
+        // 64-token history with duplicates, valid tokens, eos, and padding slots (== vocab / -1).
+        let mut hist_vals = vec![vocab as i32; 64];
+        for (slot, tok) in [3, 17, 17, 42, 512, 1024, eos_id, -1, 999, 3, 2047]
+            .into_iter()
+            .enumerate()
+        {
+            hist_vals[slot] = tok;
+        }
+        let history = MxArray::from_int32(&hist_vals, &[1, 64]).unwrap();
+
+        // Build unfused reference control mask matching qwen3_tts/model.rs
+        let mask_vals: Vec<f32> = (0..vocab)
+            .map(|i| {
+                if (i as i32) < valid_vocab || (i as i32) == eos_id {
+                    0.0
+                } else {
+                    f32::NEG_INFINITY
+                }
+            })
+            .collect();
+        let mask = MxArray::from_float32(&mask_vals, &[1, vocab as i64]).unwrap();
+        let zero = MxArray::scalar_float(0.0).unwrap();
+
+        for dtype in [DType::Float32, DType::BFloat16] {
+            let logits = MxArray::from_float32(&raw_logits, &[1, vocab as i64])
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+
+            for (temp, top_k, top_p, rep_penalty) in [
+                (0.0, 0, 1.0, 1.05),
+                (0.9, 50, 1.0, 1.05),
+                (0.9, 50, 0.9, 1.25),
+                (0.7, 0, 0.85, 1.0),
+            ] {
+                // Unfused reference matching qwen3_tts/model.rs lines 771-785
+                let mut ref_x = logits.astype(DType::Float32).unwrap().add(&mask).unwrap();
+                if rep_penalty != 1.0 {
+                    let clamped_hist: Vec<i32> = hist_vals
+                        .iter()
+                        .map(|&t| {
+                            if t >= 0 && (t as usize) < vocab {
+                                t
+                            } else {
+                                vocab as i32
+                            }
+                        })
+                        .collect();
+                    let h_arr = MxArray::from_int32(&clamped_hist, &[1, 64]).unwrap();
+                    let p_vals =
+                        MxArray::from_float32(&vec![rep_penalty as f32; 64], &[1, 64]).unwrap();
+                    let p_ones =
+                        MxArray::ones(&[1, (vocab + 1) as i64], Some(DType::Float32)).unwrap();
+                    let mult = p_ones
+                        .put_along_axis(&h_arr, &p_vals, 1)
+                        .unwrap()
+                        .slice_axis(1, 0, vocab as i64)
+                        .unwrap();
+                    ref_x = ref_x
+                        .less(&zero)
+                        .unwrap()
+                        .where_(&ref_x.mul(&mult).unwrap(), &ref_x.div(&mult).unwrap())
+                        .unwrap();
+                }
+
+                for seed in [7u64, 42, 2026] {
+                    let key = explicit_key_array(seed).unwrap();
+                    let got = sample_talker_logits(
+                        &logits,
+                        &key,
+                        Some(&history),
+                        eos_id,
+                        valid_vocab,
+                        temp,
+                        top_k,
+                        top_p,
+                        rep_penalty,
+                    )
+                    .unwrap()
+                    .item_at_int32(0)
+                    .unwrap();
+
+                    assert!(
+                        got < valid_vocab || got == eos_id,
+                        "control token {got} leaked past valid_vocab={valid_vocab}, eos={eos_id}"
+                    );
+
+                    let want = if temp <= 1e-6 {
+                        ref_x
+                            .argmax(-1, Some(true))
+                            .unwrap()
+                            .astype(DType::Int32)
+                            .unwrap()
+                            .item_at_int32(0)
+                            .unwrap()
+                    } else {
+                        let mut x = ref_x.div_scalar(temp).unwrap();
+                        if top_k > 0 && i64::from(top_k) < vocab as i64 {
+                            x = crate::sampling::apply_top_k(&x, top_k).unwrap();
+                        }
+                        if top_p > 0.0 && top_p < 1.0 {
+                            x = crate::sampling::apply_top_p(&x, top_p).unwrap();
+                        }
+                        let probs = crate::nn::Activations::softmax(&x, Some(-1))
+                            .unwrap()
+                            .reshape(&[-1])
+                            .unwrap();
+                        let h = unsafe {
+                            mlx_sys::mlx_array_sample_probabilities(probs.handle.0, seed)
+                        };
+                        MxArray::from_handle(h, "ref_talker")
+                            .unwrap()
+                            .item_at_int32(0)
+                            .unwrap()
+                    };
+
+                    assert_eq!(
+                        got, want,
+                        "sample_talker_logits mismatch {dtype:?} T={temp} k={top_k} p={top_p} rep={rep_penalty} seed={seed}"
+                    );
+                }
+            }
+        }
+
+        // All-masked (-inf) non-greedy returns -1.
+        let neg_inf = MxArray::from_float32(&vec![f32::NEG_INFINITY; 64], &[1, 64]).unwrap();
+        let key = explicit_key_array(1).unwrap();
+        let tok = sample_talker_logits(&neg_inf, &key, None, 60, 32, 1.0, 0, 0.9, 1.0)
+            .unwrap()
+            .item_at_int32(0)
+            .unwrap();
+        assert_eq!(tok, -1);
     }
 }

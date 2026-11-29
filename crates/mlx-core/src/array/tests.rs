@@ -1591,4 +1591,590 @@ mod metal_buffer {
             assert_eq!(info.data_size_bytes(), 2048, "Total bytes should be 2048");
         }
     }
+
+    #[test]
+    fn test_to_float32_vec_matches_to_float32() {
+        let vals: Vec<f32> = (0..128).map(|i| (i as f32 * 0.17).sin()).collect();
+        let arr = MxArray::from_float32(&vals, &[4, 32]).unwrap();
+        assert_eq!(
+            arr.to_float32_vec().unwrap(),
+            arr.to_float32().unwrap().to_vec()
+        );
+        let bf = arr.astype(DType::BFloat16).unwrap();
+        assert_eq!(
+            bf.to_float32_vec().unwrap(),
+            bf.to_float32().unwrap().to_vec()
+        );
+    }
+
+    #[test]
+    fn test_as_strided_and_rfft_power_matches_rustfft() {
+        use rustfft::{FftPlanner, num_complex::Complex32};
+
+        let n_fft = 400usize;
+        let hop = 160usize;
+        let n_frames = 5usize;
+        let total_samples = (n_frames - 1) * hop + n_fft;
+        let signal: Vec<f32> = (0..total_samples)
+            .map(|i| {
+                let t = i as f32 / 16000.0;
+                0.05 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.02 * (2.0 * std::f32::consts::PI * 1320.0 * t).cos()
+            })
+            .collect();
+        let hann: Vec<f32> = (0..n_fft)
+            .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / n_fft as f32).cos()))
+            .collect();
+
+        // Build strided frames [n_frames, n_fft] via MxArray::as_strided
+        let sig_arr = MxArray::from_float32(&signal, &[total_samples as i64]).unwrap();
+        let win_arr = MxArray::from_float32(&hann, &[1, n_fft as i64]).unwrap();
+        let frames = sig_arr
+            .as_strided(&[n_frames as i64, n_fft as i64], &[hop as i64, 1], 0)
+            .unwrap();
+        let windowed = frames.mul(&win_arr).unwrap();
+        let power = windowed.rfft_power(-1).unwrap();
+        assert_eq!(power.dtype().unwrap(), DType::Float32);
+        assert_eq!(
+            power.shape().unwrap().as_ref(),
+            &[n_frames as i64, (n_fft / 2 + 1) as i64]
+        );
+        let got = power.to_float32_vec().unwrap();
+
+        // Reference with rustfft on each Hann-windowed 400-sample frame
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(n_fft);
+        let bins = n_fft / 2 + 1;
+        let mut max_diff = 0.0f32;
+        let mut max_rel = 0.0f32;
+        for f in 0..n_frames {
+            let mut buf: Vec<Complex32> = (0..n_fft)
+                .map(|j| Complex32::new(signal[f * hop + j] * hann[j], 0.0))
+                .collect();
+            fft.process(&mut buf);
+            for b in 0..bins {
+                let expected = buf[b].norm_sqr();
+                let actual = got[f * bins + b];
+                let diff = (actual - expected).abs();
+                max_diff = max_diff.max(diff);
+                max_rel = max_rel.max(diff / expected.abs().max(1.0));
+            }
+        }
+        assert!(
+            max_diff < 1e-4 && max_rel < 1e-5,
+            "rfft_power vs rustfft max_diff={max_diff} max_rel={max_rel}"
+        );
+
+        // Bounds checks on as_strided reject out-of-bounds views and mismatched lengths.
+        assert!(
+            sig_arr
+                .as_strided(&[n_frames as i64, n_fft as i64], &[hop as i64], 0)
+                .is_err()
+        );
+        assert!(
+            sig_arr
+                .as_strided(&[10, n_fft as i64], &[hop as i64, 1], 0)
+                .is_err()
+        );
+        assert!(sig_arr.as_strided(&[-1, 4], &[4, 1], 0).is_err());
+    }
+
+    #[test]
+    fn test_as_strided_edge_cases() {
+        let data: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let arr = MxArray::from_float32(&data, &[16]).unwrap();
+
+        // Empty views with extreme strides (i64::MIN / i64::MAX) must succeed
+        // and evaluate cleanly without triggering signed stride overflow in MLX.
+        let empty_a = arr.as_strided(&[0, 4], &[i64::MIN, 1], 0).unwrap();
+        assert_eq!(empty_a.shape().unwrap().as_ref(), &[0, 4]);
+        assert_eq!(empty_a.dtype().unwrap(), DType::Float32);
+        assert!(empty_a.to_float32_vec().unwrap().is_empty());
+
+        let empty_b = arr.as_strided(&[4, 0], &[i64::MAX, i64::MIN], 0).unwrap();
+        assert_eq!(empty_b.shape().unwrap().as_ref(), &[4, 0]);
+        assert_eq!(empty_b.dtype().unwrap(), DType::Float32);
+        assert!(empty_b.to_float32_vec().unwrap().is_empty());
+
+        // Empty view offset == total_elems is permitted; offset > total_elems is rejected.
+        let empty_end = arr.as_strided(&[0, 2], &[i64::MIN, i64::MAX], 16).unwrap();
+        assert_eq!(empty_end.shape().unwrap().as_ref(), &[0, 2]);
+        assert!(empty_end.to_float32_vec().unwrap().is_empty());
+        assert!(arr.as_strided(&[0, 2], &[1, 1], 17).is_err());
+
+        // Oversized dimension exceeding ShapeElem (i32::MAX) must be rejected,
+        // even when another dimension is 0.
+        let over_dim = i64::from(i32::MAX) + 1;
+        assert!(arr.as_strided(&[over_dim], &[0], 0).is_err());
+        assert!(arr.as_strided(&[over_dim, 0], &[0, 0], 0).is_err());
+
+        // Overflowing positive and negative stride products must be rejected safely.
+        assert!(
+            arr.as_strided(&[1000, 1000], &[i64::MAX / 2, 1], 0)
+                .is_err()
+        );
+        assert!(arr.as_strided(&[1000, 1000], &[i64::MIN, 1], 10).is_err());
+        assert!(arr.as_strided(&[2, 2], &[i64::MIN, 1], 10).is_err());
+
+        // Logical element count overflow with zero strides must be rejected.
+        assert!(
+            arr.as_strided(
+                &[1_000_000_000, 1_000_000_000, 1_000_000_000],
+                &[0, 0, 0],
+                0
+            )
+            .is_err()
+        );
+
+        // Byte-count overflow with zero strides where logical_elems <= i64::MAX
+        // (2^62) but logical_elems * sizeof(f32) > usize::MAX (2^64) must be
+        // rejected without allocating.
+        let one = MxArray::from_float32(&[1.0], &[1]).unwrap();
+        assert!(
+            one.as_strided(&[1 << 30, 1 << 30, 4], &[0, 0, 0], 0)
+                .is_err()
+        );
+
+        // Valid negative stride (reverse slice) and 0-D scalar view.
+        let rev = arr.as_strided(&[4], &[-1], 3).unwrap();
+        assert_eq!(rev.to_float32_vec().unwrap(), vec![3.0, 2.0, 1.0, 0.0]);
+        assert!(arr.as_strided(&[5], &[-1], 3).is_err());
+
+        let scalar = arr.as_strided(&[], &[], 7).unwrap();
+        assert!(scalar.shape().unwrap().is_empty());
+        assert_eq!(scalar.to_float32_vec().unwrap(), vec![7.0]);
+        assert!(arr.as_strided(&[], &[], 16).is_err());
+    }
+
+    #[test]
+    fn test_as_strided_non_contiguous_rank1_inputs() {
+        // 1. Lazy rank-1 broadcast_to view (stride 0, not row-contiguous).
+        let bcast = MxArray::from_float32(&[3.5], &[1])
+            .unwrap()
+            .broadcast_to(&[4])
+            .unwrap();
+        let bcast_1d = bcast.as_strided(&[4], &[1], 0).unwrap();
+        bcast_1d.eval();
+        assert_eq!(bcast_1d.to_float32().unwrap().to_vec(), vec![3.5; 4]);
+
+        let bcast_2d = bcast.as_strided(&[2, 3], &[1, 1], 0).unwrap();
+        bcast_2d.eval();
+        assert_eq!(bcast_2d.shape().unwrap().as_ref(), &[2, 3]);
+        assert_eq!(bcast_2d.to_float32().unwrap().to_vec(), vec![3.5; 6]);
+
+        // 2. Lazy reversed rank-1 view (negative stride, NOT eval'd before second as_strided).
+        let base = MxArray::from_float32(&[10.0, 20.0, 30.0, 40.0], &[4]).unwrap();
+        let reversed_lazy = base.as_strided(&[4], &[-1], 3).unwrap();
+        let rev_2d = reversed_lazy.as_strided(&[2, 2], &[2, 1], 0).unwrap();
+        rev_2d.eval();
+        assert_eq!(rev_2d.shape().unwrap().as_ref(), &[2, 2]);
+        assert_eq!(
+            rev_2d.to_float32().unwrap().to_vec(),
+            vec![40.0, 30.0, 20.0, 10.0]
+        );
+
+        // 3. Lazy strided 1D views (stride 2): via chained as_strided and via
+        //    squeezed column slice.
+        let eight = MxArray::from_float32(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], &[8]).unwrap();
+        let evens_lazy = eight.as_strided(&[4], &[2], 0).unwrap();
+        let evens_win = evens_lazy.as_strided(&[2, 3], &[1, 1], 0).unwrap();
+        evens_win.eval();
+        assert_eq!(evens_win.shape().unwrap().as_ref(), &[2, 3]);
+        assert_eq!(
+            evens_win.to_float32().unwrap().to_vec(),
+            vec![0.0, 2.0, 4.0, 2.0, 4.0, 6.0]
+        );
+
+        let mat =
+            MxArray::from_float32(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], &[4, 2]).unwrap();
+        let odds_1d_strided = mat
+            .slice(&[0, 1], &[4, 2])
+            .unwrap()
+            .squeeze(Some(&[1]))
+            .unwrap();
+        let odds_win = odds_1d_strided.as_strided(&[2, 3], &[1, 1], 0).unwrap();
+        odds_win.eval();
+        assert_eq!(odds_win.shape().unwrap().as_ref(), &[2, 3]);
+        assert_eq!(
+            odds_win.to_float32().unwrap().to_vec(),
+            vec![1.0, 3.0, 5.0, 3.0, 5.0, 7.0]
+        );
+    }
+
+    #[test]
+    fn test_qwen3_fused_decode_step_dense_bf16_and_mxfp4_parity() {
+        use mlx_sys as sys;
+        use std::ptr;
+
+        // Use head_dim=128 so mlx_qk_norm_rope + mlx_fused_add_rmsnorm + mlx_kv_store_rows
+        // ALL activate on Metal (and hidden_size=128 divisible by 32 for MXFP4).
+        let hidden_size = 128i32;
+        let num_heads = 2i32;
+        let num_kv_heads = 1i32;
+        let head_dim = 128i32;
+        let intermediate_size = 256i32;
+        let num_layers = 2i32;
+        let vocab_size = 64i32;
+        let rope_theta = 1_000_000.0f32;
+        let norm_eps = 1e-6f32;
+
+        let make_bf16 = |shape: &[i64], seed: f32, scale: f32| {
+            let n = shape.iter().product::<i64>() as usize;
+            let vals: Vec<f32> = (0..n)
+                .map(|i| ((i as f32 * 0.13 + seed).sin()) * scale)
+                .collect();
+            MxArray::from_float32(&vals, shape)
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+        };
+        let make_norm = |dim: i64, seed: f32| {
+            let vals: Vec<f32> = (0..dim)
+                .map(|i| 0.9 + ((i as f32 * 0.09 + seed).cos()) * 0.2)
+                .collect();
+            MxArray::from_float32(&vals, &[dim])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap()
+        };
+
+        let emb_dense = make_bf16(&[vocab_size as i64, hidden_size as i64], 0.1, 0.3);
+        let final_norm = make_norm(hidden_size as i64, 9.0);
+        let mut dense_layers: Vec<Vec<MxArray>> = Vec::new();
+        for l in 0..num_layers {
+            let s = (l + 1) as f32 * 1.7;
+            dense_layers.push(vec![
+                make_norm(hidden_size as i64, s + 0.1), // input_norm
+                make_norm(hidden_size as i64, s + 0.2), // post_attn_norm
+                make_bf16(
+                    &[(num_heads * head_dim) as i64, hidden_size as i64],
+                    s + 0.3,
+                    0.08,
+                ), // q
+                make_bf16(
+                    &[(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    s + 0.4,
+                    0.08,
+                ), // k
+                make_bf16(
+                    &[(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    s + 0.5,
+                    0.08,
+                ), // v
+                make_bf16(
+                    &[hidden_size as i64, (num_heads * head_dim) as i64],
+                    s + 0.6,
+                    0.08,
+                ), // o
+                make_norm(head_dim as i64, s + 0.7),    // q_norm
+                make_norm(head_dim as i64, s + 0.8),    // k_norm
+                make_bf16(
+                    &[intermediate_size as i64, hidden_size as i64],
+                    s + 0.9,
+                    0.08,
+                ), // gate
+                make_bf16(
+                    &[intermediate_size as i64, hidden_size as i64],
+                    s + 1.0,
+                    0.08,
+                ), // up
+                make_bf16(
+                    &[hidden_size as i64, intermediate_size as i64],
+                    s + 1.1,
+                    0.08,
+                ), // down
+            ]);
+        }
+
+        let quantize_mxfp4 = |w: &MxArray| -> (MxArray, MxArray) {
+            let mut q = ptr::null_mut();
+            let mut s = ptr::null_mut();
+            let mut b = ptr::null_mut();
+            let ok = unsafe {
+                sys::mlx_quantize(w.handle.0, 32, 4, c"mxfp4".as_ptr(), &mut q, &mut s, &mut b)
+            };
+            assert!(ok && !q.is_null() && !s.is_null() && b.is_null());
+            (
+                MxArray::from_handle(q, "mxfp4:w").unwrap(),
+                MxArray::from_handle(s, "mxfp4:s").unwrap(),
+            )
+        };
+
+        for quantized in [false, true] {
+            let (emb_w, emb_s): (MxArray, Option<MxArray>) = if quantized {
+                let (q, s) = quantize_mxfp4(&emb_dense);
+                (q, Some(s))
+            } else {
+                (emb_dense.clone(), None)
+            };
+
+            let mut lw_owned: Vec<MxArray> = Vec::new();
+            let mut qs_owned: Vec<MxArray> = Vec::new();
+            let mut lw_ptrs: Vec<*mut sys::mlx_array> = Vec::new();
+            let mut qs_ptrs: Vec<*mut sys::mlx_array> = Vec::new();
+
+            for dl in &dense_layers {
+                // [in_norm, post_norm, q, k, v, o, q_norm, k_norm, gate, up, down]
+                let mut layer_11: Vec<MxArray> = Vec::with_capacity(11);
+                layer_11.push(dl[0].clone());
+                layer_11.push(dl[1].clone());
+                for idx in [2usize, 3, 4, 5] {
+                    if quantized {
+                        let (q, s) = quantize_mxfp4(&dl[idx]);
+                        layer_11.push(q);
+                        qs_owned.push(s);
+                    } else {
+                        layer_11.push(dl[idx].clone());
+                    }
+                }
+                layer_11.push(dl[6].clone());
+                layer_11.push(dl[7].clone());
+                for idx in [8usize, 9, 10] {
+                    if quantized {
+                        let (q, s) = quantize_mxfp4(&dl[idx]);
+                        layer_11.push(q);
+                        qs_owned.push(s);
+                    } else {
+                        layer_11.push(dl[idx].clone());
+                    }
+                }
+                lw_owned.extend(layer_11);
+            }
+            for arr in &lw_owned {
+                lw_ptrs.push(arr.handle.0);
+            }
+            for arr in &qs_owned {
+                qs_ptrs.push(arr.handle.0);
+            }
+
+            let mode_ptr = if quantized {
+                c"mxfp4".as_ptr()
+            } else {
+                ptr::null()
+            };
+            let (gs, bits) = if quantized { (32, 4) } else { (0, 0) };
+            let qs_arg = if quantized {
+                qs_ptrs.as_ptr()
+            } else {
+                ptr::null()
+            };
+            let emb_s_arg = emb_s.as_ref().map_or(ptr::null_mut(), |a| a.handle.0);
+
+            let plan = unsafe {
+                sys::mlx_qwen3_fused_plan_create(
+                    emb_w.handle.0,
+                    emb_s_arg,
+                    ptr::null_mut(),
+                    lw_ptrs.as_ptr(),
+                    qs_arg,
+                    ptr::null(),
+                    gs,
+                    bits,
+                    mode_ptr,
+                    num_layers,
+                    final_norm.handle.0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    true,
+                    hidden_size,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    intermediate_size,
+                    rope_theta,
+                    norm_eps,
+                )
+            };
+            assert!(
+                !plan.is_null(),
+                "plan create failed (quantized={quantized})"
+            );
+
+            // Step 1 (prefill, seq_len=4) + Step 2 & 3 (decode, seq_len=1)
+            let steps: [(&[i32], i64); 3] = [(&[1, 7, 13, 29], 4), (&[42], 1), (&[5], 1)];
+            let mut ref_k: Vec<Option<MxArray>> = vec![None; num_layers as usize];
+            let mut ref_v: Vec<Option<MxArray>> = vec![None; num_layers as usize];
+            let mut ref_idx = 0i32;
+
+            let mut fused_k: Vec<Option<MxArray>> = vec![None; num_layers as usize];
+            let mut fused_v: Vec<Option<MxArray>> = vec![None; num_layers as usize];
+            let mut fused_idx = 0i32;
+
+            for (step_i, (toks, seq_len)) in steps.iter().enumerate() {
+                let ids = MxArray::from_int32(toks, &[1, *seq_len]).unwrap();
+                let rope_off = MxArray::from_int32(&[ref_idx], &[1]).unwrap();
+
+                // Reference: mlx_qwen3_forward_step
+                let ref_k_ptrs: Vec<*mut sys::mlx_array> = ref_k
+                    .iter()
+                    .map(|x| x.as_ref().map_or(ptr::null_mut(), |a| a.handle.0))
+                    .collect();
+                let ref_v_ptrs: Vec<*mut sys::mlx_array> = ref_v
+                    .iter()
+                    .map(|x| x.as_ref().map_or(ptr::null_mut(), |a| a.handle.0))
+                    .collect();
+                let mut ref_logits_ptr = ptr::null_mut();
+                let mut ref_out_k = vec![ptr::null_mut(); num_layers as usize];
+                let mut ref_out_v = vec![ptr::null_mut(); num_layers as usize];
+                let mut ref_next_idx = 0i32;
+                unsafe {
+                    sys::mlx_qwen3_forward_step(
+                        ids.handle.0,
+                        emb_w.handle.0,
+                        lw_ptrs.as_ptr(),
+                        qs_arg,
+                        ptr::null(),
+                        emb_s_arg,
+                        ptr::null_mut(),
+                        gs,
+                        bits,
+                        mode_ptr,
+                        num_layers,
+                        final_norm.handle.0,
+                        ptr::null_mut(),
+                        true,
+                        hidden_size,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        rope_theta,
+                        norm_eps,
+                        ref_k_ptrs.as_ptr(),
+                        ref_v_ptrs.as_ptr(),
+                        ref_idx,
+                        rope_off.handle.0,
+                        ptr::null_mut(),
+                        &mut ref_logits_ptr,
+                        ref_out_k.as_mut_ptr(),
+                        ref_out_v.as_mut_ptr(),
+                        &mut ref_next_idx,
+                    );
+                }
+                let ref_logits = MxArray::from_handle(ref_logits_ptr, "ref:logits").unwrap();
+                for i in 0..num_layers as usize {
+                    ref_k[i] = Some(MxArray::from_handle(ref_out_k[i], "ref:k").unwrap());
+                    ref_v[i] = Some(MxArray::from_handle(ref_out_v[i], "ref:v").unwrap());
+                }
+                ref_idx = ref_next_idx;
+
+                // Fused: mlx_qwen3_fused_decode_step (last_token_only = true on prefill, kv_buffers_exclusive = true)
+                let fk_ptrs: Vec<*mut sys::mlx_array> = fused_k
+                    .iter()
+                    .map(|x| x.as_ref().map_or(ptr::null_mut(), |a| a.handle.0))
+                    .collect();
+                let fv_ptrs: Vec<*mut sys::mlx_array> = fused_v
+                    .iter()
+                    .map(|x| x.as_ref().map_or(ptr::null_mut(), |a| a.handle.0))
+                    .collect();
+                let mut f_hidden_ptr = ptr::null_mut();
+                let mut f_logits_ptr = ptr::null_mut();
+                let mut f_out_k = vec![ptr::null_mut(); num_layers as usize];
+                let mut f_out_v = vec![ptr::null_mut(); num_layers as usize];
+                let mut f_next_idx = 0i32;
+                let ok = unsafe {
+                    sys::mlx_qwen3_fused_decode_step(
+                        plan,
+                        ids.handle.0,
+                        ptr::null_mut(),
+                        fk_ptrs.as_ptr(),
+                        fv_ptrs.as_ptr(),
+                        fused_idx,
+                        rope_off.handle.0,
+                        ptr::null_mut(),
+                        /*last_token_only=*/ true,
+                        /*kv_buffers_exclusive=*/ true,
+                        /*min_kv_capacity=*/ 0,
+                        &mut f_hidden_ptr,
+                        &mut f_logits_ptr,
+                        f_out_k.as_mut_ptr(),
+                        f_out_v.as_mut_ptr(),
+                        &mut f_next_idx,
+                    )
+                };
+                assert!(
+                    ok,
+                    "fused decode step failed at step {step_i} quantized={quantized}"
+                );
+                let f_hidden = MxArray::from_handle(f_hidden_ptr, "fused:hidden").unwrap();
+                let f_logits = MxArray::from_handle(f_logits_ptr, "fused:logits").unwrap();
+                assert_eq!(
+                    f_hidden.shape().unwrap().as_ref(),
+                    &[1, 1, hidden_size as i64]
+                );
+                assert_eq!(
+                    f_logits.shape().unwrap().as_ref(),
+                    &[1, 1, vocab_size as i64]
+                );
+                for i in 0..num_layers as usize {
+                    fused_k[i] = Some(MxArray::from_handle(f_out_k[i], "fused:k").unwrap());
+                    fused_v[i] = Some(MxArray::from_handle(f_out_v[i], "fused:v").unwrap());
+                }
+                fused_idx = f_next_idx;
+                assert_eq!(fused_idx, ref_idx);
+
+                let ref_last = ref_logits
+                    .slice_axis(1, *seq_len - 1, *seq_len)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap();
+                let got_last = f_logits.to_float32_vec().unwrap();
+                assert_eq!(ref_last.len(), got_last.len());
+                let max_diff = ref_last
+                    .iter()
+                    .zip(&got_last)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let tol = if quantized { 0.06 } else { 0.04 };
+                assert!(
+                    max_diff <= tol,
+                    "qwen3 fused parity failed quantized={quantized} step={step_i}: max_diff={max_diff} > {tol}"
+                );
+            }
+
+            // Also test input_embeds path (used by TTS Talker) on dense plan.
+            if !quantized {
+                let ids = MxArray::from_int32(&[1, 7, 13, 29], &[1, 4]).unwrap();
+                let embeds = emb_w.take(&ids, 0).unwrap();
+                let rope_off = MxArray::from_int32(&[0], &[1]).unwrap();
+                let mut h_ptr = ptr::null_mut();
+                let mut l_ptr = ptr::null_mut();
+                let mut ok_k = vec![ptr::null_mut(); num_layers as usize];
+                let mut ok_v = vec![ptr::null_mut(); num_layers as usize];
+                let mut next_idx = 0i32;
+                let ok = unsafe {
+                    sys::mlx_qwen3_fused_decode_step(
+                        plan,
+                        ptr::null_mut(),
+                        embeds.handle.0,
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        rope_off.handle.0,
+                        ptr::null_mut(),
+                        /*last_token_only=*/ false,
+                        /*kv_buffers_exclusive=*/ true,
+                        /*min_kv_capacity=*/ 0,
+                        &mut h_ptr,
+                        &mut l_ptr,
+                        ok_k.as_mut_ptr(),
+                        ok_v.as_mut_ptr(),
+                        &mut next_idx,
+                    )
+                };
+                assert!(ok);
+                let h = MxArray::from_handle(h_ptr, "embeds:h").unwrap();
+                let l = MxArray::from_handle(l_ptr, "embeds:l").unwrap();
+                assert_eq!(h.shape().unwrap().as_ref(), &[1, 4, hidden_size as i64]);
+                assert_eq!(l.shape().unwrap().as_ref(), &[1, 4, vocab_size as i64]);
+                assert_eq!(next_idx, 4);
+                for i in 0..num_layers as usize {
+                    let _ = MxArray::from_handle(ok_k[i], "embeds:k").unwrap();
+                    let _ = MxArray::from_handle(ok_v[i], "embeds:v").unwrap();
+                }
+            }
+
+            unsafe { sys::mlx_qwen3_fused_plan_destroy(plan) };
+        }
+    }
 }

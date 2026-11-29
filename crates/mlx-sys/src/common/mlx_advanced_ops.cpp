@@ -2,6 +2,10 @@
 #include "mlx_affine_mixed_qmm.h"
 #include "mlx_kquant.h"
 #include "mlx_portable_qmm.h"
+#include "mlx_qwen35_common.h"
+#include <limits>
+#include <memory>
+#include <stdexcept>
 
 // ============================================================================
 // FUSED QWEN3 GENERATION
@@ -792,6 +796,1452 @@ void mlx_qwen3_forward_step(
 
     // Output updated cache index (all layers should have same value)
     *out_cache_idx = cache_indices[0];
+}
+
+// ============================================================================
+// FUSED QWEN3 DECODE PLAN + STEP (opaque weight plan + fused Metal kernels)
+// ============================================================================
+// Pre-stacks QKV and Gate+Up projections, pre-transposes dense weights, caches
+// eps_scalar, and uses fused add_rmsnorm, qk_norm_rope, in-place kv_store_rows,
+// and compiled SwiGLU inside a single C++ step. Supports both input_ids (ASR)
+// and input_embeds (TTS Talker), dense and quantized weights, and optional
+// out_hidden / out_logits with last_token_only slicing before final_norm.
+
+struct mlx_qwen3_fused_plan;
+struct mlx_qwen3_tts_predictor_plan;
+
+extern "C" bool mlx_fused_add_rmsnorm(mlx_array* x_handle,
+                                      mlx_array* res_handle,
+                                      mlx_array* w_handle,
+                                      mlx_array* eps_handle,
+                                      mlx_array** out_h,
+                                      mlx_array** out_normed);
+extern "C" bool mlx_qk_norm_rope(mlx_array* q_handle, mlx_array* k_handle,
+                                 mlx_array* wq_handle, mlx_array* wk_handle,
+                                 mlx_array* offsets_handle, float eps,
+                                 float base, float scale, int32_t rope_dims,
+                                 mlx_array** out_q, mlx_array** out_k);
+extern "C" bool mlx_kv_store_rows(int32_t tensors, mlx_array* const* dst,
+                                  mlx_array* const* src,
+                                  const int32_t* offsets, mlx_array** out);
+extern "C" mlx_array* mlx_array_sample_logits_with_key(mlx_array* handle,
+                                                       mlx_array* key_handle,
+                                                       float temperature,
+                                                       int32_t top_k,
+                                                       float top_p);
+
+}  // extern "C" — close briefly for C++ plan definitions
+
+#ifdef MLX_NODE_METAL_ENABLED
+namespace mlx_node_internal {
+std::optional<mlx::core::array> swiglu_from_stacked_metal(
+    const mlx::core::array& gate_up);
+}  // namespace mlx_node_internal
+#endif
+
+namespace {
+
+struct FusedLinearWeight {
+  array weight;
+  std::optional<array> scales;
+  std::optional<array> biases;
+  std::optional<array> linear_bias;
+  bool is_dense_transposed = false;
+};
+
+struct FusedQwen3Layer {
+  array input_norm_w;
+  array post_attn_norm_w;
+  std::optional<array> q_norm_w;
+  std::optional<array> k_norm_w;
+
+  bool qkv_stacked = false;
+  std::optional<FusedLinearWeight> w_qkv;
+  std::optional<FusedLinearWeight> w_q;
+  std::optional<FusedLinearWeight> w_k;
+  std::optional<FusedLinearWeight> w_v;
+
+  FusedLinearWeight w_o;
+
+  bool gate_up_stacked = false;
+  std::optional<FusedLinearWeight> w_gate_up;
+  std::optional<FusedLinearWeight> w_gate;
+  std::optional<FusedLinearWeight> w_up;
+
+  FusedLinearWeight w_down;
+};
+
+FusedLinearWeight make_single_linear(const array& w,
+                                     const array* scales,
+                                     const array* biases,
+                                     const array* linear_bias = nullptr,
+                                     std::vector<array>* to_eval = nullptr) {
+  std::optional<array> lb =
+      linear_bias ? std::optional<array>(*linear_bias) : std::nullopt;
+  if (lb.has_value() && to_eval != nullptr && !lb->is_available()) {
+    to_eval->push_back(*lb);
+  }
+  if (scales != nullptr) {
+    if (to_eval != nullptr) {
+      if (!w.is_available()) to_eval->push_back(w);
+      if (!scales->is_available()) to_eval->push_back(*scales);
+      if (biases && !biases->is_available()) to_eval->push_back(*biases);
+    }
+    return FusedLinearWeight{
+        w,
+        std::optional<array>(*scales),
+        biases ? std::optional<array>(*biases) : std::nullopt,
+        std::move(lb),
+        /*is_dense_transposed=*/false,
+    };
+  }
+  auto wt = transpose(w, {1, 0});
+  if (to_eval != nullptr) {
+    to_eval->push_back(wt);
+  }
+  return FusedLinearWeight{
+      std::move(wt),
+      std::nullopt,
+      std::nullopt,
+      std::move(lb),
+      /*is_dense_transposed=*/true,
+  };
+}
+
+bool can_stack_linears(const std::vector<const array*>& ws,
+                       const std::vector<const array*>& ss,
+                       const std::vector<const array*>& bs,
+                       bool is_tiled_kquant) {
+  if (ws.empty()) return false;
+  const bool any_quant = std::any_of(ss.begin(), ss.end(),
+                                     [](const array* p) { return p != nullptr; });
+  const bool all_quant = std::all_of(ss.begin(), ss.end(),
+                                     [](const array* p) { return p != nullptr; });
+  if (any_quant != all_quant) return false;
+  if (all_quant && is_tiled_kquant) return false;
+
+  const auto dt = ws[0]->dtype();
+  if (ws[0]->ndim() != 2) return false;
+  const auto in_dim = ws[0]->shape(1);
+  for (size_t i = 1; i < ws.size(); ++i) {
+    if (ws[i]->ndim() != 2 || ws[i]->dtype() != dt || ws[i]->shape(1) != in_dim) {
+      return false;
+    }
+  }
+  if (all_quant) {
+    const auto s_dt = ss[0]->dtype();
+    if (ss[0]->ndim() != 2) return false;
+    const auto s_in = ss[0]->shape(1);
+    const bool any_bias = std::any_of(bs.begin(), bs.end(),
+                                      [](const array* p) { return p != nullptr; });
+    const bool all_bias = std::all_of(bs.begin(), bs.end(),
+                                      [](const array* p) { return p != nullptr; });
+    if (any_bias != all_bias) return false;
+    for (size_t i = 1; i < ss.size(); ++i) {
+      if (ss[i]->ndim() != 2 || ss[i]->dtype() != s_dt || ss[i]->shape(1) != s_in) {
+        return false;
+      }
+    }
+    if (all_bias) {
+      const auto b_dt = bs[0]->dtype();
+      if (bs[0]->ndim() != 2) return false;
+      const auto b_in = bs[0]->shape(1);
+      for (size_t i = 1; i < bs.size(); ++i) {
+        if (bs[i]->ndim() != 2 || bs[i]->dtype() != b_dt || bs[i]->shape(1) != b_in) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+FusedLinearWeight make_stacked_linear(const std::vector<const array*>& ws,
+                                      const std::vector<const array*>& ss,
+                                      const std::vector<const array*>& bs,
+                                      std::vector<array>& to_eval) {
+  std::vector<array> w_list;
+  w_list.reserve(ws.size());
+  for (const auto* p : ws) w_list.push_back(*p);
+  auto stacked_w = concatenate(w_list, 0);
+  to_eval.push_back(stacked_w);
+
+  if (ss[0] != nullptr) {
+    std::vector<array> s_list;
+    s_list.reserve(ss.size());
+    for (const auto* p : ss) s_list.push_back(*p);
+    auto stacked_s = concatenate(s_list, 0);
+    to_eval.push_back(stacked_s);
+
+    std::optional<array> stacked_b = std::nullopt;
+    if (bs[0] != nullptr) {
+      std::vector<array> b_list;
+      b_list.reserve(bs.size());
+      for (const auto* p : bs) b_list.push_back(*p);
+      stacked_b = concatenate(b_list, 0);
+      to_eval.push_back(*stacked_b);
+    }
+    return FusedLinearWeight{
+        std::move(stacked_w),
+        std::move(stacked_s),
+        std::move(stacked_b),
+        std::nullopt,
+        /*is_dense_transposed=*/false,
+    };
+  }
+
+  // Dense: keep evaluated zero-copy transposed view over contiguous stacked_w
+  // so Metal takes the fast gemv_t path without a redundant transpose node.
+  auto stacked_wt = transpose(stacked_w, {1, 0});
+  to_eval.push_back(stacked_wt);
+  return FusedLinearWeight{
+      std::move(stacked_wt),
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      /*is_dense_transposed=*/true,
+  };
+}
+
+array run_fused_linear(const array& x,
+                       const FusedLinearWeight& lw,
+                       int group_size,
+                       int bits,
+                       const std::string& mode) {
+  array out = [&]() -> array {
+    if (lw.scales.has_value()) {
+      auto kmode = mlx::core::kquant::parse_mode_layout(mode);
+      return kmode
+          ? mlx::core::kquant::quantized_matmul(
+                x, lw.weight, *lw.scales, lw.biases, true,
+                std::optional<int>(group_size), std::optional<int>(bits),
+                kmode->mode, {}, kmode->layout)
+          : quantized_matmul(
+                x, lw.weight, *lw.scales, lw.biases, true,
+                std::optional<int>(group_size), std::optional<int>(bits), mode);
+    }
+    return lw.is_dense_transposed ? matmul(x, lw.weight)
+                                  : matmul(x, transpose(lw.weight, {1, 0}));
+  }();
+  if (lw.linear_bias.has_value()) {
+    out = out + *lw.linear_bias;
+  }
+  // Match `Linear::forward`: retain QMM's promoted precision (e.g. FP32 on
+  // mixed BF16 activation + FP16 sidecar) through the additive linear bias,
+  // then cast back to activation dtype at the projection boundary.
+  if (lw.scales.has_value() && out.dtype() != x.dtype()) {
+    out = astype(out, x.dtype());
+  }
+  return out;
+}
+
+bool fused_add_rmsnorm_disabled() {
+  static const bool disabled =
+      (std::getenv("MLX_DISABLE_FUSED_ADD_RMSNORM") != nullptr);
+  return disabled;
+}
+
+std::pair<array, array> fused_add_rmsnorm_pair(const array& x,
+                                               const array& res,
+                                               const array& w,
+                                               const array& eps_scalar,
+                                               float eps_f32) {
+  if (!fused_add_rmsnorm_disabled()) {
+    mlx_array* out_h = nullptr;
+    mlx_array* out_normed = nullptr;
+    const bool ok = mlx_fused_add_rmsnorm(
+        reinterpret_cast<mlx_array*>(const_cast<array*>(&x)),
+        reinterpret_cast<mlx_array*>(const_cast<array*>(&res)),
+        reinterpret_cast<mlx_array*>(const_cast<array*>(&w)),
+        reinterpret_cast<mlx_array*>(const_cast<array*>(&eps_scalar)),
+        &out_h,
+        &out_normed);
+    if (ok && out_h && out_normed) {
+      std::unique_ptr<array> h_ptr(reinterpret_cast<array*>(out_h));
+      std::unique_ptr<array> n_ptr(reinterpret_cast<array*>(out_normed));
+      return {std::move(*h_ptr), std::move(*n_ptr)};
+    }
+    if (out_h) delete reinterpret_cast<array*>(out_h);
+    if (out_normed) delete reinterpret_cast<array*>(out_normed);
+  }
+  auto h = x + res;
+  auto normed = fast::rms_norm(h, std::optional<array>(w), eps_f32, {});
+  return {std::move(h), std::move(normed)};
+}
+
+array run_swiglu_from_stacked(const array& gate_up, int intermediate_size) {
+#ifdef MLX_NODE_METAL_ENABLED
+  if (auto out = mlx_node_internal::swiglu_from_stacked_metal(gate_up)) {
+    return std::move(*out);
+  }
+#endif
+  Shape start_g(gate_up.ndim(), 0);
+  Shape end_g = gate_up.shape();
+  end_g.back() = static_cast<ShapeElem>(intermediate_size);
+  Shape start_u(gate_up.ndim(), 0);
+  start_u.back() = static_cast<ShapeElem>(intermediate_size);
+  Shape end_u = gate_up.shape();
+  return qwen35_common::swiglu(
+      slice(gate_up, start_g, end_g), slice(gate_up, start_u, end_u));
+}
+
+void eval_in_chunks(std::vector<array>& arrays) {
+  std::vector<array> pending;
+  pending.reserve(arrays.size());
+  for (auto& a : arrays) {
+    if (!a.is_available()) {
+      pending.push_back(a);
+    }
+  }
+  if (pending.empty()) {
+    return;
+  }
+  CudaGraphsEvalReadLock graphs_eval_lock;
+  constexpr size_t kChunk = 64;
+  for (size_t off = 0; off < pending.size(); off += kChunk) {
+    const size_t end = std::min(off + kChunk, pending.size());
+    std::vector<array> chunk(pending.begin() + static_cast<ptrdiff_t>(off),
+                             pending.begin() + static_cast<ptrdiff_t>(end));
+    mlx::core::eval(std::move(chunk));
+  }
+}
+
+}  // namespace
+
+struct mlx_qwen3_fused_plan {
+  std::optional<array> embedding_weight;
+  std::optional<array> embedding_scales;
+  std::optional<array> embedding_biases;
+  std::vector<FusedQwen3Layer> layers;
+  array final_norm_w;
+  std::optional<FusedLinearWeight> lm_head;
+  array eps_scalar;
+  int hidden_size;
+  int num_heads;
+  int num_kv_heads;
+  int head_dim;
+  int intermediate_size;
+  float rope_theta;
+  float norm_eps;
+  int quant_group_size;
+  int quant_bits;
+  std::string quant_mode;
+  bool tie_word_embeddings;
+};
+
+struct mlx_qwen3_tts_predictor_plan {
+  std::unique_ptr<mlx_qwen3_fused_plan> decoder;
+  std::vector<FusedLinearWeight> lm_heads;
+  std::optional<FusedLinearWeight> small_to_mtp_proj;
+  array codec_embedding;
+  std::vector<array> residual_embeddings;
+  std::optional<array> projected_codec_embedding;
+  std::vector<array> projected_residual_embeddings;
+  std::vector<array> pos_offsets;
+  int num_code_groups;
+  int vocab_size;
+  mlx::core::Dtype decoder_dtype;
+  mlx::core::Dtype projected_codec_input_dtype;
+};
+
+namespace {
+
+std::unique_ptr<mlx_qwen3_fused_plan> build_qwen3_fused_plan(
+    mlx_array* embedding_weight_handle,
+    mlx_array* embedding_quant_scales,
+    mlx_array* embedding_quant_biases,
+    mlx_array* const* layer_weights,
+    mlx_array* const* layer_quant_scales,
+    mlx_array* const* layer_quant_biases,
+    int quant_group_size,
+    int quant_bits,
+    const char* quant_mode,
+    int num_layers,
+    mlx_array* final_norm_weight_handle,
+    mlx_array* lm_head_weight_handle,
+    mlx_array* lm_head_quant_scales,
+    mlx_array* lm_head_quant_biases,
+    bool tie_word_embeddings,
+    int hidden_size,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int intermediate_size,
+    float rope_theta,
+    float norm_eps,
+    std::vector<array>& to_eval) {
+  if (!layer_weights || !final_norm_weight_handle || num_layers <= 0 ||
+      hidden_size <= 0 || num_heads <= 0 || num_kv_heads <= 0 ||
+      head_dim <= 0 || intermediate_size <= 0) {
+    return nullptr;
+  }
+
+  std::string quant_mode_str(quant_mode && quant_mode[0] ? quant_mode : "affine");
+  auto kmode = mlx::core::kquant::parse_mode_layout(quant_mode_str);
+  const bool is_tiled_kquant =
+      kmode.has_value() && kmode->layout != mlx::core::kquant::Layout::RowMajor;
+
+  auto plan = std::unique_ptr<mlx_qwen3_fused_plan>(new mlx_qwen3_fused_plan{
+      /*embedding_weight=*/std::nullopt,
+      /*embedding_scales=*/std::nullopt,
+      /*embedding_biases=*/std::nullopt,
+      /*layers=*/{},
+      /*final_norm_w=*/*reinterpret_cast<array*>(final_norm_weight_handle),
+      /*lm_head=*/std::nullopt,
+      /*eps_scalar=*/array(norm_eps, mlx::core::float32),
+      hidden_size,
+      num_heads,
+      num_kv_heads,
+      head_dim,
+      intermediate_size,
+      rope_theta,
+      norm_eps,
+      quant_group_size,
+      quant_bits,
+      std::move(quant_mode_str),
+      tie_word_embeddings,
+  });
+
+  if (!plan->final_norm_w.is_available()) {
+    to_eval.push_back(plan->final_norm_w);
+  }
+  to_eval.push_back(plan->eps_scalar);
+
+  if (embedding_weight_handle) {
+    plan->embedding_weight = *reinterpret_cast<array*>(embedding_weight_handle);
+    if (!plan->embedding_weight->is_available()) {
+      to_eval.push_back(*plan->embedding_weight);
+    }
+  }
+  if (embedding_quant_scales) {
+    plan->embedding_scales = *reinterpret_cast<array*>(embedding_quant_scales);
+    if (!plan->embedding_scales->is_available()) {
+      to_eval.push_back(*plan->embedding_scales);
+    }
+  }
+  if (embedding_quant_biases) {
+    plan->embedding_biases = *reinterpret_cast<array*>(embedding_quant_biases);
+    if (!plan->embedding_biases->is_available()) {
+      to_eval.push_back(*plan->embedding_biases);
+    }
+  }
+
+  if (tie_word_embeddings) {
+    if (plan->embedding_weight.has_value()) {
+      plan->lm_head = make_single_linear(
+          *plan->embedding_weight,
+          plan->embedding_scales ? &*plan->embedding_scales : nullptr,
+          plan->embedding_biases ? &*plan->embedding_biases : nullptr,
+          nullptr,
+          &to_eval);
+    }
+  } else if (lm_head_weight_handle) {
+    plan->lm_head = make_single_linear(
+        *reinterpret_cast<array*>(lm_head_weight_handle),
+        lm_head_quant_scales ? reinterpret_cast<array*>(lm_head_quant_scales) : nullptr,
+        lm_head_quant_biases ? reinterpret_cast<array*>(lm_head_quant_biases) : nullptr,
+        nullptr,
+        &to_eval);
+  }
+
+  const int64_t expected_q_dim = static_cast<int64_t>(num_heads) * head_dim;
+  const int64_t expected_kv_dim = static_cast<int64_t>(num_kv_heads) * head_dim;
+  plan->layers.reserve(static_cast<size_t>(num_layers));
+
+  for (int i = 0; i < num_layers; ++i) {
+    const int base = i * 11;
+    for (int req : {0, 1, 2, 3, 4, 5, 8, 9, 10}) {
+      if (!layer_weights[base + req]) {
+        return nullptr;
+      }
+    }
+    const auto& input_norm_w = *reinterpret_cast<array*>(layer_weights[base + 0]);
+    const auto& post_attn_norm_w = *reinterpret_cast<array*>(layer_weights[base + 1]);
+    const auto& w_q = *reinterpret_cast<array*>(layer_weights[base + 2]);
+    const auto& w_k = *reinterpret_cast<array*>(layer_weights[base + 3]);
+    const auto& w_v = *reinterpret_cast<array*>(layer_weights[base + 4]);
+    const auto& w_o = *reinterpret_cast<array*>(layer_weights[base + 5]);
+    std::optional<array> q_norm_w = layer_weights[base + 6]
+        ? std::optional<array>(*reinterpret_cast<array*>(layer_weights[base + 6]))
+        : std::nullopt;
+    std::optional<array> k_norm_w = layer_weights[base + 7]
+        ? std::optional<array>(*reinterpret_cast<array*>(layer_weights[base + 7]))
+        : std::nullopt;
+    const auto& w_gate = *reinterpret_cast<array*>(layer_weights[base + 8]);
+    const auto& w_up = *reinterpret_cast<array*>(layer_weights[base + 9]);
+    const auto& w_down = *reinterpret_cast<array*>(layer_weights[base + 10]);
+
+    if (!input_norm_w.is_available()) to_eval.push_back(input_norm_w);
+    if (!post_attn_norm_w.is_available()) to_eval.push_back(post_attn_norm_w);
+    if (q_norm_w && !q_norm_w->is_available()) to_eval.push_back(*q_norm_w);
+    if (k_norm_w && !k_norm_w->is_available()) to_eval.push_back(*k_norm_w);
+
+    const array* scales[7] = {};
+    const array* biases[7] = {};
+    if (layer_quant_scales) {
+      const int qbase = i * 7;
+      for (int j = 0; j < 7; ++j) {
+        scales[j] = layer_quant_scales[qbase + j]
+            ? reinterpret_cast<array*>(layer_quant_scales[qbase + j])
+            : nullptr;
+        biases[j] = (layer_quant_biases && layer_quant_biases[qbase + j])
+            ? reinterpret_cast<array*>(layer_quant_biases[qbase + j])
+            : nullptr;
+      }
+    }
+
+    FusedQwen3Layer fl{
+        input_norm_w,
+        post_attn_norm_w,
+        std::move(q_norm_w),
+        std::move(k_norm_w),
+        /*qkv_stacked=*/false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        make_single_linear(w_o, scales[3], biases[3], nullptr, &to_eval),
+        /*gate_up_stacked=*/false,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        make_single_linear(w_down, scales[6], biases[6], nullptr, &to_eval),
+    };
+
+    const std::vector<const array*> qkv_ws = {&w_q, &w_k, &w_v};
+    const std::vector<const array*> qkv_ss = {scales[0], scales[1], scales[2]};
+    const std::vector<const array*> qkv_bs = {biases[0], biases[1], biases[2]};
+    if (can_stack_linears(qkv_ws, qkv_ss, qkv_bs, is_tiled_kquant) &&
+        w_q.shape(0) == expected_q_dim && w_k.shape(0) == expected_kv_dim &&
+        w_v.shape(0) == expected_kv_dim) {
+      fl.qkv_stacked = true;
+      fl.w_qkv = make_stacked_linear(qkv_ws, qkv_ss, qkv_bs, to_eval);
+    } else {
+      fl.w_q = make_single_linear(w_q, scales[0], biases[0], nullptr, &to_eval);
+      fl.w_k = make_single_linear(w_k, scales[1], biases[1], nullptr, &to_eval);
+      fl.w_v = make_single_linear(w_v, scales[2], biases[2], nullptr, &to_eval);
+    }
+
+    const std::vector<const array*> gu_ws = {&w_gate, &w_up};
+    const std::vector<const array*> gu_ss = {scales[4], scales[5]};
+    const std::vector<const array*> gu_bs = {biases[4], biases[5]};
+    if (can_stack_linears(gu_ws, gu_ss, gu_bs, is_tiled_kquant) &&
+        w_gate.shape(0) == intermediate_size &&
+        w_up.shape(0) == intermediate_size) {
+      fl.gate_up_stacked = true;
+      fl.w_gate_up = make_stacked_linear(gu_ws, gu_ss, gu_bs, to_eval);
+    } else {
+      fl.w_gate = make_single_linear(w_gate, scales[4], biases[4], nullptr, &to_eval);
+      fl.w_up = make_single_linear(w_up, scales[5], biases[5], nullptr, &to_eval);
+    }
+
+    plan->layers.push_back(std::move(fl));
+  }
+
+  return plan;
+}
+
+array run_fused_qwen3_layers(
+    const mlx_qwen3_fused_plan* plan,
+    array hidden,
+    std::vector<std::optional<array>>& kv_keys,
+    std::vector<std::optional<array>>& kv_values,
+    int cache_idx_in,
+    const array& rope_offsets_i32,
+    const std::string& sdpa_mask_mode,
+    const std::optional<array>& sdpa_mask,
+    bool last_token_only,
+    bool kv_buffers_exclusive,
+    int kv_alloc_chunk,
+    int32_t min_kv_capacity = 0) {
+  const int num_layers = static_cast<int>(plan->layers.size());
+  const int batch = static_cast<int>(hidden.shape(0));
+  const int seq_len = static_cast<int>(hidden.shape(1));
+  const int new_idx = cache_idx_in + seq_len;
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(plan->head_dim));
+  const int q_dim = plan->num_heads * plan->head_dim;
+  const int kv_dim = plan->num_kv_heads * plan->head_dim;
+  const int rope_dims = plan->head_dim;
+
+  // Layer 0 input RMSNorm (layers 1..N-1 & final_norm fuse with previous residual add).
+  array normed = fast::rms_norm(
+      hidden, std::optional<array>(plan->layers[0].input_norm_w),
+      plan->norm_eps, {});
+  array final_hidden = normed;
+
+  for (int i = 0; i < num_layers; ++i) {
+    const auto& layer = plan->layers[i];
+
+    // QKV projection (stacked with zero-copy slice views when eligible).
+    array queries = normed;
+    array keys = normed;
+    array values = normed;
+    if (layer.qkv_stacked && layer.w_qkv.has_value()) {
+      auto qkv = run_fused_linear(
+          normed, *layer.w_qkv, plan->quant_group_size, plan->quant_bits,
+          plan->quant_mode);
+      queries = reshape(
+          slice(qkv, {0, 0, 0}, {batch, seq_len, q_dim}),
+          {batch, seq_len, plan->num_heads, plan->head_dim});
+      keys = reshape(
+          slice(qkv, {0, 0, q_dim}, {batch, seq_len, q_dim + kv_dim}),
+          {batch, seq_len, plan->num_kv_heads, plan->head_dim});
+      values = reshape(
+          slice(qkv, {0, 0, q_dim + kv_dim}, {batch, seq_len, q_dim + 2 * kv_dim}),
+          {batch, seq_len, plan->num_kv_heads, plan->head_dim});
+    } else {
+      queries = reshape(
+          run_fused_linear(normed, *layer.w_q, plan->quant_group_size,
+                           plan->quant_bits, plan->quant_mode),
+          {batch, seq_len, plan->num_heads, plan->head_dim});
+      keys = reshape(
+          run_fused_linear(normed, *layer.w_k, plan->quant_group_size,
+                           plan->quant_bits, plan->quant_mode),
+          {batch, seq_len, plan->num_kv_heads, plan->head_dim});
+      values = reshape(
+          run_fused_linear(normed, *layer.w_v, plan->quant_group_size,
+                           plan->quant_bits, plan->quant_mode),
+          {batch, seq_len, plan->num_kv_heads, plan->head_dim});
+    }
+
+    // Fused QK-Norm + transpose + RoPE when eligible, else clean fallback.
+    bool used_fused_qk = false;
+    if (layer.q_norm_w.has_value() && layer.k_norm_w.has_value() &&
+        (plan->head_dim % 128) == 0) {
+      mlx_array* out_q = nullptr;
+      mlx_array* out_k = nullptr;
+      if (mlx_qk_norm_rope(
+              reinterpret_cast<mlx_array*>(&queries),
+              reinterpret_cast<mlx_array*>(&keys),
+              reinterpret_cast<mlx_array*>(const_cast<array*>(&*layer.q_norm_w)),
+              reinterpret_cast<mlx_array*>(const_cast<array*>(&*layer.k_norm_w)),
+              reinterpret_cast<mlx_array*>(const_cast<array*>(&rope_offsets_i32)),
+              plan->norm_eps,
+              plan->rope_theta,
+              1.0f,
+              rope_dims,
+              &out_q,
+              &out_k) &&
+          out_q && out_k) {
+        std::unique_ptr<array> q_ptr(reinterpret_cast<array*>(out_q));
+        std::unique_ptr<array> k_ptr(reinterpret_cast<array*>(out_k));
+        queries = std::move(*q_ptr);
+        keys = std::move(*k_ptr);
+        used_fused_qk = true;
+      } else {
+        if (out_q) delete reinterpret_cast<array*>(out_q);
+        if (out_k) delete reinterpret_cast<array*>(out_k);
+      }
+    }
+    if (!used_fused_qk) {
+      if (layer.q_norm_w.has_value()) {
+        queries = fast::rms_norm(queries, layer.q_norm_w, plan->norm_eps, {});
+      }
+      if (layer.k_norm_w.has_value()) {
+        keys = fast::rms_norm(keys, layer.k_norm_w, plan->norm_eps, {});
+      }
+      queries = transpose(queries, {0, 2, 1, 3});
+      keys = transpose(keys, {0, 2, 1, 3});
+      queries = fast::rope(
+          queries, rope_dims, false, std::optional<float>(plan->rope_theta),
+          1.0f, rope_offsets_i32, std::nullopt, {});
+      keys = fast::rope(
+          keys, rope_dims, false, std::optional<float>(plan->rope_theta),
+          1.0f, rope_offsets_i32, std::nullopt, {});
+    }
+    values = transpose(values, {0, 2, 1, 3});
+
+    // KV cache update (in-place kv_store_rows when buffer is freshly allocated
+    // or caller guaranteed exclusive ownership).
+    bool can_store_inplace = false;
+    if (!kv_keys[i].has_value() || !kv_values[i].has_value()) {
+      const int64_t chunk = kv_alloc_chunk;
+      const int64_t req_rows = std::max<int64_t>(
+          new_idx, std::max<int64_t>(min_kv_capacity, chunk));
+      const int64_t cap64 = ((req_rows + chunk - 1) / chunk) * chunk;
+      if (cap64 > std::numeric_limits<int>::max()) {
+        throw std::overflow_error("KV cache capacity overflow");
+      }
+      const int initial_capacity = static_cast<int>(cap64);
+      auto buffer_shape =
+          Shape{batch, plan->num_kv_heads, initial_capacity, plan->head_dim};
+      kv_keys[i] = zeros(buffer_shape, keys.dtype());
+      kv_values[i] = zeros(buffer_shape, values.dtype());
+      can_store_inplace = true;
+    } else {
+      const int current_capacity = static_cast<int>(
+          std::min(kv_keys[i]->shape(2), kv_values[i]->shape(2)));
+      const int64_t req_rows = std::max<int64_t>(new_idx, min_kv_capacity);
+      if (req_rows > current_capacity) {
+        const int64_t chunk = kv_alloc_chunk;
+        const int64_t cap64 = ((req_rows + chunk - 1) / chunk) * chunk;
+        if (cap64 > std::numeric_limits<int>::max()) {
+          throw std::overflow_error("KV cache capacity overflow");
+        }
+        const int new_capacity = static_cast<int>(cap64);
+        auto new_shape =
+            Shape{batch, plan->num_kv_heads, new_capacity, plan->head_dim};
+        auto new_k = zeros(new_shape, kv_keys[i]->dtype());
+        auto new_v = zeros(new_shape, kv_values[i]->dtype());
+        const int keep_rows = std::min(cache_idx_in, current_capacity);
+        if (keep_rows > 0) {
+          auto keep_end =
+              Shape{batch, plan->num_kv_heads, keep_rows, plan->head_dim};
+          auto old_k = slice(*kv_keys[i], {0, 0, 0, 0}, keep_end);
+          auto old_v = slice(*kv_values[i], {0, 0, 0, 0}, keep_end);
+          new_k = slice_update(new_k, old_k, {0, 0, 0, 0}, keep_end);
+          new_v = slice_update(new_v, old_v, {0, 0, 0, 0}, keep_end);
+        }
+        kv_keys[i] = std::move(new_k);
+        kv_values[i] = std::move(new_v);
+        can_store_inplace = true;
+      } else {
+        can_store_inplace = kv_buffers_exclusive;
+      }
+    }
+
+    bool stored = false;
+    if (can_store_inplace) {
+      mlx_array* dst_ptrs[2] = {
+          reinterpret_cast<mlx_array*>(&*kv_keys[i]),
+          reinterpret_cast<mlx_array*>(&*kv_values[i])};
+      mlx_array* src_ptrs[2] = {
+          reinterpret_cast<mlx_array*>(&keys),
+          reinterpret_cast<mlx_array*>(&values)};
+      int32_t offsets[2] = {cache_idx_in, cache_idx_in};
+      mlx_array* out_ptrs[2] = {nullptr, nullptr};
+      if (mlx_kv_store_rows(2, dst_ptrs, src_ptrs, offsets, out_ptrs) &&
+          out_ptrs[0] && out_ptrs[1]) {
+        std::unique_ptr<array> k_out(reinterpret_cast<array*>(out_ptrs[0]));
+        std::unique_ptr<array> v_out(reinterpret_cast<array*>(out_ptrs[1]));
+        kv_keys[i] = std::move(*k_out);
+        kv_values[i] = std::move(*v_out);
+        stored = true;
+      } else {
+        if (out_ptrs[0]) delete reinterpret_cast<array*>(out_ptrs[0]);
+        if (out_ptrs[1]) delete reinterpret_cast<array*>(out_ptrs[1]);
+      }
+    }
+    if (!stored) {
+      kv_keys[i] = slice_update(
+          *kv_keys[i], keys, Shape{0, 0, cache_idx_in, 0},
+          Shape{batch, plan->num_kv_heads, new_idx, plan->head_dim});
+      kv_values[i] = slice_update(
+          *kv_values[i], values, Shape{0, 0, cache_idx_in, 0},
+          Shape{batch, plan->num_kv_heads, new_idx, plan->head_dim});
+    }
+
+    auto keys_valid = slice(
+        *kv_keys[i], {0, 0, 0, 0},
+        {batch, plan->num_kv_heads, new_idx, plan->head_dim});
+    auto values_valid = slice(
+        *kv_values[i], {0, 0, 0, 0},
+        {batch, plan->num_kv_heads, new_idx, plan->head_dim});
+
+    // SDPA + output projection.
+    auto attn_out = fast::scaled_dot_product_attention(
+        queries, keys_valid, values_valid, attn_scale, -1, sdpa_mask_mode,
+        sdpa_mask, std::nullopt, false, {});
+    attn_out = transpose(attn_out, {0, 2, 1, 3});
+    attn_out = reshape(attn_out, {batch, seq_len, q_dim});
+    attn_out = run_fused_linear(
+        attn_out, layer.w_o, plan->quant_group_size, plan->quant_bits,
+        plan->quant_mode);
+
+    // Fused residual add + post_attn RMSNorm.
+    auto [h_mid, mlp_in] = fused_add_rmsnorm_pair(
+        hidden, attn_out, layer.post_attn_norm_w, plan->eps_scalar,
+        plan->norm_eps);
+
+    // Stacked gate_up + fused Metal SwiGLU (zero Split, zero Broadcast) + w_down.
+    array activated = mlp_in;
+    if (layer.gate_up_stacked && layer.w_gate_up.has_value()) {
+      auto gate_up = run_fused_linear(
+          mlp_in, *layer.w_gate_up, plan->quant_group_size, plan->quant_bits,
+          plan->quant_mode);
+      activated = run_swiglu_from_stacked(gate_up, plan->intermediate_size);
+    } else {
+      auto gate = run_fused_linear(
+          mlp_in, *layer.w_gate, plan->quant_group_size, plan->quant_bits,
+          plan->quant_mode);
+      auto up = run_fused_linear(
+          mlp_in, *layer.w_up, plan->quant_group_size, plan->quant_bits,
+          plan->quant_mode);
+      activated = qwen35_common::swiglu(gate, up);
+    }
+    auto mlp_out = run_fused_linear(
+        activated, layer.w_down, plan->quant_group_size, plan->quant_bits,
+        plan->quant_mode);
+
+    // Fused residual add + next layer input_norm (or final_norm after last layer).
+    if (i + 1 < num_layers) {
+      auto [h_next, normed_next] = fused_add_rmsnorm_pair(
+          h_mid, mlp_out, plan->layers[i + 1].input_norm_w, plan->eps_scalar,
+          plan->norm_eps);
+      hidden = std::move(h_next);
+      normed = std::move(normed_next);
+    } else {
+      if (last_token_only && seq_len > 1) {
+        auto h_last = slice(
+            h_mid, {0, seq_len - 1, 0},
+            {batch, seq_len, plan->hidden_size});
+        auto mlp_last = slice(
+            mlp_out, {0, seq_len - 1, 0},
+            {batch, seq_len, plan->hidden_size});
+        auto [_, f_normed] = fused_add_rmsnorm_pair(
+            h_last, mlp_last, plan->final_norm_w, plan->eps_scalar,
+            plan->norm_eps);
+        final_hidden = std::move(f_normed);
+      } else {
+        auto [_, f_normed] = fused_add_rmsnorm_pair(
+            h_mid, mlp_out, plan->final_norm_w, plan->eps_scalar,
+            plan->norm_eps);
+        final_hidden = std::move(f_normed);
+      }
+    }
+  }
+
+  return final_hidden;
+}
+
+}  // namespace
+
+extern "C" {
+
+mlx_qwen3_fused_plan* mlx_qwen3_fused_plan_create(
+    mlx_array* embedding_weight_handle,
+    mlx_array* embedding_quant_scales,
+    mlx_array* embedding_quant_biases,
+    mlx_array* const* layer_weights,
+    mlx_array* const* layer_quant_scales,
+    mlx_array* const* layer_quant_biases,
+    int quant_group_size,
+    int quant_bits,
+    const char* quant_mode,
+    int num_layers,
+    mlx_array* final_norm_weight_handle,
+    mlx_array* lm_head_weight_handle,
+    mlx_array* lm_head_quant_scales,
+    mlx_array* lm_head_quant_biases,
+    bool tie_word_embeddings,
+    int hidden_size,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int intermediate_size,
+    float rope_theta,
+    float norm_eps) {
+  try {
+    std::vector<array> to_eval;
+    auto plan = build_qwen3_fused_plan(
+        embedding_weight_handle, embedding_quant_scales, embedding_quant_biases,
+        layer_weights, layer_quant_scales, layer_quant_biases, quant_group_size,
+        quant_bits, quant_mode, num_layers, final_norm_weight_handle,
+        lm_head_weight_handle, lm_head_quant_scales, lm_head_quant_biases,
+        tie_word_embeddings, hidden_size, num_heads, num_kv_heads, head_dim,
+        intermediate_size, rope_theta, norm_eps, to_eval);
+    if (!plan) {
+      return nullptr;
+    }
+    eval_in_chunks(to_eval);
+    return plan.release();
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_qwen3_fused_plan_create error: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "mlx_qwen3_fused_plan_create error: unknown exception" << std::endl;
+    return nullptr;
+  }
+}
+
+void mlx_qwen3_fused_plan_destroy(mlx_qwen3_fused_plan* plan) {
+  try {
+    delete plan;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_qwen3_fused_plan_destroy error: " << e.what() << std::endl;
+  } catch (...) {
+    std::cerr << "mlx_qwen3_fused_plan_destroy error: unknown exception" << std::endl;
+  }
+}
+
+bool mlx_qwen3_fused_decode_step(
+    const mlx_qwen3_fused_plan* plan,
+    mlx_array* input_ids_opt,
+    mlx_array* input_embeds_opt,
+    mlx_array* const* kv_keys_in,
+    mlx_array* const* kv_values_in,
+    int cache_idx_in,
+    mlx_array* rope_offsets_handle,
+    mlx_array* left_padding_handle,
+    bool last_token_only,
+    bool kv_buffers_exclusive,
+    int32_t min_kv_capacity,
+    mlx_array** out_hidden_opt,
+    mlx_array** out_logits_opt,
+    mlx_array** out_kv_keys,
+    mlx_array** out_kv_values,
+    int* out_cache_idx) {
+  if (out_hidden_opt) *out_hidden_opt = nullptr;
+  if (out_logits_opt) *out_logits_opt = nullptr;
+  if (!plan || !rope_offsets_handle || !out_kv_keys || !out_kv_values ||
+      !out_cache_idx || cache_idx_in < 0 || min_kv_capacity < 0) {
+    return false;
+  }
+  const int num_layers = static_cast<int>(plan->layers.size());
+  for (int i = 0; i < num_layers; ++i) {
+    out_kv_keys[i] = nullptr;
+    out_kv_values[i] = nullptr;
+  }
+  if ((input_ids_opt == nullptr) == (input_embeds_opt == nullptr)) {
+    return false;
+  }
+  if (input_ids_opt != nullptr && !plan->embedding_weight.has_value()) {
+    return false;
+  }
+  if (out_logits_opt != nullptr && !plan->lm_head.has_value()) {
+    return false;
+  }
+
+  try {
+    const auto& rope_offsets_in = *reinterpret_cast<array*>(rope_offsets_handle);
+    auto rope_offsets_i32 = rope_offsets_in.dtype() == mlx::core::int32
+        ? rope_offsets_in
+        : astype(rope_offsets_in, mlx::core::int32);
+
+    // 1. Obtain initial hidden state [B, T, H].
+    array hidden = [&]() -> array {
+      if (input_embeds_opt != nullptr) {
+        return *reinterpret_cast<array*>(input_embeds_opt);
+      }
+      const auto& input_ids = *reinterpret_cast<array*>(input_ids_opt);
+      const auto& emb_w = *plan->embedding_weight;
+      if (!plan->embedding_scales.has_value()) {
+        return take(emb_w, input_ids, 0);
+      }
+      auto gathered_weight = take(emb_w, input_ids, 0);
+      auto gathered_scales = take(*plan->embedding_scales, input_ids, 0);
+      std::optional<array> gathered_biases = plan->embedding_biases.has_value()
+          ? std::optional<array>(take(*plan->embedding_biases, input_ids, 0))
+          : std::nullopt;
+      if (auto kmode = mlx::core::kquant::parse_mode(plan->quant_mode)) {
+        return mlx::core::kquant::dequantize(
+            gathered_weight, gathered_scales, gathered_biases,
+            std::optional<int>(plan->quant_group_size),
+            std::optional<int>(plan->quant_bits), *kmode, std::nullopt);
+      }
+      return dequantize(
+          gathered_weight, gathered_scales, gathered_biases,
+          std::optional<int>(plan->quant_group_size),
+          std::optional<int>(plan->quant_bits),
+          plan->quant_mode);
+    }();
+
+    if (hidden.ndim() != 3) {
+      return false;
+    }
+    const int batch = static_cast<int>(hidden.shape(0));
+    const int seq_len = static_cast<int>(hidden.shape(1));
+    if (batch < 1 || seq_len < 1 ||
+        static_cast<int64_t>(cache_idx_in) + static_cast<int64_t>(seq_len) >
+            std::numeric_limits<int>::max()) {
+      return false;
+    }
+    const int new_idx = cache_idx_in + seq_len;
+
+    // 2. Build attention mask mode once for all layers.
+    std::string sdpa_mask_mode;
+    std::optional<array> sdpa_mask = std::nullopt;
+    if (left_padding_handle != nullptr) {
+      const auto& left_padding = *reinterpret_cast<array*>(left_padding_handle);
+      sdpa_mask = create_batched_causal_mask(
+          left_padding, seq_len, new_idx, cache_idx_in);
+      sdpa_mask_mode = "array";
+    } else if (seq_len > 1) {
+      sdpa_mask_mode = "causal";
+    } else {
+      sdpa_mask_mode = "";
+    }
+
+    // 3. Adopt incoming KV cache handles.
+    std::vector<std::optional<array>> kv_keys(num_layers);
+    std::vector<std::optional<array>> kv_values(num_layers);
+    if (kv_keys_in != nullptr && kv_values_in != nullptr) {
+      for (int i = 0; i < num_layers; ++i) {
+        if (kv_keys_in[i] != nullptr) {
+          kv_keys[i] = *reinterpret_cast<array*>(kv_keys_in[i]);
+        }
+        if (kv_values_in[i] != nullptr) {
+          kv_values[i] = *reinterpret_cast<array*>(kv_values_in[i]);
+        }
+      }
+    }
+
+    // 4. Execute all transformer layers + final RMSNorm.
+    array final_hidden = run_fused_qwen3_layers(
+        plan, std::move(hidden), kv_keys, kv_values, cache_idx_in,
+        rope_offsets_i32, sdpa_mask_mode, sdpa_mask, last_token_only,
+        kv_buffers_exclusive, KV_CACHE_CHUNK_SIZE, min_kv_capacity);
+
+    // 5. Optional logits projection & outputs.
+    std::optional<array> logits_out;
+    if (out_logits_opt != nullptr) {
+      logits_out = run_fused_linear(
+          final_hidden, *plan->lm_head, plan->quant_group_size,
+          plan->quant_bits, plan->quant_mode);
+    }
+
+    if (out_hidden_opt != nullptr) {
+      *out_hidden_opt = reinterpret_cast<mlx_array*>(new array(std::move(final_hidden)));
+    }
+    if (out_logits_opt != nullptr) {
+      *out_logits_opt = reinterpret_cast<mlx_array*>(new array(std::move(*logits_out)));
+    }
+    for (int i = 0; i < num_layers; ++i) {
+      out_kv_keys[i] = kv_keys[i].has_value()
+          ? reinterpret_cast<mlx_array*>(new array(std::move(*kv_keys[i])))
+          : nullptr;
+      out_kv_values[i] = kv_values[i].has_value()
+          ? reinterpret_cast<mlx_array*>(new array(std::move(*kv_values[i])))
+          : nullptr;
+    }
+    *out_cache_idx = new_idx;
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_qwen3_fused_decode_step error: " << e.what() << std::endl;
+    if (out_hidden_opt && *out_hidden_opt) {
+      delete reinterpret_cast<array*>(*out_hidden_opt);
+      *out_hidden_opt = nullptr;
+    }
+    if (out_logits_opt && *out_logits_opt) {
+      delete reinterpret_cast<array*>(*out_logits_opt);
+      *out_logits_opt = nullptr;
+    }
+    for (int i = 0; i < num_layers; ++i) {
+      if (out_kv_keys[i]) {
+        delete reinterpret_cast<array*>(out_kv_keys[i]);
+        out_kv_keys[i] = nullptr;
+      }
+      if (out_kv_values[i]) {
+        delete reinterpret_cast<array*>(out_kv_values[i]);
+        out_kv_values[i] = nullptr;
+      }
+    }
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_qwen3_fused_decode_step error: unknown exception" << std::endl;
+    return false;
+  }
+}
+
+// ============================================================================
+// FUSED QWEN3-TTS CODE PREDICTOR PLAN + STEP
+// ============================================================================
+// Runs all (num_code_groups - 1) autoregressive predictor steps in a single FFI
+// call using pre-allocated [1, HK, num_code_groups, D] KV buffers updated
+// in-place via mlx_kv_store_rows (eliminating all 140 Concatenate copies/frame)
+// plus zero-copy QKV slicing and fused Metal SwiGLU.
+
+mlx_qwen3_tts_predictor_plan* mlx_qwen3_tts_predictor_plan_create(
+    mlx_array* const* layer_weights,
+    mlx_array* const* layer_quant_scales,
+    mlx_array* const* layer_quant_biases,
+    int quant_group_size,
+    int quant_bits,
+    const char* quant_mode,
+    int num_layers,
+    mlx_array* final_norm_weight_handle,
+    int hidden_size,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int intermediate_size,
+    float rope_theta,
+    float norm_eps,
+    int num_code_groups,
+    int vocab_size,
+    mlx_array* const* lm_head_weights,
+    mlx_array* const* lm_head_biases,
+    mlx_array* const* lm_head_quant_scales,
+    mlx_array* const* lm_head_quant_biases,
+    mlx_array* proj_weight_handle,
+    mlx_array* proj_bias_handle,
+    mlx_array* proj_quant_scales,
+    mlx_array* proj_quant_biases,
+    mlx_array* codec_embedding_handle,
+    mlx_array* const* residual_embeddings_handles,
+    mlx_array* projected_codec_embedding_handle,
+    mlx_array* const* projected_residual_embeddings_handles,
+    int32_t projected_codec_input_dtype) {
+  if (!layer_weights || !final_norm_weight_handle || !lm_head_weights ||
+      !codec_embedding_handle || !residual_embeddings_handles ||
+      num_layers <= 0 || num_code_groups < 2 || vocab_size <= 0) {
+    return nullptr;
+  }
+  const int num_steps = num_code_groups - 1;
+  try {
+    std::vector<array> to_eval;
+    auto decoder = build_qwen3_fused_plan(
+        nullptr, nullptr, nullptr,
+        layer_weights, layer_quant_scales, layer_quant_biases,
+        quant_group_size, quant_bits, quant_mode, num_layers,
+        final_norm_weight_handle,
+        nullptr, nullptr, nullptr, false,
+        hidden_size, num_heads, num_kv_heads, head_dim, intermediate_size,
+        rope_theta, norm_eps, to_eval);
+    if (!decoder) {
+      return nullptr;
+    }
+
+    const auto decoder_dtype = decoder->final_norm_w.dtype();
+    const auto& codec_emb = *reinterpret_cast<array*>(codec_embedding_handle);
+    if (!codec_emb.is_available()) {
+      to_eval.push_back(codec_emb);
+    }
+    const auto proj_codec_in_dtype = (projected_codec_input_dtype >= 0)
+        ? to_mlx_dtype(projected_codec_input_dtype)
+        : codec_emb.dtype();
+
+    auto plan = std::unique_ptr<mlx_qwen3_tts_predictor_plan>(
+        new mlx_qwen3_tts_predictor_plan{
+            std::move(decoder),
+            /*lm_heads=*/{},
+            /*small_to_mtp_proj=*/std::nullopt,
+            codec_emb,
+            /*residual_embeddings=*/{},
+            /*projected_codec_embedding=*/std::nullopt,
+            /*projected_residual_embeddings=*/{},
+            /*pos_offsets=*/{},
+            num_code_groups,
+            vocab_size,
+            decoder_dtype,
+            proj_codec_in_dtype,
+        });
+
+    plan->lm_heads.reserve(static_cast<size_t>(num_steps));
+    plan->residual_embeddings.reserve(static_cast<size_t>(num_steps));
+    plan->pos_offsets.reserve(static_cast<size_t>(num_steps));
+
+    for (int i = 0; i < num_steps; ++i) {
+      if (!lm_head_weights[i] || !residual_embeddings_handles[i]) {
+        return nullptr;
+      }
+      std::optional<array> head_bias_3d;
+      if (lm_head_biases && lm_head_biases[i]) {
+        const auto& hb = *reinterpret_cast<array*>(lm_head_biases[i]);
+        head_bias_3d = hb.ndim() == 1
+            ? reshape(hb, {1, 1, hb.shape(0)})
+            : hb;
+      }
+      plan->lm_heads.push_back(make_single_linear(
+          *reinterpret_cast<array*>(lm_head_weights[i]),
+          (lm_head_quant_scales && lm_head_quant_scales[i])
+              ? reinterpret_cast<array*>(lm_head_quant_scales[i])
+              : nullptr,
+          (lm_head_quant_biases && lm_head_quant_biases[i])
+              ? reinterpret_cast<array*>(lm_head_quant_biases[i])
+              : nullptr,
+          head_bias_3d ? &*head_bias_3d : nullptr,
+          &to_eval));
+
+      const auto& res_emb = *reinterpret_cast<array*>(residual_embeddings_handles[i]);
+      if (!res_emb.is_available()) {
+        to_eval.push_back(res_emb);
+      }
+      plan->residual_embeddings.push_back(res_emb);
+
+      const int32_t pos = (i == 0) ? 0 : (i + 1);
+      array pos_arr(&pos, {1}, mlx::core::int32);
+      plan->pos_offsets.push_back(std::move(pos_arr));
+    }
+
+    if (proj_weight_handle != nullptr) {
+      std::optional<array> proj_bias_3d;
+      if (proj_bias_handle != nullptr) {
+        const auto& pb = *reinterpret_cast<array*>(proj_bias_handle);
+        proj_bias_3d = pb.ndim() == 1
+            ? reshape(pb, {1, 1, pb.shape(0)})
+            : pb;
+      }
+      plan->small_to_mtp_proj = make_single_linear(
+          *reinterpret_cast<array*>(proj_weight_handle),
+          proj_quant_scales ? reinterpret_cast<array*>(proj_quant_scales) : nullptr,
+          proj_quant_biases ? reinterpret_cast<array*>(proj_quant_biases) : nullptr,
+          proj_bias_3d ? &*proj_bias_3d : nullptr,
+          &to_eval);
+    }
+
+    if (projected_codec_embedding_handle != nullptr) {
+      const auto& proj_codec =
+          *reinterpret_cast<array*>(projected_codec_embedding_handle);
+      if (!proj_codec.is_available()) {
+        to_eval.push_back(proj_codec);
+      }
+      plan->projected_codec_embedding = proj_codec;
+    }
+
+    if (projected_residual_embeddings_handles != nullptr && num_steps > 1) {
+      plan->projected_residual_embeddings.reserve(static_cast<size_t>(num_steps - 1));
+      for (int i = 0; i < num_steps - 1; ++i) {
+        if (!projected_residual_embeddings_handles[i]) {
+          return nullptr;
+        }
+        const auto& proj_res =
+            *reinterpret_cast<array*>(projected_residual_embeddings_handles[i]);
+        if (!proj_res.is_available()) {
+          to_eval.push_back(proj_res);
+        }
+        plan->projected_residual_embeddings.push_back(proj_res);
+      }
+    }
+
+    eval_in_chunks(to_eval);
+    return plan.release();
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_qwen3_tts_predictor_plan_create error: " << e.what()
+              << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "mlx_qwen3_tts_predictor_plan_create error: unknown exception"
+              << std::endl;
+    return nullptr;
+  }
+}
+
+void mlx_qwen3_tts_predictor_plan_destroy(mlx_qwen3_tts_predictor_plan* plan) {
+  try {
+    delete plan;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_qwen3_tts_predictor_plan_destroy error: " << e.what()
+              << std::endl;
+  } catch (...) {
+    std::cerr << "mlx_qwen3_tts_predictor_plan_destroy error: unknown exception"
+              << std::endl;
+  }
+}
+
+bool mlx_qwen3_tts_code_predictor_step(
+    const mlx_qwen3_tts_predictor_plan* plan,
+    mlx_array* hidden_handle,
+    mlx_array* tok0_handle,
+    mlx_array* keys_handle,
+    mlx_array* const* kv_keys_in,
+    mlx_array* const* kv_values_in,
+    bool kv_buffers_exclusive,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    mlx_array** out_all_codes,
+    mlx_array** out_summed_embed,
+    mlx_array** out_kv_keys,
+    mlx_array** out_kv_values) {
+  if (out_all_codes) *out_all_codes = nullptr;
+  if (out_summed_embed) *out_summed_embed = nullptr;
+  if (!plan || !plan->decoder || !hidden_handle || !tok0_handle ||
+      !out_all_codes || !out_summed_embed) {
+    return false;
+  }
+  const auto* dec = plan->decoder.get();
+  const int num_layers = static_cast<int>(dec->layers.size());
+  if (out_kv_keys != nullptr) {
+    for (int l = 0; l < num_layers; ++l) out_kv_keys[l] = nullptr;
+  }
+  if (out_kv_values != nullptr) {
+    for (int l = 0; l < num_layers; ++l) out_kv_values[l] = nullptr;
+  }
+  if (!std::isfinite(temperature) || temperature < 0.0f || std::isnan(top_p)) {
+    return false;
+  }
+  const int num_steps = plan->num_code_groups - 1;
+  const bool stochastic = temperature > 1e-6f;
+  if (stochastic && !keys_handle) {
+    return false;
+  }
+
+  try {
+    const auto& hidden = *reinterpret_cast<array*>(hidden_handle);
+    const auto& tok0 = *reinterpret_cast<array*>(tok0_handle);
+    if (hidden.ndim() != 3 || hidden.shape(0) != 1 || hidden.shape(1) != 1 ||
+        tok0.ndim() != 2 || tok0.shape(0) != 1 || tok0.shape(1) != 1) {
+      return false;
+    }
+    const array* keys_ptr = nullptr;
+    if (stochastic) {
+      keys_ptr = reinterpret_cast<const array*>(keys_handle);
+      if (keys_ptr->ndim() != 2 || keys_ptr->shape(0) < num_steps ||
+          keys_ptr->shape(1) != 2 || keys_ptr->dtype() != mlx::core::uint32) {
+        return false;
+      }
+    }
+
+    // Adopt caller-owned KV buffers when exclusively owned and already
+    // scheduled/evaluated on the GPU stream (so prior frame's reads strictly
+    // precede this frame's in-place writes). Otherwise allocate fresh buffers
+    // on step 0, which are exclusively owned for all steps 0..num_steps-1.
+    std::vector<std::optional<array>> kv_keys(num_layers);
+    std::vector<std::optional<array>> kv_values(num_layers);
+    if (kv_buffers_exclusive && kv_keys_in != nullptr &&
+        kv_values_in != nullptr) {
+      for (int l = 0; l < num_layers; ++l) {
+        if (kv_keys_in[l] != nullptr && kv_values_in[l] != nullptr) {
+          const auto& k = *reinterpret_cast<array*>(kv_keys_in[l]);
+          const auto& v = *reinterpret_cast<array*>(kv_values_in[l]);
+          if (k.ndim() == 4 && v.ndim() == 4 && k.shape(0) == 1 &&
+              k.shape(1) == dec->num_kv_heads &&
+              k.shape(2) >= plan->num_code_groups &&
+              k.shape(3) == dec->head_dim && v.shape(0) == 1 &&
+              v.shape(1) == dec->num_kv_heads &&
+              v.shape(2) >= plan->num_code_groups &&
+              v.shape(3) == dec->head_dim &&
+              k.dtype() == plan->decoder_dtype &&
+              v.dtype() == plan->decoder_dtype &&
+              k.status() != array::Status::unscheduled &&
+              v.status() != array::Status::unscheduled) {
+            kv_keys[l] = k;
+            kv_values[l] = v;
+          }
+        }
+      }
+    }
+
+    std::vector<array> tokens;
+    tokens.reserve(static_cast<size_t>(plan->num_code_groups));
+    tokens.push_back(tok0);
+
+    array embed = take(plan->codec_embedding, tok0, 0);
+    const std::string kCausal("causal");
+    const std::string kNoMask;
+
+    for (int i = 0; i < num_steps; ++i) {
+      array x = [&]() -> array {
+        if (i == 0) {
+          if (plan->small_to_mtp_proj.has_value() &&
+              plan->projected_codec_embedding.has_value() &&
+              mlx::core::promote_types(hidden.dtype(), embed.dtype()) ==
+                  plan->projected_codec_input_dtype) {
+            array h_in = (hidden.dtype() == plan->projected_codec_input_dtype)
+                ? hidden
+                : astype(hidden, plan->projected_codec_input_dtype);
+            auto h_proj = run_fused_linear(
+                h_in, *plan->small_to_mtp_proj, dec->quant_group_size,
+                dec->quant_bits, dec->quant_mode);
+            auto e0_proj = take(*plan->projected_codec_embedding, tok0, 0);
+            return concatenate({h_proj, e0_proj}, 1);
+          }
+          if (plan->small_to_mtp_proj.has_value()) {
+            auto combined = concatenate({hidden, embed}, 1);
+            return run_fused_linear(
+                combined, *plan->small_to_mtp_proj, dec->quant_group_size,
+                dec->quant_bits, dec->quant_mode);
+          }
+          return concatenate({hidden, embed}, 1);
+        }
+        auto residual = take(plan->residual_embeddings[i - 1], tokens[i], 0);
+        embed = embed + residual;
+        if (static_cast<size_t>(i - 1) <
+            plan->projected_residual_embeddings.size()) {
+          return take(plan->projected_residual_embeddings[i - 1], tokens[i], 0);
+        }
+        if (plan->small_to_mtp_proj.has_value()) {
+          return run_fused_linear(
+              residual, *plan->small_to_mtp_proj, dec->quant_group_size,
+              dec->quant_bits, dec->quant_mode);
+        }
+        return residual;
+      }();
+
+      if (x.dtype() != plan->decoder_dtype) {
+        x = astype(x, plan->decoder_dtype);
+      }
+
+      const int cache_idx = (i == 0) ? 0 : (i + 1);
+      const bool last_only = (i == 0);
+      array h = run_fused_qwen3_layers(
+          dec, std::move(x), kv_keys, kv_values, cache_idx,
+          plan->pos_offsets[i], i == 0 ? kCausal : kNoMask, std::nullopt,
+          last_only, /*kv_buffers_exclusive=*/true, plan->num_code_groups);
+
+      auto logits = reshape(
+          run_fused_linear(h, plan->lm_heads[i], dec->quant_group_size,
+                           dec->quant_bits, dec->quant_mode),
+          {1, plan->vocab_size});
+
+      mlx_array* tok_raw = nullptr;
+      if (stochastic) {
+        auto key_i = reshape(slice(*keys_ptr, {i, 0}, {i + 1, 2}), {2});
+        tok_raw = mlx_array_sample_logits_with_key(
+            reinterpret_cast<mlx_array*>(&logits),
+            reinterpret_cast<mlx_array*>(&key_i),
+            temperature, top_k, top_p);
+      } else {
+        tok_raw = mlx_array_sample_logits_with_key(
+            reinterpret_cast<mlx_array*>(&logits),
+            nullptr, temperature, top_k, top_p);
+      }
+      if (!tok_raw) {
+        return false;
+      }
+      std::unique_ptr<array> tok_ptr(reinterpret_cast<array*>(tok_raw));
+      tokens.push_back(std::move(*tok_ptr));
+    }
+
+    auto last_residual =
+        take(plan->residual_embeddings[num_steps - 1], tokens[num_steps], 0);
+    embed = embed + last_residual;
+    auto all_codes =
+        reshape(concatenate(tokens, 1), {1, 1, plan->num_code_groups});
+
+    *out_all_codes =
+        reinterpret_cast<mlx_array*>(new array(std::move(all_codes)));
+    *out_summed_embed =
+        reinterpret_cast<mlx_array*>(new array(std::move(embed)));
+    if (out_kv_keys != nullptr) {
+      for (int l = 0; l < num_layers; ++l) {
+        out_kv_keys[l] = kv_keys[l].has_value()
+            ? reinterpret_cast<mlx_array*>(new array(std::move(*kv_keys[l])))
+            : nullptr;
+      }
+    }
+    if (out_kv_values != nullptr) {
+      for (int l = 0; l < num_layers; ++l) {
+        out_kv_values[l] = kv_values[l].has_value()
+            ? reinterpret_cast<mlx_array*>(new array(std::move(*kv_values[l])))
+            : nullptr;
+      }
+    }
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_qwen3_tts_code_predictor_step error: " << e.what()
+              << std::endl;
+    if (*out_all_codes) {
+      delete reinterpret_cast<array*>(*out_all_codes);
+      *out_all_codes = nullptr;
+    }
+    if (*out_summed_embed) {
+      delete reinterpret_cast<array*>(*out_summed_embed);
+      *out_summed_embed = nullptr;
+    }
+    if (out_kv_keys != nullptr) {
+      for (int l = 0; l < num_layers; ++l) {
+        if (out_kv_keys[l]) {
+          delete reinterpret_cast<array*>(out_kv_keys[l]);
+          out_kv_keys[l] = nullptr;
+        }
+      }
+    }
+    if (out_kv_values != nullptr) {
+      for (int l = 0; l < num_layers; ++l) {
+        if (out_kv_values[l]) {
+          delete reinterpret_cast<array*>(out_kv_values[l]);
+          out_kv_values[l] = nullptr;
+        }
+      }
+    }
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_qwen3_tts_code_predictor_step error: unknown exception"
+              << std::endl;
+    return false;
+  }
 }
 
 

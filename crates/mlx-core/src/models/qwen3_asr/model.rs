@@ -1,10 +1,14 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use mlx_sys as sys;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadsafeFunction;
 use napi_derive::napi;
@@ -12,16 +16,19 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::array::mask::create_causal_mask;
 use crate::array::{DType, MxArray, scaled_dot_product_attention};
 use crate::engine::persistence::load_all_safetensors;
 use crate::model_thread::{ModelThread, ResponseTx};
-use crate::nn::{Activations, Embedding, LayerNorm, Linear, RMSNorm};
+use crate::nn::{Activations, Embedding, LayerNorm};
+#[cfg(test)]
+use crate::nn::{Linear, RMSNorm};
 use crate::tokenizer::{Qwen3Tokenizer, encode_literal_text};
-use crate::transformer::{KVCache, TransformerBlock};
+use crate::transformer::KVCache;
+#[cfg(test)]
+use crate::transformer::TransformerBlock;
 use crate::vision::conv2d::Conv2d;
 
-use super::audio::{AudioFeatures, FeatureExtractor, resample_mono};
+use super::audio::{FeatureExtractor, GpuAudioFeatures, resample_mono_cow};
 use super::config::{
     AudioConfig, ProcessorConfig, Qwen3AsrCaptureOptions, Qwen3AsrCheckpointConfig, Qwen3AsrResult,
     Qwen3AsrStreamOptions, Qwen3AsrTranscribeOptions, TextConfig,
@@ -39,6 +46,19 @@ const MAX_STREAM_REPEAT_TOKEN_RUN: usize = 12;
 const STREAM_DEGEN_MAX_PERIOD: usize = 6;
 const STREAM_DEGEN_MIN_REPEATS: usize = 4;
 const STREAM_STALE_REVISIONS: u32 = 4;
+const MAX_CONV_CHUNK_BLOCK: usize = 64;
+#[cfg(test)]
+const KV_CACHE_CHUNK_SIZE: usize = 256;
+/// Cap up-front KV decode pre-allocation so a large `max_tokens` budget on a
+/// short utterance never eagerly reserves gigabytes of KV buffers.
+/// `mlx_qwen3_fused_decode_step` grows KV in `KV_CACHE_CHUNK_SIZE`-row slabs
+/// whenever generation exceeds this initial horizon.
+const ASR_RESERVE_DECODE_HORIZON: usize = 512;
+const FUSED_KV_STACK_CAP: usize = 64;
+
+fn asr_reserve_rows(prompt_positions: usize, max_tokens: usize) -> usize {
+    prompt_positions.saturating_add(max_tokens.min(ASR_RESERVE_DECODE_HORIZON))
+}
 
 #[derive(Clone, Debug)]
 struct AsrQuantization {
@@ -55,20 +75,143 @@ struct PackedProjection {
 }
 
 impl PackedProjection {
-    fn load(params: &HashMap<String, MxArray>, base: &str) -> Result<Self> {
-        Ok(Self {
-            weight: required(params, &format!("{base}.weight"))?.clone(),
-            scales: required(params, &format!("{base}.scales"))?.clone(),
-            biases: params.get(&format!("{base}.biases")).cloned(),
-        })
-    }
-
-    fn install(&self, linear: &mut Linear, quantization: &AsrQuantization) -> Result<()> {
-        if quantization.mode == "affine" && self.biases.is_none() {
+    fn load(
+        params: &HashMap<String, MxArray>,
+        base: &str,
+        quantization: &AsrQuantization,
+    ) -> Result<Self> {
+        let biases = params.get(&format!("{base}.biases")).cloned();
+        if quantization.mode == "affine" && biases.is_none() {
             return Err(Error::from_reason(
                 "Affine Qwen3-ASR packed weight is missing its mandatory biases sidecar",
             ));
         }
+        Ok(Self {
+            weight: required(params, &format!("{base}.weight"))?.clone(),
+            scales: required(params, &format!("{base}.scales"))?.clone(),
+            biases,
+        })
+    }
+
+    fn validate(
+        &self,
+        base: &str,
+        out_features: i64,
+        in_features: i64,
+        quantization: &AsrQuantization,
+    ) -> Result<()> {
+        if quantization.group_size <= 0 || quantization.bits <= 0 {
+            return Err(Error::from_reason(format!(
+                "Qwen3-ASR packed linear {base}: invalid quantization geometry (group_size={}, bits={})",
+                quantization.group_size, quantization.bits
+            )));
+        }
+        let group_size = i64::from(quantization.group_size);
+        let bits = i64::from(quantization.bits);
+        if in_features % group_size != 0 {
+            return Err(Error::from_reason(format!(
+                "Qwen3-ASR packed linear {base}: input width {in_features} is not divisible by group_size {group_size}"
+            )));
+        }
+        if (in_features * bits) % 32 != 0 {
+            return Err(Error::from_reason(format!(
+                "Qwen3-ASR packed linear {base}: input width {in_features} is not packable at {bits} bits"
+            )));
+        }
+        let expected_weight = [out_features, in_features * bits / 32];
+        let actual_weight = self.weight.shape()?;
+        if actual_weight.as_ref() != expected_weight {
+            return Err(Error::from_reason(format!(
+                "Qwen3-ASR packed linear {base}.weight: expected {expected_weight:?}, got {:?}",
+                actual_weight.as_ref()
+            )));
+        }
+        let expected_sidecar = [out_features, in_features / group_size];
+        let actual_scales = self.scales.shape()?;
+        if actual_scales.as_ref() != expected_sidecar {
+            return Err(Error::from_reason(format!(
+                "Qwen3-ASR packed linear {base}.scales: expected {expected_sidecar:?}, got {:?}",
+                actual_scales.as_ref()
+            )));
+        }
+        match quantization.mode.as_str() {
+            "affine" => {
+                let biases = self.biases.as_ref().ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "Qwen3-ASR packed linear {base}: affine quantized weight is missing .biases"
+                    ))
+                })?;
+                let actual_biases = biases.shape()?;
+                if actual_biases.as_ref() != expected_sidecar {
+                    return Err(Error::from_reason(format!(
+                        "Qwen3-ASR packed linear {base}.biases: expected {expected_sidecar:?}, got {:?}",
+                        actual_biases.as_ref()
+                    )));
+                }
+                let scales_dt = self.scales.dtype()?;
+                let biases_dt = biases.dtype()?;
+                let is_float = |dt| matches!(dt, DType::Float16 | DType::BFloat16 | DType::Float32);
+                if !is_float(scales_dt) || !is_float(biases_dt) {
+                    return Err(Error::from_reason(format!(
+                        "Qwen3-ASR packed linear {base}: quantized scales ({scales_dt:?}) and biases ({biases_dt:?}) must have floating dtypes"
+                    )));
+                }
+            }
+            "mxfp4" | "mxfp8" => {
+                if self.biases.is_some() {
+                    return Err(Error::from_reason(format!(
+                        "Qwen3-ASR packed linear {base}: quantization mode '{}' must not provide .biases",
+                        quantization.mode
+                    )));
+                }
+                let scales_dt = self.scales.dtype()?;
+                if scales_dt != DType::Uint8 {
+                    return Err(Error::from_reason(format!(
+                        "Qwen3-ASR packed linear {base}: quantization mode '{}' requires uint8 scales, got {scales_dt:?}",
+                        quantization.mode
+                    )));
+                }
+            }
+            other => {
+                return Err(Error::from_reason(format!(
+                    "Qwen3-ASR packed linear {base}: unsupported quantization mode '{other}'"
+                )));
+            }
+        }
+        // Construct and immediately drop a lazy dequantize node (zero GPU eval,
+        // zero dense copy stored) so pinned MLX's exact mode/dtype/packing
+        // guards run unconditionally at load time.
+        let mode_c = CString::new(quantization.mode.as_str())
+            .map_err(|_| Error::from_reason("Invalid Qwen3-ASR quantization mode"))?;
+        let biases_ptr = self
+            .biases
+            .as_ref()
+            .map_or(ptr::null_mut(), MxArray::as_raw_ptr);
+        let handle = unsafe {
+            sys::mlx_dequantize(
+                self.weight.as_raw_ptr(),
+                self.scales.as_raw_ptr(),
+                biases_ptr,
+                quantization.group_size,
+                quantization.bits,
+                -1,
+                mode_c.as_ptr(),
+            )
+        };
+        let _ = MxArray::from_handle(handle, "qwen3_asr_packed_validate:dequantize")?;
+        Ok(())
+    }
+
+    fn push_resident(&self, out: &mut Vec<MxArray>) {
+        out.push(self.weight.clone());
+        out.push(self.scales.clone());
+        if let Some(biases) = &self.biases {
+            out.push(biases.clone());
+        }
+    }
+
+    #[cfg(test)]
+    fn install(&self, linear: &mut Linear, quantization: &AsrQuantization) -> Result<()> {
         linear.load_quantized_mode(
             &self.weight,
             &self.scales,
@@ -80,21 +223,37 @@ impl PackedProjection {
     }
 }
 
-#[derive(Clone)]
-struct PackedDecoderLayer {
-    q: PackedProjection,
-    k: PackedProjection,
-    v: PackedProjection,
-    o: PackedProjection,
-    gate: PackedProjection,
-    up: PackedProjection,
-    down: PackedProjection,
+fn validate_norm_weight(name: &str, weight: &MxArray, expected: i64) -> Result<()> {
+    let shape = weight.shape()?;
+    if shape.as_ref() != [expected] {
+        return Err(Error::from_reason(format!(
+            "Qwen3-ASR norm weight {name}: expected [{expected}], got {:?}",
+            shape.as_ref()
+        )));
+    }
+    Ok(())
 }
 
-struct PackedDecoder {
-    settings: AsrQuantization,
-    embedding: PackedProjection,
-    layers: Vec<PackedDecoderLayer>,
+fn validate_vector(name: &str, vec: &MxArray, expected: i64) -> Result<()> {
+    let shape = vec.shape()?;
+    if shape.as_ref() != [expected] {
+        return Err(Error::from_reason(format!(
+            "Qwen3-ASR vector {name}: expected [{expected}], got {:?}",
+            shape.as_ref()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_dense_matrix(name: &str, weight: &MxArray, rows: i64, cols: i64) -> Result<()> {
+    let shape = weight.shape()?;
+    if shape.as_ref() != [rows, cols] {
+        return Err(Error::from_reason(format!(
+            "Qwen3-ASR matrix {name}: expected [{rows}, {cols}], got {:?}",
+            shape.as_ref()
+        )));
+    }
+    Ok(())
 }
 
 fn required<'a>(params: &'a HashMap<String, MxArray>, name: &str) -> Result<&'a MxArray> {
@@ -105,13 +264,77 @@ fn required<'a>(params: &'a HashMap<String, MxArray>, name: &str) -> Result<&'a 
     })
 }
 
+fn validated_transposed_weight(
+    params: &HashMap<String, MxArray>,
+    name: &str,
+    rows: i64,
+    cols: i64,
+) -> Result<MxArray> {
+    let weight = required(params, name)?;
+    validate_dense_matrix(name, weight, rows, cols)?;
+    weight.transpose(Some(&[1, 0]))
+}
+
+fn validated_vector(
+    params: &HashMap<String, MxArray>,
+    name: &str,
+    expected: i64,
+) -> Result<MxArray> {
+    let vec = required(params, name)?;
+    validate_vector(name, vec, expected)?;
+    Ok(vec.clone())
+}
+
+fn transposed_weight(params: &HashMap<String, MxArray>, name: &str) -> Result<MxArray> {
+    let weight = required(params, name)?;
+    if weight.ndim()? != 2 {
+        return Err(Error::from_reason(format!(
+            "Expected 2D weight for {name}, got shape {:?}",
+            weight.shape()?.as_ref()
+        )));
+    }
+    weight.transpose(Some(&[1, 0]))
+}
+
+fn conv_gelu(conv: &Conv2d, input: &MxArray) -> Result<MxArray> {
+    if let Some(bias) = conv.bias_ref() {
+        let out = conv.forward_without_bias(input)?;
+        Activations::bias_gelu_exact(&out, bias)
+    } else {
+        Activations::gelu_exact(&conv.forward(input)?)
+    }
+}
+
+fn add_bias_residual_layer_norm(
+    norm: &LayerNorm,
+    x: &MxArray,
+    bias: Option<&MxArray>,
+    residual: &MxArray,
+) -> Result<(MxArray, MxArray)> {
+    if let Some(pair) = norm.forward_bias_residual_add(x, bias, residual) {
+        return Ok(pair);
+    }
+    let with_bias = match bias {
+        Some(b) => x.add(b)?,
+        None => x.clone(),
+    };
+    let h = residual.add(&with_bias)?;
+    let normed = norm.forward(&h)?;
+    Ok((h, normed))
+}
+
 struct AudioAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
+    /// Pre-stacked & pre-transposed `[d_model, 3 * d_model]` QKV weight view.
+    qkv_weight_t: MxArray,
+    /// Pre-stacked `[3 * d_model]` QKV bias.
+    qkv_bias: MxArray,
+    /// Pre-transposed `[d_model, d_model]` output projection weight view.
+    out_weight_t: MxArray,
+    /// `[d_model]` output projection bias (fused into downstream LayerNorm).
+    out_bias: MxArray,
     num_heads: usize,
     head_dim: usize,
+    d_model: usize,
 }
 
 impl AudioAttention {
@@ -120,65 +343,144 @@ impl AudioAttention {
         prefix: &str,
         config: &AudioConfig,
     ) -> Result<Self> {
-        let linear = |name: &str| -> Result<Linear> {
-            Linear::from_weights(
-                required(params, &format!("{prefix}.{name}.weight"))?,
-                Some(required(params, &format!("{prefix}.{name}.bias"))?),
-            )
-        };
+        let d_model = config.d_model as i64;
+        let q_w_name = format!("{prefix}.q_proj.weight");
+        let k_w_name = format!("{prefix}.k_proj.weight");
+        let v_w_name = format!("{prefix}.v_proj.weight");
+        let q_b_name = format!("{prefix}.q_proj.bias");
+        let k_b_name = format!("{prefix}.k_proj.bias");
+        let v_b_name = format!("{prefix}.v_proj.bias");
+        let q_w = required(params, &q_w_name)?;
+        let k_w = required(params, &k_w_name)?;
+        let v_w = required(params, &v_w_name)?;
+        let q_b = required(params, &q_b_name)?;
+        let k_b = required(params, &k_b_name)?;
+        let v_b = required(params, &v_b_name)?;
+        validate_dense_matrix(&q_w_name, q_w, d_model, d_model)?;
+        validate_dense_matrix(&k_w_name, k_w, d_model, d_model)?;
+        validate_dense_matrix(&v_w_name, v_w, d_model, d_model)?;
+        validate_vector(&q_b_name, q_b, d_model)?;
+        validate_vector(&k_b_name, k_b, d_model)?;
+        validate_vector(&v_b_name, v_b, d_model)?;
+        let qkv_weight_t =
+            MxArray::concatenate_many(vec![q_w, k_w, v_w], Some(0))?.transpose(Some(&[1, 0]))?;
+        let qkv_bias = MxArray::concatenate_many(vec![q_b, k_b, v_b], Some(0))?;
+        let out_weight_t = validated_transposed_weight(
+            params,
+            &format!("{prefix}.out_proj.weight"),
+            d_model,
+            d_model,
+        )?;
+        let out_bias = validated_vector(params, &format!("{prefix}.out_proj.bias"), d_model)?;
         Ok(Self {
-            q_proj: linear("q_proj")?,
-            k_proj: linear("k_proj")?,
-            v_proj: linear("v_proj")?,
-            out_proj: linear("out_proj")?,
+            qkv_weight_t,
+            qkv_bias,
+            out_weight_t,
+            out_bias,
             num_heads: config.encoder_attention_heads,
             head_dim: config.d_model / config.encoder_attention_heads,
+            d_model: config.d_model,
         })
     }
 
-    fn forward_window(&self, hidden: &MxArray) -> Result<MxArray> {
-        let seq_len = hidden.shape_at(0)?;
-        let q = self
-            .q_proj
-            .forward(hidden)?
-            .reshape(&[seq_len, self.num_heads as i64, self.head_dim as i64])?
-            .transpose(Some(&[1, 0, 2]))?
-            .reshape(&[1, self.num_heads as i64, seq_len, self.head_dim as i64])?;
-        let k = self
-            .k_proj
-            .forward(hidden)?
-            .reshape(&[seq_len, self.num_heads as i64, self.head_dim as i64])?
-            .transpose(Some(&[1, 0, 2]))?
-            .reshape(&[1, self.num_heads as i64, seq_len, self.head_dim as i64])?;
-        let v = self
-            .v_proj
-            .forward(hidden)?
-            .reshape(&[seq_len, self.num_heads as i64, self.head_dim as i64])?
-            .transpose(Some(&[1, 0, 2]))?
-            .reshape(&[1, self.num_heads as i64, seq_len, self.head_dim as i64])?;
-        let attended =
-            scaled_dot_product_attention(&q, &k, &v, 1.0 / (self.head_dim as f64).sqrt(), None)?
-                .reshape(&[self.num_heads as i64, seq_len, self.head_dim as i64])?
-                .transpose(Some(&[1, 0, 2]))?
-                .reshape(&[seq_len, (self.num_heads * self.head_dim) as i64])?;
-        self.out_proj.forward(&attended)
+    fn push_resident(&self, out: &mut Vec<MxArray>) {
+        out.push(self.qkv_weight_t.clone());
+        out.push(self.qkv_bias.clone());
+        out.push(self.out_weight_t.clone());
+        out.push(self.out_bias.clone());
     }
 
-    fn forward(&self, hidden: &MxArray, windows: &[(i64, i64)]) -> Result<MxArray> {
-        let mut outputs = Vec::with_capacity(windows.len());
-        for &(start, end) in windows {
-            outputs.push(self.forward_window(&hidden.slice_axis(0, start, end)?)?);
-        }
-        let refs = outputs.iter().collect();
-        MxArray::concatenate_many(refs, Some(0))
+    /// Hoisted QKV matmul + batched window SDPA + hoisted `out_proj` matmul
+    /// (without `out_bias`, which the caller fuses into `final_layer_norm`).
+    fn forward_without_out_bias(&self, hidden: &MxArray, window_len: usize) -> Result<MxArray> {
+        let total = hidden.shape_at(0)? as usize;
+        let d = self.d_model as i64;
+        let h = self.num_heads as i64;
+        let hd = self.head_dim as i64;
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+
+        let qkv = hidden.matmul(&self.qkv_weight_t)?.add(&self.qkv_bias)?;
+        let parts = qkv.split_sections(&[d, 2 * d], -1)?;
+        let (q, k, v) = (&parts[0], &parts[1], &parts[2]);
+
+        let attended = if total <= window_len {
+            let t = total as i64;
+            let q = q.reshape(&[1, t, h, hd])?.transpose(Some(&[0, 2, 1, 3]))?;
+            let k = k.reshape(&[1, t, h, hd])?.transpose(Some(&[0, 2, 1, 3]))?;
+            let v = v.reshape(&[1, t, h, hd])?.transpose(Some(&[0, 2, 1, 3]))?;
+            scaled_dot_product_attention(&q, &k, &v, scale, None)?
+                .transpose(Some(&[0, 2, 1, 3]))?
+                .reshape(&[t, d])?
+        } else {
+            let full_count = total / window_len;
+            let rem = total % window_len;
+            let full_tokens = (full_count * window_len) as i64;
+            let fc = full_count as i64;
+            let wl = window_len as i64;
+
+            if rem == 0 {
+                let q_full = q
+                    .reshape(&[fc, wl, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let k_full = k
+                    .reshape(&[fc, wl, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let v_full = v
+                    .reshape(&[fc, wl, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                scaled_dot_product_attention(&q_full, &k_full, &v_full, scale, None)?
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[full_tokens, d])?
+            } else {
+                let q_full = q
+                    .slice_axis(0, 0, full_tokens)?
+                    .reshape(&[fc, wl, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let k_full = k
+                    .slice_axis(0, 0, full_tokens)?
+                    .reshape(&[fc, wl, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let v_full = v
+                    .slice_axis(0, 0, full_tokens)?
+                    .reshape(&[fc, wl, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let out_full =
+                    scaled_dot_product_attention(&q_full, &k_full, &v_full, scale, None)?
+                        .transpose(Some(&[0, 2, 1, 3]))?
+                        .reshape(&[full_tokens, d])?;
+
+                let t = total as i64;
+                let r = rem as i64;
+                let q_rem = q
+                    .slice_axis(0, full_tokens, t)?
+                    .reshape(&[1, r, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let k_rem = k
+                    .slice_axis(0, full_tokens, t)?
+                    .reshape(&[1, r, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let v_rem = v
+                    .slice_axis(0, full_tokens, t)?
+                    .reshape(&[1, r, h, hd])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let out_rem = scaled_dot_product_attention(&q_rem, &k_rem, &v_rem, scale, None)?
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[r, d])?;
+
+                MxArray::concatenate(&out_full, &out_rem, 0)?
+            }
+        };
+        attended.matmul(&self.out_weight_t)
     }
 }
 
 struct AudioEncoderLayer {
     self_attn: AudioAttention,
     self_attn_layer_norm: LayerNorm,
-    fc1: Linear,
-    fc2: Linear,
+    fc1_weight_t: MxArray,
+    fc1_bias: MxArray,
+    fc2_weight_t: MxArray,
+    fc2_bias: MxArray,
     final_layer_norm: LayerNorm,
 }
 
@@ -189,35 +491,48 @@ impl AudioEncoderLayer {
         config: &AudioConfig,
     ) -> Result<Self> {
         let prefix = format!("audio_tower.layers.{layer}");
+        let d_model = config.d_model as i64;
+        let ffn_dim = config.encoder_ffn_dim as i64;
         let layer_norm = |name: &str| -> Result<LayerNorm> {
-            LayerNorm::from_weights(
-                required(params, &format!("{prefix}.{name}.weight"))?,
-                Some(required(params, &format!("{prefix}.{name}.bias"))?),
-                Some(1e-5),
-            )
-        };
-        let linear = |name: &str| -> Result<Linear> {
-            Linear::from_weights(
-                required(params, &format!("{prefix}.{name}.weight"))?,
-                Some(required(params, &format!("{prefix}.{name}.bias"))?),
-            )
+            let w_name = format!("{prefix}.{name}.weight");
+            let b_name = format!("{prefix}.{name}.bias");
+            let weight = required(params, &w_name)?;
+            let bias = required(params, &b_name)?;
+            validate_norm_weight(&w_name, weight, d_model)?;
+            validate_vector(&b_name, bias, d_model)?;
+            LayerNorm::from_weights(weight, Some(bias), Some(1e-5))
         };
         Ok(Self {
             self_attn: AudioAttention::from_params(params, &format!("{prefix}.self_attn"), config)?,
             self_attn_layer_norm: layer_norm("self_attn_layer_norm")?,
-            fc1: linear("fc1")?,
-            fc2: linear("fc2")?,
+            fc1_weight_t: validated_transposed_weight(
+                params,
+                &format!("{prefix}.fc1.weight"),
+                ffn_dim,
+                d_model,
+            )?,
+            fc1_bias: validated_vector(params, &format!("{prefix}.fc1.bias"), ffn_dim)?,
+            fc2_weight_t: validated_transposed_weight(
+                params,
+                &format!("{prefix}.fc2.weight"),
+                d_model,
+                ffn_dim,
+            )?,
+            fc2_bias: validated_vector(params, &format!("{prefix}.fc2.bias"), d_model)?,
             final_layer_norm: layer_norm("final_layer_norm")?,
         })
     }
 
-    fn forward(&self, hidden: &MxArray, windows: &[(i64, i64)]) -> Result<MxArray> {
-        let normed = self.self_attn_layer_norm.forward(hidden)?;
-        let attended = self.self_attn.forward(&normed, windows)?;
-        let residual = hidden.add(&attended)?;
-        let normed = self.final_layer_norm.forward(&residual)?;
-        let activated = Activations::gelu_exact(&self.fc1.forward(&normed)?)?;
-        residual.add(&self.fc2.forward(&activated)?)
+    fn push_resident(&self, out: &mut Vec<MxArray>) {
+        self.self_attn.push_resident(out);
+        out.push(self.self_attn_layer_norm.get_weight());
+        out.push(self.self_attn_layer_norm.get_bias());
+        out.push(self.fc1_weight_t.clone());
+        out.push(self.fc1_bias.clone());
+        out.push(self.fc2_weight_t.clone());
+        out.push(self.fc2_bias.clone());
+        out.push(self.final_layer_norm.get_weight());
+        out.push(self.final_layer_norm.get_bias());
     }
 }
 
@@ -225,12 +540,15 @@ struct AudioTower {
     conv2d1: Conv2d,
     conv2d2: Conv2d,
     conv2d3: Conv2d,
-    conv_out: Linear,
+    conv_out_weight_t: MxArray,
     layers: Vec<AudioEncoderLayer>,
     ln_post: LayerNorm,
-    projector_1: Linear,
-    projector_2: Linear,
+    proj1_weight_t: MxArray,
+    proj1_bias: MxArray,
+    proj2_weight_t: MxArray,
+    proj2_bias: MxArray,
     positional_embedding: MxArray,
+    dtype: DType,
     config: AudioConfig,
 }
 
@@ -254,15 +572,6 @@ impl AudioTower {
             Some(required(params, "audio_tower.ln_post.bias")?),
             Some(1e-5),
         )?;
-        let projector = |name: &str| -> Result<Linear> {
-            Linear::from_weights(
-                required(params, &format!("multi_modal_projector.{name}.weight"))?,
-                Some(required(
-                    params,
-                    &format!("multi_modal_projector.{name}.bias"),
-                )?),
-            )
-        };
 
         let half = config.d_model / 2;
         let increment = (10_000.0f32).ln() / (half - 1) as f32;
@@ -286,14 +595,43 @@ impl AudioTower {
             conv2d1: conv("conv2d1")?,
             conv2d2: conv("conv2d2")?,
             conv2d3: conv("conv2d3")?,
-            conv_out: Linear::from_weights(required(params, "audio_tower.conv_out.weight")?, None)?,
+            conv_out_weight_t: transposed_weight(params, "audio_tower.conv_out.weight")?,
             layers,
             ln_post,
-            projector_1: projector("linear_1")?,
-            projector_2: projector("linear_2")?,
+            proj1_weight_t: transposed_weight(params, "multi_modal_projector.linear_1.weight")?,
+            proj1_bias: required(params, "multi_modal_projector.linear_1.bias")?.clone(),
+            proj2_weight_t: transposed_weight(params, "multi_modal_projector.linear_2.weight")?,
+            proj2_bias: required(params, "multi_modal_projector.linear_2.bias")?.clone(),
             positional_embedding,
+            dtype,
             config,
         })
+    }
+
+    fn input_dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn resident_weight_arrays(&self) -> Vec<MxArray> {
+        let mut out = Vec::with_capacity(14 + self.layers.len() * 12);
+        for conv in [&self.conv2d1, &self.conv2d2, &self.conv2d3] {
+            out.push(conv.weight());
+            if let Some(bias) = conv.bias() {
+                out.push(bias);
+            }
+        }
+        out.push(self.conv_out_weight_t.clone());
+        out.push(self.positional_embedding.clone());
+        for layer in &self.layers {
+            layer.push_resident(&mut out);
+        }
+        out.push(self.ln_post.get_weight());
+        out.push(self.ln_post.get_bias());
+        out.push(self.proj1_weight_t.clone());
+        out.push(self.proj1_bias.clone());
+        out.push(self.proj2_weight_t.clone());
+        out.push(self.proj2_bias.clone());
+        out
     }
 
     fn post_cnn_length(mut length: usize) -> usize {
@@ -303,39 +641,12 @@ impl AudioTower {
         length
     }
 
-    fn forward(&self, features: AudioFeatures) -> Result<MxArray> {
-        let chunk_len = self.config.n_window * 2;
-        if features.num_mels != self.config.num_mel_bins
-            || !features.padded_frames.is_multiple_of(chunk_len)
-        {
-            return Err(Error::from_reason(
-                "Feature shape does not satisfy the Qwen3-ASR audio tower contract",
-            ));
-        }
-        let num_chunks = features.padded_frames / chunk_len;
-        let dtype = self.conv2d1.weight().dtype()?;
-        let mut hidden = MxArray::from_float32(
-            &features.values,
-            &[1, features.num_mels as i64, features.padded_frames as i64],
-        )?
-        .astype(dtype)?
-        .reshape(&[
-            1,
-            features.num_mels as i64,
-            num_chunks as i64,
-            chunk_len as i64,
-        ])?
-        .transpose(Some(&[0, 2, 1, 3]))?
-        .reshape(&[
-            num_chunks as i64,
-            features.num_mels as i64,
-            chunk_len as i64,
-            1,
-        ])?;
-
-        hidden = Activations::gelu_exact(&self.conv2d1.forward(&hidden)?)?;
-        hidden = Activations::gelu_exact(&self.conv2d2.forward(&hidden)?)?;
-        hidden = Activations::gelu_exact(&self.conv2d3.forward(&hidden)?)?;
+    /// Conv2d stem + `conv_out` + sinusoidal positional embeddings for one chunk block.
+    fn run_conv_block(&self, block: &MxArray) -> Result<(MxArray, usize)> {
+        let block_chunks = block.shape_at(0)?;
+        let hidden = conv_gelu(&self.conv2d1, block)?;
+        let hidden = conv_gelu(&self.conv2d2, &hidden)?;
+        let hidden = conv_gelu(&self.conv2d3, &hidden)?;
         let time_steps = hidden.shape_at(2)?;
         if time_steps as usize > self.config.max_position_embeddings {
             return Err(Error::from_reason(format!(
@@ -345,64 +656,142 @@ impl AudioTower {
         }
         let channels = hidden.shape_at(3)?;
         let frequencies = hidden.shape_at(1)?;
-        hidden = hidden.transpose(Some(&[0, 2, 3, 1]))?.reshape(&[
-            num_chunks as i64,
+        let hidden = hidden.transpose(Some(&[0, 2, 3, 1]))?.reshape(&[
+            block_chunks,
             time_steps,
             channels * frequencies,
         ])?;
-        hidden = self
-            .conv_out
-            .forward(&hidden)?
+        let projected = hidden
+            .matmul(&self.conv_out_weight_t)?
             .add(&self.positional_embedding.slice_axis(0, 0, time_steps)?)?;
+        Ok((projected, time_steps as usize))
+    }
 
-        let mut packed = Vec::with_capacity(num_chunks);
-        let mut post_lengths = Vec::with_capacity(num_chunks);
-        for chunk in 0..num_chunks {
-            let consumed = chunk * chunk_len;
-            let valid = features
-                .valid_frames
-                .saturating_sub(consumed)
-                .min(chunk_len);
-            let post = Self::post_cnn_length(valid);
-            post_lengths.push(post);
-            if post > 0 {
-                packed.push(
-                    hidden
-                        .slice_axis(0, chunk as i64, chunk as i64 + 1)?
-                        .slice_axis(1, 0, post as i64)?
-                        .reshape(&[post as i64, self.config.d_model as i64])?,
-                );
-            }
+    fn forward(&self, features: GpuAudioFeatures) -> Result<MxArray> {
+        let chunk_len = self.config.n_window * 2;
+        if features.num_mels != self.config.num_mel_bins
+            || !features.padded_frames.is_multiple_of(chunk_len)
+        {
+            return Err(Error::from_reason(
+                "Feature shape does not satisfy the Qwen3-ASR audio tower contract",
+            ));
         }
-        if packed.is_empty() {
+        let num_chunks = features.padded_frames / chunk_len;
+        if num_chunks == 0 || features.valid_frames == 0 {
             return Err(Error::from_reason(
                 "Audio produced no valid encoder positions",
             ));
         }
-        let refs = packed.iter().collect();
-        hidden = MxArray::concatenate_many(refs, Some(0))?;
+        let input = if features.features.dtype()? == self.dtype {
+            features.features
+        } else {
+            features.features.astype(self.dtype)?
+        };
 
-        let max_chunk_post = post_lengths.iter().copied().max().unwrap_or(0);
+        // Run Conv2d in bounded blocks for long audio (> 64s) with 1-block async
+        // pipelining on Metal; short clips (<= 64s) take a single zero-sync pass.
+        let conv_block = self
+            .config
+            .conv_chunksize
+            .unwrap_or(MAX_CONV_CHUNK_BLOCK)
+            .clamp(1, MAX_CONV_CHUNK_BLOCK);
+        let (mut hidden, post_chunk) = if num_chunks <= conv_block {
+            self.run_conv_block(&input)?
+        } else {
+            let use_metal_pipe = crate::accelerator::host_has_metal();
+            let mut blocks = Vec::with_capacity(num_chunks.div_ceil(conv_block));
+            let mut post_chunk = 0usize;
+            let mut in_flight: Option<MxArray> = None;
+            for start in (0..num_chunks).step_by(conv_block) {
+                let end = (start + conv_block).min(num_chunks);
+                let slice = input.slice_axis(0, start as i64, end as i64)?;
+                let (cur, steps) = self.run_conv_block(&slice)?;
+                post_chunk = steps;
+                if use_metal_pipe {
+                    MxArray::async_eval_arrays(&[&cur]);
+                    if let Some(prev) = in_flight.replace(cur) {
+                        prev.eval();
+                        blocks.push(prev);
+                    }
+                } else {
+                    cur.eval();
+                    blocks.push(cur);
+                }
+            }
+            if let Some(last) = in_flight {
+                blocks.push(last);
+            }
+            let refs: Vec<&MxArray> = blocks.iter().collect();
+            (MxArray::concatenate_many(refs, Some(0))?, post_chunk)
+        };
+
+        // Zero-copy chunk packing: every chunk before the final active chunk
+        // has full `post_chunk` valid positions, so reshaping `[num_chunks,
+        // post_chunk, d_model]` -> `[num_chunks * post_chunk, d_model]` and
+        // slicing the trailing padded frames is identical to per-chunk concat.
+        let used_chunks = features.valid_frames.div_ceil(chunk_len).min(num_chunks);
+        let last_valid = features
+            .valid_frames
+            .saturating_sub((used_chunks - 1) * chunk_len)
+            .min(chunk_len);
+        let last_post = Self::post_cnn_length(last_valid).min(post_chunk);
+        let total_valid = (used_chunks - 1) * post_chunk + last_post;
+        if total_valid == 0 {
+            return Err(Error::from_reason(
+                "Audio produced no valid encoder positions",
+            ));
+        }
+        let flat_total = num_chunks * post_chunk;
+        hidden = hidden.reshape(&[flat_total as i64, self.config.d_model as i64])?;
+        if total_valid < flat_total {
+            hidden = hidden.slice_axis(0, 0, total_valid as i64)?;
+        }
+
         let ratio = self.config.n_window_infer / chunk_len;
-        let window_len = max_chunk_post * ratio;
+        let window_len = post_chunk * ratio;
         if window_len == 0 {
             return Err(Error::from_reason(
                 "Audio attention window resolved to zero",
             ));
         }
-        let total = hidden.shape_at(0)? as usize;
-        let windows: Vec<_> = (0..total)
-            .step_by(window_len)
-            .map(|start| (start as i64, (start + window_len).min(total) as i64))
-            .collect();
 
-        for layer in &self.layers {
-            hidden = layer.forward(&hidden, &windows)?;
-        }
-        hidden = self.ln_post.forward(&hidden)?;
-        hidden = self.projector_1.forward(&hidden)?;
-        hidden = Activations::gelu_exact(&hidden)?;
-        self.projector_2.forward(&hidden)
+        let post = if self.layers.is_empty() {
+            self.ln_post.forward(&hidden)?
+        } else {
+            let mut normed = self.layers[0].self_attn_layer_norm.forward(&hidden)?;
+            for (index, layer) in self.layers.iter().enumerate() {
+                let attn_mm = layer
+                    .self_attn
+                    .forward_without_out_bias(&normed, window_len)?;
+                let (h_mid, mlp_in) = add_bias_residual_layer_norm(
+                    &layer.final_layer_norm,
+                    &attn_mm,
+                    Some(&layer.self_attn.out_bias),
+                    &hidden,
+                )?;
+                let fc1_mm = mlp_in.matmul(&layer.fc1_weight_t)?;
+                let activated = Activations::bias_gelu_exact(&fc1_mm, &layer.fc1_bias)?;
+                let fc2_mm = activated.matmul(&layer.fc2_weight_t)?;
+                let next_norm = if index + 1 < self.layers.len() {
+                    &self.layers[index + 1].self_attn_layer_norm
+                } else {
+                    &self.ln_post
+                };
+                let (h_next, normed_next) = add_bias_residual_layer_norm(
+                    next_norm,
+                    &fc2_mm,
+                    Some(&layer.fc2_bias),
+                    &h_mid,
+                )?;
+                hidden = h_next;
+                normed = normed_next;
+            }
+            normed
+        };
+
+        let p1_mm = post.matmul(&self.proj1_weight_t)?;
+        let p1_act = Activations::bias_gelu_exact(&p1_mm, &self.proj1_bias)?;
+        p1_act.matmul(&self.proj2_weight_t)?.add(&self.proj2_bias)
     }
 }
 
@@ -440,29 +829,137 @@ fn tokens_after_first_per_second(tokens_read: usize, decode_ms: f64) -> f64 {
     }
 }
 
+/// Owned handle to a prebuilt C++ fused Qwen3 decoder plan (pre-stacked QKV &
+/// Gate+Up weights, pre-transposed dense weights, cached norm epsilon).
+struct Qwen3FusedPlan {
+    raw: *mut sys::mlx_qwen3_fused_plan,
+}
+
+// SAFETY: `mlx_qwen3_fused_plan` is immutable after creation and owned solely
+// by the ASR model thread; destruction runs on drop via `mlx_qwen3_fused_plan_destroy`.
+unsafe impl Send for Qwen3FusedPlan {}
+
+impl Drop for Qwen3FusedPlan {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { sys::mlx_qwen3_fused_plan_destroy(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
 struct TextDecoder {
     embedding: Embedding,
-    layers: Vec<TransformerBlock>,
-    final_norm: RMSNorm,
+    fused_plan: Qwen3FusedPlan,
     config: TextConfig,
-    packed: Option<PackedDecoder>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    is_quantized: bool,
+    #[cfg(test)]
+    layers: Vec<TransformerBlock>,
+    #[cfg(test)]
+    final_norm: RMSNorm,
 }
 
 impl TextDecoder {
+    fn num_layers(&self) -> usize {
+        self.config.num_hidden_layers
+    }
+
+    /// Unconditional production validation of every `TextDecoder` norm, dense
+    /// projection, packed projection, and embedding/tied `lm_head` tensor
+    /// before building `mlx_qwen3_fused_plan`.
+    fn validate_params(
+        params: &HashMap<String, MxArray>,
+        config: &TextConfig,
+        quantization: Option<&AsrQuantization>,
+    ) -> Result<()> {
+        if !config.tie_word_embeddings {
+            return Err(Error::from_reason(
+                "Only tied Qwen3-ASR text embeddings are currently supported",
+            ));
+        }
+        let vocab_size = config.vocab_size as i64;
+        let hidden_size = config.hidden_size as i64;
+        let q_dim = (config.num_attention_heads * config.head_dim) as i64;
+        let kv_dim = (config.num_key_value_heads * config.head_dim) as i64;
+        let head_dim = config.head_dim as i64;
+        let intermediate_size = config.intermediate_size as i64;
+
+        if let Some(q) = quantization {
+            let emb = PackedProjection::load(params, "language_model.embed_tokens", q)?;
+            emb.validate("language_model.embed_tokens", vocab_size, hidden_size, q)?;
+        } else {
+            let emb = required(params, "language_model.embed_tokens.weight")?;
+            validate_dense_matrix(
+                "language_model.embed_tokens.weight",
+                emb,
+                vocab_size,
+                hidden_size,
+            )?;
+        }
+        validate_norm_weight(
+            "language_model.norm.weight",
+            required(params, "language_model.norm.weight")?,
+            hidden_size,
+        )?;
+
+        for index in 0..config.num_hidden_layers {
+            let prefix = format!("language_model.layers.{index}");
+            for (suffix, dim) in [
+                ("input_layernorm.weight", hidden_size),
+                ("post_attention_layernorm.weight", hidden_size),
+                ("self_attn.q_norm.weight", head_dim),
+                ("self_attn.k_norm.weight", head_dim),
+            ] {
+                let name = format!("{prefix}.{suffix}");
+                validate_norm_weight(&name, required(params, &name)?, dim)?;
+            }
+            for (suffix, out_dim, in_dim) in [
+                ("self_attn.q_proj", q_dim, hidden_size),
+                ("self_attn.k_proj", kv_dim, hidden_size),
+                ("self_attn.v_proj", kv_dim, hidden_size),
+                ("self_attn.o_proj", hidden_size, q_dim),
+                ("mlp.gate_proj", intermediate_size, hidden_size),
+                ("mlp.up_proj", intermediate_size, hidden_size),
+                ("mlp.down_proj", hidden_size, intermediate_size),
+            ] {
+                let base = format!("{prefix}.{suffix}");
+                if let Some(q) = quantization {
+                    let packed = PackedProjection::load(params, &base, q)?;
+                    packed.validate(&base, out_dim, in_dim, q)?;
+                } else {
+                    let weight_name = format!("{base}.weight");
+                    validate_dense_matrix(
+                        &weight_name,
+                        required(params, &weight_name)?,
+                        out_dim,
+                        in_dim,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn from_params(
         params: &HashMap<String, MxArray>,
         config: TextConfig,
         quantization: Option<AsrQuantization>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Vec<MxArray>)> {
+        Self::validate_params(params, &config, quantization.as_ref())?;
+        let num_layers = config.num_hidden_layers;
+        let is_quantized = quantization.is_some();
+        let mut live_weights = Vec::with_capacity(4 + num_layers * 10);
+
         let packed_embedding = quantization
             .as_ref()
-            .map(|_| PackedProjection::load(params, "language_model.embed_tokens"))
+            .map(|q| PackedProjection::load(params, "language_model.embed_tokens", q))
             .transpose()?;
         let embedding = if let (Some(quantization), Some(packed)) =
             (quantization.as_ref(), packed_embedding.as_ref())
         {
             let mut embedding =
-                Embedding::new(config.vocab_size as u32, config.hidden_size as u32)?;
+                Embedding::new_uninitialized(config.vocab_size as u32, config.hidden_size as u32)?;
             embedding.load_quantized_packed(
                 &packed.weight,
                 &packed.scales,
@@ -475,15 +972,38 @@ impl TextDecoder {
         } else {
             Embedding::from_weight(required(params, "language_model.embed_tokens.weight")?)?
         };
-        let final_norm = RMSNorm::from_weight(
-            required(params, "language_model.norm.weight")?,
-            Some(config.rms_norm_eps),
-        )?;
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        let mut packed_layers = Vec::with_capacity(config.num_hidden_layers);
-        for index in 0..config.num_hidden_layers {
+        live_weights.extend(embedding.resident_weight_arrays());
+
+        let final_norm_weight = required(params, "language_model.norm.weight")?;
+        live_weights.push(final_norm_weight.clone());
+
+        let mut layer_weight_ptrs: Vec<*mut sys::mlx_array> = Vec::with_capacity(num_layers * 11);
+        let mut quant_scale_ptrs: Vec<*mut sys::mlx_array> =
+            Vec::with_capacity(if is_quantized { num_layers * 7 } else { 0 });
+        let mut quant_bias_ptrs: Vec<*mut sys::mlx_array> =
+            Vec::with_capacity(if is_quantized { num_layers * 7 } else { 0 });
+        // Keep packed projections alive until `mlx_qwen3_fused_plan_create` returns.
+        let mut owned_packed: Vec<PackedProjection> =
+            Vec::with_capacity(if is_quantized { num_layers * 7 } else { 0 });
+
+        #[cfg(test)]
+        let mut test_layers = Vec::with_capacity(num_layers);
+
+        for index in 0..num_layers {
             let prefix = format!("language_model.layers.{index}");
-            let mut layer = TransformerBlock::new(
+            let input_norm_w = required(params, &format!("{prefix}.input_layernorm.weight"))?;
+            let post_attn_norm_w =
+                required(params, &format!("{prefix}.post_attention_layernorm.weight"))?;
+            let q_norm_w = required(params, &format!("{prefix}.self_attn.q_norm.weight"))?;
+            let k_norm_w = required(params, &format!("{prefix}.self_attn.k_norm.weight"))?;
+
+            live_weights.push(input_norm_w.clone());
+            live_weights.push(post_attn_norm_w.clone());
+            live_weights.push(q_norm_w.clone());
+            live_weights.push(k_norm_w.clone());
+
+            #[cfg(test)]
+            let mut test_layer = TransformerBlock::new(
                 config.hidden_size as u32,
                 config.num_attention_heads as u32,
                 config.num_key_value_heads as u32,
@@ -493,108 +1013,216 @@ impl TextDecoder {
                 Some(true),
                 Some(config.head_dim as u32),
             )?;
-            let packed_layer = if let Some(quantization) = quantization.as_ref() {
-                let packed = PackedDecoderLayer {
-                    q: PackedProjection::load(params, &format!("{prefix}.self_attn.q_proj"))?,
-                    k: PackedProjection::load(params, &format!("{prefix}.self_attn.k_proj"))?,
-                    v: PackedProjection::load(params, &format!("{prefix}.self_attn.v_proj"))?,
-                    o: PackedProjection::load(params, &format!("{prefix}.self_attn.o_proj"))?,
-                    gate: PackedProjection::load(params, &format!("{prefix}.mlp.gate_proj"))?,
-                    up: PackedProjection::load(params, &format!("{prefix}.mlp.up_proj"))?,
-                    down: PackedProjection::load(params, &format!("{prefix}.mlp.down_proj"))?,
-                };
-                packed
-                    .q
-                    .install(layer.self_attn.q_proj_mut(), quantization)?;
-                packed
-                    .k
-                    .install(layer.self_attn.k_proj_mut(), quantization)?;
-                packed
-                    .v
-                    .install(layer.self_attn.v_proj_mut(), quantization)?;
-                packed
-                    .o
-                    .install(layer.self_attn.o_proj_mut(), quantization)?;
-                packed
-                    .gate
-                    .install(layer.mlp.gate_proj_mut(), quantization)?;
-                packed.up.install(layer.mlp.up_proj_mut(), quantization)?;
-                packed
-                    .down
-                    .install(layer.mlp.down_proj_mut(), quantization)?;
-                Some(packed)
+
+            if let Some(quantization) = quantization.as_ref() {
+                let q = PackedProjection::load(
+                    params,
+                    &format!("{prefix}.self_attn.q_proj"),
+                    quantization,
+                )?;
+                let k = PackedProjection::load(
+                    params,
+                    &format!("{prefix}.self_attn.k_proj"),
+                    quantization,
+                )?;
+                let v = PackedProjection::load(
+                    params,
+                    &format!("{prefix}.self_attn.v_proj"),
+                    quantization,
+                )?;
+                let o = PackedProjection::load(
+                    params,
+                    &format!("{prefix}.self_attn.o_proj"),
+                    quantization,
+                )?;
+                let gate = PackedProjection::load(
+                    params,
+                    &format!("{prefix}.mlp.gate_proj"),
+                    quantization,
+                )?;
+                let up =
+                    PackedProjection::load(params, &format!("{prefix}.mlp.up_proj"), quantization)?;
+                let down = PackedProjection::load(
+                    params,
+                    &format!("{prefix}.mlp.down_proj"),
+                    quantization,
+                )?;
+
+                // `mlx_qwen3_fused_plan_create` stacks & evaluates q/k/v and gate/up;
+                // only `o` and `down` stay unstacked and need explicit materialization.
+                o.push_resident(&mut live_weights);
+                down.push_resident(&mut live_weights);
+
+                #[cfg(test)]
+                {
+                    q.install(test_layer.self_attn.q_proj_mut(), quantization)?;
+                    k.install(test_layer.self_attn.k_proj_mut(), quantization)?;
+                    v.install(test_layer.self_attn.v_proj_mut(), quantization)?;
+                    o.install(test_layer.self_attn.o_proj_mut(), quantization)?;
+                    gate.install(test_layer.mlp.gate_proj_mut(), quantization)?;
+                    up.install(test_layer.mlp.up_proj_mut(), quantization)?;
+                    down.install(test_layer.mlp.down_proj_mut(), quantization)?;
+                }
+
+                let base = owned_packed.len();
+                owned_packed.extend([q, k, v, o, gate, up, down]);
+                let projs = &owned_packed[base..base + 7];
+
+                layer_weight_ptrs.extend([
+                    input_norm_w.handle.0,
+                    post_attn_norm_w.handle.0,
+                    projs[0].weight.handle.0,
+                    projs[1].weight.handle.0,
+                    projs[2].weight.handle.0,
+                    projs[3].weight.handle.0,
+                    q_norm_w.handle.0,
+                    k_norm_w.handle.0,
+                    projs[4].weight.handle.0,
+                    projs[5].weight.handle.0,
+                    projs[6].weight.handle.0,
+                ]);
+                for proj in projs {
+                    quant_scale_ptrs.push(proj.scales.handle.0);
+                    quant_bias_ptrs
+                        .push(proj.biases.as_ref().map_or(ptr::null_mut(), |b| b.handle.0));
+                }
             } else {
-                layer.self_attn.set_q_proj_weight(required(
-                    params,
-                    &format!("{prefix}.self_attn.q_proj.weight"),
-                )?)?;
-                layer.self_attn.set_k_proj_weight(required(
-                    params,
-                    &format!("{prefix}.self_attn.k_proj.weight"),
-                )?)?;
-                layer.self_attn.set_v_proj_weight(required(
-                    params,
-                    &format!("{prefix}.self_attn.v_proj.weight"),
-                )?)?;
-                layer.self_attn.set_o_proj_weight(required(
-                    params,
-                    &format!("{prefix}.self_attn.o_proj.weight"),
-                )?)?;
-                layer.mlp.set_gate_proj_weight(required(
-                    params,
-                    &format!("{prefix}.mlp.gate_proj.weight"),
-                )?)?;
-                layer.mlp.set_up_proj_weight(required(
-                    params,
-                    &format!("{prefix}.mlp.up_proj.weight"),
-                )?)?;
-                layer.mlp.set_down_proj_weight(required(
-                    params,
-                    &format!("{prefix}.mlp.down_proj.weight"),
-                )?)?;
-                layer.mlp.finalize_gate_up()?;
-                None
-            };
-            layer.self_attn.set_q_norm_weight(required(
-                params,
-                &format!("{prefix}.self_attn.q_norm.weight"),
-            )?)?;
-            layer.self_attn.set_k_norm_weight(required(
-                params,
-                &format!("{prefix}.self_attn.k_norm.weight"),
-            )?)?;
-            layer.set_input_layernorm_weight(required(
-                params,
-                &format!("{prefix}.input_layernorm.weight"),
-            )?)?;
-            layer.set_post_attention_layernorm_weight(required(
-                params,
-                &format!("{prefix}.post_attention_layernorm.weight"),
-            )?)?;
-            if let Some(packed) = packed_layer {
-                packed_layers.push(packed);
+                let w_q = required(params, &format!("{prefix}.self_attn.q_proj.weight"))?;
+                let w_k = required(params, &format!("{prefix}.self_attn.k_proj.weight"))?;
+                let w_v = required(params, &format!("{prefix}.self_attn.v_proj.weight"))?;
+                let w_o = required(params, &format!("{prefix}.self_attn.o_proj.weight"))?;
+                let w_gate = required(params, &format!("{prefix}.mlp.gate_proj.weight"))?;
+                let w_up = required(params, &format!("{prefix}.mlp.up_proj.weight"))?;
+                let w_down = required(params, &format!("{prefix}.mlp.down_proj.weight"))?;
+
+                // `w_q/k/v` and `w_gate/up` are stacked & materialized inside
+                // `mlx_qwen3_fused_plan_create`; only `w_o` and `w_down` remain
+                // direct references to the checkpoint tensors.
+                live_weights.push(w_o.clone());
+                live_weights.push(w_down.clone());
+
+                layer_weight_ptrs.extend([
+                    input_norm_w.handle.0,
+                    post_attn_norm_w.handle.0,
+                    w_q.handle.0,
+                    w_k.handle.0,
+                    w_v.handle.0,
+                    w_o.handle.0,
+                    q_norm_w.handle.0,
+                    k_norm_w.handle.0,
+                    w_gate.handle.0,
+                    w_up.handle.0,
+                    w_down.handle.0,
+                ]);
+
+                #[cfg(test)]
+                {
+                    test_layer.self_attn.set_q_proj_weight(w_q)?;
+                    test_layer.self_attn.set_k_proj_weight(w_k)?;
+                    test_layer.self_attn.set_v_proj_weight(w_v)?;
+                    test_layer.self_attn.set_o_proj_weight(w_o)?;
+                    test_layer.mlp.set_gate_proj_weight(w_gate)?;
+                    test_layer.mlp.set_up_proj_weight(w_up)?;
+                    test_layer.mlp.set_down_proj_weight(w_down)?;
+                    test_layer.mlp.finalize_gate_up()?;
+                }
             }
-            layers.push(layer);
+
+            #[cfg(test)]
+            {
+                test_layer.self_attn.set_q_norm_weight(q_norm_w)?;
+                test_layer.self_attn.set_k_norm_weight(k_norm_w)?;
+                test_layer.set_input_layernorm_weight(input_norm_w)?;
+                test_layer.set_post_attention_layernorm_weight(post_attn_norm_w)?;
+                test_layers.push(test_layer);
+            }
         }
-        let packed = match quantization {
-            Some(settings) => Some(PackedDecoder {
-                settings,
-                embedding: packed_embedding.ok_or_else(|| {
-                    Error::from_reason("packed embedding exists with quantization")
-                })?,
-                layers: packed_layers,
-            }),
-            None => None,
+
+        let mode_cstr = quantization
+            .as_ref()
+            .map(|q| {
+                CString::new(q.mode.as_str())
+                    .map_err(|_| Error::from_reason("Invalid Qwen3-ASR quantization mode"))
+            })
+            .transpose()?;
+        let (emb_w_ptr, emb_s_ptr, emb_b_ptr, group_size, bits) =
+            if let (Some(q), Some(packed)) = (quantization.as_ref(), packed_embedding.as_ref()) {
+                (
+                    packed.weight.handle.0,
+                    packed.scales.handle.0,
+                    packed
+                        .biases
+                        .as_ref()
+                        .map_or(ptr::null_mut(), |b| b.handle.0),
+                    q.group_size,
+                    q.bits,
+                )
+            } else {
+                let dense_emb = required(params, "language_model.embed_tokens.weight")?;
+                (dense_emb.handle.0, ptr::null_mut(), ptr::null_mut(), 0, 0)
+            };
+
+        let raw_plan = unsafe {
+            sys::mlx_qwen3_fused_plan_create(
+                emb_w_ptr,
+                emb_s_ptr,
+                emb_b_ptr,
+                layer_weight_ptrs.as_ptr(),
+                if quant_scale_ptrs.is_empty() {
+                    ptr::null()
+                } else {
+                    quant_scale_ptrs.as_ptr()
+                },
+                if quant_bias_ptrs.is_empty() {
+                    ptr::null()
+                } else {
+                    quant_bias_ptrs.as_ptr()
+                },
+                group_size,
+                bits,
+                mode_cstr.as_ref().map_or(ptr::null(), |m| m.as_ptr()),
+                num_layers as i32,
+                final_norm_weight.handle.0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                config.tie_word_embeddings,
+                config.hidden_size as i32,
+                config.num_attention_heads as i32,
+                config.num_key_value_heads as i32,
+                config.head_dim as i32,
+                config.intermediate_size as i32,
+                config.rope_parameters.rope_theta as f32,
+                config.rms_norm_eps as f32,
+            )
         };
-        Ok(Self {
-            embedding,
-            layers,
-            final_norm,
-            config,
-            packed,
-        })
+        drop(owned_packed);
+        drop(packed_embedding);
+        if raw_plan.is_null() {
+            return Err(Error::from_reason(
+                "Failed to construct fused Qwen3-ASR decoder plan",
+            ));
+        }
+
+        #[cfg(test)]
+        let final_norm = RMSNorm::from_weight(final_norm_weight, Some(config.rms_norm_eps))?;
+
+        Ok((
+            Self {
+                embedding,
+                fused_plan: Qwen3FusedPlan { raw: raw_plan },
+                config,
+                is_quantized,
+                #[cfg(test)]
+                layers: test_layers,
+                #[cfg(test)]
+                final_norm,
+            },
+            live_weights,
+        ))
     }
 
+    #[cfg(test)]
     fn embed_prompt(
         &self,
         tokenizer: &Qwen3Tokenizer,
@@ -602,15 +1230,22 @@ impl TextDecoder {
         prompt: Option<&str>,
         language: Option<&str>,
     ) -> Result<MxArray> {
-        let prefix_embed = self.embed_token_ids(&asr_prefix_tokens(tokenizer, prompt)?)?;
-        let audio_embed = self.reshape_audio(audio)?;
-        let suffix_embed = self.embed_text(tokenizer, &asr_suffix_text(language))?;
-        MxArray::concatenate_many(vec![&prefix_embed, &audio_embed, &suffix_embed], Some(1))
+        let prefix_ids = asr_prefix_tokens(tokenizer, prompt)?;
+        let suffix_ids = tokenizer.encode_sync(&asr_suffix_text(language), Some(false))?;
+        self.embed_prompt_ids(audio, &prefix_ids, &suffix_ids)
     }
 
-    fn embed_text(&self, tokenizer: &Qwen3Tokenizer, text: &str) -> Result<MxArray> {
-        let ids = tokenizer.encode_sync(text, Some(false))?;
-        self.embed_token_ids(&ids)
+    fn embed_prompt_ids(
+        &self,
+        audio: &MxArray,
+        prefix_ids: &[u32],
+        suffix_ids: &[u32],
+    ) -> Result<MxArray> {
+        let prefix_embed = self.embed_token_ids(prefix_ids)?;
+        let embed_dtype = prefix_embed.dtype()?;
+        let audio_embed = self.reshape_audio_matching(audio, embed_dtype)?;
+        let suffix_embed = self.embed_token_ids(suffix_ids)?;
+        MxArray::concatenate_many(vec![&prefix_embed, &audio_embed, &suffix_embed], Some(1))
     }
 
     fn embed_token_ids(&self, ids: &[u32]) -> Result<MxArray> {
@@ -623,8 +1258,13 @@ impl TextDecoder {
         self.embedding.forward(&array)
     }
 
-    fn reshape_audio(&self, audio: &MxArray) -> Result<MxArray> {
-        audio.reshape(&[1, audio.shape_at(0)?, self.config.hidden_size as i64])
+    fn reshape_audio_matching(&self, audio: &MxArray, target_dtype: DType) -> Result<MxArray> {
+        let reshaped = audio.reshape(&[1, audio.shape_at(0)?, self.config.hidden_size as i64])?;
+        if reshaped.dtype()? != target_dtype {
+            reshaped.astype(target_dtype)
+        } else {
+            Ok(reshaped)
+        }
     }
 
     fn embed_stream_prefix(
@@ -647,99 +1287,180 @@ impl TextDecoder {
         self.embed_token_ids(&ids)
     }
 
-    fn logits_from_hidden(&self, hidden: &MxArray) -> Result<MxArray> {
-        let normed = self.final_norm.forward(hidden)?;
-        let seq = normed.shape_at(1)?;
-        self.embedding
-            .as_linear(&normed.slice_axis(1, seq - 1, seq)?)?
+    /// Record or pre-size KV capacity for `total_rows` (prompt + expected
+    /// generation) rounded up to `KVCache`'s 256-row slab size so neither
+    /// prefill nor decode triggers a mid-utterance KV reallocation. Empty
+    /// caches defer buffer allocation until prefill computes each layer's
+    /// actual K/V dtypes; already-allocated streaming caches grow immediately
+    /// in their own existing dtype.
+    fn reserve_caches(&self, caches: &mut [KVCache], total_rows: usize) -> Result<()> {
+        let rows_i64 = i64::try_from(total_rows)
+            .map_err(|_| Error::from_reason("KV cache reservation overflows i64"))?;
+        for cache in caches.iter_mut() {
+            cache.reserve(rows_i64)?;
+        }
+        Ok(())
+    }
+
+    /// Single-FFI fused Qwen3 step over the prebuilt `Qwen3FusedPlan` (both
+    /// dense BF16 and packed quantized checkpoints, for prefill and decode).
+    fn run_fused_step(
+        &self,
+        input_ids: Option<&MxArray>,
+        input_embeds: Option<&MxArray>,
+        kv: &mut FusedKv,
+    ) -> Result<MxArray> {
+        let num_layers = self.num_layers();
+        if kv.keys.len() != num_layers || kv.values.len() != num_layers {
+            return Err(Error::from_reason(format!(
+                "Qwen3-ASR KV cache layer count ({}/{}) does not match decoder ({num_layers})",
+                kv.keys.len(),
+                kv.values.len()
+            )));
+        }
+        let rope_offsets = MxArray::from_int32(&[kv.cache_idx], &[1])?;
+        let kv_buffers_exclusive = kv
+            .keys
+            .iter()
+            .chain(kv.values.iter())
+            .flatten()
+            .all(|arr| Arc::strong_count(&arr.handle) == 1);
+
+        let mut stack_k_in = [ptr::null_mut(); FUSED_KV_STACK_CAP];
+        let mut stack_v_in = [ptr::null_mut(); FUSED_KV_STACK_CAP];
+        let mut stack_k_out = [ptr::null_mut(); FUSED_KV_STACK_CAP];
+        let mut stack_v_out = [ptr::null_mut(); FUSED_KV_STACK_CAP];
+        let mut heap_k_in;
+        let mut heap_v_in;
+        let mut heap_k_out;
+        let mut heap_v_out;
+        let (k_in, v_in, k_out, v_out): (
+            &mut [*mut sys::mlx_array],
+            &mut [*mut sys::mlx_array],
+            &mut [*mut sys::mlx_array],
+            &mut [*mut sys::mlx_array],
+        ) = if num_layers <= FUSED_KV_STACK_CAP {
+            (
+                &mut stack_k_in[..num_layers],
+                &mut stack_v_in[..num_layers],
+                &mut stack_k_out[..num_layers],
+                &mut stack_v_out[..num_layers],
+            )
+        } else {
+            heap_k_in = vec![ptr::null_mut(); num_layers];
+            heap_v_in = vec![ptr::null_mut(); num_layers];
+            heap_k_out = vec![ptr::null_mut(); num_layers];
+            heap_v_out = vec![ptr::null_mut(); num_layers];
+            (
+                &mut heap_k_in,
+                &mut heap_v_in,
+                &mut heap_k_out,
+                &mut heap_v_out,
+            )
+        };
+
+        for i in 0..num_layers {
+            k_in[i] = kv.keys[i]
+                .as_ref()
+                .map_or(ptr::null_mut(), |arr| arr.handle.0);
+            v_in[i] = kv.values[i]
+                .as_ref()
+                .map_or(ptr::null_mut(), |arr| arr.handle.0);
+        }
+
+        let mut out_logits = ptr::null_mut();
+        let mut next_cache_idx = 0i32;
+        let ok = unsafe {
+            sys::mlx_qwen3_fused_decode_step(
+                self.fused_plan.raw,
+                input_ids.map_or(ptr::null_mut(), |arr| arr.handle.0),
+                input_embeds.map_or(ptr::null_mut(), |arr| arr.handle.0),
+                k_in.as_ptr(),
+                v_in.as_ptr(),
+                kv.cache_idx,
+                rope_offsets.handle.0,
+                ptr::null_mut(),
+                /*last_token_only=*/ true,
+                kv_buffers_exclusive,
+                kv.min_kv_capacity,
+                ptr::null_mut(),
+                &mut out_logits,
+                k_out.as_mut_ptr(),
+                v_out.as_mut_ptr(),
+                &mut next_cache_idx,
+            )
+        };
+
+        if !ok
+            || out_logits.is_null()
+            || k_out.iter().any(|p| p.is_null())
+            || v_out.iter().any(|p| p.is_null())
+        {
+            unsafe {
+                if !out_logits.is_null() {
+                    sys::mlx_array_delete(out_logits);
+                }
+                for &p in k_out.iter().chain(v_out.iter()) {
+                    if !p.is_null() {
+                        sys::mlx_array_delete(p);
+                    }
+                }
+            }
+            return Err(Error::from_reason(
+                "Fused Qwen3-ASR decoder step returned an error or null output",
+            ));
+        }
+
+        for (slot, &pointer) in kv.keys.iter_mut().zip(k_out.iter()) {
+            if let Some(array) = slot
+                && let Some(handle) = Arc::get_mut(&mut array.handle)
+            {
+                // SAFETY: `pointer` is a freshly allocated, non-null MLX array
+                // handle owned by this call and `handle` is uniquely owned.
+                unsafe { handle.overwrite(pointer) };
+                continue;
+            }
+            *slot = Some(MxArray::from_handle(pointer, "qwen3_asr_fused_kv_key")?);
+        }
+        for (slot, &pointer) in kv.values.iter_mut().zip(v_out.iter()) {
+            if let Some(array) = slot
+                && let Some(handle) = Arc::get_mut(&mut array.handle)
+            {
+                // SAFETY: `pointer` is a freshly allocated, non-null MLX array
+                // handle owned by this call and `handle` is uniquely owned.
+                unsafe { handle.overwrite(pointer) };
+                continue;
+            }
+            *slot = Some(MxArray::from_handle(pointer, "qwen3_asr_fused_kv_value")?);
+        }
+        kv.cache_idx = next_cache_idx;
+        kv.min_kv_capacity = 0;
+        MxArray::from_handle(out_logits, "qwen3_asr_fused_logits")?
             .reshape(&[self.config.vocab_size as i64])
     }
 
+    /// Fused prefill for both one-shot (`offset == 0`) and streaming
+    /// (`offset > 0`) revisions using native `"causal"` SDPA and last-token
+    /// slicing before `final_norm` in a single FFI call.
     fn prefill(&self, embeddings: &MxArray, caches: &mut [KVCache]) -> Result<MxArray> {
-        let offset = caches.first().map(KVCache::get_offset).unwrap_or(0);
-        if caches.iter().any(|cache| cache.get_offset() != offset) {
-            return Err(Error::from_reason(
-                "Qwen3-ASR decoder caches have inconsistent offsets",
-            ));
+        if caches.len() != self.num_layers() {
+            return Err(Error::from_reason(format!(
+                "Qwen3-ASR decoder cache count ({}) does not match layer count ({})",
+                caches.len(),
+                self.num_layers()
+            )));
         }
-        let seq_len = embeddings.shape_at(1)? as i32;
-        let mask = (offset > 0 && seq_len > 1)
-            .then(|| create_causal_mask(seq_len, Some(offset), None))
-            .transpose()?;
-        let mut hidden = embeddings.clone();
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
-            hidden = layer.forward_cached_without_attention_eval(&hidden, mask.as_ref(), cache)?;
-        }
-        self.logits_from_hidden(&hidden)
+        let mut kv = FusedKv::take(caches)?;
+        let result = self.run_fused_step(None, Some(embeddings), &mut kv);
+        kv.restore(caches);
+        result
     }
 
-    /// One C++ graph-construction call for the entire decoder token. This is
-    /// the same Qwen3 fused step used by the text model, seeded with the KV
-    /// tensors produced by the multimodal prefill above. It removes the
-    /// per-layer Rust/FFI dispatch from the latency-critical live path while
-    /// retaining the exact Qwen3 attention/MLP graph.
+    /// One C++ graph-construction call for the entire decoder token using the
+    /// prebuilt `Qwen3FusedPlan` (zero weight-pointer packing or `Arc` clones).
     fn decode_fused(&self, token: &MxArray, kv: &mut FusedKv) -> Result<MxArray> {
-        use crate::models::qwen3::{
-            FusedQwen3PackedProj, FusedQwen3QuantWeights, FusedQwen3StepConfig,
-            forward_qwen3_fused_step,
-        };
-
         let input_ids = token.reshape(&[1, 1])?;
-        let rope_offsets = MxArray::from_int32(&[kv.cache_idx], &[1])?;
-        let step_config = FusedQwen3StepConfig {
-            hidden_size: self.config.hidden_size as i32,
-            num_heads: self.config.num_attention_heads as i32,
-            num_kv_heads: self.config.num_key_value_heads as i32,
-            head_dim: self.config.head_dim as i32,
-            rope_theta: self.config.rope_parameters.rope_theta as f32,
-            rms_norm_eps: self.config.rms_norm_eps as f32,
-            tie_word_embeddings: true,
-        };
-        fn as_fused_proj(p: &PackedProjection) -> FusedQwen3PackedProj<'_> {
-            FusedQwen3PackedProj {
-                weight: &p.weight,
-                scales: &p.scales,
-                biases: p.biases.as_ref(),
-            }
-        }
-        let quantized = self.packed.as_ref().map(|packed| FusedQwen3QuantWeights {
-            embedding: as_fused_proj(&packed.embedding),
-            layers: packed
-                .layers
-                .iter()
-                .map(|layer| {
-                    [
-                        as_fused_proj(&layer.q),
-                        as_fused_proj(&layer.k),
-                        as_fused_proj(&layer.v),
-                        as_fused_proj(&layer.o),
-                        as_fused_proj(&layer.gate),
-                        as_fused_proj(&layer.up),
-                        as_fused_proj(&layer.down),
-                    ]
-                })
-                .collect(),
-            group_size: packed.settings.group_size,
-            bits: packed.settings.bits,
-            mode: packed.settings.mode.as_str(),
-        });
-        let dense_embedding = self.packed.is_none().then(|| self.embedding.get_weight());
-        let logits = forward_qwen3_fused_step(
-            &input_ids,
-            dense_embedding.as_ref(),
-            &self.layers,
-            &self.final_norm,
-            None,
-            quantized.as_ref(),
-            &step_config,
-            &mut kv.keys,
-            &mut kv.values,
-            &mut kv.cache_idx,
-            &rope_offsets,
-            None,
-            true,
-        )?;
-        logits.reshape(&[self.config.vocab_size as i64])
+        self.run_fused_step(Some(&input_ids), None, kv)
     }
 }
 
@@ -750,6 +1471,7 @@ struct FusedKv {
     keys: Vec<Option<MxArray>>,
     values: Vec<Option<MxArray>>,
     cache_idx: i32,
+    min_kv_capacity: i32,
 }
 
 impl FusedKv {
@@ -757,7 +1479,10 @@ impl FusedKv {
         let mut keys = Vec::with_capacity(caches.len());
         let mut values = Vec::with_capacity(caches.len());
         let mut offset = None;
+        let mut min_kv_capacity = 0i32;
         for cache in caches.iter_mut() {
+            let pending = i32::try_from(cache.pending_rows())
+                .map_err(|_| Error::from_reason("KV cache reservation overflows i32"))?;
             let (key, value, cache_offset) = std::mem::take(cache).into_parts();
             if offset.is_some_and(|expected| expected != cache_offset) {
                 return Err(Error::from_reason(
@@ -765,6 +1490,9 @@ impl FusedKv {
                 ));
             }
             offset = Some(cache_offset);
+            if key.is_none() || value.is_none() {
+                min_kv_capacity = min_kv_capacity.max(pending);
+            }
             keys.push(key);
             values.push(value);
         }
@@ -772,6 +1500,7 @@ impl FusedKv {
             keys,
             values,
             cache_idx: offset.unwrap_or(0),
+            min_kv_capacity,
         })
     }
 
@@ -784,6 +1513,9 @@ impl FusedKv {
                 cache.set_values(value);
             }
             cache.set_offset(self.cache_idx);
+            if cache.keys_ref().is_none() && self.min_kv_capacity > 0 {
+                let _ = cache.reserve(i64::from(self.min_kv_capacity));
+            }
         }
     }
 }
@@ -853,6 +1585,7 @@ struct Qwen3AsrInner {
     audio_tower: AudioTower,
     text_decoder: TextDecoder,
     tokenizer: Arc<Qwen3Tokenizer>,
+    asr_text_marker_ids: Vec<u32>,
     streams: HashMap<String, StreamingState>,
     stream_cancellations: HashMap<String, Arc<AtomicBool>>,
     cancelled: Arc<AtomicBool>,
@@ -879,16 +1612,23 @@ impl Qwen3AsrInner {
         }
     }
 
-    /// Greedy decode with one token of GPU/CPU overlap. The graph for token
-    /// t+1 is built from the lazy argmax of token t and submitted before the
-    /// host reads token t, so the GPU never idles on Rust dispatch or the
-    /// readback. The first argmax is submitted on its own, so a lazy prefill
-    /// runs while the first step is built and the first read waits for the
-    /// prefill only. Returns the generated tokens (EOS excluded), the EOS
-    /// token that ended generation, if any, and when the first token was read.
-    /// On EOS the step queued past it may still be running on the GPU and
-    /// writing the KV state when this returns; callers either drop that state
-    /// or trim it before the next prefill.
+    fn argmax_token_id(logits: &MxArray) -> Result<MxArray> {
+        let idx = logits.argmax(-1, Some(false))?;
+        if idx.dtype()? == DType::Uint32 {
+            Ok(idx)
+        } else {
+            idx.astype(DType::Uint32)
+        }
+    }
+
+    /// Greedy decode with one token of GPU/CPU overlap on Metal. The graph for
+    /// token t+1 is built from the lazy argmax of token t and submitted before
+    /// the host reads token t, so the GPU never idles on Rust dispatch or the
+    /// readback. Off Metal (CUDA/CPU), `async_eval_arrays` falls back to a
+    /// synchronous barrier, so we read token t first and avoid stalling before
+    /// token readback or computing a wasted step past EOS. Returns the
+    /// generated tokens (EOS excluded), the EOS token that ended generation,
+    /// if any, and when the first token was read.
     fn greedy_decode(
         &self,
         first_logits: &MxArray,
@@ -896,31 +1636,45 @@ impl Qwen3AsrInner {
         mut step: impl FnMut(&MxArray) -> Result<MxArray>,
     ) -> Result<(Vec<u32>, Option<u32>, Instant)> {
         let mut generated = Vec::with_capacity(max_tokens);
-        let mut next = first_logits
-            .argmax(-1, Some(false))?
-            .astype(DType::Uint32)?;
-        MxArray::async_eval_arrays(&[&next]);
+        let mut next = Self::argmax_token_id(first_logits)?;
+        let async_overlap = crate::accelerator::host_has_metal();
+        if async_overlap {
+            MxArray::async_eval_arrays(&[&next]);
+        }
         let mut first_token_at = None;
         for index in 0..max_tokens {
             self.check_cancelled()?;
-            let scheduled = if index + 1 < max_tokens {
-                let logits = step(&next)?;
-                let following = logits.argmax(-1, Some(false))?.astype(DType::Uint32)?;
-                MxArray::async_eval_arrays(&[&following]);
-                Some(following)
+            if async_overlap {
+                let scheduled = if index + 1 < max_tokens {
+                    let logits = step(&next)?;
+                    let following = Self::argmax_token_id(&logits)?;
+                    MxArray::async_eval_arrays(&[&following]);
+                    Some(following)
+                } else {
+                    next.eval();
+                    None
+                };
+                let token = next.item_at_uint32(0)?;
+                let first_token_at = *first_token_at.get_or_insert_with(Instant::now);
+                if self.config.eos_token_id.contains(&token) {
+                    return Ok((generated, Some(token), first_token_at));
+                }
+                generated.push(token);
+                match scheduled {
+                    Some(following) => next = following,
+                    None => break,
+                }
             } else {
-                next.eval();
-                None
-            };
-            let token = next.item_at_uint32(0)?;
-            let first_token_at = *first_token_at.get_or_insert_with(Instant::now);
-            if self.config.eos_token_id.contains(&token) {
-                return Ok((generated, Some(token), first_token_at));
-            }
-            generated.push(token);
-            match scheduled {
-                Some(following) => next = following,
-                None => break,
+                let token = next.item_at_uint32(0)?;
+                let first_token_at = *first_token_at.get_or_insert_with(Instant::now);
+                if self.config.eos_token_id.contains(&token) {
+                    return Ok((generated, Some(token), first_token_at));
+                }
+                generated.push(token);
+                if index + 1 < max_tokens {
+                    let logits = step(&next)?;
+                    next = Self::argmax_token_id(&logits)?;
+                }
             }
         }
         Ok((generated, None, first_token_at.unwrap_or_else(Instant::now)))
@@ -952,12 +1706,11 @@ impl Qwen3AsrInner {
         let chunk_len = self.audio_tower.config.n_window * 2;
         let audio_positions = (valid_frames / chunk_len) * AudioTower::post_cnn_length(chunk_len)
             + AudioTower::post_cnn_length(valid_frames % chunk_len);
-        let prompt_positions = audio_positions
-            + asr_prefix_tokens(&self.tokenizer, options.prompt.as_deref())?.len()
-            + self
-                .tokenizer
-                .encode_sync(&asr_suffix_text(language.as_deref()), Some(false))?
-                .len();
+        let prefix_ids = asr_prefix_tokens(&self.tokenizer, options.prompt.as_deref())?;
+        let suffix_ids = self
+            .tokenizer
+            .encode_sync(&asr_suffix_text(language.as_deref()), Some(false))?;
+        let prompt_positions = audio_positions + prefix_ids.len() + suffix_ids.len();
         let max_tokens = transcription_token_budget(
             options.max_tokens,
             native_samples,
@@ -972,35 +1725,36 @@ impl Qwen3AsrInner {
                 "ASR input plus output budget exceeds context capacity",
             ));
         }
-        let native_audio = resample_mono(&audio, source_rate, self.feature_extractor.sample_rate());
+        let native_audio =
+            resample_mono_cow(&audio, source_rate, self.feature_extractor.sample_rate());
         self.check_cancelled()?;
-        let features = self
-            .feature_extractor
-            .extract(&native_audio)
-            .map_err(Error::from_reason)?;
+        let features = extract_features_from_resampled(
+            &self.feature_extractor,
+            native_audio,
+            self.audio_tower.input_dtype(),
+        )?;
         let feature_ms = feature_start.elapsed().as_secs_f64() * 1_000.0;
         self.check_cancelled()?;
         let prefill_start = Instant::now();
         let audio_embeddings = self.audio_tower.forward(features)?;
 
-        let prompt_embeddings = self.text_decoder.embed_prompt(
-            &self.tokenizer,
-            &audio_embeddings,
-            options.prompt.as_deref(),
-            language.as_deref(),
-        )?;
-        if prompt_embeddings.shape_at(1)? as usize + max_tokens
-            > self.text_decoder.config.max_position_embeddings
-        {
+        let prompt_embeddings =
+            self.text_decoder
+                .embed_prompt_ids(&audio_embeddings, &prefix_ids, &suffix_ids)?;
+        let actual_prompt_positions = prompt_embeddings.shape_at(1)? as usize;
+        if actual_prompt_positions + max_tokens > self.text_decoder.config.max_position_embeddings {
             return Err(Error::from_reason(format!(
                 "ASR input plus output budget exceeds context capacity (prompt {}, maximum {})",
-                prompt_embeddings.shape_at(1)?,
-                self.text_decoder.config.max_position_embeddings
+                actual_prompt_positions, self.text_decoder.config.max_position_embeddings
             )));
         }
-        let mut caches: Vec<_> = (0..self.text_decoder.layers.len())
+        let mut caches: Vec<_> = (0..self.text_decoder.num_layers())
             .map(|_| KVCache::new())
             .collect();
+        self.text_decoder.reserve_caches(
+            &mut caches,
+            asr_reserve_rows(actual_prompt_positions, max_tokens),
+        )?;
 
         self.check_cancelled()?;
         let logits = self.text_decoder.prefill(&prompt_embeddings, &mut caches)?;
@@ -1057,20 +1811,32 @@ impl Qwen3AsrInner {
         })
     }
 
-    fn encode_stream_span(&self, audio: &[f32], source_rate: u32) -> Result<(MxArray, f64, f64)> {
+    fn encode_stream_span(
+        &self,
+        audio: &[f32],
+        source_rate: u32,
+        cache_output: bool,
+    ) -> Result<(MxArray, f64, f64)> {
         let feature_start = Instant::now();
-        let native_audio = resample_mono(audio, source_rate, self.feature_extractor.sample_rate());
-        let features = self
-            .feature_extractor
-            .extract(&native_audio)
-            .map_err(Error::from_reason)?;
+        let native_audio =
+            resample_mono_cow(audio, source_rate, self.feature_extractor.sample_rate());
+        let features = extract_features_from_resampled(
+            &self.feature_extractor,
+            native_audio,
+            self.audio_tower.input_dtype(),
+        )?;
         let feature_ms = feature_start.elapsed().as_secs_f64() * 1_000.0;
 
         self.check_cancelled()?;
         let encoder_start = Instant::now();
         let embeddings = self.audio_tower.forward(features)?;
-        embeddings.eval();
-        crate::array::synchronize();
+        if cache_output {
+            // Completed windows stay cached across revisions: schedule async
+            // materialization (non-blocking on Metal) so upstream feature/Conv2d
+            // graphs are released without stalling the CPU. Partial windows are
+            // never cached and chain straight into decoder prefill lazily.
+            MxArray::async_eval_arrays(&[&embeddings]);
+        }
         let encoder_ms = encoder_start.elapsed().as_secs_f64() * 1_000.0;
         Ok((embeddings, feature_ms, encoder_ms))
     }
@@ -1115,7 +1881,7 @@ impl Qwen3AsrInner {
                 .split_off(encoder_window_samples);
             let complete = std::mem::replace(&mut state.current_window_samples, remainder);
             let (embeddings, span_feature_ms, span_encoder_ms) =
-                self.encode_stream_span(&complete, source_rate)?;
+                self.encode_stream_span(&complete, source_rate, true)?;
             let positions = embeddings.shape_at(0)? as usize;
             state.encoder_windows.push(EncodedAudioWindow {
                 embeddings,
@@ -1129,7 +1895,7 @@ impl Qwen3AsrInner {
             None
         } else {
             let (embeddings, span_feature_ms, span_encoder_ms) =
-                self.encode_stream_span(&state.current_window_samples, source_rate)?;
+                self.encode_stream_span(&state.current_window_samples, source_rate, false)?;
             feature_ms += span_feature_ms;
             encoder_ms += span_encoder_ms;
             Some(embeddings)
@@ -1180,6 +1946,12 @@ impl Qwen3AsrInner {
             )
         };
 
+        let suffix = self.text_decoder.embed_stream_suffix(
+            &self.tokenizer,
+            language.as_deref(),
+            transcript_prefix,
+        )?;
+        let embed_dtype = suffix.dtype()?;
         let mut pieces = Vec::new();
         let mut next_stable_cache_positions = state.stable_cache_positions;
         if next_stable_cache_positions == 0 {
@@ -1190,17 +1962,19 @@ impl Qwen3AsrInner {
             pieces.push(prefix);
         }
         for window in &state.encoder_windows[state.cached_encoder_windows..] {
-            pieces.push(self.text_decoder.reshape_audio(&window.embeddings)?);
+            pieces.push(
+                self.text_decoder
+                    .reshape_audio_matching(&window.embeddings, embed_dtype)?,
+            );
             next_stable_cache_positions += window.positions as i32;
         }
         if let Some(partial) = &partial_embeddings {
-            pieces.push(self.text_decoder.reshape_audio(partial)?);
+            pieces.push(
+                self.text_decoder
+                    .reshape_audio_matching(partial, embed_dtype)?,
+            );
         }
-        pieces.push(self.text_decoder.embed_stream_suffix(
-            &self.tokenizer,
-            language.as_deref(),
-            transcript_prefix,
-        )?);
+        pieces.push(suffix);
         let piece_refs = pieces.iter().collect();
         let input_embeddings = MxArray::concatenate_many(piece_refs, Some(1))?;
         let total_positions =
@@ -1220,12 +1994,14 @@ impl Qwen3AsrInner {
         }
 
         self.check_cancelled()?;
+        self.text_decoder.reserve_caches(
+            &mut state.decoder_caches,
+            asr_reserve_rows(total_positions, max_tokens as usize),
+        )?;
         let prefill_start = Instant::now();
         let logits = self
             .text_decoder
             .prefill(&input_embeddings, &mut state.decoder_caches)?;
-        logits.eval();
-        crate::array::synchronize();
 
         let max_tokens = max_tokens as usize;
         let decoder = &self.text_decoder;
@@ -1238,7 +2014,6 @@ impl Qwen3AsrInner {
         });
         kv.restore(&mut state.decoder_caches);
         let (mut generated, eos, first_token_at) = decoded?;
-        crate::array::synchronize();
         self.check_cancelled()?;
         let prefill_ms =
             encoder_ms + first_token_at.duration_since(prefill_start).as_secs_f64() * 1_000.0;
@@ -1303,6 +2078,7 @@ impl Qwen3AsrInner {
         let (detected_language, text) = parse_output(&raw, language.as_deref());
         let (stable_text, provisional_text) = stream_stable_and_provisional(
             &self.tokenizer,
+            &self.asr_text_marker_ids,
             &state.raw_token_ids,
             provisional_tokens,
             chunk_index,
@@ -1390,7 +2166,7 @@ impl Qwen3AsrInner {
             Error::from_reason("stream registration was validated immediately before removal")
         })?;
         let result = if !state.pending_samples.is_empty() {
-            let mut transaction = state.finalization_copy(self.text_decoder.layers.len());
+            let mut transaction = state.finalization_copy(self.text_decoder.num_layers());
             let audio = std::mem::take(&mut transaction.pending_samples);
             self.transcribe_stream_revision(&mut transaction, audio, true)
         } else {
@@ -1519,6 +2295,23 @@ fn validate_audio_samples(samples: &[f32]) -> Result<()> {
         return Err(Error::from_reason("audio contains NaN or infinity"));
     }
     Ok(())
+}
+
+/// Extract GPU mel features from `resample_mono_cow` output: when the sample
+/// rate matched (`Cow::Borrowed`), inputs were already validated by
+/// `validate_audio_samples` at entry; when resampling ran (`Cow::Owned`),
+/// windowed-sinc gain on extreme finite inputs can overflow `f32::MAX`, so run
+/// `extract_gpu`'s finite check before submitting to GPU FFT.
+fn extract_features_from_resampled(
+    extractor: &FeatureExtractor,
+    native_audio: Cow<'_, [f32]>,
+    target_dtype: DType,
+) -> Result<GpuAudioFeatures> {
+    match native_audio {
+        Cow::Borrowed(slice) => extractor.extract_gpu_prevalidated(slice, target_dtype),
+        Cow::Owned(resampled) => extractor.extract_gpu(&resampled, target_dtype),
+    }
+    .map_err(Error::from_reason)
 }
 
 /// The remaining context caps the scaled budget only while it still allows the
@@ -1798,6 +2591,7 @@ fn find_token_subsequence(haystack: &[u32], needle: &[u32]) -> Option<usize> {
 #[allow(clippy::too_many_arguments)]
 fn stream_stable_and_provisional(
     tokenizer: &Qwen3Tokenizer,
+    asr_text_marker_ids: &[u32],
     raw_tokens: &[u32],
     rollback_tokens: usize,
     chunk_index: u32,
@@ -1816,9 +2610,8 @@ fn stream_stable_and_provisional(
     let text_start = if language.is_some() {
         0
     } else {
-        let marker = tokenizer.encode_sync("<asr_text>", Some(false))?;
-        find_token_subsequence(raw_tokens, &marker)
-            .map(|index| index + marker.len())
+        find_token_subsequence(raw_tokens, asr_text_marker_ids)
+            .map(|index| index + asr_text_marker_ids.len())
             .unwrap_or(0)
     };
     let text_tokens = raw_tokens.len().saturating_sub(text_start);
@@ -1954,7 +2747,7 @@ fn handle_cmd(state: &mut Qwen3AsrThreadState, cmd: Qwen3AsrCmd) {
                     encoder_windows: Vec::new(),
                     cached_encoder_windows: 0,
                     stable_cache_positions: 0,
-                    decoder_caches: (0..inner.text_decoder.layers.len())
+                    decoder_caches: (0..inner.text_decoder.num_layers())
                         .map(|_| KVCache::new())
                         .collect(),
                     recovery_pending: false,
@@ -2296,6 +3089,9 @@ async fn load_with_thread(model_path: String) -> Result<Qwen3AsrModel> {
     let shutdown_inner = shutdown.clone();
     let (thread, init_rx) = ModelThread::spawn_with_init(
         move || {
+            // Keep F32 log-mel filterbank GEMM in exact IEEE F32 on Apple NAX
+            // GPUs (BF16/F16 audio & text decoder kernels still use NAX).
+            crate::array::set_thread_tf32(Some(false));
             let path = PathBuf::from(&model_path);
             let (mut inner, weight_bytes) = load_inner(&path)?;
             inner.shutdown = shutdown_inner;
@@ -2385,9 +3181,21 @@ fn load_inner(path: &Path) -> Result<(Qwen3AsrInner, u64)> {
         ));
     }
 
+    let weight_bytes = params
+        .values()
+        .map(|array| array.nbytes() as u64)
+        .fold(0u64, u64::saturating_add);
+
     crate::engine::persistence::prewarm_checkpoint_pages(path);
     let audio_tower = AudioTower::from_params(&params, config.audio_config.clone())?;
-    let text_decoder = TextDecoder::from_params(&params, config.text_config.clone(), quantization)?;
+    let (text_decoder, mut live_weights) =
+        TextDecoder::from_params(&params, config.text_config.clone(), quantization)?;
+    live_weights.extend(audio_tower.resident_weight_arrays());
+    // Release the raw checkpoint map BEFORE materializing the remaining live
+    // tensors so unstacked q/k/v/gate/up buffers already stacked inside
+    // `Qwen3FusedPlan` return to MLX's allocator instead of inflating load peak.
+    drop(params);
+
     let feature_extractor = FeatureExtractor::new(
         processor,
         config.audio_config.num_mel_bins,
@@ -2400,13 +3208,11 @@ fn load_inner(path: &Path) -> Result<(Qwen3AsrInner, u64)> {
             .to_str()
             .ok_or_else(|| Error::from_reason("Tokenizer path is not valid UTF-8"))?,
     )?);
+    let asr_text_marker_ids = tokenizer.encode_sync("<asr_text>", Some(false))?;
 
-    let arrays: Vec<_> = params.values().collect();
-    let _resident = crate::array::memory::materialize_weights(&arrays)?;
-    let weight_bytes = params
-        .values()
-        .map(|array| array.nbytes() as u64)
-        .fold(0u64, u64::saturating_add);
+    let live_refs: Vec<&MxArray> = live_weights.iter().collect();
+    let _resident = crate::array::memory::materialize_weights(&live_refs)?;
+    drop(live_weights);
 
     Ok((
         Qwen3AsrInner {
@@ -2415,6 +3221,7 @@ fn load_inner(path: &Path) -> Result<(Qwen3AsrInner, u64)> {
             audio_tower,
             text_decoder,
             tokenizer,
+            asr_text_marker_ids,
             streams: HashMap::new(),
             stream_cancellations: HashMap::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -2694,6 +3501,54 @@ mod tests {
     }
 
     #[test]
+    fn resampled_f32_overflow_is_rejected_before_gpu_fft() {
+        let extractor = FeatureExtractor::new(ProcessorConfig::default(), 128, 50).unwrap();
+
+        // Construct an extreme finite 8 kHz signal near `f32::MAX` whose signs
+        // align constructively with the half-sample windowed-sinc taps at the
+        // center (`t = 127.5`), so upsampling 8 kHz -> 16 kHz overflows `f32::MAX`
+        // into non-finite infinity even though every input sample is finite.
+        let mut extreme_8k = vec![0.0f32; 256];
+        for (i, sample) in extreme_8k.iter_mut().enumerate() {
+            let dist = if i < 128 { 127 - i } else { i - 128 };
+            *sample = if dist % 2 == 0 { 2.5e38 } else { -2.5e38 };
+        }
+        validate_audio_samples(&extreme_8k).expect("input samples must all be finite");
+
+        let resampled = resample_mono_cow(&extreme_8k, 8_000, extractor.sample_rate());
+        assert!(
+            matches!(resampled, Cow::Owned(_)),
+            "8 kHz -> 16 kHz must return Cow::Owned"
+        );
+        assert!(
+            resampled.iter().any(|sample| !sample.is_finite()),
+            "expected windowed-sinc upsampling of extreme finite PCM to overflow f32::MAX"
+        );
+
+        let err = match extract_features_from_resampled(&extractor, resampled, DType::Float32) {
+            Ok(_) => panic!("resampled non-finite PCM must be rejected before GPU FFT"),
+            Err(e) => e,
+        };
+        assert!(
+            err.reason.contains("NaN or infinity"),
+            "unexpected error reason: {}",
+            err.reason
+        );
+
+        // Same-rate finite input keeps the zero-copy `Cow::Borrowed` prevalidated path.
+        let native_16k = vec![0.1f32; 640];
+        validate_audio_samples(&native_16k).unwrap();
+        let borrowed = resample_mono_cow(
+            &native_16k,
+            extractor.sample_rate(),
+            extractor.sample_rate(),
+        );
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        let feats = extract_features_from_resampled(&extractor, borrowed, DType::Float32).unwrap();
+        assert!(feats.valid_frames > 0);
+    }
+
+    #[test]
     fn transcription_budget_scales_with_audio_and_honors_requests() {
         const RATE: u32 = 16_000;
         let room = 65_536;
@@ -2784,5 +3639,1953 @@ mod tests {
             "Hello, again"
         );
         assert_eq!(join_transcript_fragments("你好", "世界"), "你好世界");
+    }
+
+    fn det_tensor(shape: &[i64], seed: usize, scale: f32, dtype: DType) -> MxArray {
+        let n = shape.iter().product::<i64>() as usize;
+        let data: Vec<f32> = (0..n)
+            .map(|i| (((i.wrapping_mul(37).wrapping_add(seed)) % 199) as f32 / 100.0 - 1.0) * scale)
+            .collect();
+        let arr = MxArray::from_float32(&data, shape).unwrap();
+        if dtype == DType::Float32 {
+            arr
+        } else {
+            arr.astype(dtype).unwrap()
+        }
+    }
+
+    fn quantize_tensor(
+        weight: &MxArray,
+        group_size: i32,
+        bits: i32,
+        mode: &str,
+    ) -> (MxArray, MxArray, Option<MxArray>) {
+        let mode_c = CString::new(mode).unwrap();
+        let mut w_ptr = ptr::null_mut();
+        let mut s_ptr = ptr::null_mut();
+        let mut b_ptr = ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_quantize(
+                weight.as_raw_ptr(),
+                group_size,
+                bits,
+                mode_c.as_ptr(),
+                &mut w_ptr,
+                &mut s_ptr,
+                &mut b_ptr,
+            )
+        };
+        assert!(ok, "mlx_quantize failed for mode={mode}");
+        let w = MxArray::from_handle(w_ptr, "test_quant_w").unwrap();
+        let s = MxArray::from_handle(s_ptr, "test_quant_s").unwrap();
+        let b = (!b_ptr.is_null()).then(|| MxArray::from_handle(b_ptr, "test_quant_b").unwrap());
+        (w, s, b)
+    }
+
+    #[test]
+    fn audio_tower_fused_matches_unfused_and_chunked_conv() {
+        for (dtype, tol) in [(DType::Float32, 1e-4_f32), (DType::BFloat16, 4e-2_f32)] {
+            let num_mel_bins = 16usize;
+            let downsample = 8usize;
+            let d_model = 32usize;
+            let heads = 4usize;
+            let ffn_dim = 48usize;
+            let layers = 2usize;
+            let output_dim = 24usize;
+            let n_window = 4usize;
+            let chunk_len = n_window * 2; // 8
+            let n_window_infer = 16usize; // 2 chunks per attention window
+
+            // 16 mel bins -> 8 -> 4 -> 2 after 3 stride-2 convs.
+            let post_freq = AudioTower::post_cnn_length(num_mel_bins);
+            let conv_out_in = downsample * post_freq;
+
+            let mut params = HashMap::new();
+            params.insert(
+                "audio_tower.conv2d1.weight".into(),
+                det_tensor(&[downsample as i64, 3, 3, 1], 11, 0.25, dtype),
+            );
+            params.insert(
+                "audio_tower.conv2d1.bias".into(),
+                det_tensor(&[downsample as i64], 12, 0.05, dtype),
+            );
+            params.insert(
+                "audio_tower.conv2d2.weight".into(),
+                det_tensor(
+                    &[downsample as i64, 3, 3, downsample as i64],
+                    13,
+                    0.2,
+                    dtype,
+                ),
+            );
+            params.insert(
+                "audio_tower.conv2d2.bias".into(),
+                det_tensor(&[downsample as i64], 14, 0.05, dtype),
+            );
+            params.insert(
+                "audio_tower.conv2d3.weight".into(),
+                det_tensor(
+                    &[downsample as i64, 3, 3, downsample as i64],
+                    15,
+                    0.2,
+                    dtype,
+                ),
+            );
+            params.insert(
+                "audio_tower.conv2d3.bias".into(),
+                det_tensor(&[downsample as i64], 16, 0.05, dtype),
+            );
+            params.insert(
+                "audio_tower.conv_out.weight".into(),
+                det_tensor(&[d_model as i64, conv_out_in as i64], 17, 0.2, dtype),
+            );
+            for l in 0..layers {
+                let p = format!("audio_tower.layers.{l}");
+                for (name, shape, s) in [
+                    (
+                        "self_attn.q_proj.weight",
+                        vec![d_model as i64, d_model as i64],
+                        100 + l * 20,
+                    ),
+                    ("self_attn.q_proj.bias", vec![d_model as i64], 101 + l * 20),
+                    (
+                        "self_attn.k_proj.weight",
+                        vec![d_model as i64, d_model as i64],
+                        102 + l * 20,
+                    ),
+                    ("self_attn.k_proj.bias", vec![d_model as i64], 103 + l * 20),
+                    (
+                        "self_attn.v_proj.weight",
+                        vec![d_model as i64, d_model as i64],
+                        104 + l * 20,
+                    ),
+                    ("self_attn.v_proj.bias", vec![d_model as i64], 105 + l * 20),
+                    (
+                        "self_attn.out_proj.weight",
+                        vec![d_model as i64, d_model as i64],
+                        106 + l * 20,
+                    ),
+                    (
+                        "self_attn.out_proj.bias",
+                        vec![d_model as i64],
+                        107 + l * 20,
+                    ),
+                    (
+                        "self_attn_layer_norm.weight",
+                        vec![d_model as i64],
+                        108 + l * 20,
+                    ),
+                    (
+                        "self_attn_layer_norm.bias",
+                        vec![d_model as i64],
+                        109 + l * 20,
+                    ),
+                    (
+                        "fc1.weight",
+                        vec![ffn_dim as i64, d_model as i64],
+                        110 + l * 20,
+                    ),
+                    ("fc1.bias", vec![ffn_dim as i64], 111 + l * 20),
+                    (
+                        "fc2.weight",
+                        vec![d_model as i64, ffn_dim as i64],
+                        112 + l * 20,
+                    ),
+                    ("fc2.bias", vec![d_model as i64], 113 + l * 20),
+                    (
+                        "final_layer_norm.weight",
+                        vec![d_model as i64],
+                        114 + l * 20,
+                    ),
+                    ("final_layer_norm.bias", vec![d_model as i64], 115 + l * 20),
+                ] {
+                    let scale = if name.contains("norm.weight") {
+                        0.3
+                    } else {
+                        0.15
+                    };
+                    let mut t = det_tensor(&shape, s, scale, dtype);
+                    if name.contains("norm.weight") {
+                        t = t.add_scalar(1.0).unwrap();
+                    }
+                    params.insert(format!("{p}.{name}"), t);
+                }
+            }
+            params.insert(
+                "audio_tower.ln_post.weight".into(),
+                det_tensor(&[d_model as i64], 300, 0.2, dtype)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                "audio_tower.ln_post.bias".into(),
+                det_tensor(&[d_model as i64], 301, 0.05, dtype),
+            );
+            params.insert(
+                "multi_modal_projector.linear_1.weight".into(),
+                det_tensor(&[d_model as i64, d_model as i64], 302, 0.15, dtype),
+            );
+            params.insert(
+                "multi_modal_projector.linear_1.bias".into(),
+                det_tensor(&[d_model as i64], 303, 0.05, dtype),
+            );
+            params.insert(
+                "multi_modal_projector.linear_2.weight".into(),
+                det_tensor(&[output_dim as i64, d_model as i64], 304, 0.15, dtype),
+            );
+            params.insert(
+                "multi_modal_projector.linear_2.bias".into(),
+                det_tensor(&[output_dim as i64], 305, 0.05, dtype),
+            );
+
+            let base_config = AudioConfig {
+                d_model,
+                downsample_hidden_size: downsample,
+                encoder_attention_heads: heads,
+                encoder_ffn_dim: ffn_dim,
+                encoder_layers: layers,
+                max_position_embeddings: 32,
+                n_window,
+                n_window_infer,
+                num_mel_bins,
+                output_dim,
+                conv_chunksize: Some(64),
+            };
+            let tower_single = AudioTower::from_params(&params, base_config.clone()).unwrap();
+            let tower_chunked = AudioTower::from_params(
+                &params,
+                AudioConfig {
+                    conv_chunksize: Some(2),
+                    ..base_config
+                },
+            )
+            .unwrap();
+
+            // Exercise single-window (`valid=5`), exact multi-window (`valid=32`, 4 chunks, rem=0),
+            // and multi-window with remainder (`valid=37`, 5 chunks, partial last chunk, rem>0).
+            for valid_frames in [5usize, 32, 37] {
+                let padded_frames = valid_frames.div_ceil(chunk_len) * chunk_len;
+                let num_chunks = padded_frames / chunk_len;
+                let feat_arr = det_tensor(
+                    &[num_chunks as i64, num_mel_bins as i64, chunk_len as i64, 1],
+                    700 + valid_frames,
+                    0.5,
+                    dtype,
+                );
+
+                // Unfused reference matching the original pre-optimization graph.
+                let ref_out = {
+                    let conv = |name: &str| {
+                        Conv2d::new(
+                            params.get(&format!("audio_tower.{name}.weight")).unwrap(),
+                            Some(params.get(&format!("audio_tower.{name}.bias")).unwrap()),
+                            Some(vec![2, 2]),
+                            Some(vec![1, 1]),
+                            Some(vec![1, 1]),
+                            Some(1),
+                        )
+                        .unwrap()
+                    };
+                    let mut h =
+                        Activations::gelu_exact(&conv("conv2d1").forward(&feat_arr).unwrap())
+                            .unwrap();
+                    h = Activations::gelu_exact(&conv("conv2d2").forward(&h).unwrap()).unwrap();
+                    h = Activations::gelu_exact(&conv("conv2d3").forward(&h).unwrap()).unwrap();
+                    let ts = h.shape_at(2).unwrap();
+                    let ch = h.shape_at(3).unwrap();
+                    let fr = h.shape_at(1).unwrap();
+                    h = h
+                        .transpose(Some(&[0, 2, 3, 1]))
+                        .unwrap()
+                        .reshape(&[num_chunks as i64, ts, ch * fr])
+                        .unwrap();
+                    let conv_out = Linear::from_weights(
+                        params.get("audio_tower.conv_out.weight").unwrap(),
+                        None,
+                    )
+                    .unwrap();
+                    h = conv_out
+                        .forward(&h)
+                        .unwrap()
+                        .add(
+                            &tower_single
+                                .positional_embedding
+                                .slice_axis(0, 0, ts)
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    let mut packed = Vec::new();
+                    let mut post_lens = Vec::new();
+                    for chunk in 0..num_chunks {
+                        let valid = valid_frames
+                            .saturating_sub(chunk * chunk_len)
+                            .min(chunk_len);
+                        let post = AudioTower::post_cnn_length(valid);
+                        post_lens.push(post);
+                        if post > 0 {
+                            packed.push(
+                                h.slice_axis(0, chunk as i64, chunk as i64 + 1)
+                                    .unwrap()
+                                    .slice_axis(1, 0, post as i64)
+                                    .unwrap()
+                                    .reshape(&[post as i64, d_model as i64])
+                                    .unwrap(),
+                            );
+                        }
+                    }
+                    h = MxArray::concatenate_many(packed.iter().collect(), Some(0)).unwrap();
+                    let total = h.shape_at(0).unwrap() as usize;
+                    let win_len =
+                        post_lens.iter().copied().max().unwrap() * (n_window_infer / chunk_len);
+                    let hd = (d_model / heads) as i64;
+                    let scale = 1.0 / (hd as f64).sqrt();
+                    for l in 0..layers {
+                        let p = format!("audio_tower.layers.{l}");
+                        let ln1 = LayerNorm::from_weights(
+                            params
+                                .get(&format!("{p}.self_attn_layer_norm.weight"))
+                                .unwrap(),
+                            Some(
+                                params
+                                    .get(&format!("{p}.self_attn_layer_norm.bias"))
+                                    .unwrap(),
+                            ),
+                            Some(1e-5),
+                        )
+                        .unwrap();
+                        let ln2 = LayerNorm::from_weights(
+                            params.get(&format!("{p}.final_layer_norm.weight")).unwrap(),
+                            Some(params.get(&format!("{p}.final_layer_norm.bias")).unwrap()),
+                            Some(1e-5),
+                        )
+                        .unwrap();
+                        let lin = |n: &str| {
+                            Linear::from_weights(
+                                params.get(&format!("{p}.{n}.weight")).unwrap(),
+                                Some(params.get(&format!("{p}.{n}.bias")).unwrap()),
+                            )
+                            .unwrap()
+                        };
+                        let (qp, kp, vp, op) = (
+                            lin("self_attn.q_proj"),
+                            lin("self_attn.k_proj"),
+                            lin("self_attn.v_proj"),
+                            lin("self_attn.out_proj"),
+                        );
+                        let normed = ln1.forward(&h).unwrap();
+                        let mut outs = Vec::new();
+                        for start in (0..total).step_by(win_len) {
+                            let end = (start + win_len).min(total);
+                            let sl = normed.slice_axis(0, start as i64, end as i64).unwrap();
+                            let t = (end - start) as i64;
+                            let q = qp
+                                .forward(&sl)
+                                .unwrap()
+                                .reshape(&[1, t, heads as i64, hd])
+                                .unwrap()
+                                .transpose(Some(&[0, 2, 1, 3]))
+                                .unwrap();
+                            let k = kp
+                                .forward(&sl)
+                                .unwrap()
+                                .reshape(&[1, t, heads as i64, hd])
+                                .unwrap()
+                                .transpose(Some(&[0, 2, 1, 3]))
+                                .unwrap();
+                            let v = vp
+                                .forward(&sl)
+                                .unwrap()
+                                .reshape(&[1, t, heads as i64, hd])
+                                .unwrap()
+                                .transpose(Some(&[0, 2, 1, 3]))
+                                .unwrap();
+                            let att = scaled_dot_product_attention(&q, &k, &v, scale, None)
+                                .unwrap()
+                                .transpose(Some(&[0, 2, 1, 3]))
+                                .unwrap()
+                                .reshape(&[t, d_model as i64])
+                                .unwrap();
+                            outs.push(op.forward(&att).unwrap());
+                        }
+                        let res = h
+                            .add(
+                                &MxArray::concatenate_many(outs.iter().collect(), Some(0)).unwrap(),
+                            )
+                            .unwrap();
+                        let n2 = ln2.forward(&res).unwrap();
+                        let act =
+                            Activations::gelu_exact(&lin("fc1").forward(&n2).unwrap()).unwrap();
+                        h = res.add(&lin("fc2").forward(&act).unwrap()).unwrap();
+                    }
+                    let ln_post = LayerNorm::from_weights(
+                        params.get("audio_tower.ln_post.weight").unwrap(),
+                        Some(params.get("audio_tower.ln_post.bias").unwrap()),
+                        Some(1e-5),
+                    )
+                    .unwrap();
+                    let p1 = Linear::from_weights(
+                        params.get("multi_modal_projector.linear_1.weight").unwrap(),
+                        Some(params.get("multi_modal_projector.linear_1.bias").unwrap()),
+                    )
+                    .unwrap();
+                    let p2 = Linear::from_weights(
+                        params.get("multi_modal_projector.linear_2.weight").unwrap(),
+                        Some(params.get("multi_modal_projector.linear_2.bias").unwrap()),
+                    )
+                    .unwrap();
+                    let h = ln_post.forward(&h).unwrap();
+                    let h = Activations::gelu_exact(&p1.forward(&h).unwrap()).unwrap();
+                    p2.forward(&h).unwrap()
+                };
+
+                let got_single = tower_single
+                    .forward(GpuAudioFeatures {
+                        features: feat_arr.clone(),
+                        num_mels: num_mel_bins,
+                        padded_frames,
+                        valid_frames,
+                    })
+                    .unwrap();
+                let got_chunked = tower_chunked
+                    .forward(GpuAudioFeatures {
+                        features: feat_arr,
+                        num_mels: num_mel_bins,
+                        padded_frames,
+                        valid_frames,
+                    })
+                    .unwrap();
+
+                assert_eq!(got_single.dtype().unwrap(), dtype);
+                assert_eq!(got_chunked.dtype().unwrap(), dtype);
+                assert_eq!(
+                    got_single.shape().unwrap().as_ref(),
+                    ref_out.shape().unwrap().as_ref()
+                );
+                assert_eq!(
+                    got_chunked.shape().unwrap().as_ref(),
+                    ref_out.shape().unwrap().as_ref()
+                );
+
+                let ref_v = ref_out
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap();
+                let single_v = got_single
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap();
+                let chunked_v = got_chunked
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap();
+
+                let max_ref_diff = ref_v
+                    .iter()
+                    .zip(&single_v)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_ref_diff <= tol,
+                    "AudioTower fused vs unfused dtype={dtype:?} valid={valid_frames}: max_diff={max_ref_diff:e} > {tol:e}"
+                );
+                let max_chunk_diff = single_v
+                    .iter()
+                    .zip(&chunked_v)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_chunk_diff <= 1e-5,
+                    "AudioTower chunked Conv2d mismatch dtype={dtype:?} valid={valid_frames}: max_diff={max_chunk_diff:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_decoder_fused_plan_prefill_and_decode_match_reference() {
+        use crate::array::mask::create_causal_mask;
+
+        let hidden_size = 256usize;
+        let num_heads = 2usize;
+        let num_kv_heads = 1usize;
+        let head_dim = 128usize;
+        let intermediate_size = 512usize;
+        let vocab_size = 64usize;
+        let num_layers = 2usize;
+
+        let text_config = TextConfig {
+            head_dim,
+            hidden_size,
+            intermediate_size,
+            max_position_embeddings: 1024,
+            num_attention_heads: num_heads,
+            num_hidden_layers: num_layers,
+            num_key_value_heads: num_kv_heads,
+            rms_norm_eps: 1e-6,
+            rope_parameters: super::super::config::RopeParameters {
+                rope_theta: 1_000_000.0,
+            },
+            tie_word_embeddings: true,
+            vocab_size,
+        };
+
+        let modes: [Option<AsrQuantization>; 3] = [
+            None,
+            Some(AsrQuantization {
+                bits: 4,
+                group_size: 32,
+                mode: "mxfp4".into(),
+            }),
+            Some(AsrQuantization {
+                bits: 4,
+                group_size: 64,
+                mode: "affine".into(),
+            }),
+        ];
+
+        for quant in modes {
+            let mut params = HashMap::new();
+            let emb_dense = det_tensor(
+                &[vocab_size as i64, hidden_size as i64],
+                1,
+                0.08,
+                DType::BFloat16,
+            );
+            let insert_linear =
+                |params: &mut HashMap<String, MxArray>, base: &str, dense: MxArray| {
+                    if let Some(q) = &quant {
+                        let (w, s, b) = quantize_tensor(&dense, q.group_size, q.bits, &q.mode);
+                        params.insert(format!("{base}.weight"), w);
+                        params.insert(format!("{base}.scales"), s);
+                        if let Some(b) = b {
+                            params.insert(format!("{base}.biases"), b);
+                        }
+                    } else {
+                        params.insert(format!("{base}.weight"), dense);
+                    }
+                };
+            insert_linear(&mut params, "language_model.embed_tokens", emb_dense);
+            params.insert(
+                "language_model.norm.weight".into(),
+                det_tensor(&[hidden_size as i64], 2, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            for l in 0..num_layers {
+                let p = format!("language_model.layers.{l}");
+                let seed = 100 + l * 30;
+                params.insert(
+                    format!("{p}.input_layernorm.weight"),
+                    det_tensor(&[hidden_size as i64], seed, 0.1, DType::BFloat16)
+                        .add_scalar(1.0)
+                        .unwrap(),
+                );
+                params.insert(
+                    format!("{p}.post_attention_layernorm.weight"),
+                    det_tensor(&[hidden_size as i64], seed + 1, 0.1, DType::BFloat16)
+                        .add_scalar(1.0)
+                        .unwrap(),
+                );
+                params.insert(
+                    format!("{p}.self_attn.q_norm.weight"),
+                    det_tensor(&[head_dim as i64], seed + 2, 0.1, DType::BFloat16)
+                        .add_scalar(1.0)
+                        .unwrap(),
+                );
+                params.insert(
+                    format!("{p}.self_attn.k_norm.weight"),
+                    det_tensor(&[head_dim as i64], seed + 3, 0.1, DType::BFloat16)
+                        .add_scalar(1.0)
+                        .unwrap(),
+                );
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.self_attn.q_proj"),
+                    det_tensor(
+                        &[(num_heads * head_dim) as i64, hidden_size as i64],
+                        seed + 4,
+                        0.05,
+                        DType::BFloat16,
+                    ),
+                );
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.self_attn.k_proj"),
+                    det_tensor(
+                        &[(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                        seed + 5,
+                        0.05,
+                        DType::BFloat16,
+                    ),
+                );
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.self_attn.v_proj"),
+                    det_tensor(
+                        &[(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                        seed + 6,
+                        0.05,
+                        DType::BFloat16,
+                    ),
+                );
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.self_attn.o_proj"),
+                    det_tensor(
+                        &[hidden_size as i64, (num_heads * head_dim) as i64],
+                        seed + 7,
+                        0.05,
+                        DType::BFloat16,
+                    ),
+                );
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.mlp.gate_proj"),
+                    det_tensor(
+                        &[intermediate_size as i64, hidden_size as i64],
+                        seed + 8,
+                        0.05,
+                        DType::BFloat16,
+                    ),
+                );
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.mlp.up_proj"),
+                    det_tensor(
+                        &[intermediate_size as i64, hidden_size as i64],
+                        seed + 9,
+                        0.05,
+                        DType::BFloat16,
+                    ),
+                );
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.mlp.down_proj"),
+                    det_tensor(
+                        &[hidden_size as i64, intermediate_size as i64],
+                        seed + 10,
+                        0.05,
+                        DType::BFloat16,
+                    ),
+                );
+            }
+
+            let (decoder, live_weights) =
+                TextDecoder::from_params(&params, text_config.clone(), quant.clone()).unwrap();
+            // Verify live_weights excludes dead unstacked q/k/v/gate/up weights.
+            let expected_live_count = match quant.as_ref().map(|q| q.mode.as_str()) {
+                None => 1 + 1 + num_layers * (4 + 2), // emb + final_norm + layers*(4 norms + o + down)
+                Some("mxfp4") => 2 + 1 + num_layers * (4 + 4), // emb(w,s) + final_norm + layers*(4 norms + 2*(w,s))
+                Some("affine") => 3 + 1 + num_layers * (4 + 6), // emb(w,s,b) + final_norm + layers*(4 norms + 2*(w,s,b))
+                _ => unreachable!(),
+            };
+            assert_eq!(live_weights.len(), expected_live_count);
+
+            let ref_prefill = |embeds: &MxArray, caches: &mut [KVCache]| -> MxArray {
+                let offset = caches.first().map(KVCache::get_offset).unwrap_or(0);
+                let seq_len = embeds.shape_at(1).unwrap() as i32;
+                let mask = (offset > 0 && seq_len > 1)
+                    .then(|| create_causal_mask(seq_len, Some(offset), None).unwrap());
+                let mut h = embeds.clone();
+                for (layer, cache) in decoder.layers.iter().zip(caches.iter_mut()) {
+                    h = layer
+                        .forward_cached_without_attention_eval(&h, mask.as_ref(), cache)
+                        .unwrap();
+                }
+                let normed = decoder.final_norm.forward(&h).unwrap();
+                let s = normed.shape_at(1).unwrap();
+                decoder
+                    .embedding
+                    .as_linear(&normed.slice_axis(1, s - 1, s).unwrap())
+                    .unwrap()
+                    .reshape(&[vocab_size as i64])
+                    .unwrap()
+            };
+
+            let prompt_embeds = decoder.embed_token_ids(&[1, 5, 11, 23, 37]).unwrap();
+            let mut fused_caches: Vec<KVCache> = (0..num_layers).map(|_| KVCache::new()).collect();
+            let mut ref_caches: Vec<KVCache> = (0..num_layers).map(|_| KVCache::new()).collect();
+
+            // Pre-reserve for prompt + generation + streaming suffix and check capacity stays fixed.
+            decoder.reserve_caches(&mut fused_caches, 32).unwrap();
+            assert!(fused_caches[0].keys_ref().is_none());
+            let reserved_cap = fused_caches[0].pending_rows();
+            assert_eq!(reserved_cap, KV_CACHE_CHUNK_SIZE as i64);
+
+            // 1. Prefill at offset == 0
+            let fused_logits_0 = decoder.prefill(&prompt_embeds, &mut fused_caches).unwrap();
+            let ref_logits_0 = ref_prefill(&prompt_embeds, &mut ref_caches);
+            assert_eq!(fused_caches[0].capacity().unwrap(), reserved_cap);
+            assert_eq!(fused_caches[0].pending_rows(), 0);
+            assert_eq!(fused_caches[0].get_offset(), 5);
+
+            let tol = if quant.is_some() { 0.08 } else { 0.04 };
+            let assert_close = |tag: &str, got: &MxArray, want: &MxArray| {
+                let g = got
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap();
+                let w = want
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .to_float32_vec()
+                    .unwrap();
+                let max_diff = g
+                    .iter()
+                    .zip(&w)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff <= tol,
+                    "quant={quant:?} {tag}: max_diff={max_diff:e} > {tol:e}"
+                );
+            };
+            assert_close("prefill_offset0", &fused_logits_0, &ref_logits_0);
+
+            // 2. Two fused decode steps
+            let mut kv = FusedKv::take(&mut fused_caches).unwrap();
+            for tok in [17u32, 42u32] {
+                let tok_arr = MxArray::from_uint32(&[tok], &[1]).unwrap();
+                let got = decoder.decode_fused(&tok_arr, &mut kv).unwrap();
+                let emb = decoder.embed_token_ids(&[tok]).unwrap();
+                let want = ref_prefill(&emb, &mut ref_caches);
+                assert_close(&format!("decode_tok_{tok}"), &got, &want);
+            }
+            kv.restore(&mut fused_caches);
+            assert_eq!(fused_caches[0].capacity().unwrap(), reserved_cap);
+            assert_eq!(fused_caches[0].get_offset(), 7);
+
+            // 3. Streaming revision: trim to stable prefix (offset=3) and prefill offset > 0!
+            for c in &mut fused_caches {
+                c.trim(3);
+            }
+            for c in &mut ref_caches {
+                c.trim(3);
+            }
+            let stream_suffix = decoder.embed_token_ids(&[9, 14, 28, 31]).unwrap();
+            let fused_stream = decoder.prefill(&stream_suffix, &mut fused_caches).unwrap();
+            let ref_stream = ref_prefill(&stream_suffix, &mut ref_caches);
+            assert_eq!(fused_caches[0].get_offset(), 7);
+            assert_eq!(fused_caches[0].capacity().unwrap(), reserved_cap);
+            assert_close("streaming_prefill_offset3", &fused_stream, &ref_stream);
+
+            // 4. Follow-up decode step after streaming prefill
+            let mut kv2 = FusedKv::take(&mut fused_caches).unwrap();
+            let tok_arr = MxArray::from_uint32(&[60], &[1]).unwrap();
+            let got_after = decoder.decode_fused(&tok_arr, &mut kv2).unwrap();
+            let want_after = ref_prefill(&decoder.embed_token_ids(&[60]).unwrap(), &mut ref_caches);
+            assert_close("decode_after_stream_prefill", &got_after, &want_after);
+            kv2.restore(&mut fused_caches);
+        }
+
+        // Verify audio embedding dtype cast in `embed_prompt_ids` prevents F16+BF16 -> F32 promotion.
+        let mut f16_params = HashMap::new();
+        f16_params.insert(
+            "language_model.embed_tokens.weight".into(),
+            det_tensor(
+                &[vocab_size as i64, hidden_size as i64],
+                501,
+                0.05,
+                DType::Float16,
+            ),
+        );
+        f16_params.insert(
+            "language_model.norm.weight".into(),
+            det_tensor(&[hidden_size as i64], 502, 0.1, DType::Float16)
+                .add_scalar(1.0)
+                .unwrap(),
+        );
+        for l in 0..num_layers {
+            let p = format!("language_model.layers.{l}");
+            for (k, sh) in [
+                ("input_layernorm.weight", vec![hidden_size as i64]),
+                ("post_attention_layernorm.weight", vec![hidden_size as i64]),
+                ("self_attn.q_norm.weight", vec![head_dim as i64]),
+                ("self_attn.k_norm.weight", vec![head_dim as i64]),
+                (
+                    "self_attn.q_proj.weight",
+                    vec![(num_heads * head_dim) as i64, hidden_size as i64],
+                ),
+                (
+                    "self_attn.k_proj.weight",
+                    vec![(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                ),
+                (
+                    "self_attn.v_proj.weight",
+                    vec![(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                ),
+                (
+                    "self_attn.o_proj.weight",
+                    vec![hidden_size as i64, (num_heads * head_dim) as i64],
+                ),
+                (
+                    "mlp.gate_proj.weight",
+                    vec![intermediate_size as i64, hidden_size as i64],
+                ),
+                (
+                    "mlp.up_proj.weight",
+                    vec![intermediate_size as i64, hidden_size as i64],
+                ),
+                (
+                    "mlp.down_proj.weight",
+                    vec![hidden_size as i64, intermediate_size as i64],
+                ),
+            ] {
+                f16_params.insert(
+                    format!("{p}.{k}"),
+                    det_tensor(&sh, 510 + l, 0.05, DType::Float16),
+                );
+            }
+        }
+        let (f16_decoder, _) = TextDecoder::from_params(&f16_params, text_config, None).unwrap();
+        let bf16_audio = det_tensor(&[3, hidden_size as i64], 600, 0.1, DType::BFloat16);
+        let prompt = f16_decoder
+            .embed_prompt_ids(&bf16_audio, &[1, 2], &[3, 4])
+            .unwrap();
+        assert_eq!(
+            prompt.dtype().unwrap(),
+            DType::Float16,
+            "BF16 audio must cast to F16 prefix dtype instead of promoting to F32"
+        );
+        assert_eq!(
+            prompt.shape().unwrap().as_ref(),
+            &[1, 7, hidden_size as i64]
+        );
+    }
+
+    #[test]
+    fn text_decoder_reserve_caches_caps_horizon_and_grows_cleanly_on_decode() {
+        use crate::array::mask::create_causal_mask;
+
+        let hidden_size = 256usize;
+        let num_heads = 2usize;
+        let num_kv_heads = 1usize;
+        let head_dim = 128usize;
+        let intermediate_size = 512usize;
+        let vocab_size = 64usize;
+        let num_layers = 2usize;
+
+        let text_config = TextConfig {
+            head_dim,
+            hidden_size,
+            intermediate_size,
+            max_position_embeddings: 65_536,
+            num_attention_heads: num_heads,
+            num_hidden_layers: num_layers,
+            num_key_value_heads: num_kv_heads,
+            rms_norm_eps: 1e-6,
+            rope_parameters: super::super::config::RopeParameters {
+                rope_theta: 1_000_000.0,
+            },
+            tie_word_embeddings: true,
+            vocab_size,
+        };
+
+        let mut params = HashMap::new();
+        params.insert(
+            "language_model.embed_tokens.weight".into(),
+            det_tensor(
+                &[vocab_size as i64, hidden_size as i64],
+                701,
+                0.08,
+                DType::BFloat16,
+            ),
+        );
+        params.insert(
+            "language_model.norm.weight".into(),
+            det_tensor(&[hidden_size as i64], 702, 0.1, DType::BFloat16)
+                .add_scalar(1.0)
+                .unwrap(),
+        );
+        for l in 0..num_layers {
+            let p = format!("language_model.layers.{l}");
+            let seed = 800 + l * 30;
+            params.insert(
+                format!("{p}.input_layernorm.weight"),
+                det_tensor(&[hidden_size as i64], seed, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                det_tensor(&[hidden_size as i64], seed + 1, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.self_attn.q_norm.weight"),
+                det_tensor(&[head_dim as i64], seed + 2, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.self_attn.k_norm.weight"),
+                det_tensor(&[head_dim as i64], seed + 3, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            for (name, shape, s_off) in [
+                (
+                    "self_attn.q_proj.weight",
+                    [(num_heads * head_dim) as i64, hidden_size as i64],
+                    4,
+                ),
+                (
+                    "self_attn.k_proj.weight",
+                    [(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    5,
+                ),
+                (
+                    "self_attn.v_proj.weight",
+                    [(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    6,
+                ),
+                (
+                    "self_attn.o_proj.weight",
+                    [hidden_size as i64, (num_heads * head_dim) as i64],
+                    7,
+                ),
+                (
+                    "mlp.gate_proj.weight",
+                    [intermediate_size as i64, hidden_size as i64],
+                    8,
+                ),
+                (
+                    "mlp.up_proj.weight",
+                    [intermediate_size as i64, hidden_size as i64],
+                    9,
+                ),
+                (
+                    "mlp.down_proj.weight",
+                    [hidden_size as i64, intermediate_size as i64],
+                    10,
+                ),
+            ] {
+                params.insert(
+                    format!("{p}.{name}"),
+                    det_tensor(&shape, seed + s_off, 0.05, DType::BFloat16),
+                );
+            }
+        }
+        let (decoder, _) = TextDecoder::from_params(&params, text_config, None).unwrap();
+
+        // 1. Huge max_tokens budget (60_000) must cap initial KV reservation to
+        //    `(prompt + ASR_RESERVE_DECODE_HORIZON)` rounded to `KV_CACHE_CHUNK_SIZE`,
+        //    deferring allocation until prefill computes actual per-layer K/V dtypes.
+        let mut capped_caches: Vec<KVCache> = (0..num_layers).map(|_| KVCache::new()).collect();
+        let prompt_positions = 20usize;
+        let huge_max_tokens = 60_000usize;
+        decoder
+            .reserve_caches(
+                &mut capped_caches,
+                asr_reserve_rows(prompt_positions, huge_max_tokens),
+            )
+            .unwrap();
+        let expected_cap = (prompt_positions + ASR_RESERVE_DECODE_HORIZON)
+            .div_ceil(KV_CACHE_CHUNK_SIZE)
+            * KV_CACHE_CHUNK_SIZE;
+        assert_eq!(expected_cap, 768);
+        for cache in &capped_caches {
+            assert!(cache.keys_ref().is_none());
+            assert_eq!(cache.pending_rows(), expected_cap as i64);
+        }
+        let short_ids: Vec<u32> = (0..prompt_positions)
+            .map(|i| (i % vocab_size) as u32)
+            .collect();
+        let short_embeds = decoder.embed_token_ids(&short_ids).unwrap();
+        let _ = decoder.prefill(&short_embeds, &mut capped_caches).unwrap();
+        for cache in &capped_caches {
+            assert_eq!(cache.capacity().unwrap(), expected_cap as i64);
+            assert_eq!(cache.pending_rows(), 0);
+        }
+        // Re-reserving on existing caches (streaming path) with a huge budget
+        // also stays bounded by `ASR_RESERVE_DECODE_HORIZON`.
+        decoder
+            .reserve_caches(&mut capped_caches, asr_reserve_rows(300, huge_max_tokens))
+            .unwrap();
+        let expected_grown_cap =
+            (300 + ASR_RESERVE_DECODE_HORIZON).div_ceil(KV_CACHE_CHUNK_SIZE) * KV_CACHE_CHUNK_SIZE;
+        assert_eq!(expected_grown_cap, 1024);
+        for cache in &capped_caches {
+            assert_eq!(cache.capacity().unwrap(), expected_grown_cap as i64);
+        }
+
+        // 2. Generation past the initial reserved capacity grows KV buffers
+        //    smoothly in `KV_CACHE_CHUNK_SIZE` slabs and preserves logits.
+        let prompt_len = KV_CACHE_CHUNK_SIZE - 6; // 250 tokens -> reserves 256 rows
+        let prompt_ids: Vec<u32> = (0..prompt_len).map(|i| (i % vocab_size) as u32).collect();
+        let prompt_embeds = decoder.embed_token_ids(&prompt_ids).unwrap();
+        let mut fused_caches: Vec<KVCache> = (0..num_layers).map(|_| KVCache::new()).collect();
+        let mut ref_caches: Vec<KVCache> = (0..num_layers).map(|_| KVCache::new()).collect();
+
+        decoder
+            .reserve_caches(&mut fused_caches, asr_reserve_rows(prompt_len, 1))
+            .unwrap();
+        assert!(fused_caches[0].keys_ref().is_none());
+        assert_eq!(fused_caches[0].pending_rows(), KV_CACHE_CHUNK_SIZE as i64);
+
+        let ref_step = |embeds: &MxArray, caches: &mut [KVCache]| -> MxArray {
+            let offset = caches.first().map(KVCache::get_offset).unwrap_or(0);
+            let seq_len = embeds.shape_at(1).unwrap() as i32;
+            let mask = (offset > 0 && seq_len > 1)
+                .then(|| create_causal_mask(seq_len, Some(offset), None).unwrap());
+            let mut h = embeds.clone();
+            for (layer, cache) in decoder.layers.iter().zip(caches.iter_mut()) {
+                h = layer
+                    .forward_cached_without_attention_eval(&h, mask.as_ref(), cache)
+                    .unwrap();
+            }
+            let normed = decoder.final_norm.forward(&h).unwrap();
+            let s = normed.shape_at(1).unwrap();
+            decoder
+                .embedding
+                .as_linear(&normed.slice_axis(1, s - 1, s).unwrap())
+                .unwrap()
+                .reshape(&[vocab_size as i64])
+                .unwrap()
+        };
+
+        let fused_prefill = decoder.prefill(&prompt_embeds, &mut fused_caches).unwrap();
+        let ref_prefill = ref_step(&prompt_embeds, &mut ref_caches);
+        assert_eq!(fused_caches[0].get_offset(), prompt_len as i32);
+        assert_eq!(
+            fused_caches[0].capacity().unwrap(),
+            KV_CACHE_CHUNK_SIZE as i64
+        );
+        let check_close = |tag: &str, got: &MxArray, want: &MxArray| {
+            let g = got
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let w = want
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32_vec()
+                .unwrap();
+            let max_diff = g
+                .iter()
+                .zip(&w)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff <= 0.05, "{tag}: max_diff={max_diff:e} > 0.05");
+        };
+        check_close("prefill", &fused_prefill, &ref_prefill);
+
+        // Decode 12 tokens so total length reaches 262 > initial capacity (256).
+        let mut kv = FusedKv::take(&mut fused_caches).unwrap();
+        for step_idx in 0..12u32 {
+            let tok = (step_idx * 7 + 3) % vocab_size as u32;
+            let tok_arr = MxArray::from_uint32(&[tok], &[1]).unwrap();
+            let got = decoder.decode_fused(&tok_arr, &mut kv).unwrap();
+            let emb = decoder.embed_token_ids(&[tok]).unwrap();
+            let want = ref_step(&emb, &mut ref_caches);
+            check_close(&format!("decode_past_cap_step_{step_idx}"), &got, &want);
+        }
+        kv.restore(&mut fused_caches);
+        assert_eq!(fused_caches[0].get_offset(), (prompt_len + 12) as i32);
+        assert_eq!(
+            fused_caches[0].capacity().unwrap(),
+            (2 * KV_CACHE_CHUNK_SIZE) as i64
+        );
+    }
+
+    #[test]
+    fn text_decoder_mixed_dtype_reservation_preserves_kv_dtype_and_logits() {
+        let hidden_size = 256usize;
+        let num_heads = 2usize;
+        let num_kv_heads = 1usize;
+        let head_dim = 128usize;
+        let intermediate_size = 512usize;
+        let vocab_size = 64usize;
+        let num_layers = 2usize;
+
+        let text_config = TextConfig {
+            head_dim,
+            hidden_size,
+            intermediate_size,
+            max_position_embeddings: 8192,
+            num_attention_heads: num_heads,
+            num_hidden_layers: num_layers,
+            num_key_value_heads: num_kv_heads,
+            rms_norm_eps: 1e-6,
+            rope_parameters: super::super::config::RopeParameters {
+                rope_theta: 1_000_000.0,
+            },
+            tie_word_embeddings: true,
+            vocab_size,
+        };
+
+        // Mixed-dtype checkpoint fixture: BF16 embeddings & projections with
+        // FP32 `input_layernorm`, causing K/V tensors to promote to FP32 even
+        // though `prompt_embeddings` is BF16.
+        let mut params = HashMap::new();
+        params.insert(
+            "language_model.embed_tokens.weight".into(),
+            det_tensor(
+                &[vocab_size as i64, hidden_size as i64],
+                901,
+                0.08,
+                DType::BFloat16,
+            ),
+        );
+        params.insert(
+            "language_model.norm.weight".into(),
+            det_tensor(&[hidden_size as i64], 902, 0.1, DType::BFloat16)
+                .add_scalar(1.0)
+                .unwrap(),
+        );
+        for l in 0..num_layers {
+            let p = format!("language_model.layers.{l}");
+            let seed = 950 + l * 30;
+            params.insert(
+                format!("{p}.input_layernorm.weight"),
+                det_tensor(&[hidden_size as i64], seed, 0.1, DType::Float32)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                det_tensor(&[hidden_size as i64], seed + 1, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.self_attn.q_norm.weight"),
+                det_tensor(&[head_dim as i64], seed + 2, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.self_attn.k_norm.weight"),
+                det_tensor(&[head_dim as i64], seed + 3, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            for (name, shape, s_off) in [
+                (
+                    "self_attn.q_proj.weight",
+                    [(num_heads * head_dim) as i64, hidden_size as i64],
+                    4,
+                ),
+                (
+                    "self_attn.k_proj.weight",
+                    [(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    5,
+                ),
+                (
+                    "self_attn.v_proj.weight",
+                    [(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    6,
+                ),
+                (
+                    "self_attn.o_proj.weight",
+                    [hidden_size as i64, (num_heads * head_dim) as i64],
+                    7,
+                ),
+                (
+                    "mlp.gate_proj.weight",
+                    [intermediate_size as i64, hidden_size as i64],
+                    8,
+                ),
+                (
+                    "mlp.up_proj.weight",
+                    [intermediate_size as i64, hidden_size as i64],
+                    9,
+                ),
+                (
+                    "mlp.down_proj.weight",
+                    [hidden_size as i64, intermediate_size as i64],
+                    10,
+                ),
+            ] {
+                params.insert(
+                    format!("{p}.{name}"),
+                    det_tensor(&shape, seed + s_off, 0.05, DType::BFloat16),
+                );
+            }
+        }
+        let (decoder, _) = TextDecoder::from_params(&params, text_config, None).unwrap();
+
+        let prompt_ids = [1u32, 7, 13, 21, 35, 49];
+        let prompt_embeds = decoder.embed_token_ids(&prompt_ids).unwrap();
+        assert_eq!(prompt_embeds.dtype().unwrap(), DType::BFloat16);
+
+        let mut reserved_caches: Vec<KVCache> = (0..num_layers).map(|_| KVCache::new()).collect();
+        let mut unreserved_caches: Vec<KVCache> = (0..num_layers).map(|_| KVCache::new()).collect();
+
+        // Reserve 600 rows -> rounds up to 768 without eagerly allocating BF16 buffers.
+        let reserve_rows = 600usize;
+        let expected_cap = reserve_rows.div_ceil(KV_CACHE_CHUNK_SIZE) * KV_CACHE_CHUNK_SIZE;
+        assert_eq!(expected_cap, 768);
+        decoder
+            .reserve_caches(&mut reserved_caches, reserve_rows)
+            .unwrap();
+        for cache in &reserved_caches {
+            assert!(cache.keys_ref().is_none());
+            assert!(cache.values_ref().is_none());
+            assert_eq!(cache.pending_rows(), expected_cap as i64);
+        }
+
+        let logits_reserved = decoder
+            .prefill(&prompt_embeds, &mut reserved_caches)
+            .unwrap();
+        let logits_unreserved = decoder
+            .prefill(&prompt_embeds, &mut unreserved_caches)
+            .unwrap();
+
+        // 1. Reserved prefill allocated FP32 K/V buffers at the reserved capacity (NOT BF16).
+        for (layer_idx, cache) in reserved_caches.iter().enumerate() {
+            let k = cache.keys_ref().expect("reserved keys allocated");
+            let v = cache.values_ref().expect("reserved values allocated");
+            assert_eq!(
+                k.dtype().unwrap(),
+                DType::Float32,
+                "layer {layer_idx} K dtype must stay Float32"
+            );
+            assert_eq!(
+                v.dtype().unwrap(),
+                DType::Float32,
+                "layer {layer_idx} V dtype must stay Float32"
+            );
+            assert_eq!(cache.capacity().unwrap(), expected_cap as i64);
+            assert_eq!(cache.pending_rows(), 0);
+        }
+        assert_eq!(
+            unreserved_caches[0].capacity().unwrap(),
+            KV_CACHE_CHUNK_SIZE as i64
+        );
+        assert_eq!(
+            unreserved_caches[0].keys_ref().unwrap().dtype().unwrap(),
+            DType::Float32
+        );
+
+        let assert_bit_identical = |tag: &str, a: &MxArray, b: &MxArray| {
+            assert_eq!(a.dtype().unwrap(), b.dtype().unwrap(), "{tag}: dtype");
+            let av: Vec<u32> = a
+                .to_float32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let bv: Vec<u32> = b
+                .to_float32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(av, bv, "{tag}: logits must be bit-identical");
+        };
+
+        // 2. Reserved vs unreserved prefill + decode logits are bit-identical.
+        assert_bit_identical("prefill", &logits_reserved, &logits_unreserved);
+
+        let mut kv_res = FusedKv::take(&mut reserved_caches).unwrap();
+        let mut kv_unres = FusedKv::take(&mut unreserved_caches).unwrap();
+        for tok in [3u32, 19, 44, 61] {
+            let tok_arr = MxArray::from_uint32(&[tok], &[1]).unwrap();
+            let got_res = decoder.decode_fused(&tok_arr, &mut kv_res).unwrap();
+            let got_unres = decoder.decode_fused(&tok_arr, &mut kv_unres).unwrap();
+            assert_bit_identical(&format!("decode_tok_{tok}"), &got_res, &got_unres);
+        }
+        kv_res.restore(&mut reserved_caches);
+        kv_unres.restore(&mut unreserved_caches);
+
+        // 3. Growing a live reserved cache preserves FP32 K/V dtype.
+        decoder.reserve_caches(&mut reserved_caches, 900).unwrap();
+        for (layer_idx, cache) in reserved_caches.iter().enumerate() {
+            assert_eq!(cache.capacity().unwrap(), 1024);
+            assert_eq!(
+                cache.keys_ref().unwrap().dtype().unwrap(),
+                DType::Float32,
+                "layer {layer_idx} grown K dtype must stay Float32"
+            );
+            assert_eq!(
+                cache.values_ref().unwrap().dtype().unwrap(),
+                DType::Float32,
+                "layer {layer_idx} grown V dtype must stay Float32"
+            );
+        }
+    }
+
+    #[test]
+    fn text_decoder_production_validation_rejects_malformed_dense_and_packed_weights() {
+        let hidden_size = 128usize;
+        let num_heads = 2usize;
+        let num_kv_heads = 1usize;
+        let head_dim = 64usize;
+        let intermediate_size = 256usize;
+        let vocab_size = 64usize;
+        let num_layers = 1usize;
+
+        let text_config = TextConfig {
+            head_dim,
+            hidden_size,
+            intermediate_size,
+            max_position_embeddings: 1024,
+            num_attention_heads: num_heads,
+            num_hidden_layers: num_layers,
+            num_key_value_heads: num_kv_heads,
+            rms_norm_eps: 1e-6,
+            rope_parameters: super::super::config::RopeParameters {
+                rope_theta: 1_000_000.0,
+            },
+            tie_word_embeddings: true,
+            vocab_size,
+        };
+
+        let build_params = |quant: Option<&AsrQuantization>| -> HashMap<String, MxArray> {
+            let mut params = HashMap::new();
+            let insert_linear =
+                |params: &mut HashMap<String, MxArray>, base: &str, dense: MxArray| {
+                    if let Some(q) = quant {
+                        let (w, s, b) = quantize_tensor(&dense, q.group_size, q.bits, &q.mode);
+                        params.insert(format!("{base}.weight"), w);
+                        params.insert(format!("{base}.scales"), s);
+                        if let Some(b) = b {
+                            params.insert(format!("{base}.biases"), b);
+                        }
+                    } else {
+                        params.insert(format!("{base}.weight"), dense);
+                    }
+                };
+            insert_linear(
+                &mut params,
+                "language_model.embed_tokens",
+                det_tensor(
+                    &[vocab_size as i64, hidden_size as i64],
+                    1,
+                    0.08,
+                    DType::BFloat16,
+                ),
+            );
+            params.insert(
+                "language_model.norm.weight".into(),
+                det_tensor(&[hidden_size as i64], 2, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            let p = "language_model.layers.0";
+            params.insert(
+                format!("{p}.input_layernorm.weight"),
+                det_tensor(&[hidden_size as i64], 10, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                det_tensor(&[hidden_size as i64], 11, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.self_attn.q_norm.weight"),
+                det_tensor(&[head_dim as i64], 12, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            params.insert(
+                format!("{p}.self_attn.k_norm.weight"),
+                det_tensor(&[head_dim as i64], 13, 0.1, DType::BFloat16)
+                    .add_scalar(1.0)
+                    .unwrap(),
+            );
+            for (suffix, shape, seed) in [
+                (
+                    "self_attn.q_proj",
+                    [(num_heads * head_dim) as i64, hidden_size as i64],
+                    14,
+                ),
+                (
+                    "self_attn.k_proj",
+                    [(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    15,
+                ),
+                (
+                    "self_attn.v_proj",
+                    [(num_kv_heads * head_dim) as i64, hidden_size as i64],
+                    16,
+                ),
+                (
+                    "self_attn.o_proj",
+                    [hidden_size as i64, (num_heads * head_dim) as i64],
+                    17,
+                ),
+                (
+                    "mlp.gate_proj",
+                    [intermediate_size as i64, hidden_size as i64],
+                    18,
+                ),
+                (
+                    "mlp.up_proj",
+                    [intermediate_size as i64, hidden_size as i64],
+                    19,
+                ),
+                (
+                    "mlp.down_proj",
+                    [hidden_size as i64, intermediate_size as i64],
+                    20,
+                ),
+            ] {
+                insert_linear(
+                    &mut params,
+                    &format!("{p}.{suffix}"),
+                    det_tensor(&shape, seed, 0.05, DType::BFloat16),
+                );
+            }
+            params
+        };
+
+        // 1. Dense checkpoint validation (including 1-row `o_proj.weight` which would
+        //    silently broadcast in `hidden + attn_out` without production validation).
+        let dense_base = build_params(None);
+        TextDecoder::validate_params(&dense_base, &text_config, None).unwrap();
+
+        let dense_cases: Vec<(&str, &str, Box<dyn Fn(&mut HashMap<String, MxArray>)>)> = vec![
+            (
+                "1-row o_proj.weight",
+                "o_proj.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.layers.0.self_attn.o_proj.weight".into(),
+                        det_tensor(
+                            &[1, (num_heads * head_dim) as i64],
+                            99,
+                            0.05,
+                            DType::BFloat16,
+                        ),
+                    );
+                }),
+            ),
+            (
+                "1-row down_proj.weight",
+                "down_proj.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.layers.0.mlp.down_proj.weight".into(),
+                        det_tensor(&[1, intermediate_size as i64], 99, 0.05, DType::BFloat16),
+                    );
+                }),
+            ),
+            (
+                "wrong q_norm.weight length",
+                "q_norm.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.layers.0.self_attn.q_norm.weight".into(),
+                        det_tensor(&[hidden_size as i64], 99, 0.05, DType::BFloat16),
+                    );
+                }),
+            ),
+            (
+                "wrong final norm.weight length",
+                "language_model.norm.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.norm.weight".into(),
+                        det_tensor(&[1], 99, 0.05, DType::BFloat16),
+                    );
+                }),
+            ),
+            (
+                "wrong embed_tokens.weight shape",
+                "embed_tokens.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.embed_tokens.weight".into(),
+                        det_tensor(&[1, hidden_size as i64], 99, 0.05, DType::BFloat16),
+                    );
+                }),
+            ),
+        ];
+
+        for (label, expected_substr, mutate) in dense_cases {
+            let mut bad = dense_base.clone();
+            mutate(&mut bad);
+            // Assert production validator rejects directly (independent of #[cfg(test)] layers).
+            let val_err = TextDecoder::validate_params(&bad, &text_config, None)
+                .err()
+                .unwrap_or_else(|| panic!("validate_params must reject {label}"));
+            assert!(
+                val_err.reason.contains("Qwen3-ASR") && val_err.reason.contains(expected_substr),
+                "{label}: unexpected validate_params error: {:?}",
+                val_err.reason
+            );
+            // Assert TextDecoder::from_params surfaces the production validator error before
+            // constructing any test layers or fused plan.
+            let load_err = TextDecoder::from_params(&bad, text_config.clone(), None)
+                .err()
+                .unwrap_or_else(|| panic!("TextDecoder::from_params must reject {label}"));
+            assert!(
+                load_err.reason.contains("Qwen3-ASR") && load_err.reason.contains(expected_substr),
+                "{label}: unexpected from_params error: {:?}",
+                load_err.reason
+            );
+        }
+
+        // Untied config rejected unconditionally by production validator.
+        let mut untied_cfg = text_config.clone();
+        untied_cfg.tie_word_embeddings = false;
+        assert!(TextDecoder::validate_params(&dense_base, &untied_cfg, None).is_err());
+        assert!(TextDecoder::from_params(&dense_base, untied_cfg, None).is_err());
+
+        // 2. Affine packed checkpoint validation (malformed packed weights, scales, sidecars).
+        let affine_q = AsrQuantization {
+            bits: 4,
+            group_size: 64,
+            mode: "affine".into(),
+        };
+        let affine_base = build_params(Some(&affine_q));
+        TextDecoder::validate_params(&affine_base, &text_config, Some(&affine_q)).unwrap();
+
+        let packed_cols = (num_heads * head_dim * affine_q.bits as usize / 32) as i64;
+        let sidecar_cols = (num_heads * head_dim / affine_q.group_size as usize) as i64;
+        let affine_cases: Vec<(&str, Box<dyn Fn(&mut HashMap<String, MxArray>)>)> = vec![
+            (
+                "1-row packed o_proj.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.layers.0.self_attn.o_proj.weight".into(),
+                        MxArray::zeros(&[1, packed_cols], Some(DType::Uint32)).unwrap(),
+                    );
+                }),
+            ),
+            (
+                "wrong packed o_proj.scales shape",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.layers.0.self_attn.o_proj.scales".into(),
+                        MxArray::zeros(&[hidden_size as i64, 1], Some(DType::BFloat16)).unwrap(),
+                    );
+                }),
+            ),
+            (
+                "missing affine o_proj.biases",
+                Box::new(|p| {
+                    p.remove("language_model.layers.0.self_attn.o_proj.biases");
+                }),
+            ),
+            (
+                "non-floating affine o_proj.biases dtype",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.layers.0.self_attn.o_proj.biases".into(),
+                        MxArray::zeros(&[hidden_size as i64, sidecar_cols], Some(DType::Int32))
+                            .unwrap(),
+                    );
+                }),
+            ),
+            (
+                "non-uint32 packed o_proj.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.layers.0.self_attn.o_proj.weight".into(),
+                        MxArray::zeros(&[hidden_size as i64, packed_cols], Some(DType::Int32))
+                            .unwrap(),
+                    );
+                }),
+            ),
+            (
+                "1-row packed embed_tokens.weight",
+                Box::new(|p| {
+                    p.insert(
+                        "language_model.embed_tokens.weight".into(),
+                        MxArray::zeros(&[1, packed_cols], Some(DType::Uint32)).unwrap(),
+                    );
+                }),
+            ),
+        ];
+
+        for (label, mutate) in affine_cases {
+            let mut bad = affine_base.clone();
+            mutate(&mut bad);
+            assert!(
+                TextDecoder::validate_params(&bad, &text_config, Some(&affine_q)).is_err(),
+                "validate_params must reject {label}"
+            );
+            assert!(
+                TextDecoder::from_params(&bad, text_config.clone(), Some(affine_q.clone()))
+                    .is_err(),
+                "from_params must reject {label}"
+            );
+        }
+
+        // Valid mixed-floating affine sidecars (BF16 scales + FP32 biases) must still pass.
+        {
+            let mut mixed = affine_base;
+            let key = "language_model.layers.0.self_attn.o_proj.biases";
+            let b_f32 = mixed.get(key).unwrap().astype(DType::Float32).unwrap();
+            mixed.insert(key.into(), b_f32);
+            TextDecoder::validate_params(&mixed, &text_config, Some(&affine_q)).unwrap();
+            let _ = TextDecoder::from_params(&mixed, text_config.clone(), Some(affine_q)).unwrap();
+        }
+
+        // 3. MXFP4 packed checkpoint rejects unexpected `.biases`.
+        let mxfp4_q = AsrQuantization {
+            bits: 4,
+            group_size: 32,
+            mode: "mxfp4".into(),
+        };
+        let mut mxfp4_bad = build_params(Some(&mxfp4_q));
+        mxfp4_bad.insert(
+            "language_model.layers.0.self_attn.o_proj.biases".into(),
+            MxArray::zeros(
+                &[hidden_size as i64, (num_heads * head_dim / 32) as i64],
+                Some(DType::BFloat16),
+            )
+            .unwrap(),
+        );
+        assert!(TextDecoder::validate_params(&mxfp4_bad, &text_config, Some(&mxfp4_q)).is_err());
+        assert!(TextDecoder::from_params(&mxfp4_bad, text_config, Some(mxfp4_q)).is_err());
+    }
+
+    #[test]
+    fn audio_attention_and_layer_from_params_reject_misaligned_shapes() {
+        let num_mel_bins = 16usize;
+        let downsample = 8usize;
+        let d_model = 16usize;
+        let heads = 4usize;
+        let ffn_dim = 24usize;
+        let output_dim = 16usize;
+        let post_freq = AudioTower::post_cnn_length(num_mel_bins);
+        let conv_out_in = downsample * post_freq;
+
+        let config = AudioConfig {
+            d_model,
+            downsample_hidden_size: downsample,
+            encoder_attention_heads: heads,
+            encoder_ffn_dim: ffn_dim,
+            encoder_layers: 1,
+            max_position_embeddings: 32,
+            n_window: 4,
+            n_window_infer: 8,
+            num_mel_bins,
+            output_dim,
+            conv_chunksize: Some(64),
+        };
+
+        let mut base = HashMap::new();
+        base.insert(
+            "audio_tower.conv2d1.weight".into(),
+            det_tensor(&[downsample as i64, 3, 3, 1], 1, 0.2, DType::Float32),
+        );
+        base.insert(
+            "audio_tower.conv2d1.bias".into(),
+            det_tensor(&[downsample as i64], 2, 0.05, DType::Float32),
+        );
+        base.insert(
+            "audio_tower.conv2d2.weight".into(),
+            det_tensor(
+                &[downsample as i64, 3, 3, downsample as i64],
+                3,
+                0.2,
+                DType::Float32,
+            ),
+        );
+        base.insert(
+            "audio_tower.conv2d2.bias".into(),
+            det_tensor(&[downsample as i64], 4, 0.05, DType::Float32),
+        );
+        base.insert(
+            "audio_tower.conv2d3.weight".into(),
+            det_tensor(
+                &[downsample as i64, 3, 3, downsample as i64],
+                5,
+                0.2,
+                DType::Float32,
+            ),
+        );
+        base.insert(
+            "audio_tower.conv2d3.bias".into(),
+            det_tensor(&[downsample as i64], 6, 0.05, DType::Float32),
+        );
+        base.insert(
+            "audio_tower.conv_out.weight".into(),
+            det_tensor(
+                &[d_model as i64, conv_out_in as i64],
+                7,
+                0.2,
+                DType::Float32,
+            ),
+        );
+        let lp = "audio_tower.layers.0";
+        for (name, shape, seed) in [
+            (
+                "self_attn.q_proj.weight",
+                vec![d_model as i64, d_model as i64],
+                10,
+            ),
+            ("self_attn.q_proj.bias", vec![d_model as i64], 11),
+            (
+                "self_attn.k_proj.weight",
+                vec![d_model as i64, d_model as i64],
+                12,
+            ),
+            ("self_attn.k_proj.bias", vec![d_model as i64], 13),
+            (
+                "self_attn.v_proj.weight",
+                vec![d_model as i64, d_model as i64],
+                14,
+            ),
+            ("self_attn.v_proj.bias", vec![d_model as i64], 15),
+            (
+                "self_attn.out_proj.weight",
+                vec![d_model as i64, d_model as i64],
+                16,
+            ),
+            ("self_attn.out_proj.bias", vec![d_model as i64], 17),
+            ("self_attn_layer_norm.weight", vec![d_model as i64], 18),
+            ("self_attn_layer_norm.bias", vec![d_model as i64], 19),
+            ("fc1.weight", vec![ffn_dim as i64, d_model as i64], 20),
+            ("fc1.bias", vec![ffn_dim as i64], 21),
+            ("fc2.weight", vec![d_model as i64, ffn_dim as i64], 22),
+            ("fc2.bias", vec![d_model as i64], 23),
+            ("final_layer_norm.weight", vec![d_model as i64], 24),
+            ("final_layer_norm.bias", vec![d_model as i64], 25),
+        ] {
+            base.insert(
+                format!("{lp}.{name}"),
+                det_tensor(&shape, seed, 0.1, DType::Float32),
+            );
+        }
+        base.insert(
+            "audio_tower.ln_post.weight".into(),
+            det_tensor(&[d_model as i64], 30, 0.1, DType::Float32),
+        );
+        base.insert(
+            "audio_tower.ln_post.bias".into(),
+            det_tensor(&[d_model as i64], 31, 0.1, DType::Float32),
+        );
+        base.insert(
+            "multi_modal_projector.linear_1.weight".into(),
+            det_tensor(&[d_model as i64, d_model as i64], 32, 0.1, DType::Float32),
+        );
+        base.insert(
+            "multi_modal_projector.linear_1.bias".into(),
+            det_tensor(&[d_model as i64], 33, 0.1, DType::Float32),
+        );
+        base.insert(
+            "multi_modal_projector.linear_2.weight".into(),
+            det_tensor(
+                &[output_dim as i64, d_model as i64],
+                34,
+                0.1,
+                DType::Float32,
+            ),
+        );
+        base.insert(
+            "multi_modal_projector.linear_2.bias".into(),
+            det_tensor(&[output_dim as i64], 35, 0.1, DType::Float32),
+        );
+
+        // Baseline valid checkpoint loads cleanly.
+        let attn_prefix = format!("{lp}.self_attn");
+        assert!(AudioAttention::from_params(&base, &attn_prefix, &config).is_ok());
+        assert!(AudioEncoderLayer::from_params(&base, 0, &config).is_ok());
+        assert!(AudioTower::from_params(&base, config.clone()).is_ok());
+
+        let d = d_model as i64;
+        let f = ffn_dim as i64;
+
+        // 1. Offsetting Q/K row counts (`d_model - 1` + `d_model + 1` + `d_model` == `3 * d_model`)
+        //    would pass concatenation without per-projection shape validation and shift K rows into Q.
+        let attn_cases: Vec<(&str, &str, Box<dyn Fn(&mut HashMap<String, MxArray>)>)> = vec![
+            (
+                "offsetting Q/K weights and biases",
+                "q_proj.weight",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.self_attn.q_proj.weight"),
+                        det_tensor(&[d - 1, d], 90, 0.1, DType::Float32),
+                    );
+                    p.insert(
+                        format!("{lp}.self_attn.q_proj.bias"),
+                        det_tensor(&[d - 1], 91, 0.1, DType::Float32),
+                    );
+                    p.insert(
+                        format!("{lp}.self_attn.k_proj.weight"),
+                        det_tensor(&[d + 1, d], 92, 0.1, DType::Float32),
+                    );
+                    p.insert(
+                        format!("{lp}.self_attn.k_proj.bias"),
+                        det_tensor(&[d + 1], 93, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "offsetting Q/K biases only",
+                "q_proj.bias",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.self_attn.q_proj.bias"),
+                        det_tensor(&[d - 1], 94, 0.1, DType::Float32),
+                    );
+                    p.insert(
+                        format!("{lp}.self_attn.k_proj.bias"),
+                        det_tensor(&[d + 1], 95, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "wrong v_proj.weight rows",
+                "v_proj.weight",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.self_attn.v_proj.weight"),
+                        det_tensor(&[d - 1, d], 96, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "1-row out_proj.weight",
+                "out_proj.weight",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.self_attn.out_proj.weight"),
+                        det_tensor(&[1, d], 97, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "1-elem out_proj.bias",
+                "out_proj.bias",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.self_attn.out_proj.bias"),
+                        det_tensor(&[1], 98, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+        ];
+
+        for (label, expected_substr, mutate) in attn_cases {
+            let mut bad = base.clone();
+            mutate(&mut bad);
+            let attn_err = AudioAttention::from_params(&bad, &attn_prefix, &config)
+                .err()
+                .unwrap_or_else(|| panic!("AudioAttention::from_params must reject {label}"));
+            assert!(
+                attn_err.reason.contains(expected_substr),
+                "{label}: unexpected AudioAttention error: {:?}",
+                attn_err.reason
+            );
+            let tower_err = AudioTower::from_params(&bad, config.clone())
+                .err()
+                .unwrap_or_else(|| panic!("AudioTower::from_params must reject {label}"));
+            assert!(
+                tower_err.reason.contains(expected_substr),
+                "{label}: unexpected AudioTower error: {:?}",
+                tower_err.reason
+            );
+        }
+
+        // 2. Encoder layer MLP and LayerNorm shape mismatches.
+        let layer_cases: Vec<(&str, &str, Box<dyn Fn(&mut HashMap<String, MxArray>)>)> = vec![
+            (
+                "wrong fc1.weight shape",
+                "fc1.weight",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.fc1.weight"),
+                        det_tensor(&[f - 1, d], 101, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "wrong fc1.bias shape",
+                "fc1.bias",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.fc1.bias"),
+                        det_tensor(&[1], 102, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "1-row fc2.weight",
+                "fc2.weight",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.fc2.weight"),
+                        det_tensor(&[1, f], 103, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "1-elem fc2.bias",
+                "fc2.bias",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.fc2.bias"),
+                        det_tensor(&[1], 104, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "wrong self_attn_layer_norm.weight",
+                "self_attn_layer_norm.weight",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.self_attn_layer_norm.weight"),
+                        det_tensor(&[1], 105, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "wrong self_attn_layer_norm.bias",
+                "self_attn_layer_norm.bias",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.self_attn_layer_norm.bias"),
+                        det_tensor(&[1], 106, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "wrong final_layer_norm.weight",
+                "final_layer_norm.weight",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.final_layer_norm.weight"),
+                        det_tensor(&[1], 107, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+            (
+                "wrong final_layer_norm.bias",
+                "final_layer_norm.bias",
+                Box::new(move |p| {
+                    p.insert(
+                        format!("{lp}.final_layer_norm.bias"),
+                        det_tensor(&[1], 108, 0.1, DType::Float32),
+                    );
+                }),
+            ),
+        ];
+
+        for (label, expected_substr, mutate) in layer_cases {
+            let mut bad = base.clone();
+            mutate(&mut bad);
+            let layer_err = AudioEncoderLayer::from_params(&bad, 0, &config)
+                .err()
+                .unwrap_or_else(|| panic!("AudioEncoderLayer::from_params must reject {label}"));
+            assert!(
+                layer_err.reason.contains(expected_substr),
+                "{label}: unexpected AudioEncoderLayer error: {:?}",
+                layer_err.reason
+            );
+            let tower_err = AudioTower::from_params(&bad, config.clone())
+                .err()
+                .unwrap_or_else(|| panic!("AudioTower::from_params must reject {label}"));
+            assert!(
+                tower_err.reason.contains(expected_substr),
+                "{label}: unexpected AudioTower error: {:?}",
+                tower_err.reason
+            );
+        }
     }
 }

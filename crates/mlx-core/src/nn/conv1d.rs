@@ -88,11 +88,8 @@ impl Conv1d {
         })
     }
 
-    /// Forward pass: applies 1D convolution.
-    ///
-    /// Input shape: `[batch, seq_len, in_channels]`
-    /// Output shape: `[batch, seq_len_out, out_channels]`
-    pub fn forward(&self, input: &MxArray) -> Result<MxArray> {
+    /// Forward pass without bias addition.
+    pub fn forward_without_bias(&self, input: &MxArray) -> Result<MxArray> {
         let handle = unsafe {
             sys::mlx_conv1d(
                 input.handle.0,
@@ -103,7 +100,15 @@ impl Conv1d {
                 self.groups,
             )
         };
-        let result = MxArray::from_handle(handle, "conv1d")?;
+        MxArray::from_handle(handle, "conv1d")
+    }
+
+    /// Forward pass: applies 1D convolution.
+    ///
+    /// Input shape: `[batch, seq_len, in_channels]`
+    /// Output shape: `[batch, seq_len_out, out_channels]`
+    pub fn forward(&self, input: &MxArray) -> Result<MxArray> {
+        let result = self.forward_without_bias(input)?;
 
         if let Some(ref b) = self.bias {
             result.add(b)
