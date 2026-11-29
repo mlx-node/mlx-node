@@ -1097,7 +1097,40 @@ describe('assertMetallibIntegrity', () => {
   it('rejects the 053e43fe fork-pin inventory', () => {
     const forkPin = metallibWith(['steel_attention', 'sdpa_vector', 'sdpa_vector_segmented_verify_2pass_1', 'qmv_sg8']);
     expect(() => assertMetallibIntegrity(forkPin, { path: 'x', minBytes: 1 })).toThrow(
-      /missing expected kernel\(s\) sdpa_blocked_scale_copy, seq_gated_delta/,
+      /missing expected kernel\(s\) sdpa_blocked_scale_copy, seq_gated_delta, sdpa_split_reduce/,
+    );
+  });
+
+  it('rejects the previous 76276123a pin inventory', () => {
+    const prevPin = metallibWith([
+      'steel_attention',
+      'sdpa_vector',
+      'sdpa_blocked_scale_copy',
+      'seq_gated_delta',
+      'affine_qmv_wide',
+      'steel_gemm_segmented_nax',
+      'steel_attention_dsplit',
+      'steel_gemm_thin_nax',
+      'steel_gemm_fused_nax_',
+      'affine_qmm_t_nax_',
+      'steel_attention_dsplit_',
+    ]);
+    expect(() => assertMetallibIntegrity(prevPin, { path: 'x', minBytes: 1 })).toThrow(
+      /missing expected kernel\(s\) sdpa_split_reduce/,
+    );
+    // Even with the new base marker added, missing the new NAX pin markers fails.
+    const prevNax = metallibWith([
+      ...BASE_KERNEL_MARKERS,
+      'affine_qmv_wide',
+      'steel_gemm_segmented_nax',
+      'steel_attention_dsplit',
+      'steel_gemm_thin_nax',
+      'steel_gemm_fused_nax_',
+      'affine_qmm_t_nax_',
+      'steel_attention_dsplit_',
+    ]);
+    expect(() => assertMetallibIntegrity(prevNax, { path: 'x', minBytes: 1 })).toThrow(
+      /missing NAX kernel\(s\) affine_qmv_nax, affine_qmm_t_int_nax/,
     );
   });
 

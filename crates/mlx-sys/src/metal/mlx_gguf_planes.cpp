@@ -864,7 +864,9 @@ bool mlx_test_gguf_planes_gpu_seconds(mlx_array* const* outs, size_t n, double* 
   try {
     if (!outs || !seconds) return false;
     auto s = default_stream(Device::gpu);
-    auto [ops, mb] = metal::device(Device::gpu).get_max_ops_mb_per_buffer();
+    auto [default_ops, default_mb] = metal::device(Device::gpu).get_default_max_ops_mb_per_buffer();
+    int ops = env::max_ops_per_buffer(default_ops);
+    int mb = env::max_mb_per_buffer(default_mb);
     if (ops < 1000000 || mb < 1000000) {
       std::fprintf(stderr, "mlx_test_gguf_planes_gpu_seconds: buffer limits %d ops / %d MB split units\n", ops, mb);
       return false;

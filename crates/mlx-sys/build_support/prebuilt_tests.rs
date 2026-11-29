@@ -518,10 +518,16 @@ fn prebuilt_build_key_is_lf_crlf_invariant_and_matches_pinned_keys() {
     );
 
     let windows_defines = pin_cuda_arch(portable_cmake_defines(false, "windows", "aarch64", None));
+    assert!(
+        windows_defines
+            .iter()
+            .any(|(k, v)| k == "CMAKE_INSTALL_BINDIR" && v == "."),
+        "Windows portable_cmake_defines must pin CMAKE_INSTALL_BINDIR=. so openblas.dll installs at <dst>/openblas.dll"
+    );
     let windows_key = prebuilt_build_key(&manifest_dir, &windows_defines).unwrap();
     assert_eq!(
         &windows_key[..8],
-        "5db20dc6",
+        "4f58dd63",
         "Windows prebuilt build key regressed: {windows_key}"
     );
 }

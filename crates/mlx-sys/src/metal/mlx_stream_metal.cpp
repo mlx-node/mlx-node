@@ -19,6 +19,7 @@ bool d256_full_sdpa_available(bool effective_dtype_is_float32) {
 
 bool d256_full_sdpa_would_use(
     bool effective_dtype_is_float32,
+    int64_t batch_heads,
     int32_t query_head_dim,
     int32_t value_head_dim,
     int32_t query_length,
@@ -28,13 +29,22 @@ bool d256_full_sdpa_would_use(
   if (query_head_dim != 256 || value_head_dim != 256 || query_length <= 8) {
     return false;
   }
+  // MLX fast.cpp rejects mask_mode == "causal" combined with an array mask.
+  if (do_causal && has_array_mask) {
+    return false;
+  }
   // A causal mask needs q <= k; with no mask at all D=256 always falls back.
   if (!has_array_mask && !(do_causal && query_length <= key_length)) {
     return false;
   }
-  if (query_length >= 1024 &&
-      d256_full_sdpa_available(effective_dtype_is_float32)) {
-    return true;
+  if (d256_full_sdpa_available(effective_dtype_is_float32)) {
+    if (query_length >= 1024) {
+      return true;
+    }
+    if (!effective_dtype_is_float32 && query_length >= 512 &&
+        batch_heads >= 8) {
+      return true;
+    }
   }
   return !mlx::core::metal::is_nax_available() &&
       !effective_dtype_is_float32 && do_causal && !has_array_mask &&
@@ -127,6 +137,7 @@ int32_t mlx_metal_d256_full_sdpa_available(
 // GPU stream and inference (training forces the fused forward for logsumexp).
 int32_t mlx_metal_d256_full_sdpa_would_use(
     bool effective_dtype_is_float32,
+    int64_t batch_heads,
     int32_t query_head_dim,
     int32_t value_head_dim,
     int32_t query_length,
@@ -142,6 +153,7 @@ int32_t mlx_metal_d256_full_sdpa_would_use(
   try {
     *out_would_use = d256_full_sdpa_would_use(
         effective_dtype_is_float32,
+        batch_heads,
         query_head_dim,
         value_head_dim,
         query_length,
@@ -154,6 +166,7 @@ int32_t mlx_metal_d256_full_sdpa_would_use(
   }
 #else
   (void)effective_dtype_is_float32;
+  (void)batch_heads;
   (void)query_head_dim;
   (void)value_head_dim;
   (void)query_length;

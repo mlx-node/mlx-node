@@ -214,6 +214,7 @@ fn probe_execution(config: &BenchConfig) -> BenchResult<ExecutionProbe> {
     let predicate_status = unsafe {
         mlx_sys::mlx_metal_d256_full_sdpa_would_use(
             false,
+            i64::from(NUM_QUERY_HEADS),
             HEAD_SIZE as i32,
             HEAD_SIZE as i32,
             query_length,

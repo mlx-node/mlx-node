@@ -239,27 +239,32 @@ export const KQUANT_NAX_KERNEL_MARKERS = [
 
 /**
  * Kernel names present in every healthy mlx.metallib from the vendored MLX.
- * `sdpa_blocked_scale_copy` and `seq_gated_delta` are absent from the previous
- * pin (053e43fe), so a stale metallib from that pin fails here.
+ * `sdpa_blocked_scale_copy` and `seq_gated_delta` are absent from 053e43fe,
+ * and `sdpa_split_reduce` (upstream #4723) is absent from the previous pin
+ * (76276123a), so a stale metallib from either pin fails here.
  */
 export const BASE_KERNEL_MARKERS = [
   'steel_attention',
   'sdpa_vector',
   'sdpa_blocked_scale_copy',
   'seq_gated_delta',
+  'sdpa_split_reduce',
 ] as const;
 
 /**
- * NAX gen-17 kernel names of the current MLX pin (bcad39304). Their absence
+ * NAX gen-17 kernel names of the current MLX pin (84be893fe). Their absence
  * means a stale or NAX-less metallib was selected; `steel_attention_dsplit` is
- * absent from the pin before last (053e43fe) and `steel_gemm_thin_nax`
- * (upstream #4654) from the previous one (e091d6784).
+ * absent from 053e43fe, `steel_gemm_thin_nax` (upstream #4654) from e091d6784,
+ * and `affine_qmv_nax` (upstream #4781) / `affine_qmm_t_int_nax` (upstream #4802)
+ * from the previous pin (76276123a).
  */
 export const NAX_KERNEL_MARKERS = [
   'affine_qmv_wide',
   'steel_gemm_segmented_nax',
   'steel_attention_dsplit',
   'steel_gemm_thin_nax',
+  'affine_qmv_nax',
+  'affine_qmm_t_int_nax',
 ] as const;
 
 export function hostAppleTriple(arch: string = process.arch): string {
@@ -758,7 +763,12 @@ export function assertPagedMetallibIntegrity(metallib: Buffer, opts: { path: str
  * `steel_attention_nax.metal`). MLX compiles those files only under its NAX
  * condition, and no other MLX kernel file mentions `nax`.
  */
-export const MLX_NAX_ONLY_MARKERS = ['steel_gemm_fused_nax_', 'affine_qmm_t_nax_', 'steel_attention_dsplit_'] as const;
+export const MLX_NAX_ONLY_MARKERS = [
+  'steel_gemm_fused_nax_',
+  'affine_qmm_t_nax_',
+  'steel_attention_dsplit_',
+  'affine_qmv_nax_',
+] as const;
 
 /**
  * A built mlx.metallib must carry MLX's NAX kernels: with the 26.2 deployment

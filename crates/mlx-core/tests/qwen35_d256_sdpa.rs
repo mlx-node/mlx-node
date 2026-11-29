@@ -27,7 +27,7 @@ fn d256_available(effective_dtype_is_float32: bool) -> bool {
 
 fn assert_fused_matches_explicit_mask(query_len: i64, key_len: i64) {
     assert!(d256_available(false), "NAX BF16 D=256 route is required");
-    assert!(query_len >= 1_024);
+    assert!(query_len >= 512);
     assert!(key_len >= query_len);
     assert!(would_use_fused_d256(query_len, key_len));
 
@@ -55,7 +55,8 @@ fn assert_fused_matches_explicit_mask(query_len: i64, key_len: i64) {
     .expect("values");
     let scale = 1.0 / (HEAD_SIZE as f64).sqrt();
 
-    // No array mask: this takes the fused D=256 path on NAX for q >= 1024.
+    // No array mask: this takes the fused D=256 path on NAX for q >= 512
+    // when B*H >= 8 (BF16/FP16) or q >= 1024 for any B*H.
     let fused = scaled_dot_product_attention_causal(&queries, &keys, &values, scale)
         .expect("fused causal SDPA");
 
@@ -99,7 +100,8 @@ fn assert_fused_matches_explicit_mask(query_len: i64, key_len: i64) {
 }
 
 /// FP32 attention from primitives (MLX's unfused graph). Any `fast::` SDPA
-/// call, even with an explicit mask, now takes the fused NAX kernel at q >= 1024.
+/// call, even with an explicit mask, now takes the fused NAX kernel at
+/// q >= 512 (BF16/FP16 with B*H >= 8) or q >= 1024.
 fn primitive_reference(
     queries: &MxArray,
     keys: &MxArray,
@@ -146,11 +148,19 @@ fn would_use_fused_d256_for_dtype(
     query_len: i64,
     key_len: i64,
 ) -> bool {
-    would_use_fused_d256_with(effective_dtype_is_float32, query_len, key_len, true, false)
+    would_use_fused_d256_with(
+        effective_dtype_is_float32,
+        BATCH * QUERY_HEADS,
+        query_len,
+        key_len,
+        true,
+        false,
+    )
 }
 
 fn would_use_fused_d256_with(
     effective_dtype_is_float32: bool,
+    batch_heads: i64,
     query_len: i64,
     key_len: i64,
     do_causal: bool,
@@ -160,6 +170,7 @@ fn would_use_fused_d256_with(
     let status = unsafe {
         mlx_sys::mlx_metal_d256_full_sdpa_would_use(
             effective_dtype_is_float32,
+            batch_heads,
             HEAD_SIZE as i32,
             HEAD_SIZE as i32,
             i32::try_from(query_len).expect("query length"),
@@ -176,13 +187,72 @@ fn would_use_fused_d256_with(
 #[test]
 #[ignore = "requires a NAX Metal GPU; explicit execution must fail when the fused route is unavailable"]
 fn d256_fused_sdpa_matches_fallback_across_boundaries() {
-    assert!(!would_use_fused_d256(1_023, 8_192));
-    assert!(would_use_fused_d256_with(false, 1_024, 8_192, false, true));
+    // Half-precision with B*H >= 8 uses the fused NAX kernel from q=512 (#4893).
+    assert!(!would_use_fused_d256(511, 8_192));
+    assert!(would_use_fused_d256(512, 8_192));
+    assert!(would_use_fused_d256(1_023, 8_192));
+    assert!(would_use_fused_d256(1_024, 8_192));
+
+    // Half-precision with B*H < 8 stays on fallback below q=1024.
     assert!(!would_use_fused_d256_with(
-        false, 2_048, 8_192, false, false
+        false, 7, 512, 8_192, true, false
+    ));
+    assert!(!would_use_fused_d256_with(
+        false, 7, 1_023, 8_192, true, false
+    ));
+    assert!(would_use_fused_d256_with(
+        false, 7, 1_024, 8_192, true, false
+    ));
+    assert!(would_use_fused_d256_with(false, 8, 512, 8_192, true, false));
+
+    // FP32 (even with TF32 enabled) stays on fallback below q=1024.
+    assert!(!would_use_fused_d256_for_dtype(true, 512, 8_192));
+    assert!(!would_use_fused_d256_for_dtype(true, 1_023, 8_192));
+    assert_eq!(
+        would_use_fused_d256_for_dtype(true, 1_024, 8_192),
+        d256_available(true),
+    );
+
+    // Array mask vs no mask vs invalid causal+array-mask combination.
+    assert!(!would_use_fused_d256_with(
+        false,
+        BATCH * QUERY_HEADS,
+        511,
+        8_192,
+        false,
+        true
+    ));
+    assert!(would_use_fused_d256_with(
+        false,
+        BATCH * QUERY_HEADS,
+        512,
+        8_192,
+        false,
+        true
+    ));
+    assert!(would_use_fused_d256_with(
+        false, 7, 1_024, 8_192, false, true
+    ));
+    assert!(!would_use_fused_d256_with(
+        false,
+        BATCH * QUERY_HEADS,
+        2_048,
+        8_192,
+        false,
+        false
+    ));
+    assert!(!would_use_fused_d256_with(
+        false,
+        BATCH * QUERY_HEADS,
+        2_048,
+        8_192,
+        true,
+        true
     ));
 
     for (query_len, key_len) in [
+        (512, 8_192),
+        (519, 4_129),
         (1_024, 8_192),
         // Ragged Q and K tiles with a non-zero causal diagonal offset.
         (1_031, 4_129),

@@ -1,6 +1,7 @@
 #include "mlx_common.h"
 
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -43,14 +44,20 @@ bool selector_pipeline_supported(const array& output, int required_threads) {
   const auto state = custom->state();
   const auto& name = std::get<0>(state);
   const auto& source = std::get<1>(state);
-  const auto& [tx, ty, tz] = std::get<3>(state);
+  const auto source_hash = std::get<2>(state);
+  const auto& [tx, ty, tz] = std::get<4>(state);
+  const auto compile_options = std::get<11>(state);
   if (tx != required_threads || ty != 1 || tz != 1)
     throw std::runtime_error("selector threadgroup violates its algorithm contract");
   auto& device = mlx::core::metal::device(custom->stream().device);
-  // CustomKernel::eval_gpu's library key; any other key compiles the source
-  // a second time.
+  // Matches CustomKernel::eval_gpu's library key (`{name}_{source_hash:x}_{compile_options}`);
+  // any other key compiles the source a second time.
+  char lib_suffix[48];
+  std::snprintf(lib_suffix, sizeof(lib_suffix), "_%zx_%d", source_hash,
+                compile_options);
+  const std::string lib_name = name + lib_suffix;
   auto* library = device.get_library(
-      custom->library_name(), mlx::core::CompileOptions(std::get<10>(state)),
+      lib_name, mlx::core::fast::CompileOptions(compile_options),
       [&source] { return mlx::core::metal::utils() + source; });
   auto* pipeline = device.get_kernel(name, library);
   const bool supported = pipeline->threadExecutionWidth() == kSimdWidth &&

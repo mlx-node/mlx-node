@@ -1226,11 +1226,13 @@ fn a_decode_row_scores_like_its_verify_row() {
 const HIDDEN: usize = 5_120;
 
 /// A query projection as the model runs one: hidden rows `[rows, 5120]`
-/// times a `[hq * d, 5120]` weight, bf16 or 4-bit affine (group 64), then the
-/// per-head RMS norm (eps 1e-6) with channel 5 of every head lifted `lift`
-/// times (an outlier channel; 1 for none).
+/// times a `[hq * d, 5120]` weight, bf16 or 4-bit affine (group 64, tiled to
+/// `a4g64@t64` as Qwen3.5 27B/35B loads its `q_proj` so 8-row verify uses the
+/// FP16-weight `kquant_m8_nax` tier rather than upstream `#4781`'s 8-bit BF16
+/// `affine_qmv_nax`), then the per-head RMS norm (eps 1e-6) with channel 5 of
+/// every head lifted `lift` times (an outlier channel; 1 for none).
 struct Projection {
-    linear: crate::nn::linear::Linear,
+    linear: crate::models::quantized_linear::LinearProj,
     norm: MxArray,
     hq: usize,
     d: usize,
@@ -1266,14 +1268,24 @@ impl Projection {
             let packed = MxArray::from_handle(packed, "packed").unwrap();
             let scales = MxArray::from_handle(scales, "scales").unwrap();
             let biases = MxArray::from_handle(biases, "biases").unwrap();
-            let mut linear =
-                crate::nn::linear::Linear::new(HIDDEN as u32, out as u32, Some(false)).unwrap();
-            linear
-                .load_quantized_mode(&packed, &scales, Some(&biases), 64, 4, "affine")
-                .unwrap();
-            linear
+            let mut q = crate::models::quantized_linear::QuantizedLinear::new(
+                packed,
+                scales,
+                Some(biases),
+                None,
+                64,
+                4,
+                "affine".to_string(),
+            );
+            assert!(
+                q.tile_kquant_layout_any_shape().unwrap(),
+                "4-bit/64 bf16 q_proj [{out}, {HIDDEN}] must tile to a4g64@t64"
+            );
+            crate::models::quantized_linear::LinearProj::Quantized(q)
         } else {
-            crate::nn::linear::Linear::from_weights(&weight, None).unwrap()
+            crate::models::quantized_linear::LinearProj::Standard(
+                crate::nn::linear::Linear::from_weights(&weight, None).unwrap(),
+            )
         };
         let mut norm = vec![1.0f32; d];
         norm[5] = lift;

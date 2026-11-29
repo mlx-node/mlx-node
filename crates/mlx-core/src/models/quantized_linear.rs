@@ -10354,6 +10354,8 @@ mod affine_qmv_wide_lock_tests {
     /// recorded on an M5 (GPU gen 17) before the kernel gained a separate
     /// scale type. Variants: BF16 x with BF16 sidecars, F32 x with F32
     /// sidecars, and BF16 x with F32 sidecars (promoted to the F32 kernel).
+    /// Singleton `[1, ...]` batch views keep every case on `_batch_0` `qmv_wide`
+    /// across NAX (`#4682`), non-NAX `g17p`, and `MLX_ENABLE_TF32=0`.
     #[test]
     fn affine_qmv_wide_outputs_hash_locked() {
         if !unsafe { sys::mlx_metal_is_available() } {
@@ -10405,11 +10407,26 @@ mod affine_qmv_wide_lock_tests {
                     s16.astype(DType::Float32).unwrap(),
                     b16.astype(DType::Float32).unwrap(),
                 );
+                // Upstream `#4682` routes non-batched `M = 8, N = 2048` (`M*N >= 16384`)
+                // on NAX to `qmm_nax`. A zero-copy `[1, ...]` view clears `non_batched`
+                // while keeping `B = 1` (`_batch_0`), holding all 24 cases on `qmv_wide`
+                // across both NAX (`g17s`/`g17d`/`g17g`) and non-NAX (`g17p`) gen-17 GPUs.
+                let (q16, s16, b16) = (
+                    q16.expand_dims(0).unwrap(),
+                    s16.expand_dims(0).unwrap(),
+                    b16.expand_dims(0).unwrap(),
+                );
+                let (q32, s32, b32) = (
+                    q32.expand_dims(0).unwrap(),
+                    s32.expand_dims(0).unwrap(),
+                    b32.expand_dims(0).unwrap(),
+                );
+                let (s16p, b16p) = (s16p.expand_dims(0).unwrap(), b16p.expand_dims(0).unwrap());
                 for variant in ["bf16", "f32", "bf16x_f32s"] {
                     let mut hash = 0xCBF2_9CE4_8422_2325u64;
                     for m in 2i64..=8 {
                         let xf = pattern(m as u64 * 7 + bits as u64, (m * k) as usize, true);
-                        let x32 = MxArray::from_float32(&xf, &[m, k]).unwrap();
+                        let x32 = MxArray::from_float32(&xf, &[1, m, k]).unwrap();
                         let x16 = x32.astype(DType::BFloat16).unwrap();
                         let y = match variant {
                             "bf16" => qmm(&x16, &q16, &s16, &b16, gs, bits),
@@ -10443,7 +10460,11 @@ mod affine_qmv_wide_lock_tests {
     }
 
     /// The promoted path the mixed primitive replaces: F32 x, F32 kernels,
-    /// then one cast to BF16.
+    /// then one cast to BF16. Set `pin_qmv_wide` for native `qmv_wide` rows
+    /// (`gen >= 15`, `M = 2..=8`, `gs = 32`, `bits = 8`) so a zero-copy
+    /// `[1, N, ...]` weight view clears `non_batched` and holds MLX's reference
+    /// on `_batch_0` `affine_qmv_wide` across both NAX (`#4682` `qmm_splitk_nax`)
+    /// and pre-NAX (`#4787` `affine_qmv_mma`) GPUs.
     fn promoted(
         x: &MxArray,
         w: &MxArray,
@@ -10451,12 +10472,18 @@ mod affine_qmv_wide_lock_tests {
         b: &MxArray,
         gs: i32,
         bits: i32,
+        pin_qmv_wide: bool,
     ) -> Vec<u16> {
-        bf16_bits(
-            &qmm(&x.astype(DType::Float32).unwrap(), w, s, b, gs, bits)
-                .astype(DType::BFloat16)
-                .unwrap(),
-        )
+        let x32 = x.astype(DType::Float32).unwrap();
+        let y = if pin_qmv_wide {
+            let w3 = w.expand_dims(0).unwrap();
+            let s3 = s.expand_dims(0).unwrap();
+            let b3 = b.expand_dims(0).unwrap();
+            qmm(&x32, &w3, &s3, &b3, gs, bits)
+        } else {
+            qmm(&x32, w, s, b, gs, bits)
+        };
+        bf16_bits(&y.astype(DType::BFloat16).unwrap())
     }
 
     fn mixed_ffi(
@@ -10537,7 +10564,8 @@ mod affine_qmv_wide_lock_tests {
                             .unwrap()
                             .astype(DType::BFloat16)
                             .unwrap();
-                        let want = promoted(&x, w, s, b, 32, 8);
+                        let native = gpu_gen >= 15 && k != 64 && k != 128 && (2..=8).contains(&m);
+                        let want = promoted(&x, w, s, b, 32, 8, native);
                         let ctx = format!("N={n} K={k} M={m} seed={seed} amp={amp}");
                         assert_eq!(
                             bf16_bits(&linear.forward(&x).unwrap()),
@@ -10587,7 +10615,7 @@ mod affine_qmv_wide_lock_tests {
             let b = linear.get_biases().unwrap();
             for m in [1i64, 2, 5, 8, 12] {
                 let x = MxArray::random_normal(&[m, 768], 0.0, 1.0, Some(DType::BFloat16)).unwrap();
-                let want = promoted(&x, w, s, b, gs, bits);
+                let want = promoted(&x, w, s, b, gs, bits, false);
                 let got = mixed_ffi(&x, w, s, b, gs, bits).expect("mixed FFI accepts");
                 assert_eq!(bf16_bits(&got), want, "gs={gs} bits={bits} M={m}");
                 cases += 1;
@@ -10601,7 +10629,7 @@ mod affine_qmv_wide_lock_tests {
         let batched =
             MxArray::random_normal(&[3, 4, 768], 0.0, 1.0, Some(DType::BFloat16)).unwrap();
         for x in [&transposed, &batched] {
-            let want = promoted(x, w, s, b, 32, 8);
+            let want = promoted(x, w, s, b, 32, 8, false);
             assert_eq!(bf16_bits(&mixed_ffi(x, w, s, b, 32, 8).unwrap()), want);
             cases += 1;
         }

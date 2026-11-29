@@ -56,8 +56,10 @@ const MIN_CORES: u32 = 40;
 /// `crates/mlx-sys/src/metal/mlx_gguf_planes.{h,cpp}`. A test fails while the last
 /// entry is not the sources' hash: append the new hash, which bumps
 /// [`ROUTE_VERSION`], so stored states never restore across two routes.
-const ROUTE_SOURCES: [&str; 1] =
-    ["65d35fd2f6cc9125e05d69643792ae77bb71e1d5f2957b977776d86a2989a1bf"];
+const ROUTE_SOURCES: [&str; 2] = [
+    "65d35fd2f6cc9125e05d69643792ae77bb71e1d5f2957b977776d86a2989a1bf",
+    "e7febe55a349869eee89ce4fa40a2091fb8946e265eaad30fca35c451d7dfd45",
+];
 /// Hashed into the identity.
 const ROUTE_VERSION: u32 = ROUTE_SOURCES.len() as u32;
 

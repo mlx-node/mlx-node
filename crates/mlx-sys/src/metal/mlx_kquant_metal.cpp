@@ -17,6 +17,7 @@
 #include "mlx/backend/metal/matmul.h"
 #include "mlx/backend/metal/reduce.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx/config.h"
 #include "mlx/transforms_impl.h"
 #include "mlx/utils.h"
 #include "mlx_paged_metallib.h"
@@ -468,7 +469,7 @@ load_kernel(metal::Device &d, const std::string &kname,
 // diagnostic), prints each distinct (kernel, M, N, K) the dispatcher
 // requests, once.
 void log_route(const std::string &kname, int M, int N, int K) {
-  static const bool enabled = env::get_var("MLX_METAL_COMMAND_TRACE", 0) >= 1;
+  static const bool enabled = config::get("MLX_METAL_COMMAND_TRACE", 0) >= 1;
   if (!enabled) {
     return;
   }
