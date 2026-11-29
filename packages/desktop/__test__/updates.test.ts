@@ -51,10 +51,15 @@ describe('release update feed', () => {
     expect(canAutoUpdate(release)).toBe(true);
   });
 
+  it('enables stable Linux arm64 release packages', () => {
+    expect(canAutoUpdate({ ...release, platform: 'linux' })).toBe(true);
+  });
+
   it.each([
     { packaged: false },
     { enabled: false },
-    { platform: 'linux' },
+    { platform: 'linux', arch: 'x64' },
+    { platform: 'linux', version: '0.0.14-rc.1' },
     { platform: 'win32' },
     { windowsStore: true },
     { arch: 'x64' },
@@ -342,6 +347,95 @@ describe('desktop updates', () => {
       expect(finalQuit).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('Linux .deb updates', () => {
+  function linuxHarness() {
+    const native = new NativeUpdater();
+    const requestQuit = vi.fn();
+    const report = vi.fn();
+    const updater = createDesktopUpdater({
+      enabled: true,
+      systemVersion: '6.11.0-1016-nvidia',
+      native,
+      squirrel: native,
+      installOnPlainQuit: false,
+      isSystemSupported: () => true,
+      onChange: vi.fn(),
+      requestQuit,
+      report,
+    });
+    return { native, updater, requestQuit, report };
+  }
+
+  function quitHandler(updater: ReturnType<typeof linuxHarness>['updater']) {
+    const finalQuit = vi.fn();
+    const report = vi.fn();
+    const quit = createQuitHandler({
+      beginShutdown: () => updater.stop(),
+      shutdown: () => Promise.resolve(),
+      deadlineMs: 14_000,
+      installUpdate: (completeQuit) => updater.installOnQuit(completeQuit),
+      shouldRelaunch: () => false,
+      relaunch: vi.fn(),
+      quit: finalQuit,
+      report,
+    });
+    return { quit, finalQuit, report };
+  }
+
+  it('never installs on quit by itself and ignores the kernel version', () => {
+    const { native } = linuxHarness();
+    expect(native.autoInstallOnAppQuit).toBe(false);
+    expect(native.autoDownload).toBe(true);
+    expect(native.allowPrerelease).toBe(false);
+    expect(native.isUpdateSupported({ version: '0.0.14' })).toBe(true);
+    expect(native.isUpdateSupported({ version: '0.0.14', minimumSystemVersion: '99.0' })).toBe(true);
+    expect(native.isUpdateSupported({ version: '0.0.14-rc.1' })).toBe(false);
+  });
+
+  it('quits normally with a downloaded update unless the user chose Restart to Update', async () => {
+    const { updater, native } = linuxHarness();
+    updater.start();
+    native.emit('update-available');
+    native.emit('update-downloaded');
+    expect(updater.status()).toBe('ready');
+    const { quit, finalQuit } = quitHandler(updater);
+    quit({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(native.quitAndInstall).not.toHaveBeenCalled();
+    expect(finalQuit).toHaveBeenCalledTimes(1);
+  });
+
+  it('installs and relaunches after Restart to Update', async () => {
+    const { updater, native, requestQuit } = linuxHarness();
+    updater.start();
+    native.emit('update-available');
+    native.emit('update-downloaded');
+    const { quit, finalQuit } = quitHandler(updater);
+    requestQuit.mockImplementation(() => quit({ preventDefault: vi.fn() }));
+    updater.restartAndInstall();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(native.quitAndInstall).toHaveBeenCalledTimes(1);
+    expect(native.autoRunAppAfterInstall).toBe(true);
+    // DebUpdater's own app.quit() follows; this handler only releases the gate.
+    expect(finalQuit).not.toHaveBeenCalled();
+  });
+
+  it('finishes quitting when dpkg or the password prompt fails inside quitAndInstall', async () => {
+    const { updater, native, requestQuit, report } = linuxHarness();
+    updater.start();
+    native.emit('update-available');
+    native.emit('update-downloaded');
+    const { quit, finalQuit } = quitHandler(updater);
+    requestQuit.mockImplementation(() => quit({ preventDefault: vi.fn() }));
+    // BaseUpdater.install() catches the failure and emits 'error' before quitAndInstall returns.
+    native.quitAndInstall.mockImplementation(() => native.emit('error', new Error('Request dismissed')));
+    updater.restartAndInstall();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(finalQuit).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('minimum macOS version', () => {

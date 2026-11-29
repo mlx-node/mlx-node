@@ -46,7 +46,10 @@ export function isWindowsStoreRuntime(proc: { platform?: string; windowsStore?: 
   return proc.platform === 'win32' && proc.windowsStore === true;
 }
 
-/** Only signed, packaged stable builds participate in the public release feed. */
+/**
+ * Only packaged stable release builds participate in the public release feed: signed macOS arm64, and the Linux arm64
+ * `.deb` (DGX Spark).
+ */
 export function canAutoUpdate(options: {
   packaged: boolean;
   enabled: boolean;
@@ -59,7 +62,7 @@ export function canAutoUpdate(options: {
     options.packaged &&
     options.enabled &&
     options.windowsStore !== true &&
-    options.platform === 'darwin' &&
+    (options.platform === 'darwin' || options.platform === 'linux') &&
     options.arch === 'arm64' &&
     STABLE_VERSION.test(options.version)
   );
@@ -109,7 +112,7 @@ export interface UpdateClient extends Pick<
   on(event: 'download-progress', listener: (progress: { percent: number }) => void): unknown;
 }
 
-/** No-op update client used on non-macOS hosts so `MacUpdater` is never constructed there. */
+/** No-op update client used where no updater applies, so `MacUpdater` or `DebUpdater` is never constructed there. */
 export function createNoopUpdateClient(): UpdateClient {
   return {
     autoDownload: false,
@@ -129,12 +132,26 @@ export function createDesktopUpdater(options: {
   enabled: boolean;
   systemVersion: string;
   native: UpdateClient;
-  /** Electron's native staging event is later than MacUpdater's download event. */
+  /**
+   * The "payload staged" event. On macOS Electron's Squirrel event, later than MacUpdater's download event; on Linux
+   * DebUpdater's own `update-downloaded`, since `dpkg -i` installs straight from the downloaded file.
+   */
   squirrel: { on(event: 'update-downloaded', listener: () => void): unknown };
+  /**
+   * Install a downloaded update on a plain quit, not only after "Restart to Update". Default true (macOS). Linux passes
+   * false: installing there asks for an administrator password, which must follow the user's click, not a quit.
+   */
+  installOnPlainQuit?: boolean;
+  /** Whether this system meets the feed's `minimumSystemVersion`. Default: the macOS version comparison. */
+  isSystemSupported?: (minimumSystemVersion: string | undefined) => boolean;
   onChange(): void;
   requestQuit(): void;
   report(error: unknown): void;
 }): DesktopUpdater {
+  const installOnPlainQuit = options.installOnPlainQuit ?? true;
+  const isSystemSupported =
+    options.isSystemSupported ??
+    ((minimumSystemVersion: string | undefined) => isMacUpdateSupported(options.systemVersion, minimumSystemVersion));
   let status: UpdateStatus = options.enabled ? 'idle' : 'disabled';
   let percent: number | null = null;
   let started = false;
@@ -193,11 +210,11 @@ export function createDesktopUpdater(options: {
     // Provider/cache configuration comes from Resources/app-update.yml, staged
     // before signing. Stable clients never opt into prereleases or downgrades.
     options.native.autoDownload = true;
-    options.native.autoInstallOnAppQuit = true;
+    options.native.autoInstallOnAppQuit = installOnPlainQuit;
     options.native.allowPrerelease = false;
     options.native.allowDowngrade = false;
     options.native.isUpdateSupported = (info) =>
-      STABLE_VERSION.test(info.version) && isMacUpdateSupported(options.systemVersion, info.minimumSystemVersion);
+      STABLE_VERSION.test(info.version) && isSystemSupported(info.minimumSystemVersion);
     options.squirrel.on('update-downloaded', () => {
       squirrelReady = true;
       finishInstall();
@@ -274,6 +291,7 @@ export function createDesktopUpdater(options: {
       // Staging may fail while the children are draining. In that case finish
       // a normal quit instead of waiting for a native event that will not arrive.
       if (status !== 'ready' && !(installRequested && status === 'installing')) return false;
+      if (!installOnPlainQuit && !installRequested) return false;
       if (!installStarted) {
         installStarted = true;
         completeQuit = finishQuit;
