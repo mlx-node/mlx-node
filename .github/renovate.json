@@ -6,6 +6,18 @@
     {
       "automerge": true,
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"]
+    },
+    {
+      "description": "vp refuses to run unless the vite alias is the exact vite-plus-core that vite-plus pins, so both move in one PR.",
+      "matchPackageNames": ["vite-plus", "@voidzero-dev/vite-plus-core"],
+      "groupName": "vite-plus",
+      "separateMajorMinor": false,
+      "automerge": false
+    },
+    {
+      "description": "Temurin publishes no Windows ARM64 JDK after 21; the CodeSignTool step in desktop-release.yml needs one.",
+      "matchDepNames": ["java-jdk"],
+      "allowedVersions": "21"
     }
   ],
   "lockFileMaintenance": {
