@@ -447,9 +447,9 @@ mod tests {
                         broadband_rms_tol,
                     ),
                     // Tonal signals put empty HF bins near the 1e-5 log floor where
-                    // ~1e-7 FFT butterfly roundoff amplifies in ln(x), matching
-                    // `tests.rs::qwen3_tts_teacher_parity`.
-                    ("tonal", &tonal, 1e-2f32, 1e-3f64),
+                    // ~1e-7 FFT butterfly roundoff amplifies in ln(x) across Apple
+                    // GPU generations (M1/M2 vs M5), while linear error stays < 5e-5.
+                    ("tonal", &tonal, 3e-2f32, 2e-3f64),
                 ] {
                     let gpu = speaker_mel(audio, cfg).unwrap();
                     let (_, frames) = speaker_geometry(audio.len(), cfg).unwrap();

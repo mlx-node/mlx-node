@@ -1444,6 +1444,32 @@ mod tests {
             MxArray::from_float32(&[1.0, 1.0, 0.5, -0.25], &[1, 1, 4])?.astype(DType::BFloat16)?;
         let bias_f32 = MxArray::from_float32(&[-1.0 + delta, -1.0, 0.25, 0.125], &[4])?;
 
+        // Mixed-dtype fused fallbacks use MLX's compiled `sin` (`metal::sin`)
+        // whereas `snake.forward` uses the custom Metal kernel's
+        // `metal::precise::sin`, which can differ by up to 2 F32 ULPs on M1/M2.
+        let assert_f32_ulps = |got: &[f32], want: &[f32], label: &str| {
+            assert_eq!(got.len(), want.len(), "{label}: len");
+            for (idx, (&a, &b)) in got.iter().zip(want).enumerate() {
+                assert!(a.is_finite() && b.is_finite(), "{label}[{idx}]: finite");
+                let ulps = if a == 0.0 && b == 0.0 {
+                    0
+                } else {
+                    assert_eq!(
+                        a.is_sign_negative(),
+                        b.is_sign_negative(),
+                        "{label}[{idx}]: sign mismatch ({a} vs {b})"
+                    );
+                    (i64::from(a.to_bits()) - i64::from(b.to_bits())).abs()
+                };
+                assert!(
+                    ulps <= 2,
+                    "{label}[{idx}]: {a} ({:#010x}) vs {b} ({:#010x}) differs by {ulps} ULPs",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        };
+
         // 1. forward_with_bias: BF16 x + FP32 bias -> Float32 output with nonzero cancellation lane.
         let yb = snake.forward_with_bias(&x_bf16, Some(&bias_f32))?;
         let ref_yb = snake.forward(&x_bf16.add(&bias_f32)?)?;
@@ -1457,11 +1483,7 @@ mod tests {
             yb_vals[0]
         );
         assert_eq!(yb_vals[1], 0.0, "lane 1 exact cancellation must stay 0.0");
-        assert_eq!(
-            yb_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ref_yb_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            "mixed-dtype forward_with_bias must match unfused x.add(bias) -> SnakeBeta bit-for-bit"
-        );
+        assert_f32_ulps(&yb_vals, &ref_yb_vals, "mixed-dtype forward_with_bias");
 
         // 2. forward_with_bias_residual with BF16 x + FP32 bias + BF16 residual (and FP32 residual).
         let res_bf16 =
@@ -1502,11 +1524,7 @@ mod tests {
                 ref_h_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "{label}: fused h must match unfused graph bit-for-bit"
             );
-            assert_eq!(
-                y_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                ref_y_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "{label}: fused y must match unfused graph bit-for-bit"
-            );
+            assert_f32_ulps(&y_vals, &ref_y_vals, label);
         }
 
         // 3. BF16 x + BF16 bias + FP32 residual: `x + bias` still rounds in BF16
@@ -1539,13 +1557,10 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(
-            y_mix_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ref_y_mix
-                .to_float32_vec()?
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>()
+        assert_f32_ulps(
+            &y_mix_vals,
+            &ref_y_mix.to_float32_vec()?,
+            "bf16_x + bf16_bias + f32_res",
         );
         Ok(())
     }
