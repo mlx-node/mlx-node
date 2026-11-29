@@ -685,6 +685,100 @@ impl KVCache {
         })
     }
 
+    /// Fork a reusable prefix into an independently writable cache with
+    /// `extra_rows` of trailing zero capacity beyond `offset` allocated in one
+    /// pass (avoiding a deep-copy followed by a growth copy on the first append).
+    pub(crate) fn fork_with_extra_capacity(&self, extra_rows: usize) -> Result<Self> {
+        if extra_rows == 0 {
+            return self.fork();
+        }
+        let extra = i64::try_from(extra_rows)
+            .ok()
+            .filter(|&r| {
+                i64::from(self.offset)
+                    .checked_add(r)
+                    .is_some_and(|cap| cap <= i64::from(i32::MAX))
+            })
+            .ok_or_else(|| Error::from_reason("KV cache fork capacity overflow"))?;
+        match (&self.keys, &self.values) {
+            (None, None) => Ok(Self {
+                keys: None,
+                values: None,
+                offset: self.offset,
+                step: self.step,
+                pending_rows: self.pending_rows.max(extra),
+            }),
+            (Some(keys), Some(values)) => {
+                if self.offset <= 0 {
+                    return Ok(Self {
+                        keys: None,
+                        values: None,
+                        offset: 0,
+                        step: self.step,
+                        pending_rows: self.pending_rows.max(extra),
+                    });
+                }
+                let offset = i64::from(self.offset);
+                let live_plus_pad = |buf: &MxArray| -> Result<MxArray> {
+                    let live = if buf.shape_at(2)? == offset {
+                        buf.clone()
+                    } else {
+                        buf.slice_axis(2, 0, offset)?
+                    };
+                    let pad = MxArray::zeros(
+                        &[buf.shape_at(0)?, buf.shape_at(1)?, extra, buf.shape_at(3)?],
+                        Some(buf.dtype()?),
+                    )?;
+                    MxArray::concatenate(&live, &pad, 2)
+                };
+                Ok(Self {
+                    keys: Some(live_plus_pad(keys)?),
+                    values: Some(live_plus_pad(values)?),
+                    offset: self.offset,
+                    step: self.step,
+                    pending_rows: 0,
+                })
+            }
+            _ => Err(Error::from_reason(
+                "KVCache::fork_with_extra_capacity found mismatched keys/values state",
+            )),
+        }
+    }
+
+    /// Shrink allocated KV buffers to hold only the live `[0..offset]` rows in
+    /// freshly allocated owned storage so long-lived snapshots (such as
+    /// prepared voice prefixes) do not retain trailing zero padding or pin
+    /// oversized parent allocations.
+    pub(crate) fn compact(&mut self) -> Result<()> {
+        if self.offset <= 0 {
+            self.keys = None;
+            self.values = None;
+            self.offset = 0;
+            return Ok(());
+        }
+        let offset = i64::from(self.offset);
+        match (&mut self.keys, &mut self.values) {
+            (None, None) => Ok(()),
+            (Some(keys), Some(values)) => {
+                if keys.shape_at(2)? > offset {
+                    *keys = keys.slice_axis(2, 0, offset)?.deep_copy()?;
+                }
+                if values.shape_at(2)? > offset {
+                    *values = values.slice_axis(2, 0, offset)?.deep_copy()?;
+                }
+                Ok(())
+            }
+            _ => Err(Error::from_reason(
+                "KVCache::compact found mismatched keys/values state",
+            )),
+        }
+    }
+
+    /// Configured allocation granularity (rows added per growth step).
+    pub(crate) fn growth_step(&self) -> usize {
+        self.step as usize
+    }
+
     /// Broadcast a batch-1 prefix cache `[1, Hkv, offset, D]` to `[batch, Hkv, offset, D]`.
     ///
     /// Returns an error if `batch < 1`, if only one of `keys`/`values` is populated,
@@ -777,18 +871,43 @@ impl KVCache {
 
     /// Retain a bounded suffix. Position encodings must use a separate absolute
     /// cursor: this cache's offset counts resident rows only.
+    ///
+    /// Keeps capacity at `rows + self.step` inside a freshly allocated buffer so
+    /// subsequent appends up to `self.step` rows never trigger a growth copy,
+    /// while never mutating any previously held or forked buffer in place.
     pub(crate) fn retain_recent(&mut self, rows: usize) -> Result<()> {
         if rows >= self.offset as usize {
             return Ok(());
         }
-        let start = i64::from(self.offset) - rows as i64;
+        let keep = i64::try_from(rows)
+            .ok()
+            .filter(|&k| k <= i64::from(i32::MAX))
+            .ok_or_else(|| Error::from_reason("KV cache retain_recent rows overflow"))?;
+        let step = i64::from(self.step);
+        let target_cap = keep
+            .checked_add(step)
+            .filter(|&cap| cap <= i64::from(i32::MAX))
+            .ok_or_else(|| Error::from_reason("KV cache retain_recent capacity overflow"))?;
+        let end = i64::from(self.offset);
+        let start = end - keep;
         for buffer in [&mut self.keys, &mut self.values] {
-            *buffer = buffer
-                .as_ref()
-                .map(|x| x.slice_axis(2, start, i64::from(self.offset))?.deep_copy())
-                .transpose()?;
+            let Some(existing) = buffer.as_ref() else {
+                continue;
+            };
+            let batch = existing.shape_at(0)?;
+            let heads = existing.shape_at(1)?;
+            let dim = existing.shape_at(3)?;
+            let dtype = existing.dtype()?;
+            let new_buf = if keep == 0 {
+                MxArray::zeros(&[batch, heads, target_cap, dim], Some(dtype))?
+            } else {
+                let suffix = existing.slice_axis(2, start, end)?;
+                let pad = MxArray::zeros(&[batch, heads, step, dim], Some(dtype))?;
+                MxArray::concatenate(&suffix, &pad, 2)?
+            };
+            *buffer = Some(new_buf);
         }
-        self.offset = rows as i32;
+        self.offset = keep as i32;
         Ok(())
     }
 
@@ -840,6 +959,12 @@ impl KVCache {
     /// allocation).
     pub(crate) fn capacity(&self) -> Result<i64> {
         self.keys.as_ref().map_or(Ok(0), |keys| keys.shape_at(2))
+    }
+
+    /// Pending row reservation recorded by [`Self::reserve`] before the first
+    /// allocation (0 once allocated or if never reserved).
+    pub(crate) fn pending_rows(&self) -> i64 {
+        self.pending_rows
     }
 
     /// Replace the buffers with `buffer[0:keep_rows]` (the whole buffer when
@@ -906,6 +1031,7 @@ impl KVCache {
     /// Set the cached keys directly (used by fused forward pass).
     pub fn set_keys(&mut self, keys: MxArray) {
         self.keys = Some(keys);
+        self.pending_rows = 0;
     }
 
     /// Set the cached values directly (used by fused forward pass).
@@ -1330,6 +1456,69 @@ mod tests {
         let last = MxArray::from_float32(&[10.], &[1, 1, 1, 1]).unwrap();
         let (keys, _) = cache.update_and_fetch(&last, &last).unwrap();
         assert_eq!(keys.to_float32().unwrap().as_ref(), &[8., 9., 10.]);
+    }
+
+    #[test]
+    fn test_retain_recent_keeps_capacity_and_isolates_fork() {
+        let step = 8usize;
+        let mut cache = KVCache::with_growth_step(step).unwrap();
+        let initial = MxArray::from_float32(
+            &(0..10).map(|i| i as f32).collect::<Vec<_>>(),
+            &[1, 1, 10, 1],
+        )
+        .unwrap();
+        let (k0, _) = cache.update_and_fetch(&initial, &initial).unwrap();
+        k0.eval();
+
+        // Fork BEFORE retain_recent to guarantee forked snapshot is never mutated.
+        let mut forked = cache.fork().unwrap();
+        let forked_before = forked
+            .keys_ref()
+            .unwrap()
+            .slice_axis(2, 0, i64::from(forked.get_offset()))
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+
+        // Retain 4 recent rows -> capacity must stay >= 4 + step (12).
+        cache.retain_recent(4).unwrap();
+        assert_eq!(cache.get_offset(), 4);
+        let cap_after_retain = cache.capacity().unwrap();
+        assert!(
+            cap_after_retain >= (4 + step) as i64,
+            "capacity shrunk to {cap_after_retain}, expected >= {}",
+            4 + step
+        );
+
+        // Next append of `step` rows must fit without growing capacity.
+        let more = MxArray::from_float32(
+            &(100..100 + step).map(|i| i as f32).collect::<Vec<_>>(),
+            &[1, 1, step as i64, 1],
+        )
+        .unwrap();
+        let (k_after, _) = cache.update_and_fetch(&more, &more).unwrap();
+        assert_eq!(cache.capacity().unwrap(), cap_after_retain);
+        let mut expected: Vec<f32> = (6..10).map(|i| i as f32).collect();
+        expected.extend((100..100 + step).map(|i| i as f32));
+        assert_eq!(k_after.to_float32_vec().unwrap(), expected);
+
+        // Forked snapshot must be completely untouched.
+        let forked_after = forked
+            .keys_ref()
+            .unwrap()
+            .slice_axis(2, 0, i64::from(forked.get_offset()))
+            .unwrap()
+            .to_float32_vec()
+            .unwrap();
+        assert_eq!(forked_after, forked_before);
+        let extra = MxArray::from_float32(&[999.0], &[1, 1, 1, 1]).unwrap();
+        let (fk, _) = forked.update_and_fetch(&extra, &extra).unwrap();
+        assert_eq!(fk.to_float32_vec().unwrap().last().copied(), Some(999.0));
+
+        // retain_recent(0) keeps capacity >= step.
+        cache.retain_recent(0).unwrap();
+        assert_eq!(cache.get_offset(), 0);
+        assert!(cache.capacity().unwrap() >= step as i64);
     }
 
     #[test]
@@ -1997,6 +2186,88 @@ mod tests {
             orig_v.slice_axis(2, 5, 6)?.to_float32()?.as_ref(),
             [0.0f32; 3 * 2 * 4]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retain_recent_compact_and_fork_with_extra_capacity() -> Result<()> {
+        let (b, h, d) = (1i64, 4i64, 8i64);
+        let total_rows = 12i64;
+        let k_vals: Vec<f32> = (0..(b * h * total_rows * d))
+            .map(|i| (i as f32) * 0.125 + 1.0)
+            .collect();
+        let v_vals: Vec<f32> = (0..(b * h * total_rows * d))
+            .map(|i| -((i as f32) * 0.25 + 0.5))
+            .collect();
+        let k_in = MxArray::from_float32(&k_vals, &[b, h, total_rows, d])?;
+        let v_in = MxArray::from_float32(&v_vals, &[b, h, total_rows, d])?;
+
+        // Default step = 256: retain_recent(5) keeps 5 live rows inside a 5 + 256 = 261 buffer.
+        let mut cache = KVCache::new();
+        cache.update_and_fetch(&k_in, &v_in)?;
+        cache.retain_recent(5)?;
+        assert_eq!(cache.get_offset(), 5);
+        assert_eq!(cache.capacity()?, 5 + 256);
+
+        let expected_k = k_in.slice_axis(2, total_rows - 5, total_rows)?;
+        let expected_v = v_in.slice_axis(2, total_rows - 5, total_rows)?;
+
+        // Compact shrinks capacity and nbytes to the 5 live rows in owned storage.
+        cache.compact()?;
+        let ck = cache.keys_ref().expect("keys after compact");
+        let cv = cache.values_ref().expect("values after compact");
+        MxArray::eval_arrays(&[ck, cv])?;
+        let expected_bytes = (b * h * 5 * d) as usize * DType::Float32.byte_size();
+        assert_eq!(cache.get_offset(), 5);
+        assert_eq!(cache.capacity()?, 5);
+        assert_eq!(ck.nbytes(), expected_bytes);
+        assert_eq!(cv.nbytes(), expected_bytes);
+        assert!(bits_equal(ck, &expected_k));
+        assert!(bits_equal(cv, &expected_v));
+
+        // Idempotent when already compact.
+        cache.compact()?;
+        assert_eq!(cache.capacity()?, 5);
+
+        // Fork with extra capacity allocates [B, H, offset + extra, D] in one pass
+        // so subsequent appends fit in place without growing or mutating the snapshot.
+        let mut forked = cache.fork_with_extra_capacity(16)?;
+        assert_eq!(forked.get_offset(), 5);
+        assert_eq!(forked.capacity()?, 21);
+        assert!(bits_equal(
+            &forked.keys_ref().unwrap().slice_axis(2, 0, 5)?,
+            &expected_k
+        ));
+        assert!(bits_equal(
+            &forked.values_ref().unwrap().slice_axis(2, 0, 5)?,
+            &expected_v
+        ));
+
+        let step_k =
+            MxArray::from_float32(&vec![77.0f32; (b * h * 2 * d) as usize], &[b, h, 2, d])?;
+        let step_v =
+            MxArray::from_float32(&vec![-77.0f32; (b * h * 2 * d) as usize], &[b, h, 2, d])?;
+        forked.update_and_fetch(&step_k, &step_v)?;
+        assert_eq!(forked.get_offset(), 7);
+        assert_eq!(
+            forked.capacity()?,
+            21,
+            "append within extra capacity must not reallocate"
+        );
+        // Snapshot remains untouched and still compact.
+        assert_eq!(cache.get_offset(), 5);
+        assert_eq!(cache.capacity()?, 5);
+        assert!(bits_equal(cache.keys_ref().unwrap(), &expected_k));
+        assert!(bits_equal(cache.values_ref().unwrap(), &expected_v));
+
+        // Compacting a reset (offset == 0) cache releases its buffers.
+        forked.reset_keep_capacity();
+        assert_eq!(forked.get_offset(), 0);
+        assert!(forked.keys_ref().is_some());
+        forked.compact()?;
+        assert!(forked.keys_ref().is_none());
+        assert!(forked.values_ref().is_none());
+        assert_eq!(forked.capacity()?, 0);
         Ok(())
     }
 }

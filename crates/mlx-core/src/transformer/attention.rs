@@ -316,18 +316,22 @@ impl Attention {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn q_proj_mut(&mut self) -> &mut Linear {
         &mut self.q_proj
     }
 
+    #[cfg(test)]
     pub(crate) fn k_proj_mut(&mut self) -> &mut Linear {
         &mut self.k_proj
     }
 
+    #[cfg(test)]
     pub(crate) fn v_proj_mut(&mut self) -> &mut Linear {
         &mut self.v_proj
     }
 
+    #[cfg(test)]
     pub(crate) fn o_proj_mut(&mut self) -> &mut Linear {
         &mut self.o_proj
     }

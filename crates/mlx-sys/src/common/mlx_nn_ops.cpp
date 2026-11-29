@@ -1,4 +1,5 @@
 #include "mlx_common.h"
+#include "mlx/fft.h"
 #include "mlx_portable_sdpa.h"
 #include "mlx_sampling.h"
 #include <limits>
@@ -28,6 +29,10 @@ const char* kSampleLogitsBody =
 #include "metal/common/sample_logits.metal.inc"
     ;
 
+const char* kSampleLogitsFullBody =
+#include "metal/common/sample_logits_full.metal.inc"
+    ;
+
 mlx::core::fast::CustomKernelFunction& sample_logits_kernel() {
   static std::mutex mtx;
   static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
@@ -45,6 +50,25 @@ mlx::core::fast::CustomKernelFunction& sample_logits_kernel() {
   return kernel.value();
 }
 
+mlx::core::fast::CustomKernelFunction& sample_logits_full_kernel() {
+  static std::mutex mtx;
+  static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
+  std::lock_guard<std::mutex> lock(mtx);
+  if (!kernel.has_value()) {
+    kernel = mlx::core::fast::metal_kernel(
+        "mlx_node_sample_logits_full",
+        /* input_names  */
+        {"logits", "key", "history", "hist_len", "eos_id", "valid_vocab",
+         "temperature", "top_k", "top_p", "rep_penalty"},
+        /* output_names */ {"token"},
+        /* source       */ kSampleLogitsFullBody,
+        /* header       */ "",
+        /* ensure_row_contiguous */ true,
+        /* atomic_outputs        */ false);
+  }
+  return kernel.value();
+}
+
 mlx::core::array sample_logits_unfused(const mlx::core::array& logits,
                                        float temperature, int top_k,
                                        const mlx::core::array& key) {
@@ -54,6 +78,71 @@ mlx::core::array sample_logits_unfused(const mlx::core::array& logits,
   if (top_k > 0 && top_k < width) {
     auto kth = slice(sort(x, -1), {0, width - top_k}, {1, width - top_k + 1});
     x = where(greater_equal(x, kth), x,
+              array(-std::numeric_limits<float>::infinity(), float32));
+  }
+  auto probabilities = reshape(softmax(x, -1), {width});
+  auto token = sample_probabilities_with_uniforms(
+      probabilities, random::uniform(probabilities.shape(), float32, key));
+  return reshape(token, {1, 1});
+}
+
+mlx::core::array sample_talker_logits_unfused(
+    const mlx::core::array& logits,
+    const mlx::core::array& key,
+    const mlx::core::array* history_opt,
+    int32_t eos_id,
+    int32_t valid_vocab,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float rep_penalty) {
+  using namespace mlx::core;
+  const int width = logits.shape(1);
+  auto x = astype(logits, float32);
+  if (valid_vocab > 0) {
+    auto idx = arange(0, width, int32);
+    auto keep = logical_or(
+        less(idx, array(valid_vocab, int32)),
+        equal(idx, array(eos_id, int32)));
+    x = where(reshape(keep, {1, width}), x,
+              array(-std::numeric_limits<float>::infinity(), float32));
+  }
+  if (history_opt != nullptr && rep_penalty != 1.0f && history_opt->size() > 0) {
+    auto flat_h = reshape(
+        history_opt->dtype() == int32 ? *history_opt : astype(*history_opt, int32),
+        {static_cast<ShapeElem>(history_opt->size())});
+    auto valid_h = logical_and(
+        greater_equal(flat_h, array(0, int32)),
+        less(flat_h, array(width, int32)));
+    auto clamped = where(valid_h, flat_h, array(width, int32));
+    auto mult = ones({width + 1}, float32);
+    mult = put_along_axis(
+        mult, clamped, full(clamped.shape(), rep_penalty, float32), 0);
+    mult = reshape(slice(mult, {0}, {width}), {1, width});
+    x = where(less(x, array(0.0f, float32)), x * mult, x / mult);
+  }
+  if (temperature <= 1e-6f) {
+    return astype(argmax(x, -1, true), int32);
+  }
+  x = divide(x, array(temperature, float32));
+  if (top_k > 0 && top_k < width) {
+    auto kth = slice(sort(x, -1), {0, width - top_k}, {1, width - top_k + 1});
+    x = where(greater_equal(x, kth), x,
+              array(-std::numeric_limits<float>::infinity(), float32));
+  }
+  if (top_p > 0.0f && top_p < 1.0f) {
+    auto probs = softmax(x, -1);
+    auto sorted_idx = argsort(negative(probs), -1);
+    auto sorted_probs = take_along_axis(probs, sorted_idx, -1);
+    auto cumsum_probs = cumsum(sorted_probs, -1);
+    auto prev_cumsum = subtract(cumsum_probs, sorted_probs);
+    auto keep_sorted = less(prev_cumsum, array(top_p, float32));
+    auto kept_probs = where(keep_sorted, sorted_probs, array(2.0f, float32));
+    auto min_kept = min(kept_probs, -1, true);
+    auto keep_mask = logical_and(
+        greater(probs, array(0.0f, float32)),
+        greater_equal(probs, subtract(min_kept, array(1e-10f, float32))));
+    x = where(keep_mask, x,
               array(-std::numeric_limits<float>::infinity(), float32));
   }
   auto probabilities = reshape(softmax(x, -1), {width});
@@ -154,6 +243,158 @@ mlx_array* mlx_array_sample_logits(mlx_array* handle, float temperature,
     mlx_trace_native_error("sample_logits", e.what());
     return nullptr;
   } catch (...) { return nullptr; }
+}
+
+// Compile-safe keyed draw from a [1, V] logits row with explicit [2] uint32 key
+// array (never bakes a host u64 seed into a compiled tape), greedy fast path
+// without F32 upcast, and in-threadgroup top-p nucleus filtering on Metal.
+mlx_array* mlx_array_sample_logits_with_key(mlx_array* handle,
+                                            mlx_array* key_handle,
+                                            float temperature,
+                                            int32_t top_k,
+                                            float top_p) {
+  using namespace mlx::core;
+  if (!handle) return nullptr;
+  try {
+    const auto& logits = *reinterpret_cast<array*>(handle);
+    if (logits.ndim() != 2 || logits.shape(0) != 1 || logits.shape(1) == 0 ||
+        !issubdtype(logits.dtype(), floating) ||
+        !std::isfinite(temperature) || temperature < 0.0f ||
+        std::isnan(top_p)) {
+      return nullptr;
+    }
+    if (temperature <= 1e-6f) {
+      // Greedy argmax directly in native logits dtype (no F32 upcast).
+      auto token = astype(argmax(logits, -1, true), int32);
+      return reinterpret_cast<mlx_array*>(new array(std::move(token)));
+    }
+    if (!key_handle) return nullptr;
+    const auto& key_in = *reinterpret_cast<array*>(key_handle);
+    if (key_in.dtype() != uint32 || key_in.size() != 2) {
+      return nullptr;
+    }
+    auto key = key_in.ndim() == 1 ? key_in : reshape(key_in, {2});
+    const int width = logits.shape(1);
+    const auto dtype = logits.dtype();
+    const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
+    if (!use_top_p) {
+      if (width <= kFusedSampleMaxWidth &&
+          (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
+          metal::is_available() && default_device().type == Device::gpu) {
+        const int threads = 32 * ((width + 127) / 128);
+        auto outs = sample_logits_kernel()(
+            {logits, key, array(temperature, float32), array(top_k, int32)},
+            {Shape{1, 1}}, {int32}, {threads, 1, 1}, {threads, 1, 1},
+            {{"T", dtype}, {"V", width}}, std::nullopt, false,
+            default_stream(Device::gpu));
+        return reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+      }
+      auto token = sample_logits_unfused(logits, temperature, top_k, key);
+      return reinterpret_cast<mlx_array*>(new array(std::move(token)));
+    }
+    if (width <= kFusedSampleMaxWidth &&
+        (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
+        metal::is_available() && default_device().type == Device::gpu) {
+      const int threads = 32 * ((width + 127) / 128);
+      const int32_t zero_val = 0;
+      array dummy_hist(&zero_val, {1}, int32);
+      auto outs = sample_logits_full_kernel()(
+          {logits, key, dummy_hist, array(0, int32), array(-1, int32),
+           array(0, int32), array(temperature, float32), array(top_k, int32),
+           array(top_p, float32), array(1.0f, float32)},
+          {Shape{1, 1}}, {int32}, {threads, 1, 1}, {threads, 1, 1},
+          {{"T", dtype}, {"V", width}, {"HAS_HISTORY", false}}, std::nullopt,
+          false, default_stream(Device::gpu));
+      return reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+    }
+    auto token = sample_talker_logits_unfused(
+        logits, key, nullptr, -1, 0, temperature, top_k, top_p, 1.0f);
+    return reinterpret_cast<mlx_array*>(new array(std::move(token)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("sample_logits_with_key", e.what());
+    return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+// Single-dispatch talker sampler: control-code masking + repetition penalty +
+// greedy / temperature + top_k + top_p + Threefry2x32 Gumbel-max draw.
+mlx_array* mlx_array_sample_talker_logits(mlx_array* logits_handle,
+                                          mlx_array* key_handle,
+                                          mlx_array* history_handle,
+                                          int32_t eos_id,
+                                          int32_t valid_vocab,
+                                          float temperature,
+                                          int32_t top_k,
+                                          float top_p,
+                                          float rep_penalty) {
+  using namespace mlx::core;
+  if (!logits_handle) return nullptr;
+  try {
+    const auto& logits = *reinterpret_cast<array*>(logits_handle);
+    if (logits.ndim() != 2 || logits.shape(0) != 1 || logits.shape(1) == 0 ||
+        !issubdtype(logits.dtype(), floating) ||
+        !std::isfinite(temperature) || temperature < 0.0f ||
+        std::isnan(top_p) || !std::isfinite(rep_penalty) ||
+        !(rep_penalty > 0.0f)) {
+      return nullptr;
+    }
+    array key = [&]() -> array {
+      if (key_handle) {
+        const auto& k = *reinterpret_cast<array*>(key_handle);
+        if (k.dtype() != uint32 || k.size() != 2) {
+          throw std::invalid_argument("key must be uint32 with 2 elements");
+        }
+        return k.ndim() == 1 ? k : reshape(k, {2});
+      }
+      if (temperature <= 1e-6f) {
+        const uint32_t zero_words[2] = {0u, 0u};
+        return array(zero_words, {2}, uint32);
+      }
+      throw std::invalid_argument("key required for non-greedy sampling");
+    }();
+    const array* history_ptr =
+        history_handle ? reinterpret_cast<const array*>(history_handle) : nullptr;
+    if (history_ptr && !issubdtype(history_ptr->dtype(), integer)) {
+      return nullptr;
+    }
+    const int width = logits.shape(1);
+    const auto dtype = logits.dtype();
+    if (width <= kFusedSampleMaxWidth &&
+        (dtype == float32 || dtype == bfloat16 || dtype == float16) &&
+        metal::is_available() && default_device().type == Device::gpu) {
+      const bool has_history = history_ptr != nullptr &&
+          history_ptr->size() > 0 && rep_penalty != 1.0f;
+      const int32_t zero_val = 0;
+      array hist_arr = has_history
+          ? (history_ptr->dtype() == int32 ? *history_ptr
+                                           : astype(*history_ptr, int32))
+          : array(&zero_val, {1}, int32);
+      const int32_t hist_len = has_history
+          ? static_cast<int32_t>(history_ptr->size())
+          : 0;
+      const int threads = 32 * ((width + 127) / 128);
+      auto outs = sample_logits_full_kernel()(
+          {logits, key, hist_arr, array(hist_len, int32),
+           array(eos_id, int32), array(valid_vocab, int32),
+           array(temperature, float32), array(top_k, int32),
+           array(top_p, float32), array(rep_penalty, float32)},
+          {Shape{1, 1}}, {int32}, {threads, 1, 1}, {threads, 1, 1},
+          {{"T", dtype}, {"V", width}, {"HAS_HISTORY", has_history}},
+          std::nullopt, false, default_stream(Device::gpu));
+      return reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+    }
+    auto token = sample_talker_logits_unfused(
+        logits, key, history_ptr, eos_id, valid_vocab, temperature, top_k,
+        top_p, rep_penalty);
+    return reinterpret_cast<mlx_array*>(new array(std::move(token)));
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("sample_talker_logits", e.what());
+    return nullptr;
+  } catch (...) {
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_array_transpose(mlx_array* handle,
@@ -1192,6 +1433,164 @@ mlx_array* mlx_gelu_exact(mlx_array* handle) {
     auto& x = *reinterpret_cast<array*>(handle);
     auto result = compiled_gelu_exact({x})[0];
     return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+}
+
+// Compiled bias + GELU exact: z = x + bias; z * (1 + erf(z / sqrt(2))) * 0.5.
+// Uses normal MLX dtype promotion for `x + bias` (matching `gelu_exact(x + bias)`),
+// then keeps GELU constants in `z`'s floating dtype (zero F32 upcast when dtypes match).
+static auto compiled_bias_gelu_exact = mlx::core::compile(
+    [](const std::vector<array>& inputs) -> std::vector<array> {
+        const auto& x = inputs[0];
+        const auto& bias = inputs[1];
+        auto z = x + bias;
+        auto dt = mlx::core::issubdtype(z.dtype(), mlx::core::floating)
+            ? z.dtype()
+            : mlx::core::float32;
+        auto erf_val = mlx::core::erf(
+            z * array(static_cast<float>(0.70710678118654752440), dt));
+        return {z * (erf_val + array(1.0f, dt)) * array(0.5f, dt)};
+    },
+    /* shapeless */ true
+);
+
+mlx_array* mlx_bias_gelu_exact(mlx_array* x_handle, mlx_array* bias_handle) {
+    if (!x_handle || !bias_handle) return nullptr;
+    try {
+        auto& x = *reinterpret_cast<array*>(x_handle);
+        auto& bias = *reinterpret_cast<array*>(bias_handle);
+        auto result = compiled_bias_gelu_exact({x, bias})[0];
+        return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    } catch (const std::exception& e) {
+        mlx_trace_native_error("bias_gelu_exact", e.what());
+        return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+// Power spectrum of 1D real FFT along `axis`: |rfft(x, axis)|^2 = re^2 + im^2.
+// Avoids complex64 crossing FFI and avoids sqrt inside abs(); returns float32.
+static auto compiled_complex_power = mlx::core::compile(
+    [](const std::vector<array>& inputs) -> std::vector<array> {
+        const auto& spec = inputs[0];
+        auto re = mlx::core::real(spec);
+        auto im = mlx::core::imag(spec);
+        return {re * re + im * im};
+    },
+    /* shapeless */ true
+);
+
+mlx_array* mlx_fft_rfft_power(mlx_array* handle, int32_t axis) {
+    if (!handle) return nullptr;
+    try {
+        const auto& arr = *reinterpret_cast<array*>(handle);
+        auto f32 = arr.dtype() == mlx::core::float32
+            ? arr
+            : astype(arr, mlx::core::float32);
+        auto spec = mlx::core::fft::rfft(f32, axis);
+        auto power = compiled_complex_power({spec})[0];
+        return reinterpret_cast<mlx_array*>(new array(std::move(power)));
+    } catch (const std::exception& e) {
+        mlx_trace_native_error("fft_rfft_power", e.what());
+        return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+mlx_array* mlx_array_as_strided(mlx_array* handle,
+                                const int64_t* shape,
+                                size_t ndim,
+                                const int64_t* strides,
+                                size_t offset) {
+    if (!handle || (ndim > 0 && (!shape || !strides))) return nullptr;
+    try {
+        const auto& arr = *reinterpret_cast<array*>(handle);
+        const size_t total_elems = arr.size();
+        constexpr int64_t kMaxShapeElem =
+            static_cast<int64_t>(std::numeric_limits<ShapeElem>::max());
+        Shape target_shape;
+        mlx::core::Strides target_strides;
+        target_shape.reserve(ndim);
+        target_strides.reserve(ndim);
+        bool is_empty = false;
+        for (size_t i = 0; i < ndim; ++i) {
+            if (shape[i] < 0 || shape[i] > kMaxShapeElem) return nullptr;
+            if (shape[i] == 0) is_empty = true;
+            target_shape.push_back(static_cast<ShapeElem>(shape[i]));
+            target_strides.push_back(strides[i]);
+        }
+        if (is_empty) {
+            if (offset > total_elems) return nullptr;
+            // Return an empty array directly so extreme strides (e.g. INT64_MIN)
+            // never enter MLX's `strides_[i] * (shape_[i] - 1)` signed overflow.
+            auto result = mlx::core::zeros(std::move(target_shape), arr.dtype());
+            return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+        }
+
+        const uint64_t total_elems_u64 = static_cast<uint64_t>(total_elems);
+        const uint64_t offset_u64 = static_cast<uint64_t>(offset);
+        if (total_elems_u64 == 0 || offset_u64 >= total_elems_u64) {
+            return nullptr;
+        }
+
+        constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+        constexpr size_t kMaxLogicalI64 =
+            sizeof(size_t) >= sizeof(int64_t)
+                ? static_cast<size_t>(std::numeric_limits<int64_t>::max())
+                : std::numeric_limits<size_t>::max();
+        const size_t itemsize = std::max<size_t>(arr.itemsize(), 1);
+        const size_t max_logical_elems = std::min<size_t>(
+            kMaxLogicalI64,
+            std::numeric_limits<size_t>::max() / itemsize);
+        size_t logical_elems = 1;
+        uint64_t neg_span = 0;
+        uint64_t pos_span = 0;
+        for (size_t i = 0; i < ndim; ++i) {
+            const size_t dim = static_cast<size_t>(shape[i]);
+            if (dim > 0 && logical_elems > max_logical_elems / dim) {
+                return nullptr;
+            }
+            logical_elems *= dim;
+            if (shape[i] > 1) {
+                const uint64_t extent = static_cast<uint64_t>(shape[i] - 1);
+                if (strides[i] < 0) {
+                    const uint64_t mag =
+                        static_cast<uint64_t>(-(strides[i] + 1)) + 1u;
+                    if (extent > kMaxU64 / mag) return nullptr;
+                    const uint64_t prod = extent * mag;
+                    if (neg_span > kMaxU64 - prod) return nullptr;
+                    neg_span += prod;
+                } else if (strides[i] > 0) {
+                    const uint64_t mag = static_cast<uint64_t>(strides[i]);
+                    if (extent > kMaxU64 / mag) return nullptr;
+                    const uint64_t prod = extent * mag;
+                    if (pos_span > kMaxU64 - prod) return nullptr;
+                    pos_span += prod;
+                }
+            }
+        }
+        if (neg_span > offset_u64 || pos_span >= total_elems_u64 - offset_u64) {
+            return nullptr;
+        }
+        // MLX's `as_strided` flattens via `flatten(a)`, which is a no-op for rank-1
+        // views (`start_ax == end_ax`), causing `AsStrided::eval` to reject
+        // non-row-contiguous 1D views (e.g. lazy broadcasts or strided/reversed views).
+        // `contiguous(..., /*allow_col_major=*/false)` guarantees a row-contiguous
+        // input while sharing the buffer with zero copy when already row-contiguous.
+        auto row_contig = mlx::core::contiguous(arr, /*allow_col_major=*/false);
+        auto result = mlx::core::as_strided(
+            std::move(row_contig),
+            std::move(target_shape),
+            std::move(target_strides),
+            offset);
+        return reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    } catch (const std::exception& e) {
+        mlx_trace_native_error("array_as_strided", e.what());
+        return nullptr;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 // Compiled GeGLU — matches Python's @partial(mx.compile, shapeless=True) geglu.

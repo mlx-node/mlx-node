@@ -109,7 +109,7 @@ impl PrefixCache {
         }
         let embeddings = embed()?;
         let mut states = decoder.state();
-        decoder.forward(&embeddings, &mut states)?.eval();
+        decoder.prefill_kv(&embeddings, &mut states)?;
         let mut tensors = arrays(&states);
         tensors.push(&embeddings);
         MxArray::eval_arrays(&tensors)?;

@@ -6,7 +6,6 @@ use crate::{
 };
 use mlx_audio::dsp::{mel_filter_bank, reflect_index};
 use napi::{Error, Result};
-use rustfft::{FftPlanner, num_complex::Complex32};
 
 struct Tdnn {
     conv: Conv1d,
@@ -93,10 +92,21 @@ pub struct SpeakerEncoder {
     attention: Tdnn,
     attention_out: Conv1d,
     output: Conv1d,
+    gpu_window: MxArray,
+    gpu_mel_filters: MxArray,
     dtype: DType,
 }
 impl SpeakerEncoder {
+    #[cfg(test)]
     pub fn load(w: &Weights, value: serde_json::Value) -> Result<Self> {
+        let speaker = Self::load_deferred(w, value)?;
+        let mut derived = Vec::new();
+        speaker.collect_derived(&mut derived);
+        super::weights::eval_chunks(&derived)?;
+        Ok(speaker)
+    }
+
+    pub(super) fn load_deferred(w: &Weights, value: serde_json::Value) -> Result<Self> {
         let c: SpeakerConfig =
             serde_json::from_value(value).map_err(|e| Error::from_reason(e.to_string()))?;
         if c.enc_channels.len() < 3
@@ -105,7 +115,8 @@ impl SpeakerEncoder {
             || c.enc_res2net_scale < 2
             || c.mel_dim == 0
             || c.sample_rate == 0
-            || c.fft_size == 0
+            || c.fft_size < 2
+            || !c.fft_size.is_multiple_of(2)
             || c.hop_size == 0
             || c.hop_size > c.fft_size
             || c.enc_channels.contains(&0)
@@ -144,6 +155,7 @@ impl SpeakerEncoder {
                 )
             })
             .collect::<Result<_>>()?;
+        let (gpu_window, gpu_mel_filters) = speaker_mel_tables(&c)?;
         Ok(Self {
             config: c,
             first,
@@ -152,11 +164,20 @@ impl SpeakerEncoder {
             attention: Tdnn::load(w, "speaker_encoder.asp.tdnn", 1)?,
             attention_out: super::codec::conv(w, "speaker_encoder.asp.conv", 1, 1, 1)?,
             output: super::codec::conv(w, "speaker_encoder.fc", 1, 1, 1)?,
+            gpu_window,
+            gpu_mel_filters,
             dtype: w.get("speaker_encoder.blocks.0.conv.weight")?.dtype()?,
         })
     }
+
+    pub(super) fn collect_derived<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        out.push(&self.gpu_window);
+        out.push(&self.gpu_mel_filters);
+    }
+
     pub fn encode(&self, audio: &[f32]) -> Result<MxArray> {
-        let mel = speaker_mel(audio, &self.config)?;
+        let mel =
+            speaker_mel_with_tables(audio, &self.config, &self.gpu_window, &self.gpu_mel_filters)?;
         let mut x = self.first.forward(&mel.astype(self.dtype)?)?;
         let mut stages = Vec::new();
         for block in &self.blocks {
@@ -194,15 +215,34 @@ impl SpeakerEncoder {
     }
 }
 
-/// Speaker encoder training frontend: periodic Hann, manual reflect padding,
-/// magnitude spectrum, Slaney filters, natural log. ASR uses a different policy.
-pub(super) fn speaker_mel(audio: &[f32], config: &SpeakerConfig) -> Result<MxArray> {
-    let (fft_size, hop_size, sample_rate, mels) = (
-        config.fft_size,
-        config.hop_size,
-        config.sample_rate,
-        config.mel_dim,
+fn speaker_mel_tables(config: &SpeakerConfig) -> Result<(MxArray, MxArray)> {
+    let (fft_size, sample_rate, mels) = (config.fft_size, config.sample_rate, config.mel_dim);
+    let n_freqs = fft_size / 2 + 1;
+    let window: Vec<f32> = (0..fft_size)
+        .map(|i| {
+            (0.5 - 0.5 * (2. * std::f64::consts::PI * i as f64 / fft_size as f64).cos()) as f32
+        })
+        .collect();
+    let filters = mel_filter_bank(
+        n_freqs,
+        mels,
+        0.,
+        sample_rate as f32 / 2.,
+        sample_rate as f32,
     );
+    Ok((
+        MxArray::from_float32(&window, &[1, fft_size as i64])?,
+        MxArray::from_float32(&filters, &[n_freqs as i64, mels as i64])?,
+    ))
+}
+
+fn speaker_mel_with_tables(
+    audio: &[f32],
+    config: &SpeakerConfig,
+    window: &MxArray,
+    mel_filters: &MxArray,
+) -> Result<MxArray> {
+    let (fft_size, hop_size, mels) = (config.fft_size, config.hop_size, config.mel_dim);
     let (padding, frames) = speaker_geometry(audio.len(), config)?;
     if audio.iter().any(|x| !x.is_finite()) {
         return Err(Error::new(
@@ -210,42 +250,40 @@ pub(super) fn speaker_mel(audio: &[f32], config: &SpeakerConfig) -> Result<MxArr
             "Reference audio is too short or contains non-finite samples",
         ));
     }
-    let filters = mel_filter_bank(
-        fft_size / 2 + 1,
-        mels,
-        0.,
-        sample_rate as f32 / 2.,
-        sample_rate as f32,
-    );
-    let fft = FftPlanner::<f32>::new().plan_fft_forward(fft_size);
-    let mut buf = vec![Complex32::default(); fft_size];
-    let window: Vec<f32> = (0..fft_size)
-        .map(|i| {
-            (0.5 - 0.5 * (2. * std::f64::consts::PI * i as f64 / fft_size as f64).cos()) as f32
-        })
-        .collect();
-    let mut magnitude = vec![0f32; fft_size / 2 + 1];
-    let mut features = vec![0f32; frames * mels];
-    for frame in 0..frames {
-        for (i, x) in buf.iter_mut().enumerate() {
-            let idx = reflect_index(
-                (frame * hop_size + i) as isize - padding as isize,
-                audio.len(),
-            );
-            *x = Complex32::new(audio[idx] * window[i], 0.);
+    let padded_arr = if padding == 0 {
+        MxArray::from_float32(audio, &[audio.len() as i64])?
+    } else {
+        // `speaker_geometry` guarantees `audio.len() > padding`, so left and
+        // right reflections mirror `reflect_index(i - padding, audio.len())`
+        // exactly without repeated modular indexing on the GPU.
+        let len = audio.len();
+        let mut padded = Vec::with_capacity(len + 2 * padding);
+        for k in (1..=padding).rev() {
+            padded.push(audio[k]);
         }
-        fft.process(&mut buf);
-        for (value, bin) in magnitude.iter_mut().zip(&buf) {
-            *value = (bin.norm_sqr() + 1e-9).sqrt();
+        padded.extend_from_slice(audio);
+        for r in 0..padding {
+            padded.push(audio[len - 2 - r]);
         }
-        for m in 0..mels {
-            let value: f32 = (0..fft_size / 2 + 1)
-                .map(|f| filters[f * mels + m] * magnitude[f])
-                .sum();
-            features[frame * mels + m] = value.max(1e-5).ln();
-        }
-    }
-    MxArray::from_float32(&features, &[1, frames as i64, mels as i64])
+        MxArray::from_float32(&padded, &[padded.len() as i64])?
+    };
+    let framed =
+        padded_arr.as_strided(&[frames as i64, fft_size as i64], &[hop_size as i64, 1], 0)?;
+    let windowed = framed.mul(window)?;
+    let magnitude = windowed.rfft_power(-1)?.add_scalar(1e-9)?.sqrt()?;
+    let mel = magnitude.matmul(mel_filters)?;
+    mel.clip(Some(1e-5), None)?
+        .log()?
+        .reshape(&[1, frames as i64, mels as i64])
+}
+
+/// Speaker encoder training frontend: periodic Hann, manual reflect padding,
+/// magnitude spectrum, Slaney filters, natural log. ASR uses a different policy.
+#[cfg(test)]
+pub(super) fn speaker_mel(audio: &[f32], config: &SpeakerConfig) -> Result<MxArray> {
+    let _ = speaker_geometry(audio.len(), config)?;
+    let (window, mel_filters) = speaker_mel_tables(config)?;
+    speaker_mel_with_tables(audio, config, &window, &mel_filters)
 }
 
 fn speaker_geometry(length: usize, c: &SpeakerConfig) -> Result<(usize, usize)> {
@@ -295,5 +333,155 @@ mod tests {
         );
         c.fft_size = 1023;
         assert!(speaker_geometry(10000, &c).is_err());
+    }
+
+    fn speaker_mel_cpu_reference(audio: &[f32], config: &SpeakerConfig) -> Vec<f32> {
+        use rustfft::{FftPlanner, num_complex::Complex32};
+        let (fft_size, hop_size, sample_rate, mels) = (
+            config.fft_size,
+            config.hop_size,
+            config.sample_rate,
+            config.mel_dim,
+        );
+        let (padding, frames) = speaker_geometry(audio.len(), config).unwrap();
+        let filters = mel_filter_bank(
+            fft_size / 2 + 1,
+            mels,
+            0.,
+            sample_rate as f32 / 2.,
+            sample_rate as f32,
+        );
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(fft_size);
+        let mut buf = vec![Complex32::default(); fft_size];
+        let window: Vec<f32> = (0..fft_size)
+            .map(|i| {
+                (0.5 - 0.5 * (2. * std::f64::consts::PI * i as f64 / fft_size as f64).cos()) as f32
+            })
+            .collect();
+        let mut magnitude = vec![0f32; fft_size / 2 + 1];
+        let mut features = vec![0f32; frames * mels];
+        for frame in 0..frames {
+            for (i, x) in buf.iter_mut().enumerate() {
+                let idx = reflect_index(
+                    (frame * hop_size + i) as isize - padding as isize,
+                    audio.len(),
+                );
+                *x = Complex32::new(audio[idx] * window[i], 0.);
+            }
+            fft.process(&mut buf);
+            for (value, bin) in magnitude.iter_mut().zip(&buf) {
+                *value = (bin.norm_sqr() + 1e-9).sqrt();
+            }
+            for m in 0..mels {
+                let value: f32 = (0..fft_size / 2 + 1)
+                    .map(|f| filters[f * mels + m] * magnitude[f])
+                    .sum();
+                features[frame * mels + m] = value.max(1e-5).ln();
+            }
+        }
+        features
+    }
+
+    #[test]
+    fn qwen3_tts_speaker_mel_gpu_matches_cpu_reference() {
+        struct ResetTf32;
+        impl Drop for ResetTf32 {
+            fn drop(&mut self) {
+                crate::array::set_thread_tf32(None);
+            }
+        }
+        let _reset = ResetTf32;
+
+        let mut configs = vec![SpeakerConfig::default()];
+        let mut no_pad = SpeakerConfig::default();
+        no_pad.hop_size = no_pad.fft_size;
+        configs.push(no_pad);
+
+        // 1. Broadband signal (deterministic LCG noise + tones across 0..12 kHz)
+        //    keeps all 128 mel bins above the 1e-5 log floor so log-mel parity
+        //    is tight (< 1e-4 in IEEE FP32).
+        let mut lcg = 0x9e37_79b9_7f4a_7c15u64;
+        let broadband: Vec<f32> = (0..12_345)
+            .map(|i| {
+                lcg = lcg
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let noise = ((lcg >> 33) as f32 / (u32::MAX >> 1) as f32) * 2.0 - 1.0;
+                let t = i as f32 / 24_000.0;
+                0.25 * noise + 0.35 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+            })
+            .collect();
+        // 2. Band-limited tonal signal places high-frequency bins near the 1e-5
+        //    log floor, exercising floor clipping and boundary padding.
+        let tonal: Vec<f32> = (0..12_345)
+            .map(|i| {
+                let t = i as f32 / 24_000.0;
+                0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * (1200.0 + 300.0 * t) * t).cos()
+            })
+            .collect();
+        let min_broadband = broadband[..1024].to_vec();
+
+        // Exercise both exact IEEE FP32 (matching production `prepare_voice`)
+        // and default thread TF32 (verifying TF32 stays bounded even if a
+        // caller evaluates `speaker_mel` without disabling TF32).
+        let modes: [(&str, Option<bool>, f32, f64, Option<f32>); 2] = [
+            ("fp32", Some(false), 1e-4, 1e-3, Some(5e-5)),
+            ("default_tf32", None, 0.005, 0.001, None),
+        ];
+
+        for (mode_label, tf32_mode, broadband_log_tol, broadband_rms_tol, lin_tol) in modes {
+            crate::array::set_thread_tf32(tf32_mode);
+            for (cfg_idx, cfg) in configs.iter().enumerate() {
+                for (label, audio, max_log_tol, rms_log_tol) in [
+                    (
+                        "broadband",
+                        &broadband,
+                        broadband_log_tol,
+                        broadband_rms_tol,
+                    ),
+                    (
+                        "min_broadband",
+                        &min_broadband,
+                        broadband_log_tol,
+                        broadband_rms_tol,
+                    ),
+                    // Tonal signals put empty HF bins near the 1e-5 log floor where
+                    // ~1e-7 FFT butterfly roundoff amplifies in ln(x), matching
+                    // `tests.rs::qwen3_tts_teacher_parity`.
+                    ("tonal", &tonal, 1e-2f32, 1e-3f64),
+                ] {
+                    let gpu = speaker_mel(audio, cfg).unwrap();
+                    let (_, frames) = speaker_geometry(audio.len(), cfg).unwrap();
+                    assert_eq!(
+                        gpu.shape().unwrap().as_ref(),
+                        &[1, frames as i64, cfg.mel_dim as i64]
+                    );
+                    let got = gpu.to_float32_vec().unwrap();
+                    let want = speaker_mel_cpu_reference(audio, cfg);
+                    assert_eq!(got.len(), want.len());
+                    let mut max_log_diff = 0.0f32;
+                    let mut max_lin_diff = 0.0f32;
+                    let mut sum_sq = 0.0f64;
+                    for (&a, &b) in got.iter().zip(&want) {
+                        let d = (a - b).abs();
+                        max_log_diff = max_log_diff.max(d);
+                        max_lin_diff = max_lin_diff.max((a.exp() - b.exp()).abs());
+                        sum_sq += f64::from(d) * f64::from(d);
+                    }
+                    let rms_log = (sum_sq / got.len() as f64).sqrt();
+                    if let Some(max_lin_tol) = lin_tol {
+                        assert!(
+                            max_lin_diff < max_lin_tol,
+                            "mode={mode_label} cfg={cfg_idx} {label}: GPU speaker_mel max_lin_diff={max_lin_diff} >= {max_lin_tol}"
+                        );
+                    }
+                    assert!(
+                        max_log_diff < max_log_tol && rms_log < rms_log_tol,
+                        "mode={mode_label} cfg={cfg_idx} {label}: GPU speaker_mel max_log_diff={max_log_diff} (tol={max_log_tol}) rms_log={rms_log} (tol={rms_log_tol})"
+                    );
+                }
+            }
+        }
     }
 }

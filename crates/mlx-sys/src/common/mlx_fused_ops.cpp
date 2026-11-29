@@ -23,6 +23,45 @@ fused_add_rmsnorm_metal(
     const mlx::core::array& eps,
     int rows,
     int axis);
+std::optional<mlx::core::array> snake_beta_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_beta);
+std::optional<mlx::core::array> bias_snake_beta_metal(
+    const mlx::core::array& x,
+    const mlx::core::array& bias,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_beta);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+add_bias_residual_snake_beta_metal(
+    const mlx::core::array& x,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& residual,
+    const mlx::core::array& alpha,
+    const mlx::core::array& inv_beta);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+fused_add_bias_layernorm_metal(
+    const mlx::core::array& x,
+    const mlx::core::array* bias_opt,
+    const mlx::core::array& res,
+    const mlx::core::array& w,
+    const mlx::core::array* ln_bias_opt,
+    float eps_f32,
+    int rows,
+    int axis);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+causal_transpose_overlap_add_metal(
+    const mlx::core::array& y,
+    const mlx::core::array* tail_opt,
+    const mlx::core::array* bias_opt);
+std::optional<std::pair<mlx::core::array, mlx::core::array>>
+causal_im2col_metal(
+    const mlx::core::array& input,
+    const mlx::core::array* history_opt,
+    int32_t kernel,
+    int32_t dilation);
+std::optional<mlx::core::array> swiglu_from_stacked_metal(
+    const mlx::core::array& gate_up);
 #endif
 }  // namespace mlx_node_internal
 
@@ -57,6 +96,63 @@ std::vector<array> rope_precise_impl(const std::vector<array>& inputs) {
   return {x0 * c - x1 * s, x0 * s + x1 * c};
 }
 
+std::vector<array> snake_beta_compiled_impl(const std::vector<array>& inputs) {
+  const auto& x = inputs[0];
+  const auto& alpha = inputs[1];
+  const auto& inv_beta = inputs[2];
+  auto xf = astype(x, mlx::core::float32);
+  auto af = astype(alpha, mlx::core::float32);
+  auto ibf = astype(inv_beta, mlx::core::float32);
+  auto s = sin(xf * af);
+  auto y = xf + (s * s) * ibf;
+  return {x.dtype() == mlx::core::float32 ? y : astype(y, x.dtype())};
+}
+
+std::vector<array> bias_snake_beta_compiled_impl(const std::vector<array>& inputs) {
+  const auto& x = inputs[0];
+  const auto& bias = inputs[1];
+  const auto& alpha = inputs[2];
+  const auto& inv_beta = inputs[3];
+  auto with_bias = x + bias;
+  auto z = astype(with_bias, mlx::core::float32);
+  auto af = astype(alpha, mlx::core::float32);
+  auto ibf = astype(inv_beta, mlx::core::float32);
+  auto s = sin(z * af);
+  auto y = z + (s * s) * ibf;
+  return {with_bias.dtype() == mlx::core::float32
+              ? y
+              : astype(y, with_bias.dtype())};
+}
+
+std::vector<array> add_residual_snake_beta_compiled_impl(const std::vector<array>& inputs) {
+  const auto& x = inputs[0];
+  const auto& res = inputs[1];
+  const auto& alpha = inputs[2];
+  const auto& inv_beta = inputs[3];
+  auto h = x + res;
+  auto z = astype(h, mlx::core::float32);
+  auto af = astype(alpha, mlx::core::float32);
+  auto ibf = astype(inv_beta, mlx::core::float32);
+  auto s = sin(z * af);
+  auto y = z + (s * s) * ibf;
+  return {h, h.dtype() == mlx::core::float32 ? y : astype(y, h.dtype())};
+}
+
+std::vector<array> add_bias_residual_snake_beta_compiled_impl(const std::vector<array>& inputs) {
+  const auto& x = inputs[0];
+  const auto& bias = inputs[1];
+  const auto& res = inputs[2];
+  const auto& alpha = inputs[3];
+  const auto& inv_beta = inputs[4];
+  auto h = (x + bias) + res;
+  auto z = astype(h, mlx::core::float32);
+  auto af = astype(alpha, mlx::core::float32);
+  auto ibf = astype(inv_beta, mlx::core::float32);
+  auto s = sin(z * af);
+  auto y = z + (s * s) * ibf;
+  return {h, h.dtype() == mlx::core::float32 ? y : astype(y, h.dtype())};
+}
+
 }  // namespace
 
 extern "C" {
@@ -86,6 +182,44 @@ mlx_array* mlx_swiglu_compiled(mlx_array* gate_handle, mlx_array* up_handle) {
 #endif
   auto output = qwen35_common::swiglu(gate, up);
   return reinterpret_cast<mlx_array*>(new array(std::move(output)));
+}
+
+// Fused SwiGLU on a stacked `[..., 2 * I]` gate|up tensor (zero Split copies).
+mlx_array* mlx_swiglu_from_stacked(mlx_array* gate_up_handle) {
+  if (!gate_up_handle) return nullptr;
+  try {
+    const auto& gate_up = *reinterpret_cast<array*>(gate_up_handle);
+    if (gate_up.ndim() < 1) return nullptr;
+    const int64_t last_dim = gate_up.shape(-1);
+    if (last_dim < 2 || (last_dim % 2) != 0) return nullptr;
+    const int64_t inter = last_dim / 2;
+    if (gate_up.size() == 0) {
+      Shape out_shape = gate_up.shape();
+      out_shape.back() = static_cast<ShapeElem>(inter);
+      return reinterpret_cast<mlx_array*>(
+          new array(zeros(std::move(out_shape), gate_up.dtype())));
+    }
+#ifdef MLX_NODE_METAL_ENABLED
+    if (auto output = mlx_node_internal::swiglu_from_stacked_metal(gate_up)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*output)));
+    }
+#endif
+    Shape start_g(gate_up.ndim(), 0);
+    Shape end_g = gate_up.shape();
+    end_g.back() = static_cast<ShapeElem>(inter);
+    Shape start_u(gate_up.ndim(), 0);
+    start_u.back() = static_cast<ShapeElem>(inter);
+    Shape end_u = gate_up.shape();
+    auto output = qwen35_common::swiglu(
+        slice(gate_up, start_g, end_g), slice(gate_up, start_u, end_u));
+    return reinterpret_cast<mlx_array*>(new array(std::move(output)));
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_swiglu_from_stacked error: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "mlx_swiglu_from_stacked error: unknown exception" << std::endl;
+    return nullptr;
+  }
 }
 
 mlx_array* mlx_swiglu_clamped_compiled(mlx_array* gate_handle,
@@ -600,6 +734,301 @@ extern "C" bool mlx_fused_add_rmsnorm(mlx_array* x_handle,
     return false;
   } catch (...) {
     std::cerr << "mlx_fused_add_rmsnorm error: unknown exception" << std::endl;
+    return false;
+  }
+}
+
+mlx_array* mlx_snake_beta(mlx_array* x_handle,
+                          mlx_array* alpha_handle,
+                          mlx_array* inv_beta_handle) {
+  if (!x_handle || !alpha_handle || !inv_beta_handle) return nullptr;
+  try {
+    const auto& x = *reinterpret_cast<array*>(x_handle);
+    const auto& alpha = *reinterpret_cast<array*>(alpha_handle);
+    const auto& inv_beta = *reinterpret_cast<array*>(inv_beta_handle);
+    if (x.ndim() < 1) return nullptr;
+    const int64_t ch = x.shape(-1);
+    if (ch < 1 || alpha.size() != static_cast<size_t>(ch) ||
+        inv_beta.size() != static_cast<size_t>(ch)) {
+      return nullptr;
+    }
+    if (x.size() == 0) {
+      return reinterpret_cast<mlx_array*>(new array(x));
+    }
+#ifdef MLX_NODE_METAL_ENABLED
+    if (auto out = mlx_node_internal::snake_beta_metal(x, alpha, inv_beta)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+    }
+#endif
+    static auto fn = mlx::core::compile(snake_beta_compiled_impl, /*shapeless=*/true);
+    auto a1d = alpha.ndim() == 1 ? alpha : reshape(alpha, {static_cast<ShapeElem>(ch)});
+    auto ib1d = inv_beta.ndim() == 1 ? inv_beta : reshape(inv_beta, {static_cast<ShapeElem>(ch)});
+    auto out = fn({x, a1d, ib1d})[0];
+    return reinterpret_cast<mlx_array*>(new array(std::move(out)));
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_snake_beta error: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "mlx_snake_beta error: unknown exception" << std::endl;
+    return nullptr;
+  }
+}
+
+mlx_array* mlx_bias_snake_beta(mlx_array* x_handle,
+                               mlx_array* bias_handle,
+                               mlx_array* alpha_handle,
+                               mlx_array* inv_beta_handle) {
+  if (!x_handle || !bias_handle || !alpha_handle || !inv_beta_handle) return nullptr;
+  try {
+    const auto& x = *reinterpret_cast<array*>(x_handle);
+    const auto& bias = *reinterpret_cast<array*>(bias_handle);
+    const auto& alpha = *reinterpret_cast<array*>(alpha_handle);
+    const auto& inv_beta = *reinterpret_cast<array*>(inv_beta_handle);
+    if (x.ndim() < 1) return nullptr;
+    const int64_t ch = x.shape(-1);
+    if (ch < 1 || bias.size() != static_cast<size_t>(ch) ||
+        alpha.size() != static_cast<size_t>(ch) ||
+        inv_beta.size() != static_cast<size_t>(ch)) {
+      return nullptr;
+    }
+    if (x.size() == 0) {
+      auto out_dt = mlx::core::result_type({x, bias});
+      return reinterpret_cast<mlx_array*>(
+          new array(out_dt == x.dtype() ? x : astype(x, out_dt)));
+    }
+#ifdef MLX_NODE_METAL_ENABLED
+    if (auto out = mlx_node_internal::bias_snake_beta_metal(x, bias, alpha, inv_beta)) {
+      return reinterpret_cast<mlx_array*>(new array(std::move(*out)));
+    }
+#endif
+    static auto fn = mlx::core::compile(bias_snake_beta_compiled_impl, /*shapeless=*/true);
+    auto b1d = bias.ndim() == 1 ? bias : reshape(bias, {static_cast<ShapeElem>(ch)});
+    auto a1d = alpha.ndim() == 1 ? alpha : reshape(alpha, {static_cast<ShapeElem>(ch)});
+    auto ib1d = inv_beta.ndim() == 1 ? inv_beta : reshape(inv_beta, {static_cast<ShapeElem>(ch)});
+    auto out = fn({x, b1d, a1d, ib1d})[0];
+    return reinterpret_cast<mlx_array*>(new array(std::move(out)));
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_bias_snake_beta error: " << e.what() << std::endl;
+    return nullptr;
+  } catch (...) {
+    std::cerr << "mlx_bias_snake_beta error: unknown exception" << std::endl;
+    return nullptr;
+  }
+}
+
+bool mlx_add_bias_residual_snake_beta(mlx_array* x_handle,
+                                      mlx_array* bias_handle,
+                                      mlx_array* residual_handle,
+                                      mlx_array* alpha_handle,
+                                      mlx_array* inv_beta_handle,
+                                      mlx_array** out_h,
+                                      mlx_array** out_y) {
+  if (out_h) *out_h = nullptr;
+  if (out_y) *out_y = nullptr;
+  if (!x_handle || !residual_handle || !alpha_handle || !inv_beta_handle ||
+      !out_h || !out_y) {
+    return false;
+  }
+  try {
+    const auto& x = *reinterpret_cast<array*>(x_handle);
+    const auto* bias = bias_handle ? reinterpret_cast<const array*>(bias_handle) : nullptr;
+    const auto& residual = *reinterpret_cast<array*>(residual_handle);
+    const auto& alpha = *reinterpret_cast<array*>(alpha_handle);
+    const auto& inv_beta = *reinterpret_cast<array*>(inv_beta_handle);
+    if (x.ndim() < 1 || residual.shape() != x.shape()) return false;
+    const int64_t ch = x.shape(-1);
+    if (ch < 1 || alpha.size() != static_cast<size_t>(ch) ||
+        inv_beta.size() != static_cast<size_t>(ch)) {
+      return false;
+    }
+    if (bias && bias->size() != static_cast<size_t>(ch)) {
+      return false;
+    }
+    if (x.size() == 0) {
+      auto out_dt = bias ? mlx::core::result_type({x, *bias, residual})
+                         : mlx::core::result_type({x, residual});
+      auto empty = out_dt == x.dtype() ? x : astype(x, out_dt);
+      *out_h = reinterpret_cast<mlx_array*>(new array(empty));
+      *out_y = reinterpret_cast<mlx_array*>(new array(empty));
+      return true;
+    }
+#ifdef MLX_NODE_METAL_ENABLED
+    if (auto outs = mlx_node_internal::add_bias_residual_snake_beta_metal(
+            x, bias, residual, alpha, inv_beta)) {
+      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_y = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
+    auto a1d = alpha.ndim() == 1 ? alpha : reshape(alpha, {static_cast<ShapeElem>(ch)});
+    auto ib1d = inv_beta.ndim() == 1 ? inv_beta : reshape(inv_beta, {static_cast<ShapeElem>(ch)});
+    std::vector<array> outs;
+    if (bias) {
+      static auto fn = mlx::core::compile(
+          add_bias_residual_snake_beta_compiled_impl, /*shapeless=*/true);
+      auto b1d = bias->ndim() == 1 ? *bias : reshape(*bias, {static_cast<ShapeElem>(ch)});
+      outs = fn({x, b1d, residual, a1d, ib1d});
+    } else {
+      static auto fn = mlx::core::compile(
+          add_residual_snake_beta_compiled_impl, /*shapeless=*/true);
+      outs = fn({x, residual, a1d, ib1d});
+    }
+    *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs[0])));
+    *out_y = reinterpret_cast<mlx_array*>(new array(std::move(outs[1])));
+    return true;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_add_bias_residual_snake_beta error: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_add_bias_residual_snake_beta error: unknown exception" << std::endl;
+    return false;
+  }
+}
+
+bool mlx_fused_add_bias_layernorm(mlx_array* x_handle,
+                                  mlx_array* bias_handle,
+                                  mlx_array* res_handle,
+                                  mlx_array* w_handle,
+                                  mlx_array* ln_bias_handle,
+                                  float eps_f32,
+                                  mlx_array** out_h,
+                                  mlx_array** out_normed) {
+  if (out_h) *out_h = nullptr;
+  if (out_normed) *out_normed = nullptr;
+  if (!x_handle || !res_handle || !w_handle || !out_h || !out_normed) {
+    return false;
+  }
+  try {
+    const auto& x = *reinterpret_cast<array*>(x_handle);
+    const auto* bias = bias_handle ? reinterpret_cast<const array*>(bias_handle) : nullptr;
+    const auto& res = *reinterpret_cast<array*>(res_handle);
+    const auto& w = *reinterpret_cast<array*>(w_handle);
+    const auto* ln_bias = ln_bias_handle ? reinterpret_cast<const array*>(ln_bias_handle) : nullptr;
+    if (x.ndim() < 1 || res.shape() != x.shape() || w.size() != static_cast<size_t>(x.shape(-1)) ||
+        !std::isfinite(eps_f32) || eps_f32 < 0.0f) {
+      return false;
+    }
+    if (!x.flags().row_contiguous || !res.flags().row_contiguous ||
+        !w.flags().row_contiguous) {
+      return false;
+    }
+    const auto dt = x.dtype();
+    if (dt != res.dtype() || dt != w.dtype()) {
+      return false;
+    }
+    if (dt != mlx::core::bfloat16 && dt != mlx::core::float16 &&
+        dt != mlx::core::float32) {
+      return false;
+    }
+    const int64_t axis64 = x.shape(-1);
+    if (axis64 < 1 || axis64 > 4096) {
+      return false;
+    }
+    if (bias && (bias->size() != static_cast<size_t>(axis64) ||
+                 !bias->flags().row_contiguous || bias->dtype() != dt)) {
+      return false;
+    }
+    if (ln_bias && (ln_bias->size() != static_cast<size_t>(axis64) ||
+                    !ln_bias->flags().row_contiguous || ln_bias->dtype() != dt)) {
+      return false;
+    }
+    const size_t total = x.size();
+    if (total == 0 || (total % static_cast<size_t>(axis64)) != 0 || res.size() != total) {
+      return false;
+    }
+    const size_t rows64 = total / static_cast<size_t>(axis64);
+    if (rows64 < 1 || rows64 > 65535) {
+      return false;
+    }
+    const int axis = static_cast<int>(axis64);
+    const int rows = static_cast<int>(rows64);
+    (void)axis;
+    (void)rows;
+    (void)bias;
+    (void)ln_bias;
+#ifdef MLX_NODE_METAL_ENABLED
+    if (auto outs = mlx_node_internal::fused_add_bias_layernorm_metal(
+            x, bias, res, w, ln_bias, eps_f32, rows, axis)) {
+      *out_h = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_normed = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
+    return false;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_fused_add_bias_layernorm error: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_fused_add_bias_layernorm error: unknown exception" << std::endl;
+    return false;
+  }
+}
+
+bool mlx_causal_transpose_overlap_add(mlx_array* y_handle,
+                                      mlx_array* tail_handle,
+                                      mlx_array* bias_handle,
+                                      mlx_array** out_emit,
+                                      mlx_array** out_tail) {
+  if (out_emit) *out_emit = nullptr;
+  if (out_tail) *out_tail = nullptr;
+  if (!y_handle || !out_emit || !out_tail) {
+    return false;
+  }
+  try {
+    const auto& y = *reinterpret_cast<array*>(y_handle);
+    const auto* tail = tail_handle ? reinterpret_cast<const array*>(tail_handle) : nullptr;
+    const auto* bias = bias_handle ? reinterpret_cast<const array*>(bias_handle) : nullptr;
+    (void)y;
+    (void)tail;
+    (void)bias;
+#ifdef MLX_NODE_METAL_ENABLED
+    if (auto outs = mlx_node_internal::causal_transpose_overlap_add_metal(y, tail, bias)) {
+      *out_emit = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_tail = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
+    return false;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_causal_transpose_overlap_add error: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_causal_transpose_overlap_add error: unknown exception" << std::endl;
+    return false;
+  }
+}
+
+bool mlx_causal_im2col(mlx_array* input_handle,
+                       mlx_array* history_handle,
+                       int32_t kernel,
+                       int32_t dilation,
+                       mlx_array** out_columns,
+                       mlx_array** out_next_history) {
+  if (out_columns) *out_columns = nullptr;
+  if (out_next_history) *out_next_history = nullptr;
+  if (!input_handle || !out_columns || !out_next_history) {
+    return false;
+  }
+  try {
+    const auto& input = *reinterpret_cast<array*>(input_handle);
+    const auto* history = history_handle ? reinterpret_cast<const array*>(history_handle) : nullptr;
+    (void)input;
+    (void)history;
+    (void)kernel;
+    (void)dilation;
+#ifdef MLX_NODE_METAL_ENABLED
+    if (auto outs = mlx_node_internal::causal_im2col_metal(input, history, kernel, dilation)) {
+      *out_columns = reinterpret_cast<mlx_array*>(new array(std::move(outs->first)));
+      *out_next_history = reinterpret_cast<mlx_array*>(new array(std::move(outs->second)));
+      return true;
+    }
+#endif
+    return false;
+  } catch (const std::exception& e) {
+    std::cerr << "mlx_causal_im2col error: " << e.what() << std::endl;
+    return false;
+  } catch (...) {
+    std::cerr << "mlx_causal_im2col error: unknown exception" << std::endl;
     return false;
   }
 }

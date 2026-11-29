@@ -23,6 +23,13 @@ impl Activations {
         MxArray::from_handle(handle, "swiglu_compiled")
     }
 
+    /// Fused SwiGLU directly from a stacked `[..., 2 * I]` gate|up tensor,
+    /// eliminating Split copies and broadcast kernels on Metal.
+    pub fn swiglu_from_stacked(gate_up: &MxArray) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_swiglu_from_stacked(gate_up.handle.0) };
+        MxArray::from_handle(handle, "swiglu_from_stacked")
+    }
+
     /// Compiled SwiGLU with asymmetric clamp when `limit > 0`: gate is upper-clamped
     /// (`<= limit`), up is clamped to `[-limit, +limit]`. Falls back to unclamped
     /// `swiglu_compiled` when `limit <= 0`.
@@ -113,6 +120,74 @@ impl Activations {
         // builder, so both paths compute the same value.
         let handle = unsafe { sys::mlx_gelu_exact(input.handle.0) };
         MxArray::from_handle(handle, "gelu_exact")
+    }
+
+    /// Fused `gelu_exact(x + bias)` preserving MLX dtype promotion for `x + bias`
+    /// (zero F32 upcast when `x` and `bias` share a floating dtype).
+    pub fn bias_gelu_exact(x: &MxArray, bias: &MxArray) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_bias_gelu_exact(x.handle.0, bias.handle.0) };
+        MxArray::from_handle(handle, "bias_gelu_exact")
+    }
+
+    /// Fused SnakeBeta activation: `y = x + (sin(x * alpha)^2) * inv_beta`.
+    /// Runs in F32 registers on Metal (single kernel) with shapeless compiled
+    /// fallback on non-Metal backends, casting back to `x.dtype()`.
+    pub fn snake_beta(x: &MxArray, alpha: &MxArray, inv_beta: &MxArray) -> Result<MxArray> {
+        let handle = unsafe { sys::mlx_snake_beta(x.handle.0, alpha.handle.0, inv_beta.handle.0) };
+        MxArray::from_handle(handle, "snake_beta")
+    }
+
+    /// Fused bias + SnakeBeta activation: `z = x + bias; y = snake_beta(z)`.
+    pub fn bias_snake_beta(
+        x: &MxArray,
+        bias: &MxArray,
+        alpha: &MxArray,
+        inv_beta: &MxArray,
+    ) -> Result<MxArray> {
+        let handle = unsafe {
+            sys::mlx_bias_snake_beta(x.handle.0, bias.handle.0, alpha.handle.0, inv_beta.handle.0)
+        };
+        MxArray::from_handle(handle, "bias_snake_beta")
+    }
+
+    /// Fused `h = x + (bias ? bias : 0) + residual` and `y = snake_beta(h)` in
+    /// one Metal dispatch when dtypes match (falling back to compiled MLX with
+    /// normal dtype promotion otherwise), returning `(h, y)` in the promoted
+    /// dtype of `x`, `bias`, and `residual`.
+    pub fn add_bias_residual_snake_beta(
+        x: &MxArray,
+        bias: Option<&MxArray>,
+        residual: &MxArray,
+        alpha: &MxArray,
+        inv_beta: &MxArray,
+    ) -> Result<(MxArray, MxArray)> {
+        let mut out_h = std::ptr::null_mut();
+        let mut out_y = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_add_bias_residual_snake_beta(
+                x.handle.0,
+                bias.map_or(std::ptr::null_mut(), |b| b.handle.0),
+                residual.handle.0,
+                alpha.handle.0,
+                inv_beta.handle.0,
+                &mut out_h,
+                &mut out_y,
+            )
+        };
+        if !ok || out_h.is_null() || out_y.is_null() {
+            if !out_h.is_null() {
+                unsafe { sys::mlx_array_delete(out_h) };
+            }
+            if !out_y.is_null() {
+                unsafe { sys::mlx_array_delete(out_y) };
+            }
+            return Err(Error::from_reason(
+                "add_bias_residual_snake_beta failed (check shapes and dtypes)",
+            ));
+        }
+        let h = MxArray::from_handle(out_h, "add_bias_residual_snake_beta:h")?;
+        let y = MxArray::from_handle(out_y, "add_bias_residual_snake_beta:y")?;
+        Ok((h, y))
     }
 
     /// ReLU: max(0, x)
@@ -525,5 +600,320 @@ mod tests {
         assert!((data[3] - 1.0).abs() < 1e-6);
         // x=6: clamp(1 + 0.5, 0, 1) = 1.0
         assert!((data[4] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn snake_beta_family_matches_eager_across_dtypes_and_layouts() {
+        use crate::array::DType;
+
+        for (dtype, tol) in [
+            (DType::Float32, 1e-5_f32),
+            (DType::Float16, 2e-2_f32),
+            (DType::BFloat16, 6e-2_f32),
+        ] {
+            for (shape, transposed) in [
+                ([1, 7, 1], false),
+                ([1, 7, 16], false),
+                ([2, 11, 33], true),
+                ([1, 64, 96], false),
+                ([1, 16, 384], false),
+            ] {
+                let c = shape[2] as usize;
+                let n = shape.iter().product::<i64>() as usize;
+                let xv: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.19).sin()) * 2.5).collect();
+                let rv: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.31).cos()) * 1.2).collect();
+                let bv: Vec<f32> = (0..c).map(|i| (i as f32 * 0.23).sin() * 0.5).collect();
+                let av: Vec<f32> = (0..c).map(|i| 0.5 + (i % 7) as f32 * 0.3).collect();
+                let ibv: Vec<f32> = (0..c).map(|i| 0.25 + (i % 5) as f32 * 0.2).collect();
+
+                let mut x = if transposed {
+                    MxArray::from_float32(&xv, &[shape[0], shape[2], shape[1]])
+                        .unwrap()
+                        .transpose(Some(&[0, 2, 1]))
+                        .unwrap()
+                } else {
+                    MxArray::from_float32(&xv, &shape).unwrap()
+                }
+                .astype(dtype)
+                .unwrap();
+                let res = MxArray::from_float32(&rv, &shape)
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                let bias = MxArray::from_float32(&bv, &[c as i64])
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                let alpha = MxArray::from_float32(&av, &[c as i64])
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                let inv_beta = MxArray::from_float32(&ibv, &[c as i64])
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+
+                let eager_snake = |inp: &MxArray| -> Vec<f32> {
+                    let xf = inp.astype(DType::Float32).unwrap();
+                    let af = alpha.astype(DType::Float32).unwrap();
+                    let ibf = inv_beta.astype(DType::Float32).unwrap();
+                    let s = xf.mul(&af).unwrap().sin().unwrap().square().unwrap();
+                    xf.add(&s.mul(&ibf).unwrap())
+                        .unwrap()
+                        .astype(dtype)
+                        .unwrap()
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32_vec()
+                        .unwrap()
+                };
+
+                // 1. snake_beta
+                let y = Activations::snake_beta(&x, &alpha, &inv_beta).unwrap();
+                assert_eq!(y.dtype().unwrap(), dtype);
+                assert_eq!(y.shape().unwrap().as_ref(), &shape);
+                let got = y.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+                let want = eager_snake(&x);
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tol * (1.0 + w.abs()),
+                        "snake_beta {dtype:?} shape={shape:?} T={transposed} idx={i}: got {g} want {w}"
+                    );
+                }
+
+                // 2. bias_snake_beta
+                let yb = Activations::bias_snake_beta(&x, &bias, &alpha, &inv_beta).unwrap();
+                assert_eq!(yb.dtype().unwrap(), dtype);
+                assert_eq!(yb.shape().unwrap().as_ref(), &shape);
+                let z_ref = x
+                    .astype(DType::Float32)
+                    .unwrap()
+                    .add(&bias.astype(DType::Float32).unwrap())
+                    .unwrap();
+                let want_b = eager_snake(&z_ref);
+                let got_b = yb.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+                for (i, (g, w)) in got_b.iter().zip(&want_b).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tol * (1.0 + w.abs()),
+                        "bias_snake_beta {dtype:?} shape={shape:?} idx={i}: got {g} want {w}"
+                    );
+                }
+
+                // 3. add_bias_residual_snake_beta (with and without bias)
+                for with_bias in [false, true] {
+                    let b_opt = with_bias.then_some(&bias);
+                    let (h, yr) = Activations::add_bias_residual_snake_beta(
+                        &x, b_opt, &res, &alpha, &inv_beta,
+                    )
+                    .unwrap();
+                    assert_eq!(h.dtype().unwrap(), dtype);
+                    assert_eq!(yr.dtype().unwrap(), dtype);
+                    assert_eq!(h.shape().unwrap().as_ref(), &shape);
+                    assert_eq!(yr.shape().unwrap().as_ref(), &shape);
+
+                    let mut hf_ref = x.astype(DType::Float32).unwrap();
+                    if with_bias {
+                        hf_ref = hf_ref.add(&bias.astype(DType::Float32).unwrap()).unwrap();
+                    }
+                    hf_ref = hf_ref
+                        .add(&res.astype(DType::Float32).unwrap())
+                        .unwrap()
+                        .astype(dtype)
+                        .unwrap();
+                    let want_h = hf_ref
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32_vec()
+                        .unwrap();
+                    let got_h = h.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+                    let want_yr = eager_snake(&hf_ref);
+                    let got_yr = yr.astype(DType::Float32).unwrap().to_float32_vec().unwrap();
+                    for (i, ((gh, wh), (gy, wy))) in got_h
+                        .iter()
+                        .zip(&want_h)
+                        .zip(got_yr.iter().zip(&want_yr))
+                        .enumerate()
+                    {
+                        assert!(
+                            (gh - wh).abs() <= tol * (1.0 + wh.abs()),
+                            "add_bias_res_snake h {dtype:?} bias={with_bias} idx={i}: got {gh} want {wh}"
+                        );
+                        assert!(
+                            (gy - wy).abs() <= tol * (1.0 + wy.abs()),
+                            "add_bias_res_snake y {dtype:?} bias={with_bias} idx={i}: got {gy} want {wy}"
+                        );
+                    }
+                }
+                let _ = &mut x;
+            }
+        }
+    }
+
+    #[test]
+    fn bias_gelu_exact_preserves_dtype_and_matches_eager() {
+        use crate::array::DType;
+
+        for dtype in [DType::Float32, DType::Float16, DType::BFloat16] {
+            let shape = [2i64, 5, 16];
+            let n = shape.iter().product::<i64>() as usize;
+            let xv: Vec<f32> = (0..n).map(|i| (i as f32 * 0.27).sin() * 4.0).collect();
+            let bv: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.25).collect();
+            let x = MxArray::from_float32(&xv, &shape)
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+            let bias = MxArray::from_float32(&bv, &[16])
+                .unwrap()
+                .astype(dtype)
+                .unwrap();
+
+            let fused = Activations::bias_gelu_exact(&x, &bias).unwrap();
+            assert_eq!(fused.dtype().unwrap(), dtype, "must not upcast to f32");
+            assert_eq!(fused.shape().unwrap().as_ref(), &shape);
+
+            let eager = Activations::gelu_exact(&x.add(&bias).unwrap()).unwrap();
+            assert_eq!(eager.dtype().unwrap(), dtype);
+            assert_eq!(
+                fused.to_float32_vec().unwrap(),
+                eager.to_float32_vec().unwrap(),
+                "bias_gelu_exact must match gelu_exact(x + bias) for {dtype:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bias_gelu_exact_mixed_precision_promotes_and_matches_eager() {
+        use crate::array::DType;
+
+        // BF16 x = 1.0 plus FP32 bias = -1.0 + 2^-10: downcasting bias to BF16
+        // before addition would round bias to -1.0 and cancel z to exact 0.0.
+        // Normal MLX promotion must compute z = 2^-10 in FP32 and match eager
+        // gelu_exact(x + bias) bit-for-bit.
+        let delta_bf16 = 2.0_f32.powi(-10);
+        let x_bf16 = MxArray::from_float32(&[1.0, -2.0, 0.5, 3.0, 1.0, 0.0, -0.5, 2.0], &[2, 4])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let bias_f32 =
+            MxArray::from_float32(&[-1.0 + delta_bf16, 0.125, -0.5 + delta_bf16, -2.5], &[4])
+                .unwrap();
+
+        let fused = Activations::bias_gelu_exact(&x_bf16, &bias_f32).unwrap();
+        let eager = Activations::gelu_exact(&x_bf16.add(&bias_f32).unwrap()).unwrap();
+        assert_eq!(fused.dtype().unwrap(), DType::Float32);
+        assert_eq!(eager.dtype().unwrap(), DType::Float32);
+        assert_eq!(fused.shape().unwrap().as_ref(), &[2, 4]);
+
+        let fused_vals = fused.to_float32_vec().unwrap();
+        let eager_vals = eager.to_float32_vec().unwrap();
+        assert!(
+            fused_vals[0] > 0.0 && fused_vals[4] > 0.0,
+            "BF16 + FP32 cancellation lanes must remain nonzero: got {:?}",
+            fused_vals
+        );
+        assert_eq!(
+            fused_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            eager_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "BF16 + FP32 bias_gelu_exact must match eager gelu_exact(x + bias) bit-for-bit"
+        );
+
+        // Same check for FP16 x + FP32 bias where delta (2^-14) is below FP16 half-ULP at 1.0.
+        let delta_f16 = 2.0_f32.powi(-14);
+        let x_f16 = MxArray::from_float32(&[1.0, -1.5, 0.25, 2.0], &[1, 4])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let bias_f16_f32 =
+            MxArray::from_float32(&[-1.0 + delta_f16, 0.25, -0.25 + delta_f16, -1.0], &[4])
+                .unwrap();
+
+        let fused_f16 = Activations::bias_gelu_exact(&x_f16, &bias_f16_f32).unwrap();
+        let eager_f16 = Activations::gelu_exact(&x_f16.add(&bias_f16_f32).unwrap()).unwrap();
+        assert_eq!(fused_f16.dtype().unwrap(), DType::Float32);
+        let fused_f16_vals = fused_f16.to_float32_vec().unwrap();
+        let eager_f16_vals = eager_f16.to_float32_vec().unwrap();
+        assert!(
+            fused_f16_vals[0] > 0.0,
+            "FP16 + FP32 cancellation lane must remain nonzero: got {:?}",
+            fused_f16_vals
+        );
+        assert_eq!(
+            fused_f16_vals
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            eager_f16_vals
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "FP16 + FP32 bias_gelu_exact must match eager gelu_exact(x + bias) bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn swiglu_from_stacked_matches_separate_ops_bit_for_bit() {
+        use crate::array::DType;
+
+        let bits = |a: &MxArray| -> Vec<u32> {
+            if a.dtype().unwrap() == DType::Float32 {
+                a.to_float32()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            } else {
+                a.to_uint16_native()
+                    .unwrap()
+                    .into_iter()
+                    .map(u32::from)
+                    .collect()
+            }
+        };
+
+        for dtype in [DType::BFloat16, DType::Float16, DType::Float32] {
+            for (shape, transposed) in [
+                (vec![1i64, 1, 2], false),
+                (vec![1, 7, 66], false),
+                (vec![2, 13, 512], true),
+                (vec![1, 4, 6144], false),
+                (vec![9, 128], false),
+            ] {
+                let last = *shape.last().unwrap() as usize;
+                let inter = last / 2;
+                let n: usize = shape.iter().map(|&d| d as usize).product();
+                let vals: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let base = [-100.0, -20.0, -2.5, -0.25, 0.0, 0.25, 2.5, 20.0, 100.0][i % 9];
+                        base + ((i % 17) as f32 - 8.0) * 0.13
+                    })
+                    .collect();
+                let gate_up = if transposed && shape.len() == 3 {
+                    MxArray::from_float32(&vals, &[shape[0], shape[2], shape[1]])
+                        .unwrap()
+                        .transpose(Some(&[0, 2, 1]))
+                        .unwrap()
+                } else {
+                    MxArray::from_float32(&vals, &shape).unwrap()
+                }
+                .astype(dtype)
+                .unwrap();
+
+                let fused = Activations::swiglu_from_stacked(&gate_up).unwrap();
+                let mut expected_shape = shape.clone();
+                *expected_shape.last_mut().unwrap() = inter as i64;
+                assert_eq!(fused.dtype().unwrap(), dtype);
+                assert_eq!(fused.shape().unwrap().as_ref(), expected_shape.as_slice());
+
+                let axis = shape.len() - 1;
+                let gate = gate_up.slice_axis(axis, 0, inter as i64).unwrap();
+                let up = gate_up.slice_axis(axis, inter as i64, last as i64).unwrap();
+                let reference = Activations::swiglu_compiled(&gate, &up).unwrap();
+                assert_eq!(
+                    bits(&fused),
+                    bits(&reference),
+                    "swiglu_from_stacked {dtype:?} shape={shape:?} transposed={transposed} must match bit-for-bit"
+                );
+            }
+        }
     }
 }

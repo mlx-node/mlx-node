@@ -16,9 +16,10 @@ use rand::{Rng, RngExt};
 use std::sync::OnceLock;
 
 mod dense_draw;
+#[allow(unused_imports)]
 pub(crate) use dense_draw::{
-    materialize_draft_tokens, sample_dense_distribution, sample_dense_distribution_array,
-    sample_logits_array,
+    explicit_key_array, explicit_keys_batch, materialize_draft_tokens, sample_dense_distribution,
+    sample_dense_distribution_array, sample_logits_with_key, sample_talker_logits,
 };
 
 /// Configuration for sampling strategies

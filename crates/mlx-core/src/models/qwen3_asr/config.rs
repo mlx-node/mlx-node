@@ -68,6 +68,8 @@ pub(crate) struct AudioConfig {
     pub n_window_infer: usize,
     pub num_mel_bins: usize,
     pub output_dim: usize,
+    #[serde(default)]
+    pub conv_chunksize: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +130,11 @@ impl Qwen3AsrCheckpointConfig {
         {
             return Err(Error::from_reason(
                 "Qwen3-ASR audio projection and feed-forward dimensions must be non-zero",
+            ));
+        }
+        if audio.conv_chunksize == Some(0) {
+            return Err(Error::from_reason(
+                "Qwen3-ASR audio conv_chunksize must be non-zero",
             ));
         }
         let text = &self.text_config;

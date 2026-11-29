@@ -40,6 +40,7 @@ enum RmsNormOutputPolicy {
 pub struct RMSNorm {
     weight: MxArray,
     eps: f64,
+    eps_scalar: MxArray,
     output_policy: RmsNormOutputPolicy,
 }
 
@@ -48,10 +49,13 @@ impl RMSNorm {
     pub fn new(dims: u32, eps: Option<f64>) -> Result<Self> {
         let weight_shape = vec![dims as i64];
         let weight = MxArray::ones(&weight_shape, None)?;
+        let eps_val = eps.unwrap_or(1e-5);
+        let eps_scalar = MxArray::from_float32(&[eps_val as f32], &[])?;
 
         Ok(Self {
             weight,
-            eps: eps.unwrap_or(1e-5),
+            eps: eps_val,
+            eps_scalar,
             output_policy: RmsNormOutputPolicy::Native,
         })
     }
@@ -112,7 +116,10 @@ impl RMSNorm {
     /// `None` → contract miss (non-Metal, dtype/shape/contiguity mismatch);
     /// callers must fall back to `x.add(res)` + `self.forward(h)`.
     pub fn forward_residual_add(&self, x: &MxArray, res: &MxArray) -> Option<(MxArray, MxArray)> {
-        if std::env::var_os("MLX_DISABLE_FUSED_ADD_RMSNORM").is_some()
+        static DISABLE_FUSED_ADD_RMSNORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disabled = *DISABLE_FUSED_ADD_RMSNORM
+            .get_or_init(|| std::env::var_os("MLX_DISABLE_FUSED_ADD_RMSNORM").is_some());
+        if disabled
             || (!crate::accelerator::host_has_metal() && !crate::accelerator::cuda_ops_available())
         {
             return None;
@@ -153,7 +160,6 @@ impl RMSNorm {
             }
             RmsNormOutputPolicy::Native => {}
         }
-        let eps = MxArray::from_float32(&[self.eps as f32], &[]).ok()?;
         let mut h = std::ptr::null_mut();
         let mut normed = std::ptr::null_mut();
         if !unsafe {
@@ -161,7 +167,7 @@ impl RMSNorm {
                 x.handle.0,
                 res.handle.0,
                 self.weight.handle.0,
-                eps.handle.0,
+                self.eps_scalar.handle.0,
                 &mut h,
                 &mut normed,
             )
@@ -255,6 +261,48 @@ impl LayerNorm {
         };
         MxArray::from_handle(handle, "fast_layer_norm")
     }
+
+    /// Fused Metal `h = x + (bias ? bias : 0) + res` and `normed = self.forward(h)`
+    /// in one dispatch, emitting both `h` and `normed`.
+    ///
+    /// Returns `None` on contract miss or non-Metal backends so callers can fall
+    /// back cleanly to separate add + `self.forward(h)`.
+    pub fn forward_bias_residual_add(
+        &self,
+        x: &MxArray,
+        bias: Option<&MxArray>,
+        res: &MxArray,
+    ) -> Option<(MxArray, MxArray)> {
+        if !crate::accelerator::host_has_metal() {
+            return None;
+        }
+        let mut h = std::ptr::null_mut();
+        let mut normed = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::mlx_fused_add_bias_layernorm(
+                x.handle.0,
+                bias.map_or(std::ptr::null_mut(), |b| b.handle.0),
+                res.handle.0,
+                self.weight.handle.0,
+                self.bias.handle.0,
+                self.eps as f32,
+                &mut h,
+                &mut normed,
+            )
+        };
+        if !ok || h.is_null() || normed.is_null() {
+            if !h.is_null() {
+                unsafe { sys::mlx_array_delete(h) };
+            }
+            if !normed.is_null() {
+                unsafe { sys::mlx_array_delete(normed) };
+            }
+            return None;
+        }
+        let h = MxArray::from_handle(h, "add_bias_layernorm:h").ok()?;
+        let normed = MxArray::from_handle(normed, "add_bias_layernorm:normed").ok()?;
+        Some((h, normed))
+    }
 }
 
 impl Clone for RMSNorm {
@@ -262,6 +310,7 @@ impl Clone for RMSNorm {
         Self {
             weight: self.weight.clone(),
             eps: self.eps,
+            eps_scalar: self.eps_scalar.clone(),
             output_policy: self.output_policy,
         }
     }
@@ -281,10 +330,13 @@ impl RMSNorm {
                 shape.as_ref()
             )));
         }
+        let eps_val = eps.unwrap_or(1e-5);
+        let eps_scalar = MxArray::from_float32(&[eps_val as f32], &[])?;
 
         Ok(Self {
             weight: weight.clone(),
-            eps: eps.unwrap_or(1e-5),
+            eps: eps_val,
+            eps_scalar,
             output_policy: RmsNormOutputPolicy::Native,
         })
     }
@@ -769,6 +821,289 @@ mod tests {
         assert_eq!(
             out.to_float32().unwrap().to_vec(),
             expected.to_float32().unwrap().to_vec()
+        );
+    }
+
+    #[test]
+    fn test_fused_add_bias_layernorm_matches_eager() {
+        if !unsafe { sys::mlx_metal_is_available() } {
+            return;
+        }
+        let eps = 1e-5f64;
+        for (dtype, tol) in [
+            (DType::Float32, 1e-5_f32),
+            (DType::Float16, 2e-2_f32),
+            (DType::BFloat16, 6e-2_f32),
+        ] {
+            for shape in [
+                vec![1i64, 13i64],
+                vec![4, 256],
+                vec![2, 7, 1280],
+                vec![1, 4096],
+                // Verify rows > 4096 (audio clip lengths) are NOT artificially capped at 4096.
+                vec![5000, 64],
+            ] {
+                let hidden = *shape.last().unwrap();
+                let w_vals: Vec<f32> = (0..hidden)
+                    .map(|i| 0.7 + (i as f32 * 0.03).sin() * 0.5)
+                    .collect();
+                let lnb_vals: Vec<f32> = (0..hidden)
+                    .map(|i| (i as f32 * 0.07).cos() * 0.25)
+                    .collect();
+                let b_vals: Vec<f32> = (0..hidden).map(|i| (i as f32 * 0.11).sin() * 0.3).collect();
+
+                let w = MxArray::from_float32(&w_vals, &[hidden])
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                let ln_b = MxArray::from_float32(&lnb_vals, &[hidden])
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                let bias = MxArray::from_float32(&b_vals, &[hidden])
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                let ln = LayerNorm::from_weights(&w, Some(&ln_b), Some(eps)).unwrap();
+
+                let n = shape.iter().product::<i64>() as usize;
+                let xv: Vec<f32> = (0..n).map(|i| (i as f32 * 0.17).sin() * 2.0).collect();
+                let rv: Vec<f32> = (0..n).map(|i| (i as f32 * 0.29).cos() * 1.5).collect();
+                let x = MxArray::from_float32(&xv, &shape)
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+                let res = MxArray::from_float32(&rv, &shape)
+                    .unwrap()
+                    .astype(dtype)
+                    .unwrap();
+
+                for with_bias in [false, true] {
+                    let b_opt = with_bias.then_some(&bias);
+                    let (h, normed) = ln
+                        .forward_bias_residual_add(&x, b_opt, &res)
+                        .expect("fused add_bias_layernorm declined valid contract");
+                    assert_eq!(h.dtype().unwrap(), dtype);
+                    assert_eq!(normed.dtype().unwrap(), dtype);
+                    assert_eq!(h.shape().unwrap().as_ref(), shape.as_slice());
+                    assert_eq!(normed.shape().unwrap().as_ref(), shape.as_slice());
+
+                    // Compare against the actual Rust fallback:
+                    //   with_bias = bias.map_or(x, |b| x.add(b))
+                    //   h_ref = with_bias.add(res)
+                    //   normed_ref = ln.forward(h_ref)
+                    let with_bias_ref = match b_opt {
+                        Some(b) => x.add(b).unwrap(),
+                        None => x.clone(),
+                    };
+                    let h_ref = with_bias_ref.add(&res).unwrap();
+                    let normed_ref = ln.forward(&h_ref).unwrap();
+
+                    let got_h = h.to_float32_vec().unwrap();
+                    let want_h = h_ref.to_float32_vec().unwrap();
+                    let got_n = normed.to_float32_vec().unwrap();
+                    let want_n = normed_ref.to_float32_vec().unwrap();
+                    assert_eq!(
+                        got_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        want_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "h mismatch dtype={dtype:?} shape={shape:?} bias={with_bias}"
+                    );
+                    for (i, (gn, wn)) in got_n.iter().zip(&want_n).enumerate() {
+                        assert!(
+                            (gn - wn).abs() <= tol * (1.0 + wn.abs()),
+                            "normed mismatch dtype={dtype:?} shape={shape:?} bias={with_bias} idx={i}: got {gn} want {wn}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_add_bias_layernorm_bf16_cancellation_bit_exact() {
+        if !unsafe { sys::mlx_metal_is_available() } {
+            return;
+        }
+        // In BF16 (7-bit mantissa), 1.0 + 2^-8 rounds to 1.0 (tie-to-even), so
+        // (1.0 + 2^-8) + (-1.0) == 0.0 when x + bias rounds to BF16 before adding
+        // res, whereas keeping x + bias in F32 before adding res produces 2^-8.
+        let hidden = 16i64;
+        let eps = 1e-5f64;
+        let half_ulp = 2.0_f32.powi(-8);
+        let one_ulp = 2.0_f32.powi(-7);
+
+        let w = MxArray::from_float32(
+            &(0..hidden)
+                .map(|i| 0.8 + (i as f32) * 0.05)
+                .collect::<Vec<_>>(),
+            &[hidden],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let ln_b = MxArray::from_float32(
+            &(0..hidden)
+                .map(|i| -0.2 + (i as f32) * 0.03)
+                .collect::<Vec<_>>(),
+            &[hidden],
+        )
+        .unwrap()
+        .astype(DType::BFloat16)
+        .unwrap();
+        let ln = LayerNorm::from_weights(&w, Some(&ln_b), Some(eps)).unwrap();
+
+        // Row 0: pure cancellation (x = 1.0, bias = 2^-8, res = -1.0) -> h == 0.0.
+        // Row 1: alternating cancellation (2^-8 -> 0.0) and non-cancellation (2^-7 -> 2^-7)
+        //        so LayerNorm mean/variance also depend on exact intermediate rounding.
+        let mut x_vals = vec![1.0_f32; (2 * hidden) as usize];
+        let mut res_vals = vec![-1.0_f32; (2 * hidden) as usize];
+        for c in 0..hidden as usize {
+            if c % 2 == 1 {
+                // On row 1 odd lanes, set res = -1.0 + 2^-7 so only even lanes cancel to 0.0
+                // while bias stays uniform 2^-8 across the hidden axis.
+                res_vals[hidden as usize + c] = -1.0 + one_ulp;
+                x_vals[hidden as usize + c] = 1.0;
+            }
+        }
+        let bias = MxArray::from_float32(&vec![half_ulp; hidden as usize], &[hidden])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let x = MxArray::from_float32(&x_vals, &[2, hidden])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let res = MxArray::from_float32(&res_vals, &[2, hidden])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        let (h, normed) = ln
+            .forward_bias_residual_add(&x, Some(&bias), &res)
+            .expect("fused add_bias_layernorm declined valid BF16 contract");
+        let biased = x.add(&bias).unwrap();
+        let h_ref = biased.add(&res).unwrap();
+        let normed_ref = ln.forward(&h_ref).unwrap();
+
+        let got_h = h.to_float32_vec().unwrap();
+        let want_h = h_ref.to_float32_vec().unwrap();
+        // Verify row 0 actually cancelled to exact 0.0 (proving BF16 rounding of x + bias).
+        assert!(
+            got_h[..hidden as usize].iter().all(|&v| v == 0.0),
+            "expected BF16 cancellation to 0.0 on row 0, got {:?}",
+            &got_h[..hidden as usize]
+        );
+        assert_eq!(
+            got_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "BF16 cancellation h must be bit-identical to Rust fallback"
+        );
+
+        let got_n = normed.to_float32_vec().unwrap();
+        let want_n = normed_ref.to_float32_vec().unwrap();
+        for (i, (gn, wn)) in got_n.iter().zip(&want_n).enumerate() {
+            assert!(
+                (gn - wn).abs() <= 2e-2 * (1.0 + wn.abs()),
+                "BF16 cancellation normed mismatch idx={i}: got {gn} want {wn}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fused_add_bias_layernorm_bf16_affine_cast_bit_exact() {
+        if !unsafe { sys::mlx_metal_is_available() } {
+            return;
+        }
+        // Alternating residual ±0.0625 with x = 0, eps = 1e-5 gives
+        // (h - mean) * rsqrt(var + eps) ≈ ±0.998721.
+        // Pinned MLX casts that normalized value to BF16 (±1.0) BEFORE multiplying
+        // by weight (256.0) and adding ln_bias (-256.0), yielding exact 0.0 on the
+        // positive lanes. Computing the affine transform in FP32 before casting to
+        // BF16 would yield ~-0.328125 instead.
+        let hidden = 16i64;
+        let rows = 2i64;
+        let eps = 1e-5f64;
+
+        let w = MxArray::from_float32(&vec![256.0_f32; hidden as usize], &[hidden])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let ln_b = MxArray::from_float32(&vec![-256.0_f32; hidden as usize], &[hidden])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let ln = LayerNorm::from_weights(&w, Some(&ln_b), Some(eps)).unwrap();
+
+        let x = MxArray::zeros(&[rows, hidden], Some(DType::BFloat16)).unwrap();
+        let bias_zero = MxArray::zeros(&[hidden], Some(DType::BFloat16)).unwrap();
+        let res_vals: Vec<f32> = (0..(rows * hidden) as usize)
+            .map(|i| if i % 2 == 0 { 0.0625 } else { -0.0625 })
+            .collect();
+        let res = MxArray::from_float32(&res_vals, &[rows, hidden])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        for with_bias in [false, true] {
+            let b_opt = with_bias.then_some(&bias_zero);
+            let (h, normed) = ln
+                .forward_bias_residual_add(&x, b_opt, &res)
+                .expect("fused add_bias_layernorm declined valid BF16 contract");
+            let with_bias_ref = match b_opt {
+                Some(b) => x.add(b).unwrap(),
+                None => x.clone(),
+            };
+            let h_ref = with_bias_ref.add(&res).unwrap();
+            let normed_ref = ln.forward(&h_ref).unwrap();
+
+            let got_h = h.to_float32_vec().unwrap();
+            let want_h = h_ref.to_float32_vec().unwrap();
+            let got_n = normed.to_float32_vec().unwrap();
+            let want_n = normed_ref.to_float32_vec().unwrap();
+
+            for (i, &val) in got_n.iter().enumerate() {
+                if i % 2 == 0 {
+                    assert_eq!(
+                        val, 0.0,
+                        "with_bias={with_bias} lane {i}: expected exact 0.0 from pre-affine BF16 cast, got {val}"
+                    );
+                }
+            }
+            assert_eq!(
+                got_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "with_bias={with_bias}: h must match eager bit-for-bit"
+            );
+            assert_eq!(
+                got_n.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want_n.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "with_bias={with_bias}: normed must match eager LayerNorm::forward bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fused_add_bias_layernorm_contract_misses() {
+        if !unsafe { sys::mlx_metal_is_available() } {
+            return;
+        }
+        let ln = LayerNorm::new(64, Some(1e-5)).unwrap();
+        let x = MxArray::from_float32(&vec![0.1; 4 * 64], &[4, 64]).unwrap();
+        let res = MxArray::from_float32(&vec![0.2; 4 * 64], &[4, 64]).unwrap();
+        // Dtype mismatch between weight (f32) and x (bf16) -> None
+        let xb = x.astype(DType::BFloat16).unwrap();
+        let rb = res.astype(DType::BFloat16).unwrap();
+        assert!(ln.forward_bias_residual_add(&xb, None, &rb).is_none());
+        // Shape mismatch -> None
+        let res_bad = MxArray::from_float32(&vec![0.1; 4 * 32], &[4, 32]).unwrap();
+        assert!(ln.forward_bias_residual_add(&x, None, &res_bad).is_none());
+        // Axis > 4096 -> None
+        let ln_big = LayerNorm::new(4097, Some(1e-5)).unwrap();
+        let x_big = MxArray::zeros(&[1, 4097], Some(DType::Float32)).unwrap();
+        assert!(
+            ln_big
+                .forward_bias_residual_add(&x_big, None, &x_big)
+                .is_none()
         );
     }
 }
