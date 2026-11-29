@@ -10,6 +10,7 @@ import {
   isMacUpdateSupported,
   isWindowsStoreRuntime,
   presentUpdate,
+  releasePageUrl,
   UPDATE_INTERVAL_MS,
 } from '../src/main/updates.js';
 
@@ -349,7 +350,7 @@ describe('desktop updates', () => {
   );
 });
 
-describe('Linux .deb updates', () => {
+describe('Linux notify-only updates', () => {
   function linuxHarness() {
     const native = new NativeUpdater();
     const requestQuit = vi.fn();
@@ -358,8 +359,8 @@ describe('Linux .deb updates', () => {
       enabled: true,
       systemVersion: '6.11.0-1016-nvidia',
       native,
-      squirrel: native,
-      installOnPlainQuit: false,
+      squirrel: { on: () => {} },
+      notifyOnly: true,
       isSystemSupported: () => true,
       onChange: vi.fn(),
       requestQuit,
@@ -368,73 +369,61 @@ describe('Linux .deb updates', () => {
     return { native, updater, requestQuit, report };
   }
 
-  function quitHandler(updater: ReturnType<typeof linuxHarness>['updater']) {
-    const finalQuit = vi.fn();
-    const report = vi.fn();
-    const quit = createQuitHandler({
-      beginShutdown: () => updater.stop(),
-      shutdown: () => Promise.resolve(),
-      deadlineMs: 14_000,
-      installUpdate: (completeQuit) => updater.installOnQuit(completeQuit),
-      shouldRelaunch: () => false,
-      relaunch: vi.fn(),
-      quit: finalQuit,
-      report,
-    });
-    return { quit, finalQuit, report };
-  }
-
-  it('never installs on quit by itself and ignores the kernel version', () => {
+  it('never downloads or installs, and ignores the kernel version', () => {
     const { native } = linuxHarness();
+    expect(native.autoDownload).toBe(false);
     expect(native.autoInstallOnAppQuit).toBe(false);
-    expect(native.autoDownload).toBe(true);
     expect(native.allowPrerelease).toBe(false);
     expect(native.isUpdateSupported({ version: '0.0.14' })).toBe(true);
     expect(native.isUpdateSupported({ version: '0.0.14', minimumSystemVersion: '99.0' })).toBe(true);
     expect(native.isUpdateSupported({ version: '0.0.14-rc.1' })).toBe(false);
   });
 
-  it('quits normally with a downloaded update unless the user chose Restart to Update', async () => {
+  it('reports the newer version as available and offers its download in the menu', async () => {
     const { updater, native } = linuxHarness();
+    native.checkForUpdates.mockImplementationOnce(async () => {
+      native.emit('update-available', { version: '0.0.14' });
+      return {};
+    });
     updater.start();
-    native.emit('update-available');
-    native.emit('update-downloaded');
-    expect(updater.status()).toBe('ready');
-    const { quit, finalQuit } = quitHandler(updater);
-    quit({ preventDefault: vi.fn() });
     await vi.advanceTimersByTimeAsync(0);
-    expect(native.quitAndInstall).not.toHaveBeenCalled();
-    expect(finalQuit).toHaveBeenCalledTimes(1);
+    expect(updater.status()).toBe('available');
+    expect(updater.availableVersion()).toBe('0.0.14');
+    expect(presentUpdate(updater.status(), updater.progress(), updater.availableVersion())).toEqual({
+      label: 'Download Portato 0.0.14…',
+      enabled: true,
+    });
+    expect(releasePageUrl('0.0.14')).toBe('https://github.com/mlx-node/mlx-node/releases/tag/v0.0.14');
   });
 
-  it('installs and relaunches after Restart to Update', async () => {
+  it('keeps checking on the interval while an update is available', async () => {
+    const { updater, native } = linuxHarness();
+    native.checkForUpdates.mockImplementation(async () => {
+      native.emit('update-available', {
+        version: native.checkForUpdates.mock.calls.length === 1 ? '0.0.14' : '0.0.15',
+      });
+      return {};
+    });
+    updater.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(UPDATE_INTERVAL_MS);
+    expect(native.checkForUpdates).toHaveBeenCalledTimes(2);
+    expect(updater.availableVersion()).toBe('0.0.15');
+  });
+
+  it('quits normally and never asks the updater to install', async () => {
     const { updater, native, requestQuit } = linuxHarness();
+    native.checkForUpdates.mockImplementationOnce(async () => {
+      native.emit('update-available', { version: '0.0.14' });
+      return {};
+    });
     updater.start();
-    native.emit('update-available');
-    native.emit('update-downloaded');
-    const { quit, finalQuit } = quitHandler(updater);
-    requestQuit.mockImplementation(() => quit({ preventDefault: vi.fn() }));
-    updater.restartAndInstall();
     await vi.advanceTimersByTimeAsync(0);
-    expect(native.quitAndInstall).toHaveBeenCalledTimes(1);
-    expect(native.autoRunAppAfterInstall).toBe(true);
-    // DebUpdater's own app.quit() follows; this handler only releases the gate.
-    expect(finalQuit).not.toHaveBeenCalled();
-  });
-
-  it('finishes quitting when dpkg or the password prompt fails inside quitAndInstall', async () => {
-    const { updater, native, requestQuit, report } = linuxHarness();
-    updater.start();
-    native.emit('update-available');
-    native.emit('update-downloaded');
-    const { quit, finalQuit } = quitHandler(updater);
-    requestQuit.mockImplementation(() => quit({ preventDefault: vi.fn() }));
-    // BaseUpdater.install() catches the failure and emits 'error' before quitAndInstall returns.
-    native.quitAndInstall.mockImplementation(() => native.emit('error', new Error('Request dismissed')));
     updater.restartAndInstall();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(report).toHaveBeenCalledTimes(1);
-    expect(finalQuit).toHaveBeenCalledTimes(1);
+    expect(requestQuit).not.toHaveBeenCalled();
+    const completeQuit = vi.fn<CompleteQuit>();
+    expect(updater.installOnQuit(completeQuit)).toBe(false);
+    expect(native.quitAndInstall).not.toHaveBeenCalled();
   });
 });
 
@@ -457,7 +446,7 @@ describe('update menu', () => {
     for (const status of ['disabled', 'checking', 'downloading', 'installing'] as const) {
       expect(presentUpdate(status).enabled).toBe(false);
     }
-    for (const status of ['idle', 'current', 'ready', 'error'] as const) {
+    for (const status of ['idle', 'current', 'available', 'ready', 'error'] as const) {
       expect(presentUpdate(status).enabled).toBe(true);
     }
     expect(presentUpdate('ready').label).toBe('Restart to Update…');

@@ -91,9 +91,11 @@ in the background. Use **Restart to Update…** in the tray or application menu 
 you are ready to stop inference and restart. A downloaded update also applies the
 next time you launch the app after quitting normally.
 
-On Linux the stable `.deb` build checks `latest-linux-arm64.yml` the same way, but installs
-only after **Restart to Update…**: `dpkg -i` asks for an administrator password, and a
-normal quit leaves the downloaded package for next time.
+On Linux the stable `.deb` build checks `latest-linux-arm64.yml` on the same schedule but
+never downloads or installs anything itself, and there is no **Restart to Update…**. When a
+newer release exists, the tray shows **Download Portato &lt;version&gt;…**, which opens that
+release's GitHub page. Download the `.deb` there and install it over the old one with
+`sudo apt install ./Portato-<version>-linux-arm64.deb`, then restart the app.
 
 The same menu offers **Check for Updates…**, download progress, and a retry action if
 an update fails. Models, sessions, and settings stay in their existing data directories.

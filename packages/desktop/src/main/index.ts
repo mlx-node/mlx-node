@@ -30,6 +30,7 @@ import {
   clipboard,
   Menu,
   screen,
+  shell,
   utilityProcess,
   type MenuItemConstructorOptions,
   type WebContents,
@@ -80,7 +81,9 @@ import {
   createDesktopUpdater,
   createNoopUpdateClient,
   isWindowsStoreRuntime,
+  LinuxFeedUpdater,
   presentUpdate,
+  releasePageUrl,
   type DesktopUpdater,
 } from './updates.js';
 import { createControlPanelWindowManager, type ControlPanelWindowManager } from './window.js';
@@ -331,12 +334,13 @@ async function bootstrap(): Promise<void> {
     version: app.getVersion(),
     windowsStore,
   });
-  const debUpdater = isLinux && updateEnabled ? new electronUpdater.DebUpdater() : null;
+  // Linux is notify-only: the feed is checked, and the tray links the release page for `apt install`.
+  const linuxFeed = isLinux && updateEnabled ? new LinuxFeedUpdater() : null;
   updates = createDesktopUpdater({
     enabled: updateEnabled,
-    native: isDarwin ? new electronUpdater.MacUpdater() : (debUpdater ?? createNoopUpdateClient()),
-    squirrel: isDarwin ? autoUpdater : (debUpdater ?? { on: () => {} }),
-    ...(isLinux ? { installOnPlainQuit: false, isSystemSupported: () => true } : {}),
+    native: isDarwin ? new electronUpdater.MacUpdater() : (linuxFeed ?? createNoopUpdateClient()),
+    squirrel: isDarwin ? autoUpdater : { on: () => {} },
+    ...(isLinux ? { notifyOnly: true, isSystemSupported: () => true } : {}),
     systemVersion: process.getSystemVersion(),
     onChange: refreshUpdates,
     requestQuit: () => app.quit(),
@@ -524,7 +528,9 @@ async function bootstrap(): Promise<void> {
   tray = createTray({
     iconPath: paths.trayIcon,
     showInDock: () => settings.showInDock,
-    appUpdate: windowsStore ? () => null : () => presentUpdate(updates?.status() ?? 'disabled', updates?.progress()),
+    appUpdate: windowsStore
+      ? () => null
+      : () => presentUpdate(updates?.status() ?? 'disabled', updates?.progress(), updates?.availableVersion()),
     agentUpdate: windowsStore
       ? () => null
       : () => presentAgentUpdate(agentUpdates?.status() ?? 'idle', agentUpdates?.latest() ?? null),
@@ -636,7 +642,12 @@ function refreshTray(): void {
 
 function updateApp(): void {
   if (quitting) return;
-  if (updates?.status() === 'ready') updates.restartAndInstall();
+  const available = updates?.status() === 'available' ? updates.availableVersion() : null;
+  if (available !== null) {
+    void shell.openExternal(releasePageUrl(available)).catch((error: unknown) => {
+      console.error('[mlx] update:', error);
+    });
+  } else if (updates?.status() === 'ready') updates.restartAndInstall();
   else updates?.check();
 }
 

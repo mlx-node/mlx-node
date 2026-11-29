@@ -80,8 +80,8 @@ async function sha512AndSize(path: string): Promise<{ sha512: string; size: numb
 }
 
 /**
- * Run on the final `.deb`. DebUpdater always downloads the whole file, so there is no blockmap, and no
- * `minimumSystemVersion`: on Linux electron-updater would compare it with the kernel version.
+ * Run on the final `.deb`. Linux clients only read the version (the app never downloads the package), so there is
+ * no blockmap, and no `minimumSystemVersion`: on Linux electron-updater would compare it with the kernel version.
  */
 export async function createLinuxUpdateManifest(options: {
   debPath: string;
