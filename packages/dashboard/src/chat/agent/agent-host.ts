@@ -39,6 +39,7 @@ import {
   readCommandList,
   readCommandsUpdate,
   readCompaction,
+  endsOnAnswer,
   readEffortConfig,
   readForkResult,
   readHookRun,
@@ -392,7 +393,7 @@ export const FAILURE_MESSAGES: Readonly<Record<ChatFailureCode, string>> = {
   'engine-busy': 'The engine is busy: an answer, a workflow or a model load runs.',
   'engine-lost': 'The engine restarted. Your next message restarts the agent.',
   'slash-text': 'No such command here.',
-  'attachment-refused': 'The attached files were refused.',
+  'attachment-refused': 'The attached files or folders were refused.',
   'pictures-full': 'This chat has too many pictures to keep. Start a new chat to send more.',
   'keychain-unavailable': 'The Keychain cannot be reached. Keys cannot be saved.',
   'skill-bundle-corrupt': "The app's skill files are damaged. Reinstall the app.",
@@ -551,6 +552,11 @@ export interface TurnResult {
   late?: TurnEndCause;
   /** The agent could not use the conversation's model during this turn (live only). */
   model?: ModelSwitch;
+  /** From the last `session/prompt` reply when it ended on the model's own answer, each set only when the reply had it. */
+  promptId?: string;
+  totalTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
 }
 
 /**
@@ -3214,8 +3220,9 @@ export class AgentHost {
     if (turn.recorded !== null) return unsent({ outcome: causeOutcome(turn.recorded) });
     if (sendable?.() === false) return unsent({});
     const running = ready;
-    // An agent that does not take embedded resources would drop the file text and the PDF notes.
-    if (running.embeddedContext !== true && attachments.some((a) => a.kind === 'file' || a.kind === 'pdf')) {
+    // An agent that does not take embedded resources would drop the file text and the PDF and folder notes.
+    const resources = attachments.some((a) => a.kind === 'file' || a.kind === 'pdf' || a.kind === 'folder');
+    if (running.embeddedContext !== true && resources) {
       return unsent({ failure: 'agent-incompatible' });
     }
     if (this.mode === 'chat') {
@@ -3276,10 +3283,15 @@ export class AgentHost {
     exited: () => boolean,
   ): Promise<TurnResult> {
     try {
-      const result = await sent;
+      const facts = readPromptResult(await sent);
+      const counts = endsOnAnswer(facts) ? facts : null;
       return {
         turnId: turn.turnId,
-        outcome: turnOutcome({ mode: this.mode, result: readPromptResult(result), recorded: turn.recorded }),
+        outcome: turnOutcome({ mode: this.mode, result: facts, recorded: turn.recorded }),
+        ...(counts?.promptId == null ? {} : { promptId: counts.promptId }),
+        ...(counts?.totalTokens == null ? {} : { totalTokens: counts.totalTokens }),
+        ...(counts?.inputTokens == null ? {} : { inputTokens: counts.inputTokens }),
+        ...(counts?.outputTokens == null ? {} : { outputTokens: counts.outputTokens }),
       };
     } catch (error) {
       if (error instanceof AcpRpcError) {
@@ -4084,7 +4096,7 @@ export class AgentHost {
       }
       // The agent runs `session_start` hooks while `session/new` is still open: their stored lines (the batch, then
       // a `hook_annotation` for each hook's own message) reach the conversation once the service holds it.
-      const early: UpdateLine = { xai: message.xai, update: message.update, meta: message.meta };
+      const early: UpdateLine = { xai: message.xai, update: message.update, meta: withoutCount(message.meta) };
       const hook = message.xai ? readHookRun(message.update) : null;
       const start = hook?.kind === 'ended' && hook.event === 'session_start';
       const note =
@@ -4102,10 +4114,10 @@ export class AgentHost {
     if (!message.xai && message.update.sessionUpdate === 'available_commands_update') {
       // The list is the host's alone (never stored, never an entry). But after each answer the agent re-sends this
       // line to carry the answer's token count (`_meta.totalTokens`, `AdvertiseTrigger::UsageMeta`): taking it would
-      // leave the context count on the stored estimate, so a line with a count goes on to the reducer.
+      // leave the context count on the stored estimate, so a line with a count in a turn goes on to the reducer.
       const rows = readCommandsUpdate(message.update);
       if (rows !== null) this.setCommands(session, readCommands(withoutAppWorkflow(rows, this.appWorkflow)));
-      if (typeof message.meta?.totalTokens !== 'number') return;
+      if (typeof message.meta?.totalTokens !== 'number' || !countsMove(session)) return;
     }
     if (!message.xai && message.update.sessionUpdate === 'config_option_update') {
       // Live only, never stored: the host's alone.
@@ -4184,6 +4196,7 @@ export class AgentHost {
     ) {
       this.startWake(session);
     }
+    if (!countsMove(session)) line.meta = withoutCount(line.meta);
     const turn = session.turn;
     if (
       turn !== null &&
@@ -5241,6 +5254,21 @@ const WAKE_KINDS: ReadonlySet<string> = new Set([
   'tool_call_update',
   'plan',
 ]);
+
+/**
+ * A live count moves the conversation's count only while a turn or a wake runs: after a load the agent counts the
+ * loaded items by its own estimate, far below what the last answer measured.
+ */
+function countsMove(session: HostSession): boolean {
+  return (session.turn !== null && session.turn.phase !== 'starting') || session.wake !== null;
+}
+
+function withoutCount(meta: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (meta === undefined || !('totalTokens' in meta)) return meta;
+  const rest = { ...meta };
+  delete rest.totalTokens;
+  return rest;
+}
 
 /** The request offers `allow-once` or `reject-once`, each with its own kind. */
 function offersOnce(req: PermissionRequest): boolean {

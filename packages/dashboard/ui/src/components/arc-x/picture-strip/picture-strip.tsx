@@ -11,10 +11,17 @@ import {
   type ReactNode,
 } from 'react';
 
+import { PROMPT_PICTURES_MAX } from '../../../../../src/chat/attachment-rule.js';
 import { DashboardApiError, getJson } from '../../../lib/api';
 import { CHAT, fill } from '../../../lib/chat-strings';
 import { formatBytes } from '../../../lib/format';
-import type { SessionPictureResponse, TranscriptEntry } from '../../../lib/types';
+import { makeThumb, readImageHeader } from '../../../lib/image-thumb';
+import type {
+  PromptPictureAnswer,
+  SessionPictureResponse,
+  SessionPromptPicturesResponse,
+  TranscriptEntry,
+} from '../../../lib/types';
 import { Button } from '../../arc/button/button';
 import { PictureViewer, type ViewerPicture } from '../picture-viewer/picture-viewer';
 import styles from './picture-strip.module.css';
@@ -28,6 +35,45 @@ export type PictureLoad =
   | { state: 'gone' }
   | { state: 'too-big' }
   | { state: 'not-shown' };
+
+/** A sent picture once read: the full and the tile's URLs, the bytes a copy writes, and what its header says. */
+export interface PromptPicture {
+  url: string;
+  blob: Blob;
+  /** Pixels: from the header, else from the one full decode; null until known. */
+  width: number | null;
+  height: number | null;
+  /** A PNG that can hold transparency. */
+  alpha: boolean;
+  /** The tile's picture: undefined while it is made, null when the page cannot decode the picture. */
+  thumb: string | null | undefined;
+}
+
+/** Where one sent picture stands. `no-key`: nothing this host can read it back by. */
+export type PromptPictureLoad =
+  | { state: 'loading' }
+  | ({ state: 'ready' } & PromptPicture)
+  | { state: 'gone' }
+  | { state: 'too-big' }
+  | { state: 'not-shown' }
+  | { state: 'no-key' };
+
+/** A sent picture to read: its key (`<picturesRef>.<block>`), its view's size in bytes and its message's time. */
+export interface PromptPictureWant {
+  key: string;
+  bytes: number;
+  stamp: number;
+}
+
+/**
+ * One sent picture as the store holds it. Valid only for the size and message time it was asked with: after a rewind
+ * the agent reuses the prompt index, so one key can name another picture in the same session.
+ */
+interface PromptEntry {
+  bytes: number;
+  stamp: number;
+  load: PromptPictureLoad;
+}
 
 /** The wait before the one retry of a picture the reader did not find: the agent writes its line within a buffer delay. */
 export const PICTURE_RETRY_MS = 1_000;
@@ -48,8 +94,8 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** A picture's bytes as a blob URL; null when `data` is no base64. */
-function blobUrl(mediaType: string, data: string): string | null {
+/** The bytes of base64 `data`; null when it is no base64. */
+function decodeBase64(data: string): Uint8Array<ArrayBuffer> | null {
   let binary: string;
   try {
     binary = atob(data);
@@ -58,7 +104,26 @@ function blobUrl(mediaType: string, data: string): string | null {
   }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return URL.createObjectURL(new Blob([bytes], { type: mediaType }));
+  return bytes;
+}
+
+/** A picture's bytes as a blob URL; null when `data` is no base64. */
+function blobUrl(mediaType: string, data: string): string | null {
+  const bytes = decodeBase64(data);
+  return bytes === null ? null : URL.createObjectURL(new Blob([bytes], { type: mediaType }));
+}
+
+function failedLoad(error: Extract<PromptPictureAnswer, { error: string }>['error']): PromptPictureLoad {
+  if (error === 'too-large') return { state: 'too-big' };
+  if (error === 'unsupported') return { state: 'not-shown' };
+  if (error === 'no-key') return { state: 'no-key' };
+  return { state: 'gone' };
+}
+
+function revokePrompt(load: PromptPictureLoad): void {
+  if (load.state !== 'ready') return;
+  URL.revokeObjectURL(load.url);
+  if (typeof load.thumb === 'string') URL.revokeObjectURL(load.thumb);
 }
 
 /**
@@ -68,6 +133,10 @@ function blobUrl(mediaType: string, data: string): string | null {
 export class PictureStore {
   private readonly items = new Map<string, PictureLoad>();
   private readonly running = new Map<string, Promise<void>>();
+  private readonly prompts = new Map<string, PromptEntry>();
+  /** Sent pictures asked for since the last frame: read together, {@link PROMPT_PICTURES_MAX} per call. */
+  private readonly asked = new Set<string>();
+  private frame: number | null = null;
   private readonly listeners = new Set<() => void>();
   /** Bumped by {@link dispose}: a read that started before it makes no URL. */
   private generation = 0;
@@ -115,13 +184,136 @@ export class PictureStore {
     return this.ensure(call, n);
   }
 
+  /** A sent picture, once asked for with this size and message time. */
+  promptPicture(key: string, bytes: number, stamp: number): PromptPictureLoad | undefined {
+    const entry = this.prompts.get(key);
+    return entry !== undefined && entry.bytes === bytes && entry.stamp === stamp ? entry.load : undefined;
+  }
+
+  /** Reads the sent pictures not read yet (or read for another message), all asked for in one frame together. */
+  ensurePromptPictures(wanted: readonly PromptPictureWant[]): void {
+    let added = false;
+    let replaced = false;
+    for (const { key, bytes, stamp } of wanted) {
+      const known = this.prompts.get(key);
+      if (known !== undefined && known.bytes === bytes && known.stamp === stamp) continue;
+      if (known !== undefined) {
+        revokePrompt(known.load);
+        replaced = true;
+      }
+      this.prompts.set(key, { bytes, stamp, load: { state: 'loading' } });
+      this.asked.add(key);
+      added = true;
+    }
+    if (replaced) this.bump();
+    if (!added || this.frame !== null) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = null;
+      const keys = [...this.asked];
+      this.asked.clear();
+      for (let i = 0; i < keys.length; i += PROMPT_PICTURES_MAX) {
+        void this.readPrompts(keys.slice(i, i + PROMPT_PICTURES_MAX));
+      }
+    });
+  }
+
   /** Revokes every URL and forgets every picture; reads in flight end with no URL. */
   dispose(): void {
     this.generation += 1;
     for (const load of this.items.values()) if (load.state === 'ready') URL.revokeObjectURL(load.url);
+    for (const entry of this.prompts.values()) revokePrompt(entry.load);
     this.items.clear();
     this.running.clear();
+    this.prompts.clear();
+    this.asked.clear();
+    if (this.frame !== null) cancelAnimationFrame(this.frame);
+    this.frame = null;
     this.bump();
+  }
+
+  /** One call for up to 8 keys; a key not found (or a session not found) is asked again once after a second. */
+  private async readPrompts(keys: readonly string[]): Promise<void> {
+    const generation = this.generation;
+    const entries = new Map(keys.map((key) => [key, this.prompts.get(key)]));
+    const current = (key: string): PromptEntry | null => {
+      const entry = entries.get(key);
+      return generation === this.generation && entry !== undefined && this.prompts.get(key) === entry ? entry : null;
+    };
+    let ask = keys;
+    for (let tries = 0; ; tries++) {
+      const last = tries > 0;
+      let answers: Map<string, PromptPictureAnswer>;
+      try {
+        const query = new URLSearchParams({ keys: ask.join(',') });
+        const path = `/sessions/${encodeURIComponent(this.session)}/prompt-pictures?${query.toString()}`;
+        const body = await getJson<SessionPromptPicturesResponse>(path);
+        answers = new Map(body.pictures.map((answer) => [answer.key, answer]));
+      } catch (err) {
+        const status = err instanceof DashboardApiError ? err.status : 0;
+        if (status === 404 && !last) {
+          await sleep(PICTURE_RETRY_MS);
+          ask = ask.filter((key) => current(key) !== null);
+          if (ask.length === 0) return;
+          continue;
+        }
+        for (const key of ask) {
+          const entry = current(key);
+          if (entry !== null) entry.load = status === 400 ? { state: 'no-key' } : { state: 'gone' };
+        }
+        this.bump();
+        return;
+      }
+      const again: string[] = [];
+      for (const key of ask) {
+        const entry = current(key);
+        if (entry === null) continue;
+        const answer = answers.get(key);
+        if (answer === undefined) entry.load = { state: 'gone' };
+        else if (!('error' in answer)) this.receive(key, entry, answer);
+        else if (answer.error === 'not-found' && !last) again.push(key);
+        else entry.load = failedLoad(answer.error);
+      }
+      this.bump();
+      if (again.length === 0) return;
+      await sleep(PICTURE_RETRY_MS);
+      ask = again.filter((key) => current(key) !== null);
+      if (ask.length === 0) return;
+    }
+  }
+
+  /** Keeps the bytes, makes the full URL at once and the tile's picture in the background. */
+  private receive(key: string, entry: PromptEntry, answer: { mediaType: string; data: string }): void {
+    const bytes = decodeBase64(answer.data);
+    if (bytes === null) {
+      entry.load = { state: 'gone' };
+      return;
+    }
+    const header = readImageHeader(bytes);
+    const blob = new Blob([bytes], { type: answer.mediaType });
+    const load: Extract<PromptPictureLoad, { state: 'ready' }> = {
+      state: 'ready',
+      url: URL.createObjectURL(blob),
+      blob,
+      width: header?.width ?? null,
+      height: header?.height ?? null,
+      alpha: header?.alpha ?? false,
+      thumb: undefined,
+    };
+    entry.load = load;
+    const generation = this.generation;
+    const wanted = (): boolean =>
+      generation === this.generation && this.prompts.get(key) === entry && entry.load === load;
+    void makeThumb(blob, header, wanted).then((thumb) => {
+      if (!wanted()) {
+        if (thumb !== null) URL.revokeObjectURL(thumb.url);
+        return;
+      }
+      entry.load =
+        thumb === null
+          ? { ...load, thumb: null }
+          : { ...load, thumb: thumb.url, width: thumb.width, height: thumb.height };
+      this.bump();
+    });
   }
 
   private async read(call: string, n: number): Promise<PictureLoad> {
@@ -156,6 +348,13 @@ const PictureContext = createContext<PictureStore | null>(null);
 
 const NO_STORE = (): (() => void) => () => {};
 
+/** The scope's store, rendering again on every change; null outside a {@link PictureScope}. */
+export function usePictureStore(): PictureStore | null {
+  const store = useContext(PictureContext);
+  useSyncExternalStore(store?.subscribe ?? NO_STORE, () => store?.version ?? 0);
+  return store;
+}
+
 /** The pictures of one session: rows under it share what they read; every URL is revoked when it closes. */
 export function PictureScope({ session, children }: { session: string | null; children: ReactNode }): ReactElement {
   const store = useMemo(() => (session === null ? null : new PictureStore(session)), [session]);
@@ -183,8 +382,7 @@ function openName(picture: ToolPicture, total: number): string {
  * a tile opens the viewer. Needs a {@link PictureScope}; without one it shows nothing.
  */
 export function PictureStrip({ call, pictures, path }: PictureStripProps): ReactElement | null {
-  const store = useContext(PictureContext);
-  useSyncExternalStore(store?.subscribe ?? NO_STORE, () => store?.version ?? 0);
+  const store = usePictureStore();
   const [viewer, setViewer] = useState({ open: false, index: 0 });
   const tiles = useRef(new Map<number, HTMLButtonElement>());
   const order = pictures.map((picture) => picture.n).join(',');

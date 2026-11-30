@@ -59,6 +59,7 @@ import {
   retryLine,
   retryReading,
   mountedFor,
+  shownSwitches,
   splitTurns,
   thoughtDuration,
   turnOutcome,
@@ -88,7 +89,7 @@ import type {
   TurnOutcome,
   TurnState,
 } from '../lib/chat-types';
-import { formatBytes, formatClock, formatCount } from '../lib/format';
+import { formatBytes, formatClock, formatCount, formatNumber } from '../lib/format';
 import { type RowWords, rowWords } from '../lib/helper-words';
 import { truncateMiddle } from '../lib/labels';
 import { hostStartWords, pdfNames, pdfRunName, pdfUnread } from '../lib/pdf-run';
@@ -681,7 +682,16 @@ function WebRow(props: {
     detail = resultCountText(result.results.length);
     body = <WebBody result={result} raw={entry.output} />;
   } else if (result.kind === 'page') {
-    detail = result.cut ? CHAT.cut : undefined;
+    detail =
+      result.part !== null
+        ? fill(CHAT.pagePart, {
+            start: formatNumber(result.part.start),
+            end: formatNumber(result.part.end),
+            total: formatNumber(result.part.total),
+          })
+        : result.cut
+          ? CHAT.cut
+          : undefined;
     body = <WebBody result={result} raw={entry.output} />;
   }
   return (
@@ -1176,6 +1186,8 @@ interface TurnViewProps {
   keptFor: string | null;
   unload: UnloadControl | undefined;
   turnMarks: TurnMarks | undefined;
+  /** The indices of this turn's `model` entries that draw ({@link shownSwitches}). */
+  switches: readonly number[] | undefined;
   /** Work: the calls of this turn whose request is open now. */
   askCalls: ReadonlySet<string> | undefined;
   rewind: MessageRewind | undefined;
@@ -1241,6 +1253,7 @@ function sameTurn(prev: TurnViewProps, next: TurnViewProps): boolean {
     prev.onTurnAction === next.onTurnAction &&
     prev.keptFor === next.keptFor &&
     prev.turnMarks?.key === next.turnMarks?.key &&
+    (prev.switches ?? []).join() === (next.switches ?? []).join() &&
     prev.askCalls === next.askCalls &&
     prev.rewind === next.rewind
   );
@@ -1257,6 +1270,354 @@ function turnHasFiles(turn: ThreadTurn): boolean {
   const user = turn.entries.find((entry) => entry.kind === 'user');
   return user?.kind === 'user' && user.attachments !== undefined && user.attachments.length > 0;
 }
+
+/** Placing marks again makes new lists of the same marks: a mark draws the same while its key does. */
+function sameMark(a: PermissionMark | undefined, b: PermissionMark | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && markKey(a) === markKey(b));
+}
+
+function sameMarkList(a: readonly PermissionMark[] | undefined, b: readonly PermissionMark[] | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a.length !== b.length) return false;
+  return a.every((mark, n) => sameMark(mark, b[n]));
+}
+
+/*
+ * The rows of a turn. A running turn renders on each stream event, so each row is a memo whose props are its entry and
+ * values that keep their identity; anything a row reads that is not in its props must come through a context.
+ */
+
+const MarkRow = memo(MarkLine, (a, b) => a.temp === b.temp && sameMark(a.mark, b.mark));
+
+interface ToolRowProps {
+  entry: Entry<'tool'>;
+  /** Its index in the conversation's entries. */
+  at: number;
+  mode: ChatMode;
+  /** Its turn runs now. */
+  live: boolean;
+  folder: string | null;
+  tempRoot: string | null;
+  /** Why the app refused this call; null for any call but the turn's refused one. */
+  refusal: Refusal | null;
+  allowed: AllowedMark | undefined;
+  denied: DeniedMark | undefined;
+  /** The call's request is open now. */
+  asking: boolean;
+  /** The runs' names ({@link RunsAt}). */
+  names: ReadonlyMap<string, string>;
+}
+
+function sameToolRow(a: ToolRowProps, b: ToolRowProps): boolean {
+  return (
+    a.entry === b.entry &&
+    a.at === b.at &&
+    a.mode === b.mode &&
+    a.live === b.live &&
+    a.folder === b.folder &&
+    a.tempRoot === b.tempRoot &&
+    a.refusal === b.refusal &&
+    a.asking === b.asking &&
+    a.names === b.names &&
+    sameMark(a.allowed, b.allowed) &&
+    sameMark(a.denied, b.denied)
+  );
+}
+
+const ToolRow = memo(function ToolRow(props: ToolRowProps): ReactElement {
+  const { entry, at, mode, refusal, folder, names } = props;
+  const web = useMemo(() => (mode === 'chat' ? webCallOf(entry) : null), [mode, entry]);
+  const work = useMemo(() => (mode === 'work' ? workCallOf(entry, folder) : null), [mode, entry, folder]);
+  const form = useMemo(
+    () => (mode === 'work' && refusal === null ? workflowFormOf(entry, names) : null),
+    [mode, refusal, entry, names],
+  );
+  if (form !== null && form.form === 'row')
+    return (
+      <EntryAnchor at={at}>
+        <WorkflowToolRow entry={entry} form={form} />
+      </EntryAnchor>
+    );
+  if (work !== null)
+    return (
+      <EntryAnchor at={at}>
+        <WorkRow
+          entry={entry}
+          call={work}
+          live={props.live}
+          allowed={props.allowed}
+          denied={props.denied}
+          temp={props.tempRoot}
+          folder={folder}
+          asking={props.asking}
+        />
+      </EntryAnchor>
+    );
+  return (
+    <EntryAnchor at={at}>
+      {web !== null ? (
+        <WebRow entry={entry} call={web.call} result={web.result} live={props.live} refusal={refusal} />
+      ) : (
+        <GenericRow
+          entry={entry}
+          live={props.live}
+          refusal={refusal}
+          allowed={props.allowed}
+          denied={props.denied}
+          temp={props.tempRoot}
+        />
+      )}
+    </EntryAnchor>
+  );
+}, sameToolRow);
+
+/** Two or more tool calls in a row; the group's roving focus effect runs only when one of them changes. */
+const ToolRunGroup = memo(
+  function ToolRunGroup({ rows, live }: { rows: readonly ToolRowProps[]; live: boolean }): ReactElement {
+    const failed = rows.filter((row) => row.entry.status === 'failed').length;
+    const busy = live ? rows.filter((row) => row.entry.status === 'in_progress').length : 0;
+    return (
+      <ToolCallGroup count={rows.length} failed={failed} running={busy} live={live}>
+        {rows.map((row) => (
+          <ToolRow key={row.at} {...row} />
+        ))}
+      </ToolCallGroup>
+    );
+  },
+  (a, b) =>
+    a.live === b.live && a.rows.length === b.rows.length && a.rows.every((row, n) => sameToolRow(row, b.rows[n]!)),
+);
+
+const QuestionEntryRow = memo(function QuestionEntryRow(props: {
+  entry: Entry<'tool'>;
+  ask: Ask;
+  at: number;
+  live: boolean;
+  waiting: boolean;
+}): ReactElement {
+  return (
+    <EntryAnchor at={props.at}>
+      <QuestionRow entry={props.entry} ask={props.ask} live={props.live} waiting={props.waiting} />
+    </EntryAnchor>
+  );
+});
+
+/** A run's block drawn at entry `at`; `entryAt`: its `workflow` entry, when that is elsewhere. */
+const RunBlockRow = memo(
+  function RunBlockRow(props: {
+    at: number;
+    entryAt: number | null;
+    runId: string;
+    marks: TurnMarks | undefined;
+    launchMark: string | null;
+    temp: string | null;
+  }): ReactElement {
+    const block = (
+      <ThreadRunBlock runId={props.runId} marks={props.marks} launchMark={props.launchMark} temp={props.temp} />
+    );
+    return (
+      <EntryAnchor at={props.at}>
+        {props.entryAt !== null && props.entryAt !== props.at ? (
+          <EntryAnchor at={props.entryAt}>{block}</EntryAnchor>
+        ) : (
+          block
+        )}
+      </EntryAnchor>
+    );
+  },
+  (a, b) =>
+    a.at === b.at &&
+    a.entryAt === b.entryAt &&
+    a.runId === b.runId &&
+    a.launchMark === b.launchMark &&
+    a.temp === b.temp &&
+    a.marks?.key === b.marks?.key,
+);
+
+const UserRow = memo(function UserRow(props: {
+  entry: Entry<'user'>;
+  at: number;
+  /** It arrived live: it rises in. */
+  enter: boolean;
+  /** It was sent into the running answer, which this page saw end by a Stop. */
+  stopped: boolean;
+  rewind: MessageRewind | undefined;
+  /** The names of the PDFs messages sent to the PDF tool ({@link ThreadPdf}). */
+  pdfNames: ReadonlyMap<string, string>;
+}): ReactElement {
+  const { entry, at, rewind } = props;
+  if (entry.note === true) {
+    const rule = neverNoteWords(entry.text);
+    return rule === null ? <NoteRow text={entry.text} ts={entry.ts} /> : <ThreadRuleRow words={rule} ts={entry.ts} />;
+  }
+  if (entry.continued === true) {
+    return (
+      <RuleLabel>
+        <RotateCw size={12} strokeWidth={1.75} aria-hidden="true" />
+        {CHAT.continued}
+      </RuleLabel>
+    );
+  }
+  const started = hostStartWords(entry.text, props.pdfNames);
+  if (started !== null) {
+    return (
+      <EntryAnchor at={at}>
+        <EventRow icon={<FileText size={14} strokeWidth={1.75} />} label={started} text="" ts={entry.ts} />
+      </EntryAnchor>
+    );
+  }
+  return (
+    <Message
+      role="user"
+      variant="chat"
+      ts={entry.ts}
+      enter={props.enter}
+      caption={entry.interjection === true ? steerCaption(entry.ts, props.stopped) : undefined}
+      footer={
+        rewind !== undefined && entry.interjection !== true ? (
+          <MessageActions
+            text={entry.text}
+            copyLabel={CHAT.copyMessage}
+            menuLabel={CHAT.history.messageMenu}
+            rewind={{
+              label: CHAT.history.rewind,
+              note: CHAT.history.rewindNote,
+              off: rewind.off ?? rewind.offAt?.(at) ?? null,
+              onSelect: (from) => rewind.onRewind(at, from),
+            }}
+            fork={
+              rewind.onFork === undefined
+                ? undefined
+                : {
+                    label: CHAT.history.forkHere,
+                    note: CHAT.history.forkHereNote,
+                    off: rewind.off,
+                    onSelect: () => rewind.onFork?.(at),
+                  }
+            }
+          />
+        ) : (
+          <CopyButton value={entry.text} label={CHAT.copyMessage} iconOnly variant="plain" />
+        )
+      }
+    >
+      {entry.attachments !== undefined && entry.attachments.length > 0 ? (
+        <div className="grid gap-2">
+          {entry.text !== '' ? (
+            <ExpandableText lines={12} style={SENT_TEXT_STYLE}>
+              <GithubText text={entry.text} />
+            </ExpandableText>
+          ) : null}
+          <AttachmentStrip readOnly items={sentChips(entry.attachments, entry.picturesRef, entry.ts)} />
+        </div>
+      ) : (
+        <MessageText text={entry.text} />
+      )}
+    </Message>
+  );
+});
+
+const AnswerRow = memo(function AnswerRow(props: {
+  text: string;
+  ts: number;
+  streaming: boolean;
+  links: LinkRule;
+  citations: ReadonlyMap<number, { title: string; host: string }> | undefined;
+  onCite: ((n: number) => void) | undefined;
+}): ReactElement {
+  return (
+    <Message role="assistant" variant="chat" ts={props.ts} streaming={props.streaming} status={CHAT.writing}>
+      <ChatMarkdown
+        text={props.text}
+        streaming={props.streaming}
+        links={props.links}
+        citations={props.citations}
+        onCite={props.onCite}
+      />
+    </Message>
+  );
+});
+
+const ThoughtRow = memo(ReasoningBlock);
+
+const WakeEntryRow = memo(function WakeEntryRow({ entry, at }: { entry: Entry<'wake'>; at: number }): ReactElement {
+  return entry.cause === 'workflow' && entry.workflow !== undefined ? (
+    <EntryAnchor at={at}>
+      <ThreadRunEndRow entry={entry} />
+    </EntryAnchor>
+  ) : (
+    <WakeRow entry={entry} />
+  );
+});
+
+const PlanEntryRow = memo(function PlanEntryRow({ entry, at }: { entry: Entry<'plan'>; at: number }): ReactElement {
+  return (
+    <EntryAnchor at={at}>
+      <PlanList items={entry.entries} ts={entry.ts} />
+    </EntryAnchor>
+  );
+});
+
+const GoalEntryRow = memo(function GoalEntryRow({ entry, at }: { entry: Entry<'goal'>; at: number }): ReactElement {
+  return (
+    <EntryAnchor at={at}>
+      <GoalRow entry={entry} />
+    </EntryAnchor>
+  );
+});
+
+const SubagentEntryRow = memo(
+  function SubagentEntryRow(props: {
+    entry: Entry<'subagent'>;
+    at: number;
+    allowed: readonly AllowedMark[] | undefined;
+    denied: readonly DeniedMark[] | undefined;
+    temp: string | null;
+  }): ReactElement {
+    return (
+      <EntryAnchor at={props.at}>
+        <ThreadSubagentRow entry={props.entry} marks={props.allowed} denied={props.denied} temp={props.temp} />
+      </EntryAnchor>
+    );
+  },
+  (a, b) =>
+    a.entry === b.entry &&
+    a.at === b.at &&
+    a.temp === b.temp &&
+    sameMarkList(a.allowed, b.allowed) &&
+    sameMarkList(a.denied, b.denied),
+);
+
+const SubagentListRow = memo(
+  ThreadSubagentList,
+  (a, b) =>
+    a.temp === b.temp &&
+    a.items.length === b.items.length &&
+    a.items.every((item, n) => {
+      const other = b.items[n]!;
+      return (
+        item.entry === other.entry &&
+        item.at === other.at &&
+        sameMarkList(a.marks?.subagent.get(item.at), b.marks?.subagent.get(item.at)) &&
+        sameMarkList(a.marks?.deniedSubagent.get(item.at), b.marks?.deniedSubagent.get(item.at))
+      );
+    }),
+);
+
+const ModelSwitchRow = memo(function ModelSwitchRow({ modelId }: { modelId: string }): ReactElement {
+  return (
+    <RuleLabel>
+      <Cpu size={12} strokeWidth={1.75} aria-hidden="true" />
+      {`Model switched to ${modelId}`}
+    </RuleLabel>
+  );
+});
+
+const PlanModeRow = memo(PlanModeLine);
+const CompactionEntryRow = memo(CompactionMark);
+const RecapEntryRow = memo(RecapRow);
+const NoticeEntryRow = memo(NoticeRow);
+const OtherEntryRow = memo(EventRow);
 
 const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | null {
   const { turn, mode, running } = props;
@@ -1313,11 +1674,15 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   const refused = useMemo(() => refusedCall(turn.entries, props.endOutcome), [props.endOutcome, turn.entries]);
   const places = useContext(RunsAtContext);
   const pdfThread = useContext(PdfContext);
-  const all = turn.entries.filter((entry, k) => isDrawn(entry, turn.start + k, mode, places));
+  // Each drawn entry with its index in the conversation's entries.
+  const all: Array<{ entry: TranscriptEntry; at: number }> = [];
+  turn.entries.forEach((entry, k) => {
+    if (isDrawn(entry, turn.start + k, mode, places)) all.push({ entry, at: turn.start + k });
+  });
   let cut = all.length;
-  if (finished) while (cut > 1 && all[cut - 1]!.kind === 'model') cut -= 1;
+  if (finished) while (cut > 1 && all[cut - 1]!.entry.kind === 'model') cut -= 1;
   const drawn = all.slice(0, cut);
-  const after = all.slice(cut) as Array<Entry<'model'>>;
+  const after = all.slice(cut) as Array<{ entry: Entry<'model'>; at: number }>;
   const tail = turn.entries[turn.entries.length - 1];
   const items: ReactNode[] = [];
   const before = props.turnMarks?.before;
@@ -1326,25 +1691,23 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     const marks = before?.get(index);
     if (marks === undefined || linesDrawn.has(index)) return;
     linesDrawn.add(index);
-    marks.forEach((mark, n) => items.push(<MarkLine key={`mark-${index}-${n}`} mark={mark} temp={props.tempRoot} />));
+    marks.forEach((mark, n) => items.push(<MarkRow key={`mark-${index}-${n}`} mark={mark} temp={props.tempRoot} />));
   };
   /** A run's block drawn at entry `at`: its `workflow` entry's lines attach to the block's foot. */
   const pushBlock = (at: number, runId: string, launch: Entry<'tool'> | null): void => {
     const facts = places.runs.get(runId);
     const mark = launch === null ? undefined : props.turnMarks?.allowed.get(launch.id);
-    const block = (
-      <ThreadRunBlock
+    const entryAt = facts?.entryAt ?? null;
+    items.push(
+      <RunBlockRow
+        key={at}
+        at={at}
+        entryAt={entryAt}
         runId={runId}
         marks={props.turnMarks}
         launchMark={mark === undefined ? null : allowedWord(mark, props.tempRoot)}
         temp={props.tempRoot}
-      />
-    );
-    const entryAt = facts?.entryAt ?? null;
-    items.push(
-      <EntryAnchor key={at} at={at}>
-        {entryAt !== null && entryAt !== at ? <EntryAnchor at={entryAt}>{block}</EntryAnchor> : block}
-      </EntryAnchor>,
+      />,
     );
     if (entryAt !== null && entryAt !== at && entryAt >= turn.start && entryAt < turn.start + turn.entries.length)
       pushLines(entryAt);
@@ -1352,10 +1715,22 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
   /** The block a launch call stands for: a refused launch keeps its refused row. */
   const launchBlock = (tool: TranscriptEntry, at: number): string | undefined =>
     tool.kind === 'tool' && tool !== refused?.entry ? places.blocks.get(at) : undefined;
+  const toolRow = (tool: Entry<'tool'>, at: number): ToolRowProps => ({
+    entry: tool,
+    at,
+    mode,
+    live: running,
+    folder: props.folder,
+    tempRoot: props.tempRoot,
+    refusal: tool === refused?.entry ? refused.refusal : null,
+    allowed: props.turnMarks?.allowed.get(tool.id),
+    denied: props.turnMarks?.denied.get(tool.id),
+    asking: props.askCalls?.has(tool.id) === true,
+    names: places.names,
+  });
   let i = 0;
   while (i < drawn.length) {
-    const entry = drawn[i]!;
-    const at = turn.start + turn.entries.indexOf(entry);
+    const { entry, at } = drawn[i]!;
     pushLines(at);
     const launchRun = mode === 'work' ? launchBlock(entry, at) : undefined;
     if (launchRun !== undefined && entry.kind === 'tool') {
@@ -1366,183 +1741,64 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
     if (entry.kind === 'tool' && entry.ask !== undefined) {
       i += 1;
       items.push(
-        <EntryAnchor key={at} at={at}>
-          <QuestionRow entry={entry} ask={entry.ask} live={running} waiting={props.askCalls?.has(entry.id) === true} />
-        </EntryAnchor>,
+        <QuestionEntryRow
+          key={at}
+          entry={entry}
+          ask={entry.ask}
+          at={at}
+          live={running}
+          waiting={props.askCalls?.has(entry.id) === true}
+        />,
       );
       continue;
     }
     if (entry.kind === 'tool') {
-      const run: Array<Entry<'tool'>> = [];
-      while (
-        i < drawn.length &&
-        drawn[i]!.kind === 'tool' &&
-        (drawn[i] as Entry<'tool'>).ask === undefined &&
-        (run.length === 0 || before?.has(turn.start + turn.entries.indexOf(drawn[i]!)) !== true) &&
-        (mode !== 'work' || launchBlock(drawn[i]!, turn.start + turn.entries.indexOf(drawn[i]!)) === undefined)
-      ) {
-        run.push(drawn[i] as Entry<'tool'>);
+      const rows: ToolRowProps[] = [];
+      while (i < drawn.length) {
+        const next = drawn[i]!;
+        if (
+          next.entry.kind !== 'tool' ||
+          next.entry.ask !== undefined ||
+          (rows.length > 0 && before?.has(next.at) === true) ||
+          (mode === 'work' && launchBlock(next.entry, next.at) !== undefined)
+        )
+          break;
+        rows.push(toolRow(next.entry, next.at));
         i += 1;
       }
-      const rows = run.map((tool) => {
-        const key = turn.start + turn.entries.indexOf(tool);
-        const web = mode === 'chat' ? webCallOf(tool) : null;
-        const work = mode === 'work' ? workCallOf(tool, props.folder) : null;
-        const form = mode === 'work' && tool !== refused?.entry ? workflowFormOf(tool, places.names) : null;
-        if (form !== null && form.form === 'row')
-          return (
-            <EntryAnchor key={key} at={key}>
-              <WorkflowToolRow entry={tool} form={form} />
-            </EntryAnchor>
-          );
-        if (work !== null)
-          return (
-            <EntryAnchor key={key} at={key}>
-              <WorkRow
-                entry={tool}
-                call={work}
-                live={running}
-                allowed={props.turnMarks?.allowed.get(tool.id)}
-                denied={props.turnMarks?.denied.get(tool.id)}
-                temp={props.tempRoot}
-                folder={props.folder}
-                asking={props.askCalls?.has(tool.id) === true}
-              />
-            </EntryAnchor>
-          );
-        return (
-          <EntryAnchor key={key} at={key}>
-            {web !== null ? (
-              <WebRow
-                entry={tool}
-                call={web.call}
-                result={web.result}
-                live={running}
-                refusal={tool === refused?.entry ? refused.refusal : null}
-              />
-            ) : (
-              <GenericRow
-                entry={tool}
-                live={running}
-                refusal={tool === refused?.entry ? refused.refusal : null}
-                allowed={props.turnMarks?.allowed.get(tool.id)}
-                denied={props.turnMarks?.denied.get(tool.id)}
-                temp={props.tempRoot}
-              />
-            )}
-          </EntryAnchor>
-        );
-      });
-      if (run.length === 1) items.push(rows[0]);
-      else {
-        const failed = run.filter((tool) => tool.status === 'failed').length;
-        const busy = running ? run.filter((tool) => tool.status === 'in_progress').length : 0;
-        items.push(
-          <ToolCallGroup key={`tools-${at}`} count={run.length} failed={failed} running={busy} live={running}>
-            {rows}
-          </ToolCallGroup>,
-        );
-      }
+      if (rows.length === 1) items.push(<ToolRow key={at} {...rows[0]!} />);
+      else items.push(<ToolRunGroup key={`tools-${at}`} rows={rows} live={running} />);
       continue;
     }
     i += 1;
     switch (entry.kind) {
       case 'user':
-        if (entry.note === true) {
-          const rule = neverNoteWords(entry.text);
-          items.push(
-            rule === null ? (
-              <NoteRow key={at} text={entry.text} ts={entry.ts} />
-            ) : (
-              <ThreadRuleRow key={at} words={rule} ts={entry.ts} />
-            ),
-          );
-          break;
-        }
-        if (entry.continued === true) {
-          items.push(
-            <RuleLabel key={at}>
-              <RotateCw size={12} strokeWidth={1.75} aria-hidden="true" />
-              {CHAT.continued}
-            </RuleLabel>,
-          );
-          break;
-        }
-        const started = hostStartWords(entry.text, pdfThread.names);
-        if (started !== null) {
-          items.push(
-            <EntryAnchor key={at} at={at}>
-              <EventRow icon={<FileText size={14} strokeWidth={1.75} />} label={started} text="" ts={entry.ts} />
-            </EntryAnchor>,
-          );
-          break;
-        }
         items.push(
-          <Message
+          <UserRow
             key={at}
-            role="user"
-            variant="chat"
-            ts={entry.ts}
+            entry={entry}
+            at={at}
             enter={at >= props.liveFrom}
-            caption={entry.interjection === true ? steerCaption(entry.ts, props.stopped) : undefined}
-            footer={
-              props.rewind !== undefined && entry.interjection !== true ? (
-                <MessageActions
-                  text={entry.text}
-                  copyLabel={CHAT.copyMessage}
-                  menuLabel={CHAT.history.messageMenu}
-                  rewind={{
-                    label: CHAT.history.rewind,
-                    note: CHAT.history.rewindNote,
-                    off: props.rewind.off ?? props.rewind.offAt?.(at) ?? null,
-                    onSelect: (from) => props.rewind?.onRewind(at, from),
-                  }}
-                  fork={
-                    props.rewind.onFork === undefined
-                      ? undefined
-                      : {
-                          label: CHAT.history.forkHere,
-                          note: CHAT.history.forkHereNote,
-                          off: props.rewind.off,
-                          onSelect: () => props.rewind?.onFork?.(at),
-                        }
-                  }
-                />
-              ) : (
-                <CopyButton value={entry.text} label={CHAT.copyMessage} iconOnly variant="plain" />
-              )
-            }
-          >
-            {entry.attachments !== undefined && entry.attachments.length > 0 ? (
-              <div className="grid gap-2">
-                {entry.text !== '' ? (
-                  <ExpandableText lines={12} style={SENT_TEXT_STYLE}>
-                    <GithubText text={entry.text} />
-                  </ExpandableText>
-                ) : null}
-                <AttachmentStrip readOnly items={sentChips(entry.attachments)} />
-              </div>
-            ) : (
-              <MessageText text={entry.text} />
-            )}
-          </Message>,
+            stopped={entry.interjection === true && props.stopped}
+            rewind={props.rewind}
+            pdfNames={pdfThread.names}
+          />,
         );
         break;
       case 'assistant': {
         const streaming = running && props.tailLive && entry === tail;
         if (streaming) rendered.push([at, entry.text]);
-        const index = turn.entries.indexOf(entry);
-        const text = answerSplit !== null && index === lastAnswer ? answerSplit.body : entry.text;
+        const index = at - turn.start;
         items.push(
-          <Message key={at} role="assistant" variant="chat" ts={entry.ts} streaming={streaming} status={CHAT.writing}>
-            <ChatMarkdown
-              text={text}
-              streaming={streaming}
-              links={props.links}
-              citations={index === lastAnswer ? citations : undefined}
-              onCite={index === lastAnswer ? onCite : undefined}
-            />
-          </Message>,
+          <AnswerRow
+            key={at}
+            text={answerSplit !== null && index === lastAnswer ? answerSplit.body : entry.text}
+            ts={entry.ts}
+            streaming={streaming}
+            links={props.links}
+            citations={index === lastAnswer ? citations : undefined}
+            onCite={index === lastAnswer ? onCite : undefined}
+          />,
         );
         break;
       }
@@ -1550,7 +1806,7 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         const live = running && props.tailLive && entry === tail;
         if (live) rendered.push([at, entry.text]);
         items.push(
-          <ReasoningBlock
+          <ThoughtRow
             key={at}
             text={entry.text}
             label={live ? CHAT.thinking : CHAT.thought}
@@ -1565,22 +1821,10 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         break;
       }
       case 'wake':
-        items.push(
-          entry.cause === 'workflow' && entry.workflow !== undefined ? (
-            <EntryAnchor key={at} at={at}>
-              <ThreadRunEndRow entry={entry} />
-            </EntryAnchor>
-          ) : (
-            <WakeRow key={at} entry={entry} />
-          ),
-        );
+        items.push(<WakeEntryRow key={at} entry={entry} at={at} />);
         break;
       case 'plan':
-        items.push(
-          <EntryAnchor key={at} at={at}>
-            <PlanList items={entry.entries} ts={entry.ts} />
-          </EntryAnchor>,
-        );
+        items.push(<PlanEntryRow key={at} entry={entry} at={at} />);
         break;
       case 'subagent': {
         if (entry.run !== undefined) {
@@ -1590,51 +1834,41 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
         const group: Array<{ entry: Entry<'subagent'>; at: number }> = [{ entry, at }];
         while (i < drawn.length) {
           const next = drawn[i]!;
-          const nextAt = turn.start + turn.entries.indexOf(next);
-          if (next.kind !== 'subagent' || next.run !== undefined || before?.has(nextAt) === true) break;
-          group.push({ entry: next, at: nextAt });
+          if (next.entry.kind !== 'subagent' || next.entry.run !== undefined || before?.has(next.at) === true) break;
+          group.push({ entry: next.entry, at: next.at });
           i += 1;
         }
         if (group.length >= SUBAGENT_LIST_FROM) {
-          items.push(<ThreadSubagentList key={at} items={group} marks={props.turnMarks} temp={props.tempRoot} />);
+          items.push(<SubagentListRow key={at} items={group} marks={props.turnMarks} temp={props.tempRoot} />);
           break;
         }
         for (const item of group)
           items.push(
-            <EntryAnchor key={item.at} at={item.at}>
-              <ThreadSubagentRow
-                entry={item.entry}
-                marks={props.turnMarks?.subagent.get(item.at)}
-                denied={props.turnMarks?.deniedSubagent.get(item.at)}
-                temp={props.tempRoot}
-              />
-            </EntryAnchor>,
+            <SubagentEntryRow
+              key={item.at}
+              entry={item.entry}
+              at={item.at}
+              allowed={props.turnMarks?.subagent.get(item.at)}
+              denied={props.turnMarks?.deniedSubagent.get(item.at)}
+              temp={props.tempRoot}
+            />,
           );
         break;
       }
       case 'model':
-        items.push(
-          <RuleLabel key={at}>
-            <Cpu size={12} strokeWidth={1.75} aria-hidden="true" />
-            {`Model switched to ${entry.modelId}`}
-          </RuleLabel>,
-        );
+        if (props.switches?.includes(at) === true) items.push(<ModelSwitchRow key={at} modelId={entry.modelId} />);
         break;
       case 'plan-mode':
-        items.push(<PlanModeLine key={at} mode={entry.mode} />);
+        items.push(<PlanModeRow key={at} mode={entry.mode} />);
         break;
       case 'compaction':
-        items.push(<CompactionMark key={at} entry={entry} />);
+        items.push(<CompactionEntryRow key={at} entry={entry} />);
         break;
       case 'recap':
-        items.push(<RecapRow key={at} entry={entry} />);
+        items.push(<RecapEntryRow key={at} entry={entry} />);
         break;
       case 'goal':
-        items.push(
-          <EntryAnchor key={at} at={at}>
-            <GoalRow entry={entry} />
-          </EntryAnchor>,
-        );
+        items.push(<GoalEntryRow key={at} entry={entry} at={at} />);
         break;
       case 'workflow':
         pushBlock(at, entry.runId, null);
@@ -1642,13 +1876,13 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       case 'notice':
         // While its turn runs, an episode with no end is the retry line at the thread end, not a row.
         if (!(running && entry.code === 'retry' && entry.endTs === undefined))
-          items.push(<NoticeRow key={at} entry={entry} running={running} />);
+          items.push(<NoticeEntryRow key={at} entry={entry} running={running} />);
         break;
       case 'turn-end':
         break;
       default: {
         const kind = (entry as { kind: string }).kind;
-        items.push(<EventRow key={at} label={kind} text="" ts={(entry as { ts?: number }).ts} />);
+        items.push(<OtherEntryRow key={at} label={kind} text="" ts={(entry as { ts?: number }).ts} />);
       }
     }
   }
@@ -1737,14 +1971,8 @@ const TurnView = memo(function TurnView(props: TurnViewProps): ReactElement | nu
       />,
     );
   }
-  for (const entry of after) {
-    items.push(
-      <RuleLabel key={turn.start + turn.entries.indexOf(entry)}>
-        <Cpu size={12} strokeWidth={1.75} aria-hidden="true" />
-        {`Model switched to ${entry.modelId}`}
-      </RuleLabel>,
-    );
-  }
+  for (const { entry, at } of after)
+    if (props.switches?.includes(at) === true) items.push(<ModelSwitchRow key={at} modelId={entry.modelId} />);
 
   // A group of run helpers' spawns alone (a run's later step after its turn ended) draws nothing here.
   if (items.length === 0) return null;
@@ -2252,7 +2480,7 @@ function endSentence(outcome: OutcomeLine | null, model: ModelSwitch | undefined
  * A live conversation as a flat thread: each turn's prompt, thinking, tool rows, answer, sources and footer, in the
  * order they arrived. Only the running turn re-renders while text streams.
  */
-export function ChatThread(props: ChatThreadProps): ReactElement {
+export const ChatThread = memo(function ChatThread(props: ChatThreadProps): ReactElement {
   const { mode, entries, turns } = props;
   const running = props.turn !== null;
   const list = useMemo(() => splitTurns(entries, turns), [entries, turns]);
@@ -2337,6 +2565,7 @@ export function ChatThread(props: ChatThreadProps): ReactElement {
   const visible = list.slice(hidden);
   // A turn runs before its prompt entry arrives: until then the last turn is the previous, ended one.
   const liveLast = running && last !== undefined && last.end === null;
+  const switches = useMemo(() => shownSwitches(list, liveLast), [list, liveLast]);
   // The live end is the last turn's: a group after it of only a recap or a compaction holds no turn of its own.
   const endIndex = lastTurnIndex(list);
   const endTurn = list[endIndex];
@@ -2588,6 +2817,7 @@ export function ChatThread(props: ChatThreadProps): ReactElement {
                     keptFor={isEnd ? (props.keptFor ?? null) : null}
                     unload={isEnd ? props.unload : undefined}
                     turnMarks={turnMarks?.get(turn.start)}
+                    switches={switches.get(turn.start)}
                     askCalls={isLast ? props.askCalls : undefined}
                     rewind={props.rewind}
                   />
@@ -2650,7 +2880,7 @@ export function ChatThread(props: ChatThreadProps): ReactElement {
       </RunsAtContext.Provider>
     </PictureScope>
   );
-}
+});
 
 export function noticeKey(notice: ConversationNotice): string {
   return `${notice.code}:${notice.provider}`;

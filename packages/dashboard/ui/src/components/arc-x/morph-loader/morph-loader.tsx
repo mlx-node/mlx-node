@@ -31,18 +31,21 @@ export interface MorphLoaderProps {
 
 const QUARTER = 90;
 
-/** One stroke that turns from its last shape into `target` on the morph spring, `delay` seconds after the first. */
-function MorphStroke({ target, delay }: { target: Segment; delay: number }): ReactElement {
+/** One stroke that turns from its last shape into `target` on the morph spring, `delay` seconds after the first. It mounts drawing `start`. */
+function MorphStroke({ start, target, delay }: { start: Segment; target: Segment; delay: number }): ReactElement {
   const progress = useMotionValue(1);
-  const from = useRef(target);
-  const to = useRef(target);
+  const from = useRef(start);
+  const to = useRef(start);
   const d = useTransform(progress, (t) => segmentPath(mixSegment(from.current, to.current, t)));
 
   useEffect(() => {
-    if (to.current === target) return;
-    from.current = mixSegment(from.current, to.current, progress.get());
-    to.current = target;
-    progress.jump(0);
+    if (to.current !== target) {
+      from.current = mixSegment(from.current, to.current, progress.get());
+      to.current = target;
+      progress.jump(0);
+    }
+    // A morph cut short by an effect re-run (StrictMode mounts twice) resumes instead of freezing between shapes.
+    if (progress.get() >= 1) return;
     const controls = animate(progress, 1, { ...motionX.spring.morph, delay });
     return () => controls.stop();
   }, [target, delay, progress]);
@@ -81,6 +84,12 @@ export function MorphLoader({ status, size = 14, label, spinning = true, classNa
   }, [turning, status, staticMotion, angle]);
 
   const targets = useMemo(() => turnShape(LOADER_SHAPES[status], quarters), [status, quarters]);
+  // Plain paths until the drawn shape first changes; the morph then starts from the shape these paths drew.
+  const [drawn, setDrawn] = useState({ status, quarters, morph: false });
+  if (!drawn.morph && (drawn.status !== status || drawn.quarters !== quarters)) {
+    setDrawn(staticMotion ? { status, quarters, morph: false } : { ...drawn, morph: true });
+  }
+  const starts = useMemo(() => turnShape(LOADER_SHAPES[drawn.status], drawn.quarters), [drawn.status, drawn.quarters]);
   const labelled = label !== undefined && label.length > 0;
 
   return (
@@ -103,9 +112,18 @@ export function MorphLoader({ status, size = 14, label, spinning = true, classNa
         </g>
       ) : (
         <g ref={groupRef}>
-          {targets.map((segment, index) => (
-            <MorphStroke key={index} target={segment} delay={index * motionTokens.stagger.item} />
-          ))}
+          {targets.map((segment, index) =>
+            drawn.morph ? (
+              <MorphStroke
+                key={index}
+                start={starts[index]}
+                target={segment}
+                delay={index * motionTokens.stagger.item}
+              />
+            ) : (
+              <path key={index} d={segmentPath(segment)} />
+            ),
+          )}
         </g>
       )}
     </svg>

@@ -3,6 +3,8 @@
  * provider key and no `GH_HOST` / `GH_REPO` reach it, so `gh` reads only the sign-in `gh auth login` saved.
  */
 
+import { join } from 'node:path';
+
 import { mergePath } from '../chat/agent/login-path.js';
 import { readPathEnv } from '../chat/skills/cli-check.js';
 
@@ -49,4 +51,20 @@ export function ghEnv(
     if (value !== undefined && value !== '') env[name] = value;
   }
   return env;
+}
+
+/**
+ * gh's `hosts.yml` (its accounts and the active one) under the env `gh` gets, found as gh finds its config folder:
+ * `GH_CONFIG_DIR`, else `XDG_CONFIG_HOME/gh`, else `%AppData%/GitHub CLI` on Windows, else `~/.config/gh`.
+ */
+export function hostsFile(env: Readonly<Record<string, string>>, platform: NodeJS.Platform): string {
+  const config = env.GH_CONFIG_DIR;
+  if (config !== undefined && config !== '') return join(config, 'hosts.yml');
+  const xdg = env.XDG_CONFIG_HOME;
+  if (xdg !== undefined && xdg !== '') return join(xdg, 'gh', 'hosts.yml');
+  const appData = env.APPDATA;
+  if (platform === 'win32' && appData !== undefined && appData !== '') return join(appData, 'GitHub CLI', 'hosts.yml');
+  const home =
+    platform === 'win32' && env.USERPROFILE !== undefined && env.USERPROFILE !== '' ? env.USERPROFILE : env.HOME;
+  return join(home ?? '', '.config', 'gh', 'hosts.yml');
 }

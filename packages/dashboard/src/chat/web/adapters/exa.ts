@@ -12,7 +12,7 @@ import {
   SEARCH_TIMEOUT_MS,
   type SearchArgs,
 } from '../http.js';
-import { pageText, searchText } from '../normalize.js';
+import { PAGE_MAX_CHARS, pageText, searchText } from '../normalize.js';
 import { formatErrorText } from '../result-text.js';
 
 export const RECENCY_DAYS: Readonly<Record<Recency, number>> = { day: 1, week: 7, month: 30, year: 365 };
@@ -52,7 +52,7 @@ export async function exaSearch(args: SearchArgs, ctx: AdapterContext): Promise<
   return searchText('exa', raw, args.count, ctx.keys);
 }
 
-export async function exaFetch(url: string, ctx: AdapterContext): Promise<string> {
+export async function exaFetch(url: string, ctx: AdapterContext, offset = 0): Promise<string> {
   const reply = providerJson(
     await httpJson({
       fetch: ctx.fetch,
@@ -60,12 +60,12 @@ export async function exaFetch(url: string, ctx: AdapterContext): Promise<string
       method: 'POST',
       path: '/contents',
       auth: { 'x-api-key': ctx.key },
-      body: { urls: [url], text: { maxCharacters: 12_000 } },
+      body: { urls: [url], text: { maxCharacters: PAGE_MAX_CHARS } },
       timeoutMs: FETCH_TIMEOUT_MS,
     }),
   );
   if (!reply.ok) return formatErrorText(reply.code, 'exa');
   const first = record(list(reply.json.results)[0]);
   if (first === null) return formatErrorText('no-content', 'exa');
-  return pageText('exa', url, first.title, first.text, ctx.keys);
+  return pageText('exa', url, first.title, first.text, ctx.keys, offset);
 }

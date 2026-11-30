@@ -21,6 +21,7 @@ import {
   formatCountNoun,
   formatDuration,
   formatNumber,
+  formatTokenSize,
   formatTps,
 } from './format';
 import type { PictureSize, TranscriptEntry, TurnMetric } from './types';
@@ -111,6 +112,52 @@ export function splitTurns(entries: readonly TranscriptEntry[], turns: readonly 
     current.entries.push(entry);
   });
   if (current !== null) out.push(current);
+  return out;
+}
+
+/**
+ * The `model` entries the thread draws, by the start of the turn that holds them. A switch between turns draws only
+ * before the next turn, and only when that turn runs on another model than the turn before: of several, the last one;
+ * away and back, none; after the last turn, none. A switch inside a turn, or right after the compaction it made, always
+ * draws. `open`: the last turn runs.
+ */
+export function shownSwitches(list: readonly ThreadTurn[], open: boolean): Map<number, number[]> {
+  const out = new Map<number, number[]>();
+  const show = (start: number, at: number): void => {
+    const shown = out.get(start);
+    if (shown === undefined) out.set(start, [at]);
+    else shown.push(at);
+  };
+  let model: string | null = null;
+  let turned = false;
+  let pending: { start: number; at: number; modelId: string } | null = null;
+  let previous: TranscriptEntry | null = null;
+  for (let n = 0; n < list.length; n += 1) {
+    const turn = list[n]!;
+    const begin = turn.entries.findIndex(startsTurn);
+    let work = turn.entries.length - 1;
+    while (work >= 0 && turn.entries[work]!.kind === 'model') work -= 1;
+    const tailInside = turn.end !== null || (open && n === list.length - 1);
+    for (let k = 0; k < turn.entries.length; k += 1) {
+      const entry = turn.entries[k]!;
+      if (k === begin) {
+        if (pending !== null && turned && pending.modelId !== model) show(pending.start, pending.at);
+        // The metric names the model the turn ran on; a history re-read from disk has no switch entries.
+        model = turn.metric?.model ?? pending?.modelId ?? model;
+        pending = null;
+        turned = true;
+      } else if (entry.kind === 'model') {
+        const inside = begin !== -1 && k > begin && (tailInside || k < work);
+        if (inside || previous?.kind === 'compaction') {
+          show(turn.start, turn.start + k);
+          model = entry.modelId;
+          pending = null;
+        } else pending = { start: turn.start, at: turn.start + k, modelId: entry.modelId };
+      }
+      previous = entry;
+    }
+    if (turn.end !== null) previous = turn.end;
+  }
   return out;
 }
 
@@ -469,10 +516,10 @@ function readCounts(phase: EngineRequest['phase'], done: number | null, total: n
 }
 
 /** `of` with both counts, or `all` with the total alone while nothing is counted. */
-function readText(counts: ReadCounts, of: string, all: string): string {
+function readText(counts: ReadCounts, of: string, all: string, format: (n: number) => string = formatCount): string {
   return counts.done === undefined
-    ? fill(all, { total: formatCount(counts.total) })
-    : fill(of, { done: formatCount(counts.done), total: formatCount(counts.total) });
+    ? fill(all, { total: format(counts.total) })
+    : fill(of, { done: format(counts.done), total: format(counts.total) });
 }
 
 /**
@@ -599,7 +646,10 @@ export function compactionDetail(input: {
   if (ours === null) return null;
   const counts = readCounts(ours.phase, ours.prefillDone, ours.prefillTotal);
   if (counts !== null)
-    return { text: readText(counts, CHAT.compactingReading, CHAT.compactingReadingTotal), progress: counts };
+    return {
+      text: readText(counts, CHAT.compactingReading, CHAT.compactingReadingTotal, formatTokenSize),
+      progress: counts,
+    };
   if (ours.phase !== 'decode') return null;
   return ours.generated === null || ours.generated <= 0
     ? { text: CHAT.compactingWriting }
@@ -615,7 +665,7 @@ export function compactionText(entry: Extract<TranscriptEntry, { kind: 'compacti
   if (entry.outcome === 'failed') return entry.retry === true ? CHAT.compactFailedRetry : CHAT.compactFailed;
   const { tokensBefore: before, tokensAfter: after } = entry;
   if (before === undefined || after === undefined || after * 100 > before * 99) return CHAT.compacted;
-  return fill(CHAT.compactedTokens, { before: formatCount(before), after: formatCount(after) });
+  return fill(CHAT.compactedTokens, { before: formatTokenSize(before), after: formatTokenSize(after) });
 }
 
 export type RetryNotice = Extract<TranscriptEntry, { kind: 'notice'; code: 'retry' }>;

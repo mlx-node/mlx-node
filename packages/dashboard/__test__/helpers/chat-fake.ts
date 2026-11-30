@@ -438,8 +438,13 @@ export interface FakeServiceOptions {
   appEnds?: () => ChatServiceOptions['appEnds'];
   onBusyChange?: ChatServiceOptions['onBusyChange'];
   maxPicturesBase64?: ChatServiceOptions['maxPicturesBase64'];
+  maxLivePicturesBase64?: ChatServiceOptions['maxLivePicturesBase64'];
   /** The service's clock (default: `Date.now`). */
   now?: () => number;
+  /** The engine's trace rows, as the database worker reads them (default: none read). */
+  readTraceCalls?: ChatServiceOptions['readTraceCalls'];
+  /** The server's per-session size files (default: none read). */
+  contextSizes?: string;
 }
 
 export interface FakeService {
@@ -538,7 +543,10 @@ export function fakeService(name: string, options: FakeServiceOptions = {}): Fak
       appEnds: options.appEnds?.(),
       onBusyChange: options.onBusyChange,
       maxPicturesBase64: options.maxPicturesBase64,
+      maxLivePicturesBase64: options.maxLivePicturesBase64,
       ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.readTraceCalls === undefined ? {} : { readTraceCalls: options.readTraceCalls }),
+      ...(options.contextSizes === undefined ? {} : { contextSizes: options.contextSizes }),
     });
   const records = (): Json[] => {
     try {

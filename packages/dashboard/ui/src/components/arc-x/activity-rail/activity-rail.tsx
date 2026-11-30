@@ -36,6 +36,7 @@ import {
 } from '../../../lib/activity';
 import { agentKeyOf } from '../../../lib/agent-keys';
 import { agentButtons, anyButton } from '../../../lib/agents';
+import { useHostTime } from '../../../lib/chat-host';
 import { CHAT, fill } from '../../../lib/chat-strings';
 import type { HelperProgress } from '../../../lib/chat-types';
 import { formatClock } from '../../../lib/format';
@@ -513,6 +514,7 @@ function DeleteSchedule(props: {
 }): ReactElement {
   const { row, off } = props;
   const reasonId = useId();
+  const overdue = useHostTime(Date.now(), (now) => row.state === 'paused' && row.nextTs !== null && row.nextTs <= now);
   const label = fill(CHAT.activity.deleteSchedule, { title: row.title });
   const icon = <Trash2 size={12} strokeWidth={2} aria-hidden="true" />;
   if (off !== null) {
@@ -532,7 +534,6 @@ function DeleteSchedule(props: {
       </>
     );
   }
-  const overdue = row.state === 'paused' && row.nextTs !== null && row.nextTs <= Date.now();
   return (
     <ConfirmPopover
       trigger={{ kind: 'icon', label, icon }}
@@ -561,9 +562,14 @@ function scheduleMeta(row: ScheduleRow): ReactNode {
     case 'firing':
       return CHAT.activity.runningNow;
     case 'waiting':
-      if (row.nextTs === null) return null;
-      return row.nextTs <= Date.now() ? CHAT.activity.due : fill(CHAT.activity.next, { time: formatClock(row.nextTs) });
+      return row.nextTs === null ? null : <ScheduleNext nextTs={row.nextTs} />;
   }
+}
+
+/** A waiting schedule's end, Due once its time passed: it alone re-renders when a host push moves it. */
+function ScheduleNext({ nextTs }: { nextTs: number }): ReactNode {
+  const due = useHostTime(Date.now(), (now) => nextTs <= now);
+  return due ? CHAT.activity.due : fill(CHAT.activity.next, { time: formatClock(nextTs) });
 }
 
 function scheduleDetail(row: ScheduleRow): string {

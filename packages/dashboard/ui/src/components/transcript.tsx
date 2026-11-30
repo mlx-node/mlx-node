@@ -421,7 +421,7 @@ function GroupBody(props: BodyProps): ReactElement {
             {entry.attachments !== undefined && entry.attachments.length > 0 ? (
               <div className="grid gap-2">
                 {entry.text !== '' ? <ChatMarkdown text={entry.text} links={WORK_LINKS} /> : null}
-                <AttachmentStrip readOnly items={sentChips(entry.attachments)} />
+                <AttachmentStrip readOnly items={sentChips(entry.attachments, entry.picturesRef, entry.ts)} />
               </div>
             ) : (
               <ChatMarkdown text={entry.text} links={WORK_LINKS} />

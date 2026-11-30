@@ -30,7 +30,9 @@ import type { SessionDetailResponse } from './agent-sessions/types.js';
 import type { IngestSummary, MainApiContext } from './api/context.js';
 import { dispatchMain, isApiPath, routePatternFor, splitSegments } from './api/dispatch.js';
 import { failure, toFailure, type ApiResponse } from './api/errors.js';
+import type { ContextCallsResponse } from './api/handlers/context-calls.js';
 import { probeHostGpu } from './api/handlers/host.js';
+import { answerPromptPictures, PROMPT_PICTURES_ROUTE } from './api/handlers/sessions.js';
 import { launchFromProbe, type HostTimings } from './chat/agent/agent-host.js';
 import type { EndpointReader } from './chat/agent/endpoint.js';
 import { needsLoginPath, resolveLoginPath, withLoginPath } from './chat/agent/login-path.js';
@@ -53,6 +55,7 @@ import { defaultModelsDir } from './models.js';
 import {
   dashboardDbPath,
   desktopSupervisorStatePath,
+  metricsContextDir,
   metricsRuntimeDir,
   metricsTraceDir,
   systemOneHistoryPath,
@@ -73,6 +76,8 @@ export type RuntimeLifecycleEvent = DbWorkerLifecycle;
 export interface ChatRuntimeOptions {
   /** App data folder. Default `~/.mlx-node/chat`. */
   root?: string;
+  /** The server's per-session prompt size files. Default `~/.mlx-node/metrics/context`. */
+  contextSizes?: string;
   /** The inference endpoint. Default: `~/.mlx-node/desktop/inference.json`. */
   readEndpoint?: EndpointReader;
   /** The size on disk of a model path. Default: the files on disk. The dev harness passes fixture sizes. */
@@ -164,7 +169,7 @@ export interface DashboardRuntimeOptions {
   moveToTrash?: (path: string) => Promise<void>;
   /** Host GPU capability probe for `GET /api/host` (tests / dev harness). Default: out-of-process probe on non-darwin hosts. */
   probeHostGpu?: () => Promise<CatalogGpuInfo | undefined>;
-  /** Tests: how the GitHub routes find and run `gh`, and their clock. Default: the real `gh` with Work's env and `PATH`. */
+  /** Tests: how the GitHub routes run `gh`, fetch, read `hosts.yml`, and their clock. Default: the real `gh` with Work's env and `PATH`, Node's `fetch`. */
   github?: Partial<GithubDeps>;
 }
 
@@ -400,6 +405,12 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
       if (response.code === 'E_NOT_FOUND' || response.code === 'E_BAD_REQUEST') return null;
       throw new Error('session read failed');
     },
+    readTraceCalls: async (query) => {
+      const search = new URLSearchParams({ model: query.model, from: String(query.from), to: String(query.to) });
+      const response = await worker.call({ method: 'GET', path: `/api/metrics/context-calls?${search.toString()}` });
+      return response.ok ? (response.body as ContextCallsResponse).calls : null;
+    },
+    contextSizes: chatOpts.contextSizes ?? metricsContextDir(),
     providers,
     live,
     clientVersion: dashboardVersion(),
@@ -511,6 +522,23 @@ export function createDashboardRuntime(opts: DashboardRuntimeOptions = {}): Dash
         // the catch below exists to keep. `worker.call` returns envelopes rather
         // than throwing, so nesting it changes nothing else.
         const route = routePatternFor(c.method, url.pathname);
+        if (route?.pattern === PROMPT_PICTURES_ROUTE) {
+          // Only this thread holds the pictures of messages sent in this app run; the worker reads the disk ones.
+          const id = decodeURIComponent(splitSegments(url.pathname)[2]!);
+          return await answerPromptPictures(
+            url.searchParams,
+            (ref, block) => chat.livePicture(id, ref, block),
+            (keys) =>
+              worker.call(
+                {
+                  method: 'GET',
+                  path: `/api/sessions/${encodeURIComponent(id)}/prompt-pictures?${new URLSearchParams({ keys }).toString()}`,
+                  route: PROMPT_PICTURES_ROUTE,
+                },
+                signal,
+              ),
+          );
+        }
         if (route?.thread === 'worker') {
           const text = c.method === 'GET' ? sessionTextRoute(url.pathname) : null;
           const needles = text === null ? null : chat.redactionNeedles();

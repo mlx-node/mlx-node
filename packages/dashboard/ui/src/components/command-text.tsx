@@ -15,7 +15,7 @@ export function commandHead(text: string): { name: string; rest: string } | null
   return { name: text.slice(token.start + 1, token.end), rest: text.slice(token.end).trim() };
 }
 
-/** A sent message's text, GitHub addresses as chips; one that is a slash command shows the command as a chip first. */
+/** A sent message's text, GitHub addresses as github.com links; a slash command shows the command as a badge first. */
 export function MessageText({ text }: { text: string }): ReactElement {
   const head = commandHead(text);
   if (head === null)

@@ -127,6 +127,35 @@
   object-position: top;
 }
 
+.copyIcon {
+  display: grid;
+  place-items: center;
+}
+
+.copyIcon[data-state='busy'] {
+  color: var(--text-muted);
+}
+
+.copyIcon[data-state='copied'] {
+  color: var(--success);
+}
+
+.copyIcon[data-state='failed'] {
+  color: var(--danger);
+}
+
+.copy[aria-disabled='true'] {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .copy.copy[aria-disabled='true']:hover {
+    background: transparent;
+    color: var(--text-muted);
+  }
+}
+
 @keyframes fade-in {
   from {
     opacity: 0;

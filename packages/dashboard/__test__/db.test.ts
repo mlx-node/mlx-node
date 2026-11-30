@@ -185,7 +185,7 @@ describe('dashboard db', () => {
   // version ahead) is as unusable as an older one — an exact-match check must
   // reject it and rebuild, not open it blind.
   it('stores the measured prefill window and rebuilds an index stamped 9', () => {
-    expect(SCHEMA_VERSION).toBe(14);
+    expect(SCHEMA_VERSION).toBe(16);
     const d = mkdtempSync(join(tmpdir(), 'dash-prefill-'));
     const file = join(d, 'index.db');
     const seed = openDashboardDb(file);
@@ -571,7 +571,7 @@ describe('dashboard db', () => {
     // live schema via `fixtureTable`, so a new column lands in all of them at
     // once and each keeps exactly the one gap `expectFixtureGaps` pins.
     const uv = first.sqlite.prepare('PRAGMA user_version').get() as { user_version: number };
-    expect(uv.user_version).toBe(14);
+    expect(uv.user_version).toBe(16);
     first.close();
 
     // Reopening the rebuilt file validates in place: no second quarantine.
@@ -645,6 +645,53 @@ describe('dashboard db', () => {
     rmSync(d, { recursive: true, force: true });
   });
 
+  it('rebuilds a version 14 index with the agent session columns and finds a session turn by the index', () => {
+    const d = mkdtempSync(join(tmpdir(), 'dash-v14-'));
+    const file = join(d, 'index.db');
+    const raw = new DatabaseSync(file);
+    raw.exec(fixtureSchema([], { traces: ['client_session', 'client_call', 'client_turn'] }));
+    raw.exec("INSERT INTO traces (trace_id, ts, model, model_key, outcome) VALUES ('old', 1, 'm', 'm', 'ok');");
+    raw.exec('PRAGMA user_version = 14;');
+    raw.close();
+    expectFixtureGaps(file, ['traces.client_session', 'traces.client_call', 'traces.client_turn']);
+
+    const dash = openDashboardDb(file);
+    expect(dash.db.select().from(traces).all()).toHaveLength(0);
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+    const session = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    dash.db
+      .insert(traces)
+      .values([
+        traceRow('a', { ts: 10, clientSession: session, clientCall: 'turn', clientTurn: 1 }),
+        traceRow('b', { ts: 20, clientSession: session, clientCall: 'side' }),
+        traceRow('c', { ts: 30, clientSession: session, clientCall: 'turn', clientTurn: 2 }),
+        traceRow('d', { ts: 40 }),
+      ])
+      .run();
+    const newest = dash.sqlite.prepare(
+      "SELECT trace_id, client_turn FROM traces WHERE client_session = ? AND client_call = 'turn' ORDER BY ts DESC LIMIT 1",
+    );
+    expect(newest.get(session)).toEqual({ trace_id: 'c', client_turn: 2 });
+    const plan = (
+      dash.sqlite
+        .prepare(
+          "EXPLAIN QUERY PLAN SELECT trace_id FROM traces WHERE client_session = ? AND client_call = 'turn' ORDER BY ts DESC LIMIT 1",
+        )
+        .all(session) as Array<{ detail: string }>
+    )
+      .map((row) => row.detail)
+      .join(' | ');
+    expect(plan).toContain('idx_traces_client_session_ts');
+    expect(plan).not.toContain('TEMP B-TREE');
+    dash.close();
+
+    const reopened = openDashboardDb(file);
+    expect(reopened.db.select().from(traces).all()).toHaveLength(4);
+    reopened.close();
+    expect(readdirSync(d).filter((n) => n.startsWith('index.db.corrupt-'))).toHaveLength(1);
+    rmSync(d, { recursive: true, force: true });
+  });
+
   it('creates the runtime tables', () => {
     const { db, sqlite, close } = openDashboardDb(':memory:');
     db.insert(runtimeProcs).values({ procKey: '1-2', pid: 2, startedAt: 1, firstTs: 1, lastTs: 3 }).run();
@@ -664,6 +711,7 @@ describe('dashboard db', () => {
     for (const name of [
       'idx_traces_ts',
       'idx_traces_model_ts',
+      'idx_traces_client_session_ts',
       'idx_traces_source_file',
       'idx_runtime_samples_ts',
       'idx_runtime_samples_source_file',

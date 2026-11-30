@@ -11,7 +11,7 @@
 /** The keys each web tool reads; a text with any other key is not read. */
 export const WEB_INPUT_KEYS = {
   mlx_web__web_search: ['query', 'count', 'recency'],
-  mlx_web__web_fetch: ['url'],
+  mlx_web__web_fetch: ['url', 'offset'],
 } as const;
 
 /** The keys a tool name may have in a text: none for a name that is not a web tool. */

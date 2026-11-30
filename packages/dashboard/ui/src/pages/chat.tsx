@@ -60,7 +60,7 @@ import {
 } from '../components/arc-x/composer/composer';
 import { contextShare } from '../components/arc-x/composer/context-ring';
 import { ConfirmDialog } from '../components/arc-x/confirm-dialog/confirm-dialog';
-import { ContextPanel } from '../components/arc-x/context-panel/context-panel';
+import { ContextWindow } from '../components/arc-x/context-panel/context-window';
 import type { ConversationItem } from '../components/arc-x/conversation-list/conversation-list';
 import { GoalStrip } from '../components/arc-x/goal-strip/goal-strip';
 import { InteractionPresence } from '../components/arc-x/interaction-card/interaction-card';
@@ -74,6 +74,7 @@ import { Button } from '../components/arc/button/button';
 import {
   type AgentMarksOpen,
   ChatThread,
+  type ChatThreadProps,
   ConversationNotices,
   noticeKey,
   type TurnAction,
@@ -96,6 +97,7 @@ import type { MessageEnd, MessageTarget } from '../lib/agent-message';
 import { agentMarkCounts, neighbourAgent } from '../lib/agent-view';
 import { type AgentAsk, type AgentRow as AgentRowData, agentRowOf, runAgents, subagentRows } from '../lib/agents';
 import { DashboardApiError, getJson, mutate } from '../lib/api';
+import { addFolderDraft, droppedFolderText } from '../lib/attach-folder';
 import {
   type DraftAttachment,
   drawCaption,
@@ -108,7 +110,7 @@ import {
 import { isSlashText, slashRest, type AppCommand as AppCommandName } from '../lib/chat-input';
 import { NO_QUEUE, type ConversationState } from '../lib/chat-store';
 import { CHAT, fill } from '../lib/chat-strings';
-import { answerMarkdown, chatTitle, conversationMarkdown, splitTurns } from '../lib/chat-turns';
+import { answerMarkdown, chatTitle, compactionDetail, conversationMarkdown, splitTurns } from '../lib/chat-turns';
 import type {
   ChatHostState,
   ChatMode,
@@ -135,7 +137,7 @@ import { runsAt, shownRunNames, stopText } from '../lib/run-view';
 import { sessionUsage } from '../lib/session-usage';
 import { useStickToBottom } from '../lib/stick-to-bottom';
 import { toast } from '../lib/toast';
-import type { TranscriptEntry } from '../lib/types';
+import type { TranscriptEntry, TurnMetric } from '../lib/types';
 import { useJson } from '../lib/use-api';
 import { oneLine } from '../lib/web-tools';
 import { type AppCommand, useCommands } from '../shell/commands';
@@ -221,8 +223,9 @@ import { NewScreen } from './chat/new-screen';
 import { heldSentence, toastSteerRefusal, useQueueControls } from './chat/queue-actions';
 import { slashDraft, slashHint, slashListClosed, slashRows } from './chat/slash';
 import { ActivityToggle, ModeSwitch, NewButton, ThreadBar, ThreadMenu } from './chat/thread-bar';
+import { type ListBody, useListedRows } from './chat/unlisted';
 import { useChatHost } from './chat/use-chat-host';
-import { useContextPanel } from './chat/use-context-panel';
+import { contextFacts, useContextPanel } from './chat/use-context-panel';
 import { forgetConversation, useConversation } from './chat/use-conversation';
 import { lastRewindPoint, useRewind } from './chat/use-rewind';
 import { useUnload } from './chat/use-unload';
@@ -243,10 +246,6 @@ import {
 } from './chat/work/permission-mode';
 import { keepQuestionDrafts, QuestionCard } from './chat/work/question';
 import { useWorkGit } from './chat/work/use-work-git';
-
-interface ListResponse {
-  conversations: ConversationRow[];
-}
 
 interface CreateReply {
   conversation: ConversationInfo;
@@ -320,6 +319,7 @@ function dropSentStages(files: readonly DraftAttachment[], inputs: readonly Atta
 const NO_RAISED: ChatHostState['permissionRaised'] = [];
 const NO_RUN_NAMES: ReadonlyMap<string, string> = new Map();
 const STARTING: TurnState = { turnId: '', phase: 'starting', startedAt: 0, wait: null };
+const NO_TURNS: readonly TurnMetric[] = [];
 
 const NO_ACTIVITY: Activity = { needs: [], needsRuns: [], plan: null, running: [], scheduled: [] };
 /** The kinds of card that block a permission-mode change, as the host's `cardOpen()` counts them. */
@@ -364,16 +364,6 @@ function dialogOpen(): boolean {
   return document.querySelector('[role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]') !== null;
 }
 
-function withShown(
-  rows: readonly ConversationRow[] | undefined,
-  shown: ConversationInfo | null,
-  mode: ChatMode,
-): readonly ConversationRow[] | undefined {
-  if (rows === undefined || shown === null || shown.mode !== mode || rows.some((row) => row.id === shown.id))
-    return rows;
-  return [{ ...shown, turns: 0 }, ...rows];
-}
-
 interface ActiveChatHandle {
   shownPlace: () => string | null;
   focusComposer: () => void;
@@ -401,12 +391,13 @@ export default function Chat(): ReactElement {
   const connected = useSyncExternalStore(subscribeConnection, getTransportUp, getTransportUp);
   const hostSnapshot = useChatHost();
   const host = hostSnapshot.state;
-  const view = useConversation(conversationId);
+  const present = useIsPresent();
+  const view = useConversation(conversationId, !present);
   const conv = view.state;
   const gone = conversationId !== null ? view.gone : null;
 
-  const chatList = useJson<ListResponse>('/chat/conversations?mode=chat');
-  const workList = useJson<ListResponse>('/chat/conversations?mode=work');
+  const chatList = useJson<ListBody>('/chat/conversations?mode=chat');
+  const workList = useJson<ListBody>('/chat/conversations?mode=work');
   const reloadChat = chatList.reload;
   const reloadWork = workList.reload;
   const reloadLists = useCallback(() => {
@@ -420,16 +411,8 @@ export default function Chat(): ReactElement {
     reloadLists();
   }, [hostSnapshot.conversationsVersion, reloadLists]);
 
-  // The open conversation is listed while its first answer waits: the stored list hides a session with no message yet.
   const shownInfo = gone === null ? (conv?.conversation ?? null) : null;
-  const chatRows = useMemo(
-    () => withShown(chatList.data?.conversations, shownInfo, 'chat'),
-    [chatList.data, shownInfo],
-  );
-  const workRows = useMemo(
-    () => withShown(workList.data?.conversations, shownInfo, 'work'),
-    [workList.data, shownInfo],
-  );
+  const { chat: chatRows, work: workRows } = useListedRows(chatList, workList, shownInfo, host?.unlisted);
   const rows = useMemo(() => [...(chatRows ?? []), ...(workRows ?? [])], [chatRows, workRows]);
   const rowOf = (id: string | null): ConversationRow | undefined =>
     id === null ? undefined : rows.find((row) => row.id === id);
@@ -476,7 +459,6 @@ export default function Chat(): ReactElement {
   }, [gone, conversationId]);
 
   // The draft of the place on screen; a place keeps its own while the page shows another.
-  const present = useIsPresent();
   const draft = useSyncExternalStore(subscribeDraftText, () => readDraft(place));
   const [shownPlace, setShownPlace] = useState(place);
   const [createdId, setCreatedId] = useState<string | null>(null);
@@ -683,6 +665,27 @@ export default function Chat(): ReactElement {
   const unload = useUnload(host);
   const unloadControl = unload.control;
   const resident = useMemo(() => new Set(unload.resident.map((entry) => entry.modelId)), [unload.resident]);
+  const unloadResident = unload.resident;
+  const hostInference = host?.inference;
+  const hostLoading = host?.loading;
+  const hostAnswers = host?.answers;
+  const hostRequests = host?.requests;
+  const hostAppEnds = host?.appEnds;
+  // Rebuilt only when a part changes: the thread's memos and its run rows' context key on these parts.
+  const threadHost = useMemo<ChatThreadProps['host']>(
+    () =>
+      hostInference === undefined || hostLoading === undefined || hostAnswers === undefined
+        ? null
+        : {
+            inference: hostInference,
+            loading: hostLoading,
+            resident: unloadResident,
+            answers: hostAnswers,
+            requests: hostRequests,
+            appEnds: hostAppEnds,
+          },
+    [hostInference, hostLoading, unloadResident, hostAnswers, hostRequests, hostAppEnds],
+  );
   const [newModel, setNewModel] = useState<string | null>(null);
   const [newLevel, setNewLevel] = useState<{ mode: ChatMode; level: ThinkingLevel } | null>(null);
   const [modelWorking, setModelWorking] = useState(false);
@@ -710,12 +713,14 @@ export default function Chat(): ReactElement {
     [host, resident, mode, modelValue, picked, levelPicked, busy],
   );
   const residentId = host?.models.find((model) => resident.has(model.id))?.id ?? null;
+  const hostModels = host?.models;
+  const hostResident = host?.resident;
   const modelSize = useCallback(
     (id: string): number | null =>
-      host?.models.find((model) => model.id === id)?.sizeBytes ??
-      host?.resident.find((entry) => entry.modelId === id)?.sizeBytes ??
+      hostModels?.find((model) => model.id === id)?.sizeBytes ??
+      hostResident?.find((entry) => entry.modelId === id)?.sizeBytes ??
       null,
-    [host],
+    [hostModels, hostResident],
   );
   const otherRunning =
     host?.active.some((entry) => (entry.busy || entry.background) && entry.conversationId !== conversationId) === true;
@@ -937,6 +942,7 @@ export default function Chat(): ReactElement {
   );
   const heldPages = useMemo(() => (threadEntries === undefined ? 0 : heldImages(threadEntries)), [threadEntries]);
   const attachFacts = {
+    mode,
     seesImages,
     windowTokens,
     family,
@@ -1449,10 +1455,23 @@ export default function Chat(): ReactElement {
     }
   };
 
+  const showAttachNote = (origin: string, text: string): void => {
+    if (shownPlaceRef.current === origin) setAttachNote({ place: origin, text });
+    else toast.error(text);
+  };
   // A read keeps the place it started in: the user may be elsewhere, or Chat may be closed, by the time it ends.
-  const addFiles = (files: readonly File[]): void => {
-    if (files.length === 0) return;
+  const addFiles = (files: readonly File[], folders: readonly string[] = []): void => {
     const origin = place;
+    const folderNotes = folders.map((name) => droppedFolderText(name, mode));
+    if (files.length === 0) {
+      const first = folderNotes[0];
+      if (first === undefined) return;
+      showAttachNote(
+        origin,
+        folderNotes.length > 1 ? fill(CHAT.attach.more, { text: first, n: folderNotes.length - 1 }) : first,
+      );
+      return;
+    }
     const epoch = placeEpoch(origin);
     const count = (step: number): void => {
       const now = readingNow.current;
@@ -1504,14 +1523,11 @@ export default function Chat(): ReactElement {
             const pages = item.sizes.length;
             announce(fill(pages === 1 ? CHAT.attach.pdfReadyOne : CHAT.attach.pdfReady, { name: item.name, n: pages }));
           }
-          const first = result.refused[0];
+          const refused = [...folderNotes, ...result.refused];
+          const first = refused[0];
           if (first === undefined) return;
-          const text =
-            result.refused.length > 1
-              ? fill(CHAT.attach.more, { text: first, n: files.length - result.added.length - 1 })
-              : first;
-          if (shownPlaceRef.current === origin) setAttachNote({ place: origin, text });
-          else toast.error(text);
+          const notAdded = folders.length + files.length - result.added.length;
+          showAttachNote(origin, refused.length > 1 ? fill(CHAT.attach.more, { text: first, n: notAdded - 1 }) : first);
         },
         () => undefined,
       )
@@ -1545,6 +1561,33 @@ export default function Chat(): ReactElement {
     [focusComposer],
   );
   const openPicker = useCallback(() => pickerInput.current?.click(), []);
+  const pickingAttach = useRef(false);
+  /** Work: the native dialog for one folder, then the host's check; its chip shows while the check runs. */
+  const addFolder = (): void => {
+    if (pickingAttach.current) return;
+    pickingAttach.current = true;
+    const origin = place;
+    const epoch = placeEpoch(origin);
+    setAttachNote(null);
+    void pickFolder('attach')
+      .then((path) => {
+        pickingAttach.current = false;
+        focusComposer();
+        if (path === null) return null;
+        return addFolderDraft(path, {
+          read: () => readAttachments(origin),
+          write: (items) => writeAttachments(origin, items, epoch),
+        });
+      })
+      .then(
+        (refusal) => {
+          if (refusal !== null) showAttachNote(origin, refusal);
+        },
+        () => {
+          pickingAttach.current = false;
+        },
+      );
+  };
 
   const picking = useRef(false);
   /** The native dialog; true when it named a folder, which is then the New Work folder. */
@@ -1595,10 +1638,21 @@ export default function Chat(): ReactElement {
   }, [conversationId, focusComposer]);
   const compactionEnd = conv?.compactionEnd ?? null;
   // The Context panel: the ring opens it, `/context` and the palette too (historyActions.showContext).
-  const contextPanel = useContextPanel(isNew ? null : conversationId, conv?.turns.length ?? 0, compactionEnd);
+  const contextPanel = useContextPanel(
+    isNew ? null : conversationId,
+    conv?.turns.length ?? 0,
+    compactionEnd,
+    conv?.conversation.hot === true,
+    `${conv?.conversation.modelId ?? ''} ${modelWorking}`,
+  );
   const turnMetrics = conv?.turns;
   const usage = useMemo(() => sessionUsage(turnMetrics ?? []), [turnMetrics]);
   const threadEntriesNow = conv?.entries;
+  const threadMarksNow = conv?.permissionMarks;
+  const panelFacts = useMemo(
+    () => contextFacts(threadEntriesNow ?? [], threadMarksNow ?? []),
+    [threadEntriesNow, threadMarksNow],
+  );
   const endSeen = useRef({ id: conversationId, end: compactionEnd });
   useEffect(() => {
     const seen = endSeen.current;
@@ -2696,7 +2750,8 @@ export default function Chat(): ReactElement {
   ]);
   useCommands(permissionCommands);
 
-  const position = { index: card === undefined ? 1 : openCards.indexOf(card) + 1, count: openCards.length };
+  const positionIndex = card === undefined ? 1 : openCards.indexOf(card) + 1;
+  const positionCount = openCards.length;
   // An agent asks: its row and its run's block say so. A run agent's card does not count as the typed turn waiting.
   const interactions = conv?.interactions;
   const agentAsks = useMemo(() => {
@@ -2723,8 +2778,11 @@ export default function Chat(): ReactElement {
   // The rows of these calls open by themselves: an edit's change shows before Allow.
   const askCallKey = ownAsks.map((item) => item.toolCallId).join('\n');
   const askCalls = useMemo(() => new Set(askCallKey === '' ? [] : askCallKey.split('\n')), [askCallKey]);
-  const cardNode =
-    mode === 'work' ? (
+  // The thread is a memo: its card keeps its identity while nothing the card shows changes.
+  const cardNode = useMemo(() => {
+    if (mode !== 'work') return null;
+    const position = { index: positionIndex, count: positionCount };
+    return (
       <InteractionPresence>
         {card === undefined ? null : card.kind === 'permission' ? (
           <PermissionCard
@@ -2770,7 +2828,8 @@ export default function Chat(): ReactElement {
           />
         )}
       </InteractionPresence>
-    ) : null;
+    );
+  }, [mode, card, permissionMode, openFolder, permissionTemp, positionIndex, positionCount, answerCard, announce]);
 
   // The other workspace waits for an answer: said once per conversation that starts waiting.
   const otherMode: ChatMode = mode === 'chat' ? 'work' : 'chat';
@@ -3043,6 +3102,16 @@ export default function Chat(): ReactElement {
     resendRef.current(action);
   }, []);
 
+  const forkOf = conv?.conversation.forkOf;
+  const forkMode = conv?.conversation.mode;
+  const forkTop = useMemo(
+    () =>
+      forkOf === undefined || forkMode === undefined ? undefined : (
+        <ForkOrigin title={forkOf.title === null ? null : chatTitle(forkOf.title, forkMode)} to={chatUrl(forkOf.id)} />
+      ),
+    [forkOf, forkMode],
+  );
+
   let body: ReactNode;
   if (gone !== null && !sendingHere) {
     body = (
@@ -3095,22 +3164,11 @@ export default function Chat(): ReactElement {
         conversationId={conversationId}
         mode={mode}
         entries={entries}
-        turns={conv?.turns ?? []}
+        turns={conv?.turns ?? NO_TURNS}
         turn={threadTurn}
         lastEnd={lastEnd}
         creating={sendingHere && turn === null}
-        host={
-          host === null
-            ? null
-            : {
-                inference: host.inference,
-                loading: host.loading,
-                resident: unload.resident,
-                answers: host.answers,
-                requests: host.requests,
-                appEnds: host.appEnds,
-              }
-        }
+        host={threadHost}
         modelSize={modelSize}
         unload={threadUnload}
         asOfMs={view.asOfMs}
@@ -3147,18 +3205,7 @@ export default function Chat(): ReactElement {
         agentLive={conv?.conversation.hot === true}
         rewind={threadRewind}
         onRemoveRule={mode === 'work' ? removeThreadRule : undefined}
-        top={
-          conv?.conversation.forkOf === undefined ? undefined : (
-            <ForkOrigin
-              title={
-                conv.conversation.forkOf.title === null
-                  ? null
-                  : chatTitle(conv.conversation.forkOf.title, conv.conversation.mode)
-              }
-              to={chatUrl(conv.conversation.forkOf.id)}
-            />
-          )
-        }
+        top={forkTop}
       />
     );
   }
@@ -3204,12 +3251,27 @@ export default function Chat(): ReactElement {
     full,
     note: full ? CHAT.attach.noteFull : seesImages ? undefined : CHAT.attach.noteNoImages,
   };
+  const folderRow = {
+    open: addFolder,
+    off: full || mode !== 'work',
+    note: mode !== 'work' ? CHAT.attach.folderWorkOnly : full ? CHAT.attach.noteFull : undefined,
+  };
   const pictureProblem = seesImages ? undefined : CHAT.attach.chipModel;
   // Which way each held PDF goes now: a model change or a fuller conversation can move one, with no second draw.
   const heldPlan = held.length > 0 ? attachPlan({ ...attachFacts, text: draft, files: held }) : null;
   const heldWays = fileWays(held, heldPlan);
   const chips = held.map((item, index): AttachmentChipItem => {
     if (item.kind === 'file') return { id: item.id, kind: 'file', name: item.name, bytes: item.bytes };
+    if (item.kind === 'folder') {
+      return {
+        id: item.id,
+        kind: 'folder',
+        name: item.name,
+        path: item.path,
+        checking: item.checking,
+        problem: mode === 'work' ? undefined : CHAT.attach.folderWorkOnly,
+      };
+    }
     if (item.kind === 'pdf') {
       return {
         id: item.id,
@@ -3295,7 +3357,13 @@ export default function Chat(): ReactElement {
 
   const tools = (
     <>
-      <ComposerMenu providers={host?.providers ?? null} mode={mode} attach={attachRow} onCommands={openCommands} />
+      <ComposerMenu
+        providers={host?.providers ?? null}
+        mode={mode}
+        attach={attachRow}
+        folder={folderRow}
+        onCommands={openCommands}
+      />
       <span ref={pickerRef} className="inline-flex min-w-0" data-give="3">
         <ModelPicker
           value={modelValue}
@@ -3654,21 +3722,42 @@ export default function Chat(): ReactElement {
                     : {
                         open: contextPanel.open,
                         onOpenChange: contextPanel.setOpen,
+                        // Esc during a manual compaction goes to the message box: Esc stops the run only from there.
+                        preferFallback: compacting,
                         content: (
-                          <ContextPanel
+                          <ContextWindow
                             used={contextUsed ?? contextPanel.used}
                             window={contextWindow}
                             parts={contextPanel.parts}
+                            failed={contextPanel.failed}
+                            model={conv?.conversation.modelId ?? ''}
+                            usedApprox={
+                              turn !== null || compaction !== null || !panelFacts.counted || !contextPanel.measured
+                            }
+                            draft={estimate}
+                            compaction={
+                              compaction === null
+                                ? null
+                                : {
+                                    phase: compaction.phase,
+                                    detail:
+                                      compactionDetail({
+                                        requests: host?.requests ?? [],
+                                        session: conversationId,
+                                        since: compaction.startedAt,
+                                      })?.text ?? null,
+                                  }
+                            }
+                            lastCompaction={panelFacts.last}
                             usage={usage}
                             compact={{
                               off: compactReason,
+                              busy: compacting,
+                              // The panel stays open and focus stays on the button, so the grid shows the run.
                               onCompact: () => {
-                                contextPanel.setOpen(false);
-                                compactNow();
+                                void historyActions.compact(conversationId);
                               },
                             }}
-                            inspectTo={`/sessions/${encodeURIComponent(conversationId)}?tab=activity`}
-                            onInspect={() => contextPanel.setOpen(false)}
                           />
                         ),
                       }

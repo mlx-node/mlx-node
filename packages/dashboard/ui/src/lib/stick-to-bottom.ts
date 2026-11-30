@@ -146,7 +146,13 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
   const chase = useRef<ChaseState | null>(null);
   const ownTop = useRef<number | null>(null);
   const touchHold = useRef(false);
-  const [content, setContent] = useState<HTMLElement | null>(null);
+  // The node lives in a ref: in state, or in a closure an older render left, it would keep a left thread's DOM alive.
+  const contentNode = useRef<HTMLElement | null>(null);
+  const [contentSet, setContentSet] = useState(0);
+  const contentRef = useCallback((node: HTMLElement | null): void => {
+    contentNode.current = node;
+    setContentSet((count) => count + 1);
+  }, []);
 
   const metrics = useCallback(
     (): ScrollMetrics =>
@@ -489,6 +495,8 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
   }, [root, metrics, apply, stopChase]);
 
   useEffect(() => {
+    // Follow the node from the render after the ref set it, not from the first one.
+    const content = contentSet === 0 ? null : contentNode.current;
     if (content === null || typeof ResizeObserver !== 'function') return;
     const first = content.getBoundingClientRect();
     let last = first.height;
@@ -507,7 +515,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [content, toEnd, chaseToEnd]);
+  }, [contentSet, toEnd, chaseToEnd]);
 
   const jump = useCallback(
     (instant = false): void => {
@@ -526,7 +534,7 @@ export function useStickToBottom(root: HTMLElement | null, key: string): StickTo
   }, [apply, chaseToEnd]);
 
   return {
-    contentRef: setContent,
+    contentRef,
     pinned,
     fresh,
     showJump: !pinned && (fresh || far),

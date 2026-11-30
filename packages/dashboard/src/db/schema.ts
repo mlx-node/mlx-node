@@ -4,6 +4,12 @@ export const traces = sqliteTable('traces', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   traceId: text('trace_id').notNull().unique(),
   sessionId: text('session_id'),
+  /** The agent session the request named (an id, never free text); NULL when it named none. */
+  clientSession: text('client_session'),
+  /** `turn`, `compact` or `side`; set with `client_session`. */
+  clientCall: text('client_call'),
+  /** The agent's prompt index; `turn` rows only. */
+  clientTurn: integer('client_turn'),
   ts: integer('ts').notNull(),
   pid: integer('pid'),
   /** The name the client asked for; may be an alias of `model_key`. */
@@ -43,6 +49,15 @@ export const traces = sqliteTable('traces', {
   prepareMs: real('prepare_ms'),
   finishReason: text('finish_reason'),
   promptTokens: integer('prompt_tokens'),
+  /** The prompt by kind; the eight sum to `prompt_tokens`, all NULL when the engine did not count them. */
+  promptSystem: integer('prompt_system'),
+  promptTools: integer('prompt_tools'),
+  promptUser: integer('prompt_user'),
+  promptThinking: integer('prompt_thinking'),
+  promptText: integer('prompt_text'),
+  promptToolCalls: integer('prompt_tool_calls'),
+  promptToolResults: integer('prompt_tool_results'),
+  promptImages: integer('prompt_images'),
   cachedTokens: integer('cached_tokens'),
   outputTokens: integer('output_tokens'),
   reasoningTokens: integer('reasoning_tokens'),

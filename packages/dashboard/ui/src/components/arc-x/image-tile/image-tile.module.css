@@ -1,0 +1,130 @@
+/* 48 px, or 96 by 48 past 2:1. The fill shows through transparent pixels and while the picture loads. */
+.tile {
+  --edge: color-mix(in oklab, var(--foreground) 10%, transparent);
+
+  position: relative;
+  display: block;
+  flex: none;
+  box-sizing: border-box;
+  width: 48px;
+  height: 48px;
+  border: 0;
+  border-radius: var(--radius-chip);
+  padding: 0;
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: zoom-in;
+  transition: transform var(--duration-spring) var(--ease-spring);
+}
+
+.tile[data-wide] {
+  width: 96px;
+}
+
+/* Drawn over the picture, so a white shot keeps its edge on the light bubble and a black one on the dark. */
+.tile::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--edge);
+  pointer-events: none;
+  transition: box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.tile:active {
+  transform: scale(0.97);
+  transition-duration: var(--duration-instant);
+  transition-timing-function: var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tile:hover {
+    --edge: color-mix(in oklab, var(--foreground) 18%, transparent);
+  }
+}
+
+.tile img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+  object-position: top;
+  transition: opacity var(--duration-fast) var(--ease-enter);
+}
+
+.tile[data-wide] img {
+  object-position: center;
+}
+
+.tile img[data-loading] {
+  opacity: 0;
+  transition: none;
+}
+
+.placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+/* The copy result when no card is open. */
+.badge {
+  position: absolute;
+  z-index: 1;
+  right: -5px;
+  bottom: -5px;
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  box-shadow:
+    0 0 0 1px var(--border),
+    var(--shadow-resting);
+  color: var(--success);
+  opacity: 0;
+  transform: scale(0.9);
+  pointer-events: none;
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.badge[data-show] {
+  opacity: 1;
+  transform: none;
+}
+
+.badge[data-tone='error'] {
+  color: var(--danger);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile,
+  .tile::after,
+  .tile img {
+    transition: none;
+  }
+
+  .tile:active {
+    transform: none;
+  }
+
+  .badge {
+    transform: none;
+    transition: opacity var(--duration-fast) var(--ease-standard);
+  }
+}

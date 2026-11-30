@@ -134,6 +134,7 @@ export const READY_CHAT_HOST: ChatHostState = {
   },
   providers: { search: null, searchCheck: null, firecrawl: false, fetch: null, applyPending: false },
   active: [],
+  unlisted: [],
   permissionRaised: [],
   permissionDraft: null,
   tempRoot: null,

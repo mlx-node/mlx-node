@@ -1,9 +1,9 @@
 import { Fragment, type ReactNode, useMemo } from 'react';
 
 import { githubSegments } from '../lib/github-ref';
-import { GithubChip } from './arc-x/github-chip/github-chip';
+import { GithubLink } from './arc-x/github-link/github-link';
 
-/** Sent text with each github.com pull request, issue, commit or advisory address drawn as a chip that opens it. */
+/** Sent text with each github.com pull request, issue, commit or advisory address drawn as github.com draws it. */
 export function GithubText({ text }: { text: string }): ReactNode {
   const parts = useMemo(() => githubSegments(text), [text]);
   if (parts.length === 1 && typeof parts[0] === 'string') return parts[0];
@@ -11,7 +11,7 @@ export function GithubText({ text }: { text: string }): ReactNode {
     typeof part === 'string' ? (
       <Fragment key={index}>{part}</Fragment>
     ) : (
-      <GithubChip key={index} target={part.ref} href={part.href} />
+      <GithubLink key={index} target={part.ref} href={part.href} />
     ),
   );
 }

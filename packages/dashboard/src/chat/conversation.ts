@@ -85,6 +85,8 @@ interface Base {
   transcriptError: string | null;
   /** The conversation's current context in tokens, as the page was sent it; null while unknown. */
   contextUsed: number | null;
+  /** `contextUsed` is the agent's count at an answer's end, in this load or as the context record kept it. */
+  measured: boolean;
 }
 
 /** A monitor's output: a key cut in two by the host's cut no longer matches, so a cut end that could start one goes. */
@@ -241,12 +243,16 @@ export class Conversation {
     return this.base?.disk;
   }
 
-  /** Starts the transcript from what is on disk (empty for a new conversation). Live ops index after it. */
+  /**
+   * Starts the transcript from what is on disk (empty for a new conversation). Live ops index after it. `measured`:
+   * `contextUsed` is the count the agent gave at the newest answer's end.
+   */
   seed(
     entries: readonly TranscriptEntry[],
     turns: readonly TurnMetric[],
     transcriptError: string | null,
     contextUsed: number | null = null,
+    measured = false,
   ): void {
     this.version += 1;
     const reducer = new TranscriptReducer();
@@ -268,6 +274,7 @@ export class Conversation {
       ),
       transcriptError,
       contextUsed,
+      measured: measured && contextUsed !== null,
     };
   }
 
@@ -331,7 +338,7 @@ export class Conversation {
 
   /** The conversation's context in tokens, read with no line of the agent (after a rewind). */
   contextRead(used: number): void {
-    this.emitOps([{ op: 'context', used }]);
+    if (this.base !== null) this.emitOps(this.base.reducer.setContext(used));
   }
 
   /** The entries as the page was sent them (redacted); none with no base. */
@@ -352,12 +359,12 @@ export class Conversation {
     this.retryChanged();
   }
 
-  /** The user's prompt, pushed when it is accepted (the agent does not echo it). */
-  userPrompt(text: string, attachments: UserAttachment[] = []): void {
+  /** The user's prompt, pushed when it is accepted (the agent does not echo it); `picturesRef` reads its pictures. */
+  userPrompt(text: string, attachments: UserAttachment[] = [], picturesRef?: string): void {
     this.lastEnd = null;
     if (this.base === null) return;
     this.version += 1;
-    const ops = this.base.reducer.userPrompt(text, attachments);
+    const ops = this.base.reducer.userPrompt(text, attachments, undefined, picturesRef);
     let index = this.base.view.length;
     let at: number | null = null;
     for (const op of ops) {
@@ -396,7 +403,9 @@ export class Conversation {
     const { entries, turns } = this.base.reducer.snapshot();
     const kept = entries.filter((_, i) => i !== at).map((e) => ({ ...e }));
     const unsent = [...this.unsent].filter((i) => i !== at).map((i) => (i > at ? i - 1 : i));
+    const measured = this.base.measured;
     this.seed(kept, turns, this.base.transcriptError, this.base.contextUsed);
+    this.base!.measured = measured;
     this.unsent = new Set(unsent);
     this.resync(host);
   }
@@ -479,6 +488,28 @@ export class Conversation {
   /** The conversation's context in tokens as the page was sent it; null while unknown or with no base. */
   contextUsed(): number | null {
     return this.base?.contextUsed ?? null;
+  }
+
+  /** `contextUsed` is the agent's count at an answer's end ({@link Base} `measured`); false with no base. */
+  contextMeasured(): boolean {
+    return this.base?.measured ?? false;
+  }
+
+  /** The agent no longer holds the conversation: its next load counts the items by its own estimate. */
+  agentUnloaded(): void {
+    if (this.base !== null) this.base.measured = false;
+  }
+
+  /** The agent's count at the end of the user's turn, checked against that answer's own model call. */
+  answerCounted(used: number): void {
+    if (this.base === null) return;
+    this.emitOps(this.base.reducer.setContext(used));
+    this.base.measured = true;
+  }
+
+  /** The turn metrics of the current base; none with no base. */
+  turnMetrics(): readonly TurnMetric[] {
+    return this.base?.turns ?? [];
   }
 
   /** Work: the host's workflow runs, the whole list, with the ops queued before it in the same event. */
@@ -756,9 +787,28 @@ export class Conversation {
 
   private commit(ops: TranscriptOp[]): void {
     if (this.base === null || ops.length === 0) return;
+    // One `turn_completed` gives its turn-end entry, then its metric: measured only for an `end_turn` with model calls
+    // that the agent did not stop itself.
+    // A new count, a model change or a finished compaction leaves the agent's estimate until the next answer ends.
+    let answered = false;
     for (const op of ops) {
-      if (op.op === 'context') this.base.contextUsed = op.used;
-      else applyOp(this.base.view, this.base.turns, op);
+      if (op.op === 'context') {
+        this.base.contextUsed = op.used;
+        this.base.measured = false;
+        continue;
+      }
+      applyOp(this.base.view, this.base.turns, op);
+      if (op.op === 'metric') {
+        this.base.measured = answered && op.metric.copied !== true && (op.metric.modelCalls ?? 0) > 0;
+        answered = false;
+      } else if (op.op === 'push') {
+        const entry = op.entry;
+        const done = entry.kind === 'compaction' && entry.outcome === 'done';
+        if (entry.kind === 'turn-end' || entry.kind === 'model' || done) {
+          answered = entry.kind === 'turn-end' && entry.stopReason === 'end_turn' && entry.agentStopped !== true;
+          this.base.measured = false;
+        }
+      }
     }
     if (this.sinks.size === 0 || this.closed) return;
     this.queue.push(...ops);

@@ -16,7 +16,7 @@ import {
 } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
-import { attachmentView, pdfNote, type AttachmentInput } from '../src/chat/attachment-rule.js';
+import { pdfNote, sentViews, type AttachmentInput } from '../src/chat/attachment-rule.js';
 import { applyOp, Conversation, type HostView } from '../src/chat/conversation.js';
 import { redactEntry } from '../src/chat/redact.js';
 import type { ConversationEvent } from '../src/chat/types.js';
@@ -299,7 +299,8 @@ describe('parseUpdates', () => {
       ts: expect.any(Number),
       text: 'Look at this screenshot',
       promptIndex: 1,
-      attachments: [{ kind: 'image', mediaType: 'image/png', bytes: 8 }],
+      picturesRef: 'p1',
+      attachments: [{ kind: 'image', mediaType: 'image/png', bytes: 8, block: 0 }],
     });
     expect(model).toMatchObject({ kind: 'model', modelId: 'qwen3.5-0.8b-mlx-bf16' });
     expect(end1).toMatchObject({
@@ -1240,9 +1241,10 @@ describe('parseUpdates: attachments of a user message', () => {
         ts: expect.any(Number),
         text: 'look at these',
         promptIndex: 0,
+        picturesRef: 'p0',
         attachments: [
           { kind: 'file', name: 'notes_1.md', bytes: 20 },
-          { kind: 'image', mediaType: 'image/png', bytes: 16 },
+          { kind: 'image', mediaType: 'image/png', bytes: 16, block: 0 },
         ],
       },
     ]);
@@ -1273,7 +1275,8 @@ describe('parseUpdates: attachments of a user message', () => {
         ts: expect.any(Number),
         text: 'what is this',
         promptIndex: 4,
-        attachments: [{ kind: 'image', mediaType: 'image/jpeg', bytes: 16 }],
+        picturesRef: 'p4',
+        attachments: [{ kind: 'image', mediaType: 'image/jpeg', bytes: 16, block: 0 }],
       },
     ]);
     const alone = users([block({ type: 'image', data: PNG }, null, 1)]);
@@ -1283,7 +1286,7 @@ describe('parseUpdates: attachments of a user message', () => {
         ts: expect.any(Number),
         text: '',
         promptIndex: null,
-        attachments: [{ kind: 'image', mediaType: 'image', bytes: 16 }],
+        attachments: [{ kind: 'image', mediaType: 'image', bytes: 16, block: 0 }],
       },
     ]);
   });
@@ -1313,10 +1316,11 @@ describe('parseUpdates: attachments of a user message', () => {
         ts: expect.any(Number),
         text: 'what is the claim?',
         promptIndex: 0,
+        picturesRef: 'p0',
         attachments: [
           { kind: 'file', name: 'notes.md', bytes: 2 },
           { kind: 'pdf', name: 'paper.pdf', pages: 2, way: 'message', bytes: 9 + 12, chars: 12 + 16 },
-          { kind: 'image', mediaType: 'image/png', bytes: 16 },
+          { kind: 'image', mediaType: 'image/png', bytes: 16, block: 0 },
         ],
       },
     ]);
@@ -1337,9 +1341,10 @@ describe('parseUpdates: attachments of a user message', () => {
         ts: expect.any(Number),
         text: 'summarize',
         promptIndex: 3,
+        picturesRef: 'p3',
         attachments: [
           { kind: 'pdf', name: 'report.pdf', pages: 212, way: 'tool', bytes: 0, chars: 0, id: 'k3f9a2c1-212', session },
-          { kind: 'image', mediaType: 'image/png', bytes: 16 },
+          { kind: 'image', mediaType: 'image/png', bytes: 16, block: 0 },
         ],
       },
     ]);
@@ -1358,9 +1363,62 @@ describe('parseUpdates: attachments of a user message', () => {
         ts: expect.any(Number),
         text: 'two',
         promptIndex: 5,
+        picturesRef: 'p5',
         attachments: [
           { kind: 'file', name: 'x.pdf', bytes: 12 },
-          { kind: 'image', mediaType: 'image/jpeg', bytes: 9 },
+          { kind: 'image', mediaType: 'image/jpeg', bytes: 9, block: 0 },
+        ],
+      },
+    ]);
+  });
+
+  const WITH_FOLDER: AttachmentInput[] = [
+    { kind: 'file', name: 'notes.md', text: 'a\n' },
+    { kind: 'folder', path: '/Users/me/My code/C#' },
+    { kind: 'pdf', name: 'paper.pdf', images: [PAGE_A, PAGE_B] },
+    { kind: 'image', mediaType: 'image/png', data: PNG },
+  ];
+
+  // Mutations: the folder note read as a file; the note counted among the image blocks → red.
+  it('a folder note is a folder view by its name and path; the PDF pages and the picture keep their blocks', () => {
+    const [read] = users(stored('what is in here?', WITH_FOLDER));
+    expect(read).toEqual({
+      kind: 'user',
+      ts: expect.any(Number),
+      text: 'what is in here?',
+      promptIndex: 0,
+      picturesRef: 'p0',
+      attachments: [
+        { kind: 'file', name: 'notes.md', bytes: 2 },
+        { kind: 'folder', name: 'C_', path: '/Users/me/My code/C#' },
+        { kind: 'pdf', name: 'paper.pdf', pages: 2, way: 'message', bytes: 9 + 12, chars: 12 + 16 },
+        { kind: 'image', mediaType: 'image/png', bytes: 16, block: 0 },
+      ],
+    });
+    const reducer = new TranscriptReducer();
+    reducer.userPrompt('what is in here?', sentViews(WITH_FOLDER), 5);
+    const [entry] = reducer.snapshot().entries;
+    expect(entry!.kind === 'user' && entry.attachments).toEqual(read!.kind === 'user' && read.attachments);
+  });
+
+  // Mutation: the reader needs the note's last line → a note from an older wording reads as a file.
+  it('a folder note reads from its marker, name and path lines only; a broken one stays a file', () => {
+    const resource = (text: string, n: number) =>
+      block({ type: 'resource', resource: { uri: 'file:///attached/lib', mimeType: 'text/plain', text } }, 6, n);
+    const lines = [
+      user('two', 6),
+      resource('Portato folder note 1\nname: lib\npath: /Users/me/lib\nAn older sentence.', 2),
+      resource('Portato folder note 1\nname: lib\npath: lib', 3),
+    ];
+    expect(users(lines)).toEqual([
+      {
+        kind: 'user',
+        ts: expect.any(Number),
+        text: 'two',
+        promptIndex: 6,
+        attachments: [
+          { kind: 'folder', name: 'lib', path: '/Users/me/lib' },
+          { kind: 'file', name: 'lib', bytes: 41 },
         ],
       },
     ]);
@@ -1368,7 +1426,7 @@ describe('parseUpdates: attachments of a user message', () => {
 
   it('live, a PDF message carries the same views the reader makes from its stored blocks', () => {
     const reducer = new TranscriptReducer();
-    reducer.userPrompt('what is the claim?', WITH_PDF.map(attachmentView), 5);
+    reducer.userPrompt('what is the claim?', sentViews(WITH_PDF), 5);
     const [entry] = reducer.snapshot().entries;
     const [read] = users(stored('what is the claim?', WITH_PDF));
     expect(entry!.kind === 'user' && entry.attachments).toEqual(read!.kind === 'user' && read.attachments);
@@ -1376,7 +1434,7 @@ describe('parseUpdates: attachments of a user message', () => {
 
   it('live, the pushed prompt carries the same views the reader makes from the stored blocks, in the ops the page gets', () => {
     const reducer = new TranscriptReducer();
-    const ops = reducer.userPrompt('look at these', FILES.map(attachmentView), 5);
+    const ops = reducer.userPrompt('look at these', sentViews(FILES), 5);
     const [entry] = reducer.snapshot().entries;
     const [read] = users(stored('look at these', FILES));
     expect(entry).toEqual({

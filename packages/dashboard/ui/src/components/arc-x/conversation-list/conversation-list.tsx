@@ -12,7 +12,9 @@ import {
   type ReactNode,
 } from 'react';
 
+import { useHostTime } from '../../../lib/chat-host';
 import { CHAT, fill } from '../../../lib/chat-strings';
+import { spokenFolder } from '../../../lib/conversations';
 import { Badge } from '../../arc/badge/badge';
 import { IconButton } from '../icon-button/icon-button';
 import { LiveDot } from '../live-dot/live-dot';
@@ -58,18 +60,21 @@ export interface GroupFold {
   action?: { label: string; onPress: () => void };
 }
 
-/** The row under a long group's shown rows. */
+/** The row under a long folder group's shown rows. */
 export interface GroupMore {
-  /** Rows not shown. 0: every row shows, and the row reads "Show fewer". */
-  hidden: number;
-  onMore: () => void;
-  onFewer: () => void;
+  /** Every row shows: the row reads "Show less". */
+  all: boolean;
+  onToggle: () => void;
 }
 
 export interface ConversationGroup {
   /** Stable among the groups: a day label, a folder path. */
   key: string;
   label: string | null;
+  /** The label's hover text, and the list's description. */
+  title?: string;
+  /** The label starts on the row titles' edge (Work's Recents), not the list's (Chat's days). */
+  inset?: boolean;
   items: readonly ConversationItem[];
   fold?: GroupFold;
   more?: GroupMore;
@@ -88,7 +93,7 @@ export interface ConversationListProps {
   showMode?: boolean;
   /** A Work row's second line names its folder (search results). */
   showFolder?: boolean;
-  /** For relative times. */
+  /** For relative times; each row's moves on with the host's pushes. */
   now: number;
   loading?: boolean;
   /** Shown when there is no item. */
@@ -97,11 +102,12 @@ export interface ConversationListProps {
 
 const ROW = 'data-conversation-row';
 const ACTIONS = 'data-conversation-actions';
-/** Every item of the arrow order: headers, row links, "Show n more" buttons. */
+/** Every item of the arrow order: headers, row links, "Show more" buttons. */
 const STOP = 'data-list-stop';
 const HEADER = 'data-group-header';
 const HEAD_ACTION = 'data-group-action';
 const GROUP = 'data-group';
+const MORE = 'data-group-more';
 
 const INSTANT = { duration: 0 } as const;
 
@@ -116,6 +122,11 @@ export function relativeTime(ms: number, now: number): string {
   const days = Math.round(hours / 24);
   if (days < 30) return `${days}d ago`;
   return new Date(ms).toLocaleDateString();
+}
+
+/** A row's time: it alone re-renders when a host push moves its text. */
+function RowTime({ ms, now }: { ms: number; now: number }): ReactNode {
+  return useHostTime(now, (at) => relativeTime(ms, at));
 }
 
 function untabActions(root: HTMLElement): void {
@@ -164,9 +175,23 @@ function FoldBody({ id, open, children }: { id: string; open: boolean; children:
 export function ConversationList(props: ConversationListProps): ReactElement {
   const rootRef = useRef<HTMLElement | null>(null);
   const seen = useRef<Set<string> | null>(null);
-  /** Rows a "Show n more" reveals rise in with no animation. */
+  /** Rows a "Show more" reveals rise in with no animation. */
   const quiet = useRef(false);
-  const reveal = useRef<{ key: string; before: Set<string> } | null>(null);
+  /** The group whose "Show less", or keyed "Show more", moved its button: the button is scrolled back into view. */
+  const movedKey = useRef<string | null>(null);
+  /**
+   * Ids shown at the list's first look or when the user last pressed in it; null before the first look. Rows the user
+   * reached here are known, so opening one never scrolls the list under the pointer.
+   */
+  const known = useRef<Set<string> | null>(null);
+  const markKnown = (): void => {
+    if (known.current !== null) for (const item of all) known.current.add(item.id);
+  };
+  /** The open id; `pending` while its row, not known, waits to be scrolled into view once. */
+  const place = useRef({ id: props.currentId, pending: false });
+  /** The user scrolled or moved in the list since the open id changed. */
+  const userMoved = useRef(false);
+  const staticMotion = useStaticMotion();
   const baseId = useId();
   const all = props.groups.flatMap((group) => group.items);
 
@@ -210,6 +235,31 @@ export function ConversationList(props: ConversationListProps): ReactElement {
     quiet.current = false;
   });
 
+  const behavior = staticMotion ? 'auto' : 'smooth';
+  // A new conversation's row may be listed out of view (Recents sits last): once, unless the user moved meanwhile.
+  useLayoutEffect(() => {
+    if (props.loading === true) return;
+    const id = props.currentId;
+    if (place.current.id !== id) {
+      place.current = { id, pending: id !== null && known.current !== null && !known.current.has(id) };
+      userMoved.current = false;
+    }
+    known.current ??= new Set(all.map((item) => item.id));
+    if (!place.current.pending || rootRef.current === null) return;
+    const link = [...rootRef.current.querySelectorAll<HTMLElement>(`a[${ROW}]`)].find(
+      (node) => node.getAttribute(ROW) === id,
+    );
+    const row = link?.closest('li');
+    if (row === null || row === undefined) return;
+    place.current = { id, pending: false };
+    const go = (): void => {
+      if (!userMoved.current && place.current.id === id) row.scrollIntoView?.({ block: 'nearest', behavior });
+    };
+    const entering = row.getAnimations?.() ?? [];
+    if (entering.length === 0) go();
+    else void Promise.allSettled(entering.map((animation) => animation.finished)).then(go);
+  });
+
   const focusStop = (stop: HTMLElement | null | undefined): void => {
     if (stop === null || stop === undefined) return;
     for (const other of stops()) other.tabIndex = other === stop ? 0 : -1;
@@ -218,14 +268,13 @@ export function ConversationList(props: ConversationListProps): ReactElement {
   };
 
   useLayoutEffect(() => {
-    const wanted = reveal.current;
-    if (wanted === null) return;
-    reveal.current = null;
+    const key = movedKey.current;
+    if (key === null) return;
+    movedKey.current = null;
     const group = [...(rootRef.current?.querySelectorAll<HTMLElement>(`[${GROUP}]`) ?? [])].find(
-      (node) => node.getAttribute(GROUP) === wanted.key,
+      (node) => node.getAttribute(GROUP) === key,
     );
-    const links = [...(group?.querySelectorAll<HTMLAnchorElement>(`a[${ROW}]`) ?? [])];
-    focusStop(links.find((link) => !wanted.before.has(link.getAttribute(ROW) ?? '')));
+    group?.querySelector<HTMLElement>(`[${MORE}]`)?.scrollIntoView?.({ block: 'nearest', behavior });
   });
 
   const groupOf = (node: HTMLElement): ConversationGroup | undefined => {
@@ -236,6 +285,8 @@ export function ConversationList(props: ConversationListProps): ReactElement {
     node.closest(`[${GROUP}]`)?.querySelector<HTMLElement>(`[${HEADER}]`) ?? null;
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
+    userMoved.current = true;
+    markKnown();
     const target = event.target as HTMLElement;
     const row = target.closest('li');
     const link = row?.querySelector<HTMLAnchorElement>(`a[${ROW}]`) ?? undefined;
@@ -336,8 +387,7 @@ export function ConversationList(props: ConversationListProps): ReactElement {
     };
     const placeLine = props.showFolder === true && item.mode === 'work';
     const noPlace = item.noFolder === true || item.folder === undefined || item.folder === null || item.folder === '';
-    const loud = item.permissionMode === 'bypass';
-    const twoLine = placeLine || loud;
+    const twoLine = placeLine;
     const asks = item.asks ?? 0;
     return (
       <li
@@ -380,9 +430,10 @@ export function ConversationList(props: ConversationListProps): ReactElement {
                   <ShieldCheck size={12} strokeWidth={1.75} aria-hidden="true" />
                   <span className={styles.srOnly}>{CHAT.permission.modes.auto}</span>
                 </span>
-              ) : loud ? (
+              ) : item.permissionMode === 'bypass' ? (
                 <span className={styles.permission} data-permission-mode="bypass">
                   <ShieldOff size={12} strokeWidth={1.75} aria-hidden="true" />
+                  <span className={styles.srOnly}>{CHAT.permission.modes.bypass}</span>
                 </span>
               ) : null}
               {props.showMode === true ? (
@@ -392,18 +443,8 @@ export function ConversationList(props: ConversationListProps): ReactElement {
               ) : null}
             </span>
             {twoLine ? (
-              <span className={styles.folder} data-loud={loud ? '' : undefined}>
-                {loud ? (
-                  <span className={styles.permissionWord}>
-                    {CHAT.permission.modes.bypass}
-                    {placeLine ? ' · ' : null}
-                  </span>
-                ) : null}
-                {!placeLine ? null : noPlace ? (
-                  <span>{CHAT.folderNone}</span>
-                ) : (
-                  <PathText path={item.folder ?? ''} keepEnd mono={false} />
-                )}
+              <span className={styles.folder}>
+                {noPlace ? <span>{CHAT.folderNone}</span> : <PathText path={item.folder ?? ''} keepEnd mono={false} />}
               </span>
             ) : null}
           </span>
@@ -414,7 +455,7 @@ export function ConversationList(props: ConversationListProps): ReactElement {
               {asks}
             </Badge>
           ) : (
-            relativeTime(item.updatedAt, props.now)
+            <RowTime ms={item.updatedAt} now={props.now} />
           )}
         </span>
         <span className={styles.actions} {...{ [ACTIONS]: '' }}>
@@ -430,19 +471,36 @@ export function ConversationList(props: ConversationListProps): ReactElement {
   };
 
   return (
-    <nav ref={rootRef} className={styles.root} aria-label={props.label} onKeyDown={onKeyDown}>
+    <nav
+      ref={rootRef}
+      className={styles.root}
+      aria-label={props.label}
+      onKeyDown={onKeyDown}
+      onPointerDownCapture={markKnown}
+      onWheel={() => {
+        userMoved.current = true;
+      }}
+      onTouchMove={() => {
+        userMoved.current = true;
+      }}
+    >
       {all.length === 0 && props.empty !== undefined ? <div className={styles.empty}>{props.empty}</div> : null}
       {props.groups.map((group, groupIndex) => {
         if (group.items.length === 0) return null;
         const labelId = `${baseId}-g${groupIndex}`;
         const bodyId = `${baseId}-l${groupIndex}`;
+        const listId = `${baseId}-u${groupIndex}`;
+        const descId = `${baseId}-d${groupIndex}`;
         const fold = group.fold;
+        const described = fold === undefined && group.label !== null && group.title !== undefined;
         const more = group.more;
         const list = (
           <ul
+            id={listId}
             className={styles.list}
             aria-labelledby={group.label !== null || fold !== undefined ? labelId : undefined}
             aria-label={group.label === null && fold === undefined ? props.label : undefined}
+            aria-describedby={described ? descId : undefined}
           >
             {group.items.map(renderRow)}
             {more !== undefined ? (
@@ -450,21 +508,23 @@ export function ConversationList(props: ConversationListProps): ReactElement {
                 <button
                   type="button"
                   className={styles.more}
+                  aria-expanded={more.all}
+                  aria-controls={listId}
                   aria-label={
-                    more.hidden > 0 ? fill(CHAT.list.moreIn, { n: more.hidden, folder: fold?.name ?? '' }) : undefined
+                    fold === undefined
+                      ? undefined
+                      : fill(more.all ? CHAT.list.showLessIn : CHAT.list.showMoreIn, {
+                          folder: spokenFolder({ name: fold.name, hint: fold.hint }),
+                        })
                   }
-                  onClick={() => {
-                    if (more.hidden === 0) {
-                      more.onFewer();
-                      return;
-                    }
+                  onClick={(event) => {
                     quiet.current = true;
-                    reveal.current = { key: group.key, before: new Set(group.items.map((item) => item.id)) };
-                    more.onMore();
+                    if (more.all || event.detail === 0) movedKey.current = group.key;
+                    more.onToggle();
                   }}
-                  {...{ [STOP]: '' }}
+                  {...{ [STOP]: '', [MORE]: '' }}
                 >
-                  {more.hidden > 0 ? fill(CHAT.list.more, { n: more.hidden }) : CHAT.list.fewer}
+                  {more.all ? CHAT.list.showLess : CHAT.list.showMore}
                 </button>
               </li>
             ) : null}
@@ -525,9 +585,21 @@ export function ConversationList(props: ConversationListProps): ReactElement {
                 ) : null}
               </div>
             ) : group.label !== null ? (
-              <p id={labelId} className={styles.groupLabel}>
-                {group.label}
-              </p>
+              <>
+                <p
+                  id={labelId}
+                  className={styles.groupLabel}
+                  title={group.title}
+                  data-inset={group.inset === true ? '' : undefined}
+                >
+                  {group.label}
+                </p>
+                {described ? (
+                  <span id={descId} hidden>
+                    {group.title}
+                  </span>
+                ) : null}
+              </>
             ) : null}
             {fold !== undefined ? (
               <FoldBody id={bodyId} open={fold.open}>

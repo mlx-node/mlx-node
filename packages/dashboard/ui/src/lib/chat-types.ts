@@ -280,25 +280,67 @@ export type RewindEnd =
   | { outcome: 'changed' }
   | { outcome: 'refused' | 'tasks' | 'stopped' | 'failed' | 'load-slow' };
 
+/** Files and memory: what the agent adds to the conversation for its setup, sized by its bytes / 4 rule. */
+export interface ContextFiles {
+  /** The session prefix (`<user_info>`, rules) and AGENTS.md. */
+  rules: number;
+  /** The skills and workflows listing. */
+  skills: number;
+  mcp: number;
+}
+
+/** The messages by kind, the agent's bytes / 4 rule over its stored items; the panel scales them into Messages. */
+export interface ContextKinds {
+  user: number;
+  attachments: number;
+  pictures: number;
+  replies: number;
+  thinking: number;
+  toolCalls: number;
+  toolResults: number;
+  background: number;
+}
+
+export interface ContextCounts {
+  pictures: number;
+  toolCalls: number;
+  toolResults: number;
+}
+
 /**
- * The agent's split of the context, read from `_x.ai/session/info` while the conversation is loaded. Estimates: the
- * three parts need not add up to the context's use.
+ * The split of the context. System prompt and tools: the agent's from `_x.ai/session/info` while the conversation is
+ * loaded, else the context record's while it holds, else the agent's session folder's. The rest: that folder's
+ * items. Estimates: the parts need not fit inside the context's use. With `exact`, every part is the engine's size and
+ * they sum to the context's use.
  */
 export interface ContextParts {
   systemTokens: number;
   toolCount: number;
   toolTokens: number;
-  messageTokens: number;
-  /** Where the agent compacts by itself, 0–100 of the window. */
-  autoCompactPercent: number;
-  /** Compactions in the agent process so far. */
-  compactions: number;
+  /** Where the agent compacts by itself, 0–100 of the window; null when no source tells it (no line drawn). */
+  autoCompactPercent: number | null;
+  /** Null when the session folder gave no items. */
+  files: ContextFiles | null;
+  /** Null when no compaction summary is in the conversation. */
+  summaryTokens: number | null;
+  kinds: ContextKinds | null;
+  counts: ContextCounts | null;
+  /** Every part is the engine's own size of the newest turn's final call, laid over the agent's labels. */
+  exact: boolean;
+  /** With `exact`: a typed prompt's words and the blocks it brought share its size by bytes, so those two are estimates. */
+  bytesSplit?: true;
 }
 
-/** `GET …/:id/context`. `parts` is null while the conversation is not loaded in a running agent, or its read failed. */
+/** `GET …/:id/context`. `parts` is null when neither the agent, a context record that holds nor its folder gave them. */
 export interface ConversationContext {
-  /** Tokens in the context now: the agent's count when loaded, else the last one stored. */
+  /** Tokens in the context now: a measured count, else the agent's count when loaded, else the last one stored. */
   used: number | null;
+  /**
+   * The count is the agent's at the end of an answer, in this load or as the context record kept it, and no count,
+   * compaction, rewind or model change came after it. A stored count, and the agent's count right after a load, are
+   * estimates.
+   */
+  measured: boolean;
   parts: ContextParts | null;
 }
 
@@ -1053,6 +1095,11 @@ export interface ChatHostState {
     /** A history op or a recap of the conversation runs now. */
     op: 'rewind' | 'compact' | 'fork' | 'recap' | null;
   }>;
+  /**
+   * The conversations made this app run, a turn of each runs now, and no turn of each has reached the agent: the stored
+   * list hides a session until the agent stores a prompt, which it does only once the model is loaded.
+   */
+  unlisted: ConversationInfo[];
   /** The Work conversations not in Ask, with their mode (the list has no other source). */
   permissionRaised: Array<{ id: string; mode: 'auto' | 'bypass' }>;
   /** The mode picked on the New Work screen for the draft `draft`, before its conversation exists. */

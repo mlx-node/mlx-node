@@ -39,8 +39,8 @@ function isRequestId(value: unknown): value is string {
 }
 
 /** Keep in sync with `isFolderPurpose` in `src/main/window-policy.ts`. */
-function isFolderPurpose(value: unknown): value is 'work' | 'model' {
-  return value === 'work' || value === 'model';
+function isFolderPurpose(value: unknown): value is 'work' | 'model' | 'attach' {
+  return value === 'work' || value === 'model' || value === 'attach';
 }
 
 /**
@@ -100,7 +100,7 @@ window.addEventListener('message', (event: MessageEvent) => {
   const message = data as { type?: unknown; requestId?: unknown; purpose?: unknown };
   const type = message.type;
   if (type === CONTROL_PANEL_READY_CHANNEL) requestPort();
-  // Only a request id and one of two fixed words cross: the dialog's folder, title and options are MAIN's alone.
+  // Only a request id and one fixed purpose word cross: the dialog's folder, title and options are MAIN's alone.
   if (type === PICK_FOLDER_MESSAGE && isRequestId(message.requestId) && isFolderPurpose(message.purpose)) {
     ipcRenderer.send(CONTROL_PANEL_PICK_FOLDER_CHANNEL, message.requestId, message.purpose);
   }

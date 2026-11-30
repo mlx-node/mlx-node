@@ -1,8 +1,9 @@
 /**
- * The native folder dialog, for a Work folder or for the model files of Locate. The page cannot open one: it posts a
- * request id and one of two fixed purpose words, the desktop preload (or the dev harness bridge) asks MAIN, and the
- * answer comes back as a window message with the folder the user chose. The page cannot pick the path, the title or the
- * dialog's options: MAIN holds one fixed dialog per purpose. The server checks the folder again where it is used.
+ * The native folder dialog, for a Work folder, the model files of Locate, or a folder a Work message attaches. The page
+ * cannot open one: it posts a request id and one fixed purpose word, the desktop preload (or the dev harness bridge)
+ * asks MAIN, and the answer comes back as a window message with the folder the user chose. The page cannot pick the
+ * path, the title or the dialog's options: MAIN holds one fixed dialog per purpose. The server checks the folder again
+ * where it is used.
  */
 
 /** Keep in sync with `packages/desktop/src/preload/index.cts` and `scripts/dev/bridge.ts`. */
@@ -10,7 +11,7 @@ export const PICK_FOLDER_MESSAGE = 'mlx:pick-folder';
 export const FOLDER_PICKED_MESSAGE = 'mlx:folder-picked';
 
 /** Keep in sync with `isFolderPurpose` in `packages/desktop/src/main/window-policy.ts`. */
-export type FolderPurpose = 'work' | 'model';
+export type FolderPurpose = 'work' | 'model' | 'attach';
 
 /** The dialog waits for the user; past this the answer is "nothing chosen". */
 export const PICK_FOLDER_TIMEOUT_MS = 600_000;

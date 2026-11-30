@@ -8,7 +8,15 @@
  */
 
 import { readCompaction } from '../chat/acp/messages.js';
-import { base64Bytes, nameOfUri, readPdfNote, utf8Bytes, type UserAttachment } from '../chat/attachment-rule.js';
+import {
+  base64Bytes,
+  diskPicturesRef,
+  nameOfUri,
+  readFolderNote,
+  readPdfNote,
+  utf8Bytes,
+  type UserAttachment,
+} from '../chat/attachment-rule.js';
 import { CONTINUE_PROMPT, type TranscriptOp } from '../chat/types.js';
 import { askOf } from './ask-result.js';
 import { diffEdits, type RawDetail, type RawEdit } from './line-diff.js';
@@ -322,10 +330,10 @@ function contentBlockText(block: unknown): string {
 }
 
 /**
- * A prompt block of the user that is a file, a PDF note or a picture, as its view: the name from the resource uri (a
- * note's own name), the sizes of the stored text or base64. A message note's pages are image blocks `from` to `to`
- * (from 1) of its message, which the reader adds to the note's view. Null for any other block, and for a resource
- * with neither text nor blob.
+ * A prompt block of the user that is a file, a folder or PDF note or a picture, as its view: the name from the
+ * resource uri (a note's own name), the sizes of the stored text or base64, a folder's path. A message note's pages are
+ * image blocks `from` to `to` (from 1) of its message, which the reader adds to the note's view. Null for any other
+ * block, and for a resource with neither text nor blob.
  */
 function userAttachment(block: unknown): { view: UserAttachment; pages?: { from: number; to: number } } | null {
   if (!isRecord(block)) return null;
@@ -338,6 +346,8 @@ function userAttachment(block: unknown): { view: UserAttachment; pages?: { from:
   const name = nameOfUri(str(block.resource.uri) ?? '');
   const text = str(block.resource.text);
   if (text !== null) {
+    const folder = readFolderNote(text);
+    if (folder !== null) return { view: { kind: 'folder', name: folder.name, path: folder.path } };
     const note = readPdfNote(text);
     if (note === null) return { view: { kind: 'file', name, bytes: utf8Bytes(text) } };
     const pdf = { kind: 'pdf', name: note.name, pages: note.pages, way: note.way, bytes: 0, chars: 0 } as const;
@@ -1191,6 +1201,8 @@ export class TranscriptReducer {
     TranscriptEntry,
     { images: number; notes: Array<{ from: number; to: number; at: number }> }
   >();
+  /** Image blocks read so far per stored prompt index: a picture's `block`, numbered as {@link promptPictureBlocks}. */
+  private readonly promptImages = new Map<number, number>();
   /**
    * Notices and mode lines made while no turn is open, and on disk while the last entry is the turn's prompt (its
    * chunks still merge): added right after that prompt, so neither starts a turn. The agent sends notices past lines
@@ -1305,7 +1317,12 @@ export class TranscriptReducer {
    * The user's prompt: the agent does not echo it live, so the host pushes it when the prompt is accepted, with the
    * views of its attachments as the reader makes them from the stored blocks.
    */
-  userPrompt(text: string, attachments: UserAttachment[] = [], ts: number = this.now()): TranscriptOp[] {
+  userPrompt(
+    text: string,
+    attachments: UserAttachment[] = [],
+    ts: number = this.now(),
+    picturesRef?: string,
+  ): TranscriptOp[] {
     return this.collect(() => {
       const at = this.transcript.length;
       this.typedStep = true;
@@ -1322,13 +1339,15 @@ export class TranscriptReducer {
       const entry = this.transcript[at];
       if (attachments.length === 0 || entry?.kind !== 'user') return;
       entry.attachments = [...attachments];
+      if (picturesRef !== undefined) entry.picturesRef = picturesRef;
       this.changed(entry);
     });
   }
 
   /**
    * Adds a block's view to a user entry: an image block inside a PDF note's pages adds its size to that note's view
-   * instead of being a picture of its own.
+   * instead of being a picture of its own. A picture records its block, and a typed prompt's index becomes the
+   * entry's `picturesRef`.
    */
   private attach(
     entry: Extract<TranscriptEntry, { kind: 'user' }>,
@@ -1340,20 +1359,29 @@ export class TranscriptReducer {
       this.pdfPages.set(entry, slots);
     }
     const list = [...(entry.attachments ?? [])];
-    if (read.view.kind === 'image') {
+    let view = read.view;
+    if (view.kind === 'image') {
       slots.images += 1;
       const seen = slots.images;
+      const prompt = entry.interjection === true ? null : entry.promptIndex;
+      let block = seen - 1;
+      if (prompt !== null) {
+        block = this.promptImages.get(prompt) ?? 0;
+        this.promptImages.set(prompt, block + 1);
+      }
       const note = slots.notes.find((n) => seen >= n.from && seen <= n.to);
       const pdf = note === undefined ? undefined : list[note.at];
       if (note !== undefined && pdf?.kind === 'pdf') {
-        const bytes = read.view.bytes;
+        const bytes = view.bytes;
         list[note.at] = { ...pdf, bytes: pdf.bytes + bytes, chars: pdf.chars + Math.ceil(bytes / 3) * 4 };
         entry.attachments = list;
         return;
       }
+      view = { ...view, block };
+      if (prompt !== null) entry.picturesRef = diskPicturesRef(prompt);
     }
     if (read.pages !== undefined) slots.notes.push({ ...read.pages, at: list.length });
-    list.push(read.view);
+    list.push(view);
     entry.attachments = list;
   }
 
@@ -1412,6 +1440,15 @@ export class TranscriptReducer {
   /** The last `_meta.totalTokens` seen; null while no line carried one. */
   context(): number | null {
     return this.contextUsed;
+  }
+
+  /** A count the host read itself, off any line: a later line with the same count makes no op. */
+  setContext(used: number): TranscriptOp[] {
+    return this.collect(() => {
+      if (used === this.contextUsed) return;
+      this.contextUsed = used;
+      this.ops?.push({ op: 'context', used });
+    });
   }
 
   /** The agent's session mode as the last mode line said, and how many mode lines moved it since the start. */
@@ -2156,6 +2193,9 @@ export class TranscriptReducer {
           ...(stopReason === 'cancelled' && n.cancelCategory === HOOK_DENIED_CATEGORY
             ? { hookStopped: true as const }
             : {}),
+          ...(stopReason !== 'cancelled' && typeof n.cancelCategory === 'string' && n.cancelCategory !== ''
+            ? { agentStopped: true as const }
+            : {}),
         });
         const metric: TurnMetric = {
           promptId: promptId ?? '',
@@ -2508,6 +2548,32 @@ export function toolPictureBlocks(text: string, callId: string): Array<{ mediaTy
       if (block.type === 'image') blocks.push({ mediaType: str(block.mimeType) ?? '', data: str(block.data) ?? '' });
     }
     if (blocks.length > 0) found = blocks;
+  }
+  return found;
+}
+
+/**
+ * The image blocks of the typed prompts `prompts` (by prompt index) in a whole `updates.jsonl` text, rewinds applied
+ * first, in stored order: block `k` of a prompt is the picture the reducer gives `block: k`. A chunk the reducer does
+ * not attach to a typed prompt (hidden, an interjection, the host's note) counts for none.
+ */
+export function promptPictureBlocks(
+  text: string,
+  prompts: ReadonlySet<number>,
+): Map<number, Array<{ mediaType: string; data: string }>> {
+  const found = new Map<number, Array<{ mediaType: string; data: string }>>();
+  for (const line of filterRewindLines(splitCompleteLines(text))) {
+    if (!line.includes('"image"')) continue;
+    const n = parseLine(line);
+    if (n === null || n.xai || n.update.sessionUpdate !== 'user_message_chunk') continue;
+    const meta = isRecord(n.update._meta) ? n.update._meta : {};
+    if (meta.hideFromScrollback === true || meta.interjection === true || meta[NOTE_META] === true) continue;
+    if (!isUsize(meta.promptIndex) || !prompts.has(meta.promptIndex)) continue;
+    const block = n.update.content;
+    if (!isRecord(block) || block.type !== 'image') continue;
+    const list = found.get(meta.promptIndex) ?? [];
+    list.push({ mediaType: str(block.mimeType) ?? '', data: str(block.data) ?? '' });
+    found.set(meta.promptIndex, list);
   }
   return found;
 }

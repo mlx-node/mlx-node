@@ -123,41 +123,6 @@ function anchors(container: HTMLElement): string[] {
 }
 
 describe('ChatThread: files on a message', () => {
-  it('a message sent with files shows read-only chips; one without draws none', () => {
-    const sample: ThreadSample = {
-      mode: 'chat',
-      entries: [
-        {
-          kind: 'user',
-          ts: T0,
-          text: 'Look at these',
-          promptIndex: 1,
-          attachments: [
-            { kind: 'file', name: 'notes.md', bytes: 2048 },
-            { kind: 'image', mediaType: 'image/png', bytes: 4096 },
-          ],
-        },
-        answer('Seen'),
-        end(),
-        user('And now?'),
-        answer('Nothing attached'),
-        end(),
-      ],
-      turns: [],
-      turn: null,
-      lastEnd: null,
-    };
-    const container = mount(threadOf(sample));
-    const lists = allByRole(container, 'list', CHAT.attach.list);
-    expect(lists).toHaveLength(1);
-    expect(allByRole(lists[0]!, 'listitem').map((item) => item.textContent)).toEqual([
-      `notes.md${formatBytes(2048)}`,
-      `${CHAT.attach.image}PNG · ${formatBytes(4096)}`,
-    ]);
-    expect(lists[0]!.querySelector('button, img')).toBeNull();
-    expect(container.textContent).toContain('Look at these');
-  });
-
   it('a message with only a picture still draws its row', () => {
     const container = mount(
       threadOf({
@@ -244,7 +209,6 @@ describe('ChatThread: sources and citations', () => {
     expect(link?.getAttribute('href')).toBe('https://docs.example.org/guide');
     expect(link?.getAttribute('target')).toBe('_blank');
     expect(link?.getAttribute('rel')).toBe('noreferrer');
-    expect(container.textContent).toContain('cut at 12,000 characters');
   });
 
   it('model HTML is text, never an element', () => {
@@ -812,19 +776,6 @@ describe('ChatThread: outcomes and actions', () => {
     await waitFor(() => byRole(container, 'button', CHAT.sendAgain) !== null);
     rerender(threadOf(UNFINISHED, { onTurnAction, keptFor: null }));
     await waitFor(() => byRole(container, 'button', CHAT.sendAgain) !== null);
-  });
-
-  it('a model switch after an unfinished turn is drawn below its footer', () => {
-    const sample: ThreadSample = {
-      ...UNFINISHED,
-      entries: [...UNFINISHED.entries, { kind: 'model', ts: 1_794_411_002_000, modelId: 'qwen3.5-9b' }],
-    };
-    const container = mount(threadOf(sample));
-    const text = container.textContent ?? '';
-    const footer = text.indexOf('This answer did not finish.');
-    const rule = text.indexOf('Model switched to qwen3.5-9b');
-    expect(footer).toBeGreaterThan(-1);
-    expect(rule).toBeGreaterThan(footer);
   });
 
   it('a denied turn stays denied once the next turn of the open conversation has ended', () => {
@@ -1653,7 +1604,7 @@ describe('ChatThread: the compaction line and its marker', () => {
   it("says what the conversation's summary request does: reading with a bar, then writing with its tokens", () => {
     const reading = request({ phase: 'prefill', prefillDone: 113_200, prefillTotal: 172_200 });
     const container = mount(threadOf(afterRead, props([reading])));
-    expect(detail(container)).toBe(fill(CHAT.compactingReading, { done: '113.2K', total: '172.2K' }));
+    expect(detail(container)).toBe(fill(CHAT.compactingReading, { done: '111K', total: '168K' }));
     expect(byRole(container, 'meter', CHAT.pendingReadMeter)?.getAttribute('aria-valuenow')).toBe('66');
     rerender(threadOf(afterRead, props([request({ generated: 3_200 })])));
     expect(detail(container)).toBe(fill(CHAT.compactingWritingOf, { n: '3,200' }));
@@ -1695,20 +1646,20 @@ describe('ChatThread: the compaction line and its marker', () => {
     );
     const clockAt = formatClock(at);
     expect([...container.querySelectorAll('[data-compaction-mark]')].map((m) => m.textContent)).toEqual([
-      `${fill(CHAT.compactedTokens, { before: '222.8K', after: '31.2K' })} · ${clockAt}`,
+      `${fill(CHAT.compactedTokens, { before: '218K', after: '30.5K' })} · ${clockAt}`,
       `${CHAT.compacted} · ${clockAt}`,
       `${CHAT.compactFailedRetry} · ${clockAt}`,
       `${CHAT.compactFailed} · ${clockAt}`,
       `${CHAT.compactStopped} · ${clockAt}`,
       CHAT.compactStopped,
     ]);
-    expect(fill(CHAT.compactedTokens, { before: '222.8K', after: '31.2K' })).toBe(
-      'Conversation compacted · 222.8K → 31.2K tokens',
+    expect(fill(CHAT.compactedTokens, { before: '218K', after: '30.5K' })).toBe(
+      'Conversation compacted · 218K → 30.5K tokens',
     );
     expect(lines(container)).toHaveLength(0);
   });
 
-  // Mutation: drop the `after * 100 > before * 99` check in compactionText → "236K → 235.9K tokens" and the rest.
+  // Mutation: drop the `after * 100 > before * 99` check in compactionText → "230K → 230K tokens" and the rest.
   it('a compaction whose count did not fall (equal, higher, or under 1% lower) shows no numbers', () => {
     const at = NOW - 100_000;
     const entries: TranscriptEntry[] = [
@@ -1727,7 +1678,7 @@ describe('ChatThread: the compaction line and its marker', () => {
       `${CHAT.compacted} · ${clockAt}`,
       `${CHAT.compacted} · ${clockAt}`,
       `${CHAT.compacted} · ${clockAt}`,
-      `${fill(CHAT.compactedTokens, { before: '10K', after: '9,900' })} · ${clockAt}`,
+      `${fill(CHAT.compactedTokens, { before: '9.8K', after: '9.7K' })} · ${clockAt}`,
     ]);
   });
 });

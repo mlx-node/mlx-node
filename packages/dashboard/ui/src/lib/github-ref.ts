@@ -20,10 +20,10 @@ export interface GithubRef {
   label: string;
 }
 
-/** One part of a sent message: text, or a GitHub address drawn as a chip. */
+/** One part of a sent message: text, or a GitHub address drawn as a GitHub link. */
 export type GithubSegment = string | { ref: GithubRef; href: string };
 
-const MAX_CHIPS = 50;
+const MAX_LINKS = 50;
 const PULL_TABS = new Set(['files', 'commits', 'checks', 'changes']);
 const GHSA_ALPHABET = '23456789cfghjmpqrvwx';
 const TRAILING = '.,;:!?\'")]>}';
@@ -134,14 +134,14 @@ export function githubRef(href: string): GithubRef | null {
 
 /**
  * Sent text split into text and GitHub addresses. An address starts at `https://` or `http://` inside a word, ends
- * before whitespace or the first character above U+007F, and loses trailing punctuation; only a ref becomes a chip.
+ * before whitespace or the first character above U+007F, and loses trailing punctuation; only a ref becomes a GitHub link.
  */
 export function githubSegments(text: string): GithubSegment[] {
   const out: GithubSegment[] = [];
-  let chips = 0;
+  let links = 0;
   let textStart = 0;
   let i = 0;
-  while (i < text.length && chips < MAX_CHIPS) {
+  while (i < text.length && links < MAX_LINKS) {
     const at = text.indexOf('http', i);
     if (at === -1) break;
     if (!text.startsWith('https://', at) && !text.startsWith('http://', at)) {
@@ -158,7 +158,7 @@ export function githubSegments(text: string): GithubSegment[] {
     if (ref !== null && url !== null) {
       if (at > textStart) out.push(text.slice(textStart, at));
       out.push({ ref, href: url.href });
-      chips += 1;
+      links += 1;
       textStart = cut;
       i = cut;
     } else {

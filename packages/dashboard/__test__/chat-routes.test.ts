@@ -17,7 +17,7 @@ import type { ApiResponse } from '../src/api/errors.js';
 import { ROUTES } from '../src/api/routes.js';
 import { isRuleId } from '../src/chat/agent/never-rules.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
-import { numberedBytes, pdfNote, type AttachmentInput } from '../src/chat/attachment-rule.js';
+import { folderNote, numberedBytes, pdfNote, type AttachmentInput } from '../src/chat/attachment-rule.js';
 import { applyOp } from '../src/chat/conversation.js';
 import { MemorySecretStore } from '../src/chat/providers/secrets.js';
 import { REDACTED } from '../src/chat/redact.js';
@@ -205,6 +205,7 @@ describe('Chat routes — threads', () => {
       'main DELETE /api/chat/pdf-stage/:stage',
       'main GET /api/chat/work/hooks',
       'main GET /api/chat/work/git',
+      'main GET /api/chat/work/attach-folder',
       'main POST /api/chat/work/git/switch',
       'main GET /api/chat/work/settings',
       'main PUT /api/chat/work/settings',
@@ -434,7 +435,8 @@ describe('Chat routes — a conversation', () => {
     const response = await call('GET', `/api/chat/conversations/${conversation.id}/context`);
     expect(response.ok && response.status).toBe(200);
     expect(response.ok && response.body).toMatchObject({
-      parts: { systemTokens: 432, toolCount: 2, toolTokens: 261, autoCompactPercent: 85, compactions: 0 },
+      measured: true,
+      parts: { systemTokens: 432, toolCount: 2, toolTokens: 261, autoCompactPercent: 85 },
     });
     expect(failureOf(await call('GET', '/api/chat/conversations/nope/context')).code).toBe('E_NOT_FOUND');
   }, 20_000);
@@ -1061,7 +1063,7 @@ describe('Chat routes — attachments', () => {
     expect(failureOf(blind)).toEqual({
       code: 'E_BAD_REQUEST',
       reason: 'attachment-refused',
-      message: 'The attached files were refused.',
+      message: 'The attached files or folders were refused.',
     });
     const many = await call('POST', `/api/chat/conversations/${id}/prompt`, {
       text: 'again',
@@ -1077,11 +1079,44 @@ describe('Chat routes — attachments', () => {
       promptParams(id, 'again', [{ ...file, name: 'a_1.md' }]),
     ]);
   }, 20_000);
+
+  // Mutations: answer the path as sent instead of the real one; take a second `path` → red.
+  it('GET work/attach-folder answers the real path and name, or the problem; the query is one path', async () => {
+    start('chat-basic');
+    const home = join(base, 'home');
+    const lib = join(home, 'code', 'lib');
+    mkdirSync(lib, { recursive: true });
+    const ask = (query: string) => call('GET', `/api/chat/work/attach-folder?${query}`);
+    const of = (path: string) => ask(`path=${encodeURIComponent(path)}`);
+    const answer = await of(join(home, 'code', '..', 'code', 'lib'));
+    expect(answer.ok && [answer.status, answer.body]).toEqual([
+      200,
+      { ok: true, path: realpathSync(lib), name: 'lib' },
+    ]);
+    for (const [path, problem] of [
+      [home, 'home'],
+      [join(home, 'code', 'gone'), 'missing'],
+      ['code/lib', 'bad-path'],
+      [`${lib}\nx`, 'bad-path'],
+      [`/${'a'.repeat(4_096)}`, 'bad-path'],
+    ] as const) {
+      const reply = await of(path);
+      expect([path, reply.ok && reply.body]).toEqual([path, { ok: false, problem }]);
+    }
+    for (const query of ['', 'cwd=%2Fa', 'path=%2Fa&path=%2Fb', `path=${encodeURIComponent(lib)}&x=1`]) {
+      expect([query, failureOf(await ask(query)).code]).toEqual([query, 'E_BAD_REQUEST']);
+    }
+    expect(sent()).toEqual([]);
+  });
 });
 
 describe('the PDF tool routes', () => {
   const jpeg = (n: number): string => Buffer.from([0xff, 0xd8, 0xff, 0xe0, n, 0]).toString('base64');
-  const refused = { code: 'E_BAD_REQUEST', reason: 'attachment-refused', message: 'The attached files were refused.' };
+  const refused = {
+    code: 'E_BAD_REQUEST',
+    reason: 'attachment-refused',
+    message: 'The attached files or folders were refused.',
+  };
 
   it('the stage route takes pages in order into a stage of their own; the delete route drops it; Read it now is 400 in Chat', async () => {
     start('chat-basic');
@@ -1215,6 +1250,51 @@ describe('the attachment input', () => {
     }
     expect(reasonOf(() => create('a.txt'))).toBe('E_BAD_REQUEST');
     expect(reasonOf(() => prompt({ 0: file('a') }))).toBe('E_BAD_REQUEST');
+  });
+
+  describe('folders', () => {
+    const folder = (path: unknown) => ({ kind: 'folder', path });
+
+    it('takes a folder by its absolute path on both routes, beside files; its note counts in the 90,000 bytes', () => {
+      const items = [file('hello\n'), folder('/Users/me/My code/C#'), folder('C:\\me\\proj'), folder('\\\\srv\\x')];
+      const expected = [
+        { kind: 'file', name: 'a.txt', text: 'hello\n' },
+        { kind: 'folder', path: '/Users/me/My code/C#' },
+        { kind: 'folder', path: 'C:\\me\\proj' },
+        { kind: 'folder', path: '\\\\srv\\x' },
+      ];
+      expect(prompt(items)).toEqual({ text: 'look', attachments: expected });
+      expect(create(items)).toEqual({ mode: 'chat', text: 'look', attachments: expected });
+      const longest = `/${'a'.repeat(4_095)}`;
+      expect(reasonOf(() => prompt([folder(longest)]))).toBe('ok');
+      const note = numberedBytes(folderNote('/a'));
+      const full = [numbered(20_000), numbered(20_000), numbered(20_000), folder('/a')];
+      expect(reasonOf(() => prompt(full, 'y'.repeat(30_000 - note)))).toBe('ok');
+      expect(reasonOf(() => prompt(full, 'y'.repeat(30_001 - note)))).toBe('attachment-refused');
+    });
+
+    // Mutations: let a newline through; take the same folder twice; take a text file that starts like a folder note.
+    it('refuses a folder item past the rule, and a text file that starts like a folder note, on both routes', () => {
+      const cases: Array<[string, unknown[]]> = [
+        ['an extra key', [{ kind: 'folder', path: '/a', name: 'a' }]],
+        ['no path', [{ kind: 'folder' }]],
+        ['a path that is not text', [folder(7)]],
+        ['an empty path', [folder('')]],
+        ['a path of 4,097 characters', [folder(`/${'a'.repeat(4_096)}`)]],
+        ['a newline', [folder('/a\nb')]],
+        ['DEL', [folder('/a\u007fb')]],
+        ['a lone surrogate', [folder('/a\ud800')]],
+        ['a relative path', [folder('code/app')]],
+        ['a drive with no separator', [folder('C:code')]],
+        ['the same path twice', [folder('/a'), folder('/a')]],
+        ['5 items with folders', [folder('/a'), folder('/b'), folder('/c'), folder('/d'), file('e')]],
+        ['a folder note as a text file', [file('Portato folder note 1\nname: a\npath: /a\n')]],
+      ];
+      for (const [name, items] of cases) {
+        expect([name, reasonOf(() => create(items))]).toEqual([name, 'attachment-refused']);
+        expect([name, reasonOf(() => prompt(items))]).toEqual([name, 'attachment-refused']);
+      }
+    });
   });
 
   describe('PDF pages', () => {

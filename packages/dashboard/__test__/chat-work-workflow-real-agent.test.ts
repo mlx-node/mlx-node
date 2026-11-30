@@ -22,7 +22,7 @@ import { applyOp } from '../src/chat/conversation.js';
 import type { PermissionInteraction } from '../src/chat/types.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
 import { compactionText } from '../ui/src/lib/chat-turns.js';
-import { formatCount } from '../ui/src/lib/format.js';
+import { formatTokenSize } from '../ui/src/lib/format.js';
 import { neverNoteWords } from '../ui/src/lib/permission-text.js';
 import { fakeHost, noProviders, until, type FakeHost, type FakeHostOptions, type Json } from './helpers/chat-fake.js';
 import {
@@ -879,7 +879,7 @@ describe.skipIf(BIN === undefined)('Work workflows on the real agent', () => {
       // The agent reports the new history's count: below the count before, and the conversation's context drops to it.
       expect(tokensAfter).toBeLessThan(tokensBefore);
       expect(compactionText(markers[0]!)).toBe(
-        fill(CHAT.compactedTokens, { before: formatCount(tokensBefore), after: formatCount(tokensAfter) }),
+        fill(CHAT.compactedTokens, { before: formatTokenSize(tokensBefore), after: formatTokenSize(tokensAfter) }),
       );
       const parentLines = linesOf(fake, id);
       const completedAt = parentLines.findIndex((l) => l.xai && l.update.sessionUpdate === 'auto_compact_completed');

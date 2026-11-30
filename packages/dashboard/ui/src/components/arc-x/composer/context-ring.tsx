@@ -1,7 +1,7 @@
 import type { ReactElement, Ref } from 'react';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
-import { formatNumber } from '../../../lib/format';
+import { formatTokenSize } from '../../../lib/format';
 import { Tooltip } from '../../arc/tooltip/tooltip';
 import styles from './composer.module.css';
 
@@ -30,15 +30,6 @@ export function contextArc(context: ContextUse): number {
 export function contextTone(context: ContextUse): 'warning' | 'danger' | undefined {
   const share = contextShare(context);
   return share >= 0.95 ? 'danger' : share >= 0.8 ? 'warning' : undefined;
-}
-
-/** A token count in the base-1024 units of model windows: `980`, `11.7K`, `256K`, `1M`, `1.5M`. */
-export function formatTokenSize(n: number): string {
-  if (n < 1024) return formatNumber(n);
-  const [value, unit] = n < 1024 * 1024 ? [n / 1024, 'K'] : [n / (1024 * 1024), 'M'];
-  const digits = value >= 100 ? 0 : 1;
-  const text = value.toFixed(digits);
-  return `${text.endsWith('.0') ? text.slice(0, -2) : text}${unit}`;
 }
 
 /** "Context: 11.7K of 256K tokens (5%)". */

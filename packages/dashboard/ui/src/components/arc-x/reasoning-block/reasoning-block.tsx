@@ -31,6 +31,8 @@ export interface ReasoningBlockProps {
 }
 
 const INSTANT = { duration: 0 } as const;
+const CLOSED = { height: 0 } as const;
+const CLOSED_STYLE = { height: '0px' } as const;
 /** The live tail shows the last two lines: it draws only the end of the text, cut at a line start. */
 const TAIL_CHARS = 1_200;
 const TAIL_STEP = 4_000;
@@ -75,6 +77,11 @@ export function ReasoningBlock(props: ReasoningBlockProps): ReactElement {
   if (open && !bodyMounted) setBodyMounted(true);
   if (!open && bodyMounted && staticMotion) setBodyMounted(false);
   const live = props.live === true;
+  // Plain closed clips until the block first goes live or opens; motion clips mounted then start closed, so they still animate.
+  const [moving, setMoving] = useState(live || open);
+  const [movingAtMount] = useState(moving);
+  if (!moving && (live || open)) setMoving(true);
+  const clipInitial = movingAtMount ? false : CLOSED;
   const label = props.label ?? 'Thinking';
   const liveTime =
     live && props.startTs !== undefined && props.asOfMs !== undefined && props.startTs > 0
@@ -134,55 +141,63 @@ export function ReasoningBlock(props: ReasoningBlockProps): ReactElement {
           ) : null}
         </span>
       </button>
-      <motion.div
-        className={styles.tailClip}
-        aria-hidden="true"
-        initial={false}
-        animate={{ height: tail ? 'auto' : 0 }}
-        transition={staticMotion ? INSTANT : motionX.spring.expand}
-      >
-        {tail ? (
-          <div className={styles.tail}>
-            <div ref={tailRef} className={styles.tailText}>
-              <FreshText
-                text={props.text.slice(tailFrom)}
-                freshFrom={fresh === undefined ? undefined : fresh - tailFrom}
-              />
+      {moving ? (
+        <motion.div
+          className={styles.tailClip}
+          aria-hidden="true"
+          initial={clipInitial}
+          animate={{ height: tail ? 'auto' : 0 }}
+          transition={staticMotion ? INSTANT : motionX.spring.expand}
+        >
+          {tail ? (
+            <div className={styles.tail}>
+              <div ref={tailRef} className={styles.tailText}>
+                <FreshText
+                  text={props.text.slice(tailFrom)}
+                  freshFrom={fresh === undefined ? undefined : fresh - tailFrom}
+                />
+              </div>
             </div>
-          </div>
-        ) : null}
-      </motion.div>
-      <motion.div
-        id={bodyId}
-        className={styles.bodyClip}
-        initial={false}
-        animate={{ height: open ? 'auto' : 0 }}
-        transition={staticMotion ? INSTANT : motionX.spring.expand}
-        hidden={!open && !bodyMounted}
-        onAnimationComplete={() => {
-          if (!open) setBodyMounted(false);
-        }}
-      >
-        {bodyMounted ? (
-          <div
-            className={styles.body}
-            data-enter={staticMotion || !open ? undefined : ''}
-            data-markdown={props.links !== undefined ? '' : undefined}
-          >
-            {props.links !== undefined ? (
-              <ChatMarkdown
-                className={styles.markdown}
-                text={props.text}
-                streaming={live}
-                links={props.links}
-                images="alt"
-              />
-            ) : (
-              <FreshText text={props.text} freshFrom={fresh} />
-            )}
-          </div>
-        ) : null}
-      </motion.div>
+          ) : null}
+        </motion.div>
+      ) : (
+        <div className={styles.tailClip} aria-hidden="true" style={CLOSED_STYLE} />
+      )}
+      {moving ? (
+        <motion.div
+          id={bodyId}
+          className={styles.bodyClip}
+          initial={clipInitial}
+          animate={{ height: open ? 'auto' : 0 }}
+          transition={staticMotion ? INSTANT : motionX.spring.expand}
+          hidden={!open && !bodyMounted}
+          onAnimationComplete={() => {
+            if (!open) setBodyMounted(false);
+          }}
+        >
+          {bodyMounted ? (
+            <div
+              className={styles.body}
+              data-enter={staticMotion || !open ? undefined : ''}
+              data-markdown={props.links !== undefined ? '' : undefined}
+            >
+              {props.links !== undefined ? (
+                <ChatMarkdown
+                  className={styles.markdown}
+                  text={props.text}
+                  streaming={live}
+                  links={props.links}
+                  images="alt"
+                />
+              ) : (
+                <FreshText text={props.text} freshFrom={fresh} />
+              )}
+            </div>
+          ) : null}
+        </motion.div>
+      ) : (
+        <div id={bodyId} className={styles.bodyClip} hidden style={CLOSED_STYLE} />
+      )}
     </div>
   );
 }

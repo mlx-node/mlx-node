@@ -846,6 +846,7 @@ const PICTURE_DRAFT: DraftAttachment = {
 };
 
 const FACTS: AttachFacts = {
+  mode: 'work',
   seesImages: true,
   text: 'What is on these pages?',
   files: [],

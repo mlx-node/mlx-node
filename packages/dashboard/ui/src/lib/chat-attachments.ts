@@ -51,7 +51,9 @@ export type DraftAttachment =
       sizes: readonly PageSize[];
       stage: string | null;
       thumbnail: string;
-    };
+    }
+  /** Work: a folder by its path, never read. `checking`: the host's check runs; `path` is then the path picked. */
+  | { id: string; kind: 'folder'; name: string; path: string; checking: boolean };
 
 /** A picture decoded upright (the photo's orientation applied). */
 export interface DecodedPicture {
@@ -534,6 +536,7 @@ function toTool(
  */
 export function draftInput(draft: DraftAttachment, way: PdfWay = 'message'): AttachmentInput {
   if (draft.kind === 'file') return { kind: 'file', name: draft.name, text: draft.text };
+  if (draft.kind === 'folder') return { kind: 'folder', path: draft.path };
   if (toTool(draft, way)) return { kind: 'pdf', name: draft.name, stage: draft.stage, pages: draft.sizes.length };
   if (draft.kind === 'pdf') return { kind: 'pdf', name: draft.name, images: [...draft.images] };
   return { kind: 'image', mediaType: draft.mediaType, data: draft.dataUrl.slice(draft.dataUrl.indexOf(',') + 1) };

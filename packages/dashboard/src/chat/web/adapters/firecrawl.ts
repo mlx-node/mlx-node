@@ -4,7 +4,7 @@ import { type AdapterContext, FETCH_TIMEOUT_MS, httpJson, providerJson, record }
 import { pageText } from '../normalize.js';
 import { formatErrorText } from '../result-text.js';
 
-export async function firecrawlFetch(url: string, ctx: AdapterContext): Promise<string> {
+export async function firecrawlFetch(url: string, ctx: AdapterContext, offset = 0): Promise<string> {
   const reply = providerJson(
     await httpJson({
       fetch: ctx.fetch,
@@ -23,5 +23,5 @@ export async function firecrawlFetch(url: string, ctx: AdapterContext): Promise<
   if (typeof metadata.statusCode === 'number' && metadata.statusCode >= 400) {
     return formatErrorText('no-content', 'firecrawl');
   }
-  return pageText('firecrawl', url, metadata.title, data.markdown, ctx.keys);
+  return pageText('firecrawl', url, metadata.title, data.markdown, ctx.keys, offset);
 }

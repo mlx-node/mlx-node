@@ -298,7 +298,7 @@ export const FETCH_USER_URL: ThreadSample = done([
     formatPageText('firecrawl', {
       url: 'https://docs.example.org/guide',
       title: 'The guide',
-      cut: true,
+      part: { start: 0, end: 12000, total: 31840 },
       text: 'Step one.',
     }),
   ),

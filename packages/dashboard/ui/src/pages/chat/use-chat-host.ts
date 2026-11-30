@@ -5,9 +5,9 @@
 
 import { useSyncExternalStore } from 'react';
 
-import { createChatHostStore, type ChatHostSnapshot } from '../../lib/chat-store';
+import { chatHost as store } from '../../lib/chat-host';
+import type { ChatHostSnapshot } from '../../lib/chat-store';
 
-const store = createChatHostStore();
 const subscribe = (listener: () => void): (() => void) => store.subscribe(listener);
 const getSnapshot = (): ChatHostSnapshot => store.getSnapshot();
 

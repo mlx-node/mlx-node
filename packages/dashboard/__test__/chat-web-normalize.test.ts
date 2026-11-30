@@ -15,6 +15,7 @@ import {
   oneLineField,
   PAGE_BYTES,
   PAGE_CHARS,
+  PAGE_MAX_CHARS,
   pageText,
   SEARCH_TEXT_CHARS,
   searchText,
@@ -22,6 +23,7 @@ import {
   TITLE_CHARS,
 } from '../src/chat/web/normalize.js';
 import { formatSearchText, parseWebResultText, PAGE_CUT_NOTE } from '../src/chat/web/result-text.js';
+import { fetchArgs } from '../src/chat/web/tools.js';
 
 const KEY = 'sk-NORMALIZE-KEY-0123456789';
 
@@ -137,18 +139,70 @@ describe('search text', () => {
 });
 
 describe('page text', () => {
-  it('cuts at 12,000 characters and 16,000 bytes, never inside a surrogate pair, and says so', () => {
+  it('cuts at 12,000 characters and 16,000 bytes, never inside a surrogate pair, and names the next offset', () => {
     const text = pageText('firecrawl', 'https://example.com', 'Title', 'é'.repeat(15_000), []);
     const page = parseWebResultText(text);
     if (page?.kind !== 'page') throw new Error('not a page');
     expect(page.cut).toBe(true);
-    expect(text).toContain(PAGE_CUT_NOTE);
+    expect(text).not.toContain(PAGE_CUT_NOTE);
     expect(Buffer.byteLength(page.text, 'utf8')).toBeLessThanOrEqual(PAGE_BYTES);
     expect(page.text.length).toBeLessThanOrEqual(PAGE_CHARS);
+    expect(page.part).toEqual({ start: 0, end: page.text.length, total: 15_000 });
+    expect(text).toContain(`; next offset ${page.text.length}`);
     expect(capChars('a😀', 2)).toBe('a');
     expect(capBytes('a😀b', 4)).toBe('a');
     const short = parseWebResultText(pageText('exa', 'https://example.com', 't', 'short page', []));
-    expect(short).toMatchObject({ kind: 'page', cut: false, text: 'short page' });
+    expect(short).toMatchObject({ kind: 'page', cut: false, part: null, text: 'short page' });
+  });
+
+  it('reads on from an offset to the end of the page', () => {
+    const body = Array.from({ length: 3_000 }, (_, i) => String(i % 10)).join('') + 'x'.repeat(28_000);
+    const read = (offset: number) => {
+      const page = parseWebResultText(pageText('firecrawl', 'https://example.com', 't', body, [], offset));
+      if (page?.kind !== 'page') throw new Error('not a page');
+      return page;
+    };
+    const parts = [];
+    let at = 0;
+    for (;;) {
+      const page = read(at);
+      parts.push(page.text);
+      if (page.part === null || !page.cut) break;
+      expect(page.part.start).toBe(at);
+      at = page.part.end;
+    }
+    expect(parts).toHaveLength(3);
+    expect(parts.join('')).toBe(body);
+    expect(read(24_000)).toMatchObject({ cut: false, part: { start: 24_000, end: 31_000, total: 31_000 } });
+    expect(read(99_999)).toMatchObject({ cut: false, part: { start: 31_000, end: 31_000, total: 31_000 }, text: '' });
+  });
+
+  it('steps an offset inside a surrogate pair back to the pair and keeps the byte cap', () => {
+    const body = `a${'😀'.repeat(20_000)}`;
+    const page = parseWebResultText(pageText('exa', 'https://example.com', 't', body, [], 2));
+    if (page?.kind !== 'page' || page.part === null) throw new Error('not a part');
+    expect(page.part.start).toBe(1);
+    expect(page.text.startsWith('😀')).toBe(true);
+    expect(Buffer.byteLength(page.text, 'utf8')).toBeLessThanOrEqual(PAGE_BYTES);
+    expect(page.part.end).toBe(1 + page.text.length);
+    expect(page.cut).toBe(true);
+  });
+
+  it('keeps a page to PAGE_MAX_CHARS characters', () => {
+    const page = parseWebResultText(pageText('brave', 'https://example.com', 't', 'y'.repeat(PAGE_MAX_CHARS + 50), []));
+    expect(page).toMatchObject({ kind: 'page', part: { start: 0, end: PAGE_CHARS, total: PAGE_MAX_CHARS } });
+  });
+
+  it('reads the offset argument as a whole number in range, also written as digits', () => {
+    const url = 'https://example.com/p';
+    expect(fetchArgs({ url })).toEqual({ url, offset: 0 });
+    expect(fetchArgs({ url, offset: null })).toEqual({ url, offset: 0 });
+    expect(fetchArgs({ url, offset: 12000 })).toEqual({ url, offset: 12000 });
+    expect(fetchArgs({ url, offset: '24000' })).toEqual({ url, offset: 24000 });
+    expect(fetchArgs({ url, offset: PAGE_MAX_CHARS })).toEqual({ url, offset: PAGE_MAX_CHARS });
+    for (const offset of [-1, 1.5, PAGE_MAX_CHARS + 1, '', '-1', '1e3', ' 12', '1234567890', true, {}]) {
+      expect(fetchArgs({ url, offset })).toBeNull();
+    }
   });
 
   it('collapses runs of blank lines, keeps one title line, answers no-content for an empty page', () => {

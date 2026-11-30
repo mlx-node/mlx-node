@@ -17,7 +17,8 @@ export default function App(): ReactElement {
     <MotionConfig reducedMotion="user">
       <ToastStackProvider>
         <ToastBridge />
-        <BrowserRouter>
+        {/* A transition navigation never commits while the Chat stream renders on the sync lane: it waits for expiry. */}
+        <BrowserRouter useTransitions={false}>
           <ArcProvider link={ArcLink}>
             <Routes>
               <Route path="welcome" element={<Models onboarding />} />
