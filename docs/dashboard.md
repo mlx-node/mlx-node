@@ -316,7 +316,7 @@ Thirteen routes. Ten sit in the sidebar (`⌘1`…`⌘9` jump to the first nine;
 | `/models`        | Models         | Local models table (also the legend of the disk-use bar), usage per model over 30 days, recommended catalog with installs; `?focus=` opens a model's drawer                                                                                                                                                                            | `/models`, `/catalog`, `/catalog/updates`, `/downloads`, `/metrics/summary`, `/metrics/timeseries`                                      |
 | `/coding-agents` | Coding Agents  | Hidden for now, not feature complete: no sidebar item, palette entry or key; the route, the page and the host routes stay. The model and command the coding agents will use, per-agent setup with the instruction block it adds                                                                                                        | `/coding-agents`                                                                                                                        |
 | `/providers`     | Web Search     | "Now" summary of what Chat and Work get; the search provider choice (one of the configured Exa, DeepSeek, Brave, or Off) and the crawler choice (Firecrawl or Off), with the skills each installs; one key card per provider (save, check, replace, remove; the key is never shown after entry)                                        | `/providers`                                                                                                                            |
-| `/settings`      | Settings       | Three tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Coding (the GitHub CLI sign-in state with Recheck, Claude Code in Work), Data (the three folders). Last sidebar item of Manage; `⌘,`                                                                 | `localStorage`, `queryLocalFonts()`, `/github/auth`, `/chat/work/settings`, `/health`                                                   |
+| `/settings`      | Settings       | Four tabs in `?section=` (see [Settings](#settings)): Appearance (theme, model colors, fonts; the default, written as no param), Coding (the GitHub CLI sign-in state with Recheck, Claude Code in Work), Data (the three folders), Licenses (open source notices). Last sidebar item of Manage; `⌘,`                                  | `localStorage`, `queryLocalFonts()`, `/github/auth`, `/chat/work/settings`, `/health`, `/third-party-licenses.json`                     |
 | `/welcome`       | Onboarding     | First run: pick and download a model, then start a chat. Outside the shell; `/` sends here while the model library is empty                                                                                                                                                                                                            | `/models`, `/catalog`, `/downloads`                                                                                                     |
 
 A models folder that is a link to a missing target (a folder on a disk that is not connected) is not an empty
@@ -452,12 +452,13 @@ models and one Delete. The chat builds:
 | Inkling-2-Mini     | UD-Q4_K_XL | `inkling-2-mini-gguf`           | 18.7 GB  |
 | Inkling-2-Mini     | UD-Q4_K_M  | `inkling-2-mini-gguf-ud-q4_k_m` | 17.7 GB  |
 | Inkling-2-Mini     | Original   | `inkling-2-mini`                | 20.2 GB  |
-| Qwen3.8-Flash-Next | UD-Q4_K_XL | `qwen3.8-flash-next-gguf`       | 111.3 GB |
-| Hy4-flash          | Q4_K_M     | `hy4-flash-gguf`                | 168.3 GB |
+| Qwen3.8-Flash-Next | UD-Q4_K_XL | `qwen3.8-flash-next-gguf`       | 112.2 GB |
+| Hy4-flash          | Q4_K_M     | `hy4-flash-gguf`                | 169.4 GB |
 
 Repos, globs and assets repos are in [cli.md](cli.md#model-selection-and-first-run-wizard). A GGUF build takes one
 variant out of its repo plus the base-model tokenizer sidecars of its `assetsRepo`, and the Qwen3.8-27B and
-Inkling-2-Mini GGUF builds take `mmproj-BF16.gguf`, the vision projector their loader pairs (a catalog test checks
+Inkling-2-Mini GGUF builds and Qwen3.8-Flash-Next take `mmproj-BF16.gguf` and the Hy4-flash builds `mmproj-Hy4-flash-bf16.gguf`, the vision
+projector their loader pairs (a catalog test checks
 each projector against the loader's pick on the real repo listing); the download runner glob-filters
 the manifest and stages the sidecars before publishing. Inkling-2-Mini Original is the safetensors release of
 `thinkingmachines/Inkling-2-Mini` and takes the default filter. Qwen3.8-Flash-Next keeps its four shards in the repo
@@ -924,11 +925,12 @@ deeper than the direct child folders, models that are not in the catalog, and up
 ### Settings
 
 `/settings` (`ui/src/pages/settings.tsx`) is the tenth sidebar item, last in Manage, and `⌘,` opens it. `⌘K` has
-**Settings**, **Fonts** (the Appearance tab) and **Coding settings** (`?section=coding`). The sidebar footer holds only
-the engine status link: the gear and its popover are gone, and so is the `/fonts` route. Three tabs, the open one in
-`?section=`: `appearance` (the default, written as no param; any unknown value reads as it), `coding`, `data`. Only the
-open tab is mounted. Every setting applies at once, with no Save. The page draws its labels and controls in the stock
-interface font and size, so a font change never moves them.
+**Settings**, **Fonts** (the Appearance tab), **Coding settings** (`?section=coding`) and **Licenses**
+(`?section=licenses`). The sidebar footer holds only the engine status link: the gear and its popover are gone, and so
+is the `/fonts` route. Four tabs, the open one in `?section=`: `appearance` (the default, written as no param; any
+unknown value reads as it), `coding`, `data`, `licenses`. Only the open tab is mounted. Every setting applies at once,
+with no Save. The page draws its labels and controls in the stock interface font and size, so a font change never
+moves them.
 
 | Tab        | Group  | Setting                                                                                  | Kept in                                                      |
 | ---------- | ------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
@@ -938,6 +940,7 @@ interface font and size, so a font change never moves them.
 | Coding     | GitHub | The GitHub CLI sign-in state and **Recheck** (below); what the link chips use            | the host's memory only                                       |
 | Coding     | Work   | **Claude Code in Work** (see [Where it runs](#where-it-runs))                            | `~/.mlx-node/chat/work-settings.json`, `/chat/work/settings` |
 | Data       | Data   | The Models, Traces and Runtime folders, read only, each with a copy button               | `GET /health`                                                |
+| Licenses   | Groups | Five groups of packages, each with its license text, read only (below)                   | `third-party-licenses.json` in the built UI                  |
 
 Coding, GitHub (`ui/src/pages/settings/coding.tsx`) reads `GET /api/github/auth`: the host's cached state, or a new
 check when it has none. The section says what the data is for: Portato asks `gh` for the title and state of pull
@@ -960,6 +963,38 @@ and its answer dropped), clears its link cache, and the page clears its own, so 
 `gh auth login` in a terminal, Recheck never shows the old "Signed out". When the host does not answer, the group
 says "Could not reach the app. Try again." and keeps the last state it had. No toast: the button and the rows confirm
 in place.
+
+Licenses (`ui/src/pages/settings/licenses.tsx`, list logic in `ui/src/lib/licenses.ts`) lists the third-party
+software the UI build ships: the npm packages whose code or fonts are in the main chunk or the code highlighter's
+worker, the syntax grammars of that worker, code copied or shipped beside them (Arc, the Arc Pro activity chart,
+`thinking-orbs`, the pdf.js decoders, CMaps and standard fonts, the Chat agent's provider skills), and Portato itself,
+last. A sticky bar holds a search over name, version and license (`/` focuses it), a license filter whose menu lists
+every license with its count, and the shown count; with both set and no match, "Clear filters" resets both. One row per
+entry in five group cards; a row opens to its note, its links and its license text, mounted on first open, 24 lines
+and "Show N more lines", and a copy button. An open row's header stays pinned under the bar while its text scrolls,
+"Show fewer lines" keeps the toggle where it was on screen, and the bar's height is the scroll root's
+`scroll-padding-top` while the tab is open, so keyboard focus never lands under it. The Electron, Node runtime and
+native crate notices are not in it yet.
+
+- **Two build files.** A Vite plugin (`ui/third-party-licenses.ts`, in `plugins` and in `worker.plugins`, because the
+  main build sees the worker as one asset, not its modules) collects the package folders of every module in both
+  bundles and writes `web/third-party-licenses.json` (schema 1: groups of entries that point into one list of distinct
+  texts) and its plain-text twin `web/third-party-notices.txt`. Grammar texts come from `tm-grammars/NOTICE`. What the
+  scan cannot see is in `ui/third-party-sources.ts`: the manual entries, the license allow list, and reviewed texts in
+  `ui/license-overrides/` for the packages that publish none and the two grammars `NOTICE` has no block for.
+- **The build fails** on any of: a shipped package with no license file and no override; an override whose text is
+  missing, whose package now ships a license file or is no longer bundled, or whose license differs from the package's
+  `package.json`; a package with no readable `license`; a license not on the allow list (a GPL code package or grammar
+  fails; the one GPL entry allowed is the pdf.js Liberation font, with its font exception); a grammar with no `NOTICE`
+  block and no override; a manual entry whose license file is missing or whose link is not `https:`; a worker chunk
+  whose modules were never collected. All problems are reported together. `__test__/licenses-collect.test.ts` holds
+  the rules, and `__test__/pack.test.ts` the built files (present, under 400 KB, no text in the main chunk).
+- **The app's first `fetch`.** The tab fetches `/third-party-licenses.json` (`cache: 'no-cache'`) when it opens and
+  keeps the list for the window's life, so no text sits in the main chunk. `app://` serves it from the built UI folder
+  (`Resources/www` packaged, `packages/dashboard/web` in a dev run) as `application/json` under the same CSP:
+  `connect-src 'self'` allows it, and it is not under `/assets/`, so it is not cached for a year. A missing file falls
+  back to `index.html` with 200, so the tab reads the content type, not the status, and shows "Could not load the
+  license list" with Try again. The dev server serves the files of the last `build:ui`, or a 404.
 
 ### Fonts
 
@@ -3532,7 +3567,8 @@ class of bug is deleted rather than mitigated. What remains:
   `sandbox: true`) and reaches the runtime only through a transferred MessagePort.
 - **A strict CSP ships as a response header** on `app://`. `script-src` is `'self'`
   with no `unsafe-inline` and no `unsafe-eval`; `connect-src` is `'self'` only,
-  because the SPA speaks over a port and has no reason to reach the network at all.
+  because the SPA speaks over a port and has no reason to reach the network at all. Its one `fetch` is
+  `/third-party-licenses.json`, a file of its own bundle (see [Settings](#settings)).
   The scheme is registered with `bypassCSP: false`, or the header would be decorative.
 - **`app://` serves only inside the bundle.** A miss under `/assets/` returns 404
   rather than falling back to `index.html`, so a stale or mis-copied bundle fails

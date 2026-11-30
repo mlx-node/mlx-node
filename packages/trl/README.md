@@ -18,7 +18,7 @@ npm install @mlx-node/trl
 ### GRPO Training
 
 ```typescript
-import { GRPOTrainer } from '@mlx-node/trl';
+import { GRPOTrainer, loadLocalGsm8kDataset } from '@mlx-node/trl';
 
 const trainer = await GRPOTrainer.create({
   modelPath: './models/Qwen3-0.6B',
@@ -28,11 +28,11 @@ const trainer = await GRPOTrainer.create({
   maxCompletionLength: 256,
   temperature: 0.8,
   rewardFunction: async (outputs) => {
-    return outputs.map((o) => (o.text.includes('correct') ? 1.0 : 0.0));
+    return outputs.map((o) => (o.completion.text.includes('correct') ? 1.0 : 0.0));
   },
 });
 
-const dataset = await loadDataset('train');
+const dataset = await loadLocalGsm8kDataset('train');
 await trainer.train(dataset);
 ```
 
@@ -118,43 +118,34 @@ const config: GRPOTrainerConfig = {
 };
 ```
 
-### TOML Configuration
-
-Load training config from a TOML file:
-
-```typescript
-import { loadTomlConfig, applyOverrides } from '@mlx-node/trl';
-
-const config = loadTomlConfig('./train.toml');
-applyOverrides(config, ['learningRate=2e-6', 'batchSize=2']);
-```
-
 ### Built-in Rewards
 
 Register native Rust reward functions for high-performance scoring:
 
 ```typescript
+import { BuiltinRewardType } from '@mlx-node/core';
+
 trainer.registerBuiltinReward({
-  type: 'ToolUse',
+  rewardType: BuiltinRewardType.ToolUse,
   weight: 1.0,
   allowedTools: ['get_weather', 'search'],
 });
 
 trainer.registerBuiltinReward({
-  type: 'XmlFormat',
+  rewardType: BuiltinRewardType.XmlFormat,
   weight: 0.5,
   requiredTags: ['reasoning', 'answer'],
 });
 
 trainer.registerBuiltinReward({
-  type: 'Length',
+  rewardType: BuiltinRewardType.Length,
   weight: 0.3,
-  min: 50,
-  max: 500,
+  minLength: 50,
+  maxLength: 500,
 });
 
 trainer.registerBuiltinReward({
-  type: 'JsonSchema',
+  rewardType: BuiltinRewardType.JsonSchema,
   weight: 1.0,
 });
 ```
@@ -167,8 +158,8 @@ import { RewardFunction, RewardOutput } from '@mlx-node/trl';
 const reward: RewardFunction = async (outputs: RewardOutput[]) => {
   return outputs.map((output) => {
     let score = 0;
-    if (output.toolCalls?.length) score += 0.5;
-    if (output.text.length > 100) score += 0.3;
+    if (output.completion.toolCalls.length > 0) score += 0.5;
+    if (output.completion.text.length > 100) score += 0.3;
     return score;
   });
 };
@@ -178,21 +169,36 @@ trainer.setRewardFunction(reward);
 
 ### Custom Training Loop
 
-For advanced use cases, use the low-level API:
+For advanced use cases, drive the steps yourself. `trainStep` generates `groupSize` completions per prompt, scores them with the reward function and applies the update in one call, and it advances the step counter itself (do not call `incrementStep()` after it):
 
 ```typescript
+import { GRPOTrainer, loadLocalGsm8kDataset } from '@mlx-node/trl';
+
 const trainer = await GRPOTrainer.create(config);
+const dataset = await loadLocalGsm8kDataset('train');
+const batchSize = 4;
 
-for (const batch of dataset) {
-  const generations = await trainer.generateBatch(batch.prompts);
-  const rewards = await trainer.scoreGenerations(batch.prompts, generations.completions, context);
-  const metrics = trainer.trainStep(batch.prompts, context);
-  trainer.incrementStep();
+for (let i = 0; i < dataset.length; i += batchSize) {
+  const prompts = dataset.slice(i, i + batchSize).map((example) => example.prompt);
+  const metrics = await trainer.trainStep(prompts);
+  console.log(`step ${trainer.getStep()}: loss ${metrics.loss.toFixed(4)}, reward ${metrics.meanReward.toFixed(2)}`);
 
-  if (metrics.step % 100 === 0) {
+  if (trainer.getStep() % 100 === 0) {
     await trainer.saveCheckpoint();
   }
 }
+
+// Generate and score without training (for evaluation):
+const evalPrompts = dataset.slice(0, 4).map((example) => example.prompt);
+const generations = await trainer.generateBatch(evalPrompts);
+const rewards = await trainer.scoreGenerations(
+  evalPrompts,
+  generations.completionTexts,
+  undefined,
+  config.groupSize,
+  generations.tokenCounts,
+  generations.finishReasons,
+);
 ```
 
 ### Output Store (SQLite)
@@ -204,7 +210,7 @@ const trainer = await GRPOTrainer.create({
   ...config,
   outputStore: {
     enabled: true,
-    database: './output/training.db',
+    localPath: './output/training.db',
   },
 });
 ```
@@ -239,7 +245,7 @@ Two formats are auto-detected from JSONL files:
 ```typescript
 import { SFTTrainer, SFTTrainerConfig } from '@mlx-node/trl';
 
-const config: SFTTrainerConfig = {
+const config: Partial<SFTTrainerConfig> = {
   modelName: './models/Qwen3-0.6B',
   outputDir: './output/sft',
   learningRate: 2e-5,
@@ -256,6 +262,16 @@ const config: SFTTrainerConfig = {
   maxCheckpoints: 3,
   gradientCheckpointing: true,
 };
+```
+
+### TOML Configuration
+
+Load an SFT config from a TOML file (keys in snake_case or camelCase):
+
+```typescript
+import { loadSFTTomlConfig, applySFTOverrides } from '@mlx-node/trl';
+
+const config = applySFTOverrides(loadSFTTomlConfig('./sft.toml'), ['learning_rate=2e-6', 'batch_size=2']);
 ```
 
 ### Programmatic Dataset
@@ -285,7 +301,7 @@ import { loadLocalGsm8kDataset, LocalGsm8kDatasetLoader } from '@mlx-node/trl';
 const examples = await loadLocalGsm8kDataset('train', { limit: 1000 });
 
 // Via DatasetLoader interface
-const loader = new LocalGsm8kDatasetLoader('./data/gsm8k');
+const loader = new LocalGsm8kDatasetLoader({ basePath: './data/gsm8k' });
 const trainData = await loader.load('train');
 ```
 
@@ -327,10 +343,10 @@ const answer = extractXmlAnswer(modelOutput);
 
 ### Model Conversion
 
-Re-exported from `@mlx-node/core`:
+Not re-exported by this package; import them from `@mlx-node/core`:
 
 ```typescript
-import { convertModel, convertParquetToJsonl } from '@mlx-node/trl';
+import { convertModel, convertParquetToJsonl } from '@mlx-node/core';
 ```
 
 ## Features
@@ -367,9 +383,8 @@ import { convertModel, convertParquetToJsonl } from '@mlx-node/trl';
 | ----------------------- | --------------------------------- |
 | `GRPOTrainerConfig`     | Full GRPO configuration interface |
 | `SFTTrainerConfig`      | Full SFT configuration interface  |
-| `loadTomlConfig()`      | Load GRPO config from TOML file   |
 | `loadSFTTomlConfig()`   | Load SFT config from TOML file    |
-| `getDefaultConfig()`    | Default GRPO config               |
+| `DEFAULT_GRPO_CONFIG`   | Default GRPO config               |
 | `getDefaultSFTConfig()` | Default SFT config                |
 
 ### Types
