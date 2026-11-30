@@ -133,6 +133,18 @@ copies above stay and no Pro file lives outside the six Pro folders.
   .rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--gallery-min), calc((100% - var(--gallery-gap)) / 2)), 1fr)); align-items: start; }
   ```
 
+- `lightbox-gallery/lightbox-gallery.tsx` (Arc Pro): focus returns to the grid photo when the viewer closes. Upstream
+  `onClosed` calls `setViewer(null)` and then focuses the photo the viewer showed last, in the same tick. That photo
+  still carries `data-hidden` (`visibility: hidden`) until React commits, so it cannot take focus, and focus falls to
+  `<body>` after Escape, the Close button or a click beside the photo (Chromium and WebKit). Here the close is
+  committed first, so the photo is visible when it is focused. Which photo gets focus is unchanged: the one the
+  viewer showed last, the slot the photo flies back to. Two lines change, with a `Local:` comment in the file:
+
+  | Line | Upstream | Here |
+  | --- | --- | --- |
+  | `react-dom` import | `import { createPortal } from "react-dom";` | `import { createPortal, flushSync } from "react-dom";` |
+  | `onClosed` | `setViewer(null);` | `flushSync(() => setViewer(null));` |
+
 - `orbit-logos/orbit-logos.tsx` and `.module.css` (Arc Pro): the landing page's orbit of model makers. L1, L7, L8,
   L9, L11, L12 and L13 change the component for every use (the landing page is the only one). L2 to L6 and L10 add four
   optional props and one optional logo field; without them the component behaves as shipped.

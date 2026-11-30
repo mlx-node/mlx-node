@@ -124,12 +124,12 @@
           "ts": 1796009664890,
           "id": "toolu_56e18f4fa58f4824a57588a3da433112",
           "name": "search_replace",
-          "title": "Edit `/private/var/tmp/todo-lib/src/slugify.js`",
+          "title": "Edit `/path/to/todo-lib/src/slugify.js`",
           "status": "completed",
           "endTs": 1796009664903,
           "edits": [
             {
-              "path": "/private/var/tmp/todo-lib/src/slugify.js",
+              "path": "/path/to/todo-lib/src/slugify.js",
               "added": 1,
               "removed": 0,
               "hunks": [
@@ -140,7 +140,7 @@
               ]
             }
           ],
-          "input": "{\n  \"variant\": \"SearchReplace\",\n  \"file_path\": \"/private/var/tmp/todo-lib/src/slugify.js\",\n  \"old_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"new_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/-{2,}/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"replace_all\": false\n}"
+          "input": "{\n  \"variant\": \"SearchReplace\",\n  \"file_path\": \"/path/to/todo-lib/src/slugify.js\",\n  \"old_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"new_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/-{2,}/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"replace_all\": false\n}"
         },
         {
           "kind": "thinking",
@@ -163,7 +163,7 @@
           "title": "Execute `npm test`",
           "status": "completed",
           "endTs": 1796009681384,
-          "input": "{\n  \"variant\": \"Bash\",\n  \"command\": \"cd /private/var/tmp/todo-lib && npm test\",\n  \"description\": \"Run the test suite\",\n  \"is_background\": false\n}"
+          "input": "{\n  \"variant\": \"Bash\",\n  \"command\": \"cd /path/to/todo-lib && npm test\",\n  \"description\": \"Run the test suite\",\n  \"is_background\": false\n}"
         },
         {
           "kind": "thinking",
@@ -206,7 +206,7 @@
       "contextUsed": 13864,
       "updatedAt": 1796009684228,
       "now": 1796009847317,
-      "folder": "/private/var/tmp/todo-lib",
+      "folder": "/path/to/todo-lib",
       "marks": [
         {
           "kind": "allowed",
@@ -221,10 +221,10 @@
             "openedAt": 1796009664893,
             "toolName": "search_replace",
             "access": "edit",
-            "title": "Edit `/private/var/tmp/todo-lib/src/slugify.js`",
-            "input": "{\n  \"variant\": \"SearchReplace\",\n  \"file_path\": \"/private/var/tmp/todo-lib/src/slugify.js\",\n  \"old_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"new_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/-{2,}/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"replace_all\": false\n}",
+            "title": "Edit `/path/to/todo-lib/src/slugify.js`",
+            "input": "{\n  \"variant\": \"SearchReplace\",\n  \"file_path\": \"/path/to/todo-lib/src/slugify.js\",\n  \"old_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"new_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/-{2,}/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"replace_all\": false\n}",
             "command": null,
-            "path": "/private/var/tmp/todo-lib/src/slugify.js",
+            "path": "/path/to/todo-lib/src/slugify.js",
             "resolvedPath": null,
             "options": [],
             "flags": []
