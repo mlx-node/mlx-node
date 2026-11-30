@@ -17954,7 +17954,10 @@ mod tests {
         };
         let scale = 1.0 / (D as f32).sqrt();
 
-        for (label, hq, hkv) in [("qwen3-30b-a3b", 32usize, 4usize), ("qwen3-235b-a22b", 64usize, 4usize)] {
+        for (label, hq, hkv) in [
+            ("qwen3-30b-a3b", 32usize, 4usize),
+            ("qwen3-235b-a22b", 64usize, 4usize),
+        ] {
             let k_data = data(N as usize * hkv * D, 13, 113);
             let v_data = data(N as usize * hkv * D, 17, 127);
             let k = MxArray::from_float32(&k_data, &[N as i64, hkv as i64, D as i64])
@@ -18063,6 +18066,7 @@ mod tests {
     ///   - `(16, 8)` (Qwen3-0.6B/1.7B, GQA 2, 64 threads/TG)
     ///   - `(40, 8)` (Qwen3-14B, GQA 5, 160 threads/TG — non-power-of-two GQA & Q heads)
     ///   - `(64, 8)` (Qwen3-32B, GQA 8, 256 threads/TG)
+    ///
     /// Each geometry must match an independent FP64 softmax reference and differ
     /// bitwise from generic V2 (proving the grouped striped kernel ran).
     #[cfg(target_os = "macos")]
