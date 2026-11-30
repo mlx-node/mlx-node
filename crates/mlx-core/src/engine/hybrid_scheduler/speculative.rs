@@ -8,7 +8,8 @@ use engine::dspark_timeline::{self as timeline, Mark};
 use engine::dspark_turn::thinking_budget_wave_limit;
 use engine::dspark_turn::{
     CycleStop, DenseSampledLane, GreedyLane, SampledRows, clamp_dspark_cycle,
-    submit_dense_sampled_lane, submit_greedy_lane, submit_sampled_rows,
+    reasoning_tracker_cuts_after_prefix, submit_dense_sampled_lane, submit_greedy_lane,
+    submit_sampled_rows,
 };
 use engine::penalties::ThinkingCut;
 #[cfg(all(test, target_os = "macos"))]
@@ -424,7 +425,11 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         ));
                         return Ok((results, 0, 0));
                     }
-                    Ok(Some(tree_out)) => {
+                    Ok(Some(solo_out)) => {
+                        let ScheduledSoloTreeVerifyResult {
+                            tree: tree_out,
+                            trailing_empty_row_error,
+                        } = solo_out;
                         if let Some(budget) = self.inner.scheduled_verification_budget() {
                             budget.clear();
                         }
@@ -460,7 +465,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                         }
                         timeline::lane_mark(seq_id, Mark::VerifyWait);
                         timeline::lane_mark(seq_id, Mark::Accept);
-                        let (tokens, clamp, effective_count) = {
+                        let raw_emitted_len = tree_out.emitted_tokens.len();
+                        let (tokens, clamp, effective_count, prefix_ends_or_cuts) = {
                             let turn = &mut running[item_turn_index];
                             let mut tokens = tree_out.emitted_tokens;
                             let raw_accepted_drafts =
@@ -469,7 +475,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 .payload
                                 .reasoning_tracker
                                 .speculative_wave_limit(&tokens);
-                            let effective_count = if budget_limit < tokens.len() {
+                            let truncated_by_budget = budget_limit < raw_emitted_len;
+                            let effective_count = if truncated_by_budget {
                                 tokens.truncate(budget_limit);
                                 budget_limit.saturating_sub(1)
                             } else {
@@ -477,12 +484,13 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             };
                             let cancelled = turn.cancelled.as_ref();
                             let observer = &mut turn.payload.turn_token_observer;
+                            let max_new = turn.payload.params.max_new_tokens.max(0) as usize;
                             let clamp = clamp_dspark_cycle(
                                 &turn.payload.generated_tokens,
                                 &tokens,
                                 effective_count,
                                 &turn.payload.params,
-                                turn.payload.params.max_new_tokens.max(0) as usize,
+                                max_new,
                                 turn.payload.eos_id,
                                 || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)),
                                 |token| {
@@ -492,6 +500,20 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 },
                             );
                             tokens.truncate(clamp.emit_count);
+                            let prefix_ends_or_cuts = clamp.stop.is_some()
+                                || turn
+                                    .payload
+                                    .generated_tokens
+                                    .len()
+                                    .saturating_add(clamp.emit_count)
+                                    >= max_new
+                                || truncated_by_budget
+                                || clamp.emit_count < raw_emitted_len
+                                || (trailing_empty_row_error.is_some()
+                                    && reasoning_tracker_cuts_after_prefix(
+                                        &turn.payload.reasoning_tracker,
+                                        &tokens,
+                                    ));
                             timeline::lane_counts(
                                 seq_id,
                                 tree_out.draft_count,
@@ -499,8 +521,23 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                                 clamp.emit_count,
                             );
                             timeline::lane_mark(seq_id, Mark::StopClamp);
-                            (tokens, clamp, effective_count)
+                            (tokens, clamp, effective_count, prefix_ends_or_cuts)
                         };
+                        if let Some(err_msg) = trailing_empty_row_error
+                            && !prefix_ends_or_cuts
+                        {
+                            self.inner.abort_scheduled_solo_verify_tree(seq_id);
+                            self.inner.release_scheduled_speculation(seq_id);
+                            results.push((
+                                item_plan_index,
+                                Self::speculative_failure(
+                                    &mut running[item_turn_index],
+                                    row,
+                                    Error::from_reason(err_msg),
+                                ),
+                            ));
+                            return Ok((results, 0, 0));
+                        }
                         let keep_nodes = &tree_out.accepted_nodes[..clamp.keep];
                         let keep_contiguous = keep_nodes
                             .iter()
@@ -3571,6 +3608,7 @@ pub(super) mod tests {
         verify_wave_counter: usize,
         solo_tree_enabled: bool,
         solo_tree_return_invalid: bool,
+        solo_tree_scripted: VecDeque<ScheduledSoloTreeVerifyResult>,
         solo_tree_open: Option<(SeqId, bool)>,
         solo_tree_calls: Vec<(SeqId, u32, u32, usize)>,
         solo_tree_commits: Vec<(SeqId, Vec<usize>, bool, Vec<u32>)>,
@@ -3595,6 +3633,7 @@ pub(super) mod tests {
                 verify_wave_counter: 0,
                 solo_tree_enabled: false,
                 solo_tree_return_invalid: false,
+                solo_tree_scripted: VecDeque::new(),
                 solo_tree_open: None,
                 solo_tree_calls: Vec::new(),
                 solo_tree_commits: Vec::new(),
@@ -3884,7 +3923,7 @@ pub(super) mod tests {
         fn try_verify_scheduled_solo_tree(
             &mut self,
             req: ScheduledSoloTreeVerifyRequest<'_>,
-        ) -> Result<Option<engine::backend::DsparkTreeGreedyResult>> {
+        ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
             if !self.solo_tree_enabled {
                 return Ok(None);
             }
@@ -3899,15 +3938,41 @@ pub(super) mod tests {
                 req.first_position,
                 req.token_history.len(),
             ));
+            if let Some(scripted) = self.solo_tree_scripted.pop_front() {
+                let mut verify_tokens = Vec::with_capacity(scripted.tree.emitted_tokens.len());
+                verify_tokens.push(req.anchor);
+                if scripted.tree.emitted_tokens.len() > 1 {
+                    verify_tokens.extend_from_slice(
+                        &scripted.tree.emitted_tokens[..scripted.tree.emitted_tokens.len() - 1],
+                    );
+                }
+                if !self
+                    .inner
+                    .reserve_scheduled_speculation(req.seq_id, verify_tokens.len())?
+                {
+                    return Ok(None);
+                }
+                let _ = self.inner.run_scheduled_verify(&[ScheduledVerifyRow {
+                    seq_id: req.seq_id,
+                    first_position: req.first_position,
+                    tokens: verify_tokens,
+                    speculative: true,
+                }])?;
+                self.solo_tree_open = Some((req.seq_id, true));
+                return Ok(Some(scripted));
+            }
             if self.solo_tree_return_invalid {
                 self.solo_tree_open = Some((req.seq_id, false));
-                return Ok(Some(engine::backend::DsparkTreeGreedyResult {
-                    emitted_tokens: vec![1],
-                    accepted_nodes: vec![1], // violates accepted_nodes[0] == 0
-                    is_contiguous_prefix: false,
-                    draft_count: 1,
-                    tree_nodes: 12,
-                    accepted_draft_count: 0,
+                return Ok(Some(ScheduledSoloTreeVerifyResult {
+                    tree: engine::backend::DsparkTreeGreedyResult {
+                        emitted_tokens: vec![1],
+                        accepted_nodes: vec![1], // violates accepted_nodes[0] == 0
+                        is_contiguous_prefix: false,
+                        draft_count: 1,
+                        tree_nodes: 12,
+                        accepted_draft_count: 0,
+                    },
+                    trailing_empty_row_error: None,
                 }));
             }
             if !self.inner.reserve_scheduled_speculation(req.seq_id, 2)? {
@@ -3935,22 +4000,28 @@ pub(super) mod tests {
             let t0 = argmax[0] as u32;
             if tokens.len() >= 2 && t0 == tokens[1] && !req.stop_tokens.contains(&t0) {
                 let t1 = argmax[1] as u32;
-                Ok(Some(engine::backend::DsparkTreeGreedyResult {
-                    emitted_tokens: vec![tokens[1], t1],
-                    accepted_nodes: vec![0, 3],
-                    is_contiguous_prefix: false,
-                    draft_count: 3,
-                    tree_nodes: 12,
-                    accepted_draft_count: 1,
+                Ok(Some(ScheduledSoloTreeVerifyResult {
+                    tree: engine::backend::DsparkTreeGreedyResult {
+                        emitted_tokens: vec![tokens[1], t1],
+                        accepted_nodes: vec![0, 3],
+                        is_contiguous_prefix: false,
+                        draft_count: 3,
+                        tree_nodes: 12,
+                        accepted_draft_count: 1,
+                    },
+                    trailing_empty_row_error: None,
                 }))
             } else {
-                Ok(Some(engine::backend::DsparkTreeGreedyResult {
-                    emitted_tokens: vec![t0],
-                    accepted_nodes: vec![0],
-                    is_contiguous_prefix: true,
-                    draft_count: 3,
-                    tree_nodes: 12,
-                    accepted_draft_count: 0,
+                Ok(Some(ScheduledSoloTreeVerifyResult {
+                    tree: engine::backend::DsparkTreeGreedyResult {
+                        emitted_tokens: vec![t0],
+                        accepted_nodes: vec![0],
+                        is_contiguous_prefix: true,
+                        draft_count: 3,
+                        tree_nodes: 12,
+                        accepted_draft_count: 0,
+                    },
+                    trailing_empty_row_error: None,
                 }))
             }
         }
@@ -4548,6 +4619,218 @@ pub(super) mod tests {
                 err.reason
             );
             assert_eq!(wrapped.solo_tree_aborts, vec![43]);
+            assert!(wrapped.solo_tree_commits.is_empty());
+            assert!(wrapped.solo_tree_open.is_none());
+        }
+    }
+
+    #[test]
+    fn solo_tree_deferred_empty_row_commits_on_stop_or_budget_and_aborts_otherwise() {
+        const EMPTY_ERR: &str = "speculative target distribution has no positive probability mass";
+
+        // Part 1 (max_tokens stop): 1 prefill seed + 2 tree tokens reaches max_new_tokens=3,
+        // so the deferred -1 child-row error after token index 1 must be ignored and the
+        // valid stopped prefix committed cleanly.
+        {
+            let mut wrapped = DeviceVerifyTestBackend::new(
+                seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+                true,
+            );
+            wrapped.solo_tree_enabled = true;
+            wrapped
+                .solo_tree_scripted
+                .push_back(ScheduledSoloTreeVerifyResult {
+                    tree: engine::backend::DsparkTreeGreedyResult {
+                        emitted_tokens: vec![5, 6],
+                        accepted_nodes: vec![0, 2],
+                        is_contiguous_prefix: false,
+                        draft_count: 3,
+                        tree_nodes: 8,
+                        accepted_draft_count: 1,
+                    },
+                    trailing_empty_row_error: Some(EMPTY_ERR.to_string()),
+                });
+            let mut scheduler = Scheduler::<_, (), ()>::new(2, 12).unwrap();
+            let mut turn = request(
+                &mut wrapped,
+                51,
+                vec![0, 1, 2, 3, 4, 5, 6],
+                true,
+                Arc::new(AtomicBool::new(false)),
+            );
+            turn.payload.params.max_new_tokens = 3;
+            scheduler.enqueue_turn(turn).unwrap();
+
+            let mut finished_turn = None;
+            for _ in 0..50 {
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                if let SchedulerAction::Stepped { completed, .. } = action {
+                    for t in completed {
+                        wrapped.release_scheduled_speculation(t.seq_id);
+                        if t.seq_id == 51 {
+                            finished_turn = Some(t);
+                        }
+                    }
+                }
+                if finished_turn.is_some() {
+                    break;
+                }
+            }
+            let done = finished_turn.expect("max_tokens stopped solo tree turn must finish");
+            assert!(done.payload.failure.is_none(), "{:?}", done.payload.failure);
+            assert_eq!(done.payload.generated_tokens.len(), 3);
+            assert_eq!(&done.payload.generated_tokens[1..], &[5, 6]);
+            assert_eq!(wrapped.solo_tree_commits.len(), 1);
+            assert_eq!(wrapped.solo_tree_commits[0].1, vec![0, 2]);
+            assert!(wrapped.solo_tree_aborts.is_empty());
+        }
+
+        // Part 2 (dynamic thinking budget cut): tree emits [OPEN, 12] reaching budget=1
+        // before a -1 child row -> commits [OPEN, 12] cleanly and cuts to CLOSE on the
+        // next cycle instead of aborting!
+        {
+            const CLOSE: u32 = 11;
+            let mut wrapped = DeviceVerifyTestBackend::new(
+                seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+                true,
+            );
+            wrapped.solo_tree_enabled = true;
+            let mut scheduler = Scheduler::<_, (), ()>::new(2, 12).unwrap();
+            let mut turn = request(
+                &mut wrapped,
+                52,
+                vec![0, 1, 2, 3, 4, 5, 6],
+                true,
+                Arc::new(AtomicBool::new(false)),
+            );
+            turn.payload.params.max_new_tokens = 4;
+            scheduler.enqueue_turn(turn).unwrap();
+
+            // Run prefill step first so we can pick an in-vocab OPEN token distinct from
+            // the prefill seed token before the first decode step begins.
+            let _ = scheduler
+                .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                .unwrap();
+            let seed_tok = *scheduler
+                .running_turn_mut(52)
+                .expect("turn 52 running after prefill")
+                .token_history
+                .last()
+                .expect("seed token after prefill");
+            let open_tok = if seed_tok == 10 { 9 } else { 10 };
+            let setup = ThinkingSetup {
+                enabled: true,
+                budget: Some(1),
+                cycle_guard: false,
+            };
+            let close = ThinkEndResolution::with_open_token(open_tok, Arc::from([CLOSE]));
+            scheduler
+                .running_turn_mut(52)
+                .unwrap()
+                .payload
+                .reasoning_tracker = ReasoningTracker::from_setup(&setup, &close);
+            wrapped
+                .solo_tree_scripted
+                .push_back(ScheduledSoloTreeVerifyResult {
+                    tree: engine::backend::DsparkTreeGreedyResult {
+                        emitted_tokens: vec![open_tok, 12],
+                        accepted_nodes: vec![0, 1],
+                        is_contiguous_prefix: true,
+                        draft_count: 3,
+                        tree_nodes: 8,
+                        accepted_draft_count: 1,
+                    },
+                    trailing_empty_row_error: Some(EMPTY_ERR.to_string()),
+                });
+
+            let mut finished_turn = None;
+            for _ in 0..50 {
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                if let SchedulerAction::Stepped { completed, .. } = action {
+                    for t in completed {
+                        wrapped.release_scheduled_speculation(t.seq_id);
+                        if t.seq_id == 52 {
+                            finished_turn = Some(t);
+                        }
+                    }
+                }
+                if finished_turn.is_some() {
+                    break;
+                }
+            }
+            let done = finished_turn.expect("budget-cut solo tree turn must finish cleanly");
+            assert!(done.payload.failure.is_none(), "{:?}", done.payload.failure);
+            assert_eq!(&done.payload.generated_tokens[1..3], &[open_tok, 12]);
+            assert_eq!(done.payload.generated_tokens[3], CLOSE);
+            assert_eq!(
+                done.payload.reasoning_tracker.outcome().close,
+                Some(ReasoningClose::Budget)
+            );
+            assert_eq!(wrapped.solo_tree_commits.len(), 1);
+            assert_eq!(wrapped.solo_tree_commits[0].1, vec![0, 1]);
+            assert!(wrapped.solo_tree_aborts.is_empty());
+        }
+
+        // Part 3 (non-stopping token before -1 child row): turn has remaining budget and
+        // no stop/cut/repetition/cancel -> MUST abort open tree and surface the deferred error.
+        {
+            let mut wrapped = DeviceVerifyTestBackend::new(
+                seeded_tiny_paged_inner_with_draft(1729).unwrap(),
+                true,
+            );
+            wrapped.solo_tree_enabled = true;
+            wrapped
+                .solo_tree_scripted
+                .push_back(ScheduledSoloTreeVerifyResult {
+                    tree: engine::backend::DsparkTreeGreedyResult {
+                        emitted_tokens: vec![5],
+                        accepted_nodes: vec![0],
+                        is_contiguous_prefix: true,
+                        draft_count: 3,
+                        tree_nodes: 8,
+                        accepted_draft_count: 0,
+                    },
+                    trailing_empty_row_error: Some(EMPTY_ERR.to_string()),
+                });
+            let mut scheduler = Scheduler::<_, (), ()>::new(2, 12).unwrap();
+            let mut turn = request(
+                &mut wrapped,
+                53,
+                vec![0, 1, 2, 3, 4, 5, 6],
+                true,
+                Arc::new(AtomicBool::new(false)),
+            );
+            turn.payload.params.max_new_tokens = 12;
+            scheduler.enqueue_turn(turn).unwrap();
+
+            let mut failure = None;
+            for _ in 0..50 {
+                let action = scheduler
+                    .drive_once(&mut HybridStepExecutor::new(&mut wrapped))
+                    .unwrap();
+                if let SchedulerAction::Stepped { completed, .. } = action {
+                    for t in completed {
+                        wrapped.release_scheduled_speculation(t.seq_id);
+                        if t.seq_id == 53 {
+                            failure = t.payload.failure;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    break;
+                }
+            }
+            let err = failure.expect("non-stopping prefix before -1 child row must fail turn 53");
+            assert!(
+                err.reason.contains("no positive probability mass"),
+                "unexpected error: {}",
+                err.reason
+            );
+            assert_eq!(wrapped.solo_tree_aborts, vec![53]);
             assert!(wrapped.solo_tree_commits.is_empty());
             assert!(wrapped.solo_tree_open.is_none());
         }

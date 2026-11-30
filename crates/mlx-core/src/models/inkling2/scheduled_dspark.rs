@@ -14,8 +14,8 @@ use napi::bindgen_prelude::{Error, Result};
 use crate::array::MxArray;
 use crate::engine::backend::{DsparkProposal, DsparkTreeGreedyResult, SpecFrontier};
 use crate::engine::hybrid_scheduler::{
-    ScheduledProposalRequest, ScheduledSoloTreeVerifyRequest, ScheduledVerifyCommit,
-    ScheduledVerifyRow,
+    ScheduledProposalRequest, ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult,
+    ScheduledVerifyCommit, ScheduledVerifyRow,
 };
 use crate::engine::params::ChatParams;
 use crate::engine::penalties::mask_suppressed_token;
@@ -33,8 +33,9 @@ use super::kv_cache::Inkling2KVCacheCoordinator;
 use super::model::Inkling2Inner;
 use super::paged_forward::Inkling2VerifyTreeInput;
 use super::sampled_tree::{
-    Inkling2CostCurveOverrides, build_sampled_verify_tree_with_budget, finalize_sampled_tree_walk,
-    plan_sampled_verify_tree_size, sampled_tree_params_supported, submit_sampled_tree_rows,
+    Inkling2CostCurveOverrides, build_sampled_verify_tree_with_budget,
+    finalize_sampled_tree_walk_deferred, plan_sampled_verify_tree_size,
+    sampled_tree_params_supported, submit_sampled_tree_rows,
 };
 use super::short_conv::Inkling2ShortConvTape;
 
@@ -226,7 +227,6 @@ pub(crate) struct OpenScheduledTreeCycle {
     pub ticket: VerifyTicket,
     pub anchor_pos: u32,
     pub tree_len: usize,
-    pub tree_depth: usize,
     pub tree_tokens: Vec<u32>,
     pub tape: Inkling2ShortConvTape,
     pub taps: Vec<MxArray>,
@@ -589,6 +589,79 @@ impl Inkling2Inner {
         rt.coordinator
             .reserve_lookahead(seq_id, queries)
             .map_err(Error::from_reason)
+    }
+
+    /// Strict non-failing optional lookahead reservation for scheduled solo verify-tree.
+    ///
+    /// Pre-flights EVERY KV group against `(free + evictable) - held_blocks()` BEFORE calling
+    /// `reserve_lookahead` so a page held for a higher-ranked waiting claim (or any Group 0 /
+    /// Group 1 capacity refusal) returns `Ok(false)` cleanly with zero partial allocation across
+    /// groups, zero pool growth, and zero refusal marks — allowing the caller to shrink
+    /// deterministically to `<= 8` (already covered by the scheduler's 1D claim) or fall back to
+    /// 1D before touching RNG.
+    pub(crate) fn try_reserve_scheduled_solo_tree_lookahead(
+        &mut self,
+        seq_id: SeqId,
+        queries: usize,
+    ) -> Result<bool> {
+        let rt = self.paged.as_mut().ok_or_else(|| {
+            Error::from_reason("scheduled Inkling2 solo tree reservation has no paged runtime")
+        })?;
+        let Some(rows_u32) = u32::try_from(queries).ok() else {
+            return Ok(false);
+        };
+        let num_groups = rt.coordinator.groups().len();
+        for gid in 0..num_groups {
+            let adapter = rt.coordinator.adapter(gid).map_err(Error::from_reason)?;
+            let Some(current_tokens) = adapter
+                .request_tokens_for(seq_id)
+                .map(|tokens| tokens.len() as u32)
+            else {
+                return Ok(false);
+            };
+            let Some(new_total) = current_tokens.checked_add(rows_u32) else {
+                return Ok(false);
+            };
+            if new_total > adapter.max_capacity_tokens() {
+                return Ok(false);
+            }
+            let bs = adapter.block_size();
+            if bs == 0 {
+                return Ok(false);
+            }
+            let Some(current_blocks) = adapter
+                .block_table_for(seq_id)
+                .map(|table| table.num_blocks() as u32)
+            else {
+                return Ok(false);
+            };
+            let needed_blocks = new_total.div_ceil(bs).saturating_sub(current_blocks);
+            if needed_blocks == 0 {
+                continue;
+            }
+            let tel = adapter.block_telemetry().map_err(Error::from_reason)?;
+            let available = tel.free_blocks.saturating_add(tel.evictable_blocks);
+            let held = adapter.held_blocks();
+            if needed_blocks > available.saturating_sub(held) {
+                return Ok(false);
+            }
+        }
+        match rt.coordinator.reserve_lookahead(seq_id, queries) {
+            Ok(reserved) => Ok(reserved),
+            Err(err)
+                if err.contains("context_length_exceeded:")
+                    || err.contains("could not reserve")
+                    || err.contains("reservation failed") =>
+            {
+                for gid in 0..num_groups {
+                    if let Ok(adapter) = rt.coordinator.adapter(gid) {
+                        adapter.clear_refusals();
+                    }
+                }
+                Ok(false)
+            }
+            Err(err) => Err(Error::from_reason(err)),
+        }
     }
 
     /// Propose up to `max_drafts` tokens from `seq_id`'s DFlash2 or DSpark context.
@@ -1350,7 +1423,7 @@ impl Inkling2Inner {
     pub(crate) fn try_verify_scheduled_solo_tree_dflash2(
         &mut self,
         req: ScheduledSoloTreeVerifyRequest<'_>,
-    ) -> Result<Option<DsparkTreeGreedyResult>> {
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
         // 1. Check all preconditions BEFORE touching RNG or KV.
         let Some(draft_block_size) = self.dflash2.as_ref().map(|d| d.config.block_size) else {
             return Ok(None);
@@ -1552,7 +1625,8 @@ impl Inkling2Inner {
             (lookup, planned_nodes)
         };
 
-        let mut reserved = self.reserve_scheduled_dspark(req.seq_id, planned_nodes)?;
+        let mut reserved =
+            self.try_reserve_scheduled_solo_tree_lookahead(req.seq_id, planned_nodes)?;
         if !reserved && planned_nodes > 1 {
             for fallback_cap in [8usize, 4, 1] {
                 if fallback_cap >= planned_nodes {
@@ -1582,7 +1656,8 @@ impl Inkling2Inner {
                     continue;
                 }
                 planned_nodes = candidate_nodes;
-                reserved = self.reserve_scheduled_dspark(req.seq_id, planned_nodes)?;
+                reserved =
+                    self.try_reserve_scheduled_solo_tree_lookahead(req.seq_id, planned_nodes)?;
                 if reserved {
                     break;
                 }
@@ -1735,7 +1810,7 @@ impl Inkling2Inner {
         let walk_res = {
             let lane = self.scheduled_dspark.seq_lanes.get_mut(&req.seq_id);
             match lane.map(|l| &mut l.ctx) {
-                Some(Inkling2DraftContext::Dflash2(dctx)) => finalize_sampled_tree_walk(
+                Some(Inkling2DraftContext::Dflash2(dctx)) => finalize_sampled_tree_walk_deferred(
                     &sampled_tree.tree,
                     &drawn_tokens,
                     req.stop_tokens,
@@ -1749,7 +1824,7 @@ impl Inkling2Inner {
                 )),
             }
         };
-        let (walk, lookup_accepted) = match walk_res {
+        let (walked, lookup_accepted) = match walk_res {
             Ok(pair) => pair,
             Err(err) => {
                 crate::array::synchronize();
@@ -1762,6 +1837,8 @@ impl Inkling2Inner {
                 return Err(err);
             }
         };
+        let walk = walked.walk;
+        let trailing_empty_row_error = walked.trailing_empty_row_error;
 
         let tree_depth = sampled_tree
             .tree
@@ -1784,7 +1861,6 @@ impl Inkling2Inner {
                 ticket,
                 anchor_pos,
                 tree_len,
-                tree_depth,
                 tree_tokens: sampled_tree.tree.tokens,
                 tape,
                 taps,
@@ -1803,13 +1879,16 @@ impl Inkling2Inner {
         self.scheduled_dspark.max_verify_wave_lanes =
             self.scheduled_dspark.max_verify_wave_lanes.max(1);
 
-        Ok(Some(DsparkTreeGreedyResult {
-            emitted_tokens: walk.emitted_tokens,
-            accepted_nodes: walk.accepted_nodes,
-            is_contiguous_prefix: walk.is_contiguous_prefix,
-            draft_count: tree_depth,
-            tree_nodes: tree_len,
-            accepted_draft_count,
+        Ok(Some(ScheduledSoloTreeVerifyResult {
+            tree: DsparkTreeGreedyResult {
+                emitted_tokens: walk.emitted_tokens,
+                accepted_nodes: walk.accepted_nodes,
+                is_contiguous_prefix: walk.is_contiguous_prefix,
+                draft_count: tree_depth,
+                tree_nodes: tree_len,
+                accepted_draft_count,
+            },
+            trailing_empty_row_error,
         }))
     }
 
@@ -1908,7 +1987,6 @@ impl Inkling2Inner {
 
         // 6. Gather and fuse ONLY the accepted path's target taps into the DFlash2 KV ring.
         //    On error after target commit, drop the stale lane + invalidate draft_window cleanly.
-        let block_size = self.dflash2.as_ref().map_or(7, |d| d.config.block_size);
         let kept_tokens: Vec<u32> = if contiguous {
             open.tree_tokens[..keep].to_vec()
         } else {
@@ -1940,20 +2018,14 @@ impl Inkling2Inner {
             Ok(fused) => {
                 lane.total_verifies += 1;
                 // 10. Feed emitted tokens into SAM lookup index for O(1) next-cycle sync.
+                //     Do NOT feed solo tree / SAM acceptances into `dflash2_adaptive_depth`:
+                //     the 1D adaptive depth estimator must train exclusively on actual 1D
+                //     linear proposals and acceptances (`append_committed_taps*`).
                 if lane.tree_policy.lookup_enabled
                     && !emitted_tokens.is_empty()
                     && let Inkling2DraftContext::Dflash2(dctx) = &mut lane.ctx
                 {
                     dctx.observe_tokens(emitted_tokens);
-                }
-                // 11. Pre-warm adaptive depth estimator so solo->multi-lane 1D transition
-                //     is calibrated immediately without a cold cycle.
-                let eff_drafted = open.tree_depth.min(block_size);
-                if eff_drafted > 0 {
-                    let eff_accepted = keep.saturating_sub(1).min(eff_drafted);
-                    lane.dflash2_adaptive_depth
-                        .observe(eff_drafted, eff_accepted);
-                    lane.adaptive_depth.observe(eff_drafted, eff_accepted);
                 }
                 self.scheduled_dspark.seq_lanes.insert(seq_id, lane);
                 fused
@@ -3359,10 +3431,14 @@ mod unit_tests {
             })
             .expect("solo tree cycle 1")
             .expect("solo sampled tree must engage");
-        assert!(!res1.emitted_tokens.is_empty());
-        assert_eq!(res1.accepted_nodes.len(), res1.emitted_tokens.len());
-        assert_eq!(res1.accepted_nodes[0], 0);
-        assert!(!res1.emitted_tokens.contains(&126));
+        assert!(!res1.tree.emitted_tokens.is_empty());
+        assert!(res1.trailing_empty_row_error.is_none());
+        assert_eq!(
+            res1.tree.accepted_nodes.len(),
+            res1.tree.emitted_tokens.len()
+        );
+        assert_eq!(res1.tree.accepted_nodes[0], 0);
+        assert!(!res1.tree.emitted_tokens.contains(&126));
         assert_eq!(inner.scheduled_dspark.solo_tree_verifies, 1);
         assert!(
             inner
@@ -3377,13 +3453,13 @@ mod unit_tests {
         inner
             .commit_scheduled_solo_verify_tree_dflash2(
                 seq,
-                &res1.accepted_nodes,
-                res1.is_contiguous_prefix,
-                &res1.emitted_tokens,
+                &res1.tree.accepted_nodes,
+                res1.tree.is_contiguous_prefix,
+                &res1.tree.emitted_tokens,
             )
             .expect("solo tree commit 1");
-        history.extend_from_slice(&res1.emitted_tokens);
-        let pos_after_1 = 8 + res1.accepted_nodes.len() as u32;
+        history.extend_from_slice(&res1.tree.emitted_tokens);
+        let pos_after_1 = 8 + res1.tree.accepted_nodes.len() as u32;
         {
             let lane = inner.scheduled_dspark.seq_lanes.get(&seq).unwrap();
             assert!(lane.open_tree.is_none());
@@ -3396,9 +3472,9 @@ mod unit_tests {
                 history.len(),
                 "SAM lookup must stay exact across solo tree verify + commit"
             );
-            assert!(
-                lane.dflash2_adaptive_depth.observations >= 1,
-                "solo tree commit must pre-warm Dflash2AdaptiveDepth"
+            assert_eq!(
+                lane.dflash2_adaptive_depth.observations, 0,
+                "solo tree commit must not pollute 1D Dflash2AdaptiveDepth with tree/SAM hits"
             );
         }
         assert_eq!(
@@ -3430,7 +3506,7 @@ mod unit_tests {
             })
             .expect("solo tree cycle 2")
             .expect("cycle 2 must engage");
-        assert!(!res2.emitted_tokens.is_empty());
+        assert!(!res2.tree.emitted_tokens.is_empty());
         inner.abort_scheduled_solo_verify_tree_dflash2(seq);
         assert!(
             inner
@@ -3483,6 +3559,466 @@ mod unit_tests {
                 .unwrap(),
             pos_after_1,
             "park_scheduled_dspark with open_tree must retract KV cursor cleanly"
+        );
+    }
+
+    #[test]
+    fn scheduled_solo_tree_shrinks_cleanly_on_held_page_without_failing_or_leaking() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use std::sync::Arc;
+
+        use crate::models::inkling2::dflash2::Inkling2VerifyTreeMode;
+        use crate::models::inkling2::sampled_tree::{
+            TEST_SAMPLED_TREE_OVERRIDE, sampled_tree_kernel_supported,
+        };
+        use crate::sampling::SamplingConfig;
+        use crate::stream::Stream;
+        use crate::transformer::paged_kv_cache_adapter::PoolAdmission;
+        use rand::{SeedableRng, rngs::StdRng};
+
+        struct SampledTreeOverrideGuard(Option<bool>);
+        impl Drop for SampledTreeOverrideGuard {
+            fn drop(&mut self) {
+                TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        struct HeldPagesAdmission {
+            held: u32,
+        }
+        impl PoolAdmission for HeldPagesAdmission {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                _grow: &mut dyn FnMut() -> std::result::Result<bool, String>,
+            ) -> bool {
+                false
+            }
+            fn held_blocks(&self) -> u32 {
+                self.held
+            }
+        }
+
+        let _sampled_guard = SampledTreeOverrideGuard(
+            TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.replace(Some(true))),
+        );
+
+        let mut inner = super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+            64, None, 64, 2,
+        );
+        let gen_stream = Stream::generation();
+        let seq = 1u32;
+        // Cursor == 24 in a 32-token page: 8 rows fit in block 0 (0 new blocks needed),
+        // while 16 rows require 1 additional block.
+        let prompt: Vec<u32> = (10u32..34).collect();
+        assert_eq!(prompt.len(), 24);
+        inner
+            .prepare_prefix_sync(seq, &prompt, true, 0x72E1)
+            .expect("prepare");
+        assert!(inner.begin_scheduled_dspark(seq, 0).expect("begin"));
+        {
+            let lane = inner.scheduled_dspark.seq_lanes.get_mut(&seq).unwrap();
+            lane.tree_policy.mode = Inkling2VerifyTreeMode::Auto;
+            lane.tree_policy.lookup_enabled = true;
+            lane.tree_policy.max_tree_rows = 16;
+            lane.tree_policy.fixed_rows = Some(16);
+        }
+        inner
+            .run_paged_prefill_pass(
+                seq,
+                &prompt,
+                0,
+                prompt.len(),
+                0x72E1,
+                true,
+                gen_stream,
+                None,
+            )
+            .expect("prefill");
+        assert!(inner.reserve_scheduled_dspark(seq, 8).expect("reserve 8"));
+
+        let (avail_0, avail_1) = {
+            let rt = inner.paged.as_ref().unwrap();
+            let t0 = rt
+                .coordinator
+                .adapter(0)
+                .unwrap()
+                .block_telemetry()
+                .unwrap();
+            let t1 = rt
+                .coordinator
+                .adapter(1)
+                .unwrap()
+                .block_telemetry()
+                .unwrap();
+            assert_eq!(
+                rt.coordinator
+                    .adapter(0)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+            assert_eq!(
+                rt.coordinator
+                    .adapter(1)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+            (
+                t0.free_blocks.saturating_add(t0.evictable_blocks),
+                t1.free_blocks.saturating_add(t1.evictable_blocks),
+            )
+        };
+        assert!(
+            avail_0 >= 1 && avail_1 >= 1,
+            "test pool must have >=1 free/evictable page in each group to hold (avail_0={avail_0}, avail_1={avail_1})"
+        );
+
+        // 1. Group 1 holds all remaining pages while Group 0 has free pages: optional 16-row
+        //    lookahead must return Ok(false) with ZERO leaked block allocated in Group 0!
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator
+                .adapter_mut(0)
+                .unwrap()
+                .set_admission(Arc::new(HeldPagesAdmission { held: 0 }));
+            rt.coordinator
+                .adapter_mut(1)
+                .unwrap()
+                .set_admission(Arc::new(HeldPagesAdmission { held: avail_1 }));
+        }
+        assert!(
+            !inner
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 16)
+                .expect("held page in Group 1 must return Ok(false), not Err"),
+            "16-row lookahead must be refused when Group 1 pages are held"
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert_eq!(
+                rt.coordinator
+                    .adapter(0)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1,
+                "Group 0 must NOT allocate/leak a block when Group 1 refuses held pages"
+            );
+            assert_eq!(
+                rt.coordinator
+                    .adapter(1)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+        }
+
+        // 2. Group 0 holds all remaining pages (simulating a higher-ranked waiter) while 8 rows
+        //    already fit in the claimed page: `try_verify_scheduled_solo_tree_dflash2` must
+        //    shrink deterministically from 16 -> <= 8 WITHOUT returning Err!
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator
+                .adapter_mut(0)
+                .unwrap()
+                .set_admission(Arc::new(HeldPagesAdmission { held: avail_0 }));
+            rt.coordinator
+                .adapter_mut(1)
+                .unwrap()
+                .set_admission(Arc::new(HeldPagesAdmission { held: avail_1 }));
+        }
+        assert!(
+            !inner
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 16)
+                .expect("held page in Group 0 must return Ok(false), not Err")
+        );
+        assert!(
+            inner
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 8)
+                .expect("already-claimed 8 rows in current page must succeed even with held pages")
+        );
+
+        if !sampled_tree_kernel_supported() {
+            return;
+        }
+        let sampled_params = ChatParams {
+            cache_salt: 0,
+            cache_owner_id: String::new(),
+            cache_root_owner_id: None,
+            max_new_tokens: 32,
+            repetition_penalty: 1.0,
+            repetition_context_size: 0,
+            presence_penalty: 0.0,
+            presence_context_size: 0,
+            frequency_penalty: 0.0,
+            frequency_context_size: 0,
+            max_consecutive_tokens: 0,
+            max_ngram_repeats: 0,
+            ngram_size: 0,
+            sampling_config: Some(SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(16),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+            }),
+            report_performance: false,
+            reuse_cache: true,
+            include_reasoning: false,
+            extra_eos_ids: Vec::new(),
+            enable_mtp: true,
+            mtp_depth: 7,
+            mtp_adaptive_depth: false,
+        };
+        let mut history = prompt.clone();
+        history.push(35);
+        let mut rng = StdRng::seed_from_u64(0x9E1D_1000);
+        let res = inner
+            .try_verify_scheduled_solo_tree_dflash2(ScheduledSoloTreeVerifyRequest {
+                seq_id: seq,
+                anchor: 35,
+                first_position: 24,
+                max_nodes: 16,
+                max_depth: 15,
+                token_history: &history,
+                params: &sampled_params,
+                suppressed_open_token: None,
+                stop_tokens: &[127],
+                rng: &mut rng,
+            })
+            .expect("held-page refusal for >8 rows must shrink cleanly instead of returning Err")
+            .expect("shrunk <=8-node solo tree must engage");
+        assert!(
+            res.tree.tree_nodes <= 8,
+            "solo tree must shrink to <= 8 rows when extra page is held, got {}",
+            res.tree.tree_nodes
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert_eq!(
+                rt.coordinator
+                    .adapter(0)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1,
+                "shrunk solo tree must stay inside the already-claimed page in Group 0"
+            );
+            assert_eq!(
+                rt.coordinator
+                    .adapter(1)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1,
+                "shrunk solo tree must stay inside the already-claimed page in Group 1"
+            );
+        }
+        inner
+            .commit_scheduled_solo_verify_tree_dflash2(
+                seq,
+                &res.tree.accepted_nodes,
+                res.tree.is_contiguous_prefix,
+                &res.tree.emitted_tokens,
+            )
+            .expect("shrunk solo tree commit must succeed cleanly");
+    }
+
+    #[test]
+    fn solo_tree_commits_do_not_bias_1d_adaptive_depth_estimator() {
+        if !crate::engine::persistence::paged_kv_backend_available()
+            || !crate::models::inkling2::sampled_tree::sampled_tree_kernel_supported()
+        {
+            return;
+        }
+        use crate::models::inkling2::dflash2::Inkling2VerifyTreeMode;
+        use crate::models::inkling2::sampled_tree::TEST_SAMPLED_TREE_OVERRIDE;
+        use crate::sampling::SamplingConfig;
+        use crate::stream::Stream;
+        use rand::{SeedableRng, rngs::StdRng};
+
+        struct SampledTreeOverrideGuard(Option<bool>);
+        impl Drop for SampledTreeOverrideGuard {
+            fn drop(&mut self) {
+                TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        struct AdaptiveDepthOverrideGuard(Option<bool>);
+        impl Drop for AdaptiveDepthOverrideGuard {
+            fn drop(&mut self) {
+                TEST_DFLASH2_ADAPTIVE_DEPTH_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        let _sampled_guard = SampledTreeOverrideGuard(
+            TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.replace(Some(true))),
+        );
+        let _adaptive_guard = AdaptiveDepthOverrideGuard(
+            TEST_DFLASH2_ADAPTIVE_DEPTH_OVERRIDE.with(|cell| cell.replace(Some(true))),
+        );
+
+        const FORCED_TOK: u32 = 20;
+        let mut inner = super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+            256,
+            Some(FORCED_TOK),
+            64,
+            2,
+        );
+        let gen_stream = Stream::generation();
+        let seq = 1u32;
+        let prompt = vec![FORCED_TOK; 16];
+        inner
+            .prepare_prefix_sync(seq, &prompt, true, 0xAD01)
+            .expect("prepare");
+        assert!(inner.begin_scheduled_dspark(seq, 0).expect("begin"));
+        {
+            let lane = inner.scheduled_dspark.seq_lanes.get_mut(&seq).unwrap();
+            lane.tree_policy.mode = Inkling2VerifyTreeMode::Auto;
+            lane.tree_policy.lookup_enabled = true;
+            lane.tree_policy.max_tree_rows = 16;
+            lane.tree_policy.fixed_rows = Some(16);
+        }
+        inner
+            .run_paged_prefill_pass(
+                seq,
+                &prompt,
+                0,
+                prompt.len(),
+                0xAD01,
+                true,
+                gen_stream,
+                None,
+            )
+            .expect("prefill");
+
+        let sampled_params = ChatParams {
+            cache_salt: 0,
+            cache_owner_id: String::new(),
+            cache_root_owner_id: None,
+            max_new_tokens: 128,
+            repetition_penalty: 1.0,
+            repetition_context_size: 0,
+            presence_penalty: 0.0,
+            presence_context_size: 0,
+            frequency_penalty: 0.0,
+            frequency_context_size: 0,
+            max_consecutive_tokens: 0,
+            max_ngram_repeats: 0,
+            ngram_size: 0,
+            sampling_config: Some(SamplingConfig {
+                temperature: Some(0.1),
+                top_k: Some(1),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+            }),
+            report_performance: false,
+            reuse_cache: true,
+            include_reasoning: false,
+            extra_eos_ids: Vec::new(),
+            enable_mtp: true,
+            mtp_depth: 7,
+            mtp_adaptive_depth: false,
+        };
+
+        let mut history = prompt.clone();
+        history.push(FORCED_TOK);
+        let mut pos = prompt.len() as u32;
+        let mut rng = StdRng::seed_from_u64(0x1D04_72EE);
+        let mut total_tree_accepted_drafts = 0usize;
+
+        // Interleave 6 high-acceptance solo SAM tree commits with 6 zero-acceptance 1D linear
+        // waves (`drafted = 7, keep = 1 -> accepted = 0`): the 1D adaptive depth estimator must
+        // train exclusively on the 1D waves and drop cleanly to `k = 3` (`M = 4`).
+        for _ in 0..6 {
+            assert!(
+                inner
+                    .reserve_scheduled_dspark(seq, 16)
+                    .expect("reserve tree")
+            );
+            let tree_out = inner
+                .try_verify_scheduled_solo_tree_dflash2(ScheduledSoloTreeVerifyRequest {
+                    seq_id: seq,
+                    anchor: FORCED_TOK,
+                    first_position: pos,
+                    max_nodes: 16,
+                    max_depth: 15,
+                    token_history: &history,
+                    params: &sampled_params,
+                    suppressed_open_token: None,
+                    stop_tokens: &[127],
+                    rng: &mut rng,
+                })
+                .expect("solo tree cycle")
+                .expect("solo tree must engage");
+            assert!(
+                tree_out.tree.accepted_draft_count >= 5,
+                "repeated SAM chain must produce strong solo tree acceptance, got {}",
+                tree_out.tree.accepted_draft_count
+            );
+            total_tree_accepted_drafts += tree_out.tree.accepted_draft_count;
+            inner
+                .commit_scheduled_solo_verify_tree_dflash2(
+                    seq,
+                    &tree_out.tree.accepted_nodes,
+                    tree_out.tree.is_contiguous_prefix,
+                    &tree_out.tree.emitted_tokens,
+                )
+                .expect("commit solo tree");
+            pos += tree_out.tree.accepted_nodes.len() as u32;
+            history.extend_from_slice(&tree_out.tree.emitted_tokens);
+
+            assert!(inner.reserve_scheduled_dspark(seq, 8).expect("reserve 1d"));
+            let _ = inner
+                .verify_scheduled_dspark(&[ScheduledVerifyRow {
+                    seq_id: seq,
+                    first_position: pos,
+                    tokens: vec![FORCED_TOK, 99, 99, 99, 99, 99, 99, 99],
+                    speculative: true,
+                }])
+                .expect("1d linear verify");
+            let commit_res = inner
+                .commit_scheduled_dspark(&[ScheduledVerifyCommit {
+                    seq_id: seq,
+                    keep: 1,
+                }])
+                .expect("1d linear commit");
+            assert!(commit_res.iter().all(Result::is_ok));
+            pos += 1;
+            history.push(FORCED_TOK);
+        }
+
+        assert!(total_tree_accepted_drafts >= 30);
+        let lane = inner.scheduled_dspark.seq_lanes.get_mut(&seq).unwrap();
+        assert_eq!(
+            lane.dflash2_adaptive_depth.observations, 6,
+            "Dflash2AdaptiveDepth must observe only the 6 1D linear waves, never solo tree commits"
+        );
+        assert_eq!(
+            lane.dflash2_adaptive_depth.choose_drafts(7, 2000),
+            3,
+            "interleaved strong solo tree hits + 0% 1D linear acceptance must drop 1D depth to k=3 (M=4)"
+        );
+
+        // Contrast: had tree hits been fed into the 1D estimator, alternating 0 accepted linear
+        // drafts with 7 retained tree hits keeps `p > 0.90` and pins the 1D estimator at k=7 (M=8).
+        let mut contaminated = Dflash2AdaptiveDepth::new(7, true);
+        for _ in 0..6 {
+            contaminated.observe(7, 0);
+            contaminated.observe(7, 7);
+        }
+        assert_eq!(
+            contaminated.choose_drafts(7, 2000),
+            7,
+            "contaminated estimator stays pinned at k=7 (M=8), confirming the regression"
         );
     }
 

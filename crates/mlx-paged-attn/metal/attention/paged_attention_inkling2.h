@@ -183,8 +183,27 @@ inline void paged_attention_inkling2_impl(
     }
     return;
   }
-  if (USE_PARTITIONING && partition_idx * PARTITION_SIZE >= effective_context_len) {
-    return;
+  int first_part = 0;
+  if constexpr (USE_PARTITIONING) {
+    const int part_window_end = HasTree ? (anchor + 1) : effective_context_len;
+    const int part_lower =
+        (sliding_window > 0 && part_window_end > sliding_window)
+            ? (part_window_end - sliding_window)
+            : 0;
+    first_part = part_lower / PARTITION_SIZE;
+  }
+  const int actual_partition_idx = first_part + partition_idx;
+  if constexpr (USE_PARTITIONING) {
+    if (actual_partition_idx * PARTITION_SIZE >= effective_context_len) {
+      if (thread_idx == 0) {
+        const int64_t stat_idx =
+            (int64_t(q_token_idx) * num_heads + head_idx) * max_num_partitions +
+            partition_idx;
+        max_logits[stat_idx] = -INFINITY;
+        exp_sums[stat_idx] = 0.0f;
+      }
+      return;
+    }
   }
 
   uint32_t tree_ancestors = 0u;
@@ -207,7 +226,7 @@ inline void paged_attention_inkling2_impl(
   const int num_blocks_per_partition =
       USE_PARTITIONING ? PARTITION_SIZE / BLOCK_SIZE : num_context_blocks;
   const int start_block_idx =
-      USE_PARTITIONING ? partition_idx * num_blocks_per_partition : 0;
+      USE_PARTITIONING ? actual_partition_idx * num_blocks_per_partition : 0;
   const int end_block_idx =
       MIN(start_block_idx + num_blocks_per_partition, num_context_blocks);
   const int num_blocks = end_block_idx - start_block_idx;
@@ -729,6 +748,7 @@ template <int HEAD_SIZE, int NUM_THREADS, int PARTITION_SIZE>
     const device uchar *gate_raw [[buffer(9)]],
     const device uchar *sink_raw [[buffer(10)]],
     const constant Inkling2AttnExtraParams &extra [[buffer(11)]],
+    const constant int &sliding_window [[buffer(12)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],
@@ -741,8 +761,8 @@ template <int HEAD_SIZE, int NUM_THREADS, int PARTITION_SIZE>
   const int seq_idx = find_seq_idx_varlen(cu_seqlens_q, q_token_idx, num_seqs);
   const int q_seq_start = cu_seqlens_q[seq_idx];
   const int q_len = cu_seqlens_q[seq_idx + 1] - q_seq_start;
-  const int effective_context_len =
-      int(context_lens[seq_idx]) - q_len + (q_token_idx - q_seq_start) + 1;
+  const int anchor = int(context_lens[seq_idx]) - q_len;
+  const int effective_context_len = anchor + (q_token_idx - q_seq_start) + 1;
   const int64_t row = int64_t(q_token_idx) * num_heads + head_idx;
 
   if (effective_context_len <= 0) {
@@ -755,7 +775,15 @@ template <int HEAD_SIZE, int NUM_THREADS, int PARTITION_SIZE>
     return;
   }
 
-  const int count = DIVIDE_ROUND_UP(effective_context_len, PARTITION_SIZE);
+  const int part_window_end =
+      (extra.has_tree != 0u) ? (anchor + 1) : effective_context_len;
+  const int part_lower =
+      (sliding_window > 0 && part_window_end > sliding_window)
+          ? (part_window_end - sliding_window)
+          : 0;
+  const int first_part = part_lower / PARTITION_SIZE;
+  const int end_part = DIVIDE_ROUND_UP(effective_context_len, PARTITION_SIZE);
+  const int count = MIN(MAX(end_part - first_part, 0), max_num_partitions);
   const device float *sums = exp_sums + row * max_num_partitions;
   const device float *maxima = max_logits + row * max_num_partitions;
   const device float *partials =
@@ -855,11 +883,11 @@ template <int HEAD_SIZE, int NUM_THREADS, int PARTITION_SIZE>
 instantiate_paged_attention_inkling2_ktm(
     "paged_attention_inkling2_ktm_hs128_ps0", bfloat16_t, 0, false);
 instantiate_paged_attention_inkling2_ktm(
-    "paged_attention_inkling2_ktm_hs128_ps512", float, 512, false);
+    "paged_attention_inkling2_ktm_hs128_ps512_sw2", float, 512, false);
 instantiate_paged_attention_inkling2_ktm(
     "paged_attention_inkling2_ktm_hs128_ps0_tree", bfloat16_t, 0, true);
 instantiate_paged_attention_inkling2_ktm(
-    "paged_attention_inkling2_ktm_hs128_ps512_tree", float, 512, true);
+    "paged_attention_inkling2_ktm_hs128_ps512_tree_sw2", float, 512, true);
 
 #define instantiate_paged_attention_inkling2_bf16(name, out_type, bs, ps,      \
                                                   has_tree)                    \
@@ -902,25 +930,25 @@ instantiate_paged_attention_inkling2_ktm(
 instantiate_paged_attention_inkling2_bf16(
     "paged_attention_inkling2_bf16_hs128_bs16_ps0", bfloat16_t, 16, 0, false);
 instantiate_paged_attention_inkling2_bf16(
-    "paged_attention_inkling2_bf16_hs128_bs16_ps512", float, 16, 512, false);
+    "paged_attention_inkling2_bf16_hs128_bs16_ps512_sw2", float, 16, 512, false);
 instantiate_paged_attention_inkling2_bf16(
     "paged_attention_inkling2_bf16_hs128_bs32_ps0", bfloat16_t, 32, 0, false);
 instantiate_paged_attention_inkling2_bf16(
-    "paged_attention_inkling2_bf16_hs128_bs32_ps512", float, 32, 512, false);
+    "paged_attention_inkling2_bf16_hs128_bs32_ps512_sw2", float, 32, 512, false);
 instantiate_paged_attention_inkling2_bf16(
     "paged_attention_inkling2_bf16_hs128_bs16_ps0_tree", bfloat16_t, 16, 0,
     true);
 instantiate_paged_attention_inkling2_bf16(
-    "paged_attention_inkling2_bf16_hs128_bs16_ps512_tree", float, 16, 512,
+    "paged_attention_inkling2_bf16_hs128_bs16_ps512_tree_sw2", float, 16, 512,
     true);
 instantiate_paged_attention_inkling2_bf16(
     "paged_attention_inkling2_bf16_hs128_bs32_ps0_tree", bfloat16_t, 32, 0,
     true);
 instantiate_paged_attention_inkling2_bf16(
-    "paged_attention_inkling2_bf16_hs128_bs32_ps512_tree", float, 32, 512,
+    "paged_attention_inkling2_bf16_hs128_bs32_ps512_tree_sw2", float, 32, 512,
     true);
 
-template [[host_name("paged_attention_inkling2_v2_reduce_hs128_ps512")]]
+template [[host_name("paged_attention_inkling2_v2_reduce_hs128_ps512_sw2")]]
 [[kernel]] void paged_attention_inkling2_v2_reduce<128, 256, 512>(
     device bfloat16_t *out [[buffer(0)]],
     device float *lse_out [[buffer(1)]],
@@ -934,6 +962,7 @@ template [[host_name("paged_attention_inkling2_v2_reduce_hs128_ps512")]]
     const device uchar *gate_raw [[buffer(9)]],
     const device uchar *sink_raw [[buffer(10)]],
     const constant Inkling2AttnExtraParams &extra [[buffer(11)]],
+    const constant int &sliding_window [[buffer(12)]],
     threadgroup char *shared_mem [[threadgroup(0)]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
     uint3 threadgroups_per_grid [[threadgroups_per_grid]],

@@ -54,6 +54,7 @@ struct Qwen35QkvPrepParams {
 static_assert(sizeof(Qwen35QkvPrepParams) == 64, "matches the Metal struct");
 
 bool metallib_has_prefill_v2_abi(mlx::core::metal::Device& device);
+bool inkling2_paged_prefill_direct_r21_supported(mlx::core::metal::Device& device);
 
 void dispatch_paged_prefill_attention_gated(
     mlx::core::metal::CommandEncoder& encoder,
@@ -3538,6 +3539,23 @@ void validate_inkling2_paged_attention_inputs(
   validate_inkling2_tree_rows(tree_rows, q.shape(0), op_name);
 }
 
+bool inkling2_prefill_uses_direct_r21(
+    mlx::core::metal::Device& device,
+    int rows,
+    int splits,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    KvDtype kv_dtype,
+    bool has_tree) {
+  return splits == 1 && rows > 16 && !has_tree &&
+      kv_dtype == KvDtype::Int8 && block_size == 32 &&
+      num_kv_heads > 0 && num_q_heads == num_kv_heads * 3 &&
+      head_size == 128 &&
+      mlx::core::fast::paged::inkling2_paged_prefill_direct_r21_supported(device);
+}
+
 void validate_inkling2_paged_prefill_inputs(
     const array& q_staged,
     const array& k_pool,
@@ -3563,6 +3581,7 @@ void validate_inkling2_paged_prefill_inputs(
     int rel_extent,
     KvDtype kv_dtype,
     bool int8_queries,
+    bool direct_r21,
     const char* op_name) {
   namespace paged = mlx::core::fast::paged;
   require_row_contiguous_head_offset(q_staged, op_name, "q_staged");
@@ -3605,9 +3624,11 @@ void validate_inkling2_paged_prefill_inputs(
   if (static_cast<int64_t>(block_table.size()) < needed) {
     prefill_reject(op_name, "block_table too short for committed_tokens + rows");
   }
+  const int64_t min_workspace_floats = direct_r21
+      ? int64_t{1}
+      : paged::paged_prefill_workspace_floats(rows, splits, num_q_heads, head_size);
   if (workspace.dtype() != mlx::core::float32 ||
-      static_cast<int64_t>(workspace.size()) <
-          paged::paged_prefill_workspace_floats(rows, splits, num_q_heads, head_size)) {
+      static_cast<int64_t>(workspace.size()) < min_workspace_floats) {
     prefill_reject(op_name, "workspace too small");
   }
   validate_inkling2_rel_bias_ex(
@@ -3889,12 +3910,18 @@ void Inkling2PagedPrefillAttention::eval_gpu(
   const array* sink = has_gate_sink_ ? &inputs[next_idx++] : nullptr;
   const array* tree_rows = has_tree_ ? &inputs[next_idx++] : nullptr;
 
+  auto& s = stream();
+  auto& d = mlx::core::metal::device(s.device);
+  const bool direct_r21 = inkling2_prefill_uses_direct_r21(
+      d, rows_, splits_, block_size_, num_q_heads_, num_kv_heads_, head_size_,
+      kv_dtype_, has_tree_);
+
   validate_inkling2_paged_prefill_inputs(
       q_staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
       rel_bias, rel_bias_w, gate, sink, tree_rows, committed_tokens_, rows_,
       splits_, max_splits_, block_size_, num_q_heads_, num_kv_heads_,
       head_size_, sliding_window_, rel_extent_, kv_dtype_, int8_queries_,
-      "Inkling2PagedPrefillAttention::eval_gpu");
+      direct_r21, "Inkling2PagedPrefillAttention::eval_gpu");
   const auto [gate_row_stride, sink_row_stride] = validate_inkling2_gate_sink(
       gate, sink, rows_, num_q_heads_, head_size_,
       "Inkling2PagedPrefillAttention::eval_gpu");
@@ -3927,8 +3954,6 @@ void Inkling2PagedPrefillAttention::eval_gpu(
   }
   outputs[ws_idx].copy_shared_buffer(workspace);
 
-  auto& s = stream();
-  auto& d = mlx::core::metal::device(s.device);
   auto& encoder = mlx::core::metal::get_command_encoder(s);
   const bool use_int8_q =
       int8_queries_ && paged::paged_prefill_int8_queries_supported(d);
@@ -4088,11 +4113,14 @@ std::vector<array> inkling2_paged_prefill_attention(
   const array* gate_ptr = gate_prep ? &(*gate_prep) : nullptr;
   const array* sink_ptr = sink_prep ? &(*sink_prep) : nullptr;
   const array* tree_ptr = tree_prep ? &(*tree_prep) : nullptr;
+  const bool direct_r21 = inkling2_prefill_uses_direct_r21(
+      dev, rows, splits, block_size, num_q_heads, num_kv_heads, head_size,
+      kv_dtype, tree_prep.has_value());
   validate_inkling2_paged_prefill_inputs(
       staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace,
       rel_ptr, rel_w_ptr, gate_ptr, sink_ptr, tree_ptr, committed_tokens, rows,
       splits, max_splits, block_size, num_q_heads, num_kv_heads, head_size,
-      sliding_window, rel_extent, kv_dtype, int8_queries, op_name);
+      sliding_window, rel_extent, kv_dtype, int8_queries, direct_r21, op_name);
 
   std::vector<array> inputs = {
       staged, k_pool, v_pool, k_scale, v_scale, block_table, workspace};

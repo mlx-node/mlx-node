@@ -53,6 +53,81 @@ use super::state_disk::{
     planned_rolling_checkpoints, poll_restore_ticket, start_global_chain_prefetch,
 };
 
+/// Compute the exact Group 1 (SWA) lookahead rows needed by one scheduled decode
+/// `row` in `claim_step_rows`, gating extra solo-tree headroom (`> 8` up to `16`)
+/// strictly on the exact solo-tree execution eligibility checks and capping by
+/// `remaining.min(16)` so ineligible or short-remaining turns never evict idle
+/// SWA caches for pages they will never allocate.
+fn scheduled_decode_swa_lookahead<P>(
+    inner: &Inkling2Inner,
+    turn: Option<
+        &crate::engine::scheduler::TurnState<crate::engine::hybrid_scheduler::ScheduledTurn<P>>,
+    >,
+    row: &crate::engine::scheduler::StepRow,
+    solo_decode_step: bool,
+) -> u32 {
+    let lane = inner.scheduled_dspark.seq_lanes.get(&row.seq_id);
+    if let Some(turn) = turn {
+        let effective_generated = turn
+            .payload
+            .generated_tokens
+            .len()
+            .saturating_add(usize::from(!turn.payload.pending_token_emitted));
+        let max_new = turn.payload.params.max_new_tokens.max(0) as usize;
+        let remaining = max_new.saturating_sub(effective_generated);
+        if remaining == 0 {
+            return 0;
+        }
+        let has_spec = turn.payload.scheduled_speculation.is_some();
+        let cap = if has_spec {
+            (row.num_tokens as usize)
+                .saturating_sub(1)
+                .min(remaining.saturating_sub(1))
+        } else {
+            0
+        };
+        let linear_lookahead = u32::try_from(cap.saturating_add(1)).unwrap_or(u32::MAX);
+        let tree_max_depth = remaining.saturating_sub(1).min(15);
+        let cut_touches_tree = turn
+            .payload
+            .reasoning_tracker
+            .thinking_cut()
+            .as_ref()
+            .is_some_and(|c| c.touches(tree_max_depth));
+        let draft_block_size = inner.dflash2.as_ref().map(|d| d.config.block_size);
+        let solo_tree_eligible = solo_decode_step
+            && has_spec
+            && cap >= 1
+            && remaining > 1
+            && !cut_touches_tree
+            && inner.scheduled_dspark.lane_batch.is_none()
+            && draft_block_size.is_some_and(|bs| turn.payload.params.mtp_depth >= bs.max(1))
+            && super::sampled_tree::sampled_tree_params_supported(&turn.payload.params)
+            && lane.is_some_and(|lane| {
+                matches!(lane.ctx, super::dflash2::Inkling2DraftContext::Dflash2(_))
+                    && lane.tree_policy.tree_path_active()
+                    && lane.open.is_none()
+                    && lane.open_tree.is_none()
+            });
+        if solo_tree_eligible && let Some(lane) = lane {
+            let mut tree_cap = lane.tree_policy.max_tree_rows.min(16).min(remaining);
+            if let Some(fixed) = lane.tree_policy.fixed_rows {
+                tree_cap = tree_cap.min(fixed.max(1));
+            }
+            linear_lookahead.max(u32::try_from(tree_cap).unwrap_or(16))
+        } else {
+            linear_lookahead
+        }
+    } else if lane.is_some() {
+        let active_block = u32::try_from(inner.active_draft_block_size().unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+        row.num_tokens.max(1).min(active_block)
+    } else {
+        row.num_tokens.max(1)
+    }
+}
+
 /// Family-specific commands routed to Inkling-2-Mini's dedicated model thread.
 pub(crate) enum Inkling2FamilyCommand {
     /// Flush waiting ordinary states (if persistent) and close the SSD cache tier by `deadline_ms`
@@ -2726,11 +2801,20 @@ impl HybridSchedulerBackend for Inkling2Inner {
         let solo_decode_step = plan
             .rows
             .iter()
-            .filter(|row| row.kind == crate::engine::scheduler::StepKind::Decode)
+            .filter(|row| {
+                row.kind == crate::engine::scheduler::StepKind::Decode
+                    && !row.cancel_snapshot
+                    && !state.decode_row_pending_ends_turn(row.seq_id)
+            })
             .count()
             == 1;
         for row in &plan.rows {
             if row.cancel_snapshot {
+                continue;
+            }
+            if row.kind == crate::engine::scheduler::StepKind::Decode
+                && state.decode_row_pending_ends_turn(row.seq_id)
+            {
                 continue;
             }
             let target_total = match row.kind {
@@ -2744,30 +2828,15 @@ impl HybridSchedulerBackend for Inkling2Inner {
                         .as_ref()
                         .and_then(|rt| rt.coordinator.request_token_count_all(row.seq_id).ok())
                         .unwrap_or(row.token_start);
-                    let lookahead = if let Some(lane) =
-                        state.inner.scheduled_dspark.seq_lanes.get(&row.seq_id)
-                    {
-                        let base_lookahead =
-                            u32::try_from(state.inner.active_draft_block_size().unwrap_or(0))
-                                .unwrap_or(0)
-                                .saturating_add(1);
-                        let solo_tree_capable = solo_decode_step
-                            && state.inner.dflash2.is_some()
-                            && matches!(lane.ctx, super::dflash2::Inkling2DraftContext::Dflash2(_))
-                            && lane.tree_policy.tree_path_active()
-                            && super::sampled_tree::sampled_tree_active();
-                        if solo_tree_capable {
-                            base_lookahead.max(
-                                u32::try_from(lane.tree_policy.max_tree_rows)
-                                    .unwrap_or(16)
-                                    .min(16),
-                            )
-                        } else {
-                            base_lookahead
-                        }
-                    } else {
-                        row.num_tokens.max(1)
-                    };
+                    let lookahead = scheduled_decode_swa_lookahead(
+                        &state.inner,
+                        state.running_turn(row.seq_id),
+                        row,
+                        solo_decode_step,
+                    );
+                    if lookahead == 0 {
+                        continue;
+                    }
                     cur.saturating_add(lookahead)
                 }
             };
@@ -3200,7 +3269,7 @@ impl HybridSchedulerBackend for Inkling2Inner {
     fn try_verify_scheduled_solo_tree(
         &mut self,
         req: crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest<'_>,
-    ) -> Result<Option<crate::engine::backend::DsparkTreeGreedyResult>> {
+    ) -> Result<Option<crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyResult>> {
         self.try_verify_scheduled_solo_tree_dflash2(req)
     }
 
@@ -18907,6 +18976,286 @@ pub(crate) mod tests {
                 .is_live_all(seq_idle),
             "speculative lookahead on tight 2-block pool must reclaim idle seq 1"
         );
+    }
+
+    #[test]
+    fn claim_step_rows_does_not_evict_idle_swa_owner_for_ineligible_tree_turns() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        use crate::engine::penalties::ReasoningTracker;
+        use crate::engine::scheduler::{StepKind, StepPlan, StepRow};
+        use crate::models::inkling2::Inkling2Inner;
+        use crate::models::inkling2::dflash2::Inkling2VerifyTreeMode;
+        use crate::models::inkling2::sampled_tree::{
+            TEST_SAMPLED_TREE_OVERRIDE, sampled_tree_kernel_supported,
+        };
+        use crate::sampling::SamplingConfig;
+
+        struct SampledTreeOverrideGuard(Option<bool>);
+        impl Drop for SampledTreeOverrideGuard {
+            fn drop(&mut self) {
+                TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        let _sampled_guard = SampledTreeOverrideGuard(
+            TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.replace(Some(true))),
+        );
+
+        let inner = build_synthetic_dflash2_inner_with_window(256, Some(20), 64, 2);
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel::<Inkling2Cmd>();
+        let (reply, _done_rx) = tokio::sync::oneshot::channel();
+        let sampled_cfg = ChatConfig {
+            max_new_tokens: Some(32),
+            temperature: Some(1.0),
+            top_p: Some(1.0),
+            top_k: Some(16),
+            min_p: Some(0.0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            enable_mtp: Some(true),
+            mtp_depth: Some(7),
+            reasoning_effort: Some("none".to_string()),
+            reuse_cache: Some(true),
+            cache_salt: Some("swa-headroom-gate".to_string()),
+            cache_owner_id: Some("active".to_string()),
+            ..ChatConfig::default()
+        };
+        tx.send(Inkling2Cmd::Chat(Box::new(ChatCmd::SessionStart {
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            }],
+            config: sampled_cfg,
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })))
+        .expect("send SessionStart");
+
+        // Drive pass 1: admits `"active"` and runs prefill, leaving it ready for decode.
+        let _ = sched.drive(&mut rx);
+        let seq_active = *sched
+            .owner_sequences
+            .get("active")
+            .expect("active owner seq");
+        assert!(
+            sched.running_turn(seq_active).is_some(),
+            "active turn must be running after prefill pass"
+        );
+        assert!(
+            sched
+                .inner
+                .scheduled_dspark
+                .seq_lanes
+                .contains_key(&seq_active),
+            "active turn must have a live scheduled DFlash2 lane"
+        );
+        {
+            let lane = sched
+                .inner
+                .scheduled_dspark
+                .seq_lanes
+                .get_mut(&seq_active)
+                .unwrap();
+            lane.tree_policy.mode = Inkling2VerifyTreeMode::Auto;
+            lane.tree_policy.max_tree_rows = 16;
+            lane.tree_policy.fixed_rows = None;
+        }
+
+        // Align `seq_active` to `cur % 32 == 24` so a <= 8-row 1D wave fits inside the
+        // current 32-token SWA block (0 extra blocks) while a 16-row solo tree requires +1 block.
+        let target_cur = {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            let cur = rt.coordinator.request_token_count_all(seq_active).unwrap();
+            let pad = if cur % 32 <= 24 {
+                24 - (cur % 32)
+            } else {
+                32 - (cur % 32) + 24
+            };
+            if pad > 0 {
+                let pad_toks = vec![20u32; pad as usize];
+                rt.coordinator
+                    .record_tokens_all(seq_active, &pad_toks)
+                    .unwrap();
+            }
+            let aligned = rt.coordinator.request_token_count_all(seq_active).unwrap();
+            assert_eq!(aligned % 32, 24);
+            aligned
+        };
+
+        // Occupy EVERY remaining free SWA block with finalized idle cached owner(s), 1 block
+        // (32 unique tokens <= sliding_window=64) per owner so neither prefix-cache dedup nor
+        // SWA window trimming returns blocks to the free list.
+        let mut idle_seqs = Vec::new();
+        {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            let mut next_idle = 900u32;
+            loop {
+                let swa_free = rt
+                    .coordinator
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks;
+                if swa_free == 0 {
+                    break;
+                }
+                let idle_toks = vec![1000u32 + next_idle; 32];
+                rt.coordinator.reset_scheduled_request(next_idle).unwrap();
+                rt.coordinator
+                    .record_tokens_all(next_idle, &idle_toks)
+                    .unwrap();
+                rt.coordinator
+                    .finalize_keep_live_all(next_idle, &[], 0x1D1E + u64::from(next_idle))
+                    .unwrap();
+                let swa_free_after = rt
+                    .coordinator
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks;
+                assert!(
+                    swa_free_after < swa_free,
+                    "each distinct 32-token idle owner must consume 1 SWA block (before={swa_free}, after={swa_free_after})"
+                );
+                idle_seqs.push(next_idle);
+                next_idle += 1;
+            }
+            assert!(
+                !idle_seqs.is_empty(),
+                "must have at least one idle cached SWA owner occupying remaining SWA blocks"
+            );
+            let swa_tel = rt
+                .coordinator
+                .sliding_adapter()
+                .unwrap()
+                .block_telemetry()
+                .unwrap();
+            assert_eq!(swa_tel.free_blocks, 0);
+            assert_eq!(swa_tel.evictable_blocks, 0);
+        }
+
+        let make_plan = |num_tokens: u32| StepPlan {
+            global_step: 1,
+            rows: vec![StepRow {
+                seq_id: seq_active,
+                kind: StepKind::Decode,
+                token_start: target_cur,
+                num_tokens,
+                cancel_snapshot: false,
+            }],
+            contended: false,
+            leader_cut: None,
+            prefill_pass_ms: None,
+        };
+        let all_idle_live = |s: &Inkling2SchedulerState| -> bool {
+            let coord = &s.inner.paged.as_ref().unwrap().coordinator;
+            idle_seqs.iter().all(|&seq| coord.is_live_all(seq))
+        };
+
+        // Case 1: short pinned `mtp_depth = 3 < block_size = 7` -> must NOT evict idle SWA owner!
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.params.mtp_depth = 3;
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(4));
+            assert!(
+                all_idle_live(&sched),
+                "short pinned mtp_depth turn must not evict idle SWA owner"
+            );
+        }
+        // Case 2: active repetition penalty -> must NOT evict idle SWA owner!
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.params.mtp_depth = 7;
+            turn.payload.params.repetition_penalty = 1.1;
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(8));
+            assert!(
+                all_idle_live(&sched),
+                "penalized turn must not evict idle SWA owner"
+            );
+        }
+        // Case 3: greedy temperature -> must NOT evict idle SWA owner!
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.params.repetition_penalty = 1.0;
+            turn.payload.params.sampling_config = Some(SamplingConfig {
+                temperature: Some(0.0),
+                top_k: Some(16),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+            });
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(8));
+            assert!(
+                all_idle_live(&sched),
+                "greedy turn must not evict idle SWA owner"
+            );
+        }
+        // Case 4: unsupported top_k > 256 -> must NOT evict idle SWA owner!
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.params.sampling_config = Some(SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(512),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+            });
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(8));
+            assert!(
+                all_idle_live(&sched),
+                "unsupported top_k turn must not evict idle SWA owner"
+            );
+        }
+        // Case 5: small remaining budget (`remaining == 3`) -> lookahead capped by `remaining.min(16)`!
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.params.sampling_config = Some(SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(16),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+            });
+            // `pending_token_emitted == false`, `generated_tokens.len() == 0` -> `remaining = 4 - 1 = 3`.
+            turn.payload.params.max_new_tokens = 4;
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(8));
+            assert!(
+                all_idle_live(&sched),
+                "turn with remaining=3 must cap SWA lookahead to 3 and not evict idle SWA owner"
+            );
+        }
+        // Case 6: active thinking cut touching tree depth -> must NOT evict idle SWA owner!
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.params.max_new_tokens = 32;
+            turn.payload.reasoning_tracker = ReasoningTracker::new(true, Some(4), &[120]);
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(8));
+            assert!(
+                all_idle_live(&sched),
+                "turn with thinking cut touching tree depth must not evict idle SWA owner"
+            );
+        }
+        // Case 7 (Contrast): truly eligible solo sampled tree turn DOES reclaim 1 idle SWA owner
+        // for its 16-row lookahead, confirming the pool was genuinely tight in Cases 1..=6.
+        if sampled_tree_kernel_supported() {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.reasoning_tracker = ReasoningTracker::new(false, None, &[]);
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(8));
+            assert!(
+                !all_idle_live(&sched),
+                "eligible solo sampled tree turn with remaining=31 must reclaim idle SWA headroom for 16 rows"
+            );
+        }
     }
 }
 

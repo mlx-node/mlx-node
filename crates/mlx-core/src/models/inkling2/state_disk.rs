@@ -5247,7 +5247,12 @@ impl Inkling2Restore {
 ///
 /// Bump whenever fused Metal kernels or projection/norm rounding order change so cached SSD
 /// prefixes produced by an older build are never adopted and extended under different arithmetic.
-const INKLING2_FORWARD_ARITH_VERSION: &str = "v5";
+///
+/// - `v6`: Metal BF16 `LoopController` auto-compaction under `MLX_INKLING2_LOOP_BF16=auto`
+///   plus threadgroup-SRAM INT8 prefill attention kernels.
+/// - `v7`: Metal INT8×INT8 `q8q` query path enabled on SWA prefill and chunk-0 `direct_r21`
+///   prefill, plus fused ShortConv+AttnRes / LoopCtrl+RMSNorm and NAX MoE kernels.
+const INKLING2_FORWARD_ARITH_VERSION: &str = "v7";
 
 fn query_precision_tag(int8_query_from: Option<u32>) -> String {
     match int8_query_from {
@@ -5261,6 +5266,7 @@ fn query_precision_tag(int8_query_from: Option<u32>) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ForwardArithmeticSettings {
     nax: u8,
+    gpu_cores: u32,
     loop_bf16: &'static str,
     lctrl_min: i64,
     lctrl_max: i64,
@@ -5287,6 +5293,20 @@ impl ForwardArithmeticSettings {
             #[cfg(not(target_os = "macos"))]
             {
                 0u8
+            }
+        };
+        // `inkling2_use_int8_queries` / verify split count depends on GPU core count
+        // (e.g. 10-core vs 40-core M-series selects different splits -> pages_per_split ->
+        // INT8 vs BF16 verify queries), so include `gpu_cores` in the persistent identity.
+        let gpu_cores = {
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: pure read-only process-cached FFI getter returning GPU core count.
+                unsafe { mlx_sys::mlx_gpu_core_count() }.max(0) as u32
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                0u32
             }
         };
         let cuda_active = crate::accelerator::cuda_ops_available();
@@ -5323,6 +5343,7 @@ impl ForwardArithmeticSettings {
         };
         Self {
             nax,
+            gpu_cores,
             loop_bf16: super::attn_res::loop_bf16_override_tag(),
             lctrl_min,
             lctrl_max,
@@ -5342,8 +5363,9 @@ impl ForwardArithmeticSettings {
 
     fn tag(&self) -> String {
         let mut tag = format!(
-            "{INKLING2_FORWARD_ARITH_VERSION}:nax={}:lbf16={}:lctrl={}-{}:rtr={}-{}:moef={}:arvec4={}:moem={}:moer={}:moec={}",
+            "{INKLING2_FORWARD_ARITH_VERSION}:nax={}:cores={}:lbf16={}:lctrl={}-{}:rtr={}-{}:moef={}:arvec4={}:moem={}:moer={}:moec={}",
             self.nax,
+            self.gpu_cores,
             self.loop_bf16,
             self.lctrl_min,
             self.lctrl_max,
@@ -9706,7 +9728,7 @@ mod tests {
             "distinct NAX/arithmetic modes must not collide"
         );
 
-        // Changing arithmetic epoch (v3 -> current v4 after fused Q5_K MoE) must reject v3 prefixes.
+        // Changing arithmetic epoch (v3 -> current v7) must reject v3 prefixes.
         let v3_arith = arith_tag.replacen(INKLING2_FORWARD_ARITH_VERSION, "v3", 1);
         let v3_kv = ColdCacheFingerprint::from_components([
             b"inkling2-path-kv:v2".as_slice(),
@@ -9727,6 +9749,7 @@ mod tests {
     fn forward_arithmetic_settings_tag_isolates_cuda_sm_from_metal() {
         let base_settings = ForwardArithmeticSettings {
             nax: 0,
+            gpu_cores: 40,
             loop_bf16: "auto",
             lctrl_min: 1,
             lctrl_max: 32,
@@ -9744,7 +9767,7 @@ mod tests {
         };
         let metal_tag = base_settings.tag();
         let expected_metal_tag = format!(
-            "{INKLING2_FORWARD_ARITH_VERSION}:nax=0:lbf16=auto:lctrl=1-32:rtr=1-1024:moef=1:arvec4=32:moem=0:moer=8192:moec=-1"
+            "{INKLING2_FORWARD_ARITH_VERSION}:nax=0:cores=40:lbf16=auto:lctrl=1-32:rtr=1-1024:moef=1:arvec4=32:moem=0:moer=8192:moec=-1"
         );
         assert_eq!(
             metal_tag, expected_metal_tag,
@@ -9924,6 +9947,435 @@ mod tests {
                     && !current_tag.contains(":lcfast="),
                 "Non-CUDA host tag must not include CUDA suffixes, got {current_tag}"
             );
+        }
+    }
+
+    #[test]
+    fn forward_arith_v7_isolates_v6_upgrade_and_rollback() {
+        use crate::disk_tier::CacheDisk;
+        use crate::disk_tier::state_disk::lineage_keys;
+        use mlx_paged_attn::{ColdCacheBlock, ColdCacheLayout, ColdLayerBlock, ColdObject};
+
+        #[derive(Clone)]
+        struct EpochDummyState(u64);
+
+        impl StateBytes for EpochDummyState {
+            fn state_bytes(&self) -> u64 {
+                self.0
+            }
+        }
+
+        struct EpochDummyCodec;
+
+        impl StateDiskCodec for EpochDummyCodec {
+            type State = EpochDummyState;
+            type EncodeCtx<'a> = ();
+
+            fn encode_into(
+                &self,
+                _ctx: (),
+                _spans: &[u64],
+                _entry: &Entry<EpochDummyState>,
+                _state: &EpochDummyState,
+                into: &mut [u8],
+            ) -> Option<u32> {
+                into.fill(0x5A);
+                Some(0)
+            }
+
+            fn adopt_copy(&self, spans: &[u64], _label: &ColdStateLabel) -> Option<(u64, u32)> {
+                Some((spans.iter().sum(), 0))
+            }
+        }
+
+        assert_eq!(INKLING2_FORWARD_ARITH_VERSION, "v7");
+
+        let metal_auto = ForwardArithmeticSettings {
+            nax: 0,
+            gpu_cores: 40,
+            loop_bf16: "auto",
+            lctrl_min: 1,
+            lctrl_max: 32,
+            rtr_min: 1,
+            rtr_max: 1024,
+            moe_fused: 1,
+            attn_res_vec4_max_t: 32,
+            moe_mode: 0,
+            moe_max_rows: 8192,
+            moe_col_cutoff_override: -1,
+            cuda_active: false,
+            cuda_sm: None,
+            bf16_proj_q8_cuda: false,
+            cuda_fast: false,
+        };
+        let v7_tag = metal_auto.tag();
+        assert!(
+            v7_tag.starts_with("v7:nax=0:cores=40:lbf16=auto:"),
+            "current Metal auto tag must start with v7 epoch: {v7_tag}"
+        );
+        let v6_tag = v7_tag.replacen("v7:", "v6:", 1);
+        assert!(
+            v6_tag.starts_with("v6:nax=0:cores=40:lbf16=auto:"),
+            "legacy v6 Metal auto tag must differ only by epoch: {v6_tag}"
+        );
+
+        let cfg = tiny_inkling2_config();
+        let cfg_json = serde_json::to_vec(&cfg).expect("serialize tiny config");
+        let model_dir = Path::new("/tmp/inkling2-epoch-v6-v7-test");
+        let block_size = 32u32;
+        let geom_desc = "inkling2-epoch-v6-v7-geom";
+        let make_identity = |arith_tag: &str| -> PersistentIdentity {
+            let kv = ColdCacheFingerprint::from_components([
+                b"inkling2-path-kv:v2".as_slice(),
+                model_dir.to_string_lossy().as_bytes(),
+                cfg_json.as_slice(),
+                b"int8",
+                b"int8@128",
+                arith_tag.as_bytes(),
+                &block_size.to_le_bytes(),
+            ]);
+            let state = ColdCacheFingerprint::from_components([
+                b"inkling2-path-state:v2".as_slice(),
+                kv.as_bytes().as_slice(),
+                geom_desc.as_bytes(),
+            ]);
+            let namespace = state.to_hex()[..32].to_string();
+            PersistentIdentity {
+                namespace,
+                state,
+                kv,
+            }
+        };
+
+        let v6_id = make_identity(&v6_tag);
+        let v7_id = make_identity(&v7_tag);
+        assert_ne!(
+            v7_id.kv, v6_id.kv,
+            "v7 and v6 KV fingerprints must be mutually incompatible"
+        );
+        assert_ne!(
+            v7_id.state, v6_id.state,
+            "v7 and v6 state fingerprints must be mutually incompatible"
+        );
+        assert_ne!(
+            v7_id.namespace, v6_id.namespace,
+            "v7 and v6 persistent namespaces must not collide"
+        );
+
+        // Exercise real persistent DiskTier + StateDiskEngine + HybridStateStore lookup
+        // on disk (pure CPU, no GPU required) for both upgrade (v6 -> v7) and rollback (v7 -> v6).
+        let temp_root =
+            std::env::temp_dir().join(format!("inkling2-arith-v6-v7-{}", uuid::Uuid::new_v4()));
+        struct TempCleanup(std::path::PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = TempCleanup(temp_root.clone());
+
+        let tokens: Vec<u32> = (1000u32..(1000u32 + block_size)).collect();
+        // `HybridStateStore::lookup` matches strictly shorter prefixes (`depth < |prompt|`),
+        // so probe with a continuation prompt that extends past the seeded block.
+        let mut query_tokens = tokens.clone();
+        query_tokens.push(9999);
+
+        let open_persistent = |cache_dir: &Path, id: &PersistentIdentity| -> Arc<DiskTier> {
+            let opts = DiskTierOptions {
+                cache_disk: CacheDisk::Bytes(64u64 << 20),
+                persistent: true,
+                cache_dir: Some(cache_dir.to_path_buf()),
+                temp_root: Some(temp_root.clone()),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let cloned = PersistentIdentity {
+                    namespace: id.namespace.clone(),
+                    state: id.state,
+                    kv: id.kv,
+                };
+                let tier = open_disk_tier(&opts, move || Some(cloned), 64)
+                    .expect("open persistent epoch tier");
+                if tier.persistent {
+                    return tier;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "namespace lock for {} did not release in time",
+                    id.namespace
+                );
+                let _ = tier.close(Instant::now() + Duration::from_secs(1));
+                drop(tier);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let seed_prefix = |cache_dir: &Path, id: &PersistentIdentity| {
+            let tier = open_persistent(cache_dir, id);
+            let kv_keys = lineage_keys(
+                ColdGroup::Kv,
+                tier.kv_fingerprint,
+                Lineage::text(&tokens, 0),
+                block_size,
+            );
+            assert_eq!(kv_keys.len(), 1);
+            let block = ColdCacheBlock {
+                key: kv_keys[0],
+                fingerprint: tier.kv_fingerprint,
+                tokens: tokens.clone(),
+                layout: ColdCacheLayout {
+                    block_size,
+                    num_layers: 1,
+                    num_kv_heads: 1,
+                    head_size: 8,
+                    cache_dtype: "int8".to_string(),
+                    key_bytes_per_layer: 16,
+                    value_bytes_per_layer: 16,
+                },
+                layers: vec![ColdLayerBlock {
+                    keys: vec![0xA5; 16],
+                    values: vec![0x5A; 16],
+                }],
+            };
+            assert!(
+                tier.manager
+                    .offer(
+                        ColdObject::Block(block),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .expect("offer kv block")
+                    .is_none(),
+                "kv block must enqueue"
+            );
+
+            let mut store = HybridStateStore::<EpochDummyState>::new(block_size);
+            let mut engine = StateDiskEngine::new(
+                Arc::clone(&tier),
+                vec![64],
+                geom_desc.to_string(),
+                64,
+                EpochDummyCodec,
+            )
+            .expect("create state disk engine");
+            let entry_id = store
+                .insert(
+                    Lineage::text(&tokens, 0),
+                    EpochDummyState(64),
+                    StateClass::Ordinary,
+                )
+                .expect("insert prefix entry")
+                .id;
+            let step = engine.persist(&mut store, None, entry_id, true, ());
+            assert!(
+                matches!(step.status, PersistStatus::Started | PersistStatus::Durable),
+                "expected state write to start/land, got {:?}",
+                step.status
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.writing() {
+                assert!(engine.await_landing(deadline), "state write must land");
+                engine.poll_offload(&mut store);
+            }
+            assert!(
+                store
+                    .get(entry_id)
+                    .and_then(|entry| entry.disk())
+                    .is_some_and(|copy| copy.landed),
+                "persisted state entry must have landed on SSD"
+            );
+            assert!(
+                tier.close(Instant::now() + Duration::from_secs(5)),
+                "seed tier close must flush"
+            );
+            drop(engine);
+            drop(tier);
+        };
+
+        let probe_store = |cache_dir: &Path, id: &PersistentIdentity| -> (u64, bool) {
+            let tier = open_persistent(cache_dir, id);
+            let mut store = HybridStateStore::<EpochDummyState>::new(block_size);
+            let mut engine = StateDiskEngine::new(
+                Arc::clone(&tier),
+                vec![64],
+                geom_desc.to_string(),
+                64,
+                EpochDummyCodec,
+            )
+            .expect("create probe engine");
+            let adopted = engine.adopt_all(&mut store, false);
+            let hit = store
+                .lookup(Lineage::text(&query_tokens, 0))
+                .is_some_and(|h| h.depth == block_size as usize);
+            assert!(
+                tier.close(Instant::now() + Duration::from_secs(5)),
+                "probe tier close"
+            );
+            drop(engine);
+            drop(tier);
+            (adopted, hit)
+        };
+
+        // 1. Upgrade path (`v6 -> v7`): prefix persisted under `v6` is readable by `v6`,
+        //    rejected when opened under `v7` (both namespace isolation and direct fingerprint check).
+        let upgrade_dir = temp_root.join("upgrade-cache");
+        std::fs::create_dir_all(&upgrade_dir).expect("create upgrade cache dir");
+        seed_prefix(&upgrade_dir, &v6_id);
+        assert_eq!(
+            probe_store(&upgrade_dir, &v6_id),
+            (1, true),
+            "v6 store must adopt and find its own persisted prefix"
+        );
+        assert_eq!(
+            probe_store(&upgrade_dir, &v7_id),
+            (0, false),
+            "upgrading to v7 must reject persisted v6 prefixes"
+        );
+        let v7_fp_in_v6_dir = PersistentIdentity {
+            namespace: v6_id.namespace.clone(),
+            state: v7_id.state,
+            kv: v7_id.kv,
+        };
+        assert_eq!(
+            probe_store(&upgrade_dir, &v7_fp_in_v6_dir),
+            (0, false),
+            "v7 fingerprint must reject v6 objects even within the same directory"
+        );
+
+        // 2. Rollback path (`v7 -> v6`): prefix persisted under `v7` is readable by `v7`,
+        //    rejected when rolled back to `v6` (both namespace isolation and direct fingerprint check).
+        let rollback_dir = temp_root.join("rollback-cache");
+        std::fs::create_dir_all(&rollback_dir).expect("create rollback cache dir");
+        seed_prefix(&rollback_dir, &v7_id);
+        assert_eq!(
+            probe_store(&rollback_dir, &v7_id),
+            (1, true),
+            "v7 store must adopt and find its own persisted prefix"
+        );
+        assert_eq!(
+            probe_store(&rollback_dir, &v6_id),
+            (0, false),
+            "rolling back to v6 must reject persisted v7 prefixes"
+        );
+        let v6_fp_in_v7_dir = PersistentIdentity {
+            namespace: v7_id.namespace.clone(),
+            state: v6_id.state,
+            kv: v6_id.kv,
+        };
+        assert_eq!(
+            probe_store(&rollback_dir, &v6_fp_in_v7_dir),
+            (0, false),
+            "v6 fingerprint must reject v7 objects even within the same directory"
+        );
+    }
+
+    #[test]
+    fn forward_arith_v7_isolates_distinct_gpu_core_counts() {
+        // Identical v7 epoch, identical `int8_query_from = Some(128)`, identical `nax = 1`:
+        // differing GPU core counts (e.g. 10-core vs 40-core M-series) select different
+        // verify split counts -> pages_per_split -> INT8 vs BF16 verify query precisions,
+        // so persistent SSD identities MUST isolate them.
+        assert_eq!(INKLING2_FORWARD_ARITH_VERSION, "v7");
+        let cores_10 = ForwardArithmeticSettings {
+            nax: 1,
+            gpu_cores: 10,
+            loop_bf16: "auto",
+            lctrl_min: 1,
+            lctrl_max: 32,
+            rtr_min: 1,
+            rtr_max: 1024,
+            moe_fused: 1,
+            attn_res_vec4_max_t: 32,
+            moe_mode: 0,
+            moe_max_rows: 8192,
+            moe_col_cutoff_override: -1,
+            cuda_active: false,
+            cuda_sm: None,
+            bf16_proj_q8_cuda: false,
+            cuda_fast: false,
+        };
+        let cores_40 = ForwardArithmeticSettings {
+            gpu_cores: 40,
+            ..cores_10
+        };
+
+        let tag_10 = cores_10.tag();
+        let tag_40 = cores_40.tag();
+        assert!(tag_10.starts_with("v7:nax=1:cores=10:"));
+        assert!(tag_40.starts_with("v7:nax=1:cores=40:"));
+        assert_ne!(
+            tag_10, tag_40,
+            "10-core and 40-core arithmetic tags must not alias"
+        );
+
+        let cfg = tiny_inkling2_config();
+        let cfg_json = serde_json::to_vec(&cfg).expect("serialize tiny config");
+        let dir = Path::new("/tmp/inkling2-gpu-cores-isolation-test");
+        let block_size = 32u32;
+        let q_tag = query_precision_tag(Some(128));
+        let make_id = |arith_tag: &str| {
+            let kv = ColdCacheFingerprint::from_components([
+                b"inkling2-path-kv:v2".as_slice(),
+                dir.to_string_lossy().as_bytes(),
+                cfg_json.as_slice(),
+                b"int8",
+                q_tag.as_bytes(),
+                arith_tag.as_bytes(),
+                &block_size.to_le_bytes(),
+            ]);
+            let state = ColdCacheFingerprint::from_components([
+                b"inkling2-path-state:v2".as_slice(),
+                kv.as_bytes().as_slice(),
+                b"inkling2-gpu-cores-geom".as_slice(),
+            ]);
+            let namespace = state.to_hex()[..32].to_string();
+            (kv, state, namespace)
+        };
+        let (kv_10, state_10, ns_10) = make_id(&tag_10);
+        let (kv_40, state_40, ns_40) = make_id(&tag_40);
+        assert_ne!(
+            kv_10, kv_40,
+            "10-core vs 40-core KV fingerprints must differ"
+        );
+        assert_ne!(
+            state_10, state_40,
+            "10-core vs 40-core state fingerprints must differ"
+        );
+        assert_ne!(
+            ns_10, ns_40,
+            "10-core vs 40-core SSD namespaces must not collide"
+        );
+
+        // Also cover `compute_path_identity_with_arith` directly when GPU backend is present.
+        if crate::engine::persistence::paged_kv_backend_available() {
+            let paged_cfg = Inkling2PagedConfig::default_for_config(&cfg)
+                .with_kv_format(KvFormat::Int8)
+                .with_max_model_len(512)
+                .with_max_concurrent_sequences(2);
+            let coord = Inkling2KVCacheCoordinator::new_for_config(&cfg, paged_cfg).expect("coord");
+            let geom = Inkling2StateGeometry::from_coordinator(&cfg, &coord).expect("geom");
+            let id_10 = compute_path_identity_with_arith(
+                dir,
+                &cfg,
+                &coord,
+                &geom,
+                Some(128),
+                cores_10,
+                None,
+            )
+            .expect("10-core identity");
+            let id_40 = compute_path_identity_with_arith(
+                dir,
+                &cfg,
+                &coord,
+                &geom,
+                Some(128),
+                cores_40,
+                None,
+            )
+            .expect("40-core identity");
+            assert_ne!(id_10.kv, id_40.kv);
+            assert_ne!(id_10.state, id_40.state);
+            assert_ne!(id_10.namespace, id_40.namespace);
         }
     }
 

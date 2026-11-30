@@ -189,6 +189,17 @@ pub(crate) struct ScheduledSoloTreeVerifyRequest<'a> {
     pub rng: &'a mut dyn rand::Rng,
 }
 
+/// Output of [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`].
+pub(crate) struct ScheduledSoloTreeVerifyResult {
+    pub tree: engine::backend::DsparkTreeGreedyResult,
+    /// Deferred empty-row error when a non-root child node matched by the last
+    /// emitted token returned the `-1` sentinel (`SAMPLED_TREE_NO_DRAW`). Ignored
+    /// if post-walk stop/budget/repetition/cancel clamping already ended or cut
+    /// the cycle within `tree.emitted_tokens`; otherwise the caller aborts the
+    /// open tree cycle and fails the turn with this error.
+    pub trailing_empty_row_error: Option<String>,
+}
+
 #[cfg(test)]
 type TestValidateVerifyRowFn =
     Arc<dyn Fn(Option<&PagedKVCacheAdapter>, &ScheduledVerifyRow) -> Result<()> + Send + Sync>;
@@ -727,7 +738,7 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     fn try_verify_scheduled_solo_tree(
         &mut self,
         _req: ScheduledSoloTreeVerifyRequest<'_>,
-    ) -> Result<Option<engine::backend::DsparkTreeGreedyResult>> {
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
         Ok(None)
     }
     /// Commit the clamped accepted path from [`Self::try_verify_scheduled_solo_tree`].
@@ -4692,6 +4703,26 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         );
         turn.payload.generated_tokens.pop();
         repetition.is_some()
+    }
+
+    /// Read-only view of a currently running scheduled turn, for family-specific
+    /// `claim_step_rows` headroom checks.
+    pub(crate) fn running_turn(
+        &self,
+        seq_id: SeqId,
+    ) -> Option<&TurnState<ScheduledTurn<B::PrefixState>>> {
+        self.scheduler
+            .running()
+            .iter()
+            .find(|turn| turn.seq_id == seq_id)
+    }
+
+    /// Whether `seq_id` is a running decode turn whose un-emitted pending seed
+    /// token already ends the turn (so this step writes 0 KV rows).
+    pub(crate) fn decode_row_pending_ends_turn(&mut self, seq_id: SeqId) -> bool {
+        self.scheduler
+            .running_turn_mut(seq_id)
+            .is_some_and(Self::pending_ends_turn)
     }
 
     /// Splash `Engine::prepare`'s claims: in plan order each row grows its

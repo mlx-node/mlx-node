@@ -19,10 +19,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -68,8 +70,10 @@ namespace {
 
 #ifdef MLX_NODE_METAL_ENABLED
 // Shared 16 MiB persistent stream workspace for T <= 32 across BOTH `Inkling2GroupedMoe` and
-// `Inkling2GroupedMoeFused` (M=1..32). Direct-gather skips `gathered`, so the full T=32
-// high-water workspace is ~13.55 MiB (<= 16 MiB) -> 100% hit rate, zero per-visit malloc churn!
+// `Inkling2GroupedMoeFused` (M=1..32, covering both `tile_rows=8` for M<=8 and `tile_rows=16`
+// for unified M=9..32). Direct-gather skips `gathered`, so the full T=32 high-water workspace
+// (`ws_grouped_rows = 2288` for E=128, K=8, D=2304, I=1152) is ~15.13 MiB (<= 16 MiB) -> 100%
+// hit rate, zero per-visit malloc churn!
 const std::vector<array>* try_inkling2_moe_workspace(
     Stream s,
     metal::CommandEncoder& enc,
@@ -79,12 +83,16 @@ const std::vector<array>* try_inkling2_moe_workspace(
   }
   constexpr size_t kWorkspaceCapBytes = size_t(16) << 20;
   const uint32_t ws_rows = 32u;
-  const uint32_t ws_tile_rows = 8u;
   const uint32_t ws_total_routes = ws_rows * p.top_k;
-  const uint32_t ws_max_tiles = std::min(
+  const uint32_t ws_max_tiles_8 = std::min(
       ws_total_routes,
-      (ws_total_routes + ws_tile_rows - 1u) / ws_tile_rows + p.experts - 1u);
-  const int ws_grouped_rows = static_cast<int>(ws_max_tiles * ws_tile_rows);
+      (ws_total_routes + 7u) / 8u + p.experts - 1u);
+  const uint32_t ws_max_tiles_16 = std::min(
+      ws_total_routes,
+      (ws_total_routes + 15u) / 16u + p.experts - 1u);
+  const uint32_t ws_max_tiles = std::max(ws_max_tiles_8, ws_max_tiles_16);
+  const uint32_t ws_grouped_rows_u = std::max(ws_max_tiles_8 * 8u, ws_max_tiles_16 * 16u);
+  const int ws_grouped_rows = static_cast<int>(ws_grouped_rows_u);
   const size_t est_bytes =
       size_t(ws_max_tiles) * 8 +
       sizeof(Inkling2MoeTileCount) +
@@ -98,12 +106,12 @@ const std::vector<array>* try_inkling2_moe_workspace(
     return nullptr;
   }
   const uint64_t identity =
-      0x494E4B4C4D4F4505ULL ^
-      (uint64_t(ws_max_tiles) << 40) ^
-      (uint64_t(p.hidden) << 20) ^
+      0x494E4B4C4D4F4506ULL ^
+      (uint64_t(ws_max_tiles) << 44) ^
+      (uint64_t(ws_grouped_rows_u) << 30) ^
+      (uint64_t(p.hidden) << 16) ^
       (uint64_t(p.intermediate) << 4) ^
-      (uint64_t(ws_total_routes) << 1) ^
-      1ULL;
+      uint64_t(ws_total_routes);
   std::vector<splash_moe::persistent_workspace::Spec> specs = {
       {{static_cast<int>(ws_max_tiles), 2}, uint32},
       {{static_cast<int>(sizeof(Inkling2MoeTileCount) / sizeof(uint32_t))}, uint32},
@@ -174,20 +182,24 @@ MTL::ComputePipelineState* get_cached_moe_pipe(
     metal::Device& d,
     const char* lib,
     const char* op,
-    const std::string& name) {
+    std::string_view name) {
   thread_local const void* cached_dev = nullptr;
-  thread_local std::unordered_map<std::string, MTL::ComputePipelineState*> cache;
+  thread_local std::deque<std::string> owned_names;
+  thread_local std::unordered_map<std::string_view, MTL::ComputePipelineState*> cache;
   const void* cur_dev = static_cast<const void*>(d.mtl_device());
   if (cached_dev != cur_dev) {
     cache.clear();
+    owned_names.clear();
     cached_dev = cur_dev;
   }
   auto it = cache.find(name);
   if (it != cache.end()) {
     return it->second;
   }
-  auto* pipe = fast::paged::get_prebuilt_kernel(d, lib, op, name);
-  cache.emplace(name, pipe);
+  std::string owned(name);
+  auto* pipe = fast::paged::get_prebuilt_kernel(d, lib, op, owned);
+  owned_names.push_back(std::move(owned));
+  cache.emplace(std::string_view(owned_names.back()), pipe);
   return pipe;
 }
 
@@ -197,11 +209,12 @@ inline void bind_routed_weight(
     int idx,
     uint32_t num_experts,
     uint32_t expert_bound) {
-  // Charge only the active-expert upper bound (`min(E, M * top_k)`) to MLX's
-  // command-buffer memory budget (matching `mlx_splash_moe.cpp`), so a single
-  // MoE visit does not exceed the 50M-element CB threshold and force 48+
-  // premature CB commits/step. Binding, barriers, and residency are unchanged.
-  const bool bounded = expert_bound < num_experts &&
+  // Charge the active-expert byte upper bound normalized to MLX's `max_mb = 50`
+  // units (`touched_bytes / 32`), so ~3-6 MoE visits fit comfortably per Metal CB
+  // (~1.5-2.5 ms GPU work on M5 Max) instead of forcing 48+ premature CB commits/step
+  // (including at M=16..32 where `expert_bound == num_experts`).
+  // Binding, barriers, tracing, residency, and `restore_input_budget` are unchanged.
+  const bool valid_layout =
       weight.ndim() >= 2 &&
       weight.shape(0) == static_cast<int>(num_experts) &&
       weight.flags().row_contiguous &&
@@ -209,12 +222,18 @@ inline void bind_routed_weight(
       weight.data_size() == weight.size() &&
       weight.strides(0) > 0 &&
       static_cast<size_t>(weight.strides(0)) * num_experts == weight.data_size();
-  if (bounded) {
-    enc.set_input_array_with_budget(
-        weight, idx, static_cast<size_t>(weight.strides(0)) * expert_bound);
-  } else {
-    enc.set_input_array(weight, idx);
+  if (valid_layout) {
+    const size_t touched_experts =
+        static_cast<size_t>(std::min(expert_bound, num_experts));
+    const size_t touched_bytes =
+        static_cast<size_t>(weight.strides(0)) * weight.itemsize() * touched_experts;
+    const size_t touched_units = std::max<size_t>(1, touched_bytes / 32);
+    if (touched_units < weight.data_size()) {
+      enc.set_input_array_with_budget(weight, idx, touched_units);
+      return;
+    }
   }
+  enc.set_input_array(weight, idx);
 }
 
 void Inkling2GroupedMoe::eval_gpu(
@@ -263,7 +282,7 @@ void Inkling2GroupedMoe::eval_gpu(
   auto& out = outputs[0];
   out.set_data(allocator::malloc(out.nbytes()));
 
-  auto set_kernel = [&](const std::string& name) {
+  auto set_kernel = [&](std::string_view name) {
     enc.set_compute_pipeline_state(
         get_cached_moe_pipe(d, "inkling2_moe", "grouped", name));
   };
@@ -344,26 +363,40 @@ void Inkling2GroupedMoe::eval_gpu(
   }
 
   // -------------------------------------------------------------------------
-  // Grouped Indirect-Dispatch Path (T >= 2: M=4, 8, 32, Prefill).
+  // Grouped Indirect-Dispatch Path (T >= 2: M=4, 8, 9..32 Unified, Prefill).
   // -------------------------------------------------------------------------
-  p.tile_rows = (p.rows <= 32u) ? 8u : 32u;
+  const bool nax_ok = metal::is_nax_available();
+  const bool gu_is_sym_q8 = gu_is_q8 && ((p.flags & 128u) != 0u);
+  const bool dn_is_sym_q8 = dn_is_q8 && ((p.flags & 128u) != 0u);
+  const int cutoff_override = resolved_moe_col_cutoff_override();
+  const bool gu_unified_ok = (gu_quant_mode_ == 0u && (p.hidden % 256u) == 0u) ||
+      (gu_is_sym_q8 && (p.hidden % 128u) == 0u);
+  const bool dn_unified_ok = (dn_quant_mode_ == 0u || dn_is_sym_q8) &&
+      ((p.intermediate % 128u) == 0u);
+  const bool use_unified_m16 =
+      p.rows >= 9u && p.rows <= 32u && nax_ok && !simd_only_quant && cutoff_override < 0 &&
+      gu_unified_ok && dn_unified_ok && (p.intermediate % 16u) == 0u && (p.hidden % 16u) == 0u;
+
   const uint32_t total_routes = p.rows * p.top_k;
-  if (simd_only_quant || !metal::is_nax_available()) {
-    // MXFP8, Q5_K, and non-NAX Apple7-9 GPUs use 100% 0-smem coalesced SIMD multi-row QMV for T <= 32.
-    // Force every expert into the SIMD list even if repeated expert IDs give an expert > 32 routes.
-    p.col_cutoff = total_routes;
-  } else if (const int cutoff_override = resolved_moe_col_cutoff_override(); cutoff_override >= 0) {
-    const int max_c = (p.tile_rows == 8u) ? 32 : 8;
-    p.col_cutoff = static_cast<uint32_t>(std::clamp(cutoff_override, 0, max_c));
-  } else if (p.rows <= 32u) {
-    // M=2..32 (4-lane AR, solo DSpark M=8, 4-lane DSpark M=16/24/32, and <=32-tok prefill chunks):
-    // 100% coalesced SIMD multi-row QMV over `tile_rows=8` tiles! Every tile has 1..=8 rows with
-    // the exact same FP32 reduction order as M=1 -> bit-exact greedy parity across M=1..32!
+  if (use_unified_m16) {
+    p.tile_rows = 16u;
     p.col_cutoff = total_routes;
   } else {
-    // M=33..512 (chunked prefill, e.g. 512-token rolling checkpoints): 1..4 rows/expert use SIMD,
-    // >=5 rows/expert use 2-SG BN=32/64 NAX tensor ops!
-    p.col_cutoff = 4u;
+    p.tile_rows = (p.rows <= 32u) ? 8u : 32u;
+    if (simd_only_quant || !nax_ok) {
+      // MXFP8, Q5_K, and non-NAX Apple7-9 GPUs use 100% 0-smem coalesced SIMD multi-row QMV for T <= 32.
+      // Force every expert into the SIMD list even if repeated expert IDs give an expert > 32 routes.
+      p.col_cutoff = total_routes;
+    } else if (cutoff_override >= 0) {
+      const int max_c = (p.tile_rows == 8u) ? 32 : 8;
+      p.col_cutoff = static_cast<uint32_t>(std::clamp(cutoff_override, 0, max_c));
+    } else if (p.rows <= 32u) {
+      // M=2..8 (and non-unified fallback): 100% coalesced SIMD multi-row QMV over `tile_rows=8` tiles!
+      p.col_cutoff = total_routes;
+    } else {
+      // M=33..512 (chunked prefill): 1..4 rows/expert use SIMD, >=5 rows/expert use NAX tensor ops!
+      p.col_cutoff = 4u;
+    }
   }
 
   const uint32_t max_tiles = std::min(
@@ -372,12 +405,25 @@ void Inkling2GroupedMoe::eval_gpu(
   p.max_tiles = max_tiles;
   const int grouped_rows = static_cast<int>(max_tiles * p.tile_rows);
 
-  const bool need_simd = p.col_cutoff > 0u;
+  const bool need_simd = !use_unified_m16 && (p.col_cutoff > 0u);
   const bool need_nax =
-      metal::is_nax_available() && !simd_only_quant && (total_routes > p.col_cutoff);
-  const bool use_direct_gather = need_simd && !need_nax;
+      !use_unified_m16 && nax_ok && !simd_only_quant && (total_routes > p.col_cutoff);
+  const bool use_direct_gather = use_unified_m16 || (need_simd && !need_nax);
   if (use_direct_gather) {
     p.flags |= 16u;
+  }
+  if (use_unified_m16) {
+    p.flags |= 256u;
+  }
+  const bool use_sym_q8_gu_nax_32 =
+      need_nax && p.tile_rows == 32u && gu_is_sym_q8 && (p.hidden % 128u) == 0u;
+  const bool use_sym_q8_dn_nax_32 =
+      need_nax && p.tile_rows == 32u && dn_is_sym_q8 && (p.intermediate % 128u) == 0u;
+  if (use_sym_q8_gu_nax_32) {
+    p.flags |= 512u;
+  }
+  if (use_sym_q8_dn_nax_32) {
+    p.flags |= 1024u;
   }
 
   auto tiles = scratch(0, {static_cast<int>(max_tiles), 2}, uint32);
@@ -388,7 +434,7 @@ void Inkling2GroupedMoe::eval_gpu(
   auto hidden = scratch(5, {grouped_rows, static_cast<int>(p.intermediate)}, bfloat16);
   auto projected = scratch(6, {grouped_rows, static_cast<int>(p.hidden)}, bfloat16);
 
-  // 1. Group: GPU histogram + prefix sum + tile table + SIMD/NAX tile lists + indirect grids
+  // 1. Group: GPU histogram + zero-atomic prefix sum + tile table + LPT/SIMD/NAX lists + indirect grids
   set_kernel("inkling2_moe_group");
   enc.set_input_array(indices, 0);
   enc.set_output_array(tiles, 1);
@@ -399,7 +445,7 @@ void Inkling2GroupedMoe::eval_gpu(
   enc.set_bytes(p, 6);
   enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
 
-  // 2. Gather (skipped completely for M <= 32 SIMD-only path via direct-gather from L1-resident x!)
+  // 2. Gather (skipped completely for M <= 32 SIMD-only & unified m16 via direct-gather from x!)
   std::optional<array> gathered_opt;
   if (!use_direct_gather) {
     gathered_opt = make_temp({grouped_rows, static_cast<int>(p.hidden)}, bfloat16);
@@ -417,71 +463,34 @@ void Inkling2GroupedMoe::eval_gpu(
   }
   const array& simd_x = use_direct_gather ? x : *gathered_opt;
 
-  const std::string gu_suffix =
-      std::string(gu_is_q8 ? "q8_" : "nvfp4_") + std::to_string(p.tile_rows);
-  const std::string dn_suffix =
-      std::string(dn_is_q8 ? "q8_" : "nvfp4_") + std::to_string(p.tile_rows);
-
-  // 3a. Coalesced SIMD gate_up + SiTU (direct-gather when !need_nax)
-  if (need_simd) {
+  if (use_unified_m16) {
+    // 3. Single-dispatch Unified Hybrid `m16` gate_up + SiTU (direct-gather, LPT tile_lists)
     set_kernel(
-        gu_is_q5k ? "inkling2_moe_simd_gate_up_situ_q5k"
-                  : gu_is_mxfp8 ? "inkling2_moe_simd_gate_up_situ_mxfp8"
-                                : gu_is_q8 ? "inkling2_moe_simd_gate_up_situ_q8"
-                                           : "inkling2_moe_simd_gate_up_situ_nvfp4");
-    enc.set_input_array(simd_x, 0);
+        gu_is_q8 ? "inkling2_moe_unified_nax_gate_up_situ_q8_m16"
+                 : "inkling2_moe_unified_nax_gate_up_situ_nvfp4_m16");
+    enc.set_input_array(x, 0);
     enc.set_input_array(tiles, 1);
     enc.set_input_array(tile_lists, 2);
     enc.set_input_array(count, 3);
     enc.set_input_array(routes, 4);
     bind_routed(gu_w, 5);
     bind_routed(gu_s, 6);
-    if (gu_is_mxfp8) {
-      enc.set_output_array(hidden, 7);
-      enc.set_bytes(p, 8);
+    if (gu_aux) {
+      bind_routed(*gu_aux, 7);
     } else {
-      if (gu_aux) {
-        bind_routed(*gu_aux, 7);
-      } else {
-        enc.set_bytes(dummy_f32, 7);
-      }
-      enc.set_output_array(hidden, 8);
-      enc.set_bytes(p, 9);
+      enc.set_bytes(dummy_f32, 7);
     }
+    enc.set_output_array(hidden, 8);
+    enc.set_bytes(p, 9);
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + offsetof(Inkling2MoeTileCount, simd_gu_grid),
-        MTL::Size(64, 1, 1));
-  }
+        MTL::Size(128, 1, 1));
 
-  // 3b. 2-SG BN=32 NAX gate_up + SiTU (8 KB smem, indirect dispatch for rows > col_cutoff)
-  if (need_nax) {
-    set_kernel("inkling2_moe_gate_up_situ_nax_" + gu_suffix);
-    enc.set_input_array(*gathered_opt, 0);
-    enc.set_input_array(tiles, 1);
-    enc.set_input_array(tile_lists, 2);
-    enc.set_input_array(count, 3);
-    bind_routed(gu_w, 4);
-    bind_routed(gu_s, 5);
-    if (gu_aux) {
-      bind_routed(*gu_aux, 6);
-    } else {
-      enc.set_bytes(dummy_f32, 6);
-    }
-    enc.set_output_array(hidden, 7);
-    enc.set_bytes(p, 8);
-    enc.dispatch_threadgroups_indirect(
-        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-        count.offset() + offsetof(Inkling2MoeTileCount, nax_gu_grid),
-        MTL::Size(64, 1, 1));
-  }
-
-  // 4a. Coalesced SIMD down_proj (indirect dispatch for rows <= col_cutoff)
-  if (need_simd) {
+    // 4. Single-dispatch Unified Hybrid `m16` down_proj (LPT tile_lists)
     set_kernel(
-        dn_is_mxfp8 ? "inkling2_moe_simd_down_mxfp8"
-                    : dn_is_q8 ? "inkling2_moe_simd_down_q8"
-                               : "inkling2_moe_simd_down_nvfp4");
+        dn_is_q8 ? "inkling2_moe_unified_nax_down_q8_m16"
+                 : "inkling2_moe_unified_nax_down_nvfp4_m16");
     enc.set_input_array(hidden, 0);
     enc.set_input_array(tiles, 1);
     enc.set_input_array(tile_lists, 2);
@@ -489,11 +498,7 @@ void Inkling2GroupedMoe::eval_gpu(
     bind_routed(dn_w, 4);
     bind_routed(dn_s, 5);
     if (dn_is_q8) {
-      if (dn_aux) {
-        bind_routed(*dn_aux, 6);
-      } else {
-        enc.set_bytes(dummy_f32, 6);
-      }
+      enc.set_bytes(dummy_f32, 6);
       enc.set_output_array(projected, 7);
       enc.set_bytes(p, 8);
     } else {
@@ -503,29 +508,129 @@ void Inkling2GroupedMoe::eval_gpu(
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + offsetof(Inkling2MoeTileCount, simd_dn_grid),
-        MTL::Size(64, 1, 1));
-  }
-
-  // 4b. 2-SG BN=64 NAX down_proj (8 KB smem, indirect dispatch for rows > col_cutoff)
-  if (need_nax) {
-    set_kernel("inkling2_moe_down_nax_" + dn_suffix);
-    enc.set_input_array(hidden, 0);
-    enc.set_input_array(tiles, 1);
-    enc.set_input_array(tile_lists, 2);
-    enc.set_input_array(count, 3);
-    bind_routed(dn_w, 4);
-    bind_routed(dn_s, 5);
-    if (dn_aux) {
-      bind_routed(*dn_aux, 6);
-    } else {
-      enc.set_bytes(dummy_f32, 6);
+        MTL::Size(128, 1, 1));
+  } else {
+    // 3a. Coalesced SIMD gate_up + SiTU (direct-gather when !need_nax)
+    if (need_simd) {
+      set_kernel(
+          gu_is_q5k ? "inkling2_moe_simd_gate_up_situ_q5k"
+                    : gu_is_mxfp8 ? "inkling2_moe_simd_gate_up_situ_mxfp8"
+                                  : gu_is_q8 ? "inkling2_moe_simd_gate_up_situ_q8"
+                                             : "inkling2_moe_simd_gate_up_situ_nvfp4");
+      enc.set_input_array(simd_x, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      enc.set_input_array(routes, 4);
+      bind_routed(gu_w, 5);
+      bind_routed(gu_s, 6);
+      if (gu_is_mxfp8) {
+        enc.set_output_array(hidden, 7);
+        enc.set_bytes(p, 8);
+      } else {
+        if (gu_aux) {
+          bind_routed(*gu_aux, 7);
+        } else {
+          enc.set_bytes(dummy_f32, 7);
+        }
+        enc.set_output_array(hidden, 8);
+        enc.set_bytes(p, 9);
+      }
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, simd_gu_grid),
+          MTL::Size(64, 1, 1));
     }
-    enc.set_output_array(projected, 7);
-    enc.set_bytes(p, 8);
-    enc.dispatch_threadgroups_indirect(
-        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-        count.offset() + offsetof(Inkling2MoeTileCount, nax_dn_grid),
-        MTL::Size(64, 1, 1));
+
+    // 3b. NAX gate_up + SiTU (1-pass 0-ULP coalesced for prefill Sym-Q8_0, else 2-SG BN=32 NAX)
+    if (need_nax) {
+      if (use_sym_q8_gu_nax_32) {
+        set_kernel("inkling2_moe_gate_up_situ_nax_sym_q8_32");
+      } else {
+        set_kernel(
+            gu_is_q8 ? (p.tile_rows == 8u ? "inkling2_moe_gate_up_situ_nax_q8_8"
+                                          : "inkling2_moe_gate_up_situ_nax_q8_32")
+                     : (p.tile_rows == 8u ? "inkling2_moe_gate_up_situ_nax_nvfp4_8"
+                                          : "inkling2_moe_gate_up_situ_nax_nvfp4_32"));
+      }
+      enc.set_input_array(*gathered_opt, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      bind_routed(gu_w, 4);
+      bind_routed(gu_s, 5);
+      if (gu_aux) {
+        bind_routed(*gu_aux, 6);
+      } else {
+        enc.set_bytes(dummy_f32, 6);
+      }
+      enc.set_output_array(hidden, 7);
+      enc.set_bytes(p, 8);
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, nax_gu_grid),
+          MTL::Size(use_sym_q8_gu_nax_32 ? 128 : 64, 1, 1));
+    }
+
+    // 4a. Coalesced SIMD down_proj (indirect dispatch for rows <= col_cutoff)
+    if (need_simd) {
+      set_kernel(
+          dn_is_mxfp8 ? "inkling2_moe_simd_down_mxfp8"
+                      : dn_is_q8 ? "inkling2_moe_simd_down_q8"
+                                 : "inkling2_moe_simd_down_nvfp4");
+      enc.set_input_array(hidden, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      bind_routed(dn_w, 4);
+      bind_routed(dn_s, 5);
+      if (dn_is_q8) {
+        if (dn_aux) {
+          bind_routed(*dn_aux, 6);
+        } else {
+          enc.set_bytes(dummy_f32, 6);
+        }
+        enc.set_output_array(projected, 7);
+        enc.set_bytes(p, 8);
+      } else {
+        enc.set_output_array(projected, 6);
+        enc.set_bytes(p, 7);
+      }
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, simd_dn_grid),
+          MTL::Size(64, 1, 1));
+    }
+
+    // 4b. NAX down_proj (1-pass 0-ULP coalesced for prefill Sym-Q8_0, else 2-SG BN=64 NAX)
+    if (need_nax) {
+      if (use_sym_q8_dn_nax_32) {
+        set_kernel("inkling2_moe_down_nax_sym_q8_32");
+      } else {
+        set_kernel(
+            dn_is_q8 ? (p.tile_rows == 8u ? "inkling2_moe_down_nax_q8_8"
+                                          : "inkling2_moe_down_nax_q8_32")
+                     : (p.tile_rows == 8u ? "inkling2_moe_down_nax_nvfp4_8"
+                                          : "inkling2_moe_down_nax_nvfp4_32"));
+      }
+      enc.set_input_array(hidden, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      bind_routed(dn_w, 4);
+      bind_routed(dn_s, 5);
+      if (dn_aux) {
+        bind_routed(*dn_aux, 6);
+      } else {
+        enc.set_bytes(dummy_f32, 6);
+      }
+      enc.set_output_array(projected, 7);
+      enc.set_bytes(p, 8);
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, nax_dn_grid),
+          MTL::Size(use_sym_q8_dn_nax_32 ? 128 : 64, 1, 1));
+    }
   }
 
   // 5. Weighted combine -> out [T, D] BF16
@@ -724,7 +829,7 @@ void Inkling2GroupedMoeFused::eval_gpu(
     out_tape->set_data(allocator::malloc(out_tape->nbytes()));
   }
 
-  auto set_kernel = [&](const std::string& name) {
+  auto set_kernel = [&](std::string_view name) {
     enc.set_compute_pipeline_state(
         get_cached_moe_pipe(d, "inkling2_moe", "grouped", name));
   };
@@ -772,13 +877,12 @@ void Inkling2GroupedMoeFused::eval_gpu(
     if (router_input_is_weight_) {
       proj_logits_opt = scratch(8, {1, static_cast<int>(p.experts)}, float32);
       Inkling2MoeRouterProjParamsLocal rpp{1u, p.hidden, p.experts, p.hidden, 0u, 8u, 0u, 0u};
-      enc.set_compute_pipeline_state(
-          get_cached_moe_pipe(d, "inkling2_ops", "moe_router_proj", "inkling2_moe_router_proj_f32"));
+      set_kernel("inkling2_moe_router_proj_f32_v2");
       enc.set_input_array(x, 0);
       enc.set_input_array(router_logits, 1);
       enc.set_output_array(*proj_logits_opt, 2);
       enc.set_bytes(rpp, 3);
-      enc.dispatch_threadgroups(MTL::Size((p.experts + 1u) / 2u, 1, 1), MTL::Size(64, 1, 1));
+      enc.dispatch_threadgroups(MTL::Size(p.experts, 1, 1), MTL::Size(64, 1, 1));
     }
     const array& logits_arr = router_input_is_weight_ ? *proj_logits_opt : router_logits;
     uint32_t rflags = (logits_arr.dtype() == float32 ? 1u : 0u);
@@ -851,16 +955,36 @@ void Inkling2GroupedMoeFused::eval_gpu(
   }
 
   // -------------------------------------------------------------------------
-  // M=2..32 Fused Path: (router_proj+)route_group_small -> gate_up+SiTU -> down -> combine_sconv
+  // M=2..32 Fused Path: (router_proj_v2+)route_group_small -> gate_up+SiTU -> down -> combine_sconv
+  //   - M=2..8 (and non-NAX / fallback): tile_rows=8, 100% 0-smem coalesced SIMD, direct gather
+  //   - M=9..32 (Metal 4 / NAX, NVFP4 or Sym-Q8_0): tile_rows=16, LPT tile_lists, single-dispatch
+  //     unified hybrid (r<=3 SIMD + r>=4 128B-coalesced Direct-Gather NAX)!
   // -------------------------------------------------------------------------
-  p.tile_rows = 8u;
+  const bool nax_ok = metal::is_nax_available();
+  const bool gu_is_sym_q8 = gu_is_q8 && ((p.flags & 128u) != 0u);
+  const bool dn_is_sym_q8 = dn_is_q8 && ((p.flags & 128u) != 0u);
+  const int cutoff_override = resolved_moe_col_cutoff_override();
+  const bool gu_unified_ok = (gu_quant_mode_ == 0u && (p.hidden % 256u) == 0u) ||
+      (gu_is_sym_q8 && (p.hidden % 128u) == 0u);
+  const bool dn_unified_ok = (dn_quant_mode_ == 0u || dn_is_sym_q8) &&
+      ((p.intermediate % 128u) == 0u);
+  const bool use_unified_m16 =
+      p.rows >= 9u && p.rows <= 32u && nax_ok && !simd_only_quant && cutoff_override < 0 &&
+      gu_unified_ok && dn_unified_ok && (p.intermediate % 16u) == 0u && (p.hidden % 16u) == 0u;
+
   const uint32_t total_routes = p.rows * p.top_k;
-  if (simd_only_quant || !metal::is_nax_available()) {
+  if (use_unified_m16) {
+    p.tile_rows = 16u;
     p.col_cutoff = total_routes;
-  } else if (const int cutoff_override = resolved_moe_col_cutoff_override(); cutoff_override >= 0) {
-    p.col_cutoff = static_cast<uint32_t>(std::clamp(cutoff_override, 0, 32));
   } else {
-    p.col_cutoff = total_routes;
+    p.tile_rows = 8u;
+    if (simd_only_quant || !nax_ok) {
+      p.col_cutoff = total_routes;
+    } else if (cutoff_override >= 0) {
+      p.col_cutoff = static_cast<uint32_t>(std::clamp(cutoff_override, 0, 32));
+    } else {
+      p.col_cutoff = total_routes;
+    }
   }
 
   const uint32_t max_tiles = std::min(
@@ -869,12 +993,15 @@ void Inkling2GroupedMoeFused::eval_gpu(
   p.max_tiles = max_tiles;
   const int grouped_rows = static_cast<int>(max_tiles * p.tile_rows);
 
-  const bool need_simd = p.col_cutoff > 0u;
+  const bool need_simd = !use_unified_m16 && (p.col_cutoff > 0u);
   const bool need_nax =
-      metal::is_nax_available() && !simd_only_quant && (total_routes > p.col_cutoff);
-  const bool use_direct_gather = need_simd && !need_nax;
+      !use_unified_m16 && nax_ok && !simd_only_quant && (total_routes > p.col_cutoff);
+  const bool use_direct_gather = use_unified_m16 || (need_simd && !need_nax);
   if (use_direct_gather) {
     p.flags |= 16u;
+  }
+  if (use_unified_m16) {
+    p.flags |= 256u;
   }
 
   auto tiles = scratch(0, {static_cast<int>(max_tiles), 2}, uint32);
@@ -886,7 +1013,7 @@ void Inkling2GroupedMoeFused::eval_gpu(
   auto projected = scratch(6, {grouped_rows, static_cast<int>(p.hidden)}, bfloat16);
   auto gamma = scratch(7, {static_cast<int>(total_routes)}, float32);
 
-  // 1. Fused (RouterProj +) Route + Group
+  // 1. Fused (RouterProjV2 +) Zero-Atomic Route + Group (with LPT tile ordering for unified m16)
   Inkling2MoeRouteGroupParams rp{};
   rp.rows = p.rows;
   rp.hidden = p.hidden;
@@ -901,7 +1028,8 @@ void Inkling2GroupedMoeFused::eval_gpu(
       ((bias && bias->dtype() == float32) ? 8u : 0u) |
       (down_scale ? 16u : 0u) |
       ((down_scale && down_scale->dtype() == float32) ? 32u : 0u) |
-      (dn_quant_mode_ != 0u ? 64u : 0u);
+      (dn_quant_mode_ != 0u ? 64u : 0u) |
+      (use_unified_m16 ? 256u : 0u);
   rp.col_cutoff = p.col_cutoff;
   rp.max_tiles = p.max_tiles;
   rp.logits_stride = p.experts;
@@ -910,17 +1038,15 @@ void Inkling2GroupedMoeFused::eval_gpu(
   std::optional<array> proj_logits_opt;
   if (router_input_is_weight_) {
     proj_logits_opt = scratch(8, {static_cast<int>(p.rows), static_cast<int>(p.experts)}, float32);
-    const uint32_t row_group = (p.rows > 8u && p.rows <= 16u) ? 16u : 8u;
     Inkling2MoeRouterProjParamsLocal rpp{
-        p.rows, p.hidden, p.experts, p.hidden, 0u, row_group, 0u, 0u};
-    enc.set_compute_pipeline_state(
-        get_cached_moe_pipe(d, "inkling2_ops", "moe_router_proj", "inkling2_moe_router_proj_f32"));
+        p.rows, p.hidden, p.experts, p.hidden, 0u, 8u, 0u, 0u};
+    set_kernel("inkling2_moe_router_proj_f32_v2");
     enc.set_input_array(x, 0);
     enc.set_input_array(router_logits, 1);
     enc.set_output_array(*proj_logits_opt, 2);
     enc.set_bytes(rpp, 3);
     enc.dispatch_threadgroups(
-        MTL::Size((p.experts + 1u) / 2u, (p.rows + row_group - 1u) / row_group, 1),
+        MTL::Size(p.experts, (p.rows + 7u) / 8u, 1),
         MTL::Size(64, 1, 1));
   }
   const array& logits_arr = router_input_is_weight_ ? *proj_logits_opt : router_logits;
@@ -937,7 +1063,7 @@ void Inkling2GroupedMoeFused::eval_gpu(
   enc.set_bytes(rp, 9);
   enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
 
-  // 2. Gather (skipped completely for M=2..32 SIMD-only path via direct-gather from L1-resident x!)
+  // 2. Gather (skipped completely for M=2..32 SIMD-only & unified m16 via direct-gather from x!)
   std::optional<array> gathered_opt;
   if (!use_direct_gather) {
     gathered_opt = make_temp({grouped_rows, static_cast<int>(p.hidden)}, bfloat16);
@@ -955,61 +1081,30 @@ void Inkling2GroupedMoeFused::eval_gpu(
   }
   const array& simd_x = use_direct_gather ? x : *gathered_opt;
 
-  const std::string gu_suffix = std::string(gu_is_q8 ? "q8_8" : "nvfp4_8");
-  const std::string dn_suffix = std::string(dn_is_q8 ? "q8_8" : "nvfp4_8");
-
-  // 3a. Coalesced SIMD gate_up + SiTU (direct-gather when !need_nax)
-  if (need_simd) {
+  if (use_unified_m16) {
+    // 3. Single-dispatch Unified Hybrid `m16` gate_up + SiTU (direct-gather, LPT tile_lists)
     set_kernel(
-        gu_is_q5k ? "inkling2_moe_simd_gate_up_situ_q5k"
-                  : gu_is_mxfp8 ? "inkling2_moe_simd_gate_up_situ_mxfp8"
-                                : gu_is_q8 ? "inkling2_moe_simd_gate_up_situ_q8"
-                                           : "inkling2_moe_simd_gate_up_situ_nvfp4");
-    enc.set_input_array(simd_x, 0);
+        gu_is_q8 ? "inkling2_moe_unified_nax_gate_up_situ_q8_m16"
+                 : "inkling2_moe_unified_nax_gate_up_situ_nvfp4_m16");
+    enc.set_input_array(x, 0);
     enc.set_input_array(tiles, 1);
     enc.set_input_array(tile_lists, 2);
     enc.set_input_array(count, 3);
     enc.set_input_array(routes, 4);
     bind_routed(gu_w, 5);
     bind_routed(gu_s, 6);
-    if (gu_is_mxfp8) {
-      enc.set_output_array(hidden, 7);
-      enc.set_bytes(p, 8);
-    } else {
-      if (gu_aux) bind_routed(*gu_aux, 7); else enc.set_bytes(dummy_f32, 7);
-      enc.set_output_array(hidden, 8);
-      enc.set_bytes(p, 9);
-    }
+    if (gu_aux) bind_routed(*gu_aux, 7); else enc.set_bytes(dummy_f32, 7);
+    enc.set_output_array(hidden, 8);
+    enc.set_bytes(p, 9);
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + offsetof(Inkling2MoeTileCount, simd_gu_grid),
-        MTL::Size(64, 1, 1));
-  }
+        MTL::Size(128, 1, 1));
 
-  // 3b. NAX gate_up + SiTU (if col_cutoff < T)
-  if (need_nax) {
-    set_kernel("inkling2_moe_gate_up_situ_nax_" + gu_suffix);
-    enc.set_input_array(*gathered_opt, 0);
-    enc.set_input_array(tiles, 1);
-    enc.set_input_array(tile_lists, 2);
-    enc.set_input_array(count, 3);
-    bind_routed(gu_w, 4);
-    bind_routed(gu_s, 5);
-    if (gu_aux) bind_routed(*gu_aux, 6); else enc.set_bytes(dummy_f32, 6);
-    enc.set_output_array(hidden, 7);
-    enc.set_bytes(p, 8);
-    enc.dispatch_threadgroups_indirect(
-        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-        count.offset() + offsetof(Inkling2MoeTileCount, nax_gu_grid),
-        MTL::Size(64, 1, 1));
-  }
-
-  // 4a. Coalesced SIMD down_proj
-  if (need_simd) {
+    // 4. Single-dispatch Unified Hybrid `m16` down_proj (LPT tile_lists)
     set_kernel(
-        dn_is_mxfp8 ? "inkling2_moe_simd_down_mxfp8"
-                    : dn_is_q8 ? "inkling2_moe_simd_down_q8"
-                               : "inkling2_moe_simd_down_nvfp4");
+        dn_is_q8 ? "inkling2_moe_unified_nax_down_q8_m16"
+                 : "inkling2_moe_unified_nax_down_nvfp4_m16");
     enc.set_input_array(hidden, 0);
     enc.set_input_array(tiles, 1);
     enc.set_input_array(tile_lists, 2);
@@ -1017,7 +1112,7 @@ void Inkling2GroupedMoeFused::eval_gpu(
     bind_routed(dn_w, 4);
     bind_routed(dn_s, 5);
     if (dn_is_q8) {
-      if (dn_aux) bind_routed(*dn_aux, 6); else enc.set_bytes(dummy_f32, 6);
+      enc.set_bytes(dummy_f32, 6);
       enc.set_output_array(projected, 7);
       enc.set_bytes(p, 8);
     } else {
@@ -1027,25 +1122,101 @@ void Inkling2GroupedMoeFused::eval_gpu(
     enc.dispatch_threadgroups_indirect(
         static_cast<const MTL::Buffer*>(count.buffer().ptr()),
         count.offset() + offsetof(Inkling2MoeTileCount, simd_dn_grid),
-        MTL::Size(64, 1, 1));
-  }
+        MTL::Size(128, 1, 1));
+  } else {
+    // 3a. Coalesced SIMD gate_up + SiTU (direct-gather when !need_nax)
+    if (need_simd) {
+      set_kernel(
+          gu_is_q5k ? "inkling2_moe_simd_gate_up_situ_q5k"
+                    : gu_is_mxfp8 ? "inkling2_moe_simd_gate_up_situ_mxfp8"
+                                  : gu_is_q8 ? "inkling2_moe_simd_gate_up_situ_q8"
+                                             : "inkling2_moe_simd_gate_up_situ_nvfp4");
+      enc.set_input_array(simd_x, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      enc.set_input_array(routes, 4);
+      bind_routed(gu_w, 5);
+      bind_routed(gu_s, 6);
+      if (gu_is_mxfp8) {
+        enc.set_output_array(hidden, 7);
+        enc.set_bytes(p, 8);
+      } else {
+        if (gu_aux) bind_routed(*gu_aux, 7); else enc.set_bytes(dummy_f32, 7);
+        enc.set_output_array(hidden, 8);
+        enc.set_bytes(p, 9);
+      }
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, simd_gu_grid),
+          MTL::Size(64, 1, 1));
+    }
 
-  // 4b. NAX down_proj (if col_cutoff < T)
-  if (need_nax) {
-    set_kernel("inkling2_moe_down_nax_" + dn_suffix);
-    enc.set_input_array(hidden, 0);
-    enc.set_input_array(tiles, 1);
-    enc.set_input_array(tile_lists, 2);
-    enc.set_input_array(count, 3);
-    bind_routed(dn_w, 4);
-    bind_routed(dn_s, 5);
-    if (dn_aux) bind_routed(*dn_aux, 6); else enc.set_bytes(dummy_f32, 6);
-    enc.set_output_array(projected, 7);
-    enc.set_bytes(p, 8);
-    enc.dispatch_threadgroups_indirect(
-        static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-        count.offset() + offsetof(Inkling2MoeTileCount, nax_dn_grid),
-        MTL::Size(64, 1, 1));
+    // 3b. NAX gate_up + SiTU (if col_cutoff override < T)
+    if (need_nax) {
+      set_kernel(
+          gu_is_q8 ? "inkling2_moe_gate_up_situ_nax_q8_8"
+                   : "inkling2_moe_gate_up_situ_nax_nvfp4_8");
+      enc.set_input_array(*gathered_opt, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      bind_routed(gu_w, 4);
+      bind_routed(gu_s, 5);
+      if (gu_aux) bind_routed(*gu_aux, 6); else enc.set_bytes(dummy_f32, 6);
+      enc.set_output_array(hidden, 7);
+      enc.set_bytes(p, 8);
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, nax_gu_grid),
+          MTL::Size(64, 1, 1));
+    }
+
+    // 4a. Coalesced SIMD down_proj
+    if (need_simd) {
+      set_kernel(
+          dn_is_mxfp8 ? "inkling2_moe_simd_down_mxfp8"
+                      : dn_is_q8 ? "inkling2_moe_simd_down_q8"
+                                 : "inkling2_moe_simd_down_nvfp4");
+      enc.set_input_array(hidden, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      bind_routed(dn_w, 4);
+      bind_routed(dn_s, 5);
+      if (dn_is_q8) {
+        if (dn_aux) bind_routed(*dn_aux, 6); else enc.set_bytes(dummy_f32, 6);
+        enc.set_output_array(projected, 7);
+        enc.set_bytes(p, 8);
+      } else {
+        enc.set_output_array(projected, 6);
+        enc.set_bytes(p, 7);
+      }
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, simd_dn_grid),
+          MTL::Size(64, 1, 1));
+    }
+
+    // 4b. NAX down_proj (if col_cutoff override < T)
+    if (need_nax) {
+      set_kernel(
+          dn_is_q8 ? "inkling2_moe_down_nax_q8_8"
+                   : "inkling2_moe_down_nax_nvfp4_8");
+      enc.set_input_array(hidden, 0);
+      enc.set_input_array(tiles, 1);
+      enc.set_input_array(tile_lists, 2);
+      enc.set_input_array(count, 3);
+      bind_routed(dn_w, 4);
+      bind_routed(dn_s, 5);
+      if (dn_aux) bind_routed(*dn_aux, 6); else enc.set_bytes(dummy_f32, 6);
+      enc.set_output_array(projected, 7);
+      enc.set_bytes(p, 8);
+      enc.dispatch_threadgroups_indirect(
+          static_cast<const MTL::Buffer*>(count.buffer().ptr()),
+          count.offset() + offsetof(Inkling2MoeTileCount, nax_dn_grid),
+          MTL::Size(64, 1, 1));
+    }
   }
 
   // 5. Fused Combine + Static ShortConv (k=4, ragged) + Optional FP32 Residual + HistOut (+ Tape)
@@ -1268,6 +1439,7 @@ const std::vector<std::string>& kernel_names() {
       "inkling2_moe_m1_down_combine_sconv_q8",
       "inkling2_moe_m1_down_combine_mxfp8",
       "inkling2_moe_m1_down_combine_sconv_mxfp8",
+      "inkling2_moe_router_proj_f32_v2",
       "inkling2_moe_group",
       "inkling2_moe_route_group_small",
       "inkling2_moe_gather",
@@ -1282,10 +1454,16 @@ const std::vector<std::string>& kernel_names() {
       "inkling2_moe_gate_up_situ_nax_nvfp4_32",
       "inkling2_moe_gate_up_situ_nax_q8_8",
       "inkling2_moe_gate_up_situ_nax_q8_32",
+      "inkling2_moe_gate_up_situ_nax_sym_q8_32",
       "inkling2_moe_down_nax_nvfp4_8",
       "inkling2_moe_down_nax_nvfp4_32",
       "inkling2_moe_down_nax_q8_8",
       "inkling2_moe_down_nax_q8_32",
+      "inkling2_moe_down_nax_sym_q8_32",
+      "inkling2_moe_unified_nax_gate_up_situ_nvfp4_m16",
+      "inkling2_moe_unified_nax_down_nvfp4_m16",
+      "inkling2_moe_unified_nax_gate_up_situ_q8_m16",
+      "inkling2_moe_unified_nax_down_q8_m16",
       "inkling2_moe_grouped_combine_bf16",
       "inkling2_moe_grouped_combine_sconv_bf16",
   };

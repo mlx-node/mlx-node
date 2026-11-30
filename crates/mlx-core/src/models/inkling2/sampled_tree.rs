@@ -1182,17 +1182,38 @@ pub(crate) fn submit_sampled_tree_rows(
     MxArray::from_handle(output, "dflash2_sampled_tree_rows")
 }
 
+/// Outcome of [`walk_sampled_tree`]: the valid accepted prefix (`emitted_tokens.len() >= 1`,
+/// `accepted_nodes.len() == emitted_tokens.len()`) plus an optional deferred empty-row error
+/// when a **non-root** child matched by the last emitted token returned the `-1` sentinel
+/// (`SAMPLED_TREE_NO_DRAW`).
+///
+/// Callers that apply post-walk stop/budget/repetition/cancel clamping ignore
+/// `trailing_empty_row_error` when the cycle already stopped or cut within `walk.emitted_tokens`;
+/// otherwise they abort the open verify tree and surface this error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SampledTreeWalk {
+    pub(crate) walk: TreeWalkResult,
+    pub(crate) trailing_empty_row_error: Option<String>,
+}
+
 /// Walk `tree` from root `0` using per-node drawn token IDs (`-1` marks an
-/// empty target distribution row). Checks `drawn_tokens[cur] < 0` ONLY at
-/// visited nodes along the accepted path; unvisited branches with `-1` are
-/// cleanly ignored. Stops immediately once a terminal stop token (`stop_tokens`,
-/// i.e. `eos_id` or `extra_eos_ids`) is emitted so the walk never steps into
-/// post-EOS child rows.
+/// empty target distribution row).
+///
+/// - If root row `0` itself is `< 0`, returns `Err` immediately because no
+///   valid token was drawn.
+/// - Stops immediately once a terminal stop token (`stop_tokens`, i.e. `eos_id`
+///   or `extra_eos_ids`) is emitted so the walk never steps into post-EOS child rows.
+/// - If a **non-root** child `c` matched by `next_tok` has `drawn_tokens[c] < 0`,
+///   stops walking cleanly (without pushing `c` into `accepted_nodes`) and returns
+///   the valid non-empty accepted prefix together with
+///   `trailing_empty_row_error: Some(...)` so callers can apply post-walk
+///   stop/budget/repetition/cancel clamping before deciding whether `c` was needed.
+/// - Unvisited branches with `-1` are cleanly ignored.
 pub(crate) fn walk_sampled_tree(
     tree: &VerifyTree,
     drawn_tokens: &[i32],
     stop_tokens: &[u32],
-) -> Result<TreeWalkResult> {
+) -> Result<SampledTreeWalk> {
     if drawn_tokens.len() != tree.tokens.len() {
         return Err(Error::from_reason(format!(
             "walk_sampled_tree drawn_tokens length ({}) != tree length ({})",
@@ -1212,6 +1233,7 @@ pub(crate) fn walk_sampled_tree(
     accepted_nodes.push(0);
 
     let next_anchor;
+    let mut trailing_empty_row_error: Option<String> = None;
     loop {
         let raw_tok = drawn_tokens[cur];
         if raw_tok < 0 {
@@ -1229,6 +1251,14 @@ pub(crate) fn walk_sampled_tree(
             .find(|&c| tree.parent[c] == cur as i32 && tree.tokens[c] == next_tok);
         match child {
             Some(c) => {
+                if drawn_tokens[c] < 0 {
+                    trailing_empty_row_error = Some(
+                        "speculative target distribution has no positive probability mass"
+                            .to_string(),
+                    );
+                    next_anchor = next_tok;
+                    break;
+                }
                 cur = c;
                 accepted_nodes.push(c);
             }
@@ -1244,19 +1274,58 @@ pub(crate) fn walk_sampled_tree(
         .enumerate()
         .all(|(k, &node)| node == k);
 
-    Ok(TreeWalkResult {
-        accepted_nodes,
-        emitted_tokens,
-        next_anchor,
-        is_contiguous_prefix,
+    Ok(SampledTreeWalk {
+        walk: TreeWalkResult {
+            accepted_nodes,
+            emitted_tokens,
+            next_anchor,
+            is_contiguous_prefix,
+        },
+        trailing_empty_row_error,
     })
 }
 
-/// Walk `tree` using the per-node drawn token IDs from `submit_sampled_tree_rows`
-/// (`-1` marks an empty target distribution row; only visited nodes fail on `< 0`;
-/// stops immediately upon emitting any token in `stop_tokens`),
+/// Walk `tree` using the per-node drawn token IDs from `submit_sampled_tree_rows`,
+/// returning both the valid accepted prefix and any deferred non-root empty-row error.
+///
+/// Updates `verify_budget` and `lookup_acceptance` in sampled mode (`samples = true`)
+/// only when the walk completed cleanly (`trailing_empty_row_error.is_none()`) so a
+/// walk paused before a `-1` child row never records a spurious draft rejection.
+pub(crate) fn finalize_sampled_tree_walk_deferred(
+    tree: &VerifyTree,
+    drawn_tokens: &[i32],
+    stop_tokens: &[u32],
+    lookup: &TreeLookupQuery,
+    lattice: &DraftLattice,
+    verify_budget: &mut VerifyBudget,
+    lookup_acceptance: &mut LookupAcceptance,
+) -> Result<(SampledTreeWalk, usize)> {
+    let walked = walk_sampled_tree(tree, drawn_tokens, stop_tokens)?;
+    let mut lookup_accepted = 0usize;
+
+    if walked.trailing_empty_row_error.is_none() {
+        let labels = tree.budget_labels(&walked.walk.emitted_tokens);
+        verify_budget.observe(true, &labels);
+
+        if lookup.lookup_len > 0 {
+            let proposals = &lookup.proposals[..lookup.lookup_len];
+            let outcome = tree.lookup_outcome(proposals, &walked.walk.emitted_tokens, lattice);
+            lookup_acceptance.observe(true, lookup.match_len, &outcome.verified, outcome.accepted);
+            lookup_accepted = outcome.accepted;
+        }
+    }
+
+    Ok((walked, lookup_accepted))
+}
+
+/// Walk `tree` using the per-node drawn token IDs from `submit_sampled_tree_rows`,
 /// update `verify_budget` and `lookup_acceptance` in sampled mode (`samples = true`),
 /// and return `Ok((walk, lookup_accepted))`.
+///
+/// When called inside [`crate::engine::dspark_turn::run_dspark_turn`]'s active tree
+/// verification guard, a deferred non-root empty-row error is handed to the engine
+/// loop so post-walk stop/budget/repetition/cancel clamping runs before failing;
+/// outside that guard, the error is surfaced immediately.
 pub(crate) fn finalize_sampled_tree_walk(
     tree: &VerifyTree,
     drawn_tokens: &[i32],
@@ -1266,20 +1335,22 @@ pub(crate) fn finalize_sampled_tree_walk(
     verify_budget: &mut VerifyBudget,
     lookup_acceptance: &mut LookupAcceptance,
 ) -> Result<(TreeWalkResult, usize)> {
-    let walk = walk_sampled_tree(tree, drawn_tokens, stop_tokens)?;
-
-    let labels = tree.budget_labels(&walk.emitted_tokens);
-    verify_budget.observe(true, &labels);
-
-    let mut lookup_accepted = 0usize;
-    if lookup.lookup_len > 0 {
-        let proposals = &lookup.proposals[..lookup.lookup_len];
-        let outcome = tree.lookup_outcome(proposals, &walk.emitted_tokens, lattice);
-        lookup_acceptance.observe(true, lookup.match_len, &outcome.verified, outcome.accepted);
-        lookup_accepted = outcome.accepted;
+    let (walked, lookup_accepted) = finalize_sampled_tree_walk_deferred(
+        tree,
+        drawn_tokens,
+        stop_tokens,
+        lookup,
+        lattice,
+        verify_budget,
+        lookup_acceptance,
+    )?;
+    if let Some(err) = walked.trailing_empty_row_error {
+        if crate::engine::dspark_turn::record_active_tree_trailing_empty_row_error(err.clone()) {
+            return Ok((walked.walk, lookup_accepted));
+        }
+        return Err(Error::from_reason(err));
     }
-
-    Ok((walk, lookup_accepted))
+    Ok((walked.walk, lookup_accepted))
 }
 
 #[cfg(test)]
@@ -2253,19 +2324,21 @@ mod tests {
         // Case 1: root draws valid bonus token 99 outside the tree; all unvisited child rows are -1.
         let walk_root = walk_sampled_tree(&tree, &[99, -1, -1, -1], &[])
             .expect("unvisited -1 child rows must not abort valid root draw");
-        assert_eq!(walk_root.accepted_nodes, vec![0]);
-        assert_eq!(walk_root.emitted_tokens, vec![99]);
-        assert_eq!(walk_root.next_anchor, 99);
-        assert!(walk_root.is_contiguous_prefix);
+        assert!(walk_root.trailing_empty_row_error.is_none());
+        assert_eq!(walk_root.walk.accepted_nodes, vec![0]);
+        assert_eq!(walk_root.walk.emitted_tokens, vec![99]);
+        assert_eq!(walk_root.walk.next_anchor, 99);
+        assert!(walk_root.walk.is_contiguous_prefix);
 
         // Case 2: walk accepts child 1 (tok 20), then draws bonus token 77; unvisited sibling 2
         // and unvisited grandchild 3 have -1.
         let walk_child1 = walk_sampled_tree(&tree, &[20, 77, -1, -1], &[])
             .expect("unvisited sibling/grandchild -1 rows must not abort walk");
-        assert_eq!(walk_child1.accepted_nodes, vec![0, 1]);
-        assert_eq!(walk_child1.emitted_tokens, vec![20, 77]);
-        assert_eq!(walk_child1.next_anchor, 77);
-        assert!(walk_child1.is_contiguous_prefix);
+        assert!(walk_child1.trailing_empty_row_error.is_none());
+        assert_eq!(walk_child1.walk.accepted_nodes, vec![0, 1]);
+        assert_eq!(walk_child1.walk.emitted_tokens, vec![20, 77]);
+        assert_eq!(walk_child1.walk.next_anchor, 77);
+        assert!(walk_child1.walk.is_contiguous_prefix);
 
         // Also confirm `finalize_sampled_tree_walk` succeeds cleanly on the same input.
         let lookup = TreeLookupQuery {
@@ -2301,29 +2374,32 @@ mod tests {
         // and post-EOS child node 1 has empty sentinel `-1`.
         let walk_eos = walk_sampled_tree(&tree, &[EOS as i32, -1, -1, -1], &[EOS, EXTRA_EOS])
             .expect("walk must stop on primary EOS without stepping into post-EOS child row");
-        assert_eq!(walk_eos.emitted_tokens, vec![EOS]);
-        assert_eq!(walk_eos.accepted_nodes, vec![0]);
-        assert_eq!(walk_eos.next_anchor, EOS);
-        assert!(walk_eos.is_contiguous_prefix);
+        assert!(walk_eos.trailing_empty_row_error.is_none());
+        assert_eq!(walk_eos.walk.emitted_tokens, vec![EOS]);
+        assert_eq!(walk_eos.walk.accepted_nodes, vec![0]);
+        assert_eq!(walk_eos.walk.next_anchor, EOS);
+        assert!(walk_eos.walk.is_contiguous_prefix);
 
         // Case 2: root draws `extra_eos_id` (30), which IS tree child node 2,
         // and post-EOS child node 2 has empty sentinel `-1`.
         let walk_extra =
             walk_sampled_tree(&tree, &[EXTRA_EOS as i32, 99, -1, -1], &[EOS, EXTRA_EOS])
                 .expect("walk must stop on extra EOS without stepping into post-EOS child row");
-        assert_eq!(walk_extra.emitted_tokens, vec![EXTRA_EOS]);
-        assert_eq!(walk_extra.accepted_nodes, vec![0]);
-        assert_eq!(walk_extra.next_anchor, EXTRA_EOS);
-        assert!(walk_extra.is_contiguous_prefix);
+        assert!(walk_extra.trailing_empty_row_error.is_none());
+        assert_eq!(walk_extra.walk.emitted_tokens, vec![EXTRA_EOS]);
+        assert_eq!(walk_extra.walk.accepted_nodes, vec![0]);
+        assert_eq!(walk_extra.walk.next_anchor, EXTRA_EOS);
+        assert!(walk_extra.walk.is_contiguous_prefix);
 
         // Case 3: deeper stop — root accepts non-stop child 1 (20), child 1 draws
         // stop token 40 (matching grandchild node 3 whose row is `-1`).
         let walk_deep = walk_sampled_tree(&tree, &[20, 40, -1, -1], &[40])
             .expect("walk must stop on deeper stop token before stepping into grandchild -1 row");
-        assert_eq!(walk_deep.emitted_tokens, vec![20, 40]);
-        assert_eq!(walk_deep.accepted_nodes, vec![0, 1]);
-        assert_eq!(walk_deep.next_anchor, 40);
-        assert!(walk_deep.is_contiguous_prefix);
+        assert!(walk_deep.trailing_empty_row_error.is_none());
+        assert_eq!(walk_deep.walk.emitted_tokens, vec![20, 40]);
+        assert_eq!(walk_deep.walk.accepted_nodes, vec![0, 1]);
+        assert_eq!(walk_deep.walk.next_anchor, 40);
+        assert!(walk_deep.walk.is_contiguous_prefix);
 
         // Case 4: `finalize_sampled_tree_walk` threads `stop_tokens` through identically.
         let lookup = TreeLookupQuery {
@@ -2350,28 +2426,39 @@ mod tests {
     }
 
     #[test]
-    fn walk_sampled_tree_errors_when_visited_node_has_empty_sentinel() {
+    fn walk_sampled_tree_errors_on_root_sentinel_and_defers_non_root_empty_child_row() {
         let tree = make_branching_test_tree();
 
-        // Case 1: root itself is -1.
+        // Case 1: root itself is -1 -> still returns immediate Err (no valid prefix).
         let err_root = walk_sampled_tree(&tree, &[-1, 20, 30, 40], &[])
-            .expect_err("root -1 draw must return error");
+            .expect_err("root -1 draw must return immediate error");
         assert!(
             err_root.reason.contains("no positive probability mass"),
             "unexpected error reason for root -1: {}",
             err_root.reason
         );
 
-        // Case 2: root accepts child 2 (tok 30), whose row is -1.
-        let err_child = walk_sampled_tree(&tree, &[30, 99, -1, 99], &[])
-            .expect_err("visited child -1 draw must return error");
+        // Case 2: root draws 30 (matches child 2), whose row is -1 -> returns valid
+        // accepted prefix [30] with accepted_nodes=[0] PLUS deferred trailing_empty_row_error
+        // so post-walk stop/budget/repetition/cancel clamping runs first.
+        let deferred_child = walk_sampled_tree(&tree, &[30, 99, -1, 99], &[])
+            .expect("non-root child -1 must return valid prefix + deferred error");
+        assert_eq!(deferred_child.walk.emitted_tokens, vec![30]);
+        assert_eq!(deferred_child.walk.accepted_nodes, vec![0]);
+        assert_eq!(deferred_child.walk.next_anchor, 30);
+        assert!(deferred_child.walk.is_contiguous_prefix);
         assert!(
-            err_child.reason.contains("no positive probability mass"),
-            "unexpected error reason for visited child -1: {}",
-            err_child.reason
+            deferred_child
+                .trailing_empty_row_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("no positive probability mass")),
+            "expected deferred empty-row error, got {:?}",
+            deferred_child.trailing_empty_row_error
         );
 
-        // Case 3: `finalize_sampled_tree_walk` propagates the error.
+        // Case 3: deeper grandchild -1 -> returns valid prefix [20, 40] + deferred error
+        // via `finalize_sampled_tree_walk_deferred`, while standalone `finalize_sampled_tree_walk`
+        // outside `ActiveTreeVerifyGuard` still surfaces the error.
         let lookup = TreeLookupQuery {
             eff_max_depth: 4,
             match_len: 0,
@@ -2381,6 +2468,30 @@ mod tests {
         let lattice = DraftLattice::empty();
         let mut budget = VerifyBudget::new();
         let mut lookup_acc = LookupAcceptance::new();
+        let (deferred_deep, lookup_accepted) = finalize_sampled_tree_walk_deferred(
+            &tree,
+            &[20, 40, 99, -1],
+            &[],
+            &lookup,
+            &lattice,
+            &mut budget,
+            &mut lookup_acc,
+        )
+        .expect(
+            "finalize_sampled_tree_walk_deferred must preserve valid prefix before -1 grandchild",
+        );
+        assert_eq!(deferred_deep.walk.emitted_tokens, vec![20, 40]);
+        assert_eq!(deferred_deep.walk.accepted_nodes, vec![0, 1]);
+        assert_eq!(deferred_deep.walk.next_anchor, 40);
+        assert!(deferred_deep.walk.is_contiguous_prefix);
+        assert_eq!(lookup_accepted, 0);
+        assert!(
+            deferred_deep
+                .trailing_empty_row_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("no positive probability mass"))
+        );
+
         let err_finalize = finalize_sampled_tree_walk(
             &tree,
             &[20, 40, 99, -1],
@@ -2390,7 +2501,9 @@ mod tests {
             &mut budget,
             &mut lookup_acc,
         )
-        .expect_err("visited grandchild -1 draw must fail finalize_sampled_tree_walk");
+        .expect_err(
+            "standalone finalize_sampled_tree_walk outside ActiveTreeVerifyGuard must fail",
+        );
         assert!(
             err_finalize.reason.contains("no positive probability mass"),
             "unexpected finalize error reason: {}",
