@@ -101,6 +101,7 @@ const CYCLE_CUT_GRACE: i32 = 64;
 /// Exact cycles in the thinking tokens: the last [`CYCLE_MAX_PERIOD`] tokens
 /// and, for each period `p`, how many tokens in a row equal the token `p`
 /// places back.
+#[derive(Clone)]
 struct CycleDetector {
     history: Box<[u32]>,
     runs: Box<[u32]>,
@@ -223,6 +224,7 @@ impl ReasoningOutcome {
 /// token before observing the current one and a loop that observes first both
 /// emit the end once, in order. A speculative cycle takes nothing: it observes
 /// the end tokens its cut rows selected.
+#[derive(Clone)]
 pub(crate) struct ReasoningTracker {
     in_thinking: bool,
     started_in_thinking: bool,
@@ -501,6 +503,14 @@ impl ReasoningTracker {
             from,
             extra: self.extra_think_end_ids.clone(),
         })
+    }
+
+    /// Projected [`Self::thinking_cut`] after observing one un-emitted pending
+    /// token via [`Self::observe_token`], without mutating `self`.
+    pub(crate) fn thinking_cut_after_token(&self, token_id: u32) -> Option<ThinkingCut> {
+        let mut projected = self.clone();
+        projected.observe_token(token_id);
+        projected.thinking_cut()
     }
 
     /// Provisional thinking-budget cap for one already-accepted speculative wave.

@@ -246,9 +246,9 @@ pub(crate) fn forward_linear_proj_fast_ex(
     if let LinearProj::Quantized(ql) = proj
         && ql.is_symmetric_q8()
         && x.dtype()? == DType::BFloat16
-        && unsafe { mlx_sys::mlx_metal_is_available() }
+        && super::kernels::metal_is_available()
     {
-        let max_m = if unsafe { mlx_sys::mlx_metal_is_nax_available() } {
+        let max_m = if super::kernels::metal_is_nax_available() {
             2048
         } else {
             32
@@ -268,11 +268,11 @@ pub(crate) fn forward_linear_proj_fast_ex(
     }
     #[cfg(target_os = "macos")]
     if let LinearProj::Standard(lin) = proj
-        && lin.get_bias().is_none()
+        && lin.bias_ref().is_none()
         && x.dtype()? == DType::BFloat16
-        && unsafe { mlx_sys::mlx_metal_is_available() }
+        && super::kernels::metal_is_available()
     {
-        let max_m = if unsafe { mlx_sys::mlx_metal_is_nax_available() } {
+        let max_m = if super::kernels::metal_is_nax_available() {
             1024
         } else {
             32
@@ -281,25 +281,25 @@ pub(crate) fn forward_linear_proj_fast_ex(
             let m = x.shape_at(0)?;
             let k = x.shape_at(1)?;
             if m >= 1 && m <= max_m && k > 0 && k % 4 == 0 {
-                let w = lin.get_weight();
+                let w = lin.weight_ref();
                 if w.dtype()? == DType::BFloat16 && (include_tiny || w.shape_at(0)? >= 256) {
-                    return super::kernels::inkling2_bf16_linear(x, &w);
+                    return super::kernels::inkling2_bf16_linear(x, w);
                 }
             }
         }
     }
     if crate::kernels::inkling2::available()
         && let LinearProj::Standard(lin) = proj
-        && lin.get_bias().is_none()
+        && lin.bias_ref().is_none()
         && x.dtype()? == DType::BFloat16
     {
         let xs = x.shape()?;
         if xs.len() == 2 && xs[0] >= 1 && xs[0] <= 16 && xs[1] >= 8 && xs[1] % 8 == 0 {
-            let w = lin.get_weight();
+            let w = lin.weight_ref();
             if w.dtype()? == DType::BFloat16 {
                 let n = w.shape_at(0)?;
                 if (1..=128).contains(&n)
-                    && let Some(out) = crate::kernels::inkling2::small_bf16_proj_cuda(x, &w)?
+                    && let Some(out) = crate::kernels::inkling2::small_bf16_proj_cuda(x, w)?
                 {
                     return Ok(out);
                 }
@@ -323,11 +323,11 @@ pub(crate) fn try_forward_q8_sym_with_bf16_aux(
     #[cfg(target_os = "macos")]
     if let (LinearProj::Quantized(ql), LinearProj::Standard(aux_lin)) = (main, aux)
         && ql.is_symmetric_q8()
-        && aux_lin.get_bias().is_none()
+        && aux_lin.bias_ref().is_none()
         && x.dtype()? == DType::BFloat16
-        && unsafe { mlx_sys::mlx_metal_is_available() }
+        && super::kernels::metal_is_available()
     {
-        let max_m = if unsafe { mlx_sys::mlx_metal_is_nax_available() } {
+        let max_m = if super::kernels::metal_is_nax_available() {
             2048
         } else {
             32
@@ -336,13 +336,13 @@ pub(crate) fn try_forward_q8_sym_with_bf16_aux(
             let m = x.shape_at(0)?;
             let k = x.shape_at(1)?;
             if m >= 1 && m <= max_m && k > 0 && k % 32 == 0 {
-                let w_aux = aux_lin.get_weight();
+                let w_aux = aux_lin.weight_ref();
                 if w_aux.dtype()? == DType::BFloat16 {
                     return Ok(Some(super::kernels::inkling2_q8_sym_matmul_bf16_with_aux(
                         x,
                         ql.get_weight(),
                         ql.get_scales(),
-                        &w_aux,
+                        w_aux,
                         DType::BFloat16,
                     )?));
                 }
@@ -438,14 +438,14 @@ pub(crate) fn try_forward_bf16_pair_cuda(
     let (LinearProj::Standard(lin0), LinearProj::Standard(lin1)) = (proj0, proj1) else {
         return Ok(None);
     };
-    if lin0.get_bias().is_some() || lin1.get_bias().is_some() {
+    if lin0.bias_ref().is_some() || lin1.bias_ref().is_some() {
         return Ok(None);
     }
     if x0.dtype()? != DType::BFloat16 || x1.dtype()? != DType::BFloat16 {
         return Ok(None);
     }
-    let w0 = lin0.get_weight();
-    let w1 = lin1.get_weight();
+    let w0 = lin0.weight_ref();
+    let w1 = lin1.weight_ref();
     if w0.dtype()? != DType::BFloat16 || w1.dtype()? != DType::BFloat16 {
         return Ok(None);
     }
@@ -468,7 +468,7 @@ pub(crate) fn try_forward_bf16_pair_cuda(
     if n0 < 1 || n1 != n0 || w0.shape_at(1)? != k_dim || w1.shape_at(1)? != k_dim {
         return Ok(None);
     }
-    crate::kernels::linear::bf16_gemm_few_pair_cuda(x0, &w0, x1, &w1)
+    crate::kernels::linear::bf16_gemm_few_pair_cuda(x0, w0, x1, w1)
 }
 
 /// Row-concatenate two compatible `LinearProj` weights (`Quantized` via `LinearProj::concat_rows`
@@ -480,11 +480,11 @@ pub(crate) fn concat_linear_proj_rows(
     match (a, b) {
         (LinearProj::Quantized(_), LinearProj::Quantized(_)) => a.concat_rows(b),
         (LinearProj::Standard(la), LinearProj::Standard(lb)) => {
-            if la.get_bias().is_some() || lb.get_bias().is_some() {
+            if la.bias_ref().is_some() || lb.bias_ref().is_some() {
                 return Ok(None);
             }
-            let wa = la.get_weight();
-            let wb = lb.get_weight();
+            let wa = la.weight_ref();
+            let wb = lb.weight_ref();
             if wa.dtype()? != wb.dtype()? {
                 return Ok(None);
             }
@@ -493,7 +493,7 @@ pub(crate) fn concat_linear_proj_rows(
             if sa.len() != 2 || sb.len() != 2 || sa[1] != sb[1] {
                 return Ok(None);
             }
-            let merged_w = MxArray::concatenate(&wa, &wb, 0)?;
+            let merged_w = MxArray::concatenate(wa, wb, 0)?;
             Ok(Some(LinearProj::Standard(crate::nn::Linear::from_weights(
                 &merged_w, None,
             )?)))

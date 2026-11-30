@@ -57,13 +57,15 @@ use super::attn_res::{ATTN_RES_EPS, apply_sublayer_rms_norm};
 use super::config::Inkling2Config;
 use super::dflash2::Inkling2DraftContext;
 use super::dspark::Inkling2DsparkContext;
-#[cfg(target_os = "macos")]
-use super::kernels::inkling2_oproj_sconv_k4_ragged_tree;
 use super::kernels::{
     Inkling2KvDtype, inkling2_block_attn_res, inkling2_lm_head_softcap,
     inkling2_lm_head_softcap_argmax, inkling2_paged_attention_ex_tree,
     inkling2_paged_prefill_attention_ex_tree, inkling2_paged_prefill_mpp_supported,
     inkling2_qr_clip, inkling2_qr_clip_sconv_k4_kv_prep_paged_tree,
+};
+#[cfg(target_os = "macos")]
+use super::kernels::{
+    inkling2_oproj_sconv_k4_ragged_attn_res_tree, inkling2_oproj_sconv_k4_ragged_tree,
 };
 use super::kv_cache::{
     INKLING2_PAGED_PREFILL_MAX_CHUNK, Inkling2KVCacheCoordinator, Inkling2PagedConfig,
@@ -79,6 +81,16 @@ use super::state_disk::{
     planned_rolling_checkpoints,
 };
 use super::vision::{expand_image_tokens, expand_image_tokens_with_spans, probe_image_grid_bytes};
+
+/// Maximum token count for single-dispatch batched cross-pass `BlockAttnRes` (`[48, T, D]` FP32).
+///
+/// Decode and speculative verify waves (`T <= 32`) benefit from amortizing all 12 core layers'
+/// cross-pass reads into one `Q = 48` dispatch while bounding the transient FP32 buffer to at most
+/// `13.5 MiB` (`48 * 32 * 2304 * 4 B`). Larger prefill chunks (`T > 32`) use the per-layer
+/// 4-query `BlockAttnRes`, which already saturates the GPU (`4 * T >= 132..8192` TGs) without
+/// allocating an `864 MiB` transient buffer at `T = 2048`.
+#[cfg(target_os = "macos")]
+const MAX_BATCHED_CROSS_PASS_TOKENS: usize = 32;
 
 /// Per-run performance summary returned by [`Inkling2Model::generate_greedy_paged`].
 #[derive(Debug, Clone, Copy)]
@@ -248,6 +260,12 @@ pub struct Inkling2PagedRuntime {
     /// without a restorable draft context and must run AR fallback during `paged_prefill_with_draft_state`
     /// and `begin_dspark_decode` instead of discarding the target prefix and re-running ViT.
     pub(crate) dspark_ar_fallback_seqs: HashSet<SeqId>,
+    /// Lazily concatenated `[total_q, D]` FP32 cross-pass `msg_queries` across all physical core
+    /// layers (`layers[core_start..core_end]`) plus each physical layer's starting stream offset
+    /// (`Some(offset)` iff `layers[phys_idx].loop_ctrl.is_some()`). Built once on first Pass-1
+    /// entry so Pass 1 and Pass 2 run ONE batched `BlockAttnRes` dispatch instead of 24!
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) batched_cross_pass_queries: Option<(MxArray, Vec<Option<usize>>)>,
 }
 
 /// One image staged for a paged multimodal turn before prefix lookup decides whether its ViT
@@ -317,6 +335,7 @@ impl Inkling2PagedRuntime {
             persistent_mpp_workspaces: Vec::new(),
             pending_multimodal: None,
             dspark_ar_fallback_seqs: HashSet::new(),
+            batched_cross_pass_queries: None,
         })
     }
 
@@ -350,7 +369,46 @@ impl Inkling2PagedRuntime {
             persistent_mpp_workspaces: Vec::new(),
             pending_multimodal: None,
             dspark_ar_fallback_seqs: HashSet::new(),
+            batched_cross_pass_queries: None,
         }
+    }
+
+    /// Lazily concatenate all core layers' `[4, D]` FP32 `msg_queries` into one `[total_q, D]`
+    /// FP32 tensor (with per-physical-layer starting stream offsets) for single-dispatch batched
+    /// cross-pass `BlockAttnRes` at Pass 1 and Pass 2 entry on Metal.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn ensure_batched_cross_pass_queries(
+        &mut self,
+        layers: &[Inkling2PhysicalLayer],
+        core_start: usize,
+        core_end: usize,
+    ) -> Result<Option<(&MxArray, &[Option<usize>])>> {
+        if self.batched_cross_pass_queries.is_none() {
+            let mut offsets = vec![None; layers.len()];
+            let mut parts: Vec<&MxArray> = Vec::new();
+            let mut next_off = 0usize;
+            for (phys_idx, layer) in layers.iter().enumerate().take(core_end).skip(core_start) {
+                if let Some(ref ctrl) = layer.loop_ctrl {
+                    let q_cnt = ctrl.msg_queries.shape_at(0)? as usize;
+                    offsets[phys_idx] = Some(next_off);
+                    parts.push(&ctrl.msg_queries);
+                    next_off += q_cnt;
+                }
+            }
+            if parts.is_empty() {
+                return Ok(None);
+            }
+            let stacked = if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                MxArray::concatenate_many(parts, Some(0))?
+            };
+            self.batched_cross_pass_queries = Some((stacked, offsets));
+        }
+        Ok(self
+            .batched_cross_pass_queries
+            .as_ref()
+            .map(|(q, offs)| (q, offs.as_slice())))
     }
 
     /// Whether live sequence `seq_id` is bound to `cache_salt` across both Group 0's
@@ -832,10 +890,12 @@ impl<'a> PagedWaveMode<'a> {
     }
 }
 
+#[inline]
 fn device_gpu_cores() -> u32 {
     #[cfg(target_os = "macos")]
     {
-        unsafe { mlx_sys::mlx_gpu_core_count() }.max(0) as u32
+        static CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *CORES.get_or_init(|| unsafe { mlx_sys::mlx_gpu_core_count() }.max(0) as u32)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -843,12 +903,16 @@ fn device_gpu_cores() -> u32 {
     }
 }
 
+#[inline]
 fn device_pages_per_split() -> u32 {
     #[cfg(target_os = "macos")]
     {
-        let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
-        let cores = device_gpu_cores();
-        prefill_plan::pages_per_split(gpu_gen, cores)
+        static PPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *PPS.get_or_init(|| {
+            let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
+            let cores = device_gpu_cores();
+            prefill_plan::pages_per_split(gpu_gen, cores)
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -856,11 +920,15 @@ fn device_pages_per_split() -> u32 {
     }
 }
 
+#[inline]
 pub(crate) fn device_int8_query_from() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
-        let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
-        prefill_plan::int8_query_from(gpu_gen)
+        static FROM: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        *FROM.get_or_init(|| {
+            let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
+            prefill_plan::int8_query_from(gpu_gen)
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -971,6 +1039,40 @@ fn inkling2_verify_split_count(
     prefill_plan::inkling2_verify_splits(active_pages, rows, cores)
 }
 
+/// Decide whether an Inkling2 MPP prefill/verify launch should quantize queries to INT8 (`q8q`)
+/// on the fly, matching Splash's per-split page threshold (`active_pages / splits >= 8` on
+/// Apple10/M5+, disabled on Apple9 and below or when `activations == Bf16`).
+///
+/// Enables INT8×INT8 NAX matmul (`q8q`) on SWA prefill (40/48 visits!) and chunk-0 prefill
+/// (`first_pos == 0`, `rows = 2048`), while keeping short-split verify launches on BF16 queries.
+#[inline]
+fn inkling2_use_int8_queries(
+    kv_dtype: Inkling2KvDtype,
+    int8_q_from: Option<u32>,
+    rows: u32,
+    first_pos: u32,
+    sliding_window: u32,
+    block_size: u32,
+    splits: u32,
+) -> bool {
+    if kv_dtype != Inkling2KvDtype::Int8 {
+        return false;
+    }
+    let Some(from_tokens) = int8_q_from else {
+        return false;
+    };
+    let page_tokens = block_size.max(1);
+    let min_pages_per_split = from_tokens.div_ceil(page_tokens);
+    let total_visible = first_pos.saturating_add(rows);
+    let active_tokens = if sliding_window > 0 {
+        total_visible.min(sliding_window.saturating_add(rows))
+    } else {
+        total_visible
+    };
+    let active_pages = active_tokens.div_ceil(page_tokens);
+    active_pages.div_ceil(splits.max(1)) >= min_pages_per_split
+}
+
 /// Resolve the active INT8-query prefill threshold for `(kv_format, activations)`.
 /// Returns `None` when queries stay BF16 (either BF16 KV cache, `activations == Bf16`,
 /// or GPU without INT8-query MPP support).
@@ -1029,6 +1131,7 @@ fn build_group_attention_meta_for_mode(
         ));
     }
     let block_size = adapter.block_size().max(1);
+    let sliding_window = adapter.sliding_window();
     let mut seq_lens_vec = Vec::with_capacity(num_seqs);
     let mut cu_q_vec = Vec::with_capacity(num_seqs + 1);
     cu_q_vec.push(0i32);
@@ -1068,8 +1171,14 @@ fn build_group_attention_meta_for_mode(
         Vec::new()
     };
     let mut per_seq_live_blocks = Vec::with_capacity(num_seqs);
-    let mut all_seen: HashSet<u32> = HashSet::new();
+    let mut all_seen: Option<HashSet<u32>> = if num_seqs > 1 {
+        Some(HashSet::new())
+    } else {
+        None
+    };
+    let mut single_live_blocks = 0i32;
     for (s_idx, table) in tables.iter().enumerate() {
+        let q_len = seqs[s_idx].1;
         let row_off = s_idx * max_blocks;
         let nb = table.num_blocks().max(1);
         let mut seq_bt = if need_per_seq_1d {
@@ -1077,21 +1186,33 @@ fn build_group_attention_meta_for_mode(
         } else {
             Vec::new()
         };
-        let used_blocks =
-            (table.num_tokens().div_ceil(block_size) as usize).min(table.blocks().len());
-        let mut seq_seen: HashSet<u32> = HashSet::with_capacity(used_blocks);
-        for (b_idx, block) in table.blocks().iter().enumerate() {
+        let blocks = table.blocks();
+        let used_blocks = (table.num_tokens().div_ceil(block_size) as usize).min(blocks.len());
+        let first_active_block = if sliding_window > 0 {
+            let first_pos = table.num_tokens().saturating_sub(q_len);
+            let min_kv_pos = first_pos.saturating_add(1).saturating_sub(sliding_window);
+            ((min_kv_pos / block_size) as usize).min(used_blocks)
+        } else {
+            0
+        };
+        for (rel_idx, block) in blocks[first_active_block..used_blocks].iter().enumerate() {
+            let b_idx = first_active_block + rel_idx;
             let bid = block.block_id as i32;
             bt_flat[row_off + b_idx] = bid;
             if need_per_seq_1d {
                 seq_bt[b_idx] = bid;
             }
-            if b_idx < used_blocks {
-                seq_seen.insert(block.block_id);
-                all_seen.insert(block.block_id);
+            if let Some(ref mut seen) = all_seen {
+                seen.insert(block.block_id);
             }
         }
-        per_seq_live_blocks.push(seq_seen.len() as i32);
+        // Within one sequence's table, all logical blocks in `[first_active_block..used_blocks]`
+        // are distinct (pruned `null_block`s precede `first_active_block`), avoiding per-seq HashSets.
+        let seq_live = (used_blocks - first_active_block) as i32;
+        per_seq_live_blocks.push(seq_live);
+        if num_seqs == 1 {
+            single_live_blocks = seq_live;
+        }
         if need_per_seq_1d {
             let bt_1d = MxArray::from_int32(&seq_bt, &[nb as i64])?;
             if let Some(specs) = fallback_lane_specs {
@@ -1107,6 +1228,10 @@ fn build_group_attention_meta_for_mode(
             per_seq_block_tables_1d.push(bt_1d);
         }
     }
+    let live_blocks = match all_seen {
+        Some(seen) => seen.len() as i32,
+        None => single_live_blocks,
+    };
     let block_table_2d = MxArray::from_int32(&bt_flat, &[num_seqs as i64, max_blocks as i64])?;
     let block_table_1d = if need_block_table_1d && num_seqs == 1 {
         Some(block_table_2d.reshape(&[max_blocks as i64])?)
@@ -1122,7 +1247,7 @@ fn build_group_attention_meta_for_mode(
         block_table_2d,
         seq_lens,
         cu_seqlens_q,
-        live_blocks: all_seen.len() as i32,
+        live_blocks,
         per_seq_live_blocks,
         write_slot_mapping: None,
     })
@@ -1155,6 +1280,14 @@ fn paged_submit_schedule() -> SubmitSchedule {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static INJECT_FAIL_WAVE_EARLY_FLUSH_VISIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static INJECT_FAIL_WAVE_FINAL_LOGITS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Queue periodic decode/verify visits onto Metal while the CPU builds later visits,
 /// hiding CPU graph-build latency behind GPU execution without excessive command-buffer splits.
 /// Defaults to `Early2_16_32` (`visit_idx == 1, 15, 31`: 3 mid-forward flushes max).
@@ -1162,6 +1295,22 @@ fn paged_submit_schedule() -> SubmitSchedule {
 fn maybe_submit_paged_visit(visit_idx: usize, num_visits: usize, partial: &MxArray) -> Result<()> {
     if visit_idx + 1 >= num_visits {
         return Ok(());
+    }
+    #[cfg(test)]
+    {
+        let inject_err = INJECT_FAIL_WAVE_EARLY_FLUSH_VISIT.with(|cell| {
+            if cell.get() == Some(visit_idx) {
+                cell.set(None);
+                true
+            } else {
+                false
+            }
+        });
+        if inject_err {
+            return Err(Error::from_reason(format!(
+                "injected inkling2_wave_early_flush failure at visit {visit_idx}"
+            )));
+        }
     }
     let should_submit = match paged_submit_schedule() {
         SubmitSchedule::None => false,
@@ -1253,6 +1402,43 @@ struct PendingPrefillSubSlice {
 /// 500ms decode-gap cap. If preempted or blocked mid-unit (even on sub-slice `k >= 1`),
 /// `abort_prefill_run` / `rollback_prefill_unit` restores `unit_initial_conv` and rolls back ALL
 /// uncommitted KV rows in `[unit_start..committed)` cleanly.
+/// Cross-pass message state stored across visits of an [`Inkling2PrefillRun`] pass (1 or 2).
+enum PrefillCrossPass {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Batched {
+        msgs: MxArray,
+        offsets: Vec<Option<usize>>,
+    },
+    RawBank(Vec<MxArray>),
+}
+
+/// Cross-pass message input passed to `forward_physical_layer_paged` on passes 1 & 2.
+#[derive(Clone, Copy)]
+enum CrossPassInput<'a> {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Batched {
+        msgs: &'a MxArray,
+        stream_offset: usize,
+    },
+    RawBank(&'a [MxArray]),
+}
+
+/// How `forward_paged_wave_inner` commits atomically staged ShortConv states after the entire
+/// wave, early flushes, final norm, logits, and subslice eval succeed.
+///
+/// Pre-wave states in `rt.conv_states` are NEVER mutated during the wave, so any mid-wave or
+/// post-wave failure leaves every sequence's ShortConv histories 100% untouched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaveConvRollback {
+    /// Atomically commit staged ShortConv states into `rt.conv_states` only after the entire wave
+    /// and final logits succeed (zero upfront 192-clone snapshot, zero `k`/`v`/`attn_post` clones
+    /// on the fast fused path).
+    Atomic,
+    /// Atomically commit staged ShortConv state on success AND move the replaced pre-wave state
+    /// into `rt.prev_conv_snapshots` in O(1) (for `reconcile_paged_request_tokens`).
+    CaptureSinglePrevSnapshot { seq_id: SeqId, first_pos: u32 },
+}
+
 pub(crate) struct Inkling2PrefillRun {
     unit_start: usize,
     unit_end: usize,
@@ -1269,7 +1455,7 @@ pub(crate) struct Inkling2PrefillRun {
     prelude_blocks: Vec<MxArray>,
     prelude_partial: Option<MxArray>,
     prelude_block_count: usize,
-    current_bank: Option<Vec<MxArray>>,
+    current_cross_pass: Option<PrefillCrossPass>,
     group_metas: Vec<GroupAttentionMeta>,
     kv_dtype: Inkling2KvDtype,
     block_size: u32,
@@ -2294,10 +2480,56 @@ impl Inkling2Inner {
                         if let Some(ref pp) = run.prelude_partial {
                             run.partial = pp.clone();
                         }
-                        run.current_bank = Some(bank);
+                        #[cfg(target_os = "macos")]
+                        let cross_pass_res: Result<PrefillCrossPass> = (|| {
+                            // Bound batched cross-pass `BlockAttnRes` (`[48, T, D]` FP32) to
+                            // `T <= 32` (`<= 13.5 MiB` vs `864 MiB` at `T = 2048`); larger
+                            // prefill chunks use per-layer 4-query `BlockAttnRes`.
+                            if super::kernels::metal_is_available()
+                                && (run.rows as usize) <= MAX_BATCHED_CROSS_PASS_TOKENS
+                            {
+                                let rt = self.paged.as_mut().ok_or_else(|| {
+                                    Error::from_reason("Inkling2Inner: paged runtime missing")
+                                })?;
+                                if let Some((all_q, offsets)) = rt
+                                    .ensure_batched_cross_pass_queries(
+                                        &self.layers,
+                                        lc_ref.core_start,
+                                        lc_ref.core_end,
+                                    )?
+                                {
+                                    let bank_refs: Vec<&MxArray> = bank.iter().collect();
+                                    let msgs = inkling2_block_attn_res(
+                                        &bank_refs,
+                                        None,
+                                        all_q,
+                                        None,
+                                        ATTN_RES_EPS,
+                                        ATTN_RES_EPS,
+                                        false,
+                                        DType::Float32,
+                                    )?;
+                                    return Ok(PrefillCrossPass::Batched {
+                                        msgs,
+                                        offsets: offsets.to_vec(),
+                                    });
+                                }
+                            }
+                            Ok(PrefillCrossPass::RawBank(bank))
+                        })();
+                        #[cfg(not(target_os = "macos"))]
+                        let cross_pass_res: Result<PrefillCrossPass> =
+                            Ok(PrefillCrossPass::RawBank(bank));
+                        match cross_pass_res {
+                            Ok(cp) => run.current_cross_pass = Some(cp),
+                            Err(err) => {
+                                loop_outcome = Err(err);
+                                break;
+                            }
+                        }
                     } else if visit_idx == lc_ref.core_start + lc_ref.num_passes * core_len {
                         // Entering Coda: clear cross-pass bank.
-                        run.current_bank = None;
+                        run.current_cross_pass = None;
                     }
                 }
 
@@ -2308,6 +2540,20 @@ impl Inkling2Inner {
                 }
 
                 let layer = &self.layers[v_meta.phys_layer];
+                let cross_pass_in = match run.current_cross_pass.as_ref() {
+                    Some(PrefillCrossPass::Batched { msgs, offsets }) => offsets
+                        .get(v_meta.phys_layer)
+                        .copied()
+                        .flatten()
+                        .map(|stream_offset| CrossPassInput::Batched {
+                            msgs,
+                            stream_offset,
+                        }),
+                    Some(PrefillCrossPass::RawBank(bank)) => {
+                        Some(CrossPassInput::RawBank(bank.as_slice()))
+                    }
+                    None => None,
+                };
 
                 let step_res = {
                     let rt = self
@@ -2336,8 +2582,10 @@ impl Inkling2Inner {
                                     Err(e) => Err(e),
                                     Ok(adapter) => {
                                         let group_meta = &run.group_metas[route.group_id];
-                                        let mut visit_convs = [&mut conv_state.visits[visit_idx]];
-                                        forward_physical_layer_paged(
+                                        let visit_convs_in = [&conv_state.visits[visit_idx]];
+                                        let mut visit_convs_out: [Option<VisitShortConvState>; 1] =
+                                            [None];
+                                        let res = forward_physical_layer_paged(
                                             layer,
                                             &mut run.blocks,
                                             &mut run.partial,
@@ -2350,12 +2598,19 @@ impl Inkling2Inner {
                                             &mode,
                                             &cu_seqlens_q,
                                             run.global_tau.as_ref(),
-                                            &mut visit_convs,
+                                            &visit_convs_in,
+                                            &mut visit_convs_out,
                                             None,
-                                            run.current_bank.as_deref(),
+                                            cross_pass_in,
                                             std::slice::from_mut(&mut run.mpp_workspace),
                                             act_dtype,
-                                        )
+                                        );
+                                        if res.is_ok()
+                                            && let Some(next_vc) = visit_convs_out[0].take()
+                                        {
+                                            conv_state.visits[visit_idx] = next_vc;
+                                        }
+                                        res
                                     }
                                 },
                             }
@@ -2385,10 +2640,14 @@ impl Inkling2Inner {
                     for b in &run.blocks {
                         to_eval.push(b);
                     }
-                    if let Some(ref bank) = run.current_bank {
-                        for b in bank {
-                            to_eval.push(b);
+                    match run.current_cross_pass.as_ref() {
+                        Some(PrefillCrossPass::Batched { msgs, .. }) => to_eval.push(msgs),
+                        Some(PrefillCrossPass::RawBank(bank)) => {
+                            for b in bank {
+                                to_eval.push(b);
+                            }
                         }
+                        None => {}
                     }
                     to_eval.push(&run.partial);
                     if crate::accelerator::supports_async_overlap() {
@@ -2839,7 +3098,7 @@ impl Inkling2Inner {
                 prelude_blocks: Vec::new(),
                 prelude_partial: None,
                 prelude_block_count: 0,
-                current_bank: None,
+                current_cross_pass: None,
                 group_metas,
                 kv_dtype,
                 block_size,
@@ -3285,7 +3544,7 @@ impl Inkling2Inner {
         if let crate::models::quantized_linear::LinearProj::Quantized(ref ql) = self.lm_head
             && ql.is_symmetric_q8()
             && lm_in.dtype()? == DType::BFloat16
-            && unsafe { mlx_sys::mlx_metal_is_available() }
+            && super::kernels::metal_is_available()
             && lm_in.ndim()? == 2
         {
             let m = lm_in.shape_at(0)?;
@@ -3318,39 +3577,40 @@ impl Inkling2Inner {
         // batch-size invariant across M in 1..=32!).
         #[cfg(target_os = "macos")]
         if let crate::models::quantized_linear::LinearProj::Standard(ref lin) = self.lm_head
-            && lin.get_bias().is_none()
+            && lin.bias_ref().is_none()
             && lm_in.dtype()? == DType::BFloat16
-            && unsafe { mlx_sys::mlx_metal_is_available() }
+            && super::kernels::metal_is_available()
             && lm_in.ndim()? == 2
         {
             let m = lm_in.shape_at(0)?;
             let k = lm_in.shape_at(1)?;
-            let w = lin.get_weight();
+            let w = lin.weight_ref();
             if (1..=32).contains(&m) && k > 0 && k % 4 == 0 && w.dtype()? == DType::BFloat16 {
                 let vocab_cols = w.shape_at(0)? as usize;
                 let out_cols = unpadded.min(vocab_cols);
                 let out = match logits_output {
                     LogitsOutput::GreedyArgmax => {
                         super::kernels::inkling2_bf16_lm_head_softcap_argmax(
-                            &lm_in, &w, out_cols, cap,
+                            &lm_in, w, out_cols, cap,
                         )?
                     }
                     LogitsOutput::FullSoftcap => {
-                        let w_unpadded = if out_cols < vocab_cols {
+                        let w_sliced;
+                        let w_unpadded: &MxArray = if out_cols < vocab_cols {
                             if let Some(ref cached) = self.lm_head_bf16_unpadded
                                 && cached.shape_at(0)? as usize == out_cols
                                 && cached.shape_at(1)? == k
                                 && cached.dtype()? == DType::BFloat16
                             {
-                                cached.clone()
+                                cached
                             } else {
-                                w.slice_axis(0, 0, out_cols as i64)?
+                                w_sliced = w.slice_axis(0, 0, out_cols as i64)?;
+                                &w_sliced
                             }
                         } else {
                             w
                         };
-                        let logits_bf16 =
-                            super::kernels::inkling2_bf16_linear(&lm_in, &w_unpadded)?;
+                        let logits_bf16 = super::kernels::inkling2_bf16_linear(&lm_in, w_unpadded)?;
                         inkling2_lm_head_softcap(&logits_bf16, None, out_cols, cap, false)?
                     }
                 };
@@ -3745,7 +4005,7 @@ impl Inkling2Inner {
     /// Greedy variant of [`Self::paged_decode_step`]: fuses `lm_head_softcap_argmax` directly
     /// (zero `[1, V]` FP32 logits DRAM write). Returns `[1]` Int32 argmax token ID.
     pub fn paged_decode_step_greedy(&mut self, seq_id: SeqId, token_id: u32) -> Result<MxArray> {
-        self.paged_decode_step_inner(seq_id, token_id, LogitsOutput::GreedyArgmax, true)
+        self.paged_decode_step_inner(seq_id, token_id, LogitsOutput::GreedyArgmax, false)
     }
 
     fn paged_decode_step_with_taps(
@@ -3756,7 +4016,7 @@ impl Inkling2Inner {
         save_prev_snapshot: bool,
         tap_visits: &[usize],
     ) -> Result<(MxArray, u32, Vec<MxArray>)> {
-        let first_pos = {
+        let (first_pos, capture_prev) = {
             let rt = self.paged.as_mut().ok_or_else(|| {
                 Error::from_reason("Inkling2Model: paged runtime not initialized")
             })?;
@@ -3765,11 +4025,14 @@ impl Inkling2Inner {
                 .coordinator
                 .request_token_count_all(seq_id)
                 .map_err(Error::from_reason)?;
-            // Save pre-step ShortConv snapshot only when early-stop reconciliation may need it.
-            if save_prev_snapshot && let Some(snap) = rt.conv_states.get(&seq_id).cloned() {
-                rt.prev_conv_snapshots.insert(seq_id, (pos, snap));
-            }
-            pos
+            // Drop any stale prior snapshot so reconciliation never sees an older position.
+            // `forward_paged_wave_inner` stages new ShortConv states atomically without mutating
+            // `rt.conv_states`, and on success moves the replaced pre-wave state into
+            // `rt.prev_conv_snapshots` in O(1) when early-stop reconciliation may read it
+            // (`save_prev_snapshot && reuse_cache`).
+            rt.prev_conv_snapshots.remove(&seq_id);
+            let capture = save_prev_snapshot && rt.seq_reuse_cache(seq_id);
+            (pos, capture)
         };
         self.record_tokens_all_exclusive(seq_id, &[token_id])
             .map_err(Error::from_reason)?;
@@ -3778,6 +4041,11 @@ impl Inkling2Inner {
         let cu_seqlens_q = [0usize, 1];
         let seq_ids = [seq_id];
         let seq_q_lens = [(seq_id, 1u32)];
+        let conv_rollback = if capture_prev {
+            WaveConvRollback::CaptureSinglePrevSnapshot { seq_id, first_pos }
+        } else {
+            WaveConvRollback::Atomic
+        };
         let forward_res = self.forward_paged_wave_inner(
             WaveTokenIds::Host(&chunk),
             None,
@@ -3800,19 +4068,15 @@ impl Inkling2Inner {
             /* last_only */ true,
             tap_visits,
             None,
-            /* save_pre_wave_convs */ !save_prev_snapshot,
+            conv_rollback,
         );
         let (logits, taps) = match forward_res {
             Ok((Some(l), taps)) => (l, taps),
             Ok((None, _)) => {
                 if let Some(rt) = self.paged.as_mut() {
+                    let _ = rt.coordinator.eval_pending_pool_writes_all();
+                    crate::array::synchronize();
                     let _ = rt.coordinator.rollback_last_tokens_all(seq_id, 1);
-                    if save_prev_snapshot
-                        && let Some((snap_pos, snap)) = rt.prev_conv_snapshots.remove(&seq_id)
-                        && snap_pos == first_pos
-                    {
-                        rt.conv_states.insert(seq_id, snap);
-                    }
                 }
                 return Err(Error::from_reason(
                     "Inkling2Model::paged_decode_step produced no logits",
@@ -3820,13 +4084,9 @@ impl Inkling2Inner {
             }
             Err(err) => {
                 if let Some(rt) = self.paged.as_mut() {
+                    let _ = rt.coordinator.eval_pending_pool_writes_all();
+                    crate::array::synchronize();
                     let _ = rt.coordinator.rollback_last_tokens_all(seq_id, 1);
-                    if save_prev_snapshot
-                        && let Some((snap_pos, snap)) = rt.prev_conv_snapshots.remove(&seq_id)
-                        && snap_pos == first_pos
-                    {
-                        rt.conv_states.insert(seq_id, snap);
-                    }
                 }
                 return Err(err);
             }
@@ -3899,11 +4159,12 @@ impl Inkling2Inner {
             ));
         }
         if let &[(seq_id, token_id)] = rows {
-            return self.paged_decode_step_inner(seq_id, token_id, logits_output, true);
+            return self.paged_decode_step_inner(seq_id, token_id, logits_output, false);
         }
 
         // 1. Validate uniqueness, gather current positions, check admission across both groups,
-        //    save pre-step ShortConv snapshots (for early-stop reconciliation), and record atomically.
+        //    clear any stale pre-step snapshots (batched scheduled decode never runs
+        //    `reconcile_paged_request_tokens`), and record atomically.
         let planned_rows = {
             let rt = self.paged.as_mut().ok_or_else(|| {
                 Error::from_reason("Inkling2Model: paged runtime not initialized")
@@ -3921,9 +4182,7 @@ impl Inkling2Inner {
                     .coordinator
                     .request_token_count_all(seq_id)
                     .map_err(Error::from_reason)?;
-                if let Some(snap) = rt.conv_states.get(&seq_id).cloned() {
-                    rt.prev_conv_snapshots.insert(seq_id, (pos, snap));
-                }
+                rt.prev_conv_snapshots.remove(&seq_id);
                 planned.push((seq_id, pos));
             }
             let wave: Vec<(SeqId, u32)> = rows.iter().map(|&(seq_id, _)| (seq_id, 1)).collect();
@@ -3961,7 +4220,7 @@ impl Inkling2Inner {
             Vec::new()
         };
 
-        let (logits_opt, taps) = match self.forward_paged_wave_inner(
+        let (logits, taps) = match self.forward_paged_wave_inner(
             WaveTokenIds::Host(&token_ids),
             None,
             &seq_ids,
@@ -3976,26 +4235,32 @@ impl Inkling2Inner {
             /* last_only */ false,
             &tap_visits,
             None,
-            /* save_pre_wave_convs */ false,
+            WaveConvRollback::Atomic,
         ) {
-            Ok(res) => res,
+            Ok((Some(logits), taps)) => (logits, taps),
+            Ok((None, _)) => {
+                if let Some(rt) = self.paged.as_mut() {
+                    let _ = rt.coordinator.eval_pending_pool_writes_all();
+                    crate::array::synchronize();
+                    for &(seq_id, _pos) in &planned_rows {
+                        let _ = rt.coordinator.rollback_last_tokens_all(seq_id, 1);
+                    }
+                }
+                return Err(Error::from_reason(
+                    "Inkling2Model::paged_decode_step_batched produced no logits",
+                ));
+            }
             Err(err) => {
                 if let Some(rt) = self.paged.as_mut() {
-                    for &(seq_id, pos) in &planned_rows {
+                    let _ = rt.coordinator.eval_pending_pool_writes_all();
+                    crate::array::synchronize();
+                    for &(seq_id, _pos) in &planned_rows {
                         let _ = rt.coordinator.rollback_last_tokens_all(seq_id, 1);
-                        if let Some((snap_pos, snap)) = rt.prev_conv_snapshots.remove(&seq_id)
-                            && snap_pos == pos
-                        {
-                            rt.conv_states.insert(seq_id, snap);
-                        }
                     }
                 }
                 return Err(err);
             }
         };
-        let logits = logits_opt.ok_or_else(|| {
-            Error::from_reason("Inkling2Model::paged_decode_step_batched produced no logits")
-        })?;
         if let Some(rt) = self.paged.as_mut() {
             for &(seq_id, pos) in &planned_rows {
                 rt.record_block_boundary_conv(seq_id, pos.saturating_add(1));
@@ -4289,7 +4554,7 @@ impl Inkling2Inner {
             /* last_only */ false,
             tap_visit_indices,
             Some(&mut tapes),
-            /* save_pre_wave_convs */ false,
+            WaveConvRollback::Atomic,
         )?;
         let logits = logits_opt
             .ok_or_else(|| Error::from_reason("paged_verify_ragged_taped produced no logits"))?;
@@ -4404,7 +4669,7 @@ impl Inkling2Inner {
             /* last_only */ true,
             tap_visit_indices,
             None,
-            /* save_pre_wave_convs */ true,
+            WaveConvRollback::Atomic,
         )
     }
 
@@ -4434,7 +4699,7 @@ impl Inkling2Inner {
             last_only,
             tap_visit_indices,
             None,
-            /* save_pre_wave_convs */ true,
+            WaveConvRollback::Atomic,
         )?;
         let logits = logits_opt
             .ok_or_else(|| Error::from_reason("forward_paged_wave produced no logits"))?;
@@ -4456,7 +4721,7 @@ impl Inkling2Inner {
         last_only: bool,
         tap_visit_indices: &[usize],
         mut conv_tapes: Option<&mut [Inkling2ShortConvTape]>,
-        save_pre_wave_convs: bool,
+        conv_rollback: WaveConvRollback,
     ) -> Result<(Option<MxArray>, Vec<MxArray>)> {
         let act_dtype = DType::BFloat16;
         let t = token_ids.len();
@@ -4676,212 +4941,355 @@ impl Inkling2Inner {
         let mut partial = hidden;
         let mut captured_taps = Vec::with_capacity(tap_visit_indices.len());
 
-        // Split borrows cleanly: `self.layers` (read-only) vs `self.paged` (mutable).
+        // Split borrows cleanly: `self.layers` / `self.config` (read-only) vs `self.paged` (mutable).
         let layers = &self.layers;
-        let rt = self
-            .paged
-            .as_mut()
-            .ok_or_else(|| Error::from_reason("Inkling2Model: paged runtime not initialized"))?;
+        let loop_config = self.config.loop_config.as_ref();
 
-        // Extract active sequences' 48-visit ShortConv states ONCE before the 48-visit loop
-        // (eliminates 48 x N `HashMap::remove` + `HashMap::insert` per decode/verify step!).
-        // Clone `pre_wave_convs` ONLY when requested (skipped on non-speculative AR decode and
-        // on taped verify where `conv_tapes` already holds every visited stream's `hist_before`).
-        let mut active_convs: Vec<(SeqId, Inkling2ShortConvState)> =
-            Vec::with_capacity(seq_ids.len());
-        let mut pre_wave_convs: Vec<(SeqId, Inkling2ShortConvState)> = if save_pre_wave_convs {
-            Vec::with_capacity(seq_ids.len())
+        // Prepare lazily stacked `[48, D]` FP32 cross-pass queries ONCE before borrowing `rt`
+        // inside the visit loop (any error leaves `rt.conv_states` untouched).
+        // Bound batched cross-pass `BlockAttnRes` (`[48, T, D]` FP32) strictly to decode/verify
+        // waves (`T <= 32`, `<= 13.5 MiB` vs `864 MiB` at `T = 2048`); prefill waves (`T > 32`)
+        // use per-layer 4-query `BlockAttnRes` (`4 * T >= 132..8192` TGs).
+        #[cfg(target_os = "macos")]
+        let batched_cross_pass_queries: Option<(MxArray, Vec<Option<usize>>)> = if let Some(lc) =
+            loop_config
+            && lc.num_passes > 1
+            && t <= MAX_BATCHED_CROSS_PASS_TOKENS
+            && super::kernels::metal_is_available()
+        {
+            let rt = self.paged.as_mut().ok_or_else(|| {
+                Error::from_reason("Inkling2Model: paged runtime not initialized")
+            })?;
+            rt.ensure_batched_cross_pass_queries(layers, lc.core_start, lc.core_end)?
+                .map(|(q, offs)| (q.clone(), offs.to_vec()))
         } else {
-            Vec::new()
+            None
         };
-        for &sid in seq_ids {
-            match rt.conv_states.remove(&sid) {
-                Some(st) => {
-                    if save_pre_wave_convs {
-                        pre_wave_convs.push((sid, st.clone()));
-                    }
-                    active_convs.push((sid, st));
-                }
-                None => {
-                    for (prev_sid, prev_st) in active_convs {
-                        rt.conv_states.insert(prev_sid, prev_st);
-                    }
-                    return Err(Error::from_reason(format!(
-                        "Inkling2 paged forward: missing conv state for seq {sid}"
-                    )));
-                }
-            }
-        }
+        #[cfg(not(target_os = "macos"))]
+        let batched_cross_pass_queries: Option<(MxArray, Vec<Option<usize>>)> = None;
 
-        let wave_res: Result<()> = (|| {
-            let mut run_visit = |visit_idx: usize,
-                                 layer: &Inkling2PhysicalLayer,
-                                 blocks: &mut Vec<MxArray>,
-                                 partial: &mut MxArray,
-                                 bank_opt: Option<&[MxArray]>|
-             -> Result<()> {
-                // Target hidden state taps (`[5, 23, 41]`): capture AFTER any pass restart and
-                // BEFORE executing the layer at `visit_idx` (matches `vllm/models/inkling2/nvidia/loop.py`).
-                if tap_visit_indices.contains(&visit_idx) {
-                    captured_taps.push(partial.clone());
-                }
+        // Stage newly computed per-visit ShortConv states locally while borrowing `rt.conv_states`
+        // IMMUTABLY! Zero `HashMap::remove`, zero upfront 192-clone snapshots, zero `k`/`v`/`attn_post`
+        // clones on the fast fused path, AND 100% untouched `rt.conv_states` if ANY visit, early
+        // flush, final norm, logits projection, or subslice eval fails!
+        let mut staged_convs: Vec<(SeqId, usize, Vec<VisitShortConvState>)> =
+            Vec::with_capacity(seq_ids.len());
+        let wave_res: Result<()> = {
+            let rt = self.paged.as_mut().ok_or_else(|| {
+                Error::from_reason("Inkling2Model: paged runtime not initialized")
+            })?;
+            let coordinator = &mut rt.coordinator;
+            let conv_states = &rt.conv_states;
 
-                let route = rt
-                    .coordinator
-                    .route_for_visit(visit_idx)
-                    .ok_or_else(|| {
+            (|| -> Result<()> {
+                let mut pre_conv_refs: Vec<&Inkling2ShortConvState> =
+                    Vec::with_capacity(seq_ids.len());
+                for &sid in seq_ids {
+                    let st = conv_states.get(&sid).ok_or_else(|| {
                         Error::from_reason(format!(
-                            "Inkling2 paged forward: missing KV route for visit {visit_idx}"
+                            "Inkling2 paged forward: missing conv state for seq {sid}"
                         ))
-                    })?
-                    .clone();
-                let adapter = rt
-                    .coordinator
-                    .adapter_mut(route.group_id)
-                    .map_err(Error::from_reason)?;
-                let group_meta = &group_metas[route.group_id];
+                    })?;
+                    if st.visits.len() < num_visits {
+                        return Err(Error::from_reason(format!(
+                            "Inkling2 paged forward: conv state for seq {sid} has {} visits, expected {num_visits}",
+                            st.visits.len()
+                        )));
+                    }
+                    staged_convs.push((sid, st.kernel_size, Vec::with_capacity(num_visits)));
+                    pre_conv_refs.push(st);
+                }
 
-                if active_convs.len() == 1 {
-                    let mut single_conv = [&mut active_convs[0].1.visits[visit_idx]];
-                    match conv_tapes.as_deref_mut() {
-                        Some(all_tapes) => {
-                            let mut single_tape = [&mut all_tapes[0].visits[visit_idx]];
-                            forward_physical_layer_paged(
-                                layer,
-                                blocks,
-                                partial,
-                                block_size_res,
-                                route.physical_layer_ordinal as u32,
-                                adapter,
-                                group_meta,
-                                kv_dtype,
-                                block_size,
-                                &mode,
-                                cu_seqlens_q,
-                                global_tau.as_ref(),
-                                &mut single_conv,
-                                Some(&mut single_tape),
-                                bank_opt,
-                                &mut mpp_workspaces,
-                                act_dtype,
-                            )?;
+                let mut run_visit = |visit_idx: usize,
+                                     layer: &Inkling2PhysicalLayer,
+                                     blocks: &mut Vec<MxArray>,
+                                     partial: &mut MxArray,
+                                     cross_pass: Option<CrossPassInput<'_>>|
+                 -> Result<()> {
+                    // Target hidden state taps (`[5, 23, 41]`): capture AFTER any pass restart and
+                    // BEFORE executing the layer at `visit_idx` (matches `vllm/models/inkling2/nvidia/loop.py`).
+                    if tap_visit_indices.contains(&visit_idx) {
+                        captured_taps.push(partial.clone());
+                    }
+
+                    let route = coordinator
+                        .route_for_visit(visit_idx)
+                        .ok_or_else(|| {
+                            Error::from_reason(format!(
+                                "Inkling2 paged forward: missing KV route for visit {visit_idx}"
+                            ))
+                        })?
+                        .clone();
+                    let adapter = coordinator
+                        .adapter_mut(route.group_id)
+                        .map_err(Error::from_reason)?;
+                    let group_meta = &group_metas[route.group_id];
+
+                    if pre_conv_refs.len() == 1 {
+                        let single_in = [&pre_conv_refs[0].visits[visit_idx]];
+                        let mut single_out: [Option<VisitShortConvState>; 1] = [None];
+                        match conv_tapes.as_deref_mut() {
+                            Some(all_tapes) => {
+                                let mut single_tape = [&mut all_tapes[0].visits[visit_idx]];
+                                forward_physical_layer_paged(
+                                    layer,
+                                    blocks,
+                                    partial,
+                                    block_size_res,
+                                    route.physical_layer_ordinal as u32,
+                                    adapter,
+                                    group_meta,
+                                    kv_dtype,
+                                    block_size,
+                                    &mode,
+                                    cu_seqlens_q,
+                                    global_tau.as_ref(),
+                                    &single_in,
+                                    &mut single_out,
+                                    Some(&mut single_tape),
+                                    cross_pass,
+                                    &mut mpp_workspaces,
+                                    act_dtype,
+                                )?;
+                            }
+                            None => {
+                                forward_physical_layer_paged(
+                                    layer,
+                                    blocks,
+                                    partial,
+                                    block_size_res,
+                                    route.physical_layer_ordinal as u32,
+                                    adapter,
+                                    group_meta,
+                                    kv_dtype,
+                                    block_size,
+                                    &mode,
+                                    cu_seqlens_q,
+                                    global_tau.as_ref(),
+                                    &single_in,
+                                    &mut single_out,
+                                    None,
+                                    cross_pass,
+                                    &mut mpp_workspaces,
+                                    act_dtype,
+                                )?;
+                            }
                         }
-                        None => {
-                            forward_physical_layer_paged(
-                                layer,
-                                blocks,
-                                partial,
-                                block_size_res,
-                                route.physical_layer_ordinal as u32,
-                                adapter,
-                                group_meta,
-                                kv_dtype,
-                                block_size,
-                                &mode,
-                                cu_seqlens_q,
-                                global_tau.as_ref(),
-                                &mut single_conv,
-                                None,
-                                bank_opt,
-                                &mut mpp_workspaces,
-                                act_dtype,
-                            )?;
+                        let next_vc = single_out[0].take().ok_or_else(|| {
+                            Error::from_reason(
+                                "Inkling2 paged forward: missing staged ShortConv output",
+                            )
+                        })?;
+                        staged_convs[0].2.push(next_vc);
+                    } else {
+                        let visit_in: Vec<&VisitShortConvState> = pre_conv_refs
+                            .iter()
+                            .map(|st| &st.visits[visit_idx])
+                            .collect();
+                        let mut visit_out: Vec<Option<VisitShortConvState>> =
+                            (0..pre_conv_refs.len()).map(|_| None).collect();
+                        let mut visit_tapes_vec: Option<Vec<&mut VisitShortConvTape>> = conv_tapes
+                            .as_deref_mut()
+                            .map(|all| all.iter_mut().map(|t| &mut t.visits[visit_idx]).collect());
+
+                        forward_physical_layer_paged(
+                            layer,
+                            blocks,
+                            partial,
+                            block_size_res,
+                            route.physical_layer_ordinal as u32,
+                            adapter,
+                            group_meta,
+                            kv_dtype,
+                            block_size,
+                            &mode,
+                            cu_seqlens_q,
+                            global_tau.as_ref(),
+                            &visit_in,
+                            &mut visit_out,
+                            visit_tapes_vec.as_deref_mut(),
+                            cross_pass,
+                            &mut mpp_workspaces,
+                            act_dtype,
+                        )?;
+                        for (seq_pos, slot) in visit_out.into_iter().enumerate() {
+                            let next_vc = slot.ok_or_else(|| {
+                                Error::from_reason(
+                                    "Inkling2 paged forward: missing staged ShortConv output",
+                                )
+                            })?;
+                            staged_convs[seq_pos].2.push(next_vc);
                         }
                     }
-                } else {
-                    let mut visit_convs: Vec<&mut VisitShortConvState> = active_convs
-                        .iter_mut()
-                        .map(|(_, st)| &mut st.visits[visit_idx])
-                        .collect();
-                    let mut visit_tapes_vec: Option<Vec<&mut VisitShortConvTape>> = conv_tapes
-                        .as_deref_mut()
-                        .map(|all| all.iter_mut().map(|t| &mut t.visits[visit_idx]).collect());
 
-                    forward_physical_layer_paged(
-                        layer,
-                        blocks,
-                        partial,
-                        block_size_res,
-                        route.physical_layer_ordinal as u32,
-                        adapter,
-                        group_meta,
-                        kv_dtype,
-                        block_size,
-                        &mode,
-                        cu_seqlens_q,
-                        global_tau.as_ref(),
-                        &mut visit_convs,
-                        visit_tapes_vec.as_deref_mut(),
-                        bank_opt,
-                        &mut mpp_workspaces,
-                        act_dtype,
-                    )?;
-                }
-
-                // Multi-token prefill: non-blocking Metal barrier every K visits (sync+clear off Metal).
-                // Decode / verify: pipeline early + periodic checked async Metal flushes so the GPU
-                // executes visits while the CPU finishes building the rest of the 48-visit graph!
-                if is_multi_token_prefill {
-                    maybe_submit_inkling2_prefill_visit(visit_idx, num_visits, partial)?;
-                } else {
-                    maybe_submit_paged_visit(visit_idx, num_visits, partial)?;
-                }
-                Ok(())
-            };
-
-            if let Some(ref lc) = self.config.loop_config {
-                let mut visit_idx = 0usize;
-
-                // Prelude: physical `0..core_start`, pass 0
-                for layer in &layers[..lc.core_start] {
-                    run_visit(visit_idx, layer, &mut blocks, &mut partial, None)?;
-                    visit_idx += 1;
-                }
-
-                // Save prelude state for resetting before passes 1..num_passes
-                let prelude_blocks = blocks.clone();
-                let prelude_partial = partial.clone();
-                let prelude_block_count = prelude_blocks.len();
-
-                for pass in 0..lc.num_passes {
-                    // Build raw BF16 cross-pass bank ONCE per pass (zero normalize/stack dispatches!).
-                    let bank: Option<Vec<MxArray>> = if pass > 0 {
-                        let mut b = Vec::with_capacity(
-                            blocks.len().saturating_sub(prelude_block_count + 1) + 1,
-                        );
-                        b.extend_from_slice(&blocks[prelude_block_count + 1..]);
-                        b.push(partial.clone());
-                        blocks = prelude_blocks.clone();
-                        partial = prelude_partial.clone();
-                        Some(b)
+                    // Multi-token prefill: non-blocking Metal barrier every K visits (sync+clear off Metal).
+                    // Decode / verify: pipeline early + periodic checked async Metal flushes so the GPU
+                    // executes visits while the CPU finishes building the rest of the 48-visit graph!
+                    if is_multi_token_prefill {
+                        maybe_submit_inkling2_prefill_visit(visit_idx, num_visits, partial)?;
                     } else {
-                        None
-                    };
+                        maybe_submit_paged_visit(visit_idx, num_visits, partial)?;
+                    }
+                    Ok(())
+                };
 
-                    for layer in &layers[lc.core_start..lc.core_end] {
-                        run_visit(visit_idx, layer, &mut blocks, &mut partial, bank.as_deref())?;
+                if let Some(lc) = loop_config {
+                    let mut visit_idx = 0usize;
+
+                    // Prelude: physical `0..core_start`, pass 0
+                    for layer in &layers[..lc.core_start] {
+                        run_visit(visit_idx, layer, &mut blocks, &mut partial, None)?;
                         visit_idx += 1;
                     }
-                }
 
-                // Coda: physical `core_end..num_physical_layers`, continues from final core pass
-                for layer in &layers[lc.core_end..] {
-                    run_visit(visit_idx, layer, &mut blocks, &mut partial, None)?;
-                    visit_idx += 1;
+                    // Save prelude state for resetting before passes 1..num_passes
+                    let prelude_blocks = blocks.clone();
+                    let prelude_partial = partial.clone();
+                    let prelude_block_count = prelude_blocks.len();
+
+                    enum PassCrossPass {
+                        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+                        Batched(MxArray),
+                        RawBank(Vec<MxArray>),
+                    }
+
+                    for pass in 0..lc.num_passes {
+                        // Build cross-pass messages ONCE per pass (on Metal: ONE batched Q=48
+                        // BlockAttnRes dispatch instead of 12 per-layer dispatches + 36 Slice/Squeeze!).
+                        let pass_cp: Option<PassCrossPass> = if pass > 0 {
+                            let mut b = Vec::with_capacity(
+                                blocks.len().saturating_sub(prelude_block_count + 1) + 1,
+                            );
+                            b.extend_from_slice(&blocks[prelude_block_count + 1..]);
+                            b.push(partial.clone());
+                            blocks = prelude_blocks.clone();
+                            partial = prelude_partial.clone();
+                            if let Some((ref all_q, _)) = batched_cross_pass_queries {
+                                let b_refs: Vec<&MxArray> = b.iter().collect();
+                                let msgs = inkling2_block_attn_res(
+                                    &b_refs,
+                                    None,
+                                    all_q,
+                                    None,
+                                    ATTN_RES_EPS,
+                                    ATTN_RES_EPS,
+                                    false,
+                                    DType::Float32,
+                                )?;
+                                Some(PassCrossPass::Batched(msgs))
+                            } else {
+                                Some(PassCrossPass::RawBank(b))
+                            }
+                        } else {
+                            None
+                        };
+
+                        for layer in &layers[lc.core_start..lc.core_end] {
+                            let cp_in = match pass_cp.as_ref() {
+                                Some(PassCrossPass::Batched(msgs)) => batched_cross_pass_queries
+                                    .as_ref()
+                                    .and_then(|(_, offs)| {
+                                        offs.get(layer.phys_idx).copied().flatten()
+                                    })
+                                    .map(|stream_offset| CrossPassInput::Batched {
+                                        msgs,
+                                        stream_offset,
+                                    }),
+                                Some(PassCrossPass::RawBank(bank)) => {
+                                    Some(CrossPassInput::RawBank(bank.as_slice()))
+                                }
+                                None => None,
+                            };
+                            run_visit(visit_idx, layer, &mut blocks, &mut partial, cp_in)?;
+                            visit_idx += 1;
+                        }
+                    }
+
+                    // Coda: physical `core_end..num_physical_layers`, continues from final core pass
+                    for layer in &layers[lc.core_end..] {
+                        run_visit(visit_idx, layer, &mut blocks, &mut partial, None)?;
+                        visit_idx += 1;
+                    }
+                } else {
+                    for (visit_idx, layer) in layers.iter().enumerate() {
+                        run_visit(visit_idx, layer, &mut blocks, &mut partial, None)?;
+                    }
                 }
-            } else {
-                for (visit_idx, layer) in layers.iter().enumerate() {
-                    run_visit(visit_idx, layer, &mut blocks, &mut partial, None)?;
-                }
+                Ok(())
+            })()
+        };
+
+        if let Err(err) = wave_res {
+            if let Some(rt) = self.paged.as_mut() {
+                rt.persistent_mpp_workspaces.clear();
             }
-            Ok(())
+            return Err(err);
+        }
+
+        let capture_final_norm = tap_visit_indices.contains(&num_visits);
+        let post_res: Result<Option<MxArray>> = (|| {
+            #[cfg(test)]
+            if INJECT_FAIL_WAVE_FINAL_LOGITS.with(|cell| cell.replace(false)) {
+                return Err(Error::from_reason("injected inkling2 final logits failure"));
+            }
+            let (logits_opt, final_norm_opt) = self.compute_final_norm_and_logits(
+                &blocks,
+                &partial,
+                t,
+                last_only,
+                capture_final_norm,
+                compute_logits,
+                logits_output,
+                act_dtype,
+            )?;
+            if compute_logits && logits_opt.is_none() {
+                return Err(Error::from_reason(
+                    "Inkling2 paged forward: compute_logits requested but produced no logits",
+                ));
+            }
+            if let Some(norm_all) = final_norm_opt {
+                captured_taps.push(norm_all);
+            }
+            if logits_opt.is_none() {
+                // Coalesce `partial` and all `captured_taps` (including `final_norm_opt` just pushed
+                // above) into ONE checked GPU sync instead of syncing `partial` and `taps` separately.
+                let mut to_eval: Vec<&MxArray> = Vec::with_capacity(1 + captured_taps.len());
+                to_eval.push(&partial);
+                for tap in &captured_taps {
+                    to_eval.push(tap);
+                }
+                MxArray::eval_arrays_with_context(&to_eval, "inkling2_prefill_subslice")?;
+            }
+            Ok(logits_opt)
         })();
 
-        // Restore pre-wave ShortConv states on error so partial mid-wave mutations never leak;
-        // commit updated states and persist verify-sized MPP workspaces only on success.
-        if wave_res.is_ok() {
-            for (sid, st) in active_convs {
-                rt.conv_states.insert(sid, st);
+        let logits_opt = match post_res {
+            Ok(logits_opt) => logits_opt,
+            Err(err) => {
+                if let Some(rt) = self.paged.as_mut() {
+                    rt.persistent_mpp_workspaces.clear();
+                }
+                return Err(err);
+            }
+        };
+
+        // Commit atomically staged ShortConv states (moving the replaced pre-wave state into
+        // `prev_conv_snapshots` in O(1) when requested) and persistent verify workspaces ONLY
+        // AFTER the entire wave, early flushes, final norm, logits, and subslice eval succeed.
+        if let Some(rt) = self.paged.as_mut() {
+            for (sid, kernel_size, visits) in staged_convs {
+                let next_state = Inkling2ShortConvState {
+                    visits,
+                    kernel_size,
+                };
+                let prev_state = rt.conv_states.insert(sid, next_state);
+                if let WaveConvRollback::CaptureSinglePrevSnapshot { seq_id, first_pos } =
+                    conv_rollback
+                    && sid == seq_id
+                    && let Some(prev) = prev_state
+                {
+                    rt.prev_conv_snapshots.insert(seq_id, (first_pos, prev));
+                }
             }
             if !mpp_workspaces.is_empty() {
                 if rt.persistent_mpp_workspaces.len() < mpp_workspaces.len() {
@@ -4899,51 +5307,27 @@ impl Inkling2Inner {
                     }
                 }
             }
-        } else {
-            rt.persistent_mpp_workspaces.clear();
-            if save_pre_wave_convs {
-                for (sid, st) in pre_wave_convs {
-                    rt.conv_states.insert(sid, st);
-                }
-            } else if let Some(all_tapes) = conv_tapes.as_deref() {
-                for ((sid, mut st), tape) in active_convs.into_iter().zip(all_tapes.iter()) {
-                    let _ = tape.commit_prefix(0, &mut st);
-                    rt.conv_states.insert(sid, st);
-                }
-            } else {
-                for (sid, st) in active_convs {
-                    rt.conv_states.insert(sid, st);
-                }
-            }
-        }
-        wave_res?;
-
-        let capture_final_norm = tap_visit_indices.contains(&num_visits);
-        let (logits_opt, final_norm_opt) = self.compute_final_norm_and_logits(
-            &blocks,
-            &partial,
-            t,
-            last_only,
-            capture_final_norm,
-            compute_logits,
-            logits_output,
-            act_dtype,
-        )?;
-        if let Some(norm_all) = final_norm_opt {
-            captured_taps.push(norm_all);
-        }
-        if logits_opt.is_none() {
-            // Coalesce `partial` and all `captured_taps` (including `final_norm_opt` just pushed
-            // above) into ONE checked GPU sync instead of syncing `partial` and `taps` separately.
-            let mut to_eval: Vec<&MxArray> = Vec::with_capacity(1 + captured_taps.len());
-            to_eval.push(&partial);
-            for tap in &captured_taps {
-                to_eval.push(tap);
-            }
-            MxArray::eval_arrays_with_context(&to_eval, "inkling2_prefill_subslice")?;
         }
         Ok((logits_opt, captured_taps))
     }
+}
+
+/// Specification for fusing Q=1 MLP `BlockAttnRes` (+ optional `ffn_norm`) directly into the
+/// `o_proj + attn_post_conv + residual` kernel on Metal (`Inkling2OProjSconvAttnRes`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct MlpAttnResSpec<'a> {
+    frozen_sources: &'a [MxArray],
+    query: &'a MxArray,
+    norm_weight: Option<&'a MxArray>,
+    norm_eps: f32,
+    out_dtype: DType,
+}
+
+/// Newly produced `(k, v, attn_post)` ShortConv states for one visit (staged without mutating
+/// pre-wave `VisitShortConvState`s in-place).
+enum NextAttnConvs {
+    Single(MxArray, MxArray, MxArray),
+    Multi(Vec<(MxArray, MxArray, MxArray)>),
 }
 
 /// Execute one logical visit of `layer` on the paged path using all Stage 2 fused Metal kernels.
@@ -4961,19 +5345,41 @@ fn forward_physical_layer_paged(
     mode: &PagedWaveMode<'_>,
     cu_seqlens_q: &[usize],
     global_tau: Option<&MxArray>,
-    visit_convs: &mut [&mut VisitShortConvState],
+    visit_convs_in: &[&VisitShortConvState],
+    visit_convs_out: &mut [Option<VisitShortConvState>],
     mut visit_tapes: Option<&mut [&mut VisitShortConvTape]>,
-    cross_pass_bank: Option<&[MxArray]>,
+    cross_pass: Option<CrossPassInput<'_>>,
     mpp_workspaces: &mut [Option<MxArray>],
     act_dtype: DType,
 ) -> Result<()> {
+    if visit_convs_in.len() != visit_convs_out.len() || visit_convs_in.is_empty() {
+        return Err(Error::from_reason(format!(
+            "forward_physical_layer_paged: invalid visit_convs lens ({} in vs {} out)",
+            visit_convs_in.len(),
+            visit_convs_out.len()
+        )));
+    }
     let t = partial.shape_at(0)?;
     let d = partial.shape_at(1)?;
 
     // Optional cross-pass message read (passes 1 & 2 of looped core layers):
-    // 1 fused `inkling2_block_attn_res` dispatch over raw BF16 bank -> `[4, T, D]` FP32!
-    let messages = match (cross_pass_bank, &layer.loop_ctrl) {
-        (Some(bank), Some(ctrl)) => {
+    // - Metal (`CrossPassInput::Batched`): already computed ONCE at pass entry across all 12 core
+    //   layers (`[48, T, D]` FP32); passed slice-free via `stream_offset` into `LoopCtrlFused`!
+    // - Fallback (`CrossPassInput::RawBank`): 1 per-layer `inkling2_block_attn_res` dispatch.
+    let mut per_layer_msgs_owned: Option<MxArray> = None;
+    let messages: Option<(
+        &MxArray,
+        Option<usize>,
+        &super::attn_res::LoopLayerControllers,
+    )> = match (cross_pass, &layer.loop_ctrl) {
+        (
+            Some(CrossPassInput::Batched {
+                msgs,
+                stream_offset,
+            }),
+            Some(ctrl),
+        ) => Some((msgs, Some(stream_offset), ctrl)),
+        (Some(CrossPassInput::RawBank(bank)), Some(ctrl)) => {
             let bank_refs: Vec<&MxArray> = bank.iter().collect();
             let msgs = inkling2_block_attn_res(
                 &bank_refs,
@@ -4985,7 +5391,8 @@ fn forward_physical_layer_paged(
                 false,
                 DType::Float32,
             )?;
-            Some((msgs, ctrl))
+            let slot = per_layer_msgs_owned.insert(msgs);
+            Some((slot, None, ctrl))
         }
         _ => None,
     };
@@ -4997,8 +5404,8 @@ fn forward_physical_layer_paged(
     }
     attn_srcs.push(partial);
 
-    let (x_q, x_k_v_normed) = if let Some((ref msgs, ctrl)) = messages {
-        // Loop visits (passes 1 & 2): raw FP32 AttnRes mix -> batched Q/K/V loop controllers (4 dispatches!)
+    let (x_q, x_k_v_normed) = if let Some((msgs, msg_off, ctrl)) = messages {
+        // Loop visits (passes 1 & 2): raw FP32 AttnRes mix -> batched Q/K/V loop controllers!
         let dest = if let Some(ref q_res) = layer.attn_res_query {
             inkling2_block_attn_res(
                 &attn_srcs,
@@ -5013,18 +5420,30 @@ fn forward_physical_layer_paged(
         } else {
             partial.astype(DType::Float32)?
         };
-        let msgs_qkv = msgs.slice(&[0, 0, 0], &[3, t, d])?;
         let norm_w = match &layer.attn_inp_norm {
             AttnInputNorm::Local(w) => w,
             AttnInputNorm::Global { qkv_norm, .. } => qkv_norm,
         };
-        let (xq, xk, xv) = ctrl.forward_qkv_fused_rms_norm(
-            &dest,
-            &msgs_qkv,
-            norm_w,
-            layer.rms_norm_eps,
-            act_dtype,
-        )?;
+        let (xq, xk, xv) = match msg_off {
+            Some(off) => ctrl.forward_qkv_fused_rms_norm_at(
+                &dest,
+                msgs,
+                Some(off),
+                norm_w,
+                layer.rms_norm_eps,
+                act_dtype,
+            )?,
+            None => {
+                let msgs_qkv = msgs.slice(&[0, 0, 0], &[3, t, d])?;
+                ctrl.forward_qkv_fused_rms_norm(
+                    &dest,
+                    &msgs_qkv,
+                    norm_w,
+                    layer.rms_norm_eps,
+                    act_dtype,
+                )?
+            }
+        };
         (xq, Some((xk, xv)))
     } else if let Some(ref q_res) = layer.attn_res_query {
         // Non-loop visits (phys > 0): fuse Block AttnRes + sublayer RMSNorm into 1 SINGLE Metal dispatch!
@@ -5081,18 +5500,40 @@ fn forward_physical_layer_paged(
         }
     };
 
-    // 3 & 4. Paged Self-Attention + fused `attn_post_conv` (+ fused FP32 residual epilogue when not a block boundary!)
+    // 3 & 4. Paged Self-Attention + fused `o_proj + attn_post_conv` (+ FP32 residual epilogue
+    //        + fused Q=1 MLP Block AttnRes [+ optional FFN RMSNorm] on Metal!).
     let is_block_boundary = layer.phys_idx.is_multiple_of(block_size_res);
     let attn_residual = if is_block_boundary {
         None
     } else {
         Some(&*partial)
     };
-    let ffn_inp = forward_attention_paged(
+    if is_block_boundary {
+        blocks.push(partial.clone());
+    }
+    let mlp_attn_res_spec = if messages.is_some() {
+        MlpAttnResSpec {
+            frozen_sources: blocks.as_slice(),
+            query: &layer.ffn_res_query,
+            norm_weight: None,
+            norm_eps: layer.rms_norm_eps,
+            out_dtype: DType::Float32,
+        }
+    } else {
+        MlpAttnResSpec {
+            frozen_sources: blocks.as_slice(),
+            query: &layer.ffn_res_query,
+            norm_weight: Some(&layer.ffn_norm),
+            norm_eps: layer.rms_norm_eps,
+            out_dtype: act_dtype,
+        }
+    };
+    let (ffn_inp, fused_mlp_ar, next_attn_convs) = forward_attention_paged(
         &layer.self_attn,
         &x_q,
         x_k_v_normed.as_ref().map(|(k, v)| (k, v)),
         attn_residual,
+        Some(mlp_attn_res_spec),
         phys_layer_ord,
         adapter,
         group_meta,
@@ -5101,97 +5542,157 @@ fn forward_physical_layer_paged(
         mode,
         cu_seqlens_q,
         global_tau,
-        visit_convs,
+        visit_convs_in,
         visit_tapes.as_deref_mut(),
         mpp_workspaces,
     )?;
-    if is_block_boundary {
-        blocks.push(partial.clone());
-    }
 
-    // 5. MLP Block AttnRes + optional MLP loop controller + FFN sublayer RMSNorm
-    let mut mlp_srcs: Vec<&MxArray> = Vec::with_capacity(blocks.len() + 1);
-    for b in blocks.iter() {
-        mlp_srcs.push(b);
-    }
-    mlp_srcs.push(&ffn_inp);
-
-    let x_mlp = if let Some((ref msgs, ctrl)) = messages {
-        let dest_mlp = inkling2_block_attn_res(
-            &mlp_srcs,
-            None,
-            &layer.ffn_res_query,
-            None,
-            ATTN_RES_EPS,
-            layer.rms_norm_eps,
-            true,
-            DType::Float32,
-        )?;
-        let msg_mlp = msgs.slice(&[3, 0, 0], &[4, t, d])?.squeeze(Some(&[0]))?;
-        ctrl.mlp_ctrl.forward_fused_rms_norm(
-            &dest_mlp,
-            &msg_mlp,
-            &layer.ffn_norm,
-            layer.rms_norm_eps,
-            act_dtype,
-        )?
+    // 5, 6 & 7. MLP Block AttnRes (skipped when already fused above!) + optional MLP loop
+    //           controller + Sparse MoE (+ ragged `ffn_post_conv` + FP32 residual epilogue).
+    let x_mlp = if let Some((msgs, msg_off, ctrl)) = messages {
+        let dest_mlp = match fused_mlp_ar {
+            Some(precomputed) => precomputed,
+            None => {
+                let mut mlp_srcs: Vec<&MxArray> = Vec::with_capacity(blocks.len() + 1);
+                for b in blocks.iter() {
+                    mlp_srcs.push(b);
+                }
+                mlp_srcs.push(&ffn_inp);
+                inkling2_block_attn_res(
+                    &mlp_srcs,
+                    None,
+                    &layer.ffn_res_query,
+                    None,
+                    ATTN_RES_EPS,
+                    layer.rms_norm_eps,
+                    true,
+                    DType::Float32,
+                )?
+            }
+        };
+        match msg_off {
+            Some(off) => ctrl.mlp_ctrl.forward_fused_rms_norm_at(
+                &dest_mlp,
+                msgs,
+                Some(off + 3),
+                &layer.ffn_norm,
+                layer.rms_norm_eps,
+                act_dtype,
+            )?,
+            None => {
+                let msg_mlp = msgs.slice(&[3, 0, 0], &[4, t, d])?.squeeze(Some(&[0]))?;
+                ctrl.mlp_ctrl.forward_fused_rms_norm(
+                    &dest_mlp,
+                    &msg_mlp,
+                    &layer.ffn_norm,
+                    layer.rms_norm_eps,
+                    act_dtype,
+                )?
+            }
+        }
     } else {
-        // Non-loop visit: fuse MLP Block AttnRes + FFN RMSNorm into 1 SINGLE Metal dispatch!
-        inkling2_block_attn_res(
-            &mlp_srcs,
-            None,
-            &layer.ffn_res_query,
-            Some(&layer.ffn_norm),
-            ATTN_RES_EPS,
-            layer.rms_norm_eps,
-            true,
-            act_dtype,
-        )?
+        match fused_mlp_ar {
+            Some(precomputed) => precomputed,
+            None => {
+                let mut mlp_srcs: Vec<&MxArray> = Vec::with_capacity(blocks.len() + 1);
+                for b in blocks.iter() {
+                    mlp_srcs.push(b);
+                }
+                mlp_srcs.push(&ffn_inp);
+                // Non-loop visit fallback: fuse MLP Block AttnRes + FFN RMSNorm into 1 dispatch.
+                inkling2_block_attn_res(
+                    &mlp_srcs,
+                    None,
+                    &layer.ffn_res_query,
+                    Some(&layer.ffn_norm),
+                    ATTN_RES_EPS,
+                    layer.rms_norm_eps,
+                    true,
+                    act_dtype,
+                )?
+            }
+        }
     };
 
-    // 6 & 7. Sparse MoE (fused route + situ + combine + ragged `ffn_post_conv` + FP32 residual epilogue!)
     let cu_arr = Some(&group_meta.cu_seqlens_q);
     let tree_rows = mode.tree_rows();
-    *partial = if visit_convs.len() == 1 {
-        let mut hists = [&mut visit_convs[0].mlp_post];
-        match visit_tapes {
-            Some(ts) => {
-                let mut tapes_arr = [&mut ts[0].mlp_post];
-                layer.moe.forward_fused_residual_taped_tree(
+    if visit_convs_in.len() == 1 {
+        let mut new_mp = visit_convs_in[0].mlp_post.clone();
+        let next_partial = {
+            let mut hists = [&mut new_mp];
+            match visit_tapes {
+                Some(ts) => {
+                    let mut tapes_arr = [&mut ts[0].mlp_post];
+                    layer.moe.forward_fused_residual_taped_tree(
+                        &x_mlp,
+                        Some(&ffn_inp),
+                        &mut hists,
+                        cu_seqlens_q,
+                        cu_arr,
+                        Some(&mut tapes_arr),
+                        tree_rows,
+                    )?
+                }
+                None => layer.moe.forward_fused_residual_taped_tree(
                     &x_mlp,
                     Some(&ffn_inp),
                     &mut hists,
                     cu_seqlens_q,
                     cu_arr,
-                    Some(&mut tapes_arr),
+                    None,
                     tree_rows,
-                )?
+                )?,
             }
-            None => layer.moe.forward_fused_residual_taped_tree(
+        };
+        let NextAttnConvs::Single(new_k, new_v, new_ap) = next_attn_convs else {
+            return Err(Error::from_reason(
+                "forward_physical_layer_paged: expected single-seq attn conv output",
+            ));
+        };
+        *partial = next_partial;
+        visit_convs_out[0] = Some(VisitShortConvState {
+            k: new_k,
+            v: new_v,
+            attn_post: new_ap,
+            mlp_post: new_mp,
+        });
+    } else {
+        let mut new_mps: Vec<MxArray> = visit_convs_in
+            .iter()
+            .map(|vc| vc.mlp_post.clone())
+            .collect();
+        let next_partial = {
+            let mut mlp_post_hists: Vec<&mut MxArray> = new_mps.iter_mut().collect();
+            let mut mlp_post_tapes_vec: Option<Vec<&mut Option<StreamShortConvTape>>> =
+                visit_tapes.map(|ts| ts.iter_mut().map(|vt| &mut vt.mlp_post).collect());
+            layer.moe.forward_fused_residual_taped_tree(
                 &x_mlp,
                 Some(&ffn_inp),
-                &mut hists,
+                &mut mlp_post_hists,
                 cu_seqlens_q,
                 cu_arr,
-                None,
+                mlp_post_tapes_vec.as_deref_mut(),
                 tree_rows,
-            )?,
+            )?
+        };
+        let NextAttnConvs::Multi(attn_convs) = next_attn_convs else {
+            return Err(Error::from_reason(
+                "forward_physical_layer_paged: expected multi-seq attn conv output",
+            ));
+        };
+        *partial = next_partial;
+        for (slot, ((new_k, new_v, new_ap), new_mp)) in visit_convs_out
+            .iter_mut()
+            .zip(attn_convs.into_iter().zip(new_mps))
+        {
+            *slot = Some(VisitShortConvState {
+                k: new_k,
+                v: new_v,
+                attn_post: new_ap,
+                mlp_post: new_mp,
+            });
         }
-    } else {
-        let mut mlp_post_hists: Vec<&mut MxArray> =
-            visit_convs.iter_mut().map(|vc| &mut vc.mlp_post).collect();
-        let mut mlp_post_tapes_vec: Option<Vec<&mut Option<StreamShortConvTape>>> =
-            visit_tapes.map(|ts| ts.iter_mut().map(|vt| &mut vt.mlp_post).collect());
-        layer.moe.forward_fused_residual_taped_tree(
-            &x_mlp,
-            Some(&ffn_inp),
-            &mut mlp_post_hists,
-            cu_seqlens_q,
-            cu_arr,
-            mlp_post_tapes_vec.as_deref_mut(),
-            tree_rows,
-        )?
-    };
+    }
     Ok(())
 }
 
@@ -5264,9 +5765,15 @@ fn dispatch_paged_attention_kernel_ex(
                     prefill_plan::splits(*mpp_pass, *rows, active_history, *pages_per_split)
                 }
             };
-            let use_int8_q = !is_local
-                && kv_dtype == Inkling2KvDtype::Int8
-                && int8_q_from.is_some_and(|from| *first_pos >= from);
+            let use_int8_q = inkling2_use_int8_queries(
+                kv_dtype,
+                *int8_q_from,
+                *rows,
+                *first_pos,
+                swa_u32,
+                page_block_size,
+                splits,
+            );
             let (out, lse, ws_next) = inkling2_paged_prefill_attention_ex_tree(
                 q_cur,
                 k_pool,
@@ -5327,9 +5834,15 @@ fn dispatch_paged_attention_kernel_ex(
                     page_block_size,
                     cores,
                 );
-                let use_int8_q = !is_local
-                    && kv_dtype == Inkling2KvDtype::Int8
-                    && int8_q_from.is_some_and(|from| r0.first_logical_position >= from);
+                let use_int8_q = inkling2_use_int8_queries(
+                    kv_dtype,
+                    *int8_q_from,
+                    r0.query_len,
+                    r0.first_logical_position,
+                    swa_u32,
+                    page_block_size,
+                    splits,
+                );
                 let (out, lse, ws_next) = inkling2_paged_prefill_attention_ex_tree(
                     q_cur,
                     k_pool,
@@ -5414,9 +5927,15 @@ fn dispatch_paged_attention_kernel_ex(
                             page_block_size,
                             cores,
                         );
-                        let use_int8_q = !is_local
-                            && kv_dtype == Inkling2KvDtype::Int8
-                            && int8_q_from.is_some_and(|from| r.first_logical_position >= from);
+                        let use_int8_q = inkling2_use_int8_queries(
+                            kv_dtype,
+                            *int8_q_from,
+                            r.query_len,
+                            r.first_logical_position,
+                            swa_u32,
+                            page_block_size,
+                            splits,
+                        );
                         let ws = mpp_workspaces
                             .get_mut(lane_idx)
                             .and_then(Option::as_mut)
@@ -5599,14 +6118,15 @@ fn dispatch_paged_attention_kernel(
 /// Paged self-attention using Pass 3 fused Metal kernels (`inkling2_qr_clip`,
 /// `inkling2_sconv_k4_kv_prep_paged` fusing ShortConv + L2-clip/RMSNorm + PagedKVWrite,
 /// `inkling2_paged_prefill_attention` / `inkling2_paged_attention` with on-the-fly `rel_bias` dot
-/// and fused strided `gate_sink` epilogue, and `inkling2_sconv_k4_ragged` with optional FP32
-/// residual epilogue).
-#[allow(clippy::too_many_arguments)]
+/// and fused strided `gate_sink` epilogue, and `inkling2_oproj_sconv_k4_ragged_attn_res_tree`
+/// fusing `o_proj` + `attn_post_conv` + FP32 residual + Q=1 MLP Block AttnRes [+ FFN RMSNorm]!).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn forward_attention_paged(
     attn: &super::attention::Inkling2Attention,
     x_q: &MxArray,
     x_k_v: Option<(&MxArray, &MxArray)>,
     residual: Option<&MxArray>,
+    mlp_attn_res: Option<MlpAttnResSpec<'_>>,
     phys_layer_ord: u32,
     adapter: &mut PagedKVCacheAdapter,
     group_meta: &GroupAttentionMeta,
@@ -5615,27 +6135,31 @@ fn forward_attention_paged(
     mode: &PagedWaveMode<'_>,
     cu_seqlens_q: &[usize],
     global_tau: Option<&MxArray>,
-    visit_convs: &mut [&mut VisitShortConvState],
+    visit_convs_in: &[&VisitShortConvState],
     mut visit_tapes: Option<&mut [&mut VisitShortConvTape]>,
     mpp_workspaces: &mut [Option<MxArray>],
-) -> Result<MxArray> {
+) -> Result<(MxArray, Option<MxArray>, NextAttnConvs)> {
     let t_i64 = x_q.shape_at(0)?;
     let act_dtype = x_q.dtype()?;
     let q_dim = (attn.num_heads * attn.head_dim) as i64;
+    let num_seqs = visit_convs_in.len();
 
     // 1 & 2. Projections (fused `QRGKV`/`QRG` + `sink_proj` + Global dynamic ShortConv tap projections!)
     let (q_raw, r_raw, gate_raw, k_raw, v_raw, sink_raw, dyn_k, dyn_v) =
         attn.project_qrgkv_sink_and_dyn_conv(x_q, x_k_v)?;
 
-    // 3, 4 & 6. 40-core parallel fusion: run Q+R L2-clip (+ optional Global tau) AND
-    // K+V ShortConv + K L2-clip + V RMSNorm + in-place PagedKVWrite in ONE single Metal
-    // dispatch & ONE MLX graph op (`(24 + 16, T, 1) x 32` -> 40 TGs = 100% M5 Max cores at M=1)!
     let tau_opt = if !attn.is_local { global_tau } else { None };
     let cu_arr = Some(&group_meta.cu_seqlens_q);
     let tree_rows = mode.tree_rows();
-    let mut fused_qr_kv: Option<(MxArray, MxArray)> = None;
+    let mut next_kv_single: Option<(MxArray, MxArray)> = None;
+    let mut next_kv_multi: Vec<(MxArray, MxArray)> = Vec::new();
+
+    // 3, 4, 5, 6, 7 & 8. 40-core parallel QR+KV+Write fusion + Paged Attention:
+    // On the fused path, dispatch attention DIRECTLY on `(&kp_out, &vp_out, ks_attn, vs_attn)`
+    // BEFORE moving them into `adapter.commit_native_fused_write(...)`, eliminating 4 pool
+    // handle clones + 4 drops (384 FFI calls/step) with zero extra adapter overhead!
+    let mut fused_y_3d: Option<MxArray> = None;
     {
-        let num_seqs = visit_convs.len();
         let all_non_empty = num_seqs > 0
             && cu_seqlens_q.len() == num_seqs + 1
             && (0..num_seqs).all(|s| cu_seqlens_q[s + 1] > cu_seqlens_q[s]);
@@ -5655,15 +6179,16 @@ fn forward_attention_paged(
             if let Some(ts) = visit_tapes.as_deref_mut() {
                 if num_seqs == 1 {
                     ts[0].k = Some(StreamShortConvTape {
-                        hist_before: visit_convs[0].k.clone(),
+                        hist_before: visit_convs_in[0].k.clone(),
                         rows: k_raw.clone(),
                     });
                     ts[0].v = Some(StreamShortConvTape {
-                        hist_before: visit_convs[0].v.clone(),
+                        hist_before: visit_convs_in[0].v.clone(),
                         rows: v_raw.clone(),
                     });
                 } else {
-                    for (seq_idx, (vc, vt)) in visit_convs.iter().zip(ts.iter_mut()).enumerate() {
+                    for (seq_idx, (vc, vt)) in visit_convs_in.iter().zip(ts.iter_mut()).enumerate()
+                    {
                         let start = cu_seqlens_q[seq_idx] as i64;
                         let end = cu_seqlens_q[seq_idx + 1] as i64;
                         vt.k = Some(StreamShortConvTape {
@@ -5679,8 +6204,8 @@ fn forward_attention_paged(
             }
             let cu_opt = if num_seqs > 1 { cu_arr } else { None };
             let (q_out, r_out, kp_out, vp_out, ks_out, vs_out, kh_out, vh_out) = if num_seqs <= 4 {
-                let kh_refs: Vec<&MxArray> = visit_convs.iter().map(|vc| &vc.k).collect();
-                let vh_refs: Vec<&MxArray> = visit_convs.iter().map(|vc| &vc.v).collect();
+                let kh_refs: Vec<&MxArray> = visit_convs_in.iter().map(|vc| &vc.k).collect();
+                let vh_refs: Vec<&MxArray> = visit_convs_in.iter().map(|vc| &vc.v).collect();
                 inkling2_qr_clip_sconv_k4_kv_prep_paged_tree(
                     &q_raw,
                     &r_raw,
@@ -5717,8 +6242,8 @@ fn forward_attention_paged(
                     tree_rows,
                 )?
             } else {
-                let kh_refs: Vec<&MxArray> = visit_convs.iter().map(|vc| &vc.k).collect();
-                let vh_refs: Vec<&MxArray> = visit_convs.iter().map(|vc| &vc.v).collect();
+                let kh_refs: Vec<&MxArray> = visit_convs_in.iter().map(|vc| &vc.k).collect();
+                let vh_refs: Vec<&MxArray> = visit_convs_in.iter().map(|vc| &vc.v).collect();
                 let kh_p = MxArray::stack(kh_refs, Some(0))?;
                 let vh_p = MxArray::stack(vh_refs, Some(0))?;
                 inkling2_qr_clip_sconv_k4_kv_prep_paged_tree(
@@ -5757,29 +6282,66 @@ fn forward_attention_paged(
                     tree_rows,
                 )?
             };
-            if num_seqs == 1 {
-                visit_convs[0].k = kh_out;
-                visit_convs[0].v = vh_out;
+
+            let precomp_rel_bias;
+            let (rel_arg, rel_w_arg) = if attn.d_rel == 16 && attn.rel_extent > 0 {
+                (&r_out, Some(&attn.rel_bias_w))
             } else {
-                for (seq_idx, vc) in visit_convs.iter_mut().enumerate() {
-                    let s_i64 = seq_idx as i64;
-                    vc.k = kh_out
-                        .slice(&[s_i64, 0, 0], &[s_i64 + 1, 3, kv_dim])?
-                        .squeeze(Some(&[0]))?;
-                    vc.v = vh_out
-                        .slice(&[s_i64, 0, 0], &[s_i64 + 1, 3, kv_dim])?
-                        .squeeze(Some(&[0]))?;
-                }
-            }
+                precomp_rel_bias = r_out.matmul(&attn.rel_bias_t)?;
+                (&precomp_rel_bias, None)
+            };
+            let (ks_attn, vs_attn) = if kv_mode == 0 {
+                (&ks_out, &vs_out)
+            } else {
+                (&k_scale_in, &v_scale_in)
+            };
+            let (y_3d, _) = dispatch_paged_attention_kernel_ex(
+                &q_out,
+                &kp_out,
+                &vp_out,
+                ks_attn,
+                vs_attn,
+                rel_arg,
+                rel_w_arg,
+                Some((&gate_raw, &sink_raw)),
+                false,
+                group_meta,
+                kv_dtype,
+                mode,
+                cu_seqlens_q,
+                attn.is_local,
+                attn.sliding_window,
+                attn.rel_extent,
+                page_block_size,
+                attn.num_heads,
+                attn.num_kv_heads,
+                attn.head_dim,
+                mpp_workspaces,
+            )?;
             adapter
                 .commit_native_fused_write(phys_layer_ord, kp_out, vp_out, ks_out, vs_out)
                 .map_err(Error::from_reason)?;
-            fused_qr_kv = Some((q_out, r_out));
+            if num_seqs == 1 {
+                next_kv_single = Some((kh_out, vh_out));
+            } else {
+                next_kv_multi.reserve(num_seqs);
+                for seq_idx in 0..num_seqs {
+                    let s_i64 = seq_idx as i64;
+                    let k_s = kh_out
+                        .slice(&[s_i64, 0, 0], &[s_i64 + 1, 3, kv_dim])?
+                        .squeeze(Some(&[0]))?;
+                    let v_s = vh_out
+                        .slice(&[s_i64, 0, 0], &[s_i64 + 1, 3, kv_dim])?
+                        .squeeze(Some(&[0]))?;
+                    next_kv_multi.push((k_s, v_s));
+                }
+            }
+            fused_y_3d = Some(y_3d);
         }
     }
 
-    let (q_cur, r_for_rel) = if let Some(qr) = fused_qr_kv {
-        qr
+    let y_3d = if let Some(y_3d) = fused_y_3d {
+        y_3d
     } else {
         let (q_cur, r_for_rel) = inkling2_qr_clip(
             &q_raw,
@@ -5796,73 +6358,38 @@ fn forward_attention_paged(
             DType::BFloat16,
             act_dtype == DType::BFloat16,
         )?;
-        let (k_cur, v_cur) = if visit_convs.len() == 1 {
-            let vc0 = &mut visit_convs[0];
-            let mut kh = [&mut vc0.k];
-            let mut vh = [&mut vc0.v];
-            match visit_tapes.as_deref_mut() {
-                Some(ts) => {
-                    let vt0 = &mut ts[0];
-                    let mut kt = [&mut vt0.k];
-                    let mut vt = [&mut vt0.v];
-                    fused_short_conv_kv_prep_taped_tree(
-                        &k_raw,
-                        &v_raw,
-                        &attn.k_conv,
-                        &attn.v_conv,
-                        dyn_k.as_ref(),
-                        dyn_v.as_ref(),
-                        &mut kh,
-                        &mut vh,
-                        cu_seqlens_q,
-                        cu_arr,
-                        Some(&mut kt),
-                        Some(&mut vt),
-                        attn.num_kv_heads,
-                        attn.head_dim,
-                        attn.qk_l2_clip_threshold as f32,
-                        attn.rms_norm_eps,
-                        tree_rows,
-                    )?
-                }
-                None => fused_short_conv_kv_prep_taped_tree(
-                    &k_raw,
-                    &v_raw,
-                    &attn.k_conv,
-                    &attn.v_conv,
-                    dyn_k.as_ref(),
-                    dyn_v.as_ref(),
-                    &mut kh,
-                    &mut vh,
-                    cu_seqlens_q,
-                    cu_arr,
-                    None,
-                    None,
-                    attn.num_kv_heads,
-                    attn.head_dim,
-                    attn.qk_l2_clip_threshold as f32,
-                    attn.rms_norm_eps,
-                    tree_rows,
-                )?,
-            }
-        } else {
-            let mut kh: Vec<&mut MxArray> = Vec::with_capacity(visit_convs.len());
-            let mut vh: Vec<&mut MxArray> = Vec::with_capacity(visit_convs.len());
-            for vc in visit_convs.iter_mut() {
-                kh.push(&mut vc.k);
-                vh.push(&mut vc.v);
-            }
-            match visit_tapes.as_deref_mut() {
-                Some(ts) => {
-                    let mut kt: Vec<&mut Option<StreamShortConvTape>> =
-                        Vec::with_capacity(ts.len());
-                    let mut vt: Vec<&mut Option<StreamShortConvTape>> =
-                        Vec::with_capacity(ts.len());
-                    for t_slot in ts.iter_mut() {
-                        kt.push(&mut t_slot.k);
-                        vt.push(&mut t_slot.v);
+        let (k_cur, v_cur) = if num_seqs == 1 {
+            let mut new_k = visit_convs_in[0].k.clone();
+            let mut new_v = visit_convs_in[0].v.clone();
+            let kv_pair = {
+                let mut kh = [&mut new_k];
+                let mut vh = [&mut new_v];
+                match visit_tapes.as_deref_mut() {
+                    Some(ts) => {
+                        let vt0 = &mut ts[0];
+                        let mut kt = [&mut vt0.k];
+                        let mut vt = [&mut vt0.v];
+                        fused_short_conv_kv_prep_taped_tree(
+                            &k_raw,
+                            &v_raw,
+                            &attn.k_conv,
+                            &attn.v_conv,
+                            dyn_k.as_ref(),
+                            dyn_v.as_ref(),
+                            &mut kh,
+                            &mut vh,
+                            cu_seqlens_q,
+                            cu_arr,
+                            Some(&mut kt),
+                            Some(&mut vt),
+                            attn.num_kv_heads,
+                            attn.head_dim,
+                            attn.qk_l2_clip_threshold as f32,
+                            attn.rms_norm_eps,
+                            tree_rows,
+                        )?
                     }
-                    fused_short_conv_kv_prep_taped_tree(
+                    None => fused_short_conv_kv_prep_taped_tree(
                         &k_raw,
                         &v_raw,
                         &attn.k_conv,
@@ -5873,35 +6400,77 @@ fn forward_attention_paged(
                         &mut vh,
                         cu_seqlens_q,
                         cu_arr,
-                        Some(&mut kt),
-                        Some(&mut vt),
+                        None,
+                        None,
                         attn.num_kv_heads,
                         attn.head_dim,
                         attn.qk_l2_clip_threshold as f32,
                         attn.rms_norm_eps,
                         tree_rows,
-                    )?
+                    )?,
                 }
-                None => fused_short_conv_kv_prep_taped_tree(
-                    &k_raw,
-                    &v_raw,
-                    &attn.k_conv,
-                    &attn.v_conv,
-                    dyn_k.as_ref(),
-                    dyn_v.as_ref(),
-                    &mut kh,
-                    &mut vh,
-                    cu_seqlens_q,
-                    cu_arr,
-                    None,
-                    None,
-                    attn.num_kv_heads,
-                    attn.head_dim,
-                    attn.qk_l2_clip_threshold as f32,
-                    attn.rms_norm_eps,
-                    tree_rows,
-                )?,
-            }
+            };
+            next_kv_single = Some((new_k, new_v));
+            kv_pair
+        } else {
+            let mut new_ks: Vec<MxArray> = visit_convs_in.iter().map(|vc| vc.k.clone()).collect();
+            let mut new_vs: Vec<MxArray> = visit_convs_in.iter().map(|vc| vc.v.clone()).collect();
+            let kv_pair = {
+                let mut kh: Vec<&mut MxArray> = new_ks.iter_mut().collect();
+                let mut vh: Vec<&mut MxArray> = new_vs.iter_mut().collect();
+                match visit_tapes.as_deref_mut() {
+                    Some(ts) => {
+                        let mut kt: Vec<&mut Option<StreamShortConvTape>> =
+                            Vec::with_capacity(ts.len());
+                        let mut vt: Vec<&mut Option<StreamShortConvTape>> =
+                            Vec::with_capacity(ts.len());
+                        for t_slot in ts.iter_mut() {
+                            kt.push(&mut t_slot.k);
+                            vt.push(&mut t_slot.v);
+                        }
+                        fused_short_conv_kv_prep_taped_tree(
+                            &k_raw,
+                            &v_raw,
+                            &attn.k_conv,
+                            &attn.v_conv,
+                            dyn_k.as_ref(),
+                            dyn_v.as_ref(),
+                            &mut kh,
+                            &mut vh,
+                            cu_seqlens_q,
+                            cu_arr,
+                            Some(&mut kt),
+                            Some(&mut vt),
+                            attn.num_kv_heads,
+                            attn.head_dim,
+                            attn.qk_l2_clip_threshold as f32,
+                            attn.rms_norm_eps,
+                            tree_rows,
+                        )?
+                    }
+                    None => fused_short_conv_kv_prep_taped_tree(
+                        &k_raw,
+                        &v_raw,
+                        &attn.k_conv,
+                        &attn.v_conv,
+                        dyn_k.as_ref(),
+                        dyn_v.as_ref(),
+                        &mut kh,
+                        &mut vh,
+                        cu_seqlens_q,
+                        cu_arr,
+                        None,
+                        None,
+                        attn.num_kv_heads,
+                        attn.head_dim,
+                        attn.qk_l2_clip_threshold as f32,
+                        attn.rms_norm_eps,
+                        tree_rows,
+                    )?,
+                }
+            };
+            next_kv_multi = new_ks.into_iter().zip(new_vs).collect();
+            kv_pair
         };
 
         match mode {
@@ -5952,84 +6521,84 @@ fn forward_attention_paged(
                 }
             }
         }
-        (q_cur, r_for_rel)
+
+        let k_pool = adapter
+            .key_pool_array(phys_layer_ord)
+            .map_err(Error::from_reason)?;
+        let v_pool = adapter
+            .value_pool_array(phys_layer_ord)
+            .map_err(Error::from_reason)?;
+        let (k_scale, v_scale) = adapter
+            .scale_pool_arrays(phys_layer_ord)
+            .map_err(Error::from_reason)?;
+
+        let precomp_rel_bias;
+        let (rel_arg, rel_w_arg) = if attn.d_rel == 16 && attn.rel_extent > 0 {
+            (&r_for_rel, Some(&attn.rel_bias_w))
+        } else {
+            precomp_rel_bias = r_for_rel.matmul(&attn.rel_bias_t)?;
+            (&precomp_rel_bias, None)
+        };
+
+        let (y_3d, _) = dispatch_paged_attention_kernel_ex(
+            &q_cur,
+            &k_pool,
+            &v_pool,
+            &k_scale,
+            &v_scale,
+            rel_arg,
+            rel_w_arg,
+            Some((&gate_raw, &sink_raw)),
+            false,
+            group_meta,
+            kv_dtype,
+            mode,
+            cu_seqlens_q,
+            attn.is_local,
+            attn.sliding_window,
+            attn.rel_extent,
+            page_block_size,
+            attn.num_heads,
+            attn.num_kv_heads,
+            attn.head_dim,
+            mpp_workspaces,
+        )?;
+        y_3d
     };
 
-    // 5, 7 & 8. Fetch dependency-carrying pool views and dispatch Inkling2 Paged Attention
-    // with on-the-fly `dot(r_head[16], rel_bias_w[dist])` AND fused `gate + sink` epilogue!
-    let k_pool = adapter
-        .key_pool_array(phys_layer_ord)
-        .map_err(Error::from_reason)?;
-    let v_pool = adapter
-        .value_pool_array(phys_layer_ord)
-        .map_err(Error::from_reason)?;
-    let (k_scale, v_scale) = adapter
-        .scale_pool_arrays(phys_layer_ord)
-        .map_err(Error::from_reason)?;
-
-    let precomp_rel_bias;
-    let (rel_arg, rel_w_arg) = if attn.d_rel == 16 && attn.rel_extent > 0 {
-        (&r_for_rel, Some(&attn.rel_bias_w))
-    } else {
-        precomp_rel_bias = r_for_rel.matmul(&attn.rel_bias_t)?;
-        (&precomp_rel_bias, None)
-    };
-
-    let (y_3d, _) = dispatch_paged_attention_kernel_ex(
-        &q_cur,
-        &k_pool,
-        &v_pool,
-        &k_scale,
-        &v_scale,
-        rel_arg,
-        rel_w_arg,
-        Some((&gate_raw, &sink_raw)),
-        false,
-        group_meta,
-        kv_dtype,
-        mode,
-        cu_seqlens_q,
-        attn.is_local,
-        attn.sliding_window,
-        attn.rel_extent,
-        page_block_size,
-        attn.num_heads,
-        attn.num_kv_heads,
-        attn.head_dim,
-        mpp_workspaces,
-    )?;
     // 9. Fused `o_proj` (Sym-Q8_0 or BF16) + static `attn_post_conv` (+ optional FP32 residual
-    //    epilogue + optional rollback tape) in 1 MLX primitive directly on 3D `y_3d` (skips
-    //    `y_3d.reshape`, separate `o_proj` op, and per-visit `proj_out` malloc!).
+    //    + Q=1 MLP Block AttnRes [+ optional FFN RMSNorm] + optional rollback tape) in 1 MLX
+    //    primitive directly on 3D `y_3d`!
+    #[cfg(not(target_os = "macos"))]
+    let _ = mlp_attn_res;
     #[cfg(target_os = "macos")]
     {
         use crate::models::quantized_linear::LinearProj;
-        let num_seqs = visit_convs.len();
         let all_non_empty = num_seqs > 0
             && cu_seqlens_q.len() == num_seqs + 1
             && (0..num_seqs).all(|s| cu_seqlens_q[s + 1] > cu_seqlens_q[s]);
         if all_non_empty
             && y_3d.dtype()? == DType::BFloat16
-            && unsafe { mlx_sys::mlx_metal_is_available() }
+            && super::kernels::metal_is_available()
             && attn.post_conv.shape_at(1)? == 4
         {
-            let is_nax = unsafe { mlx_sys::mlx_metal_is_nax_available() };
-            let oproj_w_sc: Option<(MxArray, Option<&MxArray>)> = match &attn.o_proj {
+            let is_nax = super::kernels::metal_is_nax_available();
+            let oproj_w_sc: Option<(&MxArray, Option<&MxArray>)> = match &attn.o_proj {
                 LinearProj::Quantized(ql)
                     if ql.is_symmetric_q8()
                         && q_dim % 32 == 0
                         && t_i64 >= 1
                         && t_i64 <= if is_nax { 2048 } else { 32 } =>
                 {
-                    Some((ql.get_weight().clone(), Some(ql.get_scales())))
+                    Some((ql.get_weight(), Some(ql.get_scales())))
                 }
                 LinearProj::Standard(lin)
-                    if lin.get_bias().is_none()
+                    if lin.bias_ref().is_none()
                         && q_dim % 4 == 0
                         && t_i64 >= 1
                         && t_i64 <= if is_nax { 1024 } else { 32 } =>
                 {
-                    let w = lin.get_weight();
+                    let w = lin.weight_ref();
                     if w.dtype()? == DType::BFloat16 && w.shape_at(0)? >= 256 {
                         Some((w, None))
                     } else {
@@ -6040,80 +6609,176 @@ fn forward_attention_paged(
             };
             if let Some((w_o, sc_o)) = oproj_w_sc {
                 let emit_tape = visit_tapes.is_some();
+                let fuse_mlp_ar = mlp_attn_res.filter(|spec| spec.frozen_sources.len() <= 7);
                 if num_seqs == 1 {
                     let hist_before = if emit_tape {
-                        Some(visit_convs[0].attn_post.clone())
+                        Some(visit_convs_in[0].attn_post.clone())
                     } else {
                         None
                     };
-                    let h_refs = [&visit_convs[0].attn_post];
-                    let (out_y, hist_out, tape_out) = inkling2_oproj_sconv_k4_ragged_tree(
-                        &y_3d,
-                        &w_o,
-                        sc_o,
-                        &attn.post_conv,
-                        None,
-                        residual,
-                        &h_refs,
-                        1,
-                        false,
-                        tree_rows,
-                        emit_tape,
-                    )?;
-                    visit_convs[0].attn_post = hist_out;
+                    let h_refs = [&visit_convs_in[0].attn_post];
+                    let (out_y, hist_out, ar_out_opt, tape_out) = if let Some(spec) = fuse_mlp_ar {
+                        let mut frozen_arr = [&y_3d; 7];
+                        for (i, s) in spec.frozen_sources.iter().enumerate() {
+                            frozen_arr[i] = s;
+                        }
+                        let (y, h, ar, tape) = inkling2_oproj_sconv_k4_ragged_attn_res_tree(
+                            &y_3d,
+                            w_o,
+                            sc_o,
+                            &attn.post_conv,
+                            None,
+                            residual,
+                            &h_refs,
+                            1,
+                            false,
+                            tree_rows,
+                            &frozen_arr[..spec.frozen_sources.len()],
+                            spec.query,
+                            spec.norm_weight,
+                            ATTN_RES_EPS,
+                            spec.norm_eps,
+                            spec.out_dtype,
+                            emit_tape,
+                        )?;
+                        (y, h, Some(ar), tape)
+                    } else {
+                        let (y, h, tape) = inkling2_oproj_sconv_k4_ragged_tree(
+                            &y_3d,
+                            w_o,
+                            sc_o,
+                            &attn.post_conv,
+                            None,
+                            residual,
+                            &h_refs,
+                            1,
+                            false,
+                            tree_rows,
+                            emit_tape,
+                        )?;
+                        (y, h, None, tape)
+                    };
                     if let (Some(ts), Some(hb), Some(rows)) = (visit_tapes, hist_before, tape_out) {
                         ts[0].attn_post = Some(StreamShortConvTape {
                             hist_before: hb,
                             rows,
                         });
                     }
-                    return Ok(out_y);
+                    let (new_k, new_v) = next_kv_single.take().ok_or_else(|| {
+                        Error::from_reason("forward_attention_paged: missing single-seq kv state")
+                    })?;
+                    return Ok((
+                        out_y,
+                        ar_out_opt,
+                        NextAttnConvs::Single(new_k, new_v, hist_out),
+                    ));
                 } else {
                     let hist_befores: Vec<MxArray> = if emit_tape {
-                        visit_convs.iter().map(|vc| vc.attn_post.clone()).collect()
+                        visit_convs_in
+                            .iter()
+                            .map(|vc| vc.attn_post.clone())
+                            .collect()
                     } else {
                         Vec::new()
                     };
                     let d_out = attn.post_conv.shape_at(0)?;
-                    let (out_y, hist_out, tape_out) = if num_seqs <= 4 {
-                        let h_refs: Vec<&MxArray> =
-                            visit_convs.iter().map(|vc| &vc.attn_post).collect();
-                        inkling2_oproj_sconv_k4_ragged_tree(
-                            &y_3d,
-                            &w_o,
-                            sc_o,
-                            &attn.post_conv,
-                            cu_arr,
-                            residual,
-                            &h_refs,
-                            num_seqs,
-                            false,
-                            tree_rows,
-                            emit_tape,
-                        )?
+                    let (out_y, hist_out, ar_out_opt, tape_out) = if let Some(spec) = fuse_mlp_ar {
+                        let mut frozen_arr = [&y_3d; 7];
+                        for (i, s) in spec.frozen_sources.iter().enumerate() {
+                            frozen_arr[i] = s;
+                        }
+                        let frozen_refs = &frozen_arr[..spec.frozen_sources.len()];
+                        let (y, h, ar, tape) = if num_seqs <= 4 {
+                            let h_refs: Vec<&MxArray> =
+                                visit_convs_in.iter().map(|vc| &vc.attn_post).collect();
+                            inkling2_oproj_sconv_k4_ragged_attn_res_tree(
+                                &y_3d,
+                                w_o,
+                                sc_o,
+                                &attn.post_conv,
+                                cu_arr,
+                                residual,
+                                &h_refs,
+                                num_seqs,
+                                false,
+                                tree_rows,
+                                frozen_refs,
+                                spec.query,
+                                spec.norm_weight,
+                                ATTN_RES_EPS,
+                                spec.norm_eps,
+                                spec.out_dtype,
+                                emit_tape,
+                            )?
+                        } else {
+                            let h_refs: Vec<&MxArray> =
+                                visit_convs_in.iter().map(|vc| &vc.attn_post).collect();
+                            let packed = MxArray::stack(h_refs, Some(0))?;
+                            inkling2_oproj_sconv_k4_ragged_attn_res_tree(
+                                &y_3d,
+                                w_o,
+                                sc_o,
+                                &attn.post_conv,
+                                cu_arr,
+                                residual,
+                                &[&packed],
+                                num_seqs,
+                                true,
+                                tree_rows,
+                                frozen_refs,
+                                spec.query,
+                                spec.norm_weight,
+                                ATTN_RES_EPS,
+                                spec.norm_eps,
+                                spec.out_dtype,
+                                emit_tape,
+                            )?
+                        };
+                        (y, h, Some(ar), tape)
                     } else {
-                        let h_refs: Vec<&MxArray> =
-                            visit_convs.iter().map(|vc| &vc.attn_post).collect();
-                        let packed = MxArray::stack(h_refs, Some(0))?;
-                        inkling2_oproj_sconv_k4_ragged_tree(
-                            &y_3d,
-                            &w_o,
-                            sc_o,
-                            &attn.post_conv,
-                            cu_arr,
-                            residual,
-                            &[&packed],
-                            num_seqs,
-                            true,
-                            tree_rows,
-                            emit_tape,
-                        )?
+                        let (y, h, tape) = if num_seqs <= 4 {
+                            let h_refs: Vec<&MxArray> =
+                                visit_convs_in.iter().map(|vc| &vc.attn_post).collect();
+                            inkling2_oproj_sconv_k4_ragged_tree(
+                                &y_3d,
+                                w_o,
+                                sc_o,
+                                &attn.post_conv,
+                                cu_arr,
+                                residual,
+                                &h_refs,
+                                num_seqs,
+                                false,
+                                tree_rows,
+                                emit_tape,
+                            )?
+                        } else {
+                            let h_refs: Vec<&MxArray> =
+                                visit_convs_in.iter().map(|vc| &vc.attn_post).collect();
+                            let packed = MxArray::stack(h_refs, Some(0))?;
+                            inkling2_oproj_sconv_k4_ragged_tree(
+                                &y_3d,
+                                w_o,
+                                sc_o,
+                                &attn.post_conv,
+                                cu_arr,
+                                residual,
+                                &[&packed],
+                                num_seqs,
+                                true,
+                                tree_rows,
+                                emit_tape,
+                            )?
+                        };
+                        (y, h, None, tape)
                     };
-                    for (seq_idx, vc) in visit_convs.iter_mut().enumerate() {
+                    let mut combined = Vec::with_capacity(num_seqs);
+                    for (seq_idx, (new_k, new_v)) in next_kv_multi.into_iter().enumerate() {
                         let s_i64 = seq_idx as i64;
-                        vc.attn_post = hist_out
+                        let new_ap = hist_out
                             .slice(&[s_i64, 0, 0], &[s_i64 + 1, 3, d_out])?
                             .squeeze(Some(&[0]))?;
+                        combined.push((new_k, new_v, new_ap));
                     }
                     if let (Some(ts), Some(rows_all)) = (visit_tapes, tape_out) {
                         for (seq_idx, (hb, vt)) in
@@ -6127,7 +6792,7 @@ fn forward_attention_paged(
                             });
                         }
                     }
-                    return Ok(out_y);
+                    return Ok((out_y, ar_out_opt, NextAttnConvs::Multi(combined)));
                 }
             }
         }
@@ -6137,12 +6802,27 @@ fn forward_attention_paged(
 
     // 9 (fallback). Output projection + fused static `attn_post_conv` (+ optional FP32 residual)
     let proj_out = super::attention::forward_linear_proj_fast(&attn.o_proj, &y)?;
-    if visit_convs.len() == 1 {
-        let mut hists = [&mut visit_convs[0].attn_post];
-        match visit_tapes {
-            Some(ts) => {
-                let mut tapes_arr = [&mut ts[0].attn_post];
-                fused_short_conv_ragged_residual_taped_tree(
+    if num_seqs == 1 {
+        let mut new_ap = visit_convs_in[0].attn_post.clone();
+        let out_y = {
+            let mut hists = [&mut new_ap];
+            match visit_tapes {
+                Some(ts) => {
+                    let mut tapes_arr = [&mut ts[0].attn_post];
+                    fused_short_conv_ragged_residual_taped_tree(
+                        &proj_out,
+                        &attn.post_conv,
+                        None,
+                        residual,
+                        None,
+                        &mut hists,
+                        cu_seqlens_q,
+                        cu_arr,
+                        Some(&mut tapes_arr),
+                        tree_rows,
+                    )?
+                }
+                None => fused_short_conv_ragged_residual_taped_tree(
                     &proj_out,
                     &attn.post_conv,
                     None,
@@ -6151,40 +6831,43 @@ fn forward_attention_paged(
                     &mut hists,
                     cu_seqlens_q,
                     cu_arr,
-                    Some(&mut tapes_arr),
+                    None,
                     tree_rows,
-                )
+                )?,
             }
-            None => fused_short_conv_ragged_residual_taped_tree(
+        };
+        let (new_k, new_v) = next_kv_single.take().ok_or_else(|| {
+            Error::from_reason("forward_attention_paged: missing single-seq kv state")
+        })?;
+        Ok((out_y, None, NextAttnConvs::Single(new_k, new_v, new_ap)))
+    } else {
+        let mut new_aps: Vec<MxArray> = visit_convs_in
+            .iter()
+            .map(|vc| vc.attn_post.clone())
+            .collect();
+        let out_y = {
+            let mut post_hists: Vec<&mut MxArray> = new_aps.iter_mut().collect();
+            let mut post_tapes_vec: Option<Vec<&mut Option<StreamShortConvTape>>> =
+                visit_tapes.map(|ts| ts.iter_mut().map(|vt| &mut vt.attn_post).collect());
+            fused_short_conv_ragged_residual_taped_tree(
                 &proj_out,
                 &attn.post_conv,
                 None,
                 residual,
                 None,
-                &mut hists,
+                &mut post_hists,
                 cu_seqlens_q,
                 cu_arr,
-                None,
+                post_tapes_vec.as_deref_mut(),
                 tree_rows,
-            ),
-        }
-    } else {
-        let mut post_hists: Vec<&mut MxArray> =
-            visit_convs.iter_mut().map(|vc| &mut vc.attn_post).collect();
-        let mut post_tapes_vec: Option<Vec<&mut Option<StreamShortConvTape>>> =
-            visit_tapes.map(|ts| ts.iter_mut().map(|vt| &mut vt.attn_post).collect());
-        fused_short_conv_ragged_residual_taped_tree(
-            &proj_out,
-            &attn.post_conv,
-            None,
-            residual,
-            None,
-            &mut post_hists,
-            cu_seqlens_q,
-            cu_arr,
-            post_tapes_vec.as_deref_mut(),
-            tree_rows,
-        )
+            )?
+        };
+        let combined = next_kv_multi
+            .into_iter()
+            .zip(new_aps)
+            .map(|((k, v), ap)| (k, v, ap))
+            .collect();
+        Ok((out_y, None, NextAttnConvs::Multi(combined)))
     }
 }
 
@@ -6920,20 +7603,34 @@ pub(crate) fn resolve_inkling2_effort(
     }
 }
 
-/// Whether thinking is enabled for an Inkling2 turn (resolved effort `> 0.0`).
-pub(crate) fn resolve_inkling2_thinking_enabled(config: &ChatConfig) -> Result<bool> {
-    Ok(resolve_inkling2_effort(
+/// Resolve the effective Inkling2 numeric reasoning effort for a turn [`ChatConfig`].
+///
+/// Validates any explicit `reasoning_effort` first, then clamps to `0.0` when
+/// `thinking_token_budget <= 0` so zero-budget requests (e.g. `thinkingBudget = 0`
+/// without `reasoning_effort = "none"`, or a server-wide zero budget alongside an
+/// explicit effort) render `"Thinking effort level: 0"` instead of prompting Inkling2
+/// to emit `<|content_thinking|>` into an immediate `budget = 0` cut loop.
+pub(crate) fn resolve_inkling2_effort_for_config(config: &ChatConfig) -> Result<f64> {
+    let effort = resolve_inkling2_effort(
         crate::engine::resolve_enable_thinking(config),
         config.reasoning_effort.as_deref(),
-    )? > 0.0)
+    )?;
+    if config.thinking_token_budget.is_some_and(|b| b <= 0) {
+        Ok(0.0)
+    } else {
+        Ok(effort)
+    }
 }
 
-fn build_inkling2_render_options(
+/// Whether thinking is enabled for an Inkling2 turn (resolved effort `> 0.0`).
+pub(crate) fn resolve_inkling2_thinking_enabled(config: &ChatConfig) -> Result<bool> {
+    Ok(resolve_inkling2_effort_for_config(config)? > 0.0)
+}
+
+fn build_inkling2_render_options_with_effort(
     tools: Option<&[ToolDefinition]>,
-    enable_thinking: Option<bool>,
-    reasoning_effort: Option<&str>,
+    effort: f64,
 ) -> Result<Inkling2RenderOptions> {
-    let effort = resolve_inkling2_effort(enable_thinking, reasoning_effort)?;
     let specs = match tools {
         Some(defs) => defs
             .iter()
@@ -6949,6 +7646,15 @@ fn build_inkling2_render_options(
         tools: specs,
         ..Default::default()
     })
+}
+
+fn build_inkling2_render_options(
+    tools: Option<&[ToolDefinition]>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> Result<Inkling2RenderOptions> {
+    let effort = resolve_inkling2_effort(enable_thinking, reasoning_effort)?;
+    build_inkling2_render_options_with_effort(tools, effort)
 }
 
 /// Render `messages` to Inkling2 native wire token IDs matching [`Inkling2Inner::render_prompt`].
@@ -6969,6 +7675,7 @@ pub(crate) fn render_inkling2_prompt(
 
 /// Render `messages` to Inkling2 native wire token IDs along with structural
 /// static-prefix breakpoint offsets matching [`Inkling2Inner::render_prompt_with_breakpoints`].
+#[cfg(test)]
 pub(crate) fn render_inkling2_prompt_with_breakpoints(
     tok: &Qwen3Tokenizer,
     messages: &[ChatMessage],
@@ -7057,13 +7764,10 @@ impl ChatBackend for Inkling2Inner {
         config: &ChatConfig,
         _preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
-        render_inkling2_prompt(
-            tok,
-            messages,
-            config.tools.as_deref(),
-            crate::engine::resolve_enable_thinking(config),
-            config.reasoning_effort.as_deref(),
-        )
+        let effort = resolve_inkling2_effort_for_config(config)?;
+        let opts = build_inkling2_render_options_with_effort(config.tools.as_deref(), effort)?;
+        render_inkling2_chat_messages_to_ids(messages, tok, &opts)
+            .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
     }
 
     fn render_prompt_with_breakpoints(
@@ -7073,13 +7777,10 @@ impl ChatBackend for Inkling2Inner {
         config: &ChatConfig,
         _preserve_thinking: bool,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
-        render_inkling2_prompt_with_breakpoints(
-            tok,
-            messages,
-            config.tools.as_deref(),
-            crate::engine::resolve_enable_thinking(config),
-            config.reasoning_effort.as_deref(),
-        )
+        let effort = resolve_inkling2_effort_for_config(config)?;
+        let opts = build_inkling2_render_options_with_effort(config.tools.as_deref(), effort)?;
+        render_inkling2_chat_messages_to_ids_with_boundaries(messages, tok, &opts)
+            .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
     }
 
     fn set_pending_prefix_breakpoints(&mut self, prompt_tokens: u32, breakpoints: &[u32]) {
@@ -7457,13 +8158,16 @@ impl ChatBackend for Inkling2Inner {
                     .squeeze(Some(&[0]))?
             };
 
-            let y = crate::sampling::sample(&first_logits, args.params.sampling_config)?;
-            y.eval();
-            crate::array::synchronize_and_clear_cache();
-
             let close = self.think_end_for_turn(args.config, args.tokenizer);
             let mut reasoning_tracker =
                 crate::engine::penalties::ReasoningTracker::from_setup(&args.thinking, &close);
+            let first_logits = crate::engine::penalties::apply_suppressed_open_token(
+                first_logits,
+                &reasoning_tracker,
+            )?;
+            let y = crate::sampling::sample(&first_logits, args.params.sampling_config)?;
+            y.eval();
+            crate::array::synchronize_and_clear_cache();
             let mut turn_streaming = args.sink.map(|_| {
                 crate::engine::decode::TurnStreaming::new(
                     self,
@@ -9868,6 +10572,116 @@ mod stream_emitter_tests {
             assert_eq!(spec_outcome.cut_at, Some(0));
         }
     }
+
+    #[test]
+    fn zero_thinking_token_budget_renders_effort_zero_and_disables_thinking() {
+        use super::{resolve_inkling2_effort_for_config, resolve_inkling2_thinking_enabled};
+        use crate::engine::backend::ChatBackend;
+        use crate::engine::types::ChatConfig;
+        use crate::tokenizer::ChatMessage;
+        use crate::tools::inkling::{DEFAULT_REASONING_EFFORT, InklingOutputMarkerIds};
+
+        let tok = build_test_tokenizer();
+        let markers = InklingOutputMarkerIds::from_tokenizer(&tok);
+        let open_id = markers.content_thinking.expect("content_thinking id");
+        let close_id = markers.end_message.expect("end_message id");
+        let inner = super::dflash2_plan_tests::build_dflash2_only_inner();
+
+        let messages = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Generate a concise 5-word title.".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: None,
+            audio: None,
+        }];
+        let none_cfg = ChatConfig {
+            reasoning_effort: Some("none".to_string()),
+            ..ChatConfig::default()
+        };
+        let none_prompt = inner
+            .render_prompt(&tok, &messages, &none_cfg, false)
+            .expect("render none prompt");
+        let (none_bp_prompt, none_bps) = inner
+            .render_prompt_with_breakpoints(&tok, &messages, &none_cfg, false)
+            .expect("render none prompt with breakpoints");
+        let default_prompt = inner
+            .render_prompt(&tok, &messages, &ChatConfig::default(), false)
+            .expect("render default prompt");
+        assert_ne!(
+            none_prompt, default_prompt,
+            "effort=0.0 prompt must differ from default effort=0.9 prompt"
+        );
+
+        for (effort, budget) in [(None, 0), (None, -1), (Some("high"), 0), (Some("0.5"), 0)] {
+            let cfg = ChatConfig {
+                reasoning_effort: effort.map(str::to_string),
+                thinking_token_budget: Some(budget),
+                thinking_cycle_guard: Some(true),
+                thinking_end_text: Some("stop thinking".to_string()),
+                ..ChatConfig::default()
+            };
+            assert_eq!(
+                resolve_inkling2_effort_for_config(&cfg).unwrap(),
+                0.0,
+                "effort={effort:?}, budget={budget} must resolve to effort 0.0"
+            );
+            assert!(!resolve_inkling2_thinking_enabled(&cfg).unwrap());
+            assert!(!inner.public_thinking_enabled(&cfg));
+
+            let setup = inner.thinking_setup(&cfg);
+            assert!(setup.enabled);
+            assert_eq!(setup.budget, Some(0));
+            assert!(!setup.cycle_guard);
+
+            let close = inner.think_end_for_turn(&cfg, &tok);
+            assert_eq!(close.think_open_id, Some(open_id));
+            assert_eq!(close.thinking_end.as_ref(), &[close_id]);
+
+            let rendered = inner
+                .render_prompt(&tok, &messages, &cfg, false)
+                .expect("render zero-budget prompt");
+            assert_eq!(
+                rendered, none_prompt,
+                "effort={effort:?}, budget={budget} must render identical prompt to reasoning_effort=none"
+            );
+            let (rendered_bp, bps) = inner
+                .render_prompt_with_breakpoints(&tok, &messages, &cfg, false)
+                .expect("render zero-budget prompt with breakpoints");
+            assert_eq!(rendered_bp, none_bp_prompt);
+            assert_eq!(bps, none_bps);
+        }
+
+        // Invalid `reasoning_effort` still surfaces an error even with `thinking_token_budget = 0`.
+        let invalid_cfg = ChatConfig {
+            reasoning_effort: Some("bogus".to_string()),
+            thinking_token_budget: Some(0),
+            ..ChatConfig::default()
+        };
+        assert!(resolve_inkling2_effort_for_config(&invalid_cfg).is_err());
+
+        // Positive `thinking_token_budget` with unset `reasoning_effort` keeps default effort.
+        let pos_cfg = ChatConfig {
+            thinking_token_budget: Some(64),
+            thinking_end_text: Some("stop".to_string()),
+            ..ChatConfig::default()
+        };
+        assert_eq!(
+            resolve_inkling2_effort_for_config(&pos_cfg).unwrap(),
+            DEFAULT_REASONING_EFFORT
+        );
+        assert!(resolve_inkling2_thinking_enabled(&pos_cfg).unwrap());
+        assert!(inner.public_thinking_enabled(&pos_cfg));
+        let pos_prompt = inner
+            .render_prompt(&tok, &messages, &pos_cfg, false)
+            .expect("render positive-budget prompt");
+        assert_eq!(pos_prompt, default_prompt);
+        let pos_close = inner.think_end_for_turn(&pos_cfg, &tok);
+        assert!(pos_close.thinking_end.len() > 1);
+    }
 }
 
 #[cfg(test)]
@@ -11125,7 +11939,7 @@ mod dflash2_plan_tests {
                 super::super::scheduler::tests::build_synthetic_dflash2_inner(512, None);
             inner
                 .enable_paged(Inkling2PagedConfig {
-                    kv_format: default_inkling2_kv_format(),
+                    kv_format: crate::models::inkling2::kv_cache::default_inkling2_kv_format(),
                     block_size: 32,
                     max_model_len: 512,
                     max_chunk: 128,
@@ -11364,7 +12178,7 @@ mod dflash2_plan_tests {
                 );
             inner
                 .enable_paged(Inkling2PagedConfig {
-                    kv_format: default_inkling2_kv_format(),
+                    kv_format: crate::models::inkling2::kv_cache::default_inkling2_kv_format(),
                     block_size: 32,
                     max_model_len: 512,
                     max_chunk: 256,
@@ -11841,7 +12655,7 @@ mod dflash2_plan_tests {
             inner.dflash2 = None;
             inner
                 .enable_paged(Inkling2PagedConfig {
-                    kv_format: default_inkling2_kv_format(),
+                    kv_format: crate::models::inkling2::kv_cache::default_inkling2_kv_format(),
                     block_size: 32,
                     max_model_len: 512,
                     max_chunk: 128,
@@ -12082,7 +12896,7 @@ mod dflash2_plan_tests {
             });
             inner
                 .enable_paged(Inkling2PagedConfig {
-                    kv_format: default_inkling2_kv_format(),
+                    kv_format: crate::models::inkling2::kv_cache::default_inkling2_kv_format(),
                     block_size: 32,
                     max_model_len: 512,
                     max_chunk,
@@ -12517,6 +13331,549 @@ mod flat_prefix_cache_tests {
                 .cuda_dflash2_ctx
                 .as_ref()
                 .is_some_and(|c| c.token_history().is_empty())
+        );
+    }
+
+    #[test]
+    fn flat_multimodal_zero_thinking_budget_suppresses_open_token_on_first_sample() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::tools::inkling::{CONTENT_THINKING, CONTENT_THINKING_ID};
+
+        let hidden = 16usize;
+        let vocab = 200_058usize;
+        let cfg_raw = serde_json::json!({
+            "model_type": "inkling2",
+            "hidden_size": hidden,
+            "num_hidden_layers": 1,
+            "num_physical_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "vocab_size": vocab,
+            "unpadded_vocab_size": vocab,
+            "sliding_window": 16,
+            "n_layers_per_attn_res_block": 1
+        })
+        .to_string();
+        let config = Inkling2Config::from_json_str(&cfg_raw, true).expect("minimal Inkling2Config");
+
+        let tokenizer = Arc::new(
+            super::super::scheduler::tests::build_synthetic_multimodal_inkling2_tokenizer(),
+        );
+        let answer_id = tokenizer
+            .inner()
+            .token_to_id("A")
+            .expect("answer token 'A' in multimodal tokenizer");
+        assert_ne!(answer_id, CONTENT_THINKING_ID);
+
+        // Every non-image token embedding is [1, 1, ..., 1], so with `layers = []` and unit
+        // RMSNorm weights, `normed_out` at the final prompt position is deterministically [1; 16].
+        // Configure `lm_head` so `<|content_thinking|>` ranks #1 (+32 before softcap) and `'A'`
+        // ranks #2 (+16 before softcap), while every other token scores 0.
+        let emb_w =
+            MxArray::ones(&[vocab as i64, hidden as i64], Some(DType::BFloat16)).expect("emb_w");
+        let mut lm_vals = vec![0.0f32; vocab * hidden];
+        for col in 0..hidden {
+            lm_vals[CONTENT_THINKING_ID as usize * hidden + col] = 2.0;
+            lm_vals[answer_id as usize * hidden + col] = 1.0;
+        }
+        let lm_w = MxArray::from_float32(&lm_vals, &[vocab as i64, hidden as i64])
+            .expect("lm_w f32")
+            .astype(DType::BFloat16)
+            .expect("lm_w bf16");
+        let embed_tokens = Embedding::from_weight(&emb_w).expect("embed_tokens");
+        let embed_norm = MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("embed_norm");
+        let output_res_query =
+            MxArray::zeros(&[1, hidden as i64], Some(DType::Float32)).expect("out_res_q");
+        let output_res_query_t = output_res_query.transpose(None).expect("out_res_q_t");
+        let output_norm =
+            MxArray::ones(&[hidden as i64], Some(DType::Float32)).expect("output_norm");
+        let lm_head = LinearProj::Standard(Linear::from_weights(&lm_w, None).expect("lm_head"));
+
+        let mut inner = Inkling2Inner {
+            config,
+            embed_tokens,
+            embed_norm,
+            layers: Vec::new(),
+            output_res_query,
+            output_res_query_t,
+            output_norm,
+            lm_head,
+            lm_head_bf16_unpadded: None,
+            vision_encoder: Some(
+                super::super::scheduler::tests::build_synthetic_vision_encoder(hidden),
+            ),
+            tokenizer: Some(tokenizer),
+            dspark: None,
+            dflash2: None,
+            dflash2_identity: None,
+            dspark_turn_contexts: HashMap::new(),
+            cuda_dflash2_ctx: None,
+            cuda_verify_budget: crate::models::qwen3_5::verify_tree::VerifyBudget::new(),
+            cuda_lookup_acceptance: crate::models::qwen3_5::verify_tree::LookupAcceptance::new(),
+            cuda_dspark_ctx: None,
+            scheduled_dspark: Inkling2ScheduledDsparkStates::default(),
+            paged: None,
+            flat_cache: None,
+            cuda_cache: None,
+            cuda_kv_format: Inkling2CudaKvFormat::Bf16,
+            cached_token_history: Vec::new(),
+            cached_image_key: None,
+            turn_cancel: None,
+            model_id: next_inkling2_model_id(),
+            memory_plan: None,
+            memory_registration: None,
+            wired: None,
+            cache_recency: Arc::new(CacheRecency::new()),
+            decode_share: default_decode_share(),
+            max_context: None,
+            activations: Activations::Auto,
+            disk_options: DiskTierOptions::default(),
+            prefill_runs: HashMap::new(),
+        };
+        assert!(inner.paged.is_none(), "must exercise flat multimodal path");
+        assert!(!inner.use_cuda_fast(), "must exercise flat multimodal path");
+
+        let png = super::super::scheduler::tests::make_solid_png(8, 8, [220, 40, 30]);
+        let make_messages = || {
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Describe.".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: Some(vec![png.clone().into()]),
+                audio: None,
+            }]
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let make_cfg = |thinking_budget: Option<i32>, max_new_tokens: i32| ChatConfig {
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            top_p: Some(1.0),
+            top_k: Some(0),
+            thinking_token_budget: thinking_budget,
+            reuse_cache: Some(true),
+            max_consecutive_tokens: Some(0),
+            max_ngram_repeats: Some(0),
+            ..ChatConfig::default()
+        };
+
+        // 1. Control (thinking allowed): confirms prefill logits genuinely rank `<|content_thinking|>` #1.
+        let control = crate::engine::session::session_start(
+            &mut inner,
+            make_messages(),
+            make_cfg(None, 1),
+            &cancelled,
+        )
+        .expect("control flat multimodal turn");
+        assert_eq!(control.num_tokens, 1);
+        assert!(
+            control.raw_text.contains(CONTENT_THINKING),
+            "control turn should sample <|content_thinking|> #1, got raw_text={:?}",
+            control.raw_text
+        );
+        let control_gen = &inner.cached_token_history[inner.cached_token_history.len() - 1..];
+        assert_eq!(control_gen, &[CONTENT_THINKING_ID]);
+
+        // 2. Zero thinking budget with `max_new_tokens = 1`: opener MUST be suppressed before
+        //    first-token sample, emitting the #2 answer token `'A'` cleanly on token 1.
+        let zero_one = crate::engine::session::session_start(
+            &mut inner,
+            make_messages(),
+            make_cfg(Some(0), 1),
+            &cancelled,
+        )
+        .expect("zero-budget max_new_tokens=1 flat multimodal turn");
+        assert_eq!(zero_one.num_tokens, 1);
+        assert!(
+            !zero_one.raw_text.contains(CONTENT_THINKING),
+            "zero-budget multimodal turn must not emit <|content_thinking|>, got {:?}",
+            zero_one.raw_text
+        );
+        assert_eq!(zero_one.text, "A");
+        assert!(zero_one.thinking.is_none());
+        assert_eq!(zero_one.reasoning_tokens, 0);
+        assert!(zero_one.reasoning_close.is_none());
+        let zero_one_gen = &inner.cached_token_history[inner.cached_token_history.len() - 1..];
+        assert_eq!(zero_one_gen, &[answer_id]);
+
+        // 3. Zero thinking budget with `max_new_tokens = 2`: both prefill and decode suppress the opener.
+        let zero_two = crate::engine::session::session_start(
+            &mut inner,
+            make_messages(),
+            make_cfg(Some(0), 2),
+            &cancelled,
+        )
+        .expect("zero-budget max_new_tokens=2 flat multimodal turn");
+        assert_eq!(zero_two.num_tokens, 2);
+        assert!(
+            !zero_two.raw_text.contains(CONTENT_THINKING),
+            "zero-budget multimodal turn must not emit <|content_thinking|>, got {:?}",
+            zero_two.raw_text
+        );
+        assert_eq!(zero_two.text.chars().filter(|&c| c == 'A').count(), 2);
+        assert!(zero_two.thinking.is_none());
+        assert_eq!(zero_two.reasoning_tokens, 0);
+        assert!(zero_two.reasoning_close.is_none());
+        let zero_two_gen = &inner.cached_token_history[inner.cached_token_history.len() - 2..];
+        assert_eq!(zero_two_gen, &[answer_id, answer_id]);
+    }
+
+    #[test]
+    fn paged_decode_fault_rollback_preserves_short_conv_and_retry_parity() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+
+        struct FaultHookResetGuard;
+        impl Drop for FaultHookResetGuard {
+            fn drop(&mut self) {
+                super::INJECT_FAIL_WAVE_EARLY_FLUSH_VISIT.with(|c| c.set(None));
+                super::INJECT_FAIL_WAVE_FINAL_LOGITS.with(|c| c.set(false));
+            }
+        }
+        let _reset_guard = FaultHookResetGuard;
+
+        let build_ready_inner = || {
+            let mut inner =
+                super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+                    512, None, 8, 4,
+                );
+            inner
+                .enable_paged(Inkling2PagedConfig {
+                    kv_format: crate::models::inkling2::kv_cache::default_inkling2_kv_format(),
+                    block_size: 32,
+                    max_model_len: 512,
+                    max_chunk: 128,
+                    max_concurrent_sequences: 4,
+                    gpu_memory_mb: None,
+                })
+                .expect("enable_paged");
+            inner
+        };
+
+        let snapshot_conv_bits = |inner: &Inkling2Inner, seq_id: SeqId| -> Vec<[Vec<u32>; 4]> {
+            let conv = inner
+                .paged
+                .as_ref()
+                .expect("paged")
+                .conv_states
+                .get(&seq_id)
+                .expect("conv_state");
+            conv.visits
+                .iter()
+                .map(|v| {
+                    [
+                        v.k.to_float32()
+                            .unwrap()
+                            .as_ref()
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect(),
+                        v.v.to_float32()
+                            .unwrap()
+                            .as_ref()
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect(),
+                        v.attn_post
+                            .to_float32()
+                            .unwrap()
+                            .as_ref()
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect(),
+                        v.mlp_post
+                            .to_float32()
+                            .unwrap()
+                            .as_ref()
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect(),
+                    ]
+                })
+                .collect()
+        };
+
+        let logits_bits = |arr: &MxArray| -> Vec<u32> {
+            arr.to_float32()
+                .unwrap()
+                .as_ref()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect()
+        };
+
+        // 1. Single greedy decode + single full-logits decode (`reuse_cache = false` and `true`):
+        //    both mid-wave `inkling2_wave_early_flush` failure (visit 1) AND post-wave final
+        //    logits failure must leave KV & all ShortConv visits 100% untouched so retries are
+        //    bit-exact with a clean run.
+        for (label, greedy, reuse_cache) in [
+            ("single_greedy", true, false),
+            ("single_no_reuse", false, false),
+            ("single_with_reuse", false, true),
+        ] {
+            let mut clean = build_ready_inner();
+            let mut fault = build_ready_inner();
+            let seq_id = 1u32;
+            let prompt = [10u32, 11, 12, 13, 14];
+            for m in [&mut clean, &mut fault] {
+                m.reset_paged_sequence(seq_id).expect("reset seq");
+                m.paged
+                    .as_mut()
+                    .unwrap()
+                    .seq_reuse_cache
+                    .insert(seq_id, reuse_cache);
+                let _ = m
+                    .paged_prefill_sequence(seq_id, &prompt, None)
+                    .expect("prefill");
+            }
+
+            let pre_conv = snapshot_conv_bits(&fault, seq_id);
+            assert_eq!(pre_conv, snapshot_conv_bits(&clean, seq_id));
+
+            // Fault A: mid-wave early flush failure after visit 1.
+            super::INJECT_FAIL_WAVE_EARLY_FLUSH_VISIT.with(|c| c.set(Some(1)));
+            let err_a = if greedy {
+                fault.paged_decode_step_greedy(seq_id, 20)
+            } else {
+                fault.paged_decode_step(seq_id, 20)
+            };
+            assert!(
+                err_a.is_err(),
+                "{label}: expected injected early-flush error"
+            );
+            assert_eq!(
+                fault
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .request_token_count_all(seq_id)
+                    .unwrap(),
+                prompt.len() as u32,
+                "{label}: KV count must roll back after early-flush failure"
+            );
+            assert_eq!(
+                snapshot_conv_bits(&fault, seq_id),
+                pre_conv,
+                "{label}: ShortConv must remain untouched after early-flush failure"
+            );
+            assert!(
+                !fault
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .prev_conv_snapshots
+                    .contains_key(&seq_id),
+                "{label}: prev_conv_snapshots must not commit on early-flush failure"
+            );
+
+            // Fault B: post-wave failure during final norm / logits construction.
+            super::INJECT_FAIL_WAVE_FINAL_LOGITS.with(|c| c.set(true));
+            let err_b = if greedy {
+                fault.paged_decode_step_greedy(seq_id, 20)
+            } else {
+                fault.paged_decode_step(seq_id, 20)
+            };
+            assert!(
+                err_b.is_err(),
+                "{label}: expected injected final-logits error"
+            );
+            assert_eq!(
+                fault
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .request_token_count_all(seq_id)
+                    .unwrap(),
+                prompt.len() as u32,
+                "{label}: KV count must roll back after final-logits failure"
+            );
+            assert_eq!(
+                snapshot_conv_bits(&fault, seq_id),
+                pre_conv,
+                "{label}: ShortConv must remain untouched after final-logits failure"
+            );
+            assert!(
+                !fault
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .prev_conv_snapshots
+                    .contains_key(&seq_id),
+                "{label}: prev_conv_snapshots must not commit on final-logits failure"
+            );
+
+            // Retry must match the clean run 100% bit-exact!
+            if greedy {
+                let got_tok = fault
+                    .paged_decode_step_greedy(seq_id, 20)
+                    .expect("retry greedy")
+                    .to_int32()
+                    .unwrap()
+                    .as_ref()
+                    .to_vec();
+                let ref_tok = clean
+                    .paged_decode_step_greedy(seq_id, 20)
+                    .expect("clean greedy")
+                    .to_int32()
+                    .unwrap()
+                    .as_ref()
+                    .to_vec();
+                assert_eq!(got_tok, ref_tok, "{label}: retry argmax mismatch");
+            } else {
+                let got_l = fault.paged_decode_step(seq_id, 20).expect("retry logits");
+                let ref_l = clean.paged_decode_step(seq_id, 20).expect("clean logits");
+                assert_eq!(
+                    logits_bits(&got_l),
+                    logits_bits(&ref_l),
+                    "{label}: retry logits must be bit-exact"
+                );
+                if reuse_cache {
+                    let (snap_pos, _) = fault
+                        .paged
+                        .as_ref()
+                        .unwrap()
+                        .prev_conv_snapshots
+                        .get(&seq_id)
+                        .expect("prev_conv_snapshots populated on reuse_cache=true success");
+                    assert_eq!(*snap_pos, prompt.len() as u32);
+                }
+            }
+            assert_eq!(
+                snapshot_conv_bits(&fault, seq_id),
+                snapshot_conv_bits(&clean, seq_id),
+                "{label}: post-retry ShortConv must match clean run bit-exact"
+            );
+            let follow_got = fault.paged_decode_step(seq_id, 21).expect("follow-up");
+            let follow_ref = clean.paged_decode_step(seq_id, 21).expect("clean follow");
+            assert_eq!(
+                logits_bits(&follow_got),
+                logits_bits(&follow_ref),
+                "{label}: subsequent decode step must match clean run bit-exact"
+            );
+        }
+
+        // 2. Batched decode (`paged_decode_step_batched` & `paged_decode_step_batched_greedy`)
+        //    across 2 concurrent sequences of distinct lengths.
+        let mut clean = build_ready_inner();
+        let mut fault = build_ready_inner();
+        let seq_a = 1u32;
+        let seq_b = 2u32;
+        let prompt_a = [10u32, 11, 12, 13, 14];
+        let prompt_b = [30u32, 31, 32, 33, 34, 35, 36];
+        for m in [&mut clean, &mut fault] {
+            m.reset_paged_sequence(seq_a).expect("reset seq_a");
+            m.reset_paged_sequence(seq_b).expect("reset seq_b");
+            let _ = m
+                .paged_prefill_sequence(seq_a, &prompt_a, None)
+                .expect("prefill a");
+            let _ = m
+                .paged_prefill_sequence(seq_b, &prompt_b, None)
+                .expect("prefill b");
+        }
+        let pre_a = snapshot_conv_bits(&fault, seq_a);
+        let pre_b = snapshot_conv_bits(&fault, seq_b);
+
+        // Fault A: mid-wave early-flush failure during batched decode.
+        super::INJECT_FAIL_WAVE_EARLY_FLUSH_VISIT.with(|c| c.set(Some(1)));
+        assert!(
+            fault
+                .paged_decode_step_batched(&[(seq_a, 20), (seq_b, 40)])
+                .is_err(),
+            "batched: expected injected early-flush error"
+        );
+        {
+            let coord = &fault.paged.as_ref().unwrap().coordinator;
+            assert_eq!(
+                coord.request_token_count_all(seq_a).unwrap(),
+                prompt_a.len() as u32
+            );
+            assert_eq!(
+                coord.request_token_count_all(seq_b).unwrap(),
+                prompt_b.len() as u32
+            );
+        }
+        assert_eq!(
+            snapshot_conv_bits(&fault, seq_a),
+            pre_a,
+            "batched seq_a ShortConv must stay untouched on early-flush failure"
+        );
+        assert_eq!(
+            snapshot_conv_bits(&fault, seq_b),
+            pre_b,
+            "batched seq_b ShortConv must stay untouched on early-flush failure"
+        );
+
+        // Fault B: post-wave final-logits failure during batched greedy decode.
+        super::INJECT_FAIL_WAVE_FINAL_LOGITS.with(|c| c.set(true));
+        assert!(
+            fault
+                .paged_decode_step_batched_greedy(&[(seq_a, 20), (seq_b, 40)])
+                .is_err(),
+            "batched_greedy: expected injected final-logits error"
+        );
+        {
+            let coord = &fault.paged.as_ref().unwrap().coordinator;
+            assert_eq!(
+                coord.request_token_count_all(seq_a).unwrap(),
+                prompt_a.len() as u32
+            );
+            assert_eq!(
+                coord.request_token_count_all(seq_b).unwrap(),
+                prompt_b.len() as u32
+            );
+        }
+        assert_eq!(
+            snapshot_conv_bits(&fault, seq_a),
+            pre_a,
+            "batched seq_a ShortConv must stay untouched on final-logits failure"
+        );
+        assert_eq!(
+            snapshot_conv_bits(&fault, seq_b),
+            pre_b,
+            "batched seq_b ShortConv must stay untouched on final-logits failure"
+        );
+
+        // Retry batched decode and verify bit-exact parity across BOTH sequences + follow-up step.
+        let batch_got = fault
+            .paged_decode_step_batched(&[(seq_a, 20), (seq_b, 40)])
+            .expect("retry batched");
+        let batch_ref = clean
+            .paged_decode_step_batched(&[(seq_a, 20), (seq_b, 40)])
+            .expect("clean batched");
+        assert_eq!(
+            logits_bits(&batch_got),
+            logits_bits(&batch_ref),
+            "batched retry logits must match clean run bit-exact"
+        );
+        assert_eq!(
+            snapshot_conv_bits(&fault, seq_a),
+            snapshot_conv_bits(&clean, seq_a),
+            "batched post-retry seq_a ShortConv mismatch"
+        );
+        assert_eq!(
+            snapshot_conv_bits(&fault, seq_b),
+            snapshot_conv_bits(&clean, seq_b),
+            "batched post-retry seq_b ShortConv mismatch"
+        );
+
+        let batch_follow_got = fault
+            .paged_decode_step_batched(&[(seq_a, 21), (seq_b, 41)])
+            .expect("batched follow-up");
+        let batch_follow_ref = clean
+            .paged_decode_step_batched(&[(seq_a, 21), (seq_b, 41)])
+            .expect("clean batched follow-up");
+        assert_eq!(
+            logits_bits(&batch_follow_got),
+            logits_bits(&batch_follow_ref),
+            "batched follow-up step must match clean run bit-exact"
         );
     }
 }

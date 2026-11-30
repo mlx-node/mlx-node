@@ -4339,6 +4339,76 @@ impl PagedKVCacheAdapter {
         self.reserve_rows(extra)
     }
 
+    /// Release unrecorded tail lookahead blocks past `target_blocks` for `seq_id`
+    /// back to the block allocator (e.g. rolling back an earlier KV group when a
+    /// later group refuses an optional cross-group lookahead reservation).
+    ///
+    /// Refuses to shrink below `ceil(recorded_tokens / block_size)` so recorded
+    /// KV tokens can never lose their backing physical blocks.
+    pub(crate) fn release_unrecorded_tail_blocks_for(
+        &mut self,
+        seq_id: SeqId,
+        target_blocks: usize,
+    ) -> Result<u32, String> {
+        if self.block_size == 0 {
+            return Err("block_size must be > 0".to_string());
+        }
+        let recorded_tokens = self
+            .request_tokens_for(seq_id)
+            .ok_or_else(|| {
+                format!("release_unrecorded_tail_blocks_for: unknown sequence {seq_id}")
+            })?
+            .len() as u32;
+        let min_blocks = recorded_tokens.div_ceil(self.block_size) as usize;
+        if target_blocks < min_blocks {
+            return Err(format!(
+                "release_unrecorded_tail_blocks_for: target_blocks {target_blocks} is below \
+                 recorded-token floor {min_blocks} (recorded_tokens={recorded_tokens}, \
+                 block_size={})",
+                self.block_size
+            ));
+        }
+        let current_blocks = self
+            .block_table_for(seq_id)
+            .ok_or_else(|| {
+                format!("release_unrecorded_tail_blocks_for: missing block table for {seq_id}")
+            })?
+            .num_blocks();
+        if current_blocks <= target_blocks {
+            return Ok(0);
+        }
+        let removed = if self.active_seq == Some(seq_id) {
+            let table = self.block_table.as_mut().ok_or_else(|| {
+                "release_unrecorded_tail_blocks_for called before begin_request".to_string()
+            })?;
+            table.truncate_blocks(target_blocks)
+        } else {
+            let state = self.requests.get_mut(&seq_id).ok_or_else(|| {
+                format!("release_unrecorded_tail_blocks_for: unknown parked sequence {seq_id}")
+            })?;
+            state.block_table.truncate_blocks(target_blocks)
+        };
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let null_id = self.null_block.as_ref().map(|block| block.block_id);
+        let mut released_count = 0u32;
+        let mut guard = self
+            .allocator
+            .lock()
+            .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+        for block in removed {
+            if Some(block.block_id) == null_id {
+                continue;
+            }
+            guard.free(block);
+            released_count = released_count.saturating_add(1);
+        }
+        drop(guard);
+        self.meta.invalidate(MetadataClear::AttentionInputs);
+        Ok(released_count)
+    }
+
     /// Release physical blocks that are wholly older than this adapter's
     /// sliding window while preserving an absolute-position block table.
     ///
@@ -9243,8 +9313,28 @@ impl PagedKVCacheAdapter {
             .map(|refusal| refusal.additional)
     }
 
+    pub(crate) fn block_refusal_for(&self, seq_id: SeqId) -> Option<BlockRefusal> {
+        self.refusals().get(&seq_id).copied()
+    }
+
+    pub(crate) fn restore_block_refusal_for(&self, seq_id: SeqId, prior: Option<BlockRefusal>) {
+        let mut refusals = self.refusals();
+        match prior {
+            Some(refusal) => {
+                refusals.insert(seq_id, refusal);
+            }
+            None => {
+                refusals.remove(&seq_id);
+            }
+        }
+    }
+
     pub(crate) fn clear_refusals(&self) {
         self.refusals().clear();
+    }
+
+    pub(crate) fn growth_hold(&self) -> bool {
+        self.growth_hold
     }
 
     /// Holds the pool at its size (no grow, no extent release) until

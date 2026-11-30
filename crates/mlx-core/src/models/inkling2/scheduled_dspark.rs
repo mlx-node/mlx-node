@@ -591,14 +591,20 @@ impl Inkling2Inner {
             .map_err(Error::from_reason)
     }
 
-    /// Strict non-failing optional lookahead reservation for scheduled solo verify-tree.
+    /// Strict non-failing transactional optional lookahead reservation for scheduled solo
+    /// verify-tree.
     ///
-    /// Pre-flights EVERY KV group against `(free + evictable) - held_blocks()` BEFORE calling
-    /// `reserve_lookahead` so a page held for a higher-ranked waiting claim (or any Group 0 /
-    /// Group 1 capacity refusal) returns `Ok(false)` cleanly with zero partial allocation across
-    /// groups, zero pool growth, and zero refusal marks — allowing the caller to shrink
-    /// deterministically to `<= 8` (already covered by the scheduler's 1D claim) or fall back to
-    /// 1D before touching RNG.
+    /// Pre-flights EVERY KV group against `free_blocks - held_blocks()` when widening past the
+    /// scheduler-claimed 8-row wave (`queries > 8`, so optional lookahead never evicts another
+    /// turn's cached prefix even under a late sibling-group refusal) and `(free + evictable) -
+    /// held_blocks()` otherwise, BEFORE calling `reserve_lookahead` (with growth held across every
+    /// group so optional lookahead never grows pools outside the governor). If a later group still
+    /// refuses (e.g. a governor hold increased between preflight and Group 1 allocation), rolls back any excess unrecorded tail blocks
+    /// allocated in earlier groups and restores ONLY `seq_id`'s prior refusal entry (preserving
+    /// every other sequence's refusal intact), returning `Ok(false)` cleanly with zero leaked
+    /// pages, zero pool growth, and zero collateral refusal clearing — allowing the caller to
+    /// shrink deterministically to `<= 8` (already covered by the scheduler's 1D claim) or fall
+    /// back to 1D before touching RNG.
     pub(crate) fn try_reserve_scheduled_solo_tree_lookahead(
         &mut self,
         seq_id: SeqId,
@@ -611,6 +617,8 @@ impl Inkling2Inner {
             return Ok(false);
         };
         let num_groups = rt.coordinator.groups().len();
+        let mut prior_blocks = Vec::with_capacity(num_groups);
+        let mut prior_refusals = Vec::with_capacity(num_groups);
         for gid in 0..num_groups {
             let adapter = rt.coordinator.adapter(gid).map_err(Error::from_reason)?;
             let Some(current_tokens) = adapter
@@ -631,36 +639,84 @@ impl Inkling2Inner {
             }
             let Some(current_blocks) = adapter
                 .block_table_for(seq_id)
-                .map(|table| table.num_blocks() as u32)
+                .map(|table| table.num_blocks())
             else {
                 return Ok(false);
             };
-            let needed_blocks = new_total.div_ceil(bs).saturating_sub(current_blocks);
+            prior_blocks.push(current_blocks);
+            prior_refusals.push(adapter.block_refusal_for(seq_id));
+            let current_blocks_u32 = u32::try_from(current_blocks).unwrap_or(u32::MAX);
+            let needed_blocks = new_total.div_ceil(bs).saturating_sub(current_blocks_u32);
             if needed_blocks == 0 {
                 continue;
             }
             let tel = adapter.block_telemetry().map_err(Error::from_reason)?;
-            let available = tel.free_blocks.saturating_add(tel.evictable_blocks);
+            let available = if queries > 8 {
+                // Optional tree widening beyond the scheduler-claimed 8-row wave must only
+                // consume already-free blocks so neither optional speculation nor a late
+                // refusal in a sibling KV group can permanently evict another turn's cached
+                // prefix (`BlockAllocator::allocate` always pops `free_blocks` before evicting).
+                tel.free_blocks
+            } else {
+                tel.free_blocks.saturating_add(tel.evictable_blocks)
+            };
             let held = adapter.held_blocks();
             if needed_blocks > available.saturating_sub(held) {
                 return Ok(false);
             }
         }
-        match rt.coordinator.reserve_lookahead(seq_id, queries) {
-            Ok(reserved) => Ok(reserved),
-            Err(err)
-                if err.contains("context_length_exceeded:")
-                    || err.contains("could not reserve")
-                    || err.contains("reservation failed") =>
-            {
+        let mut prior_growth_holds = Vec::with_capacity(num_groups);
+        for gid in 0..num_groups {
+            let adapter = rt
+                .coordinator
+                .adapter_mut(gid)
+                .map_err(Error::from_reason)?;
+            prior_growth_holds.push(adapter.growth_hold());
+            adapter.set_growth_hold(true);
+        }
+        let reserve_res = rt.coordinator.reserve_lookahead(seq_id, queries);
+        for (gid, prior_hold) in prior_growth_holds.into_iter().enumerate() {
+            if let Ok(adapter) = rt.coordinator.adapter_mut(gid) {
+                adapter.set_growth_hold(prior_hold);
+            }
+        }
+        let rollback_probe =
+            |coord: &mut Inkling2KVCacheCoordinator| -> std::result::Result<(), String> {
+                let mut first_err: Option<String> = None;
                 for gid in 0..num_groups {
-                    if let Ok(adapter) = rt.coordinator.adapter(gid) {
-                        adapter.clear_refusals();
+                    match coord.adapter_mut(gid) {
+                        Ok(adapter) => {
+                            if let Err(err) = adapter
+                                .release_unrecorded_tail_blocks_for(seq_id, prior_blocks[gid])
+                                && first_err.is_none()
+                            {
+                                first_err = Some(err);
+                            }
+                            adapter.restore_block_refusal_for(seq_id, prior_refusals[gid]);
+                        }
+                        Err(err) if first_err.is_none() => first_err = Some(err),
+                        Err(_) => {}
                     }
                 }
+                first_err.map_or(Ok(()), Err)
+            };
+        match reserve_res {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                rollback_probe(&mut rt.coordinator).map_err(Error::from_reason)?;
                 Ok(false)
             }
-            Err(err) => Err(Error::from_reason(err)),
+            Err(err)
+                if err.contains("context_length_exceeded:")
+                    || err.contains("could not reserve") =>
+            {
+                rollback_probe(&mut rt.coordinator).map_err(Error::from_reason)?;
+                Ok(false)
+            }
+            Err(err) => {
+                let _ = rollback_probe(&mut rt.coordinator);
+                Err(Error::from_reason(err))
+            }
         }
     }
 
@@ -3832,6 +3888,427 @@ mod unit_tests {
                 &res.tree.emitted_tokens,
             )
             .expect("shrunk solo tree commit must succeed cleanly");
+    }
+
+    #[test]
+    fn scheduled_solo_tree_lookahead_rolls_back_group0_and_preserves_other_refusals_on_late_group1_refusal()
+     {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::stream::Stream;
+        use crate::transformer::paged_kv_cache_adapter::PoolAdmission;
+
+        /// Group 0 admission: records every `held_blocks()` query and never holds pages.
+        /// Call 1 happens during preflight; Call 2 happens inside Group 0's
+        /// `ensure_blocks_for_total_tokens` immediately before Group 0 allocates its extra block.
+        struct Group0ProbeAdmission {
+            held_calls: Arc<AtomicUsize>,
+        }
+        impl PoolAdmission for Group0ProbeAdmission {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                _grow: &mut dyn FnMut() -> std::result::Result<bool, String>,
+            ) -> bool {
+                false
+            }
+            fn held_blocks(&self) -> u32 {
+                self.held_calls.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+        }
+
+        /// Group 1 admission: returns 0 during preflight (`group0_held_calls < 2`), then jumps
+        /// to `late_held` AFTER Group 0 has allocated its extra block — reproducing a concurrent
+        /// governor hold increase between preflight and Group 1 allocation.
+        struct Group1LateHoldAdmission {
+            group0_held_calls: Arc<AtomicUsize>,
+            late_hold_hits: Arc<AtomicUsize>,
+            late_held: u32,
+        }
+        impl PoolAdmission for Group1LateHoldAdmission {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                _grow: &mut dyn FnMut() -> std::result::Result<bool, String>,
+            ) -> bool {
+                false
+            }
+            fn held_blocks(&self) -> u32 {
+                if self.group0_held_calls.load(Ordering::SeqCst) >= 2 {
+                    self.late_hold_hits.fetch_add(1, Ordering::SeqCst);
+                    self.late_held
+                } else {
+                    0
+                }
+            }
+        }
+
+        let mut inner = super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+            64, None, 64, 2,
+        );
+        let gen_stream = Stream::generation();
+        let seq = 1u32;
+        let other_seq = 99u32;
+        // Cursor == 24 in a 32-token page: 8 rows fit in block 0 (0 extra blocks),
+        // while 16 rows require +1 block in both Group 0 and Group 1.
+        let prompt: Vec<u32> = (10u32..34).collect();
+        assert_eq!(prompt.len(), 24);
+        inner
+            .prepare_prefix_sync(seq, &prompt, true, 0x72E2)
+            .expect("prepare");
+        inner
+            .run_paged_prefill_pass(
+                seq,
+                &prompt,
+                0,
+                prompt.len(),
+                0x72E2,
+                true,
+                gen_stream,
+                None,
+            )
+            .expect("prefill");
+
+        let (pre_tel_0, pre_tel_1, pre_rev_0, pre_other_0, pre_other_1) = {
+            let rt = inner.paged.as_mut().unwrap();
+            let a0 = rt.coordinator.adapter(0).unwrap();
+            let a1 = rt.coordinator.adapter(1).unwrap();
+            assert_eq!(a0.block_table_for(seq).unwrap().num_blocks(), 1);
+            assert_eq!(a1.block_table_for(seq).unwrap().num_blocks(), 1);
+            let t0 = a0.block_telemetry().unwrap();
+            let t1 = a1.block_telemetry().unwrap();
+            assert!(
+                t0.free_blocks >= 1 && t1.free_blocks >= 1,
+                "pool needs >= 1 free block in each group (g0={}, g1={})",
+                t0.free_blocks,
+                t1.free_blocks
+            );
+            // Seed an unrelated refusal on `other_seq` in BOTH groups.
+            a0.refuse_for_test(other_seq, 3);
+            a1.refuse_for_test(other_seq, 5);
+            let r0 = a0
+                .block_refusal_for(other_seq)
+                .expect("seeded Group 0 refusal for other_seq");
+            let r1 = a1
+                .block_refusal_for(other_seq)
+                .expect("seeded Group 1 refusal for other_seq");
+            assert_eq!(a0.block_refusal_for(seq), None);
+            assert_eq!(a1.block_refusal_for(seq), None);
+            let rev0 = a0.block_table_for(seq).unwrap().physical_revision();
+            (t0, t1, rev0, r0, r1)
+        };
+
+        let g0_held_calls = Arc::new(AtomicUsize::new(0));
+        let g1_late_hold_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let rt = inner.paged.as_mut().unwrap();
+            rt.coordinator
+                .adapter_mut(0)
+                .unwrap()
+                .set_admission(Arc::new(Group0ProbeAdmission {
+                    held_calls: Arc::clone(&g0_held_calls),
+                }));
+            rt.coordinator
+                .adapter_mut(1)
+                .unwrap()
+                .set_admission(Arc::new(Group1LateHoldAdmission {
+                    group0_held_calls: Arc::clone(&g0_held_calls),
+                    late_hold_hits: Arc::clone(&g1_late_hold_hits),
+                    late_held: pre_tel_1
+                        .free_blocks
+                        .saturating_add(pre_tel_1.evictable_blocks),
+                }));
+        }
+
+        // Case 1: Group 0 allocates +1 block, then Group 1 refuses on late hold jump.
+        // Must return Ok(false), roll back Group 0's newly-allocated tail block completely,
+        // clear only `seq`'s transient refusal, and preserve `other_seq`'s refusal intact.
+        assert!(
+            !inner
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 16)
+                .expect("late Group 1 refusal must return Ok(false), not Err"),
+            "optional 16-row lookahead must return Ok(false) when Group 1 refuses late"
+        );
+        assert_eq!(
+            g0_held_calls.load(Ordering::SeqCst),
+            2,
+            "Group 0 must have entered actual allocation after preflight"
+        );
+        assert_eq!(
+            g1_late_hold_hits.load(Ordering::SeqCst),
+            1,
+            "Group 1 late hold must have triggered after Group 0 allocated"
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            let a0 = rt.coordinator.adapter(0).unwrap();
+            let a1 = rt.coordinator.adapter(1).unwrap();
+            let t0 = a0.block_telemetry().unwrap();
+            let t1 = a1.block_telemetry().unwrap();
+            let post_rev_0 = a0.block_table_for(seq).unwrap().physical_revision();
+            assert_eq!(
+                post_rev_0,
+                pre_rev_0 + 2,
+                "Group 0 must have allocated (+1 rev) and rolled back (+1 rev) its extra block"
+            );
+            assert_eq!(
+                a0.block_table_for(seq).unwrap().num_blocks(),
+                1,
+                "Group 0 block count must return to exact pre-probe count"
+            );
+            assert_eq!(
+                a1.block_table_for(seq).unwrap().num_blocks(),
+                1,
+                "Group 1 block count must remain at exact pre-probe count"
+            );
+            assert_eq!(
+                t0.free_blocks, pre_tel_0.free_blocks,
+                "Group 0 free blocks must return to exact pre-probe count (zero leaked pages)"
+            );
+            assert_eq!(
+                t0.allocated_blocks, pre_tel_0.allocated_blocks,
+                "Group 0 allocated blocks must return to exact pre-probe count"
+            );
+            assert_eq!(t0.total_blocks, pre_tel_0.total_blocks);
+            assert_eq!(t1.free_blocks, pre_tel_1.free_blocks);
+            assert_eq!(t1.allocated_blocks, pre_tel_1.allocated_blocks);
+            assert_eq!(t1.total_blocks, pre_tel_1.total_blocks);
+            assert_eq!(
+                a0.block_refusal_for(seq),
+                None,
+                "seq must have no lingering refusal in Group 0"
+            );
+            assert_eq!(
+                a1.block_refusal_for(seq),
+                None,
+                "seq's transient Group 1 refusal must be cleared on rollback"
+            );
+            assert_eq!(
+                a0.block_refusal_for(other_seq),
+                Some(pre_other_0),
+                "unrelated sequence refusal in Group 0 must be preserved intact"
+            );
+            assert_eq!(
+                a1.block_refusal_for(other_seq),
+                Some(pre_other_1),
+                "unrelated sequence refusal in Group 1 must be preserved intact"
+            );
+        }
+
+        // Case 2: If `seq` itself already held a prior refusal before a failed optional probe,
+        // rolling back must also preserve `seq`'s prior refusal alongside `other_seq`'s refusal.
+        let (pre_seq_0, pre_seq_1) = {
+            let rt = inner.paged.as_ref().unwrap();
+            let a0 = rt.coordinator.adapter(0).unwrap();
+            let a1 = rt.coordinator.adapter(1).unwrap();
+            a0.refuse_for_test(seq, 2);
+            a1.refuse_for_test(seq, 4);
+            (
+                a0.block_refusal_for(seq).unwrap(),
+                a1.block_refusal_for(seq).unwrap(),
+            )
+        };
+        g0_held_calls.store(0, Ordering::SeqCst);
+        g1_late_hold_hits.store(0, Ordering::SeqCst);
+        assert!(
+            !inner
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 16)
+                .expect("second late Group 1 refusal must return Ok(false)")
+        );
+        assert_eq!(g1_late_hold_hits.load(Ordering::SeqCst), 1);
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            let a0 = rt.coordinator.adapter(0).unwrap();
+            let a1 = rt.coordinator.adapter(1).unwrap();
+            assert_eq!(a0.block_table_for(seq).unwrap().num_blocks(), 1);
+            assert_eq!(
+                a0.block_telemetry().unwrap().free_blocks,
+                pre_tel_0.free_blocks
+            );
+            assert_eq!(a0.block_refusal_for(seq), Some(pre_seq_0));
+            assert_eq!(a1.block_refusal_for(seq), Some(pre_seq_1));
+            assert_eq!(a0.block_refusal_for(other_seq), Some(pre_other_0));
+            assert_eq!(a1.block_refusal_for(other_seq), Some(pre_other_1));
+        }
+
+        // Smaller retry (8 rows) still fits in the already-claimed block with zero extra blocks.
+        assert!(
+            inner
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 8)
+                .expect("8-row retry in current block must succeed")
+        );
+        {
+            let rt = inner.paged.as_ref().unwrap();
+            assert_eq!(
+                rt.coordinator
+                    .adapter(0)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+            assert_eq!(
+                rt.coordinator
+                    .adapter(1)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+        }
+
+        // Case 3: With zero free pages and only evictable cached prefixes in Group 0,
+        // optional 16-row tree lookahead must refuse cleanly without evicting any cached prefix.
+        let mut inner_evict =
+            super::super::scheduler::tests::build_synthetic_dflash2_inner_with_window(
+                64, None, 64, 2,
+            );
+        {
+            let rt = inner_evict.paged.as_mut().unwrap();
+            rt.coordinator.adapter_mut(0).unwrap().set_growth_hold(true);
+            rt.coordinator.adapter_mut(1).unwrap().set_growth_hold(true);
+        }
+        inner_evict
+            .prepare_prefix_sync(seq, &prompt, true, 0x72E3)
+            .expect("prepare active seq");
+        inner_evict
+            .run_paged_prefill_pass(
+                seq,
+                &prompt,
+                0,
+                prompt.len(),
+                0x72E3,
+                true,
+                gen_stream,
+                None,
+            )
+            .expect("prefill active seq");
+
+        let first_cached_prefix: Vec<u32> = (100u32..132).collect();
+        let mut next_cached_seq = 2u32;
+        loop {
+            let free0 = inner_evict
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .adapter(0)
+                .unwrap()
+                .block_telemetry()
+                .unwrap()
+                .free_blocks;
+            if free0 == 0 {
+                break;
+            }
+            let salt = 0xCACEu64 + u64::from(next_cached_seq - 2);
+            let pfx: Vec<u32> = if next_cached_seq == 2 {
+                first_cached_prefix.clone()
+            } else {
+                let base = 200u32 + (next_cached_seq - 2) * 32;
+                (base..base + 32).collect()
+            };
+            inner_evict
+                .prepare_prefix_sync(next_cached_seq, &pfx, true, salt)
+                .expect("prepare cached prefix");
+            inner_evict
+                .run_paged_prefill_pass(
+                    next_cached_seq,
+                    &pfx,
+                    0,
+                    pfx.len(),
+                    salt,
+                    true,
+                    gen_stream,
+                    None,
+                )
+                .expect("prefill cached prefix");
+            {
+                let rt = inner_evict.paged.as_mut().unwrap();
+                let registered = rt
+                    .coordinator
+                    .register_full_blocks_for_reuse_for(next_cached_seq, salt, false)
+                    .expect("register cached prefix block");
+                assert!(
+                    registered >= 1,
+                    "expected full 32-token prefix block to register for reuse"
+                );
+                rt.coordinator
+                    .release_request_all(next_cached_seq)
+                    .expect("release cached prefix to evictable cache");
+            }
+            next_cached_seq += 1;
+            assert!(next_cached_seq < 64, "pool did not reach 0 free blocks");
+        }
+
+        let evictable_before = {
+            let rt = inner_evict.paged.as_ref().unwrap();
+            let tel0 = rt
+                .coordinator
+                .adapter(0)
+                .unwrap()
+                .block_telemetry()
+                .unwrap();
+            assert_eq!(tel0.free_blocks, 0, "Group 0 must have 0 free blocks");
+            assert!(
+                tel0.evictable_blocks >= 1,
+                "Group 0 must hold evictable cached prefixes"
+            );
+            tel0.evictable_blocks
+        };
+        assert!(
+            !inner_evict
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 16)
+                .expect("zero-free evictable-only optional probe must return Ok(false)"),
+            "optional 16-row lookahead must not evict a cached prefix when free_blocks == 0"
+        );
+        {
+            let rt = inner_evict.paged.as_ref().unwrap();
+            let tel0 = rt
+                .coordinator
+                .adapter(0)
+                .unwrap()
+                .block_telemetry()
+                .unwrap();
+            assert_eq!(
+                tel0.evictable_blocks, evictable_before,
+                "cached prefixes must remain resident and evictable after refused 16-row probe"
+            );
+            assert_eq!(
+                rt.coordinator
+                    .adapter(0)
+                    .unwrap()
+                    .block_table_for(seq)
+                    .unwrap()
+                    .num_blocks(),
+                1
+            );
+        }
+        assert!(
+            inner_evict
+                .try_reserve_scheduled_solo_tree_lookahead(seq, 8)
+                .expect("already-claimed 8-row wave must still succeed")
+        );
+        let hit = inner_evict
+            .paged
+            .as_mut()
+            .unwrap()
+            .coordinator
+            .adapter_mut(0)
+            .unwrap()
+            .find_cached_prefix(&first_cached_prefix, &[], 0xCACE, false)
+            .expect("lookup oldest cached prefix in Group 0");
+        assert_eq!(
+            hit.cached_token_count,
+            first_cached_prefix.len() as u32,
+            "oldest cached prefix in Group 0 must still hit after refused optional solo-tree probe"
+        );
     }
 
     #[test]
