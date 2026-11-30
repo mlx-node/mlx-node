@@ -505,14 +505,6 @@ impl ReasoningTracker {
         })
     }
 
-    /// Projected [`Self::thinking_cut`] after observing one un-emitted pending
-    /// token via [`Self::observe_token`], without mutating `self`.
-    pub(crate) fn thinking_cut_after_token(&self, token_id: u32) -> Option<ThinkingCut> {
-        let mut projected = self.clone();
-        projected.observe_token(token_id);
-        projected.thinking_cut()
-    }
-
     /// Provisional thinking-budget cap for one already-accepted speculative wave.
     ///
     /// [`Self::thinking_cut`] is computed before proposal/verify and only covers

@@ -4191,7 +4191,7 @@ mod unit_tests {
             )
             .expect("prefill active seq");
 
-        let first_cached_prefix: Vec<u32> = (100u32..132).collect();
+        let first_cached_prefix: Vec<u32> = (10u32..42).collect();
         let mut next_cached_seq = 2u32;
         loop {
             let free0 = inner_evict
@@ -4208,12 +4208,7 @@ mod unit_tests {
                 break;
             }
             let salt = 0xCACEu64 + u64::from(next_cached_seq - 2);
-            let pfx: Vec<u32> = if next_cached_seq == 2 {
-                first_cached_prefix.clone()
-            } else {
-                let base = 200u32 + (next_cached_seq - 2) * 32;
-                (base..base + 32).collect()
-            };
+            let pfx = first_cached_prefix.clone();
             inner_evict
                 .prepare_prefix_sync(next_cached_seq, &pfx, true, salt)
                 .expect("prepare cached prefix");
