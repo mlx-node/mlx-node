@@ -9,6 +9,8 @@
  * must never produce an invisible process.
  */
 
+import type { HandoffTarget } from './single-instance.js';
+
 export interface LaunchSurface {
   show(): void;
 }
@@ -20,8 +22,12 @@ export interface LaunchVisibility {
   ready(surface: LaunchSurface): void;
   /** Stop surfacing windows; a later activation now means "open again after quit". */
   beginShutdown(): void;
+  /** Request a post-quit relaunch into another packaged executable (version handoff). */
+  requestHandoff(target: HandoffTarget): void;
   /** Consume the relaunch request, once, immediately before the process exits. */
   takeRelaunchRequest(): boolean;
+  /** Consume the approved handoff target, once, immediately before relaunching. */
+  takeHandoffTarget(): HandoffTarget | null;
 }
 
 export function createLaunchVisibility(): LaunchVisibility {
@@ -31,6 +37,7 @@ export function createLaunchVisibility(): LaunchVisibility {
   let pending = true;
   let shuttingDown = false;
   let relaunchRequested = false;
+  let handoffTarget: HandoffTarget | null = null;
 
   return {
     activate(): void {
@@ -55,10 +62,19 @@ export function createLaunchVisibility(): LaunchVisibility {
     beginShutdown(): void {
       shuttingDown = true;
     },
+    requestHandoff(target: HandoffTarget): void {
+      relaunchRequested = true;
+      handoffTarget = { ...target };
+    },
     takeRelaunchRequest(): boolean {
       const requested = relaunchRequested;
       relaunchRequested = false;
       return requested;
+    },
+    takeHandoffTarget(): HandoffTarget | null {
+      const target = handoffTarget;
+      handoffTarget = null;
+      return target;
     },
   };
 }

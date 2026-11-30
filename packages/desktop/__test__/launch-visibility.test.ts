@@ -40,5 +40,38 @@ describe('launch visibility', () => {
     expect(show).not.toHaveBeenCalled();
     expect(visibility.takeRelaunchRequest()).toBe(true);
     expect(visibility.takeRelaunchRequest()).toBe(false);
+    expect(visibility.takeHandoffTarget()).toBeNull();
+  });
+
+  it('records and consumes a handoff target once, preserving an immutable copy across shutdown activation', () => {
+    const visibility = createLaunchVisibility();
+    const show = vi.fn();
+    visibility.ready({ show });
+    show.mockClear();
+
+    const target = {
+      execPath: 'C:\\Portato-0.0.28\\Portato.exe',
+      version: '0.0.28',
+      size: 12_345,
+      mtimeMs: 1_700_000_000_000,
+    };
+
+    visibility.requestHandoff(target);
+    target.version = '9.9.9';
+    target.size = 0;
+
+    visibility.beginShutdown();
+    visibility.activate();
+
+    expect(show).not.toHaveBeenCalled();
+    expect(visibility.takeRelaunchRequest()).toBe(true);
+    expect(visibility.takeRelaunchRequest()).toBe(false);
+    expect(visibility.takeHandoffTarget()).toEqual({
+      execPath: 'C:\\Portato-0.0.28\\Portato.exe',
+      version: '0.0.28',
+      size: 12_345,
+      mtimeMs: 1_700_000_000_000,
+    });
+    expect(visibility.takeHandoffTarget()).toBeNull();
   });
 });

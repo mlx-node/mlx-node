@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -12,6 +13,7 @@ import {
   computeDirSizeKiB,
   escapeNsisString,
   findMakensis,
+  LEGACY_WINDOWS_EXECUTABLE_NAME,
   NSIS_AUMID_REG_KEY,
   NSIS_MANIFEST_FILENAME,
   NSIS_MANIFEST_HEADER,
@@ -20,6 +22,7 @@ import {
   NSIS_MIN_WINDOWS_BUILD,
   NSIS_UNINSTALL_REG_KEY,
   nsisVersionQuad,
+  PS_CHECK_OTHER_STANDALONE_SCRIPT,
   PS_CHECK_RUNNING_SCRIPT,
   PS_KILL_RUNNING_SCRIPT,
   renderInstallManifestBuffer,
@@ -88,6 +91,9 @@ describe('renderNsisScript', () => {
     expect(script).not.toContain('${StrStr}');
     expect(script).toContain('Section "Uninstall"');
     expect(script).toContain('!insertmacro StopRunningApp uninstall');
+    expect(script).not.toContain('StopOtherStandaloneApp');
+    expect(script).not.toContain('LEGACY_APP_EXE');
+    expect(script).not.toContain(LEGACY_WINDOWS_EXECUTABLE_NAME);
     expect(script).toContain(`$3 != "${NSIS_MANIFEST_HEADER}"`);
     expect(script).toContain('${UnStrStr} $7 $5 ".."');
     expect(script).toContain('${UnStrStr} $7 $5 "*"');
@@ -139,6 +145,18 @@ describe('renderNsisScript', () => {
     expect(script).toContain('!insertmacro AssertSafeInstallDir');
     expect(script).toContain('SetErrorLevel 3');
     expect(script).toContain('!insertmacro StopRunningApp install');
+    expect(script).toContain('!define LEGACY_APP_EXE "mlx-node.exe"');
+    expect(script).toContain('!macro StopOtherStandaloneApp');
+    expect(script).toContain('!insertmacro StopOtherStandaloneApp');
+    expect(script.indexOf('!insertmacro AssertSafeInstallDir')).toBeLessThan(
+      script.indexOf('!insertmacro StopOtherStandaloneApp'),
+    );
+    expect(script.indexOf('!insertmacro StopOtherStandaloneApp')).toBeLessThan(
+      script.indexOf('!insertmacro StopRunningApp install'),
+    );
+    expect(script.indexOf('!insertmacro StopRunningApp install')).toBeLessThan(
+      script.indexOf('manifest_loop_install:'),
+    );
     expect(script).toContain('${If} $0 == 42');
     expect(script).toContain('${ElseIf} $0 != 43');
     expect(script).toContain('GetFileAttributes');
@@ -148,7 +166,57 @@ describe('renderNsisScript', () => {
     expect(script).toContain('${StrStr} $7 $5 ":"');
     expect(script).toContain('IDOK stop_ok_${LABEL_TAG}');
     expect(script).toContain('stop_ok_${LABEL_TAG}:');
+    expect(script).not.toContain('stop_other_ok');
     expect(script).not.toContain('__LINE__');
+
+    // Verify StopOtherStandaloneApp is skipped completely in silent mode (/S) and
+    // asks the user to quit external copies from the system tray and retry (never force-killing)
+    // BEFORE StopRunningApp stops the $INSTDIR instance.
+    const macroStart = script.indexOf('!macro StopOtherStandaloneApp');
+    const macroEnd = script.indexOf('!macroend', macroStart);
+    expect(macroStart).toBeGreaterThan(-1);
+    expect(macroEnd).toBeGreaterThan(macroStart);
+    const stopOtherMacro = script.slice(macroStart, macroEnd + '!macroend'.length);
+    const stopOtherLines = stopOtherMacro.split('\r\n');
+    expect(stopOtherLines[1]).toBe('  ${IfNot} ${Silent}');
+    expect(stopOtherLines[stopOtherLines.length - 2]).toBe('  ${EndIf}');
+    let depth = 0;
+    for (let i = 1; i < stopOtherLines.length - 1; i++) {
+      const trimmed = stopOtherLines[i]!.trim();
+      if (trimmed.startsWith('${If}') || trimmed.startsWith('${IfNot}')) depth++;
+      else if (trimmed === '${EndIf}') depth--;
+      // Outer `${IfNot} ${Silent}` must remain open for the entire macro body.
+      if (i < stopOtherLines.length - 2) expect(depth, stopOtherLines[i]).toBeGreaterThanOrEqual(1);
+    }
+    expect(depth).toBe(0);
+
+    expect(stopOtherMacro).toContain('Kernel32::SetEnvironmentVariable(t "PI", t "$INSTDIR")');
+    expect(stopOtherMacro).toContain(
+      'Kernel32::SetEnvironmentVariable(t "PF", t "Name=\'${APP_EXE}\' OR Name=\'${LEGACY_APP_EXE}\'")',
+    );
+    expect(stopOtherMacro).toContain('Kernel32::SetEnvironmentVariable(t "PM", t "\\resources\\app\\package.json")');
+    expect(stopOtherMacro).toContain('Another copy of ${APP_NAME} is currently running from a different folder');
+
+    const checkOtherB64 = Buffer.from(PS_CHECK_OTHER_STANDALONE_SCRIPT, 'utf16le').toString('base64');
+    const recheckLabel = stopOtherMacro.indexOf('stop_other_recheck:');
+    const checkExec = stopOtherMacro.indexOf(checkOtherB64);
+    const promptBox = stopOtherMacro.indexOf('MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION');
+    const promptTarget = stopOtherMacro.indexOf('IDRETRY stop_other_recheck');
+    const abortAfterPrompt = stopOtherMacro.indexOf('\r\n      Abort\r\n', promptTarget);
+    expect(recheckLabel).toBeGreaterThan(-1);
+    expect(checkExec).toBeGreaterThan(recheckLabel);
+    expect(promptBox).toBeGreaterThan(checkExec);
+    expect(promptTarget).toBeGreaterThan(promptBox);
+    expect(abortAfterPrompt).toBeGreaterThan(promptTarget);
+    expect(stopOtherMacro).not.toContain('MB_YESNOCANCEL');
+    expect(stopOtherMacro).not.toContain('stop_other_force');
+    expect(stopOtherMacro.toLowerCase()).not.toContain('taskkill');
+    const encodedInStopOther = [...stopOtherMacro.matchAll(/-Enc\s+([A-Za-z0-9+/=]+)/g)];
+    expect(encodedInStopOther).toHaveLength(1);
+    for (const match of encodedInStopOther) {
+      const decoded = Buffer.from(match[1]!, 'base64').toString('utf16le');
+      expect(decoded.toLowerCase()).not.toContain('taskkill');
+    }
     expect(script).toContain('File /r "C:\\build\\Portato-win32-arm64\\*.*"');
     expect(script).toContain('File "/oname=$INSTDIR\\${MANIFEST_FILE}" "C:\\stage\\.portato-manifest.txt"');
     expect(script).toContain('File "/oname=$INSTDIR\\Uninstall.exe" "C:\\out\\.nsis-uninst\\Uninstall.exe"');
@@ -168,6 +236,23 @@ describe('renderNsisScript', () => {
     expect(PS_CHECK_RUNNING_SCRIPT).toContain('StartsWith($d,5)');
     expect(PS_KILL_RUNNING_SCRIPT).toContain('/F /PID $_.ProcessId /T');
     expect(PS_KILL_RUNNING_SCRIPT).not.toContain('/IM');
+
+    // Verify install-only other-standalone detection scopes to the current Windows session,
+    // excludes $INSTDIR and Microsoft Store WindowsApps copies, handles legacy mlx-node.exe +
+    // Portato.exe via $env:PF, checks sibling manifest via [IO.File]::Exists (no Test-Path),
+    // and never calls taskkill.
+    expect(LEGACY_WINDOWS_EXECUTABLE_NAME).toBe('mlx-node.exe');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain('(ps -id $PID).SI');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain("[IO.Path]::GetFullPath($env:PI).TrimEnd('\\')+'\\'");
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain('SessionId=$s AND ($env:PF)');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain('!$p.StartsWith($d,5)');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain('-EA Stop');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain("-notlike '*\\WindowsApps\\*'");
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain('[IO.File]::Exists((Split-Path $p)+$env:PM)');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).not.toContain('Test-Path');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT.toLowerCase()).not.toContain('taskkill');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain('exit 42');
+    expect(PS_CHECK_OTHER_STANDALONE_SCRIPT).toContain('exit 43');
 
     const codeLines = script
       .split(/\r?\n/)
@@ -194,6 +279,11 @@ describe('renderNsisScript', () => {
     expect(script).toContain('WriteUninstaller "$INSTDIR\\Uninstall.exe"');
     expect(script).toContain('Section "Uninstall"');
     expect(script).toContain('manifest_loop_uninstall:');
+    const uninstallSection = script.slice(script.indexOf('Section "Uninstall"'));
+    const installSection = script.slice(script.indexOf('Section "Install"'), script.indexOf('Section "Uninstall"'));
+    expect(installSection).toContain('!insertmacro StopOtherStandaloneApp');
+    expect(uninstallSection).toContain('!insertmacro StopRunningApp uninstall');
+    expect(uninstallSection).not.toContain('StopOtherStandaloneApp');
     expect(script).toContain('Delete "$SMPROGRAMS\\${APP_NAME}.lnk"');
     expect(script).toContain('Delete "$DESKTOP\\${APP_NAME}.lnk"');
     expect(script).toContain('DeleteRegKey HKCU "${AUMID_KEY}"');
@@ -238,6 +328,73 @@ describe('renderNsisScript', () => {
       }
     }
   });
+
+  it.skipIf(process.platform !== 'win32')(
+    'executes the embedded StopOtherStandaloneApp PowerShell 5.1 command and verifies $INSTDIR exclusion (43) vs external match (42)',
+    () => {
+      const script = renderNsisScript({
+        ...base,
+        mode: {
+          kind: 'installer',
+          signedUninstallerPath: 'C:\\out\\.nsis-uninst\\Uninstall.exe',
+          manifestPath: 'C:\\stage\\.portato-manifest.txt',
+        },
+      });
+      const macroStart = script.indexOf('!macro StopOtherStandaloneApp');
+      const macroEnd = script.indexOf('!macroend', macroStart);
+      const stopOtherMacro = script.slice(macroStart, macroEnd);
+      const encodedMatch = /-Enc\s+([A-Za-z0-9+/=]+)/.exec(stopOtherMacro);
+      expect(encodedMatch).not.toBeNull();
+      const b64 = encodedMatch![1]!;
+
+      const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+      const psDir = join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0');
+      const psExe = join(psDir, 'powershell.exe');
+      const runCheck = (envOverrides: Record<string, string>): number | null => {
+        const res = spawnSync(psExe, ['-NoP', '-NonI', '-EP', 'Bypass', '-Enc', b64], {
+          env: { ...process.env, ...envOverrides },
+          stdio: 'pipe',
+          timeout: 15_000,
+        });
+        expect(res.error).toBeUndefined();
+        return res.status;
+      };
+
+      // Running powershell.exe outside PI with an existing sibling file matches -> 42.
+      expect(
+        runCheck({
+          PI: 'C:\\NonExistentPortatoInstDir',
+          PF: "Name='powershell.exe' OR Name='mlx-node-nonexistent-test.exe'",
+          PM: '\\powershell.exe',
+        }),
+      ).toBe(42);
+
+      // Running powershell.exe inside PI (with or without trailing backslash) is excluded -> 43.
+      expect(
+        runCheck({
+          PI: psDir,
+          PF: "Name='powershell.exe' OR Name='mlx-node-nonexistent-test.exe'",
+          PM: '\\powershell.exe',
+        }),
+      ).toBe(43);
+      expect(
+        runCheck({
+          PI: `${psDir}\\`,
+          PF: "Name='powershell.exe' OR Name='mlx-node-nonexistent-test.exe'",
+          PM: '\\powershell.exe',
+        }),
+      ).toBe(43);
+
+      // External process without the expected sibling manifest does not match -> 43.
+      expect(
+        runCheck({
+          PI: 'C:\\NonExistentPortatoInstDir',
+          PF: "Name='powershell.exe'",
+          PM: '\\definitely-missing-package.json',
+        }),
+      ).toBe(43);
+    },
+  );
 });
 
 describe('desktop-release.yml Windows NSIS smoke test', () => {

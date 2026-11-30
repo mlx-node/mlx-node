@@ -697,6 +697,27 @@ describe('liveness: MAIN is the only judge', () => {
       }),
     ]);
   });
+
+  it('tracks live openTurns from the child pong and resets to 0 on exit', () => {
+    const h = harness();
+    const broker = createControlPanelBroker(h.deps, { restart: { backoffBaseMs: 10 } });
+    expect(broker.openTurns()).toBe(0);
+
+    broker.attach(renderer());
+    expect(broker.openTurns()).toBe(0);
+
+    h.spawns[0].say(pong(2, [CONV]));
+    expect(broker.openTurns()).toBe(2);
+
+    h.spawns[0].say(pong(0));
+    expect(broker.openTurns()).toBe(0);
+
+    h.spawns[0].say(pong(1, [CONV]));
+    expect(broker.openTurns()).toBe(1);
+
+    h.spawns[0].exit(1);
+    expect(broker.openTurns()).toBe(0);
+  });
 });
 
 describe('every stop is written before the signal, and every exit after', () => {
