@@ -320,33 +320,23 @@ pub(crate) fn shape_logits(
     Ok(out)
 }
 
-/// `hidden[:, T-1] → norm → head → squeeze [0,1]` → `[vocab]`.
+/// `norm(hidden[1,T]) → head → keep row T-1 → squeeze [0,1]` → `[vocab]`.
 ///
-/// Slices axis 1 to the last token BEFORE `final_norm` and `head` when `T > 1`
-/// (RMSNorm and linear projections are strictly row-independent along axis 1),
-/// avoiding `(T - 1) * vocab * hidden` wasted FLOPs and temp allocations on
-/// prefill while remaining mathematically identical to projecting every row and
-/// slicing afterwards.
+/// Projects EVERY row then keeps the last — the qwen3/k2/gemma4
+/// paged-tail convention (`head` runs the family's full head pipeline
+/// over the normed input: untied/tied projection plus any softcap or
+/// shaping).
 pub(crate) fn project_last_token_logits<N: NormForward>(
     hidden: &MxArray,
     final_norm: &N,
     head: impl FnOnce(&MxArray) -> Result<MxArray>,
 ) -> Result<MxArray> {
-    let seq_len = hidden.shape_at(1)?;
-    if seq_len <= 0 {
-        return Err(Error::from_reason(
-            "project_last_token_logits: empty sequence",
-        ));
-    }
-    let last_hidden;
-    let input = if seq_len > 1 {
-        last_hidden = hidden.slice_axis(1, seq_len - 1, seq_len)?;
-        &last_hidden
-    } else {
-        hidden
-    };
-    let normed = final_norm.forward(input)?;
-    head(&normed)?.squeeze(Some(&[0, 1]))
+    let normed = final_norm.forward(hidden)?;
+    let logits = head(&normed)?;
+    let seq_len = logits.shape_at(1)?;
+    logits
+        .slice_axis(1, seq_len - 1, seq_len)?
+        .squeeze(Some(&[0, 1]))
 }
 
 /// `hidden[:, T-1] → norm → head → squeeze [1]` → `[1, vocab]`.
@@ -633,99 +623,5 @@ mod tests {
         assert_eq!(capped_paged_prefill_chunk_rows(8192), 2048);
         assert_eq!(capped_paged_prefill_chunk_rows(2048), 2048);
         assert_eq!(capped_paged_prefill_chunk_rows(1024), 1024);
-    }
-
-    #[test]
-    fn project_last_token_logits_slices_before_norm_and_head() {
-        let hidden_vals: Vec<f32> = (0..5 * 8).map(|i| (i as f32 * 0.37).sin()).collect();
-        let hidden = MxArray::from_float32(&hidden_vals, &[1, 5, 8]).expect("hidden");
-        let norm_w_vals: Vec<f32> = (0..8).map(|i| 0.8 + (i as f32) * 0.05).collect();
-        let norm = RMSNorm::from_weight(
-            &MxArray::from_float32(&norm_w_vals, &[8]).expect("norm_w"),
-            Some(1e-6),
-        )
-        .expect("norm");
-        let head_w_vals: Vec<f32> = (0..16 * 8)
-            .map(|i| ((i as f32) * 0.23).cos() * 0.4)
-            .collect();
-        let head_w = MxArray::from_float32(&head_w_vals, &[16, 8]).expect("head_w");
-        let head = Linear::from_weights(&head_w, None).expect("head");
-
-        let mut head_seen_seq_len = None;
-        let got = project_last_token_logits(&hidden, &norm, |normed| {
-            head_seen_seq_len = Some(normed.shape_at(1)?);
-            head.forward(normed)
-        })
-        .expect("project_last_token_logits");
-
-        assert_eq!(
-            head_seen_seq_len,
-            Some(1),
-            "project_last_token_logits must slice to T=1 before norm and head"
-        );
-        assert_eq!(got.shape().expect("shape").as_ref(), &[16]);
-
-        // 1. Exact CPU F64 oracle on row 4 proves sliced norm + head is exact.
-        let row4 = &hidden_vals[4 * 8..5 * 8];
-        let mean_sq = row4
-            .iter()
-            .map(|&v| f64::from(v) * f64::from(v))
-            .sum::<f64>()
-            / 8.0;
-        let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
-        let normed_row4: Vec<f64> = row4
-            .iter()
-            .zip(norm_w_vals.iter())
-            .map(|(&v, &w)| f64::from(v) * inv_rms * f64::from(w))
-            .collect();
-        let cpu_logits: Vec<f32> = (0..16)
-            .map(|o| {
-                normed_row4
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &x)| x * f64::from(head_w_vals[o * 8 + k]))
-                    .sum::<f64>() as f32
-            })
-            .collect();
-
-        // 2. Compare against projecting all 5 rows then slicing row 4.
-        let full_norm = norm.forward(&hidden).expect("full norm");
-        let sliced_norm = norm
-            .forward(&hidden.slice_axis(1, 4, 5).expect("slice hidden"))
-            .expect("sliced norm");
-        let full_norm_row4 = full_norm
-            .slice_axis(1, 4, 5)
-            .expect("slice norm")
-            .to_float32()
-            .expect("full norm f32");
-        let sliced_norm_f32 = sliced_norm.to_float32().expect("sliced norm f32");
-        for (&a, &b) in sliced_norm_f32.iter().zip(full_norm_row4.iter()) {
-            assert!(
-                (a - b).abs() < 1e-6,
-                "RMSNorm row 4 mismatch: sliced={a} vs full={b}"
-            );
-        }
-
-        let full = head
-            .forward(&full_norm)
-            .expect("full head")
-            .slice_axis(1, 4, 5)
-            .expect("slice")
-            .squeeze(Some(&[0, 1]))
-            .expect("squeeze");
-        let got_f32 = got.to_float32().expect("got f32");
-        let full_f32 = full.to_float32().expect("full f32");
-        for ((&g, &c), &f) in got_f32.iter().zip(cpu_logits.iter()).zip(full_f32.iter()) {
-            assert!(
-                (g - c).abs() < 1e-5,
-                "sliced last-token vs CPU F64 oracle mismatch: got={g} vs cpu={c}"
-            );
-            // M=5 Metal NAX FP32 GEMM uses lower-precision tensor accumulators
-            // (~1e-3) relative to M=1 GEMV / F64 oracle.
-            assert!(
-                (g - f).abs() < 2e-3,
-                "sliced vs full M=5 last-token mismatch: got={g} vs full={f}"
-            );
-        }
     }
 }

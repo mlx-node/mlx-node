@@ -1798,19 +1798,33 @@ async fn qwen3_moe_converter_recipe_bf16_4bit_and_sym8_roundtrip() {
         sym8_cfg["quantization"]["language_model.model.layers.0.mlp.gate"]["mode"],
         "affine"
     );
-    let (mut inner_sym8, _, _, _) = load_inner(out_sym8.path(), None).expect("load sym8 converted");
-    let logits_sym8 = inner_sym8
-        .forward(&MxArray::from_int32(&[1, 2, 3], &[1, 3]).unwrap())
-        .unwrap();
-    assert!(
-        logits_sym8
-            .astype(DType::Float32)
-            .unwrap()
-            .to_float32()
-            .unwrap()
-            .iter()
-            .all(|v| v.is_finite())
-    );
+    if unsafe { mlx_sys::mlx_gpu_architecture_gen() } >= 17
+        || crate::accelerator::cuda_sym8_available()
+    {
+        let (mut inner_sym8, _, _, _) =
+            load_inner(out_sym8.path(), None).expect("load sym8 converted");
+        let logits_sym8 = inner_sym8
+            .forward(&MxArray::from_int32(&[1, 2, 3], &[1, 3]).unwrap())
+            .unwrap();
+        assert!(
+            logits_sym8
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+    } else {
+        let err = match load_inner(out_sym8.path(), None) {
+            Ok(_) => panic!("sym8 load must fail on pre-M5 / non-CUDA-SM80 host"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("gen >= 17"),
+            "unexpected sym8 host error: {err}"
+        );
+    }
 }
 
 // ============================================================================

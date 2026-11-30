@@ -1485,20 +1485,34 @@ async fn qwen3_converter_recipe_bf16_4bit_sym8_and_harrier_rejection() {
         serde_json::from_str(&fs::read_to_string(out_sym8.path().join("config.json")).unwrap())
             .unwrap();
     assert_eq!(sym8_cfg["quantization"]["mode"], "sym8");
-    let (mut inner_sym8, _, _, _) = load_inner(out_sym8.path(), None).expect("load sym8 converted");
-    assert!(inner_sym8.layers.is_inference());
-    let logits_sym8 = inner_sym8
-        .forward_inference_flat(&MxArray::from_int32(&[1, 2, 3], &[1, 3]).unwrap())
-        .unwrap();
-    assert!(
-        logits_sym8
-            .astype(DType::Float32)
-            .unwrap()
-            .to_float32()
-            .unwrap()
-            .iter()
-            .all(|v| v.is_finite())
-    );
+    if unsafe { mlx_sys::mlx_gpu_architecture_gen() } >= 17
+        || crate::accelerator::cuda_sym8_available()
+    {
+        let (mut inner_sym8, _, _, _) =
+            load_inner(out_sym8.path(), None).expect("load sym8 converted");
+        assert!(inner_sym8.layers.is_inference());
+        let logits_sym8 = inner_sym8
+            .forward_inference_flat(&MxArray::from_int32(&[1, 2, 3], &[1, 3]).unwrap())
+            .unwrap();
+        assert!(
+            logits_sym8
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+    } else {
+        let err = match load_inner(out_sym8.path(), None) {
+            Ok(_) => panic!("sym8 load must fail on pre-M5 / non-CUDA-SM80 host"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("gen >= 17"),
+            "unexpected sym8 host error: {err}"
+        );
+    }
 
     // (d) Harrier (`model_type: "qwen3"`, `architectures: ["Qwen3Model"]`) must STILL
     //     reject `--quantize` under BOTH `model_type: None` AND `model_type: Some("qwen3")`!
