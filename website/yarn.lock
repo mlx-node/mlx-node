@@ -4487,7 +4487,7 @@ __metadata:
     motion: "npm:14.14.0"
     react: "npm:19.3.1"
     react-dom: "npm:19.3.1"
-    satori: "npm:0.64.1"
+    satori: "npm:0.64.2"
     tailwindcss: "npm:4.3.5"
     typescript: "npm:7.0.2"
     vite: "npm:@voidzero-dev/vite-plus-core@8.3.8001"
@@ -5105,9 +5105,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"satori@npm:0.64.1":
-  version: 0.64.1
-  resolution: "satori@npm:0.64.1"
+"satori@npm:0.64.2":
+  version: 0.64.2
+  resolution: "satori@npm:0.64.2"
   dependencies:
     "@shuding/opentype.js": "npm:1.4.0-beta.0"
     css-background-parser: "npm:^0.1.0"
@@ -5120,7 +5120,7 @@ __metadata:
     linebreak: "npm:^1.1.0"
     parse-css-color: "npm:^0.2.1"
     postcss-value-parser: "npm:^4.2.0"
-  checksum: 10c0/2ff61cf8cf32c4ab6b1702485125653e9bc017850d648f6fe24cfbc3a4ecf2d60a997c4afb921a0d85dfd7173ee410d9e6aa3f90028c441fc57d84df3886ac3f
+  checksum: 10c0/0c49e0593ce3c16be2c9db108982c765599a1ec1cf64a619132322a5842e821f424317bb522a39e7750947a2d9d3ba494bc31db0b3119d032cbfd296de1b2cc8
   languageName: node
   linkType: hard
 
