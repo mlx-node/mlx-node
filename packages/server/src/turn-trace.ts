@@ -42,6 +42,7 @@ import type {
   ColdCacheStats,
   ColdSidecarStats,
   PerformanceMetrics,
+  PromptParts,
 } from '@mlx-node/core';
 import {
   isMediaHeldRestartError,
@@ -52,11 +53,15 @@ import {
 } from '@mlx-node/lm/chat-session';
 import { canonicalCacheRoot, COLD_TIER_STATE_FAMILIES } from '@mlx-node/lm/cold-tier';
 
+import { contextSizesDir, writeContextSizes } from './context-sizes.js';
 import {
+  clientSessionId,
   enumOf,
   MetricsTrace,
+  metricsEnvDisabled,
   RESIDENCY_DELTA_FIELDS,
   STATE_TIER_MODES,
+  type ClientCall,
   type ResidencyDeltaField,
   type MetricsTraceInput,
   type TurnBudgetFrom,
@@ -292,20 +297,54 @@ export interface TracedChatConfig extends ChatConfig {
   turnMeta?: TurnRequestMeta;
   /** The client's own session id ({@link clientSessionOf}): the Control Panel finds a conversation's turns by it. */
   clientSession?: string;
+  /** Set with `clientSession` ({@link stampClient}). */
+  clientCall?: ClientCall;
+  /** The agent's prompt index; `turn` calls only. */
+  clientTurn?: number;
 }
+
+type RequestHeaders = Record<string, string | string[] | undefined> | undefined;
 
 /** The request header an agent names its session in. */
 export const CLIENT_SESSION_HEADER = 'x-grok-session-id';
-const CLIENT_SESSION_MAX = 128;
+/** Sent on the agent's main turns only. */
+export const CLIENT_TURN_HEADER = 'x-grok-turn-idx';
+export const CLIENT_REQUEST_HEADER = 'x-grok-req-id';
+const COMPACT_REQUEST_PREFIX = 'xai-compact-';
+const CLIENT_TURN_DIGITS_MAX = 15;
 
-/** The session a request names in {@link CLIENT_SESSION_HEADER}; undefined when absent, repeated, empty or too long. */
-export function clientSessionOf(
-  headers: Record<string, string | string[] | undefined> | undefined,
-): string | undefined {
+/** The session a request names in {@link CLIENT_SESSION_HEADER}, in the id shape only ({@link clientSessionId}). */
+export function clientSessionOf(headers: RequestHeaders): string | undefined {
   const value = headers?.[CLIENT_SESSION_HEADER];
+  return typeof value === 'string' ? clientSessionId(value.trim()) : undefined;
+}
+
+/** A turn index of ASCII digits only; undefined otherwise. */
+function clientTurnOf(value: string | string[] | undefined): number | undefined {
   if (typeof value !== 'string') return undefined;
-  const id = value.trim();
-  return id.length === 0 || id.length > CLIENT_SESSION_MAX ? undefined : id;
+  const text = value.trim();
+  if (text.length === 0 || text.length > CLIENT_TURN_DIGITS_MAX) return undefined;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 48 || c > 57) return undefined;
+  }
+  const turn = Number(text);
+  return Number.isSafeInteger(turn) ? turn : undefined;
+}
+
+/** Stamp the agent's session, its call kind and turn index on the config; nothing when the session is not an id. */
+export function stampClient(config: TracedChatConfig, headers: RequestHeaders): void {
+  const session = clientSessionOf(headers);
+  if (session === undefined) return;
+  config.clientSession = session;
+  const turn = clientTurnOf(headers?.[CLIENT_TURN_HEADER]);
+  if (turn !== undefined) {
+    config.clientCall = 'turn';
+    config.clientTurn = turn;
+    return;
+  }
+  const request = headers?.[CLIENT_REQUEST_HEADER];
+  config.clientCall = typeof request === 'string' && request.startsWith(COMPACT_REQUEST_PREFIX) ? 'compact' : 'side';
 }
 
 /** Injectable seams for {@link TurnTraceModel} (unit tests). */
@@ -347,6 +386,8 @@ export interface TurnTraceDeps {
   pipelineStats?: () => PipelineStats | null;
   /** Lane time ledger the turns credit; defaults to the process-wide {@link WORK}. */
   work?: WorkLedger;
+  /** Folder of the per-session prompt size files; defaults to {@link contextSizesDir}. */
+  contextDir?: string;
 }
 
 /**
@@ -391,6 +432,8 @@ interface TurnContext {
   /** Registry name this request resolved through; wins over the binding name. */
   modelAlias: string | undefined;
   clientSession: string | undefined;
+  clientCall: ClientCall | undefined;
+  clientTurn: number | undefined;
   startMs: number;
   cold: ColdCacheStats | undefined;
   sidecar: ColdSidecarStats | undefined;
@@ -481,6 +524,8 @@ interface TurnFinal extends NativeReasoningOutcome {
   performance?: PerformanceMetrics;
   /** Only the length is read. */
   toolCalls?: readonly unknown[];
+  /** Numbers and fixed role names only. */
+  promptParts?: PromptParts;
 }
 
 type DispatchKind = 'chatSessionStart' | 'chatSessionContinue' | 'chatSessionContinueTool';
@@ -666,6 +711,8 @@ export class TurnTraceModel implements SessionCapableModel {
       // (and one wrapper) serves every alias of a model.
       modelAlias: traced?.modelAlias,
       clientSession: traced?.clientSession,
+      clientCall: traced?.clientCall,
+      clientTurn: traced?.clientTurn,
       startMs,
       cold,
       sidecar,
@@ -748,6 +795,9 @@ export class TurnTraceModel implements SessionCapableModel {
       traceId: ctx.traceId,
       ts: now,
       sessionId: ctx.sessionId,
+      clientSession: ctx.clientSession,
+      clientCall: ctx.clientCall,
+      clientTurn: ctx.clientTurn,
       model: this.modelNameOf(ctx),
       modelId: identity?.modelId,
       modelType: identity?.modelType,
@@ -831,6 +881,7 @@ export class TurnTraceModel implements SessionCapableModel {
       rec.outcome = 'ok';
       rec.finishReason = final.finishReason;
       rec.promptTokens = final.promptTokens;
+      rec.promptParts = final.promptParts;
       rec.cachedTokens = final.cachedTokens ?? 0;
       rec.outputTokens = final.numTokens;
       rec.reasoningTokens = final.reasoningTokens;
@@ -936,6 +987,20 @@ export class TurnTraceModel implements SessionCapableModel {
       }
       this.residencyDeltas(rec);
       this.trace.record(rec);
+      if (
+        ctx.clientCall === 'turn' &&
+        ctx.clientSession !== undefined &&
+        final.promptParts !== undefined &&
+        !metricsEnvDisabled()
+      ) {
+        writeContextSizes(this.deps.contextDir ?? contextSizesDir(), ctx.clientSession, {
+          traceId: rec.traceId,
+          ts: rec.ts,
+          promptTokens: final.promptTokens,
+          outputTokens: final.numTokens,
+          parts: final.promptParts,
+        });
+      }
     } catch {
       // Telemetry is best-effort; a broken recorder must never break inference.
     }

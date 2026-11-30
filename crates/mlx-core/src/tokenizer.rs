@@ -3256,6 +3256,67 @@ impl Qwen3Tokenizer {
             .to_vec())
     }
 
+    /// [`Self::apply_chat_template_with_config`] with the generation prompt,
+    /// plus the prompt's parts from the same tokenize. The count never fails
+    /// the render.
+    pub(crate) fn apply_chat_template_counted(
+        &self,
+        messages: &[ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        let text =
+            self.render_chat_template_with_config(messages, true, config, preserve_thinking)?;
+        let encoding = Self::encode_internal(&self.tokenizer, text.as_str(), Some(false))?;
+        let parts = crate::engine::prompt_parts::count_jinja(
+            self,
+            messages,
+            config,
+            preserve_thinking,
+            &text,
+            encoding.get_ids(),
+            encoding.get_offsets(),
+        );
+        Ok((encoding.get_ids().to_vec(), parts))
+    }
+
+    /// Each message's role, content and reasoning as the render writes them,
+    /// after its sanitizing.
+    pub(crate) fn rendered_fields(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Vec<(&'static str, String, Option<String>)> {
+        messages
+            .iter()
+            .map(|message| {
+                (
+                    Self::validate_chatml_role(&message.role),
+                    Self::sanitize_marker_content(
+                        &Self::sanitize_chatml_content(&message.content),
+                        self.control_markers,
+                    ),
+                    message
+                        .reasoning_content
+                        .as_deref()
+                        .map(|text| Self::sanitize_marker_content(text, self.control_markers)),
+                )
+            })
+            .collect()
+    }
+
+    /// The first token of the generation prompt, when it is an added token.
+    pub(crate) fn turn_opener_id(&self, config: &crate::engine::types::ChatConfig) -> Option<u32> {
+        let first = *self.generation_suffix(config).ok()??.first()?;
+        self.tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .contains_key(&first)
+            .then_some(first)
+    }
+
     /// Apply chat template synchronously (for internal use by chat())
     ///
     /// This is a synchronous version of apply_chat_template for use in blocking tasks.

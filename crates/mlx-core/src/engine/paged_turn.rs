@@ -830,6 +830,7 @@ mod tests {
                 public_raw_text: None,
                 performance: args.performance,
                 cached_tokens: 0,
+                prompt_parts: None,
             })
         }
 
@@ -2390,6 +2391,7 @@ mod tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: args.performance,
+                    prompt_parts: None,
                 })
             }
         }

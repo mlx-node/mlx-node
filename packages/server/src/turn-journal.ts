@@ -26,7 +26,9 @@ export const QUARANTINE_MESSAGE =
 const UNFINGERPRINTED_CONFIG: ReadonlySet<string> = new Set([
   'cacheOwnerId',
   'cacheRootOwnerId',
+  'clientCall',
   'clientSession',
+  'clientTurn',
   'modelAlias',
   'reportPerformance',
 ]);

@@ -1741,6 +1741,8 @@ pub(crate) struct ScheduledTurn<P> {
     /// its first step until its first decode step ran.
     pub(crate) draft_lane: Option<Reservation<'static>>,
     pub(crate) clock: TurnClock,
+    /// The admitted render's count; a sync reply settles it.
+    pub(crate) prompt_parts: Option<engine::prompt_parts::PendingPromptParts>,
 }
 
 /// A scheduled request's clocks: what held it before its first tokens
@@ -6844,6 +6846,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 state.wrapping_mul(0x100_0000_01B3) ^ u64::from(byte)
             })
         });
+        let prompt_parts = admitted.prompt_parts;
+        if let Some(progress) = response.sink().and_then(|sink| sink.progress()) {
+            progress.set_prompt_parts(prompt_parts.clone());
+        }
         let payload = ScheduledTurn {
             owner_id,
             scheduled_speculation: matches!(
@@ -6909,6 +6915,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 ttft,
                 ..TurnClock::default()
             },
+            prompt_parts,
         };
         let prompt_len = admitted.tokens.len() as u32;
         let cached_prefix = payload.prefix.effective_cached_prefix_len() as u32;
@@ -7927,7 +7934,14 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     Err(Error::from_reason(engine::session::CHAT_SESSION_CANCELLED))
                 } else {
                     match outcome {
-                        Ok(TurnOutput::Complete(result)) => Ok(*result),
+                        Ok(TurnOutput::Complete(mut result)) => {
+                            result.prompt_parts = turn
+                                .payload
+                                .prompt_parts
+                                .as_ref()
+                                .and_then(|parts| parts.settle(result.prompt_tokens));
+                            Ok(*result)
+                        }
                         Ok(TurnOutput::Streamed) => Err(Error::from_reason(format!(
                             "{} scheduler returned streamed output for a sync turn",
                             B::SCHEDULER_NAME
@@ -9749,6 +9763,7 @@ pub(crate) mod tests {
                 images: Vec::new(),
                 audio: Vec::new(),
                 plan,
+                prompt_parts: None,
             };
             let owner_id = format!("owner-{label}-{streaming}");
             let seq_id = state.next_seq_id;
@@ -10619,6 +10634,7 @@ pub(crate) mod tests {
                     images: Vec::new(),
                     audio: Vec::new(),
                     plan,
+                    prompt_parts: None,
                 }
             };
 
@@ -12852,6 +12868,7 @@ pub(crate) mod tests {
                     use_paged_attention: true,
                     decoder: engine::plan::DecoderPlan::Autoregressive,
                 },
+                prompt_parts: None,
             },
             response: ScheduledReply::Sync(reply),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -17618,6 +17635,7 @@ mod coalesce_tests {
                 use_paged_attention: true,
                 decoder: engine::plan::DecoderPlan::Autoregressive,
             },
+            prompt_parts: None,
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -19458,6 +19476,7 @@ mod dual_lane_session_start_tests {
                 public_raw_text: None,
                 cached_tokens: 0,
                 performance: None,
+                prompt_parts: None,
             })))
         }
     }

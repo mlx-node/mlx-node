@@ -35,6 +35,7 @@ use crate::engine::finalize::compute_performance_metrics;
 use crate::engine::params::{ChatParams, generated_capacity_hint};
 use crate::engine::penalties::{ReasoningTracker, apply_all_penalties};
 use crate::engine::plan::{MediaCapabilities, MediaInputs, TurnPath, TurnPlan, TurnRequest};
+use crate::engine::prompt_parts::PendingPromptParts;
 use crate::engine::types::{ChatConfig, ChatResult};
 use crate::stream::Stream;
 use crate::tokenizer::ChatMessage;
@@ -75,6 +76,8 @@ pub(crate) struct AdmittedPagedTurn {
     pub images: Vec<Vec<u8>>,
     pub audio: Vec<Vec<u8>>,
     pub plan: TurnPlan,
+    /// The full render's count; `None` for a delta prompt.
+    pub prompt_parts: Option<PendingPromptParts>,
 }
 
 // =====================================================================
@@ -1019,7 +1022,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
         )));
     }
 
-    let (full_tokens, mut prefix_breakpoints) = backend.render_prompt_with_breakpoints(
+    let (full_tokens, mut prefix_breakpoints, prompt_parts) = backend.render_prompt_counted(
         &setup.tokenizer,
         &messages,
         &config,
@@ -1038,6 +1041,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
         None
     };
     let is_delta = live_continuation.is_some();
+    let prompt_parts = prompt_parts.filter(|_| !is_delta);
     let tokens = live_continuation.unwrap_or(full_tokens);
     if crate::inference_trace::enabled() {
         use sha2::{Digest, Sha256};
@@ -1098,7 +1102,9 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
             streaming,
         },
     );
-    Ok(setup.admitted(config, tokens, prefix_breakpoints, images, audio, plan))
+    let mut admitted = setup.admitted(config, tokens, prefix_breakpoints, images, audio, plan);
+    admitted.prompt_parts = prompt_parts;
+    Ok(admitted)
 }
 
 /// [`admit_paged_turn`] for a turn whose tokens are given: no render, no
@@ -1179,6 +1185,7 @@ impl AdmissionSetup {
             images,
             audio,
             plan,
+            prompt_parts: None,
         }
     }
 }
@@ -1205,7 +1212,24 @@ fn chat_turn_core<B: ChatBackend>(
     streaming: Option<StreamingHooks<'_>>,
     turn_cancel: Option<&AtomicBool>,
 ) -> Result<Option<ChatResult>> {
-    let admitted = admit_paged_turn(backend, messages, config, turn_kind, streaming.is_some())?;
+    let mut admitted = admit_paged_turn(backend, messages, config, turn_kind, streaming.is_some())?;
+    let prompt_parts = admitted.prompt_parts.take();
+    if let Some(progress) = streaming.as_ref().and_then(|hooks| hooks.sink.progress()) {
+        progress.set_prompt_parts(prompt_parts.clone());
+    }
+    let mut out = run_admitted_turn(backend, admitted, streaming, turn_cancel)?;
+    if let (Some(result), Some(parts)) = (out.as_mut(), prompt_parts) {
+        result.prompt_parts = parts.settle(result.prompt_tokens);
+    }
+    Ok(out)
+}
+
+fn run_admitted_turn<B: ChatBackend>(
+    backend: &mut B,
+    admitted: AdmittedPagedTurn,
+    streaming: Option<StreamingHooks<'_>>,
+    turn_cancel: Option<&AtomicBool>,
+) -> Result<Option<ChatResult>> {
     let tokenizer = admitted.tokenizer;
     let eos_id = admitted.eos_id;
     let close = admitted.close;
@@ -1930,6 +1954,7 @@ mod continuation_comparison_tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: None,
+                    prompt_parts: None,
                 })
             }
         }

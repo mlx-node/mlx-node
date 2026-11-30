@@ -1414,6 +1414,7 @@ pub(super) mod tests {
             cell: None,
             draft_lane: None,
             clock: Default::default(),
+            prompt_parts: None,
         };
         let cached = if reuse {
             payload.prefix.effective_cached_prefix_len() as u32

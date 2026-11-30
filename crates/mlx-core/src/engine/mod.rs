@@ -41,6 +41,7 @@ pub(crate) mod persistence;
 pub mod pipeline_counter;
 pub(crate) mod plan;
 pub(crate) mod progress;
+pub(crate) mod prompt_parts;
 pub(crate) mod recurrent_state;
 #[cfg(test)]
 mod sampler_law_tests;

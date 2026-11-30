@@ -235,6 +235,46 @@ pub struct ChatResult {
     pub cached_tokens: u32,
     /// Performance metrics (present when `reportPerformance: true` in config)
     pub performance: Option<crate::profiling::PerformanceMetrics>,
+    /// The prompt's tokens by kind. Absent for a delta prompt and for a
+    /// family whose render the count does not cover.
+    #[napi(ts_type = "PromptParts | undefined")]
+    pub prompt_parts: Option<PromptParts>,
+}
+
+/// A turn's prompt tokens by kind, counted at the render. The eight kinds sum
+/// to the turn's `prompt_tokens`; template markup counts with its message.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptParts {
+    pub system: u32,
+    /// The tool definitions block the template writes.
+    pub tools: u32,
+    pub user: u32,
+    pub thinking: u32,
+    /// Assistant replies and their markup, with `opener`.
+    pub text: u32,
+    pub tool_calls: u32,
+    pub tool_results: u32,
+    pub images: u32,
+    /// Template tokens after the last message that open the answer.
+    pub opener: u32,
+    /// One entry per request message, in order; with `tools` and `opener`
+    /// they sum to the prompt. Absent when an image expansion spans several
+    /// messages.
+    pub messages: Option<Vec<PromptMessageTokens>>,
+}
+
+/// One request message's share of the prompt.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptMessageTokens {
+    #[napi(ts_type = "'system' | 'user' | 'assistant' | 'tool'")]
+    pub role: String,
+    /// Every token of the message, its markup included.
+    pub tokens: u32,
+    pub thinking: u32,
+    pub tool_calls: u32,
+    pub images: u32,
 }
 
 /// A single chunk emitted during streaming chat generation.
@@ -285,6 +325,9 @@ pub struct ChatStreamChunk {
     pub cached_tokens: Option<u32>,
     /// Performance metrics (only present in the final chunk when `reportPerformance: true`)
     pub performance: Option<crate::profiling::PerformanceMetrics>,
+    /// `ChatResult::prompt_parts`, on the terminal chunk only.
+    #[napi(ts_type = "PromptParts | undefined")]
+    pub prompt_parts: Option<PromptParts>,
     /// Whether this delta chunk contains reasoning/thinking content.
     /// true = reasoning (inside <think>...</think>), false = content (after </think>).
     /// Only present on intermediate (non-final) chunks.

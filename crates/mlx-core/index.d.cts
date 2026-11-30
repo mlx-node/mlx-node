@@ -3699,6 +3699,11 @@ export interface ChatResult {
   cachedTokens: number;
   /** Performance metrics (present when `reportPerformance: true` in config) */
   performance?: PerformanceMetrics;
+  /**
+   * The prompt's tokens by kind. Absent for a delta prompt and for a
+   * family whose render the count does not cover.
+   */
+  promptParts?: PromptParts | undefined;
 }
 
 /** Chat message role (lowercase values matching standard convention). */
@@ -3753,6 +3758,8 @@ export interface ChatStreamChunk {
   cachedTokens?: number | undefined;
   /** Performance metrics (only present in the final chunk when `reportPerformance: true`) */
   performance?: PerformanceMetrics;
+  /** `ChatResult::prompt_parts`, on the terminal chunk only. */
+  promptParts?: PromptParts | undefined;
   /**
    * Whether this delta chunk contains reasoning/thinking content.
    * true = reasoning (inside <think>...</think>), false = content (after </think>).
@@ -6237,6 +6244,41 @@ export interface ProfilingSummary {
   avgTimeToFirstTokenMs: number;
   /** Average prefill time (ms). */
   avgPrefillMs: number;
+}
+
+/** One request message's share of the prompt. */
+export interface PromptMessageTokens {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  /** Every token of the message, its markup included. */
+  tokens: number;
+  thinking: number;
+  toolCalls: number;
+  images: number;
+}
+
+/**
+ * A turn's prompt tokens by kind, counted at the render. The eight kinds sum
+ * to the turn's `prompt_tokens`; template markup counts with its message.
+ */
+export interface PromptParts {
+  system: number;
+  /** The tool definitions block the template writes. */
+  tools: number;
+  user: number;
+  thinking: number;
+  /** Assistant replies and their markup, with `opener`. */
+  text: number;
+  toolCalls: number;
+  toolResults: number;
+  images: number;
+  /** Template tokens after the last message that open the answer. */
+  opener: number;
+  /**
+   * One entry per request message, in order; with `tools` and `opener`
+   * they sum to the prompt. Absent when an image expansion spans several
+   * messages.
+   */
+  messages?: Array<PromptMessageTokens>;
 }
 
 /** Full Qianfan-OCR model configuration */

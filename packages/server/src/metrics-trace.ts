@@ -163,6 +163,8 @@ export type TurnBudgetFrom = 'request' | 'server';
 export type TurnReasoningClose = 'model' | 'budget' | 'cycle' | 'open';
 /** Splash `/status` `disk.mode` of the SSD state tier. */
 export type StateTierMode = 'persistent' | 'temp' | 'off';
+/** What an agent call was: a main turn, a compaction, or any other call of the session. */
+export type ClientCall = 'turn' | 'compact' | 'side';
 
 export const TURN_OUTCOMES: readonly TurnOutcome[] = ['ok', 'error', 'cancelled'];
 export const TURN_ERROR_KINDS: readonly TurnErrorKind[] = ['finish_error', 'exception'];
@@ -173,9 +175,25 @@ export const TURN_DISPATCHES: readonly TurnDispatch[] = ['start', 'continue', 'c
 export const TURN_BUDGET_FROM: readonly TurnBudgetFrom[] = ['request', 'server'];
 export const TURN_REASONING_CLOSES: readonly TurnReasoningClose[] = ['model', 'budget', 'cycle', 'open'];
 export const STATE_TIER_MODES: readonly StateTierMode[] = ['persistent', 'temp', 'off'];
+export const CLIENT_CALLS: readonly ClientCall[] = ['turn', 'compact', 'side'];
 
 /** Most MTP draft positions a record carries. */
 export const MTP_ACCEPT_BY_POS_MAX = 16;
+
+/** The kinds of a prompt's tokens, as native counts them at the render. */
+export const PROMPT_PART_KEYS = [
+  'system',
+  'tools',
+  'user',
+  'thinking',
+  'text',
+  'toolCalls',
+  'toolResults',
+  'images',
+] as const;
+
+/** A prompt's tokens by kind; the kinds sum to the row's `promptTokens`. */
+export type PromptPartsRecord = Record<(typeof PROMPT_PART_KEYS)[number], number>;
 
 /**
  * One dispatched turn's telemetry. Every field is a number, a closed enum, or
@@ -190,6 +208,12 @@ export interface MetricsTraceRecord
   pid: number;
   /** The turn's `ChatSession` cache-owner id (`ChatConfig.cacheOwnerId`). */
   sessionId?: string;
+  /** The agent session the request named ({@link clientSessionId}); the Control Panel finds a conversation's rows by it. */
+  clientSession?: string;
+  /** Written with `clientSession`. */
+  clientCall?: ClientCall;
+  /** The agent's prompt index; `turn` calls only. */
+  clientTurn?: number;
 
   /** Name the client asked for (may be an alias). */
   model: string;
@@ -228,6 +252,8 @@ export interface MetricsTraceRecord
 
   /** Always present when outcome is `ok`. Best effort otherwise. */
   promptTokens?: number;
+  /** Native's count of the prompt by kind; ok rows of a counted render only. */
+  promptParts?: PromptPartsRecord;
   cachedTokens?: number;
   outputTokens?: number;
   reasoningTokens?: number;
@@ -520,6 +546,39 @@ export function safeReason(value: unknown): string {
   return value;
 }
 
+const CLIENT_SESSION_MIN = 8;
+const CLIENT_SESSION_MAX = 64;
+
+/** `value` when it has the id shape, else undefined: it lands on disk and may name a file, so never free text. */
+export function clientSessionId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length < CLIENT_SESSION_MIN || value.length > CLIENT_SESSION_MAX) {
+    return undefined;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const upper = c >= 65 && c <= 90;
+    const lower = c >= 97 && c <= 122;
+    if (!digit && !upper && !lower && c !== 45) return undefined;
+  }
+  return value;
+}
+
+/** The eight kinds when each is a whole count ≥ 0 and they sum to `promptTokens`; else undefined. */
+export function promptPartsOf(value: unknown, promptTokens: number | undefined): PromptPartsRecord | undefined {
+  if (promptTokens === undefined || typeof value !== 'object' || value === null) return undefined;
+  const source = value as Record<string, unknown>;
+  const out = {} as PromptPartsRecord;
+  let sum = 0;
+  for (const key of PROMPT_PART_KEYS) {
+    const n = nonNegInt(source[key]);
+    if (n === undefined) return undefined;
+    out[key] = n;
+    sum += n;
+  }
+  return sum === promptTokens ? out : undefined;
+}
+
 /** First {@link MTP_ACCEPT_BY_POS_MAX} finite entries, each clamped to [0, 1] and rounded to 4 decimals. */
 export function rateList(value: unknown): number[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -590,6 +649,14 @@ export class MetricsTrace {
       };
       const sessionId = nonEmptyString(rec.sessionId);
       if (sessionId !== undefined) out.sessionId = sessionId;
+      const clientSession = clientSessionId(rec.clientSession);
+      const clientCall = enumOf(rec.clientCall, CLIENT_CALLS);
+      if (clientSession !== undefined && clientCall !== undefined) {
+        out.clientSession = clientSession;
+        out.clientCall = clientCall;
+        const clientTurn = nonNegInt(rec.clientTurn);
+        if (clientCall === 'turn' && clientTurn !== undefined) out.clientTurn = clientTurn;
+      }
       const modelId = nonEmptyString(rec.modelId);
       if (modelId !== undefined) out.modelId = modelId;
       const modelType = nonEmptyString(rec.modelType);
@@ -633,6 +700,10 @@ export class MetricsTrace {
       ] as const) {
         const value = nonNegInt(rec[key]);
         if (value !== undefined) out[key] = value;
+      }
+      if (outcome === 'ok') {
+        const promptParts = promptPartsOf(rec.promptParts, out.promptTokens);
+        if (promptParts !== undefined) out.promptParts = promptParts;
       }
       const reasoningClose = enumOf(rec.reasoningClose, TURN_REASONING_CLOSES);
       if (reasoningClose !== undefined) out.reasoningClose = reasoningClose;

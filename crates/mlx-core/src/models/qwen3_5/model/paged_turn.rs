@@ -455,6 +455,7 @@ impl Qwen35Inner {
                                 cached_tokens: None,
                                 performance: None,
                                 is_reasoning: Some(is_reasoning),
+                                prompt_parts: None,
                             }),
                             ThreadsafeFunctionCallMode::NonBlocking,
                         );
@@ -738,6 +739,7 @@ impl Qwen35Inner {
                     cached_tokens: Some(cached_prefix_len),
                     performance: result.performance.clone(),
                     is_reasoning: None,
+                    prompt_parts: None,
                 }),
                 ThreadsafeFunctionCallMode::NonBlocking,
             );

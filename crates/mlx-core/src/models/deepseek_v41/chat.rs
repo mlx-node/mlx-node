@@ -276,6 +276,20 @@ impl ChatBackend for Inner {
         "deepseek_v41"
     }
 
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[crate::tokenizer::ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
+    }
+
     fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
         Ok(self.eos)
     }
