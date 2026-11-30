@@ -84,6 +84,7 @@ pub(crate) struct PendingPromptParts {
     tools: u32,
     opener: u32,
     rendered: u32,
+    listed: bool,
 }
 
 impl PendingPromptParts {
@@ -108,7 +109,14 @@ impl PendingPromptParts {
             tools,
             opener,
             rendered,
+            listed: true,
         })
+    }
+
+    /// Keep the kinds but give no per-message list.
+    fn unlisted(mut self) -> Self {
+        self.listed = false;
+        self
     }
 
     pub(crate) fn rendered(&self) -> u32 {
@@ -162,7 +170,7 @@ impl PendingPromptParts {
         }
         if extra > 0 && single.is_none() {
             parts.images = parts.images.checked_add(extra)?;
-        } else {
+        } else if self.listed {
             parts.messages = Some(
                 self.roles
                     .iter()
@@ -694,9 +702,37 @@ pub(crate) fn count_jinja(
         }
     }
 
+    // A message with no counted token (e.g. an empty tool result) had its markup
+    // given to a neighbour: its size is unknown, and its kind is safe only beside its own kind.
+    let mut anchored = vec![false; messages.len()];
+    let mut in_order = true;
+    let mut last = 0;
+    for label in &labels {
+        if let Label::Message(owner, _) = *label {
+            anchored[owner] = true;
+            in_order &= owner >= last;
+            last = owner;
+        }
+    }
+    let listed = anchored.iter().all(|&a| a);
+    if !listed {
+        if !in_order {
+            return None;
+        }
+        for lost in (0..messages.len()).filter(|&i| !anchored[i]) {
+            let same = |i: usize| fields.roles[i] == fields.roles[lost];
+            let left = (0..lost).rev().find(|&i| anchored[i]);
+            let right = (lost + 1..messages.len()).find(|&i| anchored[i]);
+            if !right.is_some_and(same) || !left.is_none_or(same) {
+                return None;
+            }
+        }
+    }
+
     let image_messages = (0..messages.len()).filter(|&i| has_images(i)).collect();
     let pending =
         PendingPromptParts::new(fields.roles, tallies, image_messages, tools, opener_tokens)?;
+    let pending = if listed { pending } else { pending.unlisted() };
     (pending.rendered() as usize == ids.len()).then_some(pending)
 }
 

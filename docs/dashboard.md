@@ -1556,7 +1556,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     Inkling2 counts through a counting `WireSink` (`render_inkling2_chat_messages_counted` in
     `crates/mlx-core/src/tools/inkling.rs`). Pictures: the render counts their markers and the vision expansion
     (`promptTokens` minus the rendered count) goes to the one picture message; pictures over several messages keep
-    the kinds and drop the list. The trace row keeps the eight kinds on ok rows that sum to `promptTokens`
+    the kinds and drop the list. A message that renders no counted token of its own (empty content, no thinking, calls
+    or pictures, e.g. an empty tool result) drops the list too, and gives no parts unless its nearest counted
+    neighbours share its role (one after it is required). The trace row keeps the eight kinds on ok rows that sum to `promptTokens`
     (`packages/server/src/metrics-trace.ts`). After each ok `turn` call with an id-shaped session whose render was
     counted, the server replaces `~/.mlx-node/metrics/context/<clientSession>.json`
     (`packages/server/src/context-sizes.ts`; temp file and rename, mode 0600, folder 0700): `{v: 1, traceId, ts,

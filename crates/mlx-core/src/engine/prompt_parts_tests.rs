@@ -445,3 +445,85 @@ fn the_count_of_a_long_prompt_stays_small_next_to_its_render() {
         with_count
     );
 }
+
+fn uncounted(tok: &Qwen3Tokenizer, messages: &[ChatMessage]) -> bool {
+    let (ids, pending) = tok
+        .apply_chat_template_counted(messages, &ChatConfig::default(), true)
+        .unwrap();
+    assert_eq!(
+        ids,
+        tok.apply_chat_template_with_config(messages, true, &ChatConfig::default(), true)
+            .unwrap()
+    );
+    pending.is_none()
+}
+
+#[test]
+fn an_empty_tool_result_beside_other_kinds_gives_no_count() {
+    let tok = fixture_tokenizer(QWEN38_TEMPLATE);
+    let call = || assistant("", "", &[("c1", "bash", r#"{"command": "ls"}"#)]);
+    assert!(uncounted(
+        &tok,
+        &[
+            message("user", "fix the build"),
+            call(),
+            tool_result("c1", ""),
+            message("user", "next please"),
+        ]
+    ));
+    assert!(uncounted(
+        &tok,
+        &[
+            message("user", "fix the build"),
+            call(),
+            tool_result("c1", "")
+        ]
+    ));
+}
+
+#[test]
+fn an_empty_assistant_message_gives_no_count() {
+    let tok = fixture_tokenizer(QWEN38_TEMPLATE);
+    assert!(uncounted(
+        &tok,
+        &[
+            message("user", "hello there"),
+            message("assistant", ""),
+            message("user", "again"),
+        ]
+    ));
+}
+
+#[test]
+fn an_empty_tool_result_inside_a_result_run_keeps_the_kinds_and_drops_the_list() {
+    let tok = fixture_tokenizer(QWEN38_TEMPLATE);
+    let messages = vec![
+        message("user", "fix the build"),
+        assistant(
+            "",
+            "",
+            &[
+                ("c1", "bash", r#"{"command": "ls"}"#),
+                ("c2", "bash", r#"{"command": "pwd"}"#),
+                ("c3", "bash", r#"{"command": "id"}"#),
+            ],
+        ),
+        tool_result("c1", "alpha beta"),
+        tool_result("c2", ""),
+        tool_result("c3", "gamma"),
+        message("user", "thanks"),
+    ];
+    let (ids, parts) = counted(&tok, &messages, &ChatConfig::default());
+    let rendered = tok
+        .render_chat_template_with_config(&messages, true, &ChatConfig::default(), true)
+        .unwrap();
+    let run_start = rendered.find("<|im_start|>user\n<tool_response>").unwrap();
+    let run_end =
+        run_start + rendered[run_start..].find("<|im_end|>").unwrap() + "<|im_end|>".len();
+    assert!(parts.messages.is_none());
+    assert_eq!(kinds_sum(&parts), ids.len() as u32);
+    assert_eq!(
+        parts.tool_results,
+        count(&tok, &rendered[run_start..run_end])
+    );
+}
