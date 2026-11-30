@@ -456,7 +456,9 @@ describe('the real sources', () => {
       .split('\n')
       .filter((path) => {
         const name = path.slice(path.lastIndexOf('/') + 1).toLowerCase();
-        return name.startsWith('license') || name.startsWith('licence') || name.startsWith('copying');
+        const dot = name.indexOf('.');
+        const stem = dot < 0 ? name : name.slice(0, dot);
+        return stem === 'license' || stem === 'licence' || stem === 'copying';
       })
       .map((path) => join(PACKAGE, path))
       .sort();
