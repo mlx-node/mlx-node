@@ -1202,6 +1202,7 @@ impl Inkling2Inner {
                     rt.seq_cache_salt.insert(seq_id, cache_salt);
                 }
                 self.dspark_turn_contexts.remove(&seq_id);
+                self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
                 self.scheduled_dspark.seq_lanes.remove(&seq_id);
                 self.scheduled_dspark.sync_decode_limit();
                 self.set_seq_image_lineage(seq_id, image_lineage);
@@ -1218,6 +1219,7 @@ impl Inkling2Inner {
 
         // 3. Fresh cold sequence.
         self.dspark_turn_contexts.remove(&seq_id);
+        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
         self.scheduled_dspark.seq_lanes.remove(&seq_id);
         self.scheduled_dspark.sync_decode_limit();
         self.clear_seq_image_lineage(seq_id);
@@ -1725,6 +1727,7 @@ impl Inkling2Inner {
                 match res? {
                     Some(matched) => {
                         self.dspark_turn_contexts.remove(&seq_id);
+                        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
                         self.scheduled_dspark.seq_lanes.remove(&seq_id);
                         self.scheduled_dspark.sync_decode_limit();
                         self.clear_seq_image_lineage(seq_id);
@@ -2720,6 +2723,12 @@ impl HybridSchedulerBackend for Inkling2Inner {
         // Proactively reclaim idle Group 1 (SWA) owners for planned rows BEFORE
         // `claim_rows_in_order` (which only inspects Group 0) or `run_scheduled_prefill_pass`
         // starts committing sub-slice 0.
+        let solo_decode_step = plan
+            .rows
+            .iter()
+            .filter(|row| row.kind == crate::engine::scheduler::StepKind::Decode)
+            .count()
+            == 1;
         for row in &plan.rows {
             if row.cancel_snapshot {
                 continue;
@@ -2735,15 +2744,27 @@ impl HybridSchedulerBackend for Inkling2Inner {
                         .as_ref()
                         .and_then(|rt| rt.coordinator.request_token_count_all(row.seq_id).ok())
                         .unwrap_or(row.token_start);
-                    let lookahead = if state
-                        .inner
-                        .scheduled_dspark
-                        .seq_lanes
-                        .contains_key(&row.seq_id)
+                    let lookahead = if let Some(lane) =
+                        state.inner.scheduled_dspark.seq_lanes.get(&row.seq_id)
                     {
-                        u32::try_from(state.inner.active_draft_block_size().unwrap_or(0))
-                            .unwrap_or(0)
-                            .saturating_add(1)
+                        let base_lookahead =
+                            u32::try_from(state.inner.active_draft_block_size().unwrap_or(0))
+                                .unwrap_or(0)
+                                .saturating_add(1);
+                        let solo_tree_capable = solo_decode_step
+                            && state.inner.dflash2.is_some()
+                            && matches!(lane.ctx, super::dflash2::Inkling2DraftContext::Dflash2(_))
+                            && lane.tree_policy.tree_path_active()
+                            && super::sampled_tree::sampled_tree_active();
+                        if solo_tree_capable {
+                            base_lookahead.max(
+                                u32::try_from(lane.tree_policy.max_tree_rows)
+                                    .unwrap_or(16)
+                                    .min(16),
+                            )
+                        } else {
+                            base_lookahead
+                        }
                     } else {
                         row.num_tokens.max(1)
                     };
@@ -3176,6 +3197,32 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.commit_scheduled_dspark(rows)
     }
 
+    fn try_verify_scheduled_solo_tree(
+        &mut self,
+        req: crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<crate::engine::backend::DsparkTreeGreedyResult>> {
+        self.try_verify_scheduled_solo_tree_dflash2(req)
+    }
+
+    fn commit_scheduled_solo_verify_tree(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_dflash2(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+        )
+    }
+
+    fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
+        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
+    }
+
     fn release_scheduled_speculation(&mut self, seq_id: SeqId) {
         self.park_scheduled_dspark(seq_id);
     }
@@ -3521,14 +3568,25 @@ impl HybridSchedulerBackend for Inkling2Inner {
 }
 
 /// Pure decision helper for Inkling-2-Mini DFlash2 verify-tree exclusive-lane
-/// routing. Mirrors the whole-turn stepper's `tree_greedy_unpenalized` check in
+/// routing. Mirrors the whole-turn stepper's tree checks in
 /// `engine::dspark_turn` and
-/// [`super::dflash2::Inkling2VerifyTreePolicy::tree_path_active`]: greedy
-/// unpenalized DFlash2 turns whose resolved `mtp_depth` covers the full draft
-/// block (`>= block_size.max(1)`) take the exclusive whole-turn lane when
-/// `mode` is `Auto` or `Always`, while `Off`, sampled, penalized, pinned
-/// smaller-depth (`mtp_depth < block_size`), and DSpark-only turns stay on the
-/// multi-lane scheduled verifier.
+/// [`super::dflash2::Inkling2VerifyTreePolicy::tree_path_active`]:
+/// - Greedy unpenalized DFlash2 turns whose resolved `mtp_depth` covers the
+///   full draft block (`>= block_size.max(1)`) take the exclusive whole-turn
+///   lane when `mode` is `Auto` or `Always` (and in `Auto` mode, concurrent
+///   pending demand still falls back to the scheduled multi-lane verifier via
+///   `speculative_turn_exclusive_allows_concurrent_fallback`).
+/// - Sampled (`temp > 0`) unpenalized DFlash2 turns stay on the multi-lane
+///   scheduler under default `Auto` mode so a second owner arriving mid-turn is
+///   admitted at the next wave with zero Head-of-Line blocking, and only route
+///   to the exclusive multi-child `SampledVerifyTree` lane under explicit
+///   `Always` when [`super::sampled_tree::sampled_tree_params_supported`] holds
+///   (turns already on the exclusive lane, such as ownerless `chat()` /
+///   `chat_stream()` or multimodal DFlash2 turns, still run exact multi-child
+///   `SampledVerifyTree` inside `run_dspark_turn`).
+/// - `Off`, penalized, unsupported-`top_k`, pinned smaller-depth
+///   (`mtp_depth < block_size`), and DSpark-only turns always stay on the
+///   multi-lane scheduled verifier.
 pub(crate) fn should_use_exclusive_verify_tree_lane(
     dflash2_block_size: Option<usize>,
     params: &crate::engine::params::ChatParams,
@@ -3547,14 +3605,21 @@ pub(crate) fn should_use_exclusive_verify_tree_lane(
     if !policy.tree_path_active() {
         return false;
     }
+    if params.repetition_penalty != 1.0
+        || params.presence_penalty != 0.0
+        || params.frequency_penalty != 0.0
+    {
+        return false;
+    }
     let temperature = params
         .sampling_config
         .and_then(|config| config.temperature)
         .unwrap_or(1.0);
-    crate::sampling::is_greedy_temperature(temperature)
-        && params.repetition_penalty == 1.0
-        && params.presence_penalty == 0.0
-        && params.frequency_penalty == 0.0
+    if crate::sampling::is_greedy_temperature(temperature) {
+        return true;
+    }
+    mode == super::dflash2::Inkling2VerifyTreeMode::Always
+        && super::sampled_tree::sampled_tree_params_supported(params)
 }
 
 /// Ensure `AtomicBool` import stays used by tests and scheduler helpers.
@@ -3626,6 +3691,22 @@ mod verify_tree_routing_tests {
 
     #[test]
     fn sampled_penalized_and_dspark_only_turns_stay_on_scheduled_lane() {
+        use crate::models::inkling2::sampled_tree::{
+            TEST_SAMPLED_TREE_OVERRIDE, sampled_tree_kernel_supported,
+        };
+
+        struct SampledOverrideGuard(Option<bool>);
+        impl SampledOverrideGuard {
+            fn set(v: Option<bool>) -> Self {
+                Self(TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.replace(v)))
+            }
+        }
+        impl Drop for SampledOverrideGuard {
+            fn drop(&mut self) {
+                TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
         let block = Some(DFLASH2_DRAFT_PROPOSALS);
         let modes = [
             Inkling2VerifyTreeMode::Auto,
@@ -3633,26 +3714,79 @@ mod verify_tree_routing_tests {
             Inkling2VerifyTreeMode::Off,
         ];
 
-        // Sampled explicit & unset temperature (defaults to 1.0).
+        // Sampled explicit & unset temperature (defaults to 1.0):
+        // - Under default `Auto` mode, scheduled sampled turns stay on the multi-lane
+        //   scheduler to avoid mid-turn Head-of-Line blocking.
+        // - Under explicit `Always`, unpenalized sampled turns route to exclusive
+        //   multi-child VerifyTree when `MLX_INKLING2_SAMPLED_TREE` is enabled and
+        //   Metal tree kernels launch (`false` when kill-switch `0`).
+        // - Under `Off`, they stay on the scheduled lane.
+        let kernel_ok = sampled_tree_kernel_supported();
         for temp in [Some(1.0), Some(0.7), Some(1e-3), None] {
             let p = params_with(ChatConfig {
                 enable_mtp: Some(true),
                 temperature: temp,
                 ..ChatConfig::default()
             });
+            {
+                let _guard = SampledOverrideGuard::set(Some(true));
+                assert!(
+                    !should_use_exclusive_verify_tree_lane(block, &p, Inkling2VerifyTreeMode::Auto),
+                    "sampled temp={temp:?} mode=Auto must stay on scheduled lane"
+                );
+                assert_eq!(
+                    should_use_exclusive_verify_tree_lane(
+                        block,
+                        &p,
+                        Inkling2VerifyTreeMode::Always
+                    ),
+                    kernel_ok,
+                    "sampled temp={temp:?} mode=Always enabled routing mismatch"
+                );
+                assert!(
+                    !should_use_exclusive_verify_tree_lane(block, &p, Inkling2VerifyTreeMode::Off),
+                    "sampled temp={temp:?} mode=Off must stay on scheduled lane"
+                );
+            }
+            {
+                let _guard = SampledOverrideGuard::set(Some(false));
+                for mode in modes {
+                    assert!(
+                        !should_use_exclusive_verify_tree_lane(block, &p, mode),
+                        "sampled temp={temp:?} mode={mode:?} must stay scheduled when kill-switch=0"
+                    );
+                }
+            }
+        }
+
+        // Sampled turn with top_k > 256 stays on scheduled lane even when sampled tree is enabled.
+        {
+            let _guard = SampledOverrideGuard::set(Some(true));
+            let high_topk = params_with(ChatConfig {
+                enable_mtp: Some(true),
+                temperature: Some(1.0),
+                top_k: Some(512),
+                ..ChatConfig::default()
+            });
             for mode in modes {
                 assert!(
-                    !should_use_exclusive_verify_tree_lane(block, &p, mode),
-                    "sampled temp={temp:?} mode={mode:?} must stay scheduled"
+                    !should_use_exclusive_verify_tree_lane(block, &high_topk, mode),
+                    "sampled top_k=512 mode={mode:?} must stay scheduled"
                 );
             }
         }
 
-        // Greedy with any non-neutral penalty stays scheduled (matches `dspark_turn`).
+        // Greedy and sampled turns with any non-neutral penalty stay scheduled (matches `dspark_turn`).
         let penalized_configs = [
             ChatConfig {
                 enable_mtp: Some(true),
                 temperature: Some(0.0),
+                repetition_penalty: Some(1.1),
+                ..ChatConfig::default()
+            },
+            ChatConfig {
+                enable_mtp: Some(true),
+                temperature: Some(1.0),
                 repetition_penalty: Some(1.1),
                 ..ChatConfig::default()
             },
@@ -5358,6 +5492,9 @@ pub(crate) mod tests {
             presence_penalty: Some(0.0),
             frequency_penalty: Some(0.0),
             enable_mtp: Some(true),
+            // `mtp_depth < DFLASH2_DRAFT_PROPOSALS (7)` keeps scheduled-lane tests on the
+            // scheduled DFlash2 verifier instead of routing solo sampled turns to VerifyTree.
+            mtp_depth: Some(4),
             reasoning_effort: Some("none".to_string()),
             reuse_cache: Some(true),
             cache_salt: Some(salt.to_string()),
@@ -6889,17 +7026,10 @@ pub(crate) mod tests {
         let expected_active_resident = dctx.resident_bytes();
         inner.scheduled_dspark.seq_lanes.insert(
             7,
-            crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkLane {
-                ctx: crate::models::inkling2::dflash2::Inkling2DraftContext::Dflash2(Box::new(
-                    dctx,
-                )),
-                adaptive_depth: crate::models::inkling2::dspark::AdaptiveDraftDepth::new(
-                    draft_cfg.block_size,
-                ),
-                open: None,
-                total_verifies: 0,
-                multi_lane_wave_verifies: 0,
-            },
+            crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkLane::new(
+                crate::models::inkling2::dflash2::Inkling2DraftContext::Dflash2(Box::new(dctx)),
+                draft_cfg.block_size,
+            ),
         );
         assert_eq!(inner.draft_resident_bytes(), expected_active_resident);
         let active_states =
@@ -17134,7 +17264,8 @@ pub(crate) mod tests {
     /// official Inkling2 token IDs (`CONTENT_IMAGE_ID = 200_005`, `IMAGE_PAD_ID = 200_054`, etc.)
     /// so `render_inkling2_chat_messages_to_ids` + `expand_image_tokens` work identically to a
     /// real Inkling-2-Mini checkpoint.
-    fn build_synthetic_multimodal_inkling2_tokenizer() -> crate::tokenizer::Qwen3Tokenizer {
+    pub(crate) fn build_synthetic_multimodal_inkling2_tokenizer() -> crate::tokenizer::Qwen3Tokenizer
+    {
         use crate::tools::inkling::*;
 
         let mut vocab = serde_json::Map::new();
@@ -17209,7 +17340,7 @@ pub(crate) mod tests {
     /// Build a fast synthetic `Inkling2VisionEncoder` (`patch_size=4, spatial_merge_size=2 ->
     /// alignment=8, hidden_size=16, 1 ViT block, projection_dim=256`) with deterministic
     /// pixel-sensitive weights so distinct RGB images produce distinct projected embeddings.
-    fn build_synthetic_vision_encoder(
+    pub(crate) fn build_synthetic_vision_encoder(
         projection_dim: usize,
     ) -> crate::models::inkling2::vision::Inkling2VisionEncoder {
         use crate::array::{DType, MxArray};
@@ -17295,7 +17426,7 @@ pub(crate) mod tests {
         inner
     }
 
-    fn make_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    pub(crate) fn make_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
         image::DynamicImage::ImageRgb8(img)

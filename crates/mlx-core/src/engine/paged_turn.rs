@@ -14,7 +14,9 @@ use crate::engine::backend::{
 use crate::engine::decode::{DecodeLoopArgs, TurnStreaming, run_decode_loop};
 use crate::engine::finalize::compute_performance_metrics;
 use crate::engine::params::{ChatParams, generated_capacity_hint};
-use crate::engine::penalties::{ReasoningTracker, apply_all_penalties};
+use crate::engine::penalties::{
+    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+};
 use crate::engine::types::ChatConfig;
 use crate::stream::Stream;
 use crate::tokenizer::Qwen3Tokenizer;
@@ -323,7 +325,9 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
     profiler.end_prefill();
 
     // ---- first-token penalties + sample + eval (== chat_turn_core) ----
-    let last_logits = match apply_all_penalties(last_logits, &token_history, p) {
+    let last_logits = match apply_all_penalties(last_logits, &token_history, p)
+        .and_then(|l| apply_suppressed_open_token(l, &reasoning_tracker))
+    {
         Ok(l) => l,
         Err(e) => {
             backend.abort_paged_turn();
@@ -2559,5 +2563,338 @@ mod tests {
                 "streaming paged epilogue terminal thinking_enabled mismatch for effort={effort:?}"
             );
         }
+    }
+
+    /// Zero-budget (`thinking_token_budget = Some(0)`) paged AR turn — including
+    /// multimodal/image non-speculative turns — must mask the dynamic thinking
+    /// opener token to `-INFINITY` on BOTH prefill and decode steps so the
+    /// opener is never emitted, zero forced closes occur, the #2 answer token
+    /// is emitted immediately, and lazy-token pipelining is bypassed while
+    /// suppression is active.
+    #[test]
+    fn paged_ar_turn_suppresses_dynamic_open_token_under_zero_budget() {
+        use crate::engine::backend::ThinkEndResolution;
+        use crate::engine::params::ThinkingPolicy;
+
+        const VOCAB: i64 = 16;
+        const OPEN: u32 = 8;
+        const CLOSE: u32 = 9;
+        const ANSWER_0: u32 = 10;
+        const ANSWER_1: u32 = 11;
+        const EOS: u32 = 15;
+
+        fn ranked_logits(first: u32, second: u32, shape: &[i64]) -> Result<MxArray> {
+            let mut v = vec![-100.0f32; VOCAB as usize];
+            v[first as usize] = 10.0;
+            v[second as usize] = 6.0;
+            MxArray::from_float32(&v, shape)
+        }
+
+        struct RankedPagedDecode {
+            steps: Vec<(u32, u32)>,
+            cursor: usize,
+            supports_pipeline: bool,
+            lazy_forward_calls: Arc<AtomicUsize>,
+        }
+
+        impl DecodeStep for RankedPagedDecode {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                let (first, second) = self.steps.get(self.cursor).copied().unwrap_or((OPEN, EOS));
+                self.cursor += 1;
+                Ok((ranked_logits(first, second, &[1, 1, VOCAB])?, true))
+            }
+
+            fn eval_step(&mut self, next_token: &MxArray, _logits: &MxArray, _budget_forced: bool) {
+                MxArray::async_eval_arrays(&[next_token]);
+            }
+
+            fn maintain_cache(&mut self, _step: i32) {}
+
+            fn supports_token_pipeline(&self) -> bool {
+                self.supports_pipeline
+            }
+
+            fn forward_with_lazy_token(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                self.lazy_forward_calls.fetch_add(1, Ordering::Relaxed);
+                self.forward(input_ids)
+            }
+
+            fn commit_lazy_token(&mut self, _token_id: u32) -> Result<()> {
+                Ok(())
+            }
+
+            fn rollback_lazy_step(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct SuppressedOpenPagedBackend {
+            tokenizer: Arc<Qwen3Tokenizer>,
+            prefill_pair: (u32, u32),
+            decode_pairs: Vec<(u32, u32)>,
+            supports_pipeline: bool,
+            lazy_forward_calls: Arc<AtomicUsize>,
+            captured_generated: Arc<std::sync::Mutex<Vec<u32>>>,
+        }
+
+        impl ChatBackend for SuppressedOpenPagedBackend {
+            type Decode<'a>
+                = RankedPagedDecode
+            where
+                Self: 'a;
+
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                Ok(self.tokenizer.clone())
+            }
+            fn family_name(&self) -> &'static str {
+                "inkling2_paged_ar_mock"
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(EOS)
+            }
+            fn policy(&self) -> ThinkingPolicy {
+                ThinkingPolicy::OpenTokenHonoring
+            }
+            fn think_end_for_turn(
+                &self,
+                _config: &ChatConfig,
+                _tok: &Qwen3Tokenizer,
+            ) -> ThinkEndResolution {
+                ThinkEndResolution::with_open_token(OPEN, Arc::from([CLOSE]))
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &[]
+            }
+            fn reset_caches(&mut self, _scope: ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!()
+            }
+            fn begin_decode(&mut self, _turn: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
+                unreachable!()
+            }
+            fn finalize_turn(&self, args: FinalizeArgs<'_>) -> Result<ChatResult> {
+                *self.captured_generated.lock().expect("captured poisoned") =
+                    args.generated_tokens.to_vec();
+                Ok(ChatResult {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    thinking: None,
+                    thinking_enabled: args.thinking_enabled,
+                    num_tokens: args.generated_tokens.len() as u32,
+                    prompt_tokens: args.prompt_tokens,
+                    reasoning_tokens: args.reasoning.tokens,
+                    reasoning_close: args.reasoning.close_name(),
+                    reasoning_cut_at: args.reasoning.cut_at,
+                    reasoning_cycle_period: args.reasoning.cycle_period,
+                    reasoning_stray_closes: args.reasoning.reported_stray_closes(),
+                    finish_reason: args.finish_reason,
+                    raw_text: String::new(),
+                    public_raw_text: None,
+                    cached_tokens: 0,
+                    performance: args.performance,
+                })
+            }
+        }
+
+        impl PagedBackend for SuppressedOpenPagedBackend {
+            type PagedDecode<'a>
+                = RankedPagedDecode
+            where
+                Self: 'a;
+            type PrefixState = MockPrefix;
+
+            fn prime_prefix_state(
+                &mut self,
+                tokens: &[u32],
+                _reuse_cache: bool,
+                _block_size: usize,
+                _extra_keys: &[u64],
+                _cache_salt: u64,
+            ) -> Result<Self::PrefixState> {
+                Ok(MockPrefix {
+                    suffix_len: tokens.len().max(1),
+                })
+            }
+
+            fn paged_prefill(
+                &mut self,
+                _suffix: &[u32],
+                _prefix: &Self::PrefixState,
+                _stream: Stream,
+            ) -> Result<MxArray> {
+                ranked_logits(self.prefill_pair.0, self.prefill_pair.1, &[VOCAB])
+            }
+
+            fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+                Ok(RankedPagedDecode {
+                    steps: self.decode_pairs.clone(),
+                    cursor: 0,
+                    supports_pipeline: self.supports_pipeline,
+                    lazy_forward_calls: self.lazy_forward_calls.clone(),
+                })
+            }
+
+            fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {}
+            fn abort_paged_turn(&mut self) {}
+            fn reconcile_paged_request_tokens(
+                &mut self,
+                _prompt_len: usize,
+                _generated: &[u32],
+                _keep_all: bool,
+            ) -> bool {
+                true
+            }
+            fn save_paged_history(
+                &mut self,
+                _save_tokens: &[u32],
+                _generated: &[u32],
+                _keep_all: bool,
+                _reuse_cache: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tokenizer = tiny_qwen3_tokenizer();
+        let prompt = [0u32, 1, 2];
+        // Multimodal/image non-speculative paged AR plan (e.g. Inkling2 image turn
+        // or speculation disabled).
+        let mm_ar_plan = TurnPlan {
+            is_delta: false,
+            input_media: MediaCapabilities {
+                images: true,
+                audio: false,
+            },
+            context_media: MediaCapabilities::NONE,
+            use_paged_attention: true,
+            decoder: DecoderPlan::Autoregressive,
+        };
+
+        for supports_pipeline in [false, true] {
+            let lazy_forward_calls = Arc::new(AtomicUsize::new(0));
+            let captured_generated = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut backend = SuppressedOpenPagedBackend {
+                tokenizer: tokenizer.clone(),
+                prefill_pair: (OPEN, ANSWER_0),
+                decode_pairs: vec![(OPEN, ANSWER_1), (OPEN, EOS)],
+                supports_pipeline,
+                lazy_forward_calls: lazy_forward_calls.clone(),
+                captured_generated: captured_generated.clone(),
+            };
+            let config = ChatConfig {
+                temperature: Some(0.0),
+                top_k: Some(0),
+                top_p: Some(1.0),
+                min_p: Some(0.0),
+                max_new_tokens: Some(6),
+                max_consecutive_tokens: Some(0),
+                max_ngram_repeats: Some(0),
+                enable_mtp: Some(false),
+                thinking_token_budget: Some(0),
+                ..Default::default()
+            };
+            let params = crate::engine::params::extract_chat_params(&config);
+            let thinking = backend.thinking_setup(&config);
+            assert!(thinking.enabled);
+            assert_eq!(thinking.budget, Some(0));
+
+            let mut args = WholeTurnArgs {
+                tokens: &prompt,
+                tokenizer: &tokenizer,
+                eos_id: EOS,
+                config: &config,
+                params: &params,
+                thinking,
+                plan: mm_ar_plan,
+                sink: None,
+                cancelled: None,
+                media: no_media(),
+            };
+            let out = run_paged_turn(&mut backend, &mut args)
+                .unwrap_or_else(|e| panic!("run_paged_turn failed: {}", e.reason));
+            let TurnOutput::Complete(result) = out else {
+                panic!("sync turn must return TurnOutput::Complete");
+            };
+
+            let generated = captured_generated
+                .lock()
+                .expect("captured poisoned")
+                .clone();
+            assert_eq!(
+                generated,
+                vec![ANSWER_0, ANSWER_1, EOS],
+                "budget=0 paged AR (supports_pipeline={supports_pipeline}) must mask OPEN on prefill & decode and emit #2 answer tokens immediately"
+            );
+            assert!(!generated.contains(&OPEN));
+            assert!(!generated.contains(&CLOSE));
+            assert!(!result.thinking_enabled);
+            assert_eq!(result.finish_reason, "stop");
+            assert_eq!(result.reasoning_tokens, 0);
+            assert_eq!(result.reasoning_close, None);
+            assert_eq!(result.reasoning_cut_at, None);
+            assert_eq!(
+                lazy_forward_calls.load(Ordering::Relaxed),
+                0,
+                "pipelined lookahead must stay off while open-token suppression is active"
+            );
+        }
+
+        // Control: with thinking allowed (budget=None), the same logits emit OPEN
+        // and the pipelined stepper uses `forward_with_lazy_token`.
+        let lazy_forward_calls = Arc::new(AtomicUsize::new(0));
+        let captured_generated = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = SuppressedOpenPagedBackend {
+            tokenizer: tokenizer.clone(),
+            prefill_pair: (OPEN, ANSWER_0),
+            decode_pairs: vec![(OPEN, ANSWER_1), (OPEN, EOS)],
+            supports_pipeline: true,
+            lazy_forward_calls: lazy_forward_calls.clone(),
+            captured_generated: captured_generated.clone(),
+        };
+        let config = ChatConfig {
+            temperature: Some(0.0),
+            top_k: Some(0),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+            max_new_tokens: Some(3),
+            max_consecutive_tokens: Some(0),
+            max_ngram_repeats: Some(0),
+            enable_mtp: Some(false),
+            thinking_token_budget: None,
+            ..Default::default()
+        };
+        let params = crate::engine::params::extract_chat_params(&config);
+        let thinking = backend.thinking_setup(&config);
+        assert_eq!(thinking.budget, None);
+
+        let mut args = WholeTurnArgs {
+            tokens: &prompt,
+            tokenizer: &tokenizer,
+            eos_id: EOS,
+            config: &config,
+            params: &params,
+            thinking,
+            plan: mm_ar_plan,
+            sink: None,
+            cancelled: None,
+            media: no_media(),
+        };
+        let out = run_paged_turn(&mut backend, &mut args).expect("control paged AR turn");
+        assert!(matches!(out, TurnOutput::Complete(_)));
+        let generated = captured_generated
+            .lock()
+            .expect("captured poisoned")
+            .clone();
+        assert_eq!(generated, vec![OPEN, OPEN, OPEN]);
+        assert_eq!(lazy_forward_calls.load(Ordering::Relaxed), 2);
     }
 }

@@ -31,6 +31,7 @@ pub mod model;
 pub mod moe;
 pub mod paged_forward;
 pub mod persistence;
+pub(crate) mod sampled_tree;
 pub(crate) mod scheduled_dspark;
 pub mod scheduler;
 pub mod short_conv;

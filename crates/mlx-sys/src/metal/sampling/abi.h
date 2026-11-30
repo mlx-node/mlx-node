@@ -9,15 +9,22 @@ using Dflash2RowsWord = uint32_t;
 #define DFLASH2_ROWS_SHARDS 16u
 #define DFLASH2_ROWS_SHARD_THREADS 256u
 #define DFLASH2_ROWS_THREADS 1024u
+#define DFLASH2_ROWS_FULL_GROUPS 8u
+#define DFLASH2_ROWS_FULL_RANGES \
+  (DFLASH2_ROWS_FULL_GROUPS * (DFLASH2_ROWS_THREADS / 32u))
+#define DFLASH2_ROWS_FINALIZE_THREADS 256u
 #define DFLASH2_ROWS_MAX_TOP_K 256u
 #define DFLASH2_ROWS_MAX_CANDIDATES 64u
+#define DFLASH2_ROWS_TREE_CHILDREN 4u
 #define DFLASH2_ROWS_TOP_P 1u
 #define DFLASH2_ROWS_MIN_P 2u
+#define DFLASH2_ROWS_HAS_RULES 4u
 #define DFLASH2_ROWS_RECORD 4u
 
 // One dispatch over `rows` logits rows of `vocabulary` floats. The first
 // `drafted_rows` rows follow a draft token and hold `candidates` draft
-// candidates each. `top_k` is in 1..=DFLASH2_ROWS_MAX_TOP_K.
+// candidates each. `top_k` is in 0..=DFLASH2_ROWS_MAX_TOP_K (`0` disables
+// top-k and runs the full-vocabulary kernels).
 struct Dflash2RowsParams {
   Dflash2RowsWord vocabulary;
   Dflash2RowsWord rows;
@@ -35,4 +42,24 @@ struct Dflash2RowsMass {
   float maximum;
   float sum;
   Dflash2RowsWord admitted;
+};
+
+// Kept-token rule for one row when top_k == 0: a selectable token with
+// temperature-1 logprob key `k` and id `t` is kept iff
+// `k > key || (k == key && t >= first_id && t <= last_id)`.
+struct Dflash2RowsRule {
+  Dflash2RowsWord key;
+  Dflash2RowsWord first_id;
+  Dflash2RowsWord last_id;
+  Dflash2RowsWord pad;
+};
+
+// One range's share of a top_k == 0 row's unnormalized target distribution.
+struct Dflash2RowsRange {
+  float weight;
+  Dflash2RowsWord last;
+  Dflash2RowsWord kept;
+  Dflash2RowsWord positive;
+  float best_weight;
+  Dflash2RowsWord best_id;
 };
