@@ -32,7 +32,7 @@
     "@types/node": "26.6.11",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
-    "satori": "0.63.2",
+    "satori": "0.64.1",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
