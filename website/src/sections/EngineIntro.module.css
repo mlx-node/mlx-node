@@ -1,0 +1,68 @@
+/* C4 layout: copy 5 of 12 and the terminal 7 of 12 with a 48 px gap, centered; stacked below 860 px, copy first. */
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-12);
+}
+
+@media (min-width: 860px) {
+  .grid {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    align-items: center;
+    gap: var(--space-16);
+  }
+}
+
+.copy {
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+}
+
+.more {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-base);
+}
+
+.terminal {
+  min-width: 0;
+}
+
+.features {
+  margin-top: var(--space-16);
+}
+
+/* What a reader without JavaScript sees in place of the terminal: the three commands as text. */
+.plainCommands {
+  margin: 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: var(--space-5) var(--space-6);
+  background: var(--syn-bg);
+  color: var(--syn-variable);
+  font-family: var(--font-code);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-indent: 4ch each-line hanging;
+}
+
+/* The replay's caption has balanced lines, so its last word is never alone on a line. */
+.terminal [class*='_caption_'] {
+  text-wrap: balance;
+}
+
+/* On a phone more output lines wrap, and the window's 16 rows no longer hold the whole session: it would end with the
+   npm install line scrolled out of view, or start with the last prompt cut. These rows hold all of it. */
+@media (max-width: 429.98px) {
+  .terminal [style*='--tt-rows'] {
+    --tt-rows: 18 !important;
+  }
+}
+@media (max-width: 349.98px) {
+  .terminal [style*='--tt-rows'] {
+    --tt-rows: 20 !important;
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "extends": "./.void/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["DOM", "DOM.Iterable", "ESNext"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    // Own `paths` replace the ones .void/tsconfig.json gives, so the Void entry is repeated here.
+    "paths": {
+      "@/*": ["./src/*"],
+      "@dashboard/*": ["../packages/dashboard/ui/src/*"],
+      // The app's files would find the repository root's @types/react; one copy of React's types for both sides.
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "react-dom": ["./node_modules/@types/react-dom"],
+      "react-dom/*": ["./node_modules/@types/react-dom/*"],
+      "@void/md/pages": ["./.void/md.d.ts"],
+      "void/routes": ["./.void/routes.d.ts"]
+    },
+    "types": ["void/env", "vite-plus/client"]
+  },
+  "include": ["pages", "src", "scripts", "vite.config.ts", "void.config.ts", ".void"],
+  "exclude": ["node_modules", "dist"]
+}

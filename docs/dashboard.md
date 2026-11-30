@@ -1810,27 +1810,55 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
 - Untrusted text: model output and web results render as text. A link to a host that no search result or user message
   gave is plain text, never a link.
 - Markdown: every answer, Thinking body, Work report, plan and Sessions transcript message goes through `ChatMarkdown`
-  (`arc-x/chat-markdown/`), which runs `markstream-react` 2.0.32 with `stream-markdown-parser` 1.2.31 (both pinned
-  exactly; read the diff and rerun `__test__/chat-markdown-lib.test.ts` on a bump) on our own node components
-  (`md-nodes.tsx`). The parser setup is one function, `ui/src/lib/markstream-config.ts`:
+  (`arc-x/chat-markdown/`), which runs `markstream-react` 2.0.33 with `stream-markdown-parser` 1.2.32 (both pinned
+  exactly; read the diff and rerun `__test__/chat-markdown-lib.test.ts` on a bump, and check that markstream still looks
+  fences up in a spread copy of our node map, which the own `__proto__` and `constructor` entries of `md-nodes.tsx`
+  depend on) on our own node components (`md-nodes.tsx`). The parser setup is one function,
+  `ui/src/lib/markstream-config.ts`:
   - Raw HTML is never parsed: `<b>`, `<script>`, `<img>` and `<a href>` show as the text that was written.
   - Links: only http(s) opens, in a new window. In Chat only a host of the conversation is a link; any other link is
     its words and ` (host)`. Link words that name another host show the host the link opens. In Work every http(s)
     link opens and shows its host. File names, e-mail addresses and `www.` words are text (`ui/src/lib/link-rule.ts`).
   - An image is never loaded: it is "Image: alt" under the same link rule, and its alt text alone in a Thinking body.
   - `[n]` (1-99) that names a source of the answer is a source chip; any other `[n]` stays text.
-  - Code fences, Mermaid, D2 and diff fences included, are code panels. Math, footnotes, `:::` boxes, task boxes,
-    `==mark==`, `^sup^` and smart quotes are off. A `[1]: https://…` line stays visible. Bold next to CJK
-    punctuation works (`**说明**。`). `&amp;` shows as `&`.
+  - Code fences, Mermaid, D2 and diff fences included, are code panels. A fence whose first info word names one of the
+    32 languages of `ui/src/lib/code-lang.ts` is drawn in syntax colors; any other fence is plain text. Math,
+    footnotes, `:::` boxes, task boxes, `==mark==`, `^sup^` and smart quotes are off. A `[1]: https://…` line stays
+    visible. Bold next to CJK punctuation works (`**说明**。`). `&amp;` shows as `&`.
   - markstream's optional renderers (KaTeX, Mermaid, D2, infographics, stream-diffs) are aliased to a stub that fails
-    to load (`ui/vite.config.ts`, `ui/src/lib/markstream-off.ts`), so nothing is fetched, no worker starts and no
-    markstream stylesheet is loaded.
+    to load (`ui/vite.config.ts`, `ui/src/lib/markstream-off.ts`), so nothing is fetched, none of their workers
+    starts and no markstream stylesheet is loaded.
   - While an answer streams, new words fade in (under reduced motion they appear at once), a settled block keeps its
     object and is not drawn again, a half link shows its words, and a fence shows nothing until its first line.
     `scripts/dev/markdown-replay.ts` replays recorded answers chunk by chunk and prints the parse time per chunk.
   - A streaming parse and render that takes more than a frame (16 ms) holds the next text for 4× its cost, at most
     10 s (`paceHoldMs`), so a looping answer cannot freeze the window; the finished text is drawn at once.
     `markdown-replay.ts --hostile` prints the main thread's busy and free time on two such answers.
+  - Syntax colors (`ui/src/lib/code-highlight.ts`): one module worker (`code-highlight.worker.ts`, its own file in the
+    build, started on the first colored block) runs Shiki's TextMate tokenizer (`@shikijs/primitive`) on its JavaScript
+    regex engine with 29 grammars of `@shikijs/langs`, all pinned to 4.6.0, so no regex runs on the main thread and the
+    CSP is unchanged (`script-src 'self'`; no WebAssembly, eval or fetch). Each block is one session in the worker: only
+    the text after the part already read is sent, one request is in flight per block and the newest text wins, a text
+    that does not extend the old one starts the session over, and the worker gives each block 8 ms in turn and at most
+    5 s per pass. The tokens come back as roles and are drawn as React text and spans, never as HTML, so the text is
+    always exactly the code; lines past 2,000 lines or 200,000 characters stay plain, and so do a line over 5,000
+    characters (20,000 for `ownText`, our own text in System One's code tab and API drawer) with the rest of its block,
+    a line over 5,000 tokens, and the open last line while it has over 1,000 tokens, since it is drawn again on each
+    update (Markdown drops a fence's final line feed, so a finished block's last line also counts as open). Each line is
+    its own block, and all blocks share one budget of 5,000 new nodes per frame (a token or a line each; the open last
+    line's redraws come on top), so many blocks at once (a remount from the cache too) show their rest plain for a few
+    frames; each span has 0.01px of block padding, which changes no layout but gives it a box, since Chromium hit-tests
+    color-only spans in time quadratic in the spans of a line. One regex search cannot be stopped, so the worker reports
+    each line before it reads it, and after 250 ms of silence (1 s on a grammar's first line) the page ends the worker,
+    draws the rest of that block plain, starts a new worker for the other blocks and, per grammar and kept apart for
+    model text and our own, skips lines as long in that window (half as long after a second end, all after a third).
+    After 8 ends in a window, a failed start, two crashes in a row, or with no `Worker` (the tests), every block is
+    plain text. Markdown loads the 22 of our grammars it embeds first, since Shiki rebuilds it when one loads later;
+    settled blocks are kept for a remount (at most 32 blocks, 1,000,000 characters and 200,000 tokens in all, and none
+    over 200,000 characters or 100,000 tokens), and a fence named `constructor` or `__proto__` is a plain code block.
+    The colors are the `--code-*` variables of `styles/tokens.css`, the same values as `CODE_PALETTE` in
+    `ui/src/lib/code-theme.ts` (a file with no imports, for the website), and tool output, arguments and logs stay
+    plain.
 - Rename (`F2`) and delete work from the bar, the list and the palette; both are off while an answer runs.
 - The list (`arc-x/conversation-list`, `pages/chat/list-pane.tsx`): Chat in day groups (Today, Yesterday, Previous 7
   days, Previous 30 days, then months). Work in one group per folder (`groupByFolder` in `lib/conversations.ts`, the

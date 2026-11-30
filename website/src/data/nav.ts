@@ -1,0 +1,104 @@
+import { RELEASE, REPO } from './links.ts';
+import { packagesIn, type PackageRow } from './packages.ts';
+import type { HeaderSection } from './routes.ts';
+
+/**
+ * The header's destinations (B2), as data. SiteTop turns the icon keys into icons and adds the app icon to the feature
+ * card; scripts/check-site.mjs reads every href here, because a closed menu is not in the built HTML (J6). The `.ts`
+ * extensions let plain node import this file.
+ */
+export interface NavLink {
+  label: string;
+  description: string;
+  href: string;
+  /** A key of the icon table in SiteTop: a package's short name or one of the app keys. */
+  icon: string;
+}
+
+export interface NavMenu {
+  value: HeaderSection;
+  label: string;
+  groups: { title: string; links: NavLink[] }[];
+  feature?: { title: string; description: string; cta: string; href: string };
+}
+
+export interface NavPage {
+  value: HeaderSection;
+  label: string;
+  href: string;
+}
+
+const packageLink = (row: PackageRow): NavLink => ({
+  label: row.name,
+  description: row.menu,
+  href: row.docs,
+  icon: row.short,
+});
+
+export const navItems: (NavMenu | NavPage)[] = [
+  {
+    value: 'portato',
+    label: 'Portato',
+    groups: [
+      {
+        title: 'The app',
+        links: [
+          {
+            label: 'What Portato does',
+            description: 'Chat, Work and the Control Panel',
+            href: '/portato',
+            icon: 'app',
+          },
+          {
+            label: 'Download',
+            description: 'macOS, and two preview builds',
+            href: '/portato#download',
+            icon: 'download',
+          },
+          {
+            label: 'Portato guide',
+            description: 'Install, first run, permissions',
+            href: '/docs/portato',
+            icon: 'guide',
+          },
+        ],
+      },
+    ],
+    feature: {
+      title: 'Download for Mac',
+      description: 'Apple Silicon, macOS 26.2 or newer.',
+      cta: 'Open the latest release',
+      href: RELEASE,
+    },
+  },
+  {
+    value: 'libraries',
+    label: 'Libraries',
+    groups: [
+      { title: 'Run models', links: packagesIn('run').map(packageLink) },
+      { title: 'More jobs', links: packagesIn('more').map(packageLink) },
+    ],
+  },
+  { value: 'docs', label: 'Docs', href: '/docs' },
+  { value: 'models', label: 'Models', href: '/docs/models' },
+  { value: 'performance', label: 'Performance', href: '/docs/performance' },
+];
+
+export const navActions = [
+  { label: 'GitHub', href: REPO },
+  { label: 'Download', href: RELEASE, variant: 'primary' as const },
+];
+
+/** Every destination of the header: menu links, feature cards, top-level pages and actions. */
+export function navHrefs(): { label: string; href: string }[] {
+  const out: { label: string; href: string }[] = [];
+  for (const item of navItems) {
+    if ('href' in item) out.push({ label: item.label, href: item.href });
+    else {
+      for (const group of item.groups) for (const link of group.links) out.push({ label: link.label, href: link.href });
+      if (item.feature) out.push({ label: item.feature.cta, href: item.feature.href });
+    }
+  }
+  for (const action of navActions) out.push({ label: action.label, href: action.href });
+  return out;
+}

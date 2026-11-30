@@ -1,0 +1,177 @@
+/* Three blocks 48 px apart; each table is its own bordered card at the full width of the box. The middle block has no
+   card: a frame would take room from the orbit. */
+.blocks {
+  display: grid;
+  gap: var(--space-16);
+}
+
+.block {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+/* The block lead with the motion control on its line; the control wraps to its own line, right aligned, on a phone. */
+.leadRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  min-width: 0;
+}
+
+.leadRow .pause {
+  margin-inline-start: auto;
+}
+
+/* A 44 px touch area. Arc's small button grows its padding box, which is 2 px shorter than the button (the border). */
+@media (pointer: coarse) {
+  .leadRow .pause::after {
+    top: calc((100% - 44px) / 2);
+    bottom: calc((100% - 44px) / 2);
+  }
+}
+
+/* Reduced motion already holds the orbit still, so there is nothing to pause. */
+@media (prefers-reduced-motion: reduce) {
+  .leadRow .pause {
+    display: none;
+  }
+}
+
+.centerMark {
+  display: block;
+  width: 62%;
+  height: auto;
+}
+
+/* A maker with no mark in the licensed set shows its initials as text. --tile is the chip size the orbit sets on its
+   stage (the card's 40 px mark has none); the letters follow the chip only, so larger page text never pushes them out. */
+.letters {
+  color: var(--foreground);
+  font-size: min(calc(var(--tile, 40px) * 0.3), 14px);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: nowrap;
+  /* The letters are wider than the mark's box; the negative margins let the box's grid center them, not start them. */
+  margin-inline: -1em;
+}
+
+/* Our content of the orbit's idle slot: left aligned and full width in both layouts. */
+.idle {
+  display: grid;
+  gap: var(--space-3);
+  justify-self: stretch;
+  min-width: 0;
+  font-size: 0.875rem;
+  line-height: var(--leading-body);
+  text-align: start;
+}
+
+.hint {
+  margin: 0;
+  color: var(--text-secondary);
+  text-wrap: balance;
+}
+
+.hintName {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+/* Stacked layout (phones): the line names the chosen maker, so it keeps two lines of room and the list never moves.
+   The slot sits 16 px under the orbit, about the space above it. */
+:global([data-layout='stack']) .hint {
+  min-height: 2lh;
+}
+
+:global([data-layout='stack']) [data-slot][data-slot]:has(> .idle) {
+  padding-top: 0;
+}
+
+@media (hover: none) {
+  .keys {
+    display: none;
+  }
+}
+
+/* Every maker with its families: up to three columns of at least 9.5rem, at most 45rem wide; a group never splits
+   across columns. Each group hangs on a thin rule, which turns to the accent while its maker is chosen in the orbit. */
+.byMaker {
+  max-width: 45rem;
+  margin: 0 0 calc(var(--space-4) * -1);
+  columns: 3 9.5rem;
+  column-gap: var(--space-6);
+  font-size: 0.875rem;
+  line-height: var(--leading-body);
+}
+
+.group {
+  break-inside: avoid;
+  padding-bottom: var(--space-4);
+}
+
+.group > * {
+  margin: 0;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--border);
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.group dt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+/* A wrapped family name hangs its second line, so it never reads as two names. */
+.group dd {
+  padding-top: 2px;
+  padding-inline-start: calc(10px + 1em);
+  color: var(--text-secondary);
+  text-indent: -1em;
+}
+
+.group[data-chosen] > * {
+  border-inline-start-color: var(--accent);
+}
+
+.group[data-chosen] dt {
+  color: var(--accent);
+}
+
+/* The maker's mark beside its name, the same mark as its chip. */
+.groupMark {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+/* Beside the wide orbit the list has two columns of 164 px, so it takes the compact text size there. */
+@container orbit-logos (min-width: 760px) {
+  .idle,
+  .idle .byMaker {
+    font-size: var(--text-sm);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .group > * {
+    transition-duration: var(--duration-instant);
+  }
+}
+
+/* The note under the orbit keeps its link whole and has room for the sentence and the link on one line. */
+.block > .guide {
+  max-width: 80ch;
+}
+
+.nowrap {
+  white-space: nowrap;
+}

@@ -1,0 +1,13 @@
+/* The no-script FAQ: native details elements drawn with the faq-section classes. */
+.summary {
+  list-style: none;
+}
+
+.summary::-webkit-details-marker {
+  display: none;
+}
+
+.details[open] .icon {
+  color: var(--foreground);
+  transform: rotate(45deg);
+}

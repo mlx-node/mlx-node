@@ -1,0 +1,116 @@
+{
+  "machine": "Apple M5 Max, 40 GPU cores, 128 GB",
+  "llamacppQwen": {
+    "model": "Qwen3.8-27B UD-Q4_K_XL (GGUF, same file in both runtimes)",
+    "date": "2026-09-09",
+    "os": "macOS 26.6.2",
+    "runs": "median of 3",
+    "setup": "greedy, 512 new tokens, no speculative decoding, matched 2,048-token prefill chunks, BF16 K/V in mlx-node, F16 in llama.cpp",
+    "commits": { "mlxNode": "c14e55847c8f", "llamaCpp": "a14dba686aaa" },
+    "source": "https://github.com/mlx-node/mlx-node/issues/142",
+    "rows": [
+      {
+        "promptTokens": 6219,
+        "prefill": [810.5, 639.0],
+        "prefillRatio": 1.268,
+        "decode": [25.76, 24.52],
+        "decodeRatio": 1.051,
+        "prefillRange": [
+          [803.6, 814.2],
+          [624.3, 640.3]
+        ]
+      },
+      {
+        "promptTokens": 18754,
+        "prefill": [778.2, 495.9],
+        "prefillRatio": 1.569,
+        "decode": [24.86, 21.85],
+        "decodeRatio": 1.138,
+        "prefillRange": [
+          [775.4, 779.7],
+          [415.6, 527.4]
+        ]
+      },
+      {
+        "promptTokens": 32488,
+        "prefill": [546.4, 419.4],
+        "prefillRatio": 1.303,
+        "decode": [20.63, 20.66],
+        "decodeRatio": 0.999,
+        "prefillRange": [
+          [519.9, 634.0],
+          [382.1, 422.4]
+        ],
+        "note": "background desktop graphics allowed"
+      }
+    ]
+  },
+  "llamacppGemma": {
+    "model": "Gemma 4 12B IT QAT Q4_0 (GGUF)",
+    "date": "2026-09-10",
+    "runs": "median of 3",
+    "setup": "greedy, 256 new tokens, BF16 K/V in both, 512-token prefill chunks, desktop apps active",
+    "source": "https://github.com/mlx-node/mlx-node/issues/142#issuecomment-5629164002",
+    "rows": [
+      {
+        "promptTokens": 7733,
+        "prefill": [1153.2, 1252.0],
+        "prefillRatio": 0.921,
+        "decode": [50.53, 48.7],
+        "decodeRatio": 1.038
+      },
+      {
+        "promptTokens": 40528,
+        "prefill": [1000.4, 740.9],
+        "prefillRatio": 1.35,
+        "decode": [39.84, 35.29],
+        "decodeRatio": 1.129
+      },
+      {
+        "promptTokens": 66904,
+        "prefill": [872.1, 526.5],
+        "prefillRatio": 1.656,
+        "decode": [34.05, 28.8],
+        "decodeRatio": 1.182
+      }
+    ]
+  },
+  "chats": {
+    "model": "Qwen3.8-27B UD-Q4_K_XL with its DFlash2 draft",
+    "date": "2026-11-17",
+    "runs": "one trial per case",
+    "setup": "20 tools, thinking on, temperature 1.0",
+    "source": "https://github.com/mlx-node/mlx-node/blob/main/docs/concurrent-inference.md#dflash2-lanes-qwen35-dense",
+    "rows": [
+      { "chats": 2, "sumTokPerSec": 86.75, "ratio": 1.57, "baselineTokPerSec": 55.38 },
+      { "chats": 3, "sumTokPerSec": 98.12, "ratio": 1.62, "baselineTokPerSec": null },
+      { "chats": 4, "sumTokPerSec": 115.03, "ratio": 1.9, "baselineTokPerSec": null }
+    ],
+    "baselineNote": "The 3-chat and 4-chat rows come from 300-token replies with their own one-chat baseline, which the source does not print. Never divide their totals by 55.38.",
+    "restart": { "conversationTokens": 25276, "cachedTokens": 25264, "prefillMs": 146, "firstStartPrefillMs": 36255 },
+    "secondRun": {
+      "date": "2026-11-18",
+      "tools": 8,
+      "rows": [
+        { "case": "Two chats, 25K tokens of history", "chats": 2, "about": 1.45, "stepRatio": [1.41, 1.66] },
+        { "case": "Two chats, 150K tokens of history", "chats": 2, "stepRatio": [1.34, 1.39] },
+        { "case": "Three chats", "chats": 3, "stepRatio": [1.65, 1.69] },
+        { "case": "Four chats", "chats": 4, "stepRatio": [1.88, 1.98] }
+      ],
+      "plainBesideDraftRatio": 0.29
+    }
+  },
+  "deepseek": {
+    "model": "DeepSeek V4.1 Flash UD-Q4_K_XL (9-file GGUF, about 500 GB)",
+    "date": "2026-10-28",
+    "setup": "internal SSD, greedy, 32 new tokens, each prompt cold, other apps holding about 69 GiB",
+    "source": "https://github.com/mlx-node/mlx-node/blob/main/docs/models.md#deepseek-v41-flash",
+    "rows": [
+      { "prompt": "64 tokens", "ttftSec": 7.89, "decodeTokPerSec": 2.09, "peakGiB": 23.6 },
+      { "prompt": "The next turn", "ttftSec": 6.83, "decodeTokPerSec": 2.49, "peakGiB": 23.6 },
+      { "prompt": "1K tokens", "ttftSec": 26.45, "decodeTokPerSec": 2.5, "peakGiB": 25.2 },
+      { "prompt": "8K tokens", "ttftSec": 87.67, "decodeTokPerSec": 2.23, "peakGiB": 29.7 }
+    ],
+    "withLargerCache": { "cacheGiB": [20, 24], "decodeTokPerSec": [2.6, 3.0] }
+  }
+}

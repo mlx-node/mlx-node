@@ -1,0 +1,52 @@
+/* Each thumbnail (a button, or without JavaScript a link) gets the hairline every other capture on the site has (E5),
+   drawn over the picture so a white window still has an edge on a white page. */
+.root :is(button, a)[aria-label^='Open ']::after {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--shot-border);
+  border-radius: inherit;
+  content: '';
+  pointer-events: none;
+}
+
+/* Each thumbnail names its page on the picture, at its bottom left, so four dense windows can be told apart without
+   opening one. The names are set per photo by Gallery.tsx. The thumbnail's aria-label is its accessible name, so a
+   screen reader reads the label, not this text. */
+.root :is(button, a)[aria-label^='Open ']::before {
+  position: absolute;
+  z-index: 1;
+  bottom: var(--space-2);
+  left: var(--space-2);
+  max-width: calc(100% - var(--space-4));
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 2px var(--space-3);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.root :is(button, a)[aria-label^='Open ']:nth-of-type(1)::before {
+  content: var(--tile-name-1);
+}
+.root :is(button, a)[aria-label^='Open ']:nth-of-type(2)::before {
+  content: var(--tile-name-2);
+}
+.root :is(button, a)[aria-label^='Open ']:nth-of-type(3)::before {
+  content: var(--tile-name-3);
+}
+.root :is(button, a)[aria-label^='Open ']:nth-of-type(4)::before {
+  content: var(--tile-name-4);
+}
+
+/* On a phone one picture per row, so a thumbnail is as wide as the column. */
+@media (max-width: 559px) {
+  .root [class*='_rows_'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

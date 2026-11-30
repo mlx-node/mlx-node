@@ -36,6 +36,7 @@ import { ToastBridge } from '../../../ui/src/lib/toast';
 import { ArcLink } from '../../../ui/src/shell/arc-link';
 import { type ThemePreference, initTheme, useTheme } from '../../../ui/src/theme/theme';
 import { CatalogCardSection } from './catalog-sections';
+import { CodeHighlightSection } from './code-sections';
 import {
   AgentTimelineSection,
   BarListSection,
@@ -570,6 +571,12 @@ function Gallery(): ReactElement {
         note="A streaming answer: Writing shimmers and new blocks fade in per step, then it settles."
       >
         <MessageSection />
+      </Section>
+      <Section
+        title="Code highlight"
+        note="Python, TypeScript, shell, JSON and diff fences in syntax colors; the untagged and the Ruby fence stay plain. The second answer streams 7 characters every 10 ms. The last panel is 2,000 lines."
+      >
+        <CodeHighlightSection />
       </Section>
       <Section
         title="PlanList, EventRow, RuleLabel, ThreadMark"

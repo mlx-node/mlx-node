@@ -16,6 +16,7 @@ import type {
 } from 'stream-markdown-parser';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
+import { codeLabel, codeLanguage } from '../../../lib/code-lang';
 import { githubRef } from '../../../lib/github-ref';
 import { citeNumber, linkView, type LinkRule, type LinkView } from '../../../lib/link-rule';
 import { nodeWords } from '../../../lib/markstream-config';
@@ -64,9 +65,16 @@ function Code(props: NodeProps): ReactNode {
   const code = String(node.diff === true ? node.raw : (node.code ?? ''));
   // A fence whose first line is still arriving draws nothing yet.
   if (node.loading === true && code === '') return null;
+  // A diff fence shows its +/- text. Any other fence names its language in its info text, which is model text.
+  const language = node.diff === true ? 'diff' : codeLanguage(node.language);
   return (
     <div className={styles.block}>
-      <CodePanel code={code.endsWith('\n') ? code.slice(0, -1) : code} label="code" wrap />
+      <CodePanel
+        code={code.endsWith('\n') ? code.slice(0, -1) : code}
+        label={codeLabel(language)}
+        language={language}
+        wrap
+      />
     </div>
   );
 }
@@ -257,7 +265,8 @@ function Rule(): ReactElement {
 
 /**
  * Every node type ChatMarkdown draws itself. markstream keeps paragraph, strong, emphasis, strikethrough and hard
- * break; its text component draws the words (through `Text`). Code, Mermaid, D2 and infographic fences are all code.
+ * break; its text component draws the words (through `Text`). Code, Mermaid, D2 and infographic fences are all code;
+ * a fence that names a known language is drawn in syntax colors.
  */
 export const NODES: CustomComponentMap = {
   text: only('text', Text),
@@ -280,3 +289,8 @@ export const NODES: CustomComponentMap = {
   inline_code: only('inline_code', InlineCode),
   thematic_break: only('thematic_break', Rule),
 };
+
+// markstream looks a fence up by its lowercased first info word in a spread copy of this map (so a null prototype
+// does not survive): `constructor` and `__proto__`, the lowercase members of Object.prototype, reached Object and
+// crashed the whole answer. As own entries they draw the fence as plain code.
+for (const name of ['constructor', '__proto__']) Object.defineProperty(NODES, name, { value: Code, enumerable: true });

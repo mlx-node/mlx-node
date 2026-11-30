@@ -2,15 +2,24 @@ import { animate } from 'motion/react';
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react';
 
 import { cn } from '../../../lib/cn';
+import type { CodeLang } from '../../../lib/code-lang';
 import { CopyButton } from '../../arc/copy-button/copy-button';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
 import styles from './code-panel.module.css';
+import { HighlightedCode } from './highlighted-code';
 
 export interface CodePanelProps {
   code: string;
   /** Names the block for assistive tech and the copy button. */
   label?: string;
+  /** Draws the code in this language's syntax colors. Without it the panel is plain text. */
+  language?: CodeLang;
+  /**
+   * Our own code wrote the text (a fixed template around the user's input), not a model: lines up to the longer caps
+   * of `lib/code-highlight.ts` are colored. Never set it for model text.
+   */
+  ownText?: boolean;
   /** Show this many lines, then a "Show n more lines" toggle. */
   maxLines?: number;
   /** Wrap long lines instead of scrolling sideways. */
@@ -24,8 +33,16 @@ function lineCount(code: string): number {
   return code.endsWith('\n') ? lines - 1 : lines;
 }
 
-/** A mono well with a copy button; no syntax colors. */
-export function CodePanel({ code, label, maxLines, wrap = false, className }: CodePanelProps): ReactElement {
+/** A mono well with a copy button. Plain text unless `language` is set. */
+export function CodePanel({
+  code,
+  label,
+  language,
+  ownText = false,
+  maxLines,
+  wrap = false,
+  className,
+}: CodePanelProps): ReactElement {
   const staticMotion = useStaticMotion();
   const total = lineCount(code);
   const clamps = maxLines !== undefined && maxLines > 0 && total > maxLines;
@@ -63,10 +80,12 @@ export function CodePanel({ code, label, maxLines, wrap = false, className }: Co
   const hidden = clamps ? total - (maxLines ?? 0) : 0;
 
   return (
-    <figure className={cn(styles.root, className)} aria-label={label}>
+    <figure className={cn(styles.root, className)} aria-label={label} data-language={language}>
       <div ref={clipRef} className={styles.clip} data-collapsed={collapsed ? '' : undefined} style={clipStyle}>
         <pre className={styles.code} data-wrap={wrap ? '' : undefined}>
-          <code>{code}</code>
+          <code>
+            {language === undefined ? code : <HighlightedCode code={code} language={language} ownText={ownText} />}
+          </code>
         </pre>
       </div>
       <CopyButton

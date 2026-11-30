@@ -1,0 +1,184 @@
+/* The docs frame (D0). One column below 900 px (the nav would leave the article too narrow for code); the nav joins at
+   900 px and the outline at 1180 px, the first width where the article keeps its full 72ch beside both. The article is
+   at most 72ch, and from 1280 px 760 px so fences and tables hold 91 characters; running text keeps 72ch (style.css). */
+.shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-10);
+  justify-content: center;
+  max-width: 1360px;
+  margin-inline: auto;
+  padding: var(--space-10) var(--space-8) clamp(64px, 9vw, 112px);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: var(--text-base);
+}
+
+.nav,
+.toc {
+  display: none;
+}
+
+.main {
+  min-width: 0;
+}
+
+/* Narrow screens: two closed groups above the article. */
+.folds {
+  display: grid;
+  gap: var(--space-3);
+  margin-bottom: var(--space-8);
+}
+
+@media (max-width: 559px) {
+  .shell {
+    padding-inline: var(--space-4);
+    padding-top: var(--space-6);
+  }
+}
+
+@media (min-width: 900px) {
+  .nav {
+    display: block;
+  }
+  .menuFold {
+    display: none;
+  }
+}
+
+/* Under 1280 px the columns are not centered: the nav starts on the header's left edge, as the mark does, and the
+   free space falls to the right of the article. */
+@media (min-width: 900px) and (max-width: 1279.98px) {
+  .shell {
+    grid-template-columns: 220px minmax(0, 1fr);
+    justify-content: start;
+  }
+  .main {
+    max-width: 72ch;
+  }
+}
+
+@media (min-width: 1180px) and (max-width: 1279.98px) {
+  .shell {
+    grid-template-columns: 200px minmax(0, 1fr) 200px;
+    gap: var(--space-8);
+  }
+}
+
+@media (min-width: 1180px) {
+  .toc {
+    display: block;
+  }
+  .folds {
+    display: none;
+  }
+}
+
+@media (min-width: 1280px) {
+  .shell {
+    grid-template-columns: 220px minmax(0, 760px) 200px;
+    gap: var(--space-10);
+  }
+}
+
+/* The nav and the outline stay in view under the 60 px header, 16 px below it, with 16 px to spare at the bottom.
+   In a window too short for the whole nav (under 720 px) it is not sticky: it scrolls with the page, so its last
+   link is never cut at the bottom of a box. */
+.nav,
+.toc {
+  position: sticky;
+  top: 76px;
+  align-self: start;
+  max-height: calc(100vh - 92px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (max-height: 719.98px) {
+  .nav {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+}
+
+.fold {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.summary {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 0 var(--space-4);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+
+.summary::-webkit-details-marker {
+  display: none;
+}
+
+.chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.fold[open] .chevron {
+  transform: rotate(180deg);
+}
+
+.foldBody {
+  padding: 0 var(--space-1) var(--space-3);
+}
+
+.outline {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0 var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  list-style: none;
+}
+
+.outline a {
+  display: block;
+  padding: 6px var(--space-3);
+  border-radius: 10px;
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+
+.outline li[data-level='2'] a {
+  padding-left: var(--space-8);
+}
+
+/* Touch screens: 40 px rows. */
+@media (pointer: coarse) {
+  .outline a {
+    display: flex;
+    min-height: 40px;
+    align-items: center;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .outline a:hover {
+    color: var(--foreground);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chevron {
+    transition: none;
+  }
+}

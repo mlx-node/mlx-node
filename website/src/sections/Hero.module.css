@@ -1,0 +1,24 @@
+/* The hero's media row has no gap above it in the centered layout; this spaces the capture from the meta line. */
+.shot {
+  margin-top: var(--space-16);
+}
+
+/* A model or machine name stays on one line in the caption (the line breaker would split Qwen3.8-27B at its hyphen). */
+.name {
+  white-space: nowrap;
+}
+
+@media (max-width: 559px) {
+  .shot {
+    margin-top: var(--space-10);
+  }
+}
+
+/* The hero's own gutter is 32 px, the sections' 24: from 560 to 1183 px the window reaches 8 px into it on each side,
+   so its frame starts on the same edge as every section below. From 1184 px it is 1120 wide, as the Work window on
+   /portato is. */
+@media (min-width: 560px) and (max-width: 1183.98px) {
+  .shot {
+    margin-inline: -8px;
+  }
+}

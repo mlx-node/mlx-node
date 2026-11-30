@@ -1,0 +1,71 @@
+.figure {
+  container: mock / inline-size;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.wide {
+  display: none;
+}
+
+.narrow {
+  max-width: 720px;
+  margin-inline: auto;
+}
+
+@container mock (min-width: 840px) {
+  .wide {
+    display: block;
+  }
+  .narrow {
+    display: none;
+  }
+}
+
+/* The look a capture had (E5): a hairline, drawn as a shadow so it takes no width (the window is exactly 1120 at
+   1280), and the site's resting shadow token. */
+.frame {
+  overflow: hidden;
+  border-radius: 10px;
+  box-shadow:
+    0 0 0 1px var(--shot-border),
+    var(--shadow-resting);
+}
+
+/* The window's macOS traffic lights. In the app macOS draws them in the title bar's 74 px gap (at x 14, y 14, the
+   window's trafficLightPosition); a picture has to draw them itself. Their colors are the system's, in both themes. */
+.wide [data-titlebar] > [class*='_lights_'] {
+  position: relative;
+}
+.wide [data-titlebar] > [class*='_lights_']::before {
+  position: absolute;
+  top: 50%;
+  left: 14px;
+  width: 52px;
+  height: 12px;
+  margin-top: -6px;
+  background:
+    radial-gradient(circle at 6px 6px, #ff5f57 5.25px, #e0443e 5.5px 6px, transparent 6.25px),
+    radial-gradient(circle at 26px 6px, #febc2e 5.25px, #dea123 5.5px 6px, transparent 6.25px),
+    radial-gradient(circle at 46px 6px, #28c840 5.25px, #1aab29 5.5px 6px, transparent 6.25px);
+  content: '';
+}
+
+/* Balanced lines, so no word is left alone on the last one. While the pane shows, the caption is as wide as the pane
+   at most (720), so it never reaches past the picture. */
+.caption {
+  max-width: 720px;
+  margin-top: var(--space-4);
+  margin-inline: auto;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-align: center;
+  text-wrap: balance;
+}
+
+@container mock (min-width: 840px) {
+  .caption {
+    max-width: none;
+  }
+}
