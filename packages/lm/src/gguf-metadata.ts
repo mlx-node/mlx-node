@@ -3,8 +3,6 @@ import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from
 import { open, readdir, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
-import { parseGgufFileName } from './gguf-name.js';
-
 const MAX_GGUF_LENGTH = 256 * 1024 * 1024;
 const SCALAR_BYTES = new Map([
   [0, 1],
@@ -273,42 +271,46 @@ class Qwen3TensorShapeTracker {
 interface SplitTarget {
   readonly stem: string;
   readonly total: number;
-  readonly skipOrdinal: number | undefined;
   readonly extension: string;
-  readonly ofSeparator: string;
 }
 
-function splitTargetFor(name: string, splitCount: number | undefined): SplitTarget | undefined {
-  const parsed = parseGgufFileName(name);
-  if (parsed === undefined) return undefined;
-  const hasFilenameSplit =
-    parsed.shards > 1 && parsed.shards <= MAX_SPLIT_SHARDS && parsed.ordinal >= 1 && parsed.ordinal <= parsed.shards;
-  const hasMetadataSplit = splitCount !== undefined && splitCount > 1 && splitCount <= MAX_SPLIT_SHARDS;
-  if (!hasFilenameSplit && !hasMetadataSplit) return undefined;
-  const total = hasFilenameSplit ? parsed.shards : splitCount!;
-  const extension = name.slice(-5);
+/**
+ * Mirrors native `resolve_main_parts` + `resolve_gguf_shards`
+ * (`crates/mlx-core/src/utils/gguf_source.rs`, `gguf.rs`): a file is split only
+ * when part 1 declares `split.count` in `2..=MAX_SPLIT_SHARDS`, `split.no` is
+ * absent or `0`, and the filename matches `<stem>-00001-of-<count:05>.gguf`
+ * (literal lowercase `-of-`, case-insensitive `.gguf`).
+ */
+function splitTargetFor(
+  name: string,
+  splitCount: bigint | undefined,
+  splitNo: bigint | undefined,
+): SplitTarget | undefined {
+  if (splitCount === undefined || splitCount <= 1n || splitCount > BigInt(MAX_SPLIT_SHARDS)) return undefined;
+  if (splitNo !== undefined && splitNo !== 0n) return undefined;
+  if (name.length <= 5 || name.slice(-5).toLowerCase() !== '.gguf') return undefined;
+  const total = Number(splitCount);
   const base = name.slice(0, -5);
-  const ofStart = base.length - SPLIT_DIGITS - 4;
-  const ofSeparator = hasFilenameSplit && ofStart >= 0 ? base.slice(ofStart, ofStart + 4) : '-of-';
+  const suffix = `-00001-of-${String(total).padStart(SPLIT_DIGITS, '0')}`;
+  if (!base.endsWith(suffix)) return undefined;
   return {
-    stem: parsed.stem,
+    stem: base.slice(0, -suffix.length),
     total,
-    skipOrdinal: hasFilenameSplit ? parsed.ordinal : undefined,
-    extension,
-    ofSeparator,
+    extension: name.slice(-5),
   };
 }
 
-function selectSplitSiblingNames(name: string, entries: readonly string[], target: SplitTarget): string[] {
+function selectSplitSiblingNames(entries: readonly string[], target: SplitTarget): string[] {
+  const totalDigits = String(target.total).padStart(SPLIT_DIGITS, '0');
+  const expectedByStem = new Map<string, number>();
+  for (let part = 2; part <= target.total; part++) {
+    expectedByStem.set(`${target.stem}-${String(part).padStart(SPLIT_DIGITS, '0')}-of-${totalDigits}`, part);
+  }
   const matches: Array<{ ordinal: number; entry: string }> = [];
   for (const entry of entries) {
-    if (entry === name) continue;
-    const sibling = parseGgufFileName(entry);
-    if (sibling === undefined) continue;
-    if (sibling.stem !== target.stem || sibling.shards !== target.total) continue;
-    if (sibling.ordinal < 1 || sibling.ordinal > target.total) continue;
-    if (target.skipOrdinal !== undefined && sibling.ordinal === target.skipOrdinal) continue;
-    matches.push({ ordinal: sibling.ordinal, entry });
+    if (entry.length <= 5 || entry.slice(-5).toLowerCase() !== '.gguf') continue;
+    const ordinal = expectedByStem.get(entry.slice(0, -5));
+    if (ordinal !== undefined) matches.push({ ordinal, entry });
   }
   matches.sort((a, b) => a.ordinal - b.ordinal || (a.entry < b.entry ? -1 : a.entry > b.entry ? 1 : 0));
   return matches.map((m) => m.entry);
@@ -317,12 +319,44 @@ function selectSplitSiblingNames(name: string, entries: readonly string[], targe
 function fallbackSplitSiblingNames(target: SplitTarget): string[] {
   const totalDigits = String(target.total).padStart(SPLIT_DIGITS, '0');
   const names: string[] = [];
-  for (let part = 1; part <= target.total; part++) {
-    if (target.skipOrdinal !== undefined && part === target.skipOrdinal) continue;
+  for (let part = 2; part <= target.total; part++) {
     const partDigits = String(part).padStart(SPLIT_DIGITS, '0');
-    names.push(`${target.stem}-${partDigits}${target.ofSeparator}${totalDigits}${target.extension}`);
+    names.push(`${target.stem}-${partDigits}-of-${totalDigits}${target.extension}`);
   }
   return names;
+}
+
+/**
+ * Mirrors native `split_key` (`crates/mlx-core/src/utils/gguf_source.rs`):
+ * unsigned/signed integers cast to `u64`, `Bool` as `0n`/`1n`, all other types
+ * skipped and returned as `undefined`.
+ */
+async function readSplitKeyValue(reader: HeaderCursor, type: number): Promise<bigint | undefined> {
+  if (type === GGUF_TYPE_UINT8) return BigInt((await reader.bytes(1)).readUInt8());
+  if (type === GGUF_TYPE_INT8) return BigInt.asUintN(64, BigInt((await reader.bytes(1)).readInt8()));
+  if (type === GGUF_TYPE_UINT16) return BigInt((await reader.bytes(2)).readUInt16LE());
+  if (type === GGUF_TYPE_INT16) return BigInt.asUintN(64, BigInt((await reader.bytes(2)).readInt16LE()));
+  if (type === GGUF_TYPE_UINT32) return BigInt((await reader.bytes(4)).readUInt32LE());
+  if (type === GGUF_TYPE_INT32) return BigInt.asUintN(64, BigInt((await reader.bytes(4)).readInt32LE()));
+  if (type === GGUF_TYPE_UINT64) return (await reader.bytes(8)).readBigUInt64LE();
+  if (type === GGUF_TYPE_INT64) return BigInt.asUintN(64, (await reader.bytes(8)).readBigInt64LE());
+  if (type === GGUF_TYPE_BOOL) return (await reader.bytes(1))[0] !== 0 ? 1n : 0n;
+  await reader.skipValue(type);
+  return undefined;
+}
+
+function readSplitKeyValueSync(reader: SyncWindowReader, type: number): bigint | undefined {
+  if (type === GGUF_TYPE_UINT8) return BigInt(reader.bytes(1).readUInt8());
+  if (type === GGUF_TYPE_INT8) return BigInt.asUintN(64, BigInt(reader.bytes(1).readInt8()));
+  if (type === GGUF_TYPE_UINT16) return BigInt(reader.bytes(2).readUInt16LE());
+  if (type === GGUF_TYPE_INT16) return BigInt.asUintN(64, BigInt(reader.bytes(2).readInt16LE()));
+  if (type === GGUF_TYPE_UINT32) return BigInt(reader.bytes(4).readUInt32LE());
+  if (type === GGUF_TYPE_INT32) return BigInt.asUintN(64, BigInt(reader.bytes(4).readInt32LE()));
+  if (type === GGUF_TYPE_UINT64) return reader.bytes(8).readBigUInt64LE();
+  if (type === GGUF_TYPE_INT64) return BigInt.asUintN(64, reader.bytes(8).readBigInt64LE());
+  if (type === GGUF_TYPE_BOOL) return reader.bytes(1)[0] !== 0 ? 1n : 0n;
+  reader.skipValue(type);
+  return undefined;
 }
 
 async function readUnsignedIntValue(reader: HeaderCursor, type: number): Promise<number | undefined> {
@@ -412,7 +446,8 @@ export interface GgufDiscoveryMetadata {
 
 interface DiscoveryReadResult {
   readonly metadata: GgufDiscoveryMetadata;
-  readonly splitCount: number | undefined;
+  readonly splitCount: bigint | undefined;
+  readonly splitNo: bigint | undefined;
   readonly qwen3Tracker: Qwen3TensorShapeTracker | undefined;
 }
 
@@ -429,11 +464,12 @@ async function scanQwen3SourceSplitSibling(
   const count = await reader.u64();
   checkHeaderCounts(tensors, count);
   const keys = new Set<string>();
+  // Native `merge_split_headers` keeps only part 1's metadata and merges only
+  // tensor descriptors from parts 2..N, so validate and skip sibling KV pairs.
   for (let index = 0; index < count; index++) {
     const key = await reader.string();
     if (keys.has(key)) throw new Error(`duplicate GGUF metadata key: ${key}`);
     keys.add(key);
-    if (isQwen3NonDenseMetadataKey(key)) return true;
     await reader.skipValue(await reader.u32());
   }
   for (let index = 0; index < tensors; index++) {
@@ -467,17 +503,18 @@ async function scanQwen3SplitSibling(path: string, tracker: Qwen3TensorShapeTrac
 
 async function hasNonDenseQwen3SplitSibling(
   path: string,
-  splitCount: number | undefined,
+  splitCount: bigint | undefined,
+  splitNo: bigint | undefined,
   tracker: Qwen3TensorShapeTracker,
 ): Promise<boolean> {
   const dir = dirname(path);
   const name = basename(path);
-  const target = splitTargetFor(name, splitCount);
+  const target = splitTargetFor(name, splitCount, splitNo);
   if (target === undefined) return false;
   let siblingNames: string[];
   try {
     const entries = await readdir(dir);
-    siblingNames = selectSplitSiblingNames(name, entries, target);
+    siblingNames = selectSplitSiblingNames(entries, target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return false;
@@ -505,7 +542,7 @@ export async function readGgufDiscoveryMetadata(path: string): Promise<GgufDisco
     result.metadata.architecture === 'qwen3' &&
     !result.metadata.isQwen3NonDense &&
     result.qwen3Tracker !== undefined &&
-    (await hasNonDenseQwen3SplitSibling(path, result.splitCount, result.qwen3Tracker))
+    (await hasNonDenseQwen3SplitSibling(path, result.splitCount, result.splitNo, result.qwen3Tracker))
   ) {
     return { ...result.metadata, isQwen3NonDense: true };
   }
@@ -534,7 +571,8 @@ async function readGgufSourceDiscoveryMetadataInternal(
   let clipProjectorType: string | undefined;
   let hasVisionEncoder: boolean | undefined;
   let projectionDim: number | undefined;
-  let splitCount: number | undefined;
+  let splitCount: bigint | undefined;
+  let splitNo: bigint | undefined;
   const embeddingLengths = new Map<string, number>();
   let tokensCount: number | undefined;
   let tokenTypeCount: number | undefined;
@@ -551,7 +589,9 @@ async function readGgufSourceDiscoveryMetadataInternal(
       architecture = type === GGUF_TYPE_STRING ? await reader.string() : undefined;
       if (type !== GGUF_TYPE_STRING) await reader.skipValue(type);
     } else if (key === 'split.count') {
-      splitCount = await readUnsignedIntValue(reader, type);
+      splitCount = await readSplitKeyValue(reader, type);
+    } else if (key === 'split.no') {
+      splitNo = await readSplitKeyValue(reader, type);
     } else if (key === 'tokenizer.chat_template' && type === GGUF_TYPE_STRING) {
       const length = await reader.length();
       if (length <= MAX_CHAT_TEMPLATE_BYTES) {
@@ -641,6 +681,7 @@ async function readGgufSourceDiscoveryMetadataInternal(
       ...(embeddingLength !== undefined ? { embeddingLength } : {}),
     },
     splitCount,
+    splitNo,
     qwen3Tracker: isQwen3NonDense ? undefined : qwen3Tracker,
   };
 }
@@ -762,11 +803,12 @@ function scanQwen3SplitSiblingSync(path: string, tracker: Qwen3TensorShapeTracke
     const count = reader.u64();
     checkHeaderCounts(tensors, count);
     const keys = new Set<string>();
+    // Native `merge_split_headers` keeps only part 1's metadata and merges only
+    // tensor descriptors from parts 2..N, so validate and skip sibling KV pairs.
     for (let index = 0; index < count; index++) {
       const key = reader.string();
       if (keys.has(key)) throw new Error(`duplicate GGUF metadata key: ${key}`);
       keys.add(key);
-      if (isQwen3NonDenseMetadataKey(key)) return true;
       reader.skipValue(reader.u32());
     }
     for (let index = 0; index < tensors; index++) {
@@ -784,17 +826,18 @@ function scanQwen3SplitSiblingSync(path: string, tracker: Qwen3TensorShapeTracke
 
 function hasNonDenseQwen3SplitSiblingSync(
   path: string,
-  splitCount: number | undefined,
+  splitCount: bigint | undefined,
+  splitNo: bigint | undefined,
   tracker: Qwen3TensorShapeTracker,
 ): boolean {
   const dir = dirname(path);
   const name = basename(path);
-  const target = splitTargetFor(name, splitCount);
+  const target = splitTargetFor(name, splitCount, splitNo);
   if (target === undefined) return false;
   let siblingNames: string[];
   try {
     const entries = readdirSync(dir);
-    siblingNames = selectSplitSiblingNames(name, entries, target);
+    siblingNames = selectSplitSiblingNames(entries, target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return false;
@@ -824,7 +867,8 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
     let clipProjectorType: string | undefined;
     let hasVisionEncoder: boolean | undefined;
     let projectionDim: number | undefined;
-    let splitCount: number | undefined;
+    let splitCount: bigint | undefined;
+    let splitNo: bigint | undefined;
     const embeddingLengths = new Map<string, number>();
     let tokensCount: number | undefined;
     let tokenTypeCount: number | undefined;
@@ -841,7 +885,9 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
         architecture = type === GGUF_TYPE_STRING ? reader.string() : undefined;
         if (type !== GGUF_TYPE_STRING) reader.skipValue(type);
       } else if (key === 'split.count') {
-        splitCount = readUnsignedIntValueSync(reader, type);
+        splitCount = readSplitKeyValueSync(reader, type);
+      } else if (key === 'split.no') {
+        splitNo = readSplitKeyValueSync(reader, type);
       } else if (key === 'tokenizer.chat_template' && type === GGUF_TYPE_STRING) {
         const length = reader.length();
         if (length <= MAX_CHAT_TEMPLATE_BYTES) {
@@ -931,6 +977,7 @@ function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult 
         ...(embeddingLength !== undefined ? { embeddingLength } : {}),
       },
       splitCount,
+      splitNo,
       qwen3Tracker: isQwen3NonDense ? undefined : qwen3Tracker,
     };
   } finally {
@@ -945,7 +992,7 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
     result.metadata.architecture === 'qwen3' &&
     !result.metadata.isQwen3NonDense &&
     result.qwen3Tracker !== undefined &&
-    hasNonDenseQwen3SplitSiblingSync(path, result.splitCount, result.qwen3Tracker)
+    hasNonDenseQwen3SplitSiblingSync(path, result.splitCount, result.splitNo, result.qwen3Tracker)
   ) {
     return { ...result.metadata, isQwen3NonDense: true };
   }

@@ -360,6 +360,9 @@ pub(crate) fn plan_gguf_import(
     } else {
         None
     };
+    if let Some(supplied) = &supplied_config {
+        validate_qwen3_supplied_config(gguf, supplied)?;
+    }
     let tie_word_embeddings = match &supplied_config {
         Some(supplied) => config_ties_word_embeddings(supplied),
         None if is_qwen3_moe_main_gguf(&gguf.metadata) || is_qwen3_dense_main_gguf(gguf) => {
@@ -836,6 +839,61 @@ pub(crate) fn refuse_unread_qwen3_tensors(gguf: &GgufFile) -> Result<()> {
             unread.text()
         )))
     }
+}
+
+/// Verify a sidecar `config.json` supplied alongside a primary Qwen3 or
+/// Qwen3-MoE GGUF declares the exact same decoder layer count as the GGUF's
+/// validated `block_count`, so a stale config cannot silently drop layers that
+/// passed `refuse_unread_qwen3*_tensors`.
+fn validate_qwen3_supplied_config(gguf: &GgufFile, supplied: &serde_json::Value) -> Result<()> {
+    if is_qwen3_moe_main_gguf(&gguf.metadata) {
+        let (block_count, _) = validate_qwen3_moe_block_counts(&gguf.metadata)?;
+        let Some(obj) = supplied.as_object() else {
+            return Err(Error::from_reason(format!(
+                "Supplied config.json for Qwen3-MoE GGUF must be a JSON object with \
+                 'num_hidden_layers' matching 'qwen3moe.block_count' ({block_count}), got {supplied}"
+            )));
+        };
+        let raw_num_layers = obj.get("num_hidden_layers");
+        if raw_num_layers.and_then(serde_json::Value::as_u64) != Some(block_count) {
+            let got = match raw_num_layers {
+                Some(v) => v.to_string(),
+                None => "missing".to_string(),
+            };
+            return Err(Error::from_reason(format!(
+                "Supplied config.json 'num_hidden_layers' ({got}) does not match GGUF \
+                 'qwen3moe.block_count' ({block_count}); refusing to load with a mismatched layer count"
+            )));
+        }
+    } else if is_qwen3_dense_main_gguf(gguf) {
+        let block_count = validate_qwen3_dense_block_count(&gguf.metadata)?;
+        let Some(obj) = supplied.as_object() else {
+            return Err(Error::from_reason(format!(
+                "Supplied config.json for Qwen3 GGUF must be a JSON object with \
+                 'num_hidden_layers' matching 'qwen3.block_count' ({block_count}), got {supplied}"
+            )));
+        };
+        // Mirror `models/qwen3/persistence.rs` lookup order: the first present
+        // key wins (even when `null`), so `{"num_hidden_layers": null, "num_layers": 2}`
+        // resolves to `null` (0 layers in the loader) and must be rejected here.
+        let (key, raw_num_layers) = obj
+            .get("num_hidden_layers")
+            .map(|v| ("num_hidden_layers", Some(v)))
+            .or_else(|| obj.get("num_layers").map(|v| ("num_layers", Some(v))))
+            .or_else(|| obj.get("numLayers").map(|v| ("numLayers", Some(v))))
+            .unwrap_or(("num_hidden_layers", None));
+        if raw_num_layers.and_then(serde_json::Value::as_u64) != Some(block_count) {
+            let got = match raw_num_layers {
+                Some(v) => v.to_string(),
+                None => "missing".to_string(),
+            };
+            return Err(Error::from_reason(format!(
+                "Supplied config.json '{key}' ({got}) does not match GGUF \
+                 'qwen3.block_count' ({block_count}); refusing to load with a mismatched layer count"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Stop token ids for Qwen3 / Qwen3-MoE GGUFs: everything in [`plan_stop_token_ids`]
@@ -2586,5 +2644,224 @@ mod tests {
 
         let valid = make_gguf(Some(GgufMetaValue::Uint32(1)));
         refuse_unread_qwen3_tensors(&valid).expect("valid block_count=1 must pass");
+    }
+
+    #[test]
+    fn qwen3_and_qwen3_moe_sidecar_config_layer_count_validation() {
+        use super::super::gguf::GgufTensorInfo;
+        use std::collections::HashMap;
+
+        let make_two_layer_gguf = |arch: &str, block_count_key: &str| {
+            let mut metadata = HashMap::new();
+            metadata.insert(
+                "general.architecture".to_string(),
+                GgufMetaValue::String(arch.to_string()),
+            );
+            metadata.insert(block_count_key.to_string(), GgufMetaValue::Uint32(2));
+            GgufFile {
+                version: 3,
+                tensor_count: 2,
+                metadata,
+                tensors: vec![
+                    GgufTensorInfo {
+                        name: "blk.0.attn_q.weight".to_string(),
+                        n_dims: 2,
+                        dims: vec![64, 64],
+                        tensor_type: GgufTensorType::F32,
+                        offset: 0,
+                    },
+                    GgufTensorInfo {
+                        name: "blk.1.attn_q.weight".to_string(),
+                        n_dims: 2,
+                        dims: vec![64, 64],
+                        tensor_type: GgufTensorType::F32,
+                        offset: 0,
+                    },
+                ],
+                data_offset: 0,
+                alignment: 32,
+            }
+        };
+
+        let work = work_dir("qwen3-sidecar-layers");
+        fs::create_dir_all(&work).unwrap();
+        let cfg_path = work.join("config.json");
+        let gguf_path = work.join("model.gguf");
+
+        // 1. Dense Qwen3 (`qwen3.block_count = 2`).
+        let dense = make_two_layer_gguf("qwen3", "qwen3.block_count");
+        for (tag, body, want_key, want_val) in [
+            (
+                "fewer",
+                r#"{"num_hidden_layers": 1}"#,
+                "num_hidden_layers",
+                "1",
+            ),
+            (
+                "more",
+                r#"{"num_hidden_layers": 3}"#,
+                "num_hidden_layers",
+                "3",
+            ),
+            (
+                "zero",
+                r#"{"num_hidden_layers": 0}"#,
+                "num_hidden_layers",
+                "0",
+            ),
+            ("missing", r#"{}"#, "num_hidden_layers", "missing"),
+            (
+                "null",
+                r#"{"num_hidden_layers": null}"#,
+                "num_hidden_layers",
+                "null",
+            ),
+            (
+                "null_masks_num_layers_alias",
+                r#"{"num_hidden_layers": null, "num_layers": 2}"#,
+                "num_hidden_layers",
+                "null",
+            ),
+            (
+                "null_masks_camel_alias",
+                r#"{"num_hidden_layers": null, "numLayers": 2}"#,
+                "num_hidden_layers",
+                "null",
+            ),
+            (
+                "null_num_layers_masks_camel_alias",
+                r#"{"num_layers": null, "numLayers": 2}"#,
+                "num_layers",
+                "null",
+            ),
+            (
+                "string",
+                r#"{"num_hidden_layers": "2"}"#,
+                "num_hidden_layers",
+                "\"2\"",
+            ),
+            (
+                "float",
+                r#"{"num_hidden_layers": 2.0}"#,
+                "num_hidden_layers",
+                "2.0",
+            ),
+            (
+                "negative",
+                r#"{"num_hidden_layers": -2}"#,
+                "num_hidden_layers",
+                "-2",
+            ),
+            (
+                "alias_num_layers_fewer",
+                r#"{"num_layers": 1}"#,
+                "num_layers",
+                "1",
+            ),
+            ("alias_camel_more", r#"{"numLayers": 3}"#, "numLayers", "3"),
+            ("non_object", r#"[]"#, "num_hidden_layers", "[]"),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let err = plan_gguf_import(
+                &dense,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .expect_err(&format!(
+                "dense qwen3 stale/invalid config ({tag}) must fail"
+            ));
+            assert!(
+                err.reason.contains(want_key)
+                    && err.reason.contains(want_val)
+                    && err.reason.contains("qwen3.block_count")
+                    && err.reason.contains("(2)"),
+                "unexpected dense error ({tag}): {}",
+                err.reason
+            );
+        }
+
+        for (tag, body) in [
+            ("num_hidden_layers", r#"{"num_hidden_layers": 2}"#),
+            ("num_layers", r#"{"num_layers": 2}"#),
+            ("numLayers", r#"{"numLayers": 2}"#),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let plan = plan_gguf_import(
+                &dense,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .unwrap_or_else(|e| panic!("dense qwen3 matching config ({tag}) must pass: {e}"));
+            assert!(plan.config.is_some());
+        }
+
+        // 2. Qwen3-MoE (`qwen3moe.block_count = 2`).
+        let moe = make_two_layer_gguf("qwen3moe", "qwen3moe.block_count");
+        for (tag, body, want_val) in [
+            ("fewer", r#"{"num_hidden_layers": 1}"#, "1"),
+            ("more", r#"{"num_hidden_layers": 3}"#, "3"),
+            ("zero", r#"{"num_hidden_layers": 0}"#, "0"),
+            ("missing", r#"{}"#, "missing"),
+            ("unsupported_alias", r#"{"num_layers": 2}"#, "missing"),
+            ("null", r#"{"num_hidden_layers": null}"#, "null"),
+            ("string", r#"{"num_hidden_layers": "2"}"#, "\"2\""),
+            ("float", r#"{"num_hidden_layers": 2.0}"#, "2.0"),
+            ("negative", r#"{"num_hidden_layers": -2}"#, "-2"),
+            ("non_object", r#"[]"#, "[]"),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let err = plan_gguf_import(
+                &moe,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .expect_err(&format!("qwen3moe stale/invalid config ({tag}) must fail"));
+            assert!(
+                err.reason.contains("num_hidden_layers")
+                    && err.reason.contains(want_val)
+                    && err.reason.contains("qwen3moe.block_count")
+                    && err.reason.contains("(2)"),
+                "unexpected qwen3moe error ({tag}): {}",
+                err.reason
+            );
+        }
+
+        fs::write(&cfg_path, r#"{"num_hidden_layers": 2}"#).unwrap();
+        let moe_plan = plan_gguf_import(
+            &moe,
+            &gguf_path,
+            &ImportOptions::default(),
+            OutputRole::Primary,
+        )
+        .expect("qwen3moe matching config must pass");
+        assert!(moe_plan.config.is_some());
+
+        // 3. Explicit `--config-dir` with a stale config also fails closed for both families.
+        let stale_dir = work.join("stale-config-dir");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("config.json"), r#"{"num_hidden_layers": 1}"#).unwrap();
+        let stale_opts = ImportOptions {
+            config_source_dir: Some(stale_dir),
+            ..Default::default()
+        };
+        let dense_err = plan_gguf_import(&dense, &gguf_path, &stale_opts, OutputRole::Primary)
+            .expect_err("dense --config-dir stale config must fail");
+        assert!(
+            dense_err.reason.contains("qwen3.block_count"),
+            "{}",
+            dense_err.reason
+        );
+        let moe_err = plan_gguf_import(&moe, &gguf_path, &stale_opts, OutputRole::Primary)
+            .expect_err("qwen3moe --config-dir stale config must fail");
+        assert!(
+            moe_err.reason.contains("qwen3moe.block_count"),
+            "{}",
+            moe_err.reason
+        );
+
+        fs::remove_dir_all(&work).ok();
     }
 }
