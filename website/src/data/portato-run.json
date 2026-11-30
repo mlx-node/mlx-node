@@ -1,0 +1,295 @@
+{
+  "recorded": "By scripts/record-portato-run.ts from the session files of the capture of 2026-11-30.",
+  "date": "2026-11-30",
+  "conversations": {
+    "typescript": {
+      "id": "01a22a80-ef03-7cd2-9c38-4663d50256fb",
+      "title": "TypeScript debounce function implementation",
+      "mode": "chat",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 1796009422744,
+          "text": "Write a TypeScript debounce function and explain in two sentences how it works.",
+          "promptIndex": 0
+        },
+        {
+          "kind": "thinking",
+          "ts": 1796009424170,
+          "text": "",
+          "endTs": 1796009425027,
+          "timed": true
+        },
+        {
+          "kind": "assistant",
+          "ts": 1796009426597,
+          "text": "\n\n```typescript\nfunction debounce<T extends (...args: any[]) => void>(\n  fn: T,\n  delay: number\n): (...args: Parameters<T>) => void {\n  let timer: ReturnType<typeof setTimeout> | undefined;\n\n  return (...args: Parameters<T>) => {\n    clearTimeout(timer);\n    timer = setTimeout(() => fn(...args), delay);\n  };\n}\n```\n\n**Example**\n\n```typescript\nconst onResize = debounce(() => console.log(\"resized\"), 300);\nwindow.addEventListener(\"resize\", onResize);\n```\n\nIt returns a wrapper that resets a pending timer on every call, so the wrapped function only runs after the input goes quiet for `delay` milliseconds. If calls keep arriving, each one clears the previous timer and starts a fresh countdown.",
+          "endTs": 1796009426597
+        },
+        {
+          "kind": "turn-end",
+          "ts": 1796009426653,
+          "stopReason": "end_turn",
+          "elapsedMs": 3909
+        }
+      ],
+      "turns": [
+        {
+          "promptId": "dcf0dcd3-d012-4840-817c-e64f2611b6a1",
+          "ts": 1796009426653,
+          "inputTokens": 1529,
+          "outputTokens": 253,
+          "cachedTokens": 1504,
+          "reasoningTokens": 0,
+          "elapsedMs": 3909,
+          "ttftMs": 397.82025,
+          "prefillMs": null,
+          "prefillTokens": null,
+          "prefillCalls": null,
+          "modelCalls": 1,
+          "decodeTps": 76.6032487956406,
+          "model": "Qwen3.8-27B-UD-Q4_K_XL"
+        }
+      ],
+      "contextUsed": 592,
+      "updatedAt": 1796009426657,
+      "now": 1796009461555
+    },
+    "python": {
+      "id": "01a22a81-dcc8-74a1-bcda-a8172343fd06",
+      "title": "Python merge overlapping intervals function",
+      "mode": "chat",
+      "entries": [
+        {
+          "kind": "user",
+          "ts": 1796009483623,
+          "text": "Write a Python function that merges overlapping intervals, and explain in two sentences how it works.",
+          "promptIndex": 0
+        },
+        {
+          "kind": "thinking",
+          "ts": 1796009487217,
+          "text": "",
+          "endTs": 1796009490367,
+          "timed": true
+        },
+        {
+          "kind": "assistant",
+          "ts": 1796009489276,
+          "text": "\n\n```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n    intervals.sort(key=lambda x: x[0])\n    merged = [intervals[0]]\n    for start, end in intervals[1:]:\n        if start <= merged[-1][1]:\n            merged[-1][1] = max(merged[-1][1], end)\n        else:\n            merged.append([start, end])\n    return merged\n```\n\nIt works by sorting intervals by start time, then walking through them and keeping a list of merged intervals. When the next interval's start falls inside the last merged interval's end, the two overlap, so the last interval's end extends to the maximum of the two ends; otherwise the new interval gets appended as a fresh entry.\n\nExample: `merge_intervals([[1,3],[2,6],[8,10],[15,18]])` → `[[1,6],[8,10],[15,18]]`. Time complexity is O(n log n) due to the sort.",
+          "endTs": 1796009489276
+        },
+        {
+          "kind": "turn-end",
+          "ts": 1796009489333,
+          "stopReason": "end_turn",
+          "elapsedMs": 5711
+        }
+      ],
+      "turns": [
+        {
+          "promptId": "d222b8e6-03f5-40a4-b796-5ffd072d03a6",
+          "ts": 1796009489333,
+          "inputTokens": 1533,
+          "outputTokens": 562,
+          "cachedTokens": 1504,
+          "reasoningTokens": 0,
+          "elapsedMs": 5711,
+          "ttftMs": 276.943583,
+          "prefillMs": null,
+          "prefillTokens": null,
+          "prefillCalls": null,
+          "modelCalls": 1,
+          "decodeTps": 107.6420154534546,
+          "model": "Qwen3.8-27B-UD-Q4_K_XL"
+        }
+      ],
+      "contextUsed": 598,
+      "updatedAt": 1796009489337,
+      "now": 1796009514386
+    },
+    "work": {
+      "id": "01a22a84-3625-7911-a614-51dacac92d83",
+      "title": "Fix failing slugify test bug",
+      "mode": "work",
+      "entries": [
+        {
+          "kind": "assistant",
+          "ts": 1796009663922,
+          "text": "\n\nFound a bug. Tracing `slugify('Buy milk & eggs!')`: the `.replace(/[^a-z0-9]/g, '-')` step converts the space and `&` into two consecutive dashes, producing `buy-milk--eggs-`, and the final step only strips leading/trailing dashes, so the result ends up as `buy-milk--eggs`. The docstring states the intent as `\"Buy milk & eggs\" -> \"buy-milk-eggs\"` — consecutive dashes need to be collapsed into one.\n\n",
+          "endTs": 1796009663922
+        },
+        {
+          "kind": "tool",
+          "ts": 1796009664890,
+          "id": "toolu_56e18f4fa58f4824a57588a3da433112",
+          "name": "search_replace",
+          "title": "Edit `/private/var/tmp/todo-lib/src/slugify.js`",
+          "status": "completed",
+          "endTs": 1796009664903,
+          "edits": [
+            {
+              "path": "/private/var/tmp/todo-lib/src/slugify.js",
+              "added": 1,
+              "removed": 0,
+              "hunks": [
+                {
+                  "start": [8, 8],
+                  "body": "     .normalize('NFKD')\n     .replace(/[̀-ͯ]/g, '')\n     .replace(/[^a-z0-9]/g, '-')\n+    .replace(/-{2,}/g, '-')\n     .replace(/^-+|-+$/g, '');\n }"
+                }
+              ]
+            }
+          ],
+          "input": "{\n  \"variant\": \"SearchReplace\",\n  \"file_path\": \"/private/var/tmp/todo-lib/src/slugify.js\",\n  \"old_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"new_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/-{2,}/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"replace_all\": false\n}"
+        },
+        {
+          "kind": "thinking",
+          "ts": 1796009666603,
+          "text": "",
+          "endTs": 1796009667487,
+          "timed": true
+        },
+        {
+          "kind": "assistant",
+          "ts": 1796009666662,
+          "text": "\n\nNow running the tests:\n\n",
+          "endTs": 1796009666662
+        },
+        {
+          "kind": "tool",
+          "ts": 1796009667156,
+          "id": "toolu_8e71bbcf6bf94c9988dcb5dcd3b0b475",
+          "name": "run_terminal_command",
+          "title": "Execute `npm test`",
+          "status": "completed",
+          "endTs": 1796009681384,
+          "input": "{\n  \"variant\": \"Bash\",\n  \"command\": \"cd /private/var/tmp/todo-lib && npm test\",\n  \"description\": \"Run the test suite\",\n  \"is_background\": false\n}"
+        },
+        {
+          "kind": "thinking",
+          "ts": 1796009682059,
+          "text": "",
+          "endTs": 1796009682178,
+          "timed": true
+        },
+        {
+          "kind": "assistant",
+          "ts": 1796009684168,
+          "text": "\n\nAll 3 tests pass.\n\n**The bug:** in `src/slugify.js`, the step that replaces every non-alphanumeric character with a dash turned the space and `&` in `'Buy milk & eggs!'` into two consecutive dashes (`buy-milk--eggs-`), and the final step only stripped leading/trailing dashes. So the test expecting `buy-milk-eggs` failed.\n\n**The fix:** added `.replace(/-{2,}/g, '-')` between the two existing replacements to collapse consecutive dashes into one, matching the behavior the docstring already promised.\n\nTest results: 3 passed, 0 failed.",
+          "endTs": 1796009684168
+        },
+        {
+          "kind": "turn-end",
+          "ts": 1796009684224,
+          "stopReason": "end_turn",
+          "elapsedMs": 46734
+        }
+      ],
+      "turns": [
+        {
+          "promptId": "6d19d091-062b-4530-b321-947a2ef1d474",
+          "ts": 1796009684224,
+          "inputTokens": 77344,
+          "outputTokens": 1306,
+          "cachedTokens": 63296,
+          "reasoningTokens": 0,
+          "elapsedMs": 46734,
+          "ttftMs": 13155.037458,
+          "prefillMs": null,
+          "prefillTokens": null,
+          "prefillCalls": null,
+          "modelCalls": 6,
+          "decodeTps": 83.19109055631732,
+          "model": "Qwen3.8-27B-UD-Q4_K_XL"
+        }
+      ],
+      "contextUsed": 13864,
+      "updatedAt": 1796009684228,
+      "now": 1796009847317,
+      "folder": "/private/var/tmp/todo-lib",
+      "marks": [
+        {
+          "kind": "allowed",
+          "at": 1796009664893,
+          "mode": "auto",
+          "toolCallId": "toolu_56e18f4fa58f4824a57588a3da433112",
+          "access": "edit",
+          "card": {
+            "kind": "permission",
+            "id": "toolu_56e18f4fa58f4824a57588a3da433112",
+            "toolCallId": "toolu_56e18f4fa58f4824a57588a3da433112",
+            "openedAt": 1796009664893,
+            "toolName": "search_replace",
+            "access": "edit",
+            "title": "Edit `/private/var/tmp/todo-lib/src/slugify.js`",
+            "input": "{\n  \"variant\": \"SearchReplace\",\n  \"file_path\": \"/private/var/tmp/todo-lib/src/slugify.js\",\n  \"old_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"new_string\": \"    .replace(/[^a-z0-9]/g, '-')\\n    .replace(/-{2,}/g, '-')\\n    .replace(/^-+|-+$/g, '');\",\n  \"replace_all\": false\n}",
+            "command": null,
+            "path": "/private/var/tmp/todo-lib/src/slugify.js",
+            "resolvedPath": null,
+            "options": [],
+            "flags": []
+          }
+        }
+      ],
+      "editCallId": "toolu_56e18f4fa58f4824a57588a3da433112"
+    }
+  },
+  "catalog": {
+    "label": "Qwen3.8-27B",
+    "description": "Best tool use — recommended default",
+    "builds": [
+      {
+        "id": "UD-Q4_K_XL",
+        "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
+        "sizeGb": 18.6,
+        "source": "Unsloth GGUF",
+        "slug": "qwen3.8-27b-gguf",
+        "installed": true,
+        "present": true,
+        "heldBy": null,
+        "blockedByForeignDir": false,
+        "blocker": null,
+        "localRevision": null,
+        "localAssetsRepo": null,
+        "localAssetsRevision": null,
+        "located": null,
+        "listed": true,
+        "included": "Vision included",
+        "assetsRepo": "Qwen/Qwen3.8-27B"
+      },
+      {
+        "id": "UD-Q4_K_M",
+        "hfRepo": "unsloth/Qwen3.8-27B-GGUF",
+        "sizeGb": 17.5,
+        "source": "Unsloth GGUF",
+        "slug": "qwen3.8-27b-gguf-ud-q4_k_m",
+        "installed": false,
+        "present": false,
+        "heldBy": null,
+        "blockedByForeignDir": false,
+        "blocker": null,
+        "localRevision": null,
+        "localAssetsRepo": null,
+        "localAssetsRevision": null,
+        "located": null,
+        "listed": false,
+        "note": "1.1 GB smaller",
+        "included": "Vision included",
+        "assetsRepo": "Qwen/Qwen3.8-27B"
+      }
+    ],
+    "isDefault": true,
+    "draft": {
+      "label": "DFlash2",
+      "hfRepo": "z-lab/Qwen3.8-27B-DFlash2",
+      "sizeGb": 3.85,
+      "slug": "qwen3.8-27b-dflash2",
+      "installed": true,
+      "present": true,
+      "blockedByForeignDir": false,
+      "blocker": null,
+      "localRevision": null,
+      "autoInstall": true
+    }
+  }
+}

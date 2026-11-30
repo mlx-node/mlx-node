@@ -1,0 +1,53 @@
+/* Portato's own stylesheet entry (packages/dashboard/ui/src/index.css) less Tailwind preflight (the site ships the same
+   one), with its own Tailwind pass on the app's theme, so the app's utility classes mean what they mean in the app.
+   src/build/portato-scope.ts scopes every rule of this file, and of the app's CSS modules, to the .portato element. */
+@layer theme, base, components, utilities;
+
+@import '../../../packages/dashboard/ui/src/styles/fonts.css';
+@import '../../../packages/dashboard/ui/src/components/arc/foundation.css';
+@import '../../../packages/dashboard/ui/src/styles/tokens.css';
+@import '../../../packages/dashboard/ui/src/styles/base.css' layer(base);
+@import '../../../packages/dashboard/ui/src/styles/tailwind-theme.css';
+@import 'tailwindcss/utilities.css' layer(utilities) source(none);
+@source '../../../packages/dashboard/ui/src';
+@source not '../../../packages/dashboard/ui/src/components/arc';
+@source '.';
+
+/* The site's text settings stop at the wrapper (the hero copy is centered, for one). */
+:root {
+  text-align: start;
+  text-wrap: wrap;
+  white-space: normal;
+  text-transform: none;
+  font-style: normal;
+  font-weight: 400;
+  word-break: normal;
+  cursor: default;
+  isolation: isolate;
+}
+
+/* A picture does not move. */
+:root *,
+:root *::before,
+:root *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* A prompt is drawn whole: the measuring effect that would drop the fade and the "Read more" never runs in a static
+   page (ExpandableText starts as overflowing). */
+:root [style*='--expandable-text-lines'] > [id] {
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
+  max-height: none !important;
+}
+:root [style*='--expandable-text-lines'] > button[aria-expanded] {
+  display: none !important;
+}
+
+/* A chart's screen-reader table (components/arc-x/chart/chart-table.tsx). Firefox paints a table's caption outside
+   the clip of its table, so the caption would show over the plot. A picture is hidden from assistive technology, so
+   the table has nothing to give. */
+:root figure > table {
+  display: none;
+}

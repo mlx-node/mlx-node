@@ -1,0 +1,46 @@
+.root {
+  container-type: inline-size;
+}
+
+/* The 1px gaps over the border color draw the hairlines between cells. */
+.group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--border);
+}
+
+.cell {
+  padding: var(--space-5);
+  background: var(--background);
+  scroll-margin-top: 88px;
+}
+
+.title {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.text {
+  margin: var(--space-2) 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+@container (min-width: 640px) {
+  .group {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cell {
+    padding: var(--space-10);
+  }
+}

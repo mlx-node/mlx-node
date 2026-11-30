@@ -1,0 +1,36 @@
+import ChatWork from '../src/sections/portato/ChatWork';
+import Closing from '../src/sections/portato/Closing';
+import ControlPanel from '../src/sections/portato/ControlPanel' with { island: 'idle' };
+import Download from '../src/sections/portato/Download';
+import Hero from '../src/sections/portato/Hero';
+import InTheBox from '../src/sections/portato/InTheBox';
+import Local from '../src/sections/portato/Local';
+import MenuBar from '../src/sections/portato/MenuBar' with { island: 'visible' };
+import Places from '../src/sections/portato/Places';
+import SiteBottom from '../src/sections/SiteBottom' with { island: 'idle' };
+import SiteTop from '../src/sections/SiteTop' with { island: 'load' };
+
+/**
+ * The Portato page (C'). Only the sections with behavior are islands: the header, the gallery, the copy button of the
+ * menu bar command and the theme switch. The rest is static HTML. The gallery hydrates when the browser is idle, so its
+ * column count is set before a reader scrolls to it.
+ */
+export default function Portato() {
+  return (
+    <>
+      <SiteTop current="portato" />
+      <main id="content">
+        <Hero />
+        <ChatWork />
+        <ControlPanel />
+        <InTheBox />
+        <MenuBar />
+        <Local />
+        <Download />
+        <Places />
+        <Closing />
+      </main>
+      <SiteBottom variant="columns" />
+    </>
+  );
+}

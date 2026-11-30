@@ -1,0 +1,98 @@
+.card {
+  container-type: inline-size;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+
+.word {
+  white-space: nowrap;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.caption {
+  padding: var(--space-4) var(--space-5) var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: left;
+  caption-side: top;
+}
+
+.table th,
+.table td {
+  padding: var(--space-4) var(--space-5);
+  text-align: left;
+  vertical-align: top;
+}
+
+/* Header and value colors match Arc's sortable table. The corners are the site's grouped-card radius (24 px). */
+.table thead th {
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.table tbody tr + tr {
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Row head, row height and weight match Arc's sortable table in the same section. */
+.table tbody th {
+  color: var(--foreground);
+  font-weight: 400;
+}
+
+.table td {
+  color: var(--foreground);
+}
+
+.table [data-numeric] {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+@container (min-width: 621px) {
+  .table [data-nowrap] {
+    white-space: nowrap;
+  }
+}
+
+@container (max-width: 620px) {
+  .table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .table tbody tr {
+    display: grid;
+    gap: var(--space-1);
+    padding: var(--space-3) var(--space-4);
+  }
+
+  .table tbody th,
+  .table tbody td {
+    display: block;
+    padding: 0;
+    text-align: left;
+  }
+
+  .table tbody td::before {
+    content: attr(data-label) ': ';
+    color: var(--text-muted);
+  }
+
+  .caption {
+    padding-inline: var(--space-4);
+  }
+}

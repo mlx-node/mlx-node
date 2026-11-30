@@ -1,0 +1,766 @@
+@import 'tailwindcss';
+@import '../src/styles/syntax.gen.css';
+
+/* Portato's mocks have their own Tailwind pass on the app's theme (src/portato/portato.css); the recorded text holds
+   words that read as utility names. */
+@source not '../src/portato';
+@source not '../src/data/portato-run.json';
+
+/* Tailwind reads Arc tokens. A key here never reuses an Arc variable name, or it would point at itself. */
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-surface-raised: var(--surface-raised);
+  --color-foreground: var(--foreground);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --color-border: var(--border);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --font-heading: var(--font-display);
+  --font-prose: var(--font-body);
+  --font-mono: var(--font-code);
+}
+
+/* Fonts and the overrides of Arc's light tokens. */
+:root {
+  --font-geist: 'Geist Variable';
+  --font-inter: 'Inter Variable';
+  /* The code face of Portato's own components, so a sample and a picture of the app use one mono. */
+  --font-code: 'Geist Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace;
+  --text-muted: #6c6c6c;
+  --accent: #a9501f;
+  --accent-strong: #8a3f15;
+  --accent-subtle: color-mix(in oklab, #a9501f 10%, transparent);
+  --accent-foreground: #ffffff;
+  --focus-outline: color-mix(in oklab, var(--accent) 70%, transparent);
+}
+
+/* Arc's dark tokens, applied from the OS setting before the theme script runs (foundation.css sets them only under
+   [data-theme="dark"]). The surface, text, border, control, tone and shadow lines are copied from foundation.css; keep
+   the two in step. The chart series and the brand gradient are left out: the site draws neither. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --background: oklch(19% 0 0);
+    --surface: oklch(21.5% 0 0);
+    --surface-raised: oklch(24% 0 0);
+    --surface-muted: oklch(26% 0 0);
+    --foreground: oklch(96% 0 0);
+    --text-secondary: oklch(77% 0 0);
+    --text-muted: oklch(64% 0 0);
+    --border: oklch(29% 0 0);
+    --border-subtle: oklch(25% 0 0);
+    --border-strong: oklch(40% 0 0);
+    --focus-ring: transparent;
+    --control-on: oklch(93% 0 0);
+    --control-glyph: oklch(19% 0 0);
+    --control-track: oklch(33% 0 0);
+    --control-track-hover: oklch(37% 0 0);
+    --control-thumb: oklch(97% 0 0);
+    --control-thumb-on: oklch(19% 0 0);
+    --control-fill: oklch(62% 0 0);
+    --control-thumb-shadow:
+      0 0 0 0.5px oklch(0% 0 0 / 0.3), 0 1px 2px oklch(0% 0 0 / 0.35), 0 2px 6px oklch(0% 0 0 / 0.2);
+    --tone-teal: oklch(79% 0.13 182);
+    --tone-sky: oklch(79% 0.095 236);
+    --tone-orchid: oklch(76% 0.15 322);
+    --tone-violet: oklch(74% 0.125 290);
+    --tone-rose: oklch(71% 0.155 8);
+    --tone-amber: oklch(83% 0.12 78);
+    --tone-green: oklch(79% 0.14 162);
+    --success: var(--tone-green);
+    --warning: var(--tone-amber);
+    --danger: var(--tone-rose);
+    --info: var(--tone-sky);
+    --shadow-resting: 0 1px 2px oklch(0% 0 0 / 0.18);
+    --shadow-raised: 0 8px 22px oklch(0% 0 0 / 0.22);
+    --shadow-floating: 0 22px 55px oklch(0% 0 0 / 0.34);
+    --accent: #e8844f;
+    --accent-strong: #f2a57c;
+    --accent-subtle: color-mix(in oklab, #e8844f 14%, transparent);
+    --accent-foreground: #141414;
+  }
+}
+
+/* The overrides of Arc's dark accent. */
+:root[data-theme='dark'] {
+  --accent: #e8844f;
+  --accent-strong: #f2a57c;
+  --accent-subtle: color-mix(in oklab, #e8844f 14%, transparent);
+  --accent-foreground: #141414;
+}
+
+/* An in-page link lands below the 60 px sticky header, with 4 px to spare. */
+html {
+  scroll-padding-top: 64px;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-body);
+}
+
+/* Shown only without JavaScript (the <noscript> style in layout.tsx). */
+[data-nojs-only] {
+  display: none;
+}
+
+/* The first stop for a keyboard: it jumps past the header (and the docs nav) to the page's main content. */
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 60;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+.skip-link:focus-visible {
+  transform: none;
+}
+
+/* Markdown pages: the --vmd-* variables read Arc tokens in both themes. The repeated class outranks the theme's own
+   dark rules (:root[data-theme='dark'] .void-md), whatever the order of the two stylesheets. */
+:root .void-md.void-md.void-md {
+  --vmd-font-body: var(--font-body);
+  --vmd-font-mono: var(--font-code);
+  --vmd-text: var(--foreground);
+  --vmd-text-muted: var(--text-muted);
+  --vmd-link: var(--accent);
+  --vmd-link-hover: var(--accent-strong);
+  --vmd-border: var(--border);
+  --vmd-bg-soft: var(--surface-muted);
+}
+
+/* The markdown theme sets headings, table heads, bold text, terms and callout titles in 600. The site uses 400 and 500
+   only. */
+.void-md :is(h1, h2, h3, h4, h5, h6, th, strong, b, dt, .custom-block-title, details.custom-block summary) {
+  font-weight: 500;
+}
+
+/* The fence's language label is set in sentence case like the rest of the site. */
+.void-md div[class*='language-'] .lang {
+  text-transform: none;
+}
+
+/* Code fences in markdown: the surface and the plain text come from the app palette in both themes. */
+.void-md pre.shiki.shiki-themes {
+  --shiki-light-bg: var(--syn-bg);
+  --shiki-dark-bg: var(--syn-bg) !important;
+  --shiki-dark: var(--syn-variable) !important;
+  color: var(--syn-variable) !important;
+}
+
+/* Picture frames (E5): the line around a gallery capture and a Portato mock figure, in both themes. */
+:root {
+  --shot-border: #0000001a;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --shot-border: #ffffff1f;
+  }
+}
+:root[data-theme='dark'] {
+  --shot-border: #ffffff1f;
+}
+
+/* One picture per theme: data-theme once the theme script ran, the OS before. Used by the gallery wrapper. */
+[data-shot] {
+  display: block;
+}
+[data-shot='dark'] {
+  display: none;
+}
+:root[data-theme='dark'] [data-shot='light'] {
+  display: none;
+}
+:root[data-theme='dark'] [data-shot='dark'] {
+  display: block;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) [data-shot='light'] {
+    display: none;
+  }
+  :root:not([data-theme='light']) [data-shot='dark'] {
+    display: block;
+  }
+}
+
+/* The gallery viewer (Arc lightbox-gallery) is portaled to <body>, so its overrides live here; the Arc file stays as
+   installed. The caption under a photo is as wide as the window allows and wraps, so a long one is never cut at the
+   window's edges. */
+[role='dialog'][class*='_overlay_'] [class*='_caption_'] {
+  width: 100%;
+}
+[role='dialog'][class*='_overlay_'] :is([class*='_captionTitle_'], [class*='_captionText_']) {
+  overflow: visible;
+  white-space: normal;
+  text-wrap: balance;
+}
+/* A zoomed photo is drawn at its zoomed size once it rests. Chromium keeps a will-change layer at the size it was first
+   drawn, so the photo stays a layer only while it moves (opening, closing, panning). */
+[role='dialog'][class*='_overlay_'][data-zoomed]:not([data-panning]) [class*='_zoom_'] {
+  will-change: auto !important;
+}
+
+/* Package tabs (C5): every panel is in the server HTML and one shows. The <noscript> rule in layout.tsx shows them all. */
+.panel[data-state='inactive'] {
+  display: none;
+}
+
+/* The island wrapper around the header is only as tall as the header, which would leave the sticky bar no room to
+   stay. Without its box, the bar sticks to the whole page. */
+[data-island]:has(> .site-top) {
+  display: contents;
+}
+
+/* Header (B2). The bar sits in the page's column, so the mark starts on the content's left edge (the bar's 16 px
+   padding and the brand's 4 px put it 20 px in): 1072 px of content plus 40 is 1112. Docs pages (data-wide) use the
+   docs grid, 1244 px plus 40. The wrapper repeats the bar's surface and bottom line across the window; the -1 px lays
+   the bar's own line over the wrapper's, so one line shows. */
+.site-top {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.site-top > div {
+  max-width: var(--site-top-max, 1112px);
+  margin: 0 auto -1px;
+}
+.site-top[data-wide] {
+  --site-top-max: 1284px;
+}
+
+/* Arc's brand box is a 22 px square, made for a square mark; the mlx mark is wider, so its box follows the mark. */
+.site-top span:has(> svg.site-mark) {
+  width: auto;
+}
+.site-top svg.site-mark {
+  width: auto;
+  height: 22px;
+}
+
+/* Before the header script runs, the block shows its full row at every width; it folds the row only once it has
+   measured it. Below the width the full row needs (748 px with the site fonts; re-measure when the menu labels
+   change), hide the section row until then, so a phone never shows a row that does not fit. The brand and both
+   actions stay. */
+@media (max-width: 759px) {
+  .site-top:not([data-ready]) nav > a + div:not(:last-child) {
+    display: none;
+  }
+}
+
+/* From 768 px the last action ends on the content's right edge, as the mark starts on its left (20 px in). The
+   block's hidden measuring row gets the same padding, so the row still folds where it stops fitting. */
+@media (min-width: 768px) {
+  .site-top nav,
+  .site-top [class*='_measure_'] {
+    padding-right: 20px;
+  }
+}
+
+/* Large text (root font 200%, or page zoom on a phone): the brand, Download and the menu button need 170 px plus 8.1rem.
+   Below that the Download button goes, so the bar never runs past the window; the Portato menu has Download too. */
+@container (width < calc(170px + 8.1rem)) {
+  .site-top[data-ready] nav [class*='_primary_'] {
+    display: none;
+  }
+}
+
+/* Without the script there is no menu button: when GitHub and Download do not fit beside the brand (large text), they
+   wrap to a second row of the bar. One row keeps the bar's 60 px. */
+.site-top:not([data-ready]) nav {
+  height: auto;
+  min-height: var(--mm-bar-h);
+  flex-wrap: wrap;
+  padding-block: 12px;
+}
+
+/* The phone menu button keeps its 36 px look and gets a 44 px hit area. */
+.site-top [data-mm-toggle] {
+  position: relative;
+}
+.site-top [data-mm-toggle]::after {
+  position: absolute;
+  inset: -4px;
+  content: '';
+}
+
+/* While the phone sheet is open, the page under it is dimmed; a press there closes the sheet (the block closes it on
+   any press outside its own box). */
+.site-top:has([data-mm-toggle][aria-expanded='true'])::after {
+  position: fixed;
+  z-index: -1;
+  inset: 60px 0 0;
+  background: color-mix(in oklab, var(--background) 70%, transparent);
+  content: '';
+}
+
+/* Footer (B3): the same column as the page, through the block's own --footer-pad. Half of 1072 is 536; docs pages
+   (data-wide) use half of the 1244 px docs grid. Never less than the block's default gutter. */
+.site-bottom {
+  --site-bottom-pad: max(var(--space-6), calc(50% - 536px));
+}
+.site-bottom[data-wide] {
+  --site-bottom-pad: max(var(--space-6), calc(50% - 622px));
+}
+.site-bottom > footer {
+  --footer-pad: var(--site-bottom-pad);
+}
+/* Phones: the page's 16 px gutter. */
+@media (max-width: 559px) {
+  .site-bottom,
+  .site-bottom[data-wide] {
+    --site-bottom-pad: var(--space-4);
+  }
+}
+
+/* Footer links are 44 px rows on a touch screen. Inline-flex centers the brand's name on its mark too (the brand link is
+   inline in the block). The rows lose their gap; the links in one row keep theirs. */
+@media (pointer: coarse) {
+  .site-bottom footer a {
+    display: inline-flex;
+    min-height: 44px;
+    align-items: center;
+  }
+  .site-bottom footer ul {
+    row-gap: 0;
+  }
+}
+
+/* The theme switch sits under the footer: neither Arc block has a slot for a control. On a phone it starts on the
+   footer's left edge like the lines above it; from 768 px it sits in the footer's last row, at its right end, and the
+   row's own links leave it room. */
+.theme-row {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 0 var(--site-bottom-pad, var(--space-6)) var(--space-6);
+  background: var(--background);
+}
+@media (min-width: 768px) {
+  .site-bottom {
+    position: relative;
+  }
+  .site-bottom footer [class*='_bottom_'] {
+    padding-right: 172px;
+  }
+  .theme-row {
+    position: absolute;
+    right: var(--site-bottom-pad);
+    bottom: var(--theme-row-bottom, 8px);
+    padding: 0;
+    background: none;
+  }
+}
+
+/* MeasureBars (E3): a real table written as HTML in performance.md. One fixed scale per table, set as --max on the
+   table; each bar carries its value as --v. The bar cell is aria-hidden; every value is also printed as text. */
+.void-md table.measure,
+table.measure {
+  display: table;
+  width: 100%;
+  margin: var(--space-6) 0;
+  overflow: visible;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+.void-md table.measure caption,
+table.measure caption {
+  padding-bottom: var(--space-3);
+  color: var(--text-secondary);
+  text-align: left;
+  caption-side: top;
+}
+.void-md table.measure :is(th, td),
+table.measure :is(th, td) {
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  background: none;
+  font-weight: 400;
+  text-align: left;
+  vertical-align: middle;
+}
+.void-md table.measure thead :is(th, td),
+table.measure thead :is(th, td) {
+  border-top: 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.void-md table.measure th[scope='rowgroup'],
+table.measure th[scope='rowgroup'] {
+  color: var(--foreground);
+  font-weight: 500;
+}
+/* The first column starts on the text edge, like the plain tables. Only the th: in a group's second row the first
+   cell is the runtime column (the group head spans both rows). */
+.void-md table.measure th:first-child,
+table.measure th:first-child {
+  padding-left: 0;
+}
+.void-md table.measure .num,
+table.measure .num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+table.measure td:last-child {
+  width: 50%;
+}
+table.measure .bar {
+  display: block;
+  height: 10px;
+  inline-size: calc(var(--v) / var(--max) * 100%);
+  border-radius: 3px;
+  background: var(--text-muted);
+}
+table.measure .bar[data-runtime='mlx-node'] {
+  background: var(--accent);
+}
+@media (max-width: 560px) {
+  .void-md table.measure,
+  table.measure,
+  table.measure tbody {
+    display: block;
+  }
+  table.measure thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  table.measure tbody tr {
+    display: grid;
+    grid-template-columns: 6.5rem 5.5rem minmax(0, 1fr);
+    align-items: center;
+  }
+  table.measure caption {
+    display: block;
+  }
+  table.measure th[scope='rowgroup'] {
+    grid-column: 1 / -1;
+  }
+  /* The column head is hidden here, so a group's head names its unit (written as data-unit in performance.md). */
+  table.measure th[data-unit]::after {
+    content: ' ' attr(data-unit);
+  }
+  table.measure td:last-child {
+    width: auto;
+  }
+}
+
+/* Docs article (D0): the markdown theme set in the site's type roles. The doubled class outranks the theme's rules,
+   whatever the order of the two stylesheets. */
+.void-md.docs-article {
+  container: docs-article / inline-size;
+  min-width: 0;
+  font-size: var(--text-base);
+}
+
+/* Running text keeps its reading width; fences and tables use the whole article column (L7). */
+.void-md.docs-article > :is(p, ul, ol, .custom-block) {
+  max-width: 72ch;
+}
+
+/* Lists keep their markers: Tailwind's base styles remove them and the markdown theme does not set them back. */
+.void-md.void-md ul {
+  list-style: disc;
+}
+.void-md.void-md ol {
+  list-style: decimal;
+}
+.void-md.void-md :is(ul, ol) {
+  padding-left: var(--space-5);
+}
+.void-md.void-md li::marker {
+  color: var(--text-muted);
+}
+
+.void-md.docs-article > h1 {
+  margin: 0 0 var(--space-3);
+  font-family: var(--font-display);
+  font-size: clamp(var(--text-3xl), 4vw, var(--text-4xl));
+  font-weight: 500;
+  letter-spacing: var(--tracking-display);
+  line-height: var(--leading-display);
+  text-wrap: balance;
+}
+
+/* Package names are code. */
+.void-md.docs-article > h1[data-package] {
+  font-family: var(--font-code);
+  font-size: clamp(var(--text-2xl), 3.4vw, var(--text-3xl));
+  letter-spacing: 0;
+}
+
+.void-md.docs-article > .docs-lead {
+  max-width: 60ch;
+  margin: 0 0 var(--space-10);
+  color: var(--text-secondary);
+  font-size: var(--text-lg);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.void-md.void-md h2 {
+  margin: var(--space-16) 0 var(--space-4);
+  padding-bottom: 0;
+  border-bottom: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  line-height: 1.25;
+}
+
+.void-md.void-md h3 {
+  margin: var(--space-10) 0 var(--space-3);
+  font-family: var(--font-body);
+  font-size: var(--text-lg);
+  line-height: var(--leading-body);
+}
+
+/* Headings clear the 60 px sticky header when an anchor or the outline jumps to them: 24 px here plus the page's
+   64 px scroll padding make the outline's 88 px offset. */
+.void-md :is(h2, h3, h4)[id] {
+  scroll-margin-top: 24px;
+}
+
+.void-md.void-md .header-anchor {
+  color: var(--text-muted);
+  text-decoration: none;
+}
+/* The anchor is a link a keyboard reaches; it shows while it has focus. */
+.void-md.void-md .header-anchor:focus-visible {
+  opacity: 1;
+}
+
+/* Links in running text carry an underline, so color is not their only cue. */
+.void-md.void-md :is(p, li, td) a:not(.header-anchor) {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor 40%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+/* Inline code is one box: a flag or a short name moves whole to the next line and never splits at its hyphen. Only a
+   token longer than the line (a long path) breaks, inside its one box. */
+.void-md.void-md :not(pre) > code {
+  display: inline-block;
+  max-width: 100%;
+  border-radius: 6px;
+  font-size: 0.875em;
+  line-height: 1.4;
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+
+/* In a table cell the code is set at the small text size, never under it. */
+.void-md.void-md :is(td, th) code {
+  font-size: var(--text-xs);
+}
+
+/* Tables: hairline rows like Arc's tables. A wide table scrolls inside its own box, never the page. */
+.void-md.void-md table:not(.measure) {
+  max-width: 100%;
+  margin: var(--space-6) 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+/* Tabular figures only in numeric columns (the markdown plugin writes text-align:right on them): in Inter they also
+   widen the hyphen, so names like Qwen3.8-27B in text cells would read wider than in the paragraph above. */
+.void-md.void-md table:not(.measure) :is(th, td)[style*='text-align:right'] {
+  font-variant-numeric: tabular-nums;
+}
+.void-md.void-md table:not(.measure) :is(th, td) {
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: top;
+}
+.void-md.void-md table:not(.measure) th {
+  border-bottom-color: var(--border);
+  background: none;
+  color: var(--text-secondary);
+  vertical-align: bottom;
+}
+.void-md.void-md table:not(.measure) :is(th, td):first-child {
+  padding-left: 0;
+}
+/* A caption names a table that has no heading right above it (J9). The marker in the page source is
+   `<!-- caption: Text -->`; src/build/doc-tables.ts turns it into the caption. */
+.void-md.void-md table:not(.measure) caption {
+  padding-bottom: var(--space-2);
+  color: var(--text-secondary);
+  text-align: left;
+  caption-side: top;
+}
+/* On a narrow article each row stacks: one line per cell, led by its column name (data-label, written at build time
+   by src/build/doc-tables.ts). Nothing scrolls sideways (J4). */
+@container docs-article (max-width: 560px) {
+  .void-md.void-md table:not(.measure),
+  .void-md.void-md table:not(.measure) :is(tbody, tr, td, caption) {
+    display: block;
+  }
+  .void-md.void-md table:not(.measure) thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .void-md.void-md table:not(.measure) tr {
+    display: grid;
+    gap: var(--space-1);
+    padding-block: var(--space-3);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .void-md.void-md table:not(.measure) td {
+    padding: 0;
+    border: 0;
+    text-align: left !important;
+  }
+  /* The first cell is the row's title, so it needs no label. */
+  .void-md.void-md table:not(.measure) td:first-child {
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .void-md.void-md table:not(.measure) td:not(:first-child)::before {
+    content: attr(data-label) ': ';
+    color: var(--text-muted);
+  }
+}
+
+/* A hyphenated name in a table cell stays on one line (src/build/doc-tables.ts wraps it at build time), so a short
+   name like Qwen3.8-Flash-Next never splits while a wider column has room. A flag in a table cell stays whole too; code
+   with ", " in it (a call with arguments) breaks only after a comma (data-wrap, also from doc-tables.ts). The stacked
+   phone table keeps its normal wrapping. */
+.void-md.void-md :is(td, th) :not(code) > .nobr {
+  white-space: nowrap;
+}
+@container docs-article (min-width: 561px) {
+  .void-md.void-md :is(td, th) :is(code:not([data-wrap]), code > .nobr) {
+    white-space: nowrap;
+  }
+}
+
+/* Code fences: the frame of Arc code-block (border, panel radius, padding, size); the colors are the app palette. */
+:root .void-md.void-md.void-md div[class*='language-'] {
+  margin: var(--space-6) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--syn-bg);
+}
+/* The language label and the copy button have their own 48 px strip above the first line, so no glyph is ever under
+   them. A line longer than the block wraps instead of running past its edge; the rest of it is indented by 4ch, and a
+   line that starts after a line break is not, so a wrapped piece never reads as a line of its own. Copy reads the
+   source lines, so the wrap is not copied. */
+.void-md.void-md div[class*='language-'] pre {
+  padding: 48px var(--space-5) var(--space-5);
+  white-space: pre-wrap;
+}
+.void-md.void-md div[class*='language-'] code {
+  width: auto;
+  min-width: 0;
+  font-size: var(--text-sm);
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-indent: 4ch each-line hanging;
+}
+:root .void-md.void-md.void-md .line-numbers-wrapper {
+  border-right-color: var(--border);
+  background: var(--syn-bg);
+}
+.void-md.void-md div[class*='language-'] .lang {
+  top: 0;
+  right: 48px;
+  display: flex;
+  height: 48px;
+  align-items: center;
+  color: var(--text-muted);
+  font-family: var(--font-code);
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+.void-md.void-md div[class*='language-'] .copy {
+  top: 8px;
+  right: 8px;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+}
+/* A 42 px hit area around the 32 px button; it stays inside the strip. */
+.void-md.void-md div[class*='language-'] .copy::after {
+  position: absolute;
+  inset: -5px;
+  content: '';
+}
+/* The copy button shows on hover; keyboard focus and touch screens show it too. */
+.void-md.void-md div[class*='language-'] .copy:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .void-md.void-md div[class*='language-'] .copy {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .void-md.void-md div[class*='language-'] .copy {
+    transition: none;
+  }
+}
+
+/* Callouts (::: info, ::: warning): a plain card with a plain title. No icon, no colored stripe. */
+:root .void-md.void-md.void-md .custom-block {
+  margin: var(--space-6) 0;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-muted);
+}
+:root .void-md.void-md.void-md .custom-block.warning {
+  border-color: color-mix(in oklab, var(--warning) 45%, var(--border));
+}
+:root .void-md.void-md.void-md .custom-block .custom-block-title {
+  margin-bottom: var(--space-1);
+  color: var(--foreground);
+}
+
+/* Hero facts (the meta list of Arc hero-content, both heroes carry the site-hero class): centered under the centered
+   hero when they wrap, as one line each on a phone. */
+.site-hero [class*='_copy_'] > ul {
+  justify-content: center;
+}
+.site-hero [class*='_copy_'] > ul > li {
+  text-wrap: balance;
+}
+
+/* On phones every section heading is 28px. The measured band and the closing card clamp their titles to 30px on their
+   own (E20). */
+@media (max-width: 559.98px) {
+  #measured h2,
+  .site-closing h2 {
+    font-size: var(--text-3xl);
+  }
+}

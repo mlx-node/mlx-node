@@ -1,0 +1,115 @@
+/* Parts of the /portato sections that the landing does not have. The box, the h2 and the text roles come from
+   ../landing.module.css. */
+
+/* The hero's media row has no gap above it in the centered layout; this spaces the capture from the meta line. */
+.heroShot {
+  margin-top: var(--space-16);
+}
+
+.stack {
+  display: grid;
+  gap: var(--space-10);
+  min-width: 0;
+}
+
+.block {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.list {
+  display: grid;
+  gap: var(--space-3);
+  max-width: 72ch;
+  margin: 0;
+  padding-left: 1.25em;
+  color: var(--foreground);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  list-style: disc outside;
+}
+
+.list li::marker {
+  color: var(--text-muted);
+}
+
+.prose {
+  max-width: 72ch;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+/* The menu bar command is one long line: it wraps inside the block between words, the rest indented by 4ch, so no
+   part of it runs past the block's edge. */
+.command {
+  min-width: 0;
+  max-width: 880px;
+}
+.command pre {
+  font-family: var(--font-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-indent: 4ch each-line hanging;
+}
+
+/* Under 340 px the title "Copied for Claude Code" and the language label do not fit beside the copy button; the
+   language goes, so the title is never cut. */
+@media (max-width: 339.98px) {
+  .command [class*='_language_'] {
+    display: none;
+  }
+}
+
+/* With large text the icon goes above the title instead of pushing it past the edge. */
+.downloadTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-5);
+}
+
+.icon {
+  flex: none;
+  width: 64px;
+  height: 64px;
+}
+
+/* Arc's action is one line; with large text its label wraps inside the button instead of pushing the page wider. */
+a.action {
+  justify-self: start;
+  height: auto;
+  min-height: var(--control-height-md);
+  max-width: 100%;
+  padding-block: var(--space-1);
+  text-align: center;
+  white-space: normal;
+}
+
+/* As on the landing hero (Hero.module.css): the window starts on the sections' 24 px edge from 560 to 1183 px. */
+@media (min-width: 560px) and (max-width: 1183.98px) {
+  .heroShot {
+    margin-inline: -8px;
+  }
+}
+
+/* The Work window is 1120 wide from 1184 px, like the hero window above it: it reaches 24 px past the 1072 px column
+   on each side, so both windows are drawn at the same size and scale. */
+@media (min-width: 1184px) {
+  .outdent {
+    margin-inline: -24px;
+  }
+}
+
+@media (max-width: 559px) {
+  .heroShot {
+    margin-top: var(--space-10);
+  }
+
+  .downloadTitle {
+    gap: var(--space-4);
+  }
+}

@@ -1,0 +1,41 @@
+.measured {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+/* Only drawn without JavaScript, where the band (and its heading) is hidden. */
+.plainHeader {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: clamp(48px, 6vw, 80px);
+  padding-bottom: var(--space-8);
+}
+
+.sources {
+  display: grid;
+  gap: var(--space-4);
+  padding-bottom: clamp(48px, 6vw, 80px);
+}
+
+/* A touch screen has no hover, so each stat shows its context line under its detail line at all times: the figures in
+   it (the other prefill ratios, the first-start time, the decode speed) are not printed anywhere else. The selectors
+   name the stats band's own parts; the Arc file stays as installed. */
+@media (hover: none) {
+  .measured [class*='_detail_'],
+  .measured [class*='_context_'] {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .measured [class*='_context_'] {
+    grid-area: 2 / 1;
+    margin-top: 2px;
+  }
+}
+
+/* With reduced motion the hairlines between the stats are drawn at once. The band's own reduced-motion rule does not
+   reach the hairline before the second, third and fourth stat. */
+@media (prefers-reduced-motion: reduce) {
+  .measured [class*='_stat_']::before {
+    transition: none !important;
+  }
+}

@@ -1,0 +1,191 @@
+.tabs {
+  container-type: inline-size;
+  margin-top: var(--space-10);
+}
+
+/* After a click (Repository.tsx marks it), a tab takes focus without the ring; keyboard focus keeps it. */
+.tabs[data-pointer] [role='tab'] {
+  --focus-outline: transparent;
+}
+
+/* The tab strip spans the column, so it ends where the map above and the code below end. Arc's strip is an inline
+   shell (it carries data-overflow) around a scroll viewport around the tablist; all three grow. From 940 px, where the
+   ten tabs fit without scrolling. */
+/* Under 940 px the ten tabs do not fit one row. Instead of a strip that scrolls (and cuts a name at its edge), they
+   wrap: one row while they fit, two rows of five on a phone. Every tab stays whole and in view, so the strip has
+   nothing to scroll and shows no scroll arrows. */
+@container (max-width: 939.98px) {
+  .tabs [data-overflow] {
+    display: block;
+    width: 100%;
+  }
+  .tabs [data-overflow] > button {
+    display: none;
+  }
+  .tabs [data-overflow] > :has(> [role='tablist']) {
+    overflow: visible;
+    mask-image: none;
+  }
+  .tabs [role='tablist'] {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .tabs [role='tab'] {
+    min-width: 0;
+    flex: 1 0 auto;
+    padding-inline: var(--space-2);
+  }
+}
+@container (max-width: 559.98px) {
+  .tabs [role='tablist'] {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .tabs [role='tab'] {
+    padding-inline: 0;
+  }
+}
+@container (max-width: 359.98px) {
+  .tabs [role='tab'] {
+    font-size: var(--text-xs);
+  }
+}
+
+@container (min-width: 940px) {
+  .tabs [data-overflow] {
+    display: flex;
+    width: 100%;
+  }
+  .tabs [data-overflow] > :has(> [role='tablist']) {
+    flex: 1;
+  }
+  .tabs [role='tablist'] {
+    width: 100%;
+  }
+  .tabs [role='tab'] {
+    flex: 1;
+  }
+}
+
+/* A panel: the copy above the code at every width, so the samples get the whole column (they run to 90 characters).
+   On a wide panel the copy is a two-part head: name and sentence on the left, install line and docs link on the right. */
+.panel {
+  container-type: inline-size;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-8);
+}
+
+/* One capped column: an install line wider than a phone wraps inside it (see .command) instead of widening the panel. */
+.copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  justify-items: start;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.name {
+  margin: 0;
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.sentence {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.install {
+  display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* The install line wraps between words when the column is narrow, and the Copy button then moves under it. A package
+   name never splits (each word is one nowrap span). */
+.command {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-muted);
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  white-space: normal;
+}
+
+.word {
+  white-space: nowrap;
+}
+
+.code {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+/* A sample line longer than the block wraps instead of running past its right edge. The rest of a wrapped line is
+   indented by 4ch, and a line that starts after a line break is not, so a wrapped piece never reads as a line of its
+   own. Copy takes the source, not the wrapped lines. The code face is the site's, the one Portato's pictures use. */
+.code pre {
+  font-family: var(--font-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-indent: 4ch each-line hanging;
+}
+
+/* Touch screens: 40 px tabs and Copy button. */
+@media (pointer: coarse) {
+  .tabs [role='tab'],
+  .install button {
+    min-height: 40px;
+  }
+}
+
+.footnote {
+  margin-top: var(--space-8);
+}
+
+/* Wide panel: the two-part head (see .panel). After the base rules, so it wins. */
+@container (min-width: 860px) {
+  .grid {
+    gap: var(--space-6);
+  }
+  .copy {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--space-10);
+    row-gap: var(--space-3);
+  }
+  .copy > :nth-child(-n + 2) {
+    grid-column: 1;
+  }
+  .copy > :nth-child(3) {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+  }
+  .copy > :nth-child(4) {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+  }
+  .sentence {
+    max-width: 60ch;
+  }
+}

@@ -1,0 +1,7 @@
+/* A bento sheet: padding only, so each component keeps the room it was measured with (every Fit min counts these
+   12 px). The surface under it is the cell's panel (sections/PortatoBento). The wrapper takes the app's body rule,
+   which paints the app's background; this rule, one class stronger, clears it, so the panel's round corners show. */
+.sheet:global(.portato) {
+  padding: 12px;
+  background: none;
+}

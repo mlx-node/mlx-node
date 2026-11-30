@@ -1,0 +1,156 @@
+/* Arc Pro (https://uiarc.dev). Licensed under the Arc Pro license, https://uiarc.dev/license.
+   Not covered by this repository's MIT license. */
+/* Feature bento. Cells sit on a faint tint; the product UI inside them sits on a raised surface so it reads as real UI. */
+.bento { --cell: color-mix(in oklab, var(--surface-muted) 55%, var(--surface)); --ui: var(--surface-raised); container: bento / inline-size; background: var(--background); color: var(--foreground); font-family: var(--font-body); letter-spacing: var(--tracking-body); }
+:global(:root[data-theme="dark"]) .bento { --cell: var(--surface); --ui: oklch(25.5% 0 0); --tag-ink: oklch(18% 0 0); }
+.bento *, .bento *::before, .bento *::after { box-sizing: border-box; }
+
+.inner { max-width: 1120px; margin: 0 auto; padding: var(--space-20) var(--space-8); }
+.header { display: grid; max-width: 36rem; gap: var(--space-3); margin-bottom: var(--space-10); }
+.title { margin: 0; font-family: var(--font-display); font-size: clamp(1.75rem, 1rem + 3cqi, var(--text-4xl)); font-weight: 500; letter-spacing: var(--tracking-display); line-height: var(--leading-display); text-wrap: balance; }
+.description { margin: 0; color: var(--text-secondary); font-size: var(--text-base); line-height: var(--leading-body); text-wrap: pretty; }
+
+.grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 0; padding: 0; list-style: none; }
+@container bento (min-width: 560px) {
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row dense; }
+  .cell[data-size="wide"] { grid-column: span 2; }
+  .cell[data-size="tall"] { grid-row: span 2; }
+}
+@container bento (min-width: 880px) {
+  .grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .cell { grid-column: span 2; }
+  .cell[data-size="wide"] { grid-column: span 4; }
+  .cell[data-size="half"] { grid-column: span 3; }
+}
+
+.cell { position: relative; display: flex; min-width: 0; flex-direction: column; gap: var(--space-5); border: 1px solid var(--border); border-radius: 28px; padding: var(--space-5); background: var(--cell); overflow: hidden; transition: border-color var(--duration-standard) var(--ease-standard); }
+.cell[data-on] { border-color: var(--border-strong); }
+.visual { position: relative; display: grid; min-width: 0; min-height: 184px; flex: 1; place-items: center; padding: var(--space-2) 0; font-size: var(--text-xs); line-height: 1.4; user-select: none; }
+.copy { display: grid; gap: var(--space-1); }
+.cellTitle { margin: 0; font-size: var(--text-base); font-weight: 500; line-height: var(--leading-body); }
+.cellText { margin: 0; max-width: 34rem; color: var(--text-secondary); font-size: var(--text-sm); line-height: var(--leading-body); text-wrap: pretty; }
+.cellLink { color: inherit; text-decoration: none; }
+.cellLink::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+
+/* Shared mini UI surface */
+.doc, .palette, .roles, .history, .flowStep { border: 1px solid var(--border); background: var(--ui); }
+
+/* Sync: a doc where one cursor drags a selection and another types. */
+.doc { display: grid; width: 100%; min-width: 0; max-width: 440px; overflow: hidden; gap: 6px; border-radius: 18px; padding: 12px 16px 16px; box-shadow: var(--shadow-resting); }
+.docHead { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; color: var(--text-muted); }
+.docTitle { color: var(--foreground); font-weight: 500; }
+.faces { display: flex; margin-left: auto; }
+.faces img { display: block; width: 22px; height: 22px; margin-left: -6px; border: 2px solid var(--ui); border-radius: 50%; object-fit: cover; }
+/* motion: each cell plays a short scripted demo on hover (cursor travel, typing, bars rising, a flow filling); the long
+   durations and the delays below are that choreography, not interface timing. Returns use the tokens. */
+.line { margin: 0; overflow: visible; color: var(--text-secondary); font-size: var(--text-sm); line-height: 1.7; white-space: nowrap; }
+.selection { position: relative; display: inline-block; }
+.selectionText { position: relative; color: var(--foreground); }
+.selectionFill { position: absolute; inset: 1px -2px; border-radius: 4px; background: color-mix(in oklab, var(--series-1) 20%, transparent); transform: scaleX(0); transform-origin: left; transition: transform var(--duration-standard) var(--ease-standard); }
+.cursorTrack { position: absolute; inset: 0; transform: translateX(0); transition: transform var(--duration-standard) var(--ease-standard); pointer-events: none; }
+.cursor { position: absolute; top: 58%; left: -1px; color: var(--who); }
+.cursor svg { display: block; width: 12px; height: 14px; fill: currentColor; stroke: var(--ui); stroke-width: 1; }
+.tag { position: absolute; top: 12px; left: 9px; border-radius: 6px; padding: 1px 6px; background: var(--who); color: var(--tag-ink, #fff); font-size: var(--text-xs); font-weight: 500; line-height: 16px; white-space: nowrap; }
+.cell[data-on] .selectionFill { transform: scaleX(1); transition: transform 620ms var(--ease-in-out) var(--duration-instant); }
+.cell[data-on] .cursorTrack { transform: translateX(100%); transition: transform 620ms var(--ease-in-out) var(--duration-instant); }
+.typed { display: inline-block; max-width: 0; overflow: hidden; vertical-align: bottom; white-space: pre; transition: max-width var(--duration-fast) var(--ease-standard); }
+.cell[data-on] .typed { max-width: 7em; transition: max-width 900ms steps(18, end) 420ms; }
+.caret { position: relative; display: inline-block; width: 2px; height: 1.15em; margin-left: 1px; border-radius: 1px; background: var(--who); vertical-align: -.2em; }
+.caret .tag { top: 50%; left: 6px; transform: translateY(-50%); }
+
+/* Command: a palette whose highlight glides to the match. */
+.palette { width: 100%; max-width: 300px; border-radius: 20px; box-shadow: var(--shadow-raised); overflow: hidden; }
+.paletteSearch { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--border-subtle); padding: 12px 14px; color: var(--text-muted); font-size: var(--text-sm); }
+.query { color: var(--foreground); }
+.queryTyped { display: inline-block; max-width: 0; overflow: hidden; vertical-align: bottom; transition: max-width var(--duration-instant) steps(1, end); }
+.cell[data-on] .queryTyped { max-width: 1em; transition-delay: 60ms; }
+.paletteCaret { width: 1.5px; height: 16px; margin-left: -6px; background: var(--foreground); }
+.commands { position: relative; display: grid; gap: 2px; margin: 0; padding: 6px; list-style: none; }
+.commandHighlight { position: absolute; top: 6px; right: 6px; left: 6px; height: 34px; border-radius: 12px; background: color-mix(in oklab, var(--foreground) 7%, transparent); transform: translateY(0); transition: transform var(--duration-standard) var(--ease-standard); }
+.cell[data-on] .commandHighlight { transform: translateY(72px); transition: transform var(--duration-spring) var(--ease-spring) var(--duration-fast); }
+.command { position: relative; display: flex; height: 34px; align-items: center; gap: 10px; padding: 0 10px; color: var(--text-secondary); font-size: var(--text-sm); transition: color var(--duration-fast) var(--ease-standard); }
+.command svg { color: var(--text-muted); }
+.command[data-first] { color: var(--foreground); }
+.cell[data-on] .command[data-first] { color: var(--text-secondary); }
+.cell[data-on] .command[data-target] { color: var(--foreground); transition-delay: 260ms; }
+.paletteFoot { display: flex; justify-content: space-between; border-top: 1px solid var(--border-subtle); padding: 10px 14px; color: var(--text-muted); }
+.paletteFoot > span { display: inline-flex; align-items: center; gap: 3px; }
+.paletteFoot kbd { display: inline-grid; min-width: 18px; height: 18px; place-items: center; border: 1px solid var(--border); border-radius: 5px; padding: 0 3px; background: var(--surface); color: var(--text-secondary); font-family: inherit; font-size: var(--text-xs); }
+.cell[data-on] .enterKey { animation: keyPress 280ms var(--ease-standard) 720ms; }
+@keyframes keyPress { 45% { transform: translateY(1px) scale(.9); background: var(--surface-muted); } }
+
+/* Chart: bars rise once in view; the latest week lifts and takes the accent on hover. */
+.chart { display: grid; width: 100%; max-width: 280px; gap: 14px; }
+.chartHead { display: grid; gap: 2px; color: var(--text-muted); }
+.chartHead strong { color: var(--foreground); font-family: var(--font-display); font-size: var(--text-2xl); font-weight: 500; letter-spacing: var(--tracking-display); line-height: 1.1; font-variant-numeric: tabular-nums; }
+.bars { position: relative; display: flex; height: 96px; align-items: flex-end; gap: 6px; }
+.bar { flex: 1; height: var(--h); border-radius: 5px 5px 2px 2px; background: color-mix(in oklab, var(--foreground) 11%, transparent); transform: scaleY(0); transform-origin: bottom; }
+.cell[data-seen] .bar { transform: scaleY(1); animation: barRise 720ms var(--ease-enter) backwards; animation-delay: calc(var(--i) * 45ms); }
+.cell[data-seen] .bar[data-last] { transform: scaleY(.8); transition: transform var(--duration-spring) var(--ease-spring), background-color var(--duration-standard) var(--ease-standard); }
+.cell[data-on] .bar[data-last] { transform: scaleY(1); background: var(--series-1); }
+@keyframes barRise { from { transform: scaleY(0); } }
+.barTip { position: absolute; right: 0; bottom: calc(var(--h) + 8px); border-radius: 7px; padding: 2px 7px; background: var(--foreground); color: var(--background); font-size: var(--text-xs); font-weight: 500; font-variant-numeric: tabular-nums; opacity: 0; transform: translateY(4px); transition: opacity var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard); }
+.cell[data-on] .barTip { opacity: 1; transform: translateY(0); transition-delay: 180ms; }
+
+/* Flow: three steps light up in order while the line between them fills. */
+.flow { position: relative; display: grid; width: 100%; max-width: 260px; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.flowLine { position: absolute; top: 20px; bottom: 20px; left: 19px; width: 1px; background: var(--border-strong); }
+.flowFill { position: absolute; inset: 0; background: var(--series-1); transform: scaleY(0); transform-origin: top; transition: transform var(--duration-standard) var(--ease-standard); }
+.cell[data-on] .flowFill { transform: scaleY(1); transition: transform 760ms var(--ease-in-out) 80ms; }
+.flowStep { position: relative; display: flex; align-items: center; gap: 10px; border-radius: 13px; padding: 9px 11px; }
+.flowIcon { display: flex; color: var(--text-muted); transition: color var(--duration-standard) var(--ease-standard); }
+.flowLabel { color: var(--foreground); font-size: var(--text-xs); font-weight: 500; }
+.flowCheck { display: grid; width: 18px; height: 18px; flex: none; place-items: center; margin-left: auto; border-radius: 50%; background: color-mix(in oklab, var(--success) 14%, transparent); color: var(--success); opacity: 0; transform: scale(.6); transition: opacity var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard); }
+.cell[data-on] .flowCheck { opacity: 1; transform: scale(1); transition: opacity var(--duration-standard) var(--ease-standard), transform var(--duration-spring) var(--ease-spring); transition-delay: calc(var(--i) * 300ms + 140ms); }
+.cell[data-on] .flowIcon { color: var(--foreground); transition-delay: calc(var(--i) * 300ms + 80ms); }
+
+/* Permissions: the guest role switches on, then the change saves. */
+.rolesWrap { display: grid; width: 100%; max-width: 300px; gap: 8px; }
+.roles { display: grid; border-radius: 16px; padding: 2px 14px; }
+.role { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border-subtle); padding: 10px 0; }
+.role:last-child { border-bottom: 0; }
+.roleText { display: grid; }
+.roleText > span:first-child { color: var(--foreground); font-weight: 500; }
+.roleText > span:last-child { color: var(--text-muted); }
+.switch { position: relative; width: 30px; height: 18px; flex: none; border-radius: 999px; background: var(--control-track); transition: background-color var(--duration-standard) var(--ease-standard); }
+.thumb { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--control-thumb); box-shadow: var(--control-thumb-shadow); transition: transform var(--duration-standard) var(--ease-standard), background-color var(--duration-standard) var(--ease-standard); }
+.switch[data-on], .cell[data-on] .role[data-flips] .switch { background: var(--control-on); }
+.switch[data-on] .thumb, .cell[data-on] .role[data-flips] .thumb { background: var(--control-thumb-on); transform: translateX(12px); }
+.cell[data-on] .role[data-flips] .switch { transition-delay: 140ms; }
+.cell[data-on] .role[data-flips] .thumb { transition: transform var(--duration-spring) var(--ease-spring) var(--duration-fast), background-color var(--duration-standard) var(--ease-standard) var(--duration-fast); }
+.saved { display: inline-flex; align-items: center; justify-self: end; gap: 4px; padding-right: 4px; color: var(--success); font-weight: 500; opacity: 0; transform: translateY(-3px); transition: opacity var(--duration-instant) var(--ease-standard), transform var(--duration-instant) var(--ease-standard); }
+.cell[data-on] .saved { opacity: 1; transform: translateY(0); transition: opacity var(--duration-standard) var(--ease-standard) 560ms, transform var(--duration-standard) var(--ease-enter) 560ms; }
+
+/* History: the scrubber slides back and the text swaps to that version. */
+.history { display: grid; width: 100%; max-width: 320px; gap: 10px; border-radius: 16px; padding: 14px 16px 12px; }
+.historyHead { color: var(--text-muted); }
+.historyText { margin: 0; color: var(--foreground); font-size: var(--text-sm); font-weight: 500; }
+.swap { display: inline-grid; }
+.swap > span { grid-area: 1 / 1; white-space: nowrap; transition: opacity var(--duration-fast) var(--ease-standard), filter var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard); }
+.swap > [data-past] { opacity: 0; filter: blur(2px); transform: translateY(3px); }
+.cell[data-on] .swap > [data-now] { opacity: 0; filter: blur(2px); transform: translateY(-3px); transition-delay: 260ms; }
+.cell[data-on] .swap > [data-past] { opacity: 1; filter: blur(0); transform: translateY(0); transition-delay: 300ms; transition-duration: var(--duration-standard); }
+.track { position: relative; height: 18px; margin: 4px 7px 0; }
+.track::before { content: ""; position: absolute; top: 50%; right: 0; left: 0; height: 2px; margin-top: -1px; border-radius: 1px; background: var(--border); }
+.tick { position: absolute; top: 50%; left: var(--x); width: 6px; height: 6px; border-radius: 50%; background: var(--border-strong); transform: translate(-50%, -50%); }
+.trackFill { position: absolute; top: 50%; left: 0; width: 100%; height: 2px; margin-top: -1px; border-radius: 1px; background: var(--series-1); transform: scaleX(1); transform-origin: left; transition: transform var(--duration-standard) var(--ease-standard); }
+.thumbTrack { position: absolute; inset: 0; transform: translateX(100%); transition: transform var(--duration-standard) var(--ease-standard); pointer-events: none; }
+.cell[data-on] .trackFill { transform: scaleX(.4); transition: transform var(--duration-spring) var(--ease-spring) 80ms; }
+.cell[data-on] .thumbTrack { transform: translateX(40%); transition: transform var(--duration-spring) var(--ease-spring) 80ms; }
+.scrub { position: absolute; top: 50%; left: 0; width: 14px; height: 14px; border: 2px solid var(--series-1); border-radius: 50%; background: var(--ui); box-shadow: var(--shadow-resting); transform: translate(-50%, -50%); }
+.times { display: flex; justify-content: space-between; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+@container bento (max-width: 520px) {
+  .inner { padding: var(--space-12) var(--space-4); }
+  .cell { border-radius: 24px; padding: var(--space-4); }
+  .visual { min-height: 168px; }
+  /* The doc lines never wrap, so they step down a size to keep both cursor tags inside the doc at 320 px. */
+  .doc { padding-inline: 12px; }
+  .line { font-size: var(--text-xs); }
+}
+
+.frame { width: 100%; overflow: hidden; border: 1px solid var(--border); border-radius: 20px; background: var(--background); }
+
+@media (prefers-reduced-motion: reduce) {
+  .bento *, .bento *::before, .bento *::after { transition-duration: 0s !important; transition-delay: 0s !important; animation: none !important; }
+}
