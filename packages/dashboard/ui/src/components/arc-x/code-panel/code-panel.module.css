@@ -33,6 +33,28 @@
   overflow-wrap: anywhere;
 }
 
+/*
+ * A colored line is its own block: in one inline context, every redraw lays out every span drawn before it. A block
+ * line that overflows does not get the pre's end padding, so it carries its own.
+ */
+.line {
+  display: block;
+}
+
+.code:not([data-wrap]) .line {
+  width: max-content;
+  padding-inline-end: var(--control-height-sm);
+}
+
+/*
+ * A span that only sets a color gets no box of its own, and Chromium hit-tests such spans in time quadratic in the
+ * spans of a line (65 ms for 5,000, on every mouse move). Block padding on an inline box changes no layout but gives
+ * it a box.
+ */
+.code span:not(.line) {
+  padding-block: 0.01px;
+}
+
 .copy {
   position: absolute;
   top: var(--space-1);
@@ -50,6 +72,74 @@
   font-weight: 500;
   cursor: pointer;
   transition: color var(--duration-fast) var(--ease-standard);
+}
+
+/*
+ * A panel with a language. Names take the full ink and each role below its own color; plain panels keep
+ * --text-secondary. Only color changes: no weight, slant or size, so colored and plain text set the same lines.
+ */
+.root[data-language] .code {
+  color: var(--code-variable);
+}
+
+.roleComment {
+  color: var(--code-comment);
+}
+
+.roleKeyword {
+  color: var(--code-keyword);
+}
+
+.roleString {
+  color: var(--code-string);
+}
+
+.roleNumber {
+  color: var(--code-number);
+}
+
+.roleConstant {
+  color: var(--code-constant);
+}
+
+.roleFunction {
+  color: var(--code-function);
+}
+
+.roleType {
+  color: var(--code-type);
+}
+
+.roleTag {
+  color: var(--code-tag);
+}
+
+.roleAttribute {
+  color: var(--code-attribute);
+}
+
+.roleProperty {
+  color: var(--code-property);
+}
+
+.roleRegexp {
+  color: var(--code-regexp);
+}
+
+.roleOperator {
+  color: var(--code-operator);
+}
+
+.rolePunctuation {
+  color: var(--code-punctuation);
+}
+
+.roleInserted {
+  color: var(--code-inserted);
+}
+
+.roleDeleted {
+  color: var(--code-deleted);
 }
 
 @media (hover: hover) and (pointer: fine) {

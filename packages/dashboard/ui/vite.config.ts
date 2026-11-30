@@ -33,4 +33,6 @@ export default defineConfig({
     // markstream loads its language icons and optional peers with `import()`; the SPA ships as one chunk.
     rollupOptions: { output: { inlineDynamicImports: true } },
   },
+  // The code highlighter's worker, with its grammars, is one file too (the build options above do not reach it).
+  worker: { format: 'es', rolldownOptions: { output: { codeSplitting: false } } },
 });

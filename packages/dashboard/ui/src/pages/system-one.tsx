@@ -2137,16 +2137,34 @@ export default function SystemOne(): ReactElement {
                           />
                         </div>
                       ) : (
-                        <CodePanel code={resultJson} label="System One JSON response" wrap />
+                        <CodePanel code={resultJson} label="System One JSON response" language="json" ownText wrap />
                       )
                     ) : codeFormat === 'ts' ? (
-                      <CodePanel code={tsSnippet} label="TypeScript threshold routing snippet" wrap />
+                      <CodePanel
+                        code={tsSnippet}
+                        label="TypeScript threshold routing snippet"
+                        language="typescript"
+                        ownText
+                        wrap
+                      />
                     ) : codeFormat === 'python' ? (
-                      <CodePanel code={pythonSnippet} label="Python threshold routing snippet" wrap />
+                      <CodePanel
+                        code={pythonSnippet}
+                        label="Python threshold routing snippet"
+                        language="python"
+                        ownText
+                        wrap
+                      />
                     ) : codeFormat === 'curl' ? (
-                      <CodePanel code={curlSnippet} label="cURL request snippet" wrap />
+                      <CodePanel code={curlSnippet} label="cURL request snippet" language="shell" ownText wrap />
                     ) : (
-                      <CodePanel code={sdkSnippet} label="@mlx-node/lm in-process SDK snippet" wrap />
+                      <CodePanel
+                        code={sdkSnippet}
+                        label="@mlx-node/lm in-process SDK snippet"
+                        language="typescript"
+                        ownText
+                        wrap
+                      />
                     )}
                   </div>
                 )}
