@@ -20,6 +20,7 @@ use crate::utils::gguf::{
 use crate::utils::gguf_import::{PreloadInput, PreloadMain};
 use crate::utils::gguf_plan::{
     ImportOptions, ImportPlan, OutputRole, annotate_gguf_header, plan_gguf_import,
+    validate_qwen3_supplied_config,
 };
 use crate::utils::gguf_source::{GgufFileIdentity, file_identity, merge_split_headers};
 
@@ -206,8 +207,11 @@ impl GgufCheckpoint {
         )
     }
 
-    /// The asset `config.json` must mark exactly the prefixes the plan tiles,
-    /// or the builder would read t64 bytes as row-major (or the reverse).
+    /// Validate the asset or overlay `config.json` against the GGUF header and
+    /// import plan: check scaled RoPE, verify Qwen3/Qwen3-MoE layer count and
+    /// `tie_word_embeddings` against the GGUF, and ensure `t64` markers match
+    /// the plan's tiled prefixes so the builder never reads t64 bytes as
+    /// row-major (or the reverse).
     pub(crate) fn check_asset_config(&self) -> Result<()> {
         refuse_scaled_gguf_rope(&self.main.header.metadata, self.main.path())?;
         let path = self.asset_dir.join("config.json");
@@ -216,6 +220,7 @@ impl GgufCheckpoint {
                 Error::from_reason(format!("Failed to read {}: {e}", path.display()))
             })?)
             .map_err(|e| Error::from_reason(format!("Failed to parse {}: {e}", path.display())))?;
+        validate_qwen3_supplied_config(&self.main.header, &config)?;
         let marked = t64_prefixes(&config);
         if marked != self.plans.0.tiled_prefixes {
             return Err(Error::from_reason(format!(
@@ -1113,6 +1118,230 @@ mod tests {
         }
 
         source.release_lease();
+        fs::remove_dir_all(&work).ok();
+    }
+
+    #[tokio::test]
+    async fn qwen3_and_qwen3_moe_prepared_overlay_validates_layer_count_and_tying() {
+        use crate::utils::gguf::{GgufMetaValue, GgufTensorType};
+        use crate::utils::gguf_test_fixtures::{build_minimal_gguf, fixture_payload};
+
+        let work = work_dir("qwen3-overlay-validate");
+        let cache = work.join("cache");
+
+        let write_two_layer_gguf = |path: &Path, family: NativeGgufFamily, has_output: bool| {
+            let (arch, extra_meta): (&str, Vec<(&str, GgufMetaValue)>) = match family {
+                NativeGgufFamily::Qwen3 => (
+                    "qwen3",
+                    vec![
+                        ("qwen3.vocab_size", GgufMetaValue::Uint32(64)),
+                        ("qwen3.embedding_length", GgufMetaValue::Uint32(256)),
+                        ("qwen3.block_count", GgufMetaValue::Uint32(2)),
+                        ("qwen3.feed_forward_length", GgufMetaValue::Uint32(512)),
+                        ("qwen3.attention.head_count", GgufMetaValue::Uint32(4)),
+                        ("qwen3.attention.head_count_kv", GgufMetaValue::Uint32(2)),
+                        ("qwen3.attention.key_length", GgufMetaValue::Uint32(128)),
+                        ("qwen3.context_length", GgufMetaValue::Uint32(4096)),
+                        (
+                            "qwen3.attention.layer_norm_rms_epsilon",
+                            GgufMetaValue::Float32(1e-6),
+                        ),
+                        ("qwen3.rope.freq_base", GgufMetaValue::Float32(1_000_000.0)),
+                    ],
+                ),
+                NativeGgufFamily::Qwen3Moe => (
+                    "qwen3moe",
+                    vec![
+                        ("qwen3moe.vocab_size", GgufMetaValue::Uint32(64)),
+                        ("qwen3moe.embedding_length", GgufMetaValue::Uint32(256)),
+                        ("qwen3moe.block_count", GgufMetaValue::Uint32(2)),
+                        ("qwen3moe.attention.head_count", GgufMetaValue::Uint32(4)),
+                        ("qwen3moe.attention.head_count_kv", GgufMetaValue::Uint32(2)),
+                        ("qwen3moe.attention.key_length", GgufMetaValue::Uint32(128)),
+                        ("qwen3moe.context_length", GgufMetaValue::Uint32(4096)),
+                        ("qwen3moe.expert_count", GgufMetaValue::Uint32(4)),
+                        ("qwen3moe.expert_used_count", GgufMetaValue::Uint32(2)),
+                        (
+                            "qwen3moe.expert_feed_forward_length",
+                            GgufMetaValue::Uint32(256),
+                        ),
+                        (
+                            "qwen3moe.attention.layer_norm_rms_epsilon",
+                            GgufMetaValue::Float32(1e-6),
+                        ),
+                        (
+                            "qwen3moe.rope.freq_base",
+                            GgufMetaValue::Float32(1_000_000.0),
+                        ),
+                    ],
+                ),
+                other => panic!("unexpected family {other:?}"),
+            };
+            let mut metadata = vec![("general.architecture", GgufMetaValue::String(arch.into()))];
+            metadata.extend(extra_meta);
+            let t_emb = fixture_payload(GgufTensorType::Q4K, 256 * 64, 1);
+            let t_norm = fixture_payload(GgufTensorType::F32, 256, 2);
+            let t_q0 = fixture_payload(GgufTensorType::Q4K, 256 * 512, 3);
+            let t_q1 = fixture_payload(GgufTensorType::Q4K, 256 * 512, 4);
+            let t_out = fixture_payload(GgufTensorType::Q6K, 256 * 64, 5);
+            let mut tensors: Vec<(&str, &[u64], GgufTensorType, &[u8])> = vec![
+                ("token_embd.weight", &[256, 64], GgufTensorType::Q4K, &t_emb),
+                ("output_norm.weight", &[256], GgufTensorType::F32, &t_norm),
+                (
+                    "blk.0.attn_q.weight",
+                    &[256, 512],
+                    GgufTensorType::Q4K,
+                    &t_q0,
+                ),
+                (
+                    "blk.1.attn_q.weight",
+                    &[256, 512],
+                    GgufTensorType::Q4K,
+                    &t_q1,
+                ),
+            ];
+            if has_output {
+                tensors.push(("output.weight", &[256, 64], GgufTensorType::Q6K, &t_out));
+            }
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, build_minimal_gguf(&metadata, &tensors)).unwrap();
+        };
+
+        for (label, family, block_count_key, has_output) in [
+            (
+                "qwen3-untied",
+                NativeGgufFamily::Qwen3,
+                "qwen3.block_count",
+                true,
+            ),
+            (
+                "qwen3-tied",
+                NativeGgufFamily::Qwen3,
+                "qwen3.block_count",
+                false,
+            ),
+            (
+                "qwen3moe-untied",
+                NativeGgufFamily::Qwen3Moe,
+                "qwen3moe.block_count",
+                true,
+            ),
+            (
+                "qwen3moe-tied",
+                NativeGgufFamily::Qwen3Moe,
+                "qwen3moe.block_count",
+                false,
+            ),
+        ] {
+            let gguf_path = work.join("src").join(label).join("model.gguf");
+            write_two_layer_gguf(&gguf_path, family, has_output);
+            let prepared = prepare_gguf_assets_in(&gguf_path, family, &cache)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: prepare failed: {}", e.reason));
+            assert!(
+                !prepared.plans.0.tiled_prefixes.is_empty(),
+                "{label}: expected tiled prefixes in fixture"
+            );
+
+            // Host overlay directory carrying `gguf-source.json` and an edited
+            // copy of `config.json` with identical `t64` markers.
+            let overlay = work.join("overlay").join(label);
+            fs::create_dir_all(&overlay).unwrap();
+            fs::copy(
+                prepared.asset_dir.join(GGUF_SOURCE_FILE),
+                overlay.join(GGUF_SOURCE_FILE),
+            )
+            .unwrap();
+            let base_config: Value =
+                serde_json::from_slice(&fs::read(prepared.asset_dir.join("config.json")).unwrap())
+                    .unwrap();
+            let overlay_cfg_path = overlay.join("config.json");
+            let write_overlay_cfg = |cfg: &Value| {
+                fs::write(&overlay_cfg_path, serde_json::to_vec_pretty(cfg).unwrap()).unwrap();
+            };
+
+            // 1. Overwrite ONLY `num_hidden_layers` from 2 to 1 -> must fail closed.
+            let mut stale_layers = base_config.clone();
+            stale_layers["num_hidden_layers"] = json!(1);
+            write_overlay_cfg(&stale_layers);
+            let reopened = CheckpointSource::resolve_in(&overlay, family, Some(&cache))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: reopen stale layers: {}", e.reason));
+            let CheckpointSource::Gguf(ckpt) = &reopened else {
+                panic!("{label}: overlay resolved to Dir");
+            };
+            assert_eq!(ckpt.asset_dir, overlay);
+            let err = ckpt.check_asset_config().expect_err(&format!(
+                "{label}: stale overlay num_hidden_layers must fail"
+            ));
+            assert!(
+                err.reason.contains(block_count_key) && err.reason.contains("(2)"),
+                "{label}: unexpected layer mismatch error: {}",
+                err.reason
+            );
+
+            // 2. Restore `num_hidden_layers: 2`, flip ONLY `tie_word_embeddings`
+            //    to conflict with `output.weight` -> must fail closed.
+            let mut bad_tie = base_config.clone();
+            let gguf_tied = !has_output;
+            bad_tie["tie_word_embeddings"] = json!(!gguf_tied);
+            write_overlay_cfg(&bad_tie);
+            let reopened = CheckpointSource::resolve_in(&overlay, family, Some(&cache))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: reopen conflicting tie: {}", e.reason));
+            let CheckpointSource::Gguf(ckpt) = &reopened else {
+                panic!("{label}: overlay resolved to Dir");
+            };
+            let err = ckpt.check_asset_config().expect_err(&format!(
+                "{label}: conflicting overlay tie_word_embeddings must fail"
+            ));
+            assert!(
+                err.reason.contains("tie_word_embeddings") && err.reason.contains("output.weight"),
+                "{label}: unexpected tying mismatch error: {}",
+                err.reason
+            );
+
+            if !has_output {
+                // Omitting `tie_word_embeddings` (defaults to false) on a tied
+                // GGUF must also fail closed in an overlay.
+                let mut omitted_tie = base_config.clone();
+                omitted_tie
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tie_word_embeddings");
+                write_overlay_cfg(&omitted_tie);
+                let reopened = CheckpointSource::resolve_in(&overlay, family, Some(&cache))
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: reopen omitted tie: {}", e.reason));
+                let CheckpointSource::Gguf(ckpt) = &reopened else {
+                    panic!("{label}: overlay resolved to Dir");
+                };
+                let err = ckpt.check_asset_config().expect_err(&format!(
+                    "{label}: omitted overlay tie_word_embeddings on tied GGUF must fail"
+                ));
+                assert!(
+                    err.reason.contains("tie_word_embeddings")
+                        && err.reason.contains("output.weight"),
+                    "{label}: unexpected omitted tie error: {}",
+                    err.reason
+                );
+            }
+
+            // 3. Restore matching overlay `config.json` -> must pass.
+            write_overlay_cfg(&base_config);
+            let reopened = CheckpointSource::resolve_in(&overlay, family, Some(&cache))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: reopen restored: {}", e.reason));
+            let CheckpointSource::Gguf(ckpt) = &reopened else {
+                panic!("{label}: overlay resolved to Dir");
+            };
+            ckpt.check_asset_config().unwrap_or_else(|e| {
+                panic!("{label}: matching overlay config must pass: {}", e.reason)
+            });
+
+            native_gguf_unlease_in_use(&prepared.asset_dir);
+        }
+
         fs::remove_dir_all(&work).ok();
     }
 }

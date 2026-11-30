@@ -206,7 +206,9 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
     // (e.g. M=1..13 for Qwen3-30B-A3B) all share ONE workspace identity on the
     // stream, while M > r_max (or tile_rows == 32 prefills) fall back to
     // temporaries without ever poisoning the stream's persistent workspace.
-    // `has_shared == true` stays untouched on exact `p.rows`.
+    // `has_shared == true` preserves the exact legacy 8-row Qwen3.5-35B-A3B
+    // eligibility guard so small-row shared calls cannot claim the stream's
+    // single workspace slot before M=8 decode calls.
     uint32_t ws_rows = p.rows;
     uint32_t ws_route_count = 0;
     uint32_t ws_max_tiles = 0;
@@ -241,7 +243,9 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
           ws_fits = true;
         }
       }
-    } else if (fits_workspace(p.rows, ws_route_count, ws_max_tiles,
+    } else if (p.rows == 8 && p.hidden == 2048 && p.intermediate == 512 &&
+               p.experts == 256 && p.top_k == 8 && p.tile_rows == 8 &&
+               fits_workspace(p.rows, ws_route_count, ws_max_tiles,
                               ws_grouped_rows)) {
       ws_rows = p.rows;
       ws_fits = true;

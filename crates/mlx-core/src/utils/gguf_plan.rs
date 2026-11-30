@@ -363,13 +363,15 @@ pub(crate) fn plan_gguf_import(
     if let Some(supplied) = &supplied_config {
         validate_qwen3_supplied_config(gguf, supplied)?;
     }
-    let tie_word_embeddings = match &supplied_config {
-        Some(supplied) => config_ties_word_embeddings(supplied),
-        None if is_qwen3_moe_main_gguf(&gguf.metadata) || is_qwen3_dense_main_gguf(gguf) => {
+    let tie_word_embeddings =
+        if is_qwen3_moe_main_gguf(&gguf.metadata) || is_qwen3_dense_main_gguf(gguf) {
             !gguf.tensors.iter().any(|t| t.name == "output.weight")
-        }
-        None => config_ties_word_embeddings(&extract_config(&gguf.metadata)?),
-    };
+        } else {
+            match &supplied_config {
+                Some(supplied) => config_ties_word_embeddings(supplied),
+                None => config_ties_word_embeddings(&extract_config(&gguf.metadata)?),
+            }
+        };
 
     let (tiled_gguf_names, tiled_prefixes) =
         if is_primary && import_k_quants && !opts.quantize && prism_contract.is_none() {
@@ -841,11 +843,15 @@ pub(crate) fn refuse_unread_qwen3_tensors(gguf: &GgufFile) -> Result<()> {
     }
 }
 
-/// Verify a sidecar `config.json` supplied alongside a primary Qwen3 or
-/// Qwen3-MoE GGUF declares the exact same decoder layer count as the GGUF's
-/// validated `block_count`, so a stale config cannot silently drop layers that
-/// passed `refuse_unread_qwen3*_tensors`.
-fn validate_qwen3_supplied_config(gguf: &GgufFile, supplied: &serde_json::Value) -> Result<()> {
+/// Verify a sidecar or overlay `config.json` supplied alongside a primary Qwen3
+/// or Qwen3-MoE GGUF declares the exact same decoder layer count as the GGUF's
+/// validated `block_count` and agrees on `tie_word_embeddings` with whether
+/// `output.weight` is present in the GGUF, so a stale or mismatched config
+/// cannot silently drop layers or discard `lm_head.*` weights.
+pub(crate) fn validate_qwen3_supplied_config(
+    gguf: &GgufFile,
+    supplied: &serde_json::Value,
+) -> Result<()> {
     if is_qwen3_moe_main_gguf(&gguf.metadata) {
         let (block_count, _) = validate_qwen3_moe_block_counts(&gguf.metadata)?;
         let Some(obj) = supplied.as_object() else {
@@ -863,6 +869,35 @@ fn validate_qwen3_supplied_config(gguf: &GgufFile, supplied: &serde_json::Value)
             return Err(Error::from_reason(format!(
                 "Supplied config.json 'num_hidden_layers' ({got}) does not match GGUF \
                  'qwen3moe.block_count' ({block_count}); refusing to load with a mismatched layer count"
+            )));
+        }
+        let gguf_has_output = gguf.tensors.iter().any(|t| t.name == "output.weight");
+        let gguf_tied = !gguf_has_output;
+        let raw_tie = obj.get("tie_word_embeddings");
+        let supplied_tied = match raw_tie {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return Err(Error::from_reason(format!(
+                        "Supplied config.json 'tie_word_embeddings' must be a boolean, got {v}"
+                    )));
+                }
+            },
+        };
+        if supplied_tied != gguf_tied {
+            let config_state = match raw_tie {
+                Some(v) => v.to_string(),
+                None => "missing (defaults to false)".to_string(),
+            };
+            let output_state = if gguf_has_output {
+                "contains 'output.weight' (untied)"
+            } else {
+                "omits 'output.weight' (tied)"
+            };
+            return Err(Error::from_reason(format!(
+                "Supplied config.json 'tie_word_embeddings' ({config_state}) conflicts with \
+                 Qwen3-MoE GGUF which {output_state}; refusing to load with mismatched embedding tying"
             )));
         }
     } else if is_qwen3_dense_main_gguf(gguf) {
@@ -890,6 +925,55 @@ fn validate_qwen3_supplied_config(gguf: &GgufFile, supplied: &serde_json::Value)
             return Err(Error::from_reason(format!(
                 "Supplied config.json '{key}' ({got}) does not match GGUF \
                  'qwen3.block_count' ({block_count}); refusing to load with a mismatched layer count"
+            )));
+        }
+        // Mirror `models/qwen3/persistence.rs` (`tie_word_embeddings` then
+        // `tieWordEmbeddings`, defaulting to `false` when absent or `null`),
+        // while rejecting non-boolean non-null values loudly.
+        let gguf_has_output = gguf.tensors.iter().any(|t| t.name == "output.weight");
+        let gguf_tied = !gguf_has_output;
+        let (tie_key, raw_tie, supplied_tied) =
+            match (obj.get("tie_word_embeddings"), obj.get("tieWordEmbeddings")) {
+                (Some(v), _) if !v.is_null() => match v.as_bool() {
+                    Some(b) => ("tie_word_embeddings", Some(v), b),
+                    None => {
+                        return Err(Error::from_reason(format!(
+                            "Supplied config.json 'tie_word_embeddings' must be a boolean, got {v}"
+                        )));
+                    }
+                },
+                (_, Some(v)) if !v.is_null() => match v.as_bool() {
+                    Some(b) => ("tieWordEmbeddings", Some(v), b),
+                    None => {
+                        return Err(Error::from_reason(format!(
+                            "Supplied config.json 'tieWordEmbeddings' (alias of \
+                             'tie_word_embeddings') must be a boolean, got {v}"
+                        )));
+                    }
+                },
+                (Some(v), _) => ("tie_word_embeddings", Some(v), false),
+                (None, Some(v)) => ("tieWordEmbeddings", Some(v), false),
+                (None, None) => ("tie_word_embeddings", None, false),
+            };
+        if supplied_tied != gguf_tied {
+            let config_state = match raw_tie {
+                Some(v) if v.is_null() => "null (defaults to false)".to_string(),
+                Some(v) => v.to_string(),
+                None => "missing (defaults to false)".to_string(),
+            };
+            let key_desc = if tie_key == "tie_word_embeddings" {
+                format!("'tie_word_embeddings' ({config_state})")
+            } else {
+                format!("'{tie_key}' / 'tie_word_embeddings' ({config_state})")
+            };
+            let output_state = if gguf_has_output {
+                "contains 'output.weight' (untied)"
+            } else {
+                "omits 'output.weight' (tied)"
+            };
+            return Err(Error::from_reason(format!(
+                "Supplied config.json {key_desc} conflicts with Qwen3 GGUF which \
+                 {output_state}; refusing to load with mismatched embedding tying"
             )));
         }
     }
@@ -2651,33 +2735,43 @@ mod tests {
         use super::super::gguf::GgufTensorInfo;
         use std::collections::HashMap;
 
-        let make_two_layer_gguf = |arch: &str, block_count_key: &str| {
+        let make_two_layer_gguf = |arch: &str, block_count_key: &str, has_output_weight: bool| {
             let mut metadata = HashMap::new();
             metadata.insert(
                 "general.architecture".to_string(),
                 GgufMetaValue::String(arch.to_string()),
             );
             metadata.insert(block_count_key.to_string(), GgufMetaValue::Uint32(2));
+            let mut tensors = vec![
+                GgufTensorInfo {
+                    name: "blk.0.attn_q.weight".to_string(),
+                    n_dims: 2,
+                    dims: vec![64, 64],
+                    tensor_type: GgufTensorType::F32,
+                    offset: 0,
+                },
+                GgufTensorInfo {
+                    name: "blk.1.attn_q.weight".to_string(),
+                    n_dims: 2,
+                    dims: vec![64, 64],
+                    tensor_type: GgufTensorType::F32,
+                    offset: 0,
+                },
+            ];
+            if has_output_weight {
+                tensors.push(GgufTensorInfo {
+                    name: "output.weight".to_string(),
+                    n_dims: 2,
+                    dims: vec![64, 64],
+                    tensor_type: GgufTensorType::F32,
+                    offset: 0,
+                });
+            }
             GgufFile {
                 version: 3,
-                tensor_count: 2,
+                tensor_count: tensors.len() as u64,
                 metadata,
-                tensors: vec![
-                    GgufTensorInfo {
-                        name: "blk.0.attn_q.weight".to_string(),
-                        n_dims: 2,
-                        dims: vec![64, 64],
-                        tensor_type: GgufTensorType::F32,
-                        offset: 0,
-                    },
-                    GgufTensorInfo {
-                        name: "blk.1.attn_q.weight".to_string(),
-                        n_dims: 2,
-                        dims: vec![64, 64],
-                        tensor_type: GgufTensorType::F32,
-                        offset: 0,
-                    },
-                ],
+                tensors,
                 data_offset: 0,
                 alignment: 32,
             }
@@ -2689,7 +2783,8 @@ mod tests {
         let gguf_path = work.join("model.gguf");
 
         // 1. Dense Qwen3 (`qwen3.block_count = 2`).
-        let dense = make_two_layer_gguf("qwen3", "qwen3.block_count");
+        let dense_untied = make_two_layer_gguf("qwen3", "qwen3.block_count", true);
+        let dense_tied = make_two_layer_gguf("qwen3", "qwen3.block_count", false);
         for (tag, body, want_key, want_val) in [
             (
                 "fewer",
@@ -2763,7 +2858,7 @@ mod tests {
         ] {
             fs::write(&cfg_path, body).unwrap();
             let err = plan_gguf_import(
-                &dense,
+                &dense_untied,
                 &gguf_path,
                 &ImportOptions::default(),
                 OutputRole::Primary,
@@ -2781,24 +2876,142 @@ mod tests {
             );
         }
 
+        // Untied dense GGUF (`output.weight` present): omitted / false accepted, true rejected.
         for (tag, body) in [
-            ("num_hidden_layers", r#"{"num_hidden_layers": 2}"#),
+            (
+                "num_hidden_layers_omitted_tie",
+                r#"{"num_hidden_layers": 2}"#,
+            ),
+            (
+                "num_hidden_layers_false_tie",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": false}"#,
+            ),
+            (
+                "camel_false_tie",
+                r#"{"num_hidden_layers": 2, "tieWordEmbeddings": false}"#,
+            ),
             ("num_layers", r#"{"num_layers": 2}"#),
             ("numLayers", r#"{"numLayers": 2}"#),
         ] {
             fs::write(&cfg_path, body).unwrap();
             let plan = plan_gguf_import(
-                &dense,
+                &dense_untied,
                 &gguf_path,
                 &ImportOptions::default(),
                 OutputRole::Primary,
             )
-            .unwrap_or_else(|e| panic!("dense qwen3 matching config ({tag}) must pass: {e}"));
+            .unwrap_or_else(|e| panic!("dense untied matching config ({tag}) must pass: {e}"));
             assert!(plan.config.is_some());
+            assert!(!plan.tie_word_embeddings, "{tag}");
+        }
+
+        for (tag, body, want_output_mention) in [
+            (
+                "untied_with_tie_true",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": true}"#,
+                true,
+            ),
+            (
+                "untied_with_camel_tie_true",
+                r#"{"num_hidden_layers": 2, "tieWordEmbeddings": true}"#,
+                true,
+            ),
+            (
+                "untied_with_null_fallback_camel_true",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": null, "tieWordEmbeddings": true}"#,
+                true,
+            ),
+            (
+                "untied_with_non_bool_tie",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": "false"}"#,
+                false,
+            ),
+            (
+                "untied_with_non_bool_camel_tie",
+                r#"{"num_hidden_layers": 2, "tieWordEmbeddings": 1}"#,
+                false,
+            ),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let err = plan_gguf_import(
+                &dense_untied,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .expect_err(&format!("dense untied conflicting tie ({tag}) must fail"));
+            assert!(
+                err.reason.contains("tie_word_embeddings")
+                    && (!want_output_mention || err.reason.contains("output.weight")),
+                "unexpected dense untied tie error ({tag}): {}",
+                err.reason
+            );
+        }
+
+        // Tied dense GGUF (`output.weight` absent): true / camelCase true accepted, false / omitted rejected.
+        for (tag, body) in [
+            (
+                "tied_with_tie_true",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": true}"#,
+            ),
+            (
+                "tied_with_camel_tie_true",
+                r#"{"num_hidden_layers": 2, "tieWordEmbeddings": true}"#,
+            ),
+            (
+                "tied_with_null_fallback_camel_true",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": null, "tieWordEmbeddings": true}"#,
+            ),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let plan = plan_gguf_import(
+                &dense_tied,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .unwrap_or_else(|e| panic!("dense tied matching config ({tag}) must pass: {e}"));
+            assert!(plan.config.is_some());
+            assert!(plan.tie_word_embeddings, "{tag}");
+        }
+
+        for (tag, body) in [
+            ("tied_with_tie_omitted", r#"{"num_hidden_layers": 2}"#),
+            (
+                "tied_with_tie_false",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": false}"#,
+            ),
+            (
+                "tied_with_camel_tie_false",
+                r#"{"num_hidden_layers": 2, "tieWordEmbeddings": false}"#,
+            ),
+            (
+                "tied_with_tie_null",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": null}"#,
+            ),
+            (
+                "tied_with_snake_false_overriding_camel_true",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": false, "tieWordEmbeddings": true}"#,
+            ),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let err = plan_gguf_import(
+                &dense_tied,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .expect_err(&format!("dense tied conflicting tie ({tag}) must fail"));
+            assert!(
+                err.reason.contains("tie_word_embeddings") && err.reason.contains("output.weight"),
+                "unexpected dense tied tie error ({tag}): {}",
+                err.reason
+            );
         }
 
         // 2. Qwen3-MoE (`qwen3moe.block_count = 2`).
-        let moe = make_two_layer_gguf("qwen3moe", "qwen3moe.block_count");
+        let moe_untied = make_two_layer_gguf("qwen3moe", "qwen3moe.block_count", true);
+        let moe_tied = make_two_layer_gguf("qwen3moe", "qwen3moe.block_count", false);
         for (tag, body, want_val) in [
             ("fewer", r#"{"num_hidden_layers": 1}"#, "1"),
             ("more", r#"{"num_hidden_layers": 3}"#, "3"),
@@ -2813,7 +3026,7 @@ mod tests {
         ] {
             fs::write(&cfg_path, body).unwrap();
             let err = plan_gguf_import(
-                &moe,
+                &moe_untied,
                 &gguf_path,
                 &ImportOptions::default(),
                 OutputRole::Primary,
@@ -2829,15 +3042,110 @@ mod tests {
             );
         }
 
-        fs::write(&cfg_path, r#"{"num_hidden_layers": 2}"#).unwrap();
-        let moe_plan = plan_gguf_import(
-            &moe,
+        // Untied Qwen3-MoE (`output.weight` present): omitted / false accepted, true / non-bool rejected.
+        for (tag, body) in [
+            ("omitted_tie", r#"{"num_hidden_layers": 2}"#),
+            (
+                "false_tie",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": false}"#,
+            ),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let moe_plan = plan_gguf_import(
+                &moe_untied,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .unwrap_or_else(|e| panic!("qwen3moe untied matching config ({tag}) must pass: {e}"));
+            assert!(moe_plan.config.is_some());
+            assert!(!moe_plan.tie_word_embeddings, "{tag}");
+        }
+
+        for (tag, body, want_output_mention) in [
+            (
+                "untied_with_tie_true",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": true}"#,
+                true,
+            ),
+            (
+                "untied_with_tie_null",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": null}"#,
+                false,
+            ),
+            (
+                "untied_with_non_bool_tie",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": "false"}"#,
+                false,
+            ),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let err = plan_gguf_import(
+                &moe_untied,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .expect_err(&format!(
+                "qwen3moe untied conflicting tie ({tag}) must fail"
+            ));
+            assert!(
+                err.reason.contains("tie_word_embeddings")
+                    && (!want_output_mention || err.reason.contains("output.weight")),
+                "unexpected qwen3moe untied tie error ({tag}): {}",
+                err.reason
+            );
+        }
+
+        // Tied Qwen3-MoE (`output.weight` absent): true accepted, false / omitted / camelCase rejected.
+        fs::write(
+            &cfg_path,
+            r#"{"num_hidden_layers": 2, "tie_word_embeddings": true}"#,
+        )
+        .unwrap();
+        let moe_tied_plan = plan_gguf_import(
+            &moe_tied,
             &gguf_path,
             &ImportOptions::default(),
             OutputRole::Primary,
         )
-        .expect("qwen3moe matching config must pass");
-        assert!(moe_plan.config.is_some());
+        .expect("qwen3moe tied matching config must pass");
+        assert!(moe_tied_plan.config.is_some());
+        assert!(moe_tied_plan.tie_word_embeddings);
+
+        for (tag, body, want_output_mention) in [
+            ("tied_with_tie_omitted", r#"{"num_hidden_layers": 2}"#, true),
+            (
+                "tied_with_tie_false",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": false}"#,
+                true,
+            ),
+            (
+                "tied_with_camel_only",
+                r#"{"num_hidden_layers": 2, "tieWordEmbeddings": true}"#,
+                true,
+            ),
+            (
+                "tied_with_tie_null",
+                r#"{"num_hidden_layers": 2, "tie_word_embeddings": null}"#,
+                false,
+            ),
+        ] {
+            fs::write(&cfg_path, body).unwrap();
+            let err = plan_gguf_import(
+                &moe_tied,
+                &gguf_path,
+                &ImportOptions::default(),
+                OutputRole::Primary,
+            )
+            .expect_err(&format!("qwen3moe tied conflicting tie ({tag}) must fail"));
+            assert!(
+                err.reason.contains("tie_word_embeddings")
+                    && (!want_output_mention || err.reason.contains("output.weight")),
+                "unexpected qwen3moe tied tie error ({tag}): {}",
+                err.reason
+            );
+        }
 
         // 3. Explicit `--config-dir` with a stale config also fails closed for both families.
         let stale_dir = work.join("stale-config-dir");
@@ -2847,14 +3155,15 @@ mod tests {
             config_source_dir: Some(stale_dir),
             ..Default::default()
         };
-        let dense_err = plan_gguf_import(&dense, &gguf_path, &stale_opts, OutputRole::Primary)
-            .expect_err("dense --config-dir stale config must fail");
+        let dense_err =
+            plan_gguf_import(&dense_untied, &gguf_path, &stale_opts, OutputRole::Primary)
+                .expect_err("dense --config-dir stale config must fail");
         assert!(
             dense_err.reason.contains("qwen3.block_count"),
             "{}",
             dense_err.reason
         );
-        let moe_err = plan_gguf_import(&moe, &gguf_path, &stale_opts, OutputRole::Primary)
+        let moe_err = plan_gguf_import(&moe_untied, &gguf_path, &stale_opts, OutputRole::Primary)
             .expect_err("qwen3moe --config-dir stale config must fail");
         assert!(
             moe_err.reason.contains("qwen3moe.block_count"),

@@ -70,6 +70,27 @@ impl Drop for M1FlagGuard {
     }
 }
 
+struct RegisterFlagGuard(Option<std::ffi::OsString>);
+impl RegisterFlagGuard {
+    fn set(enabled: bool) -> Self {
+        let prev = std::env::var_os("MLX_SPLASH_MOE_REGISTER");
+        unsafe {
+            std::env::set_var("MLX_SPLASH_MOE_REGISTER", if enabled { "1" } else { "0" });
+        }
+        Self(prev)
+    }
+}
+impl Drop for RegisterFlagGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.0 {
+                Some(v) => std::env::set_var("MLX_SPLASH_MOE_REGISTER", v),
+                None => std::env::remove_var("MLX_SPLASH_MOE_REGISTER"),
+            }
+        }
+    }
+}
+
 fn tiled(a: &MxArray, unit: i64) -> MxArray {
     let shape = a.shape().unwrap();
     let width = *shape.last().unwrap();
@@ -1217,6 +1238,115 @@ fn routed_persistent_workspace_reuse_parity_and_cap() {
     .expect("M=14 -> M=1 non-poisoning workspace test panicked");
 }
 
+/// Regression test for shared-MoE persistent workspace eligibility:
+/// A small-row (`M=1`) shared-MoE call at Qwen3.5-35B-A3B geometry
+/// (`H=2048, I=512, E=256, top_k=8`) must NOT claim the stream's single
+/// persistent workspace slot, so a subsequent `M=8` shared-MoE call on the
+/// same stream still acquires (and reuses) `splash_moe_workspace`.
+#[test]
+fn shared_moe_small_row_does_not_steal_eight_row_workspace() {
+    let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !unsafe { mlx_sys::mlx_splash_moe_available() } {
+        eprintln!("grouped MoE unavailable; requires a tensor-op Metal GPU");
+        return;
+    }
+
+    const H: i64 = 2048;
+    const I: i64 = 512;
+    const E: i64 = 256;
+    const TOP_K: i32 = 8;
+    const FORMATS: [u32; 6] = [4, 4, 4, 4, 4, 4]; // Q4_K for all 6 projections
+
+    // Build zero-filled Q4_K weight tensors on GPU to match the exact 21-input
+    // `mlx_splash_moe` ABI without spending CPU time filling 256 experts:
+    //   j = 0,1 (routed gate/up): [E, I, H*4/32], [E, I, H/256*16], [E, I, H/256*2]
+    //   j = 2   (routed down):    [E, H, I*4/32], [E, H, I/256*16], [E, H, I/256*2]
+    //   j = 3,4 (shared gate/up): [I, H*4/32],    [I, H/256*16],    [I, H/256*2]
+    //   j = 5   (shared down):    [H, I*4/32],    [H, I/256*16],    [H, I/256*2]
+    let make_q4k_proj = |experts: Option<i64>, n: i64, k: i64| -> [MxArray; 3] {
+        let shape = |cols: i64| match experts {
+            Some(e) => vec![e, n, cols],
+            None => vec![n, cols],
+        };
+        let w = MxArray::zeros(&shape(k * 4 / 32), Some(DType::Uint32)).unwrap();
+        let sc = MxArray::zeros(&shape(k / 256 * 16), Some(DType::Uint8)).unwrap();
+        let b = MxArray::zeros(&shape(k / 256 * 2), Some(DType::Float16)).unwrap();
+        w.eval();
+        sc.eval();
+        b.eval();
+        [w, sc, b]
+    };
+
+    let mut weight_arrays: Vec<MxArray> = Vec::with_capacity(18);
+    for j in 0..6 {
+        let experts = if j < 3 { Some(E) } else { None };
+        let (n, k) = if j % 3 == 2 { (H, I) } else { (I, H) };
+        weight_arrays.extend(make_q4k_proj(experts, n, k));
+    }
+
+    // Run on a dedicated thread so its thread-local persistent workspace pool
+    // starts completely empty and both M=1 and M=8 share the same GPU stream.
+    std::thread::spawn(move || {
+        let _reg = RegisterFlagGuard::set(false);
+        let _ws = WorkspaceFlagGuard::set(true);
+
+        let run_shared = |m: i64, label: &str| -> (Vec<i64>, DType, u64) {
+            let x = MxArray::zeros(&[m, H], Some(DType::BFloat16)).unwrap();
+            let router_logits = MxArray::zeros(&[m, E], Some(DType::BFloat16)).unwrap();
+            let shared_gate = MxArray::zeros(&[m], Some(DType::BFloat16)).unwrap();
+            let mut inputs: Vec<*mut mlx_sys::mlx_array> = Vec::with_capacity(21);
+            inputs.push(x.as_raw_ptr());
+            inputs.push(router_logits.as_raw_ptr());
+            inputs.push(shared_gate.as_raw_ptr());
+            inputs.extend(weight_arrays.iter().map(MxArray::as_raw_ptr));
+            assert_eq!(inputs.len(), 21);
+
+            start_counting();
+            let (shape, dtype, _bits) = read_bits(label, unsafe {
+                mlx_sys::mlx_splash_moe(
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    FORMATS.as_ptr(),
+                    TOP_K,
+                    true,
+                )
+            });
+            let ws_hits = family_count("splash_moe_workspace");
+            stop_counting();
+            (shape, dtype, ws_hits)
+        };
+
+        // 1. M=1 shared-MoE first: must NOT claim persistent_workspace.
+        let (shape1, dtype1, ws_hits_m1) = run_shared(1, "shared moe M=1");
+        assert_eq!(shape1, vec![1, H]);
+        assert_eq!(dtype1, DType::BFloat16);
+        assert_eq!(
+            ws_hits_m1, 0,
+            "M=1 shared-MoE must not claim the stream's persistent workspace"
+        );
+
+        // 2. Subsequent M=8 shared-MoE on the same stream: MUST acquire workspace.
+        let (shape8, dtype8, ws_hits_m8) = run_shared(8, "shared moe M=8");
+        assert_eq!(shape8, vec![8, H]);
+        assert_eq!(dtype8, DType::BFloat16);
+        assert_eq!(
+            ws_hits_m8, 1,
+            "M=8 shared-MoE after M=1 on the same stream must acquire persistent workspace"
+        );
+
+        // 3. Follow-up M=8 on the same stream: MUST reuse the acquired workspace.
+        let (shape8_2, dtype8_2, ws_hits_m8_repeat) = run_shared(8, "shared moe M=8 repeat");
+        assert_eq!(shape8_2, vec![8, H]);
+        assert_eq!(dtype8_2, DType::BFloat16);
+        assert_eq!(
+            ws_hits_m8_repeat, 1,
+            "repeat M=8 shared-MoE on the same stream must reuse persistent workspace"
+        );
+    })
+    .join()
+    .expect("shared-MoE workspace regression test panicked");
+}
+
 /// Dedicated M=1 zero-gather K-split T64 fast path parity and gating:
 ///   - Verifies `splash_moe_m1_fast` fires on M=1 tiled `@t64` (default ON),
 ///     does NOT fire when `MLX_SPLASH_MOE_M1=0`, on row-major weights, on M>1,
@@ -1506,7 +1636,8 @@ fn routed_m1_t64_fast_path_parity_and_gating() {
             .iter()
             .enumerate()
         {
-            let packed = build_routed_weights(&formats, SMALL_E, h_dim, i_dim, 2600 + idx as u32 * 10);
+            let packed =
+                build_routed_weights(&formats, SMALL_E, h_dim, i_dim, 2600 + idx as u32 * 10);
             let tiled_w = tile_routed_weights(&packed, &formats, true);
             let xs = activation(&[1, h_dim], 2700 + idx as u32, DType::BFloat16);
             let ls = activation(&[1, SMALL_E], 2800 + idx as u32, DType::BFloat16);
@@ -1625,7 +1756,9 @@ fn routed_m1_t64_microbench() {
         // Warmup
         for i in 0..WARMUP {
             let l = &logits_sets[if cold { i % 16 } else { 0 }];
-            let mut h = [call_routed(&x, l, &tiled_w, &formats, TOP_K, true, true, None)];
+            let mut h = [call_routed(
+                &x, l, &tiled_w, &formats, TOP_K, true, true, None,
+            )];
             eval_raw(&mut h);
         }
 
@@ -1634,7 +1767,9 @@ fn routed_m1_t64_microbench() {
         for i in 0..ITERS {
             let l = &logits_sets[if cold { i % 16 } else { 0 }];
             let t0 = std::time::Instant::now();
-            let mut h = [call_routed(&x, l, &tiled_w, &formats, TOP_K, true, true, None)];
+            let mut h = [call_routed(
+                &x, l, &tiled_w, &formats, TOP_K, true, true, None,
+            )];
             eval_raw(&mut h);
             sync_samples.push(t0.elapsed().as_secs_f64() * 1e6);
         }
@@ -1658,7 +1793,11 @@ fn routed_m1_t64_microbench() {
                 arrays.push(l.as_raw_ptr());
                 let mut modes = [0u32; 3];
                 for (k_idx, (w, k)) in tiled_w.iter().zip(formats.iter()).enumerate() {
-                    arrays.extend([w.w.as_raw_ptr(), w.scales.as_raw_ptr(), w.biases.as_raw_ptr()]);
+                    arrays.extend([
+                        w.w.as_raw_ptr(),
+                        w.scales.as_raw_ptr(),
+                        w.biases.as_raw_ptr(),
+                    ]);
                     modes[k_idx] = k.bits as u32 | 256u32;
                 }
                 let h = unsafe {
@@ -1678,12 +1817,7 @@ fn routed_m1_t64_microbench() {
             let mut err = [0i8; 1024];
             assert!(
                 unsafe {
-                    mlx_sys::mlx_eval_with_error(
-                        last.as_mut_ptr(),
-                        1,
-                        err.as_mut_ptr(),
-                        err.len(),
-                    )
+                    mlx_sys::mlx_eval_with_error(last.as_mut_ptr(), 1, err.as_mut_ptr(), err.len())
                 },
                 "mlx_eval_with_error failed"
             );
@@ -1792,7 +1926,9 @@ fn routed_m1_t64_microbench() {
         let _m1 = M1FlagGuard::set(false);
         for i in 0..80 {
             let l = &logits_sets[i % 16];
-            let mut h = [call_routed(&x, l, &tiled_w, &formats, TOP_K, true, true, None)];
+            let mut h = [call_routed(
+                &x, l, &tiled_w, &formats, TOP_K, true, true, None,
+            )];
             eval_raw(&mut h);
         }
     }
