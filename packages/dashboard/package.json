@@ -56,7 +56,7 @@
     "lucide-react": "^1.70.0",
     "markstream-react": "2.0.33",
     "motion": "14.14.0",
-    "oxc-parser": "^0.160.0",
+    "oxc-parser": "^0.161.0",
     "pdfjs-dist": "^6.5.438",
     "playwright-core": "1.65.1",
     "react": "^19.3.1",
