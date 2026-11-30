@@ -6,6 +6,7 @@ export const SETTINGS = {
     appearance: 'Appearance',
     coding: 'Coding',
     data: 'Data',
+    licenses: 'Licenses',
   },
   colors: {
     title: 'Colors',

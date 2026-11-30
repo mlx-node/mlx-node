@@ -915,6 +915,7 @@ __metadata:
     react-router-dom: "npm:^7.18.5"
     stream-markdown-parser: "npm:1.2.32"
     tailwindcss: "npm:^4.3.5"
+    tm-grammars: "npm:1.32.22"
     typescript: "npm:^7.0.2"
     vite: "catalog:"
     vite-plus: "catalog:"
@@ -8790,6 +8791,13 @@ __metadata:
   version: 3.2.0
   resolution: "tinyrainbow@npm:3.2.0"
   checksum: 10c0/22d9c303cd807026898dcb5ac5ffbf725b5a2cc8d042449769aed8f1266be94de5e95206b76cac948f68facafba5b80e9a9257c82e5fed2651be3fecf2b624ab
+  languageName: node
+  linkType: hard
+
+"tm-grammars@npm:1.32.22":
+  version: 1.32.22
+  resolution: "tm-grammars@npm:1.32.22"
+  checksum: 10c0/e1cab13cbb0b5ac85829e36be19839b5fff3d08418445eba26ec2b725d655b3a20a306b60ac903cc05e9c16c4fe94bc265be00f6eef9375e49c24703001d940c
   languageName: node
   linkType: hard
 

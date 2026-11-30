@@ -67,6 +67,7 @@
     "react-router-dom": "^7.18.5",
     "stream-markdown-parser": "1.2.32",
     "tailwindcss": "^4.3.5",
+    "tm-grammars": "1.32.22",
     "typescript": "^7.0.2",
     "vite": "catalog:",
     "vite-plus": "catalog:"

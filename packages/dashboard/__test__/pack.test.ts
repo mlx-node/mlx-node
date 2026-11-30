@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vite-plus/test';
 
 import { PDFJS_WORKER, pdfjsBase, pdfjsFiles } from '../ui/pdfjs-assets.js';
+import { entryCount, LICENSES_FILE, NOTICES_FILE, readLicenseData } from '../ui/src/lib/licenses.js';
+import { packageDir } from '../ui/third-party-sources.js';
 
 // The published tarball must ship the built Vite SPA under `web/`, not just the server `dist/`. `tsc -b` (what CI
 // runs before publish) never builds `web/`, and `web/` is gitignored, so this asserts both that `build:ui` produces
@@ -27,6 +29,8 @@ const CSS_CAP_BYTES = 600_000;
 /** The one worker chunk: the code highlighter's tokenizer (`ui/src/lib/code-highlight.worker.ts`). */
 const WORKER_PREFIX = 'code-highlight.worker-';
 const FONTS_CAP_BYTES = 230_000;
+/** `third-party-licenses.json`: 238 KB on 2026-12-01 (113 entries, 46 distinct texts; Vite+ core's text is 108 KB). */
+const LICENSES_CAP_BYTES = 400_000;
 
 /** Strings only the dev harness carries. None may reach `web/`. */
 const HARNESS_STRINGS = ['__gallery', 'dev-fixture', '.dev-home', 'mlx:dev-', 'dev-open'];
@@ -225,6 +229,7 @@ const DEV_DEPENDENCIES = [
   'react-router-dom',
   'stream-markdown-parser',
   'tailwindcss',
+  'tm-grammars',
   'typescript',
   'vite',
   'vite-plus',
@@ -323,6 +328,57 @@ describe('dashboard npm pack ships the SPA', () => {
       for (const marker of HARNESS_STRINGS)
         expect({ file, marker, found: text.includes(marker) }).toEqual({ file, marker, found: false });
     }
+  });
+
+  it('writes the license list and its text twin at the web root, from the bundle', () => {
+    const jsonPath = join(webDir, LICENSES_FILE);
+    const textPath = join(webDir, NOTICES_FILE);
+    expect(existsSync(jsonPath)).toBe(true);
+    expect(existsSync(textPath)).toBe(true);
+    expect(statSync(jsonPath).size).toBeLessThanOrEqual(LICENSES_CAP_BYTES);
+    const data = readLicenseData(JSON.parse(readFileSync(jsonPath, 'utf8')));
+    expect(data).not.toBeNull();
+    const names = new Set(data!.groups.flatMap((group) => group.entries.map((entry) => entry.name)));
+    // `oniguruma-to-es` ships only in the highlighter's worker; tailwindcss only as generated styles.
+    for (const name of [
+      'Portato',
+      'react',
+      '@shikijs/langs',
+      'oniguruma-to-es',
+      'pdfjs-dist',
+      '@fontsource-variable/geist',
+      '@fontsource-variable/geist-mono',
+      '@fontsource-variable/inter',
+      'tailwindcss',
+      'Arc',
+      'Arc Pro activity terrain',
+      'TOML grammar',
+      'YAML grammar',
+    ]) {
+      expect([name, names.has(name)]).toEqual([name, true]);
+    }
+    // Parsed by the build but shaken out of the bundle.
+    for (const name of ['react-router-dom', 'cookie']) expect([name, names.has(name)]).toEqual([name, false]);
+    for (const group of data!.groups) {
+      for (const entry of group.entries) {
+        const hasTerms = entry.texts.length > 0 || entry.file !== undefined || entry.terms !== undefined;
+        expect([entry.name, hasTerms]).toEqual([entry.name, true]);
+        const empty = entry.texts.filter((index) => (data!.texts[index] ?? '').trim().length === 0);
+        expect([entry.name, empty]).toEqual([entry.name, []]);
+      }
+    }
+    // Vite's module preload polyfill is compiled into the main chunk: its package's license must ship.
+    const vite = JSON.parse(readFileSync(join(packageDir('vite'), 'package.json'), 'utf8')) as { name: string };
+    const viteEntry = data!.groups.flatMap((group) => group.entries).find((entry) => entry.name === vite.name);
+    expect(viteEntry?.note).toContain('vite/modulepreload-polyfill.js');
+    const viteText = (viteEntry?.texts ?? []).map((index) => data!.texts[index]).join('\n');
+    expect(viteText).toContain('Copyright (c) 2019-present, VoidZero Inc. and Vite contributors');
+    const text = readFileSync(textPath, 'utf8');
+    expect(text.startsWith('Third-party software in Portato')).toBe(true);
+    expect(text).toContain('Copyright (c) 2015 FichteFoll');
+    expect(entryCount(data!.groups)).toBeGreaterThan(100);
+    // The texts reach the page only by fetch: none is compiled into the main chunk.
+    expect(servedBundle()).not.toContain('Copyright (c) 2015 FichteFoll');
   });
 
   // markstream's optional peers load by `import()` and must stay inlined, so the page is one main chunk; the

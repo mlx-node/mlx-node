@@ -21,6 +21,14 @@
   transition: background-color var(--duration-fast) var(--ease-standard);
 }
 
+.header[data-sticky] {
+  position: sticky;
+  z-index: 2;
+  background: var(--surface);
+  /* A stuck header sits flush under the bar above it, which would hide an outset ring. */
+  --focus-outline-offset: -2px;
+}
+
 .chevron {
   flex: none;
   color: var(--text-muted);
@@ -53,6 +61,10 @@
   .header:hover {
     background: var(--row-hover);
   }
+  /* The row tints are translucent: laid over the surface so the text under a stuck header stays hidden. */
+  .header[data-sticky]:hover {
+    background: linear-gradient(var(--row-hover), var(--row-hover)), var(--surface);
+  }
   .header:hover > .chevron {
     color: var(--text-secondary);
   }
@@ -60,6 +72,10 @@
 
 .header:active {
   background: var(--row-active);
+}
+
+.header[data-sticky]:active {
+  background: linear-gradient(var(--row-active), var(--row-active)), var(--surface);
 }
 
 .region {
