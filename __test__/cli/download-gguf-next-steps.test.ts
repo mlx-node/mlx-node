@@ -139,4 +139,37 @@ describe('ggufNextSteps', () => {
       `  ${join(dir, 'M')}: 1 of 3 shards selected`,
     ]);
   });
+
+  it('does not advertise direct loading for legacy Qwen3.5 hybrids tagged general.architecture = "qwen3"', async () => {
+    const u32 = (value: number) => {
+      const buffer = Buffer.alloc(4);
+      buffer.writeUInt32LE(value);
+      return buffer;
+    };
+    const u64 = (value: number) => {
+      const buffer = Buffer.alloc(8);
+      buffer.writeBigUInt64LE(BigInt(value));
+      return buffer;
+    };
+    const str = (value: string) => Buffer.concat([u64(Buffer.byteLength(value)), Buffer.from(value)]);
+    writeFileSync(
+      join(dir, 'Legacy-Qwen35-Q4_K_M.gguf'),
+      Buffer.concat([
+        Buffer.from('GGUF'),
+        u32(3),
+        u64(0),
+        u64(2),
+        str('general.architecture'),
+        u32(8),
+        str('qwen3'),
+        str('qwen3.full_attention_interval'),
+        u32(4),
+        u32(4),
+      ]),
+    );
+    expect(await ggufNextSteps(dir, ['Legacy-Qwen35-Q4_K_M.gguf'])).toEqual([
+      'To convert GGUF to MLX SafeTensors format:',
+      `  mlx convert -i ${join(dir, 'Legacy-Qwen35-Q4_K_M.gguf')} -o ${dir}-mlx`,
+    ]);
+  });
 });

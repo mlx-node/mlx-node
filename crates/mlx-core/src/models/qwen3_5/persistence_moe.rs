@@ -22,14 +22,14 @@ use crate::engine::persistence::{
 use crate::models::mtp_drafter::{DrafterBodyVariant, MTP_MOE_LAYER_LINEAR_SUFFIXES};
 use crate::models::paged_config::PagedCacheConfig;
 #[cfg(test)]
-use crate::models::quant_dispatch::PlainFp8Residency;
+use crate::models::quant_dispatch::{PlainFp8Residency, default_per_layer_quant};
 use crate::models::quant_dispatch::{
-    default_per_layer_quant, defer_plain_fp8_materialization, has_kquant_mode, has_sym8_mode,
-    parse_quant_settings, select_quantization_block,
+    defer_plain_fp8_materialization, has_kquant_mode, has_sym8_mode, parse_quant_settings,
+    select_quantization_block,
 };
 use crate::models::quantized_linear::{
-    DEFAULT_QUANT_BITS, DEFAULT_QUANT_GROUP_SIZE, GATE_QUANT_BITS, GATE_QUANT_GROUP_SIZE,
-    PerLayerMode, PerLayerQuant, is_quantized_checkpoint,
+    DEFAULT_QUANT_BITS, DEFAULT_QUANT_GROUP_SIZE, PerLayerMode, PerLayerQuant,
+    is_quantized_checkpoint,
 };
 use crate::models::qwen3_5_moe::config::Qwen3_5MoeConfig;
 use crate::models::qwen3_5_moe::model::Qwen3_5MoeModel;
@@ -275,21 +275,7 @@ pub(crate) fn mtp_expert_keys(name: &str, has_individual_experts: bool) -> Vec<S
     vec![name.to_string()]
 }
 
-/// Router gate fallback PLQ for a MoE checkpoint given its resolved default
-/// quantization mode.
-pub(crate) fn compute_moe_gate_default(default_mode: PerLayerMode) -> PerLayerQuant {
-    let default_gate_mode = if matches!(default_mode, PerLayerMode::Mxfp8) {
-        PerLayerMode::Mxfp8
-    } else {
-        PerLayerMode::Affine
-    };
-    let default_gate_group_size = if matches!(default_gate_mode, PerLayerMode::Mxfp8) {
-        32
-    } else {
-        GATE_QUANT_GROUP_SIZE
-    };
-    default_per_layer_quant(GATE_QUANT_BITS, default_gate_group_size, default_gate_mode)
-}
+pub(crate) use crate::models::quant_dispatch::compute_moe_gate_default;
 
 /// Test helper matching the historical `apply_weights_moe_inner` signature.
 #[cfg(test)]

@@ -164,7 +164,7 @@ mlx_array* mlx_paged_attention_forward_with_plan(
 }
 #endif // !defined(MLX_NODE_CUDA_ENABLED)
 
-uint32_t mlx_paged_grouped_d128_max_stripes(uint32_t, uint32_t) { return 0; }
+uint32_t mlx_paged_grouped_d128_max_stripes(uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
 
 int mlx_paged_grouped_d512_capability(int, int) {
   return 0;

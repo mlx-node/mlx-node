@@ -597,8 +597,14 @@ impl MuseGlimmerInner {
             .count() as u32;
         // Hard cap from the live device: kernel limit, work tiles,
         // temporary-storage headroom and buffer length (0 = unavailable).
-        let max_stripes =
-            unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(context, global_layers) };
+        let max_stripes = unsafe {
+            mlx_sys::mlx_paged_grouped_d128_max_stripes(
+                context,
+                global_layers,
+                text.num_attention_heads as u32,
+                text.num_key_value_heads as u32,
+            )
+        };
         let stripes = crate::engine::decode_tuning::grouped_partition_stripes(
             context,
             text.num_attention_heads as u32,

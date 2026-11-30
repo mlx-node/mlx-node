@@ -49,6 +49,7 @@ const LABEL_CASES = [
   ['probe-harrier-non-string-entries', { model_type: 'qwen3', architectures: ['Qwen3Model', 42] }, 'harrier'],
   ['probe-nemotron-arch', { model_type: 'nemotron', architectures: ['NemotronHForCausalLM'] }, 'nemotron_h'],
   ['probe-k2-arch', { model_type: 'unknown', architectures: ['K2HorizonForCausalLM'] }, 'k2_horizon'],
+  ['probe-qwen3-moe-arch', { model_type: 'unknown', architectures: ['Qwen3MoeForCausalLM'] }, 'qwen3_moe'],
 
   // Loader defaults and the dashboard's raw-string fallback for shapes the
   // loader fails closed on (a viewer must label, never throw).

@@ -13,6 +13,7 @@ import {
   MuseGlimmerModel,
   NON_GENERATIVE_FAMILY_IDS,
   Qwen35Model,
+  Qwen3MoeModel,
   reasoningEffortsFor,
   type ModelType,
 } from '@mlx-node/lm';
@@ -27,6 +28,7 @@ const RAW_MODEL_TYPE_ALIASES = {
   gemma4: ['gemma4', 'gemma4_text', 'gemma4_unified'],
   muse_glimmer: ['muse_glimmer', 'muse_glimmer_text'],
   qwen3: ['qwen3'],
+  qwen3_moe: ['qwen3_moe'],
   qwen3_5: ['qwen3_5'],
   qwen3_5_moe: ['qwen3_5_moe'],
   qwen4_exp: ['qwen4_exp', 'qwen4_exp_text'],
@@ -106,6 +108,21 @@ describe('declarative model loader registry', () => {
   it('detects Muse-Glimmer from its authoritative architecture', async () => {
     await writeConfig({ model_type: 'unknown', architectures: ['MuseGlimmerForConditionalGeneration'] });
     await expect(detectModelType(tempDir)).resolves.toBe('muse_glimmer');
+  });
+
+  it('detects Qwen3-MoE from model_type and its Qwen3MoeForCausalLM architecture and loads through its wrapper', async () => {
+    await writeConfig({ architectures: ['Qwen3MoeForCausalLM'] });
+    await expect(detectModelType(tempDir)).resolves.toBe('qwen3_moe');
+
+    await writeConfig({ model_type: null, architectures: ['Qwen3MoeForCausalLM'] });
+    await expect(detectModelType(tempDir)).resolves.toBe('qwen3_moe');
+
+    await writeConfig({ model_type: 'qwen3_moe', architectures: ['Qwen3MoeForCausalLM'] });
+    const loadedModel = { model: 'qwen3_moe' };
+    const loadSpy = vi.spyOn(Qwen3MoeModel, 'load').mockResolvedValue(loadedModel as never);
+
+    await expect(loadModel(tempDir)).resolves.toBe(loadedModel);
+    expect(loadSpy).toHaveBeenCalledWith(tempDir);
   });
 
   it('fails closed for an unknown model_type', async () => {

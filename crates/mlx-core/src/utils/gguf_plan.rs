@@ -18,11 +18,12 @@ use super::gguf::{
     gemma4_kv_counts_cover_both_layer_types, gemma4_layer_types_from_missing_v,
     gguf_name_to_hf_for_metadata, is_clef_main_gguf, is_gemma4_main_gguf, is_inkling2_mmproj_gguf,
     is_muse_glimmer_dflash_gguf, is_muse_glimmer_main_gguf, is_muse_glimmer_mmproj_gguf,
-    k_quant_output_keys, plain_qwen3_quantized_source, prepare_muse_secondary_config,
-    preserved_source_quantization, prism_hadamard_config, qwen35_inline_mtp_index,
-    qwen35_kquant_dense_fixup_target, qwen35_mxfp8_dense_fixup_target,
+    is_qwen3_dense_main_gguf, is_qwen3_moe_main_gguf, k_quant_output_keys,
+    prepare_muse_secondary_config, preserved_source_quantization, prism_hadamard_config,
+    qwen35_inline_mtp_index, qwen35_kquant_dense_fixup_target, qwen35_mxfp8_dense_fixup_target,
     source_quantization_profiles, symmetric_zero_point, validate_prism_supplied_config,
-    validate_qwen35_standalone_geometry, write_embedded_gpt2_tokenizer,
+    validate_qwen3_moe_block_counts, validate_qwen35_standalone_geometry,
+    write_embedded_gpt2_tokenizer,
 };
 use super::gguf_source::reject_split;
 use crate::array::DType;
@@ -156,14 +157,6 @@ pub(crate) fn plan_gguf_import(
         return Err(Error::from_reason(
             "GGUF header carries an inline Qwen3.5 MTP block but was planned without annotate_gguf_header; tensor names would map to the wrong decoder layers",
         ));
-    }
-
-    if let Some(tensor) = plain_qwen3_quantized_source(gguf) {
-        return Err(Error::from_reason(format!(
-            "GGUF tensor '{}' uses {}, but the plain Qwen3 runtime is dense-only and cannot consume preserved quantized weights. Use a floating-point Qwen3 source or a Qwen3.5 hybrid checkpoint. Rejected from the GGUF header before tensor data was loaded.",
-            tensor.name,
-            tensor.tensor_type.name(),
-        )));
     }
 
     if import_k_quants
@@ -369,7 +362,10 @@ pub(crate) fn plan_gguf_import(
     };
     let tie_word_embeddings = match &supplied_config {
         Some(supplied) => config_ties_word_embeddings(supplied),
-        None => config_ties_word_embeddings(&extract_config(&gguf.metadata)),
+        None if is_qwen3_moe_main_gguf(&gguf.metadata) || is_qwen3_dense_main_gguf(gguf) => {
+            !gguf.tensors.iter().any(|t| t.name == "output.weight")
+        }
+        None => config_ties_word_embeddings(&extract_config(&gguf.metadata)?),
     };
 
     let (tiled_gguf_names, tiled_prefixes) =
@@ -393,8 +389,38 @@ pub(crate) fn plan_gguf_import(
         let mut config_json = match supplied_config {
             Some(supplied) => supplied,
             None => {
-                let mut synthesized = extract_config(&gguf.metadata);
+                let mut synthesized = extract_config(&gguf.metadata)?;
                 apply_qwen35_inline_mtp_config(&mut synthesized, qwen35_inline_mtp_index);
+                if is_qwen3_moe_main_gguf(&gguf.metadata) {
+                    synthesized["tie_word_embeddings"] =
+                        serde_json::Value::Bool(tie_word_embeddings);
+                    if gguf.tensors.iter().any(|t| {
+                        t.name.starts_with("blk.")
+                            && (t.name.ends_with(".attn_q.bias")
+                                || t.name.ends_with(".attn_k.bias")
+                                || t.name.ends_with(".attn_v.bias")
+                                || t.name.ends_with(".attn_output.bias"))
+                    }) {
+                        synthesized["attention_bias"] = serde_json::Value::Bool(true);
+                    }
+                } else if is_qwen3_dense_main_gguf(gguf) {
+                    synthesized["tie_word_embeddings"] =
+                        serde_json::Value::Bool(tie_word_embeddings);
+                    let use_qk_norm = gguf.tensors.iter().any(|t| {
+                        t.name.starts_with("blk.")
+                            && (t.name.ends_with(".attn_q_norm.weight")
+                                || t.name.ends_with(".attn_k_norm.weight"))
+                    });
+                    synthesized["use_qk_norm"] = serde_json::Value::Bool(use_qk_norm);
+                    let attention_bias = gguf.tensors.iter().any(|t| {
+                        t.name.starts_with("blk.")
+                            && (t.name.ends_with(".attn_q.bias")
+                                || t.name.ends_with(".attn_k.bias")
+                                || t.name.ends_with(".attn_v.bias")
+                                || t.name.ends_with(".attn_output.bias"))
+                    });
+                    synthesized["attention_bias"] = serde_json::Value::Bool(attention_bias);
+                }
                 synthesized
             }
         };
@@ -402,7 +428,7 @@ pub(crate) fn plan_gguf_import(
         if let Some(contract) = &prism_contract
             && let Some(obj) = config_json.as_object_mut()
         {
-            let header = extract_config(&gguf.metadata);
+            let header = extract_config(&gguf.metadata)?;
             if let Some(header_obj) = header.as_object() {
                 for (key, value) in header_obj {
                     obj.entry(key.clone()).or_insert_with(|| value.clone());
@@ -503,6 +529,12 @@ pub(crate) fn plan_gguf_import(
     let stop_token_ids = if is_primary && is_qwen35_hybrid_gguf(gguf) {
         refuse_unread_qwen35_tensors(gguf, qwen35_inline_mtp_index)?;
         plan_stop_token_ids(gguf)?
+    } else if is_primary && is_qwen3_moe_main_gguf(&gguf.metadata) {
+        refuse_unread_qwen3_moe_tensors(gguf)?;
+        plan_qwen3_stop_token_ids(gguf)?
+    } else if is_primary && is_qwen3_dense_main_gguf(gguf) {
+        refuse_unread_qwen3_tensors(gguf)?;
+        plan_qwen3_stop_token_ids(gguf)?
     } else {
         Vec::new()
     };
@@ -705,6 +737,135 @@ fn is_qwen35_hybrid_gguf(gguf: &GgufFile) -> bool {
             .and_then(GgufMetaValue::as_str),
         Some("qwen35" | "qwen35moe")
     )
+}
+
+const QWEN3_MOE_GLOBAL_TENSORS: [&str; 3] =
+    ["token_embd.weight", "output.weight", "output_norm.weight"];
+const QWEN3_MOE_BLOCK_TENSORS: [&str; 20] = [
+    "attn_norm.weight",
+    "attn_q.weight",
+    "attn_q.bias",
+    "attn_k.weight",
+    "attn_k.bias",
+    "attn_v.weight",
+    "attn_v.bias",
+    "attn_output.weight",
+    "attn_output.bias",
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "ffn_norm.weight",
+    "post_attention_norm.weight",
+    "ffn_gate_inp.weight",
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+];
+
+/// Refuse any GGUF tensor that the Qwen3-MoE loader does not read (such as
+/// shared-expert tensors, SSM/GDN tensors, or out-of-range blocks) before any
+/// weight byte is read.
+pub(crate) fn refuse_unread_qwen3_moe_tensors(gguf: &GgufFile) -> Result<()> {
+    let (block_count, _) = validate_qwen3_moe_block_counts(&gguf.metadata)?;
+    let mut unread = UnreadTensors::default();
+    for tensor in &gguf.tensors {
+        let read = match block_of(&tensor.name) {
+            Some((block, rest)) if block < block_count => QWEN3_MOE_BLOCK_TENSORS.contains(&rest),
+            Some(_) => false,
+            None => QWEN3_MOE_GLOBAL_TENSORS.contains(&tensor.name.as_str()),
+        };
+        if !read {
+            unread.add(&tensor.name, "unused");
+        }
+    }
+    if unread.faults.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::from_reason(format!(
+            "GGUF tensors this build cannot load: {}",
+            unread.text()
+        )))
+    }
+}
+
+const QWEN3_GLOBAL_TENSORS: [&str; 3] =
+    ["token_embd.weight", "output.weight", "output_norm.weight"];
+const QWEN3_BLOCK_TENSORS: [&str; 16] = [
+    "attn_norm.weight",
+    "attn_q.weight",
+    "attn_q.bias",
+    "attn_k.weight",
+    "attn_k.bias",
+    "attn_v.weight",
+    "attn_v.bias",
+    "attn_output.weight",
+    "attn_output.bias",
+    "attn_q_norm.weight",
+    "attn_k_norm.weight",
+    "ffn_norm.weight",
+    "post_attention_norm.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+];
+
+/// Refuse any GGUF tensor that the dense Qwen3 loader does not read (such as
+/// MoE experts, SSM/GDN tensors, or out-of-range blocks) before any weight byte
+/// is read.
+pub(crate) fn refuse_unread_qwen3_tensors(gguf: &GgufFile) -> Result<()> {
+    let block_count = gguf
+        .metadata
+        .get("qwen3.block_count")
+        .and_then(GgufMetaValue::as_u64)
+        .ok_or_else(|| Error::from_reason("GGUF metadata 'qwen3.block_count' is missing"))?;
+    let mut unread = UnreadTensors::default();
+    for tensor in &gguf.tensors {
+        let read = match block_of(&tensor.name) {
+            Some((block, rest)) if block < block_count => QWEN3_BLOCK_TENSORS.contains(&rest),
+            Some(_) => false,
+            None => QWEN3_GLOBAL_TENSORS.contains(&tensor.name.as_str()),
+        };
+        if !read {
+            unread.add(&tensor.name, "unused");
+        }
+    }
+    if unread.faults.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::from_reason(format!(
+            "GGUF tensors this build cannot load: {}",
+            unread.text()
+        )))
+    }
+}
+
+/// Stop token ids for Qwen3 / Qwen3-MoE GGUFs: everything in [`plan_stop_token_ids`]
+/// (`tokenizer.ggml.eog_token_ids` + `<|endoftext|>`) plus `<|im_end|>` and
+/// `tokenizer.ggml.eos_token_id` so synthesized `generation_config.json` gets
+/// both `<|im_end|>` and `<|endoftext|>`.
+fn plan_qwen3_stop_token_ids(gguf: &GgufFile) -> Result<Vec<u32>> {
+    let mut ids = plan_stop_token_ids(gguf)?;
+    if let Some(GgufMetaValue::ArrayString(tokens)) = gguf.metadata.get("tokenizer.ggml.tokens") {
+        for special in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tokens.iter().position(|token| token == special)
+                && let Ok(id) = u32::try_from(id)
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+    }
+    if let Some(eos) = gguf
+        .metadata
+        .get("tokenizer.ggml.eos_token_id")
+        .and_then(GgufMetaValue::as_u32)
+        && !ids.contains(&eos)
+    {
+        ids.push(eos);
+    }
+    Ok(ids)
 }
 
 /// Splash `flint_stop_tokens`: `tokenizer.ggml.eog_token_ids`, when present,

@@ -122,7 +122,8 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
           "splash_moe_down_8", "splash_moe_down_32",
           "splash_moe_combine", "splash_moe_probe_scatter",
           "splash_moe_gather_sg8", "splash_moe_gate_up_sg8",
-          "splash_moe_down_sg8", "splash_moe_sg8_pack_probe"};
+          "splash_moe_down_sg8", "splash_moe_sg8_pack_probe",
+          "splash_moe_m1_gate_up", "splash_moe_m1_down_combine"};
       build = [&d, &names] {
         if (!metal::is_nax_available()) return int64_t(0);
         for (const auto& name : names)

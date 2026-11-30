@@ -1225,6 +1225,24 @@ impl MLPVariant {
         down_proj.forward_prequantized_sym8(&act_i8, &s_act, prefix_shape, out_dtype)
     }
 
+    /// Whether `down_proj` on `rows` rows takes the store-epilogue GEMM
+    /// (`StoreEpilogue::Residual`), allowing callers to choose
+    /// [`Self::forward_store_residual_with_int8`] (returning `Hidden`) instead
+    /// of [`Self::forward_with_int8`] (returning `Pending { h, delta }`).
+    pub(crate) fn down_proj_store_route(&self, rows: i64) -> Result<bool> {
+        match self {
+            MLPVariant::Quantized {
+                gate_proj,
+                down_proj,
+                ..
+            } => {
+                let k = gate_proj.get_weight().shape_at(0)?;
+                down_proj.store_epilogue_route(rows, k)
+            }
+            MLPVariant::Standard(_) => Ok(false),
+        }
+    }
+
     /// `residual + forward(x)`, with the SwiGLU and the residual add in the
     /// K-quant GEMM stores where the shapes take the epilogue GEMM (the dense
     /// prefill); the separate ops elsewhere. Same bits either way.

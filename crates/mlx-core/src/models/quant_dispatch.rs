@@ -33,14 +33,15 @@ use tracing::warn;
 
 use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::{
-    LinearProj, MLPVariant, MXFP4_BITS, MXFP4_GROUP_SIZE, MXFP8_BITS, MXFP8_GROUP_SIZE, NVFP4_BITS,
-    NVFP4_GROUP_SIZE, Nvfp4OuterScalePolicy, QuantizedLinear, QuantizedSwitchLinear,
-    resolve_optional_outer_scale_3d, try_build_affine_quantized_linear_tiled,
-    try_build_fp8_e4m3_quantized_linear, try_build_fp8_e4m3_quantized_switch_linear,
-    try_build_kquant_quantized_linear, try_build_kquant_quantized_linear_tiled,
-    try_build_kquant_quantized_switch_linear, try_build_mxfp4_quantized_linear,
-    try_build_mxfp4_quantized_switch_linear, try_build_mxfp8_quantized_linear,
-    try_build_mxfp8_quantized_switch_linear, try_build_nvfp4_quantized_linear_with_policy,
+    GATE_QUANT_BITS, GATE_QUANT_GROUP_SIZE, LinearProj, MLPVariant, MXFP4_BITS, MXFP4_GROUP_SIZE,
+    MXFP8_BITS, MXFP8_GROUP_SIZE, NVFP4_BITS, NVFP4_GROUP_SIZE, Nvfp4OuterScalePolicy,
+    QuantizedLinear, QuantizedSwitchLinear, resolve_optional_outer_scale_3d,
+    try_build_affine_quantized_linear_tiled, try_build_fp8_e4m3_quantized_linear,
+    try_build_fp8_e4m3_quantized_switch_linear, try_build_kquant_quantized_linear,
+    try_build_kquant_quantized_linear_tiled, try_build_kquant_quantized_switch_linear,
+    try_build_mxfp4_quantized_linear, try_build_mxfp4_quantized_switch_linear,
+    try_build_mxfp8_quantized_linear, try_build_mxfp8_quantized_switch_linear,
+    try_build_nvfp4_quantized_linear_with_policy,
     try_build_nvfp4_quantized_switch_linear_with_policy, try_build_quantized_linear,
     try_build_quantized_switch_linear, try_build_sym8_quantized_linear,
 };
@@ -2638,6 +2639,84 @@ pub(crate) fn load_embedding_affine_or_bf16(
     Ok(())
 }
 
+/// Load an `Embedding` either PACKED-quantized (ggml K/IQ-quant, affine, or
+/// MXFP4/MXFP8/NVFP4) or dense floating-point (BF16/F16/F32), keyed off
+/// `{base}.scales`.
+///
+/// Unlike [`load_embedding_affine_or_bf16`] (which rejects K-quant modes for
+/// families whose GGUF imports keep dense embeddings), this helper supports
+/// packed native K/IQ-quant embeddings (`q4k`/`q5k`/`q6k`/`q2k`/`q3k`/`iq*`)
+/// alongside affine and MX/NVFP4 while enforcing every storage and layout
+/// safety guard (`ensure_int8_storage_resolves_sym8`,
+/// `ensure_plain_fp8_storage_resolves_fp8_e4m3`,
+/// `ensure_kquant_storage_resolves_kquant`, `ensure_affine_biases_present`,
+/// `ensure_row_major_kquant_layout`, and `ensure_dense_weight_floating`).
+#[allow(dead_code)]
+pub(crate) fn load_embedding_quantized_or_bf16(
+    embedding: &mut Embedding,
+    params: &HashMap<String, MxArray>,
+    base: &str,
+    per_layer_quant: &HashMap<String, PerLayerQuant>,
+    default_plq: PerLayerQuant,
+    family: &str,
+) -> Result<()> {
+    if let Some(scales) = params.get(&format!("{base}.scales")) {
+        let weight = params.get(&format!("{base}.weight")).ok_or_else(|| {
+            Error::from_reason(format!(
+                "{family}: quantized embedding '{base}' has '.scales' but is missing its packed \
+                 '.weight'"
+            ))
+        })?;
+        let plq = effective_plq_for(base, per_layer_quant, default_plq, None);
+        ensure_int8_storage_resolves_sym8(params, base, plq.mode, family)?;
+        ensure_plain_fp8_storage_resolves_fp8_e4m3(params, base, plq.mode, family)?;
+        ensure_kquant_storage_resolves_kquant(params, base, plq.mode, family)?;
+        ensure_affine_biases_present(params, base, plq.mode, family)?;
+        ensure_row_major_kquant_layout(plq, base, family)?;
+        if is_kquant_mode(plq.mode) {
+            let kq = resolve_kquant_group(params, base, plq.mode, plq.layout, 2, family)?
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "{family}: quantized K-quant embedding '{base}' unexpectedly missing \
+                         '.scales'"
+                    ))
+                })?;
+            embedding.load_quantized_packed(
+                &kq.weight,
+                &kq.scales,
+                Some(&kq.biases),
+                kq.group_size,
+                kq.bits,
+                kq.mode_str,
+            )?;
+        } else {
+            let (group_size, bits, mode) = plq_to_packed_params(plq, base, family)?;
+            let biases = params.get(&format!("{base}.biases"));
+            embedding.load_quantized_packed(weight, scales, biases, group_size, bits, mode)?;
+        }
+    } else if let Some(w) = params.get(&format!("{base}.weight")) {
+        ensure_dense_weight_floating(&format!("{base}.weight"), w)?;
+        embedding.load_weight(w)?;
+    }
+    Ok(())
+}
+
+/// Router gate fallback PLQ for a MoE checkpoint given its resolved default
+/// quantization mode.
+pub(crate) fn compute_moe_gate_default(default_mode: PerLayerMode) -> PerLayerQuant {
+    let default_gate_mode = if matches!(default_mode, PerLayerMode::Mxfp8) {
+        PerLayerMode::Mxfp8
+    } else {
+        PerLayerMode::Affine
+    };
+    let default_gate_group_size = if matches!(default_gate_mode, PerLayerMode::Mxfp8) {
+        32
+    } else {
+        GATE_QUANT_GROUP_SIZE
+    };
+    default_per_layer_quant(GATE_QUANT_BITS, default_gate_group_size, default_gate_mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4668,5 +4747,314 @@ mod tests {
                 .as_ref(),
             &[1.5f32, 0.25]
         );
+    }
+
+    #[test]
+    fn compute_moe_gate_default_selects_mxfp8_or_affine() {
+        let mxfp8 = compute_moe_gate_default(PerLayerMode::Mxfp8);
+        assert_eq!(mxfp8.mode, PerLayerMode::Mxfp8);
+        assert_eq!(mxfp8.bits, GATE_QUANT_BITS);
+        assert_eq!(mxfp8.group_size, 32);
+
+        for mode in [
+            PerLayerMode::Affine,
+            PerLayerMode::Mxfp4,
+            PerLayerMode::Nvfp4,
+            PerLayerMode::Q4K,
+            PerLayerMode::Q6K,
+        ] {
+            let plq = compute_moe_gate_default(mode);
+            assert_eq!(plq.mode, PerLayerMode::Affine);
+            assert_eq!(plq.bits, GATE_QUANT_BITS);
+            assert_eq!(plq.group_size, GATE_QUANT_GROUP_SIZE);
+        }
+    }
+
+    #[test]
+    fn load_embedding_quantized_or_bf16_supports_kquant_affine_mxfp_and_dense() {
+        let vocab = 8u32;
+        let dim = 256u32;
+
+        // 1. Packed Q4_K embedding (row-major) supports forward + as_linear.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::from_uint32(
+                    &vec![0x1234_5678u32; (vocab * dim * 4 / 32) as usize],
+                    &[vocab as i64, (dim * 4 / 32) as i64],
+                )
+                .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.scales".to_string(),
+                MxArray::zeros(&[vocab as i64, (dim / 256 * 16) as i64], Some(DType::Uint8))
+                    .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.biases".to_string(),
+                MxArray::ones(
+                    &[vocab as i64, (dim / 256 * 2) as i64],
+                    Some(DType::Float16),
+                )
+                .unwrap(),
+            );
+            let mut per_layer = HashMap::new();
+            per_layer.insert(
+                "embed_tokens".to_string(),
+                default_per_layer_quant(4, 32, PerLayerMode::Q4K),
+            );
+            let default_plq = default_per_layer_quant(4, 64, PerLayerMode::Affine);
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &per_layer,
+                default_plq,
+                "qwen3_moe",
+            )
+            .unwrap();
+            assert!(emb.is_packed_quantized());
+
+            let ids = MxArray::from_int32(&[0, 3], &[1, 2]).unwrap();
+            let gathered = emb.forward(&ids).unwrap();
+            assert_eq!(gathered.shape().unwrap().as_ref(), &[1, 2, dim as i64]);
+            let x = MxArray::ones(&[1, 2, dim as i64], Some(DType::BFloat16)).unwrap();
+            let logits = emb.as_linear(&x).unwrap();
+            assert_eq!(logits.shape().unwrap().as_ref(), &[1, 2, vocab as i64]);
+        }
+
+        // 2. Packed Q6_K embedding with Int8 scales.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::from_uint32(
+                    &vec![0x0102_0304u32; (vocab * dim * 6 / 32) as usize],
+                    &[vocab as i64, (dim * 6 / 32) as i64],
+                )
+                .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.scales".to_string(),
+                MxArray::zeros(&[vocab as i64, (dim / 256 * 16) as i64], Some(DType::Int8))
+                    .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.biases".to_string(),
+                MxArray::ones(&[vocab as i64, (dim / 256) as i64], Some(DType::Float16)).unwrap(),
+            );
+            let mut per_layer = HashMap::new();
+            per_layer.insert(
+                "embed_tokens".to_string(),
+                default_per_layer_quant(6, 16, PerLayerMode::Q6K),
+            );
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &per_layer,
+                default_per_layer_quant(4, 64, PerLayerMode::Affine),
+                "qwen3_moe",
+            )
+            .unwrap();
+            assert!(emb.is_packed_quantized());
+            let ids = MxArray::from_int32(&[1], &[1, 1]).unwrap();
+            let gathered = emb.forward(&ids).unwrap();
+            assert_eq!(gathered.shape().unwrap().as_ref(), &[1, 1, dim as i64]);
+        }
+
+        // 3. Packed affine embedding.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::from_uint32(
+                    &vec![0u32; (vocab * dim / 8) as usize],
+                    &[vocab as i64, (dim / 8) as i64],
+                )
+                .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.scales".to_string(),
+                MxArray::ones(&[vocab as i64, (dim / 64) as i64], Some(DType::BFloat16)).unwrap(),
+            );
+            params.insert(
+                "embed_tokens.biases".to_string(),
+                MxArray::zeros(&[vocab as i64, (dim / 64) as i64], Some(DType::BFloat16)).unwrap(),
+            );
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &HashMap::new(),
+                default_per_layer_quant(4, 64, PerLayerMode::Affine),
+                "qwen3_moe",
+            )
+            .unwrap();
+            assert!(emb.is_packed_quantized());
+        }
+
+        // 4. Dense BF16 embedding.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::ones(&[vocab as i64, dim as i64], Some(DType::BFloat16)).unwrap(),
+            );
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &HashMap::new(),
+                default_per_layer_quant(4, 64, PerLayerMode::Affine),
+                "qwen3_moe",
+            )
+            .unwrap();
+            assert!(!emb.is_quantized());
+        }
+    }
+
+    #[test]
+    fn load_embedding_quantized_or_bf16_enforces_safety_guards() {
+        let vocab = 8u32;
+        let dim = 256u32;
+
+        // 1. K-quant storage with Affine metadata must fail loud.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::from_uint32(
+                    &vec![0u32; (vocab * dim * 6 / 32) as usize],
+                    &[vocab as i64, (dim * 6 / 32) as i64],
+                )
+                .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.scales".to_string(),
+                MxArray::zeros(&[vocab as i64, (dim / 256 * 16) as i64], Some(DType::Int8))
+                    .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.biases".to_string(),
+                MxArray::ones(&[vocab as i64, (dim / 256) as i64], Some(DType::Float16)).unwrap(),
+            );
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            let err = load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &HashMap::new(),
+                default_per_layer_quant(4, 64, PerLayerMode::Affine),
+                "qwen3_moe",
+            )
+            .expect_err("K-quant storage with affine metadata must be rejected");
+            assert!(err.to_string().contains("K-quant storage"));
+        }
+
+        // 2. Affine without .biases must fail loud.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::from_uint32(
+                    &vec![0u32; (vocab * dim / 8) as usize],
+                    &[vocab as i64, (dim / 8) as i64],
+                )
+                .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.scales".to_string(),
+                MxArray::ones(&[vocab as i64, (dim / 64) as i64], Some(DType::BFloat16)).unwrap(),
+            );
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            let err = load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &HashMap::new(),
+                default_per_layer_quant(4, 64, PerLayerMode::Affine),
+                "qwen3_moe",
+            )
+            .expect_err("affine embedding without .biases must be rejected");
+            assert!(err.to_string().contains(".biases"));
+        }
+
+        // 3. Tiled64 layout marker on embedding must fail loud.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::from_uint32(
+                    &vec![0u32; (vocab * dim * 4 / 32) as usize],
+                    &[vocab as i64, (dim * 4 / 32) as i64],
+                )
+                .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.scales".to_string(),
+                MxArray::zeros(&[vocab as i64, (dim / 256 * 16) as i64], Some(DType::Uint8))
+                    .unwrap(),
+            );
+            params.insert(
+                "embed_tokens.biases".to_string(),
+                MxArray::ones(
+                    &[vocab as i64, (dim / 256 * 2) as i64],
+                    Some(DType::Float16),
+                )
+                .unwrap(),
+            );
+            let mut per_layer = HashMap::new();
+            per_layer.insert(
+                "embed_tokens".to_string(),
+                PerLayerQuant {
+                    bits: 4,
+                    group_size: 32,
+                    mode: PerLayerMode::Q4K,
+                    input_amax: None,
+                    layout: KQuantLayout::Tiled64,
+                },
+            );
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            let err = load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &per_layer,
+                default_per_layer_quant(4, 32, PerLayerMode::Q4K),
+                "qwen3_moe",
+            )
+            .expect_err("Tiled64 embedding must be rejected");
+            assert!(err.to_string().contains("t64"));
+        }
+
+        // 4. Non-float dense weight (stripped scales) must fail loud.
+        {
+            let mut params = HashMap::new();
+            params.insert(
+                "embed_tokens.weight".to_string(),
+                MxArray::from_uint32(
+                    &vec![0u32; (vocab * dim / 8) as usize],
+                    &[vocab as i64, (dim / 8) as i64],
+                )
+                .unwrap(),
+            );
+            let mut emb = Embedding::new_uninitialized(vocab, dim).unwrap();
+            let err = load_embedding_quantized_or_bf16(
+                &mut emb,
+                &params,
+                "embed_tokens",
+                &HashMap::new(),
+                default_per_layer_quant(4, 64, PerLayerMode::Affine),
+                "qwen3_moe",
+            )
+            .expect_err("non-float dense embedding must be rejected");
+            assert!(err.to_string().contains("non-float dtype"));
+        }
     }
 }

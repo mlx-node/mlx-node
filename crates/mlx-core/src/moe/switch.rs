@@ -9,9 +9,8 @@
 //! - [`SwitchGLU`]: standard expert-indexed SwiGLU MLP using [`SwitchProj`]
 //!   and [`crate::moe::dispatch::{gather_sort, scatter_unsort}`].
 //!
-//! Family-specific fused kernels (such as Qwen3.5's `mlx_splash_moe` grouped
-//! dispatch) attach onto [`SwitchGLU`] in their own model modules without
-//! pulling family coupling into `crate::moe`.
+//! Grouped Splash K-quant MoE dispatch extensions (`mlx_splash_moe` and
+//! `mlx_splash_moe_routed`) live in [`crate::moe::splash`].
 
 use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::QuantizedSwitchLinear;

@@ -14,7 +14,8 @@ use crate::array::DType;
 use crate::utils::gguf::{
     GgufFile, NativeGgufFamily, native_gguf_unlease_in_use, parse_gguf, prepare_gguf_assets,
     prepare_gguf_assets_in, resolve_gemma4_gguf_source, resolve_inkling2_gguf_source,
-    resolve_muse_glimmer_gguf_source, source_file_identity_digest,
+    resolve_muse_glimmer_gguf_source, resolve_qwen3_gguf_source, resolve_qwen3_moe_gguf_source,
+    source_file_identity_digest,
 };
 use crate::utils::gguf_import::{PreloadInput, PreloadMain};
 use crate::utils::gguf_plan::{
@@ -91,6 +92,8 @@ impl CheckpointSource {
             NativeGgufFamily::Qwen35 | NativeGgufFamily::Qwen35Moe | NativeGgufFamily::Clef => {
                 is_gguf_file(path).then(|| path.to_path_buf())
             }
+            NativeGgufFamily::Qwen3 => resolve_qwen3_gguf_source(path)?,
+            NativeGgufFamily::Qwen3Moe => resolve_qwen3_moe_gguf_source(path)?,
             NativeGgufFamily::Gemma4 => resolve_gemma4_gguf_source(path)?,
             NativeGgufFamily::MuseGlimmer => resolve_muse_glimmer_gguf_source(path)?,
             NativeGgufFamily::Inkling2 => resolve_inkling2_gguf_source(path)?,
@@ -131,7 +134,12 @@ pub(crate) fn refuse_scaled_gguf_rope(
     let Some(arch) = metadata
         .get("general.architecture")
         .and_then(|value| value.as_str())
-        .filter(|arch| matches!(*arch, "qwen35" | "qwen35moe" | "clef"))
+        .filter(|arch| {
+            matches!(
+                *arch,
+                "qwen3" | "qwen35" | "qwen35moe" | "qwen3moe" | "clef"
+            )
+        })
     else {
         return Ok(());
     };
@@ -263,8 +271,10 @@ fn companion_role(family: NativeGgufFamily) -> OutputRole {
     OutputRole::Companion {
         filename: match family {
             NativeGgufFamily::MuseGlimmer => "draft.safetensors",
-            NativeGgufFamily::Qwen35
+            NativeGgufFamily::Qwen3
+            | NativeGgufFamily::Qwen35
             | NativeGgufFamily::Qwen35Moe
+            | NativeGgufFamily::Qwen3Moe
             | NativeGgufFamily::Clef
             | NativeGgufFamily::Gemma4
             | NativeGgufFamily::Inkling2 => "vision.safetensors",

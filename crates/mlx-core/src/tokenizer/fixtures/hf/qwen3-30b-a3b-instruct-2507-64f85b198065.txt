@@ -1,0 +1,27 @@
+<|im_start|>system
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "wx.forecast", "description": "Get a forecast.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city", "days"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+weather in Paris?<|im_end|>
+<|im_start|>assistant
+<tool_call>
+{"name": "wx.forecast", "arguments": {"city": "Paris", "opts": {"deep": [1, 2]}}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+18C, clear
+</tool_response><|im_end|>
+<|im_start|>assistant
+18C and clear.<|im_end|>
+<|im_start|>assistant

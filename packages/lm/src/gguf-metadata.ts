@@ -214,6 +214,52 @@ const GGUF_TYPE_UINT64 = 10;
 const GGUF_TYPE_INT64 = 11;
 const EMBEDDING_LENGTH_SUFFIX = '.embedding_length';
 
+/**
+ * Tensor-name infixes that disqualify a `general.architecture = "qwen3"` GGUF
+ * from the dense Qwen3 loader, matching native `is_qwen3_dense_main_gguf`
+ * (`crates/mlx-core/src/utils/gguf.rs`).
+ */
+const QWEN3_NON_DENSE_TENSOR_MARKERS = [
+  '.ssm_',
+  '.attn_qkv.',
+  '.attn_gate.',
+  '.ffn_gate_exps.',
+  '.ffn_gate_inp.',
+  '.linear_attn.',
+] as const;
+
+function isQwen3NonDenseMetadataKey(key: string): boolean {
+  return key === 'qwen3.full_attention_interval' || key === 'qwen3.expert_count' || key.startsWith('qwen3.ssm.');
+}
+
+function isQwen3NonDenseTensorName(name: string): boolean {
+  return QWEN3_NON_DENSE_TENSOR_MARKERS.some((marker) => name.includes(marker));
+}
+
+/**
+ * Mirrors native `is_qwen3_dense_main_gguf`'s tensor scan
+ * (`is_qwen35_hybrid_gguf` + non-dense tensor marker check) without allocating
+ * remapped HF strings for every tensor.
+ */
+class Qwen3TensorShapeTracker {
+  private hasFullAttn = false;
+  private hasGdnQkv = false;
+  private hasGdnZ = false;
+  private hasGdnOut = false;
+
+  inspect(name: string): boolean {
+    if (isQwen3NonDenseTensorName(name)) return true;
+    if (!name.startsWith('v.blk.') && name.endsWith('.weight')) {
+      if (name.includes('.attn_q.') || name.includes('self_attn.q_proj')) this.hasFullAttn = true;
+      if (name.includes('linear_attn.in_proj_qkv')) this.hasGdnQkv = true;
+      if (name.includes('linear_attn.in_proj_z')) this.hasGdnZ = true;
+      if (name.includes('linear_attn.out_proj')) this.hasGdnOut = true;
+      if (this.hasFullAttn && this.hasGdnQkv && this.hasGdnZ && this.hasGdnOut) return true;
+    }
+    return false;
+  }
+}
+
 async function readUnsignedIntValue(reader: HeaderCursor, type: number): Promise<number | undefined> {
   if (type === GGUF_TYPE_UINT32) return (await reader.bytes(4)).readUInt32LE();
   if (type === GGUF_TYPE_INT32) {
@@ -252,6 +298,14 @@ function readUnsignedIntValueSync(reader: SyncWindowReader, type: number): numbe
 
 export interface GgufDiscoveryMetadata {
   architecture: string;
+  /**
+   * True when a `general.architecture = "qwen3"` header carries non-dense
+   * markers rejected by native `is_qwen3_dense_main_gguf`
+   * (`crates/mlx-core/src/utils/gguf.rs`): legacy Qwen3.5 hybrid metadata
+   * (`qwen3.full_attention_interval`, `qwen3.ssm.*`), MoE metadata
+   * (`qwen3.expert_count`), or hybrid/MoE tensor descriptors.
+   */
+  isQwen3NonDense?: boolean;
   chatTemplate?: string;
   /**
    * Whether the GGUF carries the embedded GPT-2 BPE metadata that native
@@ -311,11 +365,13 @@ export async function readGgufSourceDiscoveryMetadata(
   let tokensCount: number | undefined;
   let tokenTypeCount: number | undefined;
   let hasMerges = false;
+  let hasQwen3NonDenseKey = false;
   const keys = new Set<string>();
   for (let index = 0; index < count; index++) {
     const key = await reader.string();
     if (keys.has(key)) throw new Error(`duplicate GGUF metadata key: ${key}`);
     keys.add(key);
+    if (isQwen3NonDenseMetadataKey(key)) hasQwen3NonDenseKey = true;
     const type = await reader.u32();
     if (key === 'general.architecture') {
       architecture = type === GGUF_TYPE_STRING ? await reader.string() : undefined;
@@ -375,6 +431,20 @@ export async function readGgufSourceDiscoveryMetadata(
     }
   }
   if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
+  let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
+  if (architecture === 'qwen3' && !isQwen3NonDense && tensors > 0) {
+    const tracker = new Qwen3TensorShapeTracker();
+    for (let index = 0; index < tensors; index++) {
+      const name = await reader.string();
+      const rank = await reader.u32();
+      if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
+      reader.skip(rank * 8 + 4 + 8);
+      if (tracker.inspect(name)) {
+        isQwen3NonDense = true;
+        break;
+      }
+    }
+  }
   const embeddingLength = embeddingLengths.get(architecture);
   const hasEmbeddedGpt2Tokenizer =
     tokenizerModel === 'gpt2' &&
@@ -384,6 +454,7 @@ export async function readGgufSourceDiscoveryMetadata(
     hasMerges;
   return {
     architecture,
+    ...(isQwen3NonDense ? { isQwen3NonDense: true } : {}),
     ...(chatTemplate !== undefined ? { chatTemplate } : {}),
     ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
     ...(projectorType !== undefined ? { projectorType } : {}),
@@ -505,11 +576,13 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
     let tokensCount: number | undefined;
     let tokenTypeCount: number | undefined;
     let hasMerges = false;
+    let hasQwen3NonDenseKey = false;
     const keys = new Set<string>();
     for (let index = 0; index < count; index++) {
       const key = reader.string();
       if (keys.has(key)) throw new Error(`duplicate GGUF metadata key: ${key}`);
       keys.add(key);
+      if (isQwen3NonDenseMetadataKey(key)) hasQwen3NonDenseKey = true;
       const type = reader.u32();
       if (key === 'general.architecture') {
         architecture = type === GGUF_TYPE_STRING ? reader.string() : undefined;
@@ -569,6 +642,20 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
       }
     }
     if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
+    let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
+    if (architecture === 'qwen3' && !isQwen3NonDense && tensors > 0) {
+      const tracker = new Qwen3TensorShapeTracker();
+      for (let index = 0; index < tensors; index++) {
+        const name = reader.string();
+        const rank = reader.u32();
+        if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
+        reader.skip(rank * 8 + 4 + 8);
+        if (tracker.inspect(name)) {
+          isQwen3NonDense = true;
+          break;
+        }
+      }
+    }
     const embeddingLength = embeddingLengths.get(architecture);
     const hasEmbeddedGpt2Tokenizer =
       tokenizerModel === 'gpt2' &&
@@ -578,6 +665,7 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
       hasMerges;
     return {
       architecture,
+      ...(isQwen3NonDense ? { isQwen3NonDense: true } : {}),
       ...(chatTemplate !== undefined ? { chatTemplate } : {}),
       ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
       ...(projectorType !== undefined ? { projectorType } : {}),

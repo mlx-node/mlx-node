@@ -9,9 +9,9 @@
 #include "metal/qwen4/qwen4_moe_abi.h"
 
 #ifdef MLX_NODE_METAL_ENABLED
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #include "mlx_splash_moe_workspace.h"
 #endif
@@ -80,25 +80,6 @@ const array& prebuilt_bf16_sigmoid_table() {
     return array(std::move(data), {65536}, bfloat16);
   }();
   return table;
-}
-
-inline array ensure_aligned_contiguous(
-    const array& input,
-    Stream s,
-    metal::CommandEncoder& enc) {
-  if (input.flags().row_contiguous && (input.offset() % 16 == 0)) {
-    return input;
-  }
-  // Let `copy_gpu` allocate `copy`'s buffer once via `set_copy_output_data`
-  // (avoiding a redundant pre-allocation that would temporarily double peak RAM).
-  array copy(input.shape(), input.dtype(), nullptr, {});
-  copy_gpu(
-      input,
-      copy,
-      input.ndim() == 0 ? CopyType::Scalar : CopyType::General,
-      s);
-  enc.add_temporary(copy);
-  return copy;
 }
 
 MTL::ComputePipelineState* get_cached_q4_moe_pipe(
@@ -253,11 +234,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& enc = metal::get_command_encoder(s);
 
   // Normalize all 23 inputs strictly BEFORE binding any pipeline or buffer.
-  std::vector<array> a;
-  a.reserve(inputs.size());
-  for (const auto& inp : inputs) {
-    a.push_back(ensure_aligned_contiguous(inp, s, enc));
-  }
+  auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
 
   Q4MoeParams p = p_;
   p.rows = static_cast<uint32_t>(a[0].shape(1));

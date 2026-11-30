@@ -238,11 +238,11 @@ pub(crate) struct PagedMetadataCache {
     /// rotation, so this stays adapter-global rather than request-scoped.
     pub ragged_inputs_cache: Option<RaggedPagedInputsCache>,
 
-    /// Last `(max_context_len, num_query_heads, stripes)` resolved for a
-    /// `ForceD128` decode that carried no explicit count. The FFI probes
-    /// device memory ceilings, so resolving once per token instead of once
-    /// per layer avoids ~num_layers-1 redundant probes per step.
-    pub d128_stripe_plan_cache: Cell<Option<(u32, u32, u32)>>,
+    /// Last `(max_context_len, num_query_heads, num_kv_heads, stripes)`
+    /// resolved for a `ForceD128` decode that carried no explicit count. The
+    /// FFI probes device memory ceilings, so resolving once per token instead
+    /// of once per layer avoids ~num_layers-1 redundant probes per step.
+    pub d128_stripe_plan_cache: Cell<Option<(u32, u32, u32, u32)>>,
 
     /// Immutable grouped-D512 pipeline/threadgroup capability for this
     /// pool's geometry. The Metal probe itself is process-cached, but
@@ -1054,30 +1054,43 @@ impl PagedMetadataCache {
     /// Resolve the grouped-D128 partition count for a `ForceD128` decode that
     /// carried no plan: the shared device rule
     /// (`engine::decode_tuning::grouped_partition_stripes`) under the live
-    /// device/memory cap. Cached per `(max_context_len, num_query_heads)` so
-    /// the FFI cap probe runs once per token instead of once per layer.
+    /// device/memory cap. Cached per `(max_context_len, num_query_heads, num_kv_heads)`
+    /// so the FFI cap probe runs once per token instead of once per layer.
     pub(crate) fn resolve_d128_stripe_plan(
         &self,
         max_context_len: u32,
         num_query_heads: u32,
+        num_kv_heads: u32,
         num_layers: u32,
     ) -> u32 {
-        if let Some((cached_ctx, cached_heads, stripes)) = self.d128_stripe_plan_cache.get()
+        if let Some((cached_ctx, cached_q_heads, cached_kv_heads, stripes)) =
+            self.d128_stripe_plan_cache.get()
             && cached_ctx == max_context_len
-            && cached_heads == num_query_heads
+            && cached_q_heads == num_query_heads
+            && cached_kv_heads == num_kv_heads
         {
             return stripes;
         }
-        let max_stripes =
-            unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(max_context_len, num_layers) };
+        let max_stripes = unsafe {
+            mlx_sys::mlx_paged_grouped_d128_max_stripes(
+                max_context_len,
+                num_layers,
+                num_query_heads,
+                num_kv_heads,
+            )
+        };
         let stripes = grouped_partition_stripes(
             max_context_len,
             num_query_heads,
             gpu_core_count(),
             max_stripes,
         );
-        self.d128_stripe_plan_cache
-            .set(Some((max_context_len, num_query_heads, stripes)));
+        self.d128_stripe_plan_cache.set(Some((
+            max_context_len,
+            num_query_heads,
+            num_kv_heads,
+            stripes,
+        )));
         stripes
     }
 

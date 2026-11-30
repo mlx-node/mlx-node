@@ -2,8 +2,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import type { ListFileEntry } from '@huggingface/hub';
-import { MODEL_FAMILY_DATA, type ModelFamilyData } from '@mlx-node/lm/family-data';
-import { readGgufArchitecture } from '@mlx-node/lm/model-detection';
+import { familyDataFor, type ModelFamilyData } from '@mlx-node/lm/family-data';
+import {
+  ggufHeaderModelType,
+  readGgufArchitecture,
+  readGgufDiscoveryMetadata,
+  type GgufDiscoveryMetadata,
+} from '@mlx-node/lm/model-detection';
 import {
   ggufProjectorChecksParent,
   ggufSplitPart,
@@ -441,10 +446,14 @@ export function ggufLoadEntries(weightFiles: readonly string[]): GgufLoadEntry[]
 }
 
 /** The family whose native loader opens this GGUF directly, if any. */
-function directGgufFamily(architecture: string | undefined, shards: number): ModelFamilyData | undefined {
-  if (architecture === undefined) return undefined;
-  const rows: readonly ModelFamilyData[] = MODEL_FAMILY_DATA;
-  const family = rows.find((row) => row.ggufArchitectures?.includes(architecture));
+function directGgufFamily(
+  metadata: Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense'> | undefined,
+  shards: number,
+): ModelFamilyData | undefined {
+  if (metadata === undefined) return undefined;
+  const modelType = ggufHeaderModelType(metadata);
+  if (modelType === undefined) return undefined;
+  const family = familyDataFor(modelType);
   if (family === undefined || (shards > 1 && !family.ggufDiscovery?.split)) return undefined;
   return family;
 }
@@ -468,8 +477,8 @@ export async function ggufNextSteps(outputDir: string, weightFiles: readonly str
       incomplete.push(`  ${join(outputDir, entry.stem)}: ${entry.present} of ${entry.shards} shards selected`);
       continue;
     }
-    const architecture = await readGgufArchitecture(fullPath).catch(() => undefined);
-    const family = directGgufFamily(architecture, entry.shards);
+    const metadata = await readGgufDiscoveryMetadata(fullPath).catch(() => undefined);
+    const family = directGgufFamily(metadata, entry.shards);
     if (family !== undefined) {
       direct.push(
         `  ${fullPath}${entry.shards > 1 ? ` (reads the other ${entry.shards - 1} shard(s) beside it)` : ''}`,

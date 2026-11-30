@@ -652,6 +652,8 @@ export const MODEL_FAMILY_DATA = [
     match: { rawModelTypes: ['qwen3'] },
     defaultForNullishModelType: true,
     coldRestoreEligible: true,
+    ggufArchitectures: ['qwen3'],
+    ggufDiscovery: { variants: 'all', split: true },
     /**
      * Records its model path (so prototype-set + path-recording match the
      * other families) but does not install the factory's path-backed
@@ -667,6 +669,33 @@ export const MODEL_FAMILY_DATA = [
     launchPreset: {
       sampling: QWEN_SAMPLING_DEFAULTS.thinkingCoding,
       maxOutputTokens: 38912,
+    },
+  },
+  {
+    id: 'qwen3_moe',
+    kind: 'loadable',
+    match: {
+      rawModelTypes: ['qwen3_moe'],
+      architectureProbe: ({ architectures }) => architectures.has('Qwen3MoeForCausalLM'),
+    },
+    ggufArchitectures: ['qwen3moe'],
+    ggufDiscovery: { variants: 'all', split: true },
+    /**
+     * Records its model path (matching `qwen3`) while retaining the native
+     * `Qwen3MoeModel.applyChatTemplate` implementation backed by the loaded
+     * `Qwen3Tokenizer`, which works for both SafeTensors dirs and bare `.gguf`
+     * files.
+     */
+    streamOpts: { recordModelPath: true, applyTemplate: false },
+    traits: {
+      reasoning: true,
+      reasoningEfforts: BINARY_THINKING_EFFORTS,
+      thinkingLevels: BUDGET_THINKING_LEVELS,
+      fallbackContextWindow: 262144,
+    },
+    launchPreset: {
+      sampling: QWEN_SAMPLING_DEFAULTS.thinkingCoding,
+      maxOutputTokens: 32768,
     },
   },
   {

@@ -73,6 +73,7 @@ function concurrentDispatchCapacity(model: ServableModel): number {
 
 const MODEL_CLASS_TO_FAMILY: Readonly<Record<string, ChatFamilyId>> = {
   Qwen3Model: 'qwen3',
+  Qwen3MoeModel: 'qwen3_moe',
   Qwen35Model: 'qwen3_5',
   Qwen35MoeModel: 'qwen3_5_moe',
   Qwen4ExpModel: 'qwen4_exp',

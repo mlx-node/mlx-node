@@ -20,6 +20,7 @@
 #include "mlx/config.h"
 #include "mlx/transforms_impl.h"
 #include "mlx/utils.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #include "mlx_kquant_register_plan.h"
 
@@ -1681,18 +1682,7 @@ void prepared_sg8_matmul_eval(const std::vector<array>& inputs, array& out,
   auto& d = metal::device(s.device);
   const int K = inputs[0].shape(-1), N = inputs[1].shape(0);
   auto& enc = metal::get_command_encoder(s);
-  std::vector<array> a;
-  a.reserve(inputs.size());
-  for (const auto& input : inputs) {
-    if (input.flags().row_contiguous && input.offset() % 16 == 0) a.push_back(input);
-    else {
-      array copy(input.shape(), input.dtype(), nullptr, {});
-      copy.set_data(allocator::malloc(copy.nbytes()));
-      copy_gpu(input, copy, CopyType::General, s);
-      enc.add_temporary(copy);
-      a.push_back(std::move(copy));
-    }
-  }
+  auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
   out.set_data(allocator::malloc(out.nbytes()));
   Operands o{a[0], a[1], a[2], a[3], out, 32, 4, Mode::Q4K, d, s, true};
   bridge_testing::record("qmv_sg8_t64_prepared");

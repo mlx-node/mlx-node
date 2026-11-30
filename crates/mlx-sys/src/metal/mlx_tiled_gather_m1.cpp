@@ -5,8 +5,8 @@
 #include "mlx/transforms_impl.h"
 #include "mlx_common.h"
 #ifdef MLX_NODE_METAL_ENABLED
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #include "mlx_test_counters.h"
 #endif
@@ -55,19 +55,7 @@ class TiledGatherM1 final : public fast::Custom {
     auto& s = stream();
     auto& d = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
-    std::vector<array> a;
-    a.reserve(inputs.size());
-    for (const auto& input : inputs) {
-      if (input.flags().row_contiguous && input.offset() % 16 == 0)
-        a.push_back(input);
-      else {
-        array copy(input.shape(), input.dtype(), nullptr, {});
-        copy.set_data(allocator::malloc(copy.nbytes()));
-        copy_gpu(input, copy, CopyType::General, s);
-        enc.add_temporary(copy);
-        a.push_back(std::move(copy));
-      }
-    }
+    auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
     const std::string name = "q" + std::to_string(bits_) + "k_gather_t64_m1";
     auto* pipeline =
         fast::paged::get_prebuilt_kernel(d, "kquant", "T64 M1 gather", name);

@@ -26,6 +26,7 @@ import {
 import {
   detectModelType,
   ggufArchitectureModelType,
+  ggufHeaderModelType,
   readDirectoryChatTemplate,
   readGgufDiscoveryMetadata,
   readModelConfig,
@@ -116,12 +117,16 @@ function supportedGgufName(name: string, modelType: ModelType): boolean {
 }
 
 /**
- * The family discovery lists the GGUF file `name` under when no `config.json` sits beside it and its header states
- * `architecture`: the family of that architecture, when its GGUF discovery needs no asset files and admits the name.
- * `undefined` when discovery skips such a file.
+ * The family discovery lists the GGUF file `name` under when no `config.json` sits beside it and its header carries
+ * `header` (either a raw `general.architecture` string or parsed {@link GgufDiscoveryMetadata}): the family of that
+ * header, when its GGUF discovery needs no asset files and admits the name. `undefined` when discovery skips such a
+ * file (including legacy non-dense `qwen3` headers rejected by the native dense Qwen3 loader).
  */
-export function bareGgufFamily(name: string, architecture: string): ModelType | undefined {
-  const modelType = ggufArchitectureModelType(architecture);
+export function bareGgufFamily(
+  name: string,
+  header: string | Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense'>,
+): ModelType | undefined {
+  const modelType = typeof header === 'string' ? ggufArchitectureModelType(header) : ggufHeaderModelType(header);
   if (modelType === undefined || familyDataFor(modelType)?.ggufDiscovery?.requiresAssets) return undefined;
   return supportedGgufName(name, modelType) ? modelType : undefined;
 }
@@ -603,11 +608,12 @@ export async function discoverLocalChatModels(
       const ggufPolicyModelType: ModelType = modelType === 'clairic' ? 'qwen3_5' : modelType;
       const family = familyDataFor(ggufPolicyModelType);
       if (!supportedGgufName(name, ggufPolicyModelType)) return;
-      // A sibling config must agree with the target header, never a projector.
+      // A sibling config must agree with the target header, never a projector
+      // or a legacy non-dense `qwen3` GGUF that the dense Qwen3 loader rejects.
       const ggufMetadata = await readGgufDiscoveryMetadata(canonical);
-      if (!family?.ggufArchitectures?.includes(ggufMetadata.architecture)) return;
+      if (ggufHeaderModelType(ggufMetadata) !== ggufPolicyModelType) return;
       if (
-        family.ggufDiscovery?.requiresAssets &&
+        family?.ggufDiscovery?.requiresAssets &&
         !(await hasGgufAssets(assetsRoot, (error) => reportFailure(error, path)))
       ) {
         if (debug)

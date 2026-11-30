@@ -662,6 +662,29 @@ bool grouped_d512_shape_matches(
       max_context_len >= 3072 && max_context_len <= 16384;
 }
 
+bool grouped_d128_heads_supported(int num_q_heads, int num_kv_heads) {
+  // Validated D=128 BF16 geometries:
+  //   16q/8kv (Qwen3-0.6B/1.7B, GQA 2,  64 threads/TG)
+  //   32q/2kv (Muse-Glimmer,    GQA 16, 512 threads/TG)
+  //   32q/4kv (Qwen3-30B-A3B,   GQA 8,  256 threads/TG)
+  //   32q/8kv (K2-Horizon / Qwen3-4B/8B, GQA 4, 128 threads/TG)
+  //   40q/8kv (Qwen3-14B,       GQA 5,  160 threads/TG)
+  //   64q/4kv (Qwen3-235B-A22B, GQA 16, 512 threads/TG)
+  //   64q/8kv (Qwen3-32B,       GQA 8,  256 threads/TG)
+  // The kernel derives the GQA fan-out from the threadgroup shape
+  // (`32 * (num_q_heads / num_kv_heads)` threads, <= 512) and reads
+  // `num_heads = q_stride / 128`, with no power-of-two assumption on GQA or
+  // query head count; `grouped_pipelines_supported` gates the required stage
+  // width downstream.
+  return (num_q_heads == 16 && num_kv_heads == 8) ||
+      (num_q_heads == 32 && num_kv_heads == 2) ||
+      (num_q_heads == 32 && num_kv_heads == 4) ||
+      (num_q_heads == 32 && num_kv_heads == 8) ||
+      (num_q_heads == 40 && num_kv_heads == 8) ||
+      (num_q_heads == 64 && num_kv_heads == 4) ||
+      (num_q_heads == 64 && num_kv_heads == 8);
+}
+
 GroupedPagedAttentionKind select_grouped_paged_attention(
     KvDtype io_dtype,
     KvDtype cache_dtype,
@@ -693,15 +716,8 @@ GroupedPagedAttentionKind select_grouped_paged_attention(
         : GroupedPagedAttentionKind::None;
   }
   if (route_hint == PagedAttentionRouteHint::ForceD128) {
-    // Validated geometries: 32q/2kv (Muse-Glimmer, GQA 16) and 32q/8kv
-    // (K2-Horizon, GQA 4). The kernel derives the GQA fan-out from the
-    // threadgroup shape; `grouped_pipelines_supported` still gates the
-    // required stage width downstream.
-    const bool supported_heads =
-        (num_q_heads == 32 && num_kv_heads == 2) ||
-        (num_q_heads == 32 && num_kv_heads == 8);
     return io_dtype == KvDtype::Bf16 && cache_dtype == KvDtype::Bf16 &&
-        num_seqs == 1 && supported_heads &&
+        num_seqs == 1 && grouped_d128_heads_supported(num_q_heads, num_kv_heads) &&
         head_size == 128 && block_size == 16 && query_rows == 1 &&
         max_context_len > static_cast<int>(kPartitionSize)
         ? GroupedPagedAttentionKind::D128Direct
@@ -1096,14 +1112,32 @@ extern "C" uint64_t mlx_paged_decode_test_probe_count(int kind) {
 }
 
 extern "C" uint32_t mlx_paged_grouped_d128_max_stripes(
-    uint32_t context, uint32_t attention_layers) {
-  if (context <= kPartitionSize || attention_layers == 0) return 0;
+    uint32_t context,
+    uint32_t attention_layers,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads) {
+  if (context <= kPartitionSize || attention_layers == 0 ||
+      num_q_heads == 0 || num_kv_heads == 0 ||
+      num_q_heads > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      num_kv_heads > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+    return 0;
+  }
+  const int q_heads = static_cast<int>(num_q_heads);
+  const int kv_heads = static_cast<int>(num_kv_heads);
+  if (!grouped_d128_heads_supported(q_heads, kv_heads)) {
+    return 0;
+  }
   try {
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto& device = mlx::core::metal::device(stream.device);
     if (!grouped_pipelines_supported(
-            device, GroupedPagedAttentionKind::D128Direct, KvDtype::Bf16, 32, 2))
+            device,
+            GroupedPagedAttentionKind::D128Direct,
+            KvDtype::Bf16,
+            q_heads,
+            kv_heads)) {
       return 0;
+    }
     const size_t memory_limit = std::min(
         mlx::core::get_memory_limit(),
         static_cast<size_t>(device.mtl_device()->recommendedMaxWorkingSetSize()));
@@ -1111,9 +1145,12 @@ extern "C" uint32_t mlx_paged_grouped_d128_max_stripes(
     const size_t available = memory_limit > active ? memory_limit - active : 0;
     // FP32 sum/max plus BF16 partial output per Q head. Account for all
     // global layers retaining temporaries in an in-flight command buffer.
-    constexpr size_t bytes_per_stripe = 32 * (2 * sizeof(float) + 128 * sizeof(uint16_t));
+    const size_t bytes_per_stripe =
+        static_cast<size_t>(num_q_heads) * (2 * sizeof(float) + 128 * sizeof(uint16_t));
     const size_t memory_stripes = available / attention_layers / bytes_per_stripe;
-    const size_t buffer_stripes = device.mtl_device()->maxBufferLength() / (32 * 128 * sizeof(uint16_t));
+    const size_t buffer_stripes =
+        device.mtl_device()->maxBufferLength() /
+        (static_cast<size_t>(num_q_heads) * 128 * sizeof(uint16_t));
     const size_t tiles = (static_cast<size_t>(context) + 15) / 16;
     // 1024 is the tested kernel/ABI limit, shared with the existing D256
     // reducer. No device name, core-count guess, or fixed chosen plan.

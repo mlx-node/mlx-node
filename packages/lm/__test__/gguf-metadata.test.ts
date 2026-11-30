@@ -268,6 +268,63 @@ describe('native-free GGUF metadata', () => {
     await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedHy4Backbone);
     expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedHy4Backbone);
   });
+
+  it('classifies plain dense qwen3 vs legacy Qwen3.5 hybrid and MoE headers consistently in async and sync readers', async () => {
+    // Plain dense Qwen3 with dense tensors stays dense (isQwen3NonDense omitted).
+    writeFileSync(
+      path,
+      tinyGguf(
+        [architecture('qwen3'), entry('qwen3.block_count', 4, u32(1))],
+        [
+          ['blk.0.attn_q.weight', [8, 8]],
+          ['blk.0.ffn_gate.weight', [8, 8]],
+        ],
+      ).bytes,
+    );
+    await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual({ architecture: 'qwen3' });
+    expect(readGgufDiscoveryMetadataSync(path)).toEqual({ architecture: 'qwen3' });
+
+    // Metadata markers (even appearing BEFORE general.architecture) mark non-dense qwen3.
+    for (const marker of [
+      entry('qwen3.full_attention_interval', 4, u32(4)),
+      entry('qwen3.ssm.state_size', 4, u32(128)),
+      entry('qwen3.ssm.conv_kernel', 4, u32(4)),
+      entry('qwen3.expert_count', 4, u32(128)),
+    ]) {
+      writeFileSync(path, header([marker, architecture('qwen3')]));
+      await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual({ architecture: 'qwen3', isQwen3NonDense: true });
+      expect(readGgufDiscoveryMetadataSync(path)).toEqual({ architecture: 'qwen3', isQwen3NonDense: true });
+    }
+
+    // Tensor-only hybrid / MoE markers (plain metadata) also mark non-dense qwen3.
+    for (const tensorName of [
+      'blk.0.ssm_out.weight',
+      'blk.0.attn_qkv.weight',
+      'blk.0.attn_gate.weight',
+      'blk.0.ffn_gate_exps.weight',
+      'blk.0.ffn_gate_inp.weight',
+      'model.layers.1.linear_attn.in_proj_qkv.weight',
+    ]) {
+      writeFileSync(
+        path,
+        tinyGguf(
+          [architecture('qwen3'), entry('qwen3.block_count', 4, u32(1))],
+          [
+            ['blk.0.attn_q.weight', [8, 8]],
+            [tensorName, [8, 8]],
+          ],
+        ).bytes,
+      );
+      await expect(readGgufDiscoveryMetadata(path), tensorName).resolves.toEqual({
+        architecture: 'qwen3',
+        isQwen3NonDense: true,
+      });
+      expect(readGgufDiscoveryMetadataSync(path), tensorName).toEqual({
+        architecture: 'qwen3',
+        isQwen3NonDense: true,
+      });
+    }
+  });
 });
 
 /** A GGUF of `entries` and F32 `tensors`, and the length of its header. */
