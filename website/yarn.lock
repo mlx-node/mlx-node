@@ -3328,13 +3328,6 @@ __metadata:
   languageName: node
   linkType: hard
 
-"css-box-shadow@npm:1.0.0-3":
-  version: 1.0.0-3
-  resolution: "css-box-shadow@npm:1.0.0-3"
-  checksum: 10c0/320e90230d66cad98b4a9858b5704765f7eecfe4e7dc8198903634653384ba182fbe2d2ce689ed574812d4107c9f7f0ec68b3d58074bd9450dc5d5c81105c170
-  languageName: node
-  linkType: hard
-
 "css-color-keywords@npm:^1.0.0":
   version: 1.0.0
   resolution: "css-color-keywords@npm:1.0.0"
@@ -3926,14 +3919,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"fflate@npm:0.7.3":
-  version: 0.7.3
-  resolution: "fflate@npm:0.7.3"
-  checksum: 10c0/d116debcc828ca8860f78753e9472c3e0f14bc52cd2aab8bbcb01fd86577147993127317b8271d5f6eaaa821680e21adfa1e163211863300abfed6e006fc1d95
-  languageName: node
-  linkType: hard
-
-"fflate@npm:^0.7.3":
+"fflate@npm:0.7.5, fflate@npm:^0.7.3":
   version: 0.7.5
   resolution: "fflate@npm:0.7.5"
   checksum: 10c0/dd49302136bbe63d5e26a1e2ce7f2c9ff73a2c7eb591af433a20a4fd840e4914c7cad863945162067ec87dd871baa9250b755d06650f59c86b2d72dde4042f58
@@ -4501,7 +4487,7 @@ __metadata:
     motion: "npm:14.14.0"
     react: "npm:19.3.1"
     react-dom: "npm:19.3.1"
-    satori: "npm:0.63.2"
+    satori: "npm:0.64.1"
     tailwindcss: "npm:4.3.5"
     typescript: "npm:7.0.2"
     vite: "npm:@voidzero-dev/vite-plus-core@8.3.8001"
@@ -5119,23 +5105,22 @@ __metadata:
   languageName: node
   linkType: hard
 
-"satori@npm:0.63.2":
-  version: 0.63.2
-  resolution: "satori@npm:0.63.2"
+"satori@npm:0.64.1":
+  version: 0.64.1
+  resolution: "satori@npm:0.64.1"
   dependencies:
     "@shuding/opentype.js": "npm:1.4.0-beta.0"
     css-background-parser: "npm:^0.1.0"
-    css-box-shadow: "npm:1.0.0-3"
     css-gradient-parser: "npm:^0.0.17"
     css-to-react-native: "npm:^3.0.0"
     emoji-regex-xs: "npm:^2.0.1"
     escape-html: "npm:^1.0.3"
-    fflate: "npm:0.7.3"
+    fflate: "npm:0.7.5"
     harfbuzzjs: "npm:0.10.0"
     linebreak: "npm:^1.1.0"
     parse-css-color: "npm:^0.2.1"
     postcss-value-parser: "npm:^4.2.0"
-  checksum: 10c0/be39b8c70a341703e4712069606efc6517a772dccf8d6cfd9e770cc9d8b79e1f3546952a811d1bbc6b11bf2869e918ca17a9bb71bc3f488e5be4095de8d965ce
+  checksum: 10c0/2ff61cf8cf32c4ab6b1702485125653e9bc017850d648f6fe24cfbc3a4ecf2d60a997c4afb921a0d85dfd7173ee410d9e6aa3f90028c441fc57d84df3886ac3f
   languageName: node
   linkType: hard
 
