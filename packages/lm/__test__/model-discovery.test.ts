@@ -867,6 +867,41 @@ describe('discoverLocalChatModels', () => {
         ['general.architecture', 'qwen3'],
         ['qwen3.full_attention_interval', 4],
       ]),
+      // 2-shard split legacy hybrid qwen3: shard 1 is clean dense, shard 2 omits
+      // general.architecture and carries hybrid/MoE descriptors.
+      'split-legacy-hybrid/Legacy-Split-Hybrid-Q4_K_M-00001-of-00002.gguf': buildGguf(
+        [
+          ['general.architecture', 'qwen3'],
+          ['qwen3.block_count', 2],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+      'split-legacy-hybrid/Legacy-Split-Hybrid-Q4_K_M-00002-of-00002.gguf': buildGguf(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.ssm_a', 'blk.1.attn_qkv.weight'],
+      ),
+      // 2-shard split dense qwen3 (shard 2 omits general.architecture, dense tensors only) stays discovered.
+      'split-dense-qwen3/Qwen3-Split-Dense-Q4_K_M-00001-of-00002.gguf': buildGguf(
+        [
+          ['general.architecture', 'qwen3'],
+          ['qwen3.block_count', 2],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+      'split-dense-qwen3/Qwen3-Split-Dense-Q4_K_M-00002-of-00002.gguf': buildGguf(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.attn_q.weight', 'blk.1.ffn_gate.weight'],
+      ),
     });
 
     const failures: string[] = [];
@@ -874,6 +909,7 @@ describe('discoverLocalChatModels', () => {
     expect(failures).toEqual([]);
     expect(found.map(({ name, modelType }) => ({ name, modelType }))).toEqual([
       { name: 'Qwen3-0.6B-Q4_K_M', modelType: 'qwen3' },
+      { name: 'Qwen3-Split-Dense-Q4_K_M', modelType: 'qwen3' },
     ]);
   });
 

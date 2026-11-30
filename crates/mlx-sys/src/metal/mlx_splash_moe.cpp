@@ -552,7 +552,12 @@ array grouped_routed(std::vector<array> a, const uint32_t *formats, int top_k, b
   if (budget_flag && std::strcmp(budget_flag,"1")==0) p.normalize |= 128u;
   const char* workspace_flag=std::getenv("MLX_SPLASH_MOE_WORKSPACE");
   const bool workspace=!workspace_flag || std::strcmp(workspace_flag,"0")!=0;
-  return array(a[0].shape(), bfloat16, std::make_shared<GroupedMoe>(to_stream(Device::gpu), p, workspace), std::move(a));
+  auto out_shape = a[0].shape();
+  return array(
+      std::move(out_shape),
+      bfloat16,
+      std::make_shared<GroupedMoe>(to_stream(Device::gpu), p, workspace),
+      std::move(a));
 }
 
 // Test-only view of the actual route/group kernels. It permits checking the

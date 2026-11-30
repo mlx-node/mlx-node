@@ -38,7 +38,7 @@ use crate::utils::gguf::NativeGgufFamily;
 use crate::utils::gguf_import::PreloadInput;
 
 use super::attention::Qwen3MoeAttention;
-use super::config::{Qwen3MoeConfig, Qwen3MoeYarnScaling};
+use super::config::{MAX_NUM_LAYERS, Qwen3MoeConfig, Qwen3MoeYarnScaling};
 use super::layer::{Qwen3MoeDecoderLayer, Qwen3MoeMlp};
 use super::model::{Qwen3MoeContextLimits, Qwen3MoeInner, Qwen3MoeModel, Qwen3MoeSchedulerState};
 use super::sparse_moe::Qwen3MoeSparseMoeBlock;
@@ -92,6 +92,12 @@ fn validate_mandatory_weights(
     params: &HashMap<String, MxArray>,
     config: &Qwen3MoeConfig,
 ) -> Result<()> {
+    if config.num_hidden_layers <= 0 || config.num_hidden_layers > MAX_NUM_LAYERS {
+        return Err(Error::from_reason(format!(
+            "{FAMILY}: invalid num_hidden_layers ({}); must be in 1..={MAX_NUM_LAYERS}",
+            config.num_hidden_layers
+        )));
+    }
     let mut missing: Vec<String> = Vec::new();
     let check_req = |missing: &mut Vec<String>, key: String| {
         if !params.contains_key(&key) {
@@ -132,7 +138,7 @@ fn validate_mandatory_weights(
         for attn_proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
             let base = format!("{prefix}.self_attn.{attn_proj}");
             check_pair(&mut missing, &base);
-            if config.attention_bias {
+            if config.attention_bias && attn_proj != "o_proj" {
                 check_req(&mut missing, format!("{base}.bias"));
             }
         }
@@ -551,7 +557,7 @@ fn build_inner_from_params(
             None,
             "projection",
             QlSym8Policy::Allow,
-            config.attention_bias,
+            false,
             &mut tiled,
         )?;
 

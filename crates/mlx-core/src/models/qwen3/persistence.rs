@@ -52,6 +52,7 @@ use crate::transformer::MLP;
 use crate::utils::gguf::NativeGgufFamily;
 use crate::utils::gguf_import::PreloadInput;
 
+use super::config::MAX_NUM_LAYERS;
 use super::model::Qwen3FamilyCommand;
 use super::model::{Qwen3Cmd, Qwen3Inner, QwenSchedulerState};
 use super::{Qwen3Config, Qwen3Model};
@@ -64,6 +65,7 @@ fn validate_loaded_parameters(
     params: &HashMap<String, MxArray>,
     config: &Qwen3Config,
 ) -> Result<()> {
+    config.validate_num_layers()?;
     let num_layers = config.num_layers as usize;
     let hidden_size = config.hidden_size as usize;
     let intermediate_size = config.intermediate_size as usize;
@@ -364,6 +366,27 @@ fn parse_config(raw_config: &Value) -> Result<Qwen3Config> {
         .filter(|v| !v.is_null())
         .cloned();
 
+    let raw_num_layers = raw_config
+        .get("num_hidden_layers")
+        .or_else(|| raw_config.get("num_layers"))
+        .or_else(|| raw_config.get("numLayers"));
+    let num_layers = match raw_num_layers {
+        None | Some(Value::Null) => 0i32,
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| {
+                Error::from_reason(format!(
+                    "{FAMILY} config: num_hidden_layers must be an integer, got {v}"
+                ))
+            })?;
+            if n < 0 || n > i64::from(MAX_NUM_LAYERS) {
+                return Err(Error::from_reason(format!(
+                    "{FAMILY} config: num_hidden_layers ({n}) must be in 0..={MAX_NUM_LAYERS}"
+                )));
+            }
+            n as i32
+        }
+    };
+
     Ok(Qwen3Config {
         vocab_size: raw_config["vocab_size"]
             .as_i64()
@@ -373,11 +396,7 @@ fn parse_config(raw_config: &Value) -> Result<Qwen3Config> {
             .as_i64()
             .or_else(|| raw_config["hiddenSize"].as_i64())
             .unwrap_or(0) as i32,
-        num_layers: raw_config["num_hidden_layers"]
-            .as_i64()
-            .or_else(|| raw_config["num_layers"].as_i64())
-            .or_else(|| raw_config["numLayers"].as_i64())
-            .unwrap_or(0) as i32,
+        num_layers,
         num_heads: raw_config["num_attention_heads"]
             .as_i64()
             .or_else(|| raw_config["num_heads"].as_i64())
@@ -509,6 +528,7 @@ fn validate_inference_geometry(config: &Qwen3Config) -> Result<()> {
             config.max_position_embeddings,
         )));
     }
+    config.validate_num_layers()?;
     if config.head_dim <= 0 || config.head_dim % 2 != 0 {
         return Err(Error::from_reason(format!(
             "{FAMILY} config: head_dim ({}) must be a positive even integer",
@@ -542,6 +562,7 @@ fn validate_inference_weights(
     params: &HashMap<String, MxArray>,
     config: &Qwen3Config,
 ) -> Result<()> {
+    config.validate_num_layers()?;
     let mut missing: Vec<String> = Vec::new();
     let check_req = |missing: &mut Vec<String>, key: String| {
         if !params.contains_key(&key) {
@@ -585,7 +606,7 @@ fn validate_inference_weights(
         for attn_proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
             let base = format!("{prefix}.self_attn.{attn_proj}");
             check_pair(&mut missing, &base);
-            if attention_bias {
+            if attention_bias && attn_proj != "o_proj" {
                 check_req(&mut missing, format!("{base}.bias"));
             }
         }
@@ -871,7 +892,7 @@ fn build_inference_inner_from_params(
             per_layer_quant,
             default_plq,
             "projection",
-            attention_bias,
+            false,
             &mut tiled,
         )?;
 
@@ -1009,6 +1030,7 @@ pub(crate) fn load_inner(
     let raw_config: Value = serde_json::from_str(&config_data)
         .map_err(|e| Error::from_reason(format!("Failed to parse config: {e}")))?;
     let config = parse_config(&raw_config)?;
+    config.validate_num_layers()?;
     let yarn = config.parsed_yarn_scaling()?;
 
     // Validate quantization config block upfront so malformed / conflicting
@@ -1049,12 +1071,19 @@ pub(crate) fn load_inner(
         .keys()
         .any(|k| k.ends_with(".weight_scale_inv") || k.ends_with(".weight_scale"));
     let has_quant_scales = raw_params.keys().any(|k| k.ends_with(".scales"));
+    let has_attn_bias = raw_params.keys().any(|k| {
+        k.ends_with(".self_attn.q_proj.bias")
+            || k.ends_with(".self_attn.k_proj.bias")
+            || k.ends_with(".self_attn.v_proj.bias")
+            || k.ends_with(".self_attn.o_proj.bias")
+    });
     let use_inference = from_gguf
         || has_quant_block
         || has_fp8_scales
         || has_quant_scales
         || yarn.is_some()
-        || config.attention_bias.unwrap_or(false);
+        || config.attention_bias.unwrap_or(false)
+        || has_attn_bias;
 
     let (mut inner, weight_bytes, weights_resident) = if use_inference {
         let (quant_bits, quant_group_size, top_level_mode, per_layer_quant) =
@@ -1336,6 +1365,65 @@ mod tests {
             assert!(
                 select_quantization_block(&valid).is_ok(),
                 "expected valid quantization config to pass: {valid}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_config_and_validate_inference_weights_reject_unbounded_num_layers() {
+        // parse_config must reject negative, non-integer, and huge layer counts
+        // without silently truncating via `as i32`.
+        for bad in [
+            json!({ "num_hidden_layers": -1 }),
+            json!({ "num_hidden_layers": MAX_NUM_LAYERS + 1 }),
+            json!({ "num_hidden_layers": 1_000_000_000i64 }),
+            json!({ "num_hidden_layers": u32::MAX }),
+            json!({ "num_hidden_layers": (u64::from(u32::MAX)) + 3 }),
+            json!({ "num_hidden_layers": "28" }),
+        ] {
+            let err = parse_config(&bad).expect_err("invalid num_hidden_layers must fail");
+            assert!(
+                err.reason.contains("num_hidden_layers"),
+                "unexpected error for {bad}: {}",
+                err.reason
+            );
+        }
+
+        // validate_inference_weights must bound num_layers before iterating 0..num_layers
+        // so a malformed config cannot OOM accumulating missing tensor names.
+        let empty = HashMap::new();
+        for bad_layers in [-1i32, 0, MAX_NUM_LAYERS + 1, 1_000_000_000, i32::MAX] {
+            let cfg = Qwen3Config {
+                vocab_size: 128,
+                hidden_size: 256,
+                num_layers: bad_layers,
+                num_heads: 4,
+                num_kv_heads: 2,
+                intermediate_size: 256,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 4096,
+                head_dim: 128,
+                use_qk_norm: true,
+                tie_word_embeddings: true,
+                pad_token_id: 0,
+                eos_token_id: 1,
+                bos_token_id: 0,
+                paged_cache_memory_mb: None,
+                paged_block_size: None,
+                use_block_paged_cache: None,
+                persist_paged_cache: None,
+                attention_bias: None,
+                rope_scaling: None,
+                rope_parameters: None,
+            };
+            let err = validate_inference_weights(&empty, &cfg)
+                .expect_err("out-of-range num_layers must fail immediately");
+            assert!(
+                err.reason.contains("num_layers")
+                    && err.reason.contains(&format!("1..={MAX_NUM_LAYERS}")),
+                "unexpected error for num_layers={bad_layers}: {}",
+                err.reason
             );
         }
     }

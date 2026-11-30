@@ -798,6 +798,15 @@ fn build_synthetic_qwen3_gguf(
     tied_embeddings: bool,
     extra_tensor: Option<(&str, Vec<u64>, GgufTensorType)>,
 ) {
+    build_synthetic_qwen3_gguf_opts(path, tied_embeddings, false, extra_tensor);
+}
+
+fn build_synthetic_qwen3_gguf_opts(
+    path: &Path,
+    tied_embeddings: bool,
+    qkv_only_bias: bool,
+    extra_tensor: Option<(&str, Vec<u64>, GgufTensorType)>,
+) {
     let vocab = 64usize;
     let tokens: Vec<String> = (0..vocab)
         .map(|i| match i {
@@ -923,6 +932,27 @@ fn build_synthetic_qwen3_gguf(
             GgufTensorType::Q6K,
         ));
     }
+    if qkv_only_bias {
+        // Append after weights so weight payloads stay bit-identical to the
+        // unbiased GGUF; deliberately omit `attn_output.bias` (QKV-only).
+        for l in 0..2u32 {
+            specs.push((
+                format!("blk.{l}.attn_q.bias"),
+                vec![512],
+                GgufTensorType::F32,
+            ));
+            specs.push((
+                format!("blk.{l}.attn_k.bias"),
+                vec![256],
+                GgufTensorType::F32,
+            ));
+            specs.push((
+                format!("blk.{l}.attn_v.bias"),
+                vec![256],
+                GgufTensorType::F32,
+            ));
+        }
+    }
     if let Some((name, dims, ty)) = extra_tensor {
         specs.push((name.to_string(), dims, ty));
     }
@@ -934,6 +964,21 @@ fn build_synthetic_qwen3_gguf(
             let elements = dims.iter().product::<u64>() as usize;
             if name.ends_with("_norm.weight") {
                 vec![1.0f32; elements]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            } else if name.ends_with(".attn_q.bias") {
+                vec![0.25f32; elements]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            } else if name.ends_with(".attn_k.bias") {
+                vec![-0.125f32; elements]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            } else if name.ends_with(".attn_v.bias") {
+                vec![0.5f32; elements]
                     .into_iter()
                     .flat_map(f32::to_le_bytes)
                     .collect()
@@ -1143,6 +1188,180 @@ async fn synthetic_qwen3_gguf_tied_and_untied_end_to_end() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn qkv_only_bias_gguf_loads_and_applies_bias() {
+    let work = TempDir::new("gguf-qkv-bias");
+    let unbiased_dir = work.path().join("unbiased");
+    let biased_dir = work.path().join("qkv_biased");
+    fs::create_dir_all(&unbiased_dir).unwrap();
+    fs::create_dir_all(&biased_dir).unwrap();
+    let unbiased_path = unbiased_dir.join("Qwen3-Tiny-Unbiased.gguf");
+    let biased_path = biased_dir.join("Qwen3-Tiny-QkvBias.gguf");
+    build_synthetic_qwen3_gguf_opts(&unbiased_path, true, false, None);
+    build_synthetic_qwen3_gguf_opts(&biased_path, true, true, None);
+
+    check_gguf_headers(biased_dir.to_string_lossy().into_owned())
+        .expect("check_gguf_headers must accept QKV-only bias GGUF");
+    let parsed = parse_gguf(&biased_path).expect("parse QKV-only bias GGUF");
+    let plan = plan_gguf_import(
+        &parsed,
+        &biased_path,
+        &ImportOptions {
+            import_k_quants: true,
+            ..Default::default()
+        },
+        OutputRole::Primary,
+    )
+    .expect("plan_gguf_import must accept QKV-only bias GGUF");
+    assert_eq!(plan.config.as_ref().unwrap()["attention_bias"], true);
+
+    let cache_dir = work.path().join("cache");
+    let src_unbiased =
+        CheckpointSource::resolve_in(&unbiased_path, NativeGgufFamily::Qwen3, Some(&cache_dir))
+            .await
+            .expect("resolve unbiased GGUF");
+    let src_biased =
+        CheckpointSource::resolve_in(&biased_path, NativeGgufFamily::Qwen3, Some(&cache_dir))
+            .await
+            .expect("resolve QKV-only bias GGUF");
+
+    let load_flat = |src: &CheckpointSource, tag: &str| {
+        let preload = match src {
+            CheckpointSource::Gguf(ckpt) => ckpt.preload_input(false),
+            CheckpointSource::Dir(_) => unreachable!(),
+        };
+        let overlay = TempDir::new(tag);
+        for entry in fs::read_dir(src.asset_dir()).unwrap() {
+            let entry = entry.unwrap();
+            let dest = overlay.path().join(entry.file_name());
+            if entry.file_name() == "config.json" {
+                let mut raw: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(entry.path()).unwrap()).unwrap();
+                raw["use_block_paged_cache"] = serde_json::json!(false);
+                fs::write(&dest, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+            } else if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), &dest).unwrap();
+            }
+        }
+        load_inner(overlay.path(), Some(preload)).expect("load_inner flat")
+    };
+
+    let (mut unbiased_inner, _, _, _) = load_flat(&src_unbiased, "qkv-unbiased-flat");
+    let (mut biased_inner, _, _, _) = load_flat(&src_biased, "qkv-biased-flat");
+    assert_eq!(biased_inner.config.attention_bias, Some(true));
+
+    // Verify per-projection biases: Q/K/V return their non-zero bias on zero
+    // input, while unbiased O returns all zeros.
+    if let Qwen3Layers::Inference(ref layers) = biased_inner.layers {
+        let z_h = MxArray::zeros(&[1, 256], Some(DType::BFloat16)).unwrap();
+        let z_q = MxArray::zeros(&[1, 512], Some(DType::BFloat16)).unwrap();
+        let q0 = layers[0]
+            .attention
+            .q_proj
+            .forward(&z_h)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let k0 = layers[0]
+            .attention
+            .k_proj
+            .forward(&z_h)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let v0 = layers[0]
+            .attention
+            .v_proj
+            .forward(&z_h)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let o0 = layers[0]
+            .attention
+            .o_proj
+            .forward(&z_q)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert!(
+            (q0[0] - 0.25).abs() < 1e-2,
+            "q_proj bias mismatch: {}",
+            q0[0]
+        );
+        assert!(
+            (k0[0] - (-0.125)).abs() < 1e-2,
+            "k_proj bias mismatch: {}",
+            k0[0]
+        );
+        assert!(
+            (v0[0] - 0.5).abs() < 1e-2,
+            "v_proj bias mismatch: {}",
+            v0[0]
+        );
+        assert!(
+            o0.iter().all(|&v| v == 0.0),
+            "o_proj must stay unbiased when attn_output.bias is absent"
+        );
+    } else {
+        panic!("expected Qwen3Layers::Inference");
+    }
+
+    // Forward logits must be finite and measurably shifted by the QKV biases.
+    let ids = MxArray::from_int32(&[0, 1, 2, 3], &[1, 4]).unwrap();
+    let unbiased_logits = unbiased_inner
+        .forward_inference_flat(&ids)
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    let biased_logits = biased_inner
+        .forward_inference_flat(&ids)
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+    assert!(biased_logits.iter().all(|v| v.is_finite()));
+    let max_diff = unbiased_logits
+        .iter()
+        .zip(biased_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-3,
+        "QKV-only bias must affect forward logits (max_diff={max_diff})"
+    );
+
+    src_unbiased.release_lease();
+    src_biased.release_lease();
+
+    // Full async load + chat generation directly from the QKV-only bias GGUF.
+    let model = load_with_thread(&biased_path.to_string_lossy())
+        .await
+        .expect("load_with_thread on QKV-only bias GGUF");
+    let reply = model
+        .chat_session_start(
+            vec![msg("user", "hello")],
+            Some(ChatConfig {
+                max_new_tokens: Some(3),
+                temperature: Some(0.0),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("chat_session_start on QKV-only bias GGUF");
+    assert!(reply.num_tokens > 0 && reply.num_tokens <= 3);
 }
 
 // ============================================================================

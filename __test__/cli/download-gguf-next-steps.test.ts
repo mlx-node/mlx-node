@@ -172,4 +172,59 @@ describe('ggufNextSteps', () => {
       `  mlx convert -i ${join(dir, 'Legacy-Qwen35-Q4_K_M.gguf')} -o ${dir}-mlx`,
     ]);
   });
+
+  it('does not advertise direct loading for split legacy Qwen3.5 hybrids whose hybrid tensors live only on shard 2', async () => {
+    const u32 = (value: number) => {
+      const buffer = Buffer.alloc(4);
+      buffer.writeUInt32LE(value);
+      return buffer;
+    };
+    const u64 = (value: number) => {
+      const buffer = Buffer.alloc(8);
+      buffer.writeBigUInt64LE(BigInt(value));
+      return buffer;
+    };
+    const str = (value: string) => Buffer.concat([u64(Buffer.byteLength(value)), Buffer.from(value)]);
+    const buildShard = (kv: ReadonlyArray<readonly [string, string | number]>, tensors: readonly string[]): Buffer =>
+      Buffer.concat([
+        Buffer.from('GGUF'),
+        u32(3),
+        u64(tensors.length),
+        u64(kv.length),
+        ...kv.map(([key, value]) =>
+          typeof value === 'string'
+            ? Buffer.concat([str(key), u32(8), str(value)])
+            : Buffer.concat([str(key), u32(4), u32(value)]),
+        ),
+        ...tensors.map((name, index) => Buffer.concat([str(name), u32(2), u64(8), u64(8), u32(0), u64(index * 256)])),
+      ]);
+
+    const set = shards('Legacy-Split-Hybrid-Q4_K_M', 2);
+    writeFileSync(
+      join(dir, set[0]!),
+      buildShard(
+        [
+          ['general.architecture', 'qwen3'],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight'],
+      ),
+    );
+    writeFileSync(
+      join(dir, set[1]!),
+      buildShard(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.ssm_a', 'blk.1.attn_qkv.weight'],
+      ),
+    );
+    expect(await ggufNextSteps(dir, set)).toEqual([
+      'Split GGUF with no split-aware loader: merge the shards, then convert:',
+      `  llama-gguf-split --merge ${join(dir, set[0]!)} ${join(dir, 'Legacy-Split-Hybrid-Q4_K_M.gguf')}`,
+      `  mlx convert -i ${join(dir, 'Legacy-Split-Hybrid-Q4_K_M.gguf')} -o ${dir}-mlx`,
+    ]);
+  });
 });

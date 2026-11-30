@@ -5,6 +5,12 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::models::qwen3_moe::config::Qwen3MoeYarnScaling;
+use crate::utils::gguf::GGUF_MAX_BLOCK_COUNT;
+
+/// Maximum number of decoder layers accepted by the Qwen3 loader (matches
+/// `GGUF_MAX_BLOCK_COUNT` so malformed configs or GGUFs cannot OOM during
+/// per-layer weight validation or model allocation).
+pub(crate) const MAX_NUM_LAYERS: i32 = GGUF_MAX_BLOCK_COUNT as i32;
 
 /// Qwen3 model configuration
 #[napi(object)]
@@ -78,6 +84,18 @@ pub struct Qwen3Config {
 }
 
 impl Qwen3Config {
+    /// Enforce a bounded positive layer count (`1..=MAX_NUM_LAYERS`) before
+    /// any per-layer weight validation or layer allocation.
+    pub(crate) fn validate_num_layers(&self) -> Result<()> {
+        if self.num_layers <= 0 || self.num_layers > MAX_NUM_LAYERS {
+            return Err(Error::from_reason(format!(
+                "qwen3 config: num_layers ({}) must be in 1..={MAX_NUM_LAYERS}",
+                self.num_layers
+            )));
+        }
+        Ok(())
+    }
+
     /// Parse optional YaRN scaling from `rope_scaling` (or `rope_parameters`).
     /// Returns `Ok(None)` for unscaled / `"default"` RoPE, `Ok(Some(...))` for
     /// valid YaRN scaling with `factor > 1.0`, and `Err` for unsupported or

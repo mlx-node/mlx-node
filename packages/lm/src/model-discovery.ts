@@ -610,7 +610,10 @@ export async function discoverLocalChatModels(
       if (!supportedGgufName(name, ggufPolicyModelType)) return;
       // A sibling config must agree with the target header, never a projector
       // or a legacy non-dense `qwen3` GGUF that the dense Qwen3 loader rejects.
-      const ggufMetadata = await readGgufDiscoveryMetadata(canonical);
+      let ggufMetadata = await readGgufDiscoveryMetadata(canonical);
+      if (ggufMetadata.architecture === 'qwen3' && !ggufMetadata.isQwen3NonDense && path !== canonical) {
+        ggufMetadata = await readGgufDiscoveryMetadata(path);
+      }
       if (ggufHeaderModelType(ggufMetadata) !== ggufPolicyModelType) return;
       if (
         family?.ggufDiscovery?.requiresAssets &&

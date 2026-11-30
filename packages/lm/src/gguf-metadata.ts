@@ -1,6 +1,9 @@
 /** Read GGUF metadata without linking the native addon or loading tensor weights. */
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
-import { open, type FileHandle } from 'node:fs/promises';
+import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { open, readdir, type FileHandle } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+
+import { parseGgufFileName } from './gguf-name.js';
 
 const MAX_GGUF_LENGTH = 256 * 1024 * 1024;
 const SCALAR_BYTES = new Map([
@@ -205,6 +208,10 @@ const MAX_CHAT_TEMPLATE_BYTES = 1024 * 1024;
 const MAX_TOKENIZER_MODEL_BYTES = 64;
 /** Maximum length of `clip.vision.projector_type` / `clip.projector_type` decoded during lightweight discovery. */
 const MAX_PROJECTOR_TYPE_BYTES = 64;
+const GGUF_TYPE_UINT8 = 0;
+const GGUF_TYPE_INT8 = 1;
+const GGUF_TYPE_UINT16 = 2;
+const GGUF_TYPE_INT16 = 3;
 const GGUF_TYPE_UINT32 = 4;
 const GGUF_TYPE_INT32 = 5;
 const GGUF_TYPE_BOOL = 7;
@@ -213,6 +220,9 @@ const GGUF_TYPE_ARRAY = 9;
 const GGUF_TYPE_UINT64 = 10;
 const GGUF_TYPE_INT64 = 11;
 const EMBEDDING_LENGTH_SUFFIX = '.embedding_length';
+/** Maximum split shard count accepted by the native GGUF loader (`resolve_gguf_shards`). */
+const MAX_SPLIT_SHARDS = 1024;
+const SPLIT_DIGITS = 5;
 
 /**
  * Tensor-name infixes that disqualify a `general.architecture = "qwen3"` GGUF
@@ -260,7 +270,72 @@ class Qwen3TensorShapeTracker {
   }
 }
 
+interface SplitTarget {
+  readonly stem: string;
+  readonly total: number;
+  readonly skipOrdinal: number | undefined;
+  readonly extension: string;
+  readonly ofSeparator: string;
+}
+
+function splitTargetFor(name: string, splitCount: number | undefined): SplitTarget | undefined {
+  const parsed = parseGgufFileName(name);
+  if (parsed === undefined) return undefined;
+  const hasFilenameSplit =
+    parsed.shards > 1 && parsed.shards <= MAX_SPLIT_SHARDS && parsed.ordinal >= 1 && parsed.ordinal <= parsed.shards;
+  const hasMetadataSplit = splitCount !== undefined && splitCount > 1 && splitCount <= MAX_SPLIT_SHARDS;
+  if (!hasFilenameSplit && !hasMetadataSplit) return undefined;
+  const total = hasFilenameSplit ? parsed.shards : splitCount!;
+  const extension = name.slice(-5);
+  const base = name.slice(0, -5);
+  const ofStart = base.length - SPLIT_DIGITS - 4;
+  const ofSeparator = hasFilenameSplit && ofStart >= 0 ? base.slice(ofStart, ofStart + 4) : '-of-';
+  return {
+    stem: parsed.stem,
+    total,
+    skipOrdinal: hasFilenameSplit ? parsed.ordinal : undefined,
+    extension,
+    ofSeparator,
+  };
+}
+
+function selectSplitSiblingNames(name: string, entries: readonly string[], target: SplitTarget): string[] {
+  const matches: Array<{ ordinal: number; entry: string }> = [];
+  for (const entry of entries) {
+    if (entry === name) continue;
+    const sibling = parseGgufFileName(entry);
+    if (sibling === undefined) continue;
+    if (sibling.stem !== target.stem || sibling.shards !== target.total) continue;
+    if (sibling.ordinal < 1 || sibling.ordinal > target.total) continue;
+    if (target.skipOrdinal !== undefined && sibling.ordinal === target.skipOrdinal) continue;
+    matches.push({ ordinal: sibling.ordinal, entry });
+  }
+  matches.sort((a, b) => a.ordinal - b.ordinal || (a.entry < b.entry ? -1 : a.entry > b.entry ? 1 : 0));
+  return matches.map((m) => m.entry);
+}
+
+function fallbackSplitSiblingNames(target: SplitTarget): string[] {
+  const totalDigits = String(target.total).padStart(SPLIT_DIGITS, '0');
+  const names: string[] = [];
+  for (let part = 1; part <= target.total; part++) {
+    if (target.skipOrdinal !== undefined && part === target.skipOrdinal) continue;
+    const partDigits = String(part).padStart(SPLIT_DIGITS, '0');
+    names.push(`${target.stem}-${partDigits}${target.ofSeparator}${totalDigits}${target.extension}`);
+  }
+  return names;
+}
+
 async function readUnsignedIntValue(reader: HeaderCursor, type: number): Promise<number | undefined> {
+  if (type === GGUF_TYPE_UINT8) return (await reader.bytes(1)).readUInt8();
+  if (type === GGUF_TYPE_INT8) {
+    const value = (await reader.bytes(1)).readInt8();
+    return value >= 0 ? value : undefined;
+  }
+  if (type === GGUF_TYPE_UINT16) return (await reader.bytes(2)).readUInt16LE();
+  if (type === GGUF_TYPE_INT16) {
+    const value = (await reader.bytes(2)).readInt16LE();
+    return value >= 0 ? value : undefined;
+  }
   if (type === GGUF_TYPE_UINT32) return (await reader.bytes(4)).readUInt32LE();
   if (type === GGUF_TYPE_INT32) {
     const value = (await reader.bytes(4)).readInt32LE();
@@ -279,6 +354,16 @@ async function readUnsignedIntValue(reader: HeaderCursor, type: number): Promise
 }
 
 function readUnsignedIntValueSync(reader: SyncWindowReader, type: number): number | undefined {
+  if (type === GGUF_TYPE_UINT8) return reader.bytes(1).readUInt8();
+  if (type === GGUF_TYPE_INT8) {
+    const value = reader.bytes(1).readInt8();
+    return value >= 0 ? value : undefined;
+  }
+  if (type === GGUF_TYPE_UINT16) return reader.bytes(2).readUInt16LE();
+  if (type === GGUF_TYPE_INT16) {
+    const value = reader.bytes(2).readInt16LE();
+    return value >= 0 ? value : undefined;
+  }
   if (type === GGUF_TYPE_UINT32) return reader.bytes(4).readUInt32LE();
   if (type === GGUF_TYPE_INT32) {
     const value = reader.bytes(4).readInt32LE();
@@ -325,29 +410,117 @@ export interface GgufDiscoveryMetadata {
   embeddingLength?: number;
 }
 
+interface DiscoveryReadResult {
+  readonly metadata: GgufDiscoveryMetadata;
+  readonly splitCount: number | undefined;
+  readonly qwen3Tracker: Qwen3TensorShapeTracker | undefined;
+}
+
+async function scanQwen3SourceSplitSibling(
+  read: GgufByteSource,
+  size: number,
+  tracker: Qwen3TensorShapeTracker,
+  chunk = 64 * 1024,
+): Promise<boolean> {
+  const reader = new WindowReader(read, size, chunk);
+  if ((await reader.bytes(4)).toString() !== 'GGUF') throw new Error('Not a GGUF file');
+  if ((await reader.u32()) < 3) throw new Error('Unsupported GGUF version (only v3+ supported)');
+  const tensors = await reader.u64();
+  const count = await reader.u64();
+  checkHeaderCounts(tensors, count);
+  const keys = new Set<string>();
+  for (let index = 0; index < count; index++) {
+    const key = await reader.string();
+    if (keys.has(key)) throw new Error(`duplicate GGUF metadata key: ${key}`);
+    keys.add(key);
+    if (isQwen3NonDenseMetadataKey(key)) return true;
+    await reader.skipValue(await reader.u32());
+  }
+  for (let index = 0; index < tensors; index++) {
+    const name = await reader.string();
+    const rank = await reader.u32();
+    if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
+    reader.skip(rank * 8 + 4 + 8);
+    if (tracker.inspect(name)) return true;
+  }
+  return false;
+}
+
+async function scanQwen3SplitSibling(path: string, tracker: Qwen3TensorShapeTracker): Promise<boolean> {
+  let file: FileHandle;
+  try {
+    file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    if (code === 'EISDIR') throw new Error('GGUF path must be a regular file');
+    throw error;
+  }
+  try {
+    const info = await file.stat();
+    if (!info.isFile()) throw new Error('GGUF path must be a regular file');
+    return await scanQwen3SourceSplitSibling(fileSource(file), info.size, tracker);
+  } finally {
+    await file.close();
+  }
+}
+
+async function hasNonDenseQwen3SplitSibling(
+  path: string,
+  splitCount: number | undefined,
+  tracker: Qwen3TensorShapeTracker,
+): Promise<boolean> {
+  const dir = dirname(path);
+  const name = basename(path);
+  const target = splitTargetFor(name, splitCount);
+  if (target === undefined) return false;
+  let siblingNames: string[];
+  try {
+    const entries = await readdir(dir);
+    siblingNames = selectSplitSiblingNames(name, entries, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    siblingNames = fallbackSplitSiblingNames(target);
+  }
+  for (const siblingName of siblingNames) {
+    if (await scanQwen3SplitSibling(join(dir, siblingName), tracker)) return true;
+  }
+  return false;
+}
+
 export async function readGgufDiscoveryMetadata(path: string): Promise<GgufDiscoveryMetadata> {
+  let result: DiscoveryReadResult;
   // O_NONBLOCK plus the descriptor type check prevents a renamed FIFO from
   // hanging model discovery in the control-panel worker.
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
     if (!info.isFile()) throw new Error('GGUF path must be a regular file');
-    return await readGgufSourceDiscoveryMetadata(fileSource(file), info.size);
+    result = await readGgufSourceDiscoveryMetadataInternal(fileSource(file), info.size);
   } finally {
     await file.close();
   }
+  if (
+    result.metadata.architecture === 'qwen3' &&
+    !result.metadata.isQwen3NonDense &&
+    result.qwen3Tracker !== undefined &&
+    (await hasNonDenseQwen3SplitSibling(path, result.splitCount, result.qwen3Tracker))
+  ) {
+    return { ...result.metadata, isQwen3NonDense: true };
+  }
+  return result.metadata;
 }
 
 export async function readGgufArchitecture(path: string): Promise<string> {
   return (await readGgufDiscoveryMetadata(path)).architecture;
 }
 
-/** `general.architecture` (plus lightweight tokenizer/template metadata) of a GGUF source, read in one pass. */
-export async function readGgufSourceDiscoveryMetadata(
+async function readGgufSourceDiscoveryMetadataInternal(
   read: GgufByteSource,
   size: number,
   chunk = 64 * 1024,
-): Promise<GgufDiscoveryMetadata> {
+): Promise<DiscoveryReadResult> {
   const reader = new WindowReader(read, size, chunk);
   if ((await reader.bytes(4)).toString() !== 'GGUF') throw new Error('Not a GGUF file');
   if ((await reader.u32()) < 3) throw new Error('Unsupported GGUF version (only v3+ supported)');
@@ -361,6 +534,7 @@ export async function readGgufSourceDiscoveryMetadata(
   let clipProjectorType: string | undefined;
   let hasVisionEncoder: boolean | undefined;
   let projectionDim: number | undefined;
+  let splitCount: number | undefined;
   const embeddingLengths = new Map<string, number>();
   let tokensCount: number | undefined;
   let tokenTypeCount: number | undefined;
@@ -376,6 +550,8 @@ export async function readGgufSourceDiscoveryMetadata(
     if (key === 'general.architecture') {
       architecture = type === GGUF_TYPE_STRING ? await reader.string() : undefined;
       if (type !== GGUF_TYPE_STRING) await reader.skipValue(type);
+    } else if (key === 'split.count') {
+      splitCount = await readUnsignedIntValue(reader, type);
     } else if (key === 'tokenizer.chat_template' && type === GGUF_TYPE_STRING) {
       const length = await reader.length();
       if (length <= MAX_CHAT_TEMPLATE_BYTES) {
@@ -432,14 +608,14 @@ export async function readGgufSourceDiscoveryMetadata(
   }
   if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
   let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
-  if (architecture === 'qwen3' && !isQwen3NonDense && tensors > 0) {
-    const tracker = new Qwen3TensorShapeTracker();
+  const qwen3Tracker = architecture === 'qwen3' && !isQwen3NonDense ? new Qwen3TensorShapeTracker() : undefined;
+  if (qwen3Tracker !== undefined && tensors > 0) {
     for (let index = 0; index < tensors; index++) {
       const name = await reader.string();
       const rank = await reader.u32();
       if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
       reader.skip(rank * 8 + 4 + 8);
-      if (tracker.inspect(name)) {
+      if (qwen3Tracker.inspect(name)) {
         isQwen3NonDense = true;
         break;
       }
@@ -453,16 +629,29 @@ export async function readGgufSourceDiscoveryMetadata(
     tokensCount === tokenTypeCount &&
     hasMerges;
   return {
-    architecture,
-    ...(isQwen3NonDense ? { isQwen3NonDense: true } : {}),
-    ...(chatTemplate !== undefined ? { chatTemplate } : {}),
-    ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
-    ...(projectorType !== undefined ? { projectorType } : {}),
-    ...(clipProjectorType !== undefined ? { clipProjectorType } : {}),
-    ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
-    ...(projectionDim !== undefined ? { projectionDim } : {}),
-    ...(embeddingLength !== undefined ? { embeddingLength } : {}),
+    metadata: {
+      architecture,
+      ...(isQwen3NonDense ? { isQwen3NonDense: true } : {}),
+      ...(chatTemplate !== undefined ? { chatTemplate } : {}),
+      ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
+      ...(projectorType !== undefined ? { projectorType } : {}),
+      ...(clipProjectorType !== undefined ? { clipProjectorType } : {}),
+      ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
+      ...(projectionDim !== undefined ? { projectionDim } : {}),
+      ...(embeddingLength !== undefined ? { embeddingLength } : {}),
+    },
+    splitCount,
+    qwen3Tracker: isQwen3NonDense ? undefined : qwen3Tracker,
   };
+}
+
+/** `general.architecture` (plus lightweight tokenizer/template metadata) of a GGUF source, read in one pass. */
+export async function readGgufSourceDiscoveryMetadata(
+  read: GgufByteSource,
+  size: number,
+  chunk = 64 * 1024,
+): Promise<GgufDiscoveryMetadata> {
+  return (await readGgufSourceDiscoveryMetadataInternal(read, size, chunk)).metadata;
 }
 
 /** `general.architecture` of a GGUF source, read through one `chunk`-byte window. */
@@ -553,8 +742,71 @@ class SyncWindowReader {
   }
 }
 
-/** {@link readGgufDiscoveryMetadata} without waiting, for a synchronous caller. */
-export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetadata {
+function scanQwen3SplitSiblingSync(path: string, tracker: Qwen3TensorShapeTracker): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    if (code === 'EISDIR') throw new Error('GGUF path must be a regular file');
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error('GGUF path must be a regular file');
+    const reader = new SyncWindowReader(fd, info.size, 64 * 1024);
+    if (reader.bytes(4).toString() !== 'GGUF') throw new Error('Not a GGUF file');
+    if (reader.u32() < 3) throw new Error('Unsupported GGUF version (only v3+ supported)');
+    const tensors = reader.u64();
+    const count = reader.u64();
+    checkHeaderCounts(tensors, count);
+    const keys = new Set<string>();
+    for (let index = 0; index < count; index++) {
+      const key = reader.string();
+      if (keys.has(key)) throw new Error(`duplicate GGUF metadata key: ${key}`);
+      keys.add(key);
+      if (isQwen3NonDenseMetadataKey(key)) return true;
+      reader.skipValue(reader.u32());
+    }
+    for (let index = 0; index < tensors; index++) {
+      const name = reader.string();
+      const rank = reader.u32();
+      if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
+      reader.skip(rank * 8 + 4 + 8);
+      if (tracker.inspect(name)) return true;
+    }
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function hasNonDenseQwen3SplitSiblingSync(
+  path: string,
+  splitCount: number | undefined,
+  tracker: Qwen3TensorShapeTracker,
+): boolean {
+  const dir = dirname(path);
+  const name = basename(path);
+  const target = splitTargetFor(name, splitCount);
+  if (target === undefined) return false;
+  let siblingNames: string[];
+  try {
+    const entries = readdirSync(dir);
+    siblingNames = selectSplitSiblingNames(name, entries, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    siblingNames = fallbackSplitSiblingNames(target);
+  }
+  for (const siblingName of siblingNames) {
+    if (scanQwen3SplitSiblingSync(join(dir, siblingName), tracker)) return true;
+  }
+  return false;
+}
+
+function readGgufSingleDiscoveryMetadataSync(path: string): DiscoveryReadResult {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
@@ -572,6 +824,7 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
     let clipProjectorType: string | undefined;
     let hasVisionEncoder: boolean | undefined;
     let projectionDim: number | undefined;
+    let splitCount: number | undefined;
     const embeddingLengths = new Map<string, number>();
     let tokensCount: number | undefined;
     let tokenTypeCount: number | undefined;
@@ -587,6 +840,8 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
       if (key === 'general.architecture') {
         architecture = type === GGUF_TYPE_STRING ? reader.string() : undefined;
         if (type !== GGUF_TYPE_STRING) reader.skipValue(type);
+      } else if (key === 'split.count') {
+        splitCount = readUnsignedIntValueSync(reader, type);
       } else if (key === 'tokenizer.chat_template' && type === GGUF_TYPE_STRING) {
         const length = reader.length();
         if (length <= MAX_CHAT_TEMPLATE_BYTES) {
@@ -643,14 +898,14 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
     }
     if (!architecture) throw new Error('GGUF does not declare a non-empty general.architecture');
     let isQwen3NonDense = architecture === 'qwen3' && hasQwen3NonDenseKey;
-    if (architecture === 'qwen3' && !isQwen3NonDense && tensors > 0) {
-      const tracker = new Qwen3TensorShapeTracker();
+    const qwen3Tracker = architecture === 'qwen3' && !isQwen3NonDense ? new Qwen3TensorShapeTracker() : undefined;
+    if (qwen3Tracker !== undefined && tensors > 0) {
       for (let index = 0; index < tensors; index++) {
         const name = reader.string();
         const rank = reader.u32();
         if (rank === 0 || rank > 4) throw new Error('invalid GGUF tensor rank');
         reader.skip(rank * 8 + 4 + 8);
-        if (tracker.inspect(name)) {
+        if (qwen3Tracker.inspect(name)) {
           isQwen3NonDense = true;
           break;
         }
@@ -664,19 +919,37 @@ export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetada
       tokensCount === tokenTypeCount &&
       hasMerges;
     return {
-      architecture,
-      ...(isQwen3NonDense ? { isQwen3NonDense: true } : {}),
-      ...(chatTemplate !== undefined ? { chatTemplate } : {}),
-      ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
-      ...(projectorType !== undefined ? { projectorType } : {}),
-      ...(clipProjectorType !== undefined ? { clipProjectorType } : {}),
-      ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
-      ...(projectionDim !== undefined ? { projectionDim } : {}),
-      ...(embeddingLength !== undefined ? { embeddingLength } : {}),
+      metadata: {
+        architecture,
+        ...(isQwen3NonDense ? { isQwen3NonDense: true } : {}),
+        ...(chatTemplate !== undefined ? { chatTemplate } : {}),
+        ...(hasEmbeddedGpt2Tokenizer ? { hasEmbeddedGpt2Tokenizer: true } : {}),
+        ...(projectorType !== undefined ? { projectorType } : {}),
+        ...(clipProjectorType !== undefined ? { clipProjectorType } : {}),
+        ...(hasVisionEncoder !== undefined ? { hasVisionEncoder } : {}),
+        ...(projectionDim !== undefined ? { projectionDim } : {}),
+        ...(embeddingLength !== undefined ? { embeddingLength } : {}),
+      },
+      splitCount,
+      qwen3Tracker: isQwen3NonDense ? undefined : qwen3Tracker,
     };
   } finally {
     closeSync(fd);
   }
+}
+
+/** {@link readGgufDiscoveryMetadata} without waiting, for a synchronous caller. */
+export function readGgufDiscoveryMetadataSync(path: string): GgufDiscoveryMetadata {
+  const result = readGgufSingleDiscoveryMetadataSync(path);
+  if (
+    result.metadata.architecture === 'qwen3' &&
+    !result.metadata.isQwen3NonDense &&
+    result.qwen3Tracker !== undefined &&
+    hasNonDenseQwen3SplitSiblingSync(path, result.splitCount, result.qwen3Tracker)
+  ) {
+    return { ...result.metadata, isQwen3NonDense: true };
+  }
+  return result.metadata;
 }
 
 /** {@link readGgufArchitecture} without waiting, for a synchronous caller: the same answer and the same refusals. */

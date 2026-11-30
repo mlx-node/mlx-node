@@ -12,7 +12,7 @@ import { rerankerFamilies } from '@mlx-node/rerank/catalog';
 export interface ConvertDetectRow {
   /** Matches when config.model_type is exactly one of these raw strings. */
   readonly rawModelTypes?: readonly string[];
-  /** Matches when config.architectures (an array) contains this class name. */
+  /** Matches when config.architectures (an array or string) contains this class name. */
   readonly architecture?: string;
   /** Converter model_type to emit; defaults to the matched raw model_type. */
   readonly out?: string;
@@ -96,17 +96,16 @@ export const CONVERT_DETECT: readonly ConvertDetectRow[] = [
 export function detectConvertModelType(config: unknown): string | undefined {
   const cfg = config as { model_type?: unknown; architectures?: unknown } | null | undefined;
   const raw = typeof cfg?.model_type === 'string' ? cfg.model_type : undefined;
-  const architectures = Array.isArray(cfg?.architectures) ? cfg.architectures : undefined;
   const normalizedArchitectures = new Set<string>(
-    architectures !== undefined
-      ? architectures.filter((arch): arch is string => typeof arch === 'string')
+    Array.isArray(cfg?.architectures)
+      ? cfg.architectures.filter((arch): arch is string => typeof arch === 'string')
       : typeof cfg?.architectures === 'string'
         ? [cfg.architectures]
         : [],
   );
   for (const row of CONVERT_DETECT) {
     const byRaw = raw !== undefined && row.rawModelTypes?.includes(raw) === true;
-    const byArch = row.architecture !== undefined && architectures?.includes(row.architecture) === true;
+    const byArch = row.architecture !== undefined && normalizedArchitectures.has(row.architecture);
     if ((byRaw || byArch) && row.exclude?.({ raw, architectures: normalizedArchitectures }) !== true) {
       return row.out ?? raw;
     }

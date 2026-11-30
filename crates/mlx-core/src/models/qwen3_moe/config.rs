@@ -3,6 +3,12 @@ use napi_derive::napi;
 use serde::{Deserialize, Deserializer};
 
 use crate::models::paged_config::PagedCacheConfig;
+use crate::utils::gguf::GGUF_MAX_BLOCK_COUNT;
+
+/// Maximum number of decoder layers accepted by the Qwen3-MoE loader (matches
+/// `GGUF_MAX_BLOCK_COUNT` so malformed configs cannot OOM during per-layer
+/// weight validation or allocation).
+pub(crate) const MAX_NUM_LAYERS: i32 = GGUF_MAX_BLOCK_COUNT as i32;
 
 fn default_rms_norm_eps() -> f64 {
     1e-6
@@ -336,6 +342,12 @@ impl Qwen3MoeConfig {
                 self.max_position_embeddings,
             )));
         }
+        if self.num_hidden_layers > MAX_NUM_LAYERS {
+            return Err(Error::from_reason(format!(
+                "qwen3_moe config: num_hidden_layers ({}) exceeds maximum supported ({MAX_NUM_LAYERS})",
+                self.num_hidden_layers,
+            )));
+        }
         let head_dim = self.head_dim();
         if head_dim <= 0 || head_dim % 2 != 0 {
             return Err(Error::from_reason(format!(
@@ -536,5 +548,29 @@ mod tests {
 
         let bad_json = yarn_json.replace("\"yarn\"", "\"linear\"");
         assert!(Qwen3MoeConfig::from_json_str(&bad_json).is_err());
+    }
+
+    #[test]
+    fn rejects_unbounded_num_hidden_layers() {
+        for bad_layers in [0i32, -1, MAX_NUM_LAYERS + 1, 1_000_000_000, i32::MAX] {
+            let json = format!(
+                r#"{{
+                    "vocab_size": 1024,
+                    "hidden_size": 256,
+                    "num_hidden_layers": {bad_layers},
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 128,
+                    "moe_intermediate_size": 256,
+                    "num_experts": 4,
+                    "num_experts_per_tok": 2,
+                    "max_position_embeddings": 4096
+                }}"#
+            );
+            assert!(
+                Qwen3MoeConfig::from_json_str(&json).is_err(),
+                "num_hidden_layers={bad_layers} must be rejected"
+            );
+        }
     }
 }

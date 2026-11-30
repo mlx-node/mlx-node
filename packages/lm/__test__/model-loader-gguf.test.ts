@@ -439,6 +439,103 @@ describe('standalone GGUF model detection', () => {
       await expect(detectModelType(filePath), fileName).rejects.toThrow('Unsupported non-dense GGUF');
       await expect(loadModel(filePath), fileName).rejects.toThrow('Unsupported non-dense GGUF');
     }
+
+    // Split 2-shard legacy hybrid/MoE qwen3: shard 1 is clean dense, shard 2
+    // omits general.architecture and carries the non-dense descriptors.
+    const buildRawGguf = (
+      extraU32: ReadonlyArray<readonly [string, number]>,
+      tensors: ReadonlyArray<string>,
+    ): Buffer => {
+      const kvEntries = extraU32.map(([key, value]) => Buffer.concat([ggufString(key), u32(4), u32(value)]));
+      const tensorEntries = tensors.map((name, index) =>
+        Buffer.concat([ggufString(name), u32(2), u64(8), u64(8), u32(0), u64(index * 256)]),
+      );
+      return Buffer.concat([
+        Buffer.from('GGUF'),
+        u32(3),
+        u64(tensors.length),
+        u64(kvEntries.length),
+        ...kvEntries,
+        ...tensorEntries,
+      ]);
+    };
+
+    const splitDense1 = join(root, 'Qwen3-Split-Dense-00001-of-00002.gguf');
+    const splitDense2 = join(root, 'Qwen3-Split-Dense-00002-of-00002.gguf');
+    await writeFile(
+      splitDense1,
+      buildQwen3Gguf(
+        [
+          ['qwen3.block_count', 2],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+    );
+    await writeFile(
+      splitDense2,
+      buildRawGguf(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.attn_q.weight', 'blk.1.ffn_gate.weight'],
+      ),
+    );
+    await expect(detectModelType(splitDense1)).resolves.toBe('qwen3');
+
+    const splitHybrid1 = join(root, 'Qwen3-Split-Hybrid-00001-of-00002.gguf');
+    const splitHybrid2 = join(root, 'Qwen3-Split-Hybrid-00002-of-00002.gguf');
+    await writeFile(
+      splitHybrid1,
+      buildQwen3Gguf(
+        [
+          ['qwen3.block_count', 2],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+    );
+    await writeFile(
+      splitHybrid2,
+      buildRawGguf(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.ssm_a', 'blk.1.attn_qkv.weight'],
+      ),
+    );
+    await expect(detectModelType(splitHybrid1)).rejects.toThrow('Unsupported non-dense GGUF');
+    await expect(loadModel(splitHybrid1)).rejects.toThrow('Unsupported non-dense GGUF');
+
+    const splitShape1 = join(root, 'Qwen3-Split-Shape-00001-of-00002.gguf');
+    const splitShape2 = join(root, 'Qwen3-Split-Shape-00002-of-00002.gguf');
+    await writeFile(
+      splitShape1,
+      buildQwen3Gguf(
+        [
+          ['qwen3.block_count', 2],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight'],
+      ),
+    );
+    await writeFile(
+      splitShape2,
+      buildRawGguf(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['linear_attn.in_proj_qkv.weight', 'linear_attn.in_proj_z.weight', 'linear_attn.out_proj.weight'],
+      ),
+    );
+    await expect(detectModelType(splitShape1)).rejects.toThrow('Unsupported non-dense GGUF');
+    await expect(loadModel(splitShape1)).rejects.toThrow('Unsupported non-dense GGUF');
     expect(loadSpy).not.toHaveBeenCalled();
   });
 

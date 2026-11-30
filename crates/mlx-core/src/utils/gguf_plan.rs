@@ -22,8 +22,8 @@ use super::gguf::{
     prepare_muse_secondary_config, preserved_source_quantization, prism_hadamard_config,
     qwen35_inline_mtp_index, qwen35_kquant_dense_fixup_target, qwen35_mxfp8_dense_fixup_target,
     source_quantization_profiles, symmetric_zero_point, validate_prism_supplied_config,
-    validate_qwen3_moe_block_counts, validate_qwen35_standalone_geometry,
-    write_embedded_gpt2_tokenizer,
+    validate_qwen3_dense_block_count, validate_qwen3_moe_block_counts,
+    validate_qwen35_standalone_geometry, write_embedded_gpt2_tokenizer,
 };
 use super::gguf_source::reject_split;
 use crate::array::DType;
@@ -394,12 +394,14 @@ pub(crate) fn plan_gguf_import(
                 if is_qwen3_moe_main_gguf(&gguf.metadata) {
                     synthesized["tie_word_embeddings"] =
                         serde_json::Value::Bool(tie_word_embeddings);
+                    // Only Q/K/V biases set `attention_bias = true`; optional
+                    // `attn_output.bias` is still attached per-projection by
+                    // `build_linear_proj` whenever present in the checkpoint.
                     if gguf.tensors.iter().any(|t| {
                         t.name.starts_with("blk.")
                             && (t.name.ends_with(".attn_q.bias")
                                 || t.name.ends_with(".attn_k.bias")
-                                || t.name.ends_with(".attn_v.bias")
-                                || t.name.ends_with(".attn_output.bias"))
+                                || t.name.ends_with(".attn_v.bias"))
                     }) {
                         synthesized["attention_bias"] = serde_json::Value::Bool(true);
                     }
@@ -416,8 +418,7 @@ pub(crate) fn plan_gguf_import(
                         t.name.starts_with("blk.")
                             && (t.name.ends_with(".attn_q.bias")
                                 || t.name.ends_with(".attn_k.bias")
-                                || t.name.ends_with(".attn_v.bias")
-                                || t.name.ends_with(".attn_output.bias"))
+                                || t.name.ends_with(".attn_v.bias"))
                     });
                     synthesized["attention_bias"] = serde_json::Value::Bool(attention_bias);
                 }
@@ -815,11 +816,7 @@ const QWEN3_BLOCK_TENSORS: [&str; 16] = [
 /// MoE experts, SSM/GDN tensors, or out-of-range blocks) before any weight byte
 /// is read.
 pub(crate) fn refuse_unread_qwen3_tensors(gguf: &GgufFile) -> Result<()> {
-    let block_count = gguf
-        .metadata
-        .get("qwen3.block_count")
-        .and_then(GgufMetaValue::as_u64)
-        .ok_or_else(|| Error::from_reason("GGUF metadata 'qwen3.block_count' is missing"))?;
+    let block_count = validate_qwen3_dense_block_count(&gguf.metadata)?;
     let mut unread = UnreadTensors::default();
     for tensor in &gguf.tensors {
         let read = match block_of(&tensor.name) {
@@ -2532,5 +2529,62 @@ mod tests {
         assert!(amb_companion.is_none(), "ambiguous mmproj must return None");
 
         fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn refuse_unread_qwen3_tensors_rejects_unbounded_and_invalid_block_count() {
+        use super::super::gguf::{GGUF_MAX_BLOCK_COUNT, GgufTensorInfo};
+        use std::collections::HashMap;
+
+        let make_gguf = |block_count: Option<GgufMetaValue>| {
+            let mut metadata = HashMap::new();
+            metadata.insert(
+                "general.architecture".to_string(),
+                GgufMetaValue::String("qwen3".to_string()),
+            );
+            if let Some(bc) = block_count {
+                metadata.insert("qwen3.block_count".to_string(), bc);
+            }
+            GgufFile {
+                version: 3,
+                tensor_count: 1,
+                metadata,
+                tensors: vec![GgufTensorInfo {
+                    name: "blk.0.attn_q.weight".to_string(),
+                    n_dims: 2,
+                    dims: vec![64, 64],
+                    tensor_type: GgufTensorType::F32,
+                    offset: 0,
+                }],
+                data_offset: 0,
+                alignment: 32,
+            }
+        };
+
+        for (tag, bad) in [
+            ("missing", None),
+            ("zero", Some(GgufMetaValue::Uint32(0))),
+            ("neg_i32", Some(GgufMetaValue::Int32(-1))),
+            ("neg_i64", Some(GgufMetaValue::Int64(-4))),
+            ("non_int", Some(GgufMetaValue::String("2".to_string()))),
+            (
+                "over_cap",
+                Some(GgufMetaValue::Uint64(GGUF_MAX_BLOCK_COUNT + 1)),
+            ),
+            ("u32_max", Some(GgufMetaValue::Uint32(u32::MAX))),
+            ("billion", Some(GgufMetaValue::Uint64(1_000_000_000))),
+        ] {
+            let gguf = make_gguf(bad);
+            let err = refuse_unread_qwen3_tensors(&gguf)
+                .expect_err("invalid/unbounded qwen3.block_count must fail");
+            assert!(
+                err.reason.contains("qwen3.block_count"),
+                "unexpected error ({tag}): {}",
+                err.reason
+            );
+        }
+
+        let valid = make_gguf(Some(GgufMetaValue::Uint32(1)));
+        refuse_unread_qwen3_tensors(&valid).expect("valid block_count=1 must pass");
     }
 }
