@@ -13,11 +13,13 @@
 //    the page before the J9 and J6 checks, because their headings, links and tables are the app's, inert and hidden
 //    from assistive technology. Each mock must carry `inert`, hold no inline `opacity: 0` or `visibility: hidden`,
 //    and link nowhere: every href inside is "#", or a Hugging Face model page (the catalog card's own links).
-// Frames: the one page that may be framed is /panel-frame (the Control Panel pictures, noindex). Every iframe's src is
-//    /panel-frame with a hash; it is inert, tabindex="-1", aria-hidden="true", loading="lazy" and has a title; an
-//    ancestor has role="img" with an aria-label, and an ancestor is [data-js-only]. /panel-frame itself links nowhere
-//    but the skip link and holds no mock in its HTML (its picture is drawn by script). /portato frames it once, and its
-//    #control-panel section holds no <img>: the Control Panel is drawn with the app's components, never captured.
+// Frames: the one page that may be framed is /panel-frame (the Control Panel on example data, noindex). Every iframe's
+//    src is /panel-frame with a hash; it is live, so it has a title and loading="lazy" and is not inert, not
+//    aria-hidden and not taken out of the tab order; it sits in a <figure> with a <figcaption>, a link that skips it
+//    comes before it in that figure and points at an id of the page, and an ancestor is [data-js-only]. /panel-frame
+//    itself links nowhere but the skip link and holds no mock in its HTML (its pages are drawn by script). /portato
+//    frames it once, and its #control-panel section holds no <img>: the Control Panel is drawn with the app's
+//    components, never captured.
 // Screenshots: dist/client has no shots/ folder, and no built HTML, CSS or JS file names "/shots/".
 // J6 every internal link and #anchor resolves, the pinned ids of D0 exist, the header menu links (src/data/nav.ts,
 //    not in the HTML while a menu is closed) and the footer links resolve, no heading or outline label holds "{#",
@@ -464,17 +466,27 @@ for (const route of routes) {
     const src = iframe.attrs.src ?? '';
     if (!src.startsWith(`${FRAME_PAGE}#`))
       fail(where, 'frames', `iframe src "${src}" is not ${FRAME_PAGE} with a hash`);
-    for (const [name, value] of [
-      ['tabindex', '-1'],
-      ['aria-hidden', 'true'],
-      ['loading', 'lazy'],
-    ]) {
-      if (iframe.attrs[name] !== value) fail(where, 'frames', `iframe ${src}: ${name} is not "${value}"`);
-    }
-    if (!('inert' in iframe.attrs)) fail(where, 'frames', `iframe ${src} is not inert`);
+    if (iframe.attrs.loading !== 'lazy') fail(where, 'frames', `iframe ${src}: loading is not "lazy"`);
     if (!iframe.attrs.title) fail(where, 'frames', `iframe ${src} has no title`);
-    const labelled = (node) => node.attrs.role === 'img' && (node.attrs['aria-label'] ?? '') !== '';
-    if (!hasAncestor(iframe, labelled)) fail(where, 'frames', `iframe ${src} has no labelled role="img" ancestor`);
+    for (const name of ['inert', 'aria-hidden', 'tabindex']) {
+      if (name in iframe.attrs) fail(where, 'frames', `iframe ${src} has ${name}: the frame is live`);
+    }
+    let figure = iframe.parent;
+    while (figure !== undefined && figure !== null && figure.tag !== 'figure') figure = figure.parent;
+    if (figure === undefined || figure === null) fail(where, 'frames', `iframe ${src} is not in a <figure>`);
+    else {
+      if (byTag(figure, 'figcaption').length !== 1) fail(where, 'frames', `iframe ${src}: its figure has no caption`);
+      // Document order: the skip link is found before the frame.
+      let skips = false;
+      let passed = false;
+      walk(figure, (element) => {
+        if (element === iframe) passed = true;
+        const href = element.tag === 'a' ? (element.attrs.href ?? '') : '';
+        if (!passed && href.startsWith('#') && all(body, (target) => target.attrs.id === href.slice(1)).length === 1)
+          skips = true;
+      });
+      if (!skips) fail(where, 'frames', `iframe ${src}: no link before it skips to an id of the page`);
+    }
     if (!hasAncestor(iframe, (node) => 'data-js-only' in node.attrs))
       fail(where, 'frames', `iframe ${src} is shown without JavaScript`);
   }

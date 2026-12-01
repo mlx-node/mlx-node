@@ -38,7 +38,8 @@ export default function LivePictures() {
     const roots: Root[] = [];
     for (const marker of document.querySelectorAll<HTMLTemplateElement>(`template[${TILES_ATTRIBUTE}]`)) {
       const list = marker.parentElement;
-      if (list === null) continue;
+      // An earlier frame of a bento picture (Stage.tsx) shows only while its play runs: its tile stays a picture.
+      if (list === null || marker.closest('[data-frame]:not([data-frame="final"])') !== null) continue;
       const props = JSON.parse(marker.getAttribute(TILES_ATTRIBUTE)!) as ImageTilesProps;
       const drawn: Element[] = [];
       for (let at = marker.nextElementSibling; drawn.length < props.images.length; at = at.nextElementSibling) {

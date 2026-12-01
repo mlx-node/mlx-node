@@ -1,9 +1,11 @@
 import { conversations, run } from '@/data/portato-run';
 import { ChatThread } from '@dashboard/components/chat-thread';
-import type { TranscriptEntry } from '@dashboard/lib/types';
+import type { ReactNode } from 'react';
 
+import { composer } from './chat-parts';
 import { Fit } from './Fit';
 import { PortatoScope } from './PortatoScope';
+import { Stage } from './Stage';
 
 /**
  * The sheet's smallest good width: the table's row labels break as they do at the widest down to 372 px in Chromium
@@ -13,41 +15,62 @@ const MIN = 400;
 /** The widest: the app's message column (42.5rem) and the sheet's padding. */
 const MAX = 704;
 
-/** The answer's Markdown up to the end of its first table. */
-function throughTable(text: string): string {
-  const lines = text.split('\n');
-  let at = lines.findIndex((line) => line.startsWith('|'));
-  if (at === -1) throw new Error('portato: the letter answer has no table');
-  while (at < lines.length && lines[at]!.startsWith('|')) at += 1;
-  return lines.slice(0, at).join('\n');
-}
-
 /**
- * The turn with its answer cut after the table: the answer's last two paragraphs would make the row taller than every
- * other row of the bento. The turn end stays, so the thread draws the turn's stats line (without it the app reads the
- * turn as one that did not finish).
+ * Bento, chat: the recorded reply to the photo of a letter (the /portato hero's turn) as the app's thread draws it,
+ * over the app's message box. The box sits at the bottom of the cell, as it sits at the bottom of the app's window.
+ *
+ * The play: the thread while the model thinks (the app's live Thought row), then the answer arriving at the turn's
+ * recorded decode speed, then the stats line. The waits are cut short: the 8.7 s before the first token is not
+ * played, and the 15.2 s of thinking pass on the row's own clock in `thinkSeconds`. The answer's share of the turn's
+ * tokens is not recorded, so it is the turn's tokens less the thinking time at the decode speed.
  */
-function leadingPart(): TranscriptEntry[] {
-  const entries = conversations.letter.entries;
-  if (entries.filter((entry) => entry.kind === 'assistant').length !== 1)
-    throw new Error('portato: the letter turn has not one answer');
-  return entries.map((entry) => (entry.kind === 'assistant' ? { ...entry, text: throughTable(entry.text) } : entry));
-}
-
-/** Bento, chat: the recorded reply to the photo of a letter (the /portato hero's turn), as the app's thread draws it. */
 export function LetterChat() {
+  const shown = conversations.letter;
+  const [user, thought] = shown.entries;
+  const turn = shown.turns[0];
+  if (user?.kind !== 'user' || thought?.kind !== 'thinking' || thought.endTs === undefined || turn === undefined)
+    throw new Error('portato: the letter turn is not a prompt, a timed thought and an answer');
+  const tps = turn.decodeTps;
+  if (tps === null || tps === undefined) throw new Error('portato: the letter turn has no decode speed');
+  const thinkMs = thought.endTs - thought.ts;
+  const answerTokens = Math.max(1, Math.round(turn.outputTokens - (thinkMs / 1000) * tps));
+  const pane = (thread: ReactNode) => (
+    <Fit min={MIN} max={MAX} fill>
+      <PortatoScope sheet fill>
+        {thread}
+        {composer(shown.contextUsed, false)}
+      </PortatoScope>
+    </Fit>
+  );
   return (
-    <Fit min={MIN} max={MAX}>
-      <PortatoScope sheet>
+    <Stage
+      name="chat"
+      fill
+      config={{ thinkMs, thinkSeconds: 1.6, answerSeconds: answerTokens / tps }}
+      frames={{
+        thinking: pane(
+          <ChatThread
+            mode="chat"
+            entries={[user, { kind: 'thinking', ts: thought.ts, text: '', timed: true }]}
+            turns={[]}
+            turn={{ turnId: 'letter', phase: 'running', startedAt: user.ts, wait: null }}
+            asOfMs={thought.ts}
+            lastEnd={null}
+            model={run.model.checkpoint}
+          />,
+        ),
+      }}
+    >
+      {pane(
         <ChatThread
           mode="chat"
-          entries={leadingPart()}
-          turns={conversations.letter.turns}
+          entries={shown.entries}
+          turns={shown.turns}
           turn={null}
           lastEnd={null}
           model={run.model.checkpoint}
-        />
-      </PortatoScope>
-    </Fit>
+        />,
+      )}
+    </Stage>
   );
 }

@@ -33,7 +33,7 @@ const PAGES: Term[] = [
   },
 ];
 
-/** C'3. The Control Panel's pages, then seven views of them drawn with the app's components. */
+/** C'3. The Control Panel's pages, then the Control Panel itself on example data: seven views of the app's pages. */
 export default function ControlPanel() {
   return (
     <section id="control-panel" className={l.section} aria-labelledby="control-panel-title">
@@ -47,14 +47,19 @@ export default function ControlPanel() {
         <div className={styles.stack}>
           <TermList items={PAGES} />
           <div className={styles.block}>
-            <h3 className={l.subheading}>Seven views, drawn in your browser</h3>
-            <p className={l.lead}>
-              These are the app&apos;s own components, drawn in your browser. The numbers are example data, made from
-              speeds measured on an Apple M5 Max with 128 GB. The session is a recorded one.
+            <h3 className={l.subheading} data-js-only="">
+              Try it here, on example data
+            </h3>
+            <p className={l.lead} data-js-only="">
+              This is the app&apos;s own interface, running in your browser. Use its sidebar, tabs and charts as you
+              would in the app. The numbers are example data, made from speeds measured on an Apple M5 Max with 128 GB.
+              The engine&apos;s activity is a replay, and the session is a recorded one. Nothing here installs, deletes
+              or changes anything.
             </p>
             <PanelTour />
             <p className={l.note} data-nojs-only="">
-              These pictures are drawn by a script. With JavaScript off, the list above says what each page shows.
+              With JavaScript on, the Control Panel itself runs here on example data. With it off, the list above says
+              what each page shows.
             </p>
           </div>
         </div>

@@ -65,7 +65,7 @@ export default defineConfig({
       [
         {
           title:
-            'Arc free components (https://uiarc.dev), in src/components/arc/, the Control Panel styles, the Control Panel components of /panel-frame and the photo tile of / and /portato',
+            'Arc free components (https://uiarc.dev), in src/components/arc/, the Control Panel styles, the Control Panel components of /panel-frame, the photo tile of / and /portato and the counting stat tiles of /',
           file: at('./src/components/arc/LICENSE'),
         },
         // Vendored as path data, not bundled as a package, so the bundle scan cannot find it.

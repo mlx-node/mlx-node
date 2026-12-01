@@ -1,3 +1,4 @@
+import BentoPlay from '../src/portato/BentoPlay' with { island: 'idle' };
 import LivePictures from '../src/portato/LivePictures' with { island: 'idle' };
 import Closing from '../src/sections/Closing' with { island: 'visible' };
 import EngineIntro from '../src/sections/EngineIntro' with { island: 'visible' };
@@ -14,8 +15,9 @@ import SiteTop from '../src/sections/SiteTop' with { island: 'load' };
 /**
  * The landing page (C0): Portato first, then the engine, the repository and the proof. One island per section, each
  * with its content baked in and no props, so nothing but plain data crosses an island boundary. The hero and the
- * bento are static HTML: their pictures are Portato's own components rendered at build time. Their one live part,
- * the photo tile of the bento's chat picture, is drawn again by the picture island once the page is idle.
+ * bento are static HTML: their pictures are Portato's own components rendered at build time. Two islands touch them
+ * once the page is idle: the picture island draws the photo tile of the bento's chat picture again, live, and the
+ * bento island plays each bento picture once as it scrolls into view.
  */
 export default function Landing() {
   return (
@@ -36,6 +38,7 @@ export default function Landing() {
       </main>
       <SiteBottom variant="columns" />
       <LivePictures />
+      <BentoPlay />
     </>
   );
 }

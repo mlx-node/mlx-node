@@ -1,7 +1,7 @@
 // A session page on its Activity tab, put together as pages/session-detail.tsx puts it: the header, the facts panel
 // and the tab strip, then the app's whole Activity part. That page itself imports the transcript (markdown, the code
 // highlighter, the PDF viewer) and the session dialogs, so it is not drawn whole. One part is left out: the app draws
-// `SessionActions` (a "more" menu, from components/session-dialogs) between "Open in Chat" and Refresh, so the picture
+// `SessionActions` (a "more" menu, from components/session-dialogs) between "Open in Chat" and Refresh, so the frame
 // has one button fewer. check-portato-mock compares the shared labels of the two files and counts the app's facts.
 import { ButtonLink } from '@dashboard/components/arc-x/button-link/button-link';
 import { IconButton } from '@dashboard/components/arc-x/icon-button/icon-button';
