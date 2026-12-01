@@ -70,6 +70,38 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 const versioned = (home: string, tag: string) => join(home, '.mlx-node', 'bin', `${tag}${EXE}`);
 const mkdirBin = (home: string) => mkdirSync(join(home, '.mlx-node', 'bin'), { recursive: true });
 
+/**
+ * Download and release-resolution tests exercise `agentAssetName()` with the
+ * host's `process.platform`/`process.arch`, which rejects non-arm64 non-Windows
+ * hosts (including `ubuntu-latest` x64 CI). Override only `process.arch` so
+ * OS-dependent fs/socket/spawn behavior stays authentic to the host.
+ */
+function stubSupportedAgentArch(): () => void {
+  if (process.platform === 'win32' || process.arch === 'arm64') return () => {};
+  const archDesc = Object.getOwnPropertyDescriptor(process, 'arch');
+  Object.defineProperty(process, 'arch', { value: 'arm64', configurable: true, enumerable: true });
+  return () => {
+    if (archDesc !== undefined) Object.defineProperty(process, 'arch', archDesc);
+  };
+}
+
+async function withHostPlatform<T>(
+  platform: NodeJS.Platform,
+  arch: NodeJS.Architecture,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const platformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  const archDesc = Object.getOwnPropertyDescriptor(process, 'arch');
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true, enumerable: true });
+  Object.defineProperty(process, 'arch', { value: arch, configurable: true, enumerable: true });
+  try {
+    return await fn();
+  } finally {
+    if (platformDesc !== undefined) Object.defineProperty(process, 'platform', platformDesc);
+    if (archDesc !== undefined) Object.defineProperty(process, 'arch', archDesc);
+  }
+}
+
 describe('probeAgentInstall', () => {
   it('honors the MLX_AGENT_BIN pin', () => {
     const root = mkdtempSync(join(tmpdir(), 'probe-'));
@@ -237,13 +269,16 @@ describe('probeAgentInstall', () => {
 describe('resolveAgentBinary', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
   let savedTag: string | undefined;
+  let restoreArch = () => {};
 
   beforeEach(() => {
     savedTag = process.env[MLX_AGENT_TAG_ENV];
     delete process.env[MLX_AGENT_TAG_ENV];
+    restoreArch = stubSupportedAgentArch();
     fetchSpy = vi.spyOn(globalThis, 'fetch');
   });
   afterEach(() => {
+    restoreArch();
     if (savedTag === undefined) delete process.env[MLX_AGENT_TAG_ENV];
     else process.env[MLX_AGENT_TAG_ENV] = savedTag;
     fetchSpy.mockRestore();
@@ -383,11 +418,14 @@ describe('resolveAgentBinary', () => {
 
 describe('downloadAgentBinary', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
+  let restoreArch = () => {};
 
   beforeEach(() => {
+    restoreArch = stubSupportedAgentArch();
     fetchSpy = vi.spyOn(globalThis, 'fetch');
   });
   afterEach(() => {
+    restoreArch();
     fetchSpy.mockRestore();
   });
 
@@ -1330,11 +1368,33 @@ describe('downloadAgentBinary', () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it('rejects unsupported host architectures on explicit-tag downloads before hitting the network', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'agent-dl-'));
+    try {
+      const dest = managedAgentBinPath(home);
+      await withHostPlatform('darwin', 'x64', async () => {
+        await expect(downloadAgentBinary(dest, MLX_AGENT_MIN_RELEASE)).rejects.toThrow(
+          `mlx-agent requires Apple Silicon (arm64) on macOS; Intel macOS (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+        );
+      });
+      await withHostPlatform('linux', 'x64', async () => {
+        await expect(downloadAgentBinary(dest, MLX_AGENT_MIN_RELEASE)).rejects.toThrow(
+          `mlx-agent requires arm64 on Linux; Linux (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+        );
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(existsSync(dirname(dest))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('resolveReleaseTag', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
   let savedTag: string | undefined;
+  let restoreArch = () => {};
 
   /** Any parseable digest — resolution only needs the shape, not the value. */
   const DIGEST = 'a'.repeat(64);
@@ -1346,9 +1406,11 @@ describe('resolveReleaseTag', () => {
   beforeEach(() => {
     savedTag = process.env[MLX_AGENT_TAG_ENV];
     delete process.env[MLX_AGENT_TAG_ENV];
+    restoreArch = stubSupportedAgentArch();
     fetchSpy = vi.spyOn(globalThis, 'fetch');
   });
   afterEach(() => {
+    restoreArch();
     if (savedTag === undefined) delete process.env[MLX_AGENT_TAG_ENV];
     else process.env[MLX_AGENT_TAG_ENV] = savedTag;
     fetchSpy.mockRestore();
@@ -1502,11 +1564,7 @@ describe('resolveReleaseTag', () => {
   });
 
   it('rejects Intel macOS before hitting the network, even when pinned', async () => {
-    const platformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
-    const archDesc = Object.getOwnPropertyDescriptor(process, 'arch');
-    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
-    Object.defineProperty(process, 'arch', { value: 'x64', configurable: true });
-    try {
+    await withHostPlatform('darwin', 'x64', async () => {
       await expect(resolveReleaseTag()).rejects.toThrow(
         `mlx-agent requires Apple Silicon (arm64) on macOS; Intel macOS (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
       );
@@ -1515,26 +1573,45 @@ describe('resolveReleaseTag', () => {
         `mlx-agent requires Apple Silicon (arm64) on macOS; Intel macOS (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
       );
       expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      if (platformDesc !== undefined) Object.defineProperty(process, 'platform', platformDesc);
-      if (archDesc !== undefined) Object.defineProperty(process, 'arch', archDesc);
-    }
+    });
+  });
+
+  it('rejects Linux x64 before hitting the network, even when pinned', async () => {
+    await withHostPlatform('linux', 'x64', async () => {
+      await expect(resolveReleaseTag()).rejects.toThrow(
+        `mlx-agent requires arm64 on Linux; Linux (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+      );
+      process.env[MLX_AGENT_TAG_ENV] = MLX_AGENT_MIN_RELEASE;
+      await expect(resolveReleaseTag()).rejects.toThrow(
+        `mlx-agent requires arm64 on Linux; Linux (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
   });
 });
 
 describe('agentAssetName', () => {
-  it('maps supported platforms to their release archive names and rejects Intel macOS', () => {
+  it('maps supported platforms to their release archive names and rejects unsupported hosts', () => {
     expect(agentAssetName('mlx-agent-v0.3.11', 'darwin', 'arm64')).toBe(
       'mlx-agent-mlx-agent-v0.3.11-macos-aarch64.tar.gz',
     );
-    expect(agentAssetName('mlx-agent-v0.3.11', 'linux', 'x64')).toBe(
-      'mlx-agent-mlx-agent-v0.3.11-linux-musl-x86_64.tar.gz',
+    expect(agentAssetName('mlx-agent-v0.3.11', 'linux', 'arm64')).toBe(
+      'mlx-agent-mlx-agent-v0.3.11-linux-musl-aarch64.tar.gz',
+    );
+    expect(agentAssetName('mlx-agent-v0.3.11', 'win32', 'x64')).toBe(
+      'mlx-agent-mlx-agent-v0.3.11-windows-x86_64.tar.gz',
     );
     expect(agentAssetName('mlx-agent-v0.3.11', 'win32', 'arm64')).toBe(
       'mlx-agent-mlx-agent-v0.3.11-windows-aarch64.tar.gz',
     );
     expect(() => agentAssetName('mlx-agent-v0.3.11', 'darwin', 'x64')).toThrow(
       `mlx-agent requires Apple Silicon (arm64) on macOS; Intel macOS (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+    );
+    expect(() => agentAssetName('mlx-agent-v0.3.11', 'linux', 'x64')).toThrow(
+      `mlx-agent requires arm64 on Linux; Linux (x64) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+    );
+    expect(() => agentAssetName('mlx-agent-v0.3.11', 'freebsd', 'x64')).toThrow(
+      `mlx-agent does not support freebsd (x64) starting with ${MLX_AGENT_MIN_RELEASE}.`,
     );
   });
 });

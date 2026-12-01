@@ -210,9 +210,10 @@ const MLX_AGENT_R2_BASE = 'https://dl.portato.si';
 const MLX_AGENT_LATEST_KEY = 'latest';
 
 /**
- * The platform's release asset for `tag`. Linux releases are musl-only: the
- * static binary runs on gnu and musl hosts alike. macOS releases require
- * Apple Silicon (`arm64`) starting with {@link MLX_AGENT_MIN_RELEASE}.
+ * The platform's release asset for `tag`. Linux releases are `arm64`
+ * musl-only (the static binary runs on gnu and musl hosts alike), and macOS
+ * releases require Apple Silicon (`arm64`), starting with
+ * {@link MLX_AGENT_MIN_RELEASE}.
  */
 export function agentAssetName(
   tag: string,
@@ -222,6 +223,13 @@ export function agentAssetName(
   if (platform === 'darwin' && arch !== 'arm64') {
     throw new Error(
       `mlx-agent requires Apple Silicon (arm64) on macOS; Intel macOS (${arch}) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+    );
+  }
+  if (platform !== 'darwin' && platform !== 'win32' && arch !== 'arm64') {
+    throw new Error(
+      platform === 'linux'
+        ? `mlx-agent requires arm64 on Linux; Linux (${arch}) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`
+        : `mlx-agent does not support ${platform} (${arch}) starting with ${MLX_AGENT_MIN_RELEASE}.`,
     );
   }
   const os = platform === 'darwin' ? 'macos' : platform === 'win32' ? 'windows' : 'linux-musl';
