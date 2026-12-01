@@ -76,6 +76,7 @@ fn chat_cfg(max_new_tokens: i32, salt: &str) -> ChatConfig {
         enable_mtp: Some(false),
         mtp_depth: None,
         mtp_adaptive_depth: None,
+        prefix_breakpoint_hints: None,
     }
 }
 
