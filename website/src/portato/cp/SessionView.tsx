@@ -25,6 +25,7 @@ import type { SessionDetailResponse } from '@dashboard/lib/types';
 import { Activity } from '@dashboard/pages/session-detail/activity';
 import { Page, PageHeader } from '@dashboard/shell/page';
 import { GitBranch, RefreshCw } from 'lucide-react';
+import { useState } from 'react';
 
 import { cp } from './answers';
 
@@ -103,6 +104,8 @@ function facts(): KeyValueItem[] {
 
 export function SessionView({ turn }: { turn: number }) {
   const session = data.session;
+  // The app keeps the turn in the route's `?turn=`; here the frame's router never changes the query, so it lives here.
+  const [selected, setSelected] = useState(turn);
   return (
     <Page>
       <PageHeader
@@ -144,8 +147,8 @@ export function SessionView({ turn }: { turn: number }) {
           <Activity
             data={data}
             groups={groups}
-            selected={turn}
-            onSelect={noop}
+            selected={selected}
+            onSelect={setSelected}
             transcriptLink={() => '#'}
             liveQuery={false}
             live={false}
