@@ -14,7 +14,8 @@
  */
 
 // Model classes (for inference)
-export { Qwen3Model } from './stream.js';
+export { Qwen3Model, Qwen3MoeModel } from './stream.js';
+export type { Qwen3MoeConfig, Qwen3MoeContextLimits } from '@mlx-node/core';
 
 // Gemma4 models
 export { Gemma4Model } from './stream.js';

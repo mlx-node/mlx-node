@@ -2704,6 +2704,232 @@ pub(crate) mod recipe {
         }
     }
 
+    /// Qwen3-MoE (`Qwen3MoeForCausalLM`) — standard direct-convention RMSNorm
+    /// (NO Qwen3.5 `+1` shift), GQA with Q/K norm, routed-only sparse MoE
+    /// (`switch_mlp.{gate,up,down}_proj` + 8-bit `mlp.gate` via
+    /// `is_router_gate`), optional dense MLP layers (`mlp_only_layers` /
+    /// `decoder_sparse_step`), and optional FP8 source dequantization.
+    pub(crate) struct Qwen3MoeRecipe;
+
+    impl ConversionRecipe for Qwen3MoeRecipe {
+        fn model_types(&self) -> &'static [&'static str] {
+            &["qwen3_moe"]
+        }
+
+        fn owns_dtype_cast(&self) -> bool {
+            true
+        }
+
+        fn embed_quantizable(&self) -> bool {
+            // Qwen3-MoE loads embeddings through `load_embedding_quantized_or_bf16`
+            // (packed gather-dequant lookup and quantized tied `as_linear`).
+            true
+        }
+
+        fn sym8_supported(&self) -> bool {
+            // 2-D attention / dense MLP projections dispatch sym8; 3-D stacked
+            // `switch_mlp.*` experts stay affine-8 via `sym8_eligible` and
+            // `mlp.gate` stays affine-8 via `is_router_gate`.
+            true
+        }
+
+        fn sanitize(
+            &self,
+            weights: HashMap<String, MxArray>,
+            config: &serde_json::Value,
+            target_dtype_str: &str,
+            tie_word_embeddings: bool,
+            verbose: bool,
+        ) -> Result<HashMap<String, MxArray>> {
+            let target_dtype = parse_target_dtype(target_dtype_str);
+
+            let mut out = HashMap::with_capacity(weights.len());
+            for (k, v) in weights {
+                if k.contains("rotary_emb") {
+                    continue;
+                }
+                if tie_word_embeddings && k.starts_with("lm_head.") {
+                    continue;
+                }
+                out.insert(k, v);
+            }
+
+            // Step 1a — dequantize DeepSeek/HF block-FP8 (`weight_scale_inv`)
+            // pairs, evaluating each tensor immediately so large MoE
+            // checkpoints (e.g. 48x128 experts) do not accumulate lazy chains.
+            let scale_inv_keys: Vec<String> = out
+                .keys()
+                .filter(|k| k.ends_with(".weight_scale_inv"))
+                .cloned()
+                .collect();
+            for scale_key in &scale_inv_keys {
+                let weight_key = scale_key.replace("_scale_inv", "");
+                let scale_inv = out.remove(scale_key).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "qwen3_moe convert: FP8 scale_inv key '{scale_key}' vanished"
+                    ))
+                })?;
+                let weight = out.remove(&weight_key).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "qwen3_moe convert: orphaned FP8 scale '{scale_key}' without matching \
+                         '{weight_key}'"
+                    ))
+                })?;
+                let dequant =
+                    crate::engine::persistence::dequant_fp8(&weight, &scale_inv, target_dtype)?;
+                dequant.eval();
+                out.insert(weight_key, dequant);
+            }
+
+            // Step 1b — dequantize compressed-tensors block-FP8 (`weight_scale`).
+            crate::engine::persistence::dequant_fp8_block_scale(&mut out, target_dtype)?;
+
+            // Step 2 — reject pre-quantized individual experts (cannot be
+            // losslessly stacked into 3-D `switch_mlp.*`).
+            reject_prequantized_qwen_individual_experts(&out)?;
+
+            // Step 3 — normalize fused pre-stacked `experts.{gate_up_proj,down_proj}`
+            // (including suffixless Transformers v5 tensors) into `switch_mlp.*`.
+            let _ = normalize_qwen35_prestacked_experts(&mut out)?;
+
+            // Step 4 — stack individual `experts.{e}.{gate,up,down}_proj.weight`
+            // (evaluating each stacked 3-D tensor immediately) and split any
+            // remaining `switch_mlp.gate_up_proj.*`.
+            let needs_moe_normalize = out.keys().any(|k| {
+                k.contains(".mlp.experts.")
+                    || k.contains(".mlp.switch_mlp.gate_up_proj.")
+                    || k.ends_with(".mlp.switch_mlp.gate_up_proj")
+            });
+            if needs_moe_normalize {
+                let num_experts = config
+                    .get("num_experts")
+                    .or_else(|| config.get("num_local_experts"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+                out = crate::moe::normalize_standard_moe_weights(out, num_experts, "qwen3_moe")?;
+            }
+
+            // Step 5 — cast floating-point tensors to `target_dtype` while
+            // preserving quantized groups and sym8 Float32 `.scales`.
+            cast_and_preserve_sym8(&mut out, target_dtype, |_, _| Ok(false))?;
+
+            // Step 6 — root-cause backstop: reject any non-float `.weight` on
+            // always-dense norms or lacking a recognized quant sidecar.
+            reject_unsided_non_float_weights(
+                &out,
+                "qwen3_moe",
+                |k| k.ends_with("norm.weight"),
+                "RMSNorm",
+                &[".scales", ".weight_scale_inv", ".weight_scale"],
+            )?;
+
+            if verbose {
+                info!("  After qwen3_moe sanitization: {} tensors", out.len());
+            }
+            Ok(out)
+        }
+    }
+
+    /// Dense Qwen3 (`Qwen3ForCausalLM`) — standard direct-convention RMSNorm
+    /// (NO Qwen3.5 `+1` shift), GQA with optional Q/K norm and QKV bias,
+    /// dense SwiGLU MLP, packed embeddings via `load_embedding_quantized_or_bf16`,
+    /// sym8 2-D linear dispatch, and optional FP8 source dequantization.
+    pub(crate) struct Qwen3Recipe;
+
+    impl ConversionRecipe for Qwen3Recipe {
+        fn model_types(&self) -> &'static [&'static str] {
+            &["qwen3"]
+        }
+
+        fn owns_dtype_cast(&self) -> bool {
+            true
+        }
+
+        fn embed_quantizable(&self) -> bool {
+            // Qwen3's inference backend loads embeddings through
+            // `load_embedding_quantized_or_bf16` (packed gather-dequant lookup
+            // and quantized tied `as_linear`).
+            true
+        }
+
+        fn sym8_supported(&self) -> bool {
+            // Every attention and dense MLP projection dispatches sym8 via
+            // `LinearProj` / `MLPVariant` in Qwen3's inference backend.
+            true
+        }
+
+        fn sanitize(
+            &self,
+            weights: HashMap<String, MxArray>,
+            _config: &serde_json::Value,
+            target_dtype_str: &str,
+            tie_word_embeddings: bool,
+            verbose: bool,
+        ) -> Result<HashMap<String, MxArray>> {
+            let target_dtype = parse_target_dtype(target_dtype_str);
+
+            let mut out = HashMap::with_capacity(weights.len());
+            for (k, v) in weights {
+                if k.contains("rotary_emb") {
+                    continue;
+                }
+                if tie_word_embeddings && k.starts_with("lm_head.") {
+                    continue;
+                }
+                out.insert(k, v);
+            }
+
+            // Step 1a — dequantize DeepSeek/HF block-FP8 (`weight_scale_inv`)
+            // pairs, evaluating each tensor immediately so large checkpoints do
+            // not accumulate lazy chains.
+            let scale_inv_keys: Vec<String> = out
+                .keys()
+                .filter(|k| k.ends_with(".weight_scale_inv"))
+                .cloned()
+                .collect();
+            for scale_key in &scale_inv_keys {
+                let weight_key = scale_key.replace("_scale_inv", "");
+                let scale_inv = out.remove(scale_key).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "qwen3 convert: FP8 scale_inv key '{scale_key}' vanished"
+                    ))
+                })?;
+                let weight = out.remove(&weight_key).ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "qwen3 convert: orphaned FP8 scale '{scale_key}' without matching \
+                         '{weight_key}'"
+                    ))
+                })?;
+                let dequant =
+                    crate::engine::persistence::dequant_fp8(&weight, &scale_inv, target_dtype)?;
+                dequant.eval();
+                out.insert(weight_key, dequant);
+            }
+
+            // Step 1b — dequantize compressed-tensors block-FP8 (`weight_scale`).
+            crate::engine::persistence::dequant_fp8_block_scale(&mut out, target_dtype)?;
+
+            // Step 2 — cast floating-point tensors to `target_dtype` while
+            // preserving quantized groups and sym8 Float32 `.scales`.
+            cast_and_preserve_sym8(&mut out, target_dtype, |_, _| Ok(false))?;
+
+            // Step 3 — root-cause backstop: reject any non-float `.weight` on
+            // always-dense norms or lacking a recognized quant sidecar.
+            reject_unsided_non_float_weights(
+                &out,
+                "qwen3",
+                |k| k.ends_with("norm.weight"),
+                "RMSNorm",
+                &[".scales", ".weight_scale_inv", ".weight_scale"],
+            )?;
+
+            if verbose {
+                info!("  After qwen3 sanitization: {} tensors", out.len());
+            }
+            Ok(out)
+        }
+    }
+
     /// Ranking owns a separate projector and never emits an LM head.
     pub(crate) struct JinaRerankerRecipe;
     impl ConversionRecipe for JinaRerankerRecipe {
@@ -2787,6 +3013,8 @@ pub(crate) mod recipe {
         (&["gemma4", "gemma4_unified"], || Box::new(Gemma4Recipe)),
         (&["nemotron_h"], || Box::new(NemotronHRecipe)),
         (&["k2_horizon"], || Box::new(K2HorizonRecipe)),
+        (&["qwen3_moe"], || Box::new(Qwen3MoeRecipe)),
+        (&["qwen3"], || Box::new(Qwen3Recipe)),
     ];
 
     /// Every convertible `model_type` the registry accepts, in dispatch order
@@ -2910,9 +3138,9 @@ const VALID_QUANT_MODES: &[&str] = &["affine", "mxfp4", "mxfp8", "nvfp4", "sym8"
 
 /// Reject conversion-time quantization for a family whose Rust runtime only
 /// constructs dense weights. Convertible families use the same recipe registry
-/// that selects sanitization. Runtime-only Qwen3/Harrier types have no conversion
-/// recipe, so they are rejected explicitly instead of falling through to the
-/// later unknown-type error after input I/O.
+/// that selects sanitization. Runtime-only Harrier has no conversion recipe, so
+/// it is rejected explicitly instead of falling through to the later
+/// unknown-type error after input I/O.
 fn reject_dense_only_family_quantization(
     model_type: Option<&str>,
     do_quantize: bool,
@@ -2924,7 +3152,7 @@ fn reject_dense_only_family_quantization(
     let Some(model_type) = model_type else {
         return Ok(());
     };
-    let is_dense_only = matches!(model_type, "qwen3" | "harrier")
+    let is_dense_only = model_type == "harrier"
         || recipe::recipe_for(model_type).is_some_and(|recipe| !recipe.quantization_supported());
     if !is_dense_only {
         return Ok(());
@@ -3006,9 +3234,9 @@ fn validate_nemotron_h_ingest_options(
 /// This closes the direct-NAPI/default-converter path where `model_type` was
 /// omitted: the generic converter would otherwise pack weights without ever
 /// selecting a family recipe. Harrier's published Qwen3-base configs use
-/// `architectures: ["Qwen3Model"]`; causal Qwen3 uses
-/// `Qwen3ForCausalLM`. Both runtimes are dense-only, but naming the resolved
-/// family keeps the rejection actionable.
+/// `model_type: "qwen3"` + `architectures: ["Qwen3Model"]`, while causal Qwen3
+/// uses `Qwen3ForCausalLM` (and now supports quantized inference). Naming the
+/// resolved family keeps the rejection actionable.
 fn dense_only_source_family(config: &serde_json::Value) -> Option<&'static str> {
     let raw_model_type = config.get("model_type").and_then(|v| v.as_str())?;
     match raw_model_type {
@@ -3027,7 +3255,7 @@ fn dense_only_source_family(config: &serde_json::Value) -> Option<&'static str> 
             {
                 Some("Harrier")
             } else {
-                Some("Qwen3")
+                None
             }
         }
         _ => None,
@@ -3040,12 +3268,21 @@ fn reject_implicit_dense_only_source_quantization(
     do_quantize: bool,
     quant_mode: &str,
 ) -> Result<()> {
-    if !do_quantize || requested_model_type.is_some() {
+    if !do_quantize {
         return Ok(());
     }
     let Some(family) = dense_only_source_family(config) else {
         return Ok(());
     };
+    // An explicit family is handled by the recipe / unknown-family validation
+    // path, EXCEPT Harrier checkpoints whose `config.json` carries
+    // `model_type: "qwen3"` + `architectures: ["Qwen3Model"]`: passing
+    // `model_type: Some("qwen3")` must not bypass Harrier's dense-only guard.
+    if requested_model_type.is_some()
+        && !(requested_model_type == Some("qwen3") && family == "Harrier")
+    {
+        return Ok(());
+    }
     Err(Error::from_reason(format!(
         "Source config resolves to the dense-only {family} runtime, which does not support \
          --quantize (requested mode '{quant_mode}') or consume packed weights and quantization \
@@ -3349,8 +3586,8 @@ async fn convert_model_inner(options: ConversionOptions) -> Result<ConversionRes
             .is_some_and(|r| r.sym8_supported());
         if !sym8_supported {
             return Err(Error::from_reason(format!(
-                "sym8 is currently supported for model types qwen3_5, \
-                 qwen3_5_moe, lfm2, lfm2_moe, and gemma4 only (got {:?}); \
+                "sym8 is currently supported for model types qwen3, qwen3_5, \
+                 qwen3_5_moe, qwen3_moe, lfm2, lfm2_moe, gemma4, and k2_horizon only (got {:?}); \
                  other families' loaders have no sym8 dispatch",
                 model_type.as_deref()
             )));
@@ -12193,6 +12430,8 @@ mod tests {
                 "gemma4_unified",
                 "nemotron_h",
                 "k2_horizon",
+                "qwen3_moe",
+                "qwen3",
             ],
             "registry key order feeds the unknown-model-type error text"
         );
@@ -12212,7 +12451,14 @@ mod tests {
                 r.owns_dtype_cast(),
                 matches!(
                     mt,
-                    "qwen3_5_moe" | "qwen3_5" | "lfm2_moe" | "lfm2" | "nemotron_h" | "k2_horizon"
+                    "qwen3"
+                        | "qwen3_5_moe"
+                        | "qwen3_5"
+                        | "qwen3_moe"
+                        | "lfm2_moe"
+                        | "lfm2"
+                        | "nemotron_h"
+                        | "k2_horizon"
                 ),
                 "{mt}: owns_dtype_cast mismatch vs inline has_custom_sanitizer"
             );
@@ -12224,22 +12470,26 @@ mod tests {
                     mt,
                     "jina_reranker"
                         | "xlm_roberta_reranker"
+                        | "qwen3"
                         | "qwen3_asr"
                         | "lfm2"
                         | "lfm2_moe"
                         | "k2_horizon"
+                        | "qwen3_moe"
                 ),
                 "{mt}: embed_quantizable mismatch vs inline match"
             );
 
-            // qwen3_5_moe dispatches sym8 on its non-expert sublayers only:
-            // 3-D stacked experts stay convert-forced affine-8.
+            // qwen3_5_moe and qwen3_moe dispatch sym8 on their non-expert
+            // sublayers only: 3-D stacked experts stay convert-forced affine-8.
             assert_eq!(
                 r.sym8_supported(),
                 matches!(
                     mt,
-                    "qwen3_5"
+                    "qwen3"
+                        | "qwen3_5"
                         | "qwen3_5_moe"
+                        | "qwen3_moe"
                         | "lfm2"
                         | "lfm2_moe"
                         | "gemma4"
@@ -12367,14 +12617,14 @@ mod tests {
     /// generic packer cannot be reached for any dense-only runtime.
     #[test]
     fn dense_only_families_reject_every_supported_quant_mode_before_packing() {
-        for model_type in ["paddleocr-vl", "qianfan-ocr", "qwen3", "harrier"] {
+        for model_type in ["paddleocr-vl", "qianfan-ocr", "harrier"] {
             for mode in VALID_QUANT_MODES {
                 let err = reject_dense_only_family_quantization(
                     Some(model_type),
                     /* do_quantize */ true,
                     mode,
                 )
-                .expect_err("dense-only OCR runtime must reject quantization");
+                .expect_err("dense-only runtime must reject quantization");
                 let message = &err.reason;
                 assert!(message.contains(model_type), "{message}");
                 assert!(message.contains(mode), "{message}");
@@ -12382,8 +12632,19 @@ mod tests {
             }
         }
 
-        // Dense conversion stays available, and quant-capable families are not
-        // accidentally narrowed by the new capability flag.
+        // Dense conversion stays available, and quant-capable families (including
+        // dense causal qwen3) are not accidentally narrowed by the capability flag.
+        for mode in VALID_QUANT_MODES {
+            assert!(
+                reject_dense_only_family_quantization(
+                    Some("qwen3"),
+                    /* do_quantize */ true,
+                    mode,
+                )
+                .is_ok(),
+                "qwen3 now supports quantized conversion in mode {mode}"
+            );
+        }
         assert!(
             reject_dense_only_family_quantization(
                 Some("paddleocr-vl"),
@@ -12601,7 +12862,7 @@ mod tests {
         ));
         let input = base.join("absent-input");
 
-        for model_type in ["paddleocr-vl", "qianfan-ocr", "qwen3", "harrier"] {
+        for model_type in ["paddleocr-vl", "qianfan-ocr", "harrier"] {
             for mode in VALID_QUANT_MODES {
                 let output = base.join(format!("{model_type}-{mode}"));
                 let result = convert_model(ConversionOptions {
@@ -12658,22 +12919,20 @@ mod tests {
                 }),
                 "Harrier",
             ),
-            (
-                serde_json::json!({
-                    "model_type": "qwen3",
-                    "architectures": ["Qwen3ForCausalLM"],
-                }),
-                "Qwen3",
-            ),
-            (serde_json::json!({ "model_type": "qwen3" }), "Qwen3"),
         ] {
             assert_eq!(dense_only_source_family(&config), Some(expected));
         }
 
-        assert_eq!(
-            dense_only_source_family(&serde_json::json!({ "model_type": "qwen3_5" })),
-            None
-        );
+        for config in [
+            serde_json::json!({
+                "model_type": "qwen3",
+                "architectures": ["Qwen3ForCausalLM"],
+            }),
+            serde_json::json!({ "model_type": "qwen3" }),
+            serde_json::json!({ "model_type": "qwen3_5" }),
+        ] {
+            assert_eq!(dense_only_source_family(&config), None);
+        }
     }
 
     /// With no explicit family, source config must still reject every public
@@ -12709,13 +12968,6 @@ mod tests {
                 serde_json::json!({
                     "model_type": "qwen3",
                     "architectures": ["Qwen3Model"],
-                }),
-            ),
-            (
-                "qwen3",
-                serde_json::json!({
-                    "model_type": "qwen3",
-                    "architectures": ["Qwen3ForCausalLM"],
                 }),
             ),
         ] {
@@ -22595,7 +22847,14 @@ mod tests {
             !dtype_cast_owned_by_sanitizer(None),
             "no effective family means the generic cast runs"
         );
-        assert!(!dtype_cast_owned_by_sanitizer(Some("qwen3")));
+        assert!(
+            dtype_cast_owned_by_sanitizer(Some("qwen3")),
+            "qwen3 recipe owns its dtype cast"
+        );
+        assert!(
+            !dtype_cast_owned_by_sanitizer(Some("gemma4")),
+            "gemma4 relies on the generic dtype cast"
+        );
         // The registry gate pins owns_dtype_cast per family; this pins WHICH
         // model type the driver feeds it.
     }

@@ -19,6 +19,7 @@ import {
   NemotronHModel as NativeNemotronHModel,
   QianfanOCRModel,
   Qwen3Model as NativeQwen3Model,
+  Qwen3MoeModel as NativeQwen3MoeModel,
   Qwen35Model as NativeQwen35Model,
   Qwen35MoeModel as NativeQwen35MoeModel,
   Qwen4ExpModel as NativeQwen4ExpModel,
@@ -50,6 +51,7 @@ import {
   MuseGlimmerModel,
   NemotronHModel,
   Qwen3Model,
+  Qwen3MoeModel,
   Qwen35Model,
   Qwen35MoeModel,
   Qwen4ExpModel,
@@ -114,6 +116,10 @@ const LOADER_BINDINGS = {
   qwen3: {
     load: (modelPath: string) => Qwen3Model.load(modelPath),
     nativeModelClass: NativeQwen3Model,
+  },
+  qwen3_moe: {
+    load: (modelPath: string) => Qwen3MoeModel.load(modelPath),
+    nativeModelClass: NativeQwen3MoeModel,
   },
   qwen3_5: {
     load: (modelPath: string, options?: LoadModelOptions) =>

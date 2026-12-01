@@ -4,7 +4,12 @@ import { open, stat } from 'node:fs/promises';
 import { dirname, extname, join } from 'node:path';
 
 import { MODEL_FAMILY_DATA, matchFamily, type ModelType } from './family-data.js';
-import { readGgufArchitecture, readGgufDiscoveryMetadataSync, type GgufDiscoveryMetadata } from './gguf-metadata.js';
+import {
+  readGgufArchitecture,
+  readGgufDiscoveryMetadata,
+  readGgufDiscoveryMetadataSync,
+  type GgufDiscoveryMetadata,
+} from './gguf-metadata.js';
 
 export {
   readGgufArchitecture,
@@ -131,6 +136,22 @@ export function ggufArchitectureModelType(architecture: string): ModelType | und
   return GGUF_ARCHITECTURE_MODEL_TYPES.get(architecture);
 }
 
+/**
+ * The family whose native direct-GGUF loader accepts a GGUF header described
+ * by `metadata`, or `undefined`.
+ *
+ * Mirrors native `is_qwen3_dense_main_gguf` (`crates/mlx-core/src/utils/gguf.rs`):
+ * older Qwen3.5 hybrid (and MoE) checkpoints can carry `general.architecture = "qwen3"`
+ * with hybrid/MoE metadata or tensors and are rejected by the dense Qwen3 loader.
+ */
+export function ggufHeaderModelType(
+  metadata: Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense'>,
+): ModelType | undefined {
+  const modelType = ggufArchitectureModelType(metadata.architecture);
+  if (modelType === 'qwen3' && metadata.isQwen3NonDense === true) return undefined;
+  return modelType;
+}
+
 export async function readModelConfig(modelDir: string): Promise<unknown> {
   const file = await open(join(modelDir, 'config.json'), constants.O_RDONLY | constants.O_NONBLOCK);
   try {
@@ -184,7 +205,7 @@ async function detectQwen35Sidecar(sidecarDir: string, allowClef: boolean): Prom
 /** The loader can supply its native header validator without changing family selection. */
 export async function detectModelType(
   modelPath: string,
-  readArchitecture: (path: string) => string | Promise<string> = readGgufArchitecture,
+  readArchitecture?: (path: string) => string | Promise<string>,
 ): Promise<ModelType> {
   const isGguf = extname(modelPath).toLowerCase() === '.gguf';
   const sidecarDir = isGguf ? dirname(modelPath) : modelPath;
@@ -197,9 +218,32 @@ export async function detectModelType(
     config = await readModelConfig(sidecarDir);
   } catch (error) {
     if (isGguf && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-      const architecture = await readArchitecture(modelPath);
-      const type = ggufArchitectureModelType(architecture);
-      if (type === undefined) throw new Error(`Unsupported GGUF architecture "${architecture}" in ${modelPath}`);
+      let metadata: Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense'>;
+      if (readArchitecture === undefined || readArchitecture === readGgufArchitecture) {
+        metadata = await readGgufDiscoveryMetadata(modelPath);
+      } else {
+        const architecture = await readArchitecture(modelPath);
+        if (architecture === 'qwen3') {
+          let isQwen3NonDense: boolean | undefined;
+          try {
+            isQwen3NonDense = (await readGgufDiscoveryMetadata(modelPath)).isQwen3NonDense;
+          } catch (metaError) {
+            if ((metaError as NodeJS.ErrnoException).code !== 'ENOENT') throw metaError;
+          }
+          metadata = { architecture, ...(isQwen3NonDense ? { isQwen3NonDense: true } : {}) };
+        } else {
+          metadata = { architecture };
+        }
+      }
+      const type = ggufHeaderModelType(metadata);
+      if (type === undefined) {
+        if (metadata.architecture === 'qwen3' && metadata.isQwen3NonDense) {
+          throw new Error(
+            `Unsupported non-dense GGUF with general.architecture "qwen3" in ${modelPath}: dense Qwen3 loader rejects Qwen3.5 hybrid and MoE headers`,
+          );
+        }
+        throw new Error(`Unsupported GGUF architecture "${metadata.architecture}" in ${modelPath}`);
+      }
       if (type === 'qwen3_5') {
         const promoted = await detectQwen35Sidecar(sidecarDir, false);
         if (promoted) return promoted;

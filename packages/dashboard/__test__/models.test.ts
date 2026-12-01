@@ -2176,4 +2176,76 @@ describe('catalog blocker: what is in the way, measured without following or ope
     writeFileSync(join(dir, 'real.bin'), 'abc');
     expect(summarizeForeignEntry(dir)).toMatchObject({ fileCount: 3, sizeBytes: 3, truncated: false });
   });
+
+  it('omits split legacy hybrid qwen3 GGUFs whose non-dense descriptors live only on shard 2 and invalidates header cache when shard 2 changes', () => {
+    const u32 = (value: number): Buffer => {
+      const buf = Buffer.alloc(4);
+      buf.writeUInt32LE(value);
+      return buf;
+    };
+    const u64 = (value: number): Buffer => {
+      const buf = Buffer.alloc(8);
+      buf.writeBigUInt64LE(BigInt(value));
+      return buf;
+    };
+    const str = (value: string): Buffer => Buffer.concat([u64(Buffer.byteLength(value)), Buffer.from(value)]);
+    const buildShard = (kv: ReadonlyArray<readonly [string, string | number]>, tensors: readonly string[]): Buffer =>
+      Buffer.concat([
+        Buffer.from('GGUF'),
+        u32(3),
+        u64(tensors.length),
+        u64(kv.length),
+        ...kv.map(([key, value]) =>
+          typeof value === 'string'
+            ? Buffer.concat([str(key), u32(8), str(value)])
+            : Buffer.concat([str(key), u32(4), u32(value)]),
+        ),
+        ...tensors.map((name, index) => Buffer.concat([str(name), u32(2), u64(8), u64(8), u32(0), u64(index * 256)])),
+      ]);
+
+    const repoDir = join(modelsDir, 'qwen3-split-check');
+    mkdirSync(repoDir);
+    const shard1 = join(repoDir, 'Qwen3-Split-Q4_K_M-00001-of-00002.gguf');
+    const shard2 = join(repoDir, 'Qwen3-Split-Q4_K_M-00002-of-00002.gguf');
+    writeFileSync(
+      shard1,
+      buildShard(
+        [
+          ['general.architecture', 'qwen3'],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+    );
+    writeFileSync(
+      shard2,
+      buildShard(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.attn_q.weight', 'blk.1.ffn_gate.weight'],
+      ),
+    );
+    expect(isModelPresent(repoDir)).toBe(true);
+    expect(discoverLocalModels(modelsDir).models.map((m) => [m.name, m.modelType])).toContainEqual([
+      'qwen3-split-check',
+      'qwen3',
+    ]);
+
+    // Replace shard 2 (keeping shard 1 untouched) with a hybrid shard omitting general.architecture.
+    writeFileSync(
+      shard2,
+      buildShard(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.ssm_a', 'blk.1.ffn_gate_exps.weight'],
+      ),
+    );
+    expect(isModelPresent(repoDir)).toBe(false);
+    expect(discoverLocalModels(modelsDir).models.map((m) => m.name)).not.toContain('qwen3-split-check');
+  });
 });

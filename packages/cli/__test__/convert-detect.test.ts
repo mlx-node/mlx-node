@@ -89,6 +89,8 @@ describe('CONVERT_DETECT row semantics', () => {
     ['muse_glimmer', 'muse_glimmer'],
     ['nemotron_h', 'nemotron_h'],
     ['k2_horizon', 'k2_horizon'],
+    ['qwen3_moe', 'qwen3_moe'],
+    ['qwen3', 'qwen3'],
   ])("maps raw model_type '%s' to '%s'", (raw, out) => {
     expect(detectConvertModelType({ model_type: raw })).toBe(out);
   });
@@ -97,15 +99,39 @@ describe('CONVERT_DETECT row semantics', () => {
     ['Gemma4UnifiedForConditionalGeneration', 'gemma4_unified'],
     ['NemotronHForCausalLM', 'nemotron_h'],
     ['K2HorizonForCausalLM', 'k2_horizon'],
-  ])("detects an architecture-only config with '%s' as '%s'", (architecture, out) => {
+    ['Qwen3MoeForCausalLM', 'qwen3_moe'],
+  ])("detects an architecture-only config with '%s' as '%s' (array and scalar)", (architecture, out) => {
     expect(detectConvertModelType({ architectures: [architecture] })).toBe(out);
+    expect(detectConvertModelType({ architectures: architecture })).toBe(out);
   });
 
-  it('yields undefined for an unmatched model_type (deliberate generic conversion, e.g. qwen3)', () => {
-    expect(detectConvertModelType({ model_type: 'qwen3' })).toBeUndefined();
-    expect(detectConvertModelType({ model_type: 'qwen3', architectures: ['Qwen3ForCausalLM'] })).toBeUndefined();
+  it('routes causal Qwen3 to qwen3 while keeping Harrier embedding checkpoints off the qwen3 recipe', () => {
+    expect(detectConvertModelType({ model_type: 'qwen3' })).toBe('qwen3');
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: ['Qwen3ForCausalLM'] })).toBe('qwen3');
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: 'Qwen3ForCausalLM' })).toBe('qwen3');
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: ['Qwen3Model', 'Qwen3ForCausalLM'] })).toBe(
+      'qwen3',
+    );
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: ['Qwen3Model'] })).toBeUndefined();
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: 'Qwen3Model' })).toBeUndefined();
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: ['Qwen3MoeForCausalLM'] })).toBe('qwen3_moe');
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: 'Qwen3MoeForCausalLM' })).toBe('qwen3_moe');
+    expect(detectConvertModelType({ architectures: 'Qwen3MoeForCausalLM' })).toBe('qwen3_moe');
+    expect(detectConvertModelType({ model_type: 'qwen3', architectures: 'JinaForRanking' })).toBe('jina_reranker');
+    expect(
+      detectConvertModelType({ model_type: 'qwen3', architectures: ['Gemma4UnifiedForConditionalGeneration'] }),
+    ).toBe('gemma4_unified');
+    expect(
+      detectConvertModelType({ model_type: 'qwen3', architectures: 'Gemma4UnifiedForConditionalGeneration' }),
+    ).toBe('gemma4_unified');
+  });
+
+  it('yields undefined for an unmatched model_type (deliberate generic conversion)', () => {
+    expect(detectConvertModelType({ model_type: 'llama' })).toBeUndefined();
+    expect(detectConvertModelType({ model_type: 'harrier' })).toBeUndefined();
     expect(detectConvertModelType({})).toBeUndefined();
-    expect(detectConvertModelType({ architectures: 'NemotronHForCausalLM' })).toBeUndefined();
+    expect(detectConvertModelType({ architectures: 123 })).toBeUndefined();
+    expect(detectConvertModelType({ architectures: [123] })).toBeUndefined();
   });
 });
 

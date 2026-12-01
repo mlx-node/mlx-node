@@ -208,6 +208,16 @@ impl RMSNorm {
         &self.weight
     }
 
+    /// The weight (scale) parameter, borrowed.
+    pub fn weight_ref(&self) -> &MxArray {
+        &self.weight
+    }
+
+    /// The epsilon (`f64`) configured on this layer.
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+
     /// The epsilon exactly as [`Self::forward`] hands it to `fast::rms_norm`.
     pub fn eps_f32(&self) -> f32 {
         self.eps as f32

@@ -10,6 +10,8 @@ mod config;
 mod generation;
 mod model;
 pub mod persistence;
+#[cfg(test)]
+mod tests;
 
 // Public re-exports
 pub use config::*;

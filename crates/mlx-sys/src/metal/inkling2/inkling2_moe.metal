@@ -46,26 +46,6 @@ inline float dot_4x4_half(const thread half4 (&w)[4], const thread float4 (&x)[4
          (dot(float4(w[2]), x[2]) + dot(float4(w[3]), x[3]));
 }
 
-// Load 32 BF16 activations into two float4[4] packs using 4 parallel 128-bit uint4 loads.
-inline void load_bf16_32(
-    device const bfloat *src,
-    thread float4 (&x0)[4],
-    thread float4 (&x1)[4]) {
-  const device uint4 *p = reinterpret_cast<device const uint4 *>(src);
-  const uint4 a = p[0];
-  const uint4 b = p[1];
-  const uint4 c = p[2];
-  const uint4 d = p[3];
-  x0[0] = float4(as_type<bfloat4>(a.xy));
-  x0[1] = float4(as_type<bfloat4>(a.zw));
-  x0[2] = float4(as_type<bfloat4>(b.xy));
-  x0[3] = float4(as_type<bfloat4>(b.zw));
-  x1[0] = float4(as_type<bfloat4>(c.xy));
-  x1[1] = float4(as_type<bfloat4>(c.zw));
-  x1[2] = float4(as_type<bfloat4>(d.xy));
-  x1[3] = float4(as_type<bfloat4>(d.zw));
-}
-
 // Exact FP8 E4M3FN decode (matches mlx/backend/metal/kernels/fp8.h bit-for-bit).
 inline float inkling2_decode_fp8_e4m3(uint8_t bits) {
   const uint16_t v = bits & 127u;
@@ -129,13 +109,6 @@ inline float inkling2_read_f16_scale(device const uchar *ptr, ulong idx) {
   return float(reinterpret_cast<device const half *>(ptr)[idx]);
 }
 
-inline float inkling2_moe_read_f32(device const uchar *ptr, ulong idx, uint is_f32) {
-  if (is_f32 != 0u) {
-    return reinterpret_cast<device const float *>(ptr)[idx];
-  }
-  return float(reinterpret_cast<device const bfloat *>(ptr)[idx]);
-}
-
 inline float inkling2_moe_sigmoid(float x) {
   return 1.0f / (1.0f + exp(-x));
 }
@@ -195,32 +168,6 @@ inline float dot_q8_sym_16_accum(float acc, uint4 p, const thread float4 (&x)[4]
   return acc;
 }
 
-// Unpack 4 consecutive 5-bit unsigned codes (0..31) from the low 20 bits of `bits20`.
-inline uchar4 unpack_q5k_4(uint bits20) {
-  return uchar4(
-      uchar(bits20 & 31u),
-      uchar((bits20 >> 5u) & 31u),
-      uchar((bits20 >> 10u) & 31u),
-      uchar((bits20 >> 15u) & 31u));
-}
-
-// Unpack one 32-element RowMajor Q5_K group (5 uint32 words = 160 bits, LSB-first) into 8 uchar4 regs.
-inline void decode_q5k_32_regs(const device uint *w_ptr, thread uchar4 (&cw)[8]) {
-  const uint w0 = w_ptr[0];
-  const uint w1 = w_ptr[1];
-  const uint w2 = w_ptr[2];
-  const uint w3 = w_ptr[3];
-  const uint w4 = w_ptr[4];
-  cw[0] = unpack_q5k_4(w0);
-  cw[1] = unpack_q5k_4((w0 >> 20u) | (w1 << 12u));
-  cw[2] = unpack_q5k_4(w1 >> 8u);
-  cw[3] = unpack_q5k_4((w1 >> 28u) | (w2 << 4u));
-  cw[4] = unpack_q5k_4((w2 >> 16u) | (w3 << 16u));
-  cw[5] = unpack_q5k_4(w3 >> 4u);
-  cw[6] = unpack_q5k_4((w3 >> 24u) | (w4 << 8u));
-  cw[7] = unpack_q5k_4(w4 >> 12u);
-}
-
 inline float dot_q5k_32_regs(
     const thread uchar4 (&cw)[8],
     const thread float4 (&x0)[4],
@@ -238,16 +185,6 @@ inline float dot_q5k_32_regs(
 
 inline float4 sum_bf16_16_v4(const thread float4 (&x)[4]) {
   return (x[0] + x[1]) + (x[2] + x[3]);
-}
-
-template <int KLanes>
-inline float reduce_k_lanes(float v) {
-  if constexpr (KLanes >= 32) v += simd_shuffle_down(v, 16);
-  if constexpr (KLanes >= 16) v += simd_shuffle_down(v, 8);
-  if constexpr (KLanes >= 8)  v += simd_shuffle_down(v, 4);
-  if constexpr (KLanes >= 4)  v += simd_shuffle_down(v, 2);
-  if constexpr (KLanes >= 2)  v += simd_shuffle_down(v, 1);
-  return v;
 }
 
 // ============================================================================
@@ -310,8 +247,8 @@ inkling2_moe_m1_gate_up_situ_nvfp4(
     acc_u += inkling2_decode_fp8_e4m3_x16384(us_row[g]) * dot_4x4_half(wv, xv);
   }
 
-  acc_g = reduce_k_lanes<16>(acc_g);
-  acc_u = reduce_k_lanes<16>(acc_u);
+  acc_g = moe_reduce_k_lanes<16>(acc_g);
+  acc_u = moe_reduce_k_lanes<16>(acc_u);
   if (k_lane == 0u) {
     const float outer_s = (p.flags & 2u) ? gu_outer[expert] : 1.0f;
     const bool round_bf16 = (p.flags & 8u) != 0u;
@@ -372,7 +309,7 @@ inkling2_moe_m1_gate_up_situ_q8(
       const uint4 up0 = uw_u4[g * 2u];
       const uint4 up1 = uw_u4[g * 2u + 1u];
       float4 x0[4], x1[4];
-      load_bf16_32(x + (g << 5u), x0, x1);
+      moe_load_bf16_32(x + (g << 5u), x0, x1);
       const float gd = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, gp0, x0), gp1, x1);
       const float ud = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, up0, x0), up1, x1);
       acc_g += gs * gd;
@@ -389,7 +326,7 @@ inkling2_moe_m1_gate_up_situ_q8(
       const uint4 up0 = uw_u4[g * 2u];
       const uint4 up1 = uw_u4[g * 2u + 1u];
       float4 x0[4], x1[4];
-      load_bf16_32(x + (g << 5u), x0, x1);
+      moe_load_bf16_32(x + (g << 5u), x0, x1);
       const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1);
       const float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
       const float gd = dot_q8_16_accum(dot_q8_16_accum(0.0f, gp0, x0), gp1, x1);
@@ -399,8 +336,8 @@ inkling2_moe_m1_gate_up_situ_q8(
     }
   }
 
-  acc_g = reduce_k_lanes<8>(acc_g);
-  acc_u = reduce_k_lanes<8>(acc_u);
+  acc_g = moe_reduce_k_lanes<8>(acc_g);
+  acc_u = moe_reduce_k_lanes<8>(acc_u);
   if (k_lane == 0u) {
     const bool round_bf16 = (p.flags & 8u) != 0u;
     act_out[ulong(slot) * p.intermediate + col] = inkling2_moe_situ_epilogue(
@@ -453,13 +390,13 @@ inkling2_moe_m1_gate_up_situ_mxfp8(
     decode_mxfp8_32_half_unscaled(reinterpret_cast<device const uint4 *>(gw_row + ulong(g) * 32ul), gw);
     decode_mxfp8_32_half_unscaled(reinterpret_cast<device const uint4 *>(uw_row + ulong(g) * 32ul), uw);
     float4 x0[4], x1[4];
-    load_bf16_32(x + (g << 5u), x0, x1);
+    moe_load_bf16_32(x + (g << 5u), x0, x1);
     acc_g += gs * dot_mxfp8_32_regs(gw, x0, x1);
     acc_u += us * dot_mxfp8_32_regs(uw, x0, x1);
   }
 
-  acc_g = reduce_k_lanes<8>(acc_g);
-  acc_u = reduce_k_lanes<8>(acc_u);
+  acc_g = moe_reduce_k_lanes<8>(acc_g);
+  acc_u = moe_reduce_k_lanes<8>(acc_u);
   if (k_lane == 0u) {
     const bool round_bf16 = (p.flags & 8u) != 0u;
     act_out[ulong(slot) * p.intermediate + col] = inkling2_moe_situ_epilogue(
@@ -529,18 +466,18 @@ inkling2_moe_m1_gate_up_situ_q5k(
     const float us = float(udm.x) * float(usm.x);
     const float ub = -(float(udm.y) * float(usm.y));
     uchar4 gw[8], uw[8];
-    decode_q5k_32_regs(gw_row + ulong(g) * 5ul, gw);
-    decode_q5k_32_regs(uw_row + ulong(g) * 5ul, uw);
+    moe_decode_q5_32_regs(gw_row + ulong(g) * 5ul, gw);
+    moe_decode_q5_32_regs(uw_row + ulong(g) * 5ul, uw);
     float4 x0[4], x1[4];
-    load_bf16_32(x + (g << 5u), x0, x1);
+    moe_load_bf16_32(x + (g << 5u), x0, x1);
     const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1);
     const float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
     acc_g += gs * dot_q5k_32_regs(gw, x0, x1) + gb * x_sum;
     acc_u += us * dot_q5k_32_regs(uw, x0, x1) + ub * x_sum;
   }
 
-  acc_g = reduce_k_lanes<8>(acc_g);
-  acc_u = reduce_k_lanes<8>(acc_u);
+  acc_g = moe_reduce_k_lanes<8>(acc_g);
+  acc_u = moe_reduce_k_lanes<8>(acc_u);
   if (k_lane == 0u) {
     const bool round_bf16 = (p.flags & 8u) != 0u;
     act_out[ulong(slot) * p.intermediate + col] = inkling2_moe_situ_epilogue(
@@ -593,7 +530,7 @@ inkling2_moe_m1_down_combine_nvfp4(
         acc += inkling2_decode_fp8_e4m3_x16384(s_row[g]) * dot_4x4_half(wv, xv);
       }
     }
-    acc = reduce_k_lanes<8>(acc);
+    acc = moe_reduce_k_lanes<8>(acc);
     if (k_lane == 0u) {
       // Preserve exact BF16 boundary of down_proj before gamma-weighted FP32 combine!
       slot_vals[slot][r_id] = float(bfloat(acc));
@@ -660,7 +597,7 @@ inkling2_moe_m1_down_combine_sconv_nvfp4(
         acc += inkling2_decode_fp8_e4m3_x16384(s_row[g]) * dot_4x4_half(wv, xv);
       }
     }
-    acc = reduce_k_lanes<8>(acc);
+    acc = moe_reduce_k_lanes<8>(acc);
     if (k_lane == 0u) {
       slot_vals[slot][r_id] = float(bfloat(acc));
     }
@@ -678,23 +615,23 @@ inkling2_moe_m1_down_combine_sconv_nvfp4(
     }
     const float x0 = float(moe_b);
     const uint h_f32 = pc.hist_f32_mask & 1u;
-    const float x3 = inkling2_moe_read_f32(hist_in, 0ul * ulong(D) + col, h_f32);
-    const float x2 = inkling2_moe_read_f32(hist_in, 1ul * ulong(D) + col, h_f32);
-    const float x1 = inkling2_moe_read_f32(hist_in, 2ul * ulong(D) + col, h_f32);
+    const float x3 = moe_read_f32(hist_in, 0ul * ulong(D) + col, h_f32);
+    const float x2 = moe_read_f32(hist_in, 1ul * ulong(D) + col, h_f32);
+    const float x1 = moe_read_f32(hist_in, 2ul * ulong(D) + col, h_f32);
 
     const uint w_f32 = pc.flags & 1u;
     const ulong wb = ulong(col) * 4ul;
-    const float w3 = inkling2_moe_read_f32(post_w, wb + 0ul, w_f32);
-    const float w2 = inkling2_moe_read_f32(post_w, wb + 1ul, w_f32);
-    const float w1 = inkling2_moe_read_f32(post_w, wb + 2ul, w_f32);
-    const float w0 = inkling2_moe_read_f32(post_w, wb + 3ul, w_f32);
+    const float w3 = moe_read_f32(post_w, wb + 0ul, w_f32);
+    const float w2 = moe_read_f32(post_w, wb + 1ul, w_f32);
+    const float w1 = moe_read_f32(post_w, wb + 2ul, w_f32);
+    const float w0 = moe_read_f32(post_w, wb + 3ul, w_f32);
 
     const float scale = 0.44721359549995793f;
     const float conv_acc = x0 + w3 * x3 + w2 * x2 + w1 * x1 + w0 * x0;
     const bfloat conv_val = bfloat(conv_acc * scale);
     if ((pc.flags & 2u) != 0u) {
       const uint r_f32 = (pc.flags >> 2u) & 1u;
-      const float rv = inkling2_moe_read_f32(res_raw, ulong(col), r_f32);
+      const float rv = moe_read_f32(res_raw, ulong(col), r_f32);
       out[col] = bfloat(rv + float(conv_val));
     } else {
       out[col] = conv_val;
@@ -747,7 +684,7 @@ inkling2_moe_m1_down_combine_q8(
           const uint4 p0 = w_u4[g * 2u];
           const uint4 p1 = w_u4[g * 2u + 1u];
           float4 x0[4], x1[4];
-          load_bf16_32(a_row + (g << 5u), x0, x1);
+          moe_load_bf16_32(a_row + (g << 5u), x0, x1);
           const float dp = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, p0, x0), p1, x1);
           acc += sc * dp;
         }
@@ -758,7 +695,7 @@ inkling2_moe_m1_down_combine_q8(
           const uint4 p0 = w_u4[g * 2u];
           const uint4 p1 = w_u4[g * 2u + 1u];
           float4 x0[4], x1[4];
-          load_bf16_32(a_row + (g << 5u), x0, x1);
+          moe_load_bf16_32(a_row + (g << 5u), x0, x1);
           const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1);
           const float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
           const float dp = dot_q8_16_accum(dot_q8_16_accum(0.0f, p0, x0), p1, x1);
@@ -766,7 +703,7 @@ inkling2_moe_m1_down_combine_q8(
         }
       }
     }
-    acc = reduce_k_lanes<4>(acc);
+    acc = moe_reduce_k_lanes<4>(acc);
     if (k_lane == 0u) {
       slot_vals[slot][r_id] = float(bfloat(acc));
     }
@@ -830,7 +767,7 @@ inkling2_moe_m1_down_combine_sconv_q8(
           const uint4 p0 = w_u4[g * 2u];
           const uint4 p1 = w_u4[g * 2u + 1u];
           float4 x0[4], x1[4];
-          load_bf16_32(a_row + (g << 5u), x0, x1);
+          moe_load_bf16_32(a_row + (g << 5u), x0, x1);
           const float dp = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, p0, x0), p1, x1);
           acc += sc * dp;
         }
@@ -841,7 +778,7 @@ inkling2_moe_m1_down_combine_sconv_q8(
           const uint4 p0 = w_u4[g * 2u];
           const uint4 p1 = w_u4[g * 2u + 1u];
           float4 x0[4], x1[4];
-          load_bf16_32(a_row + (g << 5u), x0, x1);
+          moe_load_bf16_32(a_row + (g << 5u), x0, x1);
           const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1);
           const float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
           const float dp = dot_q8_16_accum(dot_q8_16_accum(0.0f, p0, x0), p1, x1);
@@ -849,7 +786,7 @@ inkling2_moe_m1_down_combine_sconv_q8(
         }
       }
     }
-    acc = reduce_k_lanes<4>(acc);
+    acc = moe_reduce_k_lanes<4>(acc);
     if (k_lane == 0u) {
       slot_vals[slot][r_id] = float(bfloat(acc));
     }
@@ -867,23 +804,23 @@ inkling2_moe_m1_down_combine_sconv_q8(
     }
     const float x0 = float(moe_b);
     const uint h_f32 = pc.hist_f32_mask & 1u;
-    const float x3 = inkling2_moe_read_f32(hist_in, 0ul * ulong(D) + col, h_f32);
-    const float x2 = inkling2_moe_read_f32(hist_in, 1ul * ulong(D) + col, h_f32);
-    const float x1 = inkling2_moe_read_f32(hist_in, 2ul * ulong(D) + col, h_f32);
+    const float x3 = moe_read_f32(hist_in, 0ul * ulong(D) + col, h_f32);
+    const float x2 = moe_read_f32(hist_in, 1ul * ulong(D) + col, h_f32);
+    const float x1 = moe_read_f32(hist_in, 2ul * ulong(D) + col, h_f32);
 
     const uint w_f32 = pc.flags & 1u;
     const ulong wb = ulong(col) * 4ul;
-    const float w3 = inkling2_moe_read_f32(post_w, wb + 0ul, w_f32);
-    const float w2 = inkling2_moe_read_f32(post_w, wb + 1ul, w_f32);
-    const float w1 = inkling2_moe_read_f32(post_w, wb + 2ul, w_f32);
-    const float w0 = inkling2_moe_read_f32(post_w, wb + 3ul, w_f32);
+    const float w3 = moe_read_f32(post_w, wb + 0ul, w_f32);
+    const float w2 = moe_read_f32(post_w, wb + 1ul, w_f32);
+    const float w1 = moe_read_f32(post_w, wb + 2ul, w_f32);
+    const float w0 = moe_read_f32(post_w, wb + 3ul, w_f32);
 
     const float scale = 0.44721359549995793f;
     const float conv_acc = x0 + w3 * x3 + w2 * x2 + w1 * x1 + w0 * x0;
     const bfloat conv_val = bfloat(conv_acc * scale);
     if ((pc.flags & 2u) != 0u) {
       const uint r_f32 = (pc.flags >> 2u) & 1u;
-      const float rv = inkling2_moe_read_f32(res_raw, ulong(col), r_f32);
+      const float rv = moe_read_f32(res_raw, ulong(col), r_f32);
       out[col] = bfloat(rv + float(conv_val));
     } else {
       out[col] = conv_val;
@@ -932,11 +869,11 @@ inkling2_moe_m1_down_combine_mxfp8(
         half4 w[8];
         decode_mxfp8_32_half_unscaled(reinterpret_cast<device const uint4 *>(w_row + ulong(g) * 32ul), w);
         float4 x0[4], x1[4];
-        load_bf16_32(a_row + (g << 5u), x0, x1);
+        moe_load_bf16_32(a_row + (g << 5u), x0, x1);
         acc += sc * dot_mxfp8_32_regs(w, x0, x1);
       }
     }
-    acc = reduce_k_lanes<4>(acc);
+    acc = moe_reduce_k_lanes<4>(acc);
     if (k_lane == 0u) {
       slot_vals[slot][r_id] = float(bfloat(acc));
     }
@@ -996,11 +933,11 @@ inkling2_moe_m1_down_combine_sconv_mxfp8(
         half4 w[8];
         decode_mxfp8_32_half_unscaled(reinterpret_cast<device const uint4 *>(w_row + ulong(g) * 32ul), w);
         float4 x0[4], x1[4];
-        load_bf16_32(a_row + (g << 5u), x0, x1);
+        moe_load_bf16_32(a_row + (g << 5u), x0, x1);
         acc += sc * dot_mxfp8_32_regs(w, x0, x1);
       }
     }
-    acc = reduce_k_lanes<4>(acc);
+    acc = moe_reduce_k_lanes<4>(acc);
     if (k_lane == 0u) {
       slot_vals[slot][r_id] = float(bfloat(acc));
     }
@@ -1018,23 +955,23 @@ inkling2_moe_m1_down_combine_sconv_mxfp8(
     }
     const float x0 = float(moe_b);
     const uint h_f32 = pc.hist_f32_mask & 1u;
-    const float x3 = inkling2_moe_read_f32(hist_in, 0ul * ulong(D) + col, h_f32);
-    const float x2 = inkling2_moe_read_f32(hist_in, 1ul * ulong(D) + col, h_f32);
-    const float x1 = inkling2_moe_read_f32(hist_in, 2ul * ulong(D) + col, h_f32);
+    const float x3 = moe_read_f32(hist_in, 0ul * ulong(D) + col, h_f32);
+    const float x2 = moe_read_f32(hist_in, 1ul * ulong(D) + col, h_f32);
+    const float x1 = moe_read_f32(hist_in, 2ul * ulong(D) + col, h_f32);
 
     const uint w_f32 = pc.flags & 1u;
     const ulong wb = ulong(col) * 4ul;
-    const float w3 = inkling2_moe_read_f32(post_w, wb + 0ul, w_f32);
-    const float w2 = inkling2_moe_read_f32(post_w, wb + 1ul, w_f32);
-    const float w1 = inkling2_moe_read_f32(post_w, wb + 2ul, w_f32);
-    const float w0 = inkling2_moe_read_f32(post_w, wb + 3ul, w_f32);
+    const float w3 = moe_read_f32(post_w, wb + 0ul, w_f32);
+    const float w2 = moe_read_f32(post_w, wb + 1ul, w_f32);
+    const float w1 = moe_read_f32(post_w, wb + 2ul, w_f32);
+    const float w0 = moe_read_f32(post_w, wb + 3ul, w_f32);
 
     const float scale = 0.44721359549995793f;
     const float conv_acc = x0 + w3 * x3 + w2 * x2 + w1 * x1 + w0 * x0;
     const bfloat conv_val = bfloat(conv_acc * scale);
     if ((pc.flags & 2u) != 0u) {
       const uint r_f32 = (pc.flags >> 2u) & 1u;
-      const float rv = inkling2_moe_read_f32(res_raw, ulong(col), r_f32);
+      const float rv = moe_read_f32(res_raw, ulong(col), r_f32);
       out[col] = bfloat(rv + float(conv_val));
     } else {
       out[col] = conv_val;
@@ -1404,8 +1341,8 @@ inkling2_moe_simd_gate_up_situ_nvfp4(
       decode_nvfp4_16_half_unscaled(uw_u2[g], wv);
       acc_u += inkling2_decode_fp8_e4m3_x16384(us_row[g]) * dot_4x4_half(wv, xv);
     }
-    acc_g = reduce_k_lanes<16>(acc_g);
-    acc_u = reduce_k_lanes<16>(acc_u);
+    acc_g = moe_reduce_k_lanes<16>(acc_g);
+    acc_u = moe_reduce_k_lanes<16>(acc_u);
     if (k_lane == 0u) {
       hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
           acc_g, acc_u, outer_s, p.gate_softcap, p.up_softcap, round_bf16);
@@ -1428,8 +1365,8 @@ inkling2_moe_simd_gate_up_situ_nvfp4(
 
 #define NVFP4_GU_STORE(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
-    const float g_sum = reduce_k_lanes<16>((AG)); \
-    const float u_sum = reduce_k_lanes<16>((AU)); \
+    const float g_sum = moe_reduce_k_lanes<16>((AG)); \
+    const float u_sum = moe_reduce_k_lanes<16>((AU)); \
     if (k_lane == 0u) { \
       hidden[out_tile_base + ulong(IDX) * I + col] = inkling2_moe_situ_epilogue( \
           g_sum, u_sum, outer_s, p.gate_softcap, p.up_softcap, round_bf16); \
@@ -1564,7 +1501,7 @@ inkling2_moe_simd_gate_up_situ_q8(
         const uint4 up0 = uw_u4[g * 2u];
         const uint4 up1 = uw_u4[g * 2u + 1u];
         float4 x0[4], x1[4];
-        load_bf16_32(xp0 + (g << 5u), x0, x1);
+        moe_load_bf16_32(xp0 + (g << 5u), x0, x1);
         float gd = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, gp0, x0), gp1, x1);
         float ud = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, up0, x0), up1, x1);
         acc_g += gs * gd;
@@ -1581,7 +1518,7 @@ inkling2_moe_simd_gate_up_situ_q8(
         const uint4 up0 = uw_u4[g * 2u];
         const uint4 up1 = uw_u4[g * 2u + 1u];
         float4 x0[4], x1[4];
-        load_bf16_32(xp0 + (g << 5u), x0, x1);
+        moe_load_bf16_32(xp0 + (g << 5u), x0, x1);
         const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1);
         const float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
         const float gd = dot_q8_16_accum(dot_q8_16_accum(0.0f, gp0, x0), gp1, x1);
@@ -1590,8 +1527,8 @@ inkling2_moe_simd_gate_up_situ_q8(
         acc_u += us * ud + ub * x_sum;
       }
     }
-    acc_g = reduce_k_lanes<8>(acc_g);
-    acc_u = reduce_k_lanes<8>(acc_u);
+    acc_g = moe_reduce_k_lanes<8>(acc_g);
+    acc_u = moe_reduce_k_lanes<8>(acc_u);
     if (k_lane == 0u) {
       hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
           acc_g, acc_u, 1.0f, p.gate_softcap, p.up_softcap, round_bf16);
@@ -1602,7 +1539,7 @@ inkling2_moe_simd_gate_up_situ_q8(
 #define Q8_GU_ROW_SYM(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
+    moe_load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
     const float gd = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, gp0, x0), gp1, x1); \
     const float ud = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, up0, x0), up1, x1); \
     (AG) += gs * gd; \
@@ -1612,7 +1549,7 @@ inkling2_moe_simd_gate_up_situ_q8(
 #define Q8_GU_ROW_AFF(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
+    moe_load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
     const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1); \
     const float x_sum = (s4.x + s4.y) + (s4.z + s4.w); \
     const float gd = dot_q8_16_accum(dot_q8_16_accum(0.0f, gp0, x0), gp1, x1); \
@@ -1623,8 +1560,8 @@ inkling2_moe_simd_gate_up_situ_q8(
 
 #define Q8_GU_STORE(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
-    const float g_sum = reduce_k_lanes<8>((AG)); \
-    const float u_sum = reduce_k_lanes<8>((AU)); \
+    const float g_sum = moe_reduce_k_lanes<8>((AG)); \
+    const float u_sum = moe_reduce_k_lanes<8>((AU)); \
     if (k_lane == 0u) { \
       hidden[out_tile_base + ulong(IDX) * I + col] = inkling2_moe_situ_epilogue( \
           g_sum, u_sum, 1.0f, p.gate_softcap, p.up_softcap, round_bf16); \
@@ -1794,12 +1731,12 @@ inkling2_moe_simd_gate_up_situ_mxfp8(
       decode_mxfp8_32_half_unscaled(reinterpret_cast<device const uint4 *>(gw_row + ulong(g) * 32ul), gw);
       decode_mxfp8_32_half_unscaled(reinterpret_cast<device const uint4 *>(uw_row + ulong(g) * 32ul), uw);
       float4 x0[4], x1[4];
-      load_bf16_32(xp0 + (g << 5u), x0, x1);
+      moe_load_bf16_32(xp0 + (g << 5u), x0, x1);
       acc_g += gs * dot_mxfp8_32_regs(gw, x0, x1);
       acc_u += us * dot_mxfp8_32_regs(uw, x0, x1);
     }
-    acc_g = reduce_k_lanes<8>(acc_g);
-    acc_u = reduce_k_lanes<8>(acc_u);
+    acc_g = moe_reduce_k_lanes<8>(acc_g);
+    acc_u = moe_reduce_k_lanes<8>(acc_u);
     if (k_lane == 0u) {
       hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
           acc_g, acc_u, 1.0f, p.gate_softcap, p.up_softcap, round_bf16);
@@ -1810,7 +1747,7 @@ inkling2_moe_simd_gate_up_situ_mxfp8(
 #define MXFP8_GU_ROW4(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
+    moe_load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
     (AG) += gs * dot_mxfp8_32_regs(gw, x0, x1); \
     (AU) += us * dot_mxfp8_32_regs(uw, x0, x1); \
   }
@@ -1818,14 +1755,14 @@ inkling2_moe_simd_gate_up_situ_mxfp8(
 #define MXFP8_GU_ONE(IDX, ACC, SC) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
+    moe_load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
     (ACC) += (SC) * dot_mxfp8_32_regs(w, x0, x1); \
   }
 
 #define MXFP8_GU_STORE(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
-    const float g_sum = reduce_k_lanes<8>((AG)); \
-    const float u_sum = reduce_k_lanes<8>((AU)); \
+    const float g_sum = moe_reduce_k_lanes<8>((AG)); \
+    const float u_sum = moe_reduce_k_lanes<8>((AU)); \
     if (k_lane == 0u) { \
       hidden[out_tile_base + ulong(IDX) * I + col] = inkling2_moe_situ_epilogue( \
           g_sum, u_sum, 1.0f, p.gate_softcap, p.up_softcap, round_bf16); \
@@ -1978,17 +1915,17 @@ inkling2_moe_simd_gate_up_situ_q5k(
       const float us = float(udm.x) * float(usm.x);
       const float ub = -(float(udm.y) * float(usm.y));
       uchar4 gw[8], uw[8];
-      decode_q5k_32_regs(gw_row + ulong(g) * 5ul, gw);
-      decode_q5k_32_regs(uw_row + ulong(g) * 5ul, uw);
+      moe_decode_q5_32_regs(gw_row + ulong(g) * 5ul, gw);
+      moe_decode_q5_32_regs(uw_row + ulong(g) * 5ul, uw);
       float4 x0[4], x1[4];
-      load_bf16_32(xp0 + (g << 5u), x0, x1);
+      moe_load_bf16_32(xp0 + (g << 5u), x0, x1);
       const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1);
       const float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
       acc_g += gs * dot_q5k_32_regs(gw, x0, x1) + gb * x_sum;
       acc_u += us * dot_q5k_32_regs(uw, x0, x1) + ub * x_sum;
     }
-    acc_g = reduce_k_lanes<8>(acc_g);
-    acc_u = reduce_k_lanes<8>(acc_u);
+    acc_g = moe_reduce_k_lanes<8>(acc_g);
+    acc_u = moe_reduce_k_lanes<8>(acc_u);
     if (k_lane == 0u) {
       hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
           acc_g, acc_u, 1.0f, p.gate_softcap, p.up_softcap, round_bf16);
@@ -1999,7 +1936,7 @@ inkling2_moe_simd_gate_up_situ_q5k(
 #define Q5K_GU_ROW(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
+    moe_load_bf16_32(x + ulong(tg_rx[(IDX)]) * K + k0, x0, x1); \
     const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1); \
     const float x_sum = (s4.x + s4.y) + (s4.z + s4.w); \
     (AG) += gs * dot_q5k_32_regs(gw, x0, x1) + gb * x_sum; \
@@ -2008,8 +1945,8 @@ inkling2_moe_simd_gate_up_situ_q5k(
 
 #define Q5K_GU_STORE(IDX, AG, AU) \
   if ((IDX) < n_rows) { \
-    const float g_sum = reduce_k_lanes<8>((AG)); \
-    const float u_sum = reduce_k_lanes<8>((AU)); \
+    const float g_sum = moe_reduce_k_lanes<8>((AG)); \
+    const float u_sum = moe_reduce_k_lanes<8>((AU)); \
     if (k_lane == 0u) { \
       hidden[out_tile_base + ulong(IDX) * I + col] = inkling2_moe_situ_epilogue( \
           g_sum, u_sum, 1.0f, p.gate_softcap, p.up_softcap, round_bf16); \
@@ -2030,8 +1967,8 @@ inkling2_moe_simd_gate_up_situ_q5k(
       const float us = float(udm.x) * float(usm.x);
       const float ub = -(float(udm.y) * float(usm.y));
       uchar4 gw[8], uw[8];
-      decode_q5k_32_regs(gw_row + ulong(g) * 5ul, gw);
-      decode_q5k_32_regs(uw_row + ulong(g) * 5ul, uw);
+      moe_decode_q5_32_regs(gw_row + ulong(g) * 5ul, gw);
+      moe_decode_q5_32_regs(uw_row + ulong(g) * 5ul, uw);
       const uint k0 = g << 5u;
       Q5K_GU_ROW(0u, ag0, au0);
       Q5K_GU_ROW(1u, ag1, au1);
@@ -2060,8 +1997,8 @@ inkling2_moe_simd_gate_up_situ_q5k(
     const float us = float(udm.x) * float(usm.x);
     const float ub = -(float(udm.y) * float(usm.y));
     uchar4 gw[8], uw[8];
-    decode_q5k_32_regs(gw_row + ulong(g) * 5ul, gw);
-    decode_q5k_32_regs(uw_row + ulong(g) * 5ul, uw);
+    moe_decode_q5_32_regs(gw_row + ulong(g) * 5ul, gw);
+    moe_decode_q5_32_regs(uw_row + ulong(g) * 5ul, uw);
     const uint k0 = g << 5u;
     Q5K_GU_ROW(0u, ag0, au0);
     Q5K_GU_ROW(1u, ag1, au1);
@@ -2127,7 +2064,7 @@ inkling2_moe_simd_down_nvfp4(
       decode_nvfp4_16_half_unscaled(w_u2[g], wv);
       acc += inkling2_decode_fp8_e4m3_x16384(s_row[g]) * dot_4x4_half(wv, xv);
     }
-    acc = reduce_k_lanes<8>(acc);
+    acc = moe_reduce_k_lanes<8>(acc);
     if (k_lane == 0u) {
       projected[out_tile_base + col] = bfloat(acc);
     }
@@ -2148,7 +2085,7 @@ inkling2_moe_simd_down_nvfp4(
 
 #define NVFP4_DN_STORE(IDX, ACC) \
   if ((IDX) < n_rows) { \
-    const float sum = reduce_k_lanes<8>((ACC)); \
+    const float sum = moe_reduce_k_lanes<8>((ACC)); \
     if (k_lane == 0u) { \
       projected[out_tile_base + ulong(IDX) * D + col] = bfloat(sum); \
     } \
@@ -2246,7 +2183,7 @@ inkling2_moe_simd_down_q8(
         const uint4 p0 = w_u4[g * 2u];
         const uint4 p1 = w_u4[g * 2u + 1u];
         float4 x0[4], x1[4];
-        load_bf16_32(x_tile + (g << 5u), x0, x1);
+        moe_load_bf16_32(x_tile + (g << 5u), x0, x1);
         const float dp = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, p0, x0), p1, x1);
         acc += sc * dp;
       }
@@ -2257,14 +2194,14 @@ inkling2_moe_simd_down_q8(
         const uint4 p0 = w_u4[g * 2u];
         const uint4 p1 = w_u4[g * 2u + 1u];
         float4 x0[4], x1[4];
-        load_bf16_32(x_tile + (g << 5u), x0, x1);
+        moe_load_bf16_32(x_tile + (g << 5u), x0, x1);
         const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1);
         const float x_sum = (s4.x + s4.y) + (s4.z + s4.w);
         const float dp = dot_q8_16_accum(dot_q8_16_accum(0.0f, p0, x0), p1, x1);
         acc += sc * dp + bi * x_sum;
       }
     }
-    acc = reduce_k_lanes<4>(acc);
+    acc = moe_reduce_k_lanes<4>(acc);
     if (k_lane == 0u) {
       projected[out_tile_base + col] = bfloat(acc);
     }
@@ -2275,7 +2212,7 @@ inkling2_moe_simd_down_q8(
 #define Q8_DN_ROW_SYM(IDX, ACC) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x_tile + ulong(IDX) * K + k0, x0, x1); \
+    moe_load_bf16_32(x_tile + ulong(IDX) * K + k0, x0, x1); \
     const float dp = dot_q8_sym_16_accum(dot_q8_sym_16_accum(0.0f, p0, x0), p1, x1); \
     (ACC) += sc * dp; \
   }
@@ -2283,7 +2220,7 @@ inkling2_moe_simd_down_q8(
 #define Q8_DN_ROW_AFF(IDX, ACC) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x_tile + ulong(IDX) * K + k0, x0, x1); \
+    moe_load_bf16_32(x_tile + ulong(IDX) * K + k0, x0, x1); \
     const float4 s4 = sum_bf16_16_v4(x0) + sum_bf16_16_v4(x1); \
     const float x_sum = (s4.x + s4.y) + (s4.z + s4.w); \
     const float dp = dot_q8_16_accum(dot_q8_16_accum(0.0f, p0, x0), p1, x1); \
@@ -2292,7 +2229,7 @@ inkling2_moe_simd_down_q8(
 
 #define Q8_DN_STORE(IDX, ACC) \
   if ((IDX) < n_rows) { \
-    const float sum = reduce_k_lanes<4>((ACC)); \
+    const float sum = moe_reduce_k_lanes<4>((ACC)); \
     if (k_lane == 0u) { \
       projected[out_tile_base + ulong(IDX) * D + col] = bfloat(sum); \
     } \
@@ -2418,10 +2355,10 @@ inkling2_moe_simd_down_mxfp8(
       half4 w[8];
       decode_mxfp8_32_half_unscaled(reinterpret_cast<device const uint4 *>(w_row + ulong(g) * 32ul), w);
       float4 x0[4], x1[4];
-      load_bf16_32(x_tile + (g << 5u), x0, x1);
+      moe_load_bf16_32(x_tile + (g << 5u), x0, x1);
       acc += sc * dot_mxfp8_32_regs(w, x0, x1);
     }
-    acc = reduce_k_lanes<4>(acc);
+    acc = moe_reduce_k_lanes<4>(acc);
     if (k_lane == 0u) {
       projected[out_tile_base + col] = bfloat(acc);
     }
@@ -2431,13 +2368,13 @@ inkling2_moe_simd_down_mxfp8(
 #define MXFP8_DN_ROW(IDX, ACC) \
   if ((IDX) < n_rows) { \
     float4 x0[4], x1[4]; \
-    load_bf16_32(x_tile + ulong(IDX) * K + k0, x0, x1); \
+    moe_load_bf16_32(x_tile + ulong(IDX) * K + k0, x0, x1); \
     (ACC) += sc * dot_mxfp8_32_regs(w, x0, x1); \
   }
 
 #define MXFP8_DN_STORE(IDX, ACC) \
   if ((IDX) < n_rows) { \
-    const float sum = reduce_k_lanes<4>((ACC)); \
+    const float sum = moe_reduce_k_lanes<4>((ACC)); \
     if (k_lane == 0u) { \
       projected[out_tile_base + ulong(IDX) * D + col] = bfloat(sum); \
     } \
@@ -2941,15 +2878,15 @@ inkling2_moe_grouped_combine_sconv_bf16(
   // Rows 0..2 hold the 3-row carry history; rows 3..18 hold up to 16 tree rows (or 8 per linear chunk).
   threadgroup float tg_moe[19][32];
   if (sg < 3u && valid_col) {
-    tg_moe[sg][lane] = inkling2_moe_read_f32(h_ptr, h_base + ulong(sg) * ulong(D) + col, h_f32);
+    tg_moe[sg][lane] = moe_read_f32(h_ptr, h_base + ulong(sg) * ulong(D) + col, h_f32);
   }
 
   const uint w_f32 = pc.flags & 1u;
   const ulong wb = ulong(col) * 4ul;
-  const float w3 = valid_col ? inkling2_moe_read_f32(post_w, wb + 0ul, w_f32) : 0.0f;
-  const float w2 = valid_col ? inkling2_moe_read_f32(post_w, wb + 1ul, w_f32) : 0.0f;
-  const float w1 = valid_col ? inkling2_moe_read_f32(post_w, wb + 2ul, w_f32) : 0.0f;
-  const float w0 = valid_col ? inkling2_moe_read_f32(post_w, wb + 3ul, w_f32) : 0.0f;
+  const float w3 = valid_col ? moe_read_f32(post_w, wb + 0ul, w_f32) : 0.0f;
+  const float w2 = valid_col ? moe_read_f32(post_w, wb + 1ul, w_f32) : 0.0f;
+  const float w1 = valid_col ? moe_read_f32(post_w, wb + 2ul, w_f32) : 0.0f;
+  const float w0 = valid_col ? moe_read_f32(post_w, wb + 3ul, w_f32) : 0.0f;
 
   const bool has_res = ((pc.flags >> 1u) & 1u) != 0u;
   const uint res_f32 = (pc.flags >> 2u) & 1u;
@@ -3000,7 +2937,7 @@ inkling2_moe_grouped_combine_sconv_bf16(
         const float conv_acc = x0 + w3 * x3 + w2 * x2 + w1 * x1 + w0 * x0;
         const bfloat conv_val = bfloat(conv_acc * scale);
         if (has_res) {
-          const float rv = inkling2_moe_read_f32(
+          const float rv = moe_read_f32(
               res_raw, ulong(t) * ulong(pc.res_stride) + col, res_f32);
           y_out[ulong(t) * ulong(D) + col] = bfloat(rv + float(conv_val));
         } else {
@@ -3043,7 +2980,7 @@ inkling2_moe_grouped_combine_sconv_bf16(
       const float conv_acc = x0 + w3 * x3 + w2 * x2 + w1 * x1 + w0 * x0;
       const bfloat conv_val = bfloat(conv_acc * scale);
       if (has_res) {
-        const float rv = inkling2_moe_read_f32(
+        const float rv = moe_read_f32(
             res_raw, ulong(t) * ulong(pc.res_stride) + col, res_f32);
         y_out[ulong(t) * ulong(D) + col] = bfloat(rv + float(conv_val));
       } else {

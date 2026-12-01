@@ -7,9 +7,9 @@
 #include "metal/inkling2/inkling2_moe_abi.h"
 
 #ifdef MLX_NODE_METAL_ENABLED
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #include "mlx_splash_moe_workspace.h"
 #endif
@@ -170,24 +170,6 @@ class Inkling2GroupedMoe : public fast::Custom {
 };
 
 #ifdef MLX_NODE_METAL_ENABLED
-inline array ensure_aligned_contiguous(
-    const array& input,
-    Stream s,
-    metal::CommandEncoder& enc) {
-  if (input.flags().row_contiguous && (input.offset() % 16 == 0)) {
-    return input;
-  }
-  array copy(input.shape(), input.dtype(), nullptr, {});
-  copy.set_data(allocator::malloc(copy.nbytes()));
-  copy_gpu(
-      input,
-      copy,
-      input.ndim() == 0 ? CopyType::Scalar : CopyType::General,
-      s);
-  enc.add_temporary(copy);
-  return copy;
-}
-
 MTL::ComputePipelineState* get_cached_moe_pipe(
     metal::Device& d,
     const char* lib,
@@ -244,11 +226,7 @@ void Inkling2GroupedMoe::eval_gpu(
 
   // Normalize all inputs strictly BEFORE binding any pipeline or arguments
   // (copy_gpu can rebind the active compute pipeline on the encoder).
-  std::vector<array> a;
-  a.reserve(inputs.size());
-  for (const auto& inp : inputs) {
-    a.push_back(ensure_aligned_contiguous(inp, s, enc));
-  }
+  auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
 
   Inkling2MoeParams p = p_;
   p.rows = static_cast<uint32_t>(a[0].shape(0));
@@ -699,11 +677,7 @@ void Inkling2GroupedMoeFused::eval_gpu(
   auto& d = metal::device(s.device);
   auto& enc = metal::get_command_encoder(s);
 
-  std::vector<array> a;
-  a.reserve(inputs.size());
-  for (const auto& inp : inputs) {
-    a.push_back(ensure_aligned_contiguous(inp, s, enc));
-  }
+  auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
 
   Inkling2MoeParams p = p_;
   p.rows = static_cast<uint32_t>(a[0].shape(0));

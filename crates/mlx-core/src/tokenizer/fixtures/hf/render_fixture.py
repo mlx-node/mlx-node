@@ -141,6 +141,10 @@ def slug(name: str) -> str:
     n = name.lower()
     for family in (
         "deepseek-v4.1",
+        "qwen3-30b-a3b-instruct-2507-gguf",
+        "qwen3-30b-a3b-instruct-2507",
+        "qwen3-coder-30b-a3b-instruct-mlx",
+        "qwen3-coder-30b-a3b-instruct",
         "muse-glimmer",
         "nemotron-3.5-lightning",
         "lfm2.5-1.2b-thinking",

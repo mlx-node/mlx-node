@@ -3862,7 +3862,9 @@ pub(crate) mod gate {
     fn family_from_env() -> NativeGgufFamily {
         match std::env::var("MLX_GATE_FAMILY").as_deref() {
             Err(_) | Ok("qwen3_5") => NativeGgufFamily::Qwen35,
+            Ok("qwen3") => NativeGgufFamily::Qwen3,
             Ok("qwen3_5_moe") => NativeGgufFamily::Qwen35Moe,
+            Ok("qwen3_moe") => NativeGgufFamily::Qwen3Moe,
             Ok("clef") => NativeGgufFamily::Clef,
             Ok("gemma4") => NativeGgufFamily::Gemma4,
             Ok("muse_glimmer") => NativeGgufFamily::MuseGlimmer,

@@ -1455,7 +1455,7 @@ mod forward_pass_equivalence_tests {
     ) -> napi::Result<MxArray> {
         let mut hidden_states = inner.embedding.forward(input_ids)?;
 
-        for layer in inner.layers.iter() {
+        for layer in inner.layers.as_dense()?.iter() {
             hidden_states = layer.forward(&hidden_states, None, None)?;
         }
 
@@ -1465,7 +1465,7 @@ mod forward_pass_equivalence_tests {
             let embedding_weight = inner.embedding.get_weight();
             hidden_states.matmul(&embedding_weight.transpose(Some(&[1, 0]))?)?
         } else {
-            inner.lm_head.forward(&hidden_states)?
+            inner.lm_head.as_dense()?.forward(&hidden_states)?
         };
 
         Ok(logits)
@@ -1516,6 +1516,9 @@ mod forward_pass_equivalence_tests {
             // on the flat path to keep the assertion meaningful.
             use_block_paged_cache: Some(false),
             persist_paged_cache: None,
+            attention_bias: None,
+            rope_scaling: None,
+            rope_parameters: None,
         }
     }
 

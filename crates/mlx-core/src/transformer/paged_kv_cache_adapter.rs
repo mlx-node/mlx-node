@@ -6824,6 +6824,7 @@ impl PagedKVCacheAdapter {
             self.meta.resolve_d128_stripe_plan(
                 max_context_len,
                 num_query_heads,
+                self.layer_kv_pool.config().num_kv_heads,
                 self.layer_kv_pool.num_layers() as u32,
             )
         } else {
@@ -17543,6 +17544,8 @@ mod tests {
                 mlx_sys::mlx_paged_grouped_d128_max_stripes(
                     meta["context"].as_u64().unwrap() as u32,
                     1,
+                    32,
+                    2,
                 )
             } >= stripes
         );
@@ -17732,7 +17735,9 @@ mod tests {
                 let output = output.to_float32().unwrap().to_vec();
                 let mut outputs = vec![(0u32, output)];
                 if query_len == 1
-                    && unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(N, 1) } > 0
+                    && unsafe {
+                        mlx_sys::mlx_paged_grouped_d128_max_stripes(N, 1, HQ as u32, HKV as u32)
+                    } > 0
                 {
                     // Include empty trailing stripes and a partially filled
                     // boundary page, then compare each route with FP64.
@@ -17928,6 +17933,373 @@ mod tests {
              kernel did not run"
         );
         assert_eq!(adapter.current_token_count(), N);
+    }
+
+    /// Qwen3-30B-A3B (32q/4kv, GQA 8) and Qwen3-235B-A22B (64q/4kv, GQA 16)
+    /// D=128 geometries opt into the grouped striped kernel via `ForceD128`.
+    /// Both routes must match an independent FP64 softmax reference and differ
+    /// bitwise from generic V2 (proving the grouped striped kernel ran).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qwen3_moe_geometries_grouped_d128_match_dense_reference() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        const N: u32 = 2579;
+        const D: usize = 128;
+        let data = |len: usize, stride: usize, period: usize| {
+            (0..len)
+                .map(|i| ((i * stride % period) as f32 - (period / 2) as f32) / 64.0)
+                .collect::<Vec<_>>()
+        };
+        let scale = 1.0 / (D as f32).sqrt();
+
+        for (label, hq, hkv) in [
+            ("qwen3-30b-a3b", 32usize, 4usize),
+            ("qwen3-235b-a22b", 64usize, 4usize),
+        ] {
+            let k_data = data(N as usize * hkv * D, 13, 113);
+            let v_data = data(N as usize * hkv * D, 17, 127);
+            let k = MxArray::from_float32(&k_data, &[N as i64, hkv as i64, D as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let v = MxArray::from_float32(&v_data, &[N as i64, hkv as i64, D as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let config = mlx_paged_attn::PagedAttentionConfig {
+                block_size: 16,
+                num_kv_heads: hkv as u32,
+                head_size: D as u32,
+                num_layers: 1,
+                gpu_memory_mb: 256,
+                max_seq_len: Some(8192),
+                max_batch_size: Some(1),
+            };
+            let pool = Arc::new(
+                mlx_paged_attn::LayerKVPool::new(
+                    config,
+                    512,
+                    512,
+                    mlx_paged_attn::metal::MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(512, 512, 16)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 16).unwrap();
+            adapter.reset_for_new_request(7).unwrap();
+            adapter.record_tokens(&(0..N).collect::<Vec<_>>()).unwrap();
+            adapter.update_keys_values_native(0, &k, &v, 0).unwrap();
+
+            let q_data = data(hq * D, 19, 109);
+            let q = MxArray::from_float32(&q_data, &[1, hq as i64, D as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            let generic = adapter
+                .gather_kv_for_decode_graph_batched(0, &q, &[7], scale, 0.0)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec();
+            let grouped = adapter
+                .gather_kv_for_decode_graph_batched_with_plan(
+                    0,
+                    &q,
+                    &[7],
+                    scale,
+                    0.0,
+                    PagedDecodeRouteHint::ForceD128,
+                    0,
+                )
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec();
+
+            for head in 0..hq {
+                let kv_head = head / (hq / hkv);
+                let q_base = head * D;
+                let scores: Vec<f64> = (0..N as usize)
+                    .map(|pos| {
+                        let k_base = (pos * hkv + kv_head) * D;
+                        (0..D)
+                            .map(|d| f64::from(q_data[q_base + d]) * f64::from(k_data[k_base + d]))
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let probs: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
+                let total: f64 = probs.iter().sum();
+                for d in 0..D {
+                    let expected = probs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| p * f64::from(v_data[(i * hkv + kv_head) * D + d]))
+                        .sum::<f64>()
+                        / total;
+                    for (route, output) in [("generic", &generic), ("grouped", &grouped)] {
+                        let got = f64::from(output[q_base + d]);
+                        assert!(
+                            got.is_finite() && (got - expected).abs() < 0.003,
+                            "{label} route={route} head={head} d={d}: {got} != {expected}"
+                        );
+                    }
+                }
+            }
+
+            let identical = generic.iter().zip(&grouped).all(|(a, b)| a == b);
+            assert!(
+                !identical,
+                "{label}: ForceD128 output is bit-identical to generic V2; the grouped \
+                 kernel did not run"
+            );
+            assert_eq!(adapter.current_token_count(), N);
+        }
+    }
+
+    /// Qwen3 Dense D=128 geometries opt into the grouped striped kernel via
+    /// `ForceD128`:
+    ///   - `(16, 8)` (Qwen3-0.6B/1.7B, GQA 2, 64 threads/TG)
+    ///   - `(40, 8)` (Qwen3-14B, GQA 5, 160 threads/TG — non-power-of-two GQA & Q heads)
+    ///   - `(64, 8)` (Qwen3-32B, GQA 8, 256 threads/TG)
+    ///
+    /// Each geometry must match an independent FP64 softmax reference and differ
+    /// bitwise from generic V2 (proving the grouped striped kernel ran).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn qwen3_dense_geometries_grouped_d128_match_dense_reference() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        const N: u32 = 2579;
+        const D: usize = 128;
+        let data = |len: usize, stride: usize, period: usize| {
+            (0..len)
+                .map(|i| ((i * stride % period) as f32 - (period / 2) as f32) / 64.0)
+                .collect::<Vec<_>>()
+        };
+        let scale = 1.0 / (D as f32).sqrt();
+
+        for (label, hq, hkv) in [
+            ("qwen3-0.6b-1.7b", 16usize, 8usize),
+            ("qwen3-14b-gqa5", 40usize, 8usize),
+            ("qwen3-32b", 64usize, 8usize),
+        ] {
+            let k_data = data(N as usize * hkv * D, 13, 113);
+            let v_data = data(N as usize * hkv * D, 17, 127);
+            let k = MxArray::from_float32(&k_data, &[N as i64, hkv as i64, D as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let v = MxArray::from_float32(&v_data, &[N as i64, hkv as i64, D as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let config = mlx_paged_attn::PagedAttentionConfig {
+                block_size: 16,
+                num_kv_heads: hkv as u32,
+                head_size: D as u32,
+                num_layers: 1,
+                gpu_memory_mb: 256,
+                max_seq_len: Some(8192),
+                max_batch_size: Some(1),
+            };
+            let pool = Arc::new(
+                mlx_paged_attn::LayerKVPool::new(
+                    config,
+                    512,
+                    512,
+                    mlx_paged_attn::metal::MetalDtype::BFloat16,
+                )
+                .unwrap(),
+            );
+            let allocator = Arc::new(Mutex::new(BlockAllocator::new(512, 512, 16)));
+            let mut adapter = PagedKVCacheAdapter::new(allocator, pool, 16).unwrap();
+            adapter.reset_for_new_request(7).unwrap();
+            adapter.record_tokens(&(0..N).collect::<Vec<_>>()).unwrap();
+            adapter.update_keys_values_native(0, &k, &v, 0).unwrap();
+
+            let q_data = data(hq * D, 19, 109);
+            let q = MxArray::from_float32(&q_data, &[1, hq as i64, D as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+
+            let generic = adapter
+                .gather_kv_for_decode_graph_batched(0, &q, &[7], scale, 0.0)
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec();
+            let grouped = adapter
+                .gather_kv_for_decode_graph_batched_with_plan(
+                    0,
+                    &q,
+                    &[7],
+                    scale,
+                    0.0,
+                    PagedDecodeRouteHint::ForceD128,
+                    0,
+                )
+                .unwrap()
+                .to_float32()
+                .unwrap()
+                .to_vec();
+
+            // Also verify explicit stripe counts (below 32 reducer SIMDs and
+            // above ceil(N/16)=162 so trailing empty stripes are exercised) on
+            // the non-power-of-two GQA=5 geometry.
+            let mut extra_routes: Vec<(String, Vec<f32>)> = Vec::new();
+            if hq == 40 && hkv == 8 {
+                for stripes in [4u32, 16, 128, 256] {
+                    let out = adapter
+                        .gather_kv_for_decode_graph_batched_with_plan(
+                            0,
+                            &q,
+                            &[7],
+                            scale,
+                            0.0,
+                            PagedDecodeRouteHint::ForceD128,
+                            stripes,
+                        )
+                        .unwrap()
+                        .to_float32()
+                        .unwrap()
+                        .to_vec();
+                    extra_routes.push((format!("stripes={stripes}"), out));
+                }
+            }
+
+            for head in 0..hq {
+                let kv_head = head / (hq / hkv);
+                let q_base = head * D;
+                let scores: Vec<f64> = (0..N as usize)
+                    .map(|pos| {
+                        let k_base = (pos * hkv + kv_head) * D;
+                        (0..D)
+                            .map(|d| f64::from(q_data[q_base + d]) * f64::from(k_data[k_base + d]))
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let probs: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
+                let total: f64 = probs.iter().sum();
+                for d in 0..D {
+                    let expected = probs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| p * f64::from(v_data[(i * hkv + kv_head) * D + d]))
+                        .sum::<f64>()
+                        / total;
+                    for (route, output) in [("generic", &generic), ("grouped", &grouped)] {
+                        let got = f64::from(output[q_base + d]);
+                        assert!(
+                            got.is_finite() && (got - expected).abs() < 0.003,
+                            "{label} route={route} head={head} d={d}: {got} != {expected}"
+                        );
+                    }
+                    for (route, output) in &extra_routes {
+                        let got = f64::from(output[q_base + d]);
+                        assert!(
+                            got.is_finite() && (got - expected).abs() < 0.003,
+                            "{label} route={route} head={head} d={d}: {got} != {expected}"
+                        );
+                    }
+                }
+            }
+
+            let identical = generic.iter().zip(&grouped).all(|(a, b)| a == b);
+            assert!(
+                !identical,
+                "{label}: ForceD128 output is bit-identical to generic V2; the grouped \
+                 kernel did not run"
+            );
+            assert_eq!(adapter.current_token_count(), N);
+        }
+    }
+
+    /// `mlx_paged_grouped_d128_max_stripes` gates on the concrete
+    /// `(num_q_heads, num_kv_heads)` geometry and scales scratch-byte headroom
+    /// linearly with `num_q_heads` (so 64-head models like Qwen3-235B-A22B and
+    /// Qwen3-32B never under-count scratch bytes by 2x).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn grouped_d128_max_stripes_respects_head_geometry_and_scratch_budget() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        for (hq, hkv) in [
+            (16u32, 8u32),
+            (32, 2),
+            (32, 4),
+            (32, 8),
+            (40, 8),
+            (64, 4),
+            (64, 8),
+        ] {
+            let cap = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(2579, 1, hq, hkv) };
+            assert!(
+                cap >= 4 && cap.is_power_of_two(),
+                "expected nonzero power-of-two cap for supported D128 geometry ({hq}, {hkv}), got {cap}"
+            );
+        }
+        for (hq, hkv) in [(32u32, 16u32), (24, 4), (16, 4), (0, 8), (32, 0)] {
+            let cap = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(2579, 1, hq, hkv) };
+            assert_eq!(
+                cap, 0,
+                "unsupported D128 geometry ({hq}, {hkv}) must return 0"
+            );
+        }
+        assert_eq!(
+            unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(512, 1, 32, 4) },
+            0
+        );
+        assert_eq!(
+            unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(2579, 0, 32, 4) },
+            0
+        );
+
+        // Find a layer count where memory_stripes is the active constraint for
+        // 32 query heads (strictly inside [16, 256] < 1024 tiles), then verify
+        // exact linear head scaling: 64 heads gets half the stripes of 32 heads,
+        // and 16 heads gets twice as many.
+        let mut layers = 1u32;
+        let mut s32 = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(16384, layers, 32, 2) };
+        while s32 > 256 && layers <= (1u32 << 30) {
+            layers *= 2;
+            s32 = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(16384, layers, 32, 2) };
+        }
+        assert!(
+            (16..=256).contains(&s32),
+            "failed to bracket memory-bound stripe count for 32 heads (layers={layers}, s32={s32})"
+        );
+        let s64_kv4 = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(16384, layers, 64, 4) };
+        let s64_kv8 = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(16384, layers, 64, 8) };
+        let s16_kv8 = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(16384, layers, 16, 8) };
+        let s40_kv8 = unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(16384, layers, 40, 8) };
+        assert_eq!(
+            s64_kv4,
+            s32 / 2,
+            "64q/4kv must budget 2x scratch per stripe relative to 32q/2kv (layers={layers})"
+        );
+        assert_eq!(
+            s64_kv8, s64_kv4,
+            "64q/8kv and 64q/4kv share 64-head scratch budget"
+        );
+        assert_eq!(
+            s16_kv8,
+            s32 * 2,
+            "16q/8kv must budget 0.5x scratch per stripe relative to 32q/2kv (layers={layers})"
+        );
+        assert!(
+            s40_kv8 >= s64_kv8 && s40_kv8 <= s32,
+            "40q/8kv cap ({s40_kv8}) must lie between 64-head ({s64_kv8}) and 32-head ({s32}) caps"
+        );
     }
 
     /// The first verifier query must retain its whole window, even when a
