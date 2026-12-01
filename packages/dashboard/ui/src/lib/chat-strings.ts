@@ -382,13 +382,23 @@ export const CHAT = {
   pendingReadingOf: 'Reading the conversation · {done} of {total} tokens',
   /** The engine counted none of the prompt yet (a one-shot prefill reports its count at the end). */
   pendingReadingTotal: 'Reading the conversation · {total} tokens',
+  /** Prompt cache hit: `{cached}` reused tokens are shown before any uncached prefill counts. */
+  pendingReadingCached: 'Reading the conversation · {cached} cached',
+  pendingReadingCachedOf: 'Reading the conversation · {cached} cached · {done} of {total} tokens',
+  pendingReadingCachedTotal: 'Reading the conversation · {cached} cached · {total} tokens',
   /** The message carries PDF pages: the prompt read counts tokens, never pages. */
   pendingReadingPages: 'Reading the conversation and {n} pages…',
   pendingReadingPagesOf: 'Reading the conversation and {n} pages · {done} of {total} tokens',
   pendingReadingPagesTotal: 'Reading the conversation and {n} pages · {total} tokens',
+  pendingReadingPagesCached: 'Reading the conversation and {n} pages · {cached} cached',
+  pendingReadingPagesCachedOf: 'Reading the conversation and {n} pages · {cached} cached · {done} of {total} tokens',
+  pendingReadingPagesCachedTotal: 'Reading the conversation and {n} pages · {cached} cached · {total} tokens',
   pendingReadingPage: 'Reading the conversation and 1 page…',
   pendingReadingPageOf: 'Reading the conversation and 1 page · {done} of {total} tokens',
   pendingReadingPageTotal: 'Reading the conversation and 1 page · {total} tokens',
+  pendingReadingPageCached: 'Reading the conversation and 1 page · {cached} cached',
+  pendingReadingPageCachedOf: 'Reading the conversation and 1 page · {cached} cached · {done} of {total} tokens',
+  pendingReadingPageCachedTotal: 'Reading the conversation and 1 page · {cached} cached · {total} tokens',
   pendingBusy: 'The model is busy…',
   pendingBusyReading: 'The model is busy · reading {done} of {total} tokens',
   pendingBusyReadingTotal: 'The model is busy · reading {total} tokens',

@@ -1791,6 +1791,10 @@ pub(crate) struct ScheduledTurn<P> {
     /// ([`HybridSchedulerBackend::scheduled_lane_state_bytes`]), held from
     /// its first step until its first decode step ran.
     pub(crate) draft_lane: Option<Reservation<'static>>,
+    /// RAII pin keeping this turn's prompt metadata alive in
+    /// `TurnTokenHistory` across queuing, preemption, and decode until the
+    /// turn finishes or is dropped.
+    pub(crate) turn_history_pin: Option<crate::tokenizer::turn_history::PendingPromptPin>,
     pub(crate) clock: TurnClock,
     /// The admitted render's count; a sync reply settles it.
     pub(crate) prompt_parts: Option<engine::prompt_parts::PendingPromptParts>,
@@ -7001,6 +7005,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             claim,
             cell,
             draft_lane: None,
+            turn_history_pin: admitted.turn_history_pin,
             clock: TurnClock {
                 ttft,
                 ..TurnClock::default()
@@ -7984,6 +7989,9 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 last_is_reasoning: turn.payload.last_is_reasoning,
                 sink,
                 emitter: turn.payload.emitter.take(),
+                turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::from_option(
+                    turn.payload.turn_history_pin.as_ref(),
+                ),
             },
         );
         self.inner.release_scheduled_speculation(turn.seq_id);
@@ -9854,6 +9862,7 @@ pub(crate) mod tests {
                 audio: Vec::new(),
                 plan,
                 prompt_parts: None,
+                turn_history_pin: None,
             };
             let owner_id = format!("owner-{label}-{streaming}");
             let seq_id = state.next_seq_id;
@@ -10990,6 +10999,7 @@ pub(crate) mod tests {
                     audio: Vec::new(),
                     plan,
                     prompt_parts: None,
+                    turn_history_pin: None,
                 }
             };
 
@@ -13230,6 +13240,7 @@ pub(crate) mod tests {
                     decoder: engine::plan::DecoderPlan::Autoregressive,
                 },
                 prompt_parts: None,
+                turn_history_pin: None,
             },
             response: ScheduledReply::Sync(reply),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -17997,6 +18008,7 @@ mod coalesce_tests {
                 decoder: engine::plan::DecoderPlan::Autoregressive,
             },
             prompt_parts: None,
+            turn_history_pin: None,
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         let cancel = Arc::new(AtomicBool::new(false));

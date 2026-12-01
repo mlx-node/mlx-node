@@ -272,6 +272,36 @@ impl HybridSchedulerBackend for Qwen35Inner {
         self.drain_in_flight_prefill(seq_id);
         self.drop_prefill_run(seq_id);
         crate::models::qwen3_5::scheduled_dflash2::end_lane(self, seq_id);
+        let handoff_cp = self.dflash2_states.turns.get(&seq_id).and_then(|turn| {
+            if !turn.reuse {
+                return None;
+            }
+            let (cp_id, cp_pub) = self
+                .dflash2_states
+                .seq_decode_anchors
+                .get(&seq_id)
+                .copied()
+                .or(turn.latest_checkpoint)?;
+            let entry = self.dflash2_states.store.get(cp_id)?;
+            if entry.publication() == cp_pub && entry.depth() > turn.plan.prompt_replay as usize {
+                Some((cp_id, cp_pub))
+            } else {
+                None
+            }
+        });
+        if let Some(cp) = handoff_cp
+            && let Some(prev) = self
+                .dflash2_states
+                .pending_turn_end_checkpoints
+                .insert(seq_id, cp)
+            && prev != cp
+            && crate::models::qwen3_5::dflash2_turn::retire_disposable_checkpoint(
+                &mut self.dflash2_states,
+                prev,
+            )
+        {
+            self.sync_gdn_state_marks();
+        }
         self.end_gdn_use(seq_id);
         self.dflash2_states.end_turn(seq_id);
     }
@@ -502,6 +532,22 @@ impl HybridSchedulerBackend for Qwen35Inner {
     fn restore_reserved_blocks(restore: &Self::RestoreTicket) -> u32 {
         restore.held_blocks()
     }
+    fn set_seq_prefix_breakpoints(
+        &mut self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        breakpoints: &[u32],
+    ) {
+        self.set_seq_prefix_breakpoints_inner(seq_id, prompt_tokens, breakpoints);
+    }
+    fn extra_prefill_breaks_for(
+        &self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        cached_prefix: u32,
+    ) -> Vec<u32> {
+        self.extra_prefill_breaks_for_seq(seq_id, prompt_tokens, cached_prefix)
+    }
     fn scheduled_prefix_probe(&self, tokens: &[u32], cache_salt: u64) -> u32 {
         crate::models::qwen3_5::dflash2_turn::stored_resume_depth(self, tokens, cache_salt)
     }
@@ -730,6 +776,17 @@ impl HybridSchedulerBackend for Qwen35Inner {
         set_last_prefill_slice_synchronized(self.model_id, false);
         self.drain_in_flight_prefill(seq_id);
         self.drop_prefill_run(seq_id);
+        if let Some(cp) = self
+            .dflash2_states
+            .pending_turn_end_checkpoints
+            .remove(&seq_id)
+            && crate::models::qwen3_5::dflash2_turn::retire_disposable_checkpoint(
+                &mut self.dflash2_states,
+                cp,
+            )
+        {
+            self.sync_gdn_state_marks();
+        }
         let Some(adapter) = self.paged_adapter.as_mut() else {
             return Ok(());
         };
@@ -795,6 +852,9 @@ impl HybridSchedulerBackend for Qwen35Inner {
                     && u32::try_from(entry.depth()).unwrap_or(0) >= threshold
                 {
                     states.store.reuse(cp_id, false);
+                    if let Some(disk) = states.disk.as_mut() {
+                        disk.engine.promote_disk_checkpoint(&states.store, cp_id);
+                    }
                     turn.latest_checkpoint = None;
                     true
                 } else {

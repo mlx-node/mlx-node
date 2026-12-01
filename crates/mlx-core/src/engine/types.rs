@@ -13,6 +13,23 @@ use napi_derive::napi;
 use crate::tokenizer::ToolDefinition;
 use crate::tools::ToolCallResult;
 
+/// Client/server-provided intra-message prefix breakpoint hint
+/// (e.g., Anthropic `cache_control` block end or multi-block leading user
+/// message split before the final query block).
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixBreakpointHint {
+    /// Zero-based index into `messages`.
+    pub message_index: u32,
+    /// UTF-8 byte offset within `messages[message_index].content`.
+    pub byte_offset: u32,
+    /// When `Some(true)`, prioritize this hint ahead of ordinary hints when
+    /// filling `MAX_PREFIX_BREAKPOINTS` (after structural `BP1`/`BP2`), used
+    /// for the final leading-user multi-block split (`<system-reminder>` | query).
+    #[napi(ts_type = "boolean | undefined")]
+    pub priority: Option<bool>,
+}
+
 /// Unified chat configuration shared by all model variants (Qwen3, Qwen3.5, Qwen3.5 MoE).
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
@@ -185,6 +202,10 @@ pub struct ChatConfig {
     /// Other variants honor an explicit value over their family default.
     #[napi(ts_type = "boolean | undefined")]
     pub mtp_adaptive_depth: Option<bool>,
+    /// Optional intra-message prefix breakpoint hints (e.g., Anthropic
+    /// `cache_control` block ends or multi-block leading user message splits).
+    #[napi(ts_type = "PrefixBreakpointHint[] | undefined")]
+    pub prefix_breakpoint_hints: Option<Vec<PrefixBreakpointHint>>,
 }
 
 /// Unified chat result shared by all model variants (Qwen3, Qwen3.5, Qwen3.5 MoE).

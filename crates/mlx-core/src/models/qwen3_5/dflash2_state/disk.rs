@@ -141,6 +141,38 @@ impl StateDisk {
         self.engine.writing()
     }
 
+    /// Earliest governor-clock wakeup needed for this state tier: the minimum
+    /// of any pending `write_behind` due time, any backed-off
+    /// checkpoint->ordinary SSD relabel retry deadline (when no state write or
+    /// relabel is already in flight to wake the model on landing), and any
+    /// backed-off transient SSD verification retry deadline.
+    pub(crate) fn next_wakeup_at(
+        &self,
+        store: &HybridStateStore<PagedAnchor>,
+        now: f64,
+        wall_now: Instant,
+    ) -> Option<f64> {
+        let wb = self.write_behind.next_wakeup(store, self.tier.persistent);
+        let retry = self.engine.next_retry_at(store).map(|retry_after| {
+            let remaining = retry_after.saturating_duration_since(wall_now);
+            now + remaining.as_secs_f64()
+        });
+        match (wb, retry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_wakeup(
+        &self,
+        store: &HybridStateStore<PagedAnchor>,
+        now: f64,
+    ) -> Option<f64> {
+        self.next_wakeup_at(store, now, Instant::now())
+    }
+
     pub(crate) fn new(
         tier: Arc<DiskTier>,
         gdn: GdnSidecarGeometry,
@@ -311,11 +343,16 @@ pub(crate) fn tick<T: DFlash2Target>(target: &mut T, tick: Tick) -> bool {
         let claim_waiting = governor.ledger(|ledger| ledger.claim_waiting()) || read_waiting;
         progressed |= super::write_behind::run(target, now, demand, claim_waiting);
         if let Some(guard) = target.memory_registration() {
+            // Sample `wall_now` immediately before `governor.now()` so
+            // `wakeup_now + (retry_after - wall_now)` never rounds earlier than
+            // `retry_after` on the wall clock.
+            let wall_now = Instant::now();
+            let wakeup_now = governor.now();
             let states = target.dflash2_states();
-            let wakeup = states.disk.as_ref().and_then(|disk| {
-                disk.write_behind
-                    .next_wakeup(&states.store, disk.tier.persistent)
-            });
+            let wakeup = states
+                .disk
+                .as_ref()
+                .and_then(|disk| disk.next_wakeup_at(&states.store, wakeup_now, wall_now));
             crate::engine::governor::monitor::set_next_wakeup(guard.model_id(), wakeup);
         }
     }
@@ -462,6 +499,12 @@ pub(crate) fn publish_from_lane<T: DFlash2Target>(
         disk.staging = Some(staging);
         return Ok(None);
     };
+    if !chain.is_empty() {
+        disk.tier.manager.touch(&chain);
+    }
+    let mut hold_keys = chain.clone();
+    hold_keys.push(key);
+    let write_hold = disk.tier.manager.hold_keys(hold_keys);
     let copy = DiskCopy {
         key,
         bytes: 0,
@@ -495,7 +538,11 @@ pub(crate) fn publish_from_lane<T: DFlash2Target>(
         .enqueue_state(object, MakeRoom::Evict, disk.landed_tx.clone())
     {
         Ok(()) => {
-            disk.pending = Some(PendingWrite { id, key });
+            disk.pending = Some(PendingWrite {
+                id,
+                key,
+                _hold: Some(write_hold),
+            });
             disk.counters.offloads += 1;
         }
         Err(EnqueueRefused::Busy(object) | EnqueueRefused::Gone(object)) => {
@@ -603,7 +650,7 @@ pub(crate) fn encode_anchor(
 /// re-syncs the marks.
 pub(crate) fn erase(states: &mut DFlash2States, id: EntryId) -> bool {
     let DFlash2States { store, disk, .. } = states;
-    match disk.as_ref() {
+    match disk.as_mut() {
         Some(disk) => disk.engine.erase(store, id),
         None => store.remove(id),
     }
@@ -772,6 +819,15 @@ pub(crate) fn adopt_all<T: DFlash2Target>(target: &mut T) -> u64 {
         }
     }
     disk.counters.adopted += adopted;
+    if adopted > 0
+        && let Ok(tokenizer) = target.tokenizer()
+    {
+        crate::disk_tier::state_disk::seed_adopted_history(
+            &target.dflash2_states().store,
+            &tokenizer,
+            false,
+        );
+    }
     adopted
 }
 
@@ -838,7 +894,7 @@ pub(crate) fn close_cache<T: DFlash2Target>(target: &mut T, deadline: Instant) -
         return true;
     };
     let mut flushed = true;
-    if tier.persistent && tier.is_open() {
+    if tier.persistent && !tier.is_closed() {
         flushed = loop {
             tick(
                 target,
@@ -846,8 +902,27 @@ pub(crate) fn close_cache<T: DFlash2Target>(target: &mut T, deadline: Instant) -
                     deadline: Instant::now(),
                 },
             );
-            if super::write_behind::flush(target) {
-                break true;
+            let wb_done = if tier.is_open() {
+                super::write_behind::flush(target)
+            } else {
+                true
+            };
+            let relabels_done = target
+                .dflash2_states()
+                .disk
+                .as_ref()
+                .is_none_or(|disk| !disk.engine.has_pending_relabels());
+            let cleanups_done = target
+                .dflash2_states()
+                .disk
+                .as_ref()
+                .is_none_or(|disk| !disk.engine.has_pending_discard_cleanups());
+            if wb_done && relabels_done && cleanups_done {
+                break !target
+                    .dflash2_states()
+                    .disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.engine.has_exhausted_discard_cleanups());
             }
             let Some(disk) = target.dflash2_states().disk.as_ref() else {
                 break false;
@@ -856,6 +931,9 @@ pub(crate) fn close_cache<T: DFlash2Target>(target: &mut T, deadline: Instant) -
                 break false;
             }
         };
+        if let Some(disk) = target.dflash2_states_mut().disk.as_mut() {
+            disk.engine.note_abandoned_discard_cleanups();
+        }
     }
     let closed = tier.close(deadline);
     poll_offload(target);
@@ -866,7 +944,12 @@ pub(crate) fn close_cache<T: DFlash2Target>(target: &mut T, deadline: Instant) -
         }
         target.sync_gdn_state_marks();
     }
-    flushed && closed
+    let cleanups_ok = target
+        .dflash2_states()
+        .disk
+        .as_ref()
+        .is_none_or(|disk| !disk.engine.has_exhausted_discard_cleanups());
+    flushed && closed && cleanups_ok
 }
 
 /// What a target load hands its tier.

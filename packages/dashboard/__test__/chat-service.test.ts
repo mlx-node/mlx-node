@@ -745,6 +745,7 @@ describe('Chat service — engine facts and unload', () => {
                 model: 'qwen3.5-4b',
                 startedAt: 9_000,
                 phase: 'queued',
+                cachedTokens: null,
                 prefillTotal: null,
                 prefillDone: null,
                 generatedTokens: null,
@@ -754,11 +755,18 @@ describe('Chat service — engine facts and unload', () => {
                 model: 'qwen3.5-4b',
                 startedAt: 5_000,
                 phase: 'prefill',
+                cachedTokens: 20_800,
                 prefillTotal: 121_300,
                 prefillDone: 69_300,
                 clientSession: 'acp-other',
               }),
-              liveTurn('t-terminal', { model: 'qwen3.5-9b', startedAt: 7_000, phase: 'decode', clientSession: null }),
+              liveTurn('t-terminal', {
+                model: 'qwen3.5-9b',
+                startedAt: 7_000,
+                phase: 'decode',
+                cachedTokens: 0,
+                clientSession: null,
+              }),
             ],
           }),
           liveProcess({
@@ -778,6 +786,7 @@ describe('Chat service — engine facts and unload', () => {
           startedAt: 5_000,
           prefillDone: 69_300,
           prefillTotal: 121_300,
+          cachedTokens: 20_800,
           generated: 1_204,
         },
         {
@@ -787,6 +796,7 @@ describe('Chat service — engine facts and unload', () => {
           startedAt: 7_000,
           prefillDone: 1_000,
           prefillTotal: 1_000,
+          cachedTokens: 0,
           generated: 1_204,
         },
         {
@@ -796,6 +806,7 @@ describe('Chat service — engine facts and unload', () => {
           startedAt: 9_000,
           prefillDone: null,
           prefillTotal: null,
+          cachedTokens: null,
           generated: null,
         },
       ]);

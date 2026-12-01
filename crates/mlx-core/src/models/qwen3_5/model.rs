@@ -308,7 +308,7 @@ pub(crate) struct Qwen35Inner {
     /// activated in `caches` for serial prefill/finalization, so activation
     /// first parks the previous owner and then removes the next owner from the
     /// table. Batched decode parks the active owner and stacks table rows.
-    scheduled_recurrent: RecurrentStateTable<Vec<Qwen3_5LayerCache>>,
+    pub(crate) scheduled_recurrent: RecurrentStateTable<Vec<Qwen3_5LayerCache>>,
     scheduled_mtp: crate::models::qwen3_5::scheduled_mtp::ScheduledMtpState,
     pub(crate) active_scheduled_seq: Option<SeqId>,
     /// Stashed barrier seq 0 live session state while scheduled text sequences
@@ -1061,3 +1061,9 @@ mod moe_eval_teacher_forced_tests;
 
 #[cfg(test)]
 mod moe_paged_speculative_routing_tests;
+
+#[cfg(test)]
+mod prefix_anchor_tests;
+
+#[cfg(test)]
+mod scheduled_turn_end_tests;

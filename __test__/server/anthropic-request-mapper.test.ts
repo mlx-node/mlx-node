@@ -1953,4 +1953,380 @@ describe('mapAnthropicRequest', () => {
       expect(adaptiveSummarized.includeReasoning).not.toBe(false);
     });
   });
+
+  describe('prefixBreakpointHints (Claude Code multi-block + cache_control)', () => {
+    it('emits an exact UTF-8 byte-offset hint for a Claude Code multi-block leading user message with system hoisting', () => {
+      const reminder = '<system-reminder>CLAUDE.md 日本語🚀 context</system-reminder>\n\n';
+      const query = 'Fix the failing test.';
+      const expectedByteOffset = Buffer.byteLength(reminder, 'utf8');
+      // Sanity check: multibyte UTF-8 byte length differs from UTF-16 `.length`.
+      expect(expectedByteOffset).toBeGreaterThan(reminder.length);
+
+      const { messages, config } = mapAnthropicRequest({
+        model: 'claude-3-5-sonnet-20241022',
+        max_tokens: 1024,
+        system: [
+          { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1; cch=abc;' },
+          { type: 'text', text: 'You are Claude Code.' },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: reminder },
+              { type: 'text', text: query },
+            ],
+          },
+        ],
+      });
+
+      expect(messages).toEqual([
+        { role: 'system', content: 'You are Claude Code.' },
+        { role: 'user', content: reminder + query },
+      ]);
+      expect(config.prefixBreakpointHints).toEqual([
+        { messageIndex: 1, byteOffset: expectedByteOffset, priority: true },
+      ]);
+    });
+
+    it('adjusts messageIndex accurately with no system vs hoisted system-role message', () => {
+      const reminder = '<system-reminder>static</system-reminder>';
+      const query = 'Ask';
+      const expectedOffset = Buffer.byteLength(reminder, 'utf8');
+
+      const noSys = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 128,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: reminder },
+              { type: 'text', text: query },
+            ],
+          },
+        ],
+      });
+      expect(noSys.messages).toHaveLength(1);
+      expect(noSys.config.prefixBreakpointHints).toEqual([
+        { messageIndex: 0, byteOffset: expectedOffset, priority: true },
+      ]);
+
+      // Only a billing header in top-level `system` collapses to no system message -> index stays 0.
+      const billingOnly = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 128,
+        system: [{ type: 'text', text: 'x-anthropic-billing-header: cch=123;', cache_control: { type: 'ephemeral' } }],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: reminder },
+              { type: 'text', text: query },
+            ],
+          },
+        ],
+      });
+      expect(billingOnly.messages).toHaveLength(1);
+      expect(billingOnly.config.prefixBreakpointHints).toEqual([
+        { messageIndex: 0, byteOffset: expectedOffset, priority: true },
+      ]);
+
+      // Hoisted `{ role: 'system' }` later in `req.messages` shifts leading user from 0 to 1.
+      const hoistedHook = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 128,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: reminder },
+              { type: 'text', text: query },
+            ],
+          },
+          { role: 'system', content: 'SessionStart hook context' },
+        ],
+      });
+      expect(hoistedHook.messages[0]).toEqual({ role: 'system', content: 'SessionStart hook context' });
+      expect(hoistedHook.messages[1]).toEqual({ role: 'user', content: reminder + query });
+      expect(hoistedHook.config.prefixBreakpointHints).toEqual([
+        { messageIndex: 1, byteOffset: expectedOffset, priority: true },
+      ]);
+    });
+
+    it('emits mid-system cache_control hints (skipping billing header and final system end) and earlier message cache_control hints', () => {
+      const sysPart1 = 'Base system instructions 🧠\n';
+      const sysPart2 = 'Tool usage guidelines.';
+      const u0Block1 = 'First context block.';
+      const u0Block2 = 'First question.';
+      const a0Text = 'Here is my analysis.';
+
+      const { messages, config } = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 256,
+        system: [
+          { type: 'text', text: 'x-anthropic-billing-header: cch=xyz;', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: sysPart1, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: sysPart2, cache_control: { type: 'ephemeral' } },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: u0Block1, cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: u0Block2, cache_control: { type: 'ephemeral' } },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: [{ type: 'text', text: a0Text, cache_control: { type: 'ephemeral' } }],
+          },
+          {
+            role: 'user',
+            content: [
+              // Multi-block user AFTER assistant has no implicit split without cache_control,
+              // and cache_control on the final tip block is skipped.
+              { type: 'text', text: 'Follow-up part A ' },
+              { type: 'text', text: 'Follow-up part B', cache_control: { type: 'ephemeral' } },
+            ],
+          },
+        ],
+      });
+
+      expect(messages).toHaveLength(4);
+      // 1. Mid-system block end (0, byteLen(sysPart1)); final system end is skipped (BP1 covers it).
+      // 2. u0 interior split (1, byteLen(u0Block1)) — deduped between rule (b) and rule (c)!
+      // 3. u0 end-of-non-final-message (1, byteLen(u0Block1 + u0Block2)).
+      // 4. a0 end-of-non-final-message (2, byteLen(a0Text)).
+      // Tip block on messages[3] is skipped!
+      expect(config.prefixBreakpointHints).toEqual([
+        { messageIndex: 0, byteOffset: Buffer.byteLength(sysPart1, 'utf8') },
+        { messageIndex: 1, byteOffset: Buffer.byteLength(u0Block1, 'utf8'), priority: true },
+        { messageIndex: 1, byteOffset: Buffer.byteLength(u0Block1 + u0Block2, 'utf8') },
+        { messageIndex: 2, byteOffset: Buffer.byteLength(a0Text, 'utf8') },
+      ]);
+    });
+
+    it('skips hints for plain requests, single-block tip cache_control (mlx-agent), and image-bearing leading user turns', () => {
+      // Plain request
+      const plain = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 64,
+        system: 'Be concise.',
+        messages: [{ role: 'user', content: 'Hello' }],
+      });
+      expect(plain.config.prefixBreakpointHints).toBeUndefined();
+
+      // mlx-agent tip cache_control on the only block of the only message
+      const mlxAgent = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 64,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }] }],
+      });
+      expect(mlxAgent.config.prefixBreakpointHints).toBeUndefined();
+
+      // Leading user turn containing an image does not emit hints
+      const withImage = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 64,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Context block', cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: 'Describe this image' },
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: 'image/png',
+                  data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+                },
+              },
+            ],
+          },
+        ],
+      });
+      expect(withImage.config.prefixBreakpointHints).toBeUndefined();
+    });
+
+    it('preserves early cache_control hints alongside a leading-user multi-block split beyond 4 candidates', () => {
+      const reminder = '<system-reminder>CLAUDE.md large static context</system-reminder>\n\n';
+      const query = 'Fix the bug.';
+      const { config } = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 128,
+        system: [
+          { type: 'text', text: 'S1', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: 'S2', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: 'S3', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: 'S4', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: 'S5' },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: reminder },
+              { type: 'text', text: query },
+            ],
+          },
+        ],
+      });
+
+      expect(config.prefixBreakpointHints).toEqual([
+        { messageIndex: 0, byteOffset: 2 },
+        { messageIndex: 0, byteOffset: 4 },
+        { messageIndex: 0, byteOffset: 6 },
+        { messageIndex: 0, byteOffset: 8 },
+        { messageIndex: 1, byteOffset: Buffer.byteLength(reminder, 'utf8'), priority: true },
+      ]);
+    });
+
+    it('caps input hints at 16 sorted ascending, deduplicates, and preserves leading-user split under >16 markers', () => {
+      const reminder = '<system-reminder>Repo context</system-reminder>\n';
+      const query = 'Explain the diff.';
+      const systemBlocks: { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }[] = [];
+      for (let i = 0; i < 18; i++) {
+        systemBlocks.push({
+          type: 'text',
+          text: `B${String(i).padStart(2, '0')}`,
+          cache_control: { type: 'ephemeral' },
+        });
+      }
+      systemBlocks.push({ type: 'text', text: 'TAIL' });
+
+      const { config } = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 128,
+        system: systemBlocks,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              // Both implicit leading-user split AND explicit cache_control at the same offset -> deduplicated!
+              { type: 'text', text: reminder, cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: query, cache_control: { type: 'ephemeral' } },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'A1', cache_control: { type: 'ephemeral' } }],
+          },
+          { role: 'user', content: 'Final' },
+        ],
+      });
+
+      const hints = config.prefixBreakpointHints!;
+      expect(hints).toHaveLength(16);
+      const expectedSplit = { messageIndex: 1, byteOffset: Buffer.byteLength(reminder, 'utf8'), priority: true };
+      expect(hints).toContainEqual(expectedSplit);
+      // Sorted strictly ascending by (messageIndex, byteOffset) with zero duplicates.
+      for (let i = 1; i < hints.length; i++) {
+        const prev = hints[i - 1]!;
+        const curr = hints[i]!;
+        expect(
+          prev.messageIndex < curr.messageIndex ||
+            (prev.messageIndex === curr.messageIndex && prev.byteOffset < curr.byteOffset),
+        ).toBe(true);
+      }
+      // First 15 system cache_control hints + the prioritized leading-user split = 16.
+      expect(hints.slice(0, 15)).toEqual(
+        Array.from({ length: 15 }, (_, idx) => ({ messageIndex: 0, byteOffset: (idx + 1) * 3 })),
+      );
+      expect(hints[15]).toEqual(expectedSplit);
+    });
+
+    it('always reserves a top-priority slot for the final leading-user split when >16 leading user messages exist', () => {
+      const prefix = '<system-reminder>';
+      const suffix = '</system-reminder>';
+      const reminder = `${prefix}${'R'.repeat(39_000 - prefix.length - suffix.length)}${suffix}`;
+      expect(Buffer.byteLength(reminder, 'utf8')).toBe(39_000);
+      const query = 'Diagnose the regression.';
+
+      const leadingMessages = Array.from({ length: 17 }, (_, idx) => ({
+        role: 'user' as const,
+        content: [
+          { type: 'text' as const, text: `tiny-ctx-${idx}` },
+          { type: 'text' as const, text: `tiny-q-${idx}` },
+        ],
+      }));
+      leadingMessages.push({
+        role: 'user' as const,
+        content: [
+          { type: 'text' as const, text: reminder },
+          { type: 'text' as const, text: query },
+        ],
+      });
+
+      const { config } = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 128,
+        system: 'System prompt.',
+        messages: leadingMessages,
+      });
+
+      const hints = config.prefixBreakpointHints!;
+      expect(hints).toHaveLength(16);
+      // Earlier short multi-block splits must NOT carry `priority: true`.
+      for (const earlier of hints.slice(0, 15)) {
+        expect(earlier.priority).toBeUndefined();
+      }
+      // System message is at index 0; 17 tiny leading users are at indices 1..17;
+      // final leading user message (with the 39,000-byte <system-reminder>) is at index 18.
+      expect(hints[15]).toEqual({ messageIndex: 18, byteOffset: 39_000, priority: true });
+      // Sorted strictly ascending by (messageIndex, byteOffset).
+      for (let i = 1; i < hints.length; i++) {
+        const prev = hints[i - 1]!;
+        const curr = hints[i]!;
+        expect(
+          prev.messageIndex < curr.messageIndex ||
+            (prev.messageIndex === curr.messageIndex && prev.byteOffset < curr.byteOffset),
+        ).toBe(true);
+      }
+    });
+
+    it('sets priority: true ONLY on the final leading-user split and never on system/user cache_control or earlier multi-block splits', () => {
+      const { config } = mapAnthropicRequest({
+        model: 'local',
+        max_tokens: 128,
+        system: [
+          { type: 'text', text: 'Sys part A', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: 'Sys part B', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: 'Sys tail' },
+        ],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'Early user ctx', cache_control: { type: 'ephemeral' } },
+              { type: 'text', text: 'Early user body' },
+            ],
+          },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '<system-reminder>Final static context</system-reminder>\n' },
+              { type: 'text', text: 'Live user query.' },
+            ],
+          },
+        ],
+      });
+
+      expect(config.prefixBreakpointHints).toEqual([
+        { messageIndex: 0, byteOffset: Buffer.byteLength('Sys part A', 'utf8') },
+        { messageIndex: 0, byteOffset: Buffer.byteLength('Sys part ASys part B', 'utf8') },
+        { messageIndex: 1, byteOffset: Buffer.byteLength('Early user ctx', 'utf8') },
+        {
+          messageIndex: 2,
+          byteOffset: Buffer.byteLength('<system-reminder>Final static context</system-reminder>\n', 'utf8'),
+          priority: true,
+        },
+      ]);
+      // Explicitly confirm non-final hints omit `priority` entirely.
+      for (const h of config.prefixBreakpointHints!.slice(0, 3)) {
+        expect('priority' in h).toBe(false);
+      }
+    });
+  });
 });

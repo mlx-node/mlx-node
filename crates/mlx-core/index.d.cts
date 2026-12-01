@@ -3608,6 +3608,11 @@ export interface ChatConfig {
    * Other variants honor an explicit value over their family default.
    */
   mtpAdaptiveDepth?: boolean | undefined;
+  /**
+   * Optional intra-message prefix breakpoint hints (e.g., Anthropic
+   * `cache_control` block ends or multi-block leading user message splits).
+   */
+  prefixBreakpointHints?: PrefixBreakpointHint[] | undefined;
 }
 
 /** Chat message with tool calling support */
@@ -6134,6 +6139,24 @@ export interface PipelineStats {
   loadingMs: number;
   /** Milliseconds spent in the serving creations. */
   servingMs: number;
+}
+
+/**
+ * Client/server-provided intra-message prefix breakpoint hint
+ * (e.g., Anthropic `cache_control` block end or multi-block leading user
+ * message split before the final query block).
+ */
+export interface PrefixBreakpointHint {
+  /** Zero-based index into `messages`. */
+  messageIndex: number;
+  /** UTF-8 byte offset within `messages[message_index].content`. */
+  byteOffset: number;
+  /**
+   * When `Some(true)`, prioritize this hint ahead of ordinary hints when
+   * filling `MAX_PREFIX_BREAKPOINTS` (after structural `BP1`/`BP2`), used
+   * for the final leading-user multi-block split (`<system-reminder>` | query).
+   */
+  priority?: boolean | undefined;
 }
 
 /**

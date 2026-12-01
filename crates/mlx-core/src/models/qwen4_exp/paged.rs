@@ -342,12 +342,14 @@ impl PagedBackend for Inner {
         // prefill of it does. Image turns use only prompt-prefix-invariant
         // boundaries (assistant openings plus each image run's block-aligned
         // end strictly below `tokens.len()`), never a length-dependent tail.
-        let (cuts, ends) = if text {
+        let (cuts, anchors, ends) = if text {
             let cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
-            let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
+            let anchors = self.prefix_states.structural_anchors(tokens);
+            let pass_cuts = prefix_state::merge_cuts(&cuts, &anchors);
+            let ends = prefix_state::pass_ends(tokens.len(), &pass_cuts, |row| {
                 self.decoder.prefill_rows_at(row)
             });
-            (cuts, ends)
+            (cuts, anchors, ends)
         } else if is_media {
             let mut cuts = prefix_state::boundaries(tokens, &self.prefix_states.open);
             if let Some(media) = &self.media_prefill {
@@ -363,9 +365,9 @@ impl PagedBackend for Inner {
             let ends = prefix_state::pass_ends(tokens.len(), &cuts, |row| {
                 self.decoder.prefill_rows_at(row)
             });
-            (cuts, ends)
+            (cuts, Vec::new(), ends)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
         let publish = tracked && reuse;
         let keys = if !publish {
@@ -598,7 +600,12 @@ impl PagedBackend for Inner {
             self.open_prefix_turn(
                 seq,
                 tokens,
-                prefix_state::PassPlan { cuts, ends, keys },
+                prefix_state::PassPlan {
+                    cuts,
+                    anchors,
+                    ends,
+                    keys,
+                },
                 salt,
                 cached,
                 resumed,
@@ -1305,12 +1312,20 @@ impl Inner {
         let states = &mut self.prefix_states;
         let prefix_state::PassPlan {
             cuts,
+            anchors,
             ends,
             mut keys,
         } = passes;
         let points = if publish {
             let replay = prefix_state::replay_row(&cuts, &ends, tokens.len());
-            prefix_state::plan_points(resume, replay, &ends, grid, states.interval)
+            prefix_state::plan_points_with_anchors(
+                resume,
+                replay,
+                &ends,
+                grid,
+                states.interval,
+                &anchors,
+            )
         } else {
             Vec::new()
         };
@@ -1782,8 +1797,17 @@ impl Inner {
             }
         };
         states.counters.published += 1;
+        let is_replay = turn.points.last().is_some_and(|last| last.row == row);
         if point.checkpoint {
             if let Some(old) = turn.checkpoint.replace(id)
+                && old != id
+                && states.store.checkpoint_state(old).is_some()
+                && states.store.remove(old)
+            {
+                states.counters.retired += 1;
+            }
+        } else if !is_replay {
+            if let Some(old) = turn.checkpoint.take()
                 && old != id
                 && states.store.checkpoint_state(old).is_some()
                 && states.store.remove(old)
@@ -1803,7 +1827,7 @@ impl Inner {
                 .and_then(|cell| cell.draft.as_ref());
             disk.drops(memory_drops(&states.counters));
             let replay = (!point.checkpoint).then_some(id);
-            disk.published(&states.store, seq, row, draft, replay);
+            disk.published(&states.store, seq, row, draft, replay, point.head);
             disk.top_up(seq, adapter);
         }
         self.telemetry.sync(states);
@@ -1812,6 +1836,7 @@ impl Inner {
             seq,
             row,
             checkpoint = point.checkpoint,
+            head = point.head,
             is_media,
             states = states.store.bytes().entries,
             bytes = states.store.bytes().state_bytes,

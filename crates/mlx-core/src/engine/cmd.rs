@@ -266,6 +266,9 @@ pub(crate) fn handle_chat_cmd<B: ChatBackend>(backend: &mut B, cmd: ChatCmd) {
             );
         }
         ChatCmd::ResetCaches { reply } => {
+            if let Ok(tok) = backend.tokenizer() {
+                tok.clear_turn_token_history();
+            }
             let _ = reply.send(backend.reset_caches(ResetScope::Command));
         }
         ChatCmd::ReleaseCacheOwner { owner_id, reply } => {
@@ -493,6 +496,7 @@ mod mock_backend_tests {
         /// every in-forward KV write and by 1 more when the length-exit
         /// `materialize_final` records the skipped final token.
         cache_cursor: Arc<AtomicUsize>,
+        vocab_size: i64,
     }
 
     impl DecodeStep for MockDecode {
@@ -503,9 +507,9 @@ mod mock_backend_tests {
             // cache (the in-forward KV write a pure-KV family pays).
             self.cache_cursor.fetch_add(1, Ordering::Relaxed);
             let target = self.script.get(idx).copied().unwrap_or(0) as usize;
-            let mut v = vec![0.0f32; VOCAB as usize];
+            let mut v = vec![0.0f32; self.vocab_size as usize];
             v[target] = 10.0;
-            Ok((MxArray::from_float32(&v, &[1, VOCAB])?, false))
+            Ok((MxArray::from_float32(&v, &[1, self.vocab_size])?, false))
         }
 
         fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
@@ -1040,10 +1044,11 @@ mod mock_backend_tests {
                 .copied()
                 .ok_or_else(|| Error::from_reason("mock: empty turn script"))?;
             self.pending_decode_script = script[1..].to_vec();
-            let mut v = vec![0.0f32; VOCAB as usize];
+            let vocab_size = VOCAB.max(self.tokenizer.vocab_size() as i64);
+            let mut v = vec![0.0f32; vocab_size as usize];
             v[first as usize] = 10.0;
             // Sampling-ready last-token logits, compiled-path shape.
-            MxArray::from_float32(&v, &[1, VOCAB])
+            MxArray::from_float32(&v, &[1, vocab_size])
         }
 
         type Decode<'a>
@@ -1060,11 +1065,13 @@ mod mock_backend_tests {
                 // end_decode reuse_cache gate.
                 reuse_cache: turn.params.reuse_cache,
             });
+            let vocab_size = VOCAB.max(self.tokenizer.vocab_size() as i64);
             Ok(MockDecode {
                 script: std::mem::take(&mut self.pending_decode_script),
                 pos: 0,
                 fail_end_decode: self.fail_end_decode_knob,
                 cache_cursor: self.cache_cursor.clone(),
+                vocab_size,
             })
         }
     }
@@ -3025,5 +3032,296 @@ mod mock_backend_tests {
         .unwrap_or_else(|e| panic!("speculative turn failed: {}", e.reason));
         assert_eq!(result.text, "SPECULATIVE_COMPLETE");
         assert_eq!(backend.speculative_max_new_tokens, vec![Some(5)]);
+    }
+
+    #[test]
+    fn session_start_preserves_bpe_drift_and_reset_caches_clears_turn_history() {
+        // Minimal BPE tokenizer with vocab < VOCAB (16) where encoding "ab" merges
+        // into a single token (id=5), while generating [id("a")=3, id("b")=4] emits
+        // the split BPE pair.
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                { "id": 9,  "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 10, "content": "<|im_end|>",   "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+                { "id": 11, "content": "<think>",      "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false },
+                { "id": 12, "content": "</think>",     "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": { "type": "Fuse" },
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "user": 0,
+                    "assistant": 1,
+                    "q": 2,
+                    "a": 3,
+                    "b": 4,
+                    "ab": 5,
+                    "next": 6,
+                    "ok": 7,
+                    "<unk>": 8
+                },
+                "merges": [["a", "b"]],
+                "unk_token": "<unk>"
+            }
+        });
+        let raw_tok = tokenizers::Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+        let template = "{% for message in messages %}<|im_start|>{{ message.role }} {% if message.get('reasoning_content') and preserve_thinking %}{{ message.reasoning_content }}</think>{% endif %}{{ message.content }}<|im_end|>{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant {% endif %}";
+        let tok =
+            Arc::new(Qwen3Tokenizer::from_tokenizer(raw_tok, Some(template.to_string())).unwrap());
+
+        const ID_A: u32 = 3;
+        const ID_B: u32 = 4;
+        const ID_AB: u32 = 5;
+        const ID_OK: u32 = 7;
+
+        assert_eq!(tok.encode_sync("ab", Some(false)).unwrap(), vec![ID_AB]);
+
+        let mut backend = MockBackend::new(vec![
+            // Turn 1: thinking "a", closer "</think>", content split [a, b], EOS <|im_end|>
+            vec![ID_A, TOK_THINK_END, ID_A, ID_B, TOK_IM_END],
+            // Turn 2: thinking "ok", closer "</think>", content "ok", EOS <|im_end|>
+            vec![ID_OK, TOK_THINK_END, ID_OK, TOK_IM_END],
+        ]);
+        backend.tokenizer = Arc::clone(&tok);
+
+        let mut cfg = greedy_config();
+        cfg.cache_salt = Some("tenant-reset-test".to_string());
+
+        // Turn 1 via SessionStart: emits split [ID_A, ID_B] (decoded as "ab") and
+        // automatically records the turn in `TurnTokenHistory`.
+        let r1 = run_sync(&mut backend, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: user_messages("q"),
+            config: cfg.clone(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("turn 1 failed: {}", e.reason));
+        assert_eq!(r1.text, "ab");
+        assert_eq!(r1.thinking.as_deref(), Some("a"));
+        let h1_len = backend.history.len();
+        assert!(
+            backend
+                .history
+                .ends_with(&[ID_A, TOK_THINK_END, ID_A, ID_B])
+        );
+
+        // Turn 2 via fresh SessionStart (just like `/v1/messages` or `/v1/responses`):
+        // TurnTokenHistory splices [ID_A, ID_B] instead of merged [ID_AB], giving a
+        // full prefix cache hit on Turn 1's KV history!
+        let make_turn2_msgs = || {
+            let mut msgs = user_messages("q");
+            msgs.push(assistant_message(&r1));
+            msgs.extend(user_messages("next"));
+            msgs
+        };
+
+        let r2 = run_sync(&mut backend, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: make_turn2_msgs(),
+            config: cfg.clone(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("turn 2 failed: {}", e.reason));
+        assert_eq!(
+            r2.cached_tokens as usize, h1_len,
+            "Turn 2 SessionStart must preserve split [a, b] and hit Turn 1's entire prefix cache"
+        );
+
+        // ChatCmd::ResetCaches must clear TurnTokenHistory on the backend tokenizer.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle_chat_cmd(&mut backend, ChatCmd::ResetCaches { reply: tx });
+        rx.blocking_recv().unwrap().unwrap();
+
+        let turn2_after_reset = make_turn2_msgs();
+        let rerendered_after_reset = tok
+            .apply_chat_template_with_config(&turn2_after_reset, true, &cfg, true)
+            .unwrap();
+        assert!(
+            rerendered_after_reset.contains(&ID_AB),
+            "after ChatCmd::ResetCaches, TurnTokenHistory must be cleared so 'ab' merges back to ID_AB: {rerendered_after_reset:?}"
+        );
+    }
+
+    /// Regression for Finding 2: `SessionStart` -> `SessionContinue` (where
+    /// `render_live_continuation` chooses `continuation != full_tokens` due to
+    /// split boundary tokens or reasoning-boundary whitespace drift) ->
+    /// `SessionStart` MUST still record Turn 2's completed reply in
+    /// `TurnTokenHistory` and preserve split BPE output on Turn 3.
+    #[test]
+    fn start_continue_start_with_continuation_drift_preserves_split_bpe() {
+        use tokenizers::{AddedToken, Tokenizer, pre_tokenizers::byte_level::ByteLevel};
+
+        // Full ByteLevel BPE tokenizer with merge `("a", "b") -> "ab"` so any
+        // sentinel string used by `render_live_continuation` round-trips losslessly.
+        let mut vocab: serde_json::Map<String, serde_json::Value> = ByteLevel::alphabet()
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), serde_json::json!(id)))
+            .collect();
+        let ab_id = vocab.len();
+        vocab.insert("ab".to_string(), serde_json::json!(ab_id));
+        let model: tokenizers::models::bpe::BPE = serde_json::from_str(
+            &serde_json::json!({
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": [["a", "b"]],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut raw_tok = Tokenizer::new(model);
+        raw_tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
+        raw_tok.with_post_processor(Some(ByteLevel::new(false, false, false)));
+        raw_tok.with_decoder(Some(ByteLevel::default()));
+        raw_tok
+            .add_special_tokens([
+                AddedToken::from("<|im_start|>", true),
+                AddedToken::from("<|im_end|>", true),
+                AddedToken::from("<think>", false),
+                AddedToken::from("</think>", false),
+            ])
+            .unwrap();
+        // Template emits `\n` around `</think>` for historical assistant turns.
+        let template = "{% for message in messages %}<|im_start|>{{ message.role }}\n{% if message.get('reasoning_content') and preserve_thinking %}{{ message.reasoning_content }}\n</think>\n{{ message.content }}{% else %}{{ message.content }}{% endif %}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        let tok =
+            Arc::new(Qwen3Tokenizer::from_tokenizer(raw_tok, Some(template.to_string())).unwrap());
+
+        let id_a = tok.encode_sync("a", Some(false)).unwrap()[0];
+        let id_b = tok.encode_sync("b", Some(false)).unwrap()[0];
+        let id_ab = tok.encode_sync("ab", Some(false)).unwrap()[0];
+        let id_nl = tok.encode_sync("\n", Some(false)).unwrap()[0];
+        let id_x = tok.encode_sync("x", Some(false)).unwrap()[0];
+        let id_im_end = tok.im_end_id().unwrap();
+        let id_think_end = tok.think_end_id().unwrap();
+
+        assert_eq!(tok.encode_sync("ab", Some(false)).unwrap(), vec![id_ab]);
+        assert_ne!(id_ab, id_a);
+
+        let mut backend = MockBackend::new(vec![
+            // Turn 1 (Start): emits thinking "a" + `\n</think>\n` + split [a, b] + EOS.
+            vec![id_a, id_nl, id_think_end, id_nl, id_a, id_b, id_im_end],
+            // Turn 2 (Continue): emits thinking "x" + `\n</think>\n` + split [a, b] + EOS.
+            vec![id_x, id_nl, id_think_end, id_nl, id_a, id_b, id_im_end],
+            // Turn 3 (Start): emits "x" + `</think>` + "x" + EOS.
+            vec![id_x, id_think_end, id_x, id_im_end],
+        ]);
+        backend.tokenizer = Arc::clone(&tok);
+
+        let mut cfg = greedy_config();
+        cfg.cache_salt = Some("tenant-continue-drift".to_string());
+
+        // Turn 1: SessionStart populates backend.history with split [id_a, id_b].
+        let r1 = run_sync(&mut backend, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: user_messages("q"),
+            config: cfg.clone(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("turn 1 failed: {}", e.reason));
+        assert_eq!(r1.text, "ab");
+        assert_eq!(r1.thinking.as_deref(), Some("a"));
+
+        // Clear TurnTokenHistory between Turn 1 and Turn 2 (simulating a warm KV
+        // cache restored from SSD or a different token history) so Turn 2's
+        // `full_tokens` merges "ab" -> id_ab while `render_live_continuation`
+        // selects `continuation` containing `backend.history`'s split [id_a, id_b]
+        // (`continuation != full_tokens`!).
+        tok.clear_turn_token_history();
+
+        let make_turn2_msgs = || {
+            let mut msgs = user_messages("q");
+            msgs.push(assistant_message(&r1));
+            msgs.extend(user_messages("next"));
+            msgs
+        };
+        let r2 = run_sync(&mut backend, |reply| ChatCmd::SessionContinue {
+            cancelled: test_cancel_flag(),
+            messages: make_turn2_msgs(),
+            config: cfg.clone(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("turn 2 continue failed: {}", e.reason));
+        assert_eq!(r2.text, "ab");
+        assert!(
+            backend.begin_decode_turns[1].is_delta,
+            "Turn 2 must run via render_live_continuation (`is_delta == true`)"
+        );
+        let h2_len = backend.history.len();
+        assert!(
+            backend
+                .history
+                .ends_with(&[id_nl, id_think_end, id_nl, id_a, id_b])
+        );
+
+        // Turn 3: fresh SessionStart MUST hit Turn 2's ENTIRE prefix cache
+        // (preserving Turn 1's live-continuation split [a, b] AND Turn 2's split [a, b])!
+        let mut turn3_msgs = make_turn2_msgs();
+        turn3_msgs.push(assistant_message(&r2));
+        turn3_msgs.extend(user_messages("third"));
+        let r3 = run_sync(&mut backend, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: turn3_msgs,
+            config: cfg.clone(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("turn 3 start failed: {}", e.reason));
+        assert_eq!(
+            r3.cached_tokens as usize, h2_len,
+            "Turn 3 SessionStart after SessionContinue must preserve both Turn 1 and Turn 2 split BPE tokens"
+        );
+
+        // Also verify reasoning-boundary whitespace drift (`SessionContinue` where
+        // Turn 1 omitted `\n` around `</think>` so `continuation != full_tokens`):
+        // Turn 2's executed continuation + reply MUST still be recorded in
+        // `TurnTokenHistory` (never silently dropped on pending lookup miss).
+        let mut backend_ws = MockBackend::new(vec![
+            // Turn 1 omits `\n` before/after `</think>`, whereas template emits `\n</think>\n`.
+            vec![id_a, id_think_end, id_a, id_b, id_im_end],
+            // Turn 2 continues via `render_live_continuation` (whitespace-normalized)
+            // and generates split `[id_a, id_b]`.
+            vec![id_x, id_nl, id_think_end, id_nl, id_a, id_b, id_im_end],
+        ]);
+        backend_ws.tokenizer = Arc::clone(&tok);
+        tok.clear_turn_token_history();
+
+        let ws_r1 = run_sync(&mut backend_ws, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: user_messages("q"),
+            config: cfg.clone(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("ws turn 1 failed: {}", e.reason));
+        let mut ws_t2_msgs = user_messages("q");
+        ws_t2_msgs.push(assistant_message(&ws_r1));
+        ws_t2_msgs.extend(user_messages("next"));
+        let ws_r2 = run_sync(&mut backend_ws, |reply| ChatCmd::SessionContinue {
+            cancelled: test_cancel_flag(),
+            messages: ws_t2_msgs,
+            config: cfg.clone(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("ws turn 2 failed: {}", e.reason));
+        assert_eq!(ws_r2.text, "ab");
+        assert!(backend_ws.begin_decode_turns[1].is_delta);
+        // Verify Turn 2's executed tokens (`backend_ws.history`) were recorded in
+        // `TurnTokenHistory` (not dropped by a pending-hash miss!).
+        let expected_ws_h2 = backend_ws.history.clone();
+        let decoded_ws_h2 = tok.decode_sync(&expected_ws_h2, false).unwrap();
+        let (replayed, _) = tok
+            .encode_prompt_with_history(
+                &format!("{decoded_ws_h2}<|im_end|>\n<|im_start|>user\nthird<|im_end|>\n"),
+                Some(crate::engine::params::cache_salt(cfg.cache_salt.as_deref())),
+            )
+            .unwrap();
+        assert!(
+            replayed.starts_with(&expected_ws_h2),
+            "Turn 2 completed after whitespace-drift live continuation must be recorded and replayable"
+        );
     }
 }

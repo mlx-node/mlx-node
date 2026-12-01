@@ -487,3 +487,136 @@ fn refused_inputs_leave_the_sequence() {
     assert!(runner.rows().is_empty());
     assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4]), 2);
 }
+
+#[test]
+fn structural_prefix_anchors_grid_states_and_pass_keys_invariance() {
+    use super::prefix_state::any_written;
+    use super::sched::pass_keys_with_anchors;
+
+    const USER_OPEN: [u32; 2] = [120_000, 3717];
+    const CHUNK: usize = 4096;
+
+    let fill = |len: usize, seed: u32| -> Vec<u32> {
+        (0..len)
+            .map(|i| 17 + ((i as u32) * 13 + seed) % 997)
+            .collect()
+    };
+
+    let g = Grid::with_user_open(CHUNK, OPEN.to_vec(), USER_OPEN.to_vec()).unwrap();
+    assert_eq!(g.user_open(), &USER_OPEN);
+    let promoted = g.with_chunk(2048).unwrap();
+    assert_eq!(promoted.chunk(), 2048);
+    assert_eq!(promoted.open(), &OPEN);
+    assert_eq!(promoted.user_open(), &USER_OPEN);
+
+    // 4-user Portato-like Turn 1: BP1 = 12_640, BP2 = 20_768, replay1 = 20_800.
+    let mut p1 = Vec::new();
+    p1.extend(fill(12_650, 1));
+    p1.extend(USER_OPEN); // pos 12_650 -> BP1 = 12_640
+    p1.extend(fill(2_998, 2));
+    p1.extend(USER_OPEN);
+    p1.extend(fill(2_998, 3));
+    p1.extend(USER_OPEN);
+    p1.extend(fill(2_118, 4));
+    p1.extend(USER_OPEN); // pos 20_770 -> BP2 = 20_768
+    p1.extend(fill(33, 5));
+    let asst1 = p1.len(); // pos 20_805 -> replay1 = 20_800
+    p1.extend(OPEN);
+    p1.extend(fill(3, 6));
+
+    let anchors1 = g.structural_anchors(&p1);
+    assert_eq!(anchors1, vec![12_640, 20_768]);
+    assert_eq!(
+        g.states(0, &p1),
+        vec![
+            StateRow {
+                row: 8192,
+                kind: Kind::Checkpoint,
+            },
+            StateRow {
+                row: 12_640,
+                kind: Kind::Prompt,
+            },
+            StateRow {
+                row: 16_384,
+                kind: Kind::Checkpoint,
+            },
+            StateRow {
+                row: 20_768,
+                kind: Kind::Prompt,
+            },
+            StateRow {
+                row: 20_800,
+                kind: Kind::Prompt,
+            },
+        ]
+    );
+
+    let ends1 = g.ends(0, &p1);
+    let pass1 = pass_keys_with_anchors(&p1, &ends1, CHUNK, &anchors1);
+    assert_eq!(pass1.len(), 20_800 / BLOCK_ROWS);
+    assert!(
+        !any_written(&pass1[..20_768 / BLOCK_ROWS]),
+        "all chunks up through BP1 and BP2 must be canonical (!any_written)"
+    );
+
+    // Turn 2 extends Turn 1: anchors, ends, and pass_keys up to BP2 are bit-exact identical.
+    let mut p2 = p1.clone();
+    p2.extend(fill(200, 7));
+    p2.extend(USER_OPEN);
+    p2.extend(fill(150, 8));
+    p2.extend(OPEN);
+    p2.extend(fill(3, 9));
+
+    let anchors2 = g.structural_anchors(&p2);
+    assert_eq!(anchors2, anchors1);
+    let ends2 = g.ends(0, &p2);
+    let pass2 = pass_keys_with_anchors(&p2, &ends2, CHUNK, &anchors2);
+    assert_eq!(
+        pass2[..20_768 / BLOCK_ROWS],
+        pass1[..20_768 / BLOCK_ROWS],
+        "Turn 2 pass_keys through BP2 must be bit-exact identical to Turn 1"
+    );
+    assert!(ends2.contains(&12_640) && ends2.contains(&20_768));
+
+    // Short query where pos(u3) and first_asst share block 20_768 (BP2 == replay1):
+    // Turn 1, Turn 2, and Session 2 (longer query) still produce bit-exact canonical pass_keys!
+    let mut short_p1 = p1[..20_770].to_vec();
+    short_p1.extend(USER_OPEN);
+    short_p1.extend(fill(10, 10));
+    short_p1.extend(OPEN); // pos 20_782 -> block 20_768 == BP2
+    short_p1.extend(fill(3, 11));
+    let sq_anchors = g.structural_anchors(&short_p1);
+    assert_eq!(sq_anchors, vec![12_640, 20_768]);
+    let sq_states = g.states(0, &short_p1);
+    assert_eq!(sq_states.iter().filter(|s| s.row == 20_768).count(), 1);
+    assert_eq!(
+        sq_states.last(),
+        Some(&StateRow {
+            row: 20_768,
+            kind: Kind::Prompt,
+        })
+    );
+    let sq_ends = g.ends(0, &short_p1);
+    let sq_pass = pass_keys_with_anchors(&short_p1, &sq_ends, CHUNK, &sq_anchors);
+    assert!(!any_written(&sq_pass));
+    assert_eq!(sq_pass[..20_768 / BLOCK_ROWS], pass1[..20_768 / BLOCK_ROWS]);
+
+    // Checkpoint collision: BP1 at 8192 upgrades the 8192 checkpoint to Kind::Prompt without duplication.
+    let mut collide = Vec::new();
+    collide.extend(fill(8195, 21));
+    collide.extend(USER_OPEN); // pos 8195 -> BP1 = 8192 == checkpoint!
+    collide.extend(fill(3000, 22));
+    collide.extend(OPEN);
+    collide.extend(fill(3, 23));
+    let c_states = g.states(0, &collide);
+    assert_eq!(c_states.iter().filter(|s| s.row == 8192).count(), 1);
+    assert!(c_states.contains(&StateRow {
+        row: 8192,
+        kind: Kind::Prompt,
+    }));
+
+    // Prompt without asst_open emits ONLY BP1, never BP2.
+    let no_asst = &p1[..asst1];
+    assert_eq!(g.structural_anchors(no_asst), vec![12_640]);
+}

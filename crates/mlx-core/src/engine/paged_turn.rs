@@ -51,6 +51,7 @@ pub(crate) struct FinishPagedTurnArgs<'a> {
     pub last_is_reasoning: bool,
     pub sink: Option<&'a dyn ChunkSink>,
     pub emitter: Option<Box<dyn StreamEmitter>>,
+    pub turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin<'a>,
 }
 
 pub(crate) fn finish_paged_turn<B: PagedBackend>(
@@ -142,6 +143,7 @@ pub(crate) fn emit_paged_turn_result<B: PagedBackend>(
         think_end_extra_ids,
         ..
     } = backend.think_end_for_turn(args.config, args.tokenizer);
+    let pre_finalize_finish_reason = args.finish_reason.clone();
     let mut result = match backend.finalize_turn(FinalizeArgs {
         tokenizer: args.tokenizer,
         generated_tokens: args.generated_tokens,
@@ -161,6 +163,23 @@ pub(crate) fn emit_paged_turn_result<B: PagedBackend>(
             return Err(error);
         }
     };
+    if args.reuse_cache {
+        let logical_prompt = backend.template_history_comparison_tokens(args.prompt_tokens);
+        let eos_id = backend
+            .session_eos_id(args.tokenizer)
+            .unwrap_or_else(|_| args.tokenizer.get_eos_token_id());
+        let extra_eos_ids = backend.extra_eos_ids();
+        args.tokenizer.record_turn_token_history_with_pin(
+            args.params.cache_salt,
+            &logical_prompt,
+            args.generated_tokens,
+            &pre_finalize_finish_reason,
+            eos_id,
+            &extra_eos_ids,
+            backend.family_name() == "inkling2",
+            args.turn_history_pin,
+        );
+    }
     result.thinking_enabled = backend.public_thinking_enabled(args.config);
     result.cached_tokens = args.effective_cached_prefix_len as u32;
 
@@ -523,6 +542,7 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
                 .map_or(thinking.enabled, |ts| ts.last_is_reasoning),
             sink: args.sink,
             emitter: turn_streaming.map(|ts| ts.emitter),
+            turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
         },
     )
 }
@@ -2001,6 +2021,7 @@ mod tests {
                 last_is_reasoning: false,
                 sink: None,
                 emitter: None,
+                turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
             },
         )
         .expect("scheduled finish");
@@ -2513,6 +2534,7 @@ mod tests {
                     last_is_reasoning: false,
                     sink: None,
                     emitter: None,
+                    turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
                 },
             )
             .expect("sync finish_paged_turn");
@@ -2553,6 +2575,7 @@ mod tests {
                     last_is_reasoning: false,
                     sink: Some(&sink),
                     emitter: Some(emitter),
+                    turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
                 },
             )
             .expect("stream finish_paged_turn");

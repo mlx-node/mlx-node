@@ -1386,6 +1386,21 @@ describe('ChatThread: the wait line between the steps of a long turn', () => {
     const bar = byRole(container, 'meter', CHAT.pendingReadMeter);
     expect(bar?.getAttribute('aria-valuenow')).toBe('57');
     expect(bar?.getAttribute('aria-valuetext')).toBe('57%, 69.3K of 121.3K');
+    rerender(
+      threadOf(
+        afterRead,
+        props([request({ phase: 'prefill', prefillDone: 48, prefillTotal: 52, cachedTokens: 20_800 })]),
+      ),
+    );
+    expect(waitText(line(container))).toBe(
+      fill(CHAT.pendingReadingCachedOf, { cached: '20.8K', done: '48', total: '52' }),
+    );
+    const cachedBar = byRole(container, 'meter', CHAT.pendingReadMeter);
+    expect(cachedBar?.getAttribute('aria-valuenow')).toBe('92');
+    expect(cachedBar?.getAttribute('aria-valuetext')).toBe('92%, 48 of 52');
+    rerender(threadOf(afterRead, props([request({ phase: 'prepare', cachedTokens: 20_800 })])));
+    expect(waitText(line(container))).toBe(fill(CHAT.pendingReadingCached, { cached: '20.8K' }));
+    expect(container.querySelector('[role="meter"]')).toBeNull();
     rerender(threadOf(afterRead, props([request({ phase: 'decode' })])));
     expect(waitText(line(container))).toBe(CHAT.pendingThinking);
     expect(container.querySelector('[role="meter"]')).toBeNull();

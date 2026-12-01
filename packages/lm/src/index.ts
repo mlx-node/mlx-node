@@ -95,7 +95,14 @@ export { ClairicModel } from './clairic.js';
 export * from './clairic-types.js';
 
 // Unified Chat API types (shared by Qwen3, Qwen3.5, Qwen3.5 MoE)
-export type { ChatConfig, ChatResult, ChatMessage, ToolCallResult, PerformanceMetrics } from '@mlx-node/core';
+export type {
+  ChatConfig,
+  ChatResult,
+  ChatMessage,
+  PrefixBreakpointHint,
+  ToolCallResult,
+  PerformanceMetrics,
+} from '@mlx-node/core';
 
 // Streaming chat API
 export type { ChatStreamDelta, ChatStreamFinal, ChatStreamEvent, ChatStreamControl } from './stream.js';

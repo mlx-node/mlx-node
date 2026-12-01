@@ -1710,6 +1710,7 @@ pub(super) mod tests {
             claim: None,
             cell: None,
             draft_lane: None,
+            turn_history_pin: None,
             clock: Default::default(),
             prompt_parts: None,
         };

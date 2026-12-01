@@ -123,16 +123,25 @@ pub(crate) struct PrefillYield {
     pub(crate) failure: Option<crate::engine::governor::governor::Failure>,
 }
 
+/// Maximum normalized explicit structural prefix breakpoints retained per sequence.
+pub(crate) const MAX_SEQ_PREFIX_BREAKPOINTS: usize = 4;
+
 /// One loaded model's stored states and the running turns' points.
 pub(crate) struct DFlash2States {
     pub(crate) store: HybridStateStore<PagedAnchor>,
     /// Each running turn's points by its sequence (Splash `Request`): the
     /// serial lane's is sequence 0, a scheduled lane's its own.
     pub(crate) turns: HashMap<u32, TurnStates>,
-    /// Block-aligned prompt head boundary per active sequence (`0` / absent when
-    /// the turn has no prompt head boundary). Retained across turn planning and
-    /// cleared on turn end or state clear.
-    pub(crate) turn_head_boundaries: HashMap<u32, u32>,
+    /// Block-aligned prompt head boundaries per active sequence (empty / absent
+    /// when the turn has no prompt head boundaries). Retained across turn
+    /// planning and cleared on turn end or state clear.
+    pub(crate) turn_head_boundaries: HashMap<u32, Vec<u32>>,
+    /// Normalized block-aligned explicit structural prefix breakpoints per
+    /// active sequence (sorted, deduplicated, strictly positive, capped at
+    /// [`MAX_SEQ_PREFIX_BREAKPOINTS`]). Installed prior to prefix preparation,
+    /// preserved across parked SSD restores and cold fallbacks, and cleared on
+    /// turn end or state clear.
+    pub(crate) seq_prefix_breakpoints: HashMap<u32, Vec<u32>>,
     /// Explicit prompt-head provenance for stored states: entries published with
     /// `is_head == true` (or adopted from a persistent SSD tier at load). Excludes
     /// non-head ordinary states such as preemption-promoted reply checkpoints or
@@ -190,6 +199,36 @@ pub(crate) struct DFlash2States {
     /// The disk state an autoregressive prime read and checked before it
     /// armed the state's chain, until the GDN prime takes it.
     pub(crate) state_read: Option<StateRead>,
+    /// Rolling decode checkpoint handed off from `scheduled_turn_closed` to
+    /// `finalize_paged_turn` for promotion to `StateClass::Ordinary`, or
+    /// retired on abort / release / clear.
+    pub(crate) pending_turn_end_checkpoints: HashMap<u32, (EntryId, u64)>,
+    /// Same-wave dedup lease held from `claim_scheduled_decode_checkpoint`
+    /// (`AlreadyStored`) until `dedup_scheduled_decode_checkpoint` attaches it
+    /// to `turns[seq].latest_checkpoint` (or the commit/lane aborts). Prevents
+    /// a peer advancing in the same verify wave from retiring or evicting the
+    /// selected entry before this lane's tap commit runs.
+    pub(crate) pending_dedup_checkpoints: HashMap<u32, (EntryId, u64)>,
+    /// Latest decode boundary `(EntryId, publication)` reached by each active
+    /// scheduled sequence regardless of `StateClass` (`Checkpoint` or
+    /// already-`Ordinary`, e.g. deduplicated after a peer's Recompute
+    /// preemption). Handed off at `scheduled_turn_closed` so finalization can
+    /// idempotently enqueue SSD write-behind.
+    pub(crate) seq_decode_anchors: HashMap<u32, (EntryId, u64)>,
+    /// Incremental committed KV block hash chain + allocator removal epoch per
+    /// active scheduled sequence, avoiding O(N) prefix re-hashing on every
+    /// decode block crossing while rebuilding from block 0 after any cache
+    /// removal/eviction.
+    pub(crate) seq_committed_chains: HashMap<u32, CommittedChain>,
+}
+
+/// Cached incremental prefix block-hash chain for one active scheduled
+/// sequence, paired with the `BlockAllocator::prefix_cache_removal_epoch`
+/// observed when the full chain was verified.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CommittedChain {
+    pub(crate) hashes: Vec<u64>,
+    pub(crate) removal_epoch: u64,
 }
 
 /// A disk state's GDN cell, read before its chain is restored.
@@ -262,6 +301,22 @@ impl LaneVerifies {
     }
 }
 
+/// Deferred decode block-boundary action carried from `commit_target_state` to
+/// `append_committed_taps*` on [`OpenVerify`].
+pub(crate) enum PendingBoundary {
+    /// An entry already existed at the crossed block boundary: no GDN snapshot
+    /// was allocated; restamp and track it once taps commit.
+    Dedup(EntryId),
+    /// Governor-admitted boundary capture whose GDN snapshot was materialized
+    /// under `reservation` before `gdn.retain` swapped parity.
+    Capture {
+        boundary: usize,
+        delta: usize,
+        linear: Vec<super::super::layer_cache::Qwen3_5LayerCache>,
+        reservation: Option<crate::engine::governor::governor::Reservation<'static>>,
+    },
+}
+
 /// A lane's verify between its write and its commit; its ticket is in
 /// [`DFlash2States::lane_batch`].
 pub(crate) struct OpenVerify {
@@ -272,6 +327,9 @@ pub(crate) struct OpenVerify {
     pub(crate) lanes: usize,
     /// Planes GEMM calls of this verify; of the whole wave for a wave lane.
     pub(crate) planes_calls: u64,
+    /// Optional boundary action claimed (and, for `Capture`, snapshotted) in
+    /// `commit_target_state` before `gdn.retain` swaps parity.
+    pub(crate) pending_boundary: Option<PendingBoundary>,
 }
 
 impl DraftLane {
@@ -359,6 +417,7 @@ impl DFlash2States {
             store,
             turns: HashMap::new(),
             turn_head_boundaries: HashMap::new(),
+            seq_prefix_breakpoints: HashMap::new(),
             prompt_heads: HashSet::new(),
             replay_points: HashMap::new(),
             generation_suffix: None,
@@ -377,6 +436,10 @@ impl DFlash2States {
             disk: None,
             disk_read: None,
             state_read: None,
+            pending_turn_end_checkpoints: HashMap::new(),
+            pending_dedup_checkpoints: HashMap::new(),
+            seq_decode_anchors: HashMap::new(),
+            seq_committed_chains: HashMap::new(),
         }
     }
 
@@ -385,6 +448,7 @@ impl DFlash2States {
         self.store.clear();
         self.turns.clear();
         self.turn_head_boundaries.clear();
+        self.seq_prefix_breakpoints.clear();
         self.prompt_heads.clear();
         self.replay_points.clear();
         self.lane_window = None;
@@ -395,20 +459,68 @@ impl DFlash2States {
         self.lane_decode_limit = None;
         self.disk_read = None;
         self.state_read = None;
+        self.pending_turn_end_checkpoints.clear();
+        self.pending_dedup_checkpoints.clear();
+        self.seq_decode_anchors.clear();
+        self.seq_committed_chains.clear();
         self.restore_uses.clear();
         self.idle_lane = IdleLane::default();
     }
 
-    pub(crate) fn turn_head_boundary(&self, seq: u32) -> u32 {
-        self.turn_head_boundaries.get(&seq).copied().unwrap_or(0)
+    pub(crate) fn turn_head_boundaries(&self, seq: u32) -> &[u32] {
+        self.turn_head_boundaries
+            .get(&seq)
+            .map_or(&[], Vec::as_slice)
     }
 
-    pub(crate) fn set_turn_head_boundary(&mut self, seq: u32, head_boundary: u32) {
-        if head_boundary == 0 {
+    pub(crate) fn is_turn_head_boundary(&self, seq: u32, row: u32) -> bool {
+        row > 0 && self.turn_head_boundaries(seq).binary_search(&row).is_ok()
+    }
+
+    pub(crate) fn set_turn_head_boundaries(&mut self, seq: u32, mut heads: Vec<u32>) {
+        heads.retain(|&hb| hb > 0);
+        heads.sort_unstable();
+        heads.dedup();
+        if heads.is_empty() {
             self.turn_head_boundaries.remove(&seq);
         } else {
-            self.turn_head_boundaries.insert(seq, head_boundary);
+            self.turn_head_boundaries.insert(seq, heads);
         }
+    }
+
+    pub(crate) fn seq_prefix_breakpoints(&self, seq: u32) -> &[u32] {
+        self.seq_prefix_breakpoints
+            .get(&seq)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn set_seq_prefix_breakpoints(
+        &mut self,
+        seq: u32,
+        prompt_tokens: u32,
+        block_size: u32,
+        breakpoints: &[u32],
+    ) {
+        let bs = block_size.max(1);
+        let max_block = (prompt_tokens.saturating_sub(1) / bs) * bs;
+        let mut normalized: Vec<u32> = breakpoints
+            .iter()
+            .copied()
+            .map(|raw| (raw / bs) * bs)
+            .filter(|&aligned| aligned > 0 && aligned <= max_block)
+            .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        normalized.truncate(MAX_SEQ_PREFIX_BREAKPOINTS);
+        if normalized.is_empty() {
+            self.seq_prefix_breakpoints.remove(&seq);
+        } else {
+            self.seq_prefix_breakpoints.insert(seq, normalized);
+        }
+    }
+
+    pub(crate) fn clear_seq_prefix_breakpoints(&mut self, seq: u32) {
+        self.seq_prefix_breakpoints.remove(&seq);
     }
 
     pub(crate) fn is_prompt_head(&self, id: EntryId) -> bool {
@@ -479,6 +591,11 @@ impl DFlash2States {
     pub(crate) fn end_turn(&mut self, seq: u32) {
         self.end_replay_point(seq);
         self.turns.remove(&seq);
+        self.turn_head_boundaries.remove(&seq);
+        self.seq_prefix_breakpoints.remove(&seq);
+        self.pending_dedup_checkpoints.remove(&seq);
+        self.seq_decode_anchors.remove(&seq);
+        self.seq_committed_chains.remove(&seq);
         self.state_read = None;
         let window = self.seq_windows.remove(&seq);
         self.idle_lane.give_window(window);

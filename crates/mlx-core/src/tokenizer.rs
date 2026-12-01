@@ -51,12 +51,11 @@ use std::sync::Arc;
 use tokenizers::{EncodeInput, Encoding, Tokenizer};
 use tracing::warn;
 
-/// Encode audio caller content without allowing added tokens to become template
-/// syntax. Qwen audio vocabularies also register controls such as `<asr_text>`
-/// without the `special` flag. Ordinary text keeps its original encoding.
-/// Only literal control-token spellings require a tokenizer clone; never mutate
-/// the shared tokenizer used to encode trusted template fragments.
-pub(crate) fn encode_literal_text(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
+/// Encode caller text into a full [`Encoding`] (IDs + UTF-8 byte offsets)
+/// without allowing added tokens to become template syntax. Ordinary text keeps
+/// its original encoding; only literal control-token spellings require a
+/// tokenizer clone, never mutating the shared tokenizer.
+pub(crate) fn encode_literal_text_encoding(tokenizer: &Tokenizer, text: &str) -> Result<Encoding> {
     let encode = |tokenizer: &Tokenizer| {
         tokenizer
             .encode(text, false)
@@ -65,7 +64,7 @@ pub(crate) fn encode_literal_text(tokenizer: &Tokenizer, text: &str) -> Result<V
     let encoding = encode(tokenizer)?;
     let added = tokenizer.get_added_vocabulary().get_added_tokens_decoder();
     if !encoding.get_ids().iter().any(|id| added.contains_key(id)) {
-        return Ok(encoding.get_ids().to_vec());
+        return Ok(encoding);
     }
     let mut literal = tokenizer.clone();
     literal
@@ -78,7 +77,18 @@ pub(crate) fn encode_literal_text(tokenizer: &Tokenizer, text: &str) -> Result<V
         )
         .map_err(|e| Error::from_reason(e.to_string()))?;
     literal.set_encode_special_tokens(true);
-    Ok(encode(&literal)?.get_ids().to_vec())
+    encode(&literal)
+}
+
+/// Encode audio caller content without allowing added tokens to become template
+/// syntax. Qwen audio vocabularies also register controls such as `<asr_text>`
+/// without the `special` flag. Ordinary text keeps its original encoding.
+/// Only literal control-token spellings require a tokenizer clone; never mutate
+/// the shared tokenizer used to encode trusted template fragments.
+pub(crate) fn encode_literal_text(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
+    Ok(encode_literal_text_encoding(tokenizer, text)?
+        .get_ids()
+        .to_vec())
 }
 
 /// Special token IDs for Qwen3 models
@@ -452,6 +462,7 @@ pub struct Qwen3Tokenizer {
     /// see [`Qwen3Tokenizer::detect_control_markers`].
     control_markers: &'static [&'static str],
     generation_suffixes: Arc<crate::engine::gen_prompt::GenerationSuffixCache>,
+    turn_history: Arc<std::sync::Mutex<turn_history::TurnTokenHistory>>,
 }
 
 const MISSING_CHAT_TEMPLATE_ERROR: &str = "Model-provided chat template not found: expected \
@@ -562,6 +573,7 @@ impl Qwen3Tokenizer {
                     thinking_end_tail: String::new(),
                     control_markers,
                     generation_suffixes: Arc::default(),
+                    turn_history: Arc::default(),
                 }
                 .with_thinking_end()
                 .map_err(Error::from_reason)
@@ -1252,6 +1264,7 @@ impl Qwen3Tokenizer {
             thinking_end_tail: String::new(),
             control_markers,
             generation_suffixes: Arc::default(),
+            turn_history: Arc::default(),
         }
         .with_thinking_end()
     }
@@ -2948,6 +2961,7 @@ impl Qwen3Tokenizer {
             thinking_end_tail: String::new(),
             control_markers,
             generation_suffixes: Arc::default(),
+            turn_history: Arc::default(),
         }
         .with_thinking_end()
         .map_err(Error::from_reason)
@@ -3251,9 +3265,10 @@ impl Qwen3Tokenizer {
             config,
             preserve_thinking,
         )?;
-        Ok(Self::encode_internal(&self.tokenizer, text, Some(false))?
-            .get_ids()
-            .to_vec())
+        let history_salt = (preserve_thinking && add_generation_prompt)
+            .then(|| crate::engine::params::cache_salt(config.cache_salt.as_deref()));
+        let (tokens, _) = self.encode_prompt_with_history(&text, history_salt)?;
+        Ok(tokens)
     }
 
     /// [`Self::apply_chat_template_with_config`] with the generation prompt,
@@ -3270,17 +3285,19 @@ impl Qwen3Tokenizer {
     )> {
         let text =
             self.render_chat_template_with_config(messages, true, config, preserve_thinking)?;
-        let encoding = Self::encode_internal(&self.tokenizer, text.as_str(), Some(false))?;
+        let history_salt = preserve_thinking
+            .then(|| crate::engine::params::cache_salt(config.cache_salt.as_deref()));
+        let (tokens, offsets) = self.encode_prompt_with_history(text.as_str(), history_salt)?;
         let parts = crate::engine::prompt_parts::count_jinja(
             self,
             messages,
             config,
             preserve_thinking,
             &text,
-            encoding.get_ids(),
-            encoding.get_offsets(),
+            &tokens,
+            &offsets,
         );
-        Ok((encoding.get_ids().to_vec(), parts))
+        Ok((tokens, parts))
     }
 
     /// Each message's role, content and reasoning as the render writes them,
@@ -3334,7 +3351,29 @@ impl Qwen3Tokenizer {
         enable_thinking: Option<bool>,
         preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
-        self.apply_chat_template_sync_with_content_order(
+        self.apply_chat_template_sync_with_salt(
+            messages,
+            add_generation_prompt,
+            tools,
+            enable_thinking,
+            preserve_thinking,
+            None,
+        )
+    }
+
+    /// Like [`Self::apply_chat_template_sync`], with an optional `cache_salt`
+    /// enabling [`turn_history::TurnTokenHistory`] splicing when
+    /// `preserve_thinking` and `add_generation_prompt` are both active.
+    pub(crate) fn apply_chat_template_sync_with_salt(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: Option<bool>,
+        tools: Option<&[ToolDefinition]>,
+        enable_thinking: Option<bool>,
+        preserve_thinking: bool,
+        cache_salt: Option<u64>,
+    ) -> Result<Vec<u32>> {
+        self.apply_chat_template_sync_with_content_order_and_salt(
             messages,
             add_generation_prompt,
             tools,
@@ -3342,6 +3381,7 @@ impl Qwen3Tokenizer {
             MultimodalContentOrder::TextThenMedia,
             None,
             preserve_thinking,
+            cache_salt,
         )
     }
 
@@ -3362,6 +3402,30 @@ impl Qwen3Tokenizer {
         existing_image_placeholder: Option<&str>,
         preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
+        self.apply_chat_template_sync_with_content_order_and_salt(
+            messages,
+            add_generation_prompt,
+            tools,
+            enable_thinking,
+            content_order,
+            existing_image_placeholder,
+            preserve_thinking,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_chat_template_sync_with_content_order_and_salt(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: Option<bool>,
+        tools: Option<&[ToolDefinition]>,
+        enable_thinking: Option<bool>,
+        content_order: MultimodalContentOrder,
+        existing_image_placeholder: Option<&str>,
+        preserve_thinking: bool,
+        cache_salt: Option<u64>,
+    ) -> Result<Vec<u32>> {
         let formatted = self.render_chat_template_sync_with_content_order(
             messages,
             add_generation_prompt,
@@ -3375,9 +3439,14 @@ impl Qwen3Tokenizer {
             },
         )?;
 
-        // Encode the formatted text (don't add extra special tokens)
-        let encoding = Self::encode_internal(&self.tokenizer, formatted, Some(false))?;
-        Ok(encoding.get_ids().to_vec())
+        let add_prompt = add_generation_prompt.unwrap_or(true);
+        let history_salt = if preserve_thinking && add_prompt {
+            cache_salt
+        } else {
+            None
+        };
+        let (tokens, _) = self.encode_prompt_with_history(&formatted, history_salt)?;
+        Ok(tokens)
     }
 
     /// Render the checkpoint chat template without tokenizing its output.
@@ -3468,6 +3537,7 @@ impl Clone for Qwen3Tokenizer {
             thinking_end_tail: self.thinking_end_tail.clone(),
             control_markers: self.control_markers,
             generation_suffixes: self.generation_suffixes.clone(),
+            turn_history: self.turn_history.clone(),
         }
     }
 }
@@ -4520,6 +4590,9 @@ fn encoding_to_uint32_array<'env>(
     }
 }
 
+pub(crate) mod prefix_breakpoints;
+pub(crate) mod turn_history;
+
 #[cfg(test)]
 mod muse_glimmer_golden;
 
@@ -4564,6 +4637,7 @@ pub(crate) fn audio_test_tokenizer() -> Qwen3Tokenizer {
         thinking_end_tail: String::new(),
         control_markers: &[],
         generation_suffixes: Arc::default(),
+        turn_history: Arc::default(),
     }
 }
 

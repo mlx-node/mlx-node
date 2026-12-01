@@ -58,7 +58,7 @@ impl ChatBackend for Qwen35Inner {
         Vec<u32>,
         Option<crate::engine::prompt_parts::PendingPromptParts>,
     )> {
-        crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
+        tok.apply_chat_template_with_breakpoints_counted(messages, config, preserve_thinking)
     }
 
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
@@ -111,6 +111,21 @@ impl ChatBackend for Qwen35Inner {
     // → `thinking_setup` resolves to
     // `{enabled: resolve_enable_thinking(config).unwrap_or(true),
     //   budget: config.thinking_token_budget}`.
+
+    fn render_prompt_with_breakpoints(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(Vec<u32>, Vec<u32>)> {
+        tok.apply_chat_template_with_breakpoints(messages, true, config, preserve_thinking)
+    }
+
+    fn set_pending_prefix_breakpoints(&mut self, prompt_tokens: u32, breakpoints: &[u32]) {
+        let seq_id = self.active_scheduled_seq.unwrap_or(0);
+        self.set_seq_prefix_breakpoints_inner(seq_id, prompt_tokens, breakpoints);
+    }
 
     fn cached_token_history(&self) -> &[u32] {
         &self.cached_token_history
@@ -433,14 +448,20 @@ impl ChatBackend for Qwen35Inner {
         if self.active_scheduled_seq.is_none() {
             self.restore_barrier_session_if_parked();
         }
-        self.paged_turn_entry(args)
-            .map_err(|error| crate::models::qwen3_5::dflash2_turn::whole_turn_oom(self, error))
+        let seq_id = self.active_scheduled_seq.unwrap_or(0);
+        let result = self
+            .paged_turn_entry(args)
+            .map_err(|error| crate::models::qwen3_5::dflash2_turn::whole_turn_oom(self, error));
+        self.dflash2_states.clear_seq_prefix_breakpoints(seq_id);
+        result
     }
 
     fn run_speculative_turn(&mut self, args: &mut WholeTurnArgs<'_>) -> Result<TurnOutput> {
         if self.active_scheduled_seq.is_none() {
             self.restore_barrier_session_if_parked();
         }
+        let seq_id = self.active_scheduled_seq.unwrap_or(0);
+        self.dflash2_states.clear_seq_prefix_breakpoints(seq_id);
         if self.is_moe() {
             return Err(Error::from_reason(
                 "Qwen3.5 MoE has no flat speculative turn",
@@ -464,6 +485,7 @@ impl ChatBackend for Qwen35Inner {
         if self.active_scheduled_seq.is_none() {
             self.restore_barrier_session_if_parked();
         }
+        self.dflash2_states.clear_seq_prefix_breakpoints(0);
         self.multimodal_turn_entry(args)
             .map_err(|error| crate::models::qwen3_5::dflash2_turn::whole_turn_oom(self, error))
     }

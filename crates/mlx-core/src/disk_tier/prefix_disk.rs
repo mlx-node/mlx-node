@@ -56,6 +56,87 @@ pub const STEP_TOP_UP: Duration = Duration::from_millis(250);
 /// Host copies of blocks and segments waiting for the writer.
 pub const QUEUE_BYTES: u64 = 128 << 20;
 
+/// Extract up to two token-deterministic, block-aligned structural prefix
+/// anchors (`BP1`, `BP2`) from `tokens`:
+///
+/// 1. `BP1` (system + tools preamble end): block row before the first
+///    `user_open` in `1..scan_end`, kept if `>= MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS`.
+/// 2. `BP2` (pre-`<user_query>` end): ONLY when `first_asst` (`asst_open` at
+///    `pos > 0`) exists AND at least two `user_open` occurrences exist in
+///    `1..scan_end`, block row before the last `user_open` in `1..scan_end`,
+///    kept if `>= MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS` and (when `BP1` is
+///    kept) `>= row1 + MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS`.
+///
+/// Because `scan_end` stops at the first `asst_open` (`pos > 0`), once the
+/// first assistant opening exists the returned anchors are bit-exact identical
+/// across Turn 1, Turn 2, ..., Turn N.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn structural_prefix_anchors(
+    tokens: &[u32],
+    asst_open: &[u32],
+    user_open: &[u32],
+    block_rows: usize,
+) -> Vec<usize> {
+    structural_prefix_anchors_with_min(
+        tokens,
+        asst_open,
+        user_open,
+        block_rows,
+        crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
+    )
+}
+
+/// [`structural_prefix_anchors`] with an explicit minimum token threshold
+/// (`min_tokens`), for production (`2048`) and unit tests.
+pub(crate) fn structural_prefix_anchors_with_min(
+    tokens: &[u32],
+    asst_open: &[u32],
+    user_open: &[u32],
+    block_rows: usize,
+    min_tokens: usize,
+) -> Vec<usize> {
+    if user_open.is_empty() || block_rows == 0 || tokens.len() <= min_tokens {
+        return Vec::new();
+    }
+    let first_asst = if asst_open.is_empty() {
+        None
+    } else {
+        (1..tokens.len()).find(|&pos| tokens[pos..].starts_with(asst_open))
+    };
+    let scan_end = first_asst.unwrap_or(tokens.len());
+    let mut user_positions = Vec::new();
+    let mut at = 1usize;
+    while at + user_open.len() <= scan_end {
+        if tokens[at..scan_end].starts_with(user_open) {
+            user_positions.push(at);
+            at += user_open.len();
+        } else {
+            at += 1;
+        }
+    }
+    let Some(&first_user) = user_positions.first() else {
+        return Vec::new();
+    };
+    let mut anchors = Vec::with_capacity(2);
+    let row1 = first_user - first_user % block_rows;
+    if row1 > 0 && row1 >= min_tokens {
+        anchors.push(row1);
+    }
+    if first_asst.is_some()
+        && user_positions.len() >= 2
+        && let Some(&last_user) = user_positions.last()
+    {
+        let row2 = last_user - last_user % block_rows;
+        let spaced = anchors
+            .first()
+            .is_none_or(|&r1| row2 > r1 && row2 >= r1.saturating_add(min_tokens));
+        if row2 > 0 && row2 >= min_tokens && spaced {
+            anchors.push(row2);
+        }
+    }
+    anchors
+}
+
 /// Counters of a prefix disk tier.
 #[derive(Default)]
 pub struct DiskTelemetry {
@@ -777,6 +858,9 @@ impl Lane {
 struct Point {
     id: EntryId,
     due: Instant,
+    /// Structural prefix head (`BP1` / `BP2`): bypasses `is_superseded` so
+    /// shared anchors persist to SSD even when a deeper replay state exists.
+    head: bool,
 }
 
 struct Owed {
@@ -1135,6 +1219,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn published(
         &mut self,
         store: &HybridStateStore<C::StoreState>,
@@ -1142,6 +1227,18 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         row: usize,
         segments: Option<&[C::Segment]>,
         replay: Option<EntryId>,
+    ) {
+        self.published_with_head(store, seq, row, segments, replay, false);
+    }
+
+    pub(crate) fn published_with_head(
+        &mut self,
+        store: &HybridStateStore<C::StoreState>,
+        seq: SeqId,
+        row: usize,
+        segments: Option<&[C::Segment]>,
+        replay: Option<EntryId>,
+        head: bool,
     ) {
         if let Some(cursor) = self.cursors.get_mut(&seq) {
             cursor.registered = cursor.registered.max(row);
@@ -1154,10 +1251,15 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         let Some(id) = replay else {
             return;
         };
+        if let Some(existing) = self.points.iter_mut().find(|point| point.id == id) {
+            if head {
+                existing.head = true;
+            }
+            return;
+        }
         if !self.closer.tier.is_open()
             || row < self.minimum
             || store.get(id).is_none_or(|entry| entry.disk().is_some())
-            || self.points.iter().any(|point| point.id == id)
             || self.lane.pending.is_some_and(|(pending, _)| pending == id)
         {
             return;
@@ -1166,7 +1268,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             let points = std::mem::take(&mut self.points);
             for point in points {
                 let gone = store.get(point.id).is_none_or(|entry| {
-                    entry.checkpoint() || self.codec.is_superseded(store, point.id)
+                    entry.checkpoint() || (!point.head && self.codec.is_superseded(store, point.id))
                 });
                 if gone {
                     DiskTelemetry::bump(&self.telemetry.unneeded);
@@ -1178,6 +1280,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.points.push_back(Point {
             id,
             due: Instant::now() + self.delay,
+            head,
         });
         self.sync_waiting();
     }
@@ -1552,12 +1655,12 @@ impl<C: PrefixCodec> PrefixDisk<C> {
         self.owed = kept;
     }
 
-    fn wanted(&self, store: &HybridStateStore<C::StoreState>, id: EntryId) -> bool {
-        let Some(entry) = store.get(id) else {
+    fn wanted(&self, store: &HybridStateStore<C::StoreState>, point: Point) -> bool {
+        let Some(entry) = store.get(point.id) else {
             DiskTelemetry::bump(&self.telemetry.unneeded);
             return false;
         };
-        if entry.checkpoint() || self.codec.is_superseded(store, id) {
+        if entry.checkpoint() || (!point.head && self.codec.is_superseded(store, point.id)) {
             DiskTelemetry::bump(&self.telemetry.unneeded);
             return false;
         }
@@ -1573,7 +1676,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
             if point.due > now {
                 break;
             }
-            if !self.wanted(store, point.id) {
+            if !self.wanted(store, point) {
                 self.points.remove(at);
                 continue;
             }
@@ -1793,7 +1896,7 @@ impl<C: PrefixCodec> PrefixDisk<C> {
                         }
                     }
                 };
-                if !self.wanted(store, point.id) {
+                if !self.wanted(store, point) {
                     self.points.pop_back();
                     continue;
                 }
@@ -2438,6 +2541,227 @@ mod tests {
         );
 
         drop(rw);
+        drop(disk);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structural_prefix_anchors_portato_invariance_and_edge_cases() {
+        const ASST: [u32; 2] = [151_644, 77_091];
+        const USER: [u32; 2] = [151_644, 872];
+        const BLOCK: usize = 32;
+        const MIN: usize = crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS;
+        assert_eq!(MIN, 2048);
+
+        let fill = |len: usize, seed: u32| -> Vec<u32> {
+            (0..len)
+                .map(|i| 10 + ((i as u32) * 7 + seed) % 1000)
+                .collect()
+        };
+
+        // 4-user Portato-like Turn 1: [sys (12650), u0 (3000), u1 (3000), u2 (2120), u3 (35), asst]
+        let mut t1 = Vec::new();
+        t1.extend(fill(12_650, 1));
+        let u0_at = t1.len(); // 12_650 -> BP1 = 12_640
+        t1.extend(USER);
+        t1.extend(fill(2_998, 2));
+        t1.extend(USER);
+        t1.extend(fill(2_998, 3));
+        t1.extend(USER);
+        t1.extend(fill(2_118, 4));
+        let u3_at = t1.len(); // 20_770 -> BP2 = 20_768
+        t1.extend(USER);
+        t1.extend(fill(33, 5));
+        let asst_at = t1.len(); // 20_805 -> replay = 20_800
+        t1.extend(ASST);
+        t1.extend(fill(3, 6));
+
+        let bp1 = u0_at - u0_at % BLOCK;
+        let bp2 = u3_at - u3_at % BLOCK;
+        assert_eq!((bp1, bp2), (12_640, 20_768));
+        assert!(asst_at > u3_at);
+
+        let a1 = structural_prefix_anchors(&t1, &ASST, &USER, BLOCK);
+        assert_eq!(a1, vec![bp1, bp2]);
+
+        // Turn 2: extends Turn 1 with reply, another user turn, and a second assistant opening.
+        let mut t2 = t1.clone();
+        t2.extend(fill(200, 7));
+        t2.extend(USER);
+        t2.extend(fill(150, 8));
+        t2.extend(ASST);
+        t2.extend(fill(3, 9));
+        let a2 = structural_prefix_anchors(&t2, &ASST, &USER, BLOCK);
+        assert_eq!(
+            a2, a1,
+            "Turn 2 anchors must be bit-exact identical to Turn 1"
+        );
+
+        // Prompt WITHOUT asst_open: emits ONLY BP1, never BP2.
+        let no_asst = &t1[..asst_at];
+        assert_eq!(
+            structural_prefix_anchors(no_asst, &ASST, &USER, BLOCK),
+            vec![bp1],
+            "without asst_open, only BP1 may be emitted"
+        );
+        assert_eq!(
+            structural_prefix_anchors(&t1, &[], &USER, BLOCK),
+            vec![bp1],
+            "empty asst_open suppresses BP2"
+        );
+
+        // Prompt starting with user_open at pos 0 has no system preamble before pos 0.
+        let mut no_sys_single_user = Vec::new();
+        no_sys_single_user.extend(USER);
+        no_sys_single_user.extend(fill(3000, 11));
+        no_sys_single_user.extend(ASST);
+        no_sys_single_user.extend(fill(3, 12));
+        assert!(
+            structural_prefix_anchors(&no_sys_single_user, &ASST, &USER, BLOCK).is_empty(),
+            "leading user_open at position 0 must not emit BP1"
+        );
+
+        // Short system (< 2048) + long u0 (>= 2048) + u1 + asst -> drops BP1, keeps BP2.
+        let mut short_sys = Vec::new();
+        short_sys.extend(fill(100, 21));
+        short_sys.extend(USER);
+        short_sys.extend(fill(2500, 22));
+        let last_u = short_sys.len();
+        short_sys.extend(USER);
+        short_sys.extend(fill(40, 23));
+        short_sys.extend(ASST);
+        short_sys.extend(fill(3, 24));
+        assert_eq!(
+            structural_prefix_anchors(&short_sys, &ASST, &USER, BLOCK),
+            vec![last_u - last_u % BLOCK]
+        );
+
+        // BP2 within 2048 of BP1 -> keeps BP1, drops BP2.
+        let mut close_bp2 = Vec::new();
+        close_bp2.extend(fill(2200, 31));
+        let u0_c = close_bp2.len();
+        close_bp2.extend(USER);
+        close_bp2.extend(fill(500, 32));
+        close_bp2.extend(USER);
+        close_bp2.extend(fill(40, 33));
+        close_bp2.extend(ASST);
+        close_bp2.extend(fill(3, 34));
+        assert_eq!(
+            structural_prefix_anchors(&close_bp2, &ASST, &USER, BLOCK),
+            vec![u0_c - u0_c % BLOCK]
+        );
+
+        // Empty user_open or short prompt <= min_tokens returns empty.
+        assert!(structural_prefix_anchors(&t1, &ASST, &[], BLOCK).is_empty());
+        assert!(structural_prefix_anchors(&t1[..MIN], &ASST, &USER, BLOCK).is_empty());
+    }
+
+    #[test]
+    fn head_points_bypass_superseding_while_ordinary_replay_supersedes() {
+        let dir =
+            std::env::temp_dir().join(format!("mlx-prefix-disk-head-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = crate::disk_tier::DiskTierOptions {
+            cache_disk: crate::disk_tier::CacheDisk::Bytes(64 << 20),
+            persistent: true,
+            cache_dir: Some(dir.join("cache")),
+            temp_root: Some(dir.join("tmp")),
+        };
+        let fp = ColdCacheFingerprint::from_components([b"dummy-head-test".as_slice()]);
+        let tier = crate::disk_tier::open_disk_tier(
+            &opts,
+            || {
+                Some(crate::disk_tier::PersistentIdentity {
+                    namespace: "11223344556677881122334455667788".into(),
+                    state: fp,
+                    kv: fp,
+                })
+            },
+            16,
+        )
+        .unwrap();
+        let telemetry = Arc::new(DiskTelemetry::default());
+        let mut disk = PrefixDisk::open(tier, Arc::clone(&telemetry), DummyCodec).unwrap();
+        disk.minimum = 4;
+        disk.delay = Duration::ZERO;
+
+        let mut store = HybridStateStore::new(4);
+        let tokens: Vec<u32> = (1..=24).collect();
+        let extra_keys: Vec<Vec<u64>> = vec![Vec::new(); 6];
+        let hot: Vec<u64> = (1..=6).collect();
+        let insert_at = |store: &mut HybridStateStore<DummyState>, depth: usize| -> EntryId {
+            store
+                .insert(
+                    Lineage {
+                        tokens: &tokens[..depth],
+                        extra_keys: &extra_keys[..depth / 4],
+                        salt: 0,
+                    },
+                    DummyState(16),
+                    crate::disk_tier::store::StateClass::Ordinary,
+                )
+                .unwrap()
+                .id
+        };
+        let bp1_id = insert_at(&mut store, 8);
+        let bp2_id = insert_at(&mut store, 16);
+        let replay1_id = insert_at(&mut store, 20);
+        let replay2_id = insert_at(&mut store, 24);
+
+        // All three shallower states are superseded in the store by replay2.
+        assert!(store.superseded(bp1_id));
+        assert!(store.superseded(bp2_id));
+        assert!(store.superseded(replay1_id));
+        assert!(!store.superseded(replay2_id));
+
+        disk.start(1, &tokens, &extra_keys, &hot, 0, 4);
+        // Queue bp1 initially as head=false, then upgrade it to head=true to verify promotion.
+        disk.published_with_head(&store, 1, 8, None, Some(bp1_id), false);
+        disk.published_with_head(&store, 1, 8, None, Some(bp1_id), true);
+        disk.published_with_head(&store, 1, 16, None, Some(bp2_id), true);
+        disk.published_with_head(&store, 1, 20, None, Some(replay1_id), false);
+        disk.published_with_head(&store, 1, 24, None, Some(replay2_id), false);
+
+        let mut blocks = FixedBlocks {
+            bytes_per_block: 32,
+        };
+        let ok = disk.flush_points(
+            &mut store,
+            &mut blocks,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(ok);
+        assert!(
+            store
+                .get(bp1_id)
+                .unwrap()
+                .disk()
+                .is_some_and(|d| d.landed && !d.chain_owed),
+            "BP1 (head=true) must persist to SSD despite being superseded"
+        );
+        assert!(
+            store
+                .get(bp2_id)
+                .unwrap()
+                .disk()
+                .is_some_and(|d| d.landed && !d.chain_owed),
+            "BP2 (head=true) must persist to SSD despite being superseded"
+        );
+        assert!(
+            store.get(replay1_id).unwrap().disk().is_none(),
+            "Turn 1 replay (head=false) must be skipped as superseded"
+        );
+        assert!(
+            store
+                .get(replay2_id)
+                .unwrap()
+                .disk()
+                .is_some_and(|d| d.landed && !d.chain_owed),
+            "Turn 2 replay (head=false, newest) must persist to SSD"
+        );
+        assert_eq!(telemetry.unneeded.load(Ordering::Relaxed), 1);
+        assert_eq!(telemetry.durable.load(Ordering::Relaxed), 3);
+
         drop(disk);
         let _ = std::fs::remove_dir_all(&dir);
     }

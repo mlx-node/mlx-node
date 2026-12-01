@@ -1023,8 +1023,8 @@ export interface ChatHostState {
   }>;
   /**
    * The requests the engine holds now, oldest first: `modelId` is the name the request asked for, `session` the agent
-   * session it named (null when it named none or the engine is older), `phase`, the prefill counts and the tokens
-   * generated so far as the In flight panel shows them.
+   * session it named (null when it named none or the engine is older), `phase`, the prefill counts, the cached prompt
+   * tokens and the tokens generated so far as the In flight panel shows them.
    */
   requests: Array<{
     session: string | null;
@@ -1033,6 +1033,7 @@ export interface ChatHostState {
     startedAt: number;
     prefillDone: number | null;
     prefillTotal: number | null;
+    cachedTokens?: number | null;
     generated: number | null;
   }>;
   /**

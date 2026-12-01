@@ -114,11 +114,24 @@ impl StateBytes for Cell {
     }
 }
 
-/// A row where the turn publishes a state; a checkpoint is disposable.
+/// A row where the turn publishes a state; a checkpoint is disposable, and a
+/// structural prefix head (`BP1` / `BP2`) persists on disk even if superseded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Point {
     pub(super) row: usize,
     pub(super) checkpoint: bool,
+    pub(super) head: bool,
+}
+
+/// Merge assistant-opening `cuts` and structural prefix `anchors` into one
+/// strictly positive, sorted, deduplicated list of pass cut rows.
+pub(super) fn merge_cuts(cuts: &[usize], anchors: &[usize]) -> Vec<usize> {
+    let mut merged = Vec::with_capacity(cuts.len() + anchors.len());
+    merged.extend(cuts.iter().copied().filter(|&row| row > 0));
+    merged.extend(anchors.iter().copied().filter(|&row| row > 0));
+    merged.sort_unstable();
+    merged.dedup();
+    merged
 }
 
 /// The block rows before every assistant message opening (`open`, the
@@ -304,12 +317,30 @@ pub(super) fn replay_row(boundaries: &[usize], ends: &[usize], len: usize) -> us
 /// block-aligned pass end at or after it that leaves one window before the
 /// replay point, then the replay point. A window that is not whole KV blocks
 /// plans nothing.
+#[cfg(test)]
 pub(super) fn plan_points(
     resume: usize,
     replay: usize,
     ends: &[usize],
     grid: usize,
     interval: usize,
+) -> Vec<Point> {
+    plan_points_with_anchors(resume, replay, ends, grid, interval, &[])
+}
+
+/// [`plan_points`] with token-deterministic structural prefix `anchors`
+/// (`BP1`, `BP2`). Every anchor in `(resume, replay)` present in `ends` is
+/// planned with `checkpoint: false, head: true` (never dropped by the
+/// `end + grid <= replay` checkpoint margin, upgrading any coinciding rolling
+/// checkpoint). If an anchor coincides with `replay`, the replay point itself
+/// carries `head: true`.
+pub(super) fn plan_points_with_anchors(
+    resume: usize,
+    replay: usize,
+    ends: &[usize],
+    grid: usize,
+    interval: usize,
+    anchors: &[usize],
 ) -> Vec<Point> {
     if grid == 0 || !grid.is_multiple_of(BLOCK_ROWS) || replay <= resume {
         return Vec::new();
@@ -334,21 +365,45 @@ pub(super) fn plan_points(
             points.push(Point {
                 row: end,
                 checkpoint: true,
+                head: false,
             });
         }
     }
+    for &anchor in anchors {
+        if anchor <= resume
+            || anchor >= replay
+            || !anchor.is_multiple_of(BLOCK_ROWS)
+            || ends.binary_search(&anchor).is_err()
+        {
+            continue;
+        }
+        let head_point = Point {
+            row: anchor,
+            checkpoint: false,
+            head: true,
+        };
+        match points.binary_search_by_key(&anchor, |point| point.row) {
+            Ok(idx) => points[idx] = head_point,
+            Err(idx) => points.insert(idx, head_point),
+        }
+    }
+    let replay_is_head = anchors
+        .iter()
+        .any(|&anchor| anchor == replay && anchor > 0 && anchor.is_multiple_of(BLOCK_ROWS));
     points.push(Point {
         row: replay,
         checkpoint: false,
+        head: replay_is_head,
     });
     points
 }
 
 /// A text prompt's passes: the block rows before its assistant openings
-/// ([`boundaries`]), every pass end ([`pass_ends`]) and, when it may reuse,
-/// its blocks' keys ([`pass_keys`]).
+/// ([`boundaries`]), its structural prefix anchors (`BP1`, `BP2`), every pass
+/// end ([`pass_ends`]) and, when it may reuse, its blocks' keys ([`pass_keys`]).
 pub(super) struct PassPlan {
     pub(super) cuts: Vec<usize>,
+    pub(super) anchors: Vec<usize>,
     pub(super) ends: Vec<usize>,
     pub(super) keys: Vec<Vec<u64>>,
 }
@@ -485,7 +540,8 @@ impl Turn {
             .copied()
             .filter(|point| point.row == end)?;
         self.cursor += 1;
-        self.reached_replay |= !point.checkpoint;
+        let is_replay = self.points.last().is_some_and(|last| last.row == point.row);
+        self.reached_replay |= is_replay;
         Some(point)
     }
 
@@ -535,22 +591,57 @@ pub(super) struct States {
     /// `assistant`), which cut the passes and place the replay point; empty
     /// when the tokenizer has no single `<|im_start|>` token.
     pub(super) open: Vec<u32>,
+    /// The token ids that open a user message (`<|im_start|>user`), which
+    /// place token-deterministic structural prefix anchors (`BP1`, `BP2`).
+    pub(super) user_open: Vec<u32>,
     pub(super) interval: usize,
     pub(super) counters: Counters,
+    #[cfg(test)]
+    pub(super) min_anchor_tokens: usize,
     #[cfg(test)]
     pub(super) room_override: Option<u64>,
 }
 
 impl States {
+    #[cfg(test)]
     pub(super) fn new(open: Vec<u32>) -> Self {
+        Self::with_user_open(open, Vec::new())
+    }
+
+    pub(super) fn with_user_open(open: Vec<u32>, user_open: Vec<u32>) -> Self {
         Self {
             store: HybridStateStore::new(BLOCK_ROWS as u32),
             turns: HashMap::new(),
             open,
+            user_open,
             interval: CHECKPOINT_INTERVAL,
             counters: Counters::default(),
             #[cfg(test)]
+            min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
+            #[cfg(test)]
             room_override: None,
+        }
+    }
+
+    pub(super) fn structural_anchors(&self, tokens: &[u32]) -> Vec<usize> {
+        #[cfg(test)]
+        {
+            crate::disk_tier::prefix_disk::structural_prefix_anchors_with_min(
+                tokens,
+                &self.open,
+                &self.user_open,
+                BLOCK_ROWS,
+                self.min_anchor_tokens,
+            )
+        }
+        #[cfg(not(test))]
+        {
+            crate::disk_tier::prefix_disk::structural_prefix_anchors(
+                tokens,
+                &self.open,
+                &self.user_open,
+                BLOCK_ROWS,
+            )
         }
     }
 
@@ -1016,7 +1107,8 @@ mod tests {
             turn.reach(64, true),
             Some(Point {
                 row: 64,
-                checkpoint: true
+                checkpoint: true,
+                head: false,
             })
         );
         assert!(turn.canonical);
@@ -1026,7 +1118,8 @@ mod tests {
             turn.reach(96, true),
             Some(Point {
                 row: 96,
-                checkpoint: false
+                checkpoint: false,
+                head: false,
             })
         );
         assert!(!turn.canonical);
@@ -1199,6 +1292,205 @@ mod tests {
         assert_eq!(
             image_block_keys(&t1, &raw_ends, 1024, fp_a, &img_a).len(),
             3
+        );
+    }
+
+    #[test]
+    fn structural_anchors_portato_plan_and_turn_key_invariance() {
+        const USER: [u32; 2] = [9, 7];
+        let states = States::with_user_open(OPEN.to_vec(), USER.to_vec());
+
+        let fill = |len: usize, seed: u32| -> Vec<u32> {
+            (0..len)
+                .map(|i| 100 + ((i as u32) * 11 + seed) % 500)
+                .collect()
+        };
+
+        // 4-user Portato Turn 1: BP1 = 12_640, BP2 = 20_768, replay = 20_800 (only 32 tokens past BP2!).
+        let mut t1 = Vec::new();
+        t1.extend(fill(12_650, 1));
+        t1.extend(USER); // pos 12_650 -> BP1 = 12_640
+        t1.extend(fill(2_998, 2));
+        t1.extend(USER);
+        t1.extend(fill(2_998, 3));
+        t1.extend(USER);
+        t1.extend(fill(2_118, 4));
+        t1.extend(USER); // pos 20_770 -> BP2 = 20_768
+        t1.extend(fill(33, 5));
+        let asst1 = t1.len(); // pos 20_805 -> replay = 20_800
+        t1.extend(OPEN);
+        t1.extend(fill(3, 6));
+
+        let anchors1 = states.structural_anchors(&t1);
+        assert_eq!(anchors1, vec![12_640, 20_768]);
+        let cuts1 = boundaries(&t1, &OPEN);
+        assert_eq!(cuts1, vec![20_800]);
+        let pass_cuts1 = merge_cuts(&cuts1, &anchors1);
+        assert_eq!(pass_cuts1, vec![12_640, 20_768, 20_800]);
+        let ends1 = pass_ends(t1.len(), &pass_cuts1, grid(1024));
+        let replay1 = replay_row(&cuts1, &ends1, t1.len());
+        assert_eq!(replay1, 20_800);
+        let keys1 = pass_keys(&t1, &ends1, 1024);
+        assert_eq!(keys1.len(), replay1 / BLOCK_ROWS);
+
+        let points1 =
+            plan_points_with_anchors(0, replay1, &ends1, 1024, CHECKPOINT_INTERVAL, &anchors1);
+        // BP1 (12_640) and BP2 (20_768) MUST both appear with checkpoint=false, head=true
+        // (BP2 must NOT be dropped even though 20_768 + 1024 > 20_800!).
+        assert!(points1.contains(&Point {
+            row: 12_640,
+            checkpoint: false,
+            head: true,
+        }));
+        assert!(points1.contains(&Point {
+            row: 20_768,
+            checkpoint: false,
+            head: true,
+        }));
+        assert_eq!(
+            points1.last(),
+            Some(&Point {
+                row: 20_800,
+                checkpoint: false,
+                head: false,
+            })
+        );
+
+        // Turn::reach does NOT mark reached_replay until the final replay point.
+        let mut turn = Turn {
+            salt: 0,
+            prompt_len: t1.len(),
+            is_media: false,
+            resume: 0,
+            ends: ends1.clone(),
+            lineage: Vec::new(),
+            chain: Vec::new(),
+            keys: Vec::new(),
+            points: points1.clone(),
+            cursor: 0,
+            reached_replay: false,
+            canonical: true,
+            uses: Vec::new(),
+            checkpoint: None,
+            replay: None,
+        };
+        assert_eq!(
+            turn.reach(12_640, true),
+            Some(Point {
+                row: 12_640,
+                checkpoint: false,
+                head: true,
+            })
+        );
+        assert!(
+            !turn.reached_replay,
+            "reaching interior BP1 must not mark reached_replay"
+        );
+        assert_eq!(
+            turn.reach(20_768, true),
+            Some(Point {
+                row: 20_768,
+                checkpoint: false,
+                head: true,
+            })
+        );
+        assert!(
+            !turn.reached_replay,
+            "reaching interior BP2 must not mark reached_replay"
+        );
+        assert_eq!(
+            turn.reach(20_800, true),
+            Some(Point {
+                row: 20_800,
+                checkpoint: false,
+                head: false,
+            })
+        );
+        assert!(turn.reached_replay);
+
+        // Turn 2: extends Turn 1 with reply, user turn, and second assistant opening.
+        let mut t2 = t1.clone();
+        t2.extend(fill(120, 7));
+        t2.extend(USER);
+        t2.extend(fill(80, 8));
+        t2.extend(OPEN);
+        t2.extend(fill(3, 9));
+
+        let anchors2 = states.structural_anchors(&t2);
+        assert_eq!(anchors2, anchors1, "Turn 2 anchors must match Turn 1");
+        let cuts2 = boundaries(&t2, &OPEN);
+        let pass_cuts2 = merge_cuts(&cuts2, &anchors2);
+        let ends2 = pass_ends(t2.len(), &pass_cuts2, grid(1024));
+        let keys2 = pass_keys(&t2, &ends2, 1024);
+        let end_idx1 = ends1.iter().position(|&e| e == replay1).unwrap();
+        assert_eq!(
+            ends2[..=end_idx1],
+            ends1[..=end_idx1],
+            "Turn 2 pass_ends up to Turn 1 replay must be bit-exact"
+        );
+        assert_eq!(
+            keys2[..replay1 / BLOCK_ROWS],
+            keys1[..],
+            "Turn 2 pass_keys up to Turn 1 replay must be bit-exact"
+        );
+
+        // Short-query case: pos(u3) and first_asst share block 20_768 (BP2 == replay1).
+        let mut short_q = t1[..20_770].to_vec();
+        short_q.extend(USER);
+        short_q.extend(fill(10, 10));
+        short_q.extend(OPEN); // pos 20_782 -> block 20_768 == BP2!
+        short_q.extend(fill(3, 11));
+        let sq_anchors = states.structural_anchors(&short_q);
+        assert_eq!(sq_anchors, vec![12_640, 20_768]);
+        let sq_cuts = boundaries(&short_q, &OPEN);
+        let sq_ends = pass_ends(
+            short_q.len(),
+            &merge_cuts(&sq_cuts, &sq_anchors),
+            grid(1024),
+        );
+        let sq_replay = replay_row(&sq_cuts, &sq_ends, short_q.len());
+        assert_eq!(sq_replay, 20_768);
+        let sq_points = plan_points_with_anchors(
+            0,
+            sq_replay,
+            &sq_ends,
+            1024,
+            CHECKPOINT_INTERVAL,
+            &sq_anchors,
+        );
+        assert_eq!(
+            sq_points.last(),
+            Some(&Point {
+                row: 20_768,
+                checkpoint: false,
+                head: true,
+            }),
+            "when BP2 coincides with replay, replay itself carries head=true without duplication"
+        );
+        assert_eq!(sq_points.iter().filter(|p| p.row == 20_768).count(), 1);
+        let sq_keys = pass_keys(&short_q, &sq_ends, 1024);
+        assert_eq!(
+            sq_keys[..20_768 / BLOCK_ROWS],
+            keys1[..20_768 / BLOCK_ROWS],
+            "short query BP2==replay shares bit-exact pass_keys with longer query"
+        );
+
+        // Prompt without asst_open: emits ONLY BP1, and replay_row uses the final
+        // block-aligned pass end before len-1 (NOT BP1!).
+        let no_asst = &t1[..asst1];
+        let na_anchors = states.structural_anchors(no_asst);
+        assert_eq!(na_anchors, vec![12_640]);
+        let na_cuts = boundaries(no_asst, &OPEN);
+        assert!(na_cuts.is_empty());
+        let na_ends = pass_ends(
+            no_asst.len(),
+            &merge_cuts(&na_cuts, &na_anchors),
+            grid(1024),
+        );
+        let na_replay = replay_row(&na_cuts, &na_ends, no_asst.len());
+        assert!(
+            na_replay > 12_640,
+            "without asst_open, replay_row ({na_replay}) must not collapse onto BP1"
         );
     }
 }

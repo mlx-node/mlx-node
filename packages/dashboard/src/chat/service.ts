@@ -3973,6 +3973,7 @@ export class ChatService {
         startedAt: turn.startedAt,
         prefillDone: turn.prefillDone,
         prefillTotal: turn.prefillTotal,
+        cachedTokens: turn.cachedTokens,
         generated: turn.generatedTokens,
       }));
     const agent = this.agentState();

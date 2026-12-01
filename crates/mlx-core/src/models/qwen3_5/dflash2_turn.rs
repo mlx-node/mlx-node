@@ -32,8 +32,8 @@ use super::dflash2_state::paged::{
     DFlash2States, PagedAnchor, PrefillYield, TurnStates, anchor_bytes,
 };
 use super::dflash2_state::plan::{
-    CaptureSpan, PlanInputs, StatePlan, checkpoint_interval, command_breaks_with_head,
-    configure_draft_state_plan_with_head, head_boundary_for, plan_draft_context,
+    CaptureSpan, PlanInputs, StatePlan, checkpoint_interval, command_breaks,
+    configure_draft_state_plan_with_heads, head_boundary_for, plan_draft_context,
     replay_state_boundary,
 };
 use super::dflash2_state::store::{EntryId, Inserted, Lineage, StateClass, lineage_bytes};
@@ -415,8 +415,8 @@ pub(crate) fn stored_gdn_prefix<T: DFlash2Target>(
     deeper_than: u32,
 ) -> Option<(EntryId, u32, Vec<super::layer_cache::Qwen3_5LayerCache>)> {
     for _ in 0..=target.dflash2_states().store.bytes().entries {
-        let store = &target.dflash2_states().store;
-        let hit = store.lookup_within(
+        let states = target.dflash2_states();
+        let hit = states.store.lookup_within(
             Lineage {
                 tokens,
                 extra_keys,
@@ -429,8 +429,11 @@ pub(crate) fn stored_gdn_prefix<T: DFlash2Target>(
             return None;
         }
         let mut caches = target.fresh_layer_caches();
-        if let Some(anchor) = store.get(hit.id)?.ram() {
+        if let Some(anchor) = states.store.get(hit.id)?.ram() {
             super::dflash2_state::paged::install_linear(&mut caches, &anchor.linear).ok()?;
+            if let Some(disk) = states.disk.as_ref() {
+                disk.engine.touch_entry(&states.store, hit.id);
+            }
             return Some((hit.id, depth, caches));
         }
         let read = match target
@@ -552,6 +555,9 @@ pub(crate) fn install_parked_state<T: DFlash2Target>(
         states.disk_read = Some(super::dflash2_state::paged::DiskRead { id, window: kept });
     }
     states.store.touch(id);
+    if !on_disk && let Some(disk) = states.disk.as_ref() {
+        disk.engine.touch_entry(&states.store, id);
+    }
     #[cfg(test)]
     SUSPEND_LOG.with(|log| log.borrow_mut().push(SuspendRecord::Restored { depth }));
     u32::try_from(depth)
@@ -569,14 +575,25 @@ fn state_window<T: DFlash2Target>(target: &T) -> Result<u32> {
     }
 }
 
-fn turn_head_boundary<T: DFlash2Target>(target: &T, seq: u32) -> u32 {
-    target.dflash2_states().turn_head_boundary(seq)
+#[cfg(test)]
+fn turn_head_boundaries<T: DFlash2Target>(target: &T, seq: u32) -> &[u32] {
+    target.dflash2_states().turn_head_boundaries(seq)
 }
 
-fn set_turn_head_boundary<T: DFlash2Target>(target: &mut T, seq: u32, head_boundary: u32) {
+#[cfg(test)]
+fn turn_head_boundary<T: DFlash2Target>(target: &T, seq: u32) -> u32 {
+    let heads = turn_head_boundaries(target, seq);
+    debug_assert!(
+        heads.len() <= 1,
+        "expected at most one head boundary, got {heads:?}"
+    );
+    heads.first().copied().unwrap_or(0)
+}
+
+fn set_turn_head_boundaries<T: DFlash2Target>(target: &mut T, seq: u32, heads: Vec<u32>) {
     target
         .dflash2_states_mut()
-        .set_turn_head_boundary(seq, head_boundary);
+        .set_turn_head_boundaries(seq, heads);
 }
 
 /// Prompt-head token count for a live turn of `tokens` (first `prompt` rows are
@@ -633,6 +650,64 @@ fn live_prompt_head_tokens<T: DFlash2Target>(
     }
 }
 
+/// Resolve `(explicit_heads, fallback_head)` for `seq` on `tokens` (first
+/// `prompt` rows are the prompt) resuming at `resume`.
+///
+/// - `explicit_heads`: normalized explicit structural prefix breakpoints for
+///   `seq` in `(0, prompt_replay]`, block-aligned and deduplicated (empty on
+///   image lineages where `extra_keys` is non-empty).
+/// - `fallback_head`: block-aligned fallback head from
+///   [`live_prompt_head_tokens`] ONLY when NO explicit structural breakpoint
+///   exists strictly below `prompt_replay`; otherwise `0` so `prompt_replay`
+///   stays a normal (supersedable) ordinary replay state.
+fn resolve_turn_heads<T: DFlash2Target>(
+    target: &T,
+    seq: u32,
+    tokens: &[u32],
+    prompt: u32,
+    resume: u32,
+    cache_salt: u64,
+    extra_keys: &[Vec<u64>],
+) -> (Vec<u32>, u32) {
+    let Some(adapter) = target.paged_adapter_ref() else {
+        return (Vec::new(), 0);
+    };
+    let block = adapter.block_size().max(1);
+    let prompt_end = (prompt as usize).min(tokens.len());
+    let prompt_replay = crate::engine::gen_prompt::prompt_replay_boundary(
+        &tokens[..prompt_end],
+        target.dflash2_states().generation_suffix.as_deref(),
+        block as usize,
+    );
+    let Ok(prompt_replay_u32) = u32::try_from(prompt_replay) else {
+        return (Vec::new(), 0);
+    };
+    let mut explicit_heads: Vec<u32> = if extra_keys.is_empty() {
+        target
+            .dflash2_states()
+            .seq_prefix_breakpoints(seq)
+            .iter()
+            .copied()
+            .map(|hb| head_boundary_for(hb, block))
+            .filter(|&hb| hb > 0 && hb <= prompt_replay_u32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    explicit_heads.sort_unstable();
+    explicit_heads.dedup();
+    let has_explicit_below_replay = explicit_heads.iter().any(|&hb| hb < prompt_replay_u32);
+    let fallback_head = if has_explicit_below_replay {
+        0
+    } else {
+        head_boundary_for(
+            live_prompt_head_tokens(target, tokens, prompt, resume, cache_salt, extra_keys),
+            block,
+        )
+    };
+    (explicit_heads, fallback_head)
+}
+
 /// Splash `Engine::configureDraftStatePlan` for a turn of `tokens` that
 /// resumes at `resume` with a junction at `junction` (0 for none), with the
 /// state window; `None` without a pool. Shared-prefill points are not
@@ -643,8 +718,9 @@ fn state_plan<T: DFlash2Target>(
     prompt: u32,
     resume: u32,
     junction: u32,
-    head_tokens: u32,
-) -> Result<Option<(StatePlan, u32, u32)>> {
+    explicit_heads: &[u32],
+    fallback_head: u32,
+) -> Result<Option<(StatePlan, u32, Vec<u32>)>> {
     let Some(adapter) = target.paged_adapter_ref() else {
         return Ok(None);
     };
@@ -658,12 +734,12 @@ fn state_plan<T: DFlash2Target>(
         block as usize,
     ))
     .map_err(|_| Error::from_reason("DFlash2 replay point exceeds u32 tokens"))?;
-    let head_boundary = head_boundary_for(head_tokens, block);
+    let fallback_head = head_boundary_for(fallback_head, block);
     // Splash `plannedCheckpoints` margins with the constant
     // `prefillTokenBudget`, never the configured chunk.
     let chunk =
         super::paged_forward::prefill_chunk_rows(crate::models::forward::PREFILL_STEP_SIZE as i32);
-    let plan = configure_draft_state_plan_with_head(
+    let plan = configure_draft_state_plan_with_heads(
         &PlanInputs {
             resume,
             junction,
@@ -673,9 +749,29 @@ fn state_plan<T: DFlash2Target>(
             interval: checkpoint_interval(window, block),
             chunk: u32::try_from(chunk).unwrap_or(0),
         },
-        head_boundary,
+        explicit_heads,
+        fallback_head,
     );
-    Ok(Some((plan, window, head_boundary)))
+    let mut turn_heads: Vec<u32> = explicit_heads
+        .iter()
+        .copied()
+        .filter(|&hb| {
+            plan.boundaries
+                .iter()
+                .any(|point| !point.disposable && point.tokens == hb)
+        })
+        .collect();
+    if fallback_head > 0
+        && plan
+            .boundaries
+            .iter()
+            .any(|point| !point.disposable && point.tokens == fallback_head)
+    {
+        turn_heads.push(fallback_head);
+    }
+    turn_heads.sort_unstable();
+    turn_heads.dedup();
+    Ok(Some((plan, window, turn_heads)))
 }
 
 /// Splash `Cache::lookup`'s junction: the KV hit of `tokens` (its leading
@@ -735,7 +831,7 @@ fn open_turn<T: DFlash2Target>(
     extra_keys: Option<Vec<Vec<u64>>>,
 ) -> Result<StatePlan> {
     let seq = target.lane_seq();
-    let (plan, head_boundary) = if reuse {
+    let (plan, turn_heads) = if reuse {
         let extra_keys_ref: &[Vec<u64>] = match &extra_keys {
             Some(keys) => keys.as_slice(),
             None => target
@@ -744,15 +840,30 @@ fn open_turn<T: DFlash2Target>(
                 .get(&seq)
                 .map_or(&[][..], |turn| turn.extra_keys.as_slice()),
         };
-        let head_tokens =
-            live_prompt_head_tokens(&*target, tokens, prompt, resume, cache_salt, extra_keys_ref);
-        state_plan(&*target, tokens, prompt, resume, junction, head_tokens)?
-            .map(|(plan, _, head_boundary)| (plan, head_boundary))
-            .unwrap_or_default()
+        let (explicit_heads, fallback_head) = resolve_turn_heads(
+            &*target,
+            seq,
+            tokens,
+            prompt,
+            resume,
+            cache_salt,
+            extra_keys_ref,
+        );
+        state_plan(
+            &*target,
+            tokens,
+            prompt,
+            resume,
+            junction,
+            &explicit_heads,
+            fallback_head,
+        )?
+        .map(|(plan, _, heads)| (plan, heads))
+        .unwrap_or_default()
     } else {
-        (StatePlan::default(), 0)
+        (StatePlan::default(), Vec::new())
     };
-    set_turn_head_boundary(target, seq, head_boundary);
+    set_turn_head_boundaries(target, seq, turn_heads);
     let anchor_bytes = turn_anchor_bytes(&*target, &plan);
     let extra_keys = extra_keys.unwrap_or_else(|| {
         target
@@ -1048,11 +1159,111 @@ fn settle_disk_read<T: DFlash2Target>(target: &mut T, tokens: &[u32], resumed: O
         .give_window(read.window);
 }
 
+/// Promote any same-lineage stored states sitting at explicit structural
+/// breakpoints `hb <= cached` (including an exact resumed checkpoint at
+/// `hb == cached`) to durable `Ordinary` prompt heads and enqueue them for
+/// persistent SSD write-behind.
+///
+/// Returns `true` when `resumed_id` sits at an explicit structural breakpoint
+/// so the caller clears `turn.latest_checkpoint` and never retires it on a
+/// later rolling checkpoint.
+#[allow(clippy::too_many_arguments)]
+fn promote_explicit_heads_through_resume<T: DFlash2Target>(
+    target: &mut T,
+    seq: u32,
+    tokens: &[u32],
+    prompt_replay: usize,
+    cached: usize,
+    block_size: u32,
+    resumed_id: Option<EntryId>,
+) -> bool {
+    if cached == 0 || prompt_replay == 0 {
+        return false;
+    }
+    let (cache_salt, matching_heads) = {
+        let states = target.dflash2_states();
+        let Some(turn) = states
+            .turns
+            .get(&seq)
+            .filter(|turn| turn.reuse && turn.extra_keys.is_empty())
+        else {
+            return false;
+        };
+        let mut heads: Vec<u32> = states
+            .seq_prefix_breakpoints(seq)
+            .iter()
+            .copied()
+            .map(|hb| head_boundary_for(hb, block_size))
+            .filter(|&hb| hb > 0 && (hb as usize) <= prompt_replay && (hb as usize) <= cached)
+            .collect();
+        heads.sort_unstable();
+        heads.dedup();
+        (turn.cache_salt, heads)
+    };
+    if matching_heads.is_empty() {
+        return false;
+    }
+    let now = super::dflash2_state::disk::clock(&*target);
+    let states = target.dflash2_states_mut();
+    let mut resumed_is_explicit_head = false;
+    for hb in matching_heads {
+        let depth = hb as usize;
+        let candidate_id = resumed_id
+            .filter(|&id| {
+                states
+                    .store
+                    .get(id)
+                    .is_some_and(|entry| entry.depth() == depth)
+            })
+            .or_else(|| {
+                tokens
+                    .get(..depth)
+                    .and_then(|prefix| states.store.locate(Lineage::text(prefix, cache_salt)).1)
+            });
+        let Some(id) = candidate_id else {
+            continue;
+        };
+        let Some((is_text, is_checkpoint, has_disk, needs_persist)) =
+            states.store.get(id).map(|entry| {
+                let disk = entry.disk();
+                let durable = disk.is_some_and(|copy| copy.landed && !copy.chain_owed);
+                (
+                    entry.extra_keys().is_empty(),
+                    entry.checkpoint(),
+                    disk.is_some(),
+                    !durable,
+                )
+            })
+        else {
+            continue;
+        };
+        if !is_text {
+            continue;
+        }
+        if resumed_id == Some(id) {
+            resumed_is_explicit_head = true;
+        }
+        let promoted_checkpoint = is_checkpoint && states.store.reuse(id, false);
+        if promoted_checkpoint {
+            states.counters.deduplicated_state_publications += 1;
+            if has_disk && let Some(disk) = states.disk.as_mut() {
+                disk.engine.promote_disk_checkpoint(&states.store, id);
+            }
+        }
+        states.mark_prompt_head(id);
+        if needs_persist || (promoted_checkpoint && has_disk) {
+            super::dflash2_state::write_behind::published_with_head(states, id, hb, now, true);
+        }
+    }
+    resumed_is_explicit_head
+}
+
 /// Splash `Engine::completeAdmission` for a turn of `tokens` the prime put
 /// at `cached`: a cold fallback reopens the points from 0; a resume at a
 /// checkpoint makes it the lane's rolling checkpoint, unless it is the
-/// prompt's own replay point, where it turns ordinary (a deduplicated
-/// publication); the replay point is then in use until the turn ends.
+/// prompt's own replay point or an explicit structural head, where it turns
+/// ordinary (a deduplicated publication); the replay point is then in use
+/// until the turn ends.
 pub(crate) fn admit_resumed<T: DFlash2Target>(
     target: &mut T,
     tokens: &[u32],
@@ -1079,16 +1290,31 @@ pub(crate) fn admit_resumed<T: DFlash2Target>(
         return reopen_cold(target, tokens, prompt);
     };
     let seq = target.lane_seq();
-    let states = target.dflash2_states_mut();
     let replay = crate::engine::gen_prompt::prompt_replay_boundary(
         &tokens[..prompt as usize],
-        states.generation_suffix.as_deref(),
+        target.dflash2_states().generation_suffix.as_deref(),
         block_size as usize,
     );
+    let resumed_is_explicit_head = promote_explicit_heads_through_resume(
+        target,
+        seq,
+        tokens,
+        replay,
+        cached,
+        block_size,
+        Some(id),
+    );
+    let states = target.dflash2_states_mut();
     let mut latest = states.store.checkpoint_state(id);
     if cached == replay && latest.is_some() {
         states.store.reuse(id, false);
+        if let Some(disk) = states.disk.as_mut() {
+            disk.engine.promote_disk_checkpoint(&states.store, id);
+        }
         states.counters.deduplicated_state_publications += 1;
+        latest = None;
+    }
+    if resumed_is_explicit_head {
         latest = None;
     }
     if let Some(turn) = states.turns.get_mut(&seq) {
@@ -1177,15 +1403,27 @@ fn plan_restore_draft_readonly<T: DFlash2Target>(
     } else {
         0
     };
-    let head_tokens = if reuse_cache {
-        live_prompt_head_tokens(target, tokens, prompt, resume, cache_salt, extra_keys)
-    } else {
-        0
-    };
     let plan = if reuse_cache {
-        state_plan(target, tokens, prompt, resume, junction, head_tokens)?
-            .map(|(plan, _, _)| plan)
-            .unwrap_or_default()
+        let (explicit_heads, fallback_head) = resolve_turn_heads(
+            target,
+            target.lane_seq(),
+            tokens,
+            prompt,
+            resume,
+            cache_salt,
+            extra_keys,
+        );
+        state_plan(
+            target,
+            tokens,
+            prompt,
+            resume,
+            junction,
+            &explicit_heads,
+            fallback_head,
+        )?
+        .map(|(plan, _, _)| plan)
+        .unwrap_or_default()
     } else {
         StatePlan::default()
     };
@@ -1468,6 +1706,11 @@ fn install_staged_parked_state<T: DFlash2Target>(
         });
     }
     states.store.touch(staged.entry_id);
+    if !staged.on_disk
+        && let Some(disk) = states.disk.as_ref()
+    {
+        disk.engine.touch_entry(&states.store, staged.entry_id);
+    }
     #[cfg(test)]
     SUSPEND_LOG.with(|log| {
         log.borrow_mut().push(SuspendRecord::Restored {
@@ -1586,14 +1829,9 @@ pub(crate) fn turn_plan<T: DFlash2Target>(
     )?;
     if !target.replay_state_exact() {
         plan.boundaries.clear();
+        set_turn_head_boundaries(target, seq, Vec::new());
     }
-    let breaks = command_breaks_with_head(
-        resume,
-        len,
-        u32::try_from(chunk_rows).unwrap_or(0),
-        &plan,
-        turn_head_boundary(&*target, seq),
-    );
+    let breaks = command_breaks(resume, len, u32::try_from(chunk_rows).unwrap_or(0), &plan);
     if let Some(turn) = target.dflash2_states_mut().turns.get_mut(&seq) {
         turn.plan = plan.clone();
         turn.passed = breaks.passed;
@@ -2102,9 +2340,14 @@ fn publish_point<T: DFlash2Target>(
     turn.cursor += 1;
     let checkpoint = point.disposable;
     let replay = !checkpoint && row == turn.plan.prompt_replay;
-    let head_boundary = turn_head_boundary(&*target, target.lane_seq());
-    let is_head = !checkpoint && head_boundary > 0 && row == head_boundary;
-    let keeps = !checkpoint && (replay || is_head);
+    let is_head = !checkpoint
+        && target
+            .dflash2_states()
+            .is_turn_head_boundary(target.lane_seq(), row);
+    // Only `prompt_replay` keeps the lane's prior rolling checkpoint; interior
+    // explicit structural heads (`row < prompt_replay`) retire it so rolling
+    // checkpoints are never orphaned in RAM.
+    let keeps = replay;
     let class = if checkpoint {
         CaptureClass::Checkpoint
     } else if replay {
@@ -2137,11 +2380,27 @@ fn publish_point<T: DFlash2Target>(
         failed(target.dflash2_states_mut());
         return Ok(());
     }
+    let was_checkpoint = stored.is_some_and(|id| {
+        target
+            .dflash2_states()
+            .store
+            .get(id)
+            .is_some_and(|entry| entry.checkpoint())
+    });
     if replay {
         let seq = target.lane_seq();
         target.dflash2_states_mut().use_replay_block(seq, block);
     }
     let reused = stored.filter(|&id| target.dflash2_states_mut().store.reuse(id, checkpoint));
+    if !checkpoint
+        && was_checkpoint
+        && let Some(id) = reused
+    {
+        let states = target.dflash2_states_mut();
+        if let Some(disk) = states.disk.as_mut() {
+            disk.engine.promote_disk_checkpoint(&states.store, id);
+        }
+    }
     let depth = u32::try_from(lineage.len()).unwrap_or(u32::MAX);
     let id = match reused {
         Some(id) => {
@@ -2332,14 +2591,54 @@ fn from_lane<T: DFlash2Target>(
     })
 }
 
-/// Splash `Engine::retireCheckpoint`: the lane's checkpoint goes when it is
-/// still the checkpoint it published (`StateCache::retireCheckpointState`);
-/// no other DFlash2 lane runs beside this one, so none shares it. True when
-/// the lane holds no checkpoint after it.
-fn retire_checkpoint(states: &mut DFlash2States, turn: &mut TurnStates) -> bool {
-    let Some((id, publication)) = turn.latest_checkpoint.take() else {
-        return true;
-    };
+/// Whether any active turn, pending turn-end finalization, or same-wave dedup
+/// lease still references checkpoint `(id, publication)`.
+fn checkpoint_still_referenced(states: &DFlash2States, cp: (EntryId, u64)) -> bool {
+    states
+        .turns
+        .values()
+        .any(|turn| turn.latest_checkpoint == Some(cp))
+        || states
+            .pending_turn_end_checkpoints
+            .values()
+            .any(|&pending| pending == cp)
+        || states
+            .pending_dedup_checkpoints
+            .values()
+            .any(|&leased| leased == cp)
+}
+
+/// Whether any turn OTHER than `seq`, any pending turn-end finalization, or
+/// any same-wave dedup lease still references checkpoint `(id, publication)`.
+fn checkpoint_referenced_by_other(states: &DFlash2States, seq: u32, cp: (EntryId, u64)) -> bool {
+    states
+        .turns
+        .iter()
+        .any(|(&other_seq, turn)| other_seq != seq && turn.latest_checkpoint == Some(cp))
+        || states
+            .pending_turn_end_checkpoints
+            .values()
+            .any(|&pending| pending == cp)
+        || states
+            .pending_dedup_checkpoints
+            .iter()
+            .any(|(&other_seq, &leased)| other_seq != seq && leased == cp)
+}
+
+/// Retires a specific `(id, publication)` entry if it is still a live,
+/// unpinned, unreferenced `StateClass::Checkpoint` with matching publication.
+/// Callers must remove their own reference (`turn.latest_checkpoint` or
+/// `pending_turn_end_checkpoints`) before calling this. Returns `true` if an
+/// entry was erased (callers should then re-sync state marks).
+pub(crate) fn retire_disposable_checkpoint(
+    states: &mut DFlash2States,
+    (id, publication): (EntryId, u64),
+) -> bool {
+    if states.store.checkpoint_pinned(id, publication)
+        || checkpoint_still_referenced(states, (id, publication))
+    {
+        return false;
+    }
     if states
         .store
         .get(id)
@@ -2347,7 +2646,20 @@ fn retire_checkpoint(states: &mut DFlash2States, turn: &mut TurnStates) -> bool 
         && super::dflash2_state::disk::erase(states, id)
     {
         states.counters.checkpoint_retirements += 1;
+        return true;
     }
+    false
+}
+
+/// Splash `Engine::retireCheckpoint`: the lane's checkpoint goes when it is
+/// still the checkpoint it published (`StateCache::retireCheckpointState`);
+/// no other DFlash2 lane runs beside this one, so none shares it. True when
+/// the lane holds no checkpoint after it.
+fn retire_checkpoint(states: &mut DFlash2States, turn: &mut TurnStates) -> bool {
+    let Some(cp) = turn.latest_checkpoint.take() else {
+        return true;
+    };
+    let _ = retire_disposable_checkpoint(states, cp);
     true
 }
 
@@ -2387,7 +2699,6 @@ fn run_control_pass<T: DFlash2Target>(
 /// go; what it published stays.
 pub(crate) fn end_turn_states<T: DFlash2Target>(target: &mut T) {
     let seq = target.lane_seq();
-    set_turn_head_boundary(target, seq, 0);
     if target.dflash2_states().turns.contains_key(&seq) {
         log_turn_end("end_use");
     }
@@ -2831,9 +3142,12 @@ fn open_lane_turn_at<T: DFlash2Target>(
     junction: u32,
     restored: Option<EntryId>,
 ) -> Result<()> {
-    if target.paged_adapter_ref().is_none() {
+    let Some(block_size) = target
+        .paged_adapter_ref()
+        .map(PagedKVCacheAdapter::block_size)
+    else {
         return Ok(());
-    }
+    };
     let seq = target.lane_seq();
     let resume = u32::try_from(cached)
         .map_err(|_| Error::from_reason("a prime's prefix exceeds u32 tokens"))?;
@@ -2849,10 +3163,12 @@ fn open_lane_turn_at<T: DFlash2Target>(
         reuse,
         Some(extra_keys.to_vec()),
     )?;
-    if !target.replay_state_exact()
-        && let Some(turn) = target.dflash2_states_mut().turns.get_mut(&seq)
-    {
-        turn.plan.boundaries.clear();
+    if !target.replay_state_exact() {
+        let states = target.dflash2_states_mut();
+        if let Some(turn) = states.turns.get_mut(&seq) {
+            turn.plan.boundaries.clear();
+        }
+        states.turn_head_boundaries.remove(&seq);
     }
     let resumed = restored.filter(|&id| {
         cached > 0
@@ -2873,6 +3189,15 @@ fn open_lane_turn_at<T: DFlash2Target>(
             Some(super::dflash2_state::paged::DiskRead { id, window: None });
     }
     settle_disk_read(target, tokens, resumed);
+    let resumed_is_explicit_head = promote_explicit_heads_through_resume(
+        target,
+        seq,
+        tokens,
+        plan.prompt_replay as usize,
+        cached,
+        block_size,
+        resumed,
+    );
     let Some(id) = resumed else {
         return Ok(());
     };
@@ -2881,7 +3206,13 @@ fn open_lane_turn_at<T: DFlash2Target>(
     let replay = resume == plan.prompt_replay;
     if replay && latest.is_some() {
         states.store.reuse(id, false);
+        if let Some(disk) = states.disk.as_mut() {
+            disk.engine.promote_disk_checkpoint(&states.store, id);
+        }
         states.counters.deduplicated_state_publications += 1;
+        latest = None;
+    }
+    if resumed_is_explicit_head {
         latest = None;
     }
     if let Some(turn) = states.turns.get_mut(&seq) {
@@ -3096,8 +3427,17 @@ pub(crate) fn publish_turn_end_state<T: DFlash2Target>(
         return Ok(false);
     }
     if let Some(id) = existing {
+        let now = super::dflash2_state::disk::clock(&*target);
+        let depth = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         let states = target.dflash2_states_mut();
+        let was_checkpoint = states.store.get(id).is_some_and(|entry| entry.checkpoint());
         states.store.reuse(id, false);
+        if was_checkpoint {
+            if let Some(disk) = states.disk.as_mut() {
+                disk.engine.promote_disk_checkpoint(&states.store, id);
+            }
+            super::dflash2_state::write_behind::published_with_head(states, id, depth, now, false);
+        }
         states.counters.deduplicated_state_publications += 1;
         target.sync_gdn_state_marks();
         return Ok(true);
@@ -3158,6 +3498,597 @@ pub(crate) fn publish_turn_end_state<T: DFlash2Target>(
         target.sync_gdn_state_marks();
     }
     Ok(inserted)
+}
+
+/// Outcome of claiming memory and registering blocks for a scheduled decode
+/// block boundary BEFORE materializing its GPU GDN/window snapshots.
+pub(crate) enum DecodeBoundaryClaim {
+    /// An entry already exists in `store` at this exact lineage & block: no
+    /// GDN snapshot allocation is needed; attach/restamp it once taps commit.
+    AlreadyStored(EntryId),
+    /// Governor admitted the bytes (or no governor is attached): materialize
+    /// the boundary snapshot and pass `reservation` to publication.
+    Admitted(Option<Reservation<'static>>),
+    /// Boundary skipped or refused by governor: commit decode without
+    /// allocating a boundary snapshot.
+    Refused,
+}
+
+/// Incrementally register committed KV blocks up to `boundary` for scheduled
+/// sequence `seq` (O(1) per newly completed block via `seq_committed_chains`),
+/// check for an existing entry without re-hashing, retire `seq`'s own unshared
+/// resident prior rolling checkpoint, and reserve governor memory BEFORE any
+/// GPU GDN/window snapshot is allocated.
+pub(crate) fn claim_scheduled_decode_checkpoint<T: DFlash2Target>(
+    target: &mut T,
+    seq: u32,
+    boundary: usize,
+) -> DecodeBoundaryClaim {
+    if boundary == 0 || !target.replay_state_exact() {
+        return DecodeBoundaryClaim::Refused;
+    }
+    let Some((cache_salt, extra_keys, reuse)) = target
+        .dflash2_states()
+        .turns
+        .get(&seq)
+        .map(|turn| (turn.cache_salt, turn.extra_keys.clone(), turn.reuse))
+    else {
+        return DecodeBoundaryClaim::Refused;
+    };
+    if !reuse {
+        return DecodeBoundaryClaim::Refused;
+    }
+    let Some(block_size) = target.paged_adapter_ref().and_then(|adapter| {
+        let bs = adapter.block_size().max(1) as usize;
+        let tokens = adapter.request_tokens_for(seq)?;
+        (boundary.is_multiple_of(bs) && tokens.len() >= boundary).then_some(bs)
+    }) else {
+        return DecodeBoundaryClaim::Refused;
+    };
+    let blocks = boundary / block_size;
+    let extra_keys_for_blocks: Vec<Vec<u64>> = if !extra_keys.is_empty() {
+        (0..blocks)
+            .map(|b| extra_keys.get(b).cloned().unwrap_or_default())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut chain = target
+        .dflash2_states_mut()
+        .seq_committed_chains
+        .remove(&seq)
+        .unwrap_or_default();
+    let reg_res = match target.paged_adapter_mut_ref() {
+        Some(adapter) => adapter.register_committed_blocks_from_for(
+            seq,
+            boundary,
+            &extra_keys_for_blocks,
+            cache_salt,
+            &mut chain.hashes,
+            &mut chain.removal_epoch,
+        ),
+        None => {
+            target
+                .dflash2_states_mut()
+                .seq_committed_chains
+                .insert(seq, chain);
+            return DecodeBoundaryClaim::Refused;
+        }
+    };
+    if let Err(err) = reg_res {
+        tracing::warn!(
+            target: "mlx_core::inference",
+            "scheduled DFlash2 seq {seq} block registration at {boundary} failed: {err}"
+        );
+        let states = target.dflash2_states_mut();
+        states.seq_committed_chains.insert(seq, chain);
+        states.counters.checkpoint_publication_failures += 1;
+        return DecodeBoundaryClaim::Refused;
+    }
+    let complete = chain.hashes.len() == blocks;
+    let block = chain.hashes.last().copied().unwrap_or_default();
+    target
+        .dflash2_states_mut()
+        .seq_committed_chains
+        .insert(seq, chain);
+    let registered = complete
+        && target
+            .paged_adapter_ref()
+            .is_some_and(|adapter| adapter.prefix_cached(block));
+    if !registered {
+        target
+            .dflash2_states_mut()
+            .counters
+            .checkpoint_publication_failures += 1;
+        return DecodeBoundaryClaim::Refused;
+    }
+    let existing = {
+        let Some(adapter) = target.paged_adapter_ref() else {
+            return DecodeBoundaryClaim::Refused;
+        };
+        let Some(tokens) = adapter.request_tokens_for(seq) else {
+            return DecodeBoundaryClaim::Refused;
+        };
+        if tokens.len() < boundary {
+            return DecodeBoundaryClaim::Refused;
+        }
+        let states = target.dflash2_states();
+        let Some(chain_ref) = states.seq_committed_chains.get(&seq) else {
+            return DecodeBoundaryClaim::Refused;
+        };
+        let lineage = Lineage {
+            tokens: &tokens[..boundary],
+            extra_keys: &extra_keys,
+            salt: cache_salt,
+        };
+        states.store.locate_with_chain(lineage, &chain_ref.hashes).1
+    };
+    if let Some(id) = existing {
+        // Lease `(id, publication)` immediately so neither a peer advancing
+        // past `id` in the same verify wave nor same-wave governor eviction
+        // can remove `id` before `dedup_scheduled_decode_checkpoint` runs.
+        let prev_lease = {
+            let states = target.dflash2_states_mut();
+            let Some(publication) = states
+                .store
+                .get(id)
+                .map(super::dflash2_state::store::Entry::publication)
+            else {
+                return DecodeBoundaryClaim::Refused;
+            };
+            states
+                .pending_dedup_checkpoints
+                .insert(seq, (id, publication))
+        };
+        if let Some(old_lease) = prev_lease
+            && old_lease.0 != id
+            && retire_disposable_checkpoint(target.dflash2_states_mut(), old_lease)
+        {
+            target.sync_gdn_state_marks();
+        }
+        return DecodeBoundaryClaim::AlreadyStored(id);
+    }
+    let prev_cp = target
+        .dflash2_states()
+        .turns
+        .get(&seq)
+        .and_then(|turn| turn.latest_checkpoint);
+    if prev_cp.is_some_and(|(id, publication)| {
+        target
+            .dflash2_states()
+            .store
+            .checkpoint_pinned(id, publication)
+    }) {
+        target
+            .dflash2_states_mut()
+            .counters
+            .checkpoint_publication_failures += 1;
+        return DecodeBoundaryClaim::Refused;
+    }
+    let Some(prefix_tokens) = target
+        .paged_adapter_ref()
+        .and_then(|adapter| adapter.request_tokens_for(seq))
+        .and_then(|tokens| tokens.get(..boundary))
+        .map(<[u32]>::to_vec)
+    else {
+        return DecodeBoundaryClaim::Refused;
+    };
+    let bytes = anchor_bytes(
+        &target.dense_config(),
+        target.dflash2().map(|draft| &draft.config),
+    )
+    .saturating_add(lineage_bytes(prefix_tokens.len(), blocks));
+    let keep = Keep {
+        tokens: &prefix_tokens,
+        keys: (!extra_keys.is_empty()).then_some((&extra_keys, cache_salt)),
+    };
+    // When RAM is tight, retire `seq`'s own unshared resident prior rolling
+    // checkpoint on the first `try_reserve` failure (`retry == true`) so the
+    // turn reuses its own RAM slot BEFORE `allocate()` evicts any peer's
+    // Ordinary anchors — while keeping `prev_cp` intact on scripted refusals
+    // or if snapshotting later fails when RAM already had room.
+    match claim_state(
+        target,
+        CaptureClass::Checkpoint,
+        bytes,
+        keep,
+        Refusal::Settled,
+        |target, retry| {
+            if !retry {
+                return true;
+            }
+            let can_retire_resident = {
+                let states = target.dflash2_states();
+                states
+                    .turns
+                    .get(&seq)
+                    .and_then(|turn| turn.latest_checkpoint)
+                    .is_some_and(|(id, publication)| {
+                        states.store.get(id).is_some_and(|entry| {
+                            entry.checkpoint()
+                                && entry.publication() == publication
+                                && entry.ram().is_some()
+                        }) && !checkpoint_referenced_by_other(states, seq, (id, publication))
+                    })
+            };
+            if !can_retire_resident {
+                return false;
+            }
+            let retired = {
+                let states = target.dflash2_states_mut();
+                states
+                    .turns
+                    .get_mut(&seq)
+                    .and_then(|turn| turn.latest_checkpoint.take())
+                    .is_some_and(|cp| retire_disposable_checkpoint(states, cp))
+            };
+            if retired {
+                target.sync_gdn_state_marks();
+            }
+            retired
+        },
+    ) {
+        StateClaim::Unclaimed => DecodeBoundaryClaim::Admitted(None),
+        StateClaim::Reserved(reservation, _) => DecodeBoundaryClaim::Admitted(Some(reservation)),
+        StateClaim::Refused => {
+            target
+                .dflash2_states_mut()
+                .counters
+                .checkpoint_publication_failures += 1;
+            DecodeBoundaryClaim::Refused
+        }
+    }
+}
+
+/// Pre-lease an already-stored entry at `boundary` for `seq` BEFORE any peer
+/// in the same verify wave runs `claim_scheduled_decode_checkpoint` (whose
+/// governor retry might otherwise retire its own prior checkpoint before
+/// `seq` looks it up). Does zero token hashing unless an entry already sits at
+/// `boundary` in `store`.
+pub(crate) fn pre_lease_scheduled_decode_dedup<T: DFlash2Target>(
+    target: &mut T,
+    seq: u32,
+    boundary: usize,
+) {
+    if boundary == 0 || !target.replay_state_exact() {
+        return;
+    }
+    let has_candidate = target
+        .dflash2_states()
+        .store
+        .entries()
+        .any(|entry| entry.depth() == boundary);
+    if !has_candidate {
+        return;
+    }
+    let Some((cache_salt, extra_keys, reuse)) = target
+        .dflash2_states()
+        .turns
+        .get(&seq)
+        .map(|turn| (turn.cache_salt, turn.extra_keys.clone(), turn.reuse))
+    else {
+        return;
+    };
+    if !reuse {
+        return;
+    }
+    let matched = {
+        let Some(adapter) = target.paged_adapter_ref() else {
+            return;
+        };
+        let bs = adapter.block_size().max(1) as usize;
+        if !boundary.is_multiple_of(bs) {
+            return;
+        }
+        let Some(tokens) = adapter.request_tokens_for(seq) else {
+            return;
+        };
+        if tokens.len() < boundary {
+            return;
+        }
+        let lineage = Lineage {
+            tokens: &tokens[..boundary],
+            extra_keys: &extra_keys,
+            salt: cache_salt,
+        };
+        let (block, existing) = target.dflash2_states().store.locate(lineage);
+        existing.filter(|_| adapter.prefix_cached(block))
+    };
+    if let Some(id) = matched {
+        let prev_lease = {
+            let states = target.dflash2_states_mut();
+            let Some(publication) = states
+                .store
+                .get(id)
+                .map(super::dflash2_state::store::Entry::publication)
+            else {
+                return;
+            };
+            states
+                .pending_dedup_checkpoints
+                .insert(seq, (id, publication))
+        };
+        if let Some(old_lease) = prev_lease
+            && old_lease.0 != id
+            && retire_disposable_checkpoint(target.dflash2_states_mut(), old_lease)
+        {
+            target.sync_gdn_state_marks();
+        }
+    }
+}
+
+/// Release any same-wave dedup lease held by `seq` on abort, zero-keep, or
+/// skipped tap update. If releasing the lease leaves an unreferenced
+/// disposable `Checkpoint` behind (e.g. its original owner already advanced
+/// past it during the wave), retire that orphan cleanly.
+pub(crate) fn release_pending_dedup_checkpoint<T: DFlash2Target>(target: &mut T, seq: u32) {
+    let retired = {
+        let states = target.dflash2_states_mut();
+        states
+            .pending_dedup_checkpoints
+            .remove(&seq)
+            .is_some_and(|cp| retire_disposable_checkpoint(states, cp))
+    };
+    if retired {
+        target.sync_gdn_state_marks();
+    }
+}
+
+/// Restamp and attach an already-stored entry `id` to scheduled sequence `seq`
+/// without allocating or snapshotting a duplicate anchor.
+pub(crate) fn dedup_scheduled_decode_checkpoint<T: DFlash2Target>(
+    target: &mut T,
+    seq: u32,
+    id: EntryId,
+) -> bool {
+    let reused = {
+        let states = target.dflash2_states_mut();
+        let _ = states.pending_dedup_checkpoints.remove(&seq);
+        if !states.store.reuse(id, true) {
+            return false;
+        }
+        states.counters.deduplicated_state_publications += 1;
+        let old_cp = states
+            .turns
+            .get_mut(&seq)
+            .and_then(|turn| turn.latest_checkpoint.take());
+        if let Some(old) = old_cp
+            && old.0 != id
+        {
+            let _ = retire_disposable_checkpoint(states, old);
+        }
+        let new_cp = states.store.checkpoint_state(id);
+        if let Some(turn) = states.turns.get_mut(&seq) {
+            turn.latest_checkpoint = new_cp;
+        }
+        if let Some(publication) = states
+            .store
+            .get(id)
+            .map(super::dflash2_state::store::Entry::publication)
+        {
+            states.seq_decode_anchors.insert(seq, (id, publication));
+        }
+        true
+    };
+    if reused {
+        target.sync_gdn_state_marks();
+    }
+    reused
+}
+
+/// Publish a previously claimed rolling `StateClass::Checkpoint` at KV block
+/// boundary `boundary` for scheduled sequence `seq`, reusing `seq`'s
+/// incremental `seq_committed_chains` hashes and dropping `reservation` once
+/// inserted into `store`.
+pub(crate) fn publish_scheduled_decode_checkpoint<T: DFlash2Target>(
+    target: &mut T,
+    seq: u32,
+    boundary: usize,
+    linear: Vec<super::layer_cache::Qwen3_5LayerCache>,
+    window_snap: DraftContextWindow,
+    reservation: Option<Reservation<'static>>,
+) -> Result<bool> {
+    if boundary == 0 || !target.replay_state_exact() {
+        drop(reservation);
+        return Ok(false);
+    }
+    let Some((cache_salt, extra_keys, reuse)) = target
+        .dflash2_states()
+        .turns
+        .get(&seq)
+        .map(|turn| (turn.cache_salt, turn.extra_keys.clone(), turn.reuse))
+    else {
+        drop(reservation);
+        return Ok(false);
+    };
+    if !reuse {
+        drop(reservation);
+        return Ok(false);
+    }
+    let (block_size, prefix_tokens) = {
+        let Some(adapter) = target.paged_adapter_ref() else {
+            drop(reservation);
+            return Ok(false);
+        };
+        let bs = adapter.block_size().max(1) as usize;
+        if !boundary.is_multiple_of(bs) {
+            drop(reservation);
+            return Ok(false);
+        }
+        let Some(tokens) = adapter.request_tokens_for(seq) else {
+            drop(reservation);
+            return Ok(false);
+        };
+        if tokens.len() < boundary {
+            drop(reservation);
+            return Ok(false);
+        }
+        (bs, tokens[..boundary].to_vec())
+    };
+    let blocks = boundary / block_size;
+    let Some(chain) = target
+        .dflash2_states()
+        .seq_committed_chains
+        .get(&seq)
+        .filter(|c| c.hashes.len() == blocks)
+        .map(|c| c.hashes.clone())
+    else {
+        drop(reservation);
+        target
+            .dflash2_states_mut()
+            .counters
+            .checkpoint_publication_failures += 1;
+        return Ok(false);
+    };
+    let block = chain.last().copied().unwrap_or_default();
+    let registered = target
+        .paged_adapter_ref()
+        .is_some_and(|adapter| adapter.prefix_cached(block));
+    if !registered {
+        drop(reservation);
+        target
+            .dflash2_states_mut()
+            .counters
+            .checkpoint_publication_failures += 1;
+        return Ok(false);
+    }
+    if let Err(err) = window_snap.eval() {
+        drop(reservation);
+        tracing::warn!(
+            target: "mlx_core::inference",
+            "scheduled DFlash2 seq {seq} decode window eval at {boundary} failed: {err}"
+        );
+        target
+            .dflash2_states_mut()
+            .counters
+            .checkpoint_publication_failures += 1;
+        return Ok(false);
+    }
+    let lineage = Lineage {
+        tokens: &prefix_tokens,
+        extra_keys: &extra_keys,
+        salt: cache_salt,
+    };
+    let anchor = PagedAnchor {
+        linear,
+        window: Some(window_snap),
+    };
+    let inserted = {
+        let states = target.dflash2_states_mut();
+        match states
+            .store
+            .insert_with_chain(lineage, chain, anchor, StateClass::Checkpoint)
+        {
+            Ok(Inserted { id, new, .. }) => {
+                drop(reservation);
+                if new {
+                    states.counters.checkpoint_publications += 1;
+                } else {
+                    states.counters.deduplicated_state_publications += 1;
+                }
+                let old_cp = states
+                    .turns
+                    .get_mut(&seq)
+                    .and_then(|turn| turn.latest_checkpoint.take());
+                if let Some(old) = old_cp
+                    && old.0 != id
+                {
+                    let _ = retire_disposable_checkpoint(states, old);
+                }
+                let new_cp = states.store.checkpoint_state(id);
+                if let Some(turn) = states.turns.get_mut(&seq) {
+                    turn.latest_checkpoint = new_cp;
+                }
+                if let Some(publication) = states
+                    .store
+                    .get(id)
+                    .map(super::dflash2_state::store::Entry::publication)
+                {
+                    states.seq_decode_anchors.insert(seq, (id, publication));
+                }
+                true
+            }
+            Err(error) => {
+                drop(reservation);
+                tracing::warn!(
+                    target: "mlx_core::inference",
+                    "scheduled DFlash2 decode checkpoint at row {boundary} not published: {}",
+                    error.reason
+                );
+                states.counters.checkpoint_publication_failures += 1;
+                false
+            }
+        }
+    };
+    if inserted {
+        target.sync_gdn_state_marks();
+    }
+    Ok(inserted)
+}
+
+/// Exact-block prompt edge case (`end == prompt_len && end % block_size == 0`):
+/// prefill's `prompt_replay` is strictly below `prompt_len`, so a short reply
+/// (`< block_size` tokens) would never cross another block boundary during
+/// decode even though `prompt_len` is already a complete block. Claim governor
+/// memory BEFORE snapshotting, then capture an initial rolling decode
+/// `StateClass::Checkpoint` at `prompt_len` when `reuse` is enabled and
+/// `seq_windows[seq]` is complete at `end`.
+pub(crate) fn maybe_publish_exact_block_prompt_checkpoint<T: DFlash2Target>(
+    target: &mut T,
+    seq: u32,
+    end: usize,
+    prompt_len: usize,
+) -> Result<bool> {
+    if end == 0 || end != prompt_len || !target.replay_state_exact() {
+        return Ok(false);
+    }
+    let Some(block_size) = target
+        .paged_adapter_ref()
+        .map(|adapter| adapter.block_size().max(1) as usize)
+    else {
+        return Ok(false);
+    };
+    if !end.is_multiple_of(block_size) {
+        return Ok(false);
+    }
+    let reuse = target
+        .dflash2_states()
+        .turns
+        .get(&seq)
+        .is_some_and(|turn| turn.reuse);
+    if !reuse {
+        return Ok(false);
+    }
+    let Ok(end_u32) = u32::try_from(end) else {
+        return Ok(false);
+    };
+    let window_complete = target
+        .dflash2_states()
+        .seq_windows
+        .get(&seq)
+        .is_some_and(|win| {
+            win.end() == end_u32 && win.begin() <= end_u32.saturating_sub(win.slots())
+        });
+    if !window_complete {
+        return Ok(false);
+    }
+    match claim_scheduled_decode_checkpoint(target, seq, end) {
+        DecodeBoundaryClaim::Refused => Ok(false),
+        DecodeBoundaryClaim::AlreadyStored(id) => {
+            Ok(dedup_scheduled_decode_checkpoint(target, seq, id))
+        }
+        DecodeBoundaryClaim::Admitted(reservation) => {
+            let window_snap = {
+                let Some(win) = target.dflash2_states().seq_windows.get(&seq) else {
+                    drop(reservation);
+                    return Ok(false);
+                };
+                win.snapshot()?
+            };
+            let linear = target.snapshot_live_linear()?;
+            publish_scheduled_decode_checkpoint(target, seq, end, linear, window_snap, reservation)
+        }
+    }
 }
 
 /// Puts the context window of stored state `id` into `lane`, which then
@@ -3313,8 +4244,15 @@ pub(crate) fn keep_drawable_points<T: DFlash2Target>(
     }
     let first = resume.saturating_add(state_window(&*target)?);
     let seq = target.lane_seq();
-    if let Some(turn) = target.dflash2_states_mut().turns.get_mut(&seq) {
+    let states = target.dflash2_states_mut();
+    if let Some(turn) = states.turns.get_mut(&seq) {
         turn.plan.boundaries.retain(|point| point.tokens >= first);
+    }
+    if let Some(heads) = states.turn_head_boundaries.get_mut(&seq) {
+        heads.retain(|&hb| hb >= first);
+        if heads.is_empty() {
+            states.turn_head_boundaries.remove(&seq);
+        }
     }
     Ok(())
 }
@@ -3382,10 +4320,24 @@ where
         }
         None => Ok((DFlash2ContextCache::new(&model.config), false)),
     };
+    let capture_to_end = target
+        .dflash2_states()
+        .turns
+        .get(&seq)
+        .is_some_and(|turn| turn.reuse);
     let prefilled = ring
         .and_then(|(ring, keeps)| {
-            DraftTapSink::new(&model, ring, lane, tokens, cached, &plan, &captures)
-                .map(|sink| if keeps { sink } else { sink.without_ring() })
+            DraftTapSink::new_with_tail(
+                &model,
+                ring,
+                lane,
+                tokens,
+                cached,
+                &plan,
+                &captures,
+                capture_to_end,
+            )
+            .map(|sink| if keeps { sink } else { sink.without_ring() })
         })
         .and_then(|mut sink| {
             let prefilled = prefill(&mut LanePrefill(&mut *target), &mut sink);
@@ -3404,6 +4356,15 @@ where
         target.dflash2_states_mut().seq_lanes.insert(seq, decode);
     }
     give_draft(target, model);
+    if prefilled.is_ok()
+        && let Err(err) =
+            maybe_publish_exact_block_prompt_checkpoint(target, seq, end, tokens.len())
+    {
+        tracing::warn!(
+            target: "mlx_core::inference",
+            "scheduled DFlash2 seq {seq} exact-block prompt checkpoint at {end} failed: {err}"
+        );
+    }
     prefilled
 }
 
@@ -3502,9 +4463,23 @@ where
         }
         None => Ok((DFlash2ContextCache::new(&model.config), false)),
     };
+    let capture_to_end = target
+        .dflash2_states()
+        .turns
+        .get(&seq)
+        .is_some_and(|turn| turn.reuse);
     let sink = ring.and_then(|(ring, keeps)| {
-        DraftTapSink::new(&model, ring, lane, tokens, cached, &plan, &captures)
-            .map(|sink| if keeps { sink } else { sink.without_ring() })
+        DraftTapSink::new_with_tail(
+            &model,
+            ring,
+            lane,
+            tokens,
+            cached,
+            &plan,
+            &captures,
+            capture_to_end,
+        )
+        .map(|sink| if keeps { sink } else { sink.without_ring() })
     });
     let begun = sink.map(|sink| {
         let driver = crate::models::qwen3_5::paged_forward::PrefillDriver::new(
@@ -3704,7 +4679,6 @@ pub(crate) fn lane_command_breaks<T: DFlash2Target>(
     let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
         return Vec::new();
     };
-    let head_boundary = turn_head_boundary(&*target, seq);
     let Some(turn) = target.dflash2_states_mut().turns.get_mut(&seq) else {
         return Vec::new();
     };
@@ -3713,13 +4687,7 @@ pub(crate) fn lane_command_breaks<T: DFlash2Target>(
     } else {
         end
     };
-    let breaks = command_breaks_with_head(
-        start,
-        stop,
-        u32::try_from(chunk).unwrap_or(0),
-        &turn.plan,
-        head_boundary,
-    );
+    let breaks = command_breaks(start, stop, u32::try_from(chunk).unwrap_or(0), &turn.plan);
     turn.passed
         .extend(breaks.passed.into_iter().filter(|&row| row <= end));
     breaks
@@ -4896,7 +5864,11 @@ pub(crate) fn model_units<T: DFlash2Target>(
     let states = target.dflash2_states();
     let store = &states.store;
     for entry in store.entries() {
-        let in_use = store.in_use(entry.mark());
+        let leased_dedup = states
+            .pending_dedup_checkpoints
+            .values()
+            .any(|&(id, publication)| id == entry.id() && publication == entry.publication());
+        let in_use = store.in_use(entry.mark()) || leased_dedup;
         let checkpoint = entry.checkpoint() && !in_use;
         let (write, bytes, marks) = match (entry.ram(), entry.disk()) {
             // Splash `StateCache::marks`: a disk state needs its chain as it

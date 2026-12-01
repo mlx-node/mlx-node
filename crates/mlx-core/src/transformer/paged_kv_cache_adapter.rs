@@ -5238,19 +5238,174 @@ impl PagedKVCacheAdapter {
     /// past the start of the request) or if the adapter has no live
     /// block_table.
     pub fn rollback_last_tokens(&mut self, n: u32) -> Result<(), String> {
-        let block_table = self.block_table.as_mut().ok_or_else(|| {
-            "rollback_last_tokens called before reset_for_new_request".to_string()
-        })?;
-        let prior_len = self.request_tokens.len() as u32;
+        let prior_len = {
+            if self.block_table.is_none() {
+                return Err("rollback_last_tokens called before reset_for_new_request".to_string());
+            }
+            self.request_tokens.len() as u32
+        };
         if n > prior_len {
             return Err(format!(
                 "rollback_last_tokens: cannot roll back {n} tokens; only {prior_len} recorded"
             ));
         }
+        if n == 0 {
+            return Ok(());
+        }
         let new_len = prior_len - n;
+        let block_size = self.block_size;
+        let (partial_detach, detach_empty_from) = if block_size > 0 {
+            let block_table = self
+                .block_table
+                .as_ref()
+                .ok_or_else(|| "block_table checked above".to_string())?;
+            let guard = self
+                .allocator
+                .lock()
+                .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+            let is_shared_or_cached = |block: &Arc<PhysicalBlock>| {
+                self.null_block
+                    .as_ref()
+                    .is_none_or(|nb| nb.block_id != block.block_id)
+                    && (block.get_ref_count() > 1 || guard.is_block_cached(block.block_id))
+            };
+            let partial_detach = if !new_len.is_multiple_of(block_size) {
+                let partial_idx = (new_len / block_size) as usize;
+                block_table
+                    .blocks()
+                    .get(partial_idx)
+                    .filter(|block| is_shared_or_cached(block))
+                    .map(|block| (partial_idx, Arc::clone(block)))
+            } else {
+                None
+            };
+            let first_empty_idx = new_len.div_ceil(block_size) as usize;
+            let has_shared_empty = block_table
+                .blocks()
+                .get(first_empty_idx..)
+                .is_some_and(|tail| tail.iter().any(is_shared_or_cached));
+            (partial_detach, has_shared_empty.then_some(first_empty_idx))
+        } else {
+            (None, None)
+        };
+
+        if partial_detach.is_none() && detach_empty_from.is_none() {
+            let block_table = self
+                .block_table
+                .as_mut()
+                .ok_or_else(|| "block_table checked above".to_string())?;
+            self.request_tokens.truncate(new_len as usize);
+            block_table.set_num_tokens(new_len);
+            self.cached_token_count = self.cached_token_count.min(new_len);
+            self.meta.invalidate(MetadataClear::PrefillInputs);
+            return Ok(());
+        }
+
+        // Rewinding into or past an already-published/shared KV page: drain
+        // all pending pool writes FIRST before copying or freeing ANY physical
+        // block (including private tail blocks popped on an aligned rewind),
+        // so a stale native write can never land on a recycled block. If the
+        // drain fails, both `block_table` and `request_tokens` stay untouched.
+        self.eval_pending_pool_writes()?;
+        let cow_replacement = if let Some((partial_idx, old_partial)) = partial_detach {
+            let layer_bytes = self
+                .layer_kv_pool
+                .read_block_all_layers(old_partial.block_id)?;
+            let mut grow_attempted = false;
+            let held = self.held_blocks();
+            let shortfall = {
+                let guard = self
+                    .allocator
+                    .lock()
+                    .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+                self.grow_shortfall(&guard, 1u32.saturating_add(held))
+            };
+            if shortfall > 0 {
+                grow_attempted = true;
+                self.try_grow_pool(shortfall);
+            }
+            let new_block = loop {
+                let reserved = self
+                    .allocator
+                    .lock()
+                    .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?
+                    .reserve(1, held);
+                match reserved {
+                    Ok(mut blocks) => {
+                        break blocks.pop().ok_or_else(|| {
+                            "BlockAllocator::reserve(1) returned empty".to_string()
+                        })?;
+                    }
+                    Err(_) => {
+                        let retry_shortfall = {
+                            let guard = self
+                                .allocator
+                                .lock()
+                                .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+                            self.grow_shortfall(&guard, 1u32.saturating_add(held))
+                        };
+                        if grow_attempted || !self.try_grow_pool(retry_shortfall) {
+                            return Err(format!(
+                                "rollback_last_tokens: could not allocate private COW block \
+                                 for published page at logical index {partial_idx}"
+                            ));
+                        }
+                        grow_attempted = true;
+                    }
+                }
+            };
+            let layer_refs: Vec<(&[u8], &[u8])> = layer_bytes
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            if let Err(err) = self
+                .layer_kv_pool
+                .write_block_all_layers(new_block.block_id, &layer_refs)
+            {
+                if let Ok(mut guard) = self.allocator.lock() {
+                    guard.free(new_block);
+                }
+                return Err(err);
+            }
+            Some((partial_idx, old_partial, new_block))
+        } else {
+            None
+        };
+
+        let mut guard = self
+            .allocator
+            .lock()
+            .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+        let block_table = self
+            .block_table
+            .as_mut()
+            .ok_or_else(|| "block_table checked above".to_string())?;
+        if let Some((partial_idx, old_partial, new_block)) = cow_replacement {
+            let replaced = block_table.replace_block(partial_idx, new_block);
+            debug_assert!(replaced, "partial_idx checked in bounds above");
+            guard.free(old_partial);
+        }
+        if let Some(from_idx) = detach_empty_from {
+            while block_table.num_blocks() > from_idx {
+                if let Some(popped) = block_table.pop_block()
+                    && self
+                        .null_block
+                        .as_ref()
+                        .is_none_or(|nb| nb.block_id != popped.block_id)
+                {
+                    guard.free(popped);
+                }
+            }
+        }
+        drop(guard);
+
         self.request_tokens.truncate(new_len as usize);
-        block_table.set_num_tokens(new_len);
-        self.meta.invalidate(MetadataClear::PrefillInputs);
+        if let Some(block_table) = self.block_table.as_mut() {
+            block_table.set_num_tokens(new_len);
+        }
+        self.cached_token_count = self.cached_token_count.min(new_len);
+        self.already_registered = false;
+        self.meta.invalidate(MetadataClear::AttentionInputs);
         Ok(())
     }
 
@@ -5643,7 +5798,8 @@ impl PagedKVCacheAdapter {
             ));
         }
         let refs: Vec<&MxArray> = arrays.iter().collect();
-        MxArray::eval_arrays(&refs).map_err(|e| format!("eval_pending_pool_writes: {e}"))?;
+        MxArray::eval_arrays_with_context(&refs, "eval_pending_pool_writes")
+            .map_err(|e| format!("eval_pending_pool_writes: {e}"))?;
         for state in self.native_pool_arrays.iter_mut().flatten() {
             state.dirty = false;
         }
@@ -8785,6 +8941,120 @@ impl PagedKVCacheAdapter {
                 self.block_size,
                 PrefixKeys::PerBlock(extra_keys_per_block),
                 cache_salt,
+            )
+            .map_err(|e| format!("{OP} failed: {e}"))?;
+        drop(guard);
+        Ok(())
+    }
+
+    /// Incrementally register committed full blocks below row `upto` for
+    /// `seq_id` (active or parked), continuing from `out_chain` in O(1) per
+    /// newly completed block without disturbing which sequence is currently
+    /// active on the adapter and without releasing or clobbering other
+    /// sequences.
+    ///
+    /// When `extra_keys_per_block` is empty, registers using
+    /// `PrefixKeys::Uniform(&[])` with zero per-block heap allocation.
+    pub(crate) fn register_committed_blocks_from_for(
+        &mut self,
+        seq_id: SeqId,
+        upto: usize,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+        out_chain: &mut Vec<u64>,
+        cursor_removal_epoch: &mut u64,
+    ) -> Result<(), String> {
+        const OP: &str = "register_committed_blocks_from_for";
+        if self.active_seq == Some(seq_id) {
+            return self.register_committed_blocks_from(
+                upto,
+                extra_keys_per_block,
+                cache_salt,
+                out_chain,
+                cursor_removal_epoch,
+            );
+        }
+        if !self.requests.contains_key(&seq_id) {
+            return Err(format!("{OP}: unknown paged request {seq_id}"));
+        }
+        let prev = self.active_seq;
+        self.activate_request(seq_id)?;
+        let res = self.register_committed_blocks_from(
+            upto,
+            extra_keys_per_block,
+            cache_salt,
+            out_chain,
+            cursor_removal_epoch,
+        );
+        match prev {
+            Some(prev_seq) => {
+                let _ = self.activate_request(prev_seq);
+            }
+            None => {
+                let _ = self.park_active_request();
+            }
+        }
+        res
+    }
+
+    fn register_committed_blocks_from(
+        &mut self,
+        upto: usize,
+        extra_keys_per_block: &[Vec<u64>],
+        cache_salt: u64,
+        out_chain: &mut Vec<u64>,
+        cursor_removal_epoch: &mut u64,
+    ) -> Result<(), String> {
+        const OP: &str = "register_committed_blocks_from";
+        self.bind_request_cache_salt(cache_salt, OP)?;
+        self.ensure_aux_prefix_primed(OP)?;
+        self.eval_pending_pool_writes()?;
+        let block_table = self
+            .block_table
+            .as_ref()
+            .ok_or_else(|| format!("{OP} called before reset_for_new_request"))?;
+        if self.request_tokens.len() != block_table.num_tokens() as usize {
+            return Err(format!(
+                "{OP} invariant violation: request_tokens.len() == {} but block_table.num_tokens() == {}",
+                self.request_tokens.len(),
+                block_table.num_tokens(),
+            ));
+        }
+        let block_size = self.block_size as usize;
+        if block_size == 0 {
+            return Err("block_size must be > 0".to_string());
+        }
+        let blocks =
+            (upto.min(self.request_tokens.len()) / block_size).min(block_table.num_blocks());
+        if blocks == 0 {
+            out_chain.clear();
+            *cursor_removal_epoch = 0;
+            return Ok(());
+        }
+        let keys = if extra_keys_per_block.is_empty() {
+            PrefixKeys::Uniform(&[])
+        } else {
+            if extra_keys_per_block.len() < blocks {
+                return Err(format!(
+                    "{OP}: extra_keys_per_block has {} entries for {blocks} blocks",
+                    extra_keys_per_block.len()
+                ));
+            }
+            PrefixKeys::PerBlock(extra_keys_per_block)
+        };
+        let mut guard = self
+            .allocator
+            .lock()
+            .map_err(|e| format!("BlockAllocator mutex poisoned: {e}"))?;
+        guard
+            .cache_full_blocks_from(
+                &self.request_tokens[..blocks * block_size],
+                &block_table.blocks()[..blocks],
+                self.block_size,
+                keys,
+                cache_salt,
+                out_chain,
+                cursor_removal_epoch,
             )
             .map_err(|e| format!("{OP} failed: {e}"))?;
         drop(guard);
@@ -13538,6 +13808,82 @@ mod tests {
         let err = adapter.rollback_last_tokens(prior + 1).unwrap_err();
         assert!(err.contains("cannot roll back"), "{err}");
         assert_eq!(adapter.current_token_count(), prior);
+    }
+
+    /// Regression: aligned rollback to 0 on a sliding-window request that has
+    /// both pruned null-block placeholders AND cached live blocks MUST NOT
+    /// return the reserved `null_block` to `BlockAllocator`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_rollback_last_tokens_preserves_sliding_null_block() {
+        const WINDOW: u32 = 16;
+        let Some(mut fixture) = build_sliding_prefill_fixture(WINDOW).expect("sliding fixture")
+        else {
+            eprintln!("skipping sliding null-block rollback test: Metal GPU not available");
+            return;
+        };
+        let null_id = fixture.null_block_id;
+        let null_ref = Arc::clone(
+            fixture
+                .adapter
+                .null_block
+                .as_ref()
+                .expect("sliding adapter holds reserved null_block"),
+        );
+        assert_eq!(null_ref.get_ref_count(), 1);
+        fixture.adapter.activate_request(7).unwrap();
+        let table = fixture.adapter.block_table().unwrap();
+        assert!(
+            table.blocks().iter().any(|b| b.block_id == null_id),
+            "fixture must contain at least one pruned null placeholder"
+        );
+        // Publish a live (non-null) page into `prefix_cache` so rolling back
+        // to 0 triggers `detach_empty_from = Some(0)` across BOTH null
+        // placeholders and cached live pages.
+        let live_block = table
+            .blocks()
+            .iter()
+            .find(|b| b.block_id != null_id)
+            .cloned()
+            .expect("fixture must contain live blocks");
+        let bs = fixture.adapter.block_size();
+        let dummy_tokens = vec![1u32; bs as usize];
+        {
+            let mut guard = fixture.adapter.allocator.lock().unwrap();
+            assert_eq!(
+                guard
+                    .cache_full_blocks(&dummy_tokens, &[Arc::clone(&live_block)], bs, &[], 0)
+                    .unwrap(),
+                1
+            );
+        }
+
+        let total = fixture.adapter.current_token_count();
+        fixture.adapter.rollback_last_tokens(total).unwrap();
+        assert_eq!(fixture.adapter.current_token_count(), 0);
+        assert_eq!(fixture.adapter.block_table().unwrap().num_blocks(), 0);
+        assert_eq!(
+            null_ref.get_ref_count(),
+            1,
+            "rollback must NEVER decref or free the reserved sliding null_block"
+        );
+
+        // Drain every allocatable block from the allocator and confirm it
+        // never hands out `null_id`.
+        let mut drained = Vec::new();
+        {
+            let mut guard = fixture.adapter.allocator.lock().unwrap();
+            while let Some(block) = guard.allocate() {
+                assert_ne!(
+                    block.block_id, null_id,
+                    "allocator must NEVER hand out reserved sliding null_block after rollback"
+                );
+                drained.push(block);
+            }
+            for block in drained {
+                guard.free(block);
+            }
+        }
     }
 
     /// Regression: when `record_tokens` lazily allocated a new block to
