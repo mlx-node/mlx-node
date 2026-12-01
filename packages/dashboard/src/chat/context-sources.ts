@@ -112,7 +112,13 @@ export function endCount(
   modelId: string,
 ): number | null {
   const turn = newestTurn(entries, turns);
-  if (endUsed === null || endUsed === 0 || turn === null || turn.model.toLowerCase() !== modelId.toLowerCase()) {
+  if (
+    endUsed === null ||
+    endUsed === 0 ||
+    turn === null ||
+    (turn.modelCalls ?? 0) <= 0 ||
+    turn.model.toLowerCase() !== modelId.toLowerCase()
+  ) {
     return null;
   }
   const probe = { v: 1 as const, promptId: turn.promptId, used: endUsed, model: modelId, at: 0, parts: null };

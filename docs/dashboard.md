@@ -1499,7 +1499,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     count, the compaction's own `tokens_after`, an estimate, until the next answered turn ends. The record and the
     trace rows do not hold after a finished compaction either (their "nothing after" rule). It holds by the
     trace count's turn rules below (a stored end with `end_turn`, `max_tokens` or `refusal`, no `agentStopped`, not
-    a copy, the conversation's model case aside) and the record's "nothing after" rule; it then wins over the record.
+    a copy, the conversation's model case aside, at least one model call: a `!cmd` turn stores an estimate) and the
+    record's "nothing after" rule; it then wins over the record.
     A session written by an older agent has none, and the record and trace rows stand as before.
   - Context record: `~/.mlx-node/chat/context/<id>.json` (`src/chat/context-record.ts`), mode 0600, written whole
     through a temp file at each user turn's end, after one soft `_x.ai/session/info`. Since mlx-agent v0.3.9 its count

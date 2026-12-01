@@ -249,6 +249,8 @@ describe('the count the newest stored turn end carries (mlx-agent v0.3.9)', () =
       null,
     );
     expect(endCount(45_726, ENTRIES, [metric({ copied: true })], 'Qwen3.8-27B')).toBeNull();
+    expect(endCount(45_726, ENTRIES, [metric({ modelCalls: 0 })], 'Qwen3.8-27B')).toBeNull();
+    expect(endCount(45_726, ENTRIES, [metric({ modelCalls: null })], 'Qwen3.8-27B')).toBeNull();
     const after = (entry: object) => [...ENTRIES, entry as TranscriptEntry];
     expect(endCount(45_726, after({ kind: 'user', ts: 11_000, text: 'q' }), [metric()], 'Qwen3.8-27B')).toBeNull();
     expect(
