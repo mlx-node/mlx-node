@@ -23,7 +23,9 @@ use crate::engine::backend::{
     ChatBackend, ChunkSink, DecodeStep, StreamEmitter, TurnTokenObserver,
 };
 use crate::engine::params::ChatParams;
-use crate::engine::penalties::{ReasoningTracker, apply_all_penalties};
+use crate::engine::penalties::{
+    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+};
 use crate::stream::{Stream, StreamContext};
 use crate::tokenizer::Qwen3Tokenizer;
 
@@ -367,8 +369,10 @@ pub(crate) fn run_decode_loop<S: DecodeStep>(
         // changes sampling — at the defaults `apply_all_penalties` is
         // identity, so gating on them loses nothing); a pending think-end
         // force must ride the forced-token path rather than a sampled
-        // speculative one; and non-capable steppers (conv / GDN recurrent /
-        // MTP — non-rewindable state) never take this arm at all.
+        // speculative one; dynamic zero-budget open-token suppression must
+        // mask logits before sampling; and non-capable steppers (conv / GDN
+        // recurrent / MTP — non-rewindable state) never take this arm at
+        // all.
         let pipelined = step.supports_token_pipeline()
             && crate::sampling::is_greedy_temperature(
                 p.sampling_config
@@ -379,7 +383,8 @@ pub(crate) fn run_decode_loop<S: DecodeStep>(
             && p.repetition_penalty == 1.0
             && p.presence_penalty == 0.0
             && p.frequency_penalty == 0.0
-            && reasoning_tracker.peek_forced_token().is_none();
+            && reasoning_tracker.peek_forced_token().is_none()
+            && reasoning_tracker.suppressed_open_token().is_none();
 
         // Speculative build BEFORE the drain: the stepper records a
         // placeholder (the KV write slot derives from the recorded token
@@ -610,6 +615,7 @@ pub(crate) fn run_decode_loop<S: DecodeStep>(
                 } else {
                     profiler.begin("rep_penalty");
                     logits = apply_all_penalties(logits, token_history, p)?;
+                    logits = apply_suppressed_open_token(logits, reasoning_tracker)?;
                     profiler.end();
 
                     profiler.begin("sample");
@@ -2594,5 +2600,151 @@ mod run_decode_loop_tests {
         );
         let done = rx.try_recv().unwrap().unwrap();
         assert_eq!(done.finish_reason.as_deref(), Some("stop"));
+    }
+
+    /// Zero-budget dynamic open-token suppression in [`run_decode_loop`]:
+    /// when `ReasoningTracker::suppressed_open_token()` is active, both serial
+    /// (`supports_token_pipeline() == false`) and pipelined-capable
+    /// (`supports_token_pipeline() == true`) steppers must bypass lazy-token
+    /// lookahead and mask the dynamic opener token before sampling.
+    #[test]
+    fn zero_budget_suppressed_open_token_masks_decode_logits_and_disables_pipeline() {
+        use std::sync::Arc;
+
+        use crate::engine::backend::{ThinkEndResolution, ThinkingSetup};
+
+        const VOCAB: i64 = 16;
+        const OPEN: u32 = 8;
+        const CLOSE: u32 = 9;
+        const ANSWER_0: u32 = 10;
+        const ANSWER_1: u32 = 11;
+        const EOS: u32 = 15;
+
+        struct RankedStep {
+            script: Vec<(u32, u32)>,
+            cursor: usize,
+            supports_pipeline: bool,
+            ledger: Vec<&'static str>,
+            records: Vec<Option<u32>>,
+        }
+
+        impl RankedStep {
+            fn next_logits(&mut self) -> Result<(MxArray, bool)> {
+                let (first, second) = self.script.get(self.cursor).copied().unwrap_or((OPEN, EOS));
+                self.cursor += 1;
+                let mut v = vec![-100.0f32; VOCAB as usize];
+                v[first as usize] = 10.0;
+                v[second as usize] = 6.0;
+                Ok((MxArray::from_float32(&v, &[1, VOCAB])?, false))
+            }
+        }
+
+        impl DecodeStep for RankedStep {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                self.ledger.push("forward");
+                self.next_logits()
+            }
+
+            fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, budget_forced: bool) {
+                MxArray::async_eval_arrays(&[next_token]);
+                if budget_forced {
+                    logits.eval();
+                }
+            }
+
+            fn supports_token_pipeline(&self) -> bool {
+                self.supports_pipeline
+            }
+
+            fn forward_with_lazy_token(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                self.ledger.push("lazy_forward");
+                self.records.push(None);
+                self.next_logits()
+            }
+
+            fn commit_lazy_token(&mut self, token_id: u32) -> Result<()> {
+                self.ledger.push("commit");
+                match self.records.last_mut() {
+                    Some(slot) if slot.is_none() => {
+                        *slot = Some(token_id);
+                        Ok(())
+                    }
+                    _ => Err(Error::from_reason(
+                        "commit_lazy_token without a pending placeholder",
+                    )),
+                }
+            }
+
+            fn rollback_lazy_step(&mut self) -> Result<()> {
+                self.ledger.push("rollback");
+                self.records
+                    .pop()
+                    .map(|_| ())
+                    .ok_or_else(|| Error::from_reason("rollback_lazy_step with no recorded step"))
+            }
+        }
+
+        let params = greedy_params(|cfg| {
+            cfg.max_consecutive_tokens = Some(0);
+            cfg.max_ngram_repeats = Some(0);
+        });
+        let close = ThinkEndResolution::with_open_token(OPEN, Arc::from([CLOSE]));
+        let zero_setup = ThinkingSetup {
+            enabled: true,
+            budget: Some(0),
+            cycle_guard: false,
+        };
+
+        for supports_pipeline in [false, true] {
+            let mut tracker = ReasoningTracker::from_setup(&zero_setup, &close);
+            assert_eq!(tracker.suppressed_open_token(), Some(OPEN));
+            let mut step = RankedStep {
+                script: vec![(OPEN, ANSWER_1), (OPEN, EOS)],
+                cursor: 0,
+                supports_pipeline,
+                ledger: Vec::new(),
+                records: Vec::new(),
+            };
+            let out = drive(&mut step, ANSWER_0, &params, &mut tracker, 6, EOS, &[])
+                .unwrap_or_else(|e| panic!("loop failed: {}", e.reason));
+            assert_eq!(
+                out.generated,
+                vec![ANSWER_0, ANSWER_1, EOS],
+                "supports_pipeline={supports_pipeline} must mask OPEN and emit #2 answer tokens"
+            );
+            assert!(!out.generated.contains(&OPEN));
+            assert!(!out.generated.contains(&CLOSE));
+            assert_eq!(out.finish_reason, "stop");
+            assert_eq!(tracker.outcome().tokens, 0);
+            assert_eq!(tracker.outcome().close, None);
+            assert_eq!(tracker.outcome().cut_at, None);
+            assert_eq!(
+                step.ledger,
+                vec!["forward", "forward"],
+                "suppressed open token must keep decode on serial masked path (supports_pipeline={supports_pipeline})"
+            );
+            assert!(step.records.is_empty());
+        }
+
+        // Control: when budget is None (suppression inactive), the pipelined
+        // stepper stays on the lazy lookahead path and emits OPEN.
+        let open_setup = ThinkingSetup {
+            enabled: true,
+            budget: None,
+            cycle_guard: false,
+        };
+        let mut tracker = ReasoningTracker::from_setup(&open_setup, &close);
+        assert_eq!(tracker.suppressed_open_token(), None);
+        let mut step = RankedStep {
+            script: vec![(OPEN, ANSWER_1), (OPEN, EOS)],
+            cursor: 0,
+            supports_pipeline: true,
+            ledger: Vec::new(),
+            records: Vec::new(),
+        };
+        let out = drive(&mut step, ANSWER_0, &params, &mut tracker, 3, EOS, &[])
+            .unwrap_or_else(|e| panic!("control loop failed: {}", e.reason));
+        assert_eq!(out.generated, vec![ANSWER_0, OPEN, OPEN]);
+        assert!(step.ledger.contains(&"lazy_forward"));
     }
 }

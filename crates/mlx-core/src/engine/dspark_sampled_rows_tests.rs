@@ -594,7 +594,7 @@ fn a_turn_outside_the_kernels_list_keeps_the_filter_chain() -> Result<()> {
     let mut penalized = params(config(0.6, 20, 0.95, 0.0));
     penalized.repetition_penalty = 1.1;
     for (name, p) in [
-        ("top_k 0", params(config(0.6, 0, 0.95, 0.0))),
+        ("top_k -1", params(config(0.6, -1, 0.95, 0.0))),
         ("top_k 257", params(config(0.6, 257, 0.95, 0.0))),
         ("greedy", params(config(0.0, 20, 0.95, 0.0))),
         ("penalized", penalized),
@@ -622,16 +622,25 @@ fn a_turn_outside_the_kernels_list_keeps_the_filter_chain() -> Result<()> {
     ) {
         return Ok(());
     }
-    let taken = params(config(0.6, 20, 0.95, 0.0));
-    assert!(sampled_rows_take(&taken));
-    let mut rng = StdRng::seed_from_u64(1);
-    let before = TEST_SAMPLED_ROWS.with(|c| c.get());
-    let rows = submit_sampled_rows(&logits, &empty()?, &taken, &mut rng)?
-        .ok_or_else(|| napi::Error::from_reason("the kernels declined"))?;
-    let (accepted, token) = rows.accept(&mut empty()?, None)?;
-    assert_eq!(accepted, 0);
-    assert!(chain(&row, config(0.6, 20, 0.95, 0.0))?[token as usize] > 0.0);
-    assert_eq!(TEST_SAMPLED_ROWS.with(|c| c.get()), before + 1);
+    for (name, cfg) in [
+        ("top_k 20", config(0.6, 20, 0.95, 0.0)),
+        ("top_k 0 plain", config(1.0, 0, 1.0, 0.0)),
+        ("top_k 0 top_p 0.95", config(0.6, 0, 0.95, 0.0)),
+    ] {
+        let taken = params(cfg);
+        assert!(sampled_rows_take(&taken), "{name}");
+        let mut rng = StdRng::seed_from_u64(1);
+        let before = TEST_SAMPLED_ROWS.with(|c| c.get());
+        let rows = submit_sampled_rows(&logits, &empty()?, &taken, &mut rng)?
+            .ok_or_else(|| napi::Error::from_reason(format!("{name}: the kernels declined")))?;
+        let (accepted, token) = rows.accept(&mut empty()?, None)?;
+        assert_eq!(accepted, 0, "{name}");
+        assert!(
+            chain(&row, cfg)?[token as usize] > 0.0,
+            "{name}: drawn token {token} must be in support"
+        );
+        assert_eq!(TEST_SAMPLED_ROWS.with(|c| c.get()), before + 1, "{name}");
+    }
     Ok(())
 }
 
@@ -981,5 +990,766 @@ fn sampled_rows_against_the_filter_chain_timing() -> Result<()> {
         median(&mut device_ms),
         median(&mut savings)
     );
+    Ok(())
+}
+
+/// Builds a `VOCAB`-wide row with `tied` tokens tied at the `top_p` edge
+/// (each weight `0.0001`, sum `0.30`), `4_000` tail tokens below them (each
+/// weight `0.00005`, sum `0.20`), and `10` heavy tokens above them (each
+/// weight `0.05`, sum `0.50`). At `top_p = 0.74495` (`threshold ≈ 0.25505`),
+/// exactly `550` smallest-id tied tokens are dropped and `2_450` largest-id
+/// tied tokens are kept, with a `~5e-5` margin on both sides of the cut.
+fn wide_tie_at_top_p(tied: usize) -> (Vec<f32>, Vec<usize>) {
+    let mut rng = Xorshift::new(73);
+    let mut row = vec![f32::NEG_INFINITY; VOCAB];
+    let mut used = vec![false; VOCAB];
+    let mut pick = |count: usize| -> Vec<usize> {
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            let token = rng.below(VOCAB);
+            if !used[token] {
+                used[token] = true;
+                out.push(token);
+            }
+        }
+        out
+    };
+    for token in pick(10) {
+        row[token] = (0.05f64).ln() as f32;
+    }
+    let mut ties = pick(tied);
+    let tie_weight = 0.30f64 / tied as f64;
+    for &token in &ties {
+        row[token] = tie_weight.ln() as f32;
+    }
+    for token in pick(4_000) {
+        row[token] = (0.20f64 / 4_000.0).ln() as f32;
+    }
+    ties.sort_unstable();
+    (row, ties)
+}
+
+#[test]
+fn top_k_zero_keeps_the_filter_chain_support_and_ulps() -> Result<()> {
+    if !metal()
+        || crate::test_support::apple_gpu_family_absent(
+            "top_k_zero_keeps_the_filter_chain_support_and_ulps",
+        )
+    {
+        return Ok(());
+    }
+
+    // 1. Exhaustive per-token support, ULP, and TV parity across vocab = 512.
+    let v_small = 512usize;
+    let all_small: Vec<i32> = (0..v_small as i32).collect();
+    let mut holes_small = peaked(v_small, 12, 104);
+    for (token, value) in holes_small.iter_mut().enumerate() {
+        if token % 3 == 0 {
+            *value = f32::NEG_INFINITY;
+        }
+    }
+    for (name, row, cfg) in [
+        (
+            "v512 plain T=1.0",
+            peaked(v_small, 12, 101),
+            config(1.0, 0, 1.0, 0.0),
+        ),
+        (
+            "v512 plain T=0.6",
+            peaked(v_small, 12, 101),
+            config(0.6, 0, 1.0, 0.0),
+        ),
+        (
+            "v512 top_p 0.95 T=1.0",
+            spread(v_small, 102),
+            config(1.0, 0, 0.95, 0.0),
+        ),
+        (
+            "v512 top_p 0.95 T=0.6",
+            spread(v_small, 102),
+            config(0.6, 0, 0.95, 0.0),
+        ),
+        (
+            "v512 min_p 0.05 T=1.0",
+            peaked(v_small, 12, 103),
+            config(1.0, 0, 1.0, 0.05),
+        ),
+        (
+            "v512 min_p 0.05 T=0.6",
+            peaked(v_small, 12, 103),
+            config(0.6, 0, 1.0, 0.05),
+        ),
+        (
+            "v512 top_p 0.95 min_p 0.05 T=0.6",
+            peaked(v_small, 12, 103),
+            config(0.6, 0, 0.95, 0.05),
+        ),
+        (
+            "v512 -inf holes top_p 0.95 min_p 0.05",
+            holes_small,
+            config(0.6, 0, 0.95, 0.05),
+        ),
+        (
+            "v512 flat top_p 0.95 T=1.0",
+            vec![1.5; v_small],
+            config(1.0, 0, 0.95, 0.0),
+        ),
+        (
+            "v512 flat min_p 1.0 T=1.0",
+            vec![1.5; v_small],
+            config(1.0, 0, 1.0, 1.0),
+        ),
+        (
+            "v512 flat min_p 2.0 T=1.0",
+            vec![1.5; v_small],
+            config(1.0, 0, 1.0, 2.0),
+        ),
+        (
+            "v512 all -inf",
+            vec![f32::NEG_INFINITY; v_small],
+            config(1.0, 0, 1.0, 0.0),
+        ),
+        (
+            "v512 tiny top_p keeps none",
+            vec![1.5; v_small],
+            config(1.0, 0, 1e-8, 0.0),
+        ),
+    ] {
+        let chain_p = chain(&row, cfg)?;
+        let kept: Vec<usize> = (0..row.len()).filter(|&t| chain_p[t] > 0.0).collect();
+        let (device_p, device_kept) = device(&row, cfg, &all_small)?;
+        if kept.is_empty() {
+            assert_eq!(device_kept, 0, "{name}: kept count");
+            assert!(
+                device_p.iter().all(|p| p.is_nan()),
+                "{name}: empty row must record NaN"
+            );
+            continue;
+        }
+        assert_eq!(device_kept, kept.len(), "{name}: kept count");
+        let reference = law(&row, &kept, cfg.temperature.unwrap_or(1.0));
+        let mut ref_full = vec![0.0f64; row.len()];
+        for (&tok, &prob) in kept.iter().zip(&reference) {
+            ref_full[tok] = prob;
+        }
+        let mut worst_chain = 0u64;
+        let mut worst_law = 0u64;
+        let mut tv_chain = 0.0f64;
+        let mut tv_law = 0.0f64;
+        for token in 0..row.len() {
+            assert_eq!(
+                device_p[token] > 0.0,
+                chain_p[token] > 0.0,
+                "{name}: support mismatch at token {token} (device={}, chain={})",
+                device_p[token],
+                chain_p[token]
+            );
+            worst_chain = worst_chain.max(ulps(device_p[token], chain_p[token]));
+            if ref_full[token] > 0.0 {
+                worst_law = worst_law.max(ulps(device_p[token], ref_full[token] as f32));
+            }
+            tv_chain += (f64::from(device_p[token]) - f64::from(chain_p[token])).abs();
+            tv_law += (f64::from(device_p[token]) - ref_full[token]).abs();
+        }
+        tv_chain *= 0.5;
+        tv_law *= 0.5;
+        assert!(
+            worst_chain <= ULP_BOUND && worst_law <= ULP_BOUND,
+            "{name}: ulp device-chain {worst_chain} device-law {worst_law} (bound {ULP_BOUND})"
+        );
+        assert!(
+            tv_chain <= 1e-4 && tv_law <= 1e-4,
+            "{name}: tv device-chain {tv_chain:.3e} device-law {tv_law:.3e}"
+        );
+    }
+
+    // 2. Full-vocab (248,320) kept-count & boundary-probe parity.
+    let base = peaked(VOCAB, 30, 7);
+    let large_cases: Vec<(&str, Vec<f32>, SamplingConfig, bool, Vec<usize>)> = vec![
+        (
+            "vocab248k plain T=1.0",
+            base.clone(),
+            config(1.0, 0, 1.0, 0.0),
+            true,
+            vec![0, 1, VOCAB / 2, VOCAB - 1],
+        ),
+        (
+            "vocab248k plain T=0.6",
+            base.clone(),
+            config(0.6, 0, 1.0, 0.0),
+            true,
+            vec![0, 1, VOCAB / 2, VOCAB - 1],
+        ),
+        (
+            "vocab248k min_p 0.05 T=0.6",
+            base.clone(),
+            config(0.6, 0, 1.0, 0.05),
+            true,
+            vec![0, 1, VOCAB - 1],
+        ),
+        (
+            "vocab248k top_p 0.95 min_p 0.05 T=0.6",
+            base.clone(),
+            config(0.6, 0, 0.95, 0.05),
+            true,
+            vec![0, 1, VOCAB - 1],
+        ),
+        (
+            "vocab248k spread top_p 0.90 T=1.0",
+            spread(VOCAB, 19),
+            config(1.0, 0, 0.90, 0.0),
+            true,
+            vec![0, 1, VOCAB - 1],
+        ),
+        (
+            "vocab248k flat top_p 0.95 T=1.0",
+            vec![1.5; VOCAB],
+            config(1.0, 0, 0.95, 0.0),
+            true,
+            vec![0, 1, 12_414, 12_415, 12_416, 12_417, VOCAB - 1],
+        ),
+        (
+            "vocab248k peaked top_p 0.95 T=1.0",
+            base,
+            config(1.0, 0, 0.95, 0.0),
+            false,
+            vec![0, 1, VOCAB - 1],
+        ),
+    ];
+    for (name, row, cfg, exact_count, extra_probes) in large_cases {
+        let chain_p = chain(&row, cfg)?;
+        let kept: Vec<usize> = (0..row.len()).filter(|&t| chain_p[t] > 0.0).collect();
+        let mut probes = top(&chain_p, 32);
+        for &p in &extra_probes {
+            if !probes.contains(&p) {
+                probes.push(p);
+            }
+        }
+        let ids: Vec<i32> = probes.iter().map(|&t| t as i32).collect();
+        let (device_p, device_kept) = device(&row, cfg, &ids)?;
+        if exact_count {
+            assert_eq!(device_kept, kept.len(), "{name}: kept count");
+        } else {
+            assert!(
+                device_kept.abs_diff(kept.len()) <= 1,
+                "{name}: kept count device {device_kept} vs chain {}",
+                kept.len()
+            );
+        }
+        let reference = law(&row, &kept, cfg.temperature.unwrap_or(1.0));
+        let mut worst_chain = 0u64;
+        let mut worst_law = 0u64;
+        for (slot, &token) in probes.iter().enumerate() {
+            if exact_count {
+                assert_eq!(
+                    device_p[slot] > 0.0,
+                    chain_p[token] > 0.0,
+                    "{name}: support mismatch at token {token} (device={}, chain={})",
+                    device_p[slot],
+                    chain_p[token]
+                );
+            }
+            if device_p[slot] > 0.0 && chain_p[token] > 0.0 {
+                worst_chain = worst_chain.max(ulps(device_p[slot], chain_p[token]));
+                if let Ok(pos) = kept.binary_search(&token) {
+                    worst_law = worst_law.max(ulps(device_p[slot], reference[pos] as f32));
+                }
+            }
+        }
+        assert!(
+            worst_chain <= ULP_BOUND && worst_law <= ULP_BOUND,
+            "{name}: ulp device-chain {worst_chain} device-law {worst_law} (bound {ULP_BOUND})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn top_k_zero_tie_at_top_p_edge_keeps_larger_ids() -> Result<()> {
+    if !metal()
+        || crate::test_support::apple_gpu_family_absent(
+            "top_k_zero_tie_at_top_p_edge_keeps_larger_ids",
+        )
+    {
+        return Ok(());
+    }
+    // Small tie (<= 1024 tokens): drops smallest tied id, keeps larger ids.
+    let (row, tied) = tie_at_top_p();
+    let ids: Vec<i32> = tied.iter().map(|&t| t as i32).collect();
+    let (p, kept) = device(&row, config(0.6, 0, 0.75, 0.0), &ids)?;
+    assert_eq!(kept, 4);
+    assert_eq!(
+        p.iter().map(|&v| v > 0.0).collect::<Vec<_>>(),
+        [false, true, true],
+        "top_k=0 top_p edge: the tie drops its smallest id"
+    );
+
+    // Wide scattered tie (> 1024 tokens): exercises find_kth_tied_id across
+    // 3,000 tied tokens in VOCAB = 248,320.
+    let (wide_row, wide_ties) = wide_tie_at_top_p(3_000);
+    let wide_cfg = config(0.8, 0, 0.74495, 0.0);
+    let chain_p = chain(&wide_row, wide_cfg)?;
+    let chain_kept = chain_p.iter().filter(|&&v| v > 0.0).count();
+    assert_eq!(chain_kept, 2_460, "expected 10 heads + 2,450 kept ties");
+    let probe_indices = [0usize, 1, 548, 549, 550, 551, 2_998, 2_999];
+    let probe_ids: Vec<i32> = probe_indices
+        .iter()
+        .map(|&idx| wide_ties[idx] as i32)
+        .collect();
+    let (wide_p, wide_kept) = device(&wide_row, wide_cfg, &probe_ids)?;
+    assert_eq!(wide_kept, chain_kept, "wide tie kept count");
+    let expected_mask = [false, false, false, false, true, true, true, true];
+    for (slot, (&idx, &want)) in probe_indices.iter().zip(&expected_mask).enumerate() {
+        let token = wide_ties[idx];
+        assert_eq!(
+            wide_p[slot] > 0.0,
+            want,
+            "wide tie slot {idx} (token {token}): device={} chain={}",
+            wide_p[slot],
+            chain_p[token]
+        );
+        assert_eq!(chain_p[token] > 0.0, want);
+        if want {
+            assert!(
+                ulps(wide_p[slot], chain_p[token]) <= ULP_BOUND,
+                "wide tie token {token}: device={} chain={}",
+                wide_p[slot],
+                chain_p[token]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn top_k_zero_draws_residuals_fallbacks_and_duplicate_candidates() -> Result<()> {
+    if !metal()
+        || crate::test_support::apple_gpu_family_absent(
+            "top_k_zero_draws_residuals_fallbacks_and_duplicate_candidates",
+        )
+    {
+        return Ok(());
+    }
+
+    // 1. Drafted residual + bonus row statistical parity at T = 1.0 and T = 0.6
+    //    with top_k = 0, top_p = 1.0, min_p = 0.0.
+    let vocab = 4_096usize;
+    let mut values = Vec::with_capacity(2 * vocab);
+    values.extend(spread(vocab, 31));
+    values.extend(spread(vocab, 37));
+    let logits = MxArray::from_float32(&values, &[1, 2, vocab as i64])?;
+    let draws = 4_000usize;
+    for temp in [1.0, 0.6] {
+        let cfg = config(temp, 0, 1.0, 0.0);
+        let p = params(cfg);
+        let first = chain(&values[..vocab], cfg)?;
+        let last = chain(&values[vocab..], cfg)?;
+        let kept_first = top(&first, 16);
+        let heaviest = kept_first[0];
+        let mut rng = StdRng::seed_from_u64(if temp == 1.0 { 101 } else { 102 });
+
+        // Refused draft: put -inf on `outside` so the draft token has zero
+        // target mass, and cover `heaviest` with q = 0.99 so its residual is 0.
+        let mut row0_with_hole = values[..vocab].to_vec();
+        let outside = (0..vocab).find(|&t| !kept_first.contains(&t)).unwrap();
+        row0_with_hole[outside] = f32::NEG_INFINITY;
+        let mut pair = row0_with_hole.clone();
+        pair.extend_from_slice(&values[vocab..]);
+        let pair_logits = MxArray::from_float32(&pair, &[1, 2, vocab as i64])?;
+        let first_hole = chain(&row0_with_hole, cfg)?;
+
+        let mut counts = vec![0u64; vocab];
+        for _ in 0..draws {
+            let mut proposal = host_proposal(
+                vocab,
+                &[outside as i32],
+                &[(vec![outside as i32, heaviest as i32], vec![0.01, 0.99])],
+            )?;
+            let rows = submit_sampled_rows(&pair_logits, &proposal, &p, &mut rng)?
+                .ok_or_else(|| napi::Error::from_reason("top_k=0 kernels declined"))?;
+            let (accepted, token) = rows.accept(&mut proposal, None)?;
+            assert_eq!(accepted, 0, "T={temp}: zero-mass draft must be refused");
+            counts[token as usize] += 1;
+        }
+        let residual: Vec<f64> = (0..vocab)
+            .map(|t| {
+                let q = if t == heaviest { 0.99 } else { 0.0 };
+                (f64::from(first_hole[t]) - q).max(0.0)
+            })
+            .collect();
+        let mass: f64 = residual.iter().sum();
+        assert!(mass > 0.0);
+        assert_eq!(
+            counts[heaviest], 0,
+            "T={temp}: candidate covered by q=0.99 has zero residual"
+        );
+        assert_eq!(counts[outside], 0, "T={temp}: -inf token has zero residual");
+        for token in 0..vocab {
+            let expected = residual[token] / mass * draws as f64;
+            if expected >= 200.0 {
+                let sigma = (expected * (1.0 - residual[token] / mass)).sqrt();
+                assert!(
+                    (counts[token] as f64 - expected).abs() <= 6.0 * sigma,
+                    "T={temp} residual token {token}: {} draws, expected {expected:.1}",
+                    counts[token]
+                );
+            }
+        }
+
+        // Always-accepted draft -> bonus row draw from full target distribution.
+        let mut counts = vec![0u64; vocab];
+        for _ in 0..draws {
+            let mut proposal = host_proposal(
+                vocab,
+                &[heaviest as i32],
+                &[(vec![heaviest as i32, outside as i32], vec![1e-9, 1.0])],
+            )?;
+            let rows = submit_sampled_rows(&logits, &proposal, &p, &mut rng)?
+                .ok_or_else(|| napi::Error::from_reason("top_k=0 kernels declined"))?;
+            let (accepted, token) = rows.accept(&mut proposal, None)?;
+            assert_eq!(accepted, 1, "T={temp}: draft outweighed by target stays");
+            counts[token as usize] += 1;
+        }
+        for token in 0..vocab {
+            let expected = f64::from(last[token]) * draws as f64;
+            if expected >= 200.0 {
+                let sigma = (expected * (1.0 - f64::from(last[token]))).sqrt();
+                assert!(
+                    (counts[token] as f64 - expected).abs() <= 6.0 * sigma,
+                    "T={temp} bonus token {token}: {} draws, expected {expected:.1}",
+                    counts[token]
+                );
+            }
+        }
+
+        // Seed determinism.
+        let run_seq = |seed: u64| -> Result<Vec<(usize, u32)>> {
+            let mut r = StdRng::seed_from_u64(seed);
+            (0..16)
+                .map(|_| {
+                    let mut proposal = host_proposal(
+                        vocab,
+                        &[kept_first[1] as i32],
+                        &[(
+                            vec![kept_first[1] as i32, kept_first[2] as i32],
+                            vec![0.7, 0.3],
+                        )],
+                    )?;
+                    let rows = submit_sampled_rows(&logits, &proposal, &p, &mut r)?
+                        .ok_or_else(|| napi::Error::from_reason("top_k=0 declined"))?;
+                    rows.accept(&mut proposal, None)
+                })
+                .collect()
+        };
+        assert_eq!(run_seq(11)?, run_seq(11)?, "T={temp}: seed repeats");
+    }
+
+    // 2. All-draft-covered residual fallback: picks heaviest kept token with
+    //    smallest-id tiebreak.
+    {
+        let mut row = vec![f32::NEG_INFINITY; vocab];
+        row[500] = 10.0;
+        row[2_000] = 10.0; // tied with 500 at max weight
+        row[10] = 8.0;
+        row[3_000] = 8.0;
+        let test_uniforms = [0.0f32, 0.25, 0.5, 0.9999];
+        let r_cnt = test_uniforms.len();
+        let mut stacked = Vec::with_capacity(r_cnt * vocab);
+        for _ in 0..r_cnt {
+            stacked.extend_from_slice(&row);
+        }
+        let logits_arr = MxArray::from_float32(&stacked, &[r_cnt as i64, vocab as i64])?;
+        let uniforms_arr = MxArray::from_float32(&test_uniforms, &[r_cnt as i64])?;
+        let draft_ids_arr = MxArray::from_int32(&[10; 4], &[r_cnt as i64])?;
+        let cand_ids: Vec<i32> = [500, 2_000, 10, 3_000].repeat(r_cnt);
+        let cand_probs: Vec<f32> = [0.6f32, 0.6, 0.6, 0.6].repeat(r_cnt);
+        let cand_ids_arr = MxArray::from_int32(&cand_ids, &[r_cnt as i64, 4])?;
+        let cand_probs_arr = MxArray::from_float32(&cand_probs, &[r_cnt as i64, 4])?;
+        let mut output = std::ptr::null_mut();
+        let taken = unsafe {
+            mlx_sys::mlx_dflash2_sampled_rows(
+                logits_arr.handle.0,
+                uniforms_arr.handle.0,
+                draft_ids_arr.handle.0,
+                cand_ids_arr.handle.0,
+                cand_probs_arr.handle.0,
+                1.0,
+                0,
+                1.0,
+                0.0,
+                &mut output,
+            )
+        };
+        assert_eq!(taken, 1);
+        let records = MxArray::from_handle(output, "fallback")?.to_float32()?;
+        for slot in 0..r_cnt {
+            assert_eq!(
+                records[slot * 4 + 2] as i32,
+                500,
+                "zero-residual fallback must pick heaviest token with smallest id (500)"
+            );
+            assert_eq!(records[slot * 4 + 3] as usize, 4);
+        }
+    }
+
+    // 3. Phantom-weight range elimination: range 0 contains ONLY candidates
+    //    fully covered by q, while range 2 holds the sole residual token (70).
+    {
+        let mut row = vec![f32::NEG_INFINITY; vocab];
+        row[3] = 10.0;
+        row[17] = 10.0;
+        row[70] = 9.0;
+        let logits_arr = MxArray::from_float32(&row, &[1, vocab as i64])?;
+        let draft_ids_arr = MxArray::from_int32(&[3], &[1])?;
+        let cand_ids_arr = MxArray::from_int32(&[3, 17], &[1, 2])?;
+        let cand_probs_arr = MxArray::from_float32(&[0.5, 0.5], &[1, 2])?;
+        for step in 0..64 {
+            let u = (step as f32 + 0.5) / 64.0;
+            let uniforms_arr = MxArray::from_float32(&[u], &[1])?;
+            let mut output = std::ptr::null_mut();
+            let taken = unsafe {
+                mlx_sys::mlx_dflash2_sampled_rows(
+                    logits_arr.handle.0,
+                    uniforms_arr.handle.0,
+                    draft_ids_arr.handle.0,
+                    cand_ids_arr.handle.0,
+                    cand_probs_arr.handle.0,
+                    1.0,
+                    0,
+                    1.0,
+                    0.0,
+                    &mut output,
+                )
+            };
+            assert_eq!(taken, 1);
+            let rec = MxArray::from_handle(output, "phantom")?.to_float32()?;
+            assert_eq!(
+                rec[2] as i32, 70,
+                "uniform {u}: covered range 0 must never leak an excluded candidate"
+            );
+        }
+    }
+
+    // 4. Duplicate candidate IDs: first positive-prob slot wins, and each
+    //    token's weight is subtracted from its range at most once.
+    {
+        // 4a: [tok_a, tok_a, tok_b] with probs [0.0, 0.99, 0.01] -> second slot wins.
+        let mut row = vec![f32::NEG_INFINITY; vocab];
+        row[5] = 10.0;
+        row[6] = 10.0; // same range as 5
+        let logits_arr = MxArray::from_float32(&row, &[1, vocab as i64])?;
+        let draft_ids_arr = MxArray::from_int32(&[5], &[1])?;
+        let cand_ids_arr = MxArray::from_int32(&[5, 5, 100], &[1, 3])?;
+        let cand_probs_arr = MxArray::from_float32(&[0.0, 0.99, 0.01], &[1, 3])?;
+        for step in 0..32 {
+            let u = (step as f32 + 0.5) / 32.0;
+            let uniforms_arr = MxArray::from_float32(&[u], &[1])?;
+            let mut output = std::ptr::null_mut();
+            let taken = unsafe {
+                mlx_sys::mlx_dflash2_sampled_rows(
+                    logits_arr.handle.0,
+                    uniforms_arr.handle.0,
+                    draft_ids_arr.handle.0,
+                    cand_ids_arr.handle.0,
+                    cand_probs_arr.handle.0,
+                    1.0,
+                    0,
+                    1.0,
+                    0.0,
+                    &mut output,
+                )
+            };
+            assert_eq!(taken, 1);
+            let rec = MxArray::from_handle(output, "dup_zero_first")?.to_float32()?;
+            assert!((rec[1] - 0.99).abs() < 1e-6, "second positive slot wins");
+            assert_eq!(
+                rec[2] as i32, 6,
+                "token 5 covered by q=0.99 must never be drawn"
+            );
+        }
+
+        // 4b: [5, 5, 100] with probs [0.05, 0.94, 0.01] -> first positive slot
+        //     (0.05) wins and token 5 is subtracted ONCE from range 0, so
+        //     token 6 (same range 0) keeps its full 0.50 / 0.95 residual share.
+        let cand_probs_b = MxArray::from_float32(&[0.05, 0.94, 0.01], &[1, 3])?;
+        let mut hits_5 = 0usize;
+        let mut hits_6 = 0usize;
+        let n_u = 200usize;
+        for step in 0..n_u {
+            let u = (step as f32 + 0.5) / n_u as f32;
+            let uniforms_arr = MxArray::from_float32(&[u], &[1])?;
+            let mut output = std::ptr::null_mut();
+            let taken = unsafe {
+                mlx_sys::mlx_dflash2_sampled_rows(
+                    logits_arr.handle.0,
+                    uniforms_arr.handle.0,
+                    draft_ids_arr.handle.0,
+                    cand_ids_arr.handle.0,
+                    cand_probs_b.handle.0,
+                    1.0,
+                    0,
+                    1.0,
+                    0.0,
+                    &mut output,
+                )
+            };
+            assert_eq!(taken, 1);
+            let rec = MxArray::from_handle(output, "dup_pos_first")?.to_float32()?;
+            assert!((rec[1] - 0.05).abs() < 1e-6, "first positive slot wins");
+            match rec[2] as i32 {
+                5 => hits_5 += 1,
+                6 => hits_6 += 1,
+                other => panic!("unexpected token {other}"),
+            }
+        }
+        // Expected: token 5 gets 0.45/0.95 ≈ 94.7 / 200, token 6 gets 0.50/0.95 ≈ 105.3 / 200.
+        assert!(
+            (92..=98).contains(&hits_5) && (102..=108).contains(&hits_6),
+            "duplicate candidate subtraction check: hits_5={hits_5}, hits_6={hits_6}"
+        );
+    }
+
+    // 5. Full 64-candidate width (DFLASH2_ROWS_MAX_CANDIDATES = 64).
+    {
+        let row = peaked(vocab, 16, 88);
+        let logits_arr = MxArray::from_float32(&row, &[1, vocab as i64])?;
+        let uniforms_arr = MxArray::from_float32(&[0.37], &[1])?;
+        let draft_ids_arr = MxArray::from_int32(&[0], &[1])?;
+        let cand_ids: Vec<i32> = (0..64).map(|i| i * 60).collect();
+        let cand_probs: Vec<f32> = vec![1.0 / 64.0; 64];
+        let cand_ids_arr = MxArray::from_int32(&cand_ids, &[1, 64])?;
+        let cand_probs_arr = MxArray::from_float32(&cand_probs, &[1, 64])?;
+        let mut output = std::ptr::null_mut();
+        let taken = unsafe {
+            mlx_sys::mlx_dflash2_sampled_rows(
+                logits_arr.handle.0,
+                uniforms_arr.handle.0,
+                draft_ids_arr.handle.0,
+                cand_ids_arr.handle.0,
+                cand_probs_arr.handle.0,
+                1.0,
+                0,
+                1.0,
+                0.0,
+                &mut output,
+            )
+        };
+        assert_eq!(taken, 1);
+        let rec = MxArray::from_handle(output, "cand64")?.to_float32()?;
+        assert!((rec[1] - 1.0 / 64.0).abs() < 1e-6);
+        assert!(rec[2] >= 0.0 && (rec[2] as usize) < vocab);
+        assert_eq!(rec[3] as usize, vocab);
+    }
+    Ok(())
+}
+
+/// Regression test for full-vocabulary (`top_k == 0`) `min_p` float32 rounding
+/// parity with `mlx_compiled_sampling_distribution` (`compiled_min_p_fn`):
+/// - For 512 equal logits (`max_lp = -ln(512) ≈ -6.2383246f`) and
+///   `min_p = nextafter(1.0f, +inf)`, `max_lp + log(min_p)` rounds back to
+///   `max_lp` in float32, so ALL 512 tied tokens must survive (not collapse to
+///   singleton token 0).
+/// - When combined with `top_p = 0.5`, the `min_p` threshold must preserve the
+///   exact `top_p`-surviving subset without un-dropping or collapsing ties.
+/// - For strictly larger `min_p = 1.01`, `max_lp + log(min_p) > max_lp`, so
+///   ONLY the smallest-ID tied token (`0`) survives.
+#[test]
+fn full_vocab_min_p_nextafter_one_rounding_parity() -> Result<()> {
+    if !metal()
+        || crate::test_support::apple_gpu_family_absent(
+            "full_vocab_min_p_nextafter_one_rounding_parity",
+        )
+    {
+        return Ok(());
+    }
+
+    const V: usize = 512;
+    let row = vec![1.5f32; V];
+    let all_tokens: Vec<i32> = (0..V as i32).collect();
+    let min_p_nextafter = f64::from(f32::from_bits(1.0f32.to_bits() + 1));
+
+    // 1. `min_p = nextafter(1.0f, +inf)` at `top_k = 0`: all 512 tied tokens survive.
+    {
+        let cfg = config(1.0, 0, 1.0, min_p_nextafter);
+        let chain_p = chain(&row, cfg)?;
+        let kept: Vec<usize> = (0..V).filter(|&t| chain_p[t] > 0.0).collect();
+        assert_eq!(
+            kept.len(),
+            V,
+            "compiled_min_p_fn must keep all {V} tied tokens when max_lp + log(min_p) rounds to max_lp"
+        );
+        let (device_p, device_kept) = device(&row, cfg, &all_tokens)?;
+        assert_eq!(
+            device_kept, V,
+            "dflash2_rows_full_search must keep all {V} tied tokens for min_p=nextafter(1.0, +inf)"
+        );
+        for token in 0..V {
+            assert!(
+                device_p[token] > 0.0,
+                "token {token} must survive with positive probability"
+            );
+            assert!(
+                ulps(device_p[token], chain_p[token]) <= 4,
+                "token {token} prob mismatch: device={} vs chain={}",
+                device_p[token],
+                chain_p[token]
+            );
+        }
+    }
+
+    // 2. `top_p = 0.5` + `min_p = nextafter(1.0f, +inf)` at `top_k = 0`:
+    //    exact `top_p`-surviving subset parity with `mlx_compiled_sampling_distribution`.
+    {
+        let cfg = config(1.0, 0, 0.5, min_p_nextafter);
+        let chain_p = chain(&row, cfg)?;
+        let kept: Vec<usize> = (0..V).filter(|&t| chain_p[t] > 0.0).collect();
+        assert!(
+            kept.len() > 1 && kept.len() < V,
+            "top_p=0.5 must keep a proper non-singleton subset of ties (kept={})",
+            kept.len()
+        );
+        let (device_p, device_kept) = device(&row, cfg, &all_tokens)?;
+        assert_eq!(
+            device_kept,
+            kept.len(),
+            "top_p=0.5 + min_p=nextafter(1.0, +inf) kept count mismatch"
+        );
+        for token in 0..V {
+            assert_eq!(
+                device_p[token] > 0.0,
+                chain_p[token] > 0.0,
+                "top_p=0.5 + min_p=nextafter(1.0, +inf) support mismatch at token {token}"
+            );
+            assert!(
+                ulps(device_p[token], chain_p[token]) <= 4,
+                "token {token} prob mismatch: device={} vs chain={}",
+                device_p[token],
+                chain_p[token]
+            );
+        }
+    }
+
+    // 3. Strictly larger `min_p = 1.01` at `top_k = 0`: singleton smallest-ID parity.
+    {
+        let cfg = config(1.0, 0, 1.0, 1.01);
+        let chain_p = chain(&row, cfg)?;
+        let kept: Vec<usize> = (0..V).filter(|&t| chain_p[t] > 0.0).collect();
+        assert_eq!(
+            kept,
+            vec![0],
+            "compiled_min_p_fn must keep only token 0 when max_lp + log(1.01) > max_lp"
+        );
+        let (device_p, device_kept) = device(&row, cfg, &all_tokens)?;
+        assert_eq!(
+            device_kept, 1,
+            "dflash2_rows_full_search must keep singleton token 0 for min_p=1.01"
+        );
+        assert_eq!(device_p[0], 1.0);
+        assert!(
+            device_p[1..].iter().all(|&p| p == 0.0),
+            "only smallest-ID token 0 must have non-zero mass for min_p=1.01"
+        );
+    }
+
     Ok(())
 }

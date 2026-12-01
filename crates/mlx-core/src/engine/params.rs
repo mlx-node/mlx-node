@@ -254,14 +254,15 @@ pub(crate) enum ThinkingPolicy {
     /// pre-open `<think>` (e.g. Inkling2 emits `<|content_thinking|>` dynamically):
     /// `ReasoningTracker` starts outside thinking and enters thinking when
     /// `ThinkEndResolution::think_open_id` is observed. When `reasoning_effort`
-    /// disables thinking (`"none"` or numeric `0`), `resolve` keeps `enabled: true`
-    /// with `budget: Some(0)` and `cycle_guard: false` so any dynamically opened
-    /// thinking block is immediately closed while compliant turns incur zero work.
+    /// disables thinking (`"none"` or numeric `0`) or `thinking_token_budget <= 0`,
+    /// `resolve` keeps `enabled: true` with `budget: Some(0)` and
+    /// `cycle_guard: false` so any dynamically opened thinking block is immediately
+    /// closed while compliant turns incur zero work.
     OpenTokenHonoring,
 }
 
 /// Whether `config` disables thinking for [`ThinkingPolicy::OpenTokenHonoring`]
-/// (`reasoning_effort = "none"` or numeric `0`).
+/// (`reasoning_effort = "none"`, numeric `0`, or `thinking_token_budget <= 0`).
 pub(crate) fn is_open_token_thinking_disabled(config: &ChatConfig) -> bool {
     matches!(resolve_enable_thinking(config), Some(false))
         || config
@@ -269,6 +270,7 @@ pub(crate) fn is_open_token_thinking_disabled(config: &ChatConfig) -> bool {
             .as_deref()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .is_some_and(|v| v == 0.0)
+        || config.thinking_token_budget.is_some_and(|b| b <= 0)
 }
 
 /// Public `thinking_enabled` provenance reported in `ChatResult.thinking_enabled`
@@ -276,8 +278,9 @@ pub(crate) fn is_open_token_thinking_disabled(config: &ChatConfig) -> bool {
 ///
 /// Distinct from [`resolve`]'s `ThinkingSetup::enabled` (which controls whether
 /// `ReasoningTracker` is armed): [`ThinkingPolicy::OpenTokenHonoring`] keeps the
-/// tracker armed with `budget = Some(0)` when reasoning effort disables thinking
-/// (`"none"` or numeric `0`), while public provenance still reports `false`.
+/// tracker armed with `budget = Some(0)` when reasoning effort or a non-positive
+/// `thinking_token_budget` disables thinking (`"none"`, numeric `0`, or
+/// `budget <= 0`), while public provenance still reports `false`.
 pub(crate) fn resolve_public_thinking_enabled(policy: ThinkingPolicy, config: &ChatConfig) -> bool {
     match policy {
         ThinkingPolicy::OpenTokenHonoring => !is_open_token_thinking_disabled(config),
@@ -936,7 +939,7 @@ mod tests {
             assert!(!disabled.cycle_guard);
         }
 
-        // Non-zero named and numeric efforts preserve request budget and cycle_guard.
+        // Non-zero named and numeric efforts with positive budget preserve request budget and cycle_guard.
         for effort in ["low", "0.2", "0.9"] {
             let active_cfg = ChatConfig {
                 reasoning_effort: Some(effort.to_string()),
@@ -952,6 +955,42 @@ mod tests {
             assert!(enabled.enabled);
             assert_eq!(enabled.budget, Some(64));
             assert!(enabled.cycle_guard);
+        }
+
+        // Zero/non-positive `thinking_token_budget` disables open-token thinking (both when
+        // `reasoning_effort` is unset and when paired with an explicit non-zero effort) so
+        // prompt effort and tracker budget stay aligned without entering a cut loop.
+        for (effort, budget) in [
+            (None, 0),
+            (None, -1),
+            (Some("high"), 0),
+            (Some("0.5"), 0),
+            (Some("low"), -4),
+        ] {
+            let zero_budget_cfg = ChatConfig {
+                reasoning_effort: effort.map(str::to_string),
+                thinking_token_budget: Some(budget),
+                thinking_cycle_guard: Some(true),
+                ..ChatConfig::default()
+            };
+            assert!(
+                is_open_token_thinking_disabled(&zero_budget_cfg),
+                "effort={effort:?}, budget={budget} must disable open-token thinking"
+            );
+            assert!(
+                !resolve_public_thinking_enabled(
+                    ThinkingPolicy::OpenTokenHonoring,
+                    &zero_budget_cfg
+                ),
+                "public thinking_enabled must be false for effort={effort:?}, budget={budget}"
+            );
+            let disabled = resolve(ThinkingPolicy::OpenTokenHonoring, &zero_budget_cfg);
+            assert!(
+                disabled.enabled,
+                "tracker must stay armed as reactive cut backstop"
+            );
+            assert_eq!(disabled.budget, Some(0));
+            assert!(!disabled.cycle_guard);
         }
     }
 

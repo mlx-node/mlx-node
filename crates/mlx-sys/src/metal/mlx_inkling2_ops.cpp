@@ -252,6 +252,24 @@ struct Inkling2SconvK4RaggedParams {
 };
 static_assert(sizeof(Inkling2SconvK4RaggedParams) == 48);
 
+struct Inkling2SconvBlockAttnResParams {
+  uint32_t rows;
+  uint32_t dim;
+  uint32_t num_seqs;
+  uint32_t packed_hist;
+  uint32_t res_a_stride;
+  uint32_t hist_f32_mask;
+  uint32_t has_tree;
+  uint32_t num_frozen;
+  float attn_res_eps;
+  float norm_eps;
+  uint32_t src_f32_mask;
+  uint32_t sconv_flags;
+  uint32_t ar_flags;
+  uint32_t src_strides[7];
+};
+static_assert(sizeof(Inkling2SconvBlockAttnResParams) == 80);
+
 struct Inkling2MoeRouteParams {
   uint32_t rows;
   uint32_t num_experts;
@@ -320,7 +338,7 @@ struct Inkling2LoopCtrlDownParams {
   uint32_t msg_stream_stride;
   uint32_t flags;
   uint32_t _pad0;
-  uint32_t _pad1;
+  uint32_t msg_stream_offset;
 };
 static_assert(sizeof(Inkling2LoopCtrlDownParams) == 48);
 
@@ -351,6 +369,26 @@ struct Inkling2RmsNormFromSqParams {
   uint32_t _pad;
 };
 static_assert(sizeof(Inkling2RmsNormFromSqParams) == 32);
+
+struct Inkling2LoopCtrlUpBlendNormParams {
+  uint32_t rows;
+  uint32_t dim;
+  uint32_t rank;
+  uint32_t num_streams;
+  uint32_t num_d_tiles;
+  uint32_t num_row_groups;
+  uint32_t dest_row_stride;
+  uint32_t dest_stream_stride;
+  uint32_t msg_row_stride;
+  uint32_t msg_stream_stride;
+  uint32_t msg_stream_offset;
+  uint32_t weight_stream_stride;
+  float norm_eps;
+  uint32_t row_group;
+  uint32_t flags;
+  uint32_t _pad0;
+};
+static_assert(sizeof(Inkling2LoopCtrlUpBlendNormParams) == 64);
 
 struct Inkling2MarkovFoldParams {
   uint32_t batch;
@@ -386,6 +424,20 @@ struct Inkling2Q8SymParams {
   uint32_t _pad;
 };
 static_assert(sizeof(Inkling2Q8SymParams) == 32);
+
+struct Inkling2CommitShortConvTapesParams {
+  uint32_t n_chunk;
+  uint32_t channels;
+  uint32_t seq_len;
+  uint32_t keep;
+  uint32_t has_nodes;
+  uint32_t use_vec8;
+  uint32_t _pad0;
+  uint32_t _pad1;
+  uint32_t hist_strides[8];
+  uint32_t row_strides[8];
+};
+static_assert(sizeof(Inkling2CommitShortConvTapesParams) == 96);
 
 inline bool is_bf16_or_f32(Dtype dt) {
   return dt == bfloat16 || dt == float32;
@@ -524,11 +576,12 @@ struct Inkling2LoopCtrlScratch {
   array h;
   array blended;
   array partial_sq;
+  array counters;
 };
 
 struct Inkling2LoopCtrlScratchEntry {
-  // Owns `{h, blended, partial_sq}` in `owner.inputs()` so
-  // `enc.retain_inputs(owner)` pins all three Metal buffers safely.
+  // Owns `{h, blended, partial_sq, counters}` in `owner.inputs()` so
+  // `enc.retain_inputs(owner)` pins all four Metal buffers safely.
   array owner;
 };
 
@@ -539,39 +592,61 @@ std::unordered_map<int, Inkling2LoopCtrlScratchEntry>& inkling2_loop_ctrl_scratc
 
 constexpr size_t kInkling2MaxLoopScratchFloats = size_t(1) << 20; // 4 MiB total FP32
 
-// Persistent per-stream FP32 scratch arena (`h`, `blended`, `partial_sq`) for
-// `Inkling2LoopCtrlFused` and `Inkling2LoopCtrlUpBlendNorm` (< 1 MiB for S=3, T=32, D=2304).
+// Persistent per-stream scratch arena (`h`, `blended`, `partial_sq`, zero-initialized
+// `counters`) for `Inkling2LoopCtrlFused` and `Inkling2LoopCtrlUpBlendNorm`
+// (< 1 MiB for S=3, T=32, D=2304). Must be called BEFORE setting any compute
+// pipeline state because first-use/growth zero-initializes `counters` via `fill_gpu`.
 Inkling2LoopCtrlScratch inkling2_loop_ctrl_scratch(
     const Stream& s,
     metal::CommandEncoder& enc,
     size_t min_h,
     size_t min_blended,
-    size_t min_sq) {
-  if (min_h + min_blended + min_sq > kInkling2MaxLoopScratchFloats) {
+    size_t min_sq,
+    size_t min_counters) {
+  auto make_zero_counters = [&](size_t n) {
+    array zero(uint32_t(0), uint32);
+    array buf(Shape{static_cast<int>(std::max<size_t>(n, 1u))}, uint32, nullptr, {});
+    fill_gpu(zero, buf, s);
+    enc.add_temporary(zero);
+    return buf;
+  };
+  if (min_h + min_blended + min_sq + min_counters > kInkling2MaxLoopScratchFloats) {
     auto mk = [&](size_t n) {
       array tmp(Shape{static_cast<int>(std::max<size_t>(n, 1u))}, float32, nullptr, {});
       tmp.set_data(allocator::malloc(tmp.nbytes()));
       enc.add_temporary(tmp);
       return tmp;
     };
-    return {mk(min_h), mk(min_blended), mk(min_sq)};
+    array counters = make_zero_counters(min_counters);
+    enc.add_temporary(counters);
+    return {mk(min_h), mk(min_blended), mk(min_sq), std::move(counters)};
   }
   auto& by_stream = inkling2_loop_ctrl_scratch_pool();
   auto it = by_stream.find(s.index);
+  size_t prev_h = 0u;
+  size_t prev_blended = 0u;
+  size_t prev_sq = 0u;
+  size_t prev_counters = 0u;
   if (it != by_stream.end()) {
     const auto& slots = it->second.owner.inputs();
-    if (slots[0].size() >= min_h &&
-        slots[1].size() >= min_blended &&
-        slots[2].size() >= min_sq) {
+    prev_h = slots[0].size();
+    prev_blended = slots[1].size();
+    prev_sq = slots[2].size();
+    prev_counters = slots[3].size();
+    if (prev_h >= min_h &&
+        prev_blended >= min_blended &&
+        prev_sq >= min_sq &&
+        prev_counters >= min_counters) {
       enc.retain_inputs(it->second.owner);
-      return {slots[0], slots[1], slots[2]};
+      return {slots[0], slots[1], slots[2], slots[3]};
     }
   } else {
     reap_destroyed_scratch(by_stream);
   }
-  const size_t alloc_h = std::max<size_t>(min_h, size_t(3u) * 32u * 64u);
-  const size_t alloc_blended = std::max<size_t>(min_blended, size_t(3u) * 32u * 2304u);
-  const size_t alloc_sq = std::max<size_t>(min_sq, size_t(3u) * 32u * 128u);
+  const size_t alloc_h = std::max({min_h, prev_h, size_t(3u) * 32u * 64u});
+  const size_t alloc_blended = std::max({min_blended, prev_blended, size_t(3u) * 32u * 2304u});
+  const size_t alloc_sq = std::max({min_sq, prev_sq, size_t(3u) * 32u * 128u});
+  const size_t alloc_counters = std::max({min_counters, prev_counters, size_t(3u) * 128u});
   auto mk_persist = [](size_t n) {
     array buf(Shape{static_cast<int>(n)}, float32, nullptr, {});
     buf.set_data(allocator::malloc(buf.nbytes()));
@@ -580,7 +655,8 @@ Inkling2LoopCtrlScratch inkling2_loop_ctrl_scratch(
   array h = mk_persist(alloc_h);
   array blended = mk_persist(alloc_blended);
   array partial_sq = mk_persist(alloc_sq);
-  array owner(Shape{}, uint8, nullptr, std::vector<array>{h, blended, partial_sq});
+  array counters = make_zero_counters(alloc_counters);
+  array owner(Shape{}, uint8, nullptr, std::vector<array>{h, blended, partial_sq, counters});
   enc.retain_inputs(owner);
   if (it != by_stream.end()) {
     // Previous dispatches on `enc` already pinned the old buffers via
@@ -589,7 +665,7 @@ Inkling2LoopCtrlScratch inkling2_loop_ctrl_scratch(
   } else {
     by_stream.emplace(s.index, Inkling2LoopCtrlScratchEntry{std::move(owner)});
   }
-  return {std::move(h), std::move(blended), std::move(partial_sq)};
+  return {std::move(h), std::move(blended), std::move(partial_sq), std::move(counters)};
 }
 
 // Shared exact BF16 linear encoder used by `Inkling2Bf16Linear` and `Inkling2OProjSconvResidual`.
@@ -2529,8 +2605,8 @@ class Inkling2BlockAttnRes : public fast::Custom {
     auto& out = outputs[0];
     out.set_data(allocator::malloc(out.nbytes()));
 
-    const char* kname = out_dtype_ == float32 ? "inkling2_block_attn_res_f32"
-                                              : "inkling2_block_attn_res_bf16";
+    const char* kname = out_dtype_ == float32 ? "inkling2_block_attn_res_f32_v2"
+                                              : "inkling2_block_attn_res_bf16_v2";
     enc.set_compute_pipeline_state(
         get_cached_inkling2_kernel(device, "block_attn_res", kname));
     for (uint32_t k = 0; k < 8u; ++k) {
@@ -2553,7 +2629,8 @@ class Inkling2BlockAttnRes : public fast::Custom {
     }
     enc.set_output_array(out, 11);
     enc.set_bytes(params, 12);
-    enc.dispatch_threadgroups(MTL::Size(rows, 1, 1), MTL::Size(256, 1, 1));
+    enc.dispatch_threadgroups(
+        MTL::Size(num_queries_, rows, 1), MTL::Size(256, 1, 1));
 #else
     (void)inputs;
     (void)outputs;
@@ -3028,7 +3105,7 @@ class Inkling2MoeRouterProj : public fast::Custom {
     auto& out = outputs[0];
     out.set_data(allocator::malloc(out.nbytes()));
 
-    const uint32_t row_group = (rows > 8u && rows <= 16u) ? 16u : 8u;
+    const uint32_t row_group = 8u;
     Inkling2MoeRouterProjParams params{
         rows,
         dim,
@@ -3040,13 +3117,13 @@ class Inkling2MoeRouterProj : public fast::Custom {
         0u};
 
     enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
-        device, "moe_router_proj", "inkling2_moe_router_proj_f32"));
+        device, "moe_router_proj", "inkling2_moe_router_proj_f32_v2"));
     enc.set_input_array(x, 0);
     enc.set_input_array(w, 1);
     enc.set_output_array(out, 2);
     enc.set_bytes(params, 3);
     enc.dispatch_threadgroups(
-        MTL::Size((num_experts_ + 1u) / 2u, (rows + row_group - 1u) / row_group, 1),
+        MTL::Size(num_experts_, (rows + 7u) / 8u, 1),
         MTL::Size(64, 1, 1));
 #else
     (void)inputs;
@@ -3152,7 +3229,7 @@ class Inkling2LoopCtrlDown : public fast::Custom {
         0u};
 
     enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
-        device, "loop_ctrl_down", "inkling2_loop_ctrl_down_f32"));
+        device, "loop_ctrl_down", "inkling2_loop_ctrl_down_f32_v2"));
     enc.set_input_array(dest, 0);
     enc.set_input_array(msg, 1);
     enc.set_input_array(down_w, 2);
@@ -3243,7 +3320,8 @@ class Inkling2LoopCtrlUpBlendNorm : public fast::Custom {
     auto loop_scratch = inkling2_loop_ctrl_scratch(
         s, enc, 0u,
         static_cast<size_t>(num_streams) * rows * dim,
-        static_cast<size_t>(num_streams) * rows * num_d_tiles);
+        static_cast<size_t>(num_streams) * rows * num_d_tiles,
+        0u);
     array& blended = loop_scratch.blended;
     array& partial_sq = loop_scratch.partial_sq;
 
@@ -3323,8 +3401,9 @@ class Inkling2LoopCtrlUpBlendNorm : public fast::Custom {
 };
 
 // ============================================================================
-// 16b. Inkling2LoopCtrlFused (end-to-end down + up_blend + rms_norm_from_sq
-//      with persistent per-stream scratch and optional 3-way direct split!)
+// 16b. Inkling2LoopCtrlFused (end-to-end down + fused atomic up_blend_norm
+//      with persistent per-stream scratch, slice-free msg_stream_offset,
+//      and optional 3-way direct split!)
 // ============================================================================
 class Inkling2LoopCtrlFused : public fast::Custom {
  public:
@@ -3335,7 +3414,8 @@ class Inkling2LoopCtrlFused : public fast::Custom {
       uint32_t rank,
       Dtype out_dtype,
       Shape out_shape,
-      bool split_outputs)
+      bool split_outputs,
+      uint32_t msg_stream_offset)
       : Custom(
             s,
             [](std::vector<array>) -> std::vector<array> {
@@ -3346,7 +3426,8 @@ class Inkling2LoopCtrlFused : public fast::Custom {
         rank_(rank),
         out_dtype_(out_dtype),
         out_shape_(std::move(out_shape)),
-        split_outputs_(split_outputs) {}
+        split_outputs_(split_outputs),
+        msg_stream_offset_(msg_stream_offset) {}
 
   DEFINE_NAME(Inkling2LoopCtrlFused)
 
@@ -3357,7 +3438,8 @@ class Inkling2LoopCtrlFused : public fast::Custom {
         rank_ == rhs.rank_ &&
         out_dtype_ == rhs.out_dtype_ &&
         out_shape_ == rhs.out_shape_ &&
-        split_outputs_ == rhs.split_outputs_;
+        split_outputs_ == rhs.split_outputs_ &&
+        msg_stream_offset_ == rhs.msg_stream_offset_;
   }
 
   std::vector<Shape> output_shapes(const std::vector<array>&) override {
@@ -3387,8 +3469,11 @@ class Inkling2LoopCtrlFused : public fast::Custom {
         : static_cast<uint32_t>(out_shape_[0]);
     const uint32_t dim = static_cast<uint32_t>(out_shape_.back());
     const uint32_t num_d_tiles = (dim + 31u) / 32u;
+    const uint32_t row_group = 8u;
+    const uint32_t num_row_groups = (rows + row_group - 1u) / row_group;
 
-    // Prepare ALL inputs strictly BEFORE setting any compute pipeline state.
+    // Prepare ALL inputs & zero-initialized counters strictly BEFORE setting any
+    // compute pipeline state.
     auto [dest, dest_rs, dest_ss] =
         ensure_3d_stream_strided(inputs[0], num_streams, rows, dim, s, enc);
     const size_t dest_align = dest.dtype() == float32 ? 16u : 8u;
@@ -3400,12 +3485,32 @@ class Inkling2LoopCtrlFused : public fast::Custom {
       dest_ss = bcast ? 0u : rows * dim;
     }
 
-    auto [msg, msg_rs, msg_ss] =
-        ensure_3d_stream_strided(inputs[1], num_streams, rows, dim, s, enc);
+    array msg = inputs[1];
+    uint32_t msg_rs = dim;
+    uint32_t msg_ss = 0u;
+    if (msg.ndim() == 2) {
+      auto [m, rs] = ensure_2d_strided(msg, rows, dim, s, enc);
+      msg = std::move(m);
+      msg_rs = rs;
+      msg_ss = 0u;
+    } else {
+      const bool bcast = (msg.shape(0) == 1);
+      if (msg.strides(2) == 1 && msg.strides(1) >= 0 &&
+          (bcast || msg.strides(0) >= 0) &&
+          msg.strides(1) <= static_cast<int64_t>(0xFFFFFFFFu) &&
+          (bcast || msg.strides(0) <= static_cast<int64_t>(0xFFFFFFFFu))) {
+        msg_rs = static_cast<uint32_t>(msg.strides(1));
+        msg_ss = bcast ? 0u : static_cast<uint32_t>(msg.strides(0));
+      } else {
+        msg = ensure_row_contiguous(msg, s, enc);
+        msg_rs = dim;
+        msg_ss = bcast ? 0u : rows * dim;
+      }
+    }
     const size_t msg_align = msg.dtype() == float32 ? 16u : 8u;
     if ((msg_rs % 4u) != 0u || (msg_ss % 4u) != 0u ||
         (msg.offset() % msg_align) != 0u) {
-      const bool bcast = (msg_ss == 0u);
+      const bool bcast = (msg.ndim() == 2) || (msg.shape(0) == 1);
       msg = ensure_row_contiguous_aligned(msg, msg_align, s, enc);
       msg_rs = dim;
       msg_ss = bcast ? 0u : rows * dim;
@@ -3415,7 +3520,8 @@ class Inkling2LoopCtrlFused : public fast::Custom {
     array down_w = ensure_row_contiguous_aligned(inputs[2], down_align, s, enc);
     const size_t gf_align = inputs[3].dtype() == float32 ? 16u : 8u;
     array gf_w = ensure_row_contiguous_aligned(inputs[3], gf_align, s, enc);
-    array weight = ensure_row_contiguous(inputs[4], s, enc);
+    const size_t weight_align = inputs[4].dtype() == float32 ? 16u : 8u;
+    array weight = ensure_row_contiguous_aligned(inputs[4], weight_align, s, enc);
     const uint32_t weight_ss =
         (weight.ndim() == 2 &&
          weight.shape(0) == static_cast<int>(num_streams) && num_streams > 1u)
@@ -3426,21 +3532,77 @@ class Inkling2LoopCtrlFused : public fast::Custom {
         s, enc,
         static_cast<size_t>(num_streams) * rows * rank_,
         static_cast<size_t>(num_streams) * rows * dim,
-        static_cast<size_t>(num_streams) * rows * num_d_tiles);
+        static_cast<size_t>(num_streams) * rows * num_d_tiles,
+        static_cast<size_t>(num_streams) * num_row_groups);
     array& h = scratch.h;
     array& blended = scratch.blended;
     array& partial_sq = scratch.partial_sq;
+    array& counters = scratch.counters;
 
     for (auto& o : outputs) {
       o.set_data(allocator::malloc(o.nbytes()));
     }
 
-    const uint32_t row_group = 8u;
+    // When `msg` is a multi-stream batched cross-pass tensor (`[48, T, D]`),
+    // wrap ONLY the `[msg_stream_offset_, msg_stream_offset_ + num_streams)`
+    // window in a zero-copy `copy_shared_buffer` view (`data_size = span_elems`,
+    // matching MLX's own `Slice` primitive in `mlx/backend/common/slicing.cpp`).
+    // Why a shared-buffer slice instead of `set_input_array_with_budget`?
+    // `Inkling2LoopCtrlFused::eval_gpu` binds `msg` TWICE on the same encoder
+    // (Dispatch 1 `loop_ctrl_down` at buffer(1) and Dispatch 2 `up_blend_norm`
+    // at buffer(3)), and `CommandEncoder::set_input_array` conservatively calls
+    // `restore_input_budget` on any second binding of the same `MTL::Buffer*` —
+    // which would immediately revoke a `set_input_array_with_budget` discount
+    // before `eval_gpu` returns. With `msg_bound`:
+    //   - Dispatch 1 charges only `span_elems` (`num_streams * rows * dim` for
+    //     contiguous `msg`, i.e., 1 or 3 streams instead of all 48).
+    //   - Dispatch 2 sees `msg.buffer().ptr()` already in `all_inputs_` (adds 0)
+    //     while preserving full Metal binding, barriers, fences, and `verify_graph`.
+    //   - Alignment is preserved: `msg.offset() % msg_align == 0` and `msg_ss % 4 == 0`,
+    //     so `itemsize * msg_stream_offset_ * msg_ss` is a multiple of `msg_align`.
+    array msg_bound = msg;
+    uint32_t kernel_msg_stream_offset = msg_stream_offset_;
+    const bool is_batched_msg =
+        msg.ndim() == 3 &&
+        (msg_stream_offset_ > 0u ||
+         msg.shape(0) > static_cast<int>(num_streams));
+    if (is_batched_msg) {
+      const size_t span_elems =
+          (num_streams > 1u
+               ? static_cast<size_t>(num_streams - 1u) * msg_ss
+               : 0u) +
+          (rows > 1u ? static_cast<size_t>(rows - 1u) * msg_rs : 0u) +
+          static_cast<size_t>(dim);
+      if (span_elems < msg.data_size()) {
+        const int64_t elem_offset =
+            static_cast<int64_t>(msg_stream_offset_) *
+            static_cast<int64_t>(msg_ss);
+        Shape slice_shape{
+            static_cast<int>(num_streams),
+            static_cast<int>(rows),
+            static_cast<int>(dim)};
+        Strides slice_strides{
+            static_cast<int64_t>(msg_ss),
+            static_cast<int64_t>(msg_rs),
+            1};
+        array::Flags slice_flags = msg.flags();
+        const bool is_rc = (rows == 1u || msg_rs == dim) &&
+            (num_streams == 1u || msg_ss == rows * dim);
+        slice_flags.row_contiguous = is_rc;
+        slice_flags.col_contiguous = false;
+        slice_flags.contiguous = is_rc;
+        array view(std::move(slice_shape), msg.dtype(), nullptr, {});
+        view.copy_shared_buffer(
+            msg, slice_strides, slice_flags, span_elems, elem_offset);
+        msg_bound = std::move(view);
+        kernel_msg_stream_offset = 0u;
+      }
+    }
 
     // 1. Pair RMSNorm + down_proj -> h [S, T, rank] (persistent scratch)
     const uint32_t down_flags =
         (dest.dtype() == float32 ? 1u : 0u) |
-        ((msg.dtype() == float32 ? 1u : 0u) << 1u) |
+        ((msg_bound.dtype() == float32 ? 1u : 0u) << 1u) |
         ((down_w.dtype() == bfloat16 ? 1u : 0u) << 2u);
     Inkling2LoopCtrlDownParams down_params{
         rows,
@@ -3454,86 +3616,79 @@ class Inkling2LoopCtrlFused : public fast::Custom {
         msg_ss,
         down_flags,
         row_group,
-        0u};
+        kernel_msg_stream_offset};
     enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
-        device, "loop_ctrl_down", "inkling2_loop_ctrl_down_f32"));
+        device, "loop_ctrl_down", "inkling2_loop_ctrl_down_f32_v2"));
     enc.set_input_array(dest, 0);
-    enc.set_input_array(msg, 1);
+    enc.set_input_array(msg_bound, 1);
     enc.set_input_array(down_w, 2);
     enc.set_output_array(h, 3);
     enc.set_bytes(down_params, 4);
     enc.dispatch_threadgroups(
-        MTL::Size(rank_, (rows + row_group - 1u) / row_group, num_streams),
+        MTL::Size(rank_, num_row_groups, num_streams),
         MTL::Size(128, 1, 1));
 
-    // 2. up_proj + no-FMA blend + partial sum-of-squares (MLX auto-barriers on `h`)
-    const uint32_t up_flags =
+    // 2. Fused up_proj + no-FMA blend + atomic split_arrive_last RMSNorm
+    //    -> single output OR 3 direct [T, D] outputs (1 dispatch, 0 extra barrier!)
+    const uint32_t up_norm_flags =
         (dest.dtype() == float32 ? 1u : 0u) |
-        ((msg.dtype() == float32 ? 1u : 0u) << 1u) |
-        ((gf_w.dtype() == bfloat16 ? 1u : 0u) << 2u);
-    Inkling2LoopCtrlUpBlendParams up_params{
+        ((msg_bound.dtype() == float32 ? 1u : 0u) << 1u) |
+        ((gf_w.dtype() == bfloat16 ? 1u : 0u) << 2u) |
+        ((weight.dtype() == float32 ? 1u : 0u) << 3u);
+    Inkling2LoopCtrlUpBlendNormParams up_norm_params{
         rows,
         dim,
         rank_,
         num_streams,
         num_d_tiles,
+        num_row_groups,
         dest_rs,
         dest_ss,
         msg_rs,
         msg_ss,
-        up_flags,
-        row_group,
-        0u};
-    enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
-        device, "loop_ctrl_up_blend", "inkling2_loop_ctrl_up_blend_f32"));
-    enc.set_input_array(h, 0);
-    enc.set_input_array(gf_w, 1);
-    enc.set_input_array(dest, 2);
-    enc.set_input_array(msg, 3);
-    enc.set_output_array(blended, 4);
-    enc.set_output_array(partial_sq, 5);
-    enc.set_bytes(up_params, 6);
-    enc.dispatch_threadgroups(
-        MTL::Size(num_d_tiles, (rows + row_group - 1u) / row_group, num_streams),
-        MTL::Size(128, 1, 1));
-
-    // 3. Sublayer RMSNorm -> single output OR 3 direct [T, D] outputs (MLX auto-barriers)
-    Inkling2RmsNormFromSqParams norm_params{
-        rows,
-        dim,
-        num_streams,
-        num_d_tiles,
-        norm_eps_,
+        kernel_msg_stream_offset,
         weight_ss,
-        weight.dtype() == float32 ? 1u : 0u,
+        norm_eps_,
+        row_group,
+        up_norm_flags,
         0u};
     if (split_outputs_) {
-      const char* norm_kname = out_dtype_ == float32
-          ? "inkling2_rms_norm_from_sq_split3_f32"
-          : "inkling2_rms_norm_from_sq_split3_bf16";
+      const char* kname = out_dtype_ == float32
+          ? "inkling2_loop_ctrl_up_blend_norm_split3_f32"
+          : "inkling2_loop_ctrl_up_blend_norm_split3_bf16";
       enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
-          device, "rms_norm_from_sq_split3", norm_kname));
-      enc.set_input_array(blended, 0);
-      enc.set_input_array(partial_sq, 1);
-      enc.set_input_array(weight, 2);
-      enc.set_output_array(outputs[0], 3);
-      enc.set_output_array(outputs[1], 4);
-      enc.set_output_array(outputs[2], 5);
-      enc.set_bytes(norm_params, 6);
+          device, "loop_ctrl_up_blend_norm_split3", kname));
+      enc.set_input_array(h, 0);
+      enc.set_input_array(gf_w, 1);
+      enc.set_input_array(dest, 2);
+      enc.set_input_array(msg_bound, 3);
+      enc.set_input_array(weight, 4);
+      enc.set_output_array(blended, 5);
+      enc.set_output_array(partial_sq, 6);
+      enc.set_output_array(counters, 7);
+      enc.set_output_array(outputs[0], 8);
+      enc.set_output_array(outputs[1], 9);
+      enc.set_output_array(outputs[2], 10);
+      enc.set_bytes(up_norm_params, 11);
     } else {
-      const char* norm_kname = out_dtype_ == float32
-          ? "inkling2_rms_norm_from_sq_f32"
-          : "inkling2_rms_norm_from_sq_bf16";
-      enc.set_compute_pipeline_state(
-          get_cached_inkling2_kernel(device, "rms_norm_from_sq", norm_kname));
-      enc.set_input_array(blended, 0);
-      enc.set_input_array(partial_sq, 1);
-      enc.set_input_array(weight, 2);
-      enc.set_output_array(outputs[0], 3);
-      enc.set_bytes(norm_params, 4);
+      const char* kname = out_dtype_ == float32
+          ? "inkling2_loop_ctrl_up_blend_norm_f32"
+          : "inkling2_loop_ctrl_up_blend_norm_bf16";
+      enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
+          device, "loop_ctrl_up_blend_norm", kname));
+      enc.set_input_array(h, 0);
+      enc.set_input_array(gf_w, 1);
+      enc.set_input_array(dest, 2);
+      enc.set_input_array(msg_bound, 3);
+      enc.set_input_array(weight, 4);
+      enc.set_output_array(blended, 5);
+      enc.set_output_array(partial_sq, 6);
+      enc.set_output_array(counters, 7);
+      enc.set_output_array(outputs[0], 8);
+      enc.set_bytes(up_norm_params, 9);
     }
     enc.dispatch_threadgroups(
-        MTL::Size((dim + 127u) / 128u, rows, num_streams),
+        MTL::Size(num_d_tiles, num_row_groups, num_streams),
         MTL::Size(128, 1, 1));
 #else
     (void)inputs;
@@ -3549,6 +3704,7 @@ class Inkling2LoopCtrlFused : public fast::Custom {
   Dtype out_dtype_;
   Shape out_shape_;
   bool split_outputs_;
+  uint32_t msg_stream_offset_;
 };
 
 // ============================================================================
@@ -4800,6 +4956,494 @@ class Inkling2OProjSconvResidual : public fast::Custom {
   bool emit_tape_;
 };
 
+// ============================================================================
+// 16e. Inkling2OProjSconvAttnRes (fused o_proj [Q8_0 or BF16] + static k=4
+//      ragged ShortConv + optional FP32 residual + Q=1 MLP Block AttnRes
+//      [+ optional FFN RMSNorm] + optional rollback tape!)
+// ============================================================================
+class Inkling2OProjSconvAttnRes : public fast::Custom {
+ public:
+  Inkling2OProjSconvAttnRes(
+      Stream s,
+      uint32_t rows,
+      uint32_t out_dim,
+      uint32_t in_dim,
+      bool is_q8,
+      uint32_t num_seqs,
+      bool packed_hist,
+      bool has_res_a,
+      bool has_tree,
+      bool emit_tape,
+      uint32_t num_frozen,
+      bool has_norm_weight,
+      float attn_res_eps,
+      float norm_eps,
+      Dtype attn_res_out_dtype)
+      : fast::Custom(
+            s,
+            [](std::vector<array>) -> std::vector<array> {
+              throw std::runtime_error("Inkling2OProjSconvAttnRes requires Metal");
+            }),
+        rows_(rows),
+        out_dim_(out_dim),
+        in_dim_(in_dim),
+        is_q8_(is_q8),
+        num_seqs_(num_seqs),
+        packed_hist_(packed_hist),
+        has_res_a_(has_res_a),
+        has_tree_(has_tree),
+        emit_tape_(emit_tape),
+        num_frozen_(num_frozen),
+        has_norm_weight_(has_norm_weight),
+        attn_res_eps_(attn_res_eps),
+        norm_eps_(norm_eps),
+        attn_res_out_dtype_(attn_res_out_dtype) {}
+
+  DEFINE_NAME(Inkling2OProjSconvAttnRes)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs = static_cast<const Inkling2OProjSconvAttnRes&>(other);
+    return rows_ == rhs.rows_ && out_dim_ == rhs.out_dim_ &&
+        in_dim_ == rhs.in_dim_ && is_q8_ == rhs.is_q8_ &&
+        num_seqs_ == rhs.num_seqs_ && packed_hist_ == rhs.packed_hist_ &&
+        has_res_a_ == rhs.has_res_a_ && has_tree_ == rhs.has_tree_ &&
+        emit_tape_ == rhs.emit_tape_ && num_frozen_ == rhs.num_frozen_ &&
+        has_norm_weight_ == rhs.has_norm_weight_ &&
+        attn_res_eps_ == rhs.attn_res_eps_ && norm_eps_ == rhs.norm_eps_ &&
+        attn_res_out_dtype_ == rhs.attn_res_out_dtype_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>&) override {
+    Shape y_s{static_cast<int>(rows_), static_cast<int>(out_dim_)};
+    Shape h_s = (num_seqs_ == 1u && !packed_hist_)
+        ? Shape{3, static_cast<int>(out_dim_)}
+        : Shape{static_cast<int>(num_seqs_), 3, static_cast<int>(out_dim_)};
+    if (emit_tape_) {
+      return {y_s, h_s, y_s, y_s};
+    }
+    return {y_s, h_s, y_s};
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Inkling2OProjSconvAttnRes requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+#ifdef MLX_NODE_METAL_ENABLED
+    auto& s = stream();
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+
+    // Input layout:
+    //   0: y ([T, K] or [T, H, Dh] BF16)
+    //   1: w_q8 ([D, K/4] u32) or w_bf16 ([D, K] bf16)
+    //   [if is_q8_: 2: scales ([D, K/32] f16)]
+    //   next: conv_w ([D, 4] bf16/f32)
+    //   [optional: cu_seqlens if num_seqs_ > 1]
+    //   [optional: res_a if has_res_a_]
+    //   hists (1 if packed_hist_ else num_seqs_)
+    //   [optional: tree_rows if has_tree_]
+    //   frozen_sources (num_frozen_ in 0..=7)
+    //   query ([1, D] or [D] f32)
+    //   [optional: norm_weight ([D] or [1, D] bf16/f32) if has_norm_weight_]
+    const size_t x_align = (is_q8_ || (in_dim_ % 8u) == 0u) ? 16u : 8u;
+    array x = ensure_row_contiguous_aligned(inputs[0], x_align, s, enc);
+    array w = ensure_row_contiguous_aligned(inputs[1], x_align, s, enc);
+    size_t idx = 2;
+    std::optional<array> scales_opt;
+    if (is_q8_) {
+      scales_opt = ensure_row_contiguous(inputs[idx++], s, enc);
+    }
+    array conv_w = ensure_row_contiguous(inputs[idx++], s, enc);
+
+    uint32_t sconv_flags = (conv_w.dtype() == float32 ? 1u : 0u);
+    uint32_t res_a_stride = out_dim_;
+
+    std::optional<array> cu_arr;
+    if (num_seqs_ > 1u) {
+      cu_arr = ensure_row_contiguous(inputs[idx++], s, enc);
+    }
+
+    std::optional<array> ra_arr;
+    if (has_res_a_) {
+      auto [ra, rs] = ensure_2d_strided(inputs[idx++], rows_, out_dim_, s, enc);
+      res_a_stride = rs;
+      sconv_flags |= (1u << 2u);
+      if (ra.dtype() == float32) sconv_flags |= (1u << 3u);
+      ra_arr = std::move(ra);
+    }
+
+    const uint32_t h_count = packed_hist_ ? 1u : num_seqs_;
+    std::vector<array> h_arrs;
+    h_arrs.reserve(h_count);
+    uint32_t hist_mask = 0u;
+    for (uint32_t i = 0; i < h_count; ++i) {
+      array h = ensure_row_contiguous(inputs[idx++], s, enc);
+      if (h.dtype() == float32) hist_mask |= (1u << i);
+      h_arrs.push_back(std::move(h));
+    }
+
+    std::optional<array> tree_arr;
+    if (has_tree_) {
+      tree_arr = ensure_row_contiguous_aligned(inputs[idx++], 8u, s, enc);
+    }
+
+    Inkling2SconvBlockAttnResParams params{};
+    params.rows = rows_;
+    params.dim = out_dim_;
+    params.num_seqs = num_seqs_;
+    params.packed_hist = packed_hist_ ? 1u : 0u;
+    params.res_a_stride = res_a_stride;
+    params.hist_f32_mask = hist_mask;
+    params.has_tree = has_tree_ ? 1u : 0u;
+    params.num_frozen = num_frozen_;
+    params.attn_res_eps = attn_res_eps_;
+    params.norm_eps = norm_eps_;
+
+    std::vector<array> frozen_arrs;
+    frozen_arrs.reserve(num_frozen_);
+    for (uint32_t k = 0; k < num_frozen_; ++k) {
+      auto [src, rs] = ensure_2d_strided(inputs[idx++], rows_, out_dim_, s, enc);
+      if (src.dtype() == float32) {
+        params.src_f32_mask |= (1u << k);
+      }
+      params.src_strides[k] = rs;
+      frozen_arrs.push_back(std::move(src));
+    }
+
+    array query = ensure_row_contiguous(inputs[idx++], s, enc);
+
+    uint32_t ar_flags = 0u;
+    std::optional<array> nw_arr;
+    if (has_norm_weight_) {
+      array nw = ensure_row_contiguous(inputs[idx++], s, enc);
+      ar_flags |= (1u << 2u);
+      if (nw.dtype() == float32) ar_flags |= (1u << 3u);
+      nw_arr = std::move(nw);
+    }
+
+    const uint32_t vec4_max_t = resolved_attn_res_vec4_max_t();
+    const size_t cw_align = conv_w.dtype() == float32 ? 16u : 8u;
+    bool vec4_ok = (rows_ <= vec4_max_t) &&
+        ((out_dim_ % 4u) == 0u) &&
+        ((query.offset() % 16u) == 0u) &&
+        ((conv_w.offset() % cw_align) == 0u);
+    if (vec4_ok) {
+      for (uint32_t i = 0; i < h_count; ++i) {
+        const size_t align = h_arrs[i].dtype() == float32 ? 16u : 8u;
+        if ((h_arrs[i].offset() % align) != 0u) {
+          vec4_ok = false;
+          break;
+        }
+      }
+    }
+    if (vec4_ok) {
+      for (uint32_t k = 0; k < num_frozen_; ++k) {
+        const size_t align = frozen_arrs[k].dtype() == float32 ? 16u : 8u;
+        if ((params.src_strides[k] % 4u) != 0u ||
+            (frozen_arrs[k].offset() % align) != 0u) {
+          vec4_ok = false;
+          break;
+        }
+      }
+    }
+    if (vec4_ok && has_norm_weight_) {
+      const size_t align = nw_arr->dtype() == float32 ? 16u : 8u;
+      if ((nw_arr->offset() % align) != 0u) {
+        vec4_ok = false;
+      }
+    }
+    if (vec4_ok) {
+      ar_flags |= (1u << 5u);
+    }
+    if (has_res_a_) {
+      const size_t align = ra_arr->dtype() == float32 ? 16u : 8u;
+      if ((res_a_stride % 4u) == 0u && (ra_arr->offset() % align) == 0u) {
+        sconv_flags |= (1u << 4u);
+      }
+    }
+    params.sconv_flags = sconv_flags;
+    params.ar_flags = ar_flags;
+
+    auto& y_out = outputs[0];
+    auto& hist_out = outputs[1];
+    auto& attn_res_out = outputs[2];
+    y_out.set_data(allocator::malloc(y_out.nbytes()));
+    hist_out.set_data(allocator::malloc(hist_out.nbytes()));
+    attn_res_out.set_data(allocator::malloc(attn_res_out.nbytes()));
+
+    std::optional<array> scratch_opt;
+    if (emit_tape_) {
+      outputs[3].set_data(allocator::malloc(outputs[3].nbytes()));
+    } else {
+      scratch_opt = inkling2_oproj_scratch(
+          s, enc, static_cast<size_t>(rows_) * out_dim_);
+    }
+    array& proj_buf = emit_tape_ ? outputs[3] : *scratch_opt;
+
+    // 1. Exact `o_proj` dispatch (Sym-Q8_0 or BF16) -> `proj_buf`
+    if (is_q8_) {
+      encode_q8_sym_matmul(
+          device, enc, x, w, *scales_opt, nullptr, proj_buf, nullptr,
+          rows_, out_dim_, in_dim_, 0u, bfloat16);
+    } else {
+      encode_bf16_linear(device, enc, x, w, proj_buf, rows_, out_dim_, in_dim_);
+    }
+
+    // 2. Fused static k=4 ragged ShortConv + FP32 residual + Q=1 MLP Block AttnRes
+    //    (+ optional FFN RMSNorm). MLX emits the single buffer barrier on `proj_buf`.
+    const float dummy = 0.0f;
+    const int32_t dummy_cu = 0;
+    const uint32_t dummy_tr[2] = {0u, 0u};
+    const char* kname = attn_res_out_dtype_ == float32
+        ? "inkling2_sconv_k4_ragged_block_attn_res_f32"
+        : "inkling2_sconv_k4_ragged_block_attn_res_bf16";
+    enc.set_compute_pipeline_state(get_cached_inkling2_kernel(
+        device, "sconv_k4_ragged_block_attn_res", kname));
+    enc.set_input_array(proj_buf, 0);
+    enc.set_input_array(conv_w, 1);
+    if (num_seqs_ > 1u) {
+      enc.set_input_array(*cu_arr, 2);
+    } else {
+      enc.set_bytes(dummy_cu, 2);
+    }
+    if (has_res_a_) {
+      enc.set_input_array(*ra_arr, 3);
+    } else {
+      enc.set_bytes(dummy, 3);
+    }
+    for (uint32_t i = 0; i < 4u; ++i) {
+      if (i < h_count) {
+        enc.set_input_array(h_arrs[i], 4 + static_cast<int>(i));
+      } else {
+        enc.set_bytes(dummy, 4 + static_cast<int>(i));
+      }
+    }
+    if (has_tree_) {
+      enc.set_input_array(*tree_arr, 8);
+    } else {
+      enc.set_bytes(dummy_tr, 8);
+    }
+    for (uint32_t k = 0; k < 7u; ++k) {
+      if (k < num_frozen_) {
+        enc.set_input_array(frozen_arrs[k], 9 + static_cast<int>(k));
+      } else {
+        enc.set_bytes(dummy, 9 + static_cast<int>(k));
+      }
+    }
+    enc.set_input_array(query, 16);
+    if (has_norm_weight_) {
+      enc.set_input_array(*nw_arr, 17);
+    } else {
+      enc.set_bytes(dummy, 17);
+    }
+    enc.set_output_array(y_out, 18);
+    enc.set_output_array(hist_out, 19);
+    enc.set_output_array(attn_res_out, 20);
+    enc.set_bytes(params, 21);
+    enc.dispatch_threadgroups(MTL::Size(rows_, 1, 1), MTL::Size(256, 1, 1));
+#else
+    (void)inputs;
+    (void)outputs;
+    throw std::runtime_error("Inkling2OProjSconvAttnRes requires Metal");
+#endif
+  }
+
+ private:
+  uint32_t rows_;
+  uint32_t out_dim_;
+  uint32_t in_dim_;
+  bool is_q8_;
+  uint32_t num_seqs_;
+  bool packed_hist_;
+  bool has_res_a_;
+  bool has_tree_;
+  bool emit_tape_;
+  uint32_t num_frozen_;
+  bool has_norm_weight_;
+  float attn_res_eps_;
+  float norm_eps_;
+  Dtype attn_res_out_dtype_;
+};
+
+// ============================================================================
+// 17. Inkling2CommitShortConvTapes (batched k=4 ShortConv rollback tape commit,
+//     1 MLX Custom primitive across <= 128 streams, chunked into <= 8-stream
+//     direct-bound dispatches inside one command encoder)
+// ============================================================================
+class Inkling2CommitShortConvTapes : public fast::Custom {
+ public:
+  Inkling2CommitShortConvTapes(
+      Stream s,
+      size_t n_streams,
+      bool has_nodes,
+      uint32_t contiguous_keep)
+      : fast::Custom(
+            s,
+            [](std::vector<array>) -> std::vector<array> {
+              throw std::runtime_error(
+                  "Inkling2CommitShortConvTapes requires Metal");
+            }),
+        n_streams_(n_streams),
+        has_nodes_(has_nodes),
+        contiguous_keep_(contiguous_keep) {}
+
+  DEFINE_NAME(Inkling2CommitShortConvTapes)
+
+  bool is_equivalent(const Primitive& other) const override {
+    const auto* rhs =
+        dynamic_cast<const Inkling2CommitShortConvTapes*>(&other);
+    return rhs != nullptr && rhs->n_streams_ == n_streams_ &&
+        rhs->has_nodes_ == has_nodes_ &&
+        rhs->contiguous_keep_ == contiguous_keep_;
+  }
+
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    const int c = inputs[0].shape(1);
+    return std::vector<Shape>(n_streams_, Shape{3, c});
+  }
+
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("Inkling2CommitShortConvTapes requires Metal");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+      override {
+#ifdef MLX_NODE_METAL_ENABLED
+    const size_t expected_in = n_streams_ * 2 + (has_nodes_ ? 1 : 0);
+    if (n_streams_ < 1 || n_streams_ > 128 || inputs.size() != expected_in ||
+        outputs.size() != n_streams_) {
+      throw std::invalid_argument(
+          "Inkling2CommitShortConvTapes: invalid arity");
+    }
+
+    auto& s = stream();
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+
+    const uint32_t C = static_cast<uint32_t>(inputs[0].shape(1));
+    const uint32_t T = static_cast<uint32_t>(inputs[n_streams_].shape(0));
+    if (C < 1u || T < 1u) {
+      throw std::invalid_argument(
+          "Inkling2CommitShortConvTapes: invalid shape");
+    }
+
+    auto prep_2d = [&](const array& a, uint32_t rows) -> std::pair<array, uint32_t> {
+      if (!a.flags().row_contiguous && a.ndim() == 2 &&
+          a.strides(0) > static_cast<int64_t>(0xFFFFFFFFu)) {
+        return {ensure_row_contiguous(a, s, enc), C};
+      }
+      return ensure_2d_strided(a, rows, C, s, enc);
+    };
+
+    std::vector<array> hists;
+    std::vector<array> rows;
+    std::vector<uint32_t> hist_strides;
+    std::vector<uint32_t> row_strides;
+    hists.reserve(n_streams_);
+    rows.reserve(n_streams_);
+    hist_strides.reserve(n_streams_);
+    row_strides.reserve(n_streams_);
+    for (size_t i = 0; i < n_streams_; ++i) {
+      auto [h, hs] = prep_2d(inputs[i], 3u);
+      auto [r, rs] = prep_2d(inputs[n_streams_ + i], T);
+      hists.push_back(std::move(h));
+      rows.push_back(std::move(r));
+      hist_strides.push_back(hs);
+      row_strides.push_back(rs);
+    }
+
+    std::optional<array> nodes;
+    if (has_nodes_) {
+      nodes = ensure_row_contiguous_aligned(inputs[2 * n_streams_], 4u, s, enc);
+    }
+    const uint32_t keep =
+        has_nodes_ ? static_cast<uint32_t>(nodes->shape(0)) : contiguous_keep_;
+    if (!has_nodes_ && keep > T) {
+      throw std::invalid_argument(
+          "Inkling2CommitShortConvTapes: keep exceeds rows");
+    }
+
+    for (size_t i = 0; i < n_streams_; ++i) {
+      outputs[i].set_data(allocator::malloc(outputs[i].nbytes()));
+    }
+
+    auto* pipe = get_cached_inkling2_kernel(
+        device,
+        "commit_short_conv_tapes",
+        "inkling2_commit_short_conv_tapes_bf16");
+    enc.set_compute_pipeline_state(pipe);
+
+    constexpr size_t kChunkStreams = 8;
+    const uint32_t dummy_u32 = 0u;
+    const int32_t dummy_node = 0;
+
+    for (size_t s0 = 0; s0 < n_streams_; s0 += kChunkStreams) {
+      const size_t n_chunk = std::min<size_t>(kChunkStreams, n_streams_ - s0);
+      bool vec8_ok = (C % 8u) == 0u;
+
+      Inkling2CommitShortConvTapesParams params{};
+      params.n_chunk = static_cast<uint32_t>(n_chunk);
+      params.channels = C;
+      params.seq_len = T;
+      params.keep = keep;
+      params.has_nodes = has_nodes_ ? 1u : 0u;
+
+      for (size_t i = 0; i < kChunkStreams; ++i) {
+        if (i < n_chunk) {
+          const size_t idx = s0 + i;
+          const uint32_t hs = hist_strides[idx];
+          const uint32_t rs = row_strides[idx];
+          params.hist_strides[i] = hs;
+          params.row_strides[i] = rs;
+          vec8_ok = vec8_ok &&
+              ((hists[idx].offset() % 16u) == 0u) && ((hs % 8u) == 0u) &&
+              ((rows[idx].offset() % 16u) == 0u) && ((rs % 8u) == 0u) &&
+              ((outputs[idx].offset() % 16u) == 0u);
+          enc.set_input_array(hists[idx], static_cast<int>(i));
+          enc.set_input_array(rows[idx], static_cast<int>(kChunkStreams + i));
+          enc.set_output_array(
+              outputs[idx], static_cast<int>(2 * kChunkStreams + i));
+        } else {
+          enc.set_bytes(dummy_u32, static_cast<int>(i));
+          enc.set_bytes(dummy_u32, static_cast<int>(kChunkStreams + i));
+          enc.set_output_array(
+              outputs[s0], static_cast<int>(2 * kChunkStreams + i));
+        }
+      }
+
+      if (has_nodes_) {
+        enc.set_input_array(*nodes, 24);
+      } else {
+        enc.set_bytes(dummy_node, 24);
+      }
+      params.use_vec8 = vec8_ok ? 1u : 0u;
+      enc.set_bytes(params, 25);
+
+      const uint32_t work_items = vec8_ok ? (C >> 3u) : C;
+      const uint32_t tgx = (work_items <= 32u)
+          ? 32u
+          : ((work_items <= 64u) ? 64u
+                                 : ((work_items == 288u) ? 96u : 128u));
+      const uint32_t gx = (work_items + tgx - 1u) / tgx;
+      enc.dispatch_threadgroups(
+          MTL::Size(gx, static_cast<NS::UInteger>(n_chunk), 1),
+          MTL::Size(tgx, 1, 1));
+    }
+#else
+    (void)inputs;
+    (void)outputs;
+    throw std::runtime_error("Inkling2CommitShortConvTapes requires Metal");
+#endif
+  }
+
+ private:
+  size_t n_streams_;
+  bool has_nodes_;
+  uint32_t contiguous_keep_;
+};
+
 } // namespace
 
 const std::vector<std::string>& kernel_names() {
@@ -4819,15 +5463,21 @@ const std::vector<std::string>& kernel_names() {
       "inkling2_sconv_k4_kv_prep_paged_bf16",
       "inkling2_qr_clip_sconv_k4_kv_prep_paged_bf16",
       "inkling2_paged_kv_path_commit",
-      "inkling2_block_attn_res_bf16",
-      "inkling2_block_attn_res_f32",
+      "inkling2_block_attn_res_bf16_v2",
+      "inkling2_block_attn_res_f32_v2",
       "inkling2_pair_rms_norm_f32",
       "inkling2_pair_rms_norm_bf16",
       "inkling2_sconv_k4_ragged_bf16",
       "inkling2_sconv_k4_ragged_f32",
+      "inkling2_sconv_k4_ragged_block_attn_res_bf16",
+      "inkling2_sconv_k4_ragged_block_attn_res_f32",
       "inkling2_moe_router_proj_f32",
-      "inkling2_loop_ctrl_down_f32",
+      "inkling2_loop_ctrl_down_f32_v2",
       "inkling2_loop_ctrl_up_blend_f32",
+      "inkling2_loop_ctrl_up_blend_norm_bf16",
+      "inkling2_loop_ctrl_up_blend_norm_f32",
+      "inkling2_loop_ctrl_up_blend_norm_split3_bf16",
+      "inkling2_loop_ctrl_up_blend_norm_split3_f32",
       "inkling2_rms_norm_from_sq_bf16",
       "inkling2_rms_norm_from_sq_f32",
       "inkling2_rms_norm_from_sq_split3_bf16",
@@ -4854,6 +5504,7 @@ const std::vector<std::string>& kernel_names() {
       "inkling2_q8_sym_matmul_nax_m8_n32_bf16",
       "inkling2_q8_sym_matmul_nax_bf16",
       "inkling2_lm_head_q8_nax_softcap_argmax_p1",
+      "inkling2_commit_short_conv_tapes_bf16",
   };
   return names;
 }
@@ -6007,7 +6658,7 @@ mlx_array* mlx_inkling2_block_attn_res(
     }
     const auto& queries = *reinterpret_cast<array*>(queries_ptr);
     if (queries.ndim() != 2 || queries.dtype() != float32 ||
-        queries.shape(0) <= 0 || queries.shape(0) > 4 || queries.shape(1) <= 0) {
+        queries.shape(0) <= 0 || queries.shape(0) > 65535 || queries.shape(1) <= 0) {
       return nullptr;
     }
     const uint32_t num_queries = static_cast<uint32_t>(queries.shape(0));
@@ -7175,6 +7826,7 @@ bool mlx_inkling2_loop_ctrl_fused(
     float norm_eps,
     bool output_f32,
     bool split_outputs,
+    uint32_t msg_stream_offset,
     mlx_array** out_0,
     mlx_array** out_1,
     mlx_array** out_2) {
@@ -7203,29 +7855,47 @@ bool mlx_inkling2_loop_ctrl_fused(
     if (!is_bf16_or_f32(dest.dtype()) || !is_bf16_or_f32(msg.dtype()) ||
         !is_bf16_or_f32(down_w.dtype()) || !is_bf16_or_f32(gf_w.dtype()) ||
         !is_bf16_or_f32(weight.dtype()) || msg.size() == 0 ||
-        (msg.ndim() != 2 && msg.ndim() != 3)) {
+        (msg.ndim() != 2 && msg.ndim() != 3) ||
+        (down_w.ndim() != 2 && down_w.ndim() != 3)) {
       return false;
     }
     uint32_t rank = 0;
-    if (msg.ndim() == 2) {
-      if (split_outputs) {
+    Shape out_shape;
+    if (down_w.ndim() == 2) {
+      if (split_outputs || dest.ndim() != 2) {
         return false;
       }
-      const int rows = msg.shape(0);
-      const int dim = msg.shape(1);
-      if (rows <= 0 || dim <= 0 || (dim % 4) != 0 ||
-          dest.ndim() != 2 || dest.shape(0) != rows || dest.shape(1) != dim ||
-          down_w.ndim() != 2 || down_w.shape(0) <= 0 || (down_w.shape(0) % 4) != 0 ||
+      const int rows = dest.shape(0);
+      const int dim = dest.shape(1);
+      const bool msg_ok =
+          (msg.ndim() == 2 && msg_stream_offset == 0u &&
+           msg.shape(0) == rows && msg.shape(1) == dim) ||
+          (msg.ndim() == 3 && msg.shape(0) > 0 &&
+           msg_stream_offset < static_cast<uint32_t>(msg.shape(0)) &&
+           msg.shape(1) == rows && msg.shape(2) == dim);
+      if (rows <= 0 || dim <= 0 || (dim % 4) != 0 || !msg_ok ||
+          down_w.shape(0) <= 0 || (down_w.shape(0) % 4) != 0 ||
           down_w.shape(1) != 2 * dim ||
           gf_w.ndim() != 2 || gf_w.shape(0) != 2 * dim || gf_w.shape(1) != down_w.shape(0) ||
           weight.ndim() != 1 || weight.shape(0) != dim) {
         return false;
       }
       rank = static_cast<uint32_t>(down_w.shape(0));
+      out_shape = Shape{rows, dim};
     } else {
-      const int streams = msg.shape(0);
+      if (msg.ndim() != 3) {
+        return false;
+      }
+      const int total_msg_streams = msg.shape(0);
       const int rows = msg.shape(1);
       const int dim = msg.shape(2);
+      const int streams = down_w.shape(0);
+      if (streams <= 0 || total_msg_streams <= 0 ||
+          msg_stream_offset > static_cast<uint32_t>(total_msg_streams) ||
+          static_cast<uint32_t>(streams) >
+              static_cast<uint32_t>(total_msg_streams) - msg_stream_offset) {
+        return false;
+      }
       if (split_outputs && streams != 3) {
         return false;
       }
@@ -7237,9 +7907,8 @@ bool mlx_inkling2_loop_ctrl_fused(
           (weight.ndim() == 1 && weight.shape(0) == dim) ||
           (weight.ndim() == 2 && (weight.shape(0) == streams || weight.shape(0) == 1) &&
            weight.shape(1) == dim);
-      if (streams <= 0 || rows <= 0 || dim <= 0 || (dim % 4) != 0 ||
+      if (rows <= 0 || dim <= 0 || (dim % 4) != 0 ||
           !dest_ok || !weight_ok ||
-          down_w.ndim() != 3 || down_w.shape(0) != streams ||
           down_w.shape(1) <= 0 || (down_w.shape(1) % 4) != 0 ||
           down_w.shape(2) != 2 * dim ||
           gf_w.ndim() != 3 || gf_w.shape(0) != streams ||
@@ -7247,13 +7916,15 @@ bool mlx_inkling2_loop_ctrl_fused(
         return false;
       }
       rank = static_cast<uint32_t>(down_w.shape(1));
+      out_shape = Shape{streams, rows, dim};
     }
     const Dtype out_dtype = output_f32 ? float32 : bfloat16;
     auto s = to_stream(Device::gpu);
     auto prim = std::make_shared<Inkling2LoopCtrlFused>(
-        s, attn_res_eps, norm_eps, rank, out_dtype, msg.shape(), split_outputs);
+        s, attn_res_eps, norm_eps, rank, out_dtype, out_shape, split_outputs,
+        msg_stream_offset);
     if (split_outputs) {
-      Shape s2d{msg.shape(1), msg.shape(2)};
+      Shape s2d{out_shape[1], out_shape[2]};
       auto results = array::make_arrays(
           {s2d, s2d, s2d},
           {out_dtype, out_dtype, out_dtype},
@@ -7264,7 +7935,7 @@ bool mlx_inkling2_loop_ctrl_fused(
       *out_2 = reinterpret_cast<mlx_array*>(new array(std::move(results[2])));
     } else {
       auto res = array(
-          msg.shape(), out_dtype, std::move(prim),
+          std::move(out_shape), out_dtype, std::move(prim),
           {dest, msg, down_w, gf_w, weight});
       *out_0 = reinterpret_cast<mlx_array*>(new array(std::move(res)));
     }
@@ -7276,7 +7947,7 @@ bool mlx_inkling2_loop_ctrl_fused(
 #else
   (void)dest_ptr; (void)msg_ptr; (void)down_w_ptr; (void)gain_forget_w_ptr;
   (void)norm_weight_ptr; (void)attn_res_eps; (void)norm_eps; (void)output_f32;
-  (void)split_outputs;
+  (void)split_outputs; (void)msg_stream_offset;
   return false;
 #endif
 }
@@ -7424,6 +8095,316 @@ bool mlx_inkling2_oproj_sconv_k4_ragged(
   (void)y_ptr; (void)weight_ptr; (void)scales_ptr; (void)conv_weight_ptr;
   (void)cu_seqlens_ptr; (void)res_a_ptr; (void)hists_ptr; (void)num_seqs;
   (void)packed_hist; (void)tree_rows_ptr;
+  return false;
+#endif
+}
+
+bool mlx_inkling2_oproj_sconv_k4_ragged_attn_res(
+    mlx_array* y_ptr,
+    mlx_array* weight_ptr,
+    mlx_array* scales_ptr,
+    mlx_array* conv_weight_ptr,
+    mlx_array* cu_seqlens_ptr,
+    mlx_array* res_a_ptr,
+    mlx_array* const* hists_ptr,
+    uint32_t num_seqs,
+    bool packed_hist,
+    mlx_array* tree_rows_ptr,
+    mlx_array* const* frozen_sources_ptr,
+    uint32_t num_frozen,
+    mlx_array* query_ptr,
+    mlx_array* norm_weight_ptr,
+    float attn_res_eps,
+    float norm_eps,
+    bool attn_res_output_f32,
+    mlx_array** out_y,
+    mlx_array** out_history,
+    mlx_array** out_attn_res,
+    mlx_array** out_tape) {
+  if (out_y) *out_y = nullptr;
+  if (out_history) *out_history = nullptr;
+  if (out_attn_res) *out_attn_res = nullptr;
+  if (out_tape) *out_tape = nullptr;
+#ifdef MLX_NODE_METAL_ENABLED
+  if (!y_ptr || !weight_ptr || !conv_weight_ptr || !hists_ptr || !query_ptr ||
+      !out_y || !out_history || !out_attn_res || num_seqs == 0u ||
+      num_frozen > 7u || (num_frozen > 0u && !frozen_sources_ptr)) {
+    return false;
+  }
+  if (!packed_hist && num_seqs > 4u) {
+    return false;
+  }
+  if (num_seqs > 1u && !cu_seqlens_ptr) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::inkling2_ops;
+    if (!metal::is_available()) {
+      return false;
+    }
+    const auto& y = *reinterpret_cast<array*>(y_ptr);
+    const auto& w = *reinterpret_cast<array*>(weight_ptr);
+    const auto& conv_w = *reinterpret_cast<array*>(conv_weight_ptr);
+    const auto& query = *reinterpret_cast<array*>(query_ptr);
+    const bool is_q8 = scales_ptr != nullptr;
+    if ((y.ndim() != 2 && y.ndim() != 3) || y.dtype() != bfloat16 ||
+        w.ndim() != 2 || conv_w.ndim() != 2 || !is_bf16_or_f32(conv_w.dtype())) {
+      return false;
+    }
+    const int t = y.shape(0);
+    const int in_dim = (y.ndim() == 2) ? y.shape(1) : (y.shape(1) * y.shape(2));
+    const int out_dim = w.shape(0);
+    const int max_rows = is_q8
+        ? (metal::is_nax_available() ? 2048 : 32)
+        : (metal::is_nax_available() ? 1024 : 32);
+    if (t <= 0 || t > max_rows || in_dim <= 0 || out_dim <= 0 ||
+        conv_w.shape(0) != out_dim || conv_w.shape(1) != 4) {
+      return false;
+    }
+    const bool query_ok =
+        query.dtype() == float32 &&
+        ((query.ndim() == 1 && query.shape(0) == out_dim) ||
+         (query.ndim() == 2 && query.shape(0) == 1 && query.shape(1) == out_dim));
+    if (!query_ok) {
+      return false;
+    }
+    std::vector<array> inputs = {y, w};
+    if (is_q8) {
+      const auto& sc = *reinterpret_cast<array*>(scales_ptr);
+      if (w.dtype() != uint32 || sc.ndim() != 2 || sc.dtype() != float16 ||
+          (in_dim % 32) != 0 || w.shape(1) != in_dim / 4 ||
+          sc.shape(0) != out_dim || sc.shape(1) != in_dim / 32) {
+        return false;
+      }
+      inputs.push_back(sc);
+    } else {
+      if (w.dtype() != bfloat16 || (in_dim % 4) != 0 || w.shape(1) != in_dim) {
+        return false;
+      }
+    }
+    inputs.push_back(conv_w);
+
+    if (num_seqs > 1u) {
+      const auto& cu = *reinterpret_cast<array*>(cu_seqlens_ptr);
+      if (cu.ndim() != 1 || cu.dtype() != int32 ||
+          cu.shape(0) != static_cast<int>(num_seqs + 1u)) {
+        return false;
+      }
+      inputs.push_back(cu);
+    }
+    const bool has_res_a = res_a_ptr != nullptr;
+    if (has_res_a) {
+      const auto& ra = *reinterpret_cast<array*>(res_a_ptr);
+      if (ra.ndim() != 2 || ra.shape(0) != t || ra.shape(1) != out_dim ||
+          !is_bf16_or_f32(ra.dtype())) {
+        return false;
+      }
+      inputs.push_back(ra);
+    }
+    const uint32_t h_count = packed_hist ? 1u : num_seqs;
+    for (uint32_t i = 0; i < h_count; ++i) {
+      if (!hists_ptr[i]) return false;
+      const auto& h = *reinterpret_cast<array*>(hists_ptr[i]);
+      if (!is_bf16_or_f32(h.dtype())) return false;
+      if (packed_hist) {
+        if (h.ndim() != 3 || h.shape(0) != static_cast<int>(num_seqs) ||
+            h.shape(1) != 3 || h.shape(2) != out_dim) {
+          return false;
+        }
+      } else {
+        if (h.ndim() != 2 || h.shape(0) != 3 || h.shape(1) != out_dim) {
+          return false;
+        }
+      }
+      inputs.push_back(h);
+    }
+    const bool has_tree = tree_rows_ptr != nullptr;
+    if (has_tree) {
+      const auto& tr = *reinterpret_cast<array*>(tree_rows_ptr);
+      if (!validate_tree_rows_array(tr, t)) {
+        return false;
+      }
+      inputs.push_back(tr);
+    }
+    for (uint32_t k = 0; k < num_frozen; ++k) {
+      if (!frozen_sources_ptr[k]) return false;
+      const auto& src = *reinterpret_cast<array*>(frozen_sources_ptr[k]);
+      if (src.ndim() != 2 || src.shape(0) != t || src.shape(1) != out_dim ||
+          !is_bf16_or_f32(src.dtype())) {
+        return false;
+      }
+      inputs.push_back(src);
+    }
+    inputs.push_back(query);
+    const bool has_norm_weight = norm_weight_ptr != nullptr;
+    if (has_norm_weight) {
+      const auto& nw = *reinterpret_cast<array*>(norm_weight_ptr);
+      const bool nw_ok =
+          is_bf16_or_f32(nw.dtype()) &&
+          ((nw.ndim() == 1 && nw.shape(0) == out_dim) ||
+           (nw.ndim() == 2 && nw.shape(0) == 1 && nw.shape(1) == out_dim));
+      if (!nw_ok) {
+        return false;
+      }
+      inputs.push_back(nw);
+    }
+
+    const bool emit_tape = out_tape != nullptr;
+    const Dtype attn_res_dtype = attn_res_output_f32 ? float32 : bfloat16;
+    Shape y_s{t, out_dim};
+    Shape h_s = (num_seqs == 1u && !packed_hist)
+        ? Shape{3, out_dim}
+        : Shape{static_cast<int>(num_seqs), 3, out_dim};
+    auto s = to_stream(Device::gpu);
+    auto prim = std::make_shared<Inkling2OProjSconvAttnRes>(
+        s, static_cast<uint32_t>(t), static_cast<uint32_t>(out_dim),
+        static_cast<uint32_t>(in_dim), is_q8, num_seqs, packed_hist,
+        has_res_a, has_tree, emit_tape, num_frozen, has_norm_weight,
+        attn_res_eps, norm_eps, attn_res_dtype);
+    std::vector<Shape> out_shapes = {y_s, h_s, y_s};
+    std::vector<Dtype> out_dtypes = {bfloat16, bfloat16, attn_res_dtype};
+    if (emit_tape) {
+      out_shapes.push_back(y_s);
+      out_dtypes.push_back(bfloat16);
+    }
+    auto results = array::make_arrays(
+        std::move(out_shapes), std::move(out_dtypes), std::move(prim),
+        std::move(inputs));
+    *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
+    *out_history = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    *out_attn_res = reinterpret_cast<mlx_array*>(new array(std::move(results[2])));
+    if (emit_tape) {
+      *out_tape = reinterpret_cast<mlx_array*>(new array(std::move(results[3])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_oproj_sconv_k4_ragged_attn_res", e.what());
+    return false;
+  }
+#else
+  (void)y_ptr; (void)weight_ptr; (void)scales_ptr; (void)conv_weight_ptr;
+  (void)cu_seqlens_ptr; (void)res_a_ptr; (void)hists_ptr; (void)num_seqs;
+  (void)packed_hist; (void)tree_rows_ptr; (void)frozen_sources_ptr;
+  (void)num_frozen; (void)query_ptr; (void)norm_weight_ptr;
+  (void)attn_res_eps; (void)norm_eps; (void)attn_res_output_f32;
+  return false;
+#endif
+}
+
+bool mlx_inkling2_commit_short_conv_tapes(
+    mlx_array* const* hists_in,
+    mlx_array* const* rows_in,
+    size_t n_streams,
+    mlx_array* accepted_nodes,
+    int contiguous_keep,
+    mlx_array** hists_out) {
+  if (!hists_out || n_streams < 1 || n_streams > 128) {
+    return false;
+  }
+  for (size_t i = 0; i < n_streams; ++i) {
+    hists_out[i] = nullptr;
+  }
+#ifdef MLX_NODE_METAL_ENABLED
+  if (!hists_in || !rows_in) {
+    return false;
+  }
+  try {
+    using namespace mlx::core;
+    using namespace mlx::core::inkling2_ops;
+    if (!metal::is_available()) {
+      return false;
+    }
+    std::vector<array> inputs;
+    inputs.reserve(n_streams * 2 + (accepted_nodes != nullptr ? 1 : 0));
+
+    int C = 0;
+    int T = 0;
+    for (size_t s = 0; s < n_streams; ++s) {
+      if (!hists_in[s]) {
+        return false;
+      }
+      const auto& h = *reinterpret_cast<array*>(hists_in[s]);
+      if (h.ndim() != 2 || h.dtype() != bfloat16 || h.shape(0) != 3 ||
+          h.shape(1) < 1) {
+        return false;
+      }
+      if (s == 0) {
+        C = h.shape(1);
+      } else if (h.shape(1) != C) {
+        return false;
+      }
+      inputs.push_back(h);
+    }
+    for (size_t s = 0; s < n_streams; ++s) {
+      if (!rows_in[s]) {
+        return false;
+      }
+      const auto& r = *reinterpret_cast<array*>(rows_in[s]);
+      if (r.ndim() != 2 || r.dtype() != bfloat16 || r.shape(0) < 1 ||
+          r.shape(1) != C) {
+        return false;
+      }
+      if (s == 0) {
+        T = r.shape(0);
+      } else if (r.shape(0) != T) {
+        return false;
+      }
+      inputs.push_back(r);
+    }
+
+    bool has_nodes = false;
+    uint32_t keep_u32 = 0u;
+    if (accepted_nodes != nullptr) {
+      const auto& na = *reinterpret_cast<array*>(accepted_nodes);
+      if (na.ndim() != 1 || na.dtype() != int32 || na.shape(0) < 0) {
+        return false;
+      }
+      if (na.shape(0) > 0) {
+        has_nodes = true;
+        inputs.push_back(na);
+      } else {
+        // Empty tree path keeps hist_before[0..3] verbatim without binding a
+        // zero-length Metal buffer.
+        has_nodes = false;
+        keep_u32 = 0u;
+      }
+    } else {
+      if (contiguous_keep < 0 || contiguous_keep > T) {
+        return false;
+      }
+      keep_u32 = static_cast<uint32_t>(contiguous_keep);
+    }
+
+    std::vector<Shape> out_shapes(n_streams, Shape{3, C});
+    std::vector<Dtype> out_dtypes(n_streams, bfloat16);
+    auto s = to_stream(Device::gpu);
+    auto outputs = array::make_arrays(
+        std::move(out_shapes),
+        std::move(out_dtypes),
+        std::make_shared<Inkling2CommitShortConvTapes>(
+            s, n_streams, has_nodes, keep_u32),
+        std::move(inputs));
+    for (size_t i = 0; i < n_streams; ++i) {
+      hists_out[i] =
+          reinterpret_cast<mlx_array*>(new array(std::move(outputs[i])));
+    }
+    return true;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("inkling2_commit_short_conv_tapes", e.what());
+    for (size_t i = 0; i < n_streams; ++i) {
+      if (hists_out[i]) {
+        delete reinterpret_cast<mlx::core::array*>(hists_out[i]);
+        hists_out[i] = nullptr;
+      }
+    }
+    return false;
+  }
+#else
+  (void)hists_in;
+  (void)rows_in;
+  (void)accepted_nodes;
+  (void)contiguous_keep;
   return false;
 #endif
 }

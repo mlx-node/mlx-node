@@ -73,6 +73,18 @@ impl SequenceBlockTable {
         self.bump_physical_revision();
     }
 
+    /// Remove and return tail blocks past `target_blocks` (for rolling back
+    /// uncommitted lookahead reservations). Bumps `physical_revision` iff any
+    /// block is removed.
+    pub fn truncate_blocks(&mut self, target_blocks: usize) -> Vec<Arc<PhysicalBlock>> {
+        if target_blocks >= self.blocks.len() {
+            return Vec::new();
+        }
+        let removed = self.blocks.split_off(target_blocks);
+        self.bump_physical_revision();
+        removed
+    }
+
     /// Replace a block at the given index (for copy-on-write)
     ///
     /// # Returns
@@ -201,5 +213,21 @@ mod tests {
             2,
             "a rejected replacement does not mutate physical identity"
         );
+
+        let extra = allocator.allocate().unwrap();
+        let extra_id = extra.block_id;
+        table.add_block(extra);
+        assert_eq!(table.num_blocks(), 2);
+        assert_eq!(table.physical_revision(), 3);
+
+        // No-op truncation does not bump physical_revision.
+        assert!(table.truncate_blocks(2).is_empty());
+        assert_eq!(table.physical_revision(), 3);
+
+        let removed = table.truncate_blocks(1);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].block_id, extra_id);
+        assert_eq!(table.num_blocks(), 1);
+        assert_eq!(table.physical_revision(), 4);
     }
 }

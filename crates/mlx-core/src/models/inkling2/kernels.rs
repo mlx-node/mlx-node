@@ -52,10 +52,44 @@ pub fn encode_inkling2_tree_rows(rows: &[Inkling2TreeRow]) -> Result<MxArray> {
     MxArray::from_uint32(&packed, &[rows.len() as i64, 2])
 }
 
+/// Cached Metal availability (static hardware capability, avoids per-op FFI calls on the hot path).
+#[inline]
+pub(crate) fn metal_is_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // SAFETY: nullary FFI query of static runtime capability.
+        unsafe { mlx_sys::mlx_metal_is_available() }
+    })
+}
+
+/// Cached Metal NAX (Apple10/M5+) availability (static hardware capability).
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn metal_is_nax_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // SAFETY: nullary FFI query of static runtime capability.
+        unsafe { mlx_sys::mlx_metal_is_nax_available() }
+    })
+}
+
 /// Returns true when the G=3, D=128 Inkling2 in-place MPP prefill pipelines build on this GPU.
 pub fn inkling2_paged_prefill_mpp_supported() -> bool {
-    // SAFETY: nullary FFI query that catches internally.
-    unsafe { mlx_sys::mlx_inkling2_paged_prefill_mpp_supported() }
+    #[cfg(test)]
+    {
+        // Tests may toggle thread-local fault hooks (`mlx_inkling2_paged_prefill_test_set_force_no_swa`);
+        // the C++ side already caches the underlying hardware/library probes.
+        // SAFETY: nullary FFI query that catches internally.
+        unsafe { mlx_sys::mlx_inkling2_paged_prefill_mpp_supported() }
+    }
+    #[cfg(not(test))]
+    {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            // SAFETY: nullary FFI query that catches internally.
+            unsafe { mlx_sys::mlx_inkling2_paged_prefill_mpp_supported() }
+        })
+    }
 }
 
 /// Inkling-2-Mini varlen relative-bias + LSE paged attention (head_size = 128) with optional
@@ -1237,13 +1271,14 @@ pub fn inkling2_loop_ctrl_up_blend_norm(
     MxArray::from_handle(ptr, "inkling2_loop_ctrl_up_blend_norm")
 }
 
-/// End-to-end fused single-stream LoopController (`down + up_blend + rms_norm_from_sq`) in 1 MLX
-/// primitive with persistent per-stream scratch (zero per-call intermediate allocations, 0-ULP
-/// bit-exact to `inkling2_loop_ctrl_down` + `inkling2_loop_ctrl_up_blend_norm`).
+/// End-to-end fused single-stream LoopController (`down + fused atomic up_blend_norm`) in 1 MLX
+/// primitive with persistent per-stream scratch and slice-free `msg_stream_offset` indexing into
+/// a batched cross-pass `[total_q, T, D]` buffer (or `0` for 2D `[T, D]` `msg`).
 #[allow(clippy::too_many_arguments)]
-pub fn inkling2_loop_ctrl_fused_single(
+pub fn inkling2_loop_ctrl_fused_single_at(
     dest: &MxArray,
     msg: &MxArray,
+    msg_stream_offset: usize,
     down_w: &MxArray,
     gain_forget_w: &MxArray,
     norm_weight: &MxArray,
@@ -1260,6 +1295,9 @@ pub fn inkling2_loop_ctrl_fused_single(
             )));
         }
     };
+    let offset_u32 = u32::try_from(msg_stream_offset).map_err(|_| {
+        Error::from_reason("inkling2_loop_ctrl_fused_single: msg_stream_offset exceeds u32::MAX")
+    })?;
     let mut out_0 = std::ptr::null_mut();
     // SAFETY: all input handles are live through the FFI call.
     let ok = unsafe {
@@ -1273,6 +1311,7 @@ pub fn inkling2_loop_ctrl_fused_single(
             norm_eps,
             output_f32,
             false,
+            offset_u32,
             &mut out_0,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -1286,13 +1325,41 @@ pub fn inkling2_loop_ctrl_fused_single(
     MxArray::from_handle(out_0, "inkling2_loop_ctrl_fused.out0")
 }
 
-/// End-to-end fused 3-stream Q/K/V LoopController (`down + up_blend + rms_norm_from_sq_split3`)
-/// in 1 MLX primitive returning 3 direct contiguous `[T, D]` outputs `(x_q, x_k, x_v)` with ZERO
-/// slice/squeeze view nodes and persistent per-stream scratch.
+/// End-to-end fused single-stream LoopController (`down + fused atomic up_blend_norm`) in 1 MLX
+/// primitive with persistent per-stream scratch.
 #[allow(clippy::too_many_arguments)]
-pub fn inkling2_loop_ctrl_fused_qkv(
+pub fn inkling2_loop_ctrl_fused_single(
     dest: &MxArray,
     msg: &MxArray,
+    down_w: &MxArray,
+    gain_forget_w: &MxArray,
+    norm_weight: &MxArray,
+    attn_res_eps: f32,
+    norm_eps: f32,
+    out_dtype: DType,
+) -> Result<MxArray> {
+    inkling2_loop_ctrl_fused_single_at(
+        dest,
+        msg,
+        0,
+        down_w,
+        gain_forget_w,
+        norm_weight,
+        attn_res_eps,
+        norm_eps,
+        out_dtype,
+    )
+}
+
+/// End-to-end fused 3-stream Q/K/V LoopController (`down + fused atomic up_blend_norm_split3`)
+/// in 1 MLX primitive with slice-free `msg_stream_offset` indexing into a batched cross-pass
+/// `[total_q, T, D]` buffer, returning 3 direct contiguous `[T, D]` outputs `(x_q, x_k, x_v)`
+/// with ZERO slice/squeeze view nodes and persistent per-stream scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_loop_ctrl_fused_qkv_at(
+    dest: &MxArray,
+    msg: &MxArray,
+    msg_stream_offset: usize,
     down_w: &MxArray,
     gain_forget_w: &MxArray,
     norm_weight: &MxArray,
@@ -1309,6 +1376,9 @@ pub fn inkling2_loop_ctrl_fused_qkv(
             )));
         }
     };
+    let offset_u32 = u32::try_from(msg_stream_offset).map_err(|_| {
+        Error::from_reason("inkling2_loop_ctrl_fused_qkv: msg_stream_offset exceeds u32::MAX")
+    })?;
     let mut out_0 = std::ptr::null_mut();
     let mut out_1 = std::ptr::null_mut();
     let mut out_2 = std::ptr::null_mut();
@@ -1324,6 +1394,7 @@ pub fn inkling2_loop_ctrl_fused_qkv(
             norm_eps,
             output_f32,
             true,
+            offset_u32,
             &mut out_0,
             &mut out_1,
             &mut out_2,
@@ -1338,6 +1409,33 @@ pub fn inkling2_loop_ctrl_fused_qkv(
     let x_k = MxArray::from_handle(out_1, "inkling2_loop_ctrl_fused.k")?;
     let x_v = MxArray::from_handle(out_2, "inkling2_loop_ctrl_fused.v")?;
     Ok((x_q, x_k, x_v))
+}
+
+/// End-to-end fused 3-stream Q/K/V LoopController (`down + fused atomic up_blend_norm_split3`)
+/// in 1 MLX primitive returning 3 direct contiguous `[T, D]` outputs `(x_q, x_k, x_v)` with ZERO
+/// slice/squeeze view nodes and persistent per-stream scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn inkling2_loop_ctrl_fused_qkv(
+    dest: &MxArray,
+    msg: &MxArray,
+    down_w: &MxArray,
+    gain_forget_w: &MxArray,
+    norm_weight: &MxArray,
+    attn_res_eps: f32,
+    norm_eps: f32,
+    out_dtype: DType,
+) -> Result<(MxArray, MxArray, MxArray)> {
+    inkling2_loop_ctrl_fused_qkv_at(
+        dest,
+        msg,
+        0,
+        down_w,
+        gain_forget_w,
+        norm_weight,
+        attn_res_eps,
+        norm_eps,
+        out_dtype,
+    )
 }
 
 /// Fused `o_proj` (Sym-Q8_0 when `scales.is_some()`, else BF16), static k=4 ragged ShortConv,
@@ -1410,6 +1508,126 @@ pub fn inkling2_oproj_sconv_k4_ragged_tree(
         None
     };
     Ok((y_out, h_out, tape_out))
+}
+
+/// Fused `o_proj` (Sym-Q8_0 when `scales.is_some()`, else BF16), static k=4 ragged ShortConv,
+/// optional FP32 residual epilogue, Q=1 MLP Block AttnRes (+ optional FFN RMSNorm) over
+/// `[frozen_sources..., y_out]`, and optional pre-conv rollback tape in 1 MLX primitive.
+///
+/// Accepts `y` as either 2D `[T, K]` or 3D `[T, H, D]` BF16 (zero reshape op needed!).
+/// Returns `(y_out [T, D] BF16, hist_out, attn_res_out [T, D], Option<tape_out [T, D] BF16>)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn inkling2_oproj_sconv_k4_ragged_attn_res_tree(
+    y: &MxArray,
+    weight: &MxArray,
+    scales: Option<&MxArray>,
+    conv_weight: &MxArray,
+    cu_seqlens: Option<&MxArray>,
+    res_a: Option<&MxArray>,
+    hists: &[&MxArray],
+    num_seqs: usize,
+    packed_hist: bool,
+    tree_rows: Option<&MxArray>,
+    frozen_sources: &[&MxArray],
+    query: &MxArray,
+    norm_weight: Option<&MxArray>,
+    attn_res_eps: f32,
+    norm_eps: f32,
+    attn_res_out_dtype: DType,
+    emit_tape: bool,
+) -> Result<(MxArray, MxArray, MxArray, Option<MxArray>)> {
+    let expected_h = if packed_hist { 1 } else { num_seqs };
+    if num_seqs == 0 || hists.len() != expected_h || hists.len() > 4 {
+        return Err(Error::from_reason(
+            "inkling2_oproj_sconv_k4_ragged_attn_res: history slice count mismatch",
+        ));
+    }
+    if frozen_sources.len() > 7 {
+        return Err(Error::from_reason(format!(
+            "inkling2_oproj_sconv_k4_ragged_attn_res: expected 0..=7 frozen sources, got {}",
+            frozen_sources.len()
+        )));
+    }
+    let attn_res_output_f32 = match attn_res_out_dtype {
+        DType::Float32 => true,
+        DType::BFloat16 => false,
+        other => {
+            return Err(Error::from_reason(format!(
+                "inkling2_oproj_sconv_k4_ragged_attn_res: unsupported attn_res_out_dtype {other:?}"
+            )));
+        }
+    };
+    let num_seqs_u32 = u32::try_from(num_seqs).map_err(|_| {
+        Error::from_reason("inkling2_oproj_sconv_k4_ragged_attn_res: num_seqs exceeds u32::MAX")
+    })?;
+    let mut h_ptrs = [std::ptr::null_mut(); 4];
+    for (i, h) in hists.iter().enumerate() {
+        h_ptrs[i] = h.as_raw_ptr();
+    }
+    let mut f_ptrs = [std::ptr::null_mut(); 7];
+    for (i, s) in frozen_sources.iter().enumerate() {
+        f_ptrs[i] = s.as_raw_ptr();
+    }
+    let frozen_ptr = if frozen_sources.is_empty() {
+        std::ptr::null()
+    } else {
+        f_ptrs.as_ptr()
+    };
+    let mut out_y = std::ptr::null_mut();
+    let mut out_hist = std::ptr::null_mut();
+    let mut out_attn_res = std::ptr::null_mut();
+    let mut out_tape = std::ptr::null_mut();
+    let out_tape_ptr = if emit_tape {
+        &mut out_tape as *mut *mut mlx_sys::mlx_array
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: all input handles are live through the FFI call.
+    let ok = unsafe {
+        mlx_sys::mlx_inkling2_oproj_sconv_k4_ragged_attn_res(
+            y.as_raw_ptr(),
+            weight.as_raw_ptr(),
+            scales.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            conv_weight.as_raw_ptr(),
+            cu_seqlens.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            res_a.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            h_ptrs.as_ptr(),
+            num_seqs_u32,
+            packed_hist,
+            tree_rows.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            frozen_ptr,
+            frozen_sources.len() as u32,
+            query.as_raw_ptr(),
+            norm_weight.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr),
+            attn_res_eps,
+            norm_eps,
+            attn_res_output_f32,
+            &mut out_y,
+            &mut out_hist,
+            &mut out_attn_res,
+            out_tape_ptr,
+        )
+    };
+    if !ok {
+        return Err(Error::from_reason(
+            "mlx_inkling2_oproj_sconv_k4_ragged_attn_res failed",
+        ));
+    }
+    let y_out = MxArray::from_handle(out_y, "inkling2_oproj_sconv_k4_ragged_attn_res.y")?;
+    let h_out = MxArray::from_handle(out_hist, "inkling2_oproj_sconv_k4_ragged_attn_res.history")?;
+    let ar_out = MxArray::from_handle(
+        out_attn_res,
+        "inkling2_oproj_sconv_k4_ragged_attn_res.attn_res",
+    )?;
+    let tape_out = if emit_tape {
+        Some(MxArray::from_handle(
+            out_tape,
+            "inkling2_oproj_sconv_k4_ragged_attn_res.tape",
+        )?)
+    } else {
+        None
+    };
+    Ok((y_out, h_out, ar_out, tape_out))
 }
 
 /// Fused Inkling2 multi-sequence ragged causal k=4 ShortConv with optional FP32 residual epilogue
@@ -2075,6 +2293,81 @@ pub fn inkling2_grouped_moe_fused(
         router_input_is_weight,
         None,
     )
+}
+
+/// Batched `k=4` ShortConv rollback tape commit on Metal (1 MLX primitive for up to `128`
+/// streams, chunked into <= 8-stream concurrent dispatches inside one command encoder).
+///
+/// Reads potentially strided `hists_in[s]` (`[3, C]` BF16) and `rows_in[s]` (`[T, C]` BF16)
+/// directly and writes contiguous `[3, C]` BF16 rolling histories for every stream:
+/// - Tree mode (`accepted_nodes = Some(idx)`): commits `[keep]` arbitrary Int32 node indices
+///   (including empty `len == 0` paths).
+/// - Linear / contiguous mode (`accepted_nodes = None`): commits prefix `0..contiguous_keep`.
+///
+/// Returns `Ok(None)` when Metal is unavailable or inputs fall outside the fast-path contract
+/// so callers fall back cleanly per stream.
+pub fn inkling2_commit_short_conv_tapes(
+    hists_in: &[&MxArray],
+    rows_in: &[&MxArray],
+    accepted_nodes: Option<&MxArray>,
+    contiguous_keep: usize,
+) -> Result<Option<Vec<MxArray>>> {
+    let n = hists_in.len();
+    if !metal_is_available() || n == 0 || n != rows_in.len() || n > 128 {
+        return Ok(None);
+    }
+    let keep_i32 = if accepted_nodes.is_some() {
+        0
+    } else {
+        match i32::try_from(contiguous_keep) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        }
+    };
+    let h_ptrs: Vec<*mut mlx_sys::mlx_array> = hists_in.iter().map(|a| a.as_raw_ptr()).collect();
+    let r_ptrs: Vec<*mut mlx_sys::mlx_array> = rows_in.iter().map(|a| a.as_raw_ptr()).collect();
+    let nodes_ptr = accepted_nodes.map_or(std::ptr::null_mut(), MxArray::as_raw_ptr);
+    let mut out_ptrs: Vec<*mut mlx_sys::mlx_array> = vec![std::ptr::null_mut(); n];
+
+    // SAFETY: `h_ptrs`, `r_ptrs`, and `out_ptrs` all have length `n` and all input handles live
+    // for the duration of the FFI call; `nodes_ptr` may be null.
+    let ok = unsafe {
+        mlx_sys::mlx_inkling2_commit_short_conv_tapes(
+            h_ptrs.as_ptr(),
+            r_ptrs.as_ptr(),
+            n,
+            nodes_ptr,
+            keep_i32,
+            out_ptrs.as_mut_ptr(),
+        )
+    };
+    if !ok || out_ptrs.iter().any(|p| p.is_null()) {
+        for ptr in out_ptrs {
+            if !ptr.is_null() {
+                // SAFETY: non-null handles allocated by `mlx_inkling2_commit_short_conv_tapes`.
+                unsafe { mlx_sys::mlx_array_delete(ptr) };
+            }
+        }
+        return Ok(None);
+    }
+
+    let mut outs = Vec::with_capacity(n);
+    for (idx, ptr) in out_ptrs.iter_mut().enumerate() {
+        let handle = std::mem::replace(ptr, std::ptr::null_mut());
+        match MxArray::from_handle(handle, "inkling2_commit_short_conv_tapes") {
+            Ok(arr) => outs.push(arr),
+            Err(err) => {
+                for &rem in &out_ptrs[idx + 1..] {
+                    if !rem.is_null() {
+                        // SAFETY: unowned non-null handles still allocated by FFI.
+                        unsafe { mlx_sys::mlx_array_delete(rem) };
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(Some(outs))
 }
 
 #[cfg(test)]
@@ -7752,6 +8045,1159 @@ mod tests {
                         slot_slice(&orig_v, expected_src, h),
                         "strided valid test v_pool mismatch at slot={slot}, h={h}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_commit_short_conv_tapes_metal_matches_reference_prefix_and_tree() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        use crate::models::inkling2::short_conv::StreamShortConvTape;
+
+        let mut rng = Rng(0x7a9e_c0de);
+        let t = 8usize;
+        let keeps = [0usize, 1, 2, 3, 5, 8];
+        let tree_paths: [&[u32]; 5] = [&[], &[5], &[2, 7], &[1, 4, 6], &[0, 2, 3, 5, 6, 7, 1]];
+
+        for &(batch, c) in &[
+            (96usize, 1024usize),
+            (96, 2304),
+            (96, 13),
+            (1, 13),
+            (9, 1024),
+        ] {
+            let mut tapes = Vec::with_capacity(batch);
+            for _ in 0..batch {
+                let hist = MxArray::from_float32(&rng.vec(3 * c, 3.0), &[3, c as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let rows = MxArray::from_float32(&rng.vec(t * c, 3.0), &[t as i64, c as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                tapes.push(StreamShortConvTape {
+                    hist_before: hist,
+                    rows,
+                });
+            }
+            let h_refs: Vec<&MxArray> = tapes.iter().map(|st| &st.hist_before).collect();
+            let r_refs: Vec<&MxArray> = tapes.iter().map(|st| &st.rows).collect();
+
+            for &keep in &keeps {
+                let outs = inkling2_commit_short_conv_tapes(&h_refs, &r_refs, None, keep)
+                    .unwrap()
+                    .expect("Metal batched commit_prefix should dispatch");
+                assert_eq!(outs.len(), batch);
+                for (s, (tape, got)) in tapes.iter().zip(outs.iter()).enumerate() {
+                    let want = tape.commit_prefix(keep).unwrap();
+                    assert_eq!(got.shape().unwrap().as_ref(), &[3, c as i64]);
+                    assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                    let gv = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    let wv = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    assert_eq!(
+                        gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        wv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "prefix mismatch batch={batch} c={c} keep={keep} stream={s}"
+                    );
+                }
+            }
+
+            for &path in &tree_paths {
+                let path_i32: Vec<i32> = path.iter().map(|&n| n as i32).collect();
+                let nodes_arr = MxArray::from_int32(&path_i32, &[path_i32.len() as i64]).unwrap();
+                let outs = inkling2_commit_short_conv_tapes(&h_refs, &r_refs, Some(&nodes_arr), 0)
+                    .unwrap()
+                    .expect("Metal batched commit_tree should dispatch");
+                assert_eq!(outs.len(), batch);
+                for (s, (tape, got)) in tapes.iter().zip(outs.iter()).enumerate() {
+                    let want = tape.commit_tree(path, false).unwrap();
+                    assert_eq!(got.shape().unwrap().as_ref(), &[3, c as i64]);
+                    assert_eq!(got.dtype().unwrap(), DType::BFloat16);
+                    let gv = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    let wv = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    assert_eq!(
+                        gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        wv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "tree mismatch batch={batch} c={c} path={path:?} stream={s}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_commit_short_conv_tapes_metal_handles_strided_transposed_and_lazy_inputs() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        use crate::models::inkling2::short_conv::StreamShortConvTape;
+
+        let mut rng = Rng(0x57ad_1d01);
+        let t = 8usize;
+        let c = 1024usize;
+        let batch = 11usize; // exercises full 8-stream chunk + 3-stream tail chunk
+
+        let mut tapes = Vec::with_capacity(batch);
+        for s in 0..batch {
+            let (hist, rows) = match s % 4 {
+                0 => {
+                    // Aligned 2D strided slices (matches fused `qrgkv` slice layout: vec8 fast path).
+                    let h_big =
+                        MxArray::from_float32(&rng.vec(3 * (c + 256), 2.0), &[3, (c + 256) as i64])
+                            .unwrap()
+                            .astype(DType::BFloat16)
+                            .unwrap();
+                    let r_big = MxArray::from_float32(
+                        &rng.vec(t * (c + 256), 2.0),
+                        &[t as i64, (c + 256) as i64],
+                    )
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                    (
+                        h_big.slice(&[0, 128], &[3, (128 + c) as i64]).unwrap(),
+                        r_big
+                            .slice(&[0, 128], &[t as i64, (128 + c) as i64])
+                            .unwrap(),
+                    )
+                }
+                1 => {
+                    // Misaligned 2D strided slices (offset & stride not 16B-aligned -> scalar strided).
+                    let h_big =
+                        MxArray::from_float32(&rng.vec(3 * (c + 5), 2.0), &[3, (c + 5) as i64])
+                            .unwrap()
+                            .astype(DType::BFloat16)
+                            .unwrap();
+                    let r_big = MxArray::from_float32(
+                        &rng.vec(t * (c + 5), 2.0),
+                        &[t as i64, (c + 5) as i64],
+                    )
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                    (
+                        h_big.slice(&[0, 3], &[3, (3 + c) as i64]).unwrap(),
+                        r_big.slice(&[0, 3], &[t as i64, (3 + c) as i64]).unwrap(),
+                    )
+                }
+                2 => {
+                    // Transposed non-contiguous inputs (`strides(1) != 1` -> copy_gpu fallback).
+                    let h_t = MxArray::from_float32(&rng.vec(c * 3, 2.0), &[c as i64, 3])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap()
+                        .transpose(None)
+                        .unwrap();
+                    let r_t = MxArray::from_float32(&rng.vec(c * t, 2.0), &[c as i64, t as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap()
+                        .transpose(None)
+                        .unwrap();
+                    (h_t, r_t)
+                }
+                _ => {
+                    // Lazy GPU-produced inputs (verifies RAW barrier tracking in the same CB).
+                    let h_base = MxArray::from_float32(&rng.vec(3 * c, 2.0), &[3, c as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                    let r_base = MxArray::from_float32(&rng.vec(t * c, 2.0), &[t as i64, c as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
+                    let z_h = MxArray::zeros(&[3, c as i64], Some(DType::BFloat16)).unwrap();
+                    let z_r = MxArray::zeros(&[t as i64, c as i64], Some(DType::BFloat16)).unwrap();
+                    (h_base.add(&z_h).unwrap(), r_base.add(&z_r).unwrap())
+                }
+            };
+            tapes.push(StreamShortConvTape {
+                hist_before: hist,
+                rows,
+            });
+        }
+
+        let h_refs: Vec<&MxArray> = tapes.iter().map(|st| &st.hist_before).collect();
+        let r_refs: Vec<&MxArray> = tapes.iter().map(|st| &st.rows).collect();
+
+        // Lazy non-contiguous `accepted_nodes` (sliced stride-2 view over a GPU-produced Int32 array).
+        let path: [u32; 4] = [0, 3, 5, 7];
+        let backing = MxArray::from_int32(&[0, 99, 3, 88, 5, 77, 7, 66], &[4, 2]).unwrap();
+        let lazy_backing = backing
+            .add(&MxArray::zeros(&[4, 2], Some(DType::Int32)).unwrap())
+            .unwrap();
+        let strided_nodes = lazy_backing
+            .slice(&[0, 0], &[4, 1])
+            .unwrap()
+            .squeeze(Some(&[1]))
+            .unwrap();
+
+        let outs = inkling2_commit_short_conv_tapes(&h_refs, &r_refs, Some(&strided_nodes), 0)
+            .unwrap()
+            .expect("Metal batched commit with mixed layouts should dispatch");
+        assert_eq!(outs.len(), batch);
+        for (s, (tape, got)) in tapes.iter().zip(outs.iter()).enumerate() {
+            let want = tape.commit_tree(&path, false).unwrap();
+            let gv = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+            let wv = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+            assert_eq!(
+                gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                wv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "mixed-layout tree mismatch stream={s}"
+            );
+        }
+
+        for keep in [0usize, 1, 2, 5, 8] {
+            let outs = inkling2_commit_short_conv_tapes(&h_refs, &r_refs, None, keep)
+                .unwrap()
+                .expect("Metal batched prefix commit with mixed layouts should dispatch");
+            for (s, (tape, got)) in tapes.iter().zip(outs.iter()).enumerate() {
+                let want = tape.commit_prefix(keep).unwrap();
+                let gv = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                let wv = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+                assert_eq!(
+                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    wv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "mixed-layout prefix mismatch keep={keep} stream={s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inkling2_short_conv_tape_48_visits_metal_end_to_end_prefix_and_tree() {
+        if !unsafe { mlx_sys::mlx_metal_is_available() } {
+            return;
+        }
+        use crate::models::inkling2::short_conv::{
+            Inkling2ShortConvState, Inkling2ShortConvTape, StreamShortConvTape,
+        };
+
+        let mut rng = Rng(0x4848_1920);
+        let num_visits = 48usize;
+        let kv_dim = 1024usize;
+        let hidden = 2304usize;
+        let t = 8usize;
+
+        let mut tape = Inkling2ShortConvTape::new(num_visits);
+        let base_state =
+            Inkling2ShortConvState::new(num_visits, 4, kv_dim, hidden, DType::BFloat16).unwrap();
+
+        for visit in tape.visits.iter_mut().take(num_visits) {
+            let mk = |rng: &mut Rng, c: usize| -> StreamShortConvTape {
+                let hist_before = MxArray::from_float32(&rng.vec(3 * c, 2.0), &[3, c as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let rows = MxArray::from_float32(&rng.vec(t * c, 2.0), &[t as i64, c as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                StreamShortConvTape { hist_before, rows }
+            };
+            visit.k = Some(mk(&mut rng, kv_dim));
+            visit.v = Some(mk(&mut rng, kv_dim));
+            visit.attn_post = Some(mk(&mut rng, hidden));
+            visit.mlp_post = Some(mk(&mut rng, hidden));
+        }
+
+        // Prefix commits across all 192 streams (96 C=1024 + 96 C=2304).
+        for keep in [0usize, 1, 2, 3, 5, 8] {
+            let mut state = base_state.clone();
+            tape.commit_prefix(keep, &mut state).unwrap();
+            for v in 0..num_visits {
+                for (name, st, got) in [
+                    ("k", tape.visits[v].k.as_ref().unwrap(), &state.visits[v].k),
+                    ("v", tape.visits[v].v.as_ref().unwrap(), &state.visits[v].v),
+                    (
+                        "attn_post",
+                        tape.visits[v].attn_post.as_ref().unwrap(),
+                        &state.visits[v].attn_post,
+                    ),
+                    (
+                        "mlp_post",
+                        tape.visits[v].mlp_post.as_ref().unwrap(),
+                        &state.visits[v].mlp_post,
+                    ),
+                ] {
+                    let want = st.commit_prefix(keep).unwrap();
+                    let gv = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    let wv = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    assert_eq!(
+                        gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        wv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "48-visit prefix mismatch keep={keep} visit={v} stream={name}"
+                    );
+                }
+            }
+        }
+
+        // Tree commits across all 192 streams (empty, len 1, 2, 3, 7).
+        for path in [
+            &[][..],
+            &[4][..],
+            &[1, 6][..],
+            &[0, 3, 7][..],
+            &[0, 1, 2, 4, 5, 6, 7][..],
+        ] {
+            let mut state = base_state.clone();
+            tape.commit_tree(path, false, &mut state).unwrap();
+            for v in 0..num_visits {
+                for (name, st, got) in [
+                    ("k", tape.visits[v].k.as_ref().unwrap(), &state.visits[v].k),
+                    ("v", tape.visits[v].v.as_ref().unwrap(), &state.visits[v].v),
+                    (
+                        "attn_post",
+                        tape.visits[v].attn_post.as_ref().unwrap(),
+                        &state.visits[v].attn_post,
+                    ),
+                    (
+                        "mlp_post",
+                        tape.visits[v].mlp_post.as_ref().unwrap(),
+                        &state.visits[v].mlp_post,
+                    ),
+                ] {
+                    let want = st.commit_tree(path, false).unwrap();
+                    let gv = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    let wv = want.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    assert_eq!(
+                        gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        wv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "48-visit tree mismatch path={path:?} visit={v} stream={name}"
+                    );
+                }
+            }
+        }
+
+        // Bounds errors must match reference path identically.
+        let mut err_state = base_state.clone();
+        assert!(tape.commit_prefix(t + 1, &mut err_state).is_err());
+        assert!(
+            tape.commit_tree(&[0, t as u32], false, &mut err_state)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inkling2_paged_prefill_no_swa_never_drops_sliding_window() {
+        if !gpu_paged_available() {
+            return;
+        }
+        unsafe extern "C" {
+            fn mlx_inkling2_paged_prefill_test_set_force_no_swa(disable: bool);
+            fn mlx_inkling2_paged_prefill_test_split_guard(
+                is_int8_cache: bool,
+                int8_queries: bool,
+                use_r16: bool,
+                has_window: bool,
+                swa_split_supported: bool,
+            ) -> i32;
+        }
+
+        struct ForceNoSwaGuard;
+        impl Drop for ForceNoSwaGuard {
+            fn drop(&mut self) {
+                // SAFETY: thread-local test hook reset.
+                unsafe { mlx_inkling2_paged_prefill_test_set_force_no_swa(false) };
+            }
+        }
+
+        // 1. Direct guard check: INT8 sliding-window prefill MUST select `_swa` when supported
+        //    and MUST fail closed (-1) when `_swa` is unavailable — NEVER silently selecting the
+        //    unwindowed (`NoWindow=true`) kernel!
+        for use_r16 in [false, true] {
+            for int8_q in [false, true] {
+                assert_eq!(
+                    unsafe {
+                        mlx_inkling2_paged_prefill_test_split_guard(
+                            true, int8_q, use_r16, true, false,
+                        )
+                    },
+                    -1,
+                    "INT8 SWA without _swa pipeline must refuse unwindowed dispatch (r16={use_r16}, q8q={int8_q})"
+                );
+                assert_eq!(
+                    unsafe {
+                        mlx_inkling2_paged_prefill_test_split_guard(
+                            true, int8_q, use_r16, true, true,
+                        )
+                    },
+                    1,
+                    "INT8 SWA with _swa pipeline must dispatch _swa kernel (r16={use_r16}, q8q={int8_q})"
+                );
+                assert_eq!(
+                    unsafe {
+                        mlx_inkling2_paged_prefill_test_split_guard(
+                            true, int8_q, use_r16, false, false,
+                        )
+                    },
+                    0,
+                    "INT8 global (no window) may dispatch non-_swa kernel (r16={use_r16}, q8q={int8_q})"
+                );
+            }
+            // BF16 split kernel handles sliding-window dynamically (`NoWindow=false`).
+            assert_eq!(
+                unsafe {
+                    mlx_inkling2_paged_prefill_test_split_guard(false, false, use_r16, true, false)
+                },
+                0,
+                "BF16 SWA split kernel supports runtime sliding window (r16={use_r16})"
+            );
+        }
+
+        // 2. End-to-end GPU fallback check: force `_swa` probe failure on this thread and verify
+        //    `inkling2_paged_prefill_mpp_supported()` reports `false` and
+        //    `inkling2_paged_prefill_attention` cleanly falls back to window-aware attention
+        //    matching `ref_varlen_attention` (output & LSE) on `ctx > window` with NaN-poisoned
+        //    evicted pages!
+        let _guard = ForceNoSwaGuard;
+        unsafe { mlx_inkling2_paged_prefill_test_set_force_no_swa(true) };
+        assert!(
+            !inkling2_paged_prefill_mpp_supported(),
+            "inkling2_paged_prefill_mpp_supported must return false when _swa split is unavailable"
+        );
+
+        let num_q_heads = 6usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 128usize;
+        let rel_extent = 1024usize;
+        let bs = 32usize;
+        let swa = 1024usize;
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+        for &(committed, rows, splits, int8_queries) in &[
+            (1500usize, 40usize, 1usize, false),
+            (1500usize, 40usize, 4usize, true),
+            (1200usize, 8usize, 4usize, false),
+        ] {
+            let mut rng = Rng(0x5AA0 + committed as u64 + rows as u64 + splits as u64);
+            let total_tokens = committed + rows;
+            let used_blocks = total_tokens.div_ceil(bs);
+            let num_blocks = used_blocks + 2;
+            let mut pool = build_pool(
+                Inkling2KvDtype::Int8,
+                bs,
+                num_kv_heads,
+                head_dim,
+                num_blocks,
+            );
+            let mut table: Vec<i32> = (0..used_blocks)
+                .map(|lb| (used_blocks - lb) as i32)
+                .collect();
+            let slots: Vec<i64> = (0..total_tokens)
+                .map(|t| (table[t / bs] as usize * bs + t % bs) as i64)
+                .collect();
+
+            let k_arr = MxArray::from_float32(
+                &rng.vec(total_tokens * num_kv_heads * head_dim, 0.35),
+                &[total_tokens as i64, num_kv_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let v_arr = MxArray::from_float32(
+                &rng.vec(total_tokens * num_kv_heads * head_dim, 0.35),
+                &[total_tokens as i64, num_kv_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            store_kv(
+                &mut pool,
+                &k_arr,
+                &v_arr,
+                &slots,
+                bs,
+                num_kv_heads,
+                head_dim,
+                Inkling2KvDtype::Int8,
+            );
+
+            // Poison all evicted blocks (< first needed window block) with block 0 NaNs to prove
+            // the window-aware fallback enforces the sliding-window mask and ignores evicted KV!
+            let first_needed_block = (committed + 1 - swa) / bs;
+            for entry in table.iter_mut().take(first_needed_block) {
+                *entry = 0;
+            }
+
+            let q_arr = MxArray::from_float32(
+                &rng.vec(rows * num_q_heads * head_dim, 0.35),
+                &[rows as i64, num_q_heads as i64, head_dim as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let rel_bias_arr = MxArray::from_float32(
+                &rng.vec(rows * num_q_heads * rel_extent, 0.5),
+                &[rows as i64, num_q_heads as i64, rel_extent as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let bt_arr = MxArray::from_int32(&table, &[table.len() as i64]).unwrap();
+            let pass = if rows <= 8 {
+                Pass::Verify
+            } else {
+                Pass::Prefill
+            };
+            let ws_floats = prefill_plan::workspace_floats(
+                rows as u32,
+                splits as u32,
+                num_q_heads as u32,
+                head_dim as u32,
+            );
+            let workspace = MxArray::zeros(&[ws_floats as i64], Some(DType::Float32)).unwrap();
+
+            let (got_out, got_lse, _) = inkling2_paged_prefill_attention(
+                &q_arr,
+                &pool.k_pool,
+                &pool.v_pool,
+                &pool.k_scale,
+                &pool.v_scale,
+                &bt_arr,
+                &workspace,
+                Some(&rel_bias_arr),
+                committed as i32,
+                splits as i32,
+                pass.max_splits() as i32,
+                bs as i32,
+                num_q_heads as i32,
+                num_kv_heads as i32,
+                head_dim as i32,
+                swa as i32,
+                rel_extent as i32,
+                Inkling2KvDtype::Int8,
+                int8_queries,
+                scale,
+            )
+            .unwrap();
+
+            let (ref_out, ref_lse) = ref_varlen_attention(
+                &q_arr.to_float32().unwrap(),
+                &[k_arr.to_float32().unwrap().to_vec()],
+                &[v_arr.to_float32().unwrap().to_vec()],
+                &[0, rows as i32],
+                &[total_tokens as i32],
+                &rel_bias_arr.to_float32().unwrap(),
+                rel_extent,
+                swa,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                scale,
+            );
+            let got_out_v = got_out.to_float32().unwrap();
+            let got_lse_v = got_lse.to_float32().unwrap();
+            assert!(
+                got_out_v.iter().all(|v| v.is_finite()),
+                "no-swa fallback produced non-finite output (rows={rows}, splits={splits})"
+            );
+            assert!(
+                got_lse_v.iter().all(|v| v.is_finite()),
+                "no-swa fallback produced non-finite lse (rows={rows}, splits={splits})"
+            );
+            let out_diff = max_abs_diff(&got_out_v, &ref_out);
+            let lse_diff = max_abs_diff(&got_lse_v, &ref_lse);
+            assert!(
+                out_diff <= 2.5e-2,
+                "no-swa fallback out_diff={out_diff} > 2.5e-2 (rows={rows}, splits={splits}, q8q={int8_queries})"
+            );
+            assert!(
+                lse_diff <= 6e-2,
+                "no-swa fallback lse_diff={lse_diff} > 6e-2 (rows={rows}, splits={splits}, q8q={int8_queries})"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inkling2_loop_ctrl_fused_atomic_split_stress_bit_exact() {
+        if !metal_available() {
+            return;
+        }
+        const ATTN_RES_EPS: f32 = 1e-6;
+        let norm_eps = 1e-6_f32;
+        let rank = 64usize;
+        let mut rng = Rng(0x100B_C7A1);
+
+        // Exercise both D=256 (8 D-tiles) and realistic D=2304 (72 D-tiles -> heavy concurrent
+        // multi-TG `split_arrive_last` contention!) across 64 back-to-back iterations reusing the
+        // persistent per-stream scratch (`h`, `blended`, `partial_sq`, `counters`).
+        for &d in &[256usize, 2304usize] {
+            let down_1 =
+                MxArray::from_float32(&rng.vec(rank * 2 * d, 0.05), &[rank as i64, (2 * d) as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+            let gf_1 =
+                MxArray::from_float32(&rng.vec(2 * d * rank, 0.05), &[(2 * d) as i64, rank as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+            let nw_1 = MxArray::from_float32(&rng.vec(d, 1.0), &[d as i64]).unwrap();
+
+            let down_3 = MxArray::from_float32(
+                &rng.vec(3 * rank * 2 * d, 0.05),
+                &[3, rank as i64, (2 * d) as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let gf_3 = MxArray::from_float32(
+                &rng.vec(3 * 2 * d * rank, 0.05),
+                &[3, (2 * d) as i64, rank as i64],
+            )
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+            let nw_3 = MxArray::from_float32(&rng.vec(3 * d, 1.0), &[3, d as i64]).unwrap();
+
+            let t_schedule = [1usize, 8, 16, 32];
+            for iter in 0..64usize {
+                let t = t_schedule[iter % t_schedule.len()];
+                let out_dtype = if iter % 2 == 0 {
+                    DType::BFloat16
+                } else {
+                    DType::Float32
+                };
+
+                // A. Single-stream (`inkling2_loop_ctrl_up_blend_norm_{bf16,f32}`)
+                let dest_1 =
+                    MxArray::from_float32(&rng.vec(t * d, 1.2), &[t as i64, d as i64]).unwrap();
+                let msg_1 =
+                    MxArray::from_float32(&rng.vec(t * d, 1.2), &[t as i64, d as i64]).unwrap();
+                let got_1 = inkling2_loop_ctrl_fused_single(
+                    &dest_1,
+                    &msg_1,
+                    &down_1,
+                    &gf_1,
+                    &nw_1,
+                    ATTN_RES_EPS,
+                    norm_eps,
+                    out_dtype,
+                )
+                .unwrap();
+                let ref_h1 =
+                    inkling2_loop_ctrl_down(&dest_1, &msg_1, &down_1, ATTN_RES_EPS).unwrap();
+                let ref_1 = inkling2_loop_ctrl_up_blend_norm(
+                    &ref_h1, &gf_1, &dest_1, &msg_1, &nw_1, norm_eps, out_dtype,
+                )
+                .unwrap();
+                let got_1_bits: Vec<u32> = got_1
+                    .to_float32()
+                    .unwrap()
+                    .as_ref()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                let ref_1_bits: Vec<u32> = ref_1
+                    .to_float32()
+                    .unwrap()
+                    .as_ref()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                assert_eq!(
+                    got_1_bits, ref_1_bits,
+                    "LoopCtrlFused single mismatch at D={d} iter={iter} T={t} dtype={out_dtype:?}"
+                );
+
+                // B. Split3 QKV (`inkling2_loop_ctrl_up_blend_norm_split3_{bf16,f32}`) with
+                //    non-zero `msg_stream_offset` into a batched `[8, T, D]` cross-pass buffer!
+                let stream_off = if iter % 3 == 0 { 4usize } else { 0usize };
+                let dest_3 = if iter % 4 == 0 {
+                    // Broadcast S_dest = 1 (SWA style)
+                    MxArray::from_float32(&rng.vec(t * d, 1.2), &[t as i64, d as i64]).unwrap()
+                } else {
+                    // Full 3-stream dest (Global style)
+                    MxArray::from_float32(&rng.vec(3 * t * d, 1.2), &[3, t as i64, d as i64])
+                        .unwrap()
+                };
+                let msgs_8 =
+                    MxArray::from_float32(&rng.vec(8 * t * d, 1.2), &[8, t as i64, d as i64])
+                        .unwrap();
+                let msgs_3 = msgs_8
+                    .slice(
+                        &[stream_off as i64, 0, 0],
+                        &[(stream_off + 3) as i64, t as i64, d as i64],
+                    )
+                    .unwrap();
+                let (gq, gk, gv) = inkling2_loop_ctrl_fused_qkv_at(
+                    &dest_3,
+                    &msgs_8,
+                    stream_off,
+                    &down_3,
+                    &gf_3,
+                    &nw_3,
+                    ATTN_RES_EPS,
+                    norm_eps,
+                    out_dtype,
+                )
+                .unwrap();
+                let ref_h3 =
+                    inkling2_loop_ctrl_down(&dest_3, &msgs_3, &down_3, ATTN_RES_EPS).unwrap();
+                let ref_3 = inkling2_loop_ctrl_up_blend_norm(
+                    &ref_h3, &gf_3, &dest_3, &msgs_3, &nw_3, norm_eps, out_dtype,
+                )
+                .unwrap();
+                let ref_3_v = ref_3.to_float32().unwrap();
+                for (s_idx, got_s) in [gq, gk, gv].iter().enumerate() {
+                    let got_bits: Vec<u32> = got_s
+                        .to_float32()
+                        .unwrap()
+                        .as_ref()
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect();
+                    let ref_bits: Vec<u32> = ref_3_v[s_idx * t * d..(s_idx + 1) * t * d]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect();
+                    assert_eq!(
+                        got_bits, ref_bits,
+                        "LoopCtrlFused split3 stream={s_idx} mismatch at D={d} iter={iter} T={t} off={stream_off} dtype={out_dtype:?}"
+                    );
+                }
+
+                // C. Single-stream (`inkling2_loop_ctrl_fused_single_at`) with non-zero
+                //    `msg_stream_offset` into the same batched `[8, T, D]` cross-pass buffer!
+                let single_off = (stream_off + 3) % 8;
+                let msg_s1 = msgs_8
+                    .slice(
+                        &[single_off as i64, 0, 0],
+                        &[(single_off + 1) as i64, t as i64, d as i64],
+                    )
+                    .unwrap()
+                    .squeeze(Some(&[0]))
+                    .unwrap();
+                let got_s1 = inkling2_loop_ctrl_fused_single_at(
+                    &dest_1,
+                    &msgs_8,
+                    single_off,
+                    &down_1,
+                    &gf_1,
+                    &nw_1,
+                    ATTN_RES_EPS,
+                    norm_eps,
+                    out_dtype,
+                )
+                .unwrap();
+                let ref_hs1 =
+                    inkling2_loop_ctrl_down(&dest_1, &msg_s1, &down_1, ATTN_RES_EPS).unwrap();
+                let ref_s1 = inkling2_loop_ctrl_up_blend_norm(
+                    &ref_hs1, &gf_1, &dest_1, &msg_s1, &nw_1, norm_eps, out_dtype,
+                )
+                .unwrap();
+                let got_s1_bits: Vec<u32> = got_s1
+                    .to_float32()
+                    .unwrap()
+                    .as_ref()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                let ref_s1_bits: Vec<u32> = ref_s1
+                    .to_float32()
+                    .unwrap()
+                    .as_ref()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                assert_eq!(
+                    got_s1_bits, ref_s1_bits,
+                    "LoopCtrlFused single_at mismatch at D={d} iter={iter} T={t} off={single_off} dtype={out_dtype:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inkling2_grouped_moe_unified_nax_m16_accuracy() {
+        if !inkling2_grouped_moe_available(16) {
+            return;
+        }
+        // Exercises `use_unified_m16` (`D % 256 == 0, I % 128 == 0, M in 9..=32`) for BOTH
+        // NVFP4 and Sym-Q8_0 (split & interleaved) at M=16 and M=32 with forced high-skew
+        // routing covering `r = 0`, `r = 1..=3` (SIMD light), `r = 4..=16` (NAX heavy single
+        // tile with padding rows), AND `r = 17..=32` (multi-tile: 16+1, 16+2, 16+9, 16+16)!
+        let mut rng = Rng(0xD256_1128_0016);
+        let d = 256usize;
+        let inter = 128usize;
+        let e = 16usize;
+        let top_k = 4usize;
+        let gate_cap = 4.0_f32;
+        let up_cap = 25.0_f32;
+        let route_scale = 8.0_f32;
+
+        let gu_w_f32 = MxArray::from_float32(
+            &rng.vec(e * (2 * inter) * d, 0.25),
+            &[e as i64, (2 * inter) as i64, d as i64],
+        )
+        .unwrap();
+        let dn_w_f32 = MxArray::from_float32(
+            &rng.vec(e * d * inter, 0.25),
+            &[e as i64, d as i64, inter as i64],
+        )
+        .unwrap();
+
+        let quantize_tensor = |w: &MxArray, gs: i32, bits: i32, mode: &std::ffi::CStr| {
+            let mut out_q = std::ptr::null_mut();
+            let mut out_s = std::ptr::null_mut();
+            let mut out_b = std::ptr::null_mut();
+            unsafe {
+                mlx_sys::mlx_quantize(
+                    w.as_raw_ptr(),
+                    gs,
+                    bits,
+                    mode.as_ptr(),
+                    &mut out_q,
+                    &mut out_s,
+                    &mut out_b,
+                );
+            }
+            let q = MxArray::from_handle(out_q, "q").unwrap();
+            let s = MxArray::from_handle(out_s, "s").unwrap();
+            let b = if out_b.is_null() {
+                None
+            } else {
+                Some(MxArray::from_handle(out_b, "b").unwrap())
+            };
+            (q, s, b)
+        };
+
+        let (nv_gu_w, nv_gu_s, _) = quantize_tensor(&gu_w_f32, 16, 4, c"nvfp4");
+        let (nv_dn_w, nv_dn_s, _) = quantize_tensor(&dn_w_f32, 16, 4, c"nvfp4");
+        let nv_gu_outer = MxArray::from_float32(
+            &(0..e).map(|i| 0.55 + 0.04 * i as f32).collect::<Vec<_>>(),
+            &[e as i64],
+        )
+        .unwrap();
+        let nv_dn_outer = MxArray::from_float32(
+            &(0..e).map(|i| 0.72 + 0.025 * i as f32).collect::<Vec<_>>(),
+            &[e as i64],
+        )
+        .unwrap();
+
+        let (q8_gu_w, q8_gu_s, _) = quantize_tensor(&gu_w_f32, 32, 8, c"affine");
+        let (q8_dn_w, q8_dn_s, _) = quantize_tensor(&dn_w_f32, 32, 8, c"affine");
+        let q8s_gu_s = q8_gu_s.astype(DType::Float16).unwrap();
+        let q8s_dn_s = q8_dn_s.astype(DType::Float16).unwrap();
+
+        let router_bias = MxArray::from_float32(&rng.vec(e, 0.05), &[e as i64]).unwrap();
+        let post_conv_w = MxArray::from_float32(&rng.vec(d * 4, 0.35), &[d as i64, 4]).unwrap();
+
+        let bf16_ulp_dist = |a: f32, b: f32| -> u32 {
+            let ord = |x: f32| -> u16 {
+                let bits = half::bf16::from_f32(x).to_bits();
+                if (bits & 0x8000) != 0 {
+                    !bits
+                } else {
+                    bits ^ 0x8000
+                }
+            };
+            u32::from(ord(a).abs_diff(ord(b)))
+        };
+
+        let build_skewed_logits = |rows: usize| -> (MxArray, Vec<usize>) {
+            let mut logits = vec![-10.0_f32; rows * e];
+            let mut counts = vec![0usize; e];
+            for row in 0..rows {
+                let chosen: [usize; 4] = if rows == 16 {
+                    let s0 = 0usize; // r = 16 (full NAX tile)
+                    let s1 = if row < 11 { 1 } else { 2 }; // r = 11 (NAX), r = 5 (NAX)
+                    let s2 = match row {
+                        0..4 => 3, // r = 4 (NAX)
+                        4..7 => 4, // r = 3 (SIMD)
+                        7..9 => 5, // r = 2 (SIMD)
+                        9 => 6,    // r = 1 (SIMD)
+                        _ => 7,    // r = 6 (NAX)
+                    };
+                    let s3 = match row {
+                        0..3 => 8, // r = 3 (SIMD)
+                        3..5 => 9, // r = 2 (SIMD)
+                        5 => 10,   // r = 1 (SIMD)
+                        _ => 11,   // r = 10 (NAX)
+                    };
+                    [s0, s1, s2, s3]
+                } else {
+                    // rows == 32: hits r = 0, 1, 2, 3, 4, 5, 7, 13, 17(16+1), 18(16+2), 25(16+9), 32(16+16)!
+                    let s0 = 0usize; // r = 32 (2x16 full NAX)
+                    let s1 = if row < 25 { 1 } else { 2 }; // r = 25 (16+9 NAX+NAX), r = 7 (NAX)
+                    let s2 = if row < 18 {
+                        3 // r = 18 (16 NAX + 2 SIMD tail!)
+                    } else if row < 31 {
+                        4 // r = 13 (NAX)
+                    } else {
+                        5 // r = 1 (SIMD)
+                    };
+                    let s3 = match row {
+                        0..17 => 6,  // r = 17 (16 NAX + 1 SIMD tail!)
+                        17..21 => 7, // r = 4 (NAX)
+                        21..24 => 8, // r = 3 (SIMD)
+                        24..26 => 9, // r = 2 (SIMD)
+                        26 => 10,    // r = 1 (SIMD)
+                        _ => 11,     // r = 5 (NAX)
+                    };
+                    [s0, s1, s2, s3]
+                };
+                for (slot_idx, &exp) in chosen.iter().enumerate() {
+                    logits[row * e + exp] = 6.0 - 0.3 * (slot_idx as f32) + 0.01 * (row as f32);
+                    counts[exp] += 1;
+                }
+            }
+            assert!(counts.contains(&0), "need unused expert");
+            assert!(counts.iter().any(|&c| (1..=3).contains(&c)), "need r=1..3");
+            assert!(
+                counts.iter().any(|&c| (4..=16).contains(&c)),
+                "need r=4..16"
+            );
+            if rows == 32 {
+                assert!(
+                    counts
+                        .iter()
+                        .any(|&c| c > 16 && (1..=3).contains(&(c % 16))),
+                    "M=32 must test multi-tile NAX+SIMD tail: {counts:?}"
+                );
+                assert!(
+                    counts
+                        .iter()
+                        .any(|&c| c > 16 && (4..=15).contains(&(c % 16))),
+                    "M=32 must test multi-tile NAX+NAX tail: {counts:?}"
+                );
+                assert!(
+                    counts.contains(&32),
+                    "M=32 must test full 2x16 multi-tile expert: {counts:?}"
+                );
+            }
+            let arr = MxArray::from_float32(&logits, &[rows as i64, e as i64]).unwrap();
+            (arr, counts)
+        };
+
+        let cases: &[(usize, &[usize])] = &[(16, &[0, 4, 8, 12, 16]), (32, &[0, 8, 16, 24, 32])];
+
+        for &(rows, cu) in cases {
+            let num_seqs = cu.len() - 1;
+            let x = MxArray::from_float32(&rng.vec(rows * d, 0.5), &[rows as i64, d as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let (logits, _counts) = build_skewed_logits(rows);
+            let res = MxArray::from_float32(&rng.vec(rows * d, 0.5), &[rows as i64, d as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let cu_i32: Vec<i32> = cu.iter().map(|&v| v as i32).collect();
+            let cu_arr = MxArray::from_int32(&cu_i32, &[cu_i32.len() as i64]).unwrap();
+            let hists: Vec<MxArray> = (0..num_seqs)
+                .map(|_| {
+                    MxArray::from_float32(&rng.vec(3 * d, 0.4), &[3, d as i64])
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap()
+                })
+                .collect();
+            let h_refs: Vec<&MxArray> = hists.iter().collect();
+
+            for &(quant_mode, sym_q8) in &[
+                (Inkling2MoeQuantMode::Nvfp4, false),
+                (Inkling2MoeQuantMode::Q8, true),
+            ] {
+                let (gu_w, gu_s, gu_aux, dn_w, dn_s, dn_aux, dn_outer) = match quant_mode {
+                    Inkling2MoeQuantMode::Nvfp4 => (
+                        &nv_gu_w,
+                        &nv_gu_s,
+                        Some(&nv_gu_outer),
+                        &nv_dn_w,
+                        &nv_dn_s,
+                        None,
+                        Some(&nv_dn_outer),
+                    ),
+                    Inkling2MoeQuantMode::Q8 => {
+                        (&q8_gu_w, &q8s_gu_s, None, &q8_dn_w, &q8s_dn_s, None, None)
+                    }
+                    _ => unreachable!(),
+                };
+
+                let (topk, gamma) =
+                    inkling2_moe_route(&logits, Some(&router_bias), dn_outer, top_k, route_scale)
+                        .unwrap();
+
+                for &interleaved in &[false, true] {
+                    // 1. Independent M=1 SIMD reference (row-by-row; M=1 never runs unified_nax_m16!)
+                    let mut m1_rows = Vec::with_capacity(rows);
+                    for row in 0..rows {
+                        let xr = x
+                            .slice(&[row as i64, 0], &[(row + 1) as i64, d as i64])
+                            .unwrap();
+                        let kr = topk
+                            .slice(&[row as i64, 0], &[(row + 1) as i64, top_k as i64])
+                            .unwrap();
+                        let gr = gamma
+                            .slice(&[row as i64, 0], &[(row + 1) as i64, top_k as i64])
+                            .unwrap();
+                        let mr = inkling2_grouped_moe(
+                            &xr,
+                            &kr,
+                            &gr,
+                            gu_w,
+                            gu_s,
+                            gu_aux,
+                            dn_w,
+                            dn_s,
+                            dn_aux,
+                            quant_mode,
+                            quant_mode,
+                            interleaved,
+                            gate_cap,
+                            up_cap,
+                            true,
+                        )
+                        .unwrap();
+                        m1_rows.push(mr);
+                    }
+                    let m1_refs: Vec<&MxArray> = m1_rows.iter().collect();
+                    let moe_simd_ref = MxArray::concatenate_many(m1_refs, Some(0)).unwrap();
+                    let (y_simd_ref, hist_simd_ref) = inkling2_sconv_k4_ragged(
+                        &moe_simd_ref,
+                        &post_conv_w,
+                        None,
+                        Some(&cu_arr),
+                        Some(&res),
+                        None,
+                        &h_refs,
+                        num_seqs,
+                        false,
+                    )
+                    .unwrap();
+
+                    // 2. Unified m16 via `inkling2_grouped_moe` AND `inkling2_grouped_moe_fused`
+                    let moe_grouped = inkling2_grouped_moe(
+                        &x,
+                        &topk,
+                        &gamma,
+                        gu_w,
+                        gu_s,
+                        gu_aux,
+                        dn_w,
+                        dn_s,
+                        dn_aux,
+                        quant_mode,
+                        quant_mode,
+                        interleaved,
+                        gate_cap,
+                        up_cap,
+                        true,
+                    )
+                    .unwrap();
+                    let (y_grouped, hist_grouped) = inkling2_sconv_k4_ragged(
+                        &moe_grouped,
+                        &post_conv_w,
+                        None,
+                        Some(&cu_arr),
+                        Some(&res),
+                        None,
+                        &h_refs,
+                        num_seqs,
+                        false,
+                    )
+                    .unwrap();
+                    let (y_fused, hist_fused, tape_fused) = inkling2_grouped_moe_fused(
+                        &x,
+                        &logits,
+                        Some(&router_bias),
+                        dn_outer,
+                        gu_w,
+                        gu_s,
+                        gu_aux,
+                        dn_w,
+                        dn_s,
+                        dn_aux,
+                        &post_conv_w,
+                        Some(&res),
+                        cu,
+                        &h_refs,
+                        num_seqs,
+                        false,
+                        top_k,
+                        route_scale,
+                        quant_mode,
+                        quant_mode,
+                        interleaved,
+                        gate_cap,
+                        up_cap,
+                        true,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                    let tape_fused = tape_fused.expect("tape requested");
+
+                    // 2a. `grouped_moe_fused` MUST be 0-ULP bit-exact vs `grouped_moe` + `sconv`.
+                    assert_eq!(
+                        y_fused.to_float32().unwrap().as_ref(),
+                        y_grouped.to_float32().unwrap().as_ref(),
+                        "unified_m16 fused vs grouped y mismatch (mode={quant_mode:?}, sym={sym_q8}, il={interleaved}, M={rows})"
+                    );
+                    assert_eq!(
+                        hist_fused.to_float32().unwrap().as_ref(),
+                        hist_grouped.to_float32().unwrap().as_ref(),
+                        "unified_m16 fused vs grouped hist mismatch (mode={quant_mode:?}, sym={sym_q8}, il={interleaved}, M={rows})"
+                    );
+                    assert_eq!(
+                        tape_fused.to_float32().unwrap().as_ref(),
+                        moe_grouped.to_float32().unwrap().as_ref(),
+                        "unified_m16 fused vs grouped tape mismatch (mode={quant_mode:?}, sym={sym_q8}, il={interleaved}, M={rows})"
+                    );
+
+                    // 2b. Compare unified_m16 outputs (`tape`, `y`, `hist`) against independent M=1 SIMD ref!
+                    for (tensor_name, got_arr, ref_arr) in [
+                        ("tape", &tape_fused, &moe_simd_ref),
+                        ("y", &y_fused, &y_simd_ref),
+                        ("hist", &hist_fused, &hist_simd_ref),
+                    ] {
+                        let gv = got_arr.to_float32().unwrap();
+                        let rv = ref_arr.to_float32().unwrap();
+                        assert!(
+                            gv.iter().all(|v| v.is_finite()),
+                            "unified_m16 produced non-finite {tensor_name} (mode={quant_mode:?}, il={interleaved}, M={rows})"
+                        );
+                        let mut max_abs = 0.0_f32;
+                        let mut max_rel = 0.0_f32;
+                        let mut max_ulp = 0u32;
+                        let mut max_near_zero_abs = 0.0_f32;
+                        let mut sum_sq = 0.0_f64;
+                        let max_ref = rv.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+                        let ulp_floor = (0.1 * max_ref).max(0.25);
+                        for (&a, &b) in gv.iter().zip(rv.iter()) {
+                            let ae = (a - b).abs();
+                            max_abs = max_abs.max(ae);
+                            let denom = a.abs().max(b.abs()).max(1.0_f32);
+                            max_rel = max_rel.max(ae / denom);
+                            sum_sq += f64::from(ae) * f64::from(ae);
+                            if b.abs() >= ulp_floor {
+                                max_ulp = max_ulp.max(bf16_ulp_dist(a, b));
+                            } else {
+                                max_near_zero_abs = max_near_zero_abs.max(ae);
+                            }
+                        }
+                        let rmse = (sum_sq / gv.len().max(1) as f64).sqrt() as f32;
+                        eprintln!(
+                            "  [unified_m16 {quant_mode:?} il={interleaved} M={rows:2} {tensor_name:4}] max_ref={max_ref:.4} max_abs={max_abs:.5} max_rel={max_rel:.5} rmse={rmse:.6} max_bf16_ulp={max_ulp}"
+                        );
+                        assert!(
+                            max_ulp <= 2
+                                && max_near_zero_abs <= 0.02
+                                && max_abs <= 0.02
+                                && max_rel <= 0.02
+                                && rmse <= 0.005,
+                            "unified_m16 {tensor_name} accuracy exceeded bound (mode={quant_mode:?}, sym={sym_q8}, il={interleaved}, M={rows}): max_abs={max_abs}, max_rel={max_rel}, rmse={rmse}, max_bf16_ulp={max_ulp}, near_zero={max_near_zero_abs}"
+                        );
+                    }
                 }
             }
         }

@@ -1383,9 +1383,9 @@ mod paged_dflash2_tests {
     }
 
     /// A sampled MoE DFlash2 whole turn takes the route the stepper
-    /// documents: an unpenalized turn with `top_k` 1-256 walks its draft on
+    /// documents: an unpenalized turn with `top_k` in 0-256 walks its draft on
     /// the host and accepts every cycle on the device rows; a penalized turn
-    /// and a `top_k` 0 turn keep the filter chain. On the rows, a seed
+    /// and a `top_k > 256` turn keep the filter chain. On the rows, a seed
     /// repeats its tokens, another seed draws others, and a restored prefix
     /// gives the tokens of a cold one.
     #[test]
@@ -1399,20 +1399,21 @@ mod paged_dflash2_tests {
         let _ctx = StreamContext::new(Stream::generation());
         let seed = 0x5_8101;
         let first = prompt(40);
-        let (rows, accepts) = moe_product_turn(
-            &mut tiny_paged_int8_moe_dflash_inner(seed),
-            &first,
-            &sampled_config(24),
-        )?;
-        assert!(
-            rows >= 3 && accepts == (0, 0),
-            "the device rows: {rows} cycles, (device, host) accepts {accepts:?}"
-        );
-        let mut penalized = sampled_config(24);
-        penalized.repetition_penalty = Some(1.1);
         let mut unbounded = sampled_config(24);
         unbounded.top_k = Some(0);
-        for (tag, config) in [("penalized", penalized), ("top_k 0", unbounded)] {
+        for (tag, config) in [("top_k 20", sampled_config(24)), ("top_k 0", unbounded)] {
+            let (rows, accepts) =
+                moe_product_turn(&mut tiny_paged_int8_moe_dflash_inner(seed), &first, &config)?;
+            assert!(
+                rows >= 3 && accepts == (0, 0),
+                "{tag}: the device rows: {rows} cycles, (device, host) accepts {accepts:?}"
+            );
+        }
+        let mut penalized = sampled_config(24);
+        penalized.repetition_penalty = Some(1.1);
+        let mut wide_top_k = sampled_config(24);
+        wide_top_k.top_k = Some(257);
+        for (tag, config) in [("penalized", penalized), ("top_k 257", wide_top_k)] {
             let (rows, (device, host)) =
                 moe_product_turn(&mut tiny_paged_int8_moe_dflash_inner(seed), &first, &config)?;
             assert!(

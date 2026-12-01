@@ -9,10 +9,16 @@ use crate::engine::backend::{
     DsparkBackend, DsparkProposal, DsparkStepper, DsparkTreeGreedyResult, DsparkVerifyOutput,
     PagedBackend,
 };
-use crate::engine::dspark_turn::PagedDsparkBackend;
+use crate::engine::dspark_turn::{
+    ActiveTreeVerifyContext, PagedDsparkBackend, active_tree_verify_context,
+};
 use crate::engine::params::ChatParams;
+use crate::engine::penalties::mask_suppressed_token;
 use crate::engine::spec_paged::{SpecPagedCache, VerifyTicket};
-use crate::models::qwen3_5::verify_tree::cuda::{TreeLookupSource, finalize_tree_greedy_walk};
+use crate::models::qwen3_5::verify_tree::{
+    MAX_TREE_NODES,
+    cuda::{TreeLookupSource, finalize_tree_greedy_walk},
+};
 use crate::stream::{Stream, StreamContext};
 use crate::transformer::paged_kv_cache_adapter::{PagedRaggedRow, SeqId};
 
@@ -23,6 +29,10 @@ use super::dflash2::{
 use super::dspark::{AdaptiveDraftDepth, Inkling2DsparkContext};
 use super::model::Inkling2Inner;
 use super::paged_forward::Inkling2VerifyTreeInput;
+use super::sampled_tree::{
+    Inkling2CostCurveOverrides, build_sampled_verify_tree_with_budget, finalize_sampled_tree_walk,
+    plan_sampled_verify_tree_size, submit_sampled_tree_rows,
+};
 use super::short_conv::Inkling2ShortConvTape;
 
 /// Open verify-tree (or adaptive zero-sync 1D fast-path) state held between
@@ -48,6 +58,7 @@ pub(crate) struct Inkling2DsparkStepper<'a> {
     adaptive_depth: AdaptiveDraftDepth,
     tap_visits: Vec<usize>,
     tree_policy: Inkling2VerifyTreePolicy,
+    cost_overrides: Inkling2CostCurveOverrides,
     ar_fallback: bool,
     open_ticket: Option<VerifyTicket>,
     open_tape: Option<Inkling2ShortConvTape>,
@@ -392,6 +403,329 @@ impl Inkling2DsparkStepper<'_> {
         }
         Ok(())
     }
+
+    fn verify_tree_sampled(
+        &mut self,
+        anchor: u32,
+        max_nodes: usize,
+        max_depth: usize,
+        ctx: ActiveTreeVerifyContext,
+    ) -> Result<DsparkTreeGreedyResult> {
+        use rand::SeedableRng;
+
+        self.ensure_clean("verify_tree_sampled")?;
+        if !self.supports_tree_verify() {
+            return Err(Error::from_reason(
+                "Inkling2 DFlash2 tree verification is not enabled on this stepper",
+            ));
+        }
+
+        let anchor_pos = {
+            let rt = self.inner.paged.as_mut().ok_or_else(|| {
+                Error::from_reason("Inkling2 DFlash2 sampled verify_tree: paged runtime missing")
+            })?;
+            rt.ensure_conv_state(self.seq_id, &self.inner.config)?;
+            rt.coordinator
+                .request_token_count_all(self.seq_id)
+                .map_err(Error::from_reason)?
+        };
+        let cost_model = self
+            .cost_overrides
+            .calibrated_cost_model(anchor_pos, self.tree_policy.max_tree_rows);
+
+        // 1. Propose 7-slot DFlash2 transition lattice (with post-edge softcap=30.0).
+        let lattice = {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_mut() else {
+                return Err(Error::from_reason(
+                    "Inkling2 verify_tree_sampled requires DFlash2 draft context",
+                ));
+            };
+            let draft =
+                self.inner.dflash2.as_ref().ok_or_else(|| {
+                    Error::from_reason("Inkling2 DFlash2 draft model disappeared")
+                })?;
+            let draft_slots = draft.config.block_size;
+            let mut view = self.inner.target_view();
+            let (candidates, scores) =
+                dctx.propose_tree_lattice(draft, &mut view, anchor, draft_slots)?;
+            draft.lattice_from_arrays(&candidates, &scores, draft_slots)?
+        };
+
+        // 2. Query SAM lookup and deterministically plan target tree size (ZERO RNG).
+        //    Reserving KV lookahead BEFORE seeding/drawing from RNG prevents survival
+        //    bias when different RNG draws would produce different tree sizes under
+        //    tight KV capacity.
+        let temperature = ctx.sampling.temperature.unwrap_or(1.0) as f32;
+        let cap = max_nodes
+            .min(self.tree_policy.max_tree_rows)
+            .clamp(1, MAX_TREE_NODES);
+        let (effective_cap, cost_opt) = match self.tree_policy.fixed_rows {
+            Some(fixed) => (cap.min(fixed).max(1), None),
+            None => (cap, Some(&cost_model)),
+        };
+
+        let (lookup, mut planned_nodes) = {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_ref() else {
+                return Err(Error::from_reason(
+                    "Inkling2 verify_tree_sampled requires DFlash2 draft context",
+                ));
+            };
+            let lookup = dctx.prepare_lookup(self.tree_policy.lookup_enabled, max_depth);
+            let planned_nodes = plan_sampled_verify_tree_size(
+                anchor,
+                &lattice,
+                &lookup,
+                effective_cap,
+                temperature,
+                &dctx.verify_budget,
+                &dctx.lookup_acc,
+                cost_opt,
+            );
+            (lookup, planned_nodes)
+        };
+
+        // 3. Reserve KV lookahead for deterministic `planned_nodes` BEFORE touching RNG,
+        //    shrinking deterministically if KV capacity is tight.
+        let mut reserved = self
+            .inner
+            .reserve_lookahead_exclusive(self.seq_id, planned_nodes)
+            .map_err(Error::from_reason)?;
+        if !reserved && planned_nodes > 1 {
+            for fallback_cap in [8usize, 4, 1] {
+                if fallback_cap >= planned_nodes {
+                    continue;
+                }
+                let candidate_nodes = {
+                    let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_ref() else {
+                        return Err(Error::from_reason(
+                            "Inkling2 verify_tree_sampled requires DFlash2 draft context",
+                        ));
+                    };
+                    plan_sampled_verify_tree_size(
+                        anchor,
+                        &lattice,
+                        &lookup,
+                        effective_cap.min(fallback_cap),
+                        temperature,
+                        &dctx.verify_budget,
+                        &dctx.lookup_acc,
+                        cost_opt,
+                    )
+                };
+                if candidate_nodes >= planned_nodes {
+                    continue;
+                }
+                planned_nodes = candidate_nodes;
+                reserved = self
+                    .inner
+                    .reserve_lookahead_exclusive(self.seq_id, planned_nodes)
+                    .map_err(Error::from_reason)?;
+                if reserved {
+                    break;
+                }
+            }
+        }
+        if !reserved {
+            return Err(Error::from_reason(format!(
+                "Inkling2 DFlash2 sampled verify_tree: paged KV pool cannot reserve {planned_nodes} rows"
+            )));
+        }
+
+        // ONLY AFTER deterministic reservation succeeds, seed RNG and build the unbiased
+        // multi-child sampled verify tree within `reserved_nodes` (NEVER retry after RNG).
+        let reserved_nodes = planned_nodes;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(ctx.cycle_seed);
+        let sampled_tree = {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_ref() else {
+                return Err(Error::from_reason(
+                    "Inkling2 verify_tree_sampled requires DFlash2 draft context",
+                ));
+            };
+            build_sampled_verify_tree_with_budget(
+                anchor,
+                &lattice,
+                &lookup,
+                reserved_nodes,
+                temperature,
+                &dctx.verify_budget,
+                &dctx.lookup_acc,
+                &mut rng,
+            )
+        };
+        if sampled_tree.tree.len() > reserved_nodes {
+            return Err(Error::from_reason(format!(
+                "Inkling2 DFlash2 sampled verify_tree exceeded reserved budget: {} > {reserved_nodes}",
+                sampled_tree.tree.len()
+            )));
+        }
+
+        // 4. Record verify rows and run 48-visit target tree verification (full softcapped logits).
+        let tree_len = sampled_tree.tree.len();
+        let ticket = self
+            .inner
+            .record_verify_exclusive(self.seq_id, &sampled_tree.tree.tokens)
+            .map_err(Error::from_reason)?;
+
+        let is_chain = is_strict_linear_chain(&sampled_tree.tree);
+        let encoded_tree = if is_chain {
+            None
+        } else {
+            match verify_tree_to_inkling2_rows(&sampled_tree.tree) {
+                Ok(pair) => Some(pair),
+                Err(err) => {
+                    if let Some(rt) = self.inner.paged.as_mut() {
+                        let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+        let tree_input = encoded_tree
+            .as_ref()
+            .map(|(tree_rows, depths)| Inkling2VerifyTreeInput { tree_rows, depths });
+
+        let row = PagedRaggedRow {
+            seq_id: self.seq_id,
+            first_logical_position: anchor_pos,
+            query_len: tree_len as u32,
+        };
+        let forward_res = self.inner.paged_verify_ragged_taped_tree(
+            &[(row, sampled_tree.tree.tokens.clone())],
+            tree_input,
+            &self.tap_visits,
+            false,
+        );
+        let (logits, taps, mut tapes) = match forward_res {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(rt) = self.inner.paged.as_mut() {
+                    let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                }
+                return Err(err);
+            }
+        };
+        let tape = match tapes.pop() {
+            Some(t) => t,
+            None => {
+                if let Some(rt) = self.inner.paged.as_mut() {
+                    let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                }
+                return Err(Error::from_reason(
+                    "Inkling2 DFlash2 sampled verify_tree did not produce a ShortConvTape",
+                ));
+            }
+        };
+
+        // 5. Optional `thinkingBudget = 0` `open_id` mask + GPU multi-child rejection sampling
+        //    (`<= 64` bytes GPU->CPU readback!). Carry `-1` empty-row sentinels into the tree
+        //    walk so unvisited child branches never abort a valid turn.
+        let drawn_tokens: Vec<i32> = match (|| -> Result<Vec<i32>> {
+            let masked_logits = if let Some(open_id) = ctx.suppressed_open_token {
+                mask_suppressed_token(&logits, open_id)?
+            } else {
+                logits
+            };
+            let drawn_arr =
+                submit_sampled_tree_rows(&masked_logits, &sampled_tree, ctx.sampling, &mut rng)?;
+            MxArray::eval_arrays_with_context(
+                &[&drawn_arr],
+                "inkling2_dflash2_sampled_tree_accept",
+            )?;
+            let raw = drawn_arr.to_int32()?;
+            if raw.len() != tree_len {
+                return Err(Error::from_reason(format!(
+                    "Inkling2 DFlash2 sampled verify_tree drawn len {} != tree_len {tree_len}",
+                    raw.len()
+                )));
+            }
+            Ok(raw.as_ref().to_vec())
+        })() {
+            Ok(ids) => ids,
+            Err(err) => {
+                crate::array::synchronize();
+                if let Some(rt) = self.inner.paged.as_mut() {
+                    let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                    if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
+                        let _ = tape.commit_prefix(0, conv);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        // 6. Exact tree walk + online sampled calibration update.
+        let walk_res = {
+            let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_mut() else {
+                crate::array::synchronize();
+                if let Some(rt) = self.inner.paged.as_mut() {
+                    let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                    if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
+                        let _ = tape.commit_prefix(0, conv);
+                    }
+                }
+                return Err(Error::from_reason(
+                    "Inkling2 verify_tree_sampled lost DFlash2 draft context",
+                ));
+            };
+            finalize_sampled_tree_walk(
+                &sampled_tree.tree,
+                &drawn_tokens,
+                &ctx.stop_tokens,
+                &lookup,
+                &lattice,
+                &mut dctx.verify_budget,
+                &mut dctx.lookup_acc,
+            )
+        };
+        let (walk, lookup_accepted) = match walk_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                crate::array::synchronize();
+                if let Some(rt) = self.inner.paged.as_mut() {
+                    let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                    if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
+                        let _ = tape.commit_prefix(0, conv);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        let draft_count = sampled_tree
+            .tree
+            .depth
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(0) as usize;
+        let accepted_draft_count = walk.accepted_nodes.len().saturating_sub(1);
+        if self.tree_policy.log_stats {
+            eprintln!(
+                "[inkling2-tree] mode=sampled T={tree_len} chain={is_chain} depth={draft_count} match={} acc={accepted_draft_count} lookup_acc={lookup_accepted} contig={}",
+                lookup.match_len, walk.is_contiguous_prefix,
+            );
+        }
+
+        self.open_tree = Some(OpenInkling2TreeVerify {
+            ticket,
+            tape,
+            taps,
+            tree_tokens: sampled_tree.tree.tokens,
+            anchor_pos,
+            tree_len,
+            used_placeholders: false,
+        });
+
+        Ok(DsparkTreeGreedyResult {
+            emitted_tokens: walk.emitted_tokens,
+            accepted_nodes: walk.accepted_nodes,
+            is_contiguous_prefix: walk.is_contiguous_prefix,
+            draft_count,
+            tree_nodes: tree_len,
+            accepted_draft_count,
+        })
+    }
 }
 
 impl DsparkStepper for Inkling2DsparkStepper<'_> {
@@ -660,6 +994,14 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
         max_nodes: usize,
         max_depth: usize,
     ) -> Result<DsparkTreeGreedyResult> {
+        let suppressed_open = match active_tree_verify_context() {
+            Some(ctx) if ctx.is_sampled => {
+                return self.verify_tree_sampled(anchor, max_nodes, max_depth, ctx);
+            }
+            Some(ctx) => ctx.suppressed_open_token,
+            None => None,
+        };
+
         self.ensure_clean("verify_tree")?;
         if !self.supports_tree_verify() {
             return Err(Error::from_reason(
@@ -760,16 +1102,28 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                 first_logical_position: anchor_pos,
                 query_len: verify_len as u32,
             };
+            let use_fused_argmax = suppressed_open.is_none();
             let forward_res = if let Some(ref dev_ids) = device_verify_ids {
-                self.inner
-                    .paged_verify_ragged_taped_device(&[row], dev_ids, &self.tap_visits, true)
+                self.inner.paged_verify_ragged_taped_device(
+                    &[row],
+                    dev_ids,
+                    &self.tap_visits,
+                    use_fused_argmax,
+                )
             } else if let Some(ref host_ids) = host_verify_ids {
-                self.inner
-                    .paged_verify_ragged_taped_greedy(&[(row, host_ids.clone())], &self.tap_visits)
+                if use_fused_argmax {
+                    self.inner.paged_verify_ragged_taped_greedy(
+                        &[(row, host_ids.clone())],
+                        &self.tap_visits,
+                    )
+                } else {
+                    self.inner
+                        .paged_verify_ragged_taped(&[(row, host_ids.clone())], &self.tap_visits)
+                }
             } else {
                 unreachable!("either device_verify_ids or host_verify_ids is populated");
             };
-            let (argmax, taps, mut tapes) = match forward_res {
+            let (out_arr, taps, mut tapes) = match forward_res {
                 Ok(out) => out,
                 Err(err) => {
                     if let Some(rt) = self.inner.paged.as_mut() {
@@ -788,6 +1142,24 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                         "Inkling2 DFlash2 hybrid 1D verify did not produce a ShortConvTape",
                     ));
                 }
+            };
+            let argmax = if let Some(open_id) = suppressed_open {
+                match mask_suppressed_token(&out_arr, open_id)
+                    .and_then(|masked| masked.argmax(-1, None))
+                {
+                    Ok(am) => am,
+                    Err(err) => {
+                        if let Some(rt) = self.inner.paged.as_mut() {
+                            let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                            if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
+                                let _ = tape.commit_prefix(0, conv);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                out_arr
             };
 
             // Single GPU->CPU sync for BOTH argmax and device draft IDs!
@@ -897,15 +1269,30 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
             draft.lattice_from_arrays(&candidates, &scores, draft_slots)?
         };
 
-        // 2. Query suffix-automaton prompt lookup and build cost-aware verify tree (M <= 16).
+        // 2. Query suffix-automaton prompt lookup and build cost-aware verify tree (M <= 16)
+        //    using the calibrated context-aware M5 Max MoE step-cost curve.
+        let anchor_pos = {
+            let rt = self.inner.paged.as_mut().ok_or_else(|| {
+                Error::from_reason("Inkling2 DFlash2 verify_tree: paged runtime missing")
+            })?;
+            rt.ensure_conv_state(self.seq_id, &self.inner.config)?;
+            rt.coordinator
+                .request_token_count_all(self.seq_id)
+                .map_err(Error::from_reason)?
+        };
+        let mut effective_policy = self.tree_policy;
+        effective_policy.cost_model = self
+            .cost_overrides
+            .calibrated_cost_model(anchor_pos, self.tree_policy.max_tree_rows);
+
         let (lookup, mut tree) = {
             let Some(Inkling2DraftContext::Dflash2(dctx)) = self.ctx.as_ref() else {
                 return Err(Error::from_reason(
                     "Inkling2 verify_tree_greedy requires DFlash2 draft context",
                 ));
             };
-            let lookup = dctx.prepare_lookup(self.tree_policy.lookup_enabled, max_depth);
-            let tree = self.tree_policy.build_tree(
+            let lookup = dctx.prepare_lookup(effective_policy.lookup_enabled, max_depth);
+            let tree = effective_policy.build_tree(
                 anchor,
                 &lattice,
                 &lookup,
@@ -934,7 +1321,7 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                             "Inkling2 verify_tree_greedy requires DFlash2 draft context",
                         ));
                     };
-                    self.tree_policy.build_tree(
+                    effective_policy.build_tree(
                         anchor,
                         &lattice,
                         &lookup,
@@ -961,15 +1348,6 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
 
         // 4. Record verify rows and run 48-visit target tree verification.
         let tree_len = tree.len();
-        let anchor_pos = {
-            let rt = self.inner.paged.as_mut().ok_or_else(|| {
-                Error::from_reason("Inkling2 DFlash2 verify_tree: paged runtime missing")
-            })?;
-            rt.ensure_conv_state(self.seq_id, &self.inner.config)?;
-            rt.coordinator
-                .request_token_count_all(self.seq_id)
-                .map_err(Error::from_reason)?
-        };
         let ticket = self
             .inner
             .record_verify_exclusive(self.seq_id, &tree.tokens)
@@ -1002,9 +1380,9 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
             &[(row, tree.tokens.clone())],
             tree_input,
             &self.tap_visits,
-            true,
+            suppressed_open.is_none(),
         );
-        let (argmax, taps, mut tapes) = match forward_res {
+        let (out_arr, taps, mut tapes) = match forward_res {
             Ok(out) => out,
             Err(err) => {
                 if let Some(rt) = self.inner.paged.as_mut() {
@@ -1023,6 +1401,24 @@ impl DsparkStepper for Inkling2DsparkStepper<'_> {
                     "Inkling2 DFlash2 verify_tree did not produce a ShortConvTape",
                 ));
             }
+        };
+        let argmax = if let Some(open_id) = suppressed_open {
+            match mask_suppressed_token(&out_arr, open_id)
+                .and_then(|masked| masked.argmax(-1, None))
+            {
+                Ok(am) => am,
+                Err(err) => {
+                    if let Some(rt) = self.inner.paged.as_mut() {
+                        let _ = rt.coordinator.commit_cycle(self.seq_id, ticket, 0);
+                        if let Some(conv) = rt.conv_states.get_mut(&self.seq_id) {
+                            let _ = tape.commit_prefix(0, conv);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            out_arr
         };
 
         // 5. Evaluate greedy argmax (`[T]` Int32 from `inkling2_lm_head_softcap_argmax`) and walk tree.
@@ -1314,6 +1710,7 @@ impl DsparkBackend for Inkling2Inner {
                     adaptive_depth: AdaptiveDraftDepth::new(expected),
                     tap_visits,
                     tree_policy: Inkling2VerifyTreePolicy::from_env(),
+                    cost_overrides: Inkling2CostCurveOverrides::from_env(),
                     ar_fallback: start_ar_fallback,
                     open_ticket: None,
                     open_tape: None,

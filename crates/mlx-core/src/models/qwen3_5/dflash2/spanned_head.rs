@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
@@ -186,18 +187,55 @@ pub(crate) fn is_wide_vocab_token(token: u32) -> bool {
     is_wide_vocab_token_for(QWEN38_SPANNED_VOCAB_SIZE as usize, token)
 }
 
-pub(super) fn cuda_spanned_head_enabled() -> bool {
+pub(super) fn spanned_head_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag_enabled("MLX_DFLASH2_SPANNED_HEAD", true))
 }
 
-/// Enable draft-only `af4g64` (`bits=4, group_size=64`) `lm_head` quantization
-/// for Inkling-2-Mini on CUDA (`MLX_DFLASH2_DRAFT_LM_HEAD_Q4`, default `1`;
-/// `0` uses the target `Q8_0` / `BF16` head directly). Target verification
-/// ALWAYS uses the exact lossless target `lm_head`.
-pub(super) fn cuda_draft_lm_head_q4_enabled() -> bool {
+/// Enable draft-only `af4g64` (`bits=4, group_size=64`, tiled into `a4g64@t64`
+/// on Metal) `lm_head` quantization for Inkling-2-Mini
+/// (`MLX_DFLASH2_DRAFT_LM_HEAD_Q4`, default `1`; `0` uses the target `Q8_0` /
+/// `BF16` head directly). Target verification ALWAYS uses the exact lossless
+/// target `lm_head`, and Qwen3.8 stays 100% untouched on Metal.
+pub(super) fn draft_lm_head_q4_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag_enabled("MLX_DFLASH2_DRAFT_LM_HEAD_Q4", true))
+}
+
+/// On Metal NAX (Apple10+), tiled `a4g64@t64` enters the tensor-op
+/// `qmm_m8_nax_t64` kernel at `M = 8..=32`, whereas `M = 2..=7` falls back to
+/// scalar `qmv_wide_t64`. When `draft_hidden` has `< 8` rows (solo `B = 1,
+/// L = 7`) and `block_hidden` already holds `8` BF16 rows (anchor + 7
+/// proposals), projecting `block_hidden` hits `qmm_m8_nax_t64` directly with
+/// zero padding copy and slices `start_row..end_row` zero-copy afterwards.
+/// Batched calls (`B >= 2`, `M = 14/21/28`) already enter `qmm_m16/m32_nax_t64`
+/// directly on `draft_hidden`.
+fn should_project_block_for_m8_nax(
+    ql: &QuantizedLinear,
+    block_hidden: &MxArray,
+    draft_hidden: &MxArray,
+    start_row: i64,
+    end_row: i64,
+) -> Result<bool> {
+    if !crate::accelerator::metal_ops_available()
+        || !ql.is_kquant_tiled()
+        || !unsafe { sys::mlx_metal_is_nax_available() }
+    {
+        return Ok(false);
+    }
+    if block_hidden.dtype()? != DType::BFloat16 || block_hidden.ndim()? != 3 {
+        return Ok(false);
+    }
+    let batch = block_hidden.shape_at(0)?;
+    let block_rows = block_hidden.shape_at(1)?;
+    let draft_rows = draft_hidden.shape_at(1)?;
+    Ok(batch == 1
+        && block_rows == 8
+        && draft_rows > 0
+        && draft_rows < 8
+        && start_row >= 0
+        && end_row <= block_rows
+        && end_row - start_row == draft_rows)
 }
 
 pub(super) fn remap_spanned_candidate_ids(
@@ -226,8 +264,28 @@ impl SpannedDraftHeads {
         self.layout
     }
 
-    /// Project `[1, rows, hidden]` over `[0, low_end) U [high_start, valid_vocab_size)`
-    /// -> `[1, rows, packed_vocab_size]`.
+    fn concat_spanned_logits(
+        &self,
+        low_logits: MxArray,
+        tail_raw: MxArray,
+        last_axis: usize,
+    ) -> Result<MxArray> {
+        let tail_logits = if self.layout.tail_skip_front == 0
+            && self.layout.tail_keep_end == self.layout.tail_tile_len()
+        {
+            tail_raw
+        } else {
+            tail_raw.slice_axis(
+                last_axis,
+                self.layout.tail_skip_front,
+                self.layout.tail_keep_end,
+            )?
+        };
+        MxArray::concatenate(&low_logits, &tail_logits, last_axis as i32)
+    }
+
+    /// Project `[B, rows, hidden]` over `[0, low_end) U [high_start, valid_vocab_size)`
+    /// -> `[B, rows, packed_vocab_size]`.
     pub(super) fn forward_logits(&self, hidden: &MxArray) -> Result<MxArray> {
         let last_axis = hidden.ndim()?.saturating_sub(1) as usize;
         let (low_logits, tail_raw) = if let Some(mut outs) =
@@ -243,19 +301,56 @@ impl SpannedDraftHeads {
         } else {
             (self.low.forward(hidden)?, self.tail.forward(hidden)?)
         };
-        let tail_logits = if self.layout.tail_skip_front == 0
-            && self.layout.tail_keep_end == self.layout.tail_tile_len()
-        {
-            tail_raw
-        } else {
-            tail_raw.slice_axis(
-                last_axis,
-                self.layout.tail_skip_front,
-                self.layout.tail_keep_end,
-            )?
-        };
-        MxArray::concatenate(&low_logits, &tail_logits, last_axis as i32)
+        self.concat_spanned_logits(low_logits, tail_raw, last_axis)
     }
+
+    /// Project proposal rows `start_row..end_row` of `block_hidden` (with
+    /// pre-sliced `draft_hidden`), routing `self.low` through `block_hidden`
+    /// (`M = 8`) on Metal NAX so tiled `a4g64@t64` hits `qmm_m8_nax_t64`
+    /// instead of scalar `qmv_wide_t64`, then slicing `start_row..end_row`
+    /// zero-copy before concatenating with `self.tail` on `draft_hidden`.
+    pub(super) fn forward_proposal_logits(
+        &self,
+        block_hidden: &MxArray,
+        draft_hidden: &MxArray,
+        start_row: i64,
+        end_row: i64,
+    ) -> Result<MxArray> {
+        if should_project_block_for_m8_nax(
+            &self.low,
+            block_hidden,
+            draft_hidden,
+            start_row,
+            end_row,
+        )? {
+            let last_axis = block_hidden.ndim()?.saturating_sub(1) as usize;
+            let low_logits = self
+                .low
+                .forward(block_hidden)?
+                .slice_axis(1, start_row, end_row)?;
+            let tail_raw = self.tail.forward(draft_hidden)?;
+            return self.concat_spanned_logits(low_logits, tail_raw, last_axis);
+        }
+        self.forward_logits(draft_hidden)
+    }
+
+    #[cfg(test)]
+    pub(super) fn low_linear(&self) -> &QuantizedLinear {
+        &self.low
+    }
+
+    #[cfg(test)]
+    pub(super) fn tail_linear(&self) -> &QuantizedLinear {
+        &self.tail
+    }
+}
+
+/// Cached entry for the optional draft-only `af4g64` / `a4g64@t64` `lm_head`:
+/// either a materialized head or a failed-source weak sentinel preventing
+/// per-cycle retry thrashing when construction falls back to the target head.
+pub(super) enum DraftAf4G64CacheEntry {
+    Built(Arc<CachedDraftAf4G64>),
+    Failed(Weak<MxHandle>),
 }
 
 /// Cached draft-only `af4g64` full valid `lm_head` (`[0, padded_valid_rows)`)
@@ -269,9 +364,17 @@ pub(super) struct CachedDraftAf4G64 {
 }
 
 impl CachedDraftAf4G64 {
-    /// Project `[1, rows, hidden]` over `[0, valid_vocab_size)` using the
-    /// 64-aligned `af4g64` full valid draft head, slicing off trailing
-    /// zero-padding columns so padding tokens can never enter top-k.
+    /// Resident device bytes occupied by the full packed draft `lm_head`
+    /// (`spanned` views are zero-copy row slices of `self.full`).
+    pub(super) fn resident_bytes(&self) -> u64 {
+        (self.full.get_weight().nbytes() as u64)
+            .saturating_add(self.full.get_scales().nbytes() as u64)
+            .saturating_add(self.full.get_biases().map_or(0, |b| b.nbytes() as u64))
+    }
+
+    /// Project `[B, rows, hidden]` over `[0, valid_vocab_size)` using the
+    /// 64-aligned `af4g64` / `a4g64@t64` full valid draft head, slicing off
+    /// trailing zero-padding columns so padding tokens can never enter top-k.
     pub(super) fn forward_full_logits(&self, hidden: &MxArray) -> Result<MxArray> {
         let last_axis = hidden.ndim()?.saturating_sub(1);
         let logits = self.full.forward(hidden)?;
@@ -280,6 +383,36 @@ impl CachedDraftAf4G64 {
         } else {
             Ok(logits)
         }
+    }
+
+    /// Project proposal rows `start_row..end_row` of `block_hidden` (with
+    /// pre-sliced `draft_hidden`), routing through `block_hidden` (`M = 8`) on
+    /// Metal NAX so tiled `a4g64@t64` hits `qmm_m8_nax_t64` directly.
+    pub(super) fn forward_proposal_logits(
+        &self,
+        block_hidden: &MxArray,
+        draft_hidden: &MxArray,
+        start_row: i64,
+        end_row: i64,
+    ) -> Result<MxArray> {
+        if should_project_block_for_m8_nax(
+            &self.full,
+            block_hidden,
+            draft_hidden,
+            start_row,
+            end_row,
+        )? {
+            let last_axis = block_hidden.ndim()?.saturating_sub(1);
+            let logits = self
+                .full
+                .forward(block_hidden)?
+                .slice_axis(1, start_row, end_row)?;
+            if logits.shape_at(last_axis)? > self.valid_vocab_size {
+                return logits.slice_axis(last_axis as usize, 0, self.valid_vocab_size);
+            }
+            return Ok(logits);
+        }
+        self.forward_full_logits(draft_hidden)
     }
 
     #[cfg(test)]
@@ -297,12 +430,12 @@ impl CachedDraftAf4G64 {
 #[derive(Clone)]
 pub(super) enum ResolvedDraftHead {
     /// Adaptive narrow-vocab spanned head (`[0, low_end) U [high_start, valid_vocab_size)`),
-    /// backed by zero-copy slices of either the cached `af4g64` draft head
-    /// (Inkling-2-Mini default) or the target quantized `lm_head` (Qwen3.8 or
-    /// Inkling-2-Mini with `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`).
+    /// backed by zero-copy slices of either the cached `af4g64` / `a4g64@t64`
+    /// draft head (Inkling-2-Mini default) or the target quantized `lm_head`
+    /// (CUDA Qwen3.8 or CUDA Inkling-2-Mini with `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`).
     Spanned(Arc<SpannedDraftHeads>),
-    /// Full valid draft-only `af4g64` head (`[0, valid_vocab_size)`) used on
-    /// wide-vocab turns or when `MLX_DFLASH2_SPANNED_HEAD=0`.
+    /// Full valid draft-only `af4g64` / `a4g64@t64` head (`[0, valid_vocab_size)`)
+    /// used on wide-vocab turns or when `MLX_DFLASH2_SPANNED_HEAD=0`.
     FullAf4G64(Arc<CachedDraftAf4G64>),
 }
 
@@ -319,6 +452,23 @@ impl ResolvedDraftHead {
         match self {
             Self::Spanned(spanned) => spanned.forward_logits(hidden),
             Self::FullAf4G64(cached) => cached.forward_full_logits(hidden),
+        }
+    }
+
+    pub(super) fn forward_proposal_logits(
+        &self,
+        block_hidden: &MxArray,
+        draft_hidden: &MxArray,
+        start_row: i64,
+        end_row: i64,
+    ) -> Result<MxArray> {
+        match self {
+            Self::Spanned(spanned) => {
+                spanned.forward_proposal_logits(block_hidden, draft_hidden, start_row, end_row)
+            }
+            Self::FullAf4G64(cached) => {
+                cached.forward_proposal_logits(block_hidden, draft_hidden, start_row, end_row)
+            }
         }
     }
 }
@@ -430,15 +580,38 @@ fn target_head_row_count(target_head: EmbeddedLmHead<'_>) -> Result<i64> {
 
 /// Build a draft-only `af4g64` (`bits=4, group_size=64`, BF16 scales/biases)
 /// full valid head covering `[0, valid_vocab_size)` (zero-padded to a multiple
-/// of 64 rows for `affine_q4_g64_few`) in `chunk_rows`-row chunks so transient
-/// peak memory stays `< 64 MB`, promoted to CUDA `device == 0`, together with
+/// of 64 rows) in `chunk_rows`-row chunks so transient peak memory stays
+/// bounded, promoted to CUDA `device == 0` when on CUDA, together with
 /// optional zero-copy spanned views.
+///
+/// Keeps row-major `"affine"` layout; production Metal resolution calls
+/// [`build_draft_af4g64_head_impl`] with `tile_for_metal = true` so the packed
+/// head and its zero-copy spanned views run in the `a4g64@t64` Metal layout.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_draft_af4g64_head(
     target_head: EmbeddedLmHead<'_>,
     valid_vocab_size: i64,
     hidden_size: i64,
     spanned_layout: Option<SpannedVocabLayout>,
     chunk_rows: i64,
+) -> Result<Option<Arc<CachedDraftAf4G64>>> {
+    build_draft_af4g64_head_impl(
+        target_head,
+        valid_vocab_size,
+        hidden_size,
+        spanned_layout,
+        chunk_rows,
+        false,
+    )
+}
+
+fn build_draft_af4g64_head_impl(
+    target_head: EmbeddedLmHead<'_>,
+    valid_vocab_size: i64,
+    hidden_size: i64,
+    spanned_layout: Option<SpannedVocabLayout>,
+    chunk_rows: i64,
+    tile_for_metal: bool,
 ) -> Result<Option<Arc<CachedDraftAf4G64>>> {
     let Some(source_handle) = target_head_weight_handle(target_head) else {
         return Ok(None);
@@ -516,12 +689,27 @@ pub(super) fn build_draft_af4g64_head(
     drop(s_chunks);
     drop(b_chunks);
     full.ensure_cuda_device()?;
+    if tile_for_metal
+        && crate::models::quant_dispatch::kquant_tiled_enabled()
+        && crate::models::quant_dispatch::kquant_tileable(padded_valid_rows, hidden_size)
+        && !full.tile_kquant_layout_any_shape()?
+    {
+        tracing::warn!(
+            "DFlash2 draft-only af4g64 lm_head [{}, {}] did not tile to a4g64@t64; keeping row-major affine",
+            padded_valid_rows,
+            hidden_size,
+        );
+    }
 
     let source_weight = Arc::downgrade(&source_handle);
     let spanned = if let Some(layout) = spanned_layout
         && layout.tail_tile_end <= padded_valid_rows
         && layout.low_end > 0
         && layout.low_end < layout.tail_tile_start
+        && (!full.is_kquant_tiled()
+            || (layout.low_end % 64 == 0
+                && layout.tail_tile_start % 64 == 0
+                && layout.tail_tile_end % 64 == 0))
     {
         let low = full.slice_rows(0, layout.low_end)?;
         let tail = full.slice_rows(layout.tail_tile_start, layout.tail_tile_end)?;
@@ -539,36 +727,125 @@ pub(super) fn build_draft_af4g64_head(
         None
     };
 
-    let bytes = full.get_weight().nbytes()
-        + full.get_scales().nbytes()
-        + full.get_biases().map_or(0, |b| b.nbytes());
+    let cached = Arc::new(CachedDraftAf4G64 {
+        source_weight,
+        full,
+        valid_vocab_size,
+        spanned,
+    });
+    let bytes = cached.resident_bytes();
     tracing::info!(
-        "DFlash2 draft-only af4g64 lm_head built in {:.1}ms (rows={}/{}, hidden={}, {:.1} MiB, spanned_low={:?})",
+        "DFlash2 draft-only {} lm_head built in {:.1}ms (rows={}/{}, hidden={}, {:.1} MiB, spanned_low={:?})",
+        cached.full.mode(),
         started.elapsed().as_secs_f64() * 1000.0,
         valid_vocab_size,
         padded_valid_rows,
         hidden_size,
         bytes as f64 / (1024.0 * 1024.0),
-        spanned.as_ref().map(|s| s.layout.low_end),
+        cached.spanned.as_ref().map(|s| s.layout.low_end),
     );
 
-    Ok(Some(Arc::new(CachedDraftAf4G64 {
-        source_weight,
-        full,
-        valid_vocab_size,
-        spanned,
-    })))
+    Ok(Some(cached))
+}
+
+#[cfg(test)]
+type DraftAf4BuildHook = Box<
+    dyn Fn(
+        EmbeddedLmHead<'_>,
+        SpannedVocabLayout,
+        i64,
+        bool,
+    ) -> Result<Option<Arc<CachedDraftAf4G64>>>,
+>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only thread-local hook replacing `build_draft_af4g64_head_impl`
+    /// inside `DFlash2Model::draft_af4g64_head` so unit tests can exercise
+    /// eager prebuild budgeting, idempotency, drop cleanup, and fail-soft
+    /// negative caching without allocating a full 201k-row matrix.
+    static TEST_DRAFT_AF4_BUILD_HOOK: std::cell::RefCell<Option<DraftAf4BuildHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl DFlash2Model {
-    /// Return cached draft-only `af4g64` `[0, 200_064)` head (and zero-copy
-    /// spanned views) for Inkling-2-Mini on CUDA, or `None` when disabled or
-    /// for non-Inkling-2-Mini models (Qwen3.8 stays 100% untouched).
+    /// Eagerly build and cache the optional draft-only `af4g64` / `a4g64@t64`
+    /// `lm_head` for Inkling-2-Mini before KV pool sizing so its resident bytes
+    /// are present in `live_memory()` and accounted in `self.weight_bytes`.
+    ///
+    /// Idempotent when called repeatedly for the same `target_lm_head` (and
+    /// safe across `invalidate_compiled()` / head replacement), and fail-soft:
+    /// returns `0` when disabled, inapplicable, or if optional Q4 construction
+    /// falls back to the target `lm_head`.
+    pub(crate) fn prebuild_draft_af4g64_head(&mut self, target_lm_head: &LinearProj) -> u64 {
+        let new_bytes = self
+            .draft_af4g64_head(EmbeddedLmHead::Proj(target_lm_head))
+            .ok()
+            .flatten()
+            .map_or(0, |built| built.resident_bytes());
+        let prev_bytes = self
+            .compiled
+            .draft_af4g64_accounted_bytes
+            .swap(new_bytes, Ordering::Relaxed);
+        self.weight_bytes = self
+            .weight_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(new_bytes);
+        new_bytes
+    }
+
+    /// True when the optional draft-only `af4g64` / `a4g64@t64` `lm_head` is
+    /// currently materialized and resident in this model's cache.
+    pub(crate) fn has_prebuilt_draft_af4g64_head(&self) -> bool {
+        self.compiled
+            .draft_af4g64
+            .lock()
+            .ok()
+            .is_some_and(|guard| matches!(guard.as_ref(), Some(DraftAf4G64CacheEntry::Built(_))))
+    }
+
+    /// Permanently disable and immediately evict any cached optional draft-only
+    /// `af4g64` / `a4g64@t64` `lm_head` on this `DFlash2Model` instance (e.g.
+    /// when startup KV planning needs the ~247 MiB headroom to keep DFlash2
+    /// active using the target `lm_head`). Returns reclaimed bytes and updates
+    /// `self.weight_bytes`.
+    pub(crate) fn disable_draft_af4g64_head(&mut self) -> u64 {
+        self.compiled
+            .draft_af4g64_disabled
+            .store(true, Ordering::Relaxed);
+        let dropped_bytes = self
+            .compiled
+            .draft_af4g64
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .map_or(0, |entry| match entry {
+                DraftAf4G64CacheEntry::Built(cached) => cached.resident_bytes(),
+                DraftAf4G64CacheEntry::Failed(_) => 0,
+            });
+        let prev_accounted = self
+            .compiled
+            .draft_af4g64_accounted_bytes
+            .swap(0, Ordering::Relaxed);
+        self.weight_bytes = self.weight_bytes.saturating_sub(prev_accounted);
+        prev_accounted.max(dropped_bytes)
+    }
+
+    /// Return cached draft-only `af4g64` `[0, 200_064)` head (tiled as
+    /// `a4g64@t64` on Metal, row-major `affine` on CUDA, with zero-copy
+    /// spanned views) for Inkling-2-Mini, or `None` when disabled, for
+    /// non-Inkling-2-Mini models (Qwen3.8 stays 100% untouched), or if
+    /// optional construction failed and fell back to the exact target `lm_head`.
     fn draft_af4g64_head(
         &self,
         target_head: EmbeddedLmHead<'_>,
     ) -> Result<Option<Arc<CachedDraftAf4G64>>> {
-        if !crate::accelerator::cuda_ops_available() || !cuda_draft_lm_head_q4_enabled() {
+        if self.compiled.draft_af4g64_disabled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let cuda = crate::accelerator::cuda_ops_available();
+        let metal = crate::accelerator::metal_ops_available();
+        if (!cuda && !metal) || !draft_lm_head_q4_enabled() {
             return Ok(None);
         }
         let Some(layout) =
@@ -589,26 +866,71 @@ impl DFlash2Model {
             return Ok(None);
         };
         if let Ok(guard) = self.compiled.draft_af4g64.lock()
-            && let Some(cached) = guard.as_ref()
-            && cached
-                .source_weight
-                .upgrade()
-                .is_some_and(|src| Arc::ptr_eq(&src, &source_handle))
+            && let Some(entry) = guard.as_ref()
         {
-            return Ok(Some(Arc::clone(cached)));
+            match entry {
+                DraftAf4G64CacheEntry::Built(cached)
+                    if cached
+                        .source_weight
+                        .upgrade()
+                        .is_some_and(|src| Arc::ptr_eq(&src, &source_handle)) =>
+                {
+                    return Ok(Some(Arc::clone(cached)));
+                }
+                DraftAf4G64CacheEntry::Failed(failed_source)
+                    if failed_source
+                        .upgrade()
+                        .is_some_and(|src| Arc::ptr_eq(&src, &source_handle)) =>
+                {
+                    return Ok(None);
+                }
+                _ => {}
+            }
         }
-        let Some(built) = build_draft_af4g64_head(
+        let tile_for_metal = metal && crate::models::quant_dispatch::kquant_tiled_enabled();
+        #[cfg(test)]
+        let build_res = TEST_DRAFT_AF4_BUILD_HOOK.with(|hook| {
+            hook.borrow()
+                .as_ref()
+                .map(|f| f(target_head, layout, hidden, tile_for_metal))
+        });
+        #[cfg(test)]
+        let build_res = build_res.unwrap_or_else(|| {
+            build_draft_af4g64_head_impl(
+                target_head,
+                layout.valid_vocab_size,
+                hidden,
+                Some(layout),
+                DRAFT_AF4_CHUNK_ROWS,
+                tile_for_metal,
+            )
+        });
+        #[cfg(not(test))]
+        let build_res = build_draft_af4g64_head_impl(
             target_head,
             layout.valid_vocab_size,
             hidden,
             Some(layout),
             DRAFT_AF4_CHUNK_ROWS,
-        )?
-        else {
-            return Ok(None);
+            tile_for_metal,
+        );
+        let built = match build_res {
+            Ok(Some(built)) => built,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(
+                    "DFlash2 optional draft-only af4g64 lm_head build failed ({err}); falling back to target lm_head"
+                );
+                if let Ok(mut guard) = self.compiled.draft_af4g64.lock() {
+                    *guard = Some(DraftAf4G64CacheEntry::Failed(Arc::downgrade(
+                        &source_handle,
+                    )));
+                }
+                return Ok(None);
+            }
         };
         if let Ok(mut guard) = self.compiled.draft_af4g64.lock() {
-            *guard = Some(Arc::clone(&built));
+            *guard = Some(DraftAf4G64CacheEntry::Built(Arc::clone(&built)));
         }
         Ok(Some(built))
     }
@@ -675,38 +997,893 @@ impl DFlash2Model {
         Ok(Some(built))
     }
 
-    /// Resolve the active CUDA draft LM head override for one proposal call:
-    /// - Inkling-2-Mini with `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=1` (default):
-    ///   uses zero-copy spanned views of the cached `af4g64` head on narrow
-    ///   turns (`!wide_vocab && MLX_DFLASH2_SPANNED_HEAD=1`), and the full
-    ///   valid `af4g64` `[0, 200_058)` head on wide turns or when spanned is off.
-    /// - Qwen3.8 (always) and Inkling-2-Mini with `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`:
-    ///   uses zero-copy spanned views of the target quantized `lm_head` on
-    ///   narrow turns, and `None` (target head directly) on wide turns.
+    /// Resolve the active draft LM head override for one proposal call:
+    /// - Inkling-2-Mini on Metal (`a4g64@t64`) and CUDA (`af4g64`) with
+    ///   `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=1` (default): uses zero-copy spanned
+    ///   views of the cached 4-bit draft head on narrow turns
+    ///   (`!wide_vocab && MLX_DFLASH2_SPANNED_HEAD=1`), and the full valid
+    ///   `[0, 200_058)` 4-bit draft head on wide turns or when spanned is off.
+    /// - Inkling-2-Mini on Metal with `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`:
+    ///   returns `None` so exact `Inkling2TargetView::logits` runs directly.
+    /// - Qwen3.8 on Metal: returns `None` immediately (100% untouched).
+    /// - Qwen3.8 on CUDA (always) and Inkling-2-Mini on CUDA with
+    ///   `MLX_DFLASH2_DRAFT_LM_HEAD_Q4=0`: uses zero-copy spanned views of the
+    ///   target quantized `lm_head` on narrow turns, and `None` on wide turns.
     pub(super) fn resolve_draft_head(
         &self,
         target_head: Option<EmbeddedLmHead<'_>>,
         wide_vocab: bool,
     ) -> Result<Option<ResolvedDraftHead>> {
-        if !crate::accelerator::cuda_ops_available() {
+        let cuda = crate::accelerator::cuda_ops_available();
+        let metal_inkling2 = crate::accelerator::metal_ops_available()
+            && self.config.vocab_size == INKLING2_VOCAB_SIZE as usize;
+        if !cuda && !metal_inkling2 {
             return Ok(None);
         }
         let Some(head) = target_head else {
             return Ok(None);
         };
-        let want_spanned = cuda_spanned_head_enabled() && !wide_vocab;
+        let want_spanned = spanned_head_enabled() && !wide_vocab;
         if let Some(af4) = self.draft_af4g64_head(head)? {
             if want_spanned && let Some(spanned) = af4.spanned.as_ref() {
                 return Ok(Some(ResolvedDraftHead::Spanned(Arc::clone(spanned))));
             }
             return Ok(Some(ResolvedDraftHead::FullAf4G64(af4)));
         }
-        if want_spanned
+        if cuda
+            && want_spanned
             && let Some(ql) = head.as_quantized()
             && let Some(spanned) = self.spanned_draft_heads_ql(ql)?
         {
             return Ok(Some(ResolvedDraftHead::Spanned(spanned)));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::quant_dispatch::kquant_tiled_enabled;
+    use crate::models::qwen3_5::config::Qwen3_5Config;
+    use crate::nn::Linear;
+
+    fn build_sym_q8_head(w_vals: &[f32], vocab: usize, hidden: usize) -> LinearProj {
+        let groups_q8 = hidden / 32;
+        let mut q8_words = vec![0u32; vocab * (hidden / 4)];
+        let mut q8_scales = vec![0.0f32; vocab * groups_q8];
+        for row in 0..vocab {
+            for g in 0..groups_q8 {
+                let base = row * hidden + g * 32;
+                let amax = w_vals[base..base + 32]
+                    .iter()
+                    .fold(0.0f32, |m, &v| m.max(v.abs()));
+                let sc = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                q8_scales[row * groups_q8 + g] = sc;
+                for q in 0..8 {
+                    let mut word = 0u32;
+                    for b in 0..4 {
+                        let v = w_vals[base + q * 4 + b];
+                        let qi = (v / sc).round().clamp(-127.0, 127.0) as i8;
+                        let byte = (qi as u8) ^ 0x80;
+                        word |= u32::from(byte) << (b * 8);
+                    }
+                    q8_words[row * (hidden / 4) + g * 8 + q] = word;
+                }
+            }
+        }
+        let q8_w = MxArray::from_uint32(&q8_words, &[vocab as i64, (hidden / 4) as i64]).unwrap();
+        let q8_s = MxArray::from_float32(&q8_scales, &[vocab as i64, groups_q8 as i64])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let q8_b = q8_s
+            .mul_scalar(-128.0)
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let mut q8_ql = QuantizedLinear::new(q8_w, q8_s, Some(q8_b), None, 32, 8, "affine".into());
+        assert!(q8_ql.try_compact_symmetric_q8_f16().unwrap());
+        assert!(q8_ql.is_symmetric_q8());
+        LinearProj::Quantized(q8_ql)
+    }
+
+    #[test]
+    fn metal_inkling2_sym_q8_and_bf16_build_a4g64_t64_spanned_and_m8_nax_parity() {
+        const VOCAB: usize = 512;
+        const VALID_VOCAB: usize = 442;
+        const PADDED_VALID: usize = 448;
+        const LOW_END: usize = 256;
+        const TAIL_START: usize = 384;
+        const HIDDEN: usize = 1024;
+        const BLOCK_ROWS: usize = 8;
+        const DRAFT_ROWS: usize = 7;
+
+        let spanned_layout = SpannedVocabLayout {
+            vocab_size: VOCAB as i64,
+            valid_vocab_size: VALID_VOCAB as i64,
+            low_end: LOW_END as i64,
+            high_start: TAIL_START as i64,
+            tail_tile_start: TAIL_START as i64,
+            tail_tile_end: PADDED_VALID as i64,
+            tail_skip_front: 0,
+            tail_keep_end: (VALID_VOCAB - TAIL_START) as i64,
+            id_shift: (TAIL_START - LOW_END) as i32,
+        };
+
+        let mut state = 0x7A13_9C05u64;
+        let mut next_f32 = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / 16_777_216.0 * 2.0 - 1.0
+        };
+
+        let mut x_block_vals = Vec::with_capacity(BLOCK_ROWS * HIDDEN);
+        for _ in 0..BLOCK_ROWS * HIDDEN {
+            x_block_vals.push(next_f32() * 0.5 + 0.2);
+        }
+        let block_hidden =
+            MxArray::from_float32(&x_block_vals, &[1, BLOCK_ROWS as i64, HIDDEN as i64])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+        block_hidden.eval();
+        let draft_hidden = block_hidden.slice_axis(1, 1, BLOCK_ROWS as i64).unwrap();
+
+        let mut w_vals = vec![0.0f32; VOCAB * HIDDEN];
+        for row in 0..VALID_VOCAB {
+            let scale = 0.08 + ((row * 41) % 100) as f32 * 0.004;
+            for col in 0..HIDDEN {
+                w_vals[row * HIDDEN + col] = next_f32() * scale;
+            }
+        }
+        for (k, row) in (TAIL_START..TAIL_START + 4).enumerate() {
+            for col in 0..HIDDEN {
+                w_vals[row * HIDDEN + col] = x_block_vals[(k + 1) * HIDDEN + col] * 0.45;
+            }
+        }
+        // Poison padding rows `[442..512)` so any leak dominates top-16.
+        for row in VALID_VOCAB..VOCAB {
+            for col in 0..HIDDEN {
+                w_vals[row * HIDDEN + col] = 10.0;
+            }
+        }
+        let w_bf16 = MxArray::from_float32(&w_vals, &[VOCAB as i64, HIDDEN as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        w_bf16.eval();
+
+        let bf16_head = LinearProj::Standard(Linear::from_weights(&w_bf16, None).unwrap());
+        let sym_q8_head = build_sym_q8_head(&w_vals, VOCAB, HIDDEN);
+
+        let top16_indices = |row: &[f32]| -> Vec<usize> {
+            let mut idx: Vec<usize> = (0..row.len()).collect();
+            idx.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
+            idx.truncate(16);
+            idx
+        };
+
+        for (label, target_head) in [("sym_q8", &sym_q8_head), ("bf16", &bf16_head)] {
+            let cached = build_draft_af4g64_head_impl(
+                EmbeddedLmHead::Proj(target_head),
+                VALID_VOCAB as i64,
+                HIDDEN as i64,
+                Some(spanned_layout),
+                128,
+                true,
+            )
+            .unwrap()
+            .expect("tiled af4g64 draft head must build");
+
+            let full = cached.full_linear();
+            let spanned = cached
+                .spanned_heads()
+                .expect("spanned zero-copy views must attach");
+            if kquant_tiled_enabled() {
+                assert_eq!(full.mode(), "a4g64@t64", "{label}: full mode");
+                assert!(full.is_kquant_tiled(), "{label}: full must be tiled");
+                assert_eq!(
+                    spanned.low_linear().mode(),
+                    "a4g64@t64",
+                    "{label}: low mode"
+                );
+                assert_eq!(
+                    spanned.tail_linear().mode(),
+                    "a4g64@t64",
+                    "{label}: tail mode"
+                );
+            } else {
+                assert_eq!(full.mode(), "affine", "{label}");
+            }
+
+            // Reference exact target logits over `[0, VALID_VOCAB)`.
+            let ref_logits = target_head
+                .forward_logits(&draft_hidden)
+                .unwrap()
+                .slice_axis(2, 0, VALID_VOCAB as i64)
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+
+            // Full head via `forward_proposal_logits` (`M=8` block -> slice `1..8` on Metal NAX)
+            // vs `forward_full_logits` (`M=7`).
+            let full_prop_arr = cached
+                .forward_proposal_logits(&block_hidden, &draft_hidden, 1, BLOCK_ROWS as i64)
+                .unwrap();
+            let full_direct_arr = cached.forward_full_logits(&draft_hidden).unwrap();
+            assert_eq!(
+                full_prop_arr.shape().unwrap().as_ref(),
+                &[1, DRAFT_ROWS as i64, VALID_VOCAB as i64],
+                "{label}: full proposal logits shape"
+            );
+            let full_prop = full_prop_arr
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            let full_direct = full_direct_arr
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+
+            let mut total_overlap = 0usize;
+            for r in 0..DRAFT_ROWS {
+                let ref_row = &ref_logits[r * VALID_VOCAB..(r + 1) * VALID_VOCAB];
+                let got_row = &full_prop[r * VALID_VOCAB..(r + 1) * VALID_VOCAB];
+                let dir_row = &full_direct[r * VALID_VOCAB..(r + 1) * VALID_VOCAB];
+
+                let mut diff_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                let mut got_sq = 0.0f64;
+                let mut dot = 0.0f64;
+                for c in 0..VALID_VOCAB {
+                    let tol = 2e-2 + 1e-2 * dir_row[c].abs();
+                    assert!(
+                        (got_row[c] - dir_row[c]).abs() <= tol,
+                        "{label} row {r} col {c}: proposal(M=8) {} vs direct(M=7) {}",
+                        got_row[c],
+                        dir_row[c]
+                    );
+                    let d = f64::from(got_row[c] - ref_row[c]);
+                    diff_sq += d * d;
+                    ref_sq += f64::from(ref_row[c]) * f64::from(ref_row[c]);
+                    got_sq += f64::from(got_row[c]) * f64::from(got_row[c]);
+                    dot += f64::from(got_row[c]) * f64::from(ref_row[c]);
+                }
+                let rel_l2 = (diff_sq / ref_sq.max(1e-12)).sqrt();
+                let cos = dot / (ref_sq.sqrt() * got_sq.sqrt()).max(1e-12);
+                assert!(
+                    rel_l2 < 0.15,
+                    "{label} row {r}: rel L2 {rel_l2:.4} too high"
+                );
+                assert!(cos > 0.99, "{label} row {r}: cosine {cos:.4} too low");
+
+                let ref_top = top16_indices(ref_row);
+                let got_top = top16_indices(got_row);
+                let overlap = got_top.iter().filter(|id| ref_top.contains(id)).count();
+                total_overlap += overlap;
+                assert!(
+                    overlap >= 10,
+                    "{label} row {r}: top-16 recall {overlap}/16 too low"
+                );
+            }
+            assert!(
+                total_overlap >= 12 * DRAFT_ROWS,
+                "{label}: mean top-16 recall {:.1}/16 too low",
+                total_overlap as f64 / DRAFT_ROWS as f64
+            );
+
+            // Spanned head via `forward_proposal_logits` matches full columns `[0..LOW_END) U [TAIL_START..VALID_VOCAB)`.
+            let sp_prop_arr = spanned
+                .forward_proposal_logits(&block_hidden, &draft_hidden, 1, BLOCK_ROWS as i64)
+                .unwrap();
+            let packed = spanned_layout.packed_vocab_size() as usize;
+            assert_eq!(
+                sp_prop_arr.shape().unwrap().as_ref(),
+                &[1, DRAFT_ROWS as i64, packed as i64],
+                "{label}: spanned proposal logits shape"
+            );
+            let sp_prop = sp_prop_arr
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            for r in 0..DRAFT_ROWS {
+                let full_row = &full_prop[r * VALID_VOCAB..(r + 1) * VALID_VOCAB];
+                let sp_row = &sp_prop[r * packed..(r + 1) * packed];
+                for c in 0..LOW_END {
+                    let tol = 2e-2 + 1e-2 * full_row[c].abs();
+                    assert!(
+                        (sp_row[c] - full_row[c]).abs() <= tol,
+                        "{label} row {r} low col {c}: {} vs {}",
+                        sp_row[c],
+                        full_row[c]
+                    );
+                }
+                for k in 0..(VALID_VOCAB - TAIL_START) {
+                    let tol = 2e-2 + 1e-2 * full_row[TAIL_START + k].abs();
+                    assert!(
+                        (sp_row[LOW_END + k] - full_row[TAIL_START + k]).abs() <= tol,
+                        "{label} row {r} tail col {k}: {} vs {}",
+                        sp_row[LOW_END + k],
+                        full_row[TAIL_START + k]
+                    );
+                }
+            }
+
+            // Batched N=2 (`M = 14`, `[2, 7, 1024]`) hits `qmm_m16_nax_t64` directly on `draft_hidden`
+            // and matches solo rows.
+            let bat_block = MxArray::concatenate(&block_hidden, &block_hidden, 0).unwrap();
+            let bat_draft = bat_block.slice_axis(1, 1, BLOCK_ROWS as i64).unwrap();
+            let bat_sp_arr = spanned
+                .forward_proposal_logits(&bat_block, &bat_draft, 1, BLOCK_ROWS as i64)
+                .unwrap();
+            assert_eq!(
+                bat_sp_arr.shape().unwrap().as_ref(),
+                &[2, DRAFT_ROWS as i64, packed as i64],
+                "{label}: batched spanned shape"
+            );
+            let bat_sp = bat_sp_arr
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            for lane in 0..2 {
+                let lane_slice =
+                    &bat_sp[lane * DRAFT_ROWS * packed..(lane + 1) * DRAFT_ROWS * packed];
+                for (idx, (&b, &s)) in lane_slice.iter().zip(sp_prop.iter()).enumerate() {
+                    let tol = 2e-2 + 1e-2 * s.abs();
+                    assert!(
+                        (b - s).abs() <= tol,
+                        "{label} batched lane {lane} idx {idx}: {b} vs {s}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_a4g64_t64_large_n_m8_nax_matches_m7_and_keeps_qwen38_untouched() {
+        // 1. Exercise real NAX `qmm_m8_nax_t64` dispatch on M5 Max (`N = 16_384` => 256 tiles >= 6 * 40 cores).
+        if crate::accelerator::metal_ops_available() && kquant_tiled_enabled() {
+            const N_ROWS: i64 = 16_384;
+            const K_DIM: i64 = 1024;
+            let mut st = 0x3C4D_5E6Fu64;
+            let mut next_u = || -> f32 {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((st >> 40) as f32) / 16_777_216.0 * 2.0 - 1.0
+            };
+            // Periodic 256-row pattern tiled to 16,384 rows: fast to build in Rust while
+            // still giving distinct weights and hitting `tiles = 256 >= 6 * 40` NAX grid.
+            let mut tile_w = Vec::with_capacity((256 * K_DIM) as usize);
+            for _ in 0..(256 * K_DIM) {
+                tile_w.push(next_u() * 0.08);
+            }
+            let tile_arr = MxArray::from_float32(&tile_w, &[256, K_DIM])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            let w_bf16 = tile_arr.tile(&[(N_ROWS / 256) as i32, 1]).unwrap();
+            w_bf16.eval();
+            let std_head = LinearProj::Standard(Linear::from_weights(&w_bf16, None).unwrap());
+            let cached = build_draft_af4g64_head_impl(
+                EmbeddedLmHead::Proj(&std_head),
+                N_ROWS,
+                K_DIM,
+                None,
+                8_192,
+                true,
+            )
+            .unwrap()
+            .expect("16K a4g64@t64 head must build");
+            assert_eq!(cached.full_linear().mode(), "a4g64@t64");
+
+            let mut bx_vals = Vec::with_capacity((8 * K_DIM) as usize);
+            for _ in 0..(8 * K_DIM) {
+                bx_vals.push(next_u() * 0.5);
+            }
+            let block_x = MxArray::from_float32(&bx_vals, &[1, 8, K_DIM])
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            block_x.eval();
+            let draft_x = block_x.slice_axis(1, 1, 8).unwrap();
+
+            assert_eq!(
+                should_project_block_for_m8_nax(cached.full_linear(), &block_x, &draft_x, 1, 8)
+                    .unwrap(),
+                unsafe { sys::mlx_metal_is_nax_available() }
+            );
+            // Batched N=2 (`M=14`) must NOT take the solo M=8 block path.
+            let bat_block = MxArray::concatenate(&block_x, &block_x, 0).unwrap();
+            let bat_draft = bat_block.slice_axis(1, 1, 8).unwrap();
+            assert!(
+                !should_project_block_for_m8_nax(
+                    cached.full_linear(),
+                    &bat_block,
+                    &bat_draft,
+                    1,
+                    8
+                )
+                .unwrap()
+            );
+
+            let y_m8 = cached
+                .forward_proposal_logits(&block_x, &draft_x, 1, 8)
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            let y_m7 = cached
+                .forward_full_logits(&draft_x)
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap()
+                .to_float32()
+                .unwrap();
+            assert_eq!(y_m8.len(), y_m7.len());
+            for (i, (&a, &b)) in y_m8.iter().zip(y_m7.iter()).enumerate() {
+                let tol = 3e-2 + 1.5e-2 * b.abs();
+                assert!(
+                    (a - b).abs() <= tol,
+                    "16K a4g64@t64 M=8 NAX vs M=7 mismatch at {i}: {a} vs {b} (tol={tol})"
+                );
+            }
+        }
+
+        // 2. Qwen3.8 (`vocab_size = 248_320`) on Metal must always resolve to `None`
+        //    so its existing Metal path stays 100% untouched.
+        if crate::accelerator::metal_ops_available() {
+            let target = Qwen3_5Config {
+                rope_scaling: None,
+                qwen35_gguf_gdn_layout: None,
+                kv_format: None,
+                vocab_size: 64,
+                hidden_size: 256,
+                num_layers: 4,
+                num_heads: 4,
+                num_kv_heads: 2,
+                intermediate_size: 512,
+                rms_norm_eps: 1e-6,
+                head_dim: 64,
+                tie_word_embeddings: false,
+                attention_bias: false,
+                max_position_embeddings: 128,
+                pad_token_id: 0,
+                eos_token_id: 2,
+                bos_token_id: 1,
+                linear_num_value_heads: 2,
+                linear_num_key_heads: 2,
+                linear_key_head_dim: 8,
+                linear_value_head_dim: 8,
+                linear_conv_kernel_dim: 4,
+                full_attention_interval: 4,
+                partial_rotary_factor: 0.25,
+                rope_theta: 10_000.0,
+                paged_cache_memory_mb: None,
+                paged_block_size: None,
+                n_mtp_layers: 0,
+            };
+            let mut qwen38 = super::super::tiny_dflash2_model_with_block(&target, 7).unwrap();
+            qwen38.config.vocab_size = QWEN38_SPANNED_VOCAB_SIZE as usize;
+            let dummy_w = MxArray::zeros(&[64, 256], Some(DType::BFloat16)).unwrap();
+            let dummy_head = LinearProj::Standard(Linear::from_weights(&dummy_w, None).unwrap());
+            assert!(
+                qwen38
+                    .resolve_draft_head(Some(EmbeddedLmHead::Proj(&dummy_head)), false)
+                    .unwrap()
+                    .is_none(),
+                "Qwen3.8 must remain 100% untouched on Metal"
+            );
+            assert!(
+                qwen38
+                    .resolve_draft_head(Some(EmbeddedLmHead::Proj(&dummy_head)), true)
+                    .unwrap()
+                    .is_none(),
+                "Qwen3.8 wide_vocab must remain 100% untouched on Metal"
+            );
+        }
+    }
+
+    struct DraftAf4BuildHookGuard(Option<DraftAf4BuildHook>);
+
+    impl DraftAf4BuildHookGuard {
+        fn set(hook: DraftAf4BuildHook) -> Self {
+            Self(TEST_DRAFT_AF4_BUILD_HOOK.with(|cell| cell.borrow_mut().replace(hook)))
+        }
+    }
+
+    impl Drop for DraftAf4BuildHookGuard {
+        fn drop(&mut self) {
+            TEST_DRAFT_AF4_BUILD_HOOK.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    fn tiny_inkling2_draft_for_head_tests() -> DFlash2Model {
+        let target = Qwen3_5Config {
+            rope_scaling: None,
+            qwen35_gguf_gdn_layout: None,
+            kv_format: None,
+            vocab_size: 64,
+            hidden_size: 256,
+            num_layers: 4,
+            num_heads: 4,
+            num_kv_heads: 2,
+            intermediate_size: 512,
+            rms_norm_eps: 1e-6,
+            head_dim: 64,
+            tie_word_embeddings: false,
+            attention_bias: false,
+            max_position_embeddings: 128,
+            pad_token_id: 0,
+            eos_token_id: 2,
+            bos_token_id: 1,
+            linear_num_value_heads: 2,
+            linear_num_key_heads: 2,
+            linear_key_head_dim: 8,
+            linear_value_head_dim: 8,
+            linear_conv_kernel_dim: 4,
+            full_attention_interval: 4,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000.0,
+            paged_cache_memory_mb: None,
+            paged_block_size: None,
+            n_mtp_layers: 0,
+        };
+        let mut draft = super::super::tiny_dflash2_model_with_block(&target, 7).unwrap();
+        draft.config.vocab_size = INKLING2_VOCAB_SIZE as usize;
+        draft.config.valid_vocab_size = Some(INKLING2_VALID_VOCAB_SIZE as usize);
+        draft.config.hidden_size = 1024;
+        draft
+    }
+
+    fn small_test_spanned_layout() -> SpannedVocabLayout {
+        SpannedVocabLayout {
+            vocab_size: 512,
+            valid_vocab_size: 442,
+            low_end: 256,
+            high_start: 384,
+            tail_tile_start: 384,
+            tail_tile_end: 448,
+            tail_skip_front: 0,
+            tail_keep_end: 58,
+            id_shift: 128,
+        }
+    }
+
+    #[test]
+    fn prebuild_draft_af4g64_head_populates_cache_accounts_weight_bytes_and_frees_on_drop() {
+        use std::sync::atomic::AtomicUsize;
+
+        if (!crate::accelerator::metal_ops_available() && !crate::accelerator::cuda_ops_available())
+            || !draft_lm_head_q4_enabled()
+        {
+            return;
+        }
+
+        const BASE_BYTES: u64 = 123_456;
+        let mut draft = tiny_inkling2_draft_for_head_tests();
+        draft.weight_bytes = BASE_BYTES;
+
+        let w = MxArray::zeros(&[512, 1024], Some(DType::BFloat16)).unwrap();
+        w.eval();
+        let target_head = LinearProj::Standard(Linear::from_weights(&w, None).unwrap());
+
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let build_calls_hook = Arc::clone(&build_calls);
+        let small_layout = small_test_spanned_layout();
+        let _hook = DraftAf4BuildHookGuard::set(Box::new(move |head, _layout, hidden, tile| {
+            build_calls_hook.fetch_add(1, Ordering::Relaxed);
+            build_draft_af4g64_head_impl(
+                head,
+                small_layout.valid_vocab_size,
+                hidden,
+                Some(small_layout),
+                128,
+                tile,
+            )
+        }));
+
+        // First prebuild populates cache and adds exact resident_bytes() to draft.weight_bytes.
+        let bytes1 = draft.prebuild_draft_af4g64_head(&target_head);
+        assert!(bytes1 > 0, "prebuild must report non-zero resident bytes");
+        assert_eq!(build_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(draft.weight_bytes, BASE_BYTES + bytes1);
+
+        let weak_cached = {
+            let guard = draft.compiled.draft_af4g64.lock().unwrap();
+            match guard.as_ref() {
+                Some(DraftAf4G64CacheEntry::Built(cached)) => {
+                    assert_eq!(cached.resident_bytes(), bytes1);
+                    Arc::downgrade(cached)
+                }
+                _ => panic!("prebuild must populate Built cache entry"),
+            }
+        };
+
+        // Second prebuild for the same target_head is idempotent: cache hit, no double-count.
+        let bytes2 = draft.prebuild_draft_af4g64_head(&target_head);
+        assert_eq!(bytes2, bytes1);
+        assert_eq!(build_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(draft.weight_bytes, BASE_BYTES + bytes1);
+
+        // Runtime proposal resolution reuses the prebuilt cache without rebuilding.
+        let resolved = draft
+            .resolve_draft_head(Some(EmbeddedLmHead::Proj(&target_head)), false)
+            .unwrap();
+        assert!(resolved.is_some());
+        assert_eq!(build_calls.load(Ordering::Relaxed), 1);
+        drop(resolved);
+
+        // Dropping `draft` (e.g. KV-budget auto-fallback releasing DFlash2) frees the cached head.
+        assert!(weak_cached.upgrade().is_some());
+        drop(draft);
+        assert!(
+            weak_cached.upgrade().is_none(),
+            "dropping DFlash2Model must release cached CachedDraftAf4G64"
+        );
+    }
+
+    #[test]
+    fn disable_draft_af4g64_head_evicts_immediately_reclaims_bytes_and_prevents_rebuild() {
+        use std::sync::atomic::AtomicUsize;
+
+        if (!crate::accelerator::metal_ops_available() && !crate::accelerator::cuda_ops_available())
+            || !draft_lm_head_q4_enabled()
+        {
+            return;
+        }
+
+        const BASE_BYTES: u64 = 98_765;
+        let mut draft = tiny_inkling2_draft_for_head_tests();
+        draft.weight_bytes = BASE_BYTES;
+
+        let w = MxArray::zeros(&[512, 1024], Some(DType::BFloat16)).unwrap();
+        w.eval();
+        let target_head = LinearProj::Standard(Linear::from_weights(&w, None).unwrap());
+
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let build_calls_hook = Arc::clone(&build_calls);
+        let small_layout = small_test_spanned_layout();
+        let _hook = DraftAf4BuildHookGuard::set(Box::new(move |head, _layout, hidden, tile| {
+            build_calls_hook.fetch_add(1, Ordering::Relaxed);
+            build_draft_af4g64_head_impl(
+                head,
+                small_layout.valid_vocab_size,
+                hidden,
+                Some(small_layout),
+                128,
+                tile,
+            )
+        }));
+
+        assert!(!draft.has_prebuilt_draft_af4g64_head());
+        let built_bytes = draft.prebuild_draft_af4g64_head(&target_head);
+        assert!(built_bytes > 0);
+        assert!(draft.has_prebuilt_draft_af4g64_head());
+        assert_eq!(draft.weight_bytes, BASE_BYTES + built_bytes);
+        assert_eq!(build_calls.load(Ordering::Relaxed), 1);
+
+        let weak_cached = {
+            let guard = draft.compiled.draft_af4g64.lock().unwrap();
+            match guard.as_ref() {
+                Some(DraftAf4G64CacheEntry::Built(cached)) => Arc::downgrade(cached),
+                _ => panic!("expected Built cache entry"),
+            }
+        };
+
+        // Evict & disable: immediately drops Arc<CachedDraftAf4G64>, subtracts weight_bytes,
+        // and sets per-instance kill switch.
+        let reclaimed = draft.disable_draft_af4g64_head();
+        assert_eq!(reclaimed, built_bytes);
+        assert!(!draft.has_prebuilt_draft_af4g64_head());
+        assert_eq!(draft.weight_bytes, BASE_BYTES);
+        assert!(
+            weak_cached.upgrade().is_none(),
+            "disable_draft_af4g64_head must immediately drop CachedDraftAf4G64"
+        );
+
+        // Subsequent calls must be no-ops and never rebuild the optional Q4 head.
+        assert_eq!(draft.disable_draft_af4g64_head(), 0);
+        assert_eq!(draft.weight_bytes, BASE_BYTES);
+        assert_eq!(draft.prebuild_draft_af4g64_head(&target_head), 0);
+        assert!(
+            draft
+                .draft_af4g64_head(EmbeddedLmHead::Proj(&target_head))
+                .unwrap()
+                .is_none()
+        );
+        if crate::accelerator::metal_ops_available() {
+            assert!(
+                draft
+                    .resolve_draft_head(Some(EmbeddedLmHead::Proj(&target_head)), false)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            build_calls.load(Ordering::Relaxed),
+            1,
+            "disabled optional Q4 draft head must never rebuild at runtime"
+        );
+    }
+
+    #[test]
+    fn draft_af4g64_head_fails_soft_and_negative_caches_failed_source_handle() {
+        use std::sync::atomic::AtomicUsize;
+
+        if (!crate::accelerator::metal_ops_available() && !crate::accelerator::cuda_ops_available())
+            || !draft_lm_head_q4_enabled()
+        {
+            return;
+        }
+
+        const BASE_BYTES: u64 = 65_536;
+        let mut draft = tiny_inkling2_draft_for_head_tests();
+        draft.weight_bytes = BASE_BYTES;
+
+        let bad_w = MxArray::zeros(&[512, 1024], Some(DType::BFloat16)).unwrap();
+        bad_w.eval();
+        let bad_head = LinearProj::Standard(Linear::from_weights(&bad_w, None).unwrap());
+        let bad_handle = target_head_weight_handle(EmbeddedLmHead::Proj(&bad_head)).unwrap();
+
+        let good_w = MxArray::zeros(&[512, 1024], Some(DType::BFloat16)).unwrap();
+        good_w.eval();
+        let good_head = LinearProj::Standard(Linear::from_weights(&good_w, None).unwrap());
+
+        let bad_calls = Arc::new(AtomicUsize::new(0));
+        let good_calls = Arc::new(AtomicUsize::new(0));
+        let bad_calls_hook = Arc::clone(&bad_calls);
+        let good_calls_hook = Arc::clone(&good_calls);
+        let small_layout = small_test_spanned_layout();
+        let _hook = DraftAf4BuildHookGuard::set(Box::new(move |head, _layout, hidden, tile| {
+            let src = target_head_weight_handle(head).unwrap();
+            if Arc::ptr_eq(&src, &bad_handle) {
+                bad_calls_hook.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::from_reason(
+                    "simulated optional Q4 draft head failure",
+                ));
+            }
+            good_calls_hook.fetch_add(1, Ordering::Relaxed);
+            build_draft_af4g64_head_impl(
+                head,
+                small_layout.valid_vocab_size,
+                hidden,
+                Some(small_layout),
+                128,
+                tile,
+            )
+        }));
+
+        // Optional build error must fail soft (Ok(None), NOT Err) and record Failed sentinel.
+        let first = draft.draft_af4g64_head(EmbeddedLmHead::Proj(&bad_head));
+        assert!(
+            first.as_ref().is_ok_and(Option::is_none),
+            "optional Q4 draft head build failure must return Ok(None), got err={:?}",
+            first.err()
+        );
+        assert_eq!(bad_calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            draft.compiled.draft_af4g64.lock().unwrap().as_ref(),
+            Some(DraftAf4G64CacheEntry::Failed(_))
+        ));
+
+        // Repeated calls and resolve_draft_head / prebuild for the same source_handle must NOT retry.
+        assert!(
+            draft
+                .draft_af4g64_head(EmbeddedLmHead::Proj(&bad_head))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            draft
+                .resolve_draft_head(Some(EmbeddedLmHead::Proj(&bad_head)), false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(draft.prebuild_draft_af4g64_head(&bad_head), 0);
+        assert_eq!(draft.weight_bytes, BASE_BYTES);
+        assert_eq!(
+            bad_calls.load(Ordering::Relaxed),
+            1,
+            "failed source_handle must be negative-cached without retry thrashing"
+        );
+
+        // A distinct target_head still builds cleanly and replaces the Failed sentinel.
+        let built = draft
+            .draft_af4g64_head(EmbeddedLmHead::Proj(&good_head))
+            .unwrap()
+            .expect("distinct target_head must build after a prior Failed sentinel");
+        assert!(built.resident_bytes() > 0);
+        assert_eq!(good_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            draft.prebuild_draft_af4g64_head(&good_head),
+            built.resident_bytes()
+        );
+        assert_eq!(draft.weight_bytes, BASE_BYTES + built.resident_bytes());
+        assert_eq!(good_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_inkling2_full_200k_draft_af4g64_build_timing() {
+        if !crate::accelerator::metal_ops_available() || !kquant_tiled_enabled() {
+            return;
+        }
+        const VOCAB: i64 = INKLING2_VOCAB_SIZE;
+        const VALID_VOCAB: i64 = INKLING2_VALID_VOCAB_SIZE;
+        const HIDDEN: i64 = 2_304;
+
+        let tile_w = MxArray::from_uint32(
+            &vec![0x8180_7f82u32; (256 * (HIDDEN / 4)) as usize],
+            &[256, HIDDEN / 4],
+        )
+        .unwrap();
+        let tile_s = MxArray::from_float32(
+            &vec![0.01f32; (256 * (HIDDEN / 32)) as usize],
+            &[256, HIDDEN / 32],
+        )
+        .unwrap()
+        .astype(DType::Float16)
+        .unwrap();
+        let reps = (VOCAB / 256) as i32;
+        let w = tile_w
+            .tile(&[reps + 1, 1])
+            .unwrap()
+            .slice_axis(0, 0, VOCAB)
+            .unwrap();
+        let s = tile_s
+            .tile(&[reps + 1, 1])
+            .unwrap()
+            .slice_axis(0, 0, VOCAB)
+            .unwrap();
+        let b = s
+            .mul_scalar(-128.0)
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        MxArray::eval_arrays(&[&w, &s, &b]).unwrap();
+        let mut ql = QuantizedLinear::new(w, s, Some(b), None, 32, 8, "affine".into());
+        assert!(ql.try_compact_symmetric_q8_f16().unwrap());
+        assert!(ql.is_symmetric_q8());
+        ql.eval_packed_arrays("inkling2_200k_sym_q8_init").unwrap();
+
+        let target_head = LinearProj::Quantized(ql);
+        let layout =
+            spanned_vocab_layout_for(VOCAB as usize, Some(VALID_VOCAB as usize), None).unwrap();
+
+        let started = Instant::now();
+        let built = build_draft_af4g64_head_impl(
+            EmbeddedLmHead::Proj(&target_head),
+            VALID_VOCAB,
+            HIDDEN,
+            Some(layout),
+            DRAFT_AF4_CHUNK_ROWS,
+            true,
+        )
+        .unwrap()
+        .expect("full Inkling-2-Mini 200k a4g64@t64 draft head must build");
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[spanned_head] full [{VALID_VOCAB}, {HIDDEN}] Sym-Q8_0 -> {} built in {elapsed_ms:.1}ms ({:.1} MiB)",
+            built.full_linear().mode(),
+            built.resident_bytes() as f64 / (1024.0 * 1024.0),
+        );
+        assert_eq!(built.full_linear().mode(), "a4g64@t64");
+        assert!(built.spanned_heads().is_some());
+        drop(built);
+        drop(target_head);
+        crate::array::synchronize();
+        crate::array::clear_cache();
     }
 }

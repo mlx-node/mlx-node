@@ -53,6 +53,48 @@ use super::state_disk::{
     planned_rolling_checkpoints, poll_restore_ticket, start_global_chain_prefetch,
 };
 
+/// Compute the mandatory Group 1 (SWA) lookahead rows needed by one scheduled decode
+/// `row` in `claim_step_rows` for its committed 1D wave (`<= 8` rows), capped by
+/// `remaining`. Optional solo-tree widening (`> 8` up to `16`) runs opportunistically
+/// inside `try_reserve_scheduled_solo_tree_lookahead` under the active governor scope
+/// using only already-free blocks and never evicts idle SWA owners or cached prefixes.
+fn scheduled_decode_swa_lookahead<P>(
+    inner: &Inkling2Inner,
+    turn: Option<
+        &crate::engine::scheduler::TurnState<crate::engine::hybrid_scheduler::ScheduledTurn<P>>,
+    >,
+    row: &crate::engine::scheduler::StepRow,
+) -> u32 {
+    if let Some(turn) = turn {
+        let effective_generated = turn
+            .payload
+            .generated_tokens
+            .len()
+            .saturating_add(usize::from(!turn.payload.pending_token_emitted));
+        let max_new = turn.payload.params.max_new_tokens.max(0) as usize;
+        let remaining = max_new.saturating_sub(effective_generated);
+        if remaining == 0 {
+            return 0;
+        }
+        let has_spec = turn.payload.scheduled_speculation.is_some();
+        let cap = if has_spec {
+            (row.num_tokens as usize)
+                .saturating_sub(1)
+                .min(remaining.saturating_sub(1))
+        } else {
+            0
+        };
+        u32::try_from(cap.saturating_add(1)).unwrap_or(u32::MAX)
+    } else if inner.scheduled_dspark.seq_lanes.contains_key(&row.seq_id) {
+        let active_block = u32::try_from(inner.active_draft_block_size().unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+        row.num_tokens.max(1).min(active_block)
+    } else {
+        row.num_tokens.max(1)
+    }
+}
+
 /// Family-specific commands routed to Inkling-2-Mini's dedicated model thread.
 pub(crate) enum Inkling2FamilyCommand {
     /// Flush waiting ordinary states (if persistent) and close the SSD cache tier by `deadline_ms`
@@ -1202,6 +1244,7 @@ impl Inkling2Inner {
                     rt.seq_cache_salt.insert(seq_id, cache_salt);
                 }
                 self.dspark_turn_contexts.remove(&seq_id);
+                self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
                 self.scheduled_dspark.seq_lanes.remove(&seq_id);
                 self.scheduled_dspark.sync_decode_limit();
                 self.set_seq_image_lineage(seq_id, image_lineage);
@@ -1218,6 +1261,7 @@ impl Inkling2Inner {
 
         // 3. Fresh cold sequence.
         self.dspark_turn_contexts.remove(&seq_id);
+        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
         self.scheduled_dspark.seq_lanes.remove(&seq_id);
         self.scheduled_dspark.sync_decode_limit();
         self.clear_seq_image_lineage(seq_id);
@@ -1725,6 +1769,7 @@ impl Inkling2Inner {
                 match res? {
                     Some(matched) => {
                         self.dspark_turn_contexts.remove(&seq_id);
+                        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
                         self.scheduled_dspark.seq_lanes.remove(&seq_id);
                         self.scheduled_dspark.sync_decode_limit();
                         self.clear_seq_image_lineage(seq_id);
@@ -2724,6 +2769,11 @@ impl HybridSchedulerBackend for Inkling2Inner {
             if row.cancel_snapshot {
                 continue;
             }
+            if row.kind == crate::engine::scheduler::StepKind::Decode
+                && state.decode_row_pending_ends_turn(row.seq_id)
+            {
+                continue;
+            }
             let target_total = match row.kind {
                 crate::engine::scheduler::StepKind::Prefill => {
                     row.token_start.saturating_add(row.num_tokens)
@@ -2735,18 +2785,14 @@ impl HybridSchedulerBackend for Inkling2Inner {
                         .as_ref()
                         .and_then(|rt| rt.coordinator.request_token_count_all(row.seq_id).ok())
                         .unwrap_or(row.token_start);
-                    let lookahead = if state
-                        .inner
-                        .scheduled_dspark
-                        .seq_lanes
-                        .contains_key(&row.seq_id)
-                    {
-                        u32::try_from(state.inner.active_draft_block_size().unwrap_or(0))
-                            .unwrap_or(0)
-                            .saturating_add(1)
-                    } else {
-                        row.num_tokens.max(1)
-                    };
+                    let lookahead = scheduled_decode_swa_lookahead(
+                        &state.inner,
+                        state.running_turn(row.seq_id),
+                        row,
+                    );
+                    if lookahead == 0 {
+                        continue;
+                    }
                     cur.saturating_add(lookahead)
                 }
             };
@@ -3176,6 +3222,32 @@ impl HybridSchedulerBackend for Inkling2Inner {
         self.commit_scheduled_dspark(rows)
     }
 
+    fn try_verify_scheduled_solo_tree(
+        &mut self,
+        req: crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<crate::engine::hybrid_scheduler::ScheduledSoloTreeVerifyResult>> {
+        self.try_verify_scheduled_solo_tree_dflash2(req)
+    }
+
+    fn commit_scheduled_solo_verify_tree(
+        &mut self,
+        seq_id: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+    ) -> Result<()> {
+        self.commit_scheduled_solo_verify_tree_dflash2(
+            seq_id,
+            keep_nodes,
+            is_contiguous_prefix,
+            emitted_tokens,
+        )
+    }
+
+    fn abort_scheduled_solo_verify_tree(&mut self, seq_id: SeqId) {
+        self.abort_scheduled_solo_verify_tree_dflash2(seq_id);
+    }
+
     fn release_scheduled_speculation(&mut self, seq_id: SeqId) {
         self.park_scheduled_dspark(seq_id);
     }
@@ -3521,14 +3593,25 @@ impl HybridSchedulerBackend for Inkling2Inner {
 }
 
 /// Pure decision helper for Inkling-2-Mini DFlash2 verify-tree exclusive-lane
-/// routing. Mirrors the whole-turn stepper's `tree_greedy_unpenalized` check in
+/// routing. Mirrors the whole-turn stepper's tree checks in
 /// `engine::dspark_turn` and
-/// [`super::dflash2::Inkling2VerifyTreePolicy::tree_path_active`]: greedy
-/// unpenalized DFlash2 turns whose resolved `mtp_depth` covers the full draft
-/// block (`>= block_size.max(1)`) take the exclusive whole-turn lane when
-/// `mode` is `Auto` or `Always`, while `Off`, sampled, penalized, pinned
-/// smaller-depth (`mtp_depth < block_size`), and DSpark-only turns stay on the
-/// multi-lane scheduled verifier.
+/// [`super::dflash2::Inkling2VerifyTreePolicy::tree_path_active`]:
+/// - Greedy unpenalized DFlash2 turns whose resolved `mtp_depth` covers the
+///   full draft block (`>= block_size.max(1)`) take the exclusive whole-turn
+///   lane when `mode` is `Auto` or `Always` (and in `Auto` mode, concurrent
+///   pending demand still falls back to the scheduled multi-lane verifier via
+///   `speculative_turn_exclusive_allows_concurrent_fallback`).
+/// - Sampled (`temp > 0`) unpenalized DFlash2 turns stay on the multi-lane
+///   scheduler under default `Auto` mode so a second owner arriving mid-turn is
+///   admitted at the next wave with zero Head-of-Line blocking, and only route
+///   to the exclusive multi-child `SampledVerifyTree` lane under explicit
+///   `Always` when [`super::sampled_tree::sampled_tree_params_supported`] holds
+///   (turns already on the exclusive lane, such as ownerless `chat()` /
+///   `chat_stream()` or multimodal DFlash2 turns, still run exact multi-child
+///   `SampledVerifyTree` inside `run_dspark_turn`).
+/// - `Off`, penalized, unsupported-`top_k`, pinned smaller-depth
+///   (`mtp_depth < block_size`), and DSpark-only turns always stay on the
+///   multi-lane scheduled verifier.
 pub(crate) fn should_use_exclusive_verify_tree_lane(
     dflash2_block_size: Option<usize>,
     params: &crate::engine::params::ChatParams,
@@ -3547,14 +3630,21 @@ pub(crate) fn should_use_exclusive_verify_tree_lane(
     if !policy.tree_path_active() {
         return false;
     }
+    if params.repetition_penalty != 1.0
+        || params.presence_penalty != 0.0
+        || params.frequency_penalty != 0.0
+    {
+        return false;
+    }
     let temperature = params
         .sampling_config
         .and_then(|config| config.temperature)
         .unwrap_or(1.0);
-    crate::sampling::is_greedy_temperature(temperature)
-        && params.repetition_penalty == 1.0
-        && params.presence_penalty == 0.0
-        && params.frequency_penalty == 0.0
+    if crate::sampling::is_greedy_temperature(temperature) {
+        return true;
+    }
+    mode == super::dflash2::Inkling2VerifyTreeMode::Always
+        && super::sampled_tree::sampled_tree_params_supported(params)
 }
 
 /// Ensure `AtomicBool` import stays used by tests and scheduler helpers.
@@ -3626,6 +3716,22 @@ mod verify_tree_routing_tests {
 
     #[test]
     fn sampled_penalized_and_dspark_only_turns_stay_on_scheduled_lane() {
+        use crate::models::inkling2::sampled_tree::{
+            TEST_SAMPLED_TREE_OVERRIDE, sampled_tree_kernel_supported,
+        };
+
+        struct SampledOverrideGuard(Option<bool>);
+        impl SampledOverrideGuard {
+            fn set(v: Option<bool>) -> Self {
+                Self(TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.replace(v)))
+            }
+        }
+        impl Drop for SampledOverrideGuard {
+            fn drop(&mut self) {
+                TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
         let block = Some(DFLASH2_DRAFT_PROPOSALS);
         let modes = [
             Inkling2VerifyTreeMode::Auto,
@@ -3633,26 +3739,79 @@ mod verify_tree_routing_tests {
             Inkling2VerifyTreeMode::Off,
         ];
 
-        // Sampled explicit & unset temperature (defaults to 1.0).
+        // Sampled explicit & unset temperature (defaults to 1.0):
+        // - Under default `Auto` mode, scheduled sampled turns stay on the multi-lane
+        //   scheduler to avoid mid-turn Head-of-Line blocking.
+        // - Under explicit `Always`, unpenalized sampled turns route to exclusive
+        //   multi-child VerifyTree when `MLX_INKLING2_SAMPLED_TREE` is enabled and
+        //   Metal tree kernels launch (`false` when kill-switch `0`).
+        // - Under `Off`, they stay on the scheduled lane.
+        let kernel_ok = sampled_tree_kernel_supported();
         for temp in [Some(1.0), Some(0.7), Some(1e-3), None] {
             let p = params_with(ChatConfig {
                 enable_mtp: Some(true),
                 temperature: temp,
                 ..ChatConfig::default()
             });
+            {
+                let _guard = SampledOverrideGuard::set(Some(true));
+                assert!(
+                    !should_use_exclusive_verify_tree_lane(block, &p, Inkling2VerifyTreeMode::Auto),
+                    "sampled temp={temp:?} mode=Auto must stay on scheduled lane"
+                );
+                assert_eq!(
+                    should_use_exclusive_verify_tree_lane(
+                        block,
+                        &p,
+                        Inkling2VerifyTreeMode::Always
+                    ),
+                    kernel_ok,
+                    "sampled temp={temp:?} mode=Always enabled routing mismatch"
+                );
+                assert!(
+                    !should_use_exclusive_verify_tree_lane(block, &p, Inkling2VerifyTreeMode::Off),
+                    "sampled temp={temp:?} mode=Off must stay on scheduled lane"
+                );
+            }
+            {
+                let _guard = SampledOverrideGuard::set(Some(false));
+                for mode in modes {
+                    assert!(
+                        !should_use_exclusive_verify_tree_lane(block, &p, mode),
+                        "sampled temp={temp:?} mode={mode:?} must stay scheduled when kill-switch=0"
+                    );
+                }
+            }
+        }
+
+        // Sampled turn with top_k > 256 stays on scheduled lane even when sampled tree is enabled.
+        {
+            let _guard = SampledOverrideGuard::set(Some(true));
+            let high_topk = params_with(ChatConfig {
+                enable_mtp: Some(true),
+                temperature: Some(1.0),
+                top_k: Some(512),
+                ..ChatConfig::default()
+            });
             for mode in modes {
                 assert!(
-                    !should_use_exclusive_verify_tree_lane(block, &p, mode),
-                    "sampled temp={temp:?} mode={mode:?} must stay scheduled"
+                    !should_use_exclusive_verify_tree_lane(block, &high_topk, mode),
+                    "sampled top_k=512 mode={mode:?} must stay scheduled"
                 );
             }
         }
 
-        // Greedy with any non-neutral penalty stays scheduled (matches `dspark_turn`).
+        // Greedy and sampled turns with any non-neutral penalty stay scheduled (matches `dspark_turn`).
         let penalized_configs = [
             ChatConfig {
                 enable_mtp: Some(true),
                 temperature: Some(0.0),
+                repetition_penalty: Some(1.1),
+                ..ChatConfig::default()
+            },
+            ChatConfig {
+                enable_mtp: Some(true),
+                temperature: Some(1.0),
                 repetition_penalty: Some(1.1),
                 ..ChatConfig::default()
             },
@@ -5358,6 +5517,9 @@ pub(crate) mod tests {
             presence_penalty: Some(0.0),
             frequency_penalty: Some(0.0),
             enable_mtp: Some(true),
+            // `mtp_depth < DFLASH2_DRAFT_PROPOSALS (7)` keeps scheduled-lane tests on the
+            // scheduled DFlash2 verifier instead of routing solo sampled turns to VerifyTree.
+            mtp_depth: Some(4),
             reasoning_effort: Some("none".to_string()),
             reuse_cache: Some(true),
             cache_salt: Some(salt.to_string()),
@@ -6889,17 +7051,10 @@ pub(crate) mod tests {
         let expected_active_resident = dctx.resident_bytes();
         inner.scheduled_dspark.seq_lanes.insert(
             7,
-            crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkLane {
-                ctx: crate::models::inkling2::dflash2::Inkling2DraftContext::Dflash2(Box::new(
-                    dctx,
-                )),
-                adaptive_depth: crate::models::inkling2::dspark::AdaptiveDraftDepth::new(
-                    draft_cfg.block_size,
-                ),
-                open: None,
-                total_verifies: 0,
-                multi_lane_wave_verifies: 0,
-            },
+            crate::models::inkling2::scheduled_dspark::Inkling2ScheduledDsparkLane::new(
+                crate::models::inkling2::dflash2::Inkling2DraftContext::Dflash2(Box::new(dctx)),
+                draft_cfg.block_size,
+            ),
         );
         assert_eq!(inner.draft_resident_bytes(), expected_active_resident);
         let active_states =
@@ -17134,7 +17289,8 @@ pub(crate) mod tests {
     /// official Inkling2 token IDs (`CONTENT_IMAGE_ID = 200_005`, `IMAGE_PAD_ID = 200_054`, etc.)
     /// so `render_inkling2_chat_messages_to_ids` + `expand_image_tokens` work identically to a
     /// real Inkling-2-Mini checkpoint.
-    fn build_synthetic_multimodal_inkling2_tokenizer() -> crate::tokenizer::Qwen3Tokenizer {
+    pub(crate) fn build_synthetic_multimodal_inkling2_tokenizer() -> crate::tokenizer::Qwen3Tokenizer
+    {
         use crate::tools::inkling::*;
 
         let mut vocab = serde_json::Map::new();
@@ -17209,7 +17365,7 @@ pub(crate) mod tests {
     /// Build a fast synthetic `Inkling2VisionEncoder` (`patch_size=4, spatial_merge_size=2 ->
     /// alignment=8, hidden_size=16, 1 ViT block, projection_dim=256`) with deterministic
     /// pixel-sensitive weights so distinct RGB images produce distinct projected embeddings.
-    fn build_synthetic_vision_encoder(
+    pub(crate) fn build_synthetic_vision_encoder(
         projection_dim: usize,
     ) -> crate::models::inkling2::vision::Inkling2VisionEncoder {
         use crate::array::{DType, MxArray};
@@ -17295,7 +17451,7 @@ pub(crate) mod tests {
         inner
     }
 
-    fn make_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    pub(crate) fn make_solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let img = image::RgbImage::from_pixel(width, height, image::Rgb(rgb));
         image::DynamicImage::ImageRgb8(img)
@@ -18776,6 +18932,437 @@ pub(crate) mod tests {
                 .is_live_all(seq_idle),
             "speculative lookahead on tight 2-block pool must reclaim idle seq 1"
         );
+    }
+
+    #[test]
+    fn claim_step_rows_only_reclaims_idle_swa_owner_for_mandatory_linear_lookahead() {
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+        use crate::cache_limit::CacheLimitCoordinator;
+        use crate::engine::governor::governor::{Governor, ModelRegistration, Scope};
+        use crate::engine::governor::ledger::{
+            ClaimClass, ClaimRank, ClaimSpec, FreeOutcome, Need, NeedTiming, ReachClass,
+        };
+        use crate::engine::hybrid_scheduler::HybridSchedulerBackend;
+        use crate::engine::scheduler::{StepKind, StepPlan, StepRow};
+        use crate::models::inkling2::Inkling2Inner;
+        use crate::models::inkling2::dflash2::Inkling2VerifyTreeMode;
+        use crate::models::inkling2::sampled_tree::TEST_SAMPLED_TREE_OVERRIDE;
+        use crate::transformer::paged_kv_cache_adapter::PoolAdmission;
+
+        struct SampledTreeOverrideGuard(Option<bool>);
+        impl Drop for SampledTreeOverrideGuard {
+            fn drop(&mut self) {
+                TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.set(self.0));
+            }
+        }
+        let _sampled_guard = SampledTreeOverrideGuard(
+            TEST_SAMPLED_TREE_OVERRIDE.with(|cell| cell.replace(Some(true))),
+        );
+
+        let inner = build_synthetic_dflash2_inner_with_window(256, Some(20), 64, 2);
+        let mut sched = Inkling2SchedulerState::new(inner).expect("scheduler");
+        let (tx, mut rx) = mpsc::unbounded_channel::<Inkling2Cmd>();
+        let (reply, _done_rx) = tokio::sync::oneshot::channel();
+        let sampled_cfg = ChatConfig {
+            max_new_tokens: Some(32),
+            temperature: Some(1.0),
+            top_p: Some(1.0),
+            top_k: Some(16),
+            min_p: Some(0.0),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            enable_mtp: Some(true),
+            mtp_depth: Some(7),
+            reasoning_effort: Some("none".to_string()),
+            reuse_cache: Some(true),
+            cache_salt: Some("swa-mandatory-only".to_string()),
+            cache_owner_id: Some("active".to_string()),
+            ..ChatConfig::default()
+        };
+        tx.send(Inkling2Cmd::Chat(Box::new(ChatCmd::SessionStart {
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            }],
+            config: sampled_cfg,
+            reply,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })))
+        .expect("send SessionStart");
+
+        let _ = sched.drive(&mut rx);
+        let seq_active = *sched
+            .owner_sequences
+            .get("active")
+            .expect("active owner seq");
+        {
+            let lane = sched
+                .inner
+                .scheduled_dspark
+                .seq_lanes
+                .get_mut(&seq_active)
+                .expect("active DFlash2 lane");
+            lane.tree_policy.mode = Inkling2VerifyTreeMode::Auto;
+            lane.tree_policy.max_tree_rows = 16;
+            lane.tree_policy.fixed_rows = None;
+        }
+
+        // Align `seq_active` to `cur % 32 == 24`: an 8-row mandatory wave fits in block 0
+        // (`24 + 8 = 32`), while optional 16-row tree widening needs +1 block in both groups.
+        let target_cur_24 = {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            let cur = rt.coordinator.request_token_count_all(seq_active).unwrap();
+            let pad = if cur % 32 <= 24 {
+                24 - (cur % 32)
+            } else {
+                32 - (cur % 32) + 24
+            };
+            if pad > 0 {
+                let pad_toks = vec![21u32; pad as usize];
+                rt.coordinator
+                    .record_tokens_all(seq_active, &pad_toks)
+                    .unwrap();
+            }
+            let aligned = rt.coordinator.request_token_count_all(seq_active).unwrap();
+            assert_eq!(aligned % 32, 24);
+            aligned
+        };
+
+        // 1. Saturate every remaining free SWA block with finalized idle owner(s).
+        let mut idle_seqs = Vec::new();
+        {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            let mut next_idle = 940u32;
+            loop {
+                let swa_free = rt
+                    .coordinator
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks;
+                if swa_free == 0 {
+                    break;
+                }
+                let idle_toks = vec![25u32 + (next_idle - 940) % 90; 32];
+                rt.coordinator.reset_scheduled_request(next_idle).unwrap();
+                rt.coordinator
+                    .record_tokens_all(next_idle, &idle_toks)
+                    .unwrap();
+                rt.coordinator
+                    .finalize_keep_live_all(next_idle, &[], 0xF00D + u64::from(next_idle))
+                    .unwrap();
+                idle_seqs.push(next_idle);
+                next_idle += 1;
+            }
+            assert!(!idle_seqs.is_empty());
+
+            // 2. Drain Group 0 down to exactly 1 physically free block (the rest evictable)
+            //    without touching SWA, and attach a real Governor holding that 1 free page for
+            //    a higher-ranked waiter.
+            let full_gid = rt.coordinator.full_group_id();
+            let g0 = rt.coordinator.adapter_mut(full_gid).unwrap();
+            g0.set_growth_hold(true);
+            let mut next_g0_seq = 960u32;
+            let pfx: Vec<u32> = (10u32..42).collect();
+            loop {
+                let free0 = g0.block_telemetry().unwrap().free_blocks;
+                if free0 <= 1 {
+                    break;
+                }
+                let salt = 0x6060u64 + u64::from(next_g0_seq);
+                g0.begin_request(next_g0_seq).unwrap();
+                g0.record_tokens(&pfx).unwrap();
+                let reg = g0
+                    .register_full_blocks_for_reuse_for(next_g0_seq, &[], salt, false)
+                    .unwrap();
+                assert!(reg >= 1);
+                g0.release_request_for(next_g0_seq).unwrap();
+                next_g0_seq += 1;
+                assert!(next_g0_seq < 990, "Group 0 did not drain to 1 free block");
+            }
+            g0.activate_request(seq_active).unwrap();
+            assert_eq!(g0.block_telemetry().unwrap().free_blocks, 1);
+            let swa_tel = rt
+                .coordinator
+                .sliding_adapter()
+                .unwrap()
+                .block_telemetry()
+                .unwrap();
+            assert_eq!(swa_tel.free_blocks, 0);
+            assert_eq!(swa_tel.evictable_blocks, 0);
+        }
+
+        struct GovAdmission(Arc<Governor>);
+        impl PoolAdmission for GovAdmission {
+            fn admit_grow(
+                &self,
+                _bytes: u64,
+                _grow: &mut dyn FnMut() -> std::result::Result<bool, String>,
+            ) -> bool {
+                false
+            }
+            fn held_blocks(&self) -> u32 {
+                self.0.held_blocks()
+            }
+        }
+
+        let coord = Arc::new(CacheLimitCoordinator::new_for_test());
+        let gov = Arc::new(Governor::new(Arc::new(TestCoordGovernorIo {
+            coord,
+            active: 0,
+        })));
+        let _reg = gov
+            .register_model(ModelRegistration {
+                model_id: 77,
+                hard_budget: 64 << 20,
+                untracked: 0,
+                page_bytes: 1 << 20,
+            })
+            .expect("register model");
+        let waiter_claim = gov.open(
+            ClaimSpec {
+                cls: ClaimClass::InService,
+                request_id: 1,
+                rank: ClaimRank {
+                    priority: 1,
+                    decoding: true,
+                    completed_tokens: 128,
+                    earliness: 10,
+                },
+                reach: ReachClass::Ordinary,
+                timing: NeedTiming::CanWait,
+            },
+            77,
+        );
+        gov.publish_landing_pages(77, 1);
+        let waiter_need = gov.need(
+            waiter_claim.id(),
+            Need {
+                pages: 1,
+                kv: true,
+                ..Need::default()
+            },
+        );
+        let waiter_res = gov.free(waiter_claim.id(), waiter_need, &mut []);
+        assert_eq!(
+            waiter_res.outcome,
+            FreeOutcome::Pending,
+            "higher-ranked waiter must enter Pending state holding 1 page"
+        );
+        let active_claim = gov.open(
+            ClaimSpec {
+                cls: ClaimClass::InService,
+                request_id: 2,
+                rank: ClaimRank {
+                    priority: 0,
+                    decoding: true,
+                    completed_tokens: 24,
+                    earliness: 1,
+                },
+                reach: ReachClass::Ordinary,
+                timing: NeedTiming::Immediate,
+            },
+            77,
+        );
+        {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            let full_gid = rt.coordinator.full_group_id();
+            rt.coordinator
+                .adapter_mut(full_gid)
+                .unwrap()
+                .set_admission(Arc::new(GovAdmission(Arc::clone(&gov))));
+            // Outside an execution claim scope (as in `claim_step_rows`), governor reports 0 held.
+            assert_eq!(rt.coordinator.adapter(full_gid).unwrap().held_blocks(), 0);
+        }
+
+        let make_plan = |token_start: u32, num_tokens: u32| StepPlan {
+            global_step: 1,
+            rows: vec![StepRow {
+                seq_id: seq_active,
+                kind: StepKind::Decode,
+                token_start,
+                num_tokens,
+                cancel_snapshot: false,
+            }],
+            contended: false,
+            leader_cut: None,
+            prefill_pass_ms: None,
+        };
+        let all_idle_live = |s: &Inkling2SchedulerState| -> bool {
+            let coord = &s.inner.paged.as_ref().unwrap().coordinator;
+            idle_seqs.iter().all(|&seq| coord.is_live_all(seq))
+        };
+
+        // Case 1: At cursor 24 with SWA saturated (`free == 0, evictable == 0`), `claim_step_rows`
+        // runs outside the governor scope while Group 0 has 1 physically free page held for a
+        // higher-ranked waiter. Because optional >8 tree widening never triggers SWA idle-owner
+        // reclaim in `claim_step_rows`, all idle SWA owners stay live and the 8-row wave fits in
+        // the already-allocated page.
+        let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(target_cur_24, 8));
+        assert!(
+            all_idle_live(&sched),
+            "claim_step_rows must NOT evict idle SWA owners for optional >8 solo tree widening"
+        );
+        {
+            let _scope = Scope::enter(active_claim.claim());
+            assert!(
+                sched
+                    .inner
+                    .try_reserve_scheduled_solo_tree_lookahead(seq_active, 8)
+                    .expect("8-row fallback fits in current page"),
+                "8-row fallback must succeed inside the already-allocated page"
+            );
+        }
+        assert!(
+            all_idle_live(&sched),
+            "8-row fallback must preserve all idle SWA owners"
+        );
+
+        // Case 2: Advance cursor by +4 to `cur % 32 == 28` so mandatory 8-row lookahead
+        // (`28 + 8 = 36`) crosses the 32-token page boundary, while `remaining = 3` (`28 + 3 = 31`)
+        // still fits in block 0.
+        let target_cur_28 = {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            rt.coordinator
+                .record_tokens_all(seq_active, &[22, 23, 24, 25])
+                .unwrap();
+            let cur = rt.coordinator.request_token_count_all(seq_active).unwrap();
+            assert_eq!(cur % 32, 28);
+            cur
+        };
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            // `pending_token_emitted == false`, `generated_tokens.len() == 0` -> `remaining = 3`.
+            turn.payload.params.max_new_tokens = 4;
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(target_cur_28, 8));
+            assert!(
+                all_idle_live(&sched),
+                "mandatory linear lookahead capped by remaining=3 (28+3=31) must not evict idle SWA owner"
+            );
+        }
+        {
+            let turn = sched.turn_mut(seq_active).unwrap();
+            turn.payload.params.max_new_tokens = 32;
+            let _ = Inkling2Inner::claim_step_rows(&mut sched, &make_plan(target_cur_28, 8));
+            assert!(
+                !all_idle_live(&sched),
+                "mandatory 8-row wave crossing page boundary (28+8=36) must reclaim 1 idle SWA owner"
+            );
+        }
+
+        // Case 3 (Isolated Group 0 governor hold): Case 2 reclaimed 1 idle owner, so SWA now has
+        // 1 free page (`swa.free_blocks >= 1, swa.held_blocks() == 0`). Drain Group 0 back to
+        // exactly 1 physically free page so SWA cannot mask the Group 0 governor hold.
+        {
+            let rt = sched.inner.paged.as_mut().unwrap();
+            let full_gid = rt.coordinator.full_group_id();
+            let g0 = rt.coordinator.adapter_mut(full_gid).unwrap();
+            let pfx: Vec<u32> = (10u32..42).collect();
+            let mut next_g0_seq = 990u32;
+            while g0.block_telemetry().unwrap().free_blocks > 1 {
+                let salt = 0x7070u64 + u64::from(next_g0_seq);
+                g0.begin_request(next_g0_seq).unwrap();
+                g0.record_tokens(&pfx).unwrap();
+                let reg = g0
+                    .register_full_blocks_for_reuse_for(next_g0_seq, &[], salt, false)
+                    .unwrap();
+                assert!(reg >= 1);
+                g0.release_request_for(next_g0_seq).unwrap();
+                next_g0_seq += 1;
+                assert!(next_g0_seq < 1020);
+            }
+            g0.activate_request(seq_active).unwrap();
+            assert_eq!(g0.block_telemetry().unwrap().free_blocks, 1);
+            assert!(
+                rt.coordinator
+                    .sliding_adapter()
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks
+                    >= 1,
+                "SWA must have >= 1 free page so only the Group 0 governor hold gates widening"
+            );
+        }
+        {
+            let _scope = Scope::enter(active_claim.claim());
+            let full_gid = sched
+                .inner
+                .paged
+                .as_ref()
+                .unwrap()
+                .coordinator
+                .full_group_id();
+            assert!(
+                sched
+                    .inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .adapter(full_gid)
+                    .unwrap()
+                    .held_blocks()
+                    >= 1,
+                "active claim scope must observe higher-ranked waiter's held page"
+            );
+            assert!(
+                !sched
+                    .inner
+                    .try_reserve_scheduled_solo_tree_lookahead(seq_active, 16)
+                    .expect("held 16-row probe must return Ok(false)"),
+                "optional 16-row widening must refuse when sole free Group 0 page is held by waiter"
+            );
+            assert_eq!(
+                sched
+                    .inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .adapter(full_gid)
+                    .unwrap()
+                    .block_telemetry()
+                    .unwrap()
+                    .free_blocks,
+                1,
+                "refused 16-row probe must preserve the waiter's held Group 0 page"
+            );
+
+            // Contrast: once the higher-ranked waiter releases its hold, the exact same 16-row
+            // probe succeeds using the 1 free page in each KV group.
+            drop(waiter_claim);
+            assert_eq!(
+                sched
+                    .inner
+                    .paged
+                    .as_ref()
+                    .unwrap()
+                    .coordinator
+                    .adapter(full_gid)
+                    .unwrap()
+                    .held_blocks(),
+                0
+            );
+            assert!(
+                sched
+                    .inner
+                    .try_reserve_scheduled_solo_tree_lookahead(seq_active, 16)
+                    .expect("unheld 16-row probe must succeed"),
+                "once waiter releases its hold, 16-row solo tree must succeed with 1 free page in each group"
+            );
+        }
     }
 }
 

@@ -42,6 +42,50 @@ pub(crate) fn apply_all_penalties(
     Ok(logits)
 }
 
+/// Mask `token_id` to `-INFINITY` along the vocabulary (last) axis of `logits`.
+///
+/// Works on any `ndim >= 1` tensor (`[V]`, `[R, V]`, `[B, R, V]`, etc.) in FP32,
+/// BF16, or FP16, preserving the input dtype. Safely returns `logits` unchanged
+/// when `logits` is empty or `token_id >= vocab`.
+pub(crate) fn mask_suppressed_token(logits: &MxArray, token_id: u32) -> Result<MxArray> {
+    let shape = logits.shape()?;
+    let shape_slice = shape.as_ref();
+    let ndim = shape_slice.len();
+    if ndim == 0 || logits.size()? == 0 {
+        return Ok(logits.clone());
+    }
+    let vocab = shape_slice[ndim - 1];
+    if i64::from(token_id) >= vocab {
+        return Ok(logits.clone());
+    }
+    let mut col_shape = shape_slice.to_vec();
+    col_shape[ndim - 1] = 1;
+    let ones_shape = vec![1i64; ndim];
+    let indices = MxArray::from_uint32(&[token_id], &ones_shape)?.broadcast_to(&col_shape)?;
+    let dtype = logits.dtype()?;
+    let neg_inf_base = MxArray::from_float32(&[f32::NEG_INFINITY], &ones_shape)?;
+    let neg_inf_typed = if dtype == crate::array::DType::Float32 {
+        neg_inf_base
+    } else {
+        neg_inf_base.astype(dtype)?
+    };
+    let neg_inf = neg_inf_typed.broadcast_to(&col_shape)?;
+    logits.put_along_axis(&indices, &neg_inf, (ndim - 1) as i32)
+}
+
+/// Mask the tracker's [`ReasoningTracker::suppressed_open_token`] to `-INFINITY`
+/// when zero dynamic thinking tokens are allowed; zero-overhead no-op otherwise.
+#[inline]
+pub(crate) fn apply_suppressed_open_token(
+    logits: MxArray,
+    tracker: &ReasoningTracker,
+) -> Result<MxArray> {
+    match tracker.suppressed_open_token() {
+        Some(open_id) => mask_suppressed_token(&logits, open_id),
+        None => Ok(logits),
+    }
+}
+
 /// The longest cycle the guard looks for, in tokens.
 const CYCLE_MAX_PERIOD: usize = 2048;
 /// Copies of a cycle, in a row, that make a hit.
@@ -57,6 +101,7 @@ const CYCLE_CUT_GRACE: i32 = 64;
 /// Exact cycles in the thinking tokens: the last [`CYCLE_MAX_PERIOD`] tokens
 /// and, for each period `p`, how many tokens in a row equal the token `p`
 /// places back.
+#[derive(Clone)]
 struct CycleDetector {
     history: Box<[u32]>,
     runs: Box<[u32]>,
@@ -179,6 +224,7 @@ impl ReasoningOutcome {
 /// token before observing the current one and a loop that observes first both
 /// emit the end once, in order. A speculative cycle takes nothing: it observes
 /// the end tokens its cut rows selected.
+#[derive(Clone)]
 pub(crate) struct ReasoningTracker {
     in_thinking: bool,
     started_in_thinking: bool,
@@ -383,6 +429,18 @@ impl ReasoningTracker {
             }
         }
         true
+    }
+
+    /// Dynamic thinking-open token id that must be masked to `-INFINITY` in
+    /// target logits when zero thinking tokens are allowed for this turn
+    /// (`allow_dynamic_open && budget == Some(0)`).
+    #[inline]
+    pub(crate) fn suppressed_open_token(&self) -> Option<u32> {
+        if self.allow_dynamic_open && self.budget == Some(0) {
+            self.open_id
+        } else {
+            None
+        }
     }
 
     /// Thinking is being ended: the budget ran out and the close has not been
@@ -1534,5 +1592,78 @@ mod tests {
         assert_eq!(outcome.close, Some(ReasoningClose::Budget));
         assert_eq!(outcome.cut_at, Some(0));
         assert_eq!(outcome.stray_closes, 0);
+    }
+
+    #[test]
+    fn suppressed_open_token_only_active_for_dynamic_open_with_zero_budget() {
+        assert_eq!(
+            open_token_tracker(true, Some(0), &[END_MESSAGE_ID], false).suppressed_open_token(),
+            Some(OPEN_THOUGHT_ID)
+        );
+        assert_eq!(
+            open_token_tracker(true, Some(1), &[END_MESSAGE_ID], false).suppressed_open_token(),
+            None
+        );
+        assert_eq!(
+            open_token_tracker(true, None, &[END_MESSAGE_ID], false).suppressed_open_token(),
+            None
+        );
+        assert_eq!(
+            open_token_tracker(false, Some(0), &[END_MESSAGE_ID], false).suppressed_open_token(),
+            None
+        );
+        // Static `<think>` models (`open_id == None`) never return a suppressed open token.
+        assert_eq!(
+            ReasoningTracker::new(true, Some(0), &[THINK_END_ID]).suppressed_open_token(),
+            None
+        );
+    }
+
+    #[test]
+    fn mask_suppressed_token_masks_1d_2d_3d_fp32_and_bf16_and_skips_oob() {
+        // 1D FP32
+        let logits_1d = MxArray::from_float32(&[1.0, 9.0, 2.5, -1.0], &[4]).unwrap();
+        let masked_1d = mask_suppressed_token(&logits_1d, 1).unwrap();
+        assert_eq!(masked_1d.dtype().unwrap(), crate::array::DType::Float32);
+        let vals_1d = masked_1d.to_float32().unwrap();
+        assert_eq!(vals_1d[0], 1.0);
+        assert!(vals_1d[1].is_infinite() && vals_1d[1].is_sign_negative());
+        assert_eq!(vals_1d[2], 2.5);
+        assert_eq!(vals_1d[3], -1.0);
+        let argmax = masked_1d.argmax(0, None).unwrap().item_at_int32(0).unwrap();
+        assert_eq!(argmax, 2);
+
+        // 2D BF16
+        let logits_2d = MxArray::from_float32(&[1.0, 8.0, 3.0, 4.0, 9.0, 2.0], &[2, 3])
+            .unwrap()
+            .astype(crate::array::DType::BFloat16)
+            .unwrap();
+        let masked_2d = mask_suppressed_token(&logits_2d, 1).unwrap();
+        assert_eq!(masked_2d.dtype().unwrap(), crate::array::DType::BFloat16);
+        let vals_2d = masked_2d
+            .astype(crate::array::DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        assert_eq!(vals_2d[0], 1.0);
+        assert!(vals_2d[1].is_infinite() && vals_2d[1].is_sign_negative());
+        assert_eq!(vals_2d[2], 3.0);
+        assert_eq!(vals_2d[3], 4.0);
+        assert!(vals_2d[4].is_infinite() && vals_2d[4].is_sign_negative());
+        assert_eq!(vals_2d[5], 2.0);
+
+        // 3D FP32 `[1, 2, 3]`
+        let logits_3d =
+            MxArray::from_float32(&[0.5, 5.0, 1.5, 2.5, 6.0, 0.25], &[1, 2, 3]).unwrap();
+        let masked_3d = mask_suppressed_token(&logits_3d, 1).unwrap();
+        let vals_3d = masked_3d.to_float32().unwrap();
+        assert!(vals_3d[1].is_infinite() && vals_3d[1].is_sign_negative());
+        assert!(vals_3d[4].is_infinite() && vals_3d[4].is_sign_negative());
+        assert_eq!(vals_3d[2], 1.5);
+        assert_eq!(vals_3d[3], 2.5);
+
+        // Out-of-bounds token id is a safe no-op.
+        let oob = mask_suppressed_token(&logits_1d, 99).unwrap();
+        assert_eq!(oob.to_float32().unwrap().as_ref(), &[1.0, 9.0, 2.5, -1.0]);
     }
 }

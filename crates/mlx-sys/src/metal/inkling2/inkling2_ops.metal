@@ -15,9 +15,9 @@
 //         Fused strided Q + R L2-clip (with q_clip, rel_clip, optional global tau) -> Q [T,H,D], R [T,H,d_rel] F32
 //   6.  `inkling2_sconv_k4_kv_prep_{bf16,f32}`:
 //         Fused single/ragged static/dynamic k=4 ShortConv + K L2-clip + V RMSNorm (zero DRAM roundtrip!)
-//   7.  `inkling2_block_attn_res_{bf16,f32}`:
-//         Fused Block AttnRes over K<=8 raw/strided sources (+ optional addend) with Q<=4 queries
-//         and optional fused sublayer RMSNorm -> BF16/F32
+//   7.  `inkling2_block_attn_res_{bf16,f32}_v2`:
+//         Fused Block AttnRes over K<=8 raw/strided sources (+ optional addend) with Q>=1 queries
+//         (grid: (num_queries, rows, 1)) and optional fused sublayer RMSNorm -> BF16/F32
 //   8.  `inkling2_pair_rms_norm_f32`:
 //         Fused [rms_norm(dest), rms_norm(msg)] -> [S, T, 2*D] FP32 (S=1 or S=3, zero-copy strided)
 //   9.  `inkling2_sconv_k4_ragged_{bf16,f32}`:
@@ -33,16 +33,19 @@
 //         Fused DSpark Markov RNN gate (optional ctx add + BF16-rounded gate)
 //   14. `inkling2_moe_router_proj_f32`:
 //         Coalesced exact-FP32 MoE router projection for small T
-//   15. `inkling2_loop_ctrl_down_f32`:
-//         Fused pair RMSNorm + exact-FP32 LoopController down projection (`[S, T, 2*D] @ [S, 2*D, R]`)
+//   15. `inkling2_loop_ctrl_down_f32_v2`:
+//         Fused pair RMSNorm + exact-FP32 LoopController down projection (`[S, T, 2*D] @ [S, 2*D, R]`, with `msg_stream_offset`)
 //   16. `inkling2_loop_ctrl_up_blend_f32` + `inkling2_rms_norm_from_sq_{bf16,f32}`:
 //         Fused exact-FP32 LoopController up projection + no-FMA loop blend + sublayer RMSNorm
 //   17. `inkling2_markov_fold_softcap_f32` & `inkling2_markov_fold_softcap_argmax_stage1`:
 //         Fused Q8_0 (group_size=32) folded Markov head matmul + fold_bias + base_logits + softcap (+ argmax)
+//   18. `inkling2_commit_short_conv_tapes_bf16`:
+//         Batched k=4 ShortConv rollback tape commit (up to 8 streams per dispatch, contiguous prefix or tree gather)
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "../common/moe_common.h"
+#include "../splash_gguf/metal/kernels/common/split_reduce.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 
@@ -1430,16 +1433,20 @@ inkling2_paged_kv_path_commit(
 
 // ============================================================================
 // 7. inkling2_block_attn_res (fused Block AttnRes + optional addend + RMSNorm)
+//    Grid: (num_queries, rows, 1), TG: (256, 1, 1) — each TG handles one
+//    (q = tgid.x, row = tgid.y) so all Q queries share the same row in L2 and
+//    saturate GPU cores even at M=1, with arbitrary Q >= 1 (e.g. Q=48 batched
+//    cross-pass messages!).
 // ============================================================================
 struct Inkling2BlockAttnResParams {
   uint rows;             // T
   uint dim;              // D (2304)
   uint num_sources;      // K (1..=8)
-  uint num_queries;      // Q (1..=4)
+  uint num_queries;      // Q (>= 1)
   float attn_res_eps;    // 1e-6f
   float norm_eps;        // 1e-6f
   uint src_f32_mask;     // bit k = 1 if src_k is f32
-  uint flags;            // bit0: has_addend, bit1: addend_f32, bit2: has_norm_weight, bit3: weight_f32, bit4: weight_broadcast
+  uint flags;            // bit0: has_addend, bit1: addend_f32, bit2: has_norm_weight, bit3: weight_f32, bit4: weight_broadcast, bit5: vec4_ok
   uint src_strides[8];   // row stride in elems for src_0..src_7
   uint addend_stride;
   uint _pad0;
@@ -1496,10 +1503,10 @@ inline void inkling2_block_attn_res_impl(
     device const uchar *norm_weight,
     device OutT *out,
     constant Inkling2BlockAttnResParams &params,
-    threadgroup float *tg_reduce, // 40 * 8 = 320 floats
+    threadgroup float *tg_reduce, // 16 * 8 = 128 floats (8 sum_sq + 8 raw_dot)
     threadgroup float *tg_inv_rms, // 8 floats
-    threadgroup float *tg_probs,   // 4 * 8 = 32 floats
-    uint row,
+    threadgroup float *tg_probs,   // 8 floats
+    uint2 tgid,
     uint tid,
     uint simd_lane,
     uint simd_group) {
@@ -1507,41 +1514,35 @@ inline void inkling2_block_attn_res_impl(
   constexpr uint MAX_REGS = 10u; // covers D up to 2560 (2304 -> 9 regs)
   constexpr uint MAX_VEC4_REGS = 3u; // covers D up to 3072 (2304 -> 576 float4s -> 3 regs)
 
-  if (row >= params.rows) {
+  const uint q = tgid.x;
+  const uint row = tgid.y;
+  if (q >= params.num_queries || row >= params.rows) {
     return;
   }
   const uint D = params.dim;
   const uint K = params.num_sources;
-  const uint Q = params.num_queries;
   const bool has_norm = ((params.flags >> 2u) & 1u) != 0u;
   const uint weight_f32 = (params.flags >> 3u) & 1u;
   const bool weight_bcast = ((params.flags >> 4u) & 1u) != 0u;
   const bool vec4_ok = ((params.flags >> 5u) & 1u) != 0u;
 
   float sum_sq[8];
-  float raw_dot[4][8];
+  float raw_dot[8];
   for (uint k = 0u; k < K; ++k) {
     sum_sq[k] = 0.0f;
-    for (uint q = 0u; q < Q; ++q) {
-      raw_dot[q][k] = 0.0f;
-    }
+    raw_dot[k] = 0.0f;
   }
 
   // Vectorized float4/bfloat4 fast path (128B coalesced loads/stores + single-pass cache for K<=2)
   if (vec4_ok) {
     const uint D4 = D >> 2u;
-    const device float4 *q4 = reinterpret_cast<device const float4 *>(queries);
+    const device float4 *q4 = reinterpret_cast<device const float4 *>(queries) + ulong(q) * ulong(D4);
     const bool cache_srcs = (K <= 2u) && (D4 <= THREADS * MAX_VEC4_REGS);
     float4 src_cache[2][MAX_VEC4_REGS];
 
     uint reg_i = 0u;
     for (uint i4 = tid; i4 < D4; i4 += THREADS) {
-      float4 qv[4];
-      if (K > 1u) {
-        for (uint q = 0u; q < Q; ++q) {
-          qv[q] = q4[ulong(q) * ulong(D4) + i4];
-        }
-      }
+      const float4 qv = (K > 1u) ? q4[i4] : float4(0.0f);
       for (uint k = 0u; k < K; ++k) {
         const float4 v =
             inkling2_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
@@ -1550,10 +1551,7 @@ inline void inkling2_block_attn_res_impl(
         }
         sum_sq[k] += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
         if (K > 1u) {
-          for (uint q = 0u; q < Q; ++q) {
-            raw_dot[q][k] +=
-                (qv[q].x * v.x + qv[q].y * v.y) + (qv[q].z * v.z + qv[q].w * v.w);
-          }
+          raw_dot[k] += (qv.x * v.x + qv.y * v.y) + (qv.z * v.z + qv.w * v.w);
         }
       }
       ++reg_i;
@@ -1566,12 +1564,10 @@ inline void inkling2_block_attn_res_impl(
       }
     }
     if (K > 1u) {
-      for (uint q = 0u; q < Q; ++q) {
-        for (uint k = 0u; k < K; ++k) {
-          const float d = simd_sum(raw_dot[q][k]);
-          if (simd_lane == 0u) {
-            tg_reduce[(8u + q * 8u + k) * 8u + simd_group] = d;
-          }
+      for (uint k = 0u; k < K; ++k) {
+        const float d = simd_sum(raw_dot[k]);
+        if (simd_lane == 0u) {
+          tg_reduce[(8u + k) * 8u + simd_group] = d;
         }
       }
     }
@@ -1586,17 +1582,16 @@ inline void inkling2_block_attn_res_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < Q) {
-      const uint q = tid;
+    if (tid == 0u) {
       if (K == 1u) {
-        tg_probs[q * 8u + 0u] = 1.0f;
+        tg_probs[0u] = 1.0f;
       } else {
         float scores[8];
         float max_s = -INFINITY;
         for (uint k = 0u; k < K; ++k) {
           float d = 0.0f;
           for (uint sg = 0u; sg < 8u; ++sg) {
-            d += tg_reduce[(8u + q * 8u + k) * 8u + sg];
+            d += tg_reduce[(8u + k) * 8u + sg];
           }
           scores[k] = d * tg_inv_rms[k];
           max_s = max(max_s, scores[k]);
@@ -1608,140 +1603,105 @@ inline void inkling2_block_attn_res_impl(
         }
         const float inv_denom = 1.0f / denom;
         for (uint k = 0u; k < K; ++k) {
-          tg_probs[q * 8u + k] = scores[k] * inv_denom;
+          tg_probs[k] = scores[k] * inv_denom;
         }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float inv_rms[8];
-    float probs[4][8];
+    float probs[8];
     for (uint k = 0u; k < K; ++k) {
       inv_rms[k] = tg_inv_rms[k];
-      for (uint q = 0u; q < Q; ++q) {
-        probs[q][k] = tg_probs[q * 8u + k];
-      }
+      probs[k] = tg_probs[k];
     }
 
+    const ulong out_row_base4 = (ulong(q) * ulong(params.rows) + ulong(row)) * ulong(D4);
     if (!has_norm) {
       reg_i = 0u;
       for (uint i4 = tid; i4 < D4; i4 += THREADS) {
-        float4 mix[4];
-        for (uint q = 0u; q < Q; ++q) {
-          mix[q] = float4(0.0f);
-        }
+        float4 mix = float4(0.0f);
         for (uint k = 0u; k < K; ++k) {
           const float4 raw_v = cache_srcs
               ? src_cache[k][reg_i]
               : inkling2_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
           const float4 vk = raw_v * inv_rms[k];
-          for (uint q = 0u; q < Q; ++q) {
-            mix[q] = mix[q] + probs[q][k] * vk;
-          }
+          mix = mix + probs[k] * vk;
         }
-        for (uint q = 0u; q < Q; ++q) {
-          const ulong out_idx4 = (ulong(q) * ulong(params.rows) + ulong(row)) * ulong(D4) + i4;
-          inkling2_store_vec4(out, out_idx4, mix[q]);
-        }
+        inkling2_store_vec4(out, out_row_base4 + i4, mix);
         ++reg_i;
       }
       return;
     }
 
     const bool fits_regs = (D4 <= THREADS * MAX_VEC4_REGS);
-    float4 mix_regs[4][MAX_VEC4_REGS];
-    float mix_sq[4];
-    for (uint q = 0u; q < Q; ++q) {
-      mix_sq[q] = 0.0f;
-    }
+    float4 mix_regs[MAX_VEC4_REGS];
+    float mix_sq = 0.0f;
 
     reg_i = 0u;
     for (uint i4 = tid; i4 < D4; i4 += THREADS) {
-      float4 mix[4];
-      for (uint q = 0u; q < Q; ++q) {
-        mix[q] = float4(0.0f);
-      }
+      float4 mix = float4(0.0f);
       for (uint k = 0u; k < K; ++k) {
         const float4 raw_v = cache_srcs
             ? src_cache[k][reg_i]
             : inkling2_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4);
         const float4 vk = raw_v * inv_rms[k];
-        for (uint q = 0u; q < Q; ++q) {
-          mix[q] = mix[q] + probs[q][k] * vk;
-        }
+        mix = mix + probs[k] * vk;
       }
-      for (uint q = 0u; q < Q; ++q) {
-        if (fits_regs) {
-          mix_regs[q][reg_i] = mix[q];
-        }
-        const float4 m = mix[q];
-        mix_sq[q] += (m.x * m.x + m.y * m.y) + (m.z * m.z + m.w * m.w);
+      if (fits_regs) {
+        mix_regs[reg_i] = mix;
       }
+      mix_sq += (mix.x * mix.x + mix.y * mix.y) + (mix.z * mix.z + mix.w * mix.w);
       ++reg_i;
     }
 
-    for (uint q = 0u; q < Q; ++q) {
-      const float ms = simd_sum(mix_sq[q]);
-      if (simd_lane == 0u) {
-        tg_reduce[q * 8u + simd_group] = ms;
-      }
+    const float ms_sg = simd_sum(mix_sq);
+    if (simd_lane == 0u) {
+      tg_reduce[simd_group] = ms_sg;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < Q) {
+    if (tid == 0u) {
       float ms = 0.0f;
       for (uint sg = 0u; sg < 8u; ++sg) {
-        ms += tg_reduce[tid * 8u + sg];
+        ms += tg_reduce[sg];
       }
-      tg_inv_rms[tid] = rsqrt(ms / float(D) + params.norm_eps);
+      tg_inv_rms[0u] = rsqrt(ms / float(D) + params.norm_eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float mix_inv_rms[4];
-    for (uint q = 0u; q < Q; ++q) {
-      mix_inv_rms[q] = tg_inv_rms[q];
-    }
+    const float mix_inv_rms = tg_inv_rms[0u];
+    const ulong w_row_base4 = weight_bcast ? 0ul : ulong(q) * ulong(D4);
 
     reg_i = 0u;
     for (uint i4 = tid; i4 < D4; i4 += THREADS) {
-      for (uint q = 0u; q < Q; ++q) {
-        float4 mv;
-        if (fits_regs) {
-          mv = mix_regs[q][reg_i];
-        } else {
-          mv = float4(0.0f);
-          for (uint k = 0u; k < K; ++k) {
-            const float4 vk =
-                inkling2_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4) *
-                inv_rms[k];
-            mv = mv + probs[q][k] * vk;
-          }
+      float4 mv;
+      if (fits_regs) {
+        mv = mix_regs[reg_i];
+      } else {
+        mv = float4(0.0f);
+        for (uint k = 0u; k < K; ++k) {
+          const float4 vk =
+              inkling2_read_src4(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i4) *
+              inv_rms[k];
+          mv = mv + probs[k] * vk;
         }
-        const ulong w_idx4 = (weight_bcast ? 0ul : ulong(q) * ulong(D4)) + i4;
-        const float4 w = inkling2_read_f4(norm_weight, w_idx4, weight_f32);
-        const ulong out_idx4 = (ulong(q) * ulong(params.rows) + ulong(row)) * ulong(D4) + i4;
-        inkling2_store_vec4(out, out_idx4, (mv * mix_inv_rms[q]) * w);
       }
+      const float4 w = inkling2_read_f4(norm_weight, w_row_base4 + i4, weight_f32);
+      inkling2_store_vec4(out, out_row_base4 + i4, (mv * mix_inv_rms) * w);
       ++reg_i;
     }
     return;
   }
 
-  // Scalar fallback (unaligned or D % 4 != 0)
-  // Pass 1: accumulate per-source sum_sq and query-source raw dots in FP32.
+  // Scalar fallback (unaligned, D % 4 != 0, or rows > vec4_max_t)
+  const device float *q_row = queries + ulong(q) * ulong(D);
   for (uint i = tid; i < D; i += THREADS) {
-    float qv[4];
-    if (K > 1u) {
-      for (uint q = 0u; q < Q; ++q) {
-        qv[q] = queries[ulong(q) * ulong(D) + i];
-      }
-    }
+    const float qv = (K > 1u) ? q_row[i] : 0.0f;
     for (uint k = 0u; k < K; ++k) {
       const float v = inkling2_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i);
       sum_sq[k] += v * v;
       if (K > 1u) {
-        for (uint q = 0u; q < Q; ++q) {
-          raw_dot[q][k] += qv[q] * v;
-        }
+        raw_dot[k] += qv * v;
       }
     }
   }
@@ -1753,12 +1713,10 @@ inline void inkling2_block_attn_res_impl(
     }
   }
   if (K > 1u) {
-    for (uint q = 0u; q < Q; ++q) {
-      for (uint k = 0u; k < K; ++k) {
-        const float d = simd_sum(raw_dot[q][k]);
-        if (simd_lane == 0u) {
-          tg_reduce[(8u + q * 8u + k) * 8u + simd_group] = d;
-        }
+    for (uint k = 0u; k < K; ++k) {
+      const float d = simd_sum(raw_dot[k]);
+      if (simd_lane == 0u) {
+        tg_reduce[(8u + k) * 8u + simd_group] = d;
       }
     }
   }
@@ -1773,17 +1731,16 @@ inline void inkling2_block_attn_res_impl(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (tid < Q) {
-    const uint q = tid;
+  if (tid == 0u) {
     if (K == 1u) {
-      tg_probs[q * 8u + 0u] = 1.0f;
+      tg_probs[0u] = 1.0f;
     } else {
       float scores[8];
       float max_s = -INFINITY;
       for (uint k = 0u; k < K; ++k) {
         float d = 0.0f;
         for (uint sg = 0u; sg < 8u; ++sg) {
-          d += tg_reduce[(8u + q * 8u + k) * 8u + sg];
+          d += tg_reduce[(8u + k) * 8u + sg];
         }
         scores[k] = d * tg_inv_rms[k];
         max_s = max(max_s, scores[k]);
@@ -1795,115 +1752,88 @@ inline void inkling2_block_attn_res_impl(
       }
       const float inv_denom = 1.0f / denom;
       for (uint k = 0u; k < K; ++k) {
-        tg_probs[q * 8u + k] = scores[k] * inv_denom;
+        tg_probs[k] = scores[k] * inv_denom;
       }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   float inv_rms[8];
-  float probs[4][8];
+  float probs[8];
   for (uint k = 0u; k < K; ++k) {
     inv_rms[k] = tg_inv_rms[k];
-    for (uint q = 0u; q < Q; ++q) {
-      probs[q][k] = tg_probs[q * 8u + k];
-    }
+    probs[k] = tg_probs[k];
   }
 
-  // Pass 2: compute weighted mix[q] = sum_k probs[q, k] * (s_k * inv_rms[k]).
+  const ulong out_row_base = (ulong(q) * ulong(params.rows) + ulong(row)) * ulong(D);
+  // Pass 2: compute weighted mix = sum_k probs[k] * (s_k * inv_rms[k]).
   if (!has_norm) {
     for (uint i = tid; i < D; i += THREADS) {
-      float mix[4];
-      for (uint q = 0u; q < Q; ++q) {
-        mix[q] = 0.0f;
-      }
+      float mix = 0.0f;
       for (uint k = 0u; k < K; ++k) {
         const float vk = inkling2_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i) * inv_rms[k];
-        for (uint q = 0u; q < Q; ++q) {
-          mix[q] += probs[q][k] * vk;
-        }
+        mix += probs[k] * vk;
       }
-      for (uint q = 0u; q < Q; ++q) {
-        const ulong out_idx = (ulong(q) * ulong(params.rows) + ulong(row)) * ulong(D) + i;
-        out[out_idx] = OutT(mix[q]);
-      }
+      out[out_row_base + i] = OutT(mix);
     }
     return;
   }
 
   // Fused sublayer RMSNorm epilogue
   const bool fits_regs = (D <= THREADS * MAX_REGS);
-  float mix_regs[4][MAX_REGS];
-  float mix_sq[4];
-  for (uint q = 0u; q < Q; ++q) {
-    mix_sq[q] = 0.0f;
-  }
+  float mix_regs[MAX_REGS];
+  float mix_sq = 0.0f;
 
   uint reg_i = 0u;
   for (uint i = tid; i < D; i += THREADS) {
-    float mix[4];
-    for (uint q = 0u; q < Q; ++q) {
-      mix[q] = 0.0f;
-    }
+    float mix = 0.0f;
     for (uint k = 0u; k < K; ++k) {
       const float vk = inkling2_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i) * inv_rms[k];
-      for (uint q = 0u; q < Q; ++q) {
-        mix[q] += probs[q][k] * vk;
-      }
+      mix += probs[k] * vk;
     }
-    for (uint q = 0u; q < Q; ++q) {
-      if (fits_regs) {
-        mix_regs[q][reg_i] = mix[q];
-      }
-      mix_sq[q] += mix[q] * mix[q];
+    if (fits_regs) {
+      mix_regs[reg_i] = mix;
     }
+    mix_sq += mix * mix;
     ++reg_i;
   }
 
-  for (uint q = 0u; q < Q; ++q) {
-    const float ms = simd_sum(mix_sq[q]);
-    if (simd_lane == 0u) {
-      tg_reduce[q * 8u + simd_group] = ms;
-    }
+  const float ms_sg = simd_sum(mix_sq);
+  if (simd_lane == 0u) {
+    tg_reduce[simd_group] = ms_sg;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < Q) {
+  if (tid == 0u) {
     float ms = 0.0f;
     for (uint sg = 0u; sg < 8u; ++sg) {
-      ms += tg_reduce[tid * 8u + sg];
+      ms += tg_reduce[sg];
     }
-    tg_inv_rms[tid] = rsqrt(ms / float(D) + params.norm_eps);
+    tg_inv_rms[0u] = rsqrt(ms / float(D) + params.norm_eps);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  float mix_inv_rms[4];
-  for (uint q = 0u; q < Q; ++q) {
-    mix_inv_rms[q] = tg_inv_rms[q];
-  }
+  const float mix_inv_rms = tg_inv_rms[0u];
+  const ulong w_row_base = weight_bcast ? 0ul : ulong(q) * ulong(D);
 
   reg_i = 0u;
   for (uint i = tid; i < D; i += THREADS) {
-    for (uint q = 0u; q < Q; ++q) {
-      float mv;
-      if (fits_regs) {
-        mv = mix_regs[q][reg_i];
-      } else {
-        mv = 0.0f;
-        for (uint k = 0u; k < K; ++k) {
-          const float vk = inkling2_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i) * inv_rms[k];
-          mv += probs[q][k] * vk;
-        }
+    float mv;
+    if (fits_regs) {
+      mv = mix_regs[reg_i];
+    } else {
+      mv = 0.0f;
+      for (uint k = 0u; k < K; ++k) {
+        const float vk = inkling2_read_src(s0, s1, s2, s3, s4, s5, s6, s7, addend, params, k, row, i) * inv_rms[k];
+        mv += probs[k] * vk;
       }
-      const ulong w_idx = (weight_bcast ? 0ul : ulong(q) * ulong(D)) + i;
-      const float w = inkling2_read_f32(norm_weight, w_idx, weight_f32);
-      const ulong out_idx = (ulong(q) * ulong(params.rows) + ulong(row)) * ulong(D) + i;
-      out[out_idx] = OutT((mv * mix_inv_rms[q]) * w);
     }
+    const float w = inkling2_read_f32(norm_weight, w_row_base + i, weight_f32);
+    out[out_row_base + i] = OutT((mv * mix_inv_rms) * w);
     ++reg_i;
   }
 }
 
-[[kernel, max_total_threads_per_threadgroup(256)]] void inkling2_block_attn_res_bf16(
+[[kernel, max_total_threads_per_threadgroup(256)]] void inkling2_block_attn_res_bf16_v2(
     device const uchar *s0 [[buffer(0)]],
     device const uchar *s1 [[buffer(1)]],
     device const uchar *s2 [[buffer(2)]],
@@ -1917,19 +1847,19 @@ inline void inkling2_block_attn_res_impl(
     device const uchar *norm_weight [[buffer(10)]],
     device bfloat *out [[buffer(11)]],
     constant Inkling2BlockAttnResParams &params [[buffer(12)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float tg_reduce[320];
+  threadgroup float tg_reduce[128];
   threadgroup float tg_inv_rms[8];
-  threadgroup float tg_probs[32];
+  threadgroup float tg_probs[8];
   inkling2_block_attn_res_impl<bfloat>(
       s0, s1, s2, s3, s4, s5, s6, s7, addend, queries, norm_weight, out, params,
-      tg_reduce, tg_inv_rms, tg_probs, row, tid, simd_lane, simd_group);
+      tg_reduce, tg_inv_rms, tg_probs, tgid, tid, simd_lane, simd_group);
 }
 
-[[kernel, max_total_threads_per_threadgroup(256)]] void inkling2_block_attn_res_f32(
+[[kernel, max_total_threads_per_threadgroup(256)]] void inkling2_block_attn_res_f32_v2(
     device const uchar *s0 [[buffer(0)]],
     device const uchar *s1 [[buffer(1)]],
     device const uchar *s2 [[buffer(2)]],
@@ -1943,16 +1873,16 @@ inline void inkling2_block_attn_res_impl(
     device const uchar *norm_weight [[buffer(10)]],
     device float *out [[buffer(11)]],
     constant Inkling2BlockAttnResParams &params [[buffer(12)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float tg_reduce[320];
+  threadgroup float tg_reduce[128];
   threadgroup float tg_inv_rms[8];
-  threadgroup float tg_probs[32];
+  threadgroup float tg_probs[8];
   inkling2_block_attn_res_impl<float>(
       s0, s1, s2, s3, s4, s5, s6, s7, addend, queries, norm_weight, out, params,
-      tg_reduce, tg_inv_rms, tg_probs, row, tid, simd_lane, simd_group);
+      tg_reduce, tg_inv_rms, tg_probs, tgid, tid, simd_lane, simd_group);
 }
 
 // ============================================================================
@@ -2248,6 +2178,686 @@ inline void inkling2_sconv_k4_ragged_impl(
   inkling2_sconv_k4_ragged_impl<float>(
       x, weight_raw, dyn_taps_raw, cu_seqlens, res_a_raw, res_b_raw,
       h0, h1, h2, h3, y_out, hist_out, params, tree_rows, gid);
+}
+
+// ============================================================================
+// 9b. inkling2_sconv_k4_ragged_block_attn_res_{bf16,f32}
+//     Fuses static k=4 ragged ShortConv (+ tree + optional FP32 residual `res_a`
+//     -> `y_out`, `hist_out`) with Q=1 MLP Block AttnRes over `[s0..s_{B-1}, y_out]`
+//     (+ optional FFN RMSNorm) in ONE Metal dispatch per visit!
+//     `y_out` stays live in registers -> zero [T, D] DRAM re-read + zero barrier!
+//     Grid: (rows, 1, 1), TG: (256, 1, 1).
+// ============================================================================
+struct Inkling2SconvBlockAttnResParams {
+  uint rows;            // T
+  uint dim;             // C == D (2304)
+  uint num_seqs;        // N (>= 1)
+  uint packed_hist;     // 0 = up to 4 separate bufs, 1 = packed [N, 3, C]
+  uint res_a_stride;    // elems per token row t in res_a
+  uint hist_f32_mask;   // bit s = 1 if hist[s] is f32
+  uint has_tree;        // 0 = linear chain, 1 = speculative verify tree
+  uint num_frozen;      // B (0..=7); total AttnRes sources K = B + 1 (1..=8)
+  float attn_res_eps;   // 1e-6f
+  float norm_eps;       // 1e-6f
+  uint src_f32_mask;    // bit k = 1 if frozen source s_k is f32
+  uint sconv_flags;     // bit0: conv_w_f32, bit2: has_res_a, bit3: res_a_f32, bit4: res_a_vec4_ok
+  uint ar_flags;        // bit2: has_norm_weight, bit3: weight_f32, bit5: vec4_ok
+  uint src_strides[7];  // row stride in elems for s0..s6
+};
+
+inline float inkling2_read_frozen_src(
+    device const uchar *s0, device const uchar *s1, device const uchar *s2, device const uchar *s3,
+    device const uchar *s4, device const uchar *s5, device const uchar *s6,
+    constant Inkling2SconvBlockAttnResParams &params,
+    uint k,
+    uint row,
+    uint col) {
+  device const uchar *p =
+      (k == 0u) ? s0 : (k == 1u) ? s1 : (k == 2u) ? s2 :
+      (k == 3u) ? s3 : (k == 4u) ? s4 : (k == 5u) ? s5 : s6;
+  const uint is_f32 = (params.src_f32_mask >> k) & 1u;
+  return inkling2_read_f32(p, ulong(row) * ulong(params.src_strides[k]) + col, is_f32);
+}
+
+inline float4 inkling2_read_frozen_src4(
+    device const uchar *s0, device const uchar *s1, device const uchar *s2, device const uchar *s3,
+    device const uchar *s4, device const uchar *s5, device const uchar *s6,
+    constant Inkling2SconvBlockAttnResParams &params,
+    uint k,
+    uint row,
+    uint col4) {
+  device const uchar *p =
+      (k == 0u) ? s0 : (k == 1u) ? s1 : (k == 2u) ? s2 :
+      (k == 3u) ? s3 : (k == 4u) ? s4 : (k == 5u) ? s5 : s6;
+  const uint is_f32 = (params.src_f32_mask >> k) & 1u;
+  return inkling2_read_f4(p, (ulong(row) * ulong(params.src_strides[k]) >> 2u) + col4, is_f32);
+}
+
+inline float4 inkling2_sconv_read_full_strided4(
+    device const uchar *hist_raw,
+    ulong hist_base4,
+    uint hist_row_stride4,
+    uint hist_is_f32,
+    device const bfloat4 *x4,
+    uint seq_start,
+    uint x_stride4,
+    uint local_idx,
+    uint i4) {
+  if (local_idx < 3u) {
+    return inkling2_read_f4(
+        hist_raw, hist_base4 + ulong(local_idx) * ulong(hist_row_stride4) + i4, hist_is_f32);
+  }
+  const uint global_t = seq_start + (local_idx - 3u);
+  return float4(x4[ulong(global_t) * ulong(x_stride4) + i4]);
+}
+
+template <typename OutT>
+inline void inkling2_sconv_k4_ragged_block_attn_res_impl(
+    device const bfloat *x,
+    device const uchar *conv_weight_raw,
+    device const int32_t *cu_seqlens,
+    device const uchar *res_a_raw,
+    device const uchar *h0,
+    device const uchar *h1,
+    device const uchar *h2,
+    device const uchar *h3,
+    device const uint2 *tree_rows,
+    device const uchar *s0,
+    device const uchar *s1,
+    device const uchar *s2,
+    device const uchar *s3,
+    device const uchar *s4,
+    device const uchar *s5,
+    device const uchar *s6,
+    device const float *query,
+    device const uchar *norm_weight,
+    device bfloat *y_out,
+    device bfloat *hist_out,
+    device OutT *attn_res_out,
+    constant Inkling2SconvBlockAttnResParams &params,
+    threadgroup float *tg_reduce,  // 16 * 8 = 128 floats
+    threadgroup float *tg_inv_rms, // 8 floats
+    threadgroup float *tg_probs,   // 8 floats
+    uint row,
+    uint tid,
+    uint simd_lane,
+    uint simd_group) {
+  constexpr uint THREADS = 256u;
+  constexpr uint MAX_REGS = 10u;      // covers D up to 2560 (2304 -> 9 regs)
+  constexpr uint MAX_VEC4_REGS = 3u;  // covers D up to 3072 (2304 -> 576 float4s -> 3 regs)
+  constexpr float kStaticScale = 0.44721359549995793f;
+
+  if (row >= params.rows) {
+    return;
+  }
+  const uint D = params.dim;
+  const uint B = params.num_frozen;
+  const uint K = B + 1u;
+  const uint w_f32 = (params.sconv_flags >> 0u) & 1u;
+  const bool has_res_a = ((params.sconv_flags >> 2u) & 1u) != 0u;
+  const uint ra_f32 = (params.sconv_flags >> 3u) & 1u;
+  const bool ra_vec4_ok = ((params.sconv_flags >> 4u) & 1u) != 0u;
+  const bool has_norm = ((params.ar_flags >> 2u) & 1u) != 0u;
+  const uint nw_f32 = (params.ar_flags >> 3u) & 1u;
+  const bool vec4_ok = ((params.ar_flags >> 5u) & 1u) != 0u;
+
+  uint seq_idx = 0u;
+  uint seq_start = 0u;
+  uint seq_end = params.rows;
+  inkling2_find_seq(cu_seqlens, params.num_seqs, params.rows, row, seq_idx, seq_start, seq_end);
+  const uint local_t = row - seq_start;
+  const uint seq_t_len = seq_end - seq_start;
+  const bool write_hist = (local_t == seq_t_len - 1u);
+  const ulong ho_base = ulong(seq_idx) * 3ul * ulong(D);
+
+  device const uchar *h_ptr;
+  ulong h_base;
+  uint h_f32;
+  if (params.packed_hist != 0u) {
+    h_ptr = h0;
+    h_base = ulong(seq_idx) * 3ul * ulong(D);
+    h_f32 = params.hist_f32_mask & 1u;
+  } else {
+    h_ptr = (seq_idx == 0u) ? h0 : (seq_idx == 1u) ? h1 : (seq_idx == 2u) ? h2 : h3;
+    h_base = 0ul;
+    h_f32 = (params.hist_f32_mask >> seq_idx) & 1u;
+  }
+  const uint4 taps = inkling2_sconv_tap_indices(local_t, params.has_tree, tree_rows, row);
+
+  // Preserve history verbatim for any empty sequence in a multi-seq ragged batch.
+  if (row == 0u && params.num_seqs > 1u) {
+    for (uint s = 0u; s < params.num_seqs; ++s) {
+      if (cu_seqlens[s] == cu_seqlens[s + 1u]) {
+        device const uchar *eh_ptr;
+        ulong eh_base;
+        uint eh_f32;
+        if (params.packed_hist != 0u) {
+          eh_ptr = h0;
+          eh_base = ulong(s) * 3ul * ulong(D);
+          eh_f32 = params.hist_f32_mask & 1u;
+        } else {
+          eh_ptr = (s == 0u) ? h0 : (s == 1u) ? h1 : (s == 2u) ? h2 : h3;
+          eh_base = 0ul;
+          eh_f32 = (params.hist_f32_mask >> s) & 1u;
+        }
+        const ulong eout_base = ulong(s) * 3ul * ulong(D);
+        for (uint ch = tid; ch < D; ch += THREADS) {
+          for (uint row_k = 0u; row_k < 3u; ++row_k) {
+            const float hv = inkling2_read_f32(
+                eh_ptr, eh_base + ulong(row_k) * ulong(D) + ulong(ch), eh_f32);
+            hist_out[eout_base + ulong(row_k) * ulong(D) + ch] = bfloat(hv);
+          }
+        }
+      }
+    }
+  }
+
+  float sum_sq[8];
+  float raw_dot[8];
+  for (uint k = 0u; k < K; ++k) {
+    sum_sq[k] = 0.0f;
+    raw_dot[k] = 0.0f;
+  }
+
+  // Vectorized float4/bfloat4 fast path (0-ULP parity with sconv_k4_ragged + block_attn_res vec4)
+  if (vec4_ok) {
+    const uint D4 = D >> 2u;
+    const device bfloat4 *x4 = reinterpret_cast<device const bfloat4 *>(x);
+    device bfloat4 *y_out4 = reinterpret_cast<device bfloat4 *>(y_out);
+    device bfloat4 *hist_out4 = reinterpret_cast<device bfloat4 *>(hist_out);
+    const device float4 *q4 = reinterpret_cast<device const float4 *>(query);
+    const ulong h_base4 = h_base >> 2u;
+    const ulong ho_base4 = ho_base >> 2u;
+    const ulong y_row_base4 = ulong(row) * ulong(D4);
+
+    const bool cache_cur = (D4 <= THREADS * MAX_VEC4_REGS);
+    const bool cache_s0 = (B == 1u) && cache_cur;
+    float4 cur_cache[MAX_VEC4_REGS];
+    float4 s0_cache[MAX_VEC4_REGS];
+
+    uint reg_i = 0u;
+    for (uint i4 = tid; i4 < D4; i4 += THREADS) {
+      const float4 x3 = inkling2_sconv_read_full_strided4(
+          h_ptr, h_base4, D4, h_f32, x4, seq_start, D4, taps.x, i4);
+      const float4 x2 = inkling2_sconv_read_full_strided4(
+          h_ptr, h_base4, D4, h_f32, x4, seq_start, D4, taps.y, i4);
+      const float4 x1 = inkling2_sconv_read_full_strided4(
+          h_ptr, h_base4, D4, h_f32, x4, seq_start, D4, taps.z, i4);
+      const float4 x0 = inkling2_sconv_read_full_strided4(
+          h_ptr, h_base4, D4, h_f32, x4, seq_start, D4, taps.w, i4);
+
+      const ulong ch0 = ulong(i4) * 4ul;
+      const float4 cw0 = inkling2_read_f4(conv_weight_raw, ch0 + 0ul, w_f32);
+      const float4 cw1 = inkling2_read_f4(conv_weight_raw, ch0 + 1ul, w_f32);
+      const float4 cw2 = inkling2_read_f4(conv_weight_raw, ch0 + 2ul, w_f32);
+      const float4 cw3 = inkling2_read_f4(conv_weight_raw, ch0 + 3ul, w_f32);
+
+      const float acc0 = x0.x + cw0.x * x3.x + cw0.y * x2.x + cw0.z * x1.x + cw0.w * x0.x;
+      const float acc1 = x0.y + cw1.x * x3.y + cw1.y * x2.y + cw1.z * x1.y + cw1.w * x0.y;
+      const float acc2 = x0.z + cw2.x * x3.z + cw2.y * x2.z + cw2.z * x1.z + cw2.w * x0.z;
+      const float acc3 = x0.w + cw3.x * x3.w + cw3.y * x2.w + cw3.z * x1.w + cw3.w * x0.w;
+
+      const bfloat4 conv_bf4 = bfloat4(
+          bfloat(acc0 * kStaticScale),
+          bfloat(acc1 * kStaticScale),
+          bfloat(acc2 * kStaticScale),
+          bfloat(acc3 * kStaticScale));
+
+      bfloat4 y_bf4;
+      if (has_res_a) {
+        float4 res_v;
+        if (ra_vec4_ok) {
+          res_v = inkling2_read_f4(
+              res_a_raw, (ulong(row) * ulong(params.res_a_stride) >> 2u) + i4, ra_f32);
+        } else {
+          const ulong ra_base = ulong(row) * ulong(params.res_a_stride) + ch0;
+          res_v = float4(
+              inkling2_read_f32(res_a_raw, ra_base + 0ul, ra_f32),
+              inkling2_read_f32(res_a_raw, ra_base + 1ul, ra_f32),
+              inkling2_read_f32(res_a_raw, ra_base + 2ul, ra_f32),
+              inkling2_read_f32(res_a_raw, ra_base + 3ul, ra_f32));
+        }
+        const float4 conv_f4 = float4(conv_bf4);
+        y_bf4 = bfloat4(
+            bfloat(res_v.x + conv_f4.x),
+            bfloat(res_v.y + conv_f4.y),
+            bfloat(res_v.z + conv_f4.z),
+            bfloat(res_v.w + conv_f4.w));
+      } else {
+        y_bf4 = conv_bf4;
+      }
+
+      y_out4[y_row_base4 + i4] = y_bf4;
+      if (write_hist) {
+        hist_out4[ho_base4 + 0ul * ulong(D4) + i4] = bfloat4(x2);
+        hist_out4[ho_base4 + 1ul * ulong(D4) + i4] = bfloat4(x1);
+        hist_out4[ho_base4 + 2ul * ulong(D4) + i4] = bfloat4(x0);
+      }
+
+      const float4 cur_v = float4(y_bf4);
+      if (cache_cur) {
+        cur_cache[reg_i] = cur_v;
+      }
+
+      const float4 qv = (K > 1u) ? q4[i4] : float4(0.0f);
+      for (uint k = 0u; k < B; ++k) {
+        const float4 v = inkling2_read_frozen_src4(s0, s1, s2, s3, s4, s5, s6, params, k, row, i4);
+        if (cache_s0) {
+          s0_cache[reg_i] = v;
+        }
+        sum_sq[k] += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
+        if (K > 1u) {
+          raw_dot[k] += (qv.x * v.x + qv.y * v.y) + (qv.z * v.z + qv.w * v.w);
+        }
+      }
+      sum_sq[B] += (cur_v.x * cur_v.x + cur_v.y * cur_v.y) + (cur_v.z * cur_v.z + cur_v.w * cur_v.w);
+      if (K > 1u) {
+        raw_dot[B] +=
+            (qv.x * cur_v.x + qv.y * cur_v.y) + (qv.z * cur_v.z + qv.w * cur_v.w);
+      }
+      ++reg_i;
+    }
+
+    for (uint k = 0u; k < K; ++k) {
+      const float s = simd_sum(sum_sq[k]);
+      if (simd_lane == 0u) {
+        tg_reduce[k * 8u + simd_group] = s;
+      }
+    }
+    if (K > 1u) {
+      for (uint k = 0u; k < K; ++k) {
+        const float d = simd_sum(raw_dot[k]);
+        if (simd_lane == 0u) {
+          tg_reduce[(8u + k) * 8u + simd_group] = d;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < K) {
+      float s = 0.0f;
+      for (uint sg = 0u; sg < 8u; ++sg) {
+        s += tg_reduce[tid * 8u + sg];
+      }
+      tg_inv_rms[tid] = rsqrt(s / float(D) + params.attn_res_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      if (K == 1u) {
+        tg_probs[0u] = 1.0f;
+      } else {
+        float scores[8];
+        float max_s = -INFINITY;
+        for (uint k = 0u; k < K; ++k) {
+          float d = 0.0f;
+          for (uint sg = 0u; sg < 8u; ++sg) {
+            d += tg_reduce[(8u + k) * 8u + sg];
+          }
+          scores[k] = d * tg_inv_rms[k];
+          max_s = max(max_s, scores[k]);
+        }
+        float denom = 0.0f;
+        for (uint k = 0u; k < K; ++k) {
+          scores[k] = exp(scores[k] - max_s);
+          denom += scores[k];
+        }
+        const float inv_denom = 1.0f / denom;
+        for (uint k = 0u; k < K; ++k) {
+          tg_probs[k] = scores[k] * inv_denom;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_rms[8];
+    float probs[8];
+    for (uint k = 0u; k < K; ++k) {
+      inv_rms[k] = tg_inv_rms[k];
+      probs[k] = tg_probs[k];
+    }
+
+    if (!has_norm) {
+      reg_i = 0u;
+      for (uint i4 = tid; i4 < D4; i4 += THREADS) {
+        float4 mix = float4(0.0f);
+        for (uint k = 0u; k < B; ++k) {
+          const float4 raw_v = cache_s0
+              ? s0_cache[reg_i]
+              : inkling2_read_frozen_src4(s0, s1, s2, s3, s4, s5, s6, params, k, row, i4);
+          mix = mix + probs[k] * (raw_v * inv_rms[k]);
+        }
+        const float4 cur_v = cache_cur ? cur_cache[reg_i] : float4(y_out4[y_row_base4 + i4]);
+        mix = mix + probs[B] * (cur_v * inv_rms[B]);
+        inkling2_store_vec4(attn_res_out, y_row_base4 + i4, mix);
+        ++reg_i;
+      }
+      return;
+    }
+
+    const bool fits_regs = (D4 <= THREADS * MAX_VEC4_REGS);
+    float4 mix_regs[MAX_VEC4_REGS];
+    float mix_sq = 0.0f;
+
+    reg_i = 0u;
+    for (uint i4 = tid; i4 < D4; i4 += THREADS) {
+      float4 mix = float4(0.0f);
+      for (uint k = 0u; k < B; ++k) {
+        const float4 raw_v = cache_s0
+            ? s0_cache[reg_i]
+            : inkling2_read_frozen_src4(s0, s1, s2, s3, s4, s5, s6, params, k, row, i4);
+        mix = mix + probs[k] * (raw_v * inv_rms[k]);
+      }
+      const float4 cur_v = cache_cur ? cur_cache[reg_i] : float4(y_out4[y_row_base4 + i4]);
+      mix = mix + probs[B] * (cur_v * inv_rms[B]);
+      if (fits_regs) {
+        mix_regs[reg_i] = mix;
+      }
+      mix_sq += (mix.x * mix.x + mix.y * mix.y) + (mix.z * mix.z + mix.w * mix.w);
+      ++reg_i;
+    }
+
+    const float ms_sg = simd_sum(mix_sq);
+    if (simd_lane == 0u) {
+      tg_reduce[simd_group] = ms_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float ms = 0.0f;
+      for (uint sg = 0u; sg < 8u; ++sg) {
+        ms += tg_reduce[sg];
+      }
+      tg_inv_rms[0u] = rsqrt(ms / float(D) + params.norm_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float mix_inv_rms = tg_inv_rms[0u];
+    reg_i = 0u;
+    for (uint i4 = tid; i4 < D4; i4 += THREADS) {
+      float4 mv;
+      if (fits_regs) {
+        mv = mix_regs[reg_i];
+      } else {
+        mv = float4(0.0f);
+        for (uint k = 0u; k < B; ++k) {
+          const float4 vk =
+              inkling2_read_frozen_src4(s0, s1, s2, s3, s4, s5, s6, params, k, row, i4) *
+              inv_rms[k];
+          mv = mv + probs[k] * vk;
+        }
+        mv = mv + probs[B] * (float4(y_out4[y_row_base4 + i4]) * inv_rms[B]);
+      }
+      const float4 w = inkling2_read_f4(norm_weight, ulong(i4), nw_f32);
+      inkling2_store_vec4(attn_res_out, y_row_base4 + i4, (mv * mix_inv_rms) * w);
+      ++reg_i;
+    }
+    return;
+  }
+
+  // Scalar fallback (prefill rows > vec4_max_t, unaligned, or D % 4 != 0)
+  const ulong y_row_base = ulong(row) * ulong(D);
+  const bool cache_cur = (D <= THREADS * MAX_REGS);
+  float cur_regs[MAX_REGS];
+
+  uint reg_i = 0u;
+  for (uint i = tid; i < D; i += THREADS) {
+    const float x3 = inkling2_sconv_read_full_strided<bfloat>(
+        h_ptr, h_base, D, h_f32, x, seq_start, D, taps.x, i);
+    const float x2 = inkling2_sconv_read_full_strided<bfloat>(
+        h_ptr, h_base, D, h_f32, x, seq_start, D, taps.y, i);
+    const float x1 = inkling2_sconv_read_full_strided<bfloat>(
+        h_ptr, h_base, D, h_f32, x, seq_start, D, taps.z, i);
+    const float x0 = inkling2_sconv_read_full_strided<bfloat>(
+        h_ptr, h_base, D, h_f32, x, seq_start, D, taps.w, i);
+
+    const ulong w_base = ulong(i) * 4ul;
+    const float cw3 = inkling2_read_f32(conv_weight_raw, w_base + 0ul, w_f32);
+    const float cw2 = inkling2_read_f32(conv_weight_raw, w_base + 1ul, w_f32);
+    const float cw1 = inkling2_read_f32(conv_weight_raw, w_base + 2ul, w_f32);
+    const float cw0 = inkling2_read_f32(conv_weight_raw, w_base + 3ul, w_f32);
+
+    const float acc = x0 + cw3 * x3 + cw2 * x2 + cw1 * x1 + cw0 * x0;
+    const bfloat conv_bf = bfloat(acc * kStaticScale);
+    bfloat y_bf;
+    if (has_res_a) {
+      const float res_v =
+          inkling2_read_f32(res_a_raw, ulong(row) * ulong(params.res_a_stride) + i, ra_f32);
+      y_bf = bfloat(res_v + float(conv_bf));
+    } else {
+      y_bf = conv_bf;
+    }
+
+    y_out[y_row_base + i] = y_bf;
+    if (write_hist) {
+      hist_out[ho_base + 0ul * ulong(D) + i] = bfloat(x2);
+      hist_out[ho_base + 1ul * ulong(D) + i] = bfloat(x1);
+      hist_out[ho_base + 2ul * ulong(D) + i] = bfloat(x0);
+    }
+
+    const float cur_v = float(y_bf);
+    if (cache_cur) {
+      cur_regs[reg_i] = cur_v;
+    }
+
+    const float qv = (K > 1u) ? query[i] : 0.0f;
+    for (uint k = 0u; k < B; ++k) {
+      const float v = inkling2_read_frozen_src(s0, s1, s2, s3, s4, s5, s6, params, k, row, i);
+      sum_sq[k] += v * v;
+      if (K > 1u) {
+        raw_dot[k] += qv * v;
+      }
+    }
+    sum_sq[B] += cur_v * cur_v;
+    if (K > 1u) {
+      raw_dot[B] += qv * cur_v;
+    }
+    ++reg_i;
+  }
+
+  for (uint k = 0u; k < K; ++k) {
+    const float s = simd_sum(sum_sq[k]);
+    if (simd_lane == 0u) {
+      tg_reduce[k * 8u + simd_group] = s;
+    }
+  }
+  if (K > 1u) {
+    for (uint k = 0u; k < K; ++k) {
+      const float d = simd_sum(raw_dot[k]);
+      if (simd_lane == 0u) {
+        tg_reduce[(8u + k) * 8u + simd_group] = d;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < K) {
+    float s = 0.0f;
+    for (uint sg = 0u; sg < 8u; ++sg) {
+      s += tg_reduce[tid * 8u + sg];
+    }
+    tg_inv_rms[tid] = rsqrt(s / float(D) + params.attn_res_eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    if (K == 1u) {
+      tg_probs[0u] = 1.0f;
+    } else {
+      float scores[8];
+      float max_s = -INFINITY;
+      for (uint k = 0u; k < K; ++k) {
+        float d = 0.0f;
+        for (uint sg = 0u; sg < 8u; ++sg) {
+          d += tg_reduce[(8u + k) * 8u + sg];
+        }
+        scores[k] = d * tg_inv_rms[k];
+        max_s = max(max_s, scores[k]);
+      }
+      float denom = 0.0f;
+      for (uint k = 0u; k < K; ++k) {
+        scores[k] = exp(scores[k] - max_s);
+        denom += scores[k];
+      }
+      const float inv_denom = 1.0f / denom;
+      for (uint k = 0u; k < K; ++k) {
+        tg_probs[k] = scores[k] * inv_denom;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float inv_rms[8];
+  float probs[8];
+  for (uint k = 0u; k < K; ++k) {
+    inv_rms[k] = tg_inv_rms[k];
+    probs[k] = tg_probs[k];
+  }
+
+  if (!has_norm) {
+    reg_i = 0u;
+    for (uint i = tid; i < D; i += THREADS) {
+      float mix = 0.0f;
+      for (uint k = 0u; k < B; ++k) {
+        const float vk =
+            inkling2_read_frozen_src(s0, s1, s2, s3, s4, s5, s6, params, k, row, i) * inv_rms[k];
+        mix += probs[k] * vk;
+      }
+      const float cur_v = cache_cur ? cur_regs[reg_i] : float(y_out[y_row_base + i]);
+      mix += probs[B] * (cur_v * inv_rms[B]);
+      attn_res_out[y_row_base + i] = OutT(mix);
+      ++reg_i;
+    }
+    return;
+  }
+
+  const bool fits_regs = (D <= THREADS * MAX_REGS);
+  float mix_regs[MAX_REGS];
+  float mix_sq = 0.0f;
+
+  reg_i = 0u;
+  for (uint i = tid; i < D; i += THREADS) {
+    float mix = 0.0f;
+    for (uint k = 0u; k < B; ++k) {
+      const float vk =
+          inkling2_read_frozen_src(s0, s1, s2, s3, s4, s5, s6, params, k, row, i) * inv_rms[k];
+      mix += probs[k] * vk;
+    }
+    const float cur_v = cache_cur ? cur_regs[reg_i] : float(y_out[y_row_base + i]);
+    mix += probs[B] * (cur_v * inv_rms[B]);
+    if (fits_regs) {
+      mix_regs[reg_i] = mix;
+    }
+    mix_sq += mix * mix;
+    ++reg_i;
+  }
+
+  const float ms_sg = simd_sum(mix_sq);
+  if (simd_lane == 0u) {
+    tg_reduce[simd_group] = ms_sg;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float ms = 0.0f;
+    for (uint sg = 0u; sg < 8u; ++sg) {
+      ms += tg_reduce[sg];
+    }
+    tg_inv_rms[0u] = rsqrt(ms / float(D) + params.norm_eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float mix_inv_rms = tg_inv_rms[0u];
+  reg_i = 0u;
+  for (uint i = tid; i < D; i += THREADS) {
+    float mv;
+    if (fits_regs) {
+      mv = mix_regs[reg_i];
+    } else {
+      mv = 0.0f;
+      for (uint k = 0u; k < B; ++k) {
+        const float vk =
+            inkling2_read_frozen_src(s0, s1, s2, s3, s4, s5, s6, params, k, row, i) * inv_rms[k];
+        mv += probs[k] * vk;
+      }
+      mv += probs[B] * (float(y_out[y_row_base + i]) * inv_rms[B]);
+    }
+    const float w = inkling2_read_f32(norm_weight, ulong(i), nw_f32);
+    attn_res_out[y_row_base + i] = OutT((mv * mix_inv_rms) * w);
+    ++reg_i;
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void inkling2_sconv_k4_ragged_block_attn_res_bf16(
+    device const bfloat *x [[buffer(0)]],
+    device const uchar *conv_weight_raw [[buffer(1)]],
+    device const int32_t *cu_seqlens [[buffer(2)]],
+    device const uchar *res_a_raw [[buffer(3)]],
+    device const uchar *h0 [[buffer(4)]],
+    device const uchar *h1 [[buffer(5)]],
+    device const uchar *h2 [[buffer(6)]],
+    device const uchar *h3 [[buffer(7)]],
+    device const uint2 *tree_rows [[buffer(8)]],
+    device const uchar *s0 [[buffer(9)]],
+    device const uchar *s1 [[buffer(10)]],
+    device const uchar *s2 [[buffer(11)]],
+    device const uchar *s3 [[buffer(12)]],
+    device const uchar *s4 [[buffer(13)]],
+    device const uchar *s5 [[buffer(14)]],
+    device const uchar *s6 [[buffer(15)]],
+    device const float *query [[buffer(16)]],
+    device const uchar *norm_weight [[buffer(17)]],
+    device bfloat *y_out [[buffer(18)]],
+    device bfloat *hist_out [[buffer(19)]],
+    device bfloat *attn_res_out [[buffer(20)]],
+    constant Inkling2SconvBlockAttnResParams &params [[buffer(21)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_reduce[128];
+  threadgroup float tg_inv_rms[8];
+  threadgroup float tg_probs[8];
+  inkling2_sconv_k4_ragged_block_attn_res_impl<bfloat>(
+      x, conv_weight_raw, cu_seqlens, res_a_raw, h0, h1, h2, h3, tree_rows,
+      s0, s1, s2, s3, s4, s5, s6, query, norm_weight,
+      y_out, hist_out, attn_res_out, params,
+      tg_reduce, tg_inv_rms, tg_probs, row, tid, simd_lane, simd_group);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void inkling2_sconv_k4_ragged_block_attn_res_f32(
+    device const bfloat *x [[buffer(0)]],
+    device const uchar *conv_weight_raw [[buffer(1)]],
+    device const int32_t *cu_seqlens [[buffer(2)]],
+    device const uchar *res_a_raw [[buffer(3)]],
+    device const uchar *h0 [[buffer(4)]],
+    device const uchar *h1 [[buffer(5)]],
+    device const uchar *h2 [[buffer(6)]],
+    device const uchar *h3 [[buffer(7)]],
+    device const uint2 *tree_rows [[buffer(8)]],
+    device const uchar *s0 [[buffer(9)]],
+    device const uchar *s1 [[buffer(10)]],
+    device const uchar *s2 [[buffer(11)]],
+    device const uchar *s3 [[buffer(12)]],
+    device const uchar *s4 [[buffer(13)]],
+    device const uchar *s5 [[buffer(14)]],
+    device const uchar *s6 [[buffer(15)]],
+    device const float *query [[buffer(16)]],
+    device const uchar *norm_weight [[buffer(17)]],
+    device bfloat *y_out [[buffer(18)]],
+    device bfloat *hist_out [[buffer(19)]],
+    device float *attn_res_out [[buffer(20)]],
+    constant Inkling2SconvBlockAttnResParams &params [[buffer(21)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_reduce[128];
+  threadgroup float tg_inv_rms[8];
+  threadgroup float tg_probs[8];
+  inkling2_sconv_k4_ragged_block_attn_res_impl<float>(
+      x, conv_weight_raw, cu_seqlens, res_a_raw, h0, h1, h2, h3, tree_rows,
+      s0, s1, s2, s3, s4, s5, s6, query, norm_weight,
+      y_out, hist_out, attn_res_out, params,
+      tg_reduce, tg_inv_rms, tg_probs, row, tid, simd_lane, simd_group);
 }
 
 // ============================================================================
@@ -2713,7 +3323,7 @@ struct Inkling2MoeRouterProjParams {
 }
 
 // ============================================================================
-// 15. inkling2_loop_ctrl_down_f32
+// 15. inkling2_loop_ctrl_down_f32_v2
 //     Fuses pair_rms_norm + exact-FP32 LoopController down projection:
 //       h[s, t, r] = inv_rms(dest[s, t]) * dot(dest[s, t], down_w[s, r, 0..D])
 //                  + inv_rms(msg[s, t])  * dot(msg[s, t],  down_w[s, r, D..2D])
@@ -2731,8 +3341,8 @@ struct Inkling2LoopCtrlDownParams {
   uint msg_row_stride;     // in elements (multiple of 4)
   uint msg_stream_stride;  // in elements (multiple of 4)
   uint flags;              // bit0: dest_f32, bit1: msg_f32, bit2: w_is_bf16
-  uint _pad0;
-  uint _pad1;
+  uint _pad0;              // row_group (0 => 8)
+  uint msg_stream_offset;  // base stream index into batched cross-pass msg buffer
 };
 
 inline float4 inkling2_load_w4(device const uchar *w_raw, ulong idx4, bool w_is_bf16) {
@@ -2742,7 +3352,7 @@ inline float4 inkling2_load_w4(device const uchar *w_raw, ulong idx4, bool w_is_
   return reinterpret_cast<device const float4 *>(w_raw)[idx4];
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]] void inkling2_loop_ctrl_down_f32(
+[[kernel, max_total_threads_per_threadgroup(128)]] void inkling2_loop_ctrl_down_f32_v2(
     device const uchar *dest_raw [[buffer(0)]],
     device const uchar *msg_raw [[buffer(1)]],
     device const uchar *down_w_raw [[buffer(2)]],
@@ -2774,8 +3384,9 @@ inline float4 inkling2_load_w4(device const uchar *w_raw, ulong idx4, bool w_is_
   const uint in_is_f32 = (half_id == 0u) ? (params.flags & 1u) : ((params.flags >> 1u) & 1u);
   const uint rs = (half_id == 0u) ? params.dest_row_stride : params.msg_row_stride;
   const uint ss = (half_id == 0u) ? params.dest_stream_stride : params.msg_stream_stride;
+  const ulong s_in = (half_id == 0u) ? ulong(s) : ulong(s + params.msg_stream_offset);
   const ulong in_rs4 = ulong(rs) >> 2u;
-  const ulong in_s_base4 = (ulong(s) * ulong(ss) + ulong(row0) * ulong(rs)) >> 2u;
+  const ulong in_s_base4 = (s_in * ulong(ss) + ulong(row0) * ulong(rs)) >> 2u;
 
   threadgroup float tg_sq[4][16];
   threadgroup float tg_acc[4][16];
@@ -3342,6 +3953,447 @@ inline void inkling2_rms_norm_from_sq_split3_impl(
 }
 
 // ============================================================================
+// 16b. inkling2_loop_ctrl_up_blend_norm{,_split3}_{bf16,f32}
+//      Fuses Stage 1 (`up_blend` + partial sum-of-squares) and Stage 2
+//      (`rms_norm_from_sq`) into ONE Metal dispatch via shared Splash
+//      `split_arrive_last` / `split_release` (`split_reduce.h`), providing
+//      full `mem_flags::mem_device` release/acquire barriers across all
+//      SIMD groups before and after thread 0's atomic arrival signal.
+//      Eliminates 48 dispatches + 48 full-GPU barriers per forward step with
+//      0-ULP bit-exact parity to the 2-dispatch `up_blend` + `rms_norm_from_sq`!
+// ============================================================================
+struct Inkling2LoopCtrlUpBlendNormParams {
+  uint rows;                 // T
+  uint dim;                  // D (multiple of 4)
+  uint rank;                 // R (multiple of 4; fast path R == 64)
+  uint num_streams;          // S (1 or 3)
+  uint num_d_tiles;          // ceil(D / 32)
+  uint num_row_groups;       // ceil(T / row_group)
+  uint dest_row_stride;
+  uint dest_stream_stride;   // 0 if broadcast
+  uint msg_row_stride;
+  uint msg_stream_stride;
+  uint msg_stream_offset;    // base stream index into batched cross-pass msgs
+  uint weight_stream_stride; // 0 if broadcast
+  float norm_eps;
+  uint row_group;            // 8 (<= 16)
+  uint flags;                // bit0: dest_f32, bit1: msg_f32, bit2: w_is_bf16, bit3: norm_w_f32
+  uint _pad0;
+};
+
+template <typename OutT, bool Split3>
+inline void inkling2_loop_ctrl_up_blend_norm_impl(
+    device const float *h,
+    device const uchar *gf_w_raw,
+    device const uchar *dest_raw,
+    device const uchar *msg_raw,
+    device const uchar *norm_weight_raw,
+    device coherent(device) float *blended,
+    device coherent(device) float *partial_sum_sq,
+    device atomic_uint *counters,
+    device OutT *out0,
+    device OutT *out1,
+    device OutT *out2,
+    constant Inkling2LoopCtrlUpBlendNormParams &params,
+    threadgroup float (*tg_g)[32],
+    threadgroup float (*tg_f)[32],
+    threadgroup float *tg_inv_rms,
+    threadgroup uint *tg_arrival,
+    uint3 tgid,
+    uint tid,
+    uint lane,
+    uint sg) {
+  const uint d_tile = tgid.x;
+  const uint row_group = (params.row_group != 0u) ? params.row_group : 8u;
+  const uint row0 = tgid.y * row_group;
+  const uint s = tgid.z;
+  if (d_tile >= params.num_d_tiles || row0 >= params.rows || s >= params.num_streams) {
+    return;
+  }
+  const uint D = params.dim;
+  const uint R = params.rank;
+  const uint R4 = R >> 2u;
+  const uint n_rows = min(row_group, params.rows - row0);
+  const bool w_is_bf16 = ((params.flags >> 2u) & 1u) != 0u;
+
+  const uint half_id = lane >> 4u; // 0 = gain (lanes 0..15), 1 = forget (lanes 16..31)
+  const uint sub = lane & 15u;     // 0..15
+  const uint col_base = d_tile * 32u + sg * 8u;
+
+  const ulong h_s_base4 = (ulong(s) * ulong(params.rows) * ulong(R)) >> 2u;
+  const ulong w_half_base4 = (ulong(s) * 2ul + ulong(half_id)) * ulong(D) * ulong(R4);
+  const device float4 *h4 = reinterpret_cast<device const float4 *>(h) + h_s_base4;
+
+  if (R4 == 16u) {
+    if (n_rows == 1u) {
+      const float4 hv0 = h4[ulong(row0) * 16ul + sub];
+      if (col_base + 7u < D) {
+        for (uint c0 = 0u; c0 < 8u; c0 += 4u) {
+          const ulong b0 = w_half_base4 + ulong(col_base + c0) * 16ul + sub;
+          const float4 w0 = inkling2_load_w4(gf_w_raw, b0 + 0ul, w_is_bf16);
+          const float4 w1 = inkling2_load_w4(gf_w_raw, b0 + 16ul, w_is_bf16);
+          const float4 w2 = inkling2_load_w4(gf_w_raw, b0 + 32ul, w_is_bf16);
+          const float4 w3 = inkling2_load_w4(gf_w_raw, b0 + 48ul, w_is_bf16);
+
+          float p0 = (w0.x * hv0.x + w0.y * hv0.y) + (w0.z * hv0.z + w0.w * hv0.w);
+          float p1 = (w1.x * hv0.x + w1.y * hv0.y) + (w1.z * hv0.z + w1.w * hv0.w);
+          float p2 = (w2.x * hv0.x + w2.y * hv0.y) + (w2.z * hv0.z + w2.w * hv0.w);
+          float p3 = (w3.x * hv0.x + w3.y * hv0.y) + (w3.z * hv0.z + w3.w * hv0.w);
+
+          p0 += simd_shuffle_xor(p0, 8);
+          p1 += simd_shuffle_xor(p1, 8);
+          p2 += simd_shuffle_xor(p2, 8);
+          p3 += simd_shuffle_xor(p3, 8);
+          p0 += simd_shuffle_xor(p0, 4);
+          p1 += simd_shuffle_xor(p1, 4);
+          p2 += simd_shuffle_xor(p2, 4);
+          p3 += simd_shuffle_xor(p3, 4);
+          p0 += simd_shuffle_xor(p0, 2);
+          p1 += simd_shuffle_xor(p1, 2);
+          p2 += simd_shuffle_xor(p2, 2);
+          p3 += simd_shuffle_xor(p3, 2);
+          p0 += simd_shuffle_xor(p0, 1);
+          p1 += simd_shuffle_xor(p1, 1);
+          p2 += simd_shuffle_xor(p2, 1);
+          p3 += simd_shuffle_xor(p3, 1);
+
+          if (sub == 0u) {
+            const uint sc = sg * 8u + c0;
+            if (half_id == 0u) {
+              tg_g[0][sc + 0u] = p0;
+              tg_g[0][sc + 1u] = p1;
+              tg_g[0][sc + 2u] = p2;
+              tg_g[0][sc + 3u] = p3;
+            } else {
+              tg_f[0][sc + 0u] = p0;
+              tg_f[0][sc + 1u] = p1;
+              tg_f[0][sc + 2u] = p2;
+              tg_f[0][sc + 3u] = p3;
+            }
+          }
+        }
+      } else {
+        for (uint c = 0u; c < 8u; ++c) {
+          const uint col = col_base + c;
+          if (col >= D) {
+            break;
+          }
+          const float4 wv =
+              inkling2_load_w4(gf_w_raw, w_half_base4 + ulong(col) * 16ul + sub, w_is_bf16);
+          float p = (wv.x * hv0.x + wv.y * hv0.y) + (wv.z * hv0.z + wv.w * hv0.w);
+          p += simd_shuffle_xor(p, 8);
+          p += simd_shuffle_xor(p, 4);
+          p += simd_shuffle_xor(p, 2);
+          p += simd_shuffle_xor(p, 1);
+          if (sub == 0u) {
+            if (half_id == 0u) {
+              tg_g[0][sg * 8u + c] = p;
+            } else {
+              tg_f[0][sg * 8u + c] = p;
+            }
+          }
+        }
+      }
+    } else if (n_rows == 8u) {
+      float4 hv[8];
+      #pragma unroll
+      for (uint r = 0u; r < 8u; ++r) {
+        hv[r] = h4[ulong(row0 + r) * 16ul + sub];
+      }
+      for (uint c = 0u; c < 8u; ++c) {
+        const uint col = col_base + c;
+        if (col >= D) {
+          break;
+        }
+        const float4 wv =
+            inkling2_load_w4(gf_w_raw, w_half_base4 + ulong(col) * 16ul + sub, w_is_bf16);
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+          float p = (wv.x * hv[r].x + wv.y * hv[r].y) + (wv.z * hv[r].z + wv.w * hv[r].w);
+          p += simd_shuffle_xor(p, 8);
+          p += simd_shuffle_xor(p, 4);
+          p += simd_shuffle_xor(p, 2);
+          p += simd_shuffle_xor(p, 1);
+          if (sub == 0u) {
+            if (half_id == 0u) {
+              tg_g[r][sg * 8u + c] = p;
+            } else {
+              tg_f[r][sg * 8u + c] = p;
+            }
+          }
+        }
+      }
+    } else if (n_rows <= 8u) {
+      float4 hv[8];
+      for (uint r = 0u; r < n_rows; ++r) {
+        hv[r] = h4[ulong(row0 + r) * 16ul + sub];
+      }
+      for (uint c = 0u; c < 8u; ++c) {
+        const uint col = col_base + c;
+        if (col >= D) {
+          break;
+        }
+        const float4 wv =
+            inkling2_load_w4(gf_w_raw, w_half_base4 + ulong(col) * 16ul + sub, w_is_bf16);
+        for (uint r = 0u; r < n_rows; ++r) {
+          float p = (wv.x * hv[r].x + wv.y * hv[r].y) + (wv.z * hv[r].z + wv.w * hv[r].w);
+          p += simd_shuffle_xor(p, 8);
+          p += simd_shuffle_xor(p, 4);
+          p += simd_shuffle_xor(p, 2);
+          p += simd_shuffle_xor(p, 1);
+          if (sub == 0u) {
+            if (half_id == 0u) {
+              tg_g[r][sg * 8u + c] = p;
+            } else {
+              tg_f[r][sg * 8u + c] = p;
+            }
+          }
+        }
+      }
+    } else {
+      float4 hv[16];
+      for (uint r = 0u; r < n_rows; ++r) {
+        hv[r] = h4[ulong(row0 + r) * 16ul + sub];
+      }
+      for (uint c = 0u; c < 8u; ++c) {
+        const uint col = col_base + c;
+        if (col >= D) {
+          break;
+        }
+        const float4 wv =
+            inkling2_load_w4(gf_w_raw, w_half_base4 + ulong(col) * 16ul + sub, w_is_bf16);
+        for (uint r = 0u; r < n_rows; ++r) {
+          float p = (wv.x * hv[r].x + wv.y * hv[r].y) + (wv.z * hv[r].z + wv.w * hv[r].w);
+          p += simd_shuffle_xor(p, 8);
+          p += simd_shuffle_xor(p, 4);
+          p += simd_shuffle_xor(p, 2);
+          p += simd_shuffle_xor(p, 1);
+          if (sub == 0u) {
+            if (half_id == 0u) {
+              tg_g[r][sg * 8u + c] = p;
+            } else {
+              tg_f[r][sg * 8u + c] = p;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for (uint c = 0u; c < 8u; ++c) {
+      const uint col = col_base + c;
+      if (col >= D) {
+        break;
+      }
+      float acc[16] = {
+          0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+          0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      const ulong w_col_base4 = w_half_base4 + ulong(col) * ulong(R4);
+      for (uint k4 = sub; k4 < R4; k4 += 16u) {
+        const float4 wv = inkling2_load_w4(gf_w_raw, w_col_base4 + k4, w_is_bf16);
+        for (uint r = 0u; r < n_rows; ++r) {
+          const float4 hv = h4[ulong(row0 + r) * ulong(R4) + k4];
+          acc[r] += (wv.x * hv.x + wv.y * hv.y) + (wv.z * hv.z + wv.w * hv.w);
+        }
+      }
+      for (uint r = 0u; r < n_rows; ++r) {
+        float p = acc[r];
+        p += simd_shuffle_xor(p, 8);
+        p += simd_shuffle_xor(p, 4);
+        p += simd_shuffle_xor(p, 2);
+        p += simd_shuffle_xor(p, 1);
+        if (sub == 0u) {
+          if (half_id == 0u) {
+            tg_g[r][sg * 8u + c] = p;
+          } else {
+            tg_f[r][sg * 8u + c] = p;
+          }
+        }
+      }
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Publish this D-tile's blended FP32 values and partial sum-of-squares via device-coherent writes.
+  const uint col = d_tile * 32u + lane;
+  const bool valid_col = col < D;
+  const uint dest_f32 = params.flags & 1u;
+  const uint msg_f32 = (params.flags >> 1u) & 1u;
+  const ulong s_msg = ulong(s + params.msg_stream_offset);
+  for (uint r = sg; r < n_rows; r += 4u) {
+    float sq = 0.0f;
+    if (valid_col) {
+      const float g = tg_g[r][lane];
+      const float f = tg_f[r][lane];
+      const ulong d_idx =
+          ulong(s) * ulong(params.dest_stream_stride) +
+          ulong(row0 + r) * ulong(params.dest_row_stride) + col;
+      const ulong m_idx =
+          s_msg * ulong(params.msg_stream_stride) +
+          ulong(row0 + r) * ulong(params.msg_row_stride) + col;
+      const float d_val = inkling2_read_f32(dest_raw, d_idx, dest_f32);
+      const float m_val = inkling2_read_f32(msg_raw, m_idx, msg_f32);
+      const float b = inkling2_loop_blend_scalar(d_val, m_val, g, f);
+      blended[(ulong(s) * ulong(params.rows) + ulong(row0 + r)) * ulong(D) + col] = b;
+      sq = b * b;
+    }
+    const float tile_sq = simd_sum(sq);
+    if (lane == 0u) {
+      partial_sum_sq[(ulong(s) * ulong(params.rows) + ulong(row0 + r)) *
+                         ulong(params.num_d_tiles) +
+                     d_tile] = tile_sq;
+    }
+  }
+
+  // Last-arriving D-tile for `(s, tgid.y)` immediately finalizes RMSNorm from L2-hot `blended`.
+  device atomic_uint *counter =
+      counters + ulong(s) * ulong(params.num_row_groups) + ulong(tgid.y);
+  if (params.num_d_tiles > 1u) {
+    if (!split_arrive_last(counter, params.num_d_tiles, tid, tg_arrival)) {
+      return;
+    }
+  } else {
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+
+  // Exact same partial_sum_sq reduction order as `inkling2_rms_norm_from_sq_impl`.
+  for (uint r = sg; r < n_rows; r += 4u) {
+    const ulong row_flat = ulong(s) * ulong(params.rows) + ulong(row0 + r);
+    const ulong sq_base = row_flat * ulong(params.num_d_tiles);
+    float sq = 0.0f;
+    for (uint i = lane; i < params.num_d_tiles; i += 32u) {
+      sq += partial_sum_sq[sq_base + i];
+    }
+    sq = simd_sum(sq);
+    if (lane == 0u) {
+      tg_inv_rms[r] = rsqrt(sq / float(D) + params.norm_eps);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint D4 = D >> 2u;
+  const uint weight_f32 = (params.flags >> 3u) & 1u;
+  const ulong w_s_base4 = (ulong(s) * ulong(params.weight_stream_stride)) >> 2u;
+  device coherent(device) float4 *blended4 =
+      reinterpret_cast<device coherent(device) float4 *>(blended);
+  device OutT *dst = Split3 ? ((s == 0u) ? out0 : ((s == 1u) ? out1 : out2)) : out0;
+  const ulong src_row_base = ulong(s) * ulong(params.rows) + ulong(row0);
+  const ulong dst_row_base = Split3 ? ulong(row0) : src_row_base;
+  for (uint i4 = tid; i4 < D4; i4 += 128u) {
+    const float4 w = inkling2_read_f4(norm_weight_raw, w_s_base4 + i4, weight_f32);
+    for (uint r = 0u; r < n_rows; ++r) {
+      const float4 b = blended4[(src_row_base + ulong(r)) * ulong(D4) + i4];
+      inkling2_store_vec4(
+          dst, (dst_row_base + ulong(r)) * ulong(D4) + i4, (b * tg_inv_rms[r]) * w);
+    }
+  }
+
+  if (params.num_d_tiles > 1u) {
+    split_release(counter, tid);
+  }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void inkling2_loop_ctrl_up_blend_norm_bf16(
+    device const float *h [[buffer(0)]],
+    device const uchar *gf_w_raw [[buffer(1)]],
+    device const uchar *dest_raw [[buffer(2)]],
+    device const uchar *msg_raw [[buffer(3)]],
+    device const uchar *norm_weight_raw [[buffer(4)]],
+    device coherent(device) float *blended [[buffer(5)]],
+    device coherent(device) float *partial_sum_sq [[buffer(6)]],
+    device atomic_uint *counters [[buffer(7)]],
+    device bfloat *out0 [[buffer(8)]],
+    constant Inkling2LoopCtrlUpBlendNormParams &params [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_g[16][32];
+  threadgroup float tg_f[16][32];
+  threadgroup float tg_inv_rms[16];
+  threadgroup uint tg_arrival;
+  inkling2_loop_ctrl_up_blend_norm_impl<bfloat, false>(
+      h, gf_w_raw, dest_raw, msg_raw, norm_weight_raw, blended, partial_sum_sq, counters,
+      out0, out0, out0, params, tg_g, tg_f, tg_inv_rms, &tg_arrival, tgid, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void inkling2_loop_ctrl_up_blend_norm_f32(
+    device const float *h [[buffer(0)]],
+    device const uchar *gf_w_raw [[buffer(1)]],
+    device const uchar *dest_raw [[buffer(2)]],
+    device const uchar *msg_raw [[buffer(3)]],
+    device const uchar *norm_weight_raw [[buffer(4)]],
+    device coherent(device) float *blended [[buffer(5)]],
+    device coherent(device) float *partial_sum_sq [[buffer(6)]],
+    device atomic_uint *counters [[buffer(7)]],
+    device float *out0 [[buffer(8)]],
+    constant Inkling2LoopCtrlUpBlendNormParams &params [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_g[16][32];
+  threadgroup float tg_f[16][32];
+  threadgroup float tg_inv_rms[16];
+  threadgroup uint tg_arrival;
+  inkling2_loop_ctrl_up_blend_norm_impl<float, false>(
+      h, gf_w_raw, dest_raw, msg_raw, norm_weight_raw, blended, partial_sum_sq, counters,
+      out0, out0, out0, params, tg_g, tg_f, tg_inv_rms, &tg_arrival, tgid, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void inkling2_loop_ctrl_up_blend_norm_split3_bf16(
+    device const float *h [[buffer(0)]],
+    device const uchar *gf_w_raw [[buffer(1)]],
+    device const uchar *dest_raw [[buffer(2)]],
+    device const uchar *msg_raw [[buffer(3)]],
+    device const uchar *norm_weight_raw [[buffer(4)]],
+    device coherent(device) float *blended [[buffer(5)]],
+    device coherent(device) float *partial_sum_sq [[buffer(6)]],
+    device atomic_uint *counters [[buffer(7)]],
+    device bfloat *out0 [[buffer(8)]],
+    device bfloat *out1 [[buffer(9)]],
+    device bfloat *out2 [[buffer(10)]],
+    constant Inkling2LoopCtrlUpBlendNormParams &params [[buffer(11)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_g[16][32];
+  threadgroup float tg_f[16][32];
+  threadgroup float tg_inv_rms[16];
+  threadgroup uint tg_arrival;
+  inkling2_loop_ctrl_up_blend_norm_impl<bfloat, true>(
+      h, gf_w_raw, dest_raw, msg_raw, norm_weight_raw, blended, partial_sum_sq, counters,
+      out0, out1, out2, params, tg_g, tg_f, tg_inv_rms, &tg_arrival, tgid, tid, lane, sg);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void inkling2_loop_ctrl_up_blend_norm_split3_f32(
+    device const float *h [[buffer(0)]],
+    device const uchar *gf_w_raw [[buffer(1)]],
+    device const uchar *dest_raw [[buffer(2)]],
+    device const uchar *msg_raw [[buffer(3)]],
+    device const uchar *norm_weight_raw [[buffer(4)]],
+    device coherent(device) float *blended [[buffer(5)]],
+    device coherent(device) float *partial_sum_sq [[buffer(6)]],
+    device atomic_uint *counters [[buffer(7)]],
+    device float *out0 [[buffer(8)]],
+    device float *out1 [[buffer(9)]],
+    device float *out2 [[buffer(10)]],
+    constant Inkling2LoopCtrlUpBlendNormParams &params [[buffer(11)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float tg_g[16][32];
+  threadgroup float tg_f[16][32];
+  threadgroup float tg_inv_rms[16];
+  threadgroup uint tg_arrival;
+  inkling2_loop_ctrl_up_blend_norm_impl<float, true>(
+      h, gf_w_raw, dest_raw, msg_raw, norm_weight_raw, blended, partial_sum_sq, counters,
+      out0, out1, out2, params, tg_g, tg_f, tg_inv_rms, &tg_arrival, tgid, tid, lane, sg);
+}
+
+// ============================================================================
 // 17. inkling2_markov_fold_softcap_{f32, argmax_stage1}
 //     Fused Q8_0 (group_size=32) folded Markov head:
 //       dot_v   = sum_{g=0..R/32-1} (scale[v,g] * dot(u8(w[v,g]), latent[b,g]) + bias[v,g] * sum(latent[b,g]))
@@ -3808,6 +4860,136 @@ inkling2_markov_fold_softcap_f32(
           ulong(b0 + b) * ulong(params.base_stride) + ulong(v),
           base_f32,
           params.softcap);
+    }
+  }
+}
+
+// ============================================================================
+// 18. inkling2_commit_short_conv_tapes_bf16
+//     Batched k=4 ShortConv rollback tape commit (up to 8 streams per dispatch,
+//     chunked inside a single MLX Custom primitive across <= 128 streams).
+//     Reads strided hist_before [3, C] and rows [T, C] directly and writes
+//     contiguous [3, C] BF16 histories bit-for-bit (0-ULP).
+// ============================================================================
+struct Inkling2CommitShortConvTapesParams {
+  uint n_chunk;          // 1..=8 active streams in this dispatch
+  uint channels;         // C (>= 1)
+  uint seq_len;          // T (>= 1)
+  uint keep;             // prefix keep (0..=T) or accepted_nodes length (>= 0)
+  uint has_nodes;        // 0 = contiguous prefix, 1 = gather via accepted_nodes
+  uint use_vec8;         // 1 = 16-byte uint4 path (C % 8 == 0 & all streams 16B aligned)
+  uint _pad0;
+  uint _pad1;
+  uint hist_strides[8];  // row stride in BF16 elements for h0..h7
+  uint row_strides[8];   // row stride in BF16 elements for r0..r7
+};
+
+[[kernel]] void inkling2_commit_short_conv_tapes_bf16(
+    device const ushort *h0 [[buffer(0)]],
+    device const ushort *h1 [[buffer(1)]],
+    device const ushort *h2 [[buffer(2)]],
+    device const ushort *h3 [[buffer(3)]],
+    device const ushort *h4 [[buffer(4)]],
+    device const ushort *h5 [[buffer(5)]],
+    device const ushort *h6 [[buffer(6)]],
+    device const ushort *h7 [[buffer(7)]],
+    device const ushort *r0 [[buffer(8)]],
+    device const ushort *r1 [[buffer(9)]],
+    device const ushort *r2 [[buffer(10)]],
+    device const ushort *r3 [[buffer(11)]],
+    device const ushort *r4 [[buffer(12)]],
+    device const ushort *r5 [[buffer(13)]],
+    device const ushort *r6 [[buffer(14)]],
+    device const ushort *r7 [[buffer(15)]],
+    device ushort *o0 [[buffer(16)]],
+    device ushort *o1 [[buffer(17)]],
+    device ushort *o2 [[buffer(18)]],
+    device ushort *o3 [[buffer(19)]],
+    device ushort *o4 [[buffer(20)]],
+    device ushort *o5 [[buffer(21)]],
+    device ushort *o6 [[buffer(22)]],
+    device ushort *o7 [[buffer(23)]],
+    device const int32_t *accepted_nodes [[buffer(24)]],
+    constant Inkling2CommitShortConvTapesParams &params [[buffer(25)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint s = gid.y;
+  if (s >= params.n_chunk) {
+    return;
+  }
+
+  device const ushort *hist = h0;
+  device const ushort *rows = r0;
+  device ushort *out = o0;
+  switch (s) {
+    case 0u: hist = h0; rows = r0; out = o0; break;
+    case 1u: hist = h1; rows = r1; out = o1; break;
+    case 2u: hist = h2; rows = r2; out = o2; break;
+    case 3u: hist = h3; rows = r3; out = o3; break;
+    case 4u: hist = h4; rows = r4; out = o4; break;
+    case 5u: hist = h5; rows = r5; out = o5; break;
+    case 6u: hist = h6; rows = r6; out = o6; break;
+    default: hist = h7; rows = r7; out = o7; break;
+  }
+
+  const ulong hs = ulong(params.hist_strides[s]);
+  const ulong rs = ulong(params.row_strides[s]);
+  const ulong C = ulong(params.channels);
+  const int T = int(params.seq_len);
+  const int keep = int(params.keep);
+  const bool has_nodes = (params.has_nodes != 0u);
+
+  if (params.use_vec8 != 0u) {
+    const uint c8 = gid.x;
+    const uint C8 = params.channels >> 3u;
+    if (c8 >= C8) {
+      return;
+    }
+    const ulong hs8 = hs >> 3u;
+    const ulong rs8 = rs >> 3u;
+    const ulong C8_ul = ulong(C8);
+    device const uint4 *hist_v = reinterpret_cast<device const uint4 *>(hist);
+    device const uint4 *rows_v = reinterpret_cast<device const uint4 *>(rows);
+    device uint4 *out_v = reinterpret_cast<device uint4 *>(out);
+
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+      const int src = keep - 3 + r;
+      uint4 val = uint4(0u);
+      if (src < 0) {
+        const int hrow = 3 + src;
+        if (hrow >= 0 && hrow < 3) {
+          val = hist_v[ulong(hrow) * hs8 + ulong(c8)];
+        }
+      } else {
+        const int node = has_nodes ? accepted_nodes[src] : src;
+        if (node >= 0 && node < T) {
+          val = rows_v[ulong(node) * rs8 + ulong(c8)];
+        }
+      }
+      out_v[ulong(r) * C8_ul + ulong(c8)] = val;
+    }
+  } else {
+    const uint c = gid.x;
+    if (c >= params.channels) {
+      return;
+    }
+
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+      const int src = keep - 3 + r;
+      ushort val = 0u;
+      if (src < 0) {
+        const int hrow = 3 + src;
+        if (hrow >= 0 && hrow < 3) {
+          val = hist[ulong(hrow) * hs + ulong(c)];
+        }
+      } else {
+        const int node = has_nodes ? accepted_nodes[src] : src;
+        if (node >= 0 && node < T) {
+          val = rows[ulong(node) * rs + ulong(c)];
+        }
+      }
+      out[ulong(r) * C + ulong(c)] = val;
     }
   }
 }
