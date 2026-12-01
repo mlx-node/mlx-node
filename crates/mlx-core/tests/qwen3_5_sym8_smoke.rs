@@ -72,6 +72,7 @@ async fn sym8_checkpoint_loads_and_generates_coherent_text() {
         enable_mtp: None,
         mtp_depth: None,
         mtp_adaptive_depth: None,
+        prefix_breakpoint_hints: None,
     };
     let messages = vec![ChatMessage {
         role: "user".to_string(),

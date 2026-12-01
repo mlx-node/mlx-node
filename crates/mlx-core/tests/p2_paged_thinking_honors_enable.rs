@@ -130,6 +130,7 @@ fn chat_config(reasoning_effort: Option<&str>) -> ChatConfig {
         enable_mtp: None,
         mtp_depth: None,
         mtp_adaptive_depth: None,
+        prefix_breakpoint_hints: None,
     }
 }
 
