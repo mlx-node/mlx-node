@@ -3540,10 +3540,10 @@ inkling2_moe_unified_nax_gate_up_situ_nvfp4_m16(
         decode_nvfp4_16_half_unscaled(p_u1, wv);
         au1 = fma(inkling2_decode_fp8_e4m3_x16384(s_u1), dot_4x4_half_u4_fma(wv, xa, xb), au1);
       }
-      ag0 = reduce_k_lanes<16>(ag0);
-      au0 = reduce_k_lanes<16>(au0);
-      ag1 = reduce_k_lanes<16>(ag1);
-      au1 = reduce_k_lanes<16>(au1);
+      ag0 = moe_reduce_k_lanes<16>(ag0);
+      au0 = moe_reduce_k_lanes<16>(au0);
+      ag1 = moe_reduce_k_lanes<16>(ag1);
+      au1 = moe_reduce_k_lanes<16>(au1);
       if (k_lane == 0u) {
         hidden[out_tile_base + col0] = inkling2_moe_situ_epilogue(
             ag0, au0, outer_s, p.gate_softcap, p.up_softcap, round_bf16);
@@ -3577,10 +3577,10 @@ inkling2_moe_unified_nax_gate_up_situ_nvfp4_m16(
         au10 = fma(s, dot_4x4_half_u4_fma(wv, xa0, xb0), au10);
         au11 = fma(s, dot_4x4_half_u4_fma(wv, xa1, xb1), au11);
       }
-      ag00 = reduce_k_lanes<16>(ag00); au00 = reduce_k_lanes<16>(au00);
-      ag01 = reduce_k_lanes<16>(ag01); au01 = reduce_k_lanes<16>(au01);
-      ag10 = reduce_k_lanes<16>(ag10); au10 = reduce_k_lanes<16>(au10);
-      ag11 = reduce_k_lanes<16>(ag11); au11 = reduce_k_lanes<16>(au11);
+      ag00 = moe_reduce_k_lanes<16>(ag00); au00 = moe_reduce_k_lanes<16>(au00);
+      ag01 = moe_reduce_k_lanes<16>(ag01); au01 = moe_reduce_k_lanes<16>(au01);
+      ag10 = moe_reduce_k_lanes<16>(ag10); au10 = moe_reduce_k_lanes<16>(au10);
+      ag11 = moe_reduce_k_lanes<16>(ag11); au11 = moe_reduce_k_lanes<16>(au11);
       if (k_lane == 0u) {
         hidden[out_tile_base + col0] = inkling2_moe_situ_epilogue(
             ag00, au00, outer_s, p.gate_softcap, p.up_softcap, round_bf16);
@@ -3619,9 +3619,9 @@ inkling2_moe_unified_nax_gate_up_situ_nvfp4_m16(
           au1 = fma(s, dot_4x4_half_u4_fma(wv, xa1, xb1), au1);
           au2 = fma(s, dot_4x4_half_u4_fma(wv, xa2, xb2), au2);
         }
-        ag0 = reduce_k_lanes<16>(ag0); au0 = reduce_k_lanes<16>(au0);
-        ag1 = reduce_k_lanes<16>(ag1); au1 = reduce_k_lanes<16>(au1);
-        ag2 = reduce_k_lanes<16>(ag2); au2 = reduce_k_lanes<16>(au2);
+        ag0 = moe_reduce_k_lanes<16>(ag0); au0 = moe_reduce_k_lanes<16>(au0);
+        ag1 = moe_reduce_k_lanes<16>(ag1); au1 = moe_reduce_k_lanes<16>(au1);
+        ag2 = moe_reduce_k_lanes<16>(ag2); au2 = moe_reduce_k_lanes<16>(au2);
         if (k_lane == 0u) {
           hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
               ag0, au0, outer_s, p.gate_softcap, p.up_softcap, round_bf16);
@@ -3839,7 +3839,7 @@ inkling2_moe_unified_nax_down_nvfp4_m16(
             dot_4x4_half_u4_fma(wv, h_base[g * 2u], h_base[g * 2u + 1u]),
             a0);
       }
-      a0 = reduce_k_lanes<8>(a0);
+      a0 = moe_reduce_k_lanes<8>(a0);
       if (k_lane == 0u) projected[out_base] = bfloat(a0);
     } else if (n_rows == 2u) {
       float a0 = 0.0f, a1 = 0.0f;
@@ -3851,8 +3851,8 @@ inkling2_moe_unified_nax_down_nvfp4_m16(
         a0 = fma(s, dot_4x4_half_u4_fma(wv, h_base[g * 2u], h_base[g * 2u + 1u]), a0);
         a1 = fma(s, dot_4x4_half_u4_fma(wv, h_base[hs + g * 2u], h_base[hs + g * 2u + 1u]), a1);
       }
-      a0 = reduce_k_lanes<8>(a0);
-      a1 = reduce_k_lanes<8>(a1);
+      a0 = moe_reduce_k_lanes<8>(a0);
+      a1 = moe_reduce_k_lanes<8>(a1);
       if (k_lane == 0u) {
         projected[out_base] = bfloat(a0);
         projected[out_base + D] = bfloat(a1);
@@ -3869,9 +3869,9 @@ inkling2_moe_unified_nax_down_nvfp4_m16(
         a2 = fma(
             s, dot_4x4_half_u4_fma(wv, h_base[2u * hs + g * 2u], h_base[2u * hs + g * 2u + 1u]), a2);
       }
-      a0 = reduce_k_lanes<8>(a0);
-      a1 = reduce_k_lanes<8>(a1);
-      a2 = reduce_k_lanes<8>(a2);
+      a0 = moe_reduce_k_lanes<8>(a0);
+      a1 = moe_reduce_k_lanes<8>(a1);
+      a2 = moe_reduce_k_lanes<8>(a2);
       if (k_lane == 0u) {
         projected[out_base] = bfloat(a0);
         projected[out_base + D] = bfloat(a1);
@@ -4025,8 +4025,8 @@ inkling2_moe_unified_nax_gate_up_situ_q8_m16(
         ag0 = fma(gs, dot_q8_sym_32_regs_fma(gp0, gp1, x01, x23, x45, x67), ag0);
         au0 = fma(us, dot_q8_sym_32_regs_fma(up0, up1, x01, x23, x45, x67), au0);
       }
-      ag0 = reduce_k_lanes<8>(ag0);
-      au0 = reduce_k_lanes<8>(au0);
+      ag0 = moe_reduce_k_lanes<8>(ag0);
+      au0 = moe_reduce_k_lanes<8>(au0);
       if (k_lane == 0u) {
         hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
             ag0, au0, 1.0f, p.gate_softcap, p.up_softcap, round_bf16);
@@ -4051,8 +4051,8 @@ inkling2_moe_unified_nax_gate_up_situ_q8_m16(
           au1 = fma(us, dot_q8_sym_32_regs_fma(up0, up1, x01, x23, x45, x67), au1);
         }
       }
-      ag0 = reduce_k_lanes<8>(ag0); au0 = reduce_k_lanes<8>(au0);
-      ag1 = reduce_k_lanes<8>(ag1); au1 = reduce_k_lanes<8>(au1);
+      ag0 = moe_reduce_k_lanes<8>(ag0); au0 = moe_reduce_k_lanes<8>(au0);
+      ag1 = moe_reduce_k_lanes<8>(ag1); au1 = moe_reduce_k_lanes<8>(au1);
       if (k_lane == 0u) {
         hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
             ag0, au0, 1.0f, p.gate_softcap, p.up_softcap, round_bf16);
@@ -4086,9 +4086,9 @@ inkling2_moe_unified_nax_gate_up_situ_q8_m16(
           au2 = fma(us, dot_q8_sym_32_regs_fma(up0, up1, x01, x23, x45, x67), au2);
         }
       }
-      ag0 = reduce_k_lanes<8>(ag0); au0 = reduce_k_lanes<8>(au0);
-      ag1 = reduce_k_lanes<8>(ag1); au1 = reduce_k_lanes<8>(au1);
-      ag2 = reduce_k_lanes<8>(ag2); au2 = reduce_k_lanes<8>(au2);
+      ag0 = moe_reduce_k_lanes<8>(ag0); au0 = moe_reduce_k_lanes<8>(au0);
+      ag1 = moe_reduce_k_lanes<8>(ag1); au1 = moe_reduce_k_lanes<8>(au1);
+      ag2 = moe_reduce_k_lanes<8>(ag2); au2 = moe_reduce_k_lanes<8>(au2);
       if (k_lane == 0u) {
         hidden[out_tile_base + col] = inkling2_moe_situ_epilogue(
             ag0, au0, 1.0f, p.gate_softcap, p.up_softcap, round_bf16);
@@ -4297,7 +4297,7 @@ inkling2_moe_unified_nax_down_q8_m16(
                 p0, p1, h_base[off], h_base[off + 1ul], h_base[off + 2ul], h_base[off + 3ul]),
             a0);
       }
-      a0 = reduce_k_lanes<8>(a0);
+      a0 = moe_reduce_k_lanes<8>(a0);
       if (k_lane == 0u) projected[out_base] = bfloat(a0);
     } else if (n_rows == 2u) {
       float a0 = 0.0f, a1 = 0.0f;
@@ -4317,8 +4317,8 @@ inkling2_moe_unified_nax_down_q8_m16(
                 p0, p1, h_base[off1], h_base[off1 + 1ul], h_base[off1 + 2ul], h_base[off1 + 3ul]),
             a1);
       }
-      a0 = reduce_k_lanes<8>(a0);
-      a1 = reduce_k_lanes<8>(a1);
+      a0 = moe_reduce_k_lanes<8>(a0);
+      a1 = moe_reduce_k_lanes<8>(a1);
       if (k_lane == 0u) {
         projected[out_base] = bfloat(a0);
         projected[out_base + D] = bfloat(a1);
@@ -4347,9 +4347,9 @@ inkling2_moe_unified_nax_down_q8_m16(
                 p0, p1, h_base[off2], h_base[off2 + 1ul], h_base[off2 + 2ul], h_base[off2 + 3ul]),
             a2);
       }
-      a0 = reduce_k_lanes<8>(a0);
-      a1 = reduce_k_lanes<8>(a1);
-      a2 = reduce_k_lanes<8>(a2);
+      a0 = moe_reduce_k_lanes<8>(a0);
+      a1 = moe_reduce_k_lanes<8>(a1);
+      a2 = moe_reduce_k_lanes<8>(a2);
       if (k_lane == 0u) {
         projected[out_base] = bfloat(a0);
         projected[out_base + D] = bfloat(a1);
