@@ -2809,6 +2809,7 @@ mod tests {
                 last_is_reasoning: false,
                 sink: None,
                 emitter: None,
+                turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
             },
         )
         .expect("finish_paged_turn");
