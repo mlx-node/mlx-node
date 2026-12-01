@@ -238,6 +238,9 @@ export function workAgentEnv(input: WorkEnvInput): Record<string, string> {
   env.GROK_TURN_SUMMARY = '0';
   // The Activity rail's Message reaches a running subagent only with it; it also gives the model `send_subagent_message`.
   env.GROK_ACTIVE_AGENT_MESSAGES = '1';
+  // A turn waits up to the agent's 2 s grace for MCP servers still in their handshake, so the model is told they
+  // connected instead of "MCP servers currently connecting". Chat's host waits for its one server itself.
+  env.MCP_INIT_STRATEGY = 'blocking';
   compactionEnv(env);
   // Set, so the agent does not fill it from the login shell: the Auto check places a relative `cd` in the folder.
   env.CDPATH = '';

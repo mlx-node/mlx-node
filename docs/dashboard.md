@@ -136,7 +136,10 @@ do not ask. `GROK_CONFIG` of Work is the user's own overlay object (when there i
 16,384 + 12,000 = 28,384, Chat 8,192 + 12,000 = 20,192 (`src/chat/agent/env.ts`). A lower cap of the user's own still
 holds. Work also sets `GROK_ACTIVE_AGENT_MESSAGES=1`, over any inherited value: without it the agent answers
 `_x.ai/subagent/message` as not found, so the rail's Message cannot reach a subagent. It also gives the model a
-`send_subagent_message` tool. Chat has no subagents and does not set it. In the app Work's `PATH` starts with the
+`send_subagent_message` tool. Chat has no subagents and does not set it. Work sets `MCP_INIT_STRATEGY=blocking`, over
+any inherited value: a turn waits up to the agent's 2 s grace for MCP servers still in their handshake, so the model is
+told they connected rather than "MCP servers currently connecting" (Chat's host waits for its one server, `mlx_web`,
+itself). In the app Work's `PATH` starts with the
 login shell's entries (above); Chat keeps its fixed `/usr/bin:/bin:/usr/sbin:/sbin`.
 
 The engine also runs with the family thinking levels (`AGENT_HOST_THINKING.levels`, server option `thinkingLevels`,

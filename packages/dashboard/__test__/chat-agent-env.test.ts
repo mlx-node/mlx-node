@@ -152,6 +152,15 @@ describe('workAgentEnv', () => {
     expect(env.GROK_ACTIVE_AGENT_MESSAGES).toBe('1');
   });
 
+  // Mutation: no MCP_INIT_STRATEGY → the agent's progressive start, and a first turn tells the model "MCP servers
+  // currently connecting" while a server of the user's is still in its handshake.
+  it('starts MCP servers blocking, also over an inherited value; the Chat env above has none', () => {
+    for (const own of [{}, { MCP_INIT_STRATEGY: 'progressive' }]) {
+      const env = workAgentEnv({ base: { ...base, ...own }, endpoint, agentHome: AGENT_HOME, providerKeys: {} });
+      expect(env.MCP_INIT_STRATEGY).toBe('blocking');
+    }
+  });
+
   it('sets CDPATH empty, also over a CDPATH of the app, so the agent does not fill it from the login shell', () => {
     for (const own of [{}, { CDPATH: '/Users/dev:.' }]) {
       const env = workAgentEnv({ base: { ...base, ...own }, endpoint, agentHome: AGENT_HOME, providerKeys: {} });
