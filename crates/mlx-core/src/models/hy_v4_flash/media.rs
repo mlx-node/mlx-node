@@ -1083,6 +1083,7 @@ impl Inner {
             ts.flush_residual(&full_text, p.include_reasoning, sink);
         }
 
+        let pre_finalize_finish_reason = finish_reason.clone();
         let mut result = match self.finalize_turn(FinalizeArgs {
             tokenizer: args.tokenizer,
             generated_tokens: &generated_tokens,
@@ -1102,6 +1103,18 @@ impl Inner {
                 return Err(err);
             }
         };
+        if reuse_cache {
+            let logical_prompt = self.template_history_comparison_tokens(tokens);
+            args.tokenizer.record_turn_token_history(
+                p.cache_salt,
+                &logical_prompt,
+                &generated_tokens,
+                &pre_finalize_finish_reason,
+                EOS,
+                &extra_eos_ids,
+                false,
+            );
+        }
         result.thinking_enabled = args.thinking.enabled;
         result.cached_tokens = cached_prefix_len as u32;
 

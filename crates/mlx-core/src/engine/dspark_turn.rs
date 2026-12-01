@@ -3026,6 +3026,7 @@ pub(crate) fn run_paged_dspark_turn<B: PagedDsparkBackend>(
                 .map_or(thinking.enabled, |ts| ts.last_is_reasoning),
             sink: args.sink,
             emitter: turn_streaming.map(|ts| ts.emitter),
+            turn_history_pin: crate::tokenizer::turn_history::TurnHistoryPin::Ambient,
         },
     )
 }
@@ -3310,6 +3311,7 @@ pub(crate) fn run_flat_dspark_turn<B: FlatDsparkBackend>(
         prompt_token_count as u32
     };
 
+    let pre_finalize_finish_reason = finish_reason.clone();
     let mut result = backend.finalize_turn(FinalizeArgs {
         tokenizer: &tokenizer,
         generated_tokens: &generated_tokens,
@@ -3323,6 +3325,18 @@ pub(crate) fn run_flat_dspark_turn<B: FlatDsparkBackend>(
         prompt_tokens: reported_prompt_tokens,
         reasoning,
     })?;
+    if reuse_cache {
+        let logical_prompt = backend.template_history_comparison_tokens(&tokens);
+        tokenizer.record_turn_token_history(
+            params.cache_salt,
+            &logical_prompt,
+            &generated_tokens,
+            &pre_finalize_finish_reason,
+            eos_id,
+            &params.extra_eos_ids,
+            backend.family_name() == "inkling2",
+        );
+    }
     if B::OVERWRITE_THINKING_ENABLED {
         result.thinking_enabled = backend.public_thinking_enabled(args.config);
     }

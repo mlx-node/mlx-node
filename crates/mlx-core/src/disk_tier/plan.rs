@@ -172,6 +172,21 @@ pub(crate) fn configure_draft_state_plan_with_head(
     inputs: &PlanInputs,
     head_boundary: u32,
 ) -> StatePlan {
+    configure_draft_state_plan_with_heads(inputs, &[], head_boundary)
+}
+
+/// Splash `Engine::configureDraftStatePlan` with zero or more explicit
+/// block-aligned structural head boundaries (`explicit_heads`) and an optional
+/// fallback `fallback_head` (`0` for none).
+///
+/// Unlike `fallback_head` (which enforces `>= resume + window`), every
+/// explicit structural head `hb` in `(resume, replay_state]` is added as
+/// non-disposable without dropping when `< resume + window`.
+pub(crate) fn configure_draft_state_plan_with_heads(
+    inputs: &PlanInputs,
+    explicit_heads: &[u32],
+    fallback_head: u32,
+) -> StatePlan {
     let PlanInputs {
         resume,
         junction,
@@ -196,8 +211,13 @@ pub(crate) fn configure_draft_state_plan_with_head(
     for checkpoint in planned_checkpoints(resume, replay_state, interval, chunk) {
         add(checkpoint, true);
     }
-    if head_boundary > 0 && u64::from(head_boundary) >= u64::from(resume) + u64::from(window) {
-        add(head_boundary, false);
+    for &head_boundary in explicit_heads {
+        if head_boundary > 0 {
+            add(head_boundary, false);
+        }
+    }
+    if fallback_head > 0 && u64::from(fallback_head) >= u64::from(resume) + u64::from(window) {
+        add(fallback_head, false);
     }
     if u64::from(junction) >= u64::from(resume) + u64::from(window) {
         add(junction, false);
@@ -284,7 +304,10 @@ pub(crate) fn plan_draft_context(
 /// the point after it lies in the same chunk and does not keep the checkpoint
 /// (Splash `reserveCaptures` `passed`), since publishing that point would
 /// retire it at once.
-#[cfg(test)]
+///
+/// Only `plan.prompt_replay` keeps the prior rolling checkpoint; interior
+/// non-disposable boundaries (junctions and explicit structural prefix heads)
+/// retire it so rolling checkpoints are never orphaned in RAM.
 pub(crate) fn command_breaks(resume: u32, end: u32, chunk: u32, plan: &StatePlan) -> CommandBreaks {
     command_breaks_with_head(resume, end, chunk, plan, 0)
 }
@@ -562,5 +585,116 @@ mod tests {
             without_head.passed.contains(&4096),
             "plain junction without head_boundary should still pass 4096: {without_head:?}"
         );
+    }
+
+    #[test]
+    fn multi_head_state_plan_explicit_heads_and_no_window_drop() -> Result<()> {
+        let explicit = [12_640, 20_768];
+        let prompt_replay = 20_800;
+
+        // 1. resume = 0: both explicit heads appear as non-disposable alongside rolling
+        //    checkpoints and `prompt_replay = 20_800`.
+        let from_zero = configure_draft_state_plan_with_heads(
+            &inputs(0, 0, prompt_replay, prompt_replay),
+            &explicit,
+            0,
+        );
+        assert_eq!(
+            points(&from_zero),
+            vec![
+                (4096, true),
+                (8192, true),
+                (12_288, true),
+                (12_640, false),
+                (16_384, true),
+                (20_768, false),
+                (20_800, false),
+            ]
+        );
+        assert_eq!(from_zero.prompt_replay, prompt_replay);
+
+        // 2. resume = 12_640 (reused BP1): skips BP1, plans rolling checkpoint 16_384,
+        //    explicit BP2 = 20_768, and prompt_replay = 20_800.
+        let from_bp1 = configure_draft_state_plan_with_heads(
+            &inputs(12_640, 0, prompt_replay, prompt_replay),
+            &explicit,
+            0,
+        );
+        assert_eq!(
+            points(&from_bp1),
+            vec![(16_384, true), (20_768, false), (20_800, false)]
+        );
+
+        // 3. resume = 19_000: BP2 = 20_768 < resume + WINDOW (21_048) MUST NOT be dropped
+        //    (whereas fallback_head at 20_768 IS dropped by the `+ window` check).
+        let from_near = configure_draft_state_plan_with_heads(
+            &inputs(19_000, 0, prompt_replay, prompt_replay),
+            &explicit,
+            0,
+        );
+        assert_eq!(points(&from_near), vec![(20_768, false), (20_800, false)]);
+
+        let fallback_near = configure_draft_state_plan_with_head(
+            &inputs(19_000, 0, prompt_replay, prompt_replay),
+            20_768,
+        );
+        assert_eq!(points(&fallback_near), vec![(20_800, false)]);
+
+        // 4. Explicit head colliding with a rolling checkpoint (12_288) promotes it to
+        //    non-disposable without duplicating it, and out-of-range / duplicate inputs are ignored.
+        let colliding = configure_draft_state_plan_with_heads(
+            &inputs(0, 0, prompt_replay, prompt_replay),
+            &[0, 12_288, 12_288, 20_768, 25_000],
+            0,
+        );
+        assert_eq!(
+            points(&colliding),
+            vec![
+                (4096, true),
+                (8192, true),
+                (12_288, false),
+                (16_384, true),
+                (20_768, false),
+                (20_800, false),
+            ]
+        );
+
+        // 5. Rolling checkpoint retirement at interior explicit head:
+        //    When start=11_000 (chunk=2048 -> limit=13_048) spans both rolling checkpoint 12_288
+        //    and interior explicit head 12_640, `command_breaks` passes 12_288 (no extra break,
+        //    no orphaned rolling checkpoint below 12_640) while still breaking at 12_640, 20_768,
+        //    and 20_800.
+        let breaks_same_chunk = command_breaks(11_000, 20_850, CHUNK, &from_zero);
+        assert_eq!(
+            breaks_same_chunk,
+            CommandBreaks {
+                breaks: vec![12_640, 16_384, 20_768, 20_800],
+                passed: vec![12_288],
+            }
+        );
+
+        // 6. Draft context span coalescing between BP2 (20_768) and prompt_replay (20_800):
+        //    Both from resume=0 and resume=19_000, the 32-token gap coalesces into one contiguous
+        //    span covering both 20_768 and 20_800 (and 12_288..12_640 also coalesces).
+        let boundary_rows: Vec<u32> = from_zero.boundaries.iter().map(|b| b.tokens).collect();
+        let draft_from_zero = plan_draft_context(0, 20_850, &boundary_rows, WINDOW)?;
+        assert!(!draft_from_zero.restores_draft_state);
+        assert_eq!(
+            draft_from_zero.spans,
+            vec![
+                span(2048, 4096, true),
+                span(6144, 8192, true),
+                span(10_240, 12_640, true),
+                span(14_336, 16_384, true),
+                span(18_720, 20_850, true),
+            ]
+        );
+
+        let near_rows: Vec<u32> = from_near.boundaries.iter().map(|b| b.tokens).collect();
+        let draft_from_near = plan_draft_context(19_000, 20_850, &near_rows, WINDOW)?;
+        assert!(draft_from_near.restores_draft_state);
+        assert_eq!(draft_from_near.spans, vec![span(19_000, 20_850, false)]);
+
+        Ok(())
     }
 }

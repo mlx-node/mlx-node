@@ -703,6 +703,7 @@ impl Qwen35Inner {
             None
         };
 
+        let pre_finalize_finish_reason = finish_reason.clone();
         let mut result = finalize_chat_result(
             &tokenizer,
             &generated_tokens,
@@ -715,6 +716,18 @@ impl Qwen35Inner {
             prompt_token_count,
             reasoning_tracker.outcome(),
         )?;
+        if p.reuse_cache {
+            let extra_eos_ids = self.extra_eos_ids();
+            tokenizer.record_turn_token_history(
+                p.cache_salt,
+                &tokens,
+                &generated_tokens,
+                &pre_finalize_finish_reason,
+                eos_token_id,
+                &extra_eos_ids,
+                false,
+            );
+        }
         result.cached_tokens = cached_prefix_len;
 
         if let Some((cb, _)) = stream {

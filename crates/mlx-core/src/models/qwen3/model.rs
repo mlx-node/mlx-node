@@ -6223,6 +6223,7 @@ mod tests {
             claim: None,
             cell: None,
             draft_lane: None,
+            turn_history_pin: None,
             clock: Default::default(),
         };
         // Splitting the prefill also verifies that non-final slices leave the

@@ -41,7 +41,7 @@ use super::persist_writer::{Closer, Telemetry};
 use super::prefill::{Driver, Grid, Plan, Prefilled, Runner, Seq};
 use super::prefix_state::PrefixState;
 use super::scan::Scan;
-use super::sched::{self, Paged, pass_keys};
+use super::sched::{self, Paged, pass_keys_with_anchors};
 use super::spec;
 use super::stats::{self, Counters, Line, WaveLog, Waves};
 use super::store::{AutoDfly2Fit, Options, Store};
@@ -144,6 +144,20 @@ pub fn assistant_open(tok: &Qwen3Tokenizer) -> Result<Vec<u32>> {
     match ids.first() {
         Some(&HY_START) if ids.len() > 1 => Ok(ids),
         _ => Err(bad(format!("{start}assistant encodes as {ids:?}"))),
+    }
+}
+
+/// Ids of `<｜hy_start｜>user`: the user opening used for token-deterministic
+/// structural prefix anchors (`BP1`, `BP2`).
+pub fn user_open(tok: &Qwen3Tokenizer) -> Result<Vec<u32>> {
+    let start = tok
+        .id_to_token(HY_START)
+        .filter(|t| t.starts_with("<｜hy_start") && t.ends_with("｜>"))
+        .ok_or_else(|| bad(format!("token {HY_START} is not <｜hy_start｜>")))?;
+    let ids = tok.encode_sync(&format!("{start}user"), Some(false))?;
+    match ids.first() {
+        Some(&HY_START) if ids.len() > 1 => Ok(ids),
+        _ => Err(bad(format!("{start}user encodes as {ids:?}"))),
     }
 }
 
@@ -856,7 +870,11 @@ impl Inner {
         residency: Arc<Mutex<Residency>>,
     ) -> Result<Self> {
         let tags = Hy4Tags::from_tokenizer(&tokenizer)?;
-        let grid = Grid::new(store.chunk, assistant_open(&tokenizer)?)?;
+        let grid = Grid::with_user_open(
+            store.chunk,
+            assistant_open(&tokenizer)?,
+            user_open(&tokenizer).unwrap_or_default(),
+        )?;
         let seq = new_seq(&store, drafter.as_mtp())?;
         let mut inner = Self {
             store,
@@ -1295,9 +1313,10 @@ impl Inner {
         let from = self.conv.prefilled_from();
         let prompt = self.conv.seq().tokens().to_vec();
         let ends = self.grid.ends(0, &prompt);
-        let pass = self
-            .prompt_pass_keys(&prompt, &ends)
-            .unwrap_or_else(|_| pass_keys(&prompt, &ends, self.grid.chunk()));
+        let pass = self.prompt_pass_keys(&prompt, &ends).unwrap_or_else(|_| {
+            let anchors = self.grid.structural_anchors(&prompt);
+            pass_keys_with_anchors(&prompt, &ends, self.grid.chunk(), &anchors)
+        });
         let rows = self.grid.states(from, &prompt);
         let Some(f) = self.flat.as_mut() else {
             return;
@@ -1418,7 +1437,7 @@ impl Inner {
             && direct_chunk < self.grid.chunk()
         {
             let next = self.store.chunk.min(direct_chunk);
-            if let Ok(grid) = Grid::new(next, self.grid.open().to_vec()) {
+            if let Ok(grid) = self.grid.with_chunk(next) {
                 self.store.chunk = next;
                 self.grid = grid;
             }

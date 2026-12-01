@@ -2714,10 +2714,28 @@ impl HybridSchedulerBackend for Inkling2Inner {
                 progressed |= settled;
             }
             if let Some(guard) = self.memory_registration.as_ref() {
+                // Sample `wall_now` immediately before `governor.now()` so
+                // `wakeup_now + (retry_after - wall_now)` never rounds earlier
+                // than `retry_after` on the wall clock.
+                let wall_now = Instant::now();
+                let wakeup_now = governor.now();
                 let wakeup = self.paged.as_ref().and_then(|rt| {
                     let disk = rt.state_store.disk.as_ref()?;
-                    disk.write_behind
-                        .next_wakeup(&rt.state_store.store, disk.tier.persistent)
+                    let wb = disk
+                        .write_behind
+                        .next_wakeup(&rt.state_store.store, disk.tier.persistent);
+                    let retry =
+                        disk.engine
+                            .next_retry_at(&rt.state_store.store)
+                            .map(|retry_after| {
+                                let remaining = retry_after.saturating_duration_since(wall_now);
+                                wakeup_now + remaining.as_secs_f64()
+                            });
+                    match (wb, retry) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    }
                 });
                 crate::engine::governor::monitor::set_next_wakeup(guard.model_id(), wakeup);
             }

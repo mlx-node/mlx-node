@@ -195,6 +195,13 @@ pub struct BlockAllocator {
     /// mutates.
     prefix_cache_epoch: u64,
 
+    /// Monotonic non-zero epoch bumped whenever a cached prefix entry or its
+    /// identity is removed, replaced, or moved (`forget`, `drop_identity`,
+    /// `purge_prefix_cache`, or `compact_for_shrink`). Normal new insertions
+    /// do NOT bump this epoch so concurrent lanes extending their own tails
+    /// preserve each other's O(1) incremental chain cursors.
+    prefix_cache_removal_epoch: u64,
+
     /// Monotonic epoch bumped whenever `state_marks` mutates.
     state_marks_epoch: u64,
 
@@ -336,6 +343,7 @@ impl BlockAllocator {
             child_count: HashMap::new(),
             state_marks: HashSet::new(),
             prefix_cache_epoch: 0,
+            prefix_cache_removal_epoch: 1,
             state_marks_epoch: 0,
             telemetry_cache: Mutex::new(None),
             #[cfg(test)]
@@ -412,10 +420,20 @@ impl BlockAllocator {
     fn drop_identity(&mut self, hash: u64, stamp: Option<u64>) {
         if let Some(identity) = self.prefix_cache_identities.remove(&hash) {
             self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+            self.bump_prefix_cache_removal_epoch();
             if identity.parent_hash != 0 {
                 self.unlink_child(identity.parent_hash, stamp);
             }
         }
+    }
+
+    fn bump_prefix_cache_removal_epoch(&mut self) {
+        self.prefix_cache_removal_epoch = self.prefix_cache_removal_epoch.wrapping_add(1).max(1);
+    }
+
+    /// Whether `block_id` is currently published in the prefix cache.
+    pub fn is_block_cached(&self, block_id: u32) -> bool {
+        self.block_hashes.contains_key(&block_id)
     }
 
     /// The one remover of a cached hash's bookkeeping. It leaves the
@@ -424,6 +442,7 @@ impl BlockAllocator {
         let block = self.prefix_cache.remove(&hash);
         if block.is_some() {
             self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+            self.bump_prefix_cache_removal_epoch();
         }
         if let Some(block) = &block
             && self.block_hashes.get(&block.block_id) == Some(&hash)
@@ -912,6 +931,7 @@ impl BlockAllocator {
             }
         }
         self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+        self.bump_prefix_cache_removal_epoch();
         self.state_marks_epoch = self.state_marks_epoch.wrapping_add(1);
     }
 
@@ -1396,6 +1416,139 @@ impl BlockAllocator {
         Ok(registered)
     }
 
+    /// Incrementally register full blocks starting from `out_hashes.len()`
+    /// (verifying in O(1) that the frontier block at `out_hashes.len() - 1` is
+    /// still present with matching identity in `prefix_cache`), appending each
+    /// newly accepted block's hash to `out_hashes`.
+    ///
+    /// If the cached frontier is absent, invalid, or deeper than `blocks.len()`,
+    /// Incrementally register full blocks into the prefix cache starting from
+    /// `out_hashes.len()`, validating both the allocator's removal epoch
+    /// (`cursor_removal_epoch`) and the frontier hash's cached identity in
+    /// O(1). If any prefix-cache removal, alias displacement, purge, or
+    /// compaction occurred since `cursor_removal_epoch`, or the frontier no
+    /// longer matches, this automatically clears `out_hashes` and re-walks
+    /// from block 0 so no evicted ancestor can ever be skipped.
+    ///
+    /// Returns `(newly_registered_count, fell_back_to_zero)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_full_blocks_from(
+        &mut self,
+        token_ids: &[u32],
+        blocks: &[Arc<PhysicalBlock>],
+        block_size: u32,
+        keys: PrefixKeys<'_>,
+        cache_salt: u64,
+        out_hashes: &mut Vec<u64>,
+        cursor_removal_epoch: &mut u64,
+    ) -> Result<(usize, bool), &'static str> {
+        if block_size == 0 {
+            return Err("block_size must be > 0");
+        }
+        let block_size_us = block_size as usize;
+        if blocks.len() * block_size_us > token_ids.len() {
+            return Err("blocks exceed token_ids length");
+        }
+        if let PrefixKeys::PerBlock(per_block) = keys
+            && per_block.len() < blocks.len()
+        {
+            return Err("extra_keys_per_block shorter than blocks");
+        }
+        if blocks.is_empty() {
+            out_hashes.clear();
+            *cursor_removal_epoch = 0;
+            return Ok((0, false));
+        }
+        let start_block = out_hashes.len();
+        let frontier_valid = if start_block == 0 {
+            true
+        } else if *cursor_removal_epoch == self.prefix_cache_removal_epoch
+            && start_block <= blocks.len()
+        {
+            let prev_idx = start_block - 1;
+            let prev_hash = out_hashes[prev_idx];
+            let prev_parent = if prev_idx == 0 {
+                0
+            } else {
+                out_hashes[prev_idx - 1]
+            };
+            let prev_start = prev_idx * block_size_us;
+            let prev_end = prev_start + block_size_us;
+            let prev_tokens = &token_ids[prev_start..prev_end];
+            let prev_keys = keys
+                .get(prev_idx)
+                .ok_or("missing per-block registration keys")?;
+            self.prefix_cache.contains_key(&prev_hash)
+                && self.prefix_identity_matches(
+                    prev_hash,
+                    prev_tokens,
+                    prev_parent,
+                    prev_keys,
+                    cache_salt,
+                    prev_idx,
+                )
+        } else {
+            false
+        };
+        let fell_back = !frontier_valid;
+        let (begin, mut previous_block_hash) = if fell_back {
+            out_hashes.clear();
+            (0usize, 0u64)
+        } else {
+            (
+                start_block,
+                if start_block == 0 {
+                    0
+                } else {
+                    out_hashes[start_block - 1]
+                },
+            )
+        };
+        let mut registered = 0usize;
+        for (n, block) in blocks.iter().enumerate().skip(begin) {
+            let start = n * block_size_us;
+            let end = start + block_size_us;
+            let block_tokens = &token_ids[start..end];
+            let parent_hash = if n == 0 { 0 } else { previous_block_hash };
+            let extra_keys = keys.get(n).ok_or("missing per-block registration keys")?;
+            let block_hash = hash_block(block_tokens, parent_hash, extra_keys, cache_salt, n);
+            if !self.register_prefix(Arc::clone(block), block_hash) {
+                if self.prefix_identity_matches(
+                    block_hash,
+                    block_tokens,
+                    parent_hash,
+                    extra_keys,
+                    cache_salt,
+                    n,
+                ) {
+                    self.touch(block_hash);
+                    previous_block_hash = block_hash;
+                    out_hashes.push(block_hash);
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            self.remember_prefix_identity(
+                block_hash,
+                block_tokens,
+                parent_hash,
+                extra_keys,
+                cache_salt,
+                n,
+            );
+            previous_block_hash = block_hash;
+            out_hashes.push(block_hash);
+            registered += 1;
+        }
+        *cursor_removal_epoch = if out_hashes.len() == blocks.len() {
+            self.prefix_cache_removal_epoch
+        } else {
+            0
+        };
+        Ok((registered, fell_back))
+    }
+
     /// Get the number of free blocks
     pub fn num_free_blocks(&self) -> u32 {
         self.free_blocks.len() as u32
@@ -1596,6 +1749,7 @@ impl BlockAllocator {
         }
         if !plan.moves.is_empty() {
             self.prefix_cache_epoch = self.prefix_cache_epoch.wrapping_add(1);
+            self.bump_prefix_cache_removal_epoch();
         }
         let taken: HashSet<u32> = plan.moves.iter().map(|&(_, to)| to).collect();
         self.free_blocks
@@ -4445,5 +4599,103 @@ mod tests {
             allocator.free(block);
         }
         allocator.free(held);
+    }
+
+    #[test]
+    fn cache_full_blocks_from_rebuilds_when_ancestor_evicted_while_frontier_stays_cached() {
+        let mut allocator = BlockAllocator::new(8, 8, 4);
+        let b0 = allocator.allocate().unwrap();
+        let b1 = allocator.allocate().unwrap();
+        let b2 = allocator.allocate().unwrap();
+        let b3 = allocator.allocate().unwrap();
+        let tokens: Vec<u32> = (1..=16).collect();
+        let mut hashes = Vec::new();
+        let mut epoch = 0u64;
+
+        // Register blocks 0..2 incrementally.
+        let (reg1, fell1) = allocator
+            .cache_full_blocks_from(
+                &tokens[..8],
+                &[Arc::clone(&b0), Arc::clone(&b1)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &mut hashes,
+                &mut epoch,
+            )
+            .unwrap();
+        assert_eq!(reg1, 2);
+        assert!(!fell1);
+        assert_eq!(hashes.len(), 2);
+        assert_ne!(epoch, 0);
+
+        // Normal extension to block 2 without any eviction takes the O(1) fast path.
+        let (reg2, fell2) = allocator
+            .cache_full_blocks_from(
+                &tokens[..12],
+                &[Arc::clone(&b0), Arc::clone(&b1), Arc::clone(&b2)],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &mut hashes,
+                &mut epoch,
+            )
+            .unwrap();
+        assert_eq!(reg2, 1);
+        assert!(
+            !fell2,
+            "extension without cache removal must take fast path"
+        );
+        assert_eq!(hashes.len(), 3);
+
+        // Evict/forget an interior ancestor (block 1) while frontier (block 2) stays cached!
+        let forgotten = allocator.forget(hashes[1]).expect("b1 was cached");
+        assert!(!forgotten.decref(), "b1 still held by sequence");
+        assert!(!allocator.is_cached(hashes[1]));
+        assert!(allocator.is_cached(hashes[2]), "frontier remains cached");
+
+        // Extending to block 3 MUST detect prefix_cache_removal_epoch change,
+        // fall back to block 0, and re-register the missing ancestor (block 1)
+        // alongside the new block 3 so the full prefix chain is unbroken.
+        let (reg3, fell3) = allocator
+            .cache_full_blocks_from(
+                &tokens[..16],
+                &[
+                    Arc::clone(&b0),
+                    Arc::clone(&b1),
+                    Arc::clone(&b2),
+                    Arc::clone(&b3),
+                ],
+                4,
+                PrefixKeys::Uniform(&[]),
+                0,
+                &mut hashes,
+                &mut epoch,
+            )
+            .unwrap();
+        assert!(
+            fell3,
+            "evicted ancestor must force fallback rebuild even while frontier stays cached"
+        );
+        assert_eq!(
+            reg3, 4,
+            "fallback rebuild must walk and accept all 4 blocks (re-caching evicted block 1 plus new block 3)"
+        );
+        assert_eq!(hashes.len(), 4);
+        for (idx, (&h, blk)) in hashes.iter().zip([&b0, &b1, &b2, &b3]).enumerate() {
+            assert!(
+                allocator.is_cached(h),
+                "block {idx} must be cached after rebuild"
+            );
+            assert_eq!(
+                blk.get_ref_count(),
+                2,
+                "block {idx} must hold exactly 1 sequence ref + 1 cache ref (no double-incref)"
+            );
+        }
+        allocator.free(b0);
+        allocator.free(b1);
+        allocator.free(b2);
+        allocator.free(b3);
     }
 }

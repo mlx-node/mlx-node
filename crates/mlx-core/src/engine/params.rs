@@ -521,6 +521,7 @@ mod mtp_params_tests {
             enable_mtp: None,
             mtp_depth: None,
             mtp_adaptive_depth: None,
+            prefix_breakpoint_hints: None,
         }
     }
 

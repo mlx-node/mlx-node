@@ -851,6 +851,18 @@ impl Gemma4Inner {
                 starts_in_prompted_channel,
             );
         promote_channel_only_output(&mut parsed, starts_in_prompted_channel);
+        if reuse_cache {
+            let extra_eos_ids = self.extra_eos_ids();
+            tokenizer.record_turn_token_history(
+                cache_salt,
+                rendered_tokens,
+                &generated_tokens,
+                &finish_reason,
+                eos_token_id,
+                &extra_eos_ids,
+                false,
+            );
+        }
         let finish_reason = if parsed.tool_calls.iter().any(|tc| tc.status == "ok") {
             "tool_calls".to_string()
         } else {
@@ -1101,6 +1113,18 @@ impl Gemma4Inner {
 
         let parsed_tool_calls = stream_parser.tool_calls();
         let parsed_thinking = stream_parser.thinking();
+        if reuse_cache {
+            let extra_eos_ids = self.extra_eos_ids();
+            tokenizer.record_turn_token_history(
+                cache_salt,
+                rendered_tokens,
+                &generated_tokens,
+                &finish_reason,
+                eos_token_id,
+                &extra_eos_ids,
+                false,
+            );
+        }
         let finish_reason = if parsed_tool_calls.iter().any(|tc| tc.status == "ok") {
             "tool_calls".to_string()
         } else {

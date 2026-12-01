@@ -345,6 +345,146 @@ describe('outcomes', () => {
     });
   });
 
+  it('cache reuse during prepare/prefill names cached tokens without changing the prefill progress bar', () => {
+    const base = {
+      creating: false,
+      phase: 'running' as const,
+      wait: null,
+      model: 'qwen-a',
+      loading: null,
+      inference: 'ready' as const,
+      quiet: false,
+      full: null,
+    };
+    const ours = (
+      phase: 'queued' | 'slot' | 'prepare' | 'prefill' | 'decode',
+      done: number | null,
+      total: number | null,
+      cached?: number | null,
+    ) => ({
+      kind: 'ours' as const,
+      phase,
+      done,
+      total,
+      ...(cached === undefined ? {} : { cached }),
+    });
+
+    // null, undefined, 0, and negative cached counts leave existing strings byte-for-byte unchanged.
+    for (const cached of [undefined, null, 0, -10]) {
+      expect(pendingRow({ ...base, engine: ours('prepare', null, null, cached) })).toEqual({
+        kind: 'label',
+        text: CHAT.pendingReading,
+        orb: 'think',
+      });
+      expect(pendingRow({ ...base, engine: ours('prefill', 0, 52, cached) })).toEqual({
+        kind: 'label',
+        text: 'Reading the conversation · 52 tokens',
+        orb: 'think',
+        progress: { total: 52 },
+      });
+      expect(pendingRow({ ...base, engine: ours('prefill', 48, 52, cached) })).toEqual({
+        kind: 'label',
+        text: 'Reading the conversation · 48 of 52 tokens',
+        orb: 'think',
+        progress: { done: 48, total: 52 },
+      });
+      expect(pendingRow({ ...base, pages: 1, engine: ours('prepare', null, null, cached) })).toEqual({
+        kind: 'label',
+        text: CHAT.pendingReadingPage,
+        orb: 'think',
+      });
+      expect(pendingRow({ ...base, pages: 2, engine: ours('prefill', 48, 52, cached) })).toEqual({
+        kind: 'label',
+        text: 'Reading the conversation and 2 pages · 48 of 52 tokens',
+        orb: 'think',
+        progress: { done: 48, total: 52 },
+      });
+    }
+
+    // Positive cachedTokens: prepare, prefill without counts, prefill total-only (done=0), and prefill done/total.
+    expect(pendingRow({ ...base, engine: ours('prepare', null, null, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation · 20.8K cached',
+      orb: 'think',
+    });
+    expect(pendingRow({ ...base, engine: ours('prefill', null, null, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation · 20.8K cached',
+      orb: 'think',
+    });
+    expect(pendingRow({ ...base, engine: ours('prefill', 0, 0, 2_048) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation · 2,048 cached',
+      orb: 'think',
+    });
+    expect(pendingRow({ ...base, engine: ours('prefill', 0, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation · 20.8K cached · 52 tokens',
+      orb: 'think',
+      progress: { total: 52 },
+    });
+    expect(pendingRow({ ...base, engine: ours('prefill', 48, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation · 20.8K cached · 48 of 52 tokens',
+      orb: 'think',
+      progress: { done: 48, total: 52 },
+    });
+
+    // PDF page variants (1 page and N pages) with cache reuse; work=true drops pages but keeps cached count.
+    expect(pendingRow({ ...base, pages: 1, engine: ours('prepare', null, null, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation and 1 page · 20.8K cached',
+      orb: 'think',
+    });
+    expect(pendingRow({ ...base, pages: 1, engine: ours('prefill', 0, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation and 1 page · 20.8K cached · 52 tokens',
+      orb: 'think',
+      progress: { total: 52 },
+    });
+    expect(pendingRow({ ...base, pages: 1, engine: ours('prefill', 48, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation and 1 page · 20.8K cached · 48 of 52 tokens',
+      orb: 'think',
+      progress: { done: 48, total: 52 },
+    });
+    expect(pendingRow({ ...base, pages: 3, engine: ours('prepare', null, null, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation and 3 pages · 20.8K cached',
+      orb: 'think',
+    });
+    expect(pendingRow({ ...base, pages: 3, engine: ours('prefill', 0, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation and 3 pages · 20.8K cached · 52 tokens',
+      orb: 'think',
+      progress: { total: 52 },
+    });
+    expect(pendingRow({ ...base, pages: 3, engine: ours('prefill', 48, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation and 3 pages · 20.8K cached · 48 of 52 tokens',
+      orb: 'think',
+      progress: { done: 48, total: 52 },
+    });
+    expect(pendingRow({ ...base, work: true, pages: 3, engine: ours('prefill', 48, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: 'Reading the conversation · 20.8K cached · 48 of 52 tokens',
+      orb: 'think',
+      progress: { done: 48, total: 52 },
+    });
+
+    // Other phases ignore cached counts.
+    expect(pendingRow({ ...base, engine: ours('decode', 52, 52, 20_800) })).toEqual({
+      kind: 'label',
+      text: CHAT.pendingThinking,
+      orb: 'think',
+    });
+    expect(pendingRow({ ...base, engine: ours('queued', null, null, 20_800) })).toEqual({
+      kind: 'label',
+      text: CHAT.pendingQueued,
+      orb: 'hold',
+    });
+  });
+
   it('a message carries the pages of its PDFs that went in it; a sent PDF chip names its pages', () => {
     const pdf = { kind: 'pdf' as const, name: 'a.pdf', pages: 3, way: 'message' as const, bytes: 9_000, chars: 12_000 };
     const tool = {
@@ -429,6 +569,52 @@ describe('outcomes', () => {
     expect(
       engineWait({ requests: [request(null, 2_000, 'queued')], session: null, model: 'qwen-a', since: 0, hidden: 0 }),
     ).toEqual({ kind: 'model', reading: null });
+    // cachedTokens forwards when > 0, is omitted for null/0, and never attaches to model-level waits.
+    expect(
+      engineWait({
+        requests: [{ ...request('acp-ours', 1_200, 'prefill', [48, 52]), cachedTokens: 20_800 }],
+        session: 'acp-ours',
+        model: 'qwen-a',
+        since: 1_000,
+        hidden: 0,
+      }),
+    ).toEqual({ kind: 'ours', phase: 'prefill', done: 48, total: 52, cached: 20_800 });
+    expect(
+      engineWait({
+        requests: [{ ...request('acp-ours', 1_200, 'prepare'), cachedTokens: 20_800 }],
+        session: 'acp-ours',
+        model: 'qwen-a',
+        since: 1_000,
+        hidden: 0,
+      }),
+    ).toEqual({ kind: 'ours', phase: 'prepare', done: null, total: null, cached: 20_800 });
+    expect(
+      engineWait({
+        requests: [{ ...request('acp-ours', 1_200, 'prefill', [48, 52]), cachedTokens: 0 }],
+        session: 'acp-ours',
+        model: 'qwen-a',
+        since: 1_000,
+        hidden: 0,
+      }),
+    ).toEqual({ kind: 'ours', phase: 'prefill', done: 48, total: 52 });
+    expect(
+      engineWait({
+        requests: [{ ...request('acp-ours', 1_200, 'prefill', [48, 52]), cachedTokens: null }],
+        session: 'acp-ours',
+        model: 'qwen-a',
+        since: 1_000,
+        hidden: 0,
+      }),
+    ).toEqual({ kind: 'ours', phase: 'prefill', done: 48, total: 52 });
+    expect(
+      engineWait({
+        requests: [{ ...request(null, 1_200, 'prefill', [48, 52]), cachedTokens: 20_800 }],
+        session: 'acp-ours',
+        model: 'qwen-a',
+        since: 1_000,
+        hidden: 0,
+      }),
+    ).toEqual({ kind: 'model', reading: { done: 48, total: 52 } });
   });
 
   it('a model is full only when its running answers fill its limit and a request waits', () => {

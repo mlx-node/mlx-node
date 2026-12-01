@@ -391,6 +391,55 @@ impl<S: StateBytes> HybridStateStore<S> {
         Ok(self.push_entry(lineage, key, Some(state), cached_bytes, class, None))
     }
 
+    /// Like [`Self::insert`], reusing a precomputed block hash `chain` so
+    /// incremental callers (such as rolling decode checkpoints) avoid
+    /// re-hashing the full prefix on every block crossing.
+    pub(crate) fn insert_with_chain(
+        &mut self,
+        lineage: Lineage<'_>,
+        chain: Vec<u64>,
+        state: S,
+        class: StateClass,
+    ) -> Result<Inserted> {
+        let row = lineage.tokens.len();
+        let bs = self.block_size as usize;
+        if row == 0 || !row.is_multiple_of(bs) {
+            return Err(Error::from_reason(format!(
+                "DFlash2 state at row {row} is not a complete KV block (block size {bs})"
+            )));
+        }
+        let blocks = row / bs;
+        if chain.len() != blocks {
+            return Err(Error::from_reason(format!(
+                "DFlash2 state chain length {} does not match {blocks} blocks at row {row}",
+                chain.len()
+            )));
+        }
+        debug_assert_eq!(
+            chain,
+            block_chain(lineage, self.block_size),
+            "precomputed block chain must match HybridStateStore::block_chain"
+        );
+        let key = PromptKey {
+            tokens: lineage.tokens,
+            extra_keys: lineage.extra_keys,
+            chain,
+            block_size: self.block_size,
+            salt: lineage.salt,
+        };
+        if let Some(id) = self.entry_on(&key) {
+            let upgraded = class == StateClass::Ordinary && self.make_ordinary(id);
+            self.restamp(id);
+            return Ok(Inserted {
+                id,
+                new: false,
+                upgraded,
+            });
+        }
+        let cached_bytes = state.state_bytes();
+        Ok(self.push_entry(lineage, key, Some(state), cached_bytes, class, None))
+    }
+
     /// Publishes a state whose only copy is `disk`, `cached_bytes` long,
     /// at the end of `lineage` (Splash `StateCache::publishStateToDisk`: a
     /// block's state is published once, so no state may sit there).
@@ -587,6 +636,28 @@ impl<S: StateBytes> HybridStateStore<S> {
             key.chain.last().copied().unwrap_or_default(),
             self.entry_on(&key),
         )
+    }
+
+    /// Like [`Self::locate`], reusing a precomputed block hash `chain` for
+    /// whole-block lineages without re-hashing the prefix.
+    pub(crate) fn locate_with_chain(
+        &self,
+        lineage: Lineage<'_>,
+        chain: &[u64],
+    ) -> (u64, Option<EntryId>) {
+        let mark = chain.last().copied().unwrap_or_default();
+        let found = self
+            .entries
+            .iter()
+            .find(|old| {
+                old.mark() == mark
+                    && old.salt == lineage.salt
+                    && old.block_size == self.block_size
+                    && old.chain.as_slice() == chain
+                    && old.tokens[..] == lineage.tokens[..]
+            })
+            .map(Entry::id);
+        (mark, found)
     }
 
     /// Reuses entry `id` and restamps it; an ordinary reuse upgrades a

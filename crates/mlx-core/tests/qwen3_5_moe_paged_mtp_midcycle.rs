@@ -106,6 +106,7 @@ fn turn_cfg(salt: &str, max_new_tokens: i32, depth: i32, mtp: bool) -> ChatConfi
         enable_mtp: Some(mtp),
         mtp_depth: Some(depth),
         mtp_adaptive_depth: Some(false),
+        prefix_breakpoint_hints: None,
     }
 }
 

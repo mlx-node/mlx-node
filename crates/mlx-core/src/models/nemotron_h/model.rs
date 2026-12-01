@@ -2436,6 +2436,7 @@ impl NemotronHInner {
             ts.flush_residual(&full_text, p.include_reasoning, sink);
         }
 
+        let pre_finalize_finish_reason = finish_reason.clone();
         let mut result = ChatBackend::finalize_turn(
             self,
             FinalizeArgs {
@@ -2452,6 +2453,17 @@ impl NemotronHInner {
                 reasoning: reasoning_tracker.outcome(),
             },
         )?;
+        if p.reuse_cache {
+            tokenizer.record_turn_token_history(
+                p.cache_salt,
+                &tokens,
+                &generated_tokens,
+                &pre_finalize_finish_reason,
+                eos_id,
+                &extra_eos_ids,
+                false,
+            );
+        }
         result.cached_tokens = cached_prefix_len as u32;
 
         if let (Some(sink), Some(ts)) = (args.sink, turn_streaming.as_mut()) {

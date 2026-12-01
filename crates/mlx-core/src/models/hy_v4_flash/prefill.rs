@@ -236,17 +236,49 @@ pub struct Grid {
     chunk: usize,
     /// Token ids of an assistant opening.
     open: Vec<u32>,
+    /// Token ids of a user opening (for token-deterministic structural
+    /// prefix anchors `BP1`, `BP2`).
+    user_open: Vec<u32>,
+    #[cfg(test)]
+    min_anchor_tokens: usize,
 }
 
 impl Grid {
     /// `chunk` (C): a positive multiple of `BLOCK_ROWS`.
     pub fn new(chunk: usize, open: Vec<u32>) -> Result<Self> {
+        Self::with_user_open(chunk, open, Vec::new())
+    }
+
+    /// `chunk` (C): a positive multiple of `BLOCK_ROWS`, with assistant opening
+    /// `open` and user opening `user_open` for structural prefix anchors.
+    pub fn with_user_open(chunk: usize, open: Vec<u32>, user_open: Vec<u32>) -> Result<Self> {
         if chunk == 0 || !chunk.is_multiple_of(BLOCK_ROWS) {
             return Err(bad(format!(
                 "chunk {chunk}: expected a positive multiple of {BLOCK_ROWS}"
             )));
         }
-        Ok(Self { chunk, open })
+        Ok(Self {
+            chunk,
+            open,
+            user_open,
+            #[cfg(test)]
+            min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
+        })
+    }
+
+    /// Rebuilds this grid with a new `chunk` while preserving `open` and
+    /// `user_open`.
+    pub fn with_chunk(&self, chunk: usize) -> Result<Self> {
+        let grid = Self::with_user_open(chunk, self.open.clone(), self.user_open.clone())?;
+        #[cfg(test)]
+        let grid = grid.with_min_anchor_tokens(self.min_anchor_tokens);
+        Ok(grid)
+    }
+
+    #[cfg(test)]
+    pub fn with_min_anchor_tokens(mut self, min_tokens: usize) -> Self {
+        self.min_anchor_tokens = min_tokens;
+        self
     }
 
     pub fn chunk(&self) -> usize {
@@ -255,6 +287,34 @@ impl Grid {
 
     pub fn open(&self) -> &[u32] {
         &self.open
+    }
+
+    pub fn user_open(&self) -> &[u32] {
+        &self.user_open
+    }
+
+    /// Token-deterministic structural prefix anchors (`BP1`, `BP2`) derived
+    /// solely from `prompt` tokens, `open`, and `user_open`.
+    pub fn structural_anchors(&self, prompt: &[u32]) -> Vec<usize> {
+        #[cfg(test)]
+        {
+            crate::disk_tier::prefix_disk::structural_prefix_anchors_with_min(
+                prompt,
+                &self.open,
+                &self.user_open,
+                BLOCK_ROWS,
+                self.min_anchor_tokens,
+            )
+        }
+        #[cfg(not(test))]
+        {
+            crate::disk_tier::prefix_disk::structural_prefix_anchors(
+                prompt,
+                &self.open,
+                &self.user_open,
+                BLOCK_ROWS,
+            )
+        }
     }
 
     /// The block row before the last assistant opening past position 0,
@@ -272,7 +332,10 @@ impl Grid {
     }
 
     /// State rows of a prefill of `prompt` from `start`: checkpoints below
-    /// the replay row, then the replay row, all past `start`.
+    /// the replay row, token-deterministic structural prefix anchors (`BP1`,
+    /// `BP2`) strictly below the replay row as `Kind::Prompt` (upgrading any
+    /// coinciding checkpoint), then the replay row as `Kind::Prompt`, all past
+    /// `start`.
     pub fn states(&self, start: usize, prompt: &[u32]) -> Vec<StateRow> {
         let replay = self.replay_row(prompt);
         if replay <= start {
@@ -285,6 +348,21 @@ impl Grid {
                 kind: Kind::Checkpoint,
             })
             .collect();
+        for anchor in self.structural_anchors(prompt) {
+            if anchor <= start || anchor >= replay {
+                continue;
+            }
+            match rows.binary_search_by_key(&anchor, |s| s.row) {
+                Ok(idx) => rows[idx].kind = Kind::Prompt,
+                Err(idx) => rows.insert(
+                    idx,
+                    StateRow {
+                        row: anchor,
+                        kind: Kind::Prompt,
+                    },
+                ),
+            }
+        }
         rows.push(StateRow {
             row: replay,
             kind: Kind::Prompt,

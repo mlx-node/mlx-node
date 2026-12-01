@@ -261,7 +261,11 @@ impl Inner {
             Ok(mut disk) => {
                 if let Some(adapter) = self.decoder.paged.as_mut() {
                     disk.attach(adapter);
-                    disk.adopt(&mut self.prefix_states.store, &self.decoder.config);
+                    disk.adopt_with_tokenizer(
+                        &mut self.prefix_states.store,
+                        &self.decoder.config,
+                        Some(&self.tokenizer),
+                    );
                     self.telemetry.sync(&self.prefix_states);
                     self.disk = Some(disk);
                 }
@@ -1088,14 +1092,24 @@ impl Qwen4ExpModel {
                         .ok_or_else(|| Error::from_reason("Non-UTF8 model path"))?,
                 )?);
                 check_tokenizer_tags(&tokenizer)?;
-                let open = match tokenizer.encode_sync("<|im_start|>", Some(false))?[..] {
+                let (open, user_open) = match tokenizer.encode_sync("<|im_start|>", Some(false))?[..]
+                {
                     [id] => {
-                        match tokenizer.encode_sync("<|im_start|>assistant", Some(false))?[..] {
+                        let asst = match tokenizer
+                            .encode_sync("<|im_start|>assistant", Some(false))?[..]
+                        {
                             [first, role] if first == id => vec![id, role],
                             _ => vec![id],
-                        }
+                        };
+                        let user_ids = tokenizer.encode_sync("<|im_start|>user", Some(false))?;
+                        let user = if asst.len() > 1 && user_ids.len() > 1 && user_ids[0] == id {
+                            user_ids
+                        } else {
+                            Vec::new()
+                        };
+                        (asst, user)
                     }
-                    _ => Vec::new(),
+                    _ => (Vec::new(), Vec::new()),
                 };
                 let defaults =
                     crate::engine::persistence::parse_generation_defaults(Path::new(&assets));
@@ -1245,7 +1259,7 @@ impl Qwen4ExpModel {
                     open_turns: std::collections::HashSet::new(),
                     exclusive_turn: false,
                     wired: None,
-                    prefix_states: prefix_state::States::new(open),
+                    prefix_states: prefix_state::States::with_user_open(open, user_open),
                     disk: None,
                     telemetry: Arc::clone(&telemetry),
                     draft: None,

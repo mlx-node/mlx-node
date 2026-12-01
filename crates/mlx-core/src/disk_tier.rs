@@ -518,11 +518,15 @@ impl DiskTier {
     /// Until [`Self::close`], and while no write failed for anything but
     /// room: the writer takes jobs.
     pub(crate) fn is_open(&self) -> bool {
+        !self.is_closed() && self.manager.takes_tracked_writes()
+    }
+
+    /// True once [`Self::close`] has released the tier directory hold.
+    pub(crate) fn is_closed(&self) -> bool {
         self.hold
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-            && self.manager.takes_tracked_writes()
+            .is_none()
     }
 
     /// Stops the writer and, for a temporary tier, removes its directory; a

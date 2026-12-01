@@ -100,6 +100,14 @@ impl SequenceBlockTable {
         }
     }
 
+    /// Pop the trailing physical block from this sequence, bumping
+    /// `physical_revision` if a block was removed.
+    pub fn pop_block(&mut self) -> Option<Arc<PhysicalBlock>> {
+        let block = self.blocks.pop()?;
+        self.bump_physical_revision();
+        Some(block)
+    }
+
     /// Get the number of blocks
     pub fn num_blocks(&self) -> usize {
         self.blocks.len()

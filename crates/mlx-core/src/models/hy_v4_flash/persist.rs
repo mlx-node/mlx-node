@@ -609,6 +609,7 @@ impl Disk {
         self.0.start(seq, lineage, keys, hot, salt, BLOCK_ROWS);
     }
 
+    #[cfg(test)]
     pub(crate) fn published(
         &mut self,
         store: &Store,
@@ -617,12 +618,25 @@ impl Disk {
         draft: Option<&DraftState>,
         replay: Option<EntryId>,
     ) {
-        self.0.published(
+        self.published_with_head(store, seq, row, draft, replay, false);
+    }
+
+    pub(crate) fn published_with_head(
+        &mut self,
+        store: &Store,
+        seq: SeqId,
+        row: usize,
+        draft: Option<&DraftState>,
+        replay: Option<EntryId>,
+        head: bool,
+    ) {
+        self.0.published_with_head(
             store,
             seq,
             row,
             draft.map(|d| d.segments.as_slice()),
             replay,
+            head,
         );
     }
 
@@ -678,58 +692,78 @@ impl Disk {
         self.0.discard(store, id);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn adopt(&mut self, store: &mut Store) -> u64 {
+        self.adopt_with_tokenizer(store, None)
+    }
+
+    pub(crate) fn adopt_with_tokenizer(
+        &mut self,
+        store: &mut Store,
+        tokenizer: Option<&crate::tokenizer::Qwen3Tokenizer>,
+    ) -> u64 {
         let shape = self.0.codec.shape.clone();
-        if !self.0.codec.has_draft() {
-            return self.0.adopt(store, |row| shape.resident_bytes_at(row));
-        }
-        if !self.0.closer.tier.persistent || store.entries().next().is_some() {
-            return 0;
-        }
-        let tier = Arc::clone(&self.0.closer.tier);
-        let spans = self.0.codec.spans();
-        let geometry = self.0.codec.geometry();
-        let stride = self.0.codec.segment_stride();
-        let fp = self.0.fingerprint;
-        let manager = Arc::clone(&self.0.manager);
-        let adopted =
-            crate::disk_tier::state_disk::adopt_states(store, &tier, &spans, &geometry, |label| {
-                let row = label.tokens.len();
-                let is_media = super::prefix_state::any_image(&label.extra_keys);
-                // Exact same rule as `Disk::chain_whole`: multimodal checkpoints
-                // persist 0 MTP draft segments even when native MTP is loaded.
-                if !is_media {
-                    let lineage = Lineage {
-                        tokens: &label.tokens,
-                        extra_keys: &label.extra_keys,
-                        salt: label.salt,
-                    };
-                    let draft_chain =
-                        lineage_keys(ColdGroup::HybridDraft, fp, lineage, BLOCK_ROWS as u32);
-                    let count = segments_at(row);
-                    for k in 0..count {
-                        let key = crate::disk_tier::binary_codec::draft_segment_key(
-                            fp,
-                            &draft_chain,
-                            &label.tokens,
-                            BLOCK_ROWS,
-                            stride,
-                            k,
-                        )?;
-                        if !manager.contains_in(&key, ColdGroup::HybridDraft) {
-                            return None;
+        let adopted = if !self.0.codec.has_draft() {
+            self.0.adopt(store, |row| shape.resident_bytes_at(row))
+        } else if !self.0.closer.tier.persistent || store.entries().next().is_some() {
+            0
+        } else {
+            let tier = Arc::clone(&self.0.closer.tier);
+            let spans = self.0.codec.spans();
+            let geometry = self.0.codec.geometry();
+            let stride = self.0.codec.segment_stride();
+            let fp = self.0.fingerprint;
+            let manager = Arc::clone(&self.0.manager);
+            let adopted = crate::disk_tier::state_disk::adopt_states(
+                store,
+                &tier,
+                &spans,
+                &geometry,
+                |label| {
+                    let row = label.tokens.len();
+                    let is_media = super::prefix_state::any_image(&label.extra_keys);
+                    // Exact same rule as `Disk::chain_whole`: multimodal checkpoints
+                    // persist 0 MTP draft segments even when native MTP is loaded.
+                    if !is_media {
+                        let lineage = Lineage {
+                            tokens: &label.tokens,
+                            extra_keys: &label.extra_keys,
+                            salt: label.salt,
+                        };
+                        let draft_chain =
+                            lineage_keys(ColdGroup::HybridDraft, fp, lineage, BLOCK_ROWS as u32);
+                        let count = segments_at(row);
+                        for k in 0..count {
+                            let key = crate::disk_tier::binary_codec::draft_segment_key(
+                                fp,
+                                &draft_chain,
+                                &label.tokens,
+                                BLOCK_ROWS,
+                                stride,
+                                k,
+                            )?;
+                            if !manager.contains_in(&key, ColdGroup::HybridDraft) {
+                                return None;
+                            }
                         }
                     }
-                }
-                let bytes = shape.resident_bytes_for(row, is_media);
-                Some((bytes, u32::try_from(row).ok()?))
-            });
-        self.0
-            .telemetry
-            .adopted
-            .fetch_add(adopted, Ordering::Relaxed);
-        if adopted > 0 {
-            tracing::info!("hy_v4_flash: took back {adopted} stored states from the SSD cache");
+                    let bytes = shape.resident_bytes_for(row, is_media);
+                    Some((bytes, u32::try_from(row).ok()?))
+                },
+            );
+            self.0
+                .telemetry
+                .adopted
+                .fetch_add(adopted, Ordering::Relaxed);
+            if adopted > 0 {
+                tracing::info!("hy_v4_flash: took back {adopted} stored states from the SSD cache");
+            }
+            adopted
+        };
+        if adopted > 0
+            && let Some(tokenizer) = tokenizer
+        {
+            crate::disk_tier::state_disk::seed_adopted_history(store, tokenizer, false);
         }
         adopted
     }
@@ -995,7 +1029,18 @@ pub struct FlatTier {
 
 impl FlatTier {
     /// The flat states over `disk`, a persistent tier's states taken back.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(disk: Disk, kpool: usize) -> Self {
+        Self::new_with_tokenizer(disk, kpool, None)
+    }
+
+    /// Like [`Self::new`], also seeding `tokenizer`'s `TurnTokenHistory` with
+    /// adopted non-checkpoint lineages.
+    pub(crate) fn new_with_tokenizer(
+        disk: Disk,
+        kpool: usize,
+        tokenizer: Option<&crate::tokenizer::Qwen3Tokenizer>,
+    ) -> Self {
         let mut tier = Self {
             disk,
             states: States::with_cap(FLAT_STATES),
@@ -1008,7 +1053,8 @@ impl FlatTier {
             published: 0,
             restored: 0,
         };
-        tier.disk.adopt(tier.states.store_mut());
+        tier.disk
+            .adopt_with_tokenizer(tier.states.store_mut(), tokenizer);
         tier
     }
 
@@ -1265,10 +1311,11 @@ impl FlatTier {
         };
         self.published += 1;
         let replay = (kind != super::ladder::Kind::Checkpoint).then_some(id);
+        let head = kind == super::ladder::Kind::Prompt;
         self.disk.drops(self.states.dropped());
         let draft = self.states.get(id).and_then(|s| s.draft.as_ref());
         self.disk
-            .published(self.states.store(), FLAT_SEQ, row, draft, replay);
+            .published_with_head(self.states.store(), FLAT_SEQ, row, draft, replay, head);
         self.disk
             .top_up(FLAT_SEQ, &mut FlatBlocks::new(seq, self.disk.page()));
     }

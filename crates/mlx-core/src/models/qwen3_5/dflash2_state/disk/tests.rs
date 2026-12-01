@@ -943,6 +943,7 @@ fn a_reclaim_chain_goes_before_a_copy_ahead() {
         landed: 0,
         in_flight: HashSet::new(),
         room: MakeRoom::Refuse,
+        _hold: None,
     });
     tick(
         &mut inner,
@@ -1470,4 +1471,1053 @@ fn both_query_modes_share_the_persistent_tier() {
         drop((inner, tier));
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Finding 3 (Round 4): After a recoverable relabel failure schedules a retry
+/// backoff in `StateDiskEngine::relabel_retries`, Qwen3.5's state-disk idle
+/// wakeup MUST publish a wakeup at/near `retry_after` even when `write_behind`
+/// is empty, and once the deadline passes and disk space recovers, running the
+/// idle tick (`Tick::Full`) retries and completes the relabel to
+/// `checkpoint: false` with zero new chat requests.
+#[test]
+fn recoverable_relabel_failure_publishes_idle_wakeup_and_completes_on_idle_tick() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::engine::governor::governor::tests::{FakeIo, G, host, stats};
+    use crate::engine::governor::governor::{Governor, ModelRegistration};
+    use crate::engine::governor::host::Pressure;
+    use crate::engine::governor::monitor;
+
+    const MODEL: u64 = 0x5B07_0001;
+    let Some((mut inner, tier)) = fixture_on(
+        0x5B07_0001,
+        16,
+        16,
+        persistent_test_tier("state-tier-relabel-idle-wakeup", 1 << 30),
+    ) else {
+        return;
+    };
+
+    let io = FakeIo::new(stats(G), host(32 * G, Pressure::Normal));
+    let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+    inner.memory_registration = Some(
+        governor
+            .register_model(ModelRegistration {
+                model_id: MODEL,
+                hard_budget: 16 * G,
+                untracked: 0,
+                page_bytes: G / 4,
+            })
+            .expect("register model"),
+    );
+    let wakes = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&wakes);
+    monitor::register_waker(
+        MODEL,
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            true
+        }),
+    );
+
+    // 1. Land a disk-only Checkpoint on the persistent tier (leaving
+    //    `write_behind` completely empty).
+    let id = park(&mut inner, 91, StateClass::Checkpoint);
+    assert_eq!(reclaim(&mut inner, id), Reclaimed::Written);
+    settle(&mut inner, &tier, id);
+    let key = disk_copy(&inner, id).expect("landed checkpoint copy").key;
+    let (_, pre_label) = tier
+        .tier
+        .manager
+        .state_label(key, tier.tier.state_fingerprint)
+        .expect("checkpoint header on SSD");
+    assert!(pre_label.checkpoint);
+    assert_eq!(
+        inner
+            .dflash2_states
+            .disk
+            .as_ref()
+            .unwrap()
+            .write_behind
+            .snapshot()
+            .waiting,
+        0,
+        "write_behind must be empty for this idle wakeup test"
+    );
+
+    // 2. Promote the checkpoint in store and trigger a recoverable relabel
+    //    failure (simulated zero free space on disk) with a short retry backoff.
+    let backoff = Duration::from_millis(60);
+    inner
+        .dflash2_states
+        .disk
+        .as_mut()
+        .unwrap()
+        .engine
+        .set_relabel_retry_backoff_for_test(backoff);
+    assert!(inner.dflash2_states.store.reuse(id, false));
+    tier.tier
+        .manager
+        .set_space_override_for_test(Some(Box::new(|| Ok((1 << 30, 0)))));
+    {
+        let DFlash2States { store, disk, .. } = &mut inner.dflash2_states;
+        disk.as_mut()
+            .unwrap()
+            .engine
+            .promote_disk_checkpoint(store, id);
+    }
+    // Wait for the intentionally space-refused relabel to finish (barrier
+    // returns `false` because the relabel failed and resets the barrier window).
+    assert!(
+        !tier.tier.manager.drain(std::time::Duration::from_secs(10)),
+        "space-refused relabel must fail its barrier window"
+    );
+
+    // 3. Drive an idle `Tick::Full` to observe the recoverable failure landing
+    //    and publish the idle wakeup to `monitor`.
+    io.with(|fake| fake.now = 10.0);
+    assert!(tick(&mut inner, Tick::Full { command_pages: 0 }));
+
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    assert_eq!(
+        disk.write_behind
+            .next_wakeup(&inner.dflash2_states.store, disk.tier.persistent),
+        None,
+        "write_behind itself must have no wakeup"
+    );
+    let retry_at = disk
+        .engine
+        .next_relabel_retry_at()
+        .expect("recoverable relabel failure must schedule retry_after");
+    let wakeup_deadline = disk
+        .next_wakeup(&inner.dflash2_states.store, 10.0)
+        .expect("idle wakeup must include earliest relabel retry deadline");
+    assert!(
+        wakeup_deadline >= 10.0 && wakeup_deadline <= 10.0 + backoff.as_secs_f64() + 0.05,
+        "wakeup_deadline={wakeup_deadline} must lie near now + retry_backoff"
+    );
+
+    // Before the retry deadline elapses, `monitor::tick` must NOT wake the model.
+    monitor::wake_taken(MODEL);
+    wakes.store(0, Ordering::Release);
+    monitor::tick(governor);
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        0,
+        "idle model must not wake before relabel retry_after"
+    );
+
+    // 4. Once the backoff elapses and disk space returns, `monitor::tick` wakes
+    //    the idle model and running `Tick::Full` (with zero new chat requests)
+    //    retries and completes the relabel to `checkpoint: false`!
+    tier.tier.manager.set_space_override_for_test(None);
+    let wait = retry_at.saturating_duration_since(Instant::now()) + Duration::from_millis(15);
+    std::thread::sleep(wait);
+    io.with(|fake| fake.now = wakeup_deadline + 0.05);
+    monitor::tick(governor);
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        1,
+        "monitor must wake the idle model once the relabel retry deadline passes"
+    );
+    monitor::wake_taken(MODEL);
+
+    // Idle tick dispatches the due relabel retry; wait for writer and run one
+    // more idle tick to land the completion and clear the wakeup.
+    let _ = tick(&mut inner, Tick::Full { command_pages: 0 });
+    assert!(
+        inner.dflash2_states.disk.as_ref().unwrap().writing(),
+        "idle tick after wakeup must dispatch the due relabel retry"
+    );
+    drained(&tier);
+    assert!(tick(&mut inner, Tick::Full { command_pages: 0 }));
+
+    let (_, relabeled) = tier
+        .tier
+        .manager
+        .state_label(key, tier.tier.state_fingerprint)
+        .expect("relabeled header on SSD");
+    assert!(
+        !relabeled.checkpoint,
+        "idle wakeup retry must complete relabel to checkpoint=false with zero new chat requests"
+    );
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    assert_eq!(disk.engine.next_relabel_retry_at(), None);
+    assert_eq!(
+        disk.next_wakeup(&inner.dflash2_states.store, wakeup_deadline + 0.05),
+        None,
+        "idle wakeup must clear once relabel completes"
+    );
+
+    monitor::forget_waker(MODEL);
+    drop(inner);
+    drop(tier);
+}
+
+/// Finding 3 (final review): When disk-only Anchor A hits transient
+/// `PermissionDenied` during `chain_step`, it enters `verify_backoff`:
+/// 1. Healthy Anchor B queued in `WriteBehind` persists immediately to `Durable`
+///    on ticks during A's backoff (NOT stalled!).
+/// 2. `StateDisk::next_wakeup_at` publishes A's verify retry deadline even once
+///    `write_behind` is empty and no new requests arrive.
+/// 3. After backoff expires, `monitor::tick` wakes the idle model and idle
+///    `Tick::Full` verifies A to `chain_owed == false` (`Durable`) with zero
+///    new chat requests!
+#[cfg(unix)]
+#[test]
+fn transient_verify_error_does_not_stall_write_behind_and_recovers_on_idle_wakeup() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::engine::governor::governor::tests::{FakeIo, G, host, stats};
+    use crate::engine::governor::governor::{Governor, ModelRegistration};
+    use crate::engine::governor::host::Pressure;
+    use crate::engine::governor::monitor;
+
+    struct RestoreDirMode(std::path::PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    const MODEL: u64 = 0x5B07_0002;
+    let Some((mut inner, tier)) = fixture_on(
+        0x5B07_0002,
+        16,
+        32,
+        persistent_test_tier("state-tier-verify-idle-wakeup", 1 << 30),
+    ) else {
+        return;
+    };
+
+    let io = FakeIo::new(stats(G), host(32 * G, Pressure::Normal));
+    let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+    inner.memory_registration = Some(
+        governor
+            .register_model(ModelRegistration {
+                model_id: MODEL,
+                hard_budget: 16 * G,
+                untracked: 0,
+                page_bytes: G / 4,
+            })
+            .expect("register model"),
+    );
+    let wakes = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&wakes);
+    monitor::register_waker(
+        MODEL,
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            true
+        }),
+    );
+
+    let backoff = Duration::from_millis(350);
+    inner
+        .dflash2_states
+        .disk
+        .as_mut()
+        .unwrap()
+        .engine
+        .set_relabel_retry_backoff_for_test(backoff);
+
+    // 1. Land disk-only Anchor A on SSD.
+    let id_a = park(&mut inner, 120, StateClass::Ordinary);
+    assert_eq!(reclaim(&mut inner, id_a), Reclaimed::Written);
+    settle(&mut inner, &tier, id_a);
+    let key_a = disk_copy(&inner, id_a).expect("Anchor A disk copy").key;
+    let state_path_a = tier.tier.manager.root().join(format!(
+        "{}.{}.safetensors",
+        key_a.to_hex(),
+        ColdGroup::DFlash2State.label()
+    ));
+    let root_dir = tier.tier.manager.root().to_path_buf();
+
+    // 2. Mark A `chain_owed = true` and trigger real Unix `PermissionDenied`
+    //    during `Tick::Full` -> A enters `verify_backoff`.
+    inner
+        .dflash2_states
+        .store
+        .disk_mut(id_a)
+        .unwrap()
+        .chain_owed = true;
+    io.with(|fake| fake.now = 20.0);
+    {
+        let _restore = RestoreDirMode(root_dir.clone());
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 0o000");
+        if std::fs::metadata(&state_path_a).is_ok() {
+            drop(_restore);
+            monitor::forget_waker(MODEL);
+            drop(inner);
+            drop(tier);
+            return;
+        }
+        let _ = tick(&mut inner, Tick::Full { command_pages: 0 });
+        assert!(
+            inner
+                .dflash2_states
+                .store
+                .get(id_a)
+                .unwrap()
+                .disk()
+                .unwrap()
+                .chain_owed
+        );
+    }
+
+    let retry_at = inner
+        .dflash2_states
+        .disk
+        .as_ref()
+        .unwrap()
+        .engine
+        .next_verify_retry_at(&inner.dflash2_states.store)
+        .expect("transient PermissionDenied must schedule verify_backoff");
+
+    // 3. Queue healthy Anchor B in `WriteBehind` (already due) and drive ticks
+    //    during A's backoff -> Anchor B MUST immediately persist to `Durable`
+    //    (NOT stalled by A's `chain_owed == true`!).
+    let id_b = park(&mut inner, 220, StateClass::Ordinary);
+    let depth_b = inner.dflash2_states.store.get(id_b).unwrap().depth() as u32;
+    {
+        let DFlash2States { store, disk, .. } = &mut inner.dflash2_states;
+        let disk = disk.as_mut().unwrap();
+        disk.write_behind.record_published(
+            store,
+            disk.writable(),
+            disk.tier.persistent,
+            id_b,
+            depth_b,
+            0.0,
+            true,
+        );
+    }
+    io.with(|fake| fake.now = 20.0);
+    for _ in 0..32 {
+        let _ = tick(&mut inner, Tick::Full { command_pages: 0 });
+        if inner
+            .dflash2_states
+            .store
+            .get(id_b)
+            .and_then(|e| e.disk())
+            .is_some_and(|c| c.landed && !c.chain_owed)
+            && inner
+                .dflash2_states
+                .disk
+                .as_ref()
+                .unwrap()
+                .write_behind
+                .snapshot()
+                .waiting
+                == 0
+        {
+            break;
+        }
+        drained(&tier);
+    }
+    assert!(
+        inner
+            .dflash2_states
+            .store
+            .get(id_b)
+            .and_then(|e| e.disk())
+            .is_some_and(|c| c.landed && !c.chain_owed),
+        "Anchor B must reach Durable on SSD during Anchor A's verify_backoff"
+    );
+    assert_eq!(
+        inner
+            .dflash2_states
+            .disk
+            .as_ref()
+            .unwrap()
+            .write_behind
+            .snapshot()
+            .waiting,
+        0,
+        "write_behind must drain Anchor B cleanly during A's backoff"
+    );
+    assert!(
+        inner
+            .dflash2_states
+            .store
+            .get(id_a)
+            .unwrap()
+            .disk()
+            .unwrap()
+            .chain_owed,
+        "Anchor A must still be backed off when Anchor B completes"
+    );
+
+    // 4. With `write_behind` now empty and zero new requests, `next_wakeup_at`
+    //    must still publish A's verify retry deadline.
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    assert_eq!(
+        disk.write_behind
+            .next_wakeup(&inner.dflash2_states.store, disk.tier.persistent),
+        None
+    );
+    let wakeup_deadline = disk
+        .next_wakeup(&inner.dflash2_states.store, 20.0)
+        .expect("idle wakeup must publish A's verify_backoff retry deadline");
+    assert!(
+        wakeup_deadline >= 20.0 && wakeup_deadline <= 20.0 + backoff.as_secs_f64() + 0.05,
+        "wakeup_deadline={wakeup_deadline} must lie near now + backoff"
+    );
+
+    // Before backoff expires, `monitor::tick` does NOT wake the idle model.
+    monitor::wake_taken(MODEL);
+    wakes.store(0, Ordering::Release);
+    monitor::tick(governor);
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        0,
+        "idle model must not wake before verify_backoff expires"
+    );
+
+    // 5. After backoff expires, `monitor::tick` wakes the idle model and idle
+    //    `Tick::Full` verifies Anchor A to `chain_owed == false` with zero new requests!
+    let wait = retry_at.saturating_duration_since(Instant::now()) + Duration::from_millis(20);
+    std::thread::sleep(wait);
+    io.with(|fake| fake.now = wakeup_deadline + 0.05);
+    monitor::tick(governor);
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        1,
+        "monitor must wake idle model once verify_backoff expires"
+    );
+    monitor::wake_taken(MODEL);
+
+    assert!(tick(&mut inner, Tick::Full { command_pages: 0 }));
+    assert!(
+        !inner
+            .dflash2_states
+            .store
+            .get(id_a)
+            .unwrap()
+            .disk()
+            .unwrap()
+            .chain_owed,
+        "idle Tick::Full after backoff must verify Anchor A to Durable with zero new requests"
+    );
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    assert_eq!(
+        disk.engine
+            .next_verify_retry_at(&inner.dflash2_states.store),
+        None
+    );
+    assert_eq!(
+        disk.next_wakeup(&inner.dflash2_states.store, wakeup_deadline + 0.05),
+        None,
+        "idle wakeup must clear once Anchor A verifies Durable"
+    );
+
+    monitor::forget_waker(MODEL);
+    drop(inner);
+    drop(tier);
+}
+
+/// Round 2 Finding 3: When a landed anchor (`chain_owed == false`) hits a pure
+/// transient `PermissionDenied` stat error during `WriteBehind` / `persist`
+/// (`outcome.missing.is_empty()`), `WriteBehind` drops the point on `Refused`,
+/// `persist` marks `chain_owed = true` + `verify_backoff`, `next_wakeup_at`
+/// publishes the retry deadline, and after permissions recover + backoff
+/// elapses, `monitor::tick` wakes the idle model and idle `Tick::Full`
+/// re-verifies the anchor cleanly (`chain_owed == false`, `next_retry_at == None`)
+/// with zero new requests.
+#[cfg(unix)]
+#[test]
+fn pure_transient_persist_error_via_write_behind_schedules_idle_wakeup_and_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::engine::governor::governor::tests::{FakeIo, G, host, stats};
+    use crate::engine::governor::governor::{Governor, ModelRegistration};
+    use crate::engine::governor::host::Pressure;
+    use crate::engine::governor::monitor;
+
+    struct RestoreDirMode(std::path::PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    const MODEL: u64 = 0x5B07_0003;
+    let Some((mut inner, tier)) = fixture_on(
+        0x5B07_0003,
+        16,
+        32,
+        persistent_test_tier("state-tier-persist-pure-eacces-idle", 1 << 30),
+    ) else {
+        return;
+    };
+
+    let io = FakeIo::new(stats(G), host(32 * G, Pressure::Normal));
+    let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+    inner.memory_registration = Some(
+        governor
+            .register_model(ModelRegistration {
+                model_id: MODEL,
+                hard_budget: 16 * G,
+                untracked: 0,
+                page_bytes: G / 4,
+            })
+            .expect("register model"),
+    );
+    let wakes = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&wakes);
+    monitor::register_waker(
+        MODEL,
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            true
+        }),
+    );
+
+    let backoff = Duration::from_millis(200);
+    inner
+        .dflash2_states
+        .disk
+        .as_mut()
+        .unwrap()
+        .engine
+        .set_relabel_retry_backoff_for_test(backoff);
+
+    // 1. Land Anchor A cleanly on SSD (`copy.landed == true && !copy.chain_owed`).
+    let id_a = park(&mut inner, 120, StateClass::Ordinary);
+    let depth_a = inner.dflash2_states.store.get(id_a).unwrap().depth() as u32;
+    assert_eq!(reclaim(&mut inner, id_a), Reclaimed::Written);
+    settle(&mut inner, &tier, id_a);
+    let copy_a = disk_copy(&inner, id_a).expect("Anchor A disk copy");
+    assert!(copy_a.landed && !copy_a.chain_owed);
+    let state_path_a = tier.tier.manager.root().join(format!(
+        "{}.{}.safetensors",
+        copy_a.key.to_hex(),
+        ColdGroup::DFlash2State.label()
+    ));
+    let root_dir = tier.tier.manager.root().to_path_buf();
+
+    // 2. Queue Anchor A into `WriteBehind` (already due) and trigger pure
+    //    `PermissionDenied` during `WriteBehind` -> `persist`.
+    {
+        let DFlash2States { store, disk, .. } = &mut inner.dflash2_states;
+        let disk = disk.as_mut().unwrap();
+        disk.write_behind.record_published(
+            store,
+            disk.writable(),
+            disk.tier.persistent,
+            id_a,
+            depth_a,
+            0.0,
+            true,
+        );
+    }
+    io.with(|fake| fake.now = 20.0);
+    {
+        let _restore = RestoreDirMode(root_dir.clone());
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 0o000");
+        if std::fs::metadata(&state_path_a).is_ok() {
+            drop(_restore);
+            monitor::forget_waker(MODEL);
+            drop(inner);
+            drop(tier);
+            return;
+        }
+        let _ = tick(&mut inner, Tick::Full { command_pages: 0 });
+    }
+
+    // `WriteBehind` drained/dropped Anchor A on `Refused`, yet Anchor A is now
+    // `chain_owed = true` with `verify_backoff` published via `next_wakeup_at`.
+    let copy_after = disk_copy(&inner, id_a).expect("Anchor A disk copy preserved");
+    assert!(copy_after.landed && copy_after.chain_owed);
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    let wb_snap = disk.write_behind.snapshot();
+    assert_eq!(wb_snap.waiting, 0, "WriteBehind must drop point on Refused");
+    assert!(wb_snap.refused >= 1);
+    assert_eq!(
+        disk.write_behind
+            .next_wakeup(&inner.dflash2_states.store, disk.tier.persistent),
+        None
+    );
+    let retry_at = disk
+        .engine
+        .next_retry_at(&inner.dflash2_states.store)
+        .expect("pure transient persist error must publish next_retry_at");
+    let wakeup_deadline = disk
+        .next_wakeup(&inner.dflash2_states.store, 20.0)
+        .expect("idle wakeup must publish verify_backoff retry deadline");
+
+    // Before backoff expires, monitor does not wake the idle model.
+    monitor::wake_taken(MODEL);
+    wakes.store(0, Ordering::Release);
+    monitor::tick(governor);
+    assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+    // 3. After backoff elapses (permissions already restored), monitor wakes
+    //    the idle model and idle `Tick::Full` re-verifies Anchor A cleanly
+    //    with zero new requests!
+    let wait = retry_at.saturating_duration_since(Instant::now()) + Duration::from_millis(20);
+    std::thread::sleep(wait);
+    io.with(|fake| fake.now = wakeup_deadline + 0.05);
+    monitor::tick(governor);
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        1,
+        "monitor must wake idle model once verify_backoff expires"
+    );
+    monitor::wake_taken(MODEL);
+
+    assert!(tick(&mut inner, Tick::Full { command_pages: 0 }));
+    let settled_copy = disk_copy(&inner, id_a).expect("Anchor A remains durable");
+    assert!(settled_copy.landed && !settled_copy.chain_owed);
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    assert_eq!(disk.engine.next_retry_at(&inner.dflash2_states.store), None);
+    assert_eq!(
+        disk.next_wakeup(&inner.dflash2_states.store, wakeup_deadline + 0.05),
+        None
+    );
+
+    monitor::forget_waker(MODEL);
+    drop(inner);
+    drop(tier);
+}
+
+/// Round 3 Finding 2: `close_cache` MUST drain `pending_discard_cleanups`
+/// before closing a persistent tier (even if `tracked_failed` already stopped
+/// new writes), returning `false` when unresolved at `deadline` or after
+/// exhausting retries under persistent `EACCES`, and returning `true` after
+/// unlinking the discarded file once `EACCES` clears before `deadline`.
+#[cfg(unix)]
+#[test]
+fn close_cache_drains_pending_discard_cleanups_and_reports_false_on_timeout_or_exhaustion() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    // Helper: create a persistent fixture, trigger a discarded in-flight
+    // relabel whose rename commits before landing, hit real Unix `EACCES` on
+    // immediate identity-checked removal so `pending_discard_cleanups` is
+    // populated, and return `(inner, tier, key, state_path, restore_guard)`
+    // with `root_dir` STILL `chmod 0o000` (or `None` if running as root where
+    // `chmod 0o000` cannot induce `EACCES`).
+    let setup_pending_discard = |tag: &str, seed: u64, backoff: Duration, inject_sync_eio: bool| {
+        let (mut inner, tier) = fixture_on(seed, 16, 32, persistent_test_tier(tag, 1 << 30))?;
+        inner
+            .dflash2_states
+            .disk
+            .as_mut()
+            .unwrap()
+            .engine
+            .set_relabel_retry_backoff_for_test(backoff);
+
+        let id = park(&mut inner, 130, StateClass::Checkpoint);
+        assert_eq!(reclaim(&mut inner, id), Reclaimed::Written);
+        settle(&mut inner, &tier, id);
+        let key = disk_copy(&inner, id).expect("landed checkpoint copy").key;
+        let root_dir = tier.tier.manager.root().to_path_buf();
+        let state_path = root_dir.join(format!(
+            "{}.{}.safetensors",
+            key.to_hex(),
+            ColdGroup::DFlash2State.label()
+        ));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        // Pause inside post-rename `sync_dir` so `rename` has already published
+        // the new `FileIdentity` on disk before `erase` runs under `EACCES`.
+        tier.tier
+            .manager
+            .set_dir_sync_override_for_test(Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                if inject_sync_eio {
+                    Err(std::io::Error::other("injected post-rename sync_dir EIO"))
+                } else {
+                    Ok(())
+                }
+            })));
+
+        assert!(inner.dflash2_states.store.reuse(id, false));
+        {
+            let DFlash2States { store, disk, .. } = &mut inner.dflash2_states;
+            disk.as_mut()
+                .unwrap()
+                .engine
+                .promote_disk_checkpoint(store, id);
+        }
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer reached post-rename sync_dir");
+
+        // Block unlink with real Unix `EACCES` before discarding, then let
+        // `sync_dir` complete so `poll_offload` sees `relabel.discarded == true`
+        // + `committed_identity == Some(id)` and queues `pending_discard_cleanups`.
+        let restore = RestoreDirMode(root_dir.clone());
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 0o000");
+        if std::fs::metadata(&state_path).is_ok() {
+            let _ = release_tx.send(());
+            tier.tier.manager.set_dir_sync_override_for_test(None);
+            drop(restore);
+            drop(inner);
+            drop(tier);
+            return None;
+        }
+        assert!(erase(&mut inner.dflash2_states, id));
+        let _ = release_tx.send(());
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            inner
+                .dflash2_states
+                .disk
+                .as_ref()
+                .unwrap()
+                .engine
+                .await_landing(wait_deadline),
+            "relabel landing must arrive"
+        );
+        tier.tier.manager.set_dir_sync_override_for_test(None);
+
+        assert!(poll_offload(&mut inner));
+        assert!(
+            inner
+                .dflash2_states
+                .disk
+                .as_ref()
+                .unwrap()
+                .engine
+                .has_pending_discard_cleanups(),
+            "EACCES on discarded relabel cleanup must queue pending_discard_cleanups"
+        );
+        Some((inner, tier, key, state_path, restore))
+    };
+
+    // Case 1: Short deadline while `EACCES` persists -> `close_cache` MUST
+    // return `false` (never falsely report clean close while cleanup is pending).
+    {
+        let Some((mut inner, tier, _key, _state_path, restore)) = setup_pending_discard(
+            "state-tier-close-discard-timeout",
+            0x5B08_0001,
+            Duration::from_millis(300),
+            false,
+        ) else {
+            return;
+        };
+        assert!(
+            !close_cache(&mut inner, Instant::now() + Duration::from_millis(80)),
+            "close_cache must return false when pending_discard_cleanups hits deadline under EACCES"
+        );
+        drop(restore);
+        assert!(
+            !close_cache(&mut inner, Instant::now() + Duration::from_secs(2)),
+            "repeated close_cache must keep returning false after deadline-abandoned discard cleanup"
+        );
+        drop(inner);
+        drop(tier);
+    }
+
+    // Case 2: `EACCES` clears before deadline -> `close_cache` waits out the
+    // backoff via `await_landing`, unlinks the discarded file by identity, and
+    // returns `true`.
+    {
+        let Some((mut inner, tier, key, state_path, restore)) = setup_pending_discard(
+            "state-tier-close-discard-recover",
+            0x5B08_0002,
+            Duration::from_millis(100),
+            false,
+        ) else {
+            return;
+        };
+        // Restore directory permissions while backoff is still pending.
+        drop(restore);
+        assert!(
+            state_path.exists(),
+            "discarded file must still exist before close_cache drains backoff"
+        );
+        assert!(
+            close_cache(&mut inner, Instant::now() + Duration::from_secs(5)),
+            "close_cache must drain pending_discard_cleanups cleanly once EACCES clears"
+        );
+        assert!(
+            !state_path.exists(),
+            "close_cache must unlink the discarded relabel file before returning true"
+        );
+        assert!(!tier.tier.manager.contains_in(&key, ColdGroup::DFlash2State));
+        drop(inner);
+        drop(tier);
+    }
+
+    // Case 3: Post-rename non-space `sync_dir` EIO tripped `tracked_failed`
+    // (`!tier.is_open()` while `!tier.is_closed()`) AND `EACCES` queued a
+    // deferred discard cleanup -> once `EACCES` clears before deadline,
+    // `close_cache` STILL drains `pending_discard_cleanups` and unlinks it!
+    {
+        let Some((mut inner, tier, key, state_path, restore)) = setup_pending_discard(
+            "state-tier-close-discard-after-eio",
+            0x5B08_0003,
+            Duration::from_millis(100),
+            true,
+        ) else {
+            return;
+        };
+        let disk = inner.dflash2_states.disk.as_ref().unwrap();
+        assert!(!disk.writable(), "sync_dir EIO must trip tracked_failed");
+        assert!(!tier.tier.is_closed());
+        drop(restore);
+        assert!(state_path.exists());
+        // `tier.close` returns `false` because the earlier `sync_dir` EIO
+        // failed the writer's drain window, yet `close_cache` MUST still enter
+        // the drain loop and unlink the discarded file before closing!
+        assert!(
+            !close_cache(&mut inner, Instant::now() + Duration::from_secs(5)),
+            "tier.close must still reflect the earlier sync_dir EIO"
+        );
+        assert!(
+            !inner
+                .dflash2_states
+                .disk
+                .as_ref()
+                .unwrap()
+                .engine
+                .has_pending_discard_cleanups(),
+            "close_cache must drain pending_discard_cleanups even after tracked_failed"
+        );
+        assert!(
+            !state_path.exists(),
+            "discarded file must be unlinked even when tracked_failed tripped"
+        );
+        assert!(!tier.tier.manager.contains_in(&key, ColdGroup::DFlash2State));
+        drop(inner);
+        drop(tier);
+    }
+
+    // Case 4: `EACCES` persists past `MAX_RELABEL_RETRIES` before deadline ->
+    // retries exhaust without unlinking the file, and `close_cache` MUST return
+    // `false` rather than falsely claiming clean close.
+    {
+        let Some((mut inner, tier, _key, state_path, restore)) = setup_pending_discard(
+            "state-tier-close-discard-exhausted",
+            0x5B08_0004,
+            Duration::from_millis(20),
+            false,
+        ) else {
+            return;
+        };
+        assert!(
+            !close_cache(&mut inner, Instant::now() + Duration::from_secs(2)),
+            "close_cache must return false when pending_discard_cleanups exhausts retries under EACCES"
+        );
+        drop(restore);
+        assert!(
+            !close_cache(&mut inner, Instant::now() + Duration::from_secs(2)),
+            "repeated close_cache must keep returning false after exhausted discard cleanup retries"
+        );
+        assert!(
+            state_path.exists(),
+            "file could not be unlinked under persistent EACCES"
+        );
+        drop(inner);
+        drop(tier);
+    }
+}
+
+/// Round 3 Finding 3: Even after an unrelated tracked write failure trips
+/// `tracked_failed` (`!disk.writable()` while `!tier.is_closed()`), an
+/// already-landed anchor in `verify_backoff` MUST stay scheduled via
+/// `StateDisk::next_wakeup_at` -> `monitor::set_next_wakeup`, wake the idle
+/// model via `monitor::tick`, and settle `chain_owed == false` via read-only
+/// `verify_live_and_touch` on idle `Tick::Full`.
+#[cfg(unix)]
+#[test]
+fn verify_backoff_idle_wakeup_recovers_read_only_after_tracked_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::engine::governor::governor::tests::{FakeIo, G, host, stats};
+    use crate::engine::governor::governor::{Governor, ModelRegistration};
+    use crate::engine::governor::host::Pressure;
+    use crate::engine::governor::monitor;
+
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    const MODEL: u64 = 0x5B08_0005;
+    let Some((mut inner, tier)) = fixture_on(
+        0x5B08_0005,
+        16,
+        32,
+        persistent_test_tier("state-tier-verify-idle-after-eio", 1 << 30),
+    ) else {
+        return;
+    };
+
+    let io = FakeIo::new(stats(G), host(32 * G, Pressure::Normal));
+    let governor: &'static Governor = Box::leak(Box::new(Governor::new(io.clone())));
+    inner.memory_registration = Some(
+        governor
+            .register_model(ModelRegistration {
+                model_id: MODEL,
+                hard_budget: 16 * G,
+                untracked: 0,
+                page_bytes: G / 4,
+            })
+            .expect("register model"),
+    );
+    let wakes = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&wakes);
+    monitor::register_waker(
+        MODEL,
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            true
+        }),
+    );
+
+    let backoff = Duration::from_millis(250);
+    inner
+        .dflash2_states
+        .disk
+        .as_mut()
+        .unwrap()
+        .engine
+        .set_relabel_retry_backoff_for_test(backoff);
+
+    // 1. Land Anchor A (ordinary) and Checkpoint B on SSD.
+    let id_a = park(&mut inner, 140, StateClass::Ordinary);
+    assert_eq!(reclaim(&mut inner, id_a), Reclaimed::Written);
+    settle(&mut inner, &tier, id_a);
+    let key_a = disk_copy(&inner, id_a).expect("Anchor A disk copy").key;
+    let root_dir = tier.tier.manager.root().to_path_buf();
+    let state_path_a = root_dir.join(format!(
+        "{}.{}.safetensors",
+        key_a.to_hex(),
+        ColdGroup::DFlash2State.label()
+    ));
+
+    let id_b = park(&mut inner, 240, StateClass::Checkpoint);
+    assert_eq!(reclaim(&mut inner, id_b), Reclaimed::Written);
+    settle(&mut inner, &tier, id_b);
+
+    // 2. Put Anchor A into `verify_backoff` via transient `PermissionDenied`.
+    inner
+        .dflash2_states
+        .store
+        .disk_mut(id_a)
+        .unwrap()
+        .chain_owed = true;
+    io.with(|fake| fake.now = 30.0);
+    {
+        let _restore = RestoreDirMode(root_dir.clone());
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 0o000");
+        if std::fs::metadata(&state_path_a).is_ok() {
+            drop(_restore);
+            monitor::forget_waker(MODEL);
+            drop(inner);
+            drop(tier);
+            return;
+        }
+        let _ = tick(&mut inner, Tick::Full { command_pages: 0 });
+    }
+    let retry_at = inner
+        .dflash2_states
+        .disk
+        .as_ref()
+        .unwrap()
+        .engine
+        .next_verify_retry_at(&inner.dflash2_states.store)
+        .expect("Anchor A must enter verify_backoff");
+
+    // 3. Trip `tracked_failed` via an unrelated non-space `sync_dir` EIO on
+    //    Checkpoint B's relabel (`!disk.writable()` while `!tier.is_closed()`).
+    tier.tier
+        .manager
+        .set_dir_sync_override_for_test(Some(Box::new(|| {
+            Err(std::io::Error::other("injected unrelated sync_dir EIO"))
+        })));
+    assert!(inner.dflash2_states.store.reuse(id_b, false));
+    {
+        let DFlash2States { store, disk, .. } = &mut inner.dflash2_states;
+        disk.as_mut()
+            .unwrap()
+            .engine
+            .promote_disk_checkpoint(store, id_b);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while inner.dflash2_states.disk.as_ref().unwrap().writing() {
+        assert!(
+            inner
+                .dflash2_states
+                .disk
+                .as_ref()
+                .unwrap()
+                .engine
+                .await_landing(deadline)
+        );
+        let _ = tick(&mut inner, Tick::Full { command_pages: 0 });
+    }
+    tier.tier.manager.set_dir_sync_override_for_test(None);
+
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    assert!(!disk.writable(), "unrelated EIO must trip tracked_failed");
+    assert!(!tier.tier.is_closed());
+    assert_eq!(
+        disk.engine
+            .next_verify_retry_at(&inner.dflash2_states.store),
+        Some(retry_at)
+    );
+    let wakeup_deadline = disk
+        .next_wakeup(&inner.dflash2_states.store, 30.0)
+        .expect("next_wakeup must keep scheduling read-only verify retry after tracked_failed");
+
+    // 4. Before backoff expires, monitor does not wake; after backoff expires,
+    //    monitor wakes idle model and idle `Tick::Full` settles `chain_owed == false`!
+    monitor::wake_taken(MODEL);
+    wakes.store(0, Ordering::Release);
+    monitor::tick(governor);
+    assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+    let wait = retry_at.saturating_duration_since(Instant::now()) + Duration::from_millis(20);
+    std::thread::sleep(wait);
+    io.with(|fake| fake.now = wakeup_deadline + 0.05);
+    monitor::tick(governor);
+    assert_eq!(
+        wakes.load(Ordering::Acquire),
+        1,
+        "monitor must wake idle model for read-only verify retry even after tracked_failed"
+    );
+    monitor::wake_taken(MODEL);
+
+    assert!(tick(&mut inner, Tick::Full { command_pages: 0 }));
+    let settled = disk_copy(&inner, id_a).expect("Anchor A remains durable");
+    assert!(settled.landed && !settled.chain_owed);
+    let disk = inner.dflash2_states.disk.as_ref().unwrap();
+    assert_eq!(
+        disk.engine
+            .next_verify_retry_at(&inner.dflash2_states.store),
+        None
+    );
+    assert_eq!(
+        disk.next_wakeup(&inner.dflash2_states.store, wakeup_deadline + 0.05),
+        None
+    );
+
+    monitor::forget_waker(MODEL);
+    drop(inner);
+    drop(tier);
 }

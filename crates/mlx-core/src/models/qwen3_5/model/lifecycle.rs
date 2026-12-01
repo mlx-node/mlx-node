@@ -1152,6 +1152,17 @@ impl Qwen35Inner {
     pub(super) fn release_scheduled_recurrent_for(&mut self, seq_id: SeqId) {
         crate::models::qwen3_5::scheduled_dflash2::end_lane(self, seq_id);
         self.scheduled_mtp.release(seq_id);
+        if let Some(cp) = self
+            .dflash2_states
+            .pending_turn_end_checkpoints
+            .remove(&seq_id)
+            && crate::models::qwen3_5::dflash2_turn::retire_disposable_checkpoint(
+                &mut self.dflash2_states,
+                cp,
+            )
+        {
+            self.sync_gdn_state_marks();
+        }
         self.dflash2_states.end_turn(seq_id);
         if self.active_scheduled_seq == Some(seq_id) {
             self.active_scheduled_seq = None;
@@ -1520,6 +1531,18 @@ impl Qwen35Inner {
         self.gdn_prefix_checkpoints.clear();
         self.gdn_last_history_checkpoint = None;
         self.gdn_in_use.clear();
+        let pending_cps: Vec<_> = self
+            .dflash2_states
+            .pending_turn_end_checkpoints
+            .drain()
+            .map(|(_, cp)| cp)
+            .collect();
+        for cp in pending_cps {
+            let _ = crate::models::qwen3_5::dflash2_turn::retire_disposable_checkpoint(
+                &mut self.dflash2_states,
+                cp,
+            );
+        }
         self.dflash2_states.end_all_restored();
         self.gdn_restored_from = None;
         self.paged_turn_seq = None;

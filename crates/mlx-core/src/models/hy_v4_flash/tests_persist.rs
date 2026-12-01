@@ -1701,3 +1701,221 @@ fn phase1_codec_validation_rejects_malformed_mtp_before_mlx_allocation() {
         "f32 segment pooled must be rejected in Phase 1"
     );
 }
+
+/// Token-deterministic structural prefix anchors (`BP1` and `BP2`) in `hy_v4_flash`:
+/// 1. 4-user Portato-like prompt at real `MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS`
+///    (2048) publishes `BP1` (2080, non-grid!), `BP2` (4160, non-grid!), `replay`
+///    (4224), and a fast `< DELAY` `Kind::Turn` (4288) on a persistent SSD tier.
+/// 2. `BP1`, `BP2`, `replay`, and `Turn` all persist to SSD (`unneeded == 0`) with
+///    canonical `!any_written` keys up through `BP1` and `BP2`.
+/// 3. After restart + SSD adopt:
+///    - Session 2 (same prefix up to `BP2`, different `<user_query>`) hits `BP2`
+///      (4160) from SSD and restores its state & KV chain cleanly.
+///    - Session 3 (different folder in `u0`, diverges right after `BP1`) hits
+///      `BP1` (2080) from SSD and restores its state & KV chain cleanly.
+#[test]
+fn structural_prefix_anchors_persist_and_restore_after_restart() {
+    use super::prefill::Grid;
+    use super::sched::pass_keys_with_anchors;
+
+    const OPEN: [u32; 3] = [120_000, 611, 10_372];
+    const USER_OPEN: [u32; 2] = [120_000, 3717];
+    const CHUNK: usize = 4096;
+    const SALT: u64 = 29;
+
+    let fill = |len: usize, seed: u32| -> Vec<u32> {
+        (0..len)
+            .map(|i| 19 + ((i as u32) * 11 + seed) % 991)
+            .collect()
+    };
+
+    let g = Grid::with_user_open(CHUNK, OPEN.to_vec(), USER_OPEN.to_vec()).unwrap();
+
+    // sys(2085) + u0(700) + u1(700) + u2(680) + u3(65) + OPEN(3) + tail(2)
+    // u0 at 2085 -> BP1 = 2080 (>= 2048, non-grid!)
+    // u3 at 4165 -> BP2 = 4160 (>= 2080 + 2048 = 4128, non-grid!)
+    // OPEN at 4230 -> replay = 4224
+    let sys = fill(2085, 1);
+    let u0_a = [&USER_OPEN[..], &fill(698, 2)].concat();
+    let u0_b = [&USER_OPEN[..], &fill(698, 9)].concat();
+    let u1 = [&USER_OPEN[..], &fill(698, 3)].concat();
+    let u2 = [&USER_OPEN[..], &fill(678, 4)].concat();
+    let u3_a = [&USER_OPEN[..], &fill(63, 5)].concat();
+    let u3_b = [&USER_OPEN[..], &fill(63, 6)].concat();
+    let gen_prompt = [&OPEN[..], &fill(2, 7)].concat();
+
+    let p1 = [sys.as_slice(), &u0_a, &u1, &u2, &u3_a, &gen_prompt].concat();
+    let anchors1 = g.structural_anchors(&p1);
+    assert_eq!(anchors1, vec![2080, 4160]);
+    let replay1 = g.replay_row(&p1);
+    assert_eq!(replay1, 4224);
+    let states1 = g.states(0, &p1);
+    assert_eq!(
+        states1,
+        vec![
+            super::prefill::StateRow {
+                row: 2080,
+                kind: Kind::Prompt,
+            },
+            super::prefill::StateRow {
+                row: 4160,
+                kind: Kind::Prompt,
+            },
+            super::prefill::StateRow {
+                row: 4224,
+                kind: Kind::Prompt,
+            },
+        ]
+    );
+    let ends1 = g.ends(0, &p1);
+    let pass1 = pass_keys_with_anchors(&p1, &ends1, CHUNK, &anchors1);
+    assert!(!any_written(&pass1[..4160 / BLOCK_ROWS]));
+
+    let root = Temp::new("hy4-persist-structural-anchors");
+    let cfg = tiny_cfg();
+    let shape = StateShape::of(&cfg, false).unwrap();
+    let pid = Some((
+        "22334455667788990011223344556677",
+        b"hy4-structural-anchors-ssd".as_slice(),
+    ));
+
+    // Session 1: publish BP1, BP2, replay1, plus a deeper Turn state at 4288.
+    let mut full = p1.clone();
+    full.extend(fill(100, 8));
+    let turn_row = 4288;
+    let tk = turn_keys(&full, &pass1, turn_row, 555);
+    {
+        let mut rig = TierRig::open(&root, pid, &shape);
+        let mut st = States::<PrefixState>::with_cap(8);
+        let hot = vec![0u64; replay1 / BLOCK_ROWS];
+        rig.disk.start(
+            1,
+            &p1[..replay1],
+            &pass1[..replay1 / BLOCK_ROWS],
+            &hot,
+            SALT,
+        );
+
+        let mut published_ids = Vec::new();
+        for sr in &states1 {
+            let k = Key {
+                tokens: &p1[..sr.row],
+                keys: &pass1[..sr.row / BLOCK_ROWS],
+                salt: SALT,
+            };
+            let (_, state) = make_cell_state(&cfg, &p1[..sr.row], &[sr.row], false);
+            let id = st.publish(k, state, sr.kind).unwrap().unwrap();
+            rig.disk.published_with_head(
+                st.store(),
+                1,
+                sr.row,
+                None,
+                Some(id),
+                sr.kind == Kind::Prompt,
+            );
+            published_ids.push((sr.row, id));
+        }
+
+        // Also publish a deeper Turn state immediately (before DELAY).
+        let (_, t_state) = make_cell_state(&cfg, &full[..turn_row], &[turn_row], false);
+        let t_id = rig.publish(
+            &mut st,
+            1,
+            &full[..turn_row],
+            &tk,
+            SALT,
+            t_state,
+            Kind::Turn,
+        );
+
+        assert!(rig.flush(&mut st, 30));
+        assert_eq!(
+            rig.telem.unneeded.load(Ordering::Relaxed),
+            0,
+            "BP1, BP2, replay1, and Turn must all persist without superseding BP1/BP2"
+        );
+        for (row, id) in published_ids {
+            let disk_copy = st.store().get(id).unwrap().disk().unwrap();
+            assert!(
+                disk_copy.landed && !disk_copy.chain_owed,
+                "Prompt anchor at row {row} must be durable on SSD"
+            );
+        }
+        assert!(st.store().get(t_id).unwrap().disk().unwrap().landed);
+    }
+
+    // Restart: open fresh TierRig + fresh States and adopt from SSD!
+    let mut rig = TierRig::open(&root, pid, &shape);
+    let mut st = States::<PrefixState>::with_cap(8);
+    let adopted = rig.disk.adopt(st.store_mut());
+    assert_eq!(
+        adopted, 4,
+        "BP1, BP2, replay1, and Turn must all be adopted"
+    );
+
+    // Session 2: same prefix up to BP2 (4160), different <user_query> u3_b.
+    let s2 = [sys.as_slice(), &u0_a, &u1, &u2, &u3_b, &gen_prompt].concat();
+    let s2_anchors = g.structural_anchors(&s2);
+    assert_eq!(s2_anchors, vec![2080, 4160]);
+    let s2_ends = g.ends(0, &s2);
+    let s2_pass = pass_keys_with_anchors(&s2, &s2_ends, CHUNK, &s2_anchors);
+    assert_eq!(s2_pass[..4160 / BLOCK_ROWS], pass1[..4160 / BLOCK_ROWS]);
+    let s2_key = Key {
+        tokens: &s2,
+        keys: &s2_pass,
+        salt: SALT,
+    };
+    let s2_hits = st.disk_only_above(s2_key, 0);
+    assert_eq!(
+        s2_hits.first().map(|&(_, row)| row),
+        Some(4160),
+        "Session 2 must hit BP2 (4160) deepest from SSD"
+    );
+    let (bp2_id, bp2_row) = s2_hits[0];
+    let (bp2_key, bp2_extra) = {
+        let e = st.store().get(bp2_id).unwrap();
+        (e.disk().unwrap().key, e.extra_keys().to_vec())
+    };
+    let segs = rig
+        .disk
+        .chain_whole(&s2, &bp2_extra, SALT, bp2_row, &|_| false)
+        .expect("BP2 SSD chain must be intact");
+    assert!(matches!(
+        rig.disk
+            .read_state(st.store_mut(), bp2_key, bp2_row, &bp2_extra, &segs, SEGMENT_BOUND),
+        Read::State(s) if s.row == 4160
+    ));
+
+    // Session 3: different folder in u0_b, diverges right after BP1 (2080).
+    let s3 = [sys.as_slice(), &u0_b, &u1, &u2, &u3_a, &gen_prompt].concat();
+    let s3_anchors = g.structural_anchors(&s3);
+    assert_eq!(s3_anchors, vec![2080, 4160]);
+    let s3_ends = g.ends(0, &s3);
+    let s3_pass = pass_keys_with_anchors(&s3, &s3_ends, CHUNK, &s3_anchors);
+    assert_eq!(s3_pass[..2080 / BLOCK_ROWS], pass1[..2080 / BLOCK_ROWS]);
+    let s3_key = Key {
+        tokens: &s3,
+        keys: &s3_pass,
+        salt: SALT,
+    };
+    let s3_hits = st.disk_only_above(s3_key, 0);
+    assert_eq!(
+        s3_hits.first().map(|&(_, row)| row),
+        Some(2080),
+        "Session 3 must hit BP1 (2080) from SSD"
+    );
+    let (bp1_id, bp1_row) = s3_hits[0];
+    let (bp1_key, bp1_extra) = {
+        let e = st.store().get(bp1_id).unwrap();
+        (e.disk().unwrap().key, e.extra_keys().to_vec())
+    };
+    let segs = rig
+        .disk
+        .chain_whole(&s3, &bp1_extra, SALT, bp1_row, &|_| false)
+        .expect("BP1 SSD chain must be intact");
+    assert!(matches!(
+        rig.disk
+            .read_state(st.store_mut(), bp1_key, bp1_row, &bp1_extra, &segs, SEGMENT_BOUND),
+        Read::State(s) if s.row == 2080
+    ));
+}

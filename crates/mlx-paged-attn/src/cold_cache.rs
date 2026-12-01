@@ -12,7 +12,7 @@
 //! static pre-open symlink check (no-follow hardening is unix-only, matching
 //! the supported platforms).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use crate::{BlockAllocator, LayerKVPool, PhysicalBlock};
 
 mod hybrid;
-pub use hybrid::ColdObject;
+pub use hybrid::{ColdObject, VerifyLiveOutcome};
 mod source_reader;
 pub use source_reader::{ColdSourceEntry, ColdSourceReader};
 mod moved;
@@ -684,6 +684,39 @@ pub struct StateRelabelLanded {
     pub key: ColdCacheKey,
     pub ok: bool,
     pub bytes: u64,
+    /// Whether the writer kept a valid committed on-disk state object intact
+    /// (`true` on success and on recoverable failures like space/quota refusal
+    /// or transient I/O errors; `false` when the source was confirmed
+    /// missing/corrupt and pruned, or when commit aborted because the key was
+    /// concurrently removed/replaced).
+    pub preserved: bool,
+    /// Whether commit aborted specifically because the canonical path is now
+    /// occupied by a live regular file with a different `FileIdentity` (a
+    /// concurrent replacement). Callers must never call `remove(&key)` on this
+    /// path when `replaced` is `true`.
+    pub replaced: bool,
+    /// `FileIdentity` of the newly renamed canonical file whenever this
+    /// relabel's atomic `rename` committed on disk — including when a
+    /// post-rename directory `fsync` subsequently failed (`ok == false`).
+    /// `None` whenever rename did not commit (or on platforms without file
+    /// identities).
+    pub committed_identity: Option<FileIdentity>,
+}
+
+/// Outcome of [`ColdCacheManager::remove_if_identity`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoveIdentityOutcome {
+    /// Canonical file matched `expected`, was unlinked (or already vanished
+    /// between stat and unlink), and `key` was removed from the index.
+    Removed,
+    /// `key` was no longer indexed, the canonical file was already absent
+    /// (`NotFound`, de-indexed if still present), or the canonical path is now
+    /// occupied by a different file / non-regular entry (left untouched).
+    AlreadyGoneOrReplaced,
+    /// A transient OS error (e.g. `PermissionDenied`, `EIO`, `EBUSY`) prevented
+    /// verifying or unlinking the canonical file, or the index lock was
+    /// poisoned. Neither disk nor index was modified so the caller may retry.
+    Failed,
 }
 
 /// Test-only guard returned by [`ColdCacheManager::pause_writer_for_test`]:
@@ -1352,19 +1385,27 @@ impl RootDir {
     }
 
     /// Identity and concrete type of the current directory entry, never
-    /// following symlinks; `None` when no entry exists.
+    /// following symlinks, preserving the OS `std::io::Error` so callers can
+    /// distinguish `ErrorKind::NotFound` from transient stat errors (`EACCES`,
+    /// `EIO`, `EMFILE`, etc.).
+    fn stat_identity_result(&self, name: &str) -> std::io::Result<(FileIdentity, EntryKind)> {
+        let stat = rustix::fs::statat(&self.fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        let file_type = file_type_of(&stat);
+        let kind = if file_type.is_file() {
+            EntryKind::Regular
+        } else if file_type.is_dir() {
+            EntryKind::Directory
+        } else {
+            EntryKind::Other
+        };
+        Ok((identity_of(&stat), kind))
+    }
+
+    /// Identity and concrete type of the current directory entry, never
+    /// following symlinks; `None` when no entry exists or stat fails.
     fn stat_identity(&self, name: &str) -> Option<(FileIdentity, EntryKind)> {
-        self.stat_no_follow(name).map(|stat| {
-            let file_type = file_type_of(&stat);
-            let kind = if file_type.is_file() {
-                EntryKind::Regular
-            } else if file_type.is_dir() {
-                EntryKind::Directory
-            } else {
-                EntryKind::Other
-            };
-            (identity_of(&stat), kind)
-        })
+        self.stat_identity_result(name).ok()
     }
 
     fn remove_dir_entry(&self, name: &str) -> std::io::Result<()> {
@@ -1548,10 +1589,37 @@ impl RootDir {
         Some((meta.len(), mtime))
     }
 
+    fn stat_identity_result(&self, name: &str) -> std::io::Result<(FileIdentity, EntryKind)> {
+        #[cfg(windows)]
+        {
+            stat_identity_windows_result(&self.path.join(name))
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = fs::symlink_metadata(self.path.join(name))?;
+            let kind = if meta.file_type().is_symlink() {
+                EntryKind::Other
+            } else if meta.is_dir() {
+                EntryKind::Directory
+            } else if meta.is_file() {
+                EntryKind::Regular
+            } else {
+                EntryKind::Other
+            };
+            Ok((
+                FileIdentity {
+                    device: 0,
+                    inode: 0,
+                },
+                kind,
+            ))
+        }
+    }
+
     fn stat_identity(&self, name: &str) -> Option<(FileIdentity, EntryKind)> {
         #[cfg(windows)]
         {
-            stat_identity_windows(&self.path.join(name))
+            self.stat_identity_result(name).ok()
         }
         #[cfg(not(windows))]
         {
@@ -1614,7 +1682,7 @@ fn identity_from_win_info(
 }
 
 #[cfg(windows)]
-fn stat_identity_windows(path: &Path) -> Option<(FileIdentity, EntryKind)> {
+fn stat_identity_windows_result(path: &Path) -> std::io::Result<(FileIdentity, EntryKind)> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
@@ -1635,9 +1703,8 @@ fn stat_identity_windows(path: &Path) -> Option<(FileIdentity, EntryKind)> {
                 .share_mode(share)
                 .custom_flags(flags)
                 .open(path)
-        })
-        .ok()?;
-    let info = file_info_by_handle(&file)?;
+        })?;
+    let info = file_info_by_handle(&file).ok_or_else(std::io::Error::last_os_error)?;
     let attrs = info.dwFileAttributes;
     let kind = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         EntryKind::Other
@@ -1646,7 +1713,7 @@ fn stat_identity_windows(path: &Path) -> Option<(FileIdentity, EntryKind)> {
     } else {
         EntryKind::Regular
     };
-    Some((identity_from_win_info(&info), kind))
+    Ok((identity_from_win_info(&info), kind))
 }
 
 #[cfg(windows)]
@@ -1992,8 +2059,12 @@ pub type SpaceOverrideHook = Box<dyn Fn() -> Result<(u64, u64), String> + Send>;
 #[cfg(any(test, feature = "test-hooks"))]
 type TestSpaceOverride = Mutex<Option<SpaceOverrideHook>>;
 
-#[cfg(test)]
-type TestSyncOverride = Mutex<Option<Box<dyn Fn() -> std::io::Result<()> + Send>>>;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub type DirSyncOverrideHook = Box<dyn Fn() -> std::io::Result<()> + Send>;
+
+#[cfg(any(test, feature = "test-hooks"))]
+type TestSyncOverride = Mutex<Option<DirSyncOverrideHook>>;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2052,6 +2123,19 @@ struct Shared {
     /// so tests can verify the existing SSD file is preserved and not pruned.
     #[cfg(test)]
     relabel_source_fault_hook: RelabelSourceFaultHook,
+    /// Invoked during `relabel_state` immediately after the source file is
+    /// opened (and its `FileIdentity` recorded) and before header/checksum
+    /// validation runs — so tests can swap a replacement file onto the
+    /// canonical path while a corrupt source is being validated.
+    #[cfg(any(test, feature = "test-hooks"))]
+    relabel_after_open_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Invoked during `relabel_state` after the source file has been opened,
+    /// streamed, and synced to the replacement temp file, and right before
+    /// acquiring `shared.index.lock()` to verify & rename over the canonical
+    /// path — so tests can race `remove(&key)` / `discard_state` or canonical
+    /// file replacement into that exact window.
+    #[cfg(any(test, feature = "test-hooks"))]
+    relabel_before_commit_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Injects transient open/read/metadata I/O errors during `load_object_with`,
     /// `load_state`, `state_label`, and `load_object_bounded`.
     #[cfg(test)]
@@ -2067,7 +2151,7 @@ struct Shared {
     /// Forces the writer commit's directory fsync to fail so tests can drive
     /// a post-rename dir-sync error and assert index accounting stays
     /// consistent with the on-disk canonical file.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     dir_sync_override: TestSyncOverride,
     /// Commit order of every object the writer renamed into place.
     #[cfg(test)]
@@ -2116,7 +2200,7 @@ impl Shared {
 
     /// Directory fsync backing the writer commit's durability barrier.
     fn sync(&self) -> std::io::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if let Ok(hook) = self.dir_sync_override.lock()
             && let Some(hook) = hook.as_ref()
         {
@@ -2318,13 +2402,17 @@ impl ColdCacheManager {
             failed_open_identity_hook: Mutex::new(None),
             #[cfg(test)]
             relabel_source_fault_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            relabel_after_open_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-hooks"))]
+            relabel_before_commit_hook: Mutex::new(None),
             #[cfg(test)]
             load_fault_hook: Mutex::new(None),
             #[cfg(test)]
             persist_fault_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             space_override: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             dir_sync_override: Mutex::new(None),
             #[cfg(test)]
             commit_log: Mutex::new(Vec::new()),
@@ -2847,6 +2935,51 @@ impl ColdCacheManager {
         }
     }
 
+    /// Test-only: override directory `fsync` after commit rename so tests can
+    /// drive post-rename `sync_dir` failures deterministically.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_dir_sync_override_for_test(&self, hook: Option<DirSyncOverrideHook>) {
+        if let Ok(mut slot) = self.shared.dir_sync_override.lock() {
+            *slot = hook;
+        }
+    }
+
+    /// Test-only: inspect the current on-disk `FileIdentity` of `(key, group)`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn file_identity_for_test(
+        &self,
+        key: &ColdCacheKey,
+        group: ColdGroup,
+    ) -> Option<FileIdentity> {
+        let name = object_file_name(key, group);
+        self.shared.root.stat_identity(&name).map(|(id, _)| id)
+    }
+
+    /// Test-only: invoke `hook` on the writer thread during an in-flight
+    /// state relabel immediately after the source file has been opened (and its
+    /// `FileIdentity` recorded) and before header/checksum validation finishes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_relabel_after_open_hook_for_test(&self, hook: Option<Box<dyn Fn() + Send>>) {
+        if let Ok(mut slot) = self.shared.relabel_after_open_hook.lock() {
+            *slot = hook;
+        }
+    }
+
+    /// Test-only: invoke `hook` on the writer thread during an in-flight
+    /// state relabel after the source has been opened and copied to the temp
+    /// file, right before acquiring `index.lock()` for commit verification and
+    /// rename.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_relabel_before_commit_hook_for_test(&self, hook: Option<Box<dyn Fn() + Send>>) {
+        if let Ok(mut slot) = self.shared.relabel_before_commit_hook.lock() {
+            *slot = hook;
+        }
+    }
+
     /// Drops `key`'s object from the index and the disk (Splash
     /// `StateCache::discardDisk` with its slot). False when it is not indexed
     /// or its name could not be cleared.
@@ -2868,6 +3001,51 @@ impl ColdCacheManager {
             index.total_bytes = index.total_bytes.saturating_sub(entry.size);
         }
         true
+    }
+
+    /// Drops `key`'s object from disk and the index ONLY when the canonical
+    /// path is still occupied by a regular file carrying `expected`.
+    ///
+    /// - If `key` is no longer indexed or the path now holds a different
+    ///   `FileIdentity` (a concurrent replacement) or non-regular entry, leaves
+    ///   disk and index untouched and returns
+    ///   [`RemoveIdentityOutcome::AlreadyGoneOrReplaced`].
+    /// - If `stat` confirms `ErrorKind::NotFound`, de-indexes `key` and returns
+    ///   [`RemoveIdentityOutcome::AlreadyGoneOrReplaced`].
+    /// - If `stat` or `unlink` hits a transient OS error (e.g.
+    ///   `PermissionDenied`, `EIO`, `EBUSY`), preserves both file and index and
+    ///   returns [`RemoveIdentityOutcome::Failed`] so the caller can retry.
+    pub fn remove_if_identity(
+        &self,
+        key: &ColdCacheKey,
+        expected: FileIdentity,
+    ) -> RemoveIdentityOutcome {
+        let Ok(mut index) = self.shared.index.lock() else {
+            return RemoveIdentityOutcome::Failed;
+        };
+        let Some(name) = index.entries.get(key).map(|entry| entry.file_name.clone()) else {
+            return RemoveIdentityOutcome::AlreadyGoneOrReplaced;
+        };
+        match self.shared.root.stat_identity_result(&name) {
+            Ok((cur, EntryKind::Regular)) if cur == expected => {
+                if entry_gone(self.shared.root.unlink(&name)) {
+                    if let Some(entry) = index.entries.remove(key) {
+                        index.total_bytes = index.total_bytes.saturating_sub(entry.size);
+                    }
+                    RemoveIdentityOutcome::Removed
+                } else {
+                    RemoveIdentityOutcome::Failed
+                }
+            }
+            Ok(_) => RemoveIdentityOutcome::AlreadyGoneOrReplaced,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(entry) = index.entries.remove(key) {
+                    index.total_bytes = index.total_bytes.saturating_sub(entry.size);
+                }
+                RemoveIdentityOutcome::AlreadyGoneOrReplaced
+            }
+            Err(_) => RemoveIdentityOutcome::Failed,
+        }
     }
 
     /// Bytes the index charges right now (every group, landed objects only).
@@ -3992,76 +4170,131 @@ fn persist_state(
     )
 }
 
-/// Outcome of [`relabel_state`]: a missing/mismatched/corrupt source object
-/// (`SourceUnavailable`) or a transient OS I/O error reading the source
-/// (`SourceIo`) fails only this relabel without tripping
+/// Outcome of [`relabel_state`]: a confirmed missing/corrupt source object or
+/// concurrent removal abort (`SourceUnavailable`, `preserved: false`,
+/// `replaced: false`), a concurrent replacement with a different live
+/// `FileIdentity` (`SourceReplaced`, `preserved: false`, `replaced: true`), a
+/// non-pruning header/layout mismatch (`SourceMismatch`, `preserved: true`), or
+/// a transient OS I/O error reading/stat'ing the source (`SourceIo`,
+/// `preserved: true`) fails only this relabel without tripping
 /// `shared.tracked_failed`, whereas a persist error follows the standard
-/// tracked-write rule.
+/// tracked-write rule while keeping the committed file preserved on disk.
 enum RelabelError {
     SourceUnavailable,
+    SourceReplaced,
+    SourceMismatch,
     SourceIo,
-    Persist(PersistError),
+    Persist {
+        error: PersistError,
+        committed_identity: Option<FileIdentity>,
+    },
 }
 
-/// Source-side failure observed inside `persist_with`'s write closure during
-/// [`relabel_state`]. Distinguishes confirmed on-disk corruption (which must
-/// prune the damaged file and bump `corruptions`) from a transient OS I/O
+/// Source-side failure observed inside `persist_with_checked`'s write closure
+/// during [`relabel_state`]. Distinguishes confirmed on-disk corruption (which
+/// must prune the damaged file and bump `corruptions`) from a transient OS I/O
 /// error (which must preserve the landed file and leave `corruptions` alone).
 enum RelabelSourceFailure {
     Corrupt,
     Io,
 }
 
+/// Reason a [`PersistCommitGuard::RequireLiveSource`] check aborted commit
+/// under `shared.index.lock()` right before renaming the replacement temp file.
+enum RelabelCommitAbort {
+    /// Key left `index.entries` or disappeared / turned non-regular on disk.
+    SourceGone,
+    /// Canonical path is now occupied by a live regular file with a different
+    /// `FileIdentity` (a concurrent replacement).
+    SourceReplaced,
+    /// Transient OS error while stat'ing the canonical path before rename.
+    TransientIo,
+}
+
+/// Pre-commit verification policy for [`persist_with_checked`].
+enum PersistCommitGuard {
+    /// Unconditional publish (ordinary block, sidecar, and state writes).
+    Always,
+    /// In-place state relabel: under `shared.index.lock()` right before rename,
+    /// verify `key` is STILL indexed at `destination` AND (when
+    /// `expected_identity` is known) the live canonical file still carries the
+    /// exact same `FileIdentity` as the opened source file.
+    RequireLiveSource {
+        expected_identity: Option<FileIdentity>,
+    },
+}
+
 /// Off-thread state relabel: validates the existing on-disk state header for
-/// `relabel.key`, checks room via [`persist_with`] before reading the payload,
-/// streams the payload in fixed-size chunks while verifying the old SHA-256
-/// checksum and computing the new one, patches the fixed-length header at
-/// offset 0, and atomically renames over the existing file.
+/// `relabel.key`, checks room via [`persist_with_checked`] before reading the
+/// payload, streams the payload in fixed-size chunks while verifying the old
+/// SHA-256 checksum and computing the new one, patches the fixed-length header
+/// at offset 0, verifies under `shared.index.lock()` that `relabel.key` is
+/// still live with the same `FileIdentity`, and atomically renames over the
+/// existing file.
 fn relabel_state(
     shared: &Shared,
     relabel: &ColdStateRelabel,
     room: MakeRoom,
-) -> Result<u64, RelabelError> {
+) -> Result<(u64, Option<FileIdentity>), RelabelError> {
     if relabel.validate().is_err() {
-        return Err(RelabelError::SourceUnavailable);
+        return Err(RelabelError::SourceMismatch);
     }
     let Some(payload_bytes) = relabel
         .layout
         .payload_bytes()
         .and_then(|bytes| usize::try_from(bytes).ok())
     else {
-        return Err(RelabelError::SourceUnavailable);
+        return Err(RelabelError::SourceMismatch);
     };
     let cap = state_header_bound(&relabel.layout, &relabel.label.extra_keys);
     let name = object_file_name(&relabel.key, ColdGroup::DFlash2State);
     let mut observed_entry = None;
+    let mut indexed_at_open = true;
     let open_result = {
-        let _index_guard = shared.index.lock().ok();
-        let result = {
-            #[cfg(test)]
-            let injected = shared.maybe_fail_relabel_source(RelabelSourceFaultStage::Open);
-            #[cfg(not(test))]
-            let injected: std::io::Result<()> = Ok(());
-            injected.and_then(|()| shared.root.open_existing(&name))
-        };
-        if let Err(e) = &result
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            #[cfg(test)]
-            if let Ok(hook) = shared.failed_open_identity_hook.lock()
-                && let Some(hook) = hook.as_ref()
-            {
-                hook();
-            }
-            observed_entry = shared.root.stat_identity(&name);
+        let index_guard = shared.index.lock().ok();
+        if let Some(index) = index_guard.as_ref() {
+            indexed_at_open = index
+                .entries
+                .get(&relabel.key)
+                .is_some_and(|entry| entry.file_name == name);
         }
-        result
+        if !indexed_at_open {
+            None
+        } else {
+            let result = {
+                #[cfg(test)]
+                let injected = shared.maybe_fail_relabel_source(RelabelSourceFaultStage::Open);
+                #[cfg(not(test))]
+                let injected: std::io::Result<()> = Ok(());
+                injected.and_then(|()| shared.root.open_existing(&name))
+            };
+            if let Err(e) = &result
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                #[cfg(test)]
+                if let Ok(hook) = shared.failed_open_identity_hook.lock()
+                    && let Some(hook) = hook.as_ref()
+                {
+                    hook();
+                }
+                observed_entry = shared.root.stat_identity(&name);
+            }
+            Some(result)
+        }
+    };
+    let Some(open_result) = open_result else {
+        return Err(RelabelError::SourceUnavailable);
     };
     let mut old_file = match open_result {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             shared.stats.misses.fetch_add(1, Ordering::Relaxed);
-            prune_failed_load(shared, relabel.key, &name, None);
+            if matches!(
+                prune_failed_load_outcome(shared, relabel.key, &name, None),
+                PruneOutcome::Replaced
+            ) {
+                return Err(RelabelError::SourceReplaced);
+            }
             return Err(RelabelError::SourceUnavailable);
         }
         Err(_)
@@ -4072,7 +4305,12 @@ fn relabel_state(
         {
             let identity = observed_entry.map(|(identity, _)| identity);
             shared.stats.misses.fetch_add(1, Ordering::Relaxed);
-            prune_failed_load(shared, relabel.key, &name, identity);
+            if matches!(
+                prune_failed_load_outcome(shared, relabel.key, &name, identity),
+                PruneOutcome::Replaced
+            ) {
+                return Err(RelabelError::SourceReplaced);
+            }
             return Err(RelabelError::SourceUnavailable);
         }
         Err(_) => {
@@ -4083,6 +4321,12 @@ fn relabel_state(
         }
     };
     let observed_identity = open_identity(&old_file);
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Ok(hook) = shared.relabel_after_open_hook.lock()
+        && let Some(hook) = hook.as_ref()
+    {
+        hook();
+    }
     let header_res = {
         let source = &mut old_file;
         #[cfg(test)]
@@ -4105,7 +4349,12 @@ fn relabel_state(
             drop(old_file);
             shared.stats.misses.fetch_add(1, Ordering::Relaxed);
             shared.stats.corruptions.fetch_add(1, Ordering::Relaxed);
-            prune_failed_load(shared, relabel.key, &name, observed_identity);
+            if matches!(
+                prune_failed_load_outcome(shared, relabel.key, &name, observed_identity),
+                PruneOutcome::Replaced
+            ) {
+                return Err(RelabelError::SourceReplaced);
+            }
             return Err(RelabelError::SourceUnavailable);
         }
         Err(StateHeaderError::Io) => {
@@ -4120,7 +4369,7 @@ fn relabel_state(
         || header.label.salt != relabel.label.salt
     {
         shared.stats.misses.fetch_add(1, Ordering::Relaxed);
-        return Err(RelabelError::SourceUnavailable);
+        return Err(RelabelError::SourceMismatch);
     }
     let placeholder_checksum = hex_encode(&[0u8; 32]);
     let placeholder_header = state_header(
@@ -4132,17 +4381,24 @@ fn relabel_state(
     );
     let new_size = state_object_bytes(&relabel.layout, &relabel.label);
     let mut source_failure = None;
+    let mut commit_abort = None;
+    let mut committed_identity = None;
     let mut old_file = Some(old_file);
-    let persist_res = persist_with(
+    let persist_res = persist_with_checked(
         shared,
         relabel.key,
         ColdGroup::DFlash2State,
         new_size,
         room,
+        PersistCommitGuard::RequireLiveSource {
+            expected_identity: observed_identity,
+        },
+        Some(&mut commit_abort),
+        Some(&mut committed_identity),
         |out_file| {
             // Take ownership of `old_file` so its handle is always closed once
-            // streaming finishes (or errors) and BEFORE `persist_with` renames
-            // `&temp` over `&destination` (critical on Windows).
+            // streaming finishes (or errors) and BEFORE `persist_with_checked`
+            // renames `&temp` over `&destination` (critical on Windows).
             let Some(mut source) = old_file.take() else {
                 return Err(std::io::Error::other(
                     "relabel source handle already consumed",
@@ -4245,17 +4501,29 @@ fn relabel_state(
         },
     );
     match persist_res {
-        Ok(()) => Ok(new_size),
-        Err(error) => match source_failure {
-            Some(RelabelSourceFailure::Corrupt) => {
+        Ok(()) => Ok((new_size, committed_identity)),
+        Err(error) => match (source_failure, commit_abort) {
+            (Some(RelabelSourceFailure::Corrupt), _) => {
                 drop(old_file.take());
                 shared.stats.misses.fetch_add(1, Ordering::Relaxed);
                 shared.stats.corruptions.fetch_add(1, Ordering::Relaxed);
-                prune_failed_load(shared, relabel.key, &name, observed_identity);
-                Err(RelabelError::SourceUnavailable)
+                if matches!(
+                    prune_failed_load_outcome(shared, relabel.key, &name, observed_identity),
+                    PruneOutcome::Replaced
+                ) {
+                    Err(RelabelError::SourceReplaced)
+                } else {
+                    Err(RelabelError::SourceUnavailable)
+                }
             }
-            Some(RelabelSourceFailure::Io) => Err(RelabelError::SourceIo),
-            None => Err(RelabelError::Persist(error)),
+            (Some(RelabelSourceFailure::Io), _) => Err(RelabelError::SourceIo),
+            (None, Some(RelabelCommitAbort::SourceGone)) => Err(RelabelError::SourceUnavailable),
+            (None, Some(RelabelCommitAbort::SourceReplaced)) => Err(RelabelError::SourceReplaced),
+            (None, Some(RelabelCommitAbort::TransientIo)) => Err(RelabelError::SourceIo),
+            (None, None) => Err(RelabelError::Persist {
+                error,
+                committed_identity,
+            }),
         },
     }
 }
@@ -4354,6 +4622,65 @@ fn persist_with(
     room: MakeRoom,
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> Result<(), PersistError> {
+    persist_with_checked(
+        shared,
+        key,
+        group,
+        size,
+        room,
+        PersistCommitGuard::Always,
+        None,
+        None,
+        write,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_with_checked(
+    shared: &Shared,
+    key: ColdCacheKey,
+    group: ColdGroup,
+    size: u64,
+    room: MakeRoom,
+    guard: PersistCommitGuard,
+    mut commit_abort: Option<&mut Option<RelabelCommitAbort>>,
+    mut committed_identity: Option<&mut Option<FileIdentity>>,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), PersistError> {
+    let destination = object_file_name(&key, group);
+    let mut record_abort = |abort: RelabelCommitAbort| {
+        if let Some(slot) = commit_abort.as_mut() {
+            **slot = Some(abort);
+        }
+    };
+    let path_has_replacement = |expected_identity: Option<FileIdentity>| {
+        expected_identity.is_some_and(|expected| {
+            matches!(
+                shared.root.stat_identity_result(&destination),
+                Ok((live_id, EntryKind::Regular)) if live_id != expected
+            )
+        })
+    };
+    if let PersistCommitGuard::RequireLiveSource { expected_identity } = guard {
+        let index = shared
+            .index
+            .lock()
+            .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+        if !index
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.file_name == destination)
+        {
+            record_abort(if path_has_replacement(expected_identity) {
+                RelabelCommitAbort::SourceReplaced
+            } else {
+                RelabelCommitAbort::SourceGone
+            });
+            return Err("relabel source removed before room reservation"
+                .to_string()
+                .into());
+        }
+    }
     match room {
         MakeRoom::Evict => {
             evict_for_write_for(shared, Some(key), size).map_err(PersistError::space)?
@@ -4362,7 +4689,6 @@ fn persist_with(
             refuse_unless_room_for(shared, Some(key), size).map_err(PersistError::space)?
         }
     }
-    let destination = object_file_name(&key, group);
     let temp = format!(
         ".{}.{}.{}.tmp",
         key.to_hex(),
@@ -4379,7 +4705,7 @@ fn persist_with(
             .map_err(|e| PersistError::io("create cold-cache temp file", e))?
     };
     if let Err(error) = (|| -> Result<(), PersistError> {
-        {
+        let temp_identity = {
             // Scope `file` so its OS handle is always closed after `sync_payload`
             // (and on any write/stat/sync error) BEFORE `rename(&temp, &destination)`
             // or error-path `unlink(&temp)` runs — preventing Windows sharing errors
@@ -4402,14 +4728,82 @@ fn persist_with(
                     .and_then(|()| sync_payload(&file))
                     .map_err(|e| PersistError::io("sync cold-cache file", e))?;
             }
+            open_identity(&file)
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        if matches!(guard, PersistCommitGuard::RequireLiveSource { .. })
+            && let Ok(hook) = shared.relabel_before_commit_hook.lock()
+            && let Some(hook) = hook.as_ref()
+        {
+            hook();
         }
-        // The index lock spans [rename + index publish] so a concurrent
-        // failed-load cleanup can never observe the renamed file without
-        // its index entry (or delete it in between).
+        // The index lock spans [pre-commit guard + rename + index publish] so a
+        // concurrent `remove(&key)` / `discard_state` or failed-load cleanup can
+        // never race with the relabel commit or observe a renamed file without
+        // its index entry.
         let mut index = shared
             .index
             .lock()
             .map_err(|_| "cold-cache index mutex poisoned".to_string())?;
+        if let PersistCommitGuard::RequireLiveSource { expected_identity } = guard {
+            let still_indexed = index
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.file_name == destination);
+            if !still_indexed {
+                record_abort(if path_has_replacement(expected_identity) {
+                    RelabelCommitAbort::SourceReplaced
+                } else {
+                    RelabelCommitAbort::SourceGone
+                });
+                return Err("relabel source was removed before commit"
+                    .to_string()
+                    .into());
+            }
+            match shared.root.stat_identity_result(&destination) {
+                Ok((live_id, EntryKind::Regular)) => {
+                    if let Some(expected) = expected_identity
+                        && live_id != expected
+                    {
+                        record_abort(RelabelCommitAbort::SourceReplaced);
+                        return Err("relabel source identity changed before commit"
+                            .to_string()
+                            .into());
+                    }
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    record_abort(RelabelCommitAbort::TransientIo);
+                    return Err(PersistError::io("verify relabel source before commit", err));
+                }
+                Ok((_, kind)) => {
+                    if clear_entry(&shared.root, &destination, kind)
+                        && index
+                            .entries
+                            .get(&key)
+                            .is_some_and(|entry| entry.file_name == destination)
+                        && let Some(entry) = index.entries.remove(&key)
+                    {
+                        index.total_bytes = index.total_bytes.saturating_sub(entry.size);
+                    }
+                    record_abort(RelabelCommitAbort::SourceGone);
+                    return Err("relabel source turned non-regular before commit"
+                        .to_string()
+                        .into());
+                }
+                Err(_) => {
+                    if index
+                        .entries
+                        .get(&key)
+                        .is_some_and(|entry| entry.file_name == destination)
+                        && let Some(entry) = index.entries.remove(&key)
+                    {
+                        index.total_bytes = index.total_bytes.saturating_sub(entry.size);
+                    }
+                    record_abort(RelabelCommitAbort::SourceGone);
+                    return Err("relabel source vanished before commit".to_string().into());
+                }
+            }
+        }
         // A failed commit rename is a write the queue ACCEPTED and could not
         // land, so it is a `write_errors` — counted by the worker loop, which
         // sees this `Err` along with every other way a persist can fail. It
@@ -4426,6 +4820,10 @@ fn persist_with(
             injected
                 .and_then(|()| shared.root.rename(&temp, &destination))
                 .map_err(|e| PersistError::io("commit cold-cache file", e))?;
+        }
+        if let Some(slot) = committed_identity.as_mut() {
+            **slot =
+                temp_identity.or_else(|| shared.root.stat_identity(&destination).map(|(id, _)| id));
         }
         #[cfg(test)]
         if let Ok(mut log) = shared.commit_log.lock() {
@@ -4591,22 +4989,39 @@ fn writer_loop(
                 done,
             })) => {
                 let key = relabel.key;
-                let (ok, bytes) = if shared.tracked_failed.load(Ordering::Acquire) {
-                    (false, 0)
-                } else {
-                    match relabel_state(shared, &relabel, room) {
-                        Ok(bytes) => (true, bytes),
-                        Err(RelabelError::SourceUnavailable | RelabelError::SourceIo) => (false, 0),
-                        Err(RelabelError::Persist(error)) => {
-                            if !error.space {
-                                shared.tracked_failed.store(true, Ordering::Release);
+                let (ok, bytes, preserved, replaced, committed_identity) =
+                    if shared.tracked_failed.load(Ordering::Acquire) {
+                        (false, 0, true, false, None)
+                    } else {
+                        match relabel_state(shared, &relabel, room) {
+                            Ok((bytes, committed_identity)) => {
+                                (true, bytes, true, false, committed_identity)
                             }
-                            (false, 0)
+                            Err(RelabelError::SourceUnavailable) => (false, 0, false, false, None),
+                            Err(RelabelError::SourceReplaced) => (false, 0, false, true, None),
+                            Err(RelabelError::SourceMismatch | RelabelError::SourceIo) => {
+                                (false, 0, true, false, None)
+                            }
+                            Err(RelabelError::Persist {
+                                error,
+                                committed_identity,
+                            }) => {
+                                if !error.space {
+                                    shared.tracked_failed.store(true, Ordering::Release);
+                                }
+                                (false, 0, true, false, committed_identity)
+                            }
                         }
-                    }
-                };
+                    };
                 record(ok, &mut failed);
-                let _ = done.send(StateRelabelLanded { key, ok, bytes });
+                let _ = done.send(StateRelabelLanded {
+                    key,
+                    ok,
+                    bytes,
+                    preserved,
+                    replaced,
+                    committed_identity,
+                });
                 wake_after_landing(shared);
             }
             Some(NextJob::Lane(WriteJob::Block(block))) => {
@@ -4679,6 +5094,9 @@ fn refuse_queued(shared: &Shared, blocks: &Receiver<WriteJob>, states: &Receiver
                     key: relabel.key,
                     ok: false,
                     bytes: 0,
+                    preserved: true,
+                    replaced: false,
+                    committed_identity: None,
                 });
                 landed = true;
             }
@@ -5120,10 +5538,8 @@ fn evict_for_write_for(
     // own size whether that entry was cleared or found unclearable, so it
     // converges on the truth as stale entries are discovered.
     let mut unclearable = held_keys(shared);
-    if let Some(key) = replace_key
-        && !unclearable.contains(&key)
-    {
-        unclearable.push(key);
+    if let Some(key) = replace_key {
+        unclearable.insert(key);
     }
     let mut reclaimable = index.total_bytes.saturating_sub(
         unclearable
@@ -5156,17 +5572,17 @@ fn evict_for_write_for(
         if available.saturating_add(reclaimable) < shared.reserve_bytes.saturating_add(incoming) {
             return Err("insufficient disk space for cold-cache write".to_string());
         }
-        let Some(candidate_size) = index
+        let Some((key, candidate_size)) = index
             .entries
             .iter()
             .filter(|&(key, _)| !unclearable.contains(key))
             .min_by_key(|(_, entry)| entry.last_access)
-            .map(|(_, entry)| entry.size)
+            .map(|(&key, entry)| (key, entry.size))
         else {
             return Err("insufficient disk space for cold-cache write".to_string());
         };
         reclaimable = reclaimable.saturating_sub(candidate_size);
-        if clear_oldest(shared, &mut index, &mut unclearable) != Some(true) {
+        if !clear_key(shared, &mut index, &mut unclearable, key) {
             continue;
         }
         let (_, resampled) = shared.space()?;
@@ -5175,8 +5591,8 @@ fn evict_for_write_for(
     Ok(())
 }
 
-/// The objects a restore in flight holds, to start an eviction's skip list.
-fn held_keys(shared: &Shared) -> Vec<ColdCacheKey> {
+/// The objects a restore or spill in flight holds, to start an eviction's skip set.
+fn held_keys(shared: &Shared) -> HashSet<ColdCacheKey> {
     shared
         .held
         .lock()
@@ -5184,20 +5600,17 @@ fn held_keys(shared: &Shared) -> Vec<ColdCacheKey> {
         .unwrap_or_default()
 }
 
-/// Clears the least recently used object not in `unclearable` from the disk
-/// and the index: `None` when there is none, `Some(false)` when its name
-/// could not be cleared (it joins `unclearable`).
-fn clear_oldest(
+/// Clears `key` from the disk and the index: `true` once cleared, `false` when
+/// its name could not be cleared (it joins `unclearable`).
+fn clear_key(
     shared: &Shared,
     index: &mut CacheIndex,
-    unclearable: &mut Vec<ColdCacheKey>,
-) -> Option<bool> {
-    let (&key, entry) = index
-        .entries
-        .iter()
-        .filter(|&(key, _)| !unclearable.contains(key))
-        .min_by_key(|(_, entry)| entry.last_access)?;
-    let name = entry.file_name.clone();
+    unclearable: &mut HashSet<ColdCacheKey>,
+    key: ColdCacheKey,
+) -> bool {
+    let Some(name) = index.entries.get(&key).map(|entry| entry.file_name.clone()) else {
+        return false;
+    };
     let cleared = match shared.root.stat_identity(&name) {
         Some((_, kind)) => clear_entry(&shared.root, &name, kind),
         // Either the entry already vanished (the unlink then observes
@@ -5206,8 +5619,8 @@ fn clear_oldest(
         None => entry_gone(shared.root.unlink(&name)),
     };
     if !cleared {
-        unclearable.push(key);
-        return Some(false);
+        unclearable.insert(key);
+        return false;
     }
     if let Some(entry) = index.entries.remove(&key) {
         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
@@ -5218,7 +5631,24 @@ fn clear_oldest(
             evicted.push(key);
         }
     }
-    Some(true)
+    true
+}
+
+/// Clears the least recently used object not in `unclearable` from the disk
+/// and the index: `None` when there is none, `Some(false)` when its name
+/// could not be cleared (it joins `unclearable`).
+fn clear_oldest(
+    shared: &Shared,
+    index: &mut CacheIndex,
+    unclearable: &mut HashSet<ColdCacheKey>,
+) -> Option<bool> {
+    let &key = index
+        .entries
+        .iter()
+        .filter(|&(key, _)| !unclearable.contains(key))
+        .min_by_key(|(_, entry)| entry.last_access)
+        .map(|(key, _)| key)?;
+    Some(clear_key(shared, index, unclearable, key))
 }
 
 /// Cleanup after a failed load, under the same index lock the writer holds
@@ -5240,25 +5670,55 @@ fn clear_oldest(
 /// non-regular type after `fstat`), so both are cleared via
 /// [`clear_entry`] and then de-indexed. When clearing fails the index
 /// entry stays, and the next load miss for the key retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneOutcome {
+    /// Corrupt/missing/obstructing entry was cleared (or already absent) and
+    /// de-indexed.
+    Cleared,
+    /// A live regular file with a different `FileIdentity` now occupies `name`;
+    /// left untouched on disk and in the index.
+    Replaced,
+    /// Failed to clear the observed entry (e.g. transient unlink error); index
+    /// entry kept so a later access can retry.
+    Retained,
+}
+
 fn prune_failed_load(
     shared: &Shared,
     key: ColdCacheKey,
     name: &str,
     observed_identity: Option<FileIdentity>,
 ) {
+    let _ = prune_failed_load_outcome(shared, key, name, observed_identity);
+}
+
+fn prune_failed_load_outcome(
+    shared: &Shared,
+    key: ColdCacheKey,
+    name: &str,
+    observed_identity: Option<FileIdentity>,
+) -> PruneOutcome {
     let Ok(mut index) = shared.index.lock() else {
-        return;
+        return PruneOutcome::Retained;
     };
-    let cleared = match shared.root.stat_identity(name) {
-        Some((current, EntryKind::Regular)) if observed_identity != Some(current) => false,
-        Some((_, kind)) => clear_entry(&shared.root, name, kind),
-        None => true,
+    let outcome = match shared.root.stat_identity(name) {
+        Some((current, EntryKind::Regular)) if observed_identity != Some(current) => {
+            PruneOutcome::Replaced
+        }
+        Some((_, kind)) => {
+            if clear_entry(&shared.root, name, kind) {
+                PruneOutcome::Cleared
+            } else {
+                PruneOutcome::Retained
+            }
+        }
+        None => PruneOutcome::Cleared,
     };
     // De-index only the entry that actually names the file just cleared. The
     // group is part of the key derivation, so a sidecar and a block can never
     // share a key in the first place; checking the name keeps that a local,
     // checkable property instead of a cross-module assumption.
-    if cleared
+    if matches!(outcome, PruneOutcome::Cleared)
         && index
             .entries
             .get(&key)
@@ -5267,6 +5727,7 @@ fn prune_failed_load(
     {
         index.total_bytes = index.total_bytes.saturating_sub(entry.size);
     }
+    outcome
 }
 
 /// Clear whatever entry currently occupies canonical `name`, by observed
@@ -5313,8 +5774,10 @@ enum EntryKind {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-struct FileIdentity {
+/// Stable on-disk identity of a regular file (device + inode on Unix, volume
+/// serial + file index on Windows), preserved across atomic renames.
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+pub struct FileIdentity {
     device: u64,
     inode: u64,
 }
@@ -12479,6 +12942,9 @@ mod tests {
                 key,
                 ok: false,
                 bytes: 0,
+                preserved: true,
+                replaced: false,
+                committed_identity: None,
             }
         );
         assert_eq!(manager.stats().evictions, 0);
@@ -12517,12 +12983,18 @@ mod tests {
         let ok_landed = rrx
             .recv_timeout(Duration::from_secs(10))
             .expect("relabel success landing");
+        let expected_id = manager.file_identity_for_test(&key, ColdGroup::DFlash2State);
+        #[cfg(any(unix, windows))]
+        assert!(expected_id.is_some());
         assert_eq!(
             ok_landed,
             StateRelabelLanded {
                 key,
                 ok: true,
                 bytes: promoted_bytes,
+                preserved: true,
+                replaced: false,
+                committed_identity: expected_id,
             }
         );
         assert_eq!(manager.stats().evictions, 0);
@@ -12587,6 +13059,9 @@ mod tests {
                 key: tight_key,
                 ok: false,
                 bytes: 0,
+                preserved: true,
+                replaced: false,
+                committed_identity: None,
             }
         );
         assert_eq!(tight.stats().evictions, 0);
@@ -12619,6 +13094,9 @@ mod tests {
                 key,
                 ok: false,
                 bytes: 0,
+                preserved: false,
+                replaced: false,
+                committed_identity: None,
             }
         );
         assert_eq!(manager.stats().corruptions, 1);
@@ -12714,6 +13192,9 @@ mod tests {
                     key,
                     ok: false,
                     bytes: 0,
+                    preserved: true,
+                    replaced: false,
+                    committed_identity: None,
                 },
                 "{case_name}: transient I/O error must fail only this relabel"
             );
@@ -12775,6 +13256,9 @@ mod tests {
                 key,
                 ok: true,
                 bytes: promoted_bytes,
+                preserved: true,
+                replaced: false,
+                committed_identity: manager.file_identity_for_test(&key, ColdGroup::DFlash2State),
             }
         );
         assert_eq!(manager.stats().corruptions, 0);
@@ -12831,6 +13315,9 @@ mod tests {
                 key,
                 ok: true,
                 bytes: bumped_bytes,
+                preserved: true,
+                replaced: false,
+                committed_identity: manager.file_identity_for_test(&key, ColdGroup::DFlash2State),
             }
         );
         assert_eq!(manager.stats().corruptions, 0);
@@ -12908,6 +13395,9 @@ mod tests {
                     key,
                     ok: false,
                     bytes: 0,
+                    preserved: false,
+                    replaced: false,
+                    committed_identity: None,
                 },
                 "{case_name}: confirmed corruption must fail relabel"
             );
@@ -12969,6 +13459,9 @@ mod tests {
                 key: missing_key,
                 ok: false,
                 bytes: 0,
+                preserved: false,
+                replaced: false,
+                committed_identity: None,
             }
         );
         assert_eq!(
@@ -13035,6 +13528,9 @@ mod tests {
                     key: sym_key,
                     ok: false,
                     bytes: 0,
+                    preserved: false,
+                    replaced: false,
+                    committed_identity: None,
                 }
             );
             assert_eq!(manager.stats().corruptions, corruptions_before_sym);
@@ -13276,6 +13772,9 @@ mod tests {
                 key,
                 ok: true,
                 bytes: promoted_bytes,
+                preserved: true,
+                replaced: false,
+                committed_identity: manager.file_identity_for_test(&key, ColdGroup::DFlash2State),
             }
         );
         assert_eq!(manager.stats().corruptions, 0);
@@ -13470,6 +13969,9 @@ mod tests {
                         key,
                         ok: false,
                         bytes: 0,
+                        preserved: true,
+                        replaced: false,
+                        committed_identity: None,
                     },
                     "relabel {stage_name}/{err_name}: must report ok == false"
                 );
@@ -13577,6 +14079,9 @@ mod tests {
                 key,
                 ok: true,
                 bytes: promoted_bytes,
+                preserved: true,
+                replaced: false,
+                committed_identity: manager.file_identity_for_test(&key, ColdGroup::DFlash2State),
             }
         );
         assert!(manager.takes_tracked_writes());
@@ -13592,7 +14097,9 @@ mod tests {
         assert_eq!(buf, old_payload);
 
         // 3. Post-rename directory `SyncDir` failing with ENOSPC also leaves
-        //    `takes_tracked_writes()` unpoisoned.
+        //    `takes_tracked_writes()` unpoisoned AND reports `committed_identity`
+        //    of the newly renamed file (distinct from the pre-relabel file!).
+        let before_dir_sync_id = manager.file_identity_for_test(&key, ColdGroup::DFlash2State);
         let mut dir_sync_fired = false;
         *manager.shared.persist_fault_hook.lock().unwrap() = Some(Box::new(move |s| {
             if s == PersistFaultStage::SyncDir && !dir_sync_fired {
@@ -13617,13 +14124,27 @@ mod tests {
                 rtx.clone(),
             )
             .unwrap();
+        let dir_sync_landed = rrx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dir-sync ENOSPC landing");
+        let after_dir_sync_id = manager.file_identity_for_test(&key, ColdGroup::DFlash2State);
+        #[cfg(any(unix, windows))]
+        {
+            assert!(after_dir_sync_id.is_some());
+            assert_ne!(
+                after_dir_sync_id, before_dir_sync_id,
+                "post-rename SyncDir failure must report the NEW renamed file's FileIdentity"
+            );
+        }
         assert_eq!(
-            rrx.recv_timeout(Duration::from_secs(10))
-                .expect("dir-sync ENOSPC landing"),
+            dir_sync_landed,
             StateRelabelLanded {
                 key,
                 ok: false,
                 bytes: 0,
+                preserved: true,
+                replaced: false,
+                committed_identity: after_dir_sync_id,
             }
         );
         *manager.shared.persist_fault_hook.lock().unwrap() = None;
@@ -13652,6 +14173,9 @@ mod tests {
                 key,
                 ok: false,
                 bytes: 0,
+                preserved: true,
+                replaced: false,
+                committed_identity: None,
             }
         );
         *manager.shared.persist_fault_hook.lock().unwrap() = None;
@@ -14077,5 +14601,659 @@ mod tests {
             exhausted_attempts,
             1 + WINDOWS_SHARING_RETRY_DELAYS_MS.len()
         );
+    }
+
+    #[test]
+    fn long_chain_held_keys_spill_under_full_quota_evicts_only_unheld_oldest() {
+        const HELD_COUNT: usize = 264;
+        const UNHELD_COUNT: usize = 40;
+        const SPILL_COUNT: usize = 20;
+
+        let root = temp_root("long-chain-held-evict");
+        let fp = fingerprint();
+        let make_key = |idx: u64| {
+            ColdCacheKey::chain(
+                ColdGroup::DFlash2State,
+                fp,
+                None,
+                &[1, 2, 3, 4],
+                &[idx],
+                0,
+                0,
+            )
+        };
+
+        let sample = state_object(make_key(0), vec![256]);
+        let obj_size = state_object_bytes(&sample.layout, &sample.label);
+        // Exact quota for HELD_COUNT + UNHELD_COUNT entries so every subsequent
+        // spill must evict one unheld oldest entry while skipping all 264 held keys.
+        let quota = obj_size * ((HELD_COUNT + UNHELD_COUNT) as u64);
+        let manager = ColdCacheManager::open_at(root.clone(), quota, 0, 4).unwrap();
+
+        let mut held_vec = Vec::with_capacity(HELD_COUNT);
+        for i in 0..HELD_COUNT {
+            let obj = state_object(make_key(i as u64), vec![256]);
+            held_vec.push(obj.key);
+            assert!(persist_tracked(&manager.shared, || persist_state(
+                &manager.shared,
+                &obj,
+                MakeRoom::Evict
+            )));
+            assert!(manager.set_modified(&obj.key, (i as u128 + 1) * 1_000));
+        }
+
+        let mut unheld_vec = Vec::with_capacity(UNHELD_COUNT);
+        for i in 0..UNHELD_COUNT {
+            let obj = state_object(make_key((10_000 + i) as u64), vec![256]);
+            unheld_vec.push(obj.key);
+            assert!(persist_tracked(&manager.shared, || persist_state(
+                &manager.shared,
+                &obj,
+                MakeRoom::Evict
+            )));
+            // Strictly newer than all held entries so eviction MUST respect the hold set,
+            // and strictly ordered among unheld entries so the oldest SPILL_COUNT go first.
+            assert!(manager.set_modified(&obj.key, ((1_000 + i) as u128) * 1_000_000));
+        }
+        assert_eq!(manager.total_bytes(), quota);
+
+        let hold = manager.hold_keys(held_vec.clone());
+        let mut spilled = Vec::with_capacity(SPILL_COUNT);
+        for i in 0..SPILL_COUNT {
+            let obj = state_object(make_key((20_000 + i) as u64), vec![256]);
+            spilled.push(obj.key);
+            assert!(
+                persist_tracked(&manager.shared, || persist_state(
+                    &manager.shared,
+                    &obj,
+                    MakeRoom::Evict
+                )),
+                "spill {i} must succeed by evicting an unheld entry"
+            );
+        }
+        drop(hold);
+
+        for (i, key) in held_vec.iter().enumerate() {
+            assert!(
+                manager.contains_in(key, ColdGroup::DFlash2State),
+                "held key {i} must never be evicted"
+            );
+        }
+        for (i, key) in unheld_vec[..SPILL_COUNT].iter().enumerate() {
+            assert!(
+                !manager.contains_in(key, ColdGroup::DFlash2State),
+                "oldest unheld key {i} must be evicted first"
+            );
+        }
+        for (i, key) in unheld_vec[SPILL_COUNT..].iter().enumerate() {
+            assert!(
+                manager.contains_in(key, ColdGroup::DFlash2State),
+                "newer unheld key {} must survive",
+                SPILL_COUNT + i
+            );
+        }
+        for (i, key) in spilled.iter().enumerate() {
+            assert!(
+                manager.contains_in(key, ColdGroup::DFlash2State),
+                "spilled key {i} must be present"
+            );
+        }
+        assert_eq!(manager.total_bytes(), quota);
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn relabel_aborts_commit_when_key_removed_or_identity_changed_mid_flight() {
+        let root = temp_root("state-relabel-commit-abort");
+        let fp = fingerprint();
+        let manager = ColdCacheManager::open_at(root.clone(), 8 << 20, 0, 4).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+
+        // 1. Concurrent `remove(&key)` AFTER source was opened and temp file
+        //    was written + synced, right before rename: commit must abort,
+        //    unlink temp, leave canonical path absent and de-indexed, and NOT
+        //    poison tracked writes.
+        let key1 = state_key(95);
+        let mut obj1 = state_object(key1, vec![4096, 1024]);
+        obj1.label.checkpoint = true;
+        let layout1 = obj1.layout.clone();
+        let promoted1 = ColdStateLabel {
+            checkpoint: false,
+            last_used: 101,
+            ..obj1.label.clone()
+        };
+        manager
+            .enqueue_state(obj1, MakeRoom::Evict, tx.clone())
+            .unwrap();
+        assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+        let path1 = root.join(object_file_name(&key1, ColdGroup::DFlash2State));
+        assert!(path1.exists());
+        assert!(manager.contains_in(&key1, ColdGroup::DFlash2State));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        manager.set_relabel_before_commit_hook_for_test(Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+        })));
+        manager
+            .enqueue_state_relabel(
+                ColdStateRelabel {
+                    key: key1,
+                    fingerprint: fp,
+                    layout: layout1,
+                    label: promoted1,
+                },
+                MakeRoom::Evict,
+                rtx.clone(),
+            )
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("writer reached pre-commit hook");
+        assert!(manager.remove(&key1), "concurrent remove must succeed");
+        assert!(!path1.exists());
+        assert!(!manager.contains_in(&key1, ColdGroup::DFlash2State));
+        let _ = release_tx.send(());
+
+        let res1 = rrx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("aborted relabel landing");
+        manager.set_relabel_before_commit_hook_for_test(None);
+        assert_eq!(
+            res1,
+            StateRelabelLanded {
+                key: key1,
+                ok: false,
+                bytes: 0,
+                preserved: false,
+                replaced: false,
+                committed_identity: None,
+            }
+        );
+        assert!(
+            !path1.exists(),
+            "in-flight relabel must NOT recreate an explicitly removed file"
+        );
+        assert!(
+            !manager.contains_in(&key1, ColdGroup::DFlash2State),
+            "in-flight relabel must NOT re-insert a removed key into index.entries"
+        );
+        assert_eq!(manager.total_bytes(), 0);
+        assert!(manager.takes_tracked_writes());
+        let leftover_tmps: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "aborted relabel must clean up its temp file"
+        );
+
+        // 2. Canonical file replaced with a different `FileIdentity` while
+        //    index entry still exists: pre-commit identity check must abort
+        //    commit without overwriting the replacement file.
+        #[cfg(any(unix, windows))]
+        {
+            let key2 = state_key(96);
+            let mut obj2 = state_object(key2, vec![4096, 1024]);
+            obj2.label.checkpoint = true;
+            let layout2 = obj2.layout.clone();
+            let promoted2 = ColdStateLabel {
+                checkpoint: false,
+                last_used: 202,
+                ..obj2.label.clone()
+            };
+            manager.enqueue_state(obj2, MakeRoom::Evict, tx).unwrap();
+            assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+            let path2 = root.join(object_file_name(&key2, ColdGroup::DFlash2State));
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            manager.set_relabel_before_commit_hook_for_test(Some(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            })));
+            manager
+                .enqueue_state_relabel(
+                    ColdStateRelabel {
+                        key: key2,
+                        fingerprint: fp,
+                        layout: layout2,
+                        label: promoted2,
+                    },
+                    MakeRoom::Evict,
+                    rtx,
+                )
+                .unwrap();
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("writer reached pre-commit hook for identity test");
+
+            let sentinel_bytes = b"fresh-replacement-inode-contents";
+            let swap_path = root.join("swap-identity-sentinel");
+            fs::write(&swap_path, sentinel_bytes).unwrap();
+            fs::rename(&swap_path, &path2).unwrap();
+            let _ = release_tx.send(());
+
+            let res2 = rrx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("identity-mismatch relabel landing");
+            manager.set_relabel_before_commit_hook_for_test(None);
+            assert_eq!(
+                res2,
+                StateRelabelLanded {
+                    key: key2,
+                    ok: false,
+                    bytes: 0,
+                    preserved: false,
+                    replaced: true,
+                    committed_identity: None,
+                }
+            );
+            assert_eq!(
+                fs::read(&path2).unwrap(),
+                sentinel_bytes,
+                "aborted relabel must NOT overwrite a file whose FileIdentity changed"
+            );
+            assert!(manager.takes_tracked_writes());
+            let leftover_tmps: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(
+                leftover_tmps.is_empty(),
+                "identity-aborted relabel must clean up its temp file"
+            );
+        }
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_live_and_touch_preserves_index_and_quota_on_transient_stat_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let root = temp_root("verify-live-transient-eacces");
+        let fp = fingerprint();
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 2).unwrap();
+        let key_a = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[10, 20, 30, 40], &[], 0, 0);
+        let key_b = ColdCacheKey::chain(ColdGroup::Kv, fp, None, &[50, 60, 70, 80], &[], 0, 0);
+        persist_block(&manager.shared, &block(key_a)).unwrap();
+        let size_a = manager.total_bytes();
+        persist_block(&manager.shared, &block(key_b)).unwrap();
+        let total_before = manager.total_bytes();
+        assert!(total_before > size_a);
+
+        let name_a = object_file_name(&key_a, ColdGroup::Kv);
+        let checks = [(key_a, ColdGroup::Kv), (key_b, ColdGroup::Kv)];
+
+        {
+            let _restore = RestoreDirMode(root.clone());
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Skip if running as root (CAP_DAC_OVERRIDE bypasses chmod 0o000).
+            match manager.shared.root.stat_identity_result(&name_a) {
+                Ok(_) => {
+                    drop(_restore);
+                    drop(manager);
+                    let _ = fs::remove_dir_all(root);
+                    return;
+                }
+                Err(err) => {
+                    assert_eq!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied,
+                        "chmod 0o000 on cache root must yield PermissionDenied from stat_identity_result"
+                    );
+                }
+            }
+
+            let outcome = manager.verify_live_and_touch(&checks);
+            assert!(
+                outcome.missing.is_empty(),
+                "transient PermissionDenied must NOT classify indexed keys as confirmed missing"
+            );
+            assert_eq!(
+                outcome.unverified,
+                vec![key_a, key_b],
+                "transient PermissionDenied must classify keys as temporarily unverified"
+            );
+            assert!(!outcome.is_live());
+        }
+
+        // Once the transient permission error clears, BOTH entries must still
+        // be indexed and charged against `total_bytes`.
+        assert!(
+            manager.contains_in(&key_a, ColdGroup::Kv),
+            "transient stat error must NOT remove key_a from index.entries"
+        );
+        assert!(
+            manager.contains_in(&key_b, ColdGroup::Kv),
+            "transient stat error must NOT remove key_b from index.entries"
+        );
+        assert_eq!(
+            manager.total_bytes(),
+            total_before,
+            "transient stat error must NOT subtract entry.size from total_bytes"
+        );
+        assert!(
+            manager.verify_live_and_touch(&checks).is_live(),
+            "once transient error clears, verify_live_and_touch must succeed again"
+        );
+
+        // Contrast: an actual `remove_file` (`ErrorKind::NotFound`) MUST prune
+        // the missing entry and decrement `total_bytes`.
+        fs::remove_file(root.join(&name_a)).unwrap();
+        let after_unlink = manager.verify_live_and_touch(&checks);
+        assert_eq!(after_unlink.missing, vec![key_a]);
+        assert!(after_unlink.unverified.is_empty());
+        assert!(!after_unlink.is_live());
+        assert!(
+            !manager.contains_in(&key_a, ColdGroup::Kv),
+            "confirmed NotFound must prune stale index entry"
+        );
+        assert!(manager.contains_in(&key_b, ColdGroup::Kv));
+        assert_eq!(
+            manager.total_bytes(),
+            total_before - size_a,
+            "confirmed NotFound must subtract entry.size from total_bytes"
+        );
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Finding 2: When `relabel_state` opens a corrupt state file (corrupt
+    /// header OR corrupt payload checksum) and a valid replacement file swaps
+    /// onto the canonical path BEFORE header/checksum validation finishes,
+    /// identity-checked cleanup MUST preserve the replacement file + its index
+    /// entry and report `StateRelabelLanded { ok: false, replaced: true }`.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn relabel_corrupt_source_swapped_with_replacement_preserves_replacement_and_index() {
+        let root = temp_root("state-relabel-corrupt-swapped");
+        let fp = fingerprint();
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 2).unwrap();
+        let layout = ColdStateLayout {
+            boundary_tokens: 16,
+            spans: vec![16],
+            geometry: "gdn-1x1".to_string(),
+        };
+        let label = |checkpoint: bool, last_used: u64| ColdStateLabel {
+            tokens: (0..16).collect(),
+            extra_keys: Vec::new(),
+            salt: 7,
+            last_used,
+            checkpoint,
+        };
+
+        for (case_name, corrupt_header) in [("corrupt-header", true), ("corrupt-checksum", false)] {
+            let key = ColdCacheKey::chain(
+                ColdGroup::DFlash2State,
+                fp,
+                None,
+                &[if corrupt_header { 1 } else { 2 }; 16],
+                &[],
+                7,
+                0,
+            );
+            let old_label = label(true, 1);
+            let new_label = label(false, 2);
+            let valid_payload = vec![0x5Au8; 16];
+            let (tx, rx) = mpsc::channel();
+            manager
+                .enqueue_state(
+                    ColdStateObject {
+                        key,
+                        fingerprint: fp,
+                        layout: layout.clone(),
+                        label: old_label.clone(),
+                        payload: valid_payload.clone(),
+                    },
+                    MakeRoom::Evict,
+                    tx,
+                )
+                .unwrap();
+            let Landed::State { ok: true, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("{case_name}: initial state write must succeed");
+            };
+
+            let canonical = root.join(object_file_name(&key, ColdGroup::DFlash2State));
+            let valid_file_bytes = fs::read(&canonical).unwrap();
+
+            // Corrupt the canonical file on disk (keeping its index entry live)
+            // so `relabel_state` opens the corrupt file.
+            if corrupt_header {
+                fs::write(&canonical, b"not-a-valid-safetensors-header").unwrap();
+            } else {
+                let mut corrupted = valid_file_bytes.clone();
+                let last = corrupted.len() - 1;
+                corrupted[last] ^= 0xFF;
+                fs::write(&canonical, &corrupted).unwrap();
+            }
+
+            // Prepare a valid replacement file with a DIFFERENT FileIdentity to
+            // swap onto `canonical` after `open_existing` and BEFORE validation.
+            let swap_path = root.join(format!("swap-valid-{case_name}"));
+            fs::write(&swap_path, &valid_file_bytes).unwrap();
+            let swap_src = swap_path.clone();
+            let swap_dst = canonical.clone();
+            manager.set_relabel_after_open_hook_for_test(Some(Box::new(move || {
+                fs::rename(&swap_src, &swap_dst).expect("swap valid replacement onto canonical");
+            })));
+
+            let (rtx, rrx) = mpsc::channel();
+            manager
+                .enqueue_state_relabel(
+                    ColdStateRelabel {
+                        key,
+                        fingerprint: fp,
+                        layout: layout.clone(),
+                        label: new_label,
+                    },
+                    MakeRoom::Refuse,
+                    rtx,
+                )
+                .unwrap();
+            let landed = rrx.recv_timeout(Duration::from_secs(5)).unwrap();
+            manager.set_relabel_after_open_hook_for_test(None);
+
+            assert_eq!(
+                landed,
+                StateRelabelLanded {
+                    key,
+                    ok: false,
+                    bytes: 0,
+                    preserved: false,
+                    replaced: true,
+                    committed_identity: None,
+                },
+                "{case_name}: swapped replacement must be reported as replaced=true"
+            );
+            assert_eq!(
+                fs::read(&canonical).expect("replacement file must remain on disk"),
+                valid_file_bytes,
+                "{case_name}: corrupt relabel must NEVER unlink the replacement file"
+            );
+            assert!(
+                manager.contains_in(&key, ColdGroup::DFlash2State),
+                "{case_name}: replacement index entry must remain intact"
+            );
+            let mut read_back = vec![0u8; 16];
+            assert!(
+                manager
+                    .load_state(key, fp, &layout, &[], &mut read_back)
+                    .is_some(),
+                "{case_name}: replacement file must remain readable via load_state"
+            );
+            assert_eq!(read_back, valid_payload);
+            assert!(manager.takes_tracked_writes());
+        }
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 2 Finding 2: `remove_if_identity` removes only a canonical file
+    /// carrying the exact expected `FileIdentity`, preserves a replacement file
+    /// carrying a different `FileIdentity` (along with its index entry & quota),
+    /// de-indexes a confirmed `NotFound`, and returns `Failed` (preserving file
+    /// and index) on transient `PermissionDenied`.
+    #[cfg(unix)]
+    #[test]
+    fn remove_if_identity_matches_exact_identity_preserves_replacement_and_handles_eacces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let root = temp_root("remove-if-identity");
+        let fp = fingerprint();
+        let manager = ColdCacheManager::open_at(root.clone(), GIB, 0, 2).unwrap();
+
+        // 1. Matching identity: unlinks file, de-indexes key, and decrements total_bytes.
+        let key1 = state_key(110);
+        let obj1 = state_object(key1, vec![64]);
+        let (tx, rx) = mpsc::channel();
+        manager
+            .enqueue_state(obj1, MakeRoom::Evict, tx.clone())
+            .unwrap();
+        assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+        let path1 = root.join(object_file_name(&key1, ColdGroup::DFlash2State));
+        let id1 = manager
+            .file_identity_for_test(&key1, ColdGroup::DFlash2State)
+            .expect("key1 identity");
+        assert!(manager.total_bytes() > 0);
+        assert_eq!(
+            manager.remove_if_identity(&key1, id1),
+            RemoveIdentityOutcome::Removed
+        );
+        assert!(!path1.exists());
+        assert!(!manager.contains_in(&key1, ColdGroup::DFlash2State));
+        assert_eq!(manager.total_bytes(), 0);
+        // Second call when already de-indexed returns AlreadyGoneOrReplaced.
+        assert_eq!(
+            manager.remove_if_identity(&key1, id1),
+            RemoveIdentityOutcome::AlreadyGoneOrReplaced
+        );
+
+        // 2. Different-identity replacement: leaves replacement file and index 100% untouched.
+        let key2 = state_key(111);
+        let mut obj2_old = state_object(key2, vec![64]);
+        obj2_old.payload.fill(0xAA);
+        let layout2 = obj2_old.layout.clone();
+        let label2_old = obj2_old.label.clone();
+        manager
+            .enqueue_state(obj2_old, MakeRoom::Evict, tx.clone())
+            .unwrap();
+        assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+        let old_id2 = manager
+            .file_identity_for_test(&key2, ColdGroup::DFlash2State)
+            .expect("old key2 identity");
+
+        let mut obj2_new = state_object(key2, vec![64]);
+        obj2_new.payload.fill(0xBB);
+        obj2_new.label.last_used = label2_old.last_used + 1;
+        let label2_new = obj2_new.label.clone();
+        let payload2_new = obj2_new.payload.clone();
+        manager
+            .enqueue_state(obj2_new, MakeRoom::Evict, tx.clone())
+            .unwrap();
+        assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+        let new_id2 = manager
+            .file_identity_for_test(&key2, ColdGroup::DFlash2State)
+            .expect("new key2 identity");
+        assert_ne!(old_id2, new_id2);
+        let bytes_after_replace = manager.total_bytes();
+        let path2 = root.join(object_file_name(&key2, ColdGroup::DFlash2State));
+
+        assert_eq!(
+            manager.remove_if_identity(&key2, old_id2),
+            RemoveIdentityOutcome::AlreadyGoneOrReplaced,
+            "stale FileIdentity must NOT delete replacement file or index entry"
+        );
+        assert!(path2.exists());
+        assert!(manager.contains_in(&key2, ColdGroup::DFlash2State));
+        assert_eq!(manager.total_bytes(), bytes_after_replace);
+        let mut read_buf = vec![0u8; 64];
+        assert_eq!(
+            manager.load_state(key2, fp, &layout2, &[], &mut read_buf),
+            Some(label2_new)
+        );
+        assert_eq!(read_buf, payload2_new);
+
+        // 3. Confirmed NotFound: de-indexes stale key and returns AlreadyGoneOrReplaced.
+        let key3 = state_key(112);
+        let obj3 = state_object(key3, vec![64]);
+        manager
+            .enqueue_state(obj3, MakeRoom::Evict, tx.clone())
+            .unwrap();
+        assert!(matches!(landed(&rx), Landed::State { ok: true, .. }));
+        let id3 = manager
+            .file_identity_for_test(&key3, ColdGroup::DFlash2State)
+            .expect("key3 identity");
+        let path3 = root.join(object_file_name(&key3, ColdGroup::DFlash2State));
+        fs::remove_file(&path3).unwrap();
+        assert_eq!(
+            manager.remove_if_identity(&key3, id3),
+            RemoveIdentityOutcome::AlreadyGoneOrReplaced
+        );
+        assert!(!manager.contains_in(&key3, ColdGroup::DFlash2State));
+        assert_eq!(manager.total_bytes(), bytes_after_replace);
+
+        // 4. Transient PermissionDenied: returns Failed, preserves file & index,
+        //    then succeeds with Removed once permissions return.
+        {
+            let _restore = RestoreDirMode(root.clone());
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+            let name2 = object_file_name(&key2, ColdGroup::DFlash2State);
+            if manager.shared.root.stat_identity_result(&name2).is_ok() {
+                // Skip chmod assertion if running as root (CAP_DAC_OVERRIDE).
+                drop(_restore);
+                drop(manager);
+                let _ = fs::remove_dir_all(root);
+                return;
+            }
+            assert_eq!(
+                manager.remove_if_identity(&key2, new_id2),
+                RemoveIdentityOutcome::Failed,
+                "transient PermissionDenied must return Failed without dropping index"
+            );
+        }
+        assert!(path2.exists());
+        assert!(manager.contains_in(&key2, ColdGroup::DFlash2State));
+        assert_eq!(manager.total_bytes(), bytes_after_replace);
+        assert_eq!(
+            manager.remove_if_identity(&key2, new_id2),
+            RemoveIdentityOutcome::Removed
+        );
+        assert!(!path2.exists());
+        assert!(!manager.contains_in(&key2, ColdGroup::DFlash2State));
+        assert_eq!(manager.total_bytes(), 0);
+
+        drop(manager);
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -33,8 +33,8 @@ use crate::cold_tier::{
     CheckpointFiles, CheckpointLoadGuard, ColdTierGeometry, build_model_fingerprint,
 };
 use crate::disk_tier::state_disk::{
-    KvPoolHandle, PersistStatus, Reclaimed, Staged, StateDiskCodec, StateDiskEngine, Tick,
-    WriteBehind, state_context,
+    EntryLiveCheck, KvPoolHandle, PersistStatus, Reclaimed, Staged, StateDiskCodec,
+    StateDiskEngine, Tick, WriteBehind, state_context,
 };
 use crate::disk_tier::store::{
     DiskCopy, Entry, EntryId, HybridStateStore, Lineage, StateBytes, StateClass, StoreHit,
@@ -1743,6 +1743,9 @@ impl Inkling2StateStore {
             return;
         };
         self.store.touch(id);
+        if let Some(disk) = self.disk.as_ref() {
+            disk.engine.touch_entry(&self.store, id);
+        }
         self.store.use_state(block);
         self.seq_used_blocks.insert(seq_id, block);
         if was_checkpoint {
@@ -1797,9 +1800,10 @@ impl Inkling2StateStore {
             RemoveEntry(Option<ColdCacheKey>),
         }
         let actions: Vec<(EntryId, Action)> = {
-            let Some(disk) = self.disk.as_ref() else {
+            let Some(disk) = self.disk.as_mut() else {
                 return changed;
             };
+            let tier_closed = disk.tier.is_closed();
             self.store
                 .entries()
                 .filter_map(|entry| {
@@ -1809,8 +1813,15 @@ impl Inkling2StateStore {
                         return None;
                     }
                     if copy.landed && copy.chain_owed {
-                        if disk.entry_disk_restorable(entry) {
-                            return Some((id, Action::MarkDurable));
+                        if !tier_closed && disk.engine.has_verify_backoff(id) {
+                            return None;
+                        }
+                        if !tier_closed && disk.entry_disk_restorable(entry) {
+                            match disk.engine.verify_landed_entry_live(&self.store, id) {
+                                EntryLiveCheck::Live => return Some((id, Action::MarkDurable)),
+                                EntryLiveCheck::Unverified => return None,
+                                EntryLiveCheck::Missing => {}
+                            }
                         }
                         return if entry.ram().is_none() {
                             Some((id, Action::RemoveEntry(Some(copy.key))))
@@ -3718,6 +3729,7 @@ impl Inkling2StateStore {
         if key != old_copy.key {
             return Staged::Refused;
         }
+        disk.engine.touch_kv_chain(entry);
         let relabel = mlx_paged_attn::ColdStateRelabel {
             key,
             fingerprint: disk.tier.state_fingerprint,
@@ -4592,6 +4604,9 @@ impl Inkling2StateStore {
             }
         }
         let retired = self.retire_unwritable_incomplete_disk_copies();
+        if retired {
+            self.reconcile_completed_disk_repairs();
+        }
         let demoted = self.demote_requested_ram();
         let any_landed = out.landed || relabel_out.landed;
         let any_resync = out.resync || relabel_out.resync;
@@ -4614,7 +4629,7 @@ impl Inkling2StateStore {
         coordinator: &Inkling2KVCacheCoordinator,
         deadline: Instant,
     ) -> bool {
-        if self.disk.as_ref().is_some_and(|d| !d.writable()) {
+        if self.disk.as_ref().is_some_and(|d| d.tier.is_closed()) {
             if self.retire_unwritable_incomplete_disk_copies() {
                 self.prune_entry_tracking();
                 self.sync_marks(coordinator);
@@ -4647,20 +4662,21 @@ impl Inkling2StateStore {
         } else {
             Vec::new()
         };
+        let retired = self.retire_unwritable_incomplete_disk_copies();
         let mut demoted = false;
-        if out.step.landed_all {
+        if out.step.landed_all || retired {
             self.reconcile_completed_disk_repairs();
             demoted = self.demote_requested_ram();
         }
-        if out.step.failed || out.step.landed_all || demoted {
+        if out.step.failed || out.step.landed_all || retired || demoted {
             self.prune_entry_tracking();
             self.sync_marks(coordinator);
         }
-        if out.step.landed_all {
+        if out.step.landed_all || retired {
             self.trim_ram_to_cap_inner(coordinator, None, &failed_ids);
         }
         self.sync_host_budget();
-        out.step.enqueued > 0 || out.step.landed_all || out.step.failed || demoted
+        out.step.enqueued > 0 || out.step.landed_all || out.step.failed || retired || demoted
     }
 
     /// Drive queued SSD upgrades/repairs (`PendingDiskUpgrade::InPlace` and `Repair`) whose
@@ -4788,7 +4804,7 @@ impl Inkling2StateStore {
             let Some(disk) = self.disk.as_mut() else {
                 return false;
             };
-            let kv_ref = disk.writable().then_some(&kv);
+            let kv_ref = (!disk.tier.is_closed()).then_some(&kv);
             let out = disk.engine.tick(&mut self.store, kv_ref, tick);
             let relabel_out = disk.poll_relabel(&mut self.store);
             disk.counters.offloads += out.state_landed_ok + relabel_out.landed_ok;
@@ -4825,6 +4841,9 @@ impl Inkling2StateStore {
             }
         }
         let retired = self.retire_unwritable_incomplete_disk_copies();
+        if retired {
+            self.reconcile_completed_disk_repairs();
+        }
         let demoted = self.demote_requested_ram();
         let any_progressed = out.progressed || relabel_out.landed;
         let any_resync = out.resync || relabel_out.resync;
@@ -4880,6 +4899,10 @@ impl Inkling2StateStore {
         };
         let has_work = |this: &Self, skipped: &HashSet<EntryId>| {
             let has_pending_write = this.disk.as_ref().is_some_and(|d| d.writing());
+            let has_pending_discard = this
+                .disk
+                .as_ref()
+                .is_some_and(|d| d.engine.has_pending_discard_cleanups());
             let has_owed_chain = this
                 .store
                 .entries()
@@ -4889,6 +4912,7 @@ impl Inkling2StateStore {
                 .as_ref()
                 .is_some_and(|d| d.writable() && d.write_behind.snapshot().waiting > 0);
             has_pending_write
+                || has_pending_discard
                 || has_owed_chain
                 || has_waiting_wb
                 || has_pending_upgrades(this, skipped)
@@ -4913,6 +4937,14 @@ impl Inkling2StateStore {
                     }
                 }
                 let has_pending_write = this.disk.as_ref().is_some_and(|d| d.writing());
+                let has_pending_discard = this
+                    .disk
+                    .as_ref()
+                    .is_some_and(|d| d.engine.has_pending_discard_cleanups());
+                let has_exhausted_discard = this
+                    .disk
+                    .as_ref()
+                    .is_some_and(|d| d.engine.has_exhausted_discard_cleanups());
                 let has_owed_chain = this
                     .store
                     .entries()
@@ -4925,6 +4957,8 @@ impl Inkling2StateStore {
                 disk_writable
                     && failed.is_empty()
                     && !has_pending_write
+                    && !has_pending_discard
+                    && !has_exhausted_discard
                     && !has_owed_chain
                     && !has_waiting_wb
                     && this.pending_disk_upgrades.is_empty()
@@ -4963,11 +4997,15 @@ impl Inkling2StateStore {
             if Instant::now() >= deadline {
                 return finalize_and_check(self, &failed_entries, &retryable_wb_refusals);
             }
-            let (writable, writing) = self
-                .disk
-                .as_ref()
-                .map_or((false, false), |d| (d.writable(), d.writing()));
-            if !writable && !writing {
+            let (writable, writing, has_pending_discard) =
+                self.disk.as_ref().map_or((false, false, false), |d| {
+                    (
+                        d.writable(),
+                        d.writing(),
+                        d.engine.has_pending_discard_cleanups(),
+                    )
+                });
+            if !writable && !writing && !has_pending_discard {
                 return finalize_and_check(self, &failed_entries, &retryable_wb_refusals);
             }
             let wb_waiting_before = self
@@ -5049,7 +5087,7 @@ impl Inkling2StateStore {
             let Some(disk) = self.disk.as_ref() else {
                 return finalize_and_check(self, &failed_entries, &retryable_wb_refusals);
             };
-            if !disk.writable() && !disk.writing() {
+            if !disk.writable() && !disk.writing() && !disk.engine.has_pending_discard_cleanups() {
                 return finalize_and_check(self, &failed_entries, &retryable_wb_refusals);
             }
             if !disk.await_landing(deadline) {
@@ -5068,6 +5106,9 @@ impl Inkling2StateStore {
         let mut all_flushed = true;
         if persistent {
             all_flushed = self.flush_to_disk(coordinator, deadline);
+            if let Some(disk) = self.disk.as_mut() {
+                disk.engine.note_abandoned_discard_cleanups();
+            }
         }
         if let Some(disk) = self.disk.as_ref() {
             all_flushed &= disk.tier.close(deadline);
@@ -5087,7 +5128,11 @@ impl Inkling2StateStore {
             self.sync_marks(coordinator);
         }
         self.sync_host_budget();
-        all_flushed
+        let cleanups_ok = self
+            .disk
+            .as_ref()
+            .is_none_or(|d| !d.engine.has_exhausted_discard_cleanups());
+        all_flushed && cleanups_ok
     }
 
     /// Load an entry's [`Inkling2StateAnchor`] — either from RAM (instant clone) or by reading
@@ -5100,6 +5145,9 @@ impl Inkling2StateStore {
         if let Some(ram) = self.store.get(id).and_then(Entry::ram).cloned() {
             self.demote_ram_on_durable.remove(&id);
             self.ram_hits += 1;
+            if let Some(disk) = self.disk.as_ref() {
+                disk.engine.touch_entry(&self.store, id);
+            }
             return Some((ram, false));
         }
         // Register a `ReadWait` guard before polling/waiting so any `poll_offload` ->
@@ -5159,7 +5207,17 @@ impl Inkling2StateStore {
 
     /// Adopt complete `(state blob + 8-layer Global KV chain)` entries from a persistent tier
     /// on startup using the shared [`StateDiskEngine::adopt_all`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn adopt_all(&mut self) -> u64 {
+        self.adopt_all_with_tokenizer(None)
+    }
+
+    /// Adopt complete `(state blob + 8-layer Global KV chain)` entries from a persistent tier
+    /// on startup and seed `tokenizer`'s `TurnTokenHistory` with non-checkpoint lineages.
+    pub(crate) fn adopt_all_with_tokenizer(
+        &mut self,
+        tokenizer: Option<&crate::tokenizer::Qwen3Tokenizer>,
+    ) -> u64 {
         let has_dw_span = self
             .resolve_geometry()
             .is_some_and(|g| g.draft_window_span_bytes > 0);
@@ -5186,6 +5244,9 @@ impl Inkling2StateStore {
                 if !is_checkpoint {
                     self.mark_prompt_head(id);
                 }
+            }
+            if let Some(tokenizer) = tokenizer {
+                crate::disk_tier::state_disk::seed_adopted_history(&self.store, tokenizer, true);
             }
         }
         self.sync_host_budget();
@@ -13602,5 +13663,282 @@ mod tests {
             s3.assert_ssd_restores(&query_fail, salt_fail, Some(id_fail), None);
             assert!(s3.close());
         }
+    }
+
+    /// Round 4 Finding 1: After `tracked_failed` stops tracked writes (`!disk.writable()` while
+    /// `!tier.is_closed()`):
+    /// 1. A landed Inkling2 anchor in `verify_backoff` under transient `PermissionDenied` MUST
+    ///    keep `chain_owed == true`, keep its RAM copy (never falsely marked durable by
+    ///    `retire_unwritable_incomplete_disk_copies`), and keep `verify_backoff` scheduled.
+    /// 2. Once `PermissionDenied` clears and `verify_backoff` expires, `tick()` runs read-only
+    ///    `chain_step` verification, clears `chain_owed == false`, clears `verify_backoff`, and
+    ///    allows demotion/restore from SSD.
+    /// 3. If a landed `chain_owed` anchor's backing file was deleted on disk while still indexed
+    ///    (`entry_disk_restorable == true`), BOTH `Tick::Poll` (`retire_unwritable_incomplete_disk_copies`)
+    ///    and `Tick::Full` (`engine.chain_step`) drop the stale disk copy and retain its RAM copy
+    ///    instead of falsely marking durable.
+    #[cfg(unix)]
+    #[test]
+    fn inkling2_read_only_verify_after_tracked_failed_preserves_ram_on_eacces_and_missing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !crate::engine::persistence::paged_kv_backend_available() {
+            return;
+        }
+
+        struct RestoreDirMode(std::path::PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let fx = StateDiskTestFixture::new(
+            "r4-1-inkling2-verify-tracked-failed",
+            b"r4-1-inkling2-verify-tracked-failed-v1",
+            Some(10.0),
+        )
+        .with_paged(1024, 4);
+        WRITE_BEHIND_MIN_TOKENS_OVERRIDE.with(|c| c.set(Some(64)));
+
+        let mut s = fx.open(128u64 << 20, None);
+        s.store.set_ram_cap(16);
+        let backoff = Duration::from_millis(200);
+        s.disk_mut()
+            .engine
+            .set_relabel_retry_backoff_for_test(backoff);
+
+        let salt_a = 0x7101u64;
+        let salt_b1 = 0x7102u64;
+        let salt_b2 = 0x7103u64;
+        let salt_c = 0x7104u64;
+        let tokens_a: Vec<u32> = (9100u32..9196u32).collect();
+        let tokens_b1: Vec<u32> = (9200u32..9296u32).collect();
+        let tokens_b2: Vec<u32> = (9300u32..9396u32).collect();
+        let tokens_c: Vec<u32> = (9400u32..9496u32).collect();
+        let mut query_a = tokens_a[..80].to_vec();
+        query_a.extend(9910u32..9920u32);
+
+        // 1. Land anchors A, B1, and B2 on SSD while retaining their RAM copies.
+        let id_a = s.capture_ord_no_wb(&fx.conv, 1, &tokens_a, 64, salt_a);
+        let id_b1 = s.capture_ord_no_wb(&fx.conv, 2, &tokens_b1, 64, salt_b1);
+        let id_b2 = s.capture_ord_no_wb(&fx.conv, 3, &tokens_b2, 64, salt_b2);
+        let id_c = s.capture_ord_no_wb(&fx.conv, 4, &tokens_c, 64, salt_c);
+        s.coord.release_request_all(1).expect("release 1");
+        s.coord.release_request_all(2).expect("release 2");
+        s.coord.release_request_all(3).expect("release 3");
+        s.coord.release_request_all(4).expect("release 4");
+
+        for (id, label) in [(id_a, "A"), (id_b1, "B1"), (id_b2, "B2")] {
+            assert!(s.stage(id), "stage {label}");
+            s.await_landed(id, label);
+            assert!(s.entry(id).ram().is_some(), "{label} keeps RAM");
+            assert!(
+                s.entry(id)
+                    .disk()
+                    .is_some_and(|c| c.landed && !c.chain_owed),
+                "{label} landed durable"
+            );
+        }
+
+        let root_dir = s.manager().root().to_path_buf();
+        let key_a = s.disk_copy(id_a).key;
+        let key_b1 = s.disk_copy(id_b1).key;
+        let key_b2 = s.disk_copy(id_b2).key;
+        let state_path_a = root_dir.join(format!(
+            "{}.{}.safetensors",
+            key_a.to_hex(),
+            ColdGroup::DFlash2State.label()
+        ));
+        let state_path_b1 = root_dir.join(format!(
+            "{}.{}.safetensors",
+            key_b1.to_hex(),
+            ColdGroup::DFlash2State.label()
+        ));
+        let state_path_b2 = root_dir.join(format!(
+            "{}.{}.safetensors",
+            key_b2.to_hex(),
+            ColdGroup::DFlash2State.label()
+        ));
+
+        // 2. Mark A as `chain_owed = true` with RAM demotion requested so any premature
+        //    `chain_owed = false` would immediately drop A's RAM copy, then induce real
+        //    Unix `PermissionDenied` so A enters `verify_backoff`.
+        s.store.store.disk_mut(id_a).unwrap().chain_owed = true;
+        s.store.request_ram_demote_on_durable(id_a);
+        {
+            let _restore = RestoreDirMode(root_dir.clone());
+            std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 0o000");
+            if std::fs::metadata(&state_path_a).is_ok() {
+                // Running as root: chmod 0o000 cannot induce EACCES.
+                drop(_restore);
+                let _ = s.close();
+                return;
+            }
+            let _ = s.store.tick(&s.coord, Tick::Full { command_pages: 0 });
+        }
+        assert!(
+            s.disk().engine.has_verify_backoff(id_a),
+            "transient PermissionDenied must record A in verify_backoff"
+        );
+        assert!(
+            s.entry(id_a)
+                .disk()
+                .is_some_and(|c| c.landed && c.chain_owed),
+            "A must stay chain_owed while unverified"
+        );
+        assert!(
+            s.entry(id_a).ram().is_some(),
+            "A must retain RAM while unverified"
+        );
+
+        // 3. Trip `tracked_failed` via an unrelated non-space `sync_dir` EIO on C so
+        //    `!disk.writable()` while `!tier.is_closed()`.
+        s.manager()
+            .set_dir_sync_override_for_test(Some(Box::new(|| {
+                Err(std::io::Error::other("injected unrelated sync_dir EIO"))
+            })));
+        assert!(s.stage(id_c), "stage C to trip tracked_failed");
+        s.await_writing("C write failure trips tracked_failed");
+        s.manager().set_dir_sync_override_for_test(None);
+        assert!(
+            !s.disk().writable(),
+            "unrelated EIO must trip tracked_failed"
+        );
+        assert!(!s.disk().tier.is_closed(), "tier must stay open for reads");
+
+        // 4. While `PermissionDenied` persists after `tracked_failed`:
+        //    - `tick()` BEFORE and AFTER backoff expiry must NOT clear `chain_owed` and
+        //      must NOT drop A's RAM copy!
+        {
+            let _restore = RestoreDirMode(root_dir.clone());
+            std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 0o000");
+
+            let _ = s.store.tick(&s.coord, Tick::Full { command_pages: 0 });
+            assert!(
+                s.entry(id_a)
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed),
+                "tick() under EACCES after tracked_failed must not clear chain_owed"
+            );
+            assert!(
+                s.entry(id_a).ram().is_some(),
+                "tick() under EACCES after tracked_failed must retain A's RAM"
+            );
+            let retry_at = s
+                .disk()
+                .engine
+                .next_verify_retry_at(&s.store.store)
+                .expect("verify_backoff must stay scheduled after tracked_failed");
+
+            // Wait past backoff while EACCES still persists -> read-only retry sees EACCES
+            // again, refreshes verify_backoff, and keeps chain_owed + RAM intact.
+            let now = Instant::now();
+            if retry_at > now {
+                std::thread::sleep((retry_at - now) + Duration::from_millis(20));
+            }
+            let _ = s.store.tick(&s.coord, Tick::Full { command_pages: 0 });
+            assert!(
+                s.entry(id_a)
+                    .disk()
+                    .is_some_and(|c| c.landed && c.chain_owed),
+                "re-verification under persistent EACCES must keep chain_owed == true"
+            );
+            assert!(
+                s.entry(id_a).ram().is_some(),
+                "re-verification under persistent EACCES must keep A's RAM copy"
+            );
+            assert!(
+                s.disk()
+                    .engine
+                    .next_verify_retry_at(&s.store.store)
+                    .is_some(),
+                "re-verification under persistent EACCES must refresh verify_backoff"
+            );
+        }
+
+        // 5. Clear `PermissionDenied` and wait for A's refreshed backoff -> `tick()` runs
+        //    read-only `chain_step` verification, clears `chain_owed == false`, clears
+        //    `verify_backoff`, safely demotes RAM, and restores cleanly from SSD.
+        let retry_at = s
+            .disk()
+            .engine
+            .next_verify_retry_at(&s.store.store)
+            .expect("A's refreshed verify_backoff deadline");
+        let now = Instant::now();
+        if retry_at > now {
+            std::thread::sleep((retry_at - now) + Duration::from_millis(20));
+        }
+        assert!(
+            s.store.tick(&s.coord, Tick::Full { command_pages: 0 }),
+            "tick() after EACCES clears must complete read-only verification"
+        );
+        assert!(
+            s.entry(id_a)
+                .disk()
+                .is_some_and(|c| c.landed && !c.chain_owed),
+            "read-only verification after tracked_failed must clear chain_owed == false"
+        );
+        assert_eq!(
+            s.disk().engine.next_verify_retry_at(&s.store.store),
+            None,
+            "verify_backoff must clear once read-only verification succeeds"
+        );
+        assert!(
+            s.entry(id_a).ram().is_none(),
+            "demote_ram_on_durable may drop RAM only after real verification succeeds"
+        );
+        s.coord.release_all_and_purge().expect("purge hot KV");
+        s.assert_ssd_restores(&query_a, salt_a, Some(id_a), None);
+
+        // 6. Missing backing files while still indexed (`entry_disk_restorable == true`)
+        //    after `tracked_failed`:
+        //    - B1 via `Tick::Poll` (`retire_unwritable_incomplete_disk_copies` ->
+        //      `verify_landed_entry_live`)
+        //    - B2 via `Tick::Full` (`engine.chain_step` -> `verify_live_and_touch`)
+        //    Both MUST drop the stale disk copy and retain RAM instead of falsely marking durable!
+        std::fs::remove_file(&state_path_b1).expect("delete B1 state file");
+        assert!(
+            s.disk().entry_disk_restorable(s.entry(id_b1)),
+            "B1 must still appear indexed before file verification"
+        );
+        s.store.store.disk_mut(id_b1).unwrap().chain_owed = true;
+        s.store.request_ram_demote_on_durable(id_b1);
+        assert!(
+            s.store.tick(&s.coord, Tick::Poll),
+            "Tick::Poll must retire B1's stale disk copy via verify_landed_entry_live"
+        );
+        assert!(
+            s.entry(id_b1).disk().is_none(),
+            "missing B1 backing file must drop stale disk copy instead of marking durable"
+        );
+        assert!(
+            s.entry(id_b1).ram().is_some(),
+            "missing B1 backing file must retain RAM copy"
+        );
+
+        std::fs::remove_file(&state_path_b2).expect("delete B2 state file");
+        assert!(
+            s.disk().entry_disk_restorable(s.entry(id_b2)),
+            "B2 must still appear indexed before file verification"
+        );
+        s.store.store.disk_mut(id_b2).unwrap().chain_owed = true;
+        s.store.request_ram_demote_on_durable(id_b2);
+        assert!(
+            s.store.tick(&s.coord, Tick::Full { command_pages: 0 }),
+            "Tick::Full must drop B2's stale disk copy via read-only chain_step"
+        );
+        assert!(
+            s.entry(id_b2).disk().is_none(),
+            "missing B2 backing file must drop stale disk copy instead of marking durable"
+        );
+        assert!(
+            s.entry(id_b2).ram().is_some(),
+            "missing B2 backing file must retain RAM copy"
+        );
+
+        let _ = s.close();
     }
 }

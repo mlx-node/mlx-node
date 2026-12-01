@@ -144,6 +144,47 @@ impl PagedPrefix for Qwen35PrefixState {
 }
 
 impl Qwen35Inner {
+    /// Normalize and install per-sequence explicit structural prefix
+    /// breakpoints for `seq_id`, flooring raw offsets to `block_size` and
+    /// retaining strictly positive offsets up to `((prompt_tokens - 1) / bs) * bs`.
+    pub(crate) fn set_seq_prefix_breakpoints_inner(
+        &mut self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        breakpoints: &[u32],
+    ) {
+        let Some(block_size) = self
+            .paged_adapter
+            .as_ref()
+            .map(PagedKVCacheAdapter::block_size)
+        else {
+            self.dflash2_states.clear_seq_prefix_breakpoints(seq_id);
+            return;
+        };
+        self.dflash2_states.set_seq_prefix_breakpoints(
+            seq_id,
+            prompt_tokens,
+            block_size,
+            breakpoints,
+        );
+    }
+
+    /// Return normalized per-sequence structural prefix breakpoints strictly
+    /// inside `(cached_prefix, prompt_tokens)` in ascending order.
+    pub(crate) fn extra_prefill_breaks_for_seq(
+        &self,
+        seq_id: SeqId,
+        prompt_tokens: u32,
+        cached_prefix: u32,
+    ) -> Vec<u32> {
+        self.dflash2_states
+            .seq_prefix_breakpoints(seq_id)
+            .iter()
+            .copied()
+            .filter(|&b| b > cached_prefix && b < prompt_tokens)
+            .collect()
+    }
+
     /// The `prepare_turn_…` + `prepare_dense_gdn_prefix_state` block that
     /// opens a dense paged turn. `dflash2_hit` is a DFlash2 turn's reusable
     /// prefix: the prepare then books nothing past it.
@@ -597,6 +638,19 @@ impl Qwen35Inner {
                 checkpoints,
             )) => {
                 crate::models::qwen3_5::dflash2_turn::end_scheduled_draft_run(self, run, true)?;
+                if let Err(err) =
+                    crate::models::qwen3_5::dflash2_turn::maybe_publish_exact_block_prompt_checkpoint(
+                        self,
+                        seq,
+                        end,
+                        prefix.full_tokens.len(),
+                    )
+                {
+                    tracing::warn!(
+                        target: "mlx_core::inference",
+                        "scheduled DFlash2 seq {seq} exact-block prompt checkpoint at {end} failed: {err}"
+                    );
+                }
                 self.publish_dense_gdn_materialized_prefix_checkpoint(
                     &prefix.full_tokens,
                     prefix.cache_salt,
@@ -976,6 +1030,74 @@ impl crate::models::qwen3_5::paged_forward::PrefillTarget<DecoderLayer> for Qwen
     }
 }
 
+impl Qwen35Inner {
+    /// Validate and promote a rolling decode `StateClass::Checkpoint` handed
+    /// off by `scheduled_turn_closed` into a durable `StateClass::Ordinary`
+    /// turn-end state once `finalize_turn_keep_live_per_block` has registered
+    /// the turn's full blocks.
+    ///
+    /// Returns `true` if the entry was valid and promoted (or was already
+    /// `Ordinary`), `false` if it was stale/invalid (for example after a
+    /// `reconcile_paged_request_tokens` rollback below its depth) so the caller
+    /// can retire it.
+    fn promote_pending_turn_end_checkpoint(
+        &mut self,
+        cp_id: crate::models::qwen3_5::dflash2_state::store::EntryId,
+        cp_pub: u64,
+        cache_salt: u64,
+    ) -> bool {
+        if self.paged_gdn_state_dirty {
+            return false;
+        }
+        let Some((depth, was_checkpoint)) = (|| {
+            let adapter = self.paged_adapter.as_ref()?;
+            let block_size = adapter.block_size().max(1) as usize;
+            let req_tokens = adapter.request_tokens();
+            let last_full_block = (req_tokens.len() / block_size) * block_size;
+            let entry = self.dflash2_states.store.get(cp_id)?;
+            if entry.publication() != cp_pub || entry.salt() != cache_salt {
+                return None;
+            }
+            let depth = entry.depth();
+            if depth == 0
+                || depth > last_full_block
+                || !adapter.prefix_cached(entry.mark())
+                || entry.tokens() != &req_tokens[..depth]
+            {
+                return None;
+            }
+            Some((depth, entry.checkpoint()))
+        })() else {
+            return false;
+        };
+        let depth_u32 = u32::try_from(depth).unwrap_or(u32::MAX);
+        let now = crate::models::qwen3_5::dflash2_state::disk::clock(&*self);
+        let states = &mut self.dflash2_states;
+        states.store.reuse(cp_id, false);
+        if was_checkpoint {
+            if let Some(disk) = states.disk.as_mut() {
+                disk.engine.promote_disk_checkpoint(&states.store, cp_id);
+            }
+            states.counters.replay_state_publications += 1;
+        }
+        // Enqueue write-behind idempotently for any valid turn-end handoff that
+        // does not yet have a disk copy (for example when a preempted peer
+        // already promoted the shared RAM checkpoint to Ordinary without
+        // scheduling write-behind).
+        if states
+            .store
+            .get(cp_id)
+            .is_some_and(|entry| entry.disk().is_none())
+        {
+            crate::models::qwen3_5::dflash2_state::write_behind::published_with_head(
+                states, cp_id, depth_u32, now, false,
+            );
+        }
+        self.sync_gdn_state_marks();
+        true
+    }
+}
+
 impl PagedBackend for Qwen35Inner {
     type PagedDecode<'a>
         = PagedStepper<Qwen35PagedDecode<'a>>
@@ -1212,13 +1334,14 @@ impl PagedBackend for Qwen35Inner {
             .paged_adapter
             .as_ref()
             .and_then(PagedKVCacheAdapter::active_seq_id);
+        let seq_id = self.active_scheduled_seq.unwrap_or(0);
+        let pending_cp = self
+            .dflash2_states
+            .pending_turn_end_checkpoints
+            .remove(&seq_id);
         // A DFlash2 turn's lane is released at its end (Splash
         // `Engine::release`): its states are the published ones.
-        let dflash2 = self.dflash2.is_some()
-            && self
-                .dflash2_states
-                .turns
-                .contains_key(&self.active_scheduled_seq.unwrap_or(0));
+        let dflash2 = self.dflash2.is_some() && self.dflash2_states.turns.contains_key(&seq_id);
         let mut release_pending = false;
         let mut finalize_error = match self.paged_adapter.as_mut() {
             Some(adapter) if reuse_cache && !dflash2 => {
@@ -1256,6 +1379,21 @@ impl PagedBackend for Qwen35Inner {
             crate::models::qwen3_5::dflash2_turn::log_turn_end("release");
             finalize_error = finalize_error.or(adapter.release_request().err());
         }
+        if let Some((cp_id, cp_pub)) = pending_cp {
+            let promoted = if reuse_cache && !dflash2 && finalize_error.is_none() {
+                self.promote_pending_turn_end_checkpoint(cp_id, cp_pub, cache_salt)
+            } else {
+                false
+            };
+            if !promoted
+                && crate::models::qwen3_5::dflash2_turn::retire_disposable_checkpoint(
+                    &mut self.dflash2_states,
+                    (cp_id, cp_pub),
+                )
+            {
+                self.sync_gdn_state_marks();
+            }
+        }
         crate::models::qwen3_5::dflash2_turn::end_turn_states(self);
         if dflash2 {
             let fresh = self.fresh_dflash2_layer_caches();
@@ -1273,6 +1411,18 @@ impl PagedBackend for Qwen35Inner {
     fn abort_paged_turn(&mut self) {
         self.want_paged_mtp_prompt_hidden = false;
         self.pending_prompt_hidden = None;
+        let seq_id = self.active_scheduled_seq.unwrap_or(0);
+        if let Some(cp) = self
+            .dflash2_states
+            .pending_turn_end_checkpoints
+            .remove(&seq_id)
+            && crate::models::qwen3_5::dflash2_turn::retire_disposable_checkpoint(
+                &mut self.dflash2_states,
+                cp,
+            )
+        {
+            self.sync_gdn_state_marks();
+        }
         // Hybrid error-path teardown: K/V and GDN may have advanced by
         // different amounts, so a bare adapter release would leave a false-live
         // recurrent session behind. Never register / keep live; invalidate all
@@ -1403,23 +1553,34 @@ impl PagedBackend for Qwen35Inner {
         // history equals the adapter cursor (the final/terminal forward was
         // skipped), so `surplus` is 0 and this is a true no-op for dense — but
         // the rollback is kept as the defensive contract the trait mandates.
+        let seq_id = self.active_scheduled_seq.unwrap_or(0);
         let Some(adapter) = self.paged_adapter.as_mut() else {
             return true;
         };
+        let mut rolled_back = false;
         if let Err((surplus, e)) = crate::engine::paged_epilogue::reconcile_paged_surplus(
             adapter.request_tokens().len(),
             prompt_len,
             generated.len(),
             _keep_all,
             crate::engine::paged_epilogue::FinalTokenPolicy::AlwaysDrop,
-            |n| adapter.rollback_last_tokens(n),
+            |n| {
+                if n > 0 {
+                    rolled_back = true;
+                }
+                adapter.rollback_last_tokens(n)
+            },
         ) {
             tracing::warn!(
                 target: "mlx_core::qwen3_5::paged",
                 "reconcile_paged_request_tokens: rollback_last_tokens({surplus}) failed \
                  (finalize releases the request; next turn cold-prefills): {e}",
             );
+            self.dflash2_states.seq_committed_chains.remove(&seq_id);
             return false;
+        }
+        if rolled_back {
+            self.dflash2_states.seq_committed_chains.remove(&seq_id);
         }
         true
     }

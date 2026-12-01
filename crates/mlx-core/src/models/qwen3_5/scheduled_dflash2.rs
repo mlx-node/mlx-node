@@ -11,7 +11,7 @@ use super::dflash2::{
     DFlash2ContextCache, DFlash2Model, DenseTargetView, SelectorPath,
 };
 use super::dflash2_decode::{DraftedProposals, draft_greedy_block, full_verify_ids, propose_block};
-use super::dflash2_state::paged::{DraftLane, OpenVerify};
+use super::dflash2_state::paged::{DraftLane, OpenVerify, PendingBoundary};
 use super::gated_delta_net::GdnLayerTape;
 use super::gdn_blob::GdnStateBlobs;
 use super::model::{LentRecurrent, Qwen35Inner};
@@ -204,6 +204,7 @@ fn open_wave(
             ids: ids.clone(),
             lanes: group.len(),
             planes_calls,
+            pending_boundary: None,
         });
         logits.push(lane_logits);
     }
@@ -1016,6 +1017,113 @@ pub(crate) fn patch_verify_tokens(
     LaneVerify(inner).patch_scheduled_verify_tokens(seq_id, &full)
 }
 
+/// Compute `(boundary, delta)` if committing `keep > 0` rows for `seq` crosses
+/// a KV block boundary with a complete contiguous `seq_windows[seq]` at `prev`.
+fn crossed_decode_boundary(inner: &Qwen35Inner, seq: u32, keep: usize) -> Option<(usize, usize)> {
+    if keep == 0 || !inner.dflash2_replay_state_exact() {
+        return None;
+    }
+    let block_size = inner
+        .paged_adapter
+        .as_ref()
+        .map_or(0, PagedKVCacheAdapter::block_size) as usize;
+    if block_size == 0 {
+        return None;
+    }
+    if !inner
+        .dflash2_states
+        .turns
+        .get(&seq)
+        .is_some_and(|turn| turn.reuse)
+    {
+        return None;
+    }
+    let prev = inner
+        .dflash2_states
+        .seq_lanes
+        .get(&seq)
+        .and_then(|lane| usize::try_from(lane.next_position).ok())?;
+    let next = prev + keep;
+    let boundary = (next / block_size) * block_size;
+    let delta = boundary.saturating_sub(prev);
+    let win_ok = boundary > prev
+        && delta <= DFLASH2_VERIFY_ROWS
+        && inner
+            .dflash2_states
+            .seq_windows
+            .get(&seq)
+            .is_some_and(|win| {
+                u32::try_from(prev).ok() == Some(win.end())
+                    && u32::try_from(boundary)
+                        .ok()
+                        .is_some_and(|b| win.begin() <= b.saturating_sub(win.slots()))
+            });
+    win_ok.then_some((boundary, delta))
+}
+
+/// Flush optional `seq_windows` arrays for committed lanes in a barrier
+/// separate from the mandatory GDN + draft-ring commit barrier. If the batched
+/// flush fails, isolate the fault per lane so healthy peers keep their windows
+/// and decode waves never fail because of optional checkpoint window state.
+pub(crate) fn flush_optional_decode_windows(inner: &mut Qwen35Inner, seqs: &[u32]) {
+    if seqs.is_empty() {
+        return;
+    }
+    if seqs.len() > 1 {
+        let mut owned: Vec<MxArray> = Vec::new();
+        for &seq in seqs {
+            if let Some(window) = inner.dflash2_states.seq_windows.get(&seq) {
+                let mut arrays: Vec<&MxArray> = Vec::new();
+                window.collect_arrays(&mut arrays);
+                for arr in arrays {
+                    if !arr.is_available() {
+                        owned.push(arr.clone());
+                    }
+                }
+            }
+        }
+        if owned.is_empty() {
+            return;
+        }
+        let refs: Vec<&MxArray> = owned.iter().collect();
+        if MxArray::flush_graph_barrier_with_context(&refs, "scheduled_dflash2_commit_windows")
+            .is_ok()
+        {
+            return;
+        }
+    }
+    // Single-lane path or batched-window fault isolation: evaluate each lane's
+    // window independently and replace ONLY the lane(s) whose window buffer
+    // failed with a fresh materialized buffer (`end = 0`) so the next cycle
+    // recovers cleanly without retaining a broken lazy graph node or failing
+    // healthy peers.
+    let mut failed = 0u64;
+    for &seq in seqs {
+        let eval_err = inner
+            .dflash2_states
+            .seq_windows
+            .get(&seq)
+            .and_then(|window| window.eval().err());
+        if let Some(err) = eval_err {
+            tracing::warn!(
+                target: "mlx_core::inference",
+                "scheduled DFlash2 seq {seq} optional draft window flush failed (replacing window): {err}"
+            );
+            inner.dflash2_states.seq_windows.remove(&seq);
+            if let Some(draft) = inner.dflash2.as_ref()
+                && let Ok(fresh) = draft.config.context_window()
+            {
+                inner.dflash2_states.seq_windows.insert(seq, fresh);
+            }
+            failed += 1;
+        }
+    }
+    inner
+        .dflash2_states
+        .counters
+        .checkpoint_publication_failures += failed;
+}
+
 /// Closes each lane's verify keeping `keep` rows (cursor, GDN parity, ring
 /// append of the kept taps), then flushes all kept lanes' newly mutated cache
 /// and ring arrays in ONE checked batched graph barrier (safe on CUDA and
@@ -1024,12 +1132,36 @@ pub(crate) fn commit(
     inner: &mut Qwen35Inner,
     rows: &[ScheduledVerifyCommit],
 ) -> Result<Vec<Result<()>>> {
-    let results = LaneVerify(inner).commit_scheduled_rows(rows)?;
+    // In a multi-lane wave, pre-lease any already-stored boundary checkpoint
+    // that a lane is about to deduplicate BEFORE any earlier lane in the wave
+    // runs governor reservation/retry retirement.
+    if rows.len() > 1 {
+        for row in rows {
+            if let Some((boundary, _)) = crossed_decode_boundary(inner, row.seq_id, row.keep) {
+                super::dflash2_turn::pre_lease_scheduled_decode_dedup(inner, row.seq_id, boundary);
+            }
+        }
+    }
+    let results = match LaneVerify(inner).commit_scheduled_rows(rows) {
+        Ok(results) => results,
+        Err(err) => {
+            for row in rows {
+                super::dflash2_turn::release_pending_dedup_checkpoint(inner, row.seq_id);
+            }
+            return Err(err);
+        }
+    };
     let mut owned: Vec<MxArray> = Vec::new();
+    let mut kept_seqs: Vec<u32> = Vec::new();
     for (row, result) in rows.iter().zip(&results) {
+        // Every lane's same-wave dedup lease must be consumed by
+        // `dedup_scheduled_decode_checkpoint` during tap commit; release any
+        // leftover lease on error, zero-keep, or skipped window update.
+        super::dflash2_turn::release_pending_dedup_checkpoint(inner, row.seq_id);
         if result.is_err() || row.keep == 0 {
             continue;
         }
+        kept_seqs.push(row.seq_id);
         HybridSchedulerBackend::activate_paged_seq(inner, row.seq_id)?;
         let mut arrays: Vec<&MxArray> = Vec::new();
         crate::models::forward::CollectCacheArrays::collect_arrays(&inner.caches, &mut arrays);
@@ -1046,6 +1178,7 @@ pub(crate) fn commit(
         let refs: Vec<&MxArray> = owned.iter().collect();
         MxArray::flush_graph_barrier_with_context(&refs, "scheduled_dflash2_commit")?;
     }
+    flush_optional_decode_windows(inner, &kept_seqs);
     Ok(results)
 }
 
@@ -1056,6 +1189,7 @@ pub(crate) fn commit(
 /// the frontier.
 pub(crate) fn end_lane(inner: &mut Qwen35Inner, seq: u32) {
     timeline::end_lane(seq);
+    super::dflash2_turn::release_pending_dedup_checkpoint(inner, seq);
     if !inner.dflash2_states.seq_lanes.contains_key(&seq) {
         return;
     }
@@ -1176,14 +1310,215 @@ impl SpecPagedCache for DFlash2Cache<'_> {
     }
 }
 
+/// Whether `seq` is actively tracking its 4-bit draft context window during
+/// decode for rolling block-boundary checkpoint capture.
+fn wants_decode_window_update(inner: &Qwen35Inner, seq: u32) -> bool {
+    inner
+        .dflash2_states
+        .turns
+        .get(&seq)
+        .is_some_and(|turn| turn.reuse)
+        && inner.dflash2_states.seq_windows.contains_key(&seq)
+}
+
+/// Update `seq_windows[seq]` with `fused_keep` (`[1, keep, hidden]`) at `prev`,
+/// and execute any claimed [`PendingBoundary`] action (deduplicating an
+/// existing entry or detaching an exact window snapshot at `boundary` and
+/// publishing a rolling decode `StateClass::Checkpoint` under its governor
+/// reservation).
+fn record_decode_window_and_checkpoint(
+    inner: &mut Qwen35Inner,
+    seq: u32,
+    prev: i32,
+    keep: usize,
+    fused_keep: &MxArray,
+    pending_boundary: Option<PendingBoundary>,
+) {
+    if keep == 0
+        || !inner
+            .dflash2_states
+            .turns
+            .get(&seq)
+            .is_some_and(|turn| turn.reuse)
+    {
+        super::dflash2_turn::release_pending_dedup_checkpoint(inner, seq);
+        return;
+    }
+    let Ok(prev_u32) = u32::try_from(prev) else {
+        super::dflash2_turn::release_pending_dedup_checkpoint(inner, seq);
+        return;
+    };
+    enum PostWindowAction {
+        None,
+        ReleaseDedup,
+        Dedup(super::dflash2_state::store::EntryId),
+        Publish {
+            boundary: usize,
+            linear: Vec<super::layer_cache::Qwen3_5LayerCache>,
+            window_snap: super::draft_context::DraftContextWindow,
+            reservation: Option<crate::engine::governor::governor::Reservation<'static>>,
+        },
+    }
+    let mut capture_failed = false;
+    let action = {
+        let Some(win) = inner.dflash2_states.seq_windows.get_mut(&seq) else {
+            super::dflash2_turn::release_pending_dedup_checkpoint(inner, seq);
+            return;
+        };
+        if win.end() != prev_u32 {
+            // A transient error on an earlier cycle left `win` behind the
+            // ring's committed position: restart at `prev_u32` and store this
+            // cycle's taps so rolling decode checkpoint capture recovers
+            // automatically once a full window has accumulated.
+            if matches!(pending_boundary, Some(PendingBoundary::Capture { .. })) {
+                capture_failed = true;
+            }
+            drop(pending_boundary);
+            win.restart(prev_u32);
+            if let Err(err) = win.store_rows(fused_keep, prev_u32) {
+                tracing::warn!(
+                    target: "mlx_core::inference",
+                    "scheduled DFlash2 seq {seq} draft window recovery at {prev_u32} failed: {err}"
+                );
+            }
+            PostWindowAction::ReleaseDedup
+        } else {
+            match pending_boundary {
+                Some(PendingBoundary::Dedup(id)) => {
+                    if let Err(err) = win.store_rows(fused_keep, prev_u32) {
+                        tracing::warn!(
+                            target: "mlx_core::inference",
+                            "scheduled DFlash2 seq {seq} draft window update at {prev_u32} failed: {err}"
+                        );
+                    }
+                    PostWindowAction::Dedup(id)
+                }
+                Some(PendingBoundary::Capture {
+                    boundary,
+                    delta,
+                    linear,
+                    reservation,
+                }) if delta > 0 && delta <= keep => {
+                    let head_res = if delta == keep {
+                        win.store_rows(fused_keep, prev_u32)
+                    } else {
+                        fused_keep
+                            .slice_axis(1, 0, delta as i64)
+                            .and_then(|head| win.store_rows(&head, prev_u32))
+                    };
+                    match head_res {
+                        Ok(()) => {
+                            let snap_res = win.detach_snapshot();
+                            let tail_res = if delta < keep {
+                                fused_keep
+                                    .slice_axis(1, delta as i64, keep as i64)
+                                    .and_then(|tail| win.store_rows(&tail, boundary as u32))
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(err) = &tail_res {
+                                tracing::warn!(
+                                    target: "mlx_core::inference",
+                                    "scheduled DFlash2 seq {seq} draft window tail update at {boundary} failed: {err}"
+                                );
+                            }
+                            match snap_res {
+                                Ok(window_snap) => PostWindowAction::Publish {
+                                    boundary,
+                                    linear,
+                                    window_snap,
+                                    reservation,
+                                },
+                                Err(err) => {
+                                    drop(reservation);
+                                    capture_failed = true;
+                                    tracing::warn!(
+                                        target: "mlx_core::inference",
+                                        "scheduled DFlash2 seq {seq} draft window snapshot at {boundary} failed: {err}"
+                                    );
+                                    PostWindowAction::None
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            drop(reservation);
+                            capture_failed = true;
+                            tracing::warn!(
+                                target: "mlx_core::inference",
+                                "scheduled DFlash2 seq {seq} draft window head update at {prev_u32} failed: {err}"
+                            );
+                            PostWindowAction::None
+                        }
+                    }
+                }
+                _ => {
+                    if let Err(err) = win.store_rows(fused_keep, prev_u32) {
+                        tracing::warn!(
+                            target: "mlx_core::inference",
+                            "scheduled DFlash2 seq {seq} draft window update at {prev_u32} failed: {err}"
+                        );
+                    }
+                    PostWindowAction::None
+                }
+            }
+        }
+    };
+    if capture_failed {
+        inner
+            .dflash2_states
+            .counters
+            .checkpoint_publication_failures += 1;
+    }
+    match action {
+        PostWindowAction::None => {}
+        PostWindowAction::ReleaseDedup => {
+            super::dflash2_turn::release_pending_dedup_checkpoint(inner, seq);
+        }
+        PostWindowAction::Dedup(id) => {
+            super::dflash2_turn::dedup_scheduled_decode_checkpoint(inner, seq, id);
+        }
+        PostWindowAction::Publish {
+            boundary,
+            linear,
+            window_snap,
+            reservation,
+        } => {
+            if let Err(err) = super::dflash2_turn::publish_scheduled_decode_checkpoint(
+                inner,
+                seq,
+                boundary,
+                linear,
+                window_snap,
+                reservation,
+            ) {
+                tracing::warn!(
+                    target: "mlx_core::inference",
+                    "scheduled DFlash2 seq {seq} decode checkpoint publication at {boundary} failed: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only one-shot fault injection for the optional window tap slice in
+    /// `append_single_lane_taps` after the ring append has already committed.
+    pub(crate) static FAIL_OPTIONAL_TAP_SLICE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Append one dense Qwen3.8 lane's kept taps, using full-width 8-row NAX
 /// projection for `keep in 2..=8` (matching `Qwen35DFlash2Stepper::append_tapped`).
+/// When `return_fused` is true, returns the already-computed `[1, keep, hidden]`
+/// fused context without calling `fuse_context` a second time.
 fn append_single_lane_taps(
     draft: &DFlash2Model,
     lane: &mut DraftLane,
     tapped: &[MxArray],
     kept: &[u32],
-) -> Result<()> {
+    return_fused: bool,
+) -> Result<Option<MxArray>> {
     let keep = kept.len();
     let full_width = (2..=DFLASH2_VERIFY_ROWS).contains(&keep)
         && draft.config.block_size == DFLASH2_DRAFT_PROPOSALS
@@ -1197,9 +1532,52 @@ fn append_single_lane_taps(
         lane.ring
             .append_full_width_prefix(draft, &fused, lane.next_position, kept)?;
         lane.next_position = lane.next_position.saturating_add(keep as i32);
-        return Ok(());
+        let kept_fused = if return_fused {
+            let slice_res = {
+                #[cfg(test)]
+                if FAIL_OPTIONAL_TAP_SLICE.with(|f| f.replace(false)) {
+                    Err(Error::from_reason("injected optional tap slice failure"))
+                } else {
+                    fused.slice_axis(1, 0, keep as i64)
+                }
+                #[cfg(not(test))]
+                {
+                    fused.slice_axis(1, 0, keep as i64)
+                }
+            };
+            match slice_res {
+                Ok(sliced) => Some(sliced),
+                Err(err) => {
+                    // The ring append and `next_position` already committed;
+                    // treat an error slicing solely for the optional draft
+                    // context window as a per-lane window skip so the next
+                    // cycle restarts and recovers the window without failing
+                    // decode.
+                    tracing::warn!(
+                        target: "mlx_core::inference",
+                        "scheduled DFlash2 optional fused tap slice (keep={keep}) failed: {err}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        return Ok(kept_fused);
     }
-    lane.append_kept(draft, tapped, kept)
+    if return_fused {
+        let keep_i64 = keep as i64;
+        let sliced = tapped
+            .iter()
+            .map(|hidden| hidden.slice_axis(1, 0, keep_i64))
+            .collect::<Result<Vec<_>>>()?;
+        let fused = draft.fuse_context(&sliced)?;
+        lane.ring.append(draft, &fused, lane.next_position, kept)?;
+        lane.next_position = lane.next_position.saturating_add(keep as i32);
+        return Ok(Some(fused));
+    }
+    lane.append_kept(draft, tapped, kept)?;
+    Ok(None)
 }
 
 struct LaneVerify<'a>(&'a mut Qwen35Inner);
@@ -1331,6 +1709,7 @@ impl LaneVerify<'_> {
                 ids: ids.clone(),
                 lanes: 1,
                 planes_calls: crate::models::quantized_linear::planes_calls() - planes_before,
+                pending_boundary: None,
             });
             *output = Some(logits.transpose(Some(&[1, 0, 2]))?);
         }
@@ -1436,8 +1815,17 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             if let Some(lane) = self.0.dflash2_states.seq_lanes.get_mut(&seq) {
                 lane.open = None;
             }
+            super::dflash2_turn::release_pending_dedup_checkpoint(self.0, seq);
             return restore_views(self.0, seq);
         }
+        let crossed_boundary = crossed_decode_boundary(self.0, seq, keep);
+        let boundary_claim = crossed_boundary.map(|(boundary, delta)| {
+            (
+                boundary,
+                delta,
+                super::dflash2_turn::claim_scheduled_decode_checkpoint(self.0, seq, boundary),
+            )
+        });
         let needs_caches = self
             .0
             .dflash2_states
@@ -1448,7 +1836,11 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
         if needs_caches {
             HybridSchedulerBackend::activate_paged_seq(self.0, seq)?;
         }
-        let caches = self.0.caches.as_deref();
+        let seq_caches = if self.0.active_scheduled_seq == Some(seq) {
+            self.0.caches.as_deref()
+        } else {
+            self.0.scheduled_recurrent.live(seq).map(Vec::as_slice)
+        };
         let lane = self
             .0
             .dflash2_states
@@ -1464,18 +1856,63 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             .gdn
             .as_mut()
             .ok_or_else(super::dflash2_decode::missing_cells)?;
+        let mut snapshot_failed = false;
+        let pending_boundary = match boundary_claim {
+            Some((_, _, super::dflash2_turn::DecodeBoundaryClaim::AlreadyStored(id))) => {
+                Some(PendingBoundary::Dedup(id))
+            }
+            Some((
+                boundary,
+                delta,
+                super::dflash2_turn::DecodeBoundaryClaim::Admitted(reservation),
+            )) => {
+                if let Some(caches) = seq_caches {
+                    match gdn.snapshot_after_prefix(caches, &tape, delta) {
+                        Ok(linear) => Some(PendingBoundary::Capture {
+                            boundary,
+                            delta,
+                            linear,
+                            reservation,
+                        }),
+                        Err(err) => {
+                            drop(reservation);
+                            snapshot_failed = true;
+                            tracing::warn!(
+                                target: "mlx_core::inference",
+                                "scheduled DFlash2 seq {seq} boundary GDN snapshot at {boundary} failed: {err}"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    drop(reservation);
+                    None
+                }
+            }
+            Some((_, _, super::dflash2_turn::DecodeBoundaryClaim::Refused)) | None => None,
+        };
         if needs_caches {
-            let caches = caches
+            let caches = seq_caches
                 .ok_or_else(|| Error::from_reason("scheduled DFlash2 target caches are absent"))?;
             gdn.retain_from_caches(&tape, keep, caches)?;
         } else {
             gdn.retain(&tape, keep)?;
+        }
+        if let Some(open) = lane.open.as_mut() {
+            open.pending_boundary = pending_boundary;
+        }
+        if snapshot_failed {
+            self.0
+                .dflash2_states
+                .counters
+                .checkpoint_publication_failures += 1;
         }
         timeline::lane_mark(seq, Mark::CommitGdn);
         Ok(())
     }
 
     fn abort_target_state(&mut self, seq: u32) {
+        super::dflash2_turn::release_pending_dedup_checkpoint(self.0, seq);
         if let Some(before) = self.0.dflash2_states.peer_cells.remove(&seq) {
             // A peer whose cells cannot go back fails its turn with the
             // failure that aborts it.
@@ -1500,7 +1937,7 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
     }
 
     fn append_committed_taps(&mut self, seq: u32, _taps: &[MxArray], keep: usize) -> Result<()> {
-        let open = self
+        let mut open = self
             .0
             .dflash2_states
             .seq_lanes
@@ -1512,6 +1949,7 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
         let kept = open.ids.get(..keep).ok_or_else(|| {
             Error::from_reason("scheduled DFlash2 keeps more rows than it verified")
         })?;
+        let return_fused = wants_decode_window_update(self.0, seq);
         let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
         let lane = self
             .0
@@ -1519,13 +1957,32 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             .seq_lanes
             .get_mut(&seq)
             .ok_or_else(|| missing_lane(seq))?;
-        append_single_lane_taps(draft, lane, &open.tapped, kept)?;
+        let prev = lane.next_position;
+        let fused_keep = append_single_lane_taps(draft, lane, &open.tapped, kept, return_fused)?;
         lane.verifies.record(open.lanes);
         lane.planes_calls += open.planes_calls;
         if open.lanes > 1 {
             lane.wave_planes_calls += open.planes_calls;
         }
         timeline::lane_mark(seq, Mark::CommitRing);
+        if let Some(fused_keep) = fused_keep {
+            record_decode_window_and_checkpoint(
+                self.0,
+                seq,
+                prev,
+                keep,
+                &fused_keep,
+                open.pending_boundary.take(),
+            );
+        } else {
+            if matches!(open.pending_boundary, Some(PendingBoundary::Capture { .. })) {
+                self.0
+                    .dflash2_states
+                    .counters
+                    .checkpoint_publication_failures += 1;
+            }
+            super::dflash2_turn::release_pending_dedup_checkpoint(self.0, seq);
+        }
         Ok(())
     }
 
@@ -1639,7 +2096,25 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             }
         }
 
+        struct PendingWindowUpdate {
+            seq: u32,
+            prev: i32,
+            keep: usize,
+            fused_keep: MxArray,
+            pending_boundary: Option<PendingBoundary>,
+        }
+        let mut pending_window_updates: Vec<PendingWindowUpdate> = Vec::with_capacity(items.len());
+
         let finish_ok = |inner: &mut Qwen35Inner, mut item: ExtractedTap| {
+            if matches!(
+                item.open.pending_boundary,
+                Some(PendingBoundary::Capture { .. })
+            ) {
+                inner
+                    .dflash2_states
+                    .counters
+                    .checkpoint_publication_failures += 1;
+            }
             item.lane.verifies.record(item.open.lanes);
             item.lane.planes_calls += item.open.planes_calls;
             if item.open.lanes > 1 {
@@ -1651,17 +2126,29 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
         };
 
         for mut item in solo {
-            let res = (|| -> Result<()> {
+            let prev = item.lane.next_position;
+            let return_fused = wants_decode_window_update(self.0, item.seq);
+            let res = (|| -> Result<Option<MxArray>> {
                 let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
                 append_single_lane_taps(
                     draft,
                     &mut item.lane,
                     &item.open.tapped,
                     &item.open.ids[..item.keep],
+                    return_fused,
                 )
             })();
             match res {
-                Ok(()) => {
+                Ok(fused_keep) => {
+                    if let Some(fused_keep) = fused_keep {
+                        pending_window_updates.push(PendingWindowUpdate {
+                            seq: item.seq,
+                            prev,
+                            keep: item.keep,
+                            fused_keep,
+                            pending_boundary: item.open.pending_boundary.take(),
+                        });
+                    }
                     let orig_idx = item.orig_idx;
                     finish_ok(self.0, item);
                     results[orig_idx] = Some(Ok(()));
@@ -1678,17 +2165,29 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                 let Some(mut item) = chunk.pop() else {
                     continue;
                 };
-                let res = (|| -> Result<()> {
+                let prev = item.lane.next_position;
+                let return_fused = wants_decode_window_update(self.0, item.seq);
+                let res = (|| -> Result<Option<MxArray>> {
                     let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
                     append_single_lane_taps(
                         draft,
                         &mut item.lane,
                         &item.open.tapped,
                         &item.open.ids[..item.keep],
+                        return_fused,
                     )
                 })();
                 match res {
-                    Ok(()) => {
+                    Ok(fused_keep) => {
+                        if let Some(fused_keep) = fused_keep {
+                            pending_window_updates.push(PendingWindowUpdate {
+                                seq: item.seq,
+                                prev,
+                                keep: item.keep,
+                                fused_keep,
+                                pending_boundary: item.open.pending_boundary.take(),
+                            });
+                        }
                         let orig_idx = item.orig_idx;
                         finish_ok(self.0, item);
                         results[orig_idx] = Some(Ok(()));
@@ -1735,13 +2234,16 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                 }
             }
             for mut item in snapshot_solo {
-                let res = (|| -> Result<()> {
+                let prev = item.lane.next_position;
+                let return_fused = wants_decode_window_update(self.0, item.seq);
+                let res = (|| -> Result<Option<MxArray>> {
                     let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
-                    append_single_lane_taps(
+                    let fused_keep = append_single_lane_taps(
                         draft,
                         &mut item.lane,
                         &item.open.tapped,
                         &item.open.ids[..item.keep],
+                        return_fused,
                     )?;
                     let mut solo_arrays = Vec::new();
                     item.lane.ring.collect_arrays(&mut solo_arrays);
@@ -1751,10 +2253,19 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                             "scheduled_dflash2_append_solo",
                         )?;
                     }
-                    Ok(())
+                    Ok(fused_keep)
                 })();
                 match res {
-                    Ok(()) => {
+                    Ok(fused_keep) => {
+                        if let Some(fused_keep) = fused_keep {
+                            pending_window_updates.push(PendingWindowUpdate {
+                                seq: item.seq,
+                                prev,
+                                keep: item.keep,
+                                fused_keep,
+                                pending_boundary: item.open.pending_boundary.take(),
+                            });
+                        }
                         let orig_idx = item.orig_idx;
                         finish_ok(self.0, item);
                         results[orig_idx] = Some(Ok(()));
@@ -1767,7 +2278,7 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
             }
 
             let mut chunk = batch_chunk;
-            let batch_res: Result<()> = (|| {
+            let batch_res: Result<MxArray> = (|| {
                 let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
                 let mut stacked_taps = Vec::with_capacity(draft_taps_len);
                 for tap_idx in 0..draft_taps_len {
@@ -1802,13 +2313,37 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                         "scheduled_dflash2_append_batch",
                     )?;
                 }
-                Ok(())
+                Ok(fused_all)
             })();
 
             match batch_res {
-                Ok(()) => {
+                Ok(fused_all) => {
                     drop(rollbacks);
+                    let mut offset = 0i64;
                     for mut item in chunk {
+                        let prev = item.lane.next_position;
+                        let keep_i64 = item.keep as i64;
+                        if wants_decode_window_update(self.0, item.seq) {
+                            match fused_all.slice_axis(1, offset, offset + keep_i64) {
+                                Ok(fused_keep) => {
+                                    pending_window_updates.push(PendingWindowUpdate {
+                                        seq: item.seq,
+                                        prev,
+                                        keep: item.keep,
+                                        fused_keep,
+                                        pending_boundary: item.open.pending_boundary.take(),
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "mlx_core::inference",
+                                        "scheduled DFlash2 seq {} fused slice at offset {offset} failed: {err}",
+                                        item.seq
+                                    );
+                                }
+                            }
+                        }
+                        offset += keep_i64;
                         item.lane.next_position =
                             item.lane.next_position.saturating_add(item.keep as i32);
                         let orig_idx = item.orig_idx;
@@ -1831,13 +2366,16 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                             results[item.orig_idx] = Some(Err(err));
                             continue;
                         }
-                        let retry = (|| -> Result<()> {
+                        let prev = item.lane.next_position;
+                        let return_fused = wants_decode_window_update(self.0, item.seq);
+                        let retry = (|| -> Result<Option<MxArray>> {
                             let draft = self.0.dflash2.as_ref().ok_or_else(missing_draft)?;
-                            append_single_lane_taps(
+                            let fused_keep = append_single_lane_taps(
                                 draft,
                                 &mut item.lane,
                                 &item.open.tapped,
                                 &item.open.ids[..item.keep],
+                                return_fused,
                             )?;
                             let mut solo_arrays = Vec::new();
                             item.lane.ring.collect_arrays(&mut solo_arrays);
@@ -1847,10 +2385,19 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                                     "scheduled_dflash2_append_solo",
                                 )?;
                             }
-                            Ok(())
+                            Ok(fused_keep)
                         })();
                         match retry {
-                            Ok(()) => {
+                            Ok(fused_keep) => {
+                                if let Some(fused_keep) = fused_keep {
+                                    pending_window_updates.push(PendingWindowUpdate {
+                                        seq: item.seq,
+                                        prev,
+                                        keep: item.keep,
+                                        fused_keep,
+                                        pending_boundary: item.open.pending_boundary.take(),
+                                    });
+                                }
                                 let orig_idx = item.orig_idx;
                                 finish_ok(self.0, item);
                                 results[orig_idx] = Some(Ok(()));
@@ -1860,6 +2407,20 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
                     }
                 }
             }
+        }
+
+        // Update draft context windows and publish rolling decode checkpoints
+        // ONLY after every lane has been restored into `seq_lanes`, so memory
+        // accounting and governor claims see the complete lane table.
+        for update in pending_window_updates {
+            record_decode_window_and_checkpoint(
+                self.0,
+                update.seq,
+                update.prev,
+                update.keep,
+                &update.fused_keep,
+                update.pending_boundary,
+            );
         }
 
         results
@@ -1875,6 +2436,7 @@ impl ScheduledDraftVerify for LaneVerify<'_> {
     }
 
     fn discard_draft_owner(&mut self, seq: u32) {
+        super::dflash2_turn::release_pending_dedup_checkpoint(self.0, seq);
         if let Some(lane) = self.0.dflash2_states.seq_lanes.get_mut(&seq) {
             lane.open = None;
             lane.drafted = None;

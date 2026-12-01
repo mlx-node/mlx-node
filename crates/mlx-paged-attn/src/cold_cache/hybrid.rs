@@ -28,6 +28,28 @@ impl ColdObject {
     }
 }
 
+/// Result of [`ColdCacheManager::verify_live_and_touch`], separating keys
+/// confirmed missing from keys temporarily unverifiable due to transient OS
+/// stat / I/O errors so callers never drop or unlink a live committed file on a
+/// transient error.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct VerifyLiveOutcome {
+    /// Keys confirmed missing from the index or backing store (`NotFound` /
+    /// cleared non-regular obstruction).
+    pub missing: Vec<ColdCacheKey>,
+    /// Keys still indexed but temporarily unverifiable due to transient stat /
+    /// I/O errors, an uncleared obstruction, or a poisoned index lock.
+    pub unverified: Vec<ColdCacheKey>,
+}
+
+impl VerifyLiveOutcome {
+    /// `true` iff every checked key is indexed and verified backed by a live
+    /// regular file on disk.
+    pub fn is_live(&self) -> bool {
+        self.missing.is_empty() && self.unverified.is_empty()
+    }
+}
+
 impl ColdCacheManager {
     /// Removes the object `key` of `group`: true once its name is clear and
     /// the index no longer holds it.
@@ -56,6 +78,139 @@ impl ColdCacheManager {
                 }
             }
         }
+    }
+
+    /// Atomically verifies that every `(key, group)` in `checks` is indexed
+    /// AND backed by a live regular file on disk, refreshing LRU recency on
+    /// all of them when the full set is intact.
+    ///
+    /// Returns a [`VerifyLiveOutcome`] separating confirmed-missing keys
+    /// (pruning confirmed-missing stale index entries) from temporarily
+    /// unverifiable keys (preserving index entries and `total_bytes` on
+    /// transient stat/I/O errors). [`VerifyLiveOutcome::is_live`] means every
+    /// entry was verified live and touched under a [`ColdKeyHold`] so no
+    /// concurrent quota-evicting write could evict a member between checks.
+    pub fn verify_live_and_touch(&self, checks: &[(ColdCacheKey, ColdGroup)]) -> VerifyLiveOutcome {
+        let mut outcome = VerifyLiveOutcome::default();
+        if checks.is_empty() {
+            return outcome;
+        }
+        // Hold every key first so the writer cannot quota-evict any member
+        // between index lookup, backing-file stat, and LRU touch.
+        let _hold = self.hold_keys(checks.iter().map(|(key, _)| *key).collect());
+
+        let mut to_stat: Vec<(ColdCacheKey, String)> = Vec::with_capacity(checks.len());
+        {
+            let Ok(mut index) = self.shared.index.lock() else {
+                for &(key, _) in checks {
+                    if !outcome.unverified.contains(&key) {
+                        outcome.unverified.push(key);
+                    }
+                }
+                return outcome;
+            };
+            for &(key, group) in checks {
+                match index.entries.get(&key) {
+                    Some(entry) if entry.group == group => {
+                        to_stat.push((key, entry.file_name.clone()));
+                    }
+                    _ => {
+                        if !outcome.missing.contains(&key) {
+                            outcome.missing.push(key);
+                        }
+                    }
+                }
+            }
+            if outcome.missing.is_empty() {
+                let tick = now_tick();
+                for &(key, _) in checks {
+                    if let Some(entry) = index.entries.get_mut(&key) {
+                        entry.last_access = tick;
+                    }
+                }
+            }
+        }
+
+        // Check backing-file presence outside the index lock while `_hold`
+        // prevents eviction. Preserve exact `io::ErrorKind` so transient OS
+        // stat errors (`EACCES`, `EIO`, `EMFILE`, etc.) never de-index or drop
+        // quota accounting for a live file on disk.
+        let mut needs_recheck: Vec<(ColdCacheKey, String)> = Vec::new();
+        for (key, file_name) in &to_stat {
+            match self.shared.root.stat_identity_result(file_name) {
+                Ok((_, EntryKind::Regular)) => {}
+                Ok((_, EntryKind::Directory | EntryKind::Other)) => {
+                    needs_recheck.push((*key, file_name.clone()));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    needs_recheck.push((*key, file_name.clone()));
+                }
+                Err(_) => {
+                    if !outcome.missing.contains(key) && !outcome.unverified.contains(key) {
+                        outcome.unverified.push(*key);
+                    }
+                }
+            }
+        }
+
+        if !needs_recheck.is_empty() {
+            if let Ok(mut index) = self.shared.index.lock() {
+                for (key, file_name) in needs_recheck {
+                    match self.shared.root.stat_identity_result(&file_name) {
+                        Ok((_, EntryKind::Regular)) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            if index
+                                .entries
+                                .get(&key)
+                                .is_some_and(|entry| entry.file_name == file_name)
+                                && let Some(entry) = index.entries.remove(&key)
+                            {
+                                index.total_bytes = index.total_bytes.saturating_sub(entry.size);
+                            }
+                            outcome.unverified.retain(|&k| k != key);
+                            if !outcome.missing.contains(&key) {
+                                outcome.missing.push(key);
+                            }
+                        }
+                        Ok((_, kind)) => {
+                            if clear_entry(&self.shared.root, &file_name, kind) {
+                                if index
+                                    .entries
+                                    .get(&key)
+                                    .is_some_and(|entry| entry.file_name == file_name)
+                                    && let Some(entry) = index.entries.remove(&key)
+                                {
+                                    index.total_bytes =
+                                        index.total_bytes.saturating_sub(entry.size);
+                                }
+                                outcome.unverified.retain(|&k| k != key);
+                                if !outcome.missing.contains(&key) {
+                                    outcome.missing.push(key);
+                                }
+                            } else if !outcome.missing.contains(&key)
+                                && !outcome.unverified.contains(&key)
+                            {
+                                outcome.unverified.push(key);
+                            }
+                        }
+                        Err(_) => {
+                            if !outcome.missing.contains(&key) && !outcome.unverified.contains(&key)
+                            {
+                                outcome.unverified.push(key);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (key, _) in needs_recheck {
+                    if !outcome.missing.contains(&key) && !outcome.unverified.contains(&key) {
+                        outcome.unverified.push(key);
+                    }
+                }
+            }
+        }
+
+        outcome
     }
 
     /// The sidecar `key` of `group`, read through the same checks as

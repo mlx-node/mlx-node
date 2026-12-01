@@ -13551,9 +13551,11 @@ pub(crate) mod paged_dflash2_tests {
         }
 
         /// A same-owner continuation (a delta turn over the owner's live
-        /// sequence) drafts on a lane begun past position 0: it resumes where
-        /// the whole turn resumes and gives the whole turn's tokens, cycles
-        /// and accepted drafts.
+        /// sequence) drafts on a lane begun past position 0: scheduled DFlash2
+        /// publishes a promoted turn-end state at the last full block of
+        /// `prompt + reply`, so turn 2 resumes deeper than the whole-turn / AR
+        /// `prompt_replay` depth while preserving bit-exact greedy output
+        /// parity against both.
         #[test]
         fn the_same_owner_continues_on_a_lane() -> Result<()> {
             if skip("the_same_owner_continues_on_a_lane") {
@@ -13568,15 +13570,23 @@ pub(crate) mod paged_dflash2_tests {
             assert!(drafted(&second) > 0, "turn 2 drafted");
             assert_eq!(history, w_history, "the history turn 2 continues");
             assert!(second.cached_tokens as usize <= history);
+            // Scheduled DFlash2 promotes its rolling decode checkpoint at the
+            // last full block of `prompt + reply`, so it resumes deeper than
+            // `w_second` / `ar_second` (which stop at `prompt_replay`).
+            let turn_end_block = (history / 16) * 16;
             assert_eq!(
-                second.cached_tokens, w_second.cached_tokens,
-                "the whole turn's resume depth"
+                second.cached_tokens as usize, turn_end_block,
+                "scheduled DFlash2 turn 2 resumes at the promoted turn-end full block"
             );
+            assert!(
+                second.cached_tokens > w_second.cached_tokens,
+                "scheduled DFlash2 turn 2 resumes deeper than whole-turn prompt_replay ({} > {})",
+                second.cached_tokens,
+                w_second.cached_tokens
+            );
+            assert_eq!(w_second.cached_tokens, ar_second.cached_tokens);
             assert_eq!(first.text, w_first.text, "turn 1's whole turn's tokens");
             assert_eq!(second.text, w_second.text, "turn 2's whole turn's tokens");
-            assert_eq!(drafted(&second), drafted(&w_second), "turn 2's cycles");
-            assert_eq!(accepted(&second), accepted(&w_second), "turn 2's accepted");
-            assert_eq!(second.cached_tokens, ar_second.cached_tokens);
             assert_eq!(first.text, ar_first.text, "turn 1 against scheduled AR");
             assert_eq!(second.text, ar_second.text, "turn 2 against scheduled AR");
             Ok(())

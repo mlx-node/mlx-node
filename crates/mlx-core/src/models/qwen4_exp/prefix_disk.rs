@@ -591,13 +591,15 @@ impl Disk {
         row: usize,
         draft: Option<&DraftCell>,
         replay: Option<EntryId>,
+        head: bool,
     ) {
-        self.0.published(
+        self.0.published_with_head(
             store,
             seq,
             row,
             draft.map(|d| d.segments.as_slice()),
             replay,
+            head,
         );
     }
 
@@ -692,7 +694,17 @@ impl Disk {
         self.0.restored();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn adopt(&mut self, store: &mut Store, config: &super::config::Config) -> u64 {
+        self.adopt_with_tokenizer(store, config, None)
+    }
+
+    pub(super) fn adopt_with_tokenizer(
+        &mut self,
+        store: &mut Store,
+        config: &super::config::Config,
+        tokenizer: Option<&crate::tokenizer::Qwen3Tokenizer>,
+    ) -> u64 {
         if !self.0.closer.tier.persistent || store.entries().next().is_some() {
             return 0;
         }
@@ -746,6 +758,9 @@ impl Disk {
             .fetch_add(adopted, Ordering::Relaxed);
         if adopted > 0 {
             tracing::info!("qwen4_exp: took back {adopted} stored states from the SSD cache");
+            if let Some(tokenizer) = tokenizer {
+                crate::disk_tier::state_disk::seed_adopted_history(store, tokenizer, false);
+            }
         }
         adopted
     }

@@ -2358,7 +2358,7 @@ fn moe_metal_load_has_no_flat_lane() {
 /// on `tier`: the GDN cell alone. A 32-row state window and 16-row chunks
 /// on this thread plan a checkpoint at 64 and the replay point at 128 for a
 /// 140-token prompt.
-fn plain_moe_on(
+pub(super) fn plain_moe_on(
     tier: &crate::models::qwen3_5::dflash2_state::disk::tests::TestTier,
     test: &str,
 ) -> Option<Qwen35Inner> {

@@ -452,13 +452,18 @@ impl Qwen35Inner {
             .and_then(|adapter| adapter.block_table_for(seq_id))
             .map_or(0, |table| table.num_blocks() as u32);
         let profiler_prefill_tokens = u32::try_from(prefix.suffix_len).unwrap_or(u32::MAX);
+        let extra_prefill_breaks = self.extra_prefill_breaks_for_seq(
+            seq_id,
+            u32::try_from(tokens.len()).unwrap_or(u32::MAX),
+            u32::try_from(prefix.effective_cached_prefix_len).unwrap_or(u32::MAX),
+        );
         Ok(Some(ScheduledRestoreResult {
             prefix,
             bytes_restored,
             wait,
             materialized_blocks,
             profiler_prefill_tokens,
-            extra_prefill_breaks: Vec::new(),
+            extra_prefill_breaks,
         }))
     }
 

@@ -1,6 +1,6 @@
 /** Anthropic Messages API request → internal `ChatMessage[]` + `ChatConfig`. */
 
-import type { ChatConfig, ChatMessage, ToolDefinition } from '@mlx-node/core';
+import type { ChatConfig, ChatMessage, PrefixBreakpointHint, ToolDefinition } from '@mlx-node/core';
 
 import { decodeBase64Strict, isAllowedImageMediaType, MAX_REQUEST_IMAGES } from '../base64.js';
 import { thinkingFor } from '../host/thinking-levels.js';
@@ -50,6 +50,36 @@ export interface MappedAnthropicRequest {
  * UNFILTERED to match upstream.
  */
 const ANTHROPIC_BILLING_HEADER_PREFIX = 'x-anthropic-billing-header';
+
+/**
+ * Maximum number of candidate intra-message prefix breakpoint hints forwarded
+ * to native code before tokenization. Native tokenizers validate each candidate
+ * against the 2048-token threshold/spacing and apply the final 4-anchor cap
+ * after filtering so tiny early `cache_control` blocks cannot crowd out a
+ * valid later breakpoint (e.g. Claude Code's `<system-reminder>` split).
+ */
+const MAX_INPUT_PREFIX_BREAKPOINT_HINTS = 16;
+
+function hasCacheControl(block: { cache_control?: unknown }): boolean {
+  const cc = block.cache_control;
+  return (
+    cc != null &&
+    typeof cc === 'object' &&
+    typeof (cc as { type?: unknown }).type === 'string' &&
+    (cc as { type: string }).type.length > 0
+  );
+}
+
+interface PendingMessageHint {
+  /** Zero-based index into `messages` before optional leading `system` unshift. */
+  preUnshiftIndex: number;
+  /** UTF-8 byte offset within `messages[preUnshiftIndex].content`. */
+  byteOffset: number;
+  /** True when `byteOffset === totalMessageBytes` (end of the message's text content). */
+  atMessageEnd: boolean;
+  /** True for an implicit leading-user multi-block split (prioritized if >16 candidates exist). */
+  leadingUserSplit?: boolean;
+}
 
 /**
  * Canonicalize the Anthropic `system` field into the same string the mapper
@@ -187,6 +217,7 @@ export function mapAnthropicRequest(
   // `system` field into a single leading system prompt. We compute the
   // top-level contribution here but defer the push.
   let topLevelSystem: string | null = null;
+  const systemCacheControlOffsets: number[] = [];
   if (req.system != null) {
     if (typeof req.system === 'string') {
       topLevelSystem = req.system;
@@ -200,9 +231,16 @@ export function mapAnthropicRequest(
       // any future change to the strip semantics (prefix list,
       // normalization, etc.) lands in exactly one place — the mapped
       // messages and the cache-key view cannot drift.
+      let sysBytes = 0;
       for (const b of req.system as SystemBlock[]) {
         if (b.type !== 'text') {
           throw new Error(`Unsupported system block type: "${(b as { type: string }).type}"`);
+        }
+        if (!b.text.startsWith(ANTHROPIC_BILLING_HEADER_PREFIX)) {
+          sysBytes += Buffer.byteLength(b.text, 'utf8');
+          if (hasCacheControl(b) && sysBytes > 0) {
+            systemCacheControlOffsets.push(sysBytes);
+          }
         }
       }
       // Helper returns `null` when every block was stripped (e.g. a
@@ -223,6 +261,8 @@ export function mapAnthropicRequest(
   // Code hooks inject one; its content is positionless "additional context"
   // so we fold it into the leading system prompt regardless of position.
   const foldedSystemParts: string[] = [];
+  const pendingHints: PendingMessageHint[] = [];
+  let inLeadingUserRun = true;
 
   for (const msg of req.messages) {
     const { role, content } = msg;
@@ -245,6 +285,7 @@ export function mapAnthropicRequest(
           images?: Uint8Array[];
         }[] = [];
         const trailingText: string[] = [];
+        const trailingTextCacheControl: boolean[] = [];
         const trailingImages: Uint8Array[] = [];
         let seenNonToolResult = false;
         let seenToolResult = false;
@@ -293,6 +334,7 @@ export function mapAnthropicRequest(
             }
             seenNonToolResult = true;
             trailingText.push(block.text);
+            trailingTextCacheControl.push(hasCacheControl(block));
           } else if (block.type === 'image') {
             seenNonToolResult = true;
             seenImage = true;
@@ -303,6 +345,7 @@ export function mapAnthropicRequest(
         }
 
         if (seenToolResult) {
+          inLeadingUserRun = false;
           // The structured `isError` field on the internal `ChatMessage`
           // is the authoritative signal of tool-call failure (mirroring
           // the existing `toolCallId` pattern). Pass `tr.content`
@@ -338,28 +381,89 @@ export function mapAnthropicRequest(
           const hasTrailingText = trailingText.length > 0;
           const hasTrailingImages = trailingImages.length > 0;
           if (hasTrailingText || hasTrailingImages) {
+            const trailingMsgIndex = messages.length;
             const trailingMsg: ChatMessage = { role: 'user', content: trailingText.join('') };
             if (hasTrailingImages) {
               trailingMsg.images = trailingImages;
             }
             messages.push(trailingMsg);
+            if (hasTrailingText && !hasTrailingImages) {
+              let offset = 0;
+              const blockEndOffsets: number[] = [];
+              for (const text of trailingText) {
+                offset += Buffer.byteLength(text, 'utf8');
+                blockEndOffsets.push(offset);
+              }
+              const totalBytes = offset;
+              for (let k = 0; k < trailingText.length; k++) {
+                if (trailingTextCacheControl[k]) {
+                  const endOffset = blockEndOffsets[k]!;
+                  if (endOffset > 0) {
+                    pendingHints.push({
+                      preUnshiftIndex: trailingMsgIndex,
+                      byteOffset: endOffset,
+                      atMessageEnd: endOffset === totalBytes,
+                    });
+                  }
+                }
+              }
+            }
           }
         } else {
           // Pure text/image user turn — always emit exactly one `user` message, even if empty.
+          const userMsgIndex = messages.length;
           const userMsg: ChatMessage = { role: 'user', content: trailingText.join('') };
           if (trailingImages.length > 0) {
             userMsg.images = trailingImages;
           }
           messages.push(userMsg);
+          if (trailingImages.length === 0 && trailingText.length > 0) {
+            let offset = 0;
+            const blockEndOffsets: number[] = [];
+            for (const text of trailingText) {
+              offset += Buffer.byteLength(text, 'utf8');
+              blockEndOffsets.push(offset);
+            }
+            const totalBytes = offset;
+            // Claude Code packs a large static `<system-reminder>` and the live
+            // user query as separate text blocks inside the leading user turn.
+            // Preserve the split right before the final text block.
+            if (inLeadingUserRun && trailingText.length >= 2) {
+              const beforeLast = blockEndOffsets[trailingText.length - 2]!;
+              if (beforeLast > 0 && beforeLast < totalBytes) {
+                pendingHints.push({
+                  preUnshiftIndex: userMsgIndex,
+                  byteOffset: beforeLast,
+                  atMessageEnd: false,
+                  leadingUserSplit: true,
+                });
+              }
+            }
+            for (let k = 0; k < trailingText.length; k++) {
+              if (trailingTextCacheControl[k]) {
+                const endOffset = blockEndOffsets[k]!;
+                if (endOffset > 0) {
+                  pendingHints.push({
+                    preUnshiftIndex: userMsgIndex,
+                    byteOffset: endOffset,
+                    atMessageEnd: endOffset === totalBytes,
+                  });
+                }
+              }
+            }
+          }
         }
       }
     } else if (role === 'assistant') {
+      inLeadingUserRun = false;
       if (typeof content === 'string') {
         messages.push({ role: 'assistant', content });
       } else {
         // Collapse into a single assistant message. The internal shape does not
         // support text-after-tool_use ordering, so interleaved shapes are rejected.
         let text = '';
+        let textBytes = 0;
+        const assistantCacheControlOffsets: number[] = [];
         let reasoningContent: string | undefined;
         const toolCalls: { id: string; name: string; arguments: string }[] = [];
         let seenToolUse = false;
@@ -370,6 +474,10 @@ export function mapAnthropicRequest(
               throw new Error('Text blocks after tool_use blocks are not supported in assistant messages');
             }
             text += block.text;
+            textBytes += Buffer.byteLength(block.text, 'utf8');
+            if (hasCacheControl(block) && textBytes > 0) {
+              assistantCacheControlOffsets.push(textBytes);
+            }
           } else if (block.type === 'thinking') {
             reasoningContent = (reasoningContent ?? '') + block.thinking;
           } else if (block.type === 'tool_use') {
@@ -388,6 +496,7 @@ export function mapAnthropicRequest(
           }
         }
 
+        const assistantMsgIndex = messages.length;
         const assistantMsg: ChatMessage = { role: 'assistant', content: text };
         if (reasoningContent != null) {
           assistantMsg.reasoningContent = reasoningContent;
@@ -396,6 +505,15 @@ export function mapAnthropicRequest(
           assistantMsg.toolCalls = toolCalls;
         }
         messages.push(assistantMsg);
+        for (const endOffset of assistantCacheControlOffsets) {
+          if (endOffset > 0) {
+            pendingHints.push({
+              preUnshiftIndex: assistantMsgIndex,
+              byteOffset: endOffset,
+              atMessageEnd: endOffset === textBytes,
+            });
+          }
+        }
       }
     } else if (role === 'system') {
       // `system` is not a role in the Anthropic Messages spec, but Claude
@@ -462,6 +580,83 @@ export function mapAnthropicRequest(
   const config: ChatConfig = {
     reportPerformance: true,
   };
+
+  // Resolve intra-message prefix breakpoint hints against the final `messages[]`
+  // indices (after optional leading `system` unshift). Deduplicate, sort by
+  // `(messageIndex, byteOffset)`, cap at `MAX_INPUT_PREFIX_BREAKPOINT_HINTS`
+  // (always reserving 1 slot first for the final leading-user multi-block split
+  // — where the large static `<system-reminder>` | query boundary sits — before
+  // filling the remaining slots with earlier leading-user splits and regular
+  // `cache_control` hints), and leave `config.prefixBreakpointHints` unset when
+  // empty so plain requests remain shape-identical.
+  const systemOffset = systemParts.length > 0 ? 1 : 0;
+  const lastMessageIndex = messages.length - 1;
+  const candidateHints: { messageIndex: number; byteOffset: number; priority: boolean }[] = [];
+  if (systemOffset === 1 && systemCacheControlOffsets.length > 0) {
+    const totalSystemBytes = Buffer.byteLength(messages[0]!.content, 'utf8');
+    for (const byteOffset of systemCacheControlOffsets) {
+      if (byteOffset > 0 && byteOffset < totalSystemBytes) {
+        candidateHints.push({ messageIndex: 0, byteOffset, priority: false });
+      }
+    }
+  }
+  for (const hint of pendingHints) {
+    const messageIndex = hint.preUnshiftIndex + systemOffset;
+    if (!hint.atMessageEnd || messageIndex < lastMessageIndex) {
+      candidateHints.push({
+        messageIndex,
+        byteOffset: hint.byteOffset,
+        priority: hint.leadingUserSplit === true,
+      });
+    }
+  }
+  if (candidateHints.length > 0) {
+    candidateHints.sort((a, b) => a.messageIndex - b.messageIndex || a.byteOffset - b.byteOffset);
+    const deduped: { messageIndex: number; byteOffset: number; priority: boolean }[] = [];
+    for (const hint of candidateHints) {
+      const prev = deduped[deduped.length - 1];
+      if (prev && prev.messageIndex === hint.messageIndex && prev.byteOffset === hint.byteOffset) {
+        prev.priority = prev.priority || hint.priority;
+        continue;
+      }
+      deduped.push({ ...hint });
+    }
+    let selected: { messageIndex: number; byteOffset: number; priority: boolean }[];
+    if (deduped.length <= MAX_INPUT_PREFIX_BREAKPOINT_HINTS) {
+      selected = deduped;
+    } else {
+      const prioritizedAll = deduped.filter((h) => h.priority);
+      const prioritized =
+        prioritizedAll.length > MAX_INPUT_PREFIX_BREAKPOINT_HINTS
+          ? [
+              ...prioritizedAll.slice(0, MAX_INPUT_PREFIX_BREAKPOINT_HINTS - 1),
+              prioritizedAll[prioritizedAll.length - 1]!,
+            ]
+          : prioritizedAll;
+      const remainingSlots = MAX_INPUT_PREFIX_BREAKPOINT_HINTS - prioritized.length;
+      const regular = deduped.filter((h) => !h.priority).slice(0, remainingSlots);
+      selected = [...prioritized, ...regular].sort(
+        (a, b) => a.messageIndex - b.messageIndex || a.byteOffset - b.byteOffset,
+      );
+    }
+    if (selected.length > 0) {
+      // Only the final leading-user multi-block split (where the large static
+      // `<system-reminder>` | query boundary sits) carries `priority: true`
+      // into the native breakpoint merger so earlier system `cache_control`
+      // markers or earlier short leading-user splits cannot crowd it out.
+      let finalLeadingUserSplitIdx = -1;
+      for (let i = selected.length - 1; i >= 0; i--) {
+        if (selected[i]!.priority) {
+          finalLeadingUserSplitIdx = i;
+          break;
+        }
+      }
+      const hints: PrefixBreakpointHint[] = selected.map(({ messageIndex, byteOffset }, idx) =>
+        idx === finalLeadingUserSplitIdx ? { messageIndex, byteOffset, priority: true } : { messageIndex, byteOffset },
+      );
+      config.prefixBreakpointHints = hints;
+    }
+  }
 
   const effort = req.extra_body?.reasoning_effort;
   if (effort !== undefined) {

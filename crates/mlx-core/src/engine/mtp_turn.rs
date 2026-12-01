@@ -2242,6 +2242,7 @@ pub(crate) fn run_flat_mtp_turn<B: FlatMtpBackend>(
             });
         t.flush_residual(&full, p.include_reasoning, s);
     }
+    let pre_finalize_finish_reason = finish.clone();
     let finalized = backend.finalize_turn(FinalizeArgs {
         tokenizer: &tokenizer,
         generated_tokens: &generated,
@@ -2259,6 +2260,18 @@ pub(crate) fn run_flat_mtp_turn<B: FlatMtpBackend>(
         Ok(r) => r,
         Err(e) => return Err(backend.fail_closed_flat_mtp(e)),
     };
+    if p.reuse_cache {
+        let logical_prompt = backend.template_history_comparison_tokens(args.tokens);
+        tokenizer.record_turn_token_history(
+            p.cache_salt,
+            &logical_prompt,
+            &generated,
+            &pre_finalize_finish_reason,
+            args.eos_id,
+            &p.extra_eos_ids,
+            backend.family_name() == "inkling2",
+        );
+    }
     result.thinking_enabled = resolve_enable_thinking(args.config).unwrap_or(true);
     result.cached_tokens = cached as u32;
     if let (Some(s), Some(t)) = (args.sink, ts.as_mut()) {

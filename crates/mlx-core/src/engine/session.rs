@@ -80,6 +80,9 @@ pub(crate) struct AdmittedPagedTurn {
     pub plan: TurnPlan,
     /// The full render's count; `None` for a delta prompt.
     pub prompt_parts: Option<PendingPromptParts>,
+    /// RAII pin keeping this turn's rendered prompt metadata alive in
+    /// `TurnTokenHistory` until completion or cancellation.
+    pub turn_history_pin: Option<crate::tokenizer::turn_history::PendingPromptPin>,
 }
 
 // =====================================================================
@@ -881,7 +884,12 @@ fn render_live_continuation<B: ChatBackend>(
     config: &ChatConfig,
     full_tokens: &[u32],
     preserve_thinking: bool,
-) -> Result<Option<Vec<u32>>> {
+) -> Result<
+    Option<(
+        Vec<u32>,
+        Option<crate::tokenizer::turn_history::PendingPromptPin>,
+    )>,
+> {
     if !backend.uses_jinja_continuation() {
         return Ok(None);
     }
@@ -977,7 +985,20 @@ fn render_live_continuation<B: ChatBackend>(
         return Ok(None);
     }
 
-    Ok(Some(continuation))
+    let continuation_pin = if preserve_thinking {
+        tokenizer.register_and_pin_continuation_prompt(
+            crate::engine::params::cache_salt(config.cache_salt.as_deref()),
+            full_tokens,
+            &cached_comparison_tokens,
+            suffix_text,
+            &suffix_tokens,
+            &continuation_comparison_tokens,
+        )
+    } else {
+        None
+    };
+
+    Ok(Some((continuation, continuation_pin)))
 }
 
 // =====================================================================
@@ -1042,9 +1063,16 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
     } else {
         None
     };
-    let is_delta = live_continuation.is_some();
+    let (tokens, is_delta, turn_history_pin) = match live_continuation {
+        Some((continuation, continuation_pin)) => (continuation, true, continuation_pin),
+        None => {
+            let pin = setup
+                .tokenizer
+                .pin_pending_prompt(setup.params.cache_salt, &full_tokens);
+            (full_tokens, false, pin)
+        }
+    };
     let prompt_parts = prompt_parts.filter(|_| !is_delta);
-    let tokens = live_continuation.unwrap_or(full_tokens);
     if crate::inference_trace::enabled() {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -1104,7 +1132,15 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
             streaming,
         },
     );
-    let mut admitted = setup.admitted(config, tokens, prefix_breakpoints, images, audio, plan);
+    let mut admitted = setup.admitted(
+        config,
+        tokens,
+        prefix_breakpoints,
+        images,
+        audio,
+        plan,
+        turn_history_pin,
+    );
     admitted.prompt_parts = prompt_parts;
     Ok(admitted)
 }
@@ -1127,7 +1163,15 @@ pub(crate) fn admit_tokens<B: ChatBackend>(
             streaming: false,
         },
     );
-    Ok(setup.admitted(config, tokens, Vec::new(), Vec::new(), Vec::new(), plan))
+    Ok(setup.admitted(
+        config,
+        tokens,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        plan,
+        None,
+    ))
 }
 
 /// What a turn resolves from its config before its prompt.
@@ -1165,6 +1209,7 @@ impl AdmissionSetup {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admitted(
         self,
         config: ChatConfig,
@@ -1173,6 +1218,7 @@ impl AdmissionSetup {
         images: Vec<Vec<u8>>,
         audio: Vec<Vec<u8>>,
         plan: TurnPlan,
+        turn_history_pin: Option<crate::tokenizer::turn_history::PendingPromptPin>,
     ) -> AdmittedPagedTurn {
         AdmittedPagedTurn {
             tokenizer: self.tokenizer,
@@ -1188,6 +1234,7 @@ impl AdmissionSetup {
             audio,
             plan,
             prompt_parts: None,
+            turn_history_pin,
         }
     }
 }
@@ -1232,6 +1279,7 @@ fn run_admitted_turn<B: ChatBackend>(
     streaming: Option<StreamingHooks<'_>>,
     turn_cancel: Option<&AtomicBool>,
 ) -> Result<Option<ChatResult>> {
+    let turn_history_pin = admitted.turn_history_pin;
     let tokenizer = admitted.tokenizer;
     let eos_id = admitted.eos_id;
     let close = admitted.close;
@@ -1298,12 +1346,17 @@ fn run_admitted_turn<B: ChatBackend>(
         // path is derived only here so a
         // supported combination such as dense Qwen3.5 paged+MTP reaches the
         // paged executor with its speculative decoder choice intact.
+        let _pin_scope = crate::tokenizer::turn_history::PendingPinScope::enter(
+            &tokenizer,
+            turn_history_pin.as_ref(),
+        );
         let specialized = match turn_plan.path() {
             TurnPath::Multimodal => Some(backend.run_multimodal_turn(&mut wt_args)),
             TurnPath::Paged => Some(backend.run_paged_turn(&mut wt_args)),
             TurnPath::Speculative => Some(backend.run_speculative_turn(&mut wt_args)),
             TurnPath::Generic => None,
         };
+        drop(_pin_scope);
         if let Some(out) = specialized {
             return whole_turn_outcome(out, streaming.is_some());
         }
@@ -1558,6 +1611,7 @@ fn run_admitted_turn<B: ChatBackend>(
     // Family finalize hook. Default = the ChatML `finalize_chat_result`
     // pipeline; gemma4 overrides with its raw decode + output_parser
     // pipeline.
+    let pre_finalize_finish_reason = finish_reason.clone();
     let finalized = backend.finalize_turn(FinalizeArgs {
         tokenizer: &tokenizer,
         generated_tokens: &generated_tokens,
@@ -1575,6 +1629,19 @@ fn run_admitted_turn<B: ChatBackend>(
         Ok(result) => result,
         Err(error) => return fail_closed_flat_turn(backend, error),
     };
+    if reuse_cache {
+        let logical_prompt = backend.template_history_comparison_tokens(&tokens);
+        tokenizer.record_turn_token_history_with_pin(
+            p.cache_salt,
+            &logical_prompt,
+            &generated_tokens,
+            &pre_finalize_finish_reason,
+            eos_id,
+            &extra_eos_ids,
+            backend.family_name() == "inkling2",
+            crate::tokenizer::turn_history::TurnHistoryPin::from_option(turn_history_pin.as_ref()),
+        );
+    }
     result.thinking_enabled = template_thinking_enabled;
     // cached_tokens overwrite stays in the session core (AFTER the
     // finalize hook — overrides must not fill it): report the matched

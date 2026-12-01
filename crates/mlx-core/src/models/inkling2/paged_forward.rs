@@ -38,7 +38,7 @@ use crate::engine::plan::{
     ExecutionPlan, MediaCapabilities, MediaPlan, PagedAttentionPlan, SpeculativeKind,
     SpeculativePlan,
 };
-use crate::engine::types::{ChatConfig, ChatResult, ChatStreamChunk};
+use crate::engine::types::{ChatConfig, ChatResult, ChatStreamChunk, PrefixBreakpointHint};
 use crate::models::qwen3_5::dflash2_state::store::StateClass;
 use crate::models::qwen3_5::draft_context::DraftContextWindow;
 use crate::stream::{Stream, StreamContext};
@@ -48,7 +48,7 @@ use crate::tools::inkling::{
     Inkling2RenderOptions, InklingOutputMarkerIds, InklingParserState, InklingStreamParser,
     InklingToolSpec, count_inkling2_reasoning_tokens_with_ids, output_marker_for_token_id,
     parse_inkling2_tokens, parse_reasoning_effort, render_inkling2_chat_messages_to_ids,
-    render_inkling2_chat_messages_to_ids_with_boundaries,
+    render_inkling2_chat_messages_to_ids_with_boundaries_and_hints,
 };
 use crate::transformer::paged_kv_cache_adapter::{PagedKVCacheAdapter, PagedRaggedRow, SeqId};
 
@@ -7633,6 +7633,7 @@ pub(crate) fn resolve_inkling2_thinking_enabled(config: &ChatConfig) -> Result<b
 fn build_inkling2_render_options_with_effort(
     tools: Option<&[ToolDefinition]>,
     effort: f64,
+    cache_salt: Option<u64>,
 ) -> Result<Inkling2RenderOptions> {
     let specs = match tools {
         Some(defs) => defs
@@ -7647,6 +7648,7 @@ fn build_inkling2_render_options_with_effort(
     Ok(Inkling2RenderOptions {
         reasoning_effort: effort,
         tools: specs,
+        cache_salt,
         ..Default::default()
     })
 }
@@ -7655,9 +7657,10 @@ fn build_inkling2_render_options(
     tools: Option<&[ToolDefinition]>,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
+    cache_salt: Option<u64>,
 ) -> Result<Inkling2RenderOptions> {
     let effort = resolve_inkling2_effort(enable_thinking, reasoning_effort)?;
-    build_inkling2_render_options_with_effort(tools, effort)
+    build_inkling2_render_options_with_effort(tools, effort, cache_salt)
 }
 
 /// Render `messages` to Inkling2 native wire token IDs matching [`Inkling2Inner::render_prompt`].
@@ -7671,7 +7674,7 @@ pub(crate) fn render_inkling2_prompt(
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
 ) -> Result<Vec<u32>> {
-    let opts = build_inkling2_render_options(tools, enable_thinking, reasoning_effort)?;
+    let opts = build_inkling2_render_options(tools, enable_thinking, reasoning_effort, None)?;
     render_inkling2_chat_messages_to_ids(messages, tok, &opts)
         .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
 }
@@ -7686,29 +7689,35 @@ pub(crate) fn render_inkling2_prompt_with_breakpoints(
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
 ) -> Result<(Vec<u32>, Vec<u32>)> {
-    let opts = build_inkling2_render_options(tools, enable_thinking, reasoning_effort)?;
-    render_inkling2_chat_messages_to_ids_with_boundaries(messages, tok, &opts)
+    let opts = build_inkling2_render_options(tools, enable_thinking, reasoning_effort, None)?;
+    render_inkling2_chat_messages_to_ids_with_boundaries_and_hints(messages, tok, &opts, &[])
         .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
 }
 
-/// [`render_inkling2_prompt_with_breakpoints`] plus the prompt's parts, tallied
-/// block by block as the wire is written.
-pub(crate) fn render_inkling2_prompt_counted(
+/// [`Inkling2Inner::render_prompt_with_breakpoints`] plus the prompt's parts,
+/// tallied block by block as the wire is written.
+fn render_inkling2_prompt_counted_with_effort(
     tok: &Qwen3Tokenizer,
     messages: &[ChatMessage],
     tools: Option<&[ToolDefinition]>,
-    enable_thinking: Option<bool>,
-    reasoning_effort: Option<&str>,
+    effort: f64,
+    hints: Option<&[PrefixBreakpointHint]>,
+    cache_salt: Option<u64>,
 ) -> Result<(
     Vec<u32>,
     Vec<u32>,
     Option<crate::engine::prompt_parts::PendingPromptParts>,
 )> {
     use crate::engine::prompt_parts::{PendingPromptParts, PromptRole};
-    let opts = build_inkling2_render_options(tools, enable_thinking, reasoning_effort)?;
+    let opts = build_inkling2_render_options_with_effort(tools, effort, cache_salt)?;
     let (ids, breakpoints, count) =
-        crate::tools::inkling::render_inkling2_chat_messages_counted(messages, tok, &opts)
-            .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))?;
+        crate::tools::inkling::render_inkling2_chat_messages_counted_with_hints(
+            messages,
+            tok,
+            &opts,
+            hints.unwrap_or(&[]),
+        )
+        .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))?;
     let parts = count.and_then(|(tallies, tool_tokens)| {
         let roles = messages
             .iter()
@@ -7805,10 +7814,13 @@ impl ChatBackend for Inkling2Inner {
         tok: &Qwen3Tokenizer,
         messages: &[ChatMessage],
         config: &ChatConfig,
-        _preserve_thinking: bool,
+        preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
         let effort = resolve_inkling2_effort_for_config(config)?;
-        let opts = build_inkling2_render_options_with_effort(config.tools.as_deref(), effort)?;
+        let cache_salt =
+            preserve_thinking.then(|| crate::engine::cache_salt(config.cache_salt.as_deref()));
+        let opts =
+            build_inkling2_render_options_with_effort(config.tools.as_deref(), effort, cache_salt)?;
         render_inkling2_chat_messages_to_ids(messages, tok, &opts)
             .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
     }
@@ -7818,12 +7830,20 @@ impl ChatBackend for Inkling2Inner {
         tok: &Qwen3Tokenizer,
         messages: &[ChatMessage],
         config: &ChatConfig,
-        _preserve_thinking: bool,
+        preserve_thinking: bool,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         let effort = resolve_inkling2_effort_for_config(config)?;
-        let opts = build_inkling2_render_options_with_effort(config.tools.as_deref(), effort)?;
-        render_inkling2_chat_messages_to_ids_with_boundaries(messages, tok, &opts)
-            .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
+        let cache_salt =
+            preserve_thinking.then(|| crate::engine::cache_salt(config.cache_salt.as_deref()));
+        let opts =
+            build_inkling2_render_options_with_effort(config.tools.as_deref(), effort, cache_salt)?;
+        render_inkling2_chat_messages_to_ids_with_boundaries_and_hints(
+            messages,
+            tok,
+            &opts,
+            config.prefix_breakpoint_hints.as_deref().unwrap_or(&[]),
+        )
+        .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
     }
 
     fn render_prompt_counted(
@@ -7831,18 +7851,22 @@ impl ChatBackend for Inkling2Inner {
         tok: &Qwen3Tokenizer,
         messages: &[ChatMessage],
         config: &ChatConfig,
-        _preserve_thinking: bool,
+        preserve_thinking: bool,
     ) -> Result<(
         Vec<u32>,
         Vec<u32>,
         Option<crate::engine::prompt_parts::PendingPromptParts>,
     )> {
-        render_inkling2_prompt_counted(
+        let effort = resolve_inkling2_effort_for_config(config)?;
+        let cache_salt =
+            preserve_thinking.then(|| crate::engine::cache_salt(config.cache_salt.as_deref()));
+        render_inkling2_prompt_counted_with_effort(
             tok,
             messages,
             config.tools.as_deref(),
-            crate::engine::resolve_enable_thinking(config),
-            config.reasoning_effort.as_deref(),
+            effort,
+            config.prefix_breakpoint_hints.as_deref(),
+            cache_salt,
         )
     }
 
@@ -7859,6 +7883,29 @@ impl ChatBackend for Inkling2Inner {
     /// any history/image divergence falls back to full-media replay.
     fn uses_jinja_continuation(&self) -> bool {
         false
+    }
+
+    fn template_history_comparison_tokens<'a>(
+        &self,
+        tokens: &'a [u32],
+    ) -> std::borrow::Cow<'a, [u32]> {
+        let Some(ref rt) = self.paged else {
+            return std::borrow::Cow::Borrowed(tokens);
+        };
+        let positions = rt.seq_image_lineage_positions(rt.active_seq);
+        if positions.is_empty() {
+            return std::borrow::Cow::Borrowed(tokens);
+        }
+        let pad_positions: HashSet<usize> =
+            positions.iter().map(|&(pos, _)| pos as usize).collect();
+        let mut collapsed = Vec::with_capacity(tokens.len());
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if tok == IMAGE_PAD_ID && pad_positions.contains(&idx) {
+                continue;
+            }
+            collapsed.push(tok);
+        }
+        std::borrow::Cow::Owned(collapsed)
     }
 
     fn cached_token_history(&self) -> &[u32] {
@@ -8389,6 +8436,7 @@ impl ChatBackend for Inkling2Inner {
                 generated_tokens.len(),
             );
             let thinking_enabled = resolve_inkling2_thinking_enabled(args.config)?;
+            let pre_finalize_finish_reason = finish_reason.clone();
             let result = self.finalize_turn(FinalizeArgs {
                 tokenizer: args.tokenizer,
                 generated_tokens: &generated_tokens,
@@ -8402,6 +8450,17 @@ impl ChatBackend for Inkling2Inner {
                 performance,
                 reasoning: reasoning_tracker.outcome(),
             })?;
+            if args.params.reuse_cache {
+                args.tokenizer.record_turn_token_history(
+                    args.params.cache_salt,
+                    args.tokens,
+                    &generated_tokens,
+                    &pre_finalize_finish_reason,
+                    args.eos_id,
+                    &extra_eos_ids,
+                    true,
+                );
+            }
             if let (Some(sink), Some(ts)) = (args.sink, turn_streaming.as_mut()) {
                 ts.emitter.finish(&result, sink);
                 Ok(TurnOutput::Streamed)
@@ -10322,6 +10381,7 @@ mod stream_emitter_tests {
             enable_mtp: None,
             mtp_depth: None,
             mtp_adaptive_depth: None,
+            prefix_breakpoint_hints: None,
         };
 
         assert!(resolve_inkling2_thinking_enabled(&config_with_effort(None)).unwrap());
@@ -10717,6 +10777,15 @@ mod stream_emitter_tests {
                 .expect("render zero-budget prompt with breakpoints");
             assert_eq!(rendered_bp, none_bp_prompt);
             assert_eq!(bps, none_bps);
+            let (rendered_counted, counted_bps, parts) = inner
+                .render_prompt_counted(&tok, &messages, &cfg, false)
+                .expect("render zero-budget prompt counted");
+            assert_eq!(rendered_counted, none_bp_prompt);
+            assert_eq!(counted_bps, none_bps);
+            assert_eq!(
+                parts.expect("counted prompt parts").rendered() as usize,
+                rendered_counted.len()
+            );
         }
 
         // Invalid `reasoning_effort` still surfaces an error even with `thinking_token_budget = 0`.

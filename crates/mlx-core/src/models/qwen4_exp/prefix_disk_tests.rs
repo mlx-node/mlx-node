@@ -2645,3 +2645,210 @@ fn unattainable_state_room_does_not_evict_any_idle_parked_peer() {
     assert_eq!(inner.rows.len(), 3);
     assert!(inner.evicted_barrier_seqs.is_empty());
 }
+
+/// Structural prefix anchors (`BP1` and `BP2`) in `qwen4_exp`:
+/// 1. 4-user Portato-like Turn 1 persists `BP1` (32), `BP2` (64), AND `replay`
+///    (96) to SSD even though `replay` supersedes `BP1` and `BP2` in the store,
+///    retiring any rolling checkpoint below an interior head.
+/// 2. After restart + SSD adopt:
+///    - Session 2 (same prefix up to `BP2`, different `<user_query>`) hits `BP2`
+///      (64) from SSD with bit-exact cold logits.
+///    - Session 3 (different folder in `u0`, diverges after `BP1`) hits `BP1`
+///      (32) from SSD with bit-exact cold logits.
+/// 3. Turn 1 -> Turn 2 superseding: Turn 1's `replay` (`head=false`) is skipped
+///    as `unneeded`, while `BP1` (`head=true`) and Turn 2's `replay` persist to
+///    SSD; and when `BP2 == replay` (short query), `BP2` carries `head=true`
+///    and persists across Turn 2 so Session 2 hits `BP2` from SSD.
+#[test]
+fn structural_prefix_anchors_persist_across_restart_and_superseding() {
+    const ASST: [u32; 2] = [62, 63];
+    const USER: [u32; 2] = [1, 2];
+
+    let _host = memory::scoped_fixture_host();
+    let make_anchor_inner = || {
+        let mut inner = reuse_inner();
+        inner.prefix_states.open = ASST.to_vec();
+        inner.prefix_states.user_open = USER.to_vec();
+        inner.prefix_states.min_anchor_tokens = GRID;
+        inner
+    };
+
+    // Build a 4-user Portato Turn 1 within the 128-token fixture window:
+    // sys(34) + u0(12) + u1(10) + u2(10) + u3(32) + asst(2) + tail(2) = 102 tokens.
+    // u0 at 34 -> BP1 = 32; u3 at 66 -> BP2 = 64; asst at 98 -> replay = 96.
+    let sys = prompt(34, 1);
+    let u0_a = [&USER[..], &prompt(10, 2)].concat();
+    let u0_b = [&USER[..], &prompt(10, 9)].concat();
+    let u1 = [&USER[..], &prompt(8, 3)].concat();
+    let u2 = [&USER[..], &prompt(8, 4)].concat();
+    let u3_a = [&USER[..], &prompt(30, 5)].concat();
+    let u3_b = [&USER[..], &prompt(30, 6)].concat();
+    let gen_prompt = [&ASST[..], &prompt(2, 7)].concat();
+
+    let t1 = [sys.as_slice(), &u0_a, &u1, &u2, &u3_a, &gen_prompt].concat();
+    assert_eq!(t1.len(), 102);
+
+    // 1. Turn 1 persists BP1 (32), BP2 (64), and replay (96) to SSD even though
+    //    replay (96) supersedes BP1 and BP2 in `HybridStateStore`.
+    let root = Root::new();
+    {
+        let mut inner = on_disk(make_anchor_inner(), &root);
+        let (cached, _) = turn(&mut inner, 1, &t1);
+        assert_eq!(cached, 0);
+        finish(&mut inner);
+        settle(&mut inner);
+
+        assert_eq!(
+            files(&root, "dflash2_state").len(),
+            3,
+            "BP1 (32), BP2 (64), and replay (96) must all persist to SSD"
+        );
+        assert_eq!(count(&inner.telemetry.unneeded), 0);
+        assert_eq!(count(&inner.telemetry.durable), 3);
+        assert!(entry_at(&inner, 32).disk().unwrap().landed);
+        assert!(entry_at(&inner, 64).disk().unwrap().landed);
+        assert!(entry_at(&inner, 96).disk().unwrap().landed);
+    }
+
+    // 2. Restart -> Session 2 (same prefix up to BP2, different query u3_b) hits BP2 (64).
+    let session2_diff_query = [sys.as_slice(), &u0_a, &u1, &u2, &u3_b, &gen_prompt].concat();
+    let cold_s2 = cold_logits_on(make_anchor_inner(), &session2_diff_query);
+    {
+        let mut restarted = on_disk(make_anchor_inner(), &root);
+        assert_eq!(count(&restarted.telemetry.adopted), 3);
+        let (cached, logits) = turn(&mut restarted, 1, &session2_diff_query);
+        assert_eq!(cached, 64, "Session 2 must hit BP2 (64) from SSD");
+        assert_eq!(count(&restarted.telemetry.disk_restored), 1);
+        assert_eq!(
+            logits, cold_s2,
+            "BP2 SSD restore must be bit-exact with cold"
+        );
+        finish(&mut restarted);
+    }
+
+    // 3. Restart -> Session 3 (different folder in u0_b, diverges after BP1) hits BP1 (32).
+    let session3_diff_folder = [sys.as_slice(), &u0_b, &u1, &u2, &u3_a, &gen_prompt].concat();
+    let cold_s3 = cold_logits_on(make_anchor_inner(), &session3_diff_folder);
+    {
+        let mut restarted = on_disk(make_anchor_inner(), &root);
+        assert_eq!(count(&restarted.telemetry.adopted), 4);
+        let (cached, logits) = turn(&mut restarted, 1, &session3_diff_folder);
+        assert_eq!(cached, 32, "Session 3 must hit BP1 (32) from SSD");
+        assert_eq!(count(&restarted.telemetry.disk_restored), 1);
+        assert_eq!(
+            logits, cold_s3,
+            "BP1 SSD restore must be bit-exact with cold"
+        );
+        finish(&mut restarted);
+    }
+
+    // 4. Rolling checkpoint retirement below an interior head:
+    //    sys(66) + u0(32) + asst(2) + tail(2) = 102 -> rolling checkpoint at 32,
+    //    interior BP1 at 64 (retires checkpoint 32!), replay at 96.
+    {
+        let mut inner = make_anchor_inner();
+        let long_sys = [
+            prompt(66, 11).as_slice(),
+            &USER,
+            &prompt(30, 12),
+            &gen_prompt,
+        ]
+        .concat();
+        assert_eq!(turn(&mut inner, 1, &long_sys).0, 0);
+        finish(&mut inner);
+        assert_eq!(
+            inner.prefix_states.counters.retired, 1,
+            "interior BP1 at 64 must retire the rolling checkpoint at 32"
+        );
+        assert!(
+            inner.prefix_states.store.entries().all(|e| !e.checkpoint()),
+            "no orphaned rolling checkpoint below interior head may remain in RAM"
+        );
+    }
+
+    // 5. Turn 1 -> Turn 2 superseding: single-user prompt with BP1=32 (head=true)
+    //    and replay1=64 (head=false); Turn 2 extends to replay2=96 (head=false).
+    //    BP1 and replay2 persist to SSD; replay1 is skipped as unneeded.
+    {
+        let root2 = Root::new();
+        let mut inner = on_disk(make_anchor_inner(), &root2);
+        let turn1 = [
+            sys.as_slice(),
+            &USER,
+            &prompt(30, 21),
+            &ASST,
+            &prompt(2, 22),
+        ]
+        .concat();
+        assert_eq!(turn(&mut inner, 1, &turn1).0, 0);
+        finish(&mut inner);
+
+        // Turn 2 extends Turn 1 before settling: asst at 98 -> replay2 = 96.
+        let turn2 = [
+            &turn1[..turn1.len() - 2],
+            &prompt(10, 23),
+            &USER,
+            &prompt(18, 24),
+            &ASST,
+            &prompt(2, 25),
+        ]
+        .concat();
+        assert_eq!(turn(&mut inner, 1, &turn2).0, 64);
+        finish(&mut inner);
+        settle(&mut inner);
+
+        assert_eq!(
+            files(&root2, "dflash2_state").len(),
+            2,
+            "BP1 (32) and Turn 2 replay (96) must persist while Turn 1 replay (64) is superseded"
+        );
+        assert_eq!(count(&inner.telemetry.unneeded), 1);
+        assert_eq!(count(&inner.telemetry.durable), 2);
+        assert!(entry_at(&inner, 32).disk().unwrap().landed);
+        assert!(entry_at(&inner, 64).disk().is_none());
+        assert!(entry_at(&inner, 96).disk().unwrap().landed);
+    }
+
+    // 6. Short-query case (BP2 == replay1 == 64): replay1 carries head=true, so
+    //    Turn 2 (replay2=96) does NOT supersede BP2, and Session 2 (longer query)
+    //    hits BP2 (64) from SSD after restart.
+    {
+        let root3 = Root::new();
+        let short_u3 = [&USER[..], &prompt(6, 31)].concat();
+        let short_t1 = [
+            sys.as_slice(),
+            &u0_a,
+            &u1,
+            &u2,
+            &short_u3,
+            &ASST, // pos 74 -> block 64 == BP2!
+            &prompt(2, 32),
+        ]
+        .concat();
+        let short_t2 = [
+            &short_t1[..short_t1.len() - 2],
+            &prompt(10, 33),
+            &USER,
+            &prompt(10, 34),
+            &ASST, // pos 98 -> replay2 = 96
+            &prompt(2, 35),
+        ]
+        .concat();
+        {
+            let mut inner = on_disk(make_anchor_inner(), &root3);
+            assert_eq!(turn(&mut inner, 1, &short_t1).0, 0);
+            finish(&mut inner);
+            assert_eq!(turn(&mut inner, 1, &short_t2).0, 64);
+            finish(&mut inner);
+            settle(&mut inner);
+            assert_eq!(files(&root3, "dflash2_state").len(), 3);
+            assert_eq!(count(&inner.telemetry.unneeded), 0);
+        }
+        let mut restarted = on_disk(make_anchor_inner(), &root3);
+        let (cached, logits) = turn(&mut restarted, 1, &session2_diff_query);
+        assert_eq!(cached, 64, "Session 2 with longer query must hit BP2=64");
+        assert_eq!(count(&restarted.telemetry.disk_restored), 1);
+        assert_eq!(logits, cold_s2);
+        finish(&mut restarted);
+    }
+}

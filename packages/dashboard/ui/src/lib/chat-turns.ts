@@ -505,8 +505,19 @@ export type PendingRow =
  * prefill on the model with its counts.
  */
 export type EngineWait =
-  | { kind: 'ours'; phase: EngineRequest['phase']; done: number | null; total: number | null }
+  | {
+      kind: 'ours';
+      phase: EngineRequest['phase'];
+      done: number | null;
+      total: number | null;
+      cached?: number | null;
+    }
   | { kind: 'model'; reading: ReadCounts | null };
+
+/** Positive finite cached token count, else null. */
+function cachedCount(cached: number | null | undefined): number | null {
+  return typeof cached === 'number' && Number.isFinite(cached) && cached > 0 ? cached : null;
+}
 
 /** The counts of a prefill that reports them, without `done` while it is 0; null for any other phase. */
 function readCounts(phase: EngineRequest['phase'], done: number | null, total: number | null): ReadCounts | null {
@@ -543,7 +554,14 @@ export function engineWait(input: {
     for (const request of onModel)
       if (request.session === input.session && (ours === null || request.startedAt >= ours.startedAt)) ours = request;
   if (ours !== null) {
-    return { kind: 'ours', phase: ours.phase, done: ours.prefillDone, total: ours.prefillTotal };
+    const cached = cachedCount(ours.cachedTokens);
+    return {
+      kind: 'ours',
+      phase: ours.phase,
+      done: ours.prefillDone,
+      total: ours.prefillTotal,
+      ...(cached === null ? {} : { cached }),
+    };
   }
   const since = input.since;
   const mayBeOurs = (request: EngineRequest): boolean =>
@@ -580,21 +598,35 @@ export function pendingRow(input: PendingInput): PendingRow {
     if (engine.phase === 'queued' || engine.phase === 'slot') return queued() ?? label(CHAT.pendingQueued);
     if (engine.phase === 'prepare' || engine.phase === 'prefill') {
       const counts = readCounts(engine.phase, engine.done, engine.total);
+      const cached = cachedCount(engine.cached);
       // The pages are named only for the read of their own message: once the turn has worked, they are history.
       const pages = input.work === true ? 0 : (input.pages ?? 0);
-      if (pages > 0) {
-        const one = pages === 1;
-        const n = formatCount(pages);
-        if (counts === null)
-          return label(one ? CHAT.pendingReadingPage : fill(CHAT.pendingReadingPages, { n }), 'think');
-        // `fill` keeps the `{done}` and `{total}` it is not given for `readText`.
-        const of = fill(one ? CHAT.pendingReadingPageOf : CHAT.pendingReadingPagesOf, { n });
-        const all = fill(one ? CHAT.pendingReadingPageTotal : CHAT.pendingReadingPagesTotal, { n });
-        return reading(readText(counts, of, all), counts, 'think');
-      }
-      return counts === null
-        ? label(CHAT.pendingReading, 'think')
-        : reading(readText(counts, CHAT.pendingReadingOf, CHAT.pendingReadingTotal), counts, 'think');
+      const templates =
+        pages > 0
+          ? pages === 1
+            ? cached === null
+              ? { bare: CHAT.pendingReadingPage, of: CHAT.pendingReadingPageOf, all: CHAT.pendingReadingPageTotal }
+              : {
+                  bare: CHAT.pendingReadingPageCached,
+                  of: CHAT.pendingReadingPageCachedOf,
+                  all: CHAT.pendingReadingPageCachedTotal,
+                }
+            : cached === null
+              ? { bare: CHAT.pendingReadingPages, of: CHAT.pendingReadingPagesOf, all: CHAT.pendingReadingPagesTotal }
+              : {
+                  bare: CHAT.pendingReadingPagesCached,
+                  of: CHAT.pendingReadingPagesCachedOf,
+                  all: CHAT.pendingReadingPagesCachedTotal,
+                }
+          : cached === null
+            ? { bare: CHAT.pendingReading, of: CHAT.pendingReadingOf, all: CHAT.pendingReadingTotal }
+            : { bare: CHAT.pendingReadingCached, of: CHAT.pendingReadingCachedOf, all: CHAT.pendingReadingCachedTotal };
+      const vars: Record<string, string> = {};
+      if (pages > 1) vars.n = formatCount(pages);
+      if (cached !== null) vars.cached = formatCount(cached);
+      if (counts === null) return label(fill(templates.bare, vars), 'think');
+      // `fill` keeps the `{done}` and `{total}` it is not given for `readText`.
+      return reading(readText(counts, fill(templates.of, vars), fill(templates.all, vars)), counts, 'think');
     }
     return label(CHAT.pendingThinking, 'think');
   }

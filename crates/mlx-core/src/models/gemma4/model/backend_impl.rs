@@ -580,12 +580,15 @@ impl ChatBackend for Gemma4Inner {
         config: &ChatConfig,
         preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
-        let tokens = tok.apply_chat_template_sync(
+        let cache_salt =
+            preserve_thinking.then(|| engine::cache_salt(config.cache_salt.as_deref()));
+        let tokens = tok.apply_chat_template_sync_with_salt(
             messages,
             Some(true),
             config.tools.as_deref(),
             engine::resolve_enable_thinking(config),
             preserve_thinking,
+            cache_salt,
         )?;
         self.record_output_parser_prompt_state(tok, &tokens)?;
         Ok(tokens)

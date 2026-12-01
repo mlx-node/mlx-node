@@ -171,19 +171,36 @@ pub fn slice_breaks(
 /// last chunk get none.
 ///
 /// Chunks whose bounds and interior cuts are all permanent across strict
-/// prompt extensions (`0`, multiples of `grid`, or checkpoint rows) get the
-/// canonical key `[key]`. Chunks ending at or split on a transient boundary
-/// (such as a prompt's non-grid `replay_row`, which disappears once a later
-/// turn extends the conversation) get the deterministic write-path key
-/// `[WRITE_TAG, key]`: identical cold prefills still deduplicate their blocks,
-/// while later turns can still resume from the published `Kind::Prompt` state
-/// without forcing cold prefills to split at every historical turn boundary.
+/// prompt extensions (`0`, multiples of `grid`, checkpoint rows, or
+/// token-deterministic structural prefix anchors) get the canonical key
+/// `[key]`. Chunks ending at or split on a transient boundary (such as a
+/// prompt's non-grid `replay_row`, which disappears once a later turn extends
+/// the conversation) get the deterministic write-path key `[WRITE_TAG, key]`:
+/// identical cold prefills still deduplicate their blocks, while later turns
+/// can still resume from the published `Kind::Prompt` state without forcing
+/// cold prefills to split at every historical turn boundary.
 pub fn pass_keys(tokens: &[u32], ends: &[usize], grid: usize) -> Vec<Vec<u64>> {
+    pass_keys_with_anchors(tokens, ends, grid, &[])
+}
+
+/// [`pass_keys`] with token-deterministic structural prefix `anchors`
+/// (`BP1`, `BP2`) treated as permanent cut rows across strict prompt
+/// extensions (Turn 1..N and cross-session queries).
+pub fn pass_keys_with_anchors(
+    tokens: &[u32],
+    ends: &[usize],
+    grid: usize,
+    anchors: &[usize],
+) -> Vec<Vec<u64>> {
     let Some(&last) = ends.last() else {
         return Vec::new();
     };
-    let permanent =
-        |row: usize| row == 0 || (grid > 0 && row.is_multiple_of(grid)) || is_checkpoint(row);
+    let permanent = |row: usize| {
+        row == 0
+            || (grid > 0 && row.is_multiple_of(grid))
+            || is_checkpoint(row)
+            || anchors.contains(&row)
+    };
     let mut keys = Vec::new();
     let mut before = 0;
     let mut after = 0;
@@ -741,10 +758,21 @@ impl Paged {
 
     /// Hands the pool's blocks and the RAM states to `disk` and takes back
     /// what a persistent tier holds.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn attach_disk(&mut self, disk: Disk) -> Result<u64> {
+        self.attach_disk_with_tokenizer(disk, None)
+    }
+
+    /// Like [`Self::attach_disk`], also seeding `tokenizer`'s `TurnTokenHistory`
+    /// with adopted non-checkpoint lineages.
+    pub(crate) fn attach_disk_with_tokenizer(
+        &mut self,
+        disk: Disk,
+        tokenizer: Option<&crate::tokenizer::Qwen3Tokenizer>,
+    ) -> Result<u64> {
         disk.attach(&mut self.adapter)?;
         let mut disk = disk;
-        let adopted = disk.adopt(self.states.store_mut());
+        let adopted = disk.adopt_with_tokenizer(self.states.store_mut(), tokenizer);
         self.disk = Some(disk);
         Ok(adopted)
     }
@@ -1347,8 +1375,9 @@ impl Run<'_> {
 }
 
 /// The disk learns of `seq`'s state `id` at `row` (a replay state when
-/// `replay`) and copies out what it owes.
-fn disk_published(p: &mut Paged, seq: SeqId, row: usize, id: u64, replay: Option<u64>) {
+/// `replay`, a persistent prompt/structural head when `head`) and copies out
+/// what it owes.
+fn disk_published(p: &mut Paged, seq: SeqId, row: usize, id: u64, replay: Option<u64>, head: bool) {
     let Paged {
         disk,
         states,
@@ -1360,7 +1389,7 @@ fn disk_published(p: &mut Paged, seq: SeqId, row: usize, id: u64, replay: Option
     };
     disk.drops(states.dropped());
     let draft = states.get(id).and_then(|s| s.draft.as_ref());
-    disk.published(states.store(), seq, row, draft, replay);
+    disk.published_with_head(states.store(), seq, row, draft, replay, head);
     disk.top_up(seq, &mut PoolBlocks(adapter));
 }
 
@@ -1467,7 +1496,7 @@ pub(super) fn publish_turn(p: &mut Paged, seq: SeqId, plan: &mut TurnPlan, state
         Ok(Some(id)) => {
             p.published += 1;
             disk_start(p, seq, &tokens, &keys, salt, row);
-            disk_published(p, seq, row, id, Some(id));
+            disk_published(p, seq, row, id, Some(id), false);
         }
         Ok(None) => {}
         Err(e) => tracing::warn!("hy_v4_flash turn state at {row}: {}", e.reason),
@@ -2467,7 +2496,7 @@ impl Inner {
             Ok(Some(id)) => {
                 p.published += 1;
                 let replay = (kind != Kind::Checkpoint).then_some(id);
-                disk_published(p, seq, row, id, replay);
+                disk_published(p, seq, row, id, replay, kind == Kind::Prompt);
             }
             Ok(None) => {}
             Err(e) => tracing::warn!("hy_v4_flash state at {row}: {}", e.reason),
@@ -2531,7 +2560,8 @@ impl Inner {
     /// Per-block pass keys for `tokens`, appending `IMAGE_TAG` image identity
     /// on every whole block overlapping an image during a multimodal turn.
     pub(super) fn prompt_pass_keys(&self, tokens: &[u32], ends: &[usize]) -> Result<Vec<Vec<u64>>> {
-        let pass = pass_keys(tokens, ends, self.grid.chunk());
+        let anchors = self.grid.structural_anchors(tokens);
+        let pass = pass_keys_with_anchors(tokens, ends, self.grid.chunk(), &anchors);
         match &self.media_prefill {
             Some(media) => super::media::build_image_block_keys(
                 tokens,
@@ -5383,7 +5413,12 @@ pub(crate) fn attach(inner: &mut Inner, serial: bool, disk: Option<Disk>) -> Res
         return Ok(disk);
     }
     if let Some(disk) = disk {
-        inner.flat = Some(FlatTier::new(disk, inner.store.model.cfg().indexer.kpool));
+        let tokenizer = crate::engine::backend::ChatBackend::tokenizer(inner).ok();
+        inner.flat = Some(FlatTier::new_with_tokenizer(
+            disk,
+            inner.store.model.cfg().indexer.kpool,
+            tokenizer.as_deref(),
+        ));
     }
     Ok(None)
 }
@@ -5394,6 +5429,7 @@ pub(crate) fn attach(inner: &mut Inner, serial: bool, disk: Option<Disk>) -> Res
 pub(crate) fn serve(inner: &mut Inner, held: Option<Disk>) {
     inner.waves = stats::WaveLog::default();
     inner.served_from = Counters::now(&inner.store.bank, &inner.store.table);
+    let tokenizer = crate::engine::backend::ChatBackend::tokenizer(inner).ok();
     if let Some(p) = inner.paged.as_mut() {
         p.published = 0;
         p.restored = 0;
@@ -5401,7 +5437,7 @@ pub(crate) fn serve(inner: &mut Inner, held: Option<Disk>) {
             tracing::warn!("hy_v4_flash: {}", e.reason);
         }
         if let Some(disk) = held
-            && let Err(e) = p.attach_disk(disk)
+            && let Err(e) = p.attach_disk_with_tokenizer(disk, tokenizer.as_deref())
         {
             tracing::warn!("hy_v4_flash: stored states stay in memory: {}", e.reason);
         }

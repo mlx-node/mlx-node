@@ -648,6 +648,7 @@ impl Inkling2Inner {
         identity: impl FnOnce() -> Option<crate::disk_tier::PersistentIdentity>,
     ) -> Option<TierHandle> {
         let dflash2_cfg = self.dflash2.as_ref().map(|d| &d.config);
+        let tokenizer = self.tokenizer.clone();
         let rt = self.paged.as_mut()?;
         let (context, disk) = super::state_disk::open_inkling2_state_disk(
             &self.config,
@@ -661,7 +662,9 @@ impl Inkling2Inner {
         rt.coordinator.set_full_cold_tier(context);
         rt.state_store.set_geometry(disk.codec.geometry.clone());
         rt.state_store.disk = Some(disk);
-        let adopted = rt.state_store.adopt_all();
+        let adopted = rt
+            .state_store
+            .adopt_all_with_tokenizer(tokenizer.as_deref());
         if adopted > 0 {
             tracing::info!("Inkling2 StateDisk: adopted {adopted} persistent state(s) on startup");
         }
