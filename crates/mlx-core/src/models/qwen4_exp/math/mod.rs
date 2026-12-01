@@ -1005,6 +1005,78 @@ pub(super) fn conv_window_stateless(
     Activations::silu(&out)
 }
 
+/// Tree-aware stateless dilated causal convolution over a `[1, T, W]` PLE
+/// slice against `pre_state` (`[keep, W]`), following arbitrary `parent`
+/// pointers (`parent[0] = -1`, `parent[j] < j`) without mutating `ple_conv`.
+pub(super) fn conv_window_stateless_tree(
+    x: &MxArray,
+    weight: &MxArray,
+    pre_state: Option<&MxArray>,
+    parent: &[i32],
+    kernel: usize,
+    dilation: usize,
+) -> Result<MxArray> {
+    let shape = x.shape()?;
+    let (tokens, width) = (shape[1], shape[2]);
+    if parent.len() != tokens as usize {
+        return Err(Error::from_reason(format!(
+            "Qwen4 tree PLE conv parent len {} != tokens {tokens}",
+            parent.len()
+        )));
+    }
+    let keep = ((kernel - 1) * dilation) as i64;
+    let old = match pre_state {
+        Some(s) => s.clone(),
+        None => MxArray::zeros(&[keep, width], Some(x.dtype()?))?,
+    };
+    let input = MxArray::concatenate(&old, &x.reshape(&[tokens, width])?, 0)?;
+    let weights = weight
+        .reshape(&[width, kernel as i64])?
+        .transpose(None)?
+        .astype(DType::Float32)?;
+    let step_back = |idx: i32| -> i32 {
+        if idx >= 0 {
+            parent[idx as usize]
+        } else {
+            idx - 1
+        }
+    };
+    let back_d = |mut idx: i32| -> i32 {
+        for _ in 0..dilation {
+            idx = step_back(idx);
+        }
+        idx
+    };
+    let mut indices = Vec::with_capacity(tokens as usize * kernel);
+    for i in 0..tokens as usize {
+        let mut taps = vec![0i32; kernel];
+        let mut cur = i as i32;
+        for k in (0..kernel).rev() {
+            let slot = cur + keep as i32;
+            if slot < 0 || slot >= keep as i32 + tokens as i32 {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 tree PLE conv tap {cur} out of bounds for keep={keep}, tokens={tokens}"
+                )));
+            }
+            taps[k] = slot;
+            if k > 0 {
+                cur = back_d(cur);
+            }
+        }
+        indices.extend(taps);
+    }
+    let selected = input
+        .take(&MxArray::from_int32(&indices, &[indices.len() as i64])?, 0)?
+        .reshape(&[tokens, kernel as i64, width])?
+        .astype(DType::Float32)?;
+    let out = selected
+        .mul(&weights)?
+        .sum(Some(&[1]), Some(false))?
+        .astype(x.dtype()?)?
+        .reshape(&shape)?;
+    Activations::silu(&out)
+}
+
 /// Rebuild exact `[keep_len, W]` dilated-conv history after committing `keep`
 /// rows (`0..=rows`) from `conv_in` (`[rows, W]`) onto `pre_state`.
 pub(super) fn advance_conv_history(

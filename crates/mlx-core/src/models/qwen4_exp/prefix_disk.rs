@@ -12,8 +12,8 @@ use mlx_paged_attn::{ColdCacheFingerprint, ColdCacheKey, ColdGroup};
 use napi::Result;
 
 use super::media::MediaDigest;
-use super::prefix_state::{BLOCK_ROWS, Cell, DraftCell, LayerCell, Segment};
-use crate::array::MxArray;
+use super::prefix_state::{BLOCK_ROWS, Cell, DraftCell, LayerCell, RecurrentCell, Segment};
+use crate::array::{DType, MxArray};
 use crate::disk_tier::DiskTier;
 use crate::disk_tier::binary_codec::{Reader, Sink, Span, Writer};
 use crate::disk_tier::prefix_disk::{
@@ -26,9 +26,13 @@ pub(super) use crate::disk_tier::prefix_disk::{Closer, QUEUE_BYTES};
 #[cfg(test)]
 pub(super) use crate::disk_tier::prefix_disk::{DELAY, MINIMUM_ROWS};
 
-/// Payload format of a state and a segment object.
-const FORMAT: u32 = 4;
+/// Payload format of a state and a segment object (v5 adds per-layer 1-byte
+/// `RecurrentCell` tags for per-32 symmetric INT8 + BF16 scale recurrent state).
+const FORMAT: u32 = 5;
 const MAGIC: &[u8; 4] = b"Q4PS";
+const RECURRENT_NONE: u8 = 0;
+const RECURRENT_F32: u8 = 1;
+const RECURRENT_INT8: u8 = 2;
 /// Upper bound on encoded `media_digests` per state (`IMAGE_LIMITS.max_images` is 4)
 /// so corrupted disk payloads cannot allocate unbounded vectors during decode.
 const MAX_MEDIA_DIGESTS: usize = 16;
@@ -132,6 +136,7 @@ impl MediaHeaderRef<'static> {
 struct DecodedHeader {
     grid: usize,
     index_blocks: Vec<usize>,
+    recurrent_tags: Vec<u8>,
     draft: bool,
     is_media: bool,
     rope_delta: i64,
@@ -139,14 +144,46 @@ struct DecodedHeader {
     media_digests: Vec<MediaDigest>,
 }
 
+fn valid_int8_recurrent(codes: &MxArray, scales: &MxArray) -> bool {
+    let Ok(DType::Int8) = codes.dtype() else {
+        return false;
+    };
+    let Ok(DType::BFloat16) = scales.dtype() else {
+        return false;
+    };
+    let (Ok(cn), Ok(sn)) = (codes.ndim(), scales.ndim()) else {
+        return false;
+    };
+    if cn == 0 || cn != sn {
+        return false;
+    }
+    for axis in 0..cn - 1 {
+        let (Ok(cd), Ok(sd)) = (codes.shape_at(axis), scales.shape_at(axis)) else {
+            return false;
+        };
+        if cd != sd {
+            return false;
+        }
+    }
+    let (Ok(kd), Ok(ks)) = (codes.shape_at(cn - 1), scales.shape_at(cn - 1)) else {
+        return false;
+    };
+    let block = crate::array::state_codec::STATE_CODEC_BLOCK as i64;
+    kd > 0 && kd % block == 0 && ks == kd / block
+}
+
 fn encode_to<S: Sink>(
     out: &mut Writer<S>,
     grid: usize,
     index_blocks: &[usize],
+    recurrent_tags: &[u8],
     draft: bool,
     media: MediaHeaderRef<'_>,
     arrays: &[Option<&MxArray>],
 ) -> Result<bool> {
+    if recurrent_tags.len() != index_blocks.len() {
+        return Ok(false);
+    }
     if media.media_digests.len() > MAX_MEDIA_DIGESTS {
         return Ok(false);
     }
@@ -175,18 +212,30 @@ fn encode_to<S: Sink>(
     for &blocks in index_blocks {
         out.u64(blocks as u64);
     }
+    for &tag in recurrent_tags {
+        out.u8(tag);
+    }
     out.arrays(arrays, true)
 }
 
 fn encode(
     grid: usize,
     index_blocks: &[usize],
+    recurrent_tags: &[u8],
     draft: bool,
     media: MediaHeaderRef<'_>,
     arrays: &[Option<&MxArray>],
 ) -> Result<Option<Vec<u8>>> {
     let mut out = Writer(Vec::new());
-    let encoded = encode_to(&mut out, grid, index_blocks, draft, media, arrays)?;
+    let encoded = encode_to(
+        &mut out,
+        grid,
+        index_blocks,
+        recurrent_tags,
+        draft,
+        media,
+        arrays,
+    )?;
     Ok(encoded.then(|| out.into_inner()))
 }
 
@@ -223,15 +272,24 @@ fn decode_header(reader: &mut Reader<'_>, bytes_len: usize) -> Option<DecodedHea
         let words = [reader.u64()?, reader.u64()?, reader.u64()?, reader.u64()?];
         media_digests.push(words);
     }
-    if layers > bytes_len / 8 {
+    if layers > bytes_len / 9 {
         return None;
     }
     let index_blocks = (0..layers)
         .map(|_| reader.usize())
         .collect::<Option<Vec<_>>>()?;
+    let mut recurrent_tags = Vec::with_capacity(layers);
+    for _ in 0..layers {
+        let tag = reader.u8()?;
+        if !matches!(tag, RECURRENT_NONE | RECURRENT_F32 | RECURRENT_INT8) {
+            return None;
+        }
+        recurrent_tags.push(tag);
+    }
     Some(DecodedHeader {
         grid,
         index_blocks,
+        recurrent_tags,
         draft,
         is_media,
         rope_delta,
@@ -240,21 +298,37 @@ fn decode_header(reader: &mut Reader<'_>, bytes_len: usize) -> Option<DecodedHea
     })
 }
 
-fn cell_arrays(cell: &Cell) -> (Vec<Option<&MxArray>>, Vec<usize>) {
+fn cell_arrays(cell: &Cell) -> Option<(Vec<Option<&MxArray>>, Vec<usize>, Vec<u8>)> {
     let mut arrays: Vec<Option<&MxArray>> = Vec::new();
+    let mut tags: Vec<u8> = Vec::with_capacity(cell.layers.len());
     for layer in &cell.layers {
-        arrays.extend([
-            layer.conv.as_ref(),
-            layer.recurrent.as_ref(),
-            layer.ple_conv.as_ref(),
-        ]);
+        arrays.push(layer.conv.as_ref());
+        match &layer.recurrent {
+            None => tags.push(RECURRENT_NONE),
+            Some(RecurrentCell::F32(arr)) => {
+                if arr.dtype().ok()? != DType::Float32 {
+                    return None;
+                }
+                tags.push(RECURRENT_F32);
+                arrays.push(Some(arr));
+            }
+            Some(RecurrentCell::Int8 { codes, scales }) => {
+                if !valid_int8_recurrent(codes, scales) {
+                    return None;
+                }
+                tags.push(RECURRENT_INT8);
+                arrays.push(Some(codes));
+                arrays.push(Some(scales));
+            }
+        }
+        arrays.push(layer.ple_conv.as_ref());
     }
     if let Some(draft) = &cell.draft {
         arrays.push(draft.waiting.as_ref());
         arrays.push(Some(&draft.seed));
     }
     let blocks = cell.layers.iter().map(|layer| layer.index_blocks).collect();
-    (arrays, blocks)
+    Some((arrays, blocks, tags))
 }
 
 fn cell_media_header(cell: &Cell) -> MediaHeaderRef<'_> {
@@ -271,12 +345,15 @@ fn cell_media_header(cell: &Cell) -> MediaHeaderRef<'_> {
 /// carries nothing of the last state. False when they do not fit or a dtype
 /// has no code.
 pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
-    let (arrays, blocks) = cell_arrays(cell);
+    let Some((arrays, blocks, tags)) = cell_arrays(cell) else {
+        return Ok(false);
+    };
     let mut out = Writer(Span::new(into));
     if !encode_to(
         &mut out,
         cell.grid,
         &blocks,
+        &tags,
         cell.draft.is_some(),
         cell_media_header(cell),
         &arrays,
@@ -289,10 +366,11 @@ pub(super) fn encode_cell_into(cell: &Cell, into: &mut [u8]) -> Result<bool> {
 /// The bytes a state's encoding takes, before any padding.
 #[cfg(test)]
 pub(super) fn encoded_len(cell: &Cell) -> usize {
-    let (arrays, blocks) = cell_arrays(cell);
+    let (arrays, blocks, tags) = cell_arrays(cell).unwrap();
     encode(
         cell.grid,
         &blocks,
+        &tags,
         cell.draft.is_some(),
         cell_media_header(cell),
         &arrays,
@@ -314,13 +392,28 @@ pub(super) fn decode_cell(
     let mut reader = Reader::new(bytes);
     let header = decode_header(&mut reader, bytes.len())?;
     let expected_draft = lane_has_mtp && !header.is_media;
-    if header.index_blocks.len() != layers || header.draft != expected_draft {
+    if header.index_blocks.len() != layers
+        || header.recurrent_tags.len() != layers
+        || header.draft != expected_draft
+    {
         return None;
     }
     if !header.draft && !segments.is_empty() {
         return None;
     }
-    let expected_arrays = layers * 3 + if header.draft { 2 } else { 0 };
+    let mut expected_arrays = 0usize;
+    for &tag in &header.recurrent_tags {
+        let rec_arrays = match tag {
+            RECURRENT_NONE => 0,
+            RECURRENT_F32 => 1,
+            RECURRENT_INT8 => 2,
+            _ => return None,
+        };
+        expected_arrays = expected_arrays.checked_add(2 + rec_arrays)?;
+    }
+    if header.draft {
+        expected_arrays = expected_arrays.checked_add(2)?;
+    }
     let mut arrays = reader.arrays(expected_arrays, true)?;
     let draft = if header.draft {
         let seed = arrays.pop()??;
@@ -337,11 +430,33 @@ pub(super) fn decode_cell(
     let layers = header
         .index_blocks
         .into_iter()
-        .map(|index_blocks| {
+        .zip(header.recurrent_tags)
+        .map(|(index_blocks, tag)| {
+            let conv = arrays.next()?;
+            let recurrent = match tag {
+                RECURRENT_NONE => None,
+                RECURRENT_F32 => {
+                    let arr = arrays.next()??;
+                    if arr.dtype().ok()? != DType::Float32 {
+                        return None;
+                    }
+                    Some(RecurrentCell::F32(arr))
+                }
+                RECURRENT_INT8 => {
+                    let codes = arrays.next()??;
+                    let scales = arrays.next()??;
+                    if !valid_int8_recurrent(&codes, &scales) {
+                        return None;
+                    }
+                    Some(RecurrentCell::Int8 { codes, scales })
+                }
+                _ => return None,
+            };
+            let ple_conv = arrays.next()?;
             Some(LayerCell {
-                conv: arrays.next()?,
-                recurrent: arrays.next()?,
-                ple_conv: arrays.next()?,
+                conv,
+                recurrent,
+                ple_conv,
                 index_blocks,
             })
         })
@@ -361,6 +476,7 @@ fn encode_segment(grid: usize, segment: &Segment) -> Result<Option<Vec<u8>>> {
     encode(
         grid,
         &[],
+        &[],
         false,
         MediaHeaderRef::NONE,
         &[
@@ -374,7 +490,11 @@ fn encode_segment(grid: usize, segment: &Segment) -> Result<Option<Vec<u8>>> {
 fn decode_segment(bytes: &[u8]) -> Option<(usize, Segment)> {
     let mut reader = Reader::new(bytes);
     let header = decode_header(&mut reader, bytes.len())?;
-    if !header.index_blocks.is_empty() || header.draft || header.is_media {
+    if !header.index_blocks.is_empty()
+        || !header.recurrent_tags.is_empty()
+        || header.draft
+        || header.is_media
+    {
         return None;
     }
     let arrays = reader.arrays(3, true)?;
@@ -795,7 +915,8 @@ impl Disk {
 /// Everything that changes a stored state's or block's bits: the model and
 /// its checkpoint files, any attached vision projector, the config (quant and
 /// KV format included), the page layout, the prefill window and its halving,
-/// the assistant opening, the draft head, the GPU generation and this format.
+/// the assistant opening, the draft head, the GPU generation + core count and
+/// this format.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fingerprint(
     checkpoint: &str,
@@ -808,9 +929,40 @@ pub(super) fn fingerprint(
     scratch: Option<u64>,
     has_mtp: bool,
 ) -> Option<ColdCacheFingerprint> {
+    #[cfg(target_os = "macos")]
+    let gpu_cores = unsafe { mlx_sys::mlx_gpu_core_count() }.max(0) as u32;
+    #[cfg(not(target_os = "macos"))]
+    let gpu_cores = 0u32;
+    fingerprint_with_gpu_cores(
+        checkpoint,
+        auxiliary,
+        vision_identity,
+        config,
+        pool,
+        window,
+        open,
+        scratch,
+        has_mtp,
+        gpu_cores,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_with_gpu_cores(
+    checkpoint: &str,
+    auxiliary: Option<&std::path::Path>,
+    vision_identity: Option<&str>,
+    config: &super::config::Config,
+    pool: &mlx_paged_attn::LayerKVPool,
+    window: usize,
+    open: &[u32],
+    scratch: Option<u64>,
+    has_mtp: bool,
+    gpu_cores: u32,
+) -> Option<ColdCacheFingerprint> {
     let mut parts: Vec<Vec<u8>> = vec![
         b"qwen4_exp".to_vec(),
-        b"qwen4-prefix-v4".to_vec(),
+        b"qwen4-prefix-v5".to_vec(),
         checkpoint.as_bytes().to_vec(),
     ];
     if let Some(vision) = vision_identity {
@@ -865,7 +1017,165 @@ pub(super) fn fingerprint(
             .to_le_bytes()
             .to_vec(),
     );
+    parts.push(gpu_cores.to_le_bytes().to_vec());
     Some(ColdCacheFingerprint::from_components(
         parts.iter().map(Vec::as_slice),
     ))
+}
+
+#[cfg(test)]
+mod v5_tests {
+    use super::*;
+
+    /// Q4PS v5 roundtrip for Int8, F32, and None recurrent layers; rejects v4
+    /// format tags, invalid Int8 scale geometry, unknown recurrent tags; and
+    /// changes fingerprint when `gpu_cores` changes.
+    #[test]
+    fn prefix_disk_v5_roundtrip_and_fingerprint_epoch() {
+        let conv = MxArray::from_bfloat16(&[0x3f80u16; 16], &[1, 4, 4]).unwrap();
+        let codes_in: Vec<i8> = (-64..64i8).collect();
+        let scales_in: Vec<u16> = vec![0x3f80, 0x4000, 0x7fc0, 0x3c00];
+        let codes = MxArray::from_int8(&codes_in, &[1, 2, 2, 32]).unwrap();
+        let scales = MxArray::from_bfloat16(&scales_in, &[1, 2, 2, 1]).unwrap();
+        let f32_in = vec![1.25f32, -0.5, 0.0, 4.0];
+        let f32_rec = MxArray::from_float32(&f32_in, &[1, 1, 2, 2]).unwrap();
+
+        let cell = Cell {
+            grid: 1024,
+            layers: vec![
+                LayerCell {
+                    conv: Some(conv),
+                    recurrent: Some(RecurrentCell::Int8 {
+                        codes: codes.clone(),
+                        scales,
+                    }),
+                    ple_conv: None,
+                    index_blocks: 0,
+                },
+                LayerCell {
+                    conv: None,
+                    recurrent: Some(RecurrentCell::F32(f32_rec)),
+                    ple_conv: None,
+                    index_blocks: 0,
+                },
+                LayerCell {
+                    conv: None,
+                    recurrent: None,
+                    ple_conv: None,
+                    index_blocks: 7,
+                },
+            ],
+            draft: None,
+            is_media: false,
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
+        };
+
+        let len = encoded_len(&cell);
+        let mut buf = vec![0u8; len + 64];
+        assert!(encode_cell_into(&cell, &mut buf).unwrap());
+        assert_eq!(&buf[0..4], b"Q4PS");
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 5);
+
+        let decoded = decode_cell(&buf, 3, false, Vec::new()).unwrap();
+        assert_eq!(decoded.grid, 1024);
+        assert_eq!(decoded.layers.len(), 3);
+        match decoded.layers[0].recurrent.as_ref().unwrap() {
+            RecurrentCell::Int8 { codes, scales } => {
+                assert_eq!(codes.dtype().unwrap(), DType::Int8);
+                assert_eq!(scales.dtype().unwrap(), DType::BFloat16);
+                assert_eq!(codes.to_int8().unwrap(), codes_in);
+                assert_eq!(scales.to_uint16_native().unwrap(), scales_in);
+            }
+            RecurrentCell::F32(_) => panic!("expected Int8 recurrent cell"),
+        }
+        match decoded.layers[1].recurrent.as_ref().unwrap() {
+            RecurrentCell::F32(arr) => {
+                assert_eq!(arr.to_float32_vec().unwrap(), f32_in);
+            }
+            RecurrentCell::Int8 { .. } => panic!("expected F32 recurrent cell"),
+        }
+        assert!(decoded.layers[2].recurrent.is_none());
+        assert_eq!(decoded.layers[2].index_blocks, 7);
+
+        // Reject FORMAT == 4 payload.
+        let mut v4_buf = buf.clone();
+        v4_buf[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(decode_cell(&v4_buf, 3, false, Vec::new()).is_none());
+
+        // Reject unknown recurrent tag (byte immediately after 3*8 index_blocks).
+        let tags_offset = 4 + 4 + 8 + 4 + 1 + 1 + 8 + 8 + 4 + 3 * 8;
+        let mut bad_tag = buf.clone();
+        bad_tag[tags_offset] = 9;
+        assert!(decode_cell(&bad_tag, 3, false, Vec::new()).is_none());
+
+        // Reject invalid Int8 scale geometry during encode too.
+        let bad_scales = MxArray::from_bfloat16(&[0x3f80u16; 8], &[1, 2, 2, 2]).unwrap();
+        let bad_cell = Cell {
+            grid: 1024,
+            layers: vec![LayerCell {
+                conv: None,
+                recurrent: Some(RecurrentCell::Int8 {
+                    codes,
+                    scales: bad_scales,
+                }),
+                ple_conv: None,
+                index_blocks: 0,
+            }],
+            draft: None,
+            is_media: false,
+            rope_delta: 0,
+            media_digests: Vec::new(),
+            media_prompt_len: 0,
+        };
+        let mut bad_buf = vec![0u8; 4096];
+        assert!(!encode_cell_into(&bad_cell, &mut bad_buf).unwrap());
+
+        // Fingerprint changes when gpu_cores changes (e.g. 10-core vs 40-core Mac).
+        let cfg = super::super::memory::flash_next_config();
+        let pool_cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 1,
+            gpu_memory_mb: 64,
+            max_seq_len: Some(64),
+            max_batch_size: Some(1),
+        };
+        if let Ok(pool) = mlx_paged_attn::LayerKVPool::new(
+            pool_cfg,
+            2,
+            2,
+            mlx_paged_attn::metal::MetalDtype::BFloat16,
+        ) {
+            let fp10 = fingerprint_with_gpu_cores(
+                "ckpt",
+                None,
+                None,
+                &cfg,
+                &pool,
+                1024,
+                &[],
+                None,
+                false,
+                10,
+            )
+            .unwrap();
+            let fp40 = fingerprint_with_gpu_cores(
+                "ckpt",
+                None,
+                None,
+                &cfg,
+                &pool,
+                1024,
+                &[],
+                None,
+                false,
+                40,
+            )
+            .unwrap();
+            assert_ne!(fp10, fp40, "fingerprint must bind gpu_cores");
+        }
+    }
 }

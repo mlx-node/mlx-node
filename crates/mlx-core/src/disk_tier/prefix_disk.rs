@@ -655,10 +655,11 @@ pub struct PoolBlocks<'a>(pub &'a mut PagedKVCacheAdapter);
 
 impl Blocks for PoolBlocks<'_> {
     fn begin(&mut self, _: &[u32]) -> bool {
+        crate::transformer::paged_kv_cache_adapter::synchronize_gpu_streams_without_active_sync();
         if self.0.eval_pending_pool_writes().is_err() {
             return false;
         }
-        crate::array::memory::synchronize();
+        crate::transformer::paged_kv_cache_adapter::synchronize_pool_streams();
         true
     }
 

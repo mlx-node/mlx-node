@@ -776,6 +776,7 @@ fn readmission_settles_the_bank_pages_still_counted_purgeable() {
         purgeable: gb(p),
         wired: gb(w),
         compressor: gb(5.17),
+        ..Default::default()
     };
     let res = gb(54.94);
     let (held, listed) = (

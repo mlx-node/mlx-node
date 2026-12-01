@@ -635,10 +635,22 @@ struct PrefillLane {
     passes: bool,
     /// The rows of the unit a pass started here.
     started_rows: Option<u32>,
+    /// Canonical slice width pinned by `TurnState::exact_prefill_breaks` or
+    /// `TurnState::whole_prompt_prefill`: `plan_unit` must keep this exact
+    /// width rather than shaving off-grid under `pair_bound` or `cut_rows`.
+    exact_slice_rows: Option<u32>,
+    /// Whole-prompt/group prefill (`TurnState::whole_prompt_prefill`): runs
+    /// its slice alone as the step's only prefill row, without joiners or
+    /// pass-budget slicing.
+    whole: bool,
 }
 
 fn prefill_lane<P>(turn: &TurnState<P>) -> PrefillLane {
-    debug_assert!(!turn.whole_prompt_prefill);
+    let exact_slice_rows = (turn.exact_prefill_breaks || turn.whole_prompt_prefill).then(|| {
+        turn.next_prefill_boundary()
+            .saturating_sub(turn.num_computed_tokens)
+            .max(1)
+    });
     PrefillLane {
         seq_id: turn.seq_id,
         arrival_order: turn.arrival_order,
@@ -650,6 +662,8 @@ fn prefill_lane<P>(turn: &TurnState<P>) -> PrefillLane {
             .prefill_unit
             .filter(|&(start, _)| start == turn.num_computed_tokens)
             .map(|(_, rows)| rows),
+        exact_slice_rows,
+        whole: turn.whole_prompt_prefill,
     }
 }
 
@@ -1912,6 +1926,11 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                 })
                 .map(prefill_lane),
         );
+        // Admitting a candidate triggers `repin_whole_prefills`, so a lone
+        // whole-prompt/group turn gives up exclusivity once another turn joins.
+        for lane in &mut lanes {
+            lane.whole = false;
+        }
         lanes
     }
 
@@ -1937,7 +1956,7 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             }
         });
         let (&leader, joiners) = ready.split_first()?;
-        let passes = leader.passes && contended;
+        let passes = leader.passes && contended && !leader.whole;
         // A unit a pass started keeps its rows to its last pass.
         if let Some(rows) = leader.started_rows {
             return Some(PlannedUnit {
@@ -1948,28 +1967,36 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
         }
         let pairs =
             |position: u32, rows: u32| dense_attention_pairs(u64::from(position), u64::from(rows));
-        let mut own = leader.remaining.min(PREFILL_CHUNK_ROWS);
-        while own > PREFILL_MIN_ROWS && pairs(leader.processed, own) > pair_bound {
-            own /= 2;
-        }
         let unit = if contended && !passes {
             cut_rows(&leader, measured)
         } else {
             PREFILL_CHUNK_ROWS
         };
-        let leader_cut = unit < own;
-        let leader_rows = own.min(unit);
+        let (leader_rows, leader_cut) = if let Some(exact_rows) = leader.exact_slice_rows {
+            // Never shave a family-pinned canonical slice under `pair_bound`
+            // or `cut_rows`; when contended with `leader.passes`, layer-sliced
+            // `PREFILL_PASS_MS` passes bound decode latency instead.
+            (exact_rows, false)
+        } else {
+            let mut own = leader.remaining.min(PREFILL_CHUNK_ROWS);
+            while own > PREFILL_MIN_ROWS && pairs(leader.processed, own) > pair_bound {
+                own /= 2;
+            }
+            (own.min(unit), unit < own)
+        };
         let mut lanes = vec![(leader, leader_rows)];
         let mut unit_rows = leader_rows;
         let mut unit_pairs = pairs(leader.processed, leader_rows);
         for &lane in joiners {
-            if lanes.len() == PREFILL_MAX_LANES || passes {
+            if lanes.len() == PREFILL_MAX_LANES || passes || leader.whole {
                 break;
             }
-            if lane.started_rows.is_some() || (contended && lane.passes) {
+            if lane.started_rows.is_some() || lane.whole || (contended && lane.passes) {
                 continue;
             }
-            let rows = (lane.remaining - 1) % PREFILL_CHUNK_ROWS + 1;
+            let rows = lane
+                .exact_slice_rows
+                .unwrap_or_else(|| (lane.remaining - 1) % PREFILL_CHUNK_ROWS + 1);
             let with = unit_pairs + pairs(lane.processed, rows);
             if unit_rows + rows > unit || with > pair_bound {
                 continue;
@@ -2013,6 +2040,8 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
             overdue: overtaken >= MAX_OVERTAKES,
             passes,
             started_rows: None,
+            exact_slice_rows: None,
+            whole: false,
         };
         let mut ready = self.admission_lanes(seq_id);
         ready.push(candidate);
@@ -4297,6 +4326,131 @@ mod tests {
         assert_eq!(spans(&plan), vec![(2, 4, 5), (1, 0, 2048)]);
         assert_eq!(plan.leader_cut, None);
         assert_eq!(plan.prefill_pass_ms, Some(PREFILL_PASS_MS));
+    }
+
+    /// Under `PrefillUnit::Measured`, a turn with `exact_prefill_breaks` keeps
+    /// its exact canonical slice width (never shaved under `pair_bound` or
+    /// `cut_rows`), runs with `prefill_pass_ms = Some(100)` when contended
+    /// with `prefill_passes = true`, and refuses joiners while `passes` is true.
+    /// Mutation: drop `exact_slice_rows` in `plan_unit` → red (runs 2048 or
+    /// shaves to 512 off-grid).
+    #[test]
+    fn measured_exact_prefill_breaks_keep_canonical_width_and_pass_budget() {
+        // 1. Large native window where pair_bound easily fits two 1024-token slices:
+        // contended `exact_prefill_breaks` + `prefill_passes` keeps exact 1024 width,
+        // sets `prefill_pass_ms = Some(100)`, and blocks joiners while `passes` is true.
+        let mut scheduler = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
+        push_decoder(&mut scheduler, 2);
+        for seq in [1u32, 3u32] {
+            let mut turn = TurnState::new(
+                seq,
+                vec![1; 4096],
+                0,
+                vec![1024, 2048, 3072, 4096],
+                None,
+                "p",
+            )
+            .expect("turn");
+            turn.status = TurnStatus::Running;
+            turn.arrival_order = scheduler.take_order();
+            turn.exact_prefill_breaks = true;
+            turn.prefill_passes = true;
+            scheduler.running.push(turn);
+        }
+        let plan = scheduler.build_plan(None);
+        assert!(plan.contended);
+        assert_eq!(plan.prefill_pass_ms, Some(PREFILL_PASS_MS));
+        assert_eq!(plan.leader_cut, None);
+        assert_eq!(spans(&plan), vec![(2, 4, 5), (1, 0, 1024)]);
+
+        // Uncontended: no pass budget; both leader and joiner keep their exact 1024 width
+        // (never widened to PREFILL_CHUNK_ROWS = 2048 or shaved off-grid).
+        running_mut(&mut scheduler, 2).status = TurnStatus::Draining;
+        let plan = scheduler.build_plan(None);
+        assert!(!plan.contended);
+        assert_eq!(plan.prefill_pass_ms, None);
+        assert_eq!(plan.leader_cut, None);
+        assert_eq!(spans(&plan), vec![(1, 0, 1024), (3, 0, 1024)]);
+
+        // 2. Deep position exceeding `pair_bound` on `native_window = 4096`:
+        // without `exact_slice_rows` `plan_unit` would halve 1024 -> 512.
+        let mut deep = measured_scheduler(4096, DEFAULT_DECODE_SHARE);
+        push_decoder(&mut deep, 2);
+        let mut leader = TurnState::new(
+            1,
+            vec![1; 12_288],
+            8192,
+            vec![9216, 10_240, 11_264, 12_288],
+            None,
+            "p",
+        )
+        .expect("leader");
+        leader.status = TurnStatus::Running;
+        leader.arrival_order = deep.take_order();
+        leader.exact_prefill_breaks = true;
+        leader.prefill_passes = true;
+        deep.running.push(leader);
+
+        let plan = deep.build_plan(None);
+        assert!(plan.contended);
+        assert_eq!(plan.prefill_pass_ms, Some(PREFILL_PASS_MS));
+        assert_eq!(plan.leader_cut, None);
+        assert_eq!(spans(&plan), vec![(2, 4, 5), (1, 8192, 9216)]);
+
+        // Even with `prefill_passes = false` while contended, canonical width is never shaved.
+        running_mut(&mut deep, 1).prefill_passes = false;
+        let plan = deep.build_plan(None);
+        assert!(plan.contended);
+        assert_eq!(plan.prefill_pass_ms, None);
+        assert_eq!(plan.leader_cut, None);
+        assert_eq!(spans(&plan), vec![(2, 4, 5), (1, 8192, 9216)]);
+    }
+
+    /// Under `PrefillUnit::Measured`, a lone `whole_prompt_prefill` turn runs
+    /// its pinned group slice alone (no joiners, no pass-budget slicing), while
+    /// `serves_candidate` still admits a short newcomer so `repin_whole_prefills`
+    /// can break the lone turn into normal per-pass slices.
+    #[test]
+    fn measured_whole_prompt_prefill_runs_alone_and_allows_newcomer_admission() {
+        let mut scheduler = measured_scheduler(262_144, DEFAULT_DECODE_SHARE);
+        let mut turn =
+            TurnState::new(1, vec![1; 480], 288, vec![416, 448, 480], None, "a").expect("turn");
+        turn.status = TurnStatus::Running;
+        turn.arrival_order = scheduler.take_order();
+        turn.whole_prompt_prefill = true;
+        turn.exact_prefill_breaks = true;
+        turn.prefill_passes = true;
+        scheduler.running.push(turn);
+
+        // Alone: runs the whole 128-token group (288..416) without panicking.
+        let plan = scheduler.build_plan(None);
+        assert_eq!(plan.prefill_pass_ms, None);
+        assert_eq!(spans(&plan), vec![(1, 288, 416)]);
+
+        // A newcomer whose remaining fits in the unit is served so admission
+        // does not stall behind the lone turn's `whole_prompt_prefill` flag.
+        assert!(scheduler.serves_candidate(2, 0, 200, None, 0, true));
+
+        // If another prefill is already running beside a `whole_prompt_prefill`
+        // leader, the whole leader still refuses joiners and runs alone.
+        let mut peer =
+            TurnState::new(2, vec![1; 200], 0, vec![64, 128, 192, 200], None, "b").expect("peer");
+        peer.status = TurnStatus::Running;
+        peer.arrival_order = scheduler.take_order();
+        peer.exact_prefill_breaks = true;
+        scheduler.running.push(peer);
+        let plan = scheduler.build_plan(None);
+        assert_eq!(spans(&plan), vec![(1, 288, 416)]);
+
+        // Once `repin_whole_prefills` clears `whole_prompt_prefill` and re-pins
+        // turn 1 to pass ends (352..), both turns share the next measured unit.
+        {
+            let t1 = running_mut(&mut scheduler, 1);
+            t1.whole_prompt_prefill = false;
+            t1.pinned_prefill_breaks = vec![352, 416, 448, 480];
+        }
+        let plan = scheduler.build_plan(None);
+        assert_eq!(spans(&plan), vec![(1, 288, 352), (2, 0, 64)]);
     }
 
     /// A unit a pass started keeps its rows; it neither joins

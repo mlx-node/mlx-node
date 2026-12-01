@@ -1376,7 +1376,7 @@ fn codex_p2_multilane_draft_memory_accounting_and_release_reclaim() {
     // Codex Round 3 P2: Pure autoregressive turns (`speculative == false`) and
     // deferred/unopened speculative candidates MUST NOT occupy the reserved
     // draft lane or cause the first speculative request to pay `per_extra_lane`.
-    let base_candidate = row + decoder::DRAFT_VERIFY_ROWS as u64 * row;
+    let base_candidate = row + memory::verify_wave_scratch_bytes(&c, decoder::DRAFT_VERIFY_ROWS);
     let ar_seq = 99u32;
     assert_eq!(
         inner.scheduled_state_candidate_bytes(ar_seq, prompts[0].len() as u32, false),
@@ -3904,7 +3904,7 @@ fn wave2_commit_mtp_frontier_eval_failure_preserves_transaction_for_clean_retry(
         v: MxArray::zeros(&[1, 1, 2], Some(DType::BFloat16)).unwrap(),
         g: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
         beta: MxArray::zeros(&[1, 1], Some(DType::Float32)).unwrap(),
-        keep: 2,
+        path_mask: decoder::MetalPendingGdn::mask_from_keep(2),
     };
     partial.activate_paged_seq(1).unwrap();
     partial
@@ -5268,4 +5268,573 @@ fn gdn_verify_batch_deferred_bit_exact_zero_ulp_vs_complete_gdn_metal() {
         );
     }
     assert_eq!(global_max_abs, 0.0);
+}
+
+/// Build a tiny-hidden GGUF fixture derived from `bf16/paged/model.gguf` whose
+/// GDN layers use exact Flash-Next Metal geometry (`kh=16, nh=48, kd=128,
+/// vd=128, kc=4`) AND whose QSA layer uses real AOT Metal tree + paged indexer
+/// geometry (`head_dim=128, indexer_n_heads=4, indexer_head_dim=128, ratio=4,
+/// indexer_budget=8 -> topk=2`).
+fn write_metal_tree_sparse_gguf(path: &std::path::Path) {
+    use crate::utils::gguf::{GgufMetaValue, GgufTensorType, parse_gguf};
+    use crate::utils::gguf_test_fixtures::build_minimal_gguf;
+
+    let source_path = fixture().join("bf16/paged/model.gguf");
+    let source = parse_gguf(&source_path).unwrap();
+    let source_bytes = std::fs::read(&source_path).unwrap();
+    let mut metadata: Vec<(String, GgufMetaValue)> = source
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let kh = 16usize;
+    let nh = 48usize;
+    let kd = 128usize;
+    let vd = 128usize;
+    let qkv_width = 2 * kh * kd + nh * vd; // 10240
+    let v_width = nh * vd; // 6144
+    let head_dim = 128usize;
+    let idx_heads = 4usize;
+    let idx_dim = 128usize;
+    let idx_budget = 8usize; // ratio = 4 -> topk = 2
+    for (key, value) in [
+        ("ssm.group_count", kh as u32),
+        ("ssm.time_step_rank", nh as u32),
+        ("ssm.state_size", kd as u32),
+        ("ssm.inner_size", v_width as u32),
+        ("attention.key_length", head_dim as u32),
+        ("attention.indexer.head_count", idx_heads as u32),
+        ("attention.indexer.key_length", idx_dim as u32),
+        ("attention.indexer.top_k", idx_budget as u32),
+    ] {
+        let full = format!("qwen4exp.{key}");
+        let (_, slot) = metadata
+            .iter_mut()
+            .find(|(name, _)| *name == full)
+            .unwrap_or_else(|| panic!("tiny fixture missing {full}"));
+        *slot = GgufMetaValue::Uint32(value);
+    }
+    let meta = |key: &str| {
+        metadata
+            .iter()
+            .find(|(name, _)| name == &format!("qwen4exp.{key}"))
+            .and_then(|(_, v)| v.as_u64())
+            .unwrap() as usize
+    };
+    let h = meta("embedding_length");
+    let kc = meta("ssm.conv_kernel");
+    let attn_nh = meta("attention.head_count");
+    let attn_kh = meta("attention.head_count_kv");
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_f32(&mut self, bound: f32) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * bound
+        }
+        fn bf16(&mut self, count: usize, bound: f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 2);
+            for _ in 0..count {
+                out.extend_from_slice(
+                    &half::bf16::from_f32(self.next_f32(bound))
+                        .to_bits()
+                        .to_le_bytes(),
+                );
+            }
+            out
+        }
+        fn f32_with(&mut self, count: usize, mut f: impl FnMut(&mut Self) -> f32) -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                out.extend_from_slice(&f(self).to_le_bytes());
+            }
+            out
+        }
+    }
+    let mut rng = Rng(0x7472_6565_5153_4132);
+
+    let mut tensors: Vec<(String, Vec<u64>, GgufTensorType, Vec<u8>)> = Vec::new();
+    for tensor in &source.tensors {
+        let local = tensor
+            .name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.').map(|(_, l)| l))
+            .unwrap_or(tensor.name.as_str());
+        let (shape, ty, data) = match local {
+            "ssm_conv1d.weight" => (
+                vec![qkv_width, kc],
+                GgufTensorType::F32,
+                rng.f32_with(qkv_width * kc, |r| r.next_f32(0.25)),
+            ),
+            "ssm_a" => (
+                vec![nh],
+                GgufTensorType::F32,
+                rng.f32_with(nh, |r| -(0.15 + r.next_f32(0.25).abs())),
+            ),
+            "ssm_dt.bias" => (
+                vec![nh],
+                GgufTensorType::F32,
+                rng.f32_with(nh, |r| r.next_f32(0.3)),
+            ),
+            "ssm_norm.weight" => (
+                vec![vd],
+                GgufTensorType::F32,
+                rng.f32_with(vd, |r| 1.0 + r.next_f32(0.1)),
+            ),
+            "attn_qkv.weight" => (
+                vec![qkv_width, h],
+                GgufTensorType::BF16,
+                rng.bf16(qkv_width * h, 1.0 / (h as f32).sqrt()),
+            ),
+            "attn_gate.weight" => (
+                vec![v_width, h],
+                GgufTensorType::BF16,
+                rng.bf16(v_width * h, 1.0 / (h as f32).sqrt()),
+            ),
+            "ssm_alpha.weight" | "ssm_beta.weight" => (
+                vec![nh, h],
+                GgufTensorType::BF16,
+                rng.bf16(nh * h, 1.0 / (h as f32).sqrt()),
+            ),
+            "ssm_out.weight" => (
+                vec![h, v_width],
+                GgufTensorType::BF16,
+                rng.bf16(h * v_width, 1.0 / (v_width as f32).sqrt()),
+            ),
+            "attn_q.weight" => (
+                vec![attn_nh * 2 * head_dim, h],
+                GgufTensorType::BF16,
+                rng.bf16(attn_nh * 2 * head_dim * h, 0.25),
+            ),
+            "attn_k.weight" | "attn_v.weight" => (
+                vec![attn_kh * head_dim, h],
+                GgufTensorType::BF16,
+                rng.bf16(attn_kh * head_dim * h, 0.25),
+            ),
+            "attn_output.weight" => (
+                vec![h, attn_nh * head_dim],
+                GgufTensorType::BF16,
+                rng.bf16(h * attn_nh * head_dim, 0.0625),
+            ),
+            "attn_q_norm.weight" | "attn_k_norm.weight" => (
+                vec![head_dim],
+                GgufTensorType::F32,
+                rng.f32_with(head_dim, |r| 1.0 + r.next_f32(0.1)),
+            ),
+            "indexer.q_proj.weight" => (
+                vec![idx_heads * idx_dim, h],
+                GgufTensorType::BF16,
+                rng.bf16(idx_heads * idx_dim * h, 0.35),
+            ),
+            "indexer.k_proj.weight" => (
+                vec![idx_dim, h],
+                GgufTensorType::BF16,
+                rng.bf16(idx_dim * h, 0.35),
+            ),
+            "indexer.q_norm.weight" | "indexer.k_norm.weight" => (
+                vec![idx_dim],
+                GgufTensorType::F32,
+                rng.f32_with(idx_dim, |r| 1.0 + r.next_f32(0.1)),
+            ),
+            _ => {
+                let start = (source.data_offset + tensor.offset) as usize;
+                let end = start + tensor.data_size().unwrap() as usize;
+                let row_major: Vec<usize> = tensor.dims.iter().rev().map(|&d| d as usize).collect();
+                (
+                    row_major,
+                    tensor.tensor_type,
+                    source_bytes[start..end].to_vec(),
+                )
+            }
+        };
+        let dims = shape.iter().rev().map(|&d| d as u64).collect();
+        tensors.push((tensor.name.clone(), dims, ty, data));
+    }
+    let meta_refs: Vec<_> = metadata
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let descs: Vec<_> = tensors
+        .iter()
+        .map(|(n, d, t, b)| (n.as_str(), d.as_slice(), *t, b.as_slice()))
+        .collect();
+    let bytes = build_minimal_gguf(&meta_refs, &descs);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Codex Finding #2 Regression: `verify_tree_metal` MUST maintain exact sparse
+/// QSA attention mask parity with sequential autoregressive decode across:
+/// 1. The first sparse boundary (`base = topk * ratio = 8`, where shallow tree
+///    nodes stay dense and deeper nodes complete 1..2 new blocks),
+/// 2. Pre-tree tail straddling (`base = 9, 10, 11`, where newly completed blocks
+///    span `pre_index_tail` + tree tokens via `HAS_PRE_TAIL_MASK` bits 16..30),
+/// 3. Deep sparse trees (`base = 14`, `pre_index_blocks > topk`) with both
+///    winning and losing newly completed blocks across BF16 and INT8 KV pools,
+/// 4. Non-contiguous branch commit + follow-up sparse AR continuation,
+/// 5. Direct kernel-level verification of `HAS_PRE_TAIL_MASK` (`0x8000_0000`)
+///    when a newly completed straddling block wins vs loses (including all-zero
+///    tail mask `0x8000_0000`).
+#[test]
+fn codex_finding2_verify_tree_metal_exact_sparse_qsa_mask_parity_vs_ar() {
+    use crate::models::qwen3_5::verify_tree::VerifyTree;
+    use crate::transformer::KvFormat;
+
+    if !crate::engine::persistence::compiled_forward_backend_available() {
+        return;
+    }
+    let _host = memory::scoped_fixture_host();
+
+    let dir = Temp::new();
+    let gguf_path = dir.0.join("metal-tree-sparse.gguf");
+    write_metal_tree_sparse_gguf(&gguf_path);
+
+    let make_inner = |kv_format: KvFormat| {
+        let store = weights::Store::open_fixture(&gguf_path, None).unwrap();
+        let mut c = gguf::config(&store).unwrap();
+        c.kv_format = kv_format;
+        let vision = media::Vision::metadata(&serde_json::Value::Null, &store, &c).unwrap();
+        let mut decoder = decoder::Decoder::new(c.clone(), store).unwrap();
+        decoder.paged = Some(paged::create_fixture(&c).unwrap());
+        inner_over(decoder, vision, false)
+    };
+
+    let make_tree = |tokens: Vec<u32>, parent: Vec<i32>| -> VerifyTree {
+        let n = tokens.len();
+        let mut depth = vec![0i32; n];
+        let mut mask = vec![1u32; n];
+        let mut conv_taps = Vec::with_capacity(n);
+        let step_back = |idx: i32| -> i32 {
+            if idx >= 0 {
+                parent[idx as usize]
+            } else {
+                idx - 1
+            }
+        };
+        for i in 0..n {
+            if i > 0 {
+                let p = parent[i] as usize;
+                depth[i] = depth[p] + 1;
+                mask[i] = mask[p] | (1u32 << i);
+            }
+            let t3 = i as i32;
+            let t2 = step_back(t3);
+            let t1 = step_back(t2);
+            let t0 = step_back(t1);
+            conv_taps.push([t0, t1, t2, t3]);
+        }
+        VerifyTree {
+            tokens,
+            parent,
+            depth,
+            ancestors_mask: mask,
+            conv_taps,
+            draft_probs: vec![1.0; n],
+            estimates: vec![1.0; n],
+            caps: vec![1.0; n],
+            on_chain: vec![false; n],
+        }
+    };
+
+    // Direct kernel verification of `HAS_PRE_TAIL_MASK` (`0x8000_0000`) for
+    // straddling pre-tail (`tail_len = 3`), winning vs losing (including
+    // all-cleared `0x8000_0000` where zero tail/tree tokens are attended).
+    {
+        let mut inner = make_inner(KvFormat::Bf16);
+        let c = inner.decoder.config.clone();
+        let p_tokens = prompt(15, 7);
+        let _ = prefill_seq(&mut inner, 1, &p_tokens);
+        let adapter = inner.decoder.paged.as_ref().unwrap();
+        let kp = adapter.key_pool_array(0).unwrap();
+        let vp = adapter.value_pool_array(0).unwrap();
+        let (ks, vs) = adapter.scale_pool_arrays(0).unwrap();
+        let page_size = adapter.block_size() as usize;
+        let bt_vals = crate::transformer::paged_kv_cache_adapter::build_decode_block_ids(
+            adapter.block_table_for(1).unwrap(),
+            0,
+        );
+        let bt = MxArray::from_int32(&bt_vals, &[1, bt_vals.len() as i64]).unwrap();
+        // Anchor = 11 (tail_start = 8, pre-tail = [8, 9, 10], tree = [11, 12, 13, 14]).
+        // Row 0: attends old block [0], drops old block [1] (`-1`), keeps block #2 [8,9,10,11] (bits 16,17,18 + bit 0).
+        // Row 1: attends old blocks [0, 1], drops block #2 [8,9,10,11] completely (`anc_mask = 0x8000_0000`!).
+        // Row 2: attends old blocks [0, 1], drops block #2 [8,9,10,11], keeps trailing tree token 12 (bit 1 -> `0x8000_0002`).
+        let nh = c.num_attention_heads as i64;
+        let hd = c.head_dim as i64;
+        let mut next = xorshift(0xC0DE_5A5E);
+        let q_bf16 = bf16_rows(nh * 3, hd, 0.5, 0.0, &mut next)
+            .reshape(&[1, nh, 3, hd])
+            .unwrap();
+        let r2l = MxArray::from_int32(&[0, 0, 0], &[3]).unwrap();
+        let qends = MxArray::from_int32(&[12, 12, 13], &[3]).unwrap();
+        let sel = MxArray::from_int32(&[0, -1, 0, 1, 0, 1], &[3, 2]).unwrap();
+        let dense = MxArray::from_int32(&[0, 0, 0], &[3]).unwrap();
+        let anc = MxArray::from_uint32(
+            &[
+                0x8000_0000u32 | (0b111 << 16) | 0b0001,
+                0x8000_0000u32,
+                0x8000_0000u32 | 0b0010,
+            ],
+            &[3],
+        )
+        .unwrap();
+        let anchors = MxArray::from_int32(&[11, 11, 11], &[3]).unwrap();
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let got = crate::kernels::qwen4::metal::paged_qsa_attention_tree_batch(
+            &q_bf16, &kp, &vp, &ks, &vs, &bt, &r2l, &qends, &sel, &dense, &anc, &anchors, scale,
+            page_size, 4, 15,
+        )
+        .unwrap()
+        .expect("paged_qsa_attention_tree_batch must execute on Metal");
+
+        // Compare each row against exact dense SDPA over its exact visible key set!
+        assert!(page_size >= 15);
+        let phys0 = bt_vals[0] as i64;
+        let k_all = kp
+            .slice_axis(0, phys0, phys0 + 1)
+            .unwrap()
+            .slice_axis(2, 0, 15)
+            .unwrap();
+        let v_all = vp
+            .slice_axis(0, phys0, phys0 + 1)
+            .unwrap()
+            .slice_axis(2, 0, 15)
+            .unwrap();
+        let expected_sets: [Vec<i32>; 3] = [
+            vec![0, 1, 2, 3, 8, 9, 10, 11],
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 12],
+        ];
+        let got_f32 = f32s(&got);
+        let k_f32 = k_all.astype(DType::Float32).unwrap();
+        let v_f32 = v_all.astype(DType::Float32).unwrap();
+        for (row_idx, keys) in expected_sets.iter().enumerate() {
+            let idx_arr = MxArray::from_int32(keys, &[keys.len() as i64]).unwrap();
+            let kr = k_f32.take(&idx_arr, 2).unwrap();
+            let vr = v_f32.take(&idx_arr, 2).unwrap();
+            let qr = q_bf16
+                .slice_axis(2, row_idx as i64, row_idx as i64 + 1)
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap();
+            let want =
+                crate::array::scaled_dot_product_attention(&qr, &kr, &vr, scale as f64, None)
+                    .unwrap();
+            let want_f32 = f32s(&want);
+            for h_idx in 0..(nh as usize) {
+                let g_off = (h_idx * 3 + row_idx) * (hd as usize);
+                let w_off = h_idx * (hd as usize);
+                let max_diff = got_f32[g_off..g_off + hd as usize]
+                    .iter()
+                    .zip(&want_f32[w_off..w_off + hd as usize])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 2e-2,
+                    "HAS_PRE_TAIL_MASK kernel parity row={row_idx} head={h_idx} max_diff={max_diff}"
+                );
+            }
+        }
+    }
+
+    // End-to-end `verify_tree_metal` vs sequential AR decode across:
+    // - Pre-boundary crossing with empty `-1` old slots (`base = 5`, `pre_index_blocks = 1 < topk = 2`, `tail_len = 1`, depth 7 -> `nb = 3`),
+    // - First sparse boundary (`base = 8`, `pre_index_blocks = 2 == topk`, `tail_len = 0`),
+    // - Straddling pre-tree tail (`base = 9, 10, 11`, `tail_len = 1, 2, 3`),
+    // - Regime 2 fast path (`base = 12`, `pre_index_blocks = 3 > topk`, shallow depth-2 tree -> `max_extra == 0`),
+    // - Deep sparse (`base = 14`, `pre_index_blocks = 3 > topk`, `tail_len = 2`),
+    // across BOTH `KvFormat::Bf16` and `KvFormat::Int8`!
+    //
+    // Branching 14-node tree (depth up to 7, sibling branches completing distinct
+    // blocks at depth 3 and depth 5):
+    //   0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 (main branch, depth 0..7)
+    //        |         `-> 8 -> 9            (branch B off node 2, depth 3..4)
+    //        `-> 10 -> 11 -> 12 -> 13        (branch C off node 1, depth 2..5)
+    let parent = vec![-1, 0, 1, 2, 3, 4, 5, 6, 2, 8, 1, 10, 11, 12];
+    let leaves = [7usize, 9, 13];
+    let mut saw_sparse_vs_dense_divergence = false;
+
+    for kv_format in [KvFormat::Bf16, KvFormat::Int8] {
+        // Regime 2 fast path (`base = 12`, `pre_index_blocks = 3 > topk = 2`, depth <= 2 -> `max_extra == 0`).
+        {
+            let shallow_parent = vec![-1, 0, 1, 0, 3, 1];
+            let shallow_leaves = [2usize, 4, 5];
+            let mut tested = make_inner(kv_format);
+            let vocab = tested.decoder.config.vocab_size;
+            let p = prompt(12, 19);
+            let _ = prefill_seq(&mut tested, 1, &p);
+            let tree_tokens: Vec<u32> = (0..shallow_parent.len())
+                .map(|j| ((j * 9 + 7) % vocab) as u32)
+                .collect();
+            let tree = make_tree(tree_tokens, shallow_parent);
+            let views = tree.to_device_views().unwrap();
+            let (got_logits, _) = tested
+                .decoder
+                .verify_tree_metal(1, &tree, &views, false, false)
+                .unwrap();
+            let got_f32 = f32s(&got_logits);
+            let mut ar_by_node: Vec<Option<Vec<f32>>> = vec![None; tree.len()];
+            for &leaf in &shallow_leaves {
+                let mut path = Vec::new();
+                let mut cur = leaf as i32;
+                while cur >= 0 {
+                    path.push(cur as usize);
+                    cur = tree.parent[cur as usize];
+                }
+                path.reverse();
+                let mut ar = make_inner(kv_format);
+                let _ = prefill_seq(&mut ar, 1, &p);
+                for &node in &path {
+                    let step_out = f32s(&ar.decoder.step(tree.tokens[node]).unwrap());
+                    ar_by_node[node] = Some(step_out);
+                }
+            }
+            for node in 0..tree.len() {
+                let got_row = &got_f32[node * vocab..(node + 1) * vocab];
+                let want_row = ar_by_node[node].as_ref().unwrap();
+                let max_diff = got_row
+                    .iter()
+                    .zip(want_row.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 5e-2,
+                    "regime2 kv={kv_format:?} base=12 node={node} max_diff={max_diff}"
+                );
+                assert_eq!(argmax(got_row), argmax(want_row));
+            }
+        }
+
+        for (case_idx, &base) in [5usize, 8, 9, 10, 11, 14].iter().enumerate() {
+            let mut tested = make_inner(kv_format);
+            let cfg = tested.decoder.config.clone();
+            assert_eq!(cfg.indexer_compress_ratio, 4);
+            assert_eq!(cfg.indexer_budget, 8);
+            assert_eq!(cfg.indexer_n_heads, 4);
+            assert_eq!(cfg.indexer_head_dim, 128);
+            let vocab = cfg.vocab_size;
+
+            let p = prompt(base, (case_idx as u32) + 3);
+            let _ = prefill_seq(&mut tested, 1, &p);
+
+            let tree_tokens: Vec<u32> = (0..parent.len())
+                .map(|j| ((base * 5 + j * 11 + case_idx * 3 + 4) % vocab) as u32)
+                .collect();
+            let tree = make_tree(tree_tokens.clone(), parent.clone());
+            let views = tree.to_device_views().unwrap();
+
+            let (got_logits, ticket) = tested
+                .decoder
+                .verify_tree_metal(1, &tree, &views, false, false)
+                .unwrap();
+            let got_f32 = f32s(&got_logits);
+            assert_eq!(got_f32.len(), tree.len() * vocab);
+
+            // Compute exact sequential AR logits along every leaf path.
+            let mut ar_logits_by_node: Vec<Option<Vec<f32>>> = vec![None; tree.len()];
+            for &leaf in &leaves {
+                let mut path = Vec::new();
+                let mut cur = leaf as i32;
+                while cur >= 0 {
+                    path.push(cur as usize);
+                    cur = tree.parent[cur as usize];
+                }
+                path.reverse();
+
+                let mut ar = make_inner(kv_format);
+                let _ = prefill_seq(&mut ar, 1, &p);
+                for &node in &path {
+                    let step_out = f32s(&ar.decoder.step(tree.tokens[node]).unwrap());
+                    if let Some(prev) = &ar_logits_by_node[node] {
+                        assert_eq!(prev, &step_out);
+                    } else {
+                        ar_logits_by_node[node] = Some(step_out);
+                    }
+                }
+            }
+
+            // Mutation check at the exact boundary (`base = 8`): confirm sparse AR
+            // genuinely diverges from dense AR on the newly-sparse nodes so a stale
+            // dense tree mask would fail parity.
+            if kv_format == KvFormat::Bf16 && base == 8 {
+                let mut dense_ar = make_inner(kv_format);
+                let mut dense_cfg = (*dense_ar.decoder.config).clone();
+                dense_cfg.indexer_budget = 64;
+                dense_ar.decoder.config = Arc::new(dense_cfg);
+                let _ = prefill_seq(&mut dense_ar, 1, &p);
+                for node in 0..=7usize {
+                    let dense_row = f32s(&dense_ar.decoder.step(tree.tokens[node]).unwrap());
+                    let sparse_row = ar_logits_by_node[node].as_ref().unwrap();
+                    let diff = dense_row
+                        .iter()
+                        .zip(sparse_row.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    if node >= 3 && diff > 1e-2 {
+                        saw_sparse_vs_dense_divergence = true;
+                    }
+                }
+            }
+
+            for node in 0..tree.len() {
+                let got_row = &got_f32[node * vocab..(node + 1) * vocab];
+                let want_row = ar_logits_by_node[node]
+                    .as_ref()
+                    .expect("every tree node lies on a leaf path");
+                let max_diff = got_row
+                    .iter()
+                    .zip(want_row.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 5e-2,
+                    "kv={kv_format:?} base={base} node={node} depth={} max_diff={max_diff}",
+                    tree.depth[node]
+                );
+                assert_eq!(
+                    argmax(got_row),
+                    argmax(want_row),
+                    "kv={kv_format:?} base={base} node={node} depth={} greedy argmax mismatch (max_diff={max_diff})",
+                    tree.depth[node]
+                );
+            }
+
+            // Commit non-contiguous branch `[0, 1, 10, 11, 12, 13]` and verify
+            // 2 follow-up sparse AR steps match a fresh sequential AR reference!
+            let keep_nodes = [0usize, 1, 10, 11, 12, 13];
+            let _ = tested
+                .decoder
+                .commit_tree_metal(1, ticket, &keep_nodes, false)
+                .unwrap();
+
+            let mut ar_ref = make_inner(kv_format);
+            let _ = prefill_seq(&mut ar_ref, 1, &p);
+            for &node in &keep_nodes {
+                let _ = ar_ref.decoder.step(tree.tokens[node]).unwrap();
+            }
+            for step_k in 0..2u32 {
+                let tok = ((base + step_k as usize * 7 + 5) % vocab) as u32;
+                let g_next = f32s(&tested.decoder.step(tok).unwrap());
+                let w_next = f32s(&ar_ref.decoder.step(tok).unwrap());
+                let max_diff = g_next
+                    .iter()
+                    .zip(w_next.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 5e-2,
+                    "post-commit AR step={step_k} kv={kv_format:?} base={base} max_diff={max_diff}"
+                );
+                assert_eq!(
+                    argmax(&g_next),
+                    argmax(&w_next),
+                    "post-commit AR step={step_k} kv={kv_format:?} base={base} argmax mismatch"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_sparse_vs_dense_divergence,
+        "base=8 sparse AR must genuinely diverge from dense AR on newly-sparse nodes"
+    );
 }

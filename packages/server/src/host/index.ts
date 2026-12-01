@@ -64,6 +64,7 @@ import {
   findDFlash2Draft,
   findExternalHy4Dfly2Draft,
   findExternalInkling2DFlash2Draft,
+  findExternalQwen4DFlash2Draft,
   findHy4Dfly2Draft,
 } from '@mlx-node/lm/draft-companion';
 import { familyDataFor, filterFamilyLoadOptions } from '@mlx-node/lm/family-data';
@@ -310,7 +311,7 @@ export interface InferenceHostOptions {
   estimateContextWindow?: (
     path: string,
     modelType: string,
-    options?: Qwen35LoadOptions,
+    options?: Qwen35LoadOptions & Pick<LoadModelOptions, 'autoDraftModelPath' | 'autoLoadDraft'>,
   ) => Promise<Qwen35ContextEstimate | null>;
   /** Test seam: replaces the verbose request logger. */
   attachLogger?: (server: Server, logDir: string) => Logger;
@@ -564,7 +565,8 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
     // `modelsDir != parent(modelPath)` that native load cannot see via
     // `autoDraftModelPath` (or any source-dir companion if `pagedConfigOverrides`
     // cloned the model into a temp dir), keeping explicit `draftModelPath` strictly user-supplied.
-    const nativeAutoDraftFamily = entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash';
+    const nativeAutoDraftFamily =
+      entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash' || entry.modelType === 'qwen4_exp';
     const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
     const externalAutoDraft = !autoDraftSupported
       ? undefined
@@ -572,14 +574,20 @@ export async function createInferenceHost(opts: InferenceHostOptions = {}): Prom
         ? findExternalInkling2DFlash2Draft(path, modelsDir)
         : entry.modelType === 'hy_v4_flash'
           ? findExternalHy4Dfly2Draft(path, modelsDir)
-          : undefined;
+          : entry.modelType === 'qwen4_exp'
+            ? findExternalQwen4DFlash2Draft(path, modelsDir)
+            : undefined;
     const draftModelPath =
       nativeAutoDraftFamily || !autoDraftSupported ? undefined : findDFlash2Draft(path, entry.modelType, modelsDir);
     const resolvedPath = await pagedConfigOverrides.resolve(path, entry.modelType);
     const autoDraftModelPath =
       externalAutoDraft ??
-      (entry.modelType === 'hy_v4_flash' && autoDraftSupported && resolvedPath !== path
-        ? findHy4Dfly2Draft(path, modelsDir)
+      (autoDraftSupported && resolvedPath !== path
+        ? entry.modelType === 'hy_v4_flash'
+          ? findHy4Dfly2Draft(path, modelsDir)
+          : entry.modelType === 'qwen4_exp'
+            ? findDFlash2Draft(path, 'qwen4_exp', modelsDir)
+            : undefined
         : undefined);
     // A muse_glimmer .gguf resolve leased the prepared asset dir; that
     // reference is this attempt's. A successful load keeps the lazy
@@ -906,7 +914,12 @@ export function nativeContextEstimate(
   return async (path, modelType, options) => {
     if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe') return qwen35(path, modelType, options);
     if (modelType !== 'qwen4_exp') return null;
-    const qwen4Options = filterFamilyLoadOptions('qwen4_exp', options);
+    const qwen4Options: Parameters<typeof estimateQwen4ExpContextWindow>[1] &
+      Pick<LoadModelOptions, 'autoDraftModelPath' | 'autoLoadDraft'> = {
+      ...filterFamilyLoadOptions('qwen4_exp', options),
+      ...(options?.autoDraftModelPath !== undefined ? { autoDraftModelPath: options.autoDraftModelPath } : {}),
+      ...(options?.autoLoadDraft !== undefined ? { autoLoadDraft: options.autoLoadDraft } : {}),
+    };
     const estimate = await qwen4Exp(path, Object.keys(qwen4Options).length === 0 ? null : qwen4Options);
     return estimate == null ? null : { windowTokens: estimate.windowTokens, bound: estimate.bound };
   };
@@ -938,15 +951,30 @@ function startContextEstimates(
   void (async () => {
     for (const entry of models) {
       if (familyDataFor(entry.modelType)?.acceptsMaxMemory !== true) continue;
-      const draftModelPath = supportsAutomaticDFlash2(entry.modelType)
-        ? findDFlash2Draft(entry.path, entry.modelType, modelsDir)
-        : undefined;
+      const nativeAutoDraftFamily =
+        entry.modelType === 'inkling2' || entry.modelType === 'hy_v4_flash' || entry.modelType === 'qwen4_exp';
+      const autoDraftSupported = supportsAutomaticDFlash2(entry.modelType);
+      const externalAutoDraft =
+        autoDraftSupported && entry.modelType === 'qwen4_exp'
+          ? findExternalQwen4DFlash2Draft(entry.path, modelsDir)
+          : undefined;
+      const draftModelPath =
+        nativeAutoDraftFamily || !autoDraftSupported
+          ? undefined
+          : findDFlash2Draft(entry.path, entry.modelType, modelsDir);
       try {
         // Price the directory the load reads (the paged overlay's clone).
         const path = await resolvePath(entry);
+        const autoDraftModelPath =
+          externalAutoDraft ??
+          (entry.modelType === 'qwen4_exp' && autoDraftSupported && path !== entry.path
+            ? findDFlash2Draft(entry.path, 'qwen4_exp', modelsDir)
+            : undefined);
         const result = await estimate(path, entry.modelType, {
           ...options,
+          ...(autoDraftModelPath !== undefined ? { autoDraftModelPath } : {}),
           ...(draftModelPath !== undefined ? { draftModelPath } : {}),
+          ...(nativeAutoDraftFamily && !autoDraftSupported ? { autoLoadDraft: false } : {}),
         });
         if (result != null) windows.set(entry.name, result.windowTokens);
       } catch {

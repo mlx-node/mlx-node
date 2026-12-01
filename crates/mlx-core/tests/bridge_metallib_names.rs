@@ -241,3 +241,51 @@ fn every_inkling2_kernel_builds_a_pipeline() {
         "inkling2 pipelines built (lacks={lacks}, apple10={apple10}, nax={nax})"
     );
 }
+
+/// 20 Qwen4 prefill kernels (3 PLE + 3 GDN prefill + 10 sparse QSA/indexer + 4 dense INT8 NAX)
+/// + 35 Qwen4 Tiled64 Q8_0 linear kernels (15 universal + 20 NAX)
+/// + 12 Qwen4 unified MoE prefill kernels (6 universal + 6 NAX)
+/// + 85 Qwen4 decode/verify/indexer/QSA(ungated+gated)/LM-head/MoE kernels (`qwen4_*` prefix).
+const QWEN4_PREFIX_NAMES: i64 = 20 + 35 + 12 + 85;
+/// 2 Apple7+ MPP sparse QSA split kernels (`qwen4_sparse_attn_{q8,bf16}_split_kv2_g12_d256`).
+const QWEN4_MPP_SPARSE_QSA_PIPELINES: i64 = 2;
+/// 53 Apple10+ NAX-only kernels: 4 dense INT8 NAX (`qwen4_prefill_int8_quantize` + 3
+/// `qwen4_q8_prefill_int8_nax_*`), 20 Tiled64 Q8_0 NAX (`qwen4_tiled64_q8_mat_nax_*` +
+/// `qwen4_tiled64_q8_prefill_int8_nax_*`), 6 MoE prefill NAX (`qwen4_prefill_moe_{gu,dn}_nax_*`),
+/// 1 HC down-act NAX (`qwen4_hc_down_act_q8_splitk_nax`), 1 paged indexer score NAX
+/// (`qwen4_paged_indexer_score_nax`), 1 LM head argmax stage1 NAX
+/// (`qwen4_lm_head_q8_argmax_stage1_nax`), 3 dense Q8 NAX (`qwen4_q8_nax_*`), 16 MoE NAX
+/// (`qwen4_moe_nax_*`), and `qwen4_moe_plan_m16`.
+const QWEN4_NAX_ONLY_PIPELINES: i64 = 4 + 20 + 6 + 1 + 1 + 1 + 3 + 16 + 1;
+
+#[test]
+fn every_qwen4_kernel_is_in_the_metallib() {
+    assert_names("qwen4", QWEN4_PREFIX_NAMES);
+}
+
+/// Verifies that every Qwen4 pipeline builds on this GPU, gating Apple7+ MPP
+/// sparse QSA split kernels and Apple10+ NAX-only kernels strictly by hardware
+/// capability.
+#[test]
+fn every_qwen4_kernel_builds_a_pipeline() {
+    let c = check("qwen4", true);
+    assert!(c.report.is_empty(), "{}", c.report);
+    let lacks = unsafe { mlx_sys::mlx_test_gpu_lacks_apple_family() };
+    let apple10 = unsafe { mlx_sys::mlx_gpu_architecture_gen() } >= 17;
+    let nax = unsafe { mlx_sys::mlx_metal_is_nax_available() };
+    let expected_built = QWEN4_PREFIX_NAMES
+        - if lacks {
+            QWEN4_MPP_SPARSE_QSA_PIPELINES
+        } else {
+            0
+        }
+        - if !nax || !apple10 {
+            QWEN4_NAX_ONLY_PIPELINES
+        } else {
+            0
+        };
+    assert_eq!(
+        c.built, expected_built,
+        "qwen4 pipelines built (lacks={lacks}, apple10={apple10}, nax={nax})"
+    );
+}

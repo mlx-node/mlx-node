@@ -809,6 +809,27 @@ impl DFlash2ContextCache {
         self.wide_vocab
     }
 
+    /// Splash `DFlashDraft::vocabulary` 64-token sliding window: returns `true`
+    /// (use full wide vocabulary) when `anchor` or any of the last
+    /// `SPANNED_VOCAB_WINDOW - 1` (63) tokens in `token_history` lies outside
+    /// `layout`'s narrow span `[0, low_end) U [high_start, valid_vocab_size)`.
+    /// Once 64 consecutive tokens stay in the subset, the draft automatically
+    /// recovers the fast spanned head.
+    pub(crate) fn wide_vocab_window(
+        &self,
+        layout: super::spanned_head::SpannedVocabLayout,
+        anchor: u32,
+    ) -> bool {
+        if layout.is_wide_token(anchor) {
+            return true;
+        }
+        let tail_limit = super::spanned_head::SPANNED_VOCAB_WINDOW.saturating_sub(1);
+        let start = self.token_history.len().saturating_sub(tail_limit);
+        self.token_history[start..]
+            .iter()
+            .any(|&tok| layout.is_wide_token(tok))
+    }
+
     pub(crate) fn append(
         &mut self,
         model: &DFlash2Model,

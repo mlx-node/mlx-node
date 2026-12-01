@@ -1030,6 +1030,7 @@ fn records_plan_branch_names_reason_and_host() {
         purgeable: 1 << 30,
         wired: 2 << 30,
         compressor: 1 << 30,
+        ..Default::default()
     };
     let _host = memory::scoped_test_host(host);
     let mut store = weights::Store::open_fixture(&path, Some(&temp.0.join("cache"))).unwrap();
@@ -1106,6 +1107,7 @@ fn records_gate_branch_keeps_the_host_split() {
         purgeable: 1 << 30,
         wired: 3 << 30,
         compressor: 2 << 30,
+        ..Default::default()
     };
     let mut store = weights::Store::open_fixture(&path, Some(&temp.0.join("cache"))).unwrap();
     store.plan_fixture_store().unwrap();

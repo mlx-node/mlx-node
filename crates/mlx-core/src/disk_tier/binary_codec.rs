@@ -11,12 +11,14 @@ use crate::array::{DType, MxArray};
 pub(crate) const DTYPE_BF16: u8 = 1;
 pub(crate) const DTYPE_F16: u8 = 2;
 pub(crate) const DTYPE_F32: u8 = 3;
+pub(crate) const DTYPE_I8: u8 = 4;
 
 fn dtype_code(dtype: DType, allow_bf16: bool) -> Option<u8> {
     match dtype {
         DType::BFloat16 if allow_bf16 => Some(DTYPE_BF16),
         DType::Float16 => Some(DTYPE_F16),
         DType::Float32 => Some(DTYPE_F32),
+        DType::Int8 => Some(DTYPE_I8),
         _ => None,
     }
 }
@@ -26,6 +28,7 @@ fn element_bytes(code: u8, allow_bf16: bool) -> Option<usize> {
         DTYPE_BF16 if allow_bf16 => Some(2),
         DTYPE_F16 => Some(2),
         DTYPE_F32 => Some(4),
+        DTYPE_I8 => Some(1),
         _ => None,
     }
 }
@@ -154,10 +157,10 @@ impl<S: Sink> Writer<S> {
             let Some(array) = array else {
                 continue;
             };
-            if code == 3 {
-                self.values(&array.to_float32()?, f32::to_le_bytes);
-            } else {
-                self.values(&array.to_uint16_native()?, u16::to_le_bytes);
+            match code {
+                DTYPE_F32 => self.values(&array.to_float32()?, f32::to_le_bytes),
+                DTYPE_I8 => self.values(&array.to_int8()?, i8::to_le_bytes),
+                _ => self.values(&array.to_uint16_native()?, u16::to_le_bytes),
             }
         }
         Ok(true)
@@ -183,26 +186,39 @@ impl RawArray<'_> {
     /// dimensions, and exact byte length, any error returned here is an MLX runtime
     /// allocation/materialization failure rather than payload corruption.
     pub(crate) fn to_mx_array(&self) -> Result<MxArray> {
-        if self.code == 3 {
-            let values: Vec<f32> = self
-                .bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect();
-            MxArray::from_float32(&values, &self.shape)
-        } else {
-            let values: Vec<u16> = self
-                .bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes(*b))
-                .collect();
-            if self.code == 1 {
+        match self.code {
+            DTYPE_F32 => {
+                let values: Vec<f32> = self
+                    .bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                MxArray::from_float32(&values, &self.shape)
+            }
+            DTYPE_I8 => {
+                let values: Vec<i8> = self.bytes.iter().map(|&b| b as i8).collect();
+                MxArray::from_int8(&values, &self.shape)
+            }
+            DTYPE_BF16 => {
+                let values: Vec<u16> = self
+                    .bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .collect();
                 MxArray::from_bfloat16(&values, &self.shape)
-            } else {
+            }
+            _ => {
+                let values: Vec<u16> = self
+                    .bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .collect();
                 MxArray::from_float16(&values, &self.shape)
             }
         }
@@ -385,4 +401,52 @@ pub(crate) fn segment_sidecar_fits(
     )
     .as_ref()
         == Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dtype_i8_roundtrip_and_truncation_rejection() {
+        let codes_in: Vec<i8> = (-127..=127i8).cycle().take(128).collect();
+        let scales_in: Vec<u16> = vec![0x3f80, 0x4000, 0x7fc0, 0x0000];
+        let f32_in: Vec<f32> = vec![1.5, -2.25, 0.0, 3.75];
+
+        let codes = MxArray::from_int8(&codes_in, &[1, 4, 32]).unwrap();
+        let scales = MxArray::from_bfloat16(&scales_in, &[1, 4, 1]).unwrap();
+        let f32_arr = MxArray::from_float32(&f32_in, &[4]).unwrap();
+
+        let mut writer = Writer(Vec::new());
+        assert!(
+            writer
+                .arrays(&[Some(&codes), Some(&scales), None, Some(&f32_arr)], true)
+                .unwrap()
+        );
+        let bytes = writer.into_inner();
+
+        let mut reader = Reader::new(&bytes);
+        let decoded = reader.arrays(4, true).unwrap();
+        assert!(reader.at_end());
+        assert_eq!(decoded.len(), 4);
+
+        let d_codes = decoded[0].as_ref().unwrap();
+        assert_eq!(d_codes.dtype().unwrap(), DType::Int8);
+        assert_eq!(d_codes.shape().unwrap().as_ref(), &[1, 4, 32]);
+        assert_eq!(d_codes.to_int8().unwrap(), codes_in);
+
+        let d_scales = decoded[1].as_ref().unwrap();
+        assert_eq!(d_scales.dtype().unwrap(), DType::BFloat16);
+        assert_eq!(d_scales.to_uint16_native().unwrap(), scales_in);
+
+        assert!(decoded[2].is_none());
+
+        let d_f32 = decoded[3].as_ref().unwrap();
+        assert_eq!(d_f32.dtype().unwrap(), DType::Float32);
+        assert_eq!(d_f32.to_float32_vec().unwrap(), f32_in);
+
+        // Truncated payload must be rejected cleanly.
+        let mut truncated = Reader::new(&bytes[..bytes.len() - 1]);
+        assert!(truncated.raw_arrays(4, true).is_none());
+    }
 }

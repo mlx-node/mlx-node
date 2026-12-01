@@ -109,6 +109,46 @@ use crate::array::{DType, MxArray};
 use crate::inference_trace::elapsed_ms;
 use crate::inference_trace::{enabled as inference_trace_enabled, write as write_inference_trace};
 
+thread_local! {
+    static BASE_GPU_STREAM: std::cell::Cell<Option<crate::stream::Stream>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn record_base_gpu_stream_if_default() {
+    if !crate::accelerator::supports_secondary_gpu_streams() {
+        return;
+    }
+    let current = crate::stream::Stream::default(crate::stream::DeviceType::Gpu);
+    let generation = crate::stream::Stream::generation();
+    if current.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(current)));
+    }
+}
+
+/// Drain `Stream::generation()` and the base/default GPU stream (plus any
+/// recorded `BASE_GPU_STREAM` when nested inside `StreamContext`) without
+/// calling `crate::array::memory::synchronize()`.
+pub(crate) fn synchronize_gpu_streams_without_active_sync() {
+    let default_dev = crate::accelerator::default_stream_device();
+    let generation = crate::stream::Stream::generation();
+    generation.synchronize();
+    let current_default = crate::stream::Stream::default(default_dev);
+    if current_default.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(current_default)));
+        current_default.synchronize();
+    } else if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
+        base.synchronize();
+    }
+}
+
+/// Drain `Stream::generation()`, the base/default GPU stream, and the thread's
+/// active default stream before copying, compacting, or reallocating paged KV
+/// pool buffers.
+pub(crate) fn synchronize_pool_streams() {
+    synchronize_gpu_streams_without_active_sync();
+    crate::array::memory::synchronize();
+}
+
 /// What a turn's prepare books past the prefix it reuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SuffixBooking {
@@ -1483,6 +1523,7 @@ impl PagedKVCacheAdapter {
         let num_layers = layer_kv_pool.num_layers();
         let unit_kv_scale_array = MxArray::from_float32(&[1.0], &[1])
             .map_err(|e| format!("unit K/V scale array: {e}"))?;
+        record_base_gpu_stream_if_default();
         Ok(Self {
             allocator,
             layer_kv_pool,
@@ -1734,22 +1775,27 @@ impl PagedKVCacheAdapter {
     }
 
     /// Blocks of one extent growth, if this pool grows by extents.
-    #[cfg(test)]
     pub(crate) fn extent_growth_blocks(&self) -> Option<u32> {
         self.extent_growth_blocks
     }
 
     /// Blocks a reservation of `needed` must grow the pool by before
     /// `allocate` may evict a cached-only prefix block.
+    ///
+    /// Single-extent growth (`needed - free <= extent`) still preserves warm
+    /// cache-only leaves so prefix reuse stays hot; multi-extent jumps
+    /// (`needed - free > extent`) subtract evictable dead leaves first so the
+    /// pool never allocates +1 GiB while thousands of dead cache blocks sit
+    /// unused.
     fn grow_shortfall(&self, allocator: &BlockAllocator, needed: u32) -> u32 {
-        let available = if self.extent_growth_blocks.is_some()
+        let free_shortfall = needed.saturating_sub(allocator.num_free_blocks());
+        if let Some(extent) = self.extent_growth_blocks
             && allocator.num_blocks() < allocator.max_num_blocks()
+            && free_shortfall <= extent
         {
-            allocator.num_free_blocks()
-        } else {
-            allocator.free_or_evictable_blocks()
-        };
-        needed.saturating_sub(available)
+            return free_shortfall;
+        }
+        needed.saturating_sub(allocator.free_or_evictable_blocks())
     }
 
     /// Wire the SSD cold tier into this adapter. Capture/restore paths key
@@ -3770,6 +3816,10 @@ impl PagedKVCacheAdapter {
         let _growth_guard = crate::cache_limit::pool_growth_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Drain any in-flight GPU work on `Stream::generation()` and the
+        // default GPU stream before flushing pending pool writes and
+        // reallocating the underlying GPU buffers.
+        synchronize_gpu_streams_without_active_sync();
         if let Err(e) = self.eval_pending_pool_writes() {
             tracing::warn!(
                 target: "mlx_core::paged_kv",
@@ -3777,9 +3827,9 @@ impl PagedKVCacheAdapter {
             );
             return false;
         }
-        // Wait for all queued GPU work before the pool's blit reallocates
-        // the underlying GPU buffers.
-        crate::array::memory::synchronize();
+        // Wait for all queued GPU work on both generation and default streams
+        // before the pool's blit reallocates the underlying GPU buffers.
+        synchronize_pool_streams();
 
         let allocator = Arc::clone(&self.allocator);
         let mut guard = match allocator.lock() {
@@ -4170,6 +4220,7 @@ impl PagedKVCacheAdapter {
         let _growth_guard = crate::cache_limit::pool_growth_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        synchronize_gpu_streams_without_active_sync();
         if let Err(e) = self.eval_pending_pool_writes() {
             tracing::warn!(
                 target: "mlx_core::paged_kv",
@@ -4177,7 +4228,7 @@ impl PagedKVCacheAdapter {
             );
             return 0;
         }
-        crate::array::memory::synchronize();
+        synchronize_pool_streams();
 
         let allocator = Arc::clone(&self.allocator);
         let mut guard = allocator.lock().unwrap_or_else(|e| e.into_inner());
@@ -6612,6 +6663,48 @@ impl PagedKVCacheAdapter {
         Ok((pool.key, pool.value, pool.k_scale, pool.v_scale, kv_mode))
     }
 
+    /// Return the current dependency-carrying pool arrays and layout mode for
+    /// speculative tree path compaction (`compact_kv_path_for`) on `layer_idx`:
+    /// `(k_pool, v_pool, k_scale, v_scale, kv_mode)` where:
+    /// - `0`: INT8 KTM (`K [nb, Hkv, bs, D]`, `V [nb, Hkv, D, bs]`)
+    /// - `1`: BF16 vLLM (`K [nb, Hkv, D/8, bs, 8]`, `V [nb, Hkv, D, bs]`)
+    /// - `2`: BF16 VT (`K/V [nb, Hkv, bs, D]`)
+    /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`, `qwen4_exp` INT8 layout)
+    fn native_path_commit_pool_arrays(
+        &mut self,
+        layer_idx: u32,
+    ) -> Result<(MxArray, MxArray, MxArray, MxArray, u32), String> {
+        let pool = self.native_pool_arrays_for_layer(layer_idx)?;
+        let layout = self.layer_kv_pool.layout();
+        let kv_mode = match self.layer_kv_pool.cache_dtype() {
+            mlx_paged_attn::metal::MetalDtype::Int8 => {
+                if layout.values_token_major {
+                    4u32
+                } else if layout.keys_token_major {
+                    0u32
+                } else {
+                    return Err(
+                        "native_path_commit_pool_arrays: INT8 pool requires KTM or VT layout"
+                            .to_string(),
+                    );
+                }
+            }
+            mlx_paged_attn::metal::MetalDtype::BFloat16 => {
+                if layout.values_token_major {
+                    2u32
+                } else {
+                    1u32
+                }
+            }
+            other => {
+                return Err(format!(
+                    "native_path_commit_pool_arrays: unsupported cache dtype {other:?}"
+                ));
+            }
+        };
+        Ok((pool.key, pool.value, pool.k_scale, pool.v_scale, kv_mode))
+    }
+
     /// Adopt the four dependency-carrying pool arrays produced by a fused native KV write kernel.
     pub(crate) fn commit_native_fused_write(
         &mut self,
@@ -6713,7 +6806,7 @@ impl PagedKVCacheAdapter {
         let block_size = self.block_size;
         for layer_idx in 0..num_layers as u32 {
             let (k_pool, v_pool, k_scale, v_scale, kv_mode) =
-                self.native_fused_write_pool_arrays(layer_idx)?;
+                self.native_path_commit_pool_arrays(layer_idx)?;
             let mut out_kp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
             let mut out_vp: *mut mlx_sys::mlx_array = std::ptr::null_mut();
             let mut out_ks: *mut mlx_sys::mlx_array = std::ptr::null_mut();
@@ -9775,6 +9868,39 @@ impl PagedKVCacheAdapter {
         self.allocator_guard().released_blocks(&refs)
     }
 
+    /// Counts `(newly_free, newly_cache_only)` blocks that releasing every
+    /// table of `seq_ids` together would return to `free_blocks` vs
+    /// `reclaimable_blocks`, without mutating the allocator or request tables.
+    pub(crate) fn releasable_block_counts_of(&self, seq_ids: &[SeqId]) -> (u32, u32) {
+        let null_id = self.null_block.as_ref().map(|block| block.block_id);
+        let mut refs = HashMap::new();
+        for &seq_id in seq_ids {
+            let Some(table) = self.block_table_for(seq_id) else {
+                continue;
+            };
+            for block in table.blocks() {
+                if Some(block.block_id) != null_id {
+                    *refs.entry(block.block_id).or_insert(0) += 1;
+                }
+            }
+        }
+        if refs.is_empty() {
+            return (0, 0);
+        }
+        let guard = self.allocator_guard();
+        let released = guard.released_blocks(&refs);
+        let mut newly_free = 0u32;
+        let mut newly_cache_only = 0u32;
+        for block_id in released {
+            if guard.is_block_cached(block_id) {
+                newly_cache_only = newly_cache_only.saturating_add(1);
+            } else {
+                newly_free = newly_free.saturating_add(1);
+            }
+        }
+        (newly_free, newly_cache_only)
+    }
+
     pub(crate) fn set_state_marks(&self, hashes: impl IntoIterator<Item = u64>) {
         self.allocator_guard().set_state_marks(hashes);
     }
@@ -9826,16 +9952,8 @@ impl PagedKVCacheAdapter {
     }
 
     pub(crate) fn pool_allocated_bytes(&self) -> Result<u64, String> {
-        let config = self.layer_kv_pool.config();
-        mlx_paged_attn::profile::bytes_per_block(
-            self.layer_kv_pool.num_layers() as u32,
-            config.num_kv_heads,
-            config.head_size,
-            config.block_size,
-            self.layer_kv_pool.cache_dtype(),
-        )
-        .map(|bytes| bytes.saturating_mul(self.layer_kv_pool.num_blocks() as u64))
-        .map_err(|error| error.to_string())
+        let _ = self.bytes_per_block()?;
+        Ok(self.layer_kv_pool.total_bytes())
     }
 
     /// Bytes of one physical block over every layer and plane.
@@ -20538,6 +20656,94 @@ mod tests {
         assert_eq!(adapter.reserve_rows(24).unwrap(), 3);
         assert_eq!(pool.num_blocks(), 10, "decode grows one more extent");
         assert_eq!(evictable(), 1, "the cached block survives the decode grow");
+    }
+
+    /// Multi-extent jumps (`needed - free > extent`) reclaim dead evictable
+    /// cache leaves before growing instead of jumping multiple extents;
+    /// `pool_allocated_bytes()` includes the QSA index plane; and
+    /// `native_path_commit_pool_arrays` selects `kv_mode == 4` for INT8 VT.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn grow_shortfall_evicts_before_multi_extent_and_pool_bytes_include_index() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 32,
+            num_kv_heads: 2,
+            head_size: 256,
+            num_layers: 2,
+            gpu_memory_mb: 256,
+            max_seq_len: Some(1024),
+            max_batch_size: Some(2),
+        };
+        let layout = mlx_paged_attn::PageLayout {
+            values_token_major: true,
+            index_rows: 8,
+            index_dimension: 128,
+            ..mlx_paged_attn::PageLayout::default()
+        };
+        let pool = match mlx_paged_attn::LayerKVPool::new_with_layout(
+            cfg,
+            8,
+            32,
+            mlx_paged_attn::metal::MetalDtype::Int8,
+            layout,
+        ) {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                eprintln!(
+                    "skipping grow_shortfall_evicts_before_multi_extent_and_pool_bytes_include_index: {e}"
+                );
+                return;
+            }
+        };
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(8, 32, 32)));
+        let mut adapter = PagedKVCacheAdapter::new(Arc::clone(&allocator), Arc::clone(&pool), 32)
+            .expect("adapter");
+        adapter.set_extent_growth(2);
+
+        // `pool_allocated_bytes()` includes the QSA index plane (`pool.total_bytes()`).
+        let kv_only = mlx_paged_attn::profile::bytes_per_block(
+            2,
+            2,
+            256,
+            32,
+            mlx_paged_attn::metal::MetalDtype::Int8,
+        )
+        .unwrap()
+            * 8;
+        let allocated = adapter.pool_allocated_bytes().unwrap();
+        assert_eq!(allocated, pool.total_bytes());
+        assert!(
+            allocated > kv_only,
+            "pool_allocated_bytes ({allocated}) must include QSA index plane above kv_only ({kv_only})"
+        );
+
+        // `native_path_commit_pool_arrays` returns kv_mode == 4 for INT8 + values_token_major.
+        let (_, _, _, _, kv_mode) = adapter.native_path_commit_pool_arrays(0).unwrap();
+        assert_eq!(kv_mode, 4u32);
+        assert!(
+            adapter.native_fused_write_pool_arrays(0).is_err(),
+            "native_fused_write_pool_arrays must stay restricted to KTM"
+        );
+
+        // Seed 6 evictable cached blocks + 2 free blocks (total 8, extent = 2).
+        adapter.reset_for_new_request(1).unwrap();
+        adapter.allocate_suffix_blocks(6 * 32).unwrap();
+        adapter
+            .record_tokens(&(0..6 * 32u32).collect::<Vec<u32>>())
+            .unwrap();
+        assert_eq!(adapter.register_full_blocks_for_reuse(&[], 0).unwrap(), 6);
+        adapter.release_request().unwrap();
+        {
+            let guard = allocator.lock().unwrap();
+            assert_eq!(guard.num_free_blocks(), 2);
+            assert_eq!(guard.num_evictable_blocks(), 6);
+            // Single-extent request (needed=4 -> free_shortfall=2 <= extent=2): preserves cache leaves.
+            assert_eq!(adapter.grow_shortfall(&guard, 4), 2);
+            // Multi-extent request (needed=9 -> free_shortfall=7 > extent=2): subtracts 6 evictable -> 1!
+            assert_eq!(adapter.grow_shortfall(&guard, 9), 1);
+            // Multi-extent request fitting free+evictable (needed=8): 0 growth needed!
+            assert_eq!(adapter.grow_shortfall(&guard, 8), 0);
+        }
     }
 
     /// Geometric extent growth doubles in extent-aligned jumps (`4 -> 8 -> 16 -> 24`

@@ -20,7 +20,38 @@ pub(crate) fn bf16_matmul_few(
 ) -> Result<Option<MxArray>> {
     match active_backend() {
         ActiveBackend::CudaGpu => cuda::bf16_matmul_few(input, weight, out_features),
-        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+        ActiveBackend::MetalGpu => metal::bf16_matmul_few(input, weight, out_features, false),
+        ActiveBackend::Cpu => Ok(None),
+    }
+}
+
+/// Small-row (`M in 1..=16`) BF16-in -> FP32-out GEMM (`X @ W^T`) fast path on Metal.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn bf16_matmul_few_f32(
+    input: &MxArray,
+    weight: &MxArray,
+    out_features: i64,
+) -> Result<Option<MxArray>> {
+    match active_backend() {
+        ActiveBackend::MetalGpu => metal::bf16_matmul_few(input, weight, out_features, true),
+        ActiveBackend::CudaGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
+/// Paired small-row (`M in 1..=16`) shared-input BF16 GEMM (`(x @ W0^T, x @ W1^T)`):
+/// on Metal with `out_f32 = true`, runs AOT `mlx_qwen4_gdn_ab_proj_f32` in 1 dispatch.
+#[inline]
+pub(crate) fn bf16_gemm_few_pair(
+    x: &MxArray,
+    w0: &MxArray,
+    w1: &MxArray,
+    out_f32: bool,
+) -> Result<Option<(MxArray, MxArray)>> {
+    match active_backend() {
+        ActiveBackend::MetalGpu => metal::bf16_gemm_few_pair(x, w0, w1, out_f32),
+        ActiveBackend::CudaGpu if !out_f32 => cuda::bf16_gemm_few_pair(x, w0, x, w1),
+        ActiveBackend::CudaGpu | ActiveBackend::Cpu => Ok(None),
     }
 }
 

@@ -169,6 +169,8 @@ struct Inner {
     wired: Option<Arc<crate::stream::WiredResidency>>,
     /// Stored states for warm prefix reuse and the running turns' points.
     prefix_states: prefix_state::States,
+    /// Active layer-sliced resumable prefill runs paused across ~100ms budgets.
+    prefill_runs: std::collections::HashMap<u32, decoder::ResumablePrefill>,
     /// The stored states' disk tier; `None` when it is off.
     disk: Option<prefix_disk::Disk>,
     telemetry: Arc<prefix_disk::Telemetry>,
@@ -308,12 +310,24 @@ impl Inner {
             .as_ref()
             .and_then(|adapter| adapter.pool_allocated_bytes().ok())
             .unwrap_or(0);
-        self.decoder
+        let ledgered = self
+            .decoder
             .weights
             .ledgered_bytes()
             .saturating_add(pool)
             .saturating_add(self.prefix_states.bytes())
-            .saturating_add(self.draft_bytes_held())
+            .saturating_add(self.draft_bytes_held());
+        // Cap against the process's actual physical footprint on macOS so
+        // unfaulted demand-paged PurgeableBank slots never phantom-subtract
+        // bytes XNU never added to `host.non_reclaimable()`.
+        #[cfg(target_os = "macos")]
+        {
+            let (phys_footprint, _, _) = crate::utils::host::rusage();
+            if phys_footprint > 0 {
+                return ledgered.min(phys_footprint);
+            }
+        }
+        ledgered
     }
     /// [`decoder::Decoder::promote_whole_with`] through the load's host gate.
     /// A load with the MTP head keeps its store: the whole branch also sizes
@@ -391,6 +405,15 @@ impl PagedStepModel for Step<'_> {
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
         self.0.ensure_barrier_kv_headroom_for_active(1)?;
         self.0.decoder.step(token_id)
+    }
+
+    fn supports_greedy_step(&self) -> bool {
+        self.0.decoder.supports_lm_head_greedy()
+    }
+
+    fn paged_step_greedy(&mut self, token_id: u32) -> Result<MxArray> {
+        self.0.ensure_barrier_kv_headroom_for_active(1)?;
+        self.0.decoder.step_greedy(token_id)
     }
 
     fn maintain_cache(&mut self, step: i32) {
@@ -574,27 +597,28 @@ impl ChatBackend for Inner {
         crate::engine::params::apply_generation_defaults(&mut config, &self.defaults);
         let mut params = crate::engine::params::extract_chat_params(&config);
         let drafted = self.draft.is_some();
-        let unset_depth = if drafted {
+        let max_depth = if drafted {
             decoder::DRAFT_VERIFY_ROWS - 1
         } else {
-            2
+            3
         };
+        let unset_depth = if drafted { max_depth } else { 2 };
         params.mtp_depth = config
             .mtp_depth
-            .map_or(unset_depth, |_| params.mtp_depth.min(3));
-        // Stochastic requests retain fixed-depth, distribution-correct MTP.
+            .map_or(unset_depth, |_| params.mtp_depth.min(max_depth));
+        // Native MTP stays fixed-depth on stochastic turns; DFlash2's adaptive
+        // verify length uses only prior-cycle `DraftRecord::kept` on sampled
+        // turns (strictly F_{t-1}-measurable -> zero distribution bias).
         let greedy = crate::sampling::is_greedy_temperature(
             params
                 .sampling_config
                 .and_then(|c| c.temperature)
                 .unwrap_or(1.0),
         );
-        // A draft picks its rows itself unless the request pins them.
         params.mtp_adaptive_depth = if drafted {
-            greedy
-                && config
-                    .mtp_adaptive_depth
-                    .unwrap_or(config.mtp_depth.is_none())
+            config
+                .mtp_adaptive_depth
+                .unwrap_or(config.mtp_depth.is_none())
         } else {
             greedy && params.mtp_adaptive_depth
         };
@@ -619,6 +643,11 @@ impl ChatBackend for Inner {
         &self.saved_history
     }
     fn reset_caches(&mut self, scope: ResetScope) -> Result<()> {
+        if let Some(adapter) = &mut self.decoder.paged {
+            paged::drain_paged_writes_before_release(adapter);
+        } else {
+            paged::synchronize_gpu_streams();
+        }
         if matches!(scope, ResetScope::Command) {
             if let Some(adapter) = &mut self.decoder.paged {
                 for seq in adapter.live_seq_ids() {
@@ -635,6 +664,7 @@ impl ChatBackend for Inner {
             self.exclusive_draft_armed = false;
             self.vision.clear_cache();
             self.mtp = mtp::State::default();
+            self.prefill_runs.clear();
             self.reset_all_draft_lanes();
             self.prefix_states.reset(self.disk.is_some());
             if let Some(disk) = &mut self.disk {
@@ -725,6 +755,14 @@ pub struct Qwen4ExpLoadOptions {
     /// turn that asks for speculation (`enableMtp`) runs the draft's cycle
     /// when it starts alone on a whole store whose banks are filled.
     pub draft_model_path: Option<String>,
+    /// Host-discovered candidate DFlash2 draft directory; soft-skipped with a
+    /// warning if invalid, incompatible, or unable to preserve whole-store
+    /// direct expert residency. Ignored when `draftModelPath` is set or
+    /// `autoLoadDraft` is `false`.
+    pub auto_draft_model_path: Option<String>,
+    /// Opt out of automatic DFlash2 draft discovery when `false` (default
+    /// `true` when unset). Ignored when `draftModelPath` is explicitly set.
+    pub auto_load_draft: Option<bool>,
     /// The Metal memory budget (`--max-memory`) the memory plan sizes the
     /// stores, the pool and the windows within.
     pub max_memory_bytes: Option<i64>,
@@ -1065,21 +1103,11 @@ impl Qwen4ExpModel {
                 config.kv_format =
                     load_plan::resolve_kv_format(LABEL, options.kv_format.as_deref(), &config)?;
                 let has_mtp = auxiliary::validate_mtp(&weights, &config)?;
-                load_plan::refuse_head_with_draft(
-                    LABEL,
-                    has_mtp,
+                let draft_req = load_plan::DraftRequest::from_options(
                     options.draft_model_path.as_deref(),
-                )?;
-                let draft = options
-                    .draft_model_path
-                    .as_deref()
-                    .map(|dir| decoder::load_draft(Path::new(dir), &config))
-                    .transpose()?;
-                let draft_price = draft
-                    .as_ref()
-                    .map_or_else(load_plan::DraftPrice::default, |d| {
-                        load_plan::DraftPrice::of(&config, &d.config, d.weight_bytes)
-                    });
+                    options.auto_draft_model_path.clone(),
+                    options.auto_load_draft,
+                );
                 let env = std::env::var(crate::cold_tier::PERSIST_PAGED_CACHE_ENV).ok();
                 let (tier_options, disk) = disk_plan(LABEL, &options, env.as_deref())?;
                 let disk = disk && crate::accelerator::host_has_metal();
@@ -1113,13 +1141,100 @@ impl Qwen4ExpModel {
                 };
                 let defaults =
                     crate::engine::persistence::parse_generation_defaults(Path::new(&assets));
+                let margin = load_plan::host_margin();
+                let inventory = weights.load_inventory(&config, supports_images)?;
+                let mut draft = match draft_req {
+                    load_plan::DraftRequest::Disabled => None,
+                    load_plan::DraftRequest::Explicit(dir) => {
+                        load_plan::refuse_head_with_draft(LABEL, has_mtp, dir.to_str())?;
+                        Some(decoder::load_draft(&dir, &config)?)
+                    }
+                    load_plan::DraftRequest::Auto {
+                        auto_draft_model_path,
+                    } => {
+                        if has_mtp {
+                            None
+                        } else {
+                            let pre_live = memory::live_memory().ok_or_else(|| {
+                                Error::from_reason(format!(
+                                    "{LABEL} memory plan: the device working set is unreadable; refusing an unplanned load"
+                                ))
+                            })?;
+                            let host = if weights.plan.physical_bytes.is_some() {
+                                memory::host_memory().ok()
+                            } else {
+                                None
+                            };
+                            let mut loaded_auto = None;
+                            for cand in load_plan::discover_qwen4_dflash2_candidates(
+                                &path,
+                                auto_draft_model_path.as_deref(),
+                            ) {
+                                let cand_price = match load_plan::DraftPrice::of_checkpoint(
+                                    LABEL, &config, &cand,
+                                ) {
+                                    Ok(price) => price,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "{LABEL} auto-draft: skipping {}: {}",
+                                            cand.display(),
+                                            err.reason
+                                        );
+                                        continue;
+                                    }
+                                };
+                                if let Err(reason) = load_plan::check_auto_draft_residency(
+                                    LABEL,
+                                    &config,
+                                    &inventory,
+                                    pre_live,
+                                    max_memory,
+                                    max_context,
+                                    has_mtp,
+                                    disk,
+                                    cand_price,
+                                    margin,
+                                    host.as_ref(),
+                                ) {
+                                    tracing::warn!(
+                                        "{LABEL} auto-draft: skipping {}: {reason}",
+                                        cand.display()
+                                    );
+                                    continue;
+                                }
+                                match decoder::load_draft(&cand, &config) {
+                                    Ok(d) => {
+                                        tracing::info!(
+                                            "{LABEL} auto-draft: loaded DFlash2 draft from {}",
+                                            cand.display()
+                                        );
+                                        loaded_auto = Some(d);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "{LABEL} auto-draft: failed to load {}: {}; soft-skipping",
+                                            cand.display(),
+                                            err.reason
+                                        );
+                                        crate::array::memory::clear_cache();
+                                    }
+                                }
+                            }
+                            loaded_auto
+                        }
+                    }
+                };
+                let mut draft_price = draft
+                    .as_ref()
+                    .map_or_else(load_plan::DraftPrice::default, |d| {
+                        load_plan::DraftPrice::of(&config, &d.config, d.weight_bytes)
+                    });
                 let live = memory::live_memory().ok_or_else(|| {
                     Error::from_reason(format!(
                         "{LABEL} memory plan: the device working set is unreadable; refusing an unplanned load"
                     ))
                 })?;
-                let margin = load_plan::host_margin();
-                let inventory = weights.load_inventory(&config, supports_images)?;
                 let decision = load_plan::plan_store_with_margin(
                     LABEL,
                     &config,
@@ -1135,6 +1250,9 @@ impl Qwen4ExpModel {
                 weights.set_store_plan(decision.store, inventory.store_fixed_bytes);
                 let mut decoder = decoder::Decoder::new(config.clone(), weights)?;
                 decoder.register_cache_limit();
+                if crate::array::memory::get_cache_memory() > 0.0 {
+                    crate::array::memory::clear_cache();
+                }
                 decoder.weights.select_residency(
                     inventory
                         .store_fixed_bytes
@@ -1148,6 +1266,82 @@ impl Qwen4ExpModel {
                     let _growth_guard = crate::cache_limit::pool_growth_lock()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    let held_back = decoder.weights.held_back_bytes();
+                    // Prebuild optional draft-only Q4 `a4g64@t64` lm_head (341 MiB on
+                    // Flash-Next) after `output.weight` is resident; auto-evict cleanly
+                    // to zero-RAM spanned Q8_0 if it shrinks `pool.lane.window` or
+                    // threatens `max_context` / `store.whole`.
+                    if let Some(ref mut arc_draft) = draft
+                        && let Some(output_ql) = decoder.lm_head_qlinear()
+                        && let Some(draft_mut) = Arc::get_mut(arc_draft)
+                    {
+                        let base_window = memory::live_memory()
+                            .and_then(|live_before| {
+                                load_plan::plan_engine_with_margin(
+                                    LABEL,
+                                    &config,
+                                    live_before,
+                                    held_back.saturating_add(inventory.vision_bytes),
+                                    max_memory,
+                                    has_mtp,
+                                    disk,
+                                    draft_price,
+                                    decision.states,
+                                    margin,
+                                )
+                                .ok()
+                            })
+                            .and_then(|plan| plan.pool.map(|p| p.lane.window.maximum()));
+                        let q4_bytes =
+                            draft_mut.prebuild_draft_af4g64_head_from_qlinear(&output_ql);
+                        if q4_bytes > 0 {
+                            let with_q4_price = load_plan::DraftPrice {
+                                weights: draft_mut.weight_bytes,
+                                ..draft_price
+                            };
+                            let q4_plan_ok = memory::live_memory()
+                                .and_then(|live_after| {
+                                    load_plan::plan_engine_with_margin(
+                                        LABEL,
+                                        &config,
+                                        live_after,
+                                        held_back.saturating_add(inventory.vision_bytes),
+                                        max_memory,
+                                        has_mtp,
+                                        disk,
+                                        with_q4_price,
+                                        decision.states,
+                                        margin,
+                                    )
+                                    .ok()
+                                })
+                                .is_some_and(|plan| {
+                                    load_plan::check_context(LABEL, &plan, max_context).is_ok()
+                                        && match (
+                                            base_window,
+                                            plan.pool.map(|p| p.lane.window.maximum()),
+                                        ) {
+                                            (Some(base_w), Some(q4_w)) => q4_w >= base_w,
+                                            _ => true,
+                                        }
+                                });
+                            if q4_plan_ok && decision.store.whole {
+                                draft_price = with_q4_price;
+                                tracing::info!(
+                                    "{LABEL} draft: prebuilt optional Q4 a4g64@t64 lm_head ({:.1} MiB)",
+                                    q4_bytes as f64 / (1024.0 * 1024.0)
+                                );
+                            } else {
+                                let freed = draft_mut.disable_draft_af4g64_head();
+                                draft_price.weights = draft_mut.weight_bytes;
+                                crate::array::memory::clear_cache();
+                                tracing::info!(
+                                    "{LABEL} draft: evicted optional Q4 draft lm_head ({:.1} MiB) to preserve KV window; falling back to zero-RAM spanned Q8_0",
+                                    freed as f64 / (1024.0 * 1024.0)
+                                );
+                            }
+                        }
+                    }
                     let engine = |held_back: u64| {
                         let live = memory::live_memory().ok_or_else(|| {
                             Error::from_reason(format!(
@@ -1167,7 +1361,6 @@ impl Qwen4ExpModel {
                             margin,
                         )
                     };
-                    let held_back = decoder.weights.held_back_bytes();
                     let weights = &mut decoder.weights;
                     let plan =
                         load_plan::settle(&engine, held_back, decision.allowance, &mut |bytes| {
@@ -1260,6 +1453,7 @@ impl Qwen4ExpModel {
                     exclusive_turn: false,
                     wired: None,
                     prefix_states: prefix_state::States::with_user_open(open, user_open),
+                    prefill_runs: std::collections::HashMap::new(),
                     disk: None,
                     telemetry: Arc::clone(&telemetry),
                     draft: None,

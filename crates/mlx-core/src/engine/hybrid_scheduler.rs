@@ -145,6 +145,16 @@ enum MemoryReserveOutcome {
     Reject { total_blocks: u32 },
 }
 
+/// Admission-path memory reservation plan: carries [`MemoryReserveOutcome`]
+/// alongside whether admitting the candidate depends on releasing `seq_id`'s
+/// own idle stale KV table at the replacement's commit point (after the final
+/// cancellation and recurrent-activation checks).
+#[derive(Debug)]
+struct AdmissionReservePlan {
+    outcome: MemoryReserveOutcome,
+    release_own_stale: bool,
+}
+
 pub(crate) struct SchedulerOwnerContext<'a, S> {
     pub owner_sequences: &'a mut HashMap<String, SeqId>,
     pub owner_states: &'a mut HashMap<String, S>,
@@ -696,6 +706,17 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
     /// [`Self::patch_scheduled_verify_tokens`] overwrites after the single verify sync.
     fn supports_device_scheduled_verify(&self) -> bool {
         false
+    }
+    /// Whether [`Self::run_scheduled_decode_greedy`] can run a pure-greedy
+    /// decode wave directly into `[batch]` Int32 argmax token IDs without
+    /// materializing `[batch, 1, vocab]` logits.
+    fn supports_greedy_scheduled_decode(&self) -> bool {
+        false
+    }
+    /// Execute a pure-greedy batched decode wave returning `[batch]` Int32
+    /// argmax token IDs directly.
+    fn run_scheduled_decode_greedy(&mut self, _rows: &[(SeqId, u32)]) -> Result<MxArray> {
+        Err(Error::from_reason("scheduled greedy decode is unavailable"))
     }
     /// Whether [`Self::run_scheduled_verify_device`] supports `greedy_argmax = true`,
     /// returning `[total_rows]` Int32 argmax token IDs directly instead of full
@@ -2233,8 +2254,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         turn.payload.profiler.end_prefill();
         if end < source_len {
             if !self.inner.prefill_slice_already_synchronized()
-                && let Err(error) =
-                    synchronize_and_maybe_clear_cache_checked("scheduled_prefill_slice")
+                && let Err(error) = synchronize_and_maybe_clear_cache_checked(
+                    turn.payload.generation_stream,
+                    "scheduled_prefill_slice",
+                )
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -2264,8 +2287,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .is_some_and(|replay| replay.suppress_sample)
         {
             if !self.inner.prefill_slice_already_synchronized()
-                && let Err(error) =
-                    synchronize_and_maybe_clear_cache_checked("scheduled_replay_slice")
+                && let Err(error) = synchronize_and_maybe_clear_cache_checked(
+                    turn.payload.generation_stream,
+                    "scheduled_replay_slice",
+                )
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -2330,7 +2355,12 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         }
         if let Err(error) =
             MxArray::eval_arrays_with_context(&[&sampled], "scheduled_prefill_sample").and_then(
-                |()| synchronize_and_maybe_clear_cache_checked("scheduled_prefill_sample_sync"),
+                |()| {
+                    synchronize_and_maybe_clear_cache_checked(
+                        turn.payload.generation_stream,
+                        "scheduled_prefill_sample_sync",
+                    )
+                },
             )
         {
             return Ok(Self::fail(turn, row, error));
@@ -2554,8 +2584,49 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 turn.payload.profiler.begin("forward");
             }
         }
+        let mut pre_any_suppressed_open = false;
+        let pre_greedy_wave = work
+            .iter()
+            .filter(|row| row.batch_index.is_some())
+            .map(|row| {
+                let turn = running
+                    .iter()
+                    .find(|turn| turn.seq_id == row.seq_id)
+                    .ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "{} decode sequence {} disappeared before forward",
+                            B::SCHEDULER_NAME,
+                            row.seq_id
+                        ))
+                    })?;
+                if turn
+                    .payload
+                    .reasoning_tracker
+                    .suppressed_open_token()
+                    .is_some()
+                {
+                    pre_any_suppressed_open = true;
+                }
+                Ok((
+                    &turn.payload.params,
+                    turn.payload.reasoning_tracker.ending_after(row.token_id),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let use_greedy_decode = !batch_rows.is_empty()
+            && self.inner.supports_greedy_scheduled_decode()
+            && !pre_any_suppressed_open
+            && engine::batch_sampling::can_batch_greedy_wave(pre_greedy_wave);
         let logits = if batch_rows.is_empty() {
             Ok(None)
+        } else if use_greedy_decode {
+            let _stream_context = StreamContext::new(Stream::default(DeviceType::Gpu));
+            self.inner
+                .run_scheduled_decode_greedy(&batch_rows)
+                .and_then(|tokens| {
+                    self.inner.finish_scheduled_decode_batch(&batch_rows)?;
+                    Ok(Some(tokens))
+                })
         } else {
             let _stream_context = StreamContext::new(Stream::default(DeviceType::Gpu));
             self.inner
@@ -2618,6 +2689,28 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .collect::<Result<Vec<_>>>()?;
         let sampled_forward = greedy_wave.iter().all(|(_, forced)| !forced);
         let greedy_tokens = match &logits {
+            Ok(Some(tokens)) if use_greedy_decode => {
+                let tokens_i32 = if tokens.dtype().ok() == Some(crate::array::DType::Int32) {
+                    Ok(tokens.clone())
+                } else {
+                    tokens.astype(crate::array::DType::Int32)
+                };
+                tokens_i32.and_then(|tokens_i32| {
+                    let expected = batch_rows.len();
+                    let actual = tokens_i32.size()? as usize;
+                    if actual != expected {
+                        return Err(Error::from_reason(format!(
+                            "{} scheduled greedy decode returned {actual} tokens for {expected} rows",
+                            B::SCHEDULER_NAME
+                        )));
+                    }
+                    MxArray::eval_arrays_with_context(&[&tokens_i32], "scheduled_greedy_sampling")?;
+                    (0..expected)
+                        .map(|row| tokens_i32.item_at_int32(row).map(|token| token as u32))
+                        .collect::<Result<Vec<_>>>()
+                        .map(Some)
+                })
+            }
             Ok(Some(logits))
                 if !any_suppressed_open
                     && engine::batch_sampling::can_batch_greedy_wave(greedy_wave) =>
@@ -3286,11 +3379,25 @@ pub(crate) fn prefill_breaks<B: HybridSchedulerBackend>(
     (plan.breaks, plan.whole)
 }
 
-/// Synchronize the GPU and clear the allocator cache, gating `clear_cache()` on
+/// Synchronize the turn's generation stream plus the active default stream and
+/// clear the allocator cache, gating `clear_cache()` on
 /// `cuda_cache_clear_threshold_bytes()` on CUDA so WDDM/unified-memory hosts do not
 /// pay ~150–500 ms `cudaMemPoolTrimTo(0)` stalls on every prefill slice/turn while
 /// macOS Metal keeps its unconditional clear behavior.
-fn synchronize_and_maybe_clear_cache_checked(context: &str) -> Result<()> {
+fn synchronize_and_maybe_clear_cache_checked(
+    generation_stream: Stream,
+    context: &str,
+) -> Result<()> {
+    let active_default = Stream::default(crate::accelerator::default_stream_device());
+    if generation_stream.inner.index != active_default.inner.index {
+        generation_stream.synchronize();
+    }
+    let thread_gen = Stream::generation();
+    if thread_gen.inner.index != active_default.inner.index
+        && thread_gen.inner.index != generation_stream.inner.index
+    {
+        thread_gen.synchronize();
+    }
     if crate::accelerator::cuda_ops_available() {
         let res = crate::array::memory::synchronize_checked(context);
         if res.is_err()
@@ -5860,6 +5967,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         self.idle_memory_victim(seq_id) != Some(victim)
     }
 
+    #[cfg(test)]
     fn try_reserve_reclaiming_idle(
         &mut self,
         seq_id: SeqId,
@@ -5874,6 +5982,36 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             candidate_state_bytes,
             state_candidate_bytes,
             snapshot,
+            B::release_scheduled_cache,
+        )
+    }
+
+    /// Admission-path variant of [`Self::try_reserve_reclaiming_idle`] that
+    /// counts `seq_id`'s own stale non-continue block table during read-only
+    /// planning (never releasing it until the replacement's commit point), and
+    /// tracks `stored_credit` so blocks moved into `reclaimable_blocks` by a
+    /// reclaim or projection are never double-counted.
+    #[allow(clippy::too_many_arguments)]
+    fn try_reserve_reclaiming_idle_for_admission(
+        &mut self,
+        seq_id: SeqId,
+        reservation_blocks: u32,
+        candidate_state_bytes: u64,
+        state_candidate_bytes: u64,
+        snapshot: SchedulerCacheSnapshot,
+        can_release_own_stale: bool,
+        stored_credit: u32,
+    ) -> Result<AdmissionReservePlan> {
+        let may_wait = self.scheduler.has_live_turns();
+        self.try_reserve_with_policy_inner(
+            seq_id,
+            reservation_blocks,
+            candidate_state_bytes,
+            state_candidate_bytes,
+            snapshot,
+            may_wait,
+            can_release_own_stale,
+            stored_credit,
             B::release_scheduled_cache,
         )
     }
@@ -5936,6 +6074,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         )
     }
 
+    #[cfg(test)]
     fn try_reserve_reclaiming_idle_with<F>(
         &mut self,
         seq_id: SeqId,
@@ -5969,18 +6108,150 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         reservation_blocks: u32,
         candidate_state_bytes: u64,
         state_candidate_bytes: u64,
+        snapshot: SchedulerCacheSnapshot,
+        may_wait: bool,
+        release_cache: F,
+    ) -> Result<MemoryReserveOutcome>
+    where
+        F: FnMut(&mut B, SeqId) -> Result<()>,
+    {
+        self.try_reserve_with_policy_inner(
+            seq_id,
+            reservation_blocks,
+            candidate_state_bytes,
+            state_candidate_bytes,
+            snapshot,
+            may_wait,
+            false,
+            0,
+            release_cache,
+        )
+        .map(|plan| plan.outcome)
+    }
+
+    /// Read-only projection of `(snapshot, reservation_blocks)` as if
+    /// `seq_id`'s own idle non-continue KV table were released on commit,
+    /// without mutating the adapter.
+    ///
+    /// Returns `(effective_snapshot, effective_reservation_blocks, used_own_stale, own_transfer)`.
+    /// Blocks that releasing `seq_id` would move to `reclaimable_blocks` are
+    /// reconciled against `stored_credit` via `own_transfer` so hot shared
+    /// prefix blocks are never double-counted.
+    fn project_own_stale_release(
+        &self,
+        seq_id: SeqId,
+        snapshot: SchedulerCacheSnapshot,
+        reservation_blocks: u32,
+        stored_credit: u32,
+        candidate_state_bytes: u64,
+        can_release_own_stale: bool,
+    ) -> (SchedulerCacheSnapshot, u32, bool, u32) {
+        if !can_release_own_stale
+            || self.scheduler.contains_seq(seq_id)
+            || exceeds_max_pool_ceiling(
+                &snapshot,
+                reservation_blocks.saturating_add(stored_credit),
+                candidate_state_bytes,
+            )
+        {
+            return (snapshot, reservation_blocks, false, 0);
+        }
+        let Some(adapter) = self.inner.paged_adapter() else {
+            return (snapshot, reservation_blocks, false, 0);
+        };
+        let (own_free, own_cache_only) = adapter.releasable_block_counts_of(&[seq_id]);
+        if own_free == 0 && own_cache_only == 0 {
+            return (snapshot, reservation_blocks, false, 0);
+        }
+        let headroom = snapshot.blocks.total_blocks.saturating_sub(
+            snapshot
+                .blocks
+                .free_blocks
+                .saturating_add(snapshot.blocks.reclaimable_blocks),
+        );
+        let eff_own_free = own_free.min(headroom);
+        let eff_own_cache_only = own_cache_only.min(headroom.saturating_sub(eff_own_free));
+        let own_transfer = eff_own_cache_only.min(stored_credit);
+        let net_gain = eff_own_free
+            .saturating_add(eff_own_cache_only)
+            .saturating_sub(own_transfer);
+        if net_gain == 0 {
+            return (snapshot, reservation_blocks, false, 0);
+        }
+        let mut effective_snapshot = snapshot;
+        effective_snapshot.blocks.free_blocks = effective_snapshot
+            .blocks
+            .free_blocks
+            .saturating_add(eff_own_free);
+        effective_snapshot.blocks.reclaimable_blocks = effective_snapshot
+            .blocks
+            .reclaimable_blocks
+            .saturating_add(eff_own_cache_only);
+        let effective_reservation_blocks = reservation_blocks.saturating_add(own_transfer);
+        (
+            effective_snapshot,
+            effective_reservation_blocks,
+            true,
+            own_transfer,
+        )
+    }
+
+    /// Whether an admitted `decision` evaluated against a projected own-stale
+    /// snapshot would also fit against the real unprojected `snapshot`.
+    fn fits_without_own_stale(
+        snapshot: &SchedulerCacheSnapshot,
+        decision: &engine::scheduler::MemoryAdmission,
+        own_transfer: u32,
+    ) -> bool {
+        let raw_available = u64::from(snapshot.blocks.free_blocks)
+            .saturating_add(u64::from(snapshot.blocks.reclaimable_blocks))
+            .saturating_mul(snapshot.bytes_per_block);
+        let raw_reserved_block_bytes = decision
+            .reserved_block_bytes
+            .saturating_sub(u64::from(own_transfer).saturating_mul(snapshot.bytes_per_block));
+        raw_reserved_block_bytes
+            .saturating_add(decision.reserved_state_bytes)
+            .saturating_add(decision.watermark_bytes)
+            <= raw_available
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_reserve_with_policy_inner<F>(
+        &mut self,
+        seq_id: SeqId,
+        mut reservation_blocks: u32,
+        candidate_state_bytes: u64,
+        state_candidate_bytes: u64,
         mut snapshot: SchedulerCacheSnapshot,
         may_wait: bool,
+        can_release_own_stale: bool,
+        mut stored_credit: u32,
         mut release_cache: F,
-    ) -> Result<MemoryReserveOutcome>
+    ) -> Result<AdmissionReservePlan>
     where
         F: FnMut(&mut B, SeqId) -> Result<()>,
     {
         let mut grown_for_live_turns = false;
         let mut grown_before_reclaim = false;
         loop {
-            let decision =
-                self.reserve_memory_decision(&snapshot, reservation_blocks, candidate_state_bytes);
+            // Idle same-owner non-continue planning: count the blocks that
+            // releasing `seq_id`'s stale table will yield at commit WITHOUT
+            // releasing it yet, so a refused pool grow, state error, defer, or
+            // pre-commit cancellation never destroys the owner's live session.
+            let (effective_snapshot, effective_reservation_blocks, used_own_stale, own_transfer) =
+                self.project_own_stale_release(
+                    seq_id,
+                    snapshot,
+                    reservation_blocks,
+                    stored_credit,
+                    candidate_state_bytes,
+                    can_release_own_stale,
+                );
+            let decision = self.reserve_memory_decision(
+                &effective_snapshot,
+                effective_reservation_blocks,
+                candidate_state_bytes,
+            );
             let outstanding_bytes = {
                 let inner = &self.inner;
                 self.scheduler
@@ -5989,7 +6260,12 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             let capacity = self.inner.scheduled_state_capacity();
             let state = scheduled_state_fit(capacity, outstanding_bytes, state_candidate_bytes);
             if decision.admitted && state == ScheduledStateFit::Fits {
-                return Ok(MemoryReserveOutcome::Admitted);
+                let release_own_stale = used_own_stale
+                    && !Self::fits_without_own_stale(&snapshot, &decision, own_transfer);
+                return Ok(AdmissionReservePlan {
+                    outcome: MemoryReserveOutcome::Admitted,
+                    release_own_stale,
+                });
             }
             // Splash `Cache::takeReclaim`: free pool extents first, then idle
             // owners; state is refused only once neither frees anything.
@@ -6004,21 +6280,37 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 )
             {
                 if let Some(updated) = self.inner.scheduler_cache_snapshot()? {
+                    let delta = updated
+                        .blocks
+                        .reclaimable_blocks
+                        .saturating_sub(snapshot.blocks.reclaimable_blocks);
+                    let transfer = delta.min(stored_credit);
+                    reservation_blocks = reservation_blocks.saturating_add(transfer);
+                    stored_credit -= transfer;
                     snapshot = updated;
                 }
                 continue;
             }
-            // An on-demand family's pool starts at a runway: ask for the
-            // grow once before an idle owner's cache is given up, as Splash
-            // takes a new KV extent before it reclaims. A refused grow
-            // frees nothing: the idle owner's in-pool blocks go first, and
-            // parked state beside the pool only once none is left.
+            // An on-demand family's pool starts at a runway: ask for at most
+            // ONE extent grow before an idle owner's cache is given up, as
+            // Splash takes a single KV extent before reclaiming. Multi-extent
+            // shortfalls (`needed > extent`) reclaim unrelated idle owners
+            // first so the pool never jumps +1 GiB while an idle peer holds
+            // thousands of blocks. A refused grow frees nothing: the idle
+            // owner's in-pool blocks go first, and parked state beside the
+            // pool only once none is left.
             if self.inner.scheduler_books_on_demand()
                 && !grown_before_reclaim
                 && state == ScheduledStateFit::Fits
                 && self.idle_memory_victim(seq_id).is_some()
-                && let Some(needed) =
-                    grow_needed_blocks_for(&snapshot, &decision, scheduler_watermark_fraction())
+                && let Some(needed) = grow_needed_blocks_for(
+                    &effective_snapshot,
+                    &decision,
+                    scheduler_watermark_fraction(),
+                )
+                && self.inner.paged_adapter().is_none_or(|adapter| {
+                    needed <= adapter.extent_growth_blocks().unwrap_or(needed)
+                })
             {
                 grown_before_reclaim = true;
                 if self
@@ -6040,7 +6332,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         && !grown_for_live_turns
                         && state == ScheduledStateFit::Fits
                         && let Some(needed) = grow_needed_blocks_for(
-                            &snapshot,
+                            &effective_snapshot,
                             &decision,
                             scheduler_watermark_fraction(),
                         )
@@ -6051,37 +6343,66 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                             continue;
                         }
                     }
-                    return Ok(MemoryReserveOutcome::Defer);
+                    return Ok(AdmissionReservePlan {
+                        outcome: MemoryReserveOutcome::Defer,
+                        release_own_stale: false,
+                    });
                 }
                 if state != ScheduledStateFit::Fits {
                     return Err(self.scheduled_state_exceeded(state_candidate_bytes));
                 }
                 // No live turns: one pool grow may still make the
                 // reservation fit, so grow-and-retry once. The fit math
-                // itself stays on CURRENT free + reclaimable counts —
-                // capacity derived from the max pool would admit against
-                // phantom free blocks. A declined or failed grow keeps the
-                // existing Reject path byte-identical.
+                // itself stays on CURRENT free + reclaimable counts (plus
+                // `seq_id`'s projected own-stale blocks, released only at
+                // commit) — capacity derived from the max pool would admit
+                // against phantom free blocks. A declined or failed grow
+                // keeps the existing Reject path byte-identical and leaves
+                // `seq_id`'s prior KV table untouched.
                 if let Some(grown) = self.try_grow_reservation_pool(
-                    &snapshot,
-                    reservation_blocks,
+                    &effective_snapshot,
+                    effective_reservation_blocks,
                     candidate_state_bytes,
                 )? {
                     snapshot = grown;
+                    let (effective_grown, effective_grown_blocks, grown_own_stale, grown_transfer) =
+                        self.project_own_stale_release(
+                            seq_id,
+                            snapshot,
+                            reservation_blocks,
+                            stored_credit,
+                            candidate_state_bytes,
+                            can_release_own_stale,
+                        );
                     let decision = self.reserve_memory_decision(
-                        &snapshot,
-                        reservation_blocks,
+                        &effective_grown,
+                        effective_grown_blocks,
                         candidate_state_bytes,
                     );
                     if decision.admitted {
-                        return Ok(MemoryReserveOutcome::Admitted);
+                        let release_own_stale = grown_own_stale
+                            && !Self::fits_without_own_stale(&snapshot, &decision, grown_transfer);
+                        return Ok(AdmissionReservePlan {
+                            outcome: MemoryReserveOutcome::Admitted,
+                            release_own_stale,
+                        });
                     }
                 }
-                return Ok(MemoryReserveOutcome::Reject {
-                    total_blocks: snapshot.blocks.total_blocks,
+                return Ok(AdmissionReservePlan {
+                    outcome: MemoryReserveOutcome::Reject {
+                        total_blocks: snapshot.blocks.total_blocks,
+                    },
+                    release_own_stale: false,
                 });
             }
             if let Some(updated) = self.inner.scheduler_cache_snapshot()? {
+                let delta = updated
+                    .blocks
+                    .reclaimable_blocks
+                    .saturating_sub(snapshot.blocks.reclaimable_blocks);
+                let transfer = delta.min(stored_credit);
+                reservation_blocks = reservation_blocks.saturating_add(transfer);
+                stored_credit -= transfer;
                 snapshot = updated;
             }
         }
@@ -6142,21 +6463,28 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         ))
     }
 
-    /// Blocks an admission charges: the reservation less the kept live
-    /// blocks it continues on.
+    /// Blocks an admission charges: the reservation less kept live blocks
+    /// (same-owner continuation) or hot pinned stored-prefix blocks (`reuse`),
+    /// avoiding double-counting blocks already present in `reclaimable_blocks`.
     fn admission_charge(
         &self,
         reservation_blocks: u32,
         seq_id: SeqId,
         tokens: &[u32],
         reuse: bool,
+        stored_prefix_tokens: u32,
+        reclaimable_blocks: u32,
     ) -> u32 {
-        reservation_blocks.saturating_sub(reusable_keep_live_blocks(
-            self.inner.paged_adapter(),
-            seq_id,
-            tokens,
-            reuse,
-        ))
+        let adapter = self.inner.paged_adapter();
+        let keep_live = reusable_keep_live_blocks(adapter, seq_id, tokens, reuse);
+        let stored_blocks = if reuse {
+            let block_size = adapter.map_or(1, PagedKVCacheAdapter::block_size).max(1);
+            (stored_prefix_tokens / block_size).saturating_sub(reclaimable_blocks)
+        } else {
+            0
+        };
+        let credited = keep_live.max(stored_blocks).min(reservation_blocks);
+        reservation_blocks.saturating_sub(credited)
     }
 
     /// Whether the scheduler holds the prepared start back
@@ -6698,14 +7026,32 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             }
         }
         let mut scheduled_state_bytes = 0u64;
+        let mut release_own_stale = false;
         if !ledger && let Some(snapshot) = cache_snapshot {
             let reuse = prepared.admitted.plan.is_delta || prepared.admitted.params.reuse_cache;
+            let stored_prefix_tokens = if reuse {
+                self.stored_prefix(&prepared)
+            } else {
+                0
+            };
+            let keep_live = reusable_keep_live_blocks(
+                self.inner.paged_adapter(),
+                prepared.seq_id,
+                &prepared.admitted.tokens,
+                reuse,
+            );
             let charge = self.admission_charge(
                 prepared.reservation_blocks,
                 prepared.seq_id,
                 &prepared.admitted.tokens,
                 reuse,
+                stored_prefix_tokens,
+                snapshot.blocks.reclaimable_blocks,
             );
+            let stored_credit = prepared
+                .reservation_blocks
+                .saturating_sub(charge)
+                .saturating_sub(keep_live);
             let state_candidate_bytes = self.inner.scheduled_state_candidate_bytes(
                 prepared.seq_id,
                 prepared.requested_tokens,
@@ -6716,24 +7062,33 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             );
             scheduled_state_bytes = state_candidate_bytes
                 .saturating_add(self.inner.scheduled_state_held_bytes(prepared.seq_id));
-            let reserved = self.try_reserve_reclaiming_idle(
+            let reserved = self.try_reserve_reclaiming_idle_for_admission(
                 prepared.seq_id,
                 charge,
                 candidate_state_bytes,
                 state_candidate_bytes,
                 snapshot,
+                keep_live == 0,
+                stored_credit,
             );
             match reserved {
-                Ok(MemoryReserveOutcome::Admitted) => {}
-                Ok(MemoryReserveOutcome::Defer) => return Err(prepared),
-                Ok(MemoryReserveOutcome::Reject { total_blocks }) => {
-                    self.cleanup_rejected_prepared(&mut prepared);
-                    prepared.response.send_error(
-                        Self::context_length_exceeded(prepared.reservation_blocks, total_blocks),
-                        prepared.cancelled.as_ref(),
-                    );
-                    return Ok(None);
-                }
+                Ok(plan) => match plan.outcome {
+                    MemoryReserveOutcome::Admitted => {
+                        release_own_stale = plan.release_own_stale;
+                    }
+                    MemoryReserveOutcome::Defer => return Err(prepared),
+                    MemoryReserveOutcome::Reject { total_blocks } => {
+                        self.cleanup_rejected_prepared(&mut prepared);
+                        prepared.response.send_error(
+                            Self::context_length_exceeded(
+                                prepared.reservation_blocks,
+                                total_blocks,
+                            ),
+                            prepared.cancelled.as_ref(),
+                        );
+                        return Ok(None);
+                    }
+                },
                 Err(error) => {
                     self.cleanup_rejected_prepared(&mut prepared);
                     prepared
@@ -6759,6 +7114,21 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         }
         let seq_id = prepared.seq_id;
         if let Err(error) = self.inner.activate_scheduled_recurrent(seq_id) {
+            if prepared.newly_assigned {
+                self.owner_states.remove(&prepared.owner_id);
+                self.owner_sequences.remove(&prepared.owner_id);
+                self.inner.release_scheduled_recurrent_for(seq_id);
+                self.inner.release_scheduled_speculation(seq_id);
+            }
+            prepared
+                .response
+                .send_error(error, prepared.cancelled.as_ref());
+            return Ok(None);
+        }
+        // Replacement commit point: admission, pool growth, final cancellation,
+        // and recurrent-row activation have all succeeded, so release `seq_id`'s
+        // stale non-continue KV table now if planning relied on its blocks.
+        if release_own_stale && let Err(error) = self.inner.release_scheduled_cache(seq_id) {
             if prepared.newly_assigned {
                 self.owner_states.remove(&prepared.owner_id);
                 self.owner_sequences.remove(&prepared.owner_id);
@@ -12341,6 +12711,618 @@ pub(crate) mod tests {
             "{outcome:?}"
         );
         assert!(!kept, "a whole-turn family must reclaim before it grows");
+    }
+
+    /// An idle same-owner non-continue turn whose reservation exceeds free
+    /// blocks projects its own stale block table during planning (never
+    /// destroying it before commit), so the pool grows by at most 1 extent
+    /// instead of multi-extent jumping; an oversized turn above
+    /// `max_total_blocks` is rejected without destroying the prior session.
+    /// Mutation: skip same-owner projection (`can_release_own_stale = false`) ->
+    /// pool grows multiple extents (`total == 20`) instead of 1 extent (`12`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn same_owner_non_continue_turn_does_not_grow_multi_extent() {
+        let Some((mut state, _)) = growable_qwen35_state() else {
+            return;
+        };
+        let adapter = tiny_paged_adapter_with(Arc::clone(&state.inner.cache_recency), 10, 30);
+        state.inner.paged_adapter = Some(adapter);
+        let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+        adapter.set_extent_growth(2);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+        // Idle seq 1 holds 9 blocks, leaving 1 free block (total = 10, extent = 2).
+        adapter.begin_request(1).expect("begin idle owner");
+        adapter
+            .allocate_suffix_blocks_for(1, 9 * 16)
+            .expect("allocate 9 blocks");
+        let snapshot = state
+            .inner
+            .scheduler_cache_snapshot()
+            .expect("snapshot")
+            .expect("adapter");
+        assert_eq!(snapshot.blocks.total_blocks, 10);
+        assert_eq!(snapshot.blocks.free_blocks, 1);
+
+        // Oversized turn (31 > max 30) must NOT release seq 1's prior session.
+        let rejected = state
+            .try_reserve_reclaiming_idle_for_admission(1, 31, 0, 0, snapshot, true, 0)
+            .expect("oversized reject");
+        assert!(matches!(
+            rejected.outcome,
+            MemoryReserveOutcome::Reject { .. }
+        ));
+        assert!(!rejected.release_own_stale);
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_some(),
+            "oversized rejected turn must never destroy prior session"
+        );
+
+        // Non-continue turn on same seq 1 needing 11 blocks (shortfall = 1 after
+        // projecting own 9 stale blocks) grows ONLY 1 extent (10 -> 12), NOT 10 -> 20,
+        // and leaves seq 1's live table intact until commit.
+        let plan = state
+            .try_reserve_reclaiming_idle_for_admission(1, 11, 0, 0, snapshot, true, 0)
+            .expect("same-owner replace");
+        assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+        assert!(
+            plan.release_own_stale,
+            "admission relied on seq 1's own stale blocks and must release them at commit"
+        );
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_some(),
+            "zero-destruction planning must keep seq 1's table intact until commit"
+        );
+        let total = state
+            .inner
+            .scheduler_cache_snapshot()
+            .expect("snapshot")
+            .expect("adapter")
+            .blocks
+            .total_blocks;
+        assert_eq!(
+            total, 12,
+            "same-owner replace should grow 1 extent (10 -> 12), not multi-extent ({total})"
+        );
+    }
+
+    /// Helper for Legacy-policy (`!ledger`) `admit_prepared` tests over a real
+    /// `NemotronHInner` backend.
+    #[cfg(target_os = "macos")]
+    fn prepared_nemotron_turn(
+        state: &mut HybridSchedulerState<NemotronHInner>,
+        seq_id: SeqId,
+        prompt: Vec<u32>,
+    ) -> (
+        Box<PreparedTurn>,
+        tokio::sync::oneshot::Receiver<Result<ChatResult>>,
+    ) {
+        use crate::models::gemma4::dspark_decode::tests::{tiny_qwen_tokenizer, tiny_turn_config};
+        let config = tiny_turn_config(None, 20);
+        let params = state.inner.resolve_params(&config);
+        let thinking = state.inner.thinking_setup(&config);
+        let prompt_tokens = prompt.len() as u32;
+        let owner_id = format!("owner-{seq_id}");
+        state.owner_sequences.insert(owner_id.clone(), seq_id);
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let prepared = PreparedTurn {
+            extra_breaks: Vec::new(),
+            admitted: engine::session::AdmittedPagedTurn {
+                tokenizer: tiny_qwen_tokenizer(),
+                eos_id: 999,
+                close: engine::backend::ThinkEndResolution {
+                    think_end_id: None,
+                    think_end_str: None,
+                    thinking_end: Arc::from(Vec::new()),
+                    think_end_extra_ids: Vec::new(),
+                    think_open_id: None,
+                },
+                config,
+                params,
+                thinking,
+                template_thinking_enabled: false,
+                tokens: prompt,
+                prefix_breakpoints: Vec::new(),
+                images: Vec::new(),
+                audio: Vec::new(),
+                plan: engine::plan::TurnPlan {
+                    is_delta: false,
+                    input_media: engine::plan::MediaCapabilities::NONE,
+                    context_media: engine::plan::MediaCapabilities::NONE,
+                    use_paged_attention: true,
+                    decoder: engine::plan::DecoderPlan::Autoregressive,
+                },
+                prompt_parts: None,
+                turn_history_pin: None,
+            },
+            response: ScheduledReply::Sync(reply),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            owner_id,
+            seq_id,
+            newly_assigned: false,
+            reservation_blocks: prompt_tokens.div_ceil(16),
+            block_size: 16,
+            reservation_state_bytes: state.inner.recurrent_state_bytes(),
+            requested_tokens: prompt_tokens + 19,
+            claim: None,
+            resource_wait: ResourceWait::default(),
+            enqueued_at: Instant::now(),
+            ttft: TtftClock::default(),
+            held: false,
+            order: None,
+            overtaken: 0,
+            stored_prefix: std::cell::Cell::new(None),
+            coalesce: None,
+            coalesce_exhausted: false,
+        };
+        (Box::new(prepared), result)
+    }
+
+    /// Seed an idle live-continuable `NemotronHInner` session on `seq_id = 1`
+    /// holding `orig_tokens` (9 blocks) with `1 + state_blocks` free blocks so
+    /// a 10-block live continuation fits without growing while an 11-block
+    /// non-continue replacement needs a 1-block grow.
+    #[cfg(target_os = "macos")]
+    fn seed_legacy_live_owner_session(
+        orig_tokens: &[u32],
+    ) -> Option<(HybridSchedulerState<NemotronHInner>, u32, Vec<u32>)> {
+        let (mut state, _) = growable_scheduler_state()?;
+        assert_eq!(state.judge_policy(), JudgePolicy::Legacy);
+        // Probe recurrent state byte overhead against the tiny adapter's block size.
+        state
+            .inner
+            .activate_scheduled_recurrent(1)
+            .expect("activate recurrent row for seq 1");
+        state
+            .inner
+            .park_active_scheduled_recurrent()
+            .expect("park recurrent row for seq 1");
+        let bpb = state
+            .inner
+            .scheduler_cache_snapshot()
+            .expect("snapshot")
+            .expect("adapter")
+            .bytes_per_block
+            .max(1);
+        let state_blocks = state.inner.scheduled_recurrent_bytes().div_ceil(bpb) as u32;
+        let initial = 10 + state_blocks;
+        state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+            Arc::new(mlx_paged_attn::CacheRecency::new()),
+            initial,
+            initial + 20,
+        ));
+        let orig_block_ids: Vec<u32> = {
+            let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+            adapter.set_extent_growth(2);
+            adapter.begin_request(1).expect("begin owner session");
+            let _ = adapter
+                .find_cached_prefix(&[], &[], 0, false)
+                .expect("prefix lookup");
+            adapter
+                .allocate_suffix_blocks(orig_tokens.len() as u32)
+                .expect("allocate 9 blocks");
+            adapter
+                .record_tokens(orig_tokens)
+                .expect("record original session tokens");
+            adapter
+                .finalize_turn_keep_live(&[], 0)
+                .expect("keep live session");
+            adapter
+                .block_table_for(1)
+                .expect("live table")
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect()
+        };
+        state.owner_sequences.insert("owner-1".into(), 1);
+        state
+            .owner_states
+            .insert("owner-1".into(), orig_tokens.to_vec());
+        Some((state, initial, orig_block_ids))
+    }
+
+    /// A rejected replacement turn whose pool grow is refused must leave the
+    /// owner's live KV table intact so a later continuation of the original
+    /// session still succeeds without cold-prefilling; when growth is allowed,
+    /// the replacement commits, releases the stale table, and grows only 1 extent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refused_replacement_grow_preserves_owners_live_kv_table_for_continuation() {
+        let orig_tokens: Vec<u32> = (10..10 + 9 * 16).collect();
+        let Some((mut state, initial, orig_block_ids)) =
+            seed_legacy_live_owner_session(&orig_tokens)
+        else {
+            return;
+        };
+        assert_eq!(orig_block_ids.len(), 9);
+        {
+            let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+            // Refuse any growth past the current pool.
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(move |_| Ok(initial))));
+            assert!(
+                adapter.is_live_for_continue_for(1),
+                "original session must be live-continuable"
+            );
+        }
+
+        // Submit a non-continue replacement turn on seq 1 needing 11 blocks (> 10).
+        // Pool growth is refused -> admission rejects WITHOUT destroying seq 1's table.
+        let replacement_tokens: Vec<u32> = (500..500 + 11 * 16).collect();
+        let (mut replace_prepared, mut replace_rx) =
+            prepared_nemotron_turn(&mut state, 1, replacement_tokens.clone());
+        replace_prepared.reservation_blocks = 11;
+        replace_prepared.admitted.params.reuse_cache = false;
+        assert!(matches!(state.admit_prepared(replace_prepared), Ok(None)));
+        let err = replace_rx
+            .try_recv()
+            .expect("replacement reply")
+            .expect_err("refused grow must reject replacement");
+        assert!(
+            err.reason.contains("context_length_exceeded"),
+            "unexpected rejection error: {}",
+            err.reason
+        );
+        {
+            let adapter = state.inner.paged_adapter().unwrap();
+            let surviving_ids: Vec<u32> = adapter
+                .block_table_for(1)
+                .expect("refused replacement grow must preserve seq 1's live KV table")
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            assert_eq!(surviving_ids, orig_block_ids);
+            assert!(adapter.is_live_for_continue_for(1));
+            assert_eq!(adapter.request_tokens_for(1), Some(orig_tokens.as_slice()));
+            assert_eq!(adapter.block_capacity(), initial);
+        }
+
+        // Subsequent continuation of the original session (9 live blocks + 1 new block = 10)
+        // must succeed and reuse the entire preserved live prefix.
+        let mut continued_tokens = orig_tokens.clone();
+        continued_tokens.extend(900..916);
+        let (mut cont_prepared, _cont_rx) = prepared_nemotron_turn(&mut state, 1, continued_tokens);
+        cont_prepared.reservation_blocks = 10;
+        cont_prepared.admitted.plan.is_delta = true;
+        cont_prepared.admitted.params.reuse_cache = true;
+        let cont_turn = state
+            .admit_prepared(cont_prepared)
+            .ok()
+            .flatten()
+            .expect("continuation after refused replacement must be admitted");
+        assert_eq!(
+            cont_turn.payload.prefix.effective_cached_prefix_len(),
+            orig_tokens.len(),
+            "continuation must reuse the preserved live prefix"
+        );
+        let cont_ids: Vec<u32> = state
+            .inner
+            .paged_adapter()
+            .unwrap()
+            .block_table_for(1)
+            .expect("continued live table")
+            .blocks()
+            .iter()
+            .take(orig_block_ids.len())
+            .map(|b| b.block_id)
+            .collect();
+        assert_eq!(cont_ids, orig_block_ids);
+
+        // When pool growth IS allowed, committing the 11-block replacement through
+        // `admit_prepared` releases seq 1's old 9-block table at commit and grows
+        // only 1 extent (initial -> initial + 2).
+        let Some((mut state2, initial2, _)) = seed_legacy_live_owner_session(&orig_tokens) else {
+            return;
+        };
+        state2
+            .inner
+            .paged_adapter_mut()
+            .expect("paged adapter")
+            .set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+        let (mut commit_prepared, _commit_rx) =
+            prepared_nemotron_turn(&mut state2, 1, replacement_tokens);
+        commit_prepared.reservation_blocks = 11;
+        commit_prepared.admitted.params.reuse_cache = false;
+        let commit_turn = state2
+            .admit_prepared(commit_prepared)
+            .ok()
+            .flatten()
+            .expect("replacement with grow headroom must commit");
+        assert_eq!(commit_turn.payload.prefix.effective_cached_prefix_len(), 0);
+        assert_eq!(
+            state2.inner.paged_adapter().unwrap().block_capacity(),
+            initial2 + 2,
+            "committed replacement should grow only 1 extent ({initial2} -> {})",
+            initial2 + 2
+        );
+    }
+
+    /// A replacement turn cancelled after reservation/pool growth but before
+    /// the final cancellation check must preserve the owner's live KV table so
+    /// a subsequent continuation succeeds.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cancelled_replacement_after_reservation_preserves_owners_live_kv_table() {
+        let orig_tokens: Vec<u32> = (10..10 + 9 * 16).collect();
+        let Some((mut state, _initial, orig_block_ids)) =
+            seed_legacy_live_owner_session(&orig_tokens)
+        else {
+            return;
+        };
+
+        let replacement_tokens: Vec<u32> = (500..500 + 11 * 16).collect();
+        let (mut replace_prepared, mut replace_rx) =
+            prepared_nemotron_turn(&mut state, 1, replacement_tokens);
+        replace_prepared.reservation_blocks = 11;
+        replace_prepared.admitted.params.reuse_cache = false;
+        let cancel_on_grow = Arc::clone(&replace_prepared.cancelled);
+        state
+            .inner
+            .paged_adapter_mut()
+            .expect("paged adapter")
+            .set_grow_headroom_probe_override(Some(Arc::new(move |target| {
+                // Flip cancellation during reservation/grow so the final
+                // post-reservation cancellation check rejects the replacement.
+                cancel_on_grow.store(true, Ordering::Relaxed);
+                Ok(target)
+            })));
+
+        assert!(matches!(state.admit_prepared(replace_prepared), Ok(None)));
+        let err = replace_rx
+            .try_recv()
+            .expect("cancelled replacement reply")
+            .expect_err("cancelled replacement must error");
+        assert_eq!(err.reason, engine::session::CHAT_SESSION_CANCELLED);
+        {
+            let adapter = state.inner.paged_adapter().unwrap();
+            let surviving_ids: Vec<u32> = adapter
+                .block_table_for(1)
+                .expect("cancelled replacement must preserve seq 1's live KV table")
+                .blocks()
+                .iter()
+                .map(|b| b.block_id)
+                .collect();
+            assert_eq!(surviving_ids, orig_block_ids);
+            assert!(adapter.is_live_for_continue_for(1));
+            assert_eq!(adapter.request_tokens_for(1), Some(orig_tokens.as_slice()));
+        }
+
+        let mut continued_tokens = orig_tokens.clone();
+        continued_tokens.extend(900..916);
+        let (mut cont_prepared, _cont_rx) = prepared_nemotron_turn(&mut state, 1, continued_tokens);
+        cont_prepared.reservation_blocks = 10;
+        cont_prepared.admitted.plan.is_delta = true;
+        cont_prepared.admitted.params.reuse_cache = true;
+        let cont_turn = state
+            .admit_prepared(cont_prepared)
+            .ok()
+            .flatten()
+            .expect("continuation after cancelled replacement must be admitted");
+        assert_eq!(
+            cont_turn.payload.prefix.effective_cached_prefix_len(),
+            orig_tokens.len(),
+            "continuation must reuse the preserved live prefix"
+        );
+    }
+
+    /// Zero-destruction projection separates `seq_id`'s uncached (`newly_free`)
+    /// vs prefix-cached (`newly_cache_only`) blocks and reconciles
+    /// `newly_cache_only` against `stored_credit`, so shared prefix blocks are
+    /// never double-counted as free capacity.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn same_owner_cached_prefix_projection_does_not_double_count_stored_credit() {
+        let Some((mut state, _)) = growable_qwen35_state() else {
+            return;
+        };
+        state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+            Arc::clone(&state.inner.cache_recency),
+            10,
+            30,
+        ));
+        // 8 full cached blocks + 8 partial tokens (9 blocks total: 8 cached, 1 uncached).
+        let held_tokens: Vec<u32> = (10..10 + 8 * 16 + 8).collect();
+        {
+            let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+            adapter.set_extent_growth(2);
+            adapter.set_grow_headroom_probe_override(Some(Arc::new(|_| Ok(10))));
+            adapter.begin_request(1).expect("begin owner");
+            let _ = adapter
+                .find_cached_prefix(&[], &[], 0, false)
+                .expect("prefix lookup");
+            adapter
+                .allocate_suffix_blocks(held_tokens.len() as u32)
+                .expect("allocate 9 blocks");
+            adapter
+                .record_tokens(&held_tokens)
+                .expect("record 8 full + 1 partial blocks");
+            adapter
+                .finalize_turn_keep_live(&[], 0)
+                .expect("register 8 full blocks in prefix cache");
+            assert_eq!(adapter.releasable_block_counts_of(&[1]), (1, 8));
+        }
+        let snapshot = state
+            .inner
+            .scheduler_cache_snapshot()
+            .expect("snapshot")
+            .expect("adapter");
+        assert_eq!(snapshot.blocks.total_blocks, 10);
+        assert_eq!(snapshot.blocks.free_blocks, 1);
+        assert_eq!(snapshot.blocks.reclaimable_blocks, 0);
+
+        // Replacement turn needs 12 total blocks with stored_credit = 8 (charge = 4).
+        // Net releasable gain = 1 uncached + (8 cached - 8 stored_credit) = 1 ->
+        // effective available = 10 < 12 -> shortfall = 2. With grow refused, MUST
+        // reject (not falsely admit via double-counting) and preserve seq 1's table.
+        let rejected = state
+            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8)
+            .expect("refused grow reject");
+        assert!(matches!(
+            rejected.outcome,
+            MemoryReserveOutcome::Reject { total_blocks: 10 }
+        ));
+        assert!(!rejected.release_own_stale);
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_some()
+        );
+
+        // Allowing growth grows ONLY 1 extent (10 -> 12, free = 3 < charge = 4),
+        // admits with `release_own_stale = true`, and keeps seq 1's table intact until commit.
+        state
+            .inner
+            .paged_adapter_mut()
+            .unwrap()
+            .set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+        let plan = state
+            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8)
+            .expect("admit with 1-extent grow");
+        assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+        assert!(plan.release_own_stale);
+        assert_eq!(state.inner.paged_adapter().unwrap().block_capacity(), 12);
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_some()
+        );
+    }
+
+    /// (a) Cross-owner turn sharing a hot stored prefix credits `stored_prefix`
+    /// blocks in `admission_charge`, keeping the idle peer intact and growing
+    /// <= 1 extent; (b) cross-owner turn with an unrelated prompt needing > 1
+    /// extent reclaims the idle peer first instead of multi-extent jumping.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cross_owner_shared_prefix_credits_hot_blocks_and_caps_pre_reclaim_grow() {
+        // Case (a): shared prefix credited -> idle peer 1 kept, pool grows 1 extent (10 -> 12).
+        let Some((mut state, _)) = growable_qwen35_state() else {
+            return;
+        };
+        state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+            Arc::clone(&state.inner.cache_recency),
+            10,
+            30,
+        ));
+        state.owner_sequences.insert("peer".into(), 1);
+        let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+        adapter.set_extent_growth(2);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+        adapter.begin_request(1).expect("begin peer");
+        adapter
+            .allocate_suffix_blocks_for(1, 9 * 16)
+            .expect("peer holds 9 blocks");
+        let snapshot = state
+            .inner
+            .scheduler_cache_snapshot()
+            .expect("snapshot")
+            .expect("adapter");
+        let tokens = vec![1u32; 11 * 16];
+        // Peer holds 9 shared blocks (144 tokens) -> charge drops 11 -> 2, shortfall = 1 <= extent(2).
+        let charge = state.admission_charge(
+            11,
+            2,
+            &tokens,
+            true,
+            9 * 16,
+            snapshot.blocks.reclaimable_blocks,
+        );
+        assert_eq!(charge, 2);
+        let plan = state
+            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 9)
+            .expect("shared prefix admit");
+        assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+        assert!(!plan.release_own_stale);
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_some(),
+            "shared-prefix cross-owner turn should keep idle peer intact"
+        );
+        assert_eq!(
+            state
+                .inner
+                .scheduler_cache_snapshot()
+                .unwrap()
+                .unwrap()
+                .blocks
+                .total_blocks,
+            12,
+            "shared-prefix turn should grow only 1 extent (10 -> 12)"
+        );
+
+        // Case (b): unrelated prompt (0 shared prefix) needing 11 blocks while
+        // peer holds 9 blocks and extent = 2 -> needed = 10 > extent(2) ->
+        // reclaims idle peer 1 FIRST and grows only 1 extent (10 -> 12), NOT 10 -> 20!
+        let Some((mut state, _)) = growable_qwen35_state() else {
+            return;
+        };
+        state.inner.paged_adapter = Some(tiny_paged_adapter_with(
+            Arc::clone(&state.inner.cache_recency),
+            10,
+            30,
+        ));
+        state.owner_sequences.insert("peer".into(), 1);
+        let adapter = state.inner.paged_adapter_mut().expect("paged adapter");
+        adapter.set_extent_growth(2);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+        adapter.begin_request(1).expect("begin peer");
+        adapter
+            .allocate_suffix_blocks_for(1, 9 * 16)
+            .expect("peer holds 9 blocks");
+        let snapshot = state
+            .inner
+            .scheduler_cache_snapshot()
+            .expect("snapshot")
+            .expect("adapter");
+        let charge =
+            state.admission_charge(11, 2, &tokens, true, 0, snapshot.blocks.reclaimable_blocks);
+        assert_eq!(charge, 11);
+        let plan = state
+            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 0)
+            .expect("unrelated cross-owner admit");
+        assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+        assert!(!plan.release_own_stale);
+        assert!(
+            state
+                .inner
+                .paged_adapter()
+                .unwrap()
+                .block_table_for(1)
+                .is_none(),
+            "unrelated multi-extent shortfall must reclaim idle peer before growing"
+        );
+        assert_eq!(
+            state
+                .inner
+                .scheduler_cache_snapshot()
+                .unwrap()
+                .unwrap()
+                .blocks
+                .total_blocks,
+            12,
+            "after reclaiming idle peer, pool should grow at most 1 extent (10 -> 12)"
+        );
     }
 
     /// A running MTP turn decoded to 40,000 tokens holds draft K/V far past

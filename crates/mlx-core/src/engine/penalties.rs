@@ -449,6 +449,29 @@ impl ReasoningTracker {
         self.in_thinking && self.cut
     }
 
+    /// Whether [`Self::ending`] would be true right after observing `token_id`,
+    /// without mutating or cloning `self`.
+    pub(crate) fn ending_after(&self, token_id: u32) -> bool {
+        if !self.in_thinking {
+            return self.allow_dynamic_open
+                && self.open_id == Some(token_id)
+                && self
+                    .budget
+                    .is_some_and(|budget| self.thinking_token_count >= budget)
+                && !self.end.is_empty();
+        }
+        if self.is_close(token_id) {
+            return false;
+        }
+        if self.cut {
+            return true;
+        }
+        !self.end.is_empty()
+            && self
+                .budget
+                .is_some_and(|budget| self.thinking_token_count + 1 >= budget)
+    }
+
     /// The end token the next step must emit, without taking it. `None` while
     /// a taken end token is still in flight.
     pub(crate) fn peek_forced_token(&self) -> Option<u32> {

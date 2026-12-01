@@ -1577,6 +1577,7 @@ mod direct_tests {
             purgeable: 0,
             wired: 1 << 30,
             compressor: 1 << 30,
+            ..Default::default()
         };
         let _host = memory::scoped_test_host(host);
         let mut store = Store::open_fixture(&gguf, Some(&temp.0.join("cache"))).unwrap();
@@ -1642,6 +1643,7 @@ mod direct_tests {
             purgeable: 0,
             wired: 2 << 30,
             compressor: 1 << 30,
+            ..Default::default()
         };
         let busy = memory::HostMemory {
             physical: 8 << 30,
