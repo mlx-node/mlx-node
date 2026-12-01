@@ -1,8 +1,7 @@
-import { capture } from '@/data/shots';
 import { TermList, type Term } from '@/ui/TermList';
 
 import l from '../landing.module.css';
-import { Gallery } from './Gallery';
+import { PanelTour } from './PanelTour';
 import styles from './portato.module.css';
 
 const PAGES: Term[] = [
@@ -34,7 +33,7 @@ const PAGES: Term[] = [
   },
 ];
 
-/** C'3. The Control Panel's pages, then the live captures in Arc lightbox-gallery. */
+/** C'3. The Control Panel's pages, then seven views of them drawn with the app's components. */
 export default function ControlPanel() {
   return (
     <section id="control-panel" className={l.section} aria-labelledby="control-panel-title">
@@ -48,11 +47,14 @@ export default function ControlPanel() {
         <div className={styles.stack}>
           <TermList items={PAGES} />
           <div className={styles.block}>
-            <h3 className={l.subheading}>Look around</h3>
-            <Gallery />
-            <p className={l.note}>
-              Every picture is a capture of the running app on an {capture.machine} with {capture.model}. Open one to
-              see it at full size.
+            <h3 className={l.subheading}>Seven views, drawn in your browser</h3>
+            <p className={l.lead}>
+              These are the app&apos;s own components, drawn in your browser. The numbers are example data, made from
+              speeds measured on an Apple M5 Max with 128 GB. The session is a recorded one.
+            </p>
+            <PanelTour />
+            <p className={l.note} data-nojs-only="">
+              These pictures are drawn by a script. With JavaScript off, the list above says what each page shows.
             </p>
           </div>
         </div>

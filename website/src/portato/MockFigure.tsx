@@ -6,11 +6,11 @@ import styles from './MockFigure.module.css';
 /** The window's design width: at 1120 the app's parts leave the thread room for the widest code block. */
 export const WINDOW_WIDTH = 1120;
 /**
- * The landing pane's design width: the widest code row of the TypeScript reply (61 characters of 12 px Geist Mono,
- * 439.2 px) and its paddings make 519.2; Firefox wraps that row at 520, so 8 px are spare. A pane without that row
- * passes its own `paneMin`.
+ * The landing pane's design width: the PDF answer's table (437 px) and the pane's paddings hold every cell on one line
+ * down to 472 px in Chromium (Firefox and WebKit not measured), so 8 px are spare. A pane without that table passes
+ * its own `paneMin`.
  */
-export const PANE_MIN = 528;
+export const PANE_MIN = 480;
 export const PANE_MAX = 720;
 
 export interface MockFigureProps {

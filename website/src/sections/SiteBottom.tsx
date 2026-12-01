@@ -1,7 +1,7 @@
 import { MlxMark } from '@/brand/MlxMark';
 import { SiteFooter, type SiteFooterColumn } from '@/components/arc/blocks/site-footer/site-footer';
 import { ThemeSwitch, type Theme } from '@/components/arc/theme-switch/theme-switch';
-import { CONTRIBUTING, ISSUES, LICENSE, NPM_ORG, RELEASE, RELEASES, REPO } from '@/data/links';
+import { CONTRIBUTING, DOWNLOAD, ISSUES, LICENSE, NPM_ORG, RELEASES, REPO } from '@/data/links';
 import { packagesIn } from '@/data/packages';
 import { useSyncExternalStore } from 'react';
 
@@ -13,7 +13,7 @@ const COLUMNS: SiteFooterColumn[] = [
     title: 'Portato',
     links: [
       { label: 'The app', href: '/portato' },
-      { label: 'Download', href: RELEASE },
+      { label: 'Download', href: DOWNLOAD },
       { label: 'Guide', href: '/docs/portato' },
     ],
   },

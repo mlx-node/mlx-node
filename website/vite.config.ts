@@ -6,8 +6,8 @@ import { voidReact } from '@void/react/plugin';
 import { defineConfig } from 'vite-plus';
 import { voidPlugin } from 'void';
 
-import { codeTokens } from './src/build/code-tokens';
 import { docTables } from './src/build/doc-tables';
+import { portatoClock } from './src/build/portato-clock';
 import { portatoScope } from './src/build/portato-scope';
 import { portatoSwap } from './src/build/portato-swap';
 import { syntaxRoles } from './src/build/syntax-roles';
@@ -16,7 +16,7 @@ import { LICENSE, NOTICES } from './src/data/links';
 
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
-const raw = process.env.SITE_URL ?? 'https://mlx.void.app';
+const raw = process.env.SITE_URL ?? 'https://portato.void.app';
 const SITE_URL = raw.endsWith('/') ? raw.slice(0, -1) : raw;
 
 /** Portato's UI source: the site draws the app's real components from it, rendered at build time. */
@@ -35,26 +35,37 @@ export default defineConfig({
     portatoSwap({
       root: DASH,
       swaps: {
+        // routes.tsx imports every page of the app; highlighted-code.tsx starts a worker.
         'shell/routes.tsx': at('./src/portato/routes-table.ts'),
         'components/arc-x/code-panel/highlighted-code.tsx': at('./src/portato/highlighted-code.static.tsx'),
+        // A sent picture's tiles: the app's own, read from the site's copies, and marked for the picture island.
+        'components/arc-x/image-tile/image-tile.tsx': at('./src/portato/image-tile.site.tsx'),
+        'components/arc-x/picture-strip/picture-strip.tsx': at('./src/portato/picture-strip.site.ts'),
+        // The Control Panel pictures of /panel-frame: answers from src/data/control-panel.json, no runtime.
+        'lib/use-api.ts': at('./src/portato/cp/use-api.mock.ts'),
+        'lib/live.ts': at('./src/portato/cp/live.mock.ts'),
+        'components/turn-drawer.tsx': at('./src/portato/cp/turn-drawer.mock.tsx'),
       },
-      forbid: ['shell/app-shell.tsx', 'shell/commands.ts', 'shell/page.tsx', 'pages/chat.tsx'],
+      forbid: ['shell/app-shell.tsx', 'shell/commands.ts', 'pages/chat.tsx'],
+      // The app's hover cards, dialogs and tooltips portal into a `.portato` layer, where the app's styles apply.
+      packages: { '@radix-ui/react-portal': at('./src/portato/portal.site.tsx') },
+    }),
+    portatoClock({
+      root: DASH,
+      files: ['lib/format.ts', 'lib/range.ts', 'pages/overview.tsx', 'pages/overview/token-activity.tsx'],
+      clock: at('./src/portato/cp/clock.ts'),
     }),
     voidPlugin(),
     voidReact(),
     voidMarkdown({ copyLabel: 'Copy code' }),
     syntaxRoles(),
     docTables(),
-    codeTokens({
-      themeModule: `${DASH}/lib/code-theme.ts`,
-      langModule: `${DASH}/lib/code-lang.ts`,
-      dataModule: at('./src/data/portato-run.ts'),
-    }),
     tailwindcss(),
     thirdPartyNotices(
       [
         {
-          title: 'Arc free components (https://uiarc.dev), in src/components/arc/ and the Control Panel styles',
+          title:
+            'Arc free components (https://uiarc.dev), in src/components/arc/, the Control Panel styles, the Control Panel components of /panel-frame and the photo tile of / and /portato',
           file: at('./src/components/arc/LICENSE'),
         },
         // Vendored as path data, not bundled as a package, so the bundle scan cannot find it.
@@ -69,11 +80,15 @@ export default defineConfig({
       `Third-party software in this website. The mlx-node code is under the MIT license: ${LICENSE}\n\n` +
         'A few interface files are Arc Pro source under the Arc Pro license (https://uiarc.dev/license), not covered ' +
         `by the MIT license. THIRD_PARTY_NOTICES lists them: ${NOTICES}`,
+      // The package ships no license file; the app's build keeps its text in the same folder.
+      { 'react-remove-scroll-bar': at('../packages/dashboard/ui/license-overrides/react-remove-scroll-bar.txt') },
     ),
   ],
   css: {
     postcss: { plugins: [portatoScope(isPortatoCss)] },
   },
+  // Kept out of the dev server's dependency bundles, so the `packages` swap above reaches Radix's own imports of it.
+  optimizeDeps: { exclude: ['@radix-ui/react-portal'] },
   define: {
     __YEAR__: JSON.stringify(new Date().getFullYear()),
     __SITE_URL__: JSON.stringify(SITE_URL),

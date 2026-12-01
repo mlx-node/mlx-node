@@ -8,17 +8,35 @@
 // 2. Banned text. No file of the recorded run (src/data/portato-run.json, .ts) and no text file in dist/client holds a
 //    home path, this machine's user name, the git name or e-mail, or a scratch-path marker. The list is built at run
 //    time, so no personal word is written here.
-//    The recorded run also holds only what the mocks draw: no thought text, the Work run from the answer "Found a
-//    bug." on, and only the edit's "allowed" mark. Each entry holds only the fields of its kind in ENTRY_FIELDS, and a
-//    tool call its `output` only on the row the mocks draw open (the edit). No string in it holds an e-mail address or
-//    an absolute or home path outside the sample folder `/path/to/todo-lib`. The capture's Work folder
-//    (`/private/var/tmp/todo-lib`, which the recorder writes as `/path/to/todo-lib`) is in no recorded file and no
+//    The recorded run also holds only what the mocks draw: no thought text, the Work run as one whole turn of the
+//    woff-build session (WORK_TURN) plus the one call the bento opens, and only the "allowed" marks of those calls.
+//    Each entry holds only the fields of its kind in ENTRY_FIELDS, a tool call its `output` only on the open call,
+//    each attachment only what its chip draws (CHIP_FIELDS: no page pictures, no sent picture). No string of the
+//    recorded files (portato-run.json, work-session.json, control-panel.json) holds an
+//    e-mail address or an absolute or home path outside the shown Work folder `~/workspace/github/woff-build` (the
+//    owner approved it, with the repository's public remote, the one `git@` string allowed) and the agent's scratch
+//    folder `/tmp/preapprove-test`. The old capture folder (`/private/var/tmp/todo-lib`) is in no recorded file and no
 //    text file of dist/client.
 // 3. Colored code. Every code block a mock draws (figure[data-language] inside [data-portato-mock]) holds at least
-//    one role span, so a build never ships a block the highlighter did not color.
-// 4. Budget (design section 6). The site CSS, raw and gzip, against today's 182,032 B and 32,400 B plus the budget;
-//    the mocks' share of the HTML of / and /portato (the page against itself with its mocks removed); no highlighter
-//    worker or Shiki file in dist/client and no client script that holds a mock.
+//    one role span, so a build never ships a block the highlighter did not color. Pictures: every <img> in a mock is
+//    one of MOCK_PICTURES (the made-up letter photo's tile, src/portato/picture-strip.site.ts), each of them is drawn
+//    and is in dist/client as public/ holds it. The whole photo (FULL_PICTURES, the hover card's and the viewer's) is
+//    in dist/client as public/ holds it, is named by a client script and by no HTML file, so no page loads it up front.
+// 4. Budget (design section 6). The main CSS (every stylesheet but the frame's), raw and gzip, against today's
+//    182,032 B and 32,400 B plus the budget; the mocks' share of the HTML of / and /portato (the page against itself
+//    with its mocks removed); no highlighter worker or Shiki file in dist/client. No client script holds a mock but the
+//    Control Panel frame's chunk (PanelViews-*.js), and only the frame page's island (PanelFrame-*.js) names that
+//    chunk, so no other page loads the frame's code. The frame's chunk, its stylesheet and panel-frame.html have
+//    budgets of their own. The picture island (src/portato/LivePictures.tsx, the live photo tile) is the one other
+//    script with the app's code: on / and /portato, the chunks it loads that the page's other islands do not (read
+//    from the build manifest) have a budget.
+// 5. The Control Panel pictures' data (src/data/control-panel.json, design 3 and 5). The glue that puts the Metrics
+//    and session pages together (src/portato/cp) holds the labels the app's pages hold, and the app's session facts
+//    are the 13 the glue knows. Only the two catalog models of the pictures are named. Its numbers agree with each
+//    other: totals with their series, the year with its days, the session with its turns, the timeline with its spans,
+//    the live turn with its rate, every time near the frozen clock, every speed in its measured band. The session is
+//    the recorded one of work-session.json, unchanged, with no subagent; its speeds and times are the recorded ones
+//    scaled by the rule of scripts/engine-scale.ts (PR #456), which this script redoes from the recorded figures.
 //
 // Hand parsers only, no regular expressions. Exit 1 on any failure.
 import { execFileSync } from 'node:child_process';
@@ -350,7 +368,15 @@ function textFiles(dir) {
   return out;
 }
 
-const scanned = [join(SITE, 'src/data/portato-run.json'), join(SITE, 'src/data/portato-run.ts'), ...textFiles(DIST)];
+const CONTROL_PANEL = join(SITE, 'src/data/control-panel.json');
+const WORK_SESSION = join(SITE, 'src/data/work-session.json');
+const scanned = [
+  join(SITE, 'src/data/portato-run.json'),
+  join(SITE, 'src/data/portato-run.ts'),
+  CONTROL_PANEL,
+  WORK_SESSION,
+  ...textFiles(DIST),
+];
 for (const file of scanned) {
   const text = readFileSync(file, 'utf8');
   const where = file.slice(SITE.length + 1);
@@ -369,26 +395,55 @@ for (const [name, conversation] of Object.entries(recorded.conversations)) {
   }
 }
 const recordedWork = recorded.conversations.work;
-const firstWork = recordedWork.entries[0];
-if (firstWork?.kind !== 'assistant' || !firstWork.text.trimStart().startsWith('Found a bug.'))
-  fail('recorded', 'work: the entries do not start at the answer "Found a bug."');
-const workMarks = recordedWork.marks;
-if (workMarks.length !== 1 || workMarks[0].kind !== 'allowed' || workMarks[0].toolCallId !== recordedWork.editCallId)
-  fail('recorded', 'work: the marks are not the one "allowed" mark of the edit');
-if ('tailFrom' in recordedWork) fail('recorded', 'work: tailFrom is back');
+const workSession = JSON.parse(readFileSync(WORK_SESSION, 'utf8'));
+/** The turn of the woff-build session the Work pictures draw whole (WORK_SLICE of scripts/record-portato-run.ts). */
+const WORK_TURN = 6;
+{
+  // The slice is turn WORK_TURN of the session page's transcript, entry for entry (kinds and times).
+  const page = workSession.detail.transcript;
+  const ends = page.flatMap((entry, index) => (entry.kind === 'turn-end' ? [index] : []));
+  const turn = page.slice((ends[WORK_TURN - 2] ?? -1) + 1, ends[WORK_TURN - 1] + 1);
+  const same =
+    turn.length === recordedWork.entries.length &&
+    turn.every((entry, i) => entry.kind === recordedWork.entries[i].kind && entry.ts === recordedWork.entries[i].ts);
+  if (!same) fail('recorded', `work: the entries are not turn ${WORK_TURN} of work-session.json`);
+  if (JSON.stringify(recordedWork.turns) !== JSON.stringify([workSession.detail.turns[WORK_TURN - 1]]))
+    fail('recorded', `work: the turn figures are not turn ${WORK_TURN} of work-session.json`);
+  if (recordedWork.open?.kind !== 'tool' || typeof recordedWork.open.output !== 'string')
+    fail('recorded', 'work: the open call is no tool call with its output');
+}
+const workCalls = new Set([
+  recordedWork.open?.id,
+  ...recordedWork.entries.flatMap((entry) => (entry.kind === 'tool' ? [entry.id] : [])),
+]);
+if (recordedWork.marks.some((mark) => mark.kind !== 'allowed' || !workCalls.has(mark.toolCallId)))
+  fail('recorded', 'work: a mark that is not the "allowed" mark of a drawn call');
 
 /** The fields each entry kind may hold. The tool list is TOOL_FIELDS of scripts/record-portato-run.ts. */
 const ENTRY_FIELDS = {
-  user: ['kind', 'ts', 'text', 'promptIndex'],
+  user: ['kind', 'ts', 'text', 'promptIndex', 'attachments'],
   thinking: ['kind', 'ts', 'text', 'endTs', 'timed'],
   assistant: ['kind', 'ts', 'text', 'endTs'],
   'turn-end': ['kind', 'ts', 'stopReason', 'elapsedMs'],
-  tool: ['kind', 'ts', 'id', 'name', 'title', 'status', 'endTs', 'input', 'edits'],
+  wake: ['kind', 'ts', 'cause', 'text', 'task'],
+  tool: ['kind', 'ts', 'id', 'name', 'title', 'status', 'endTs', 'input', 'edits', 'task', 'exitCode'],
+};
+/** What an attachment chip draws. The lists are CHIP_FIELDS of scripts/record-portato-run.ts. */
+const CHIP_FIELDS = {
+  pdf: ['kind', 'name', 'pages', 'way', 'bytes'],
+  file: ['kind', 'name', 'bytes'],
+  image: ['kind', 'mediaType', 'bytes'],
 };
 let entryCount = 0;
 for (const [name, conversation] of Object.entries(recorded.conversations)) {
-  for (const entry of conversation.entries) {
+  for (const entry of name === 'work' ? [...conversation.entries, conversation.open] : conversation.entries) {
     entryCount++;
+    for (const item of entry.kind === 'user' ? (entry.attachments ?? []) : []) {
+      const chip = CHIP_FIELDS[item.kind];
+      if (chip === undefined) fail('recorded', `${name}: an attachment of kind "${item.kind}", which no mock draws`);
+      else if (Object.keys(item).some((key) => !chip.includes(key)))
+        fail('recorded', `${name}: a ${item.kind} attachment holds more than its chip draws`);
+    }
     const allowed = ENTRY_FIELDS[entry.kind];
     if (allowed === undefined) {
       fail('recorded', `${name}: an entry of kind "${entry.kind}", which no mock draws`);
@@ -396,16 +451,23 @@ for (const [name, conversation] of Object.entries(recorded.conversations)) {
     }
     for (const key of Object.keys(entry)) {
       if (allowed.includes(key)) continue;
-      if (entry.kind === 'tool' && key === 'output' && entry.id === recordedWork.editCallId) continue;
+      if (entry.kind === 'tool' && key === 'output' && entry === recordedWork.open) continue;
       fail('recorded', `${name}: a ${entry.kind} entry holds "${key}", which no mock draws`);
     }
   }
 }
 
-/** What the mocks show for the capture's Work folder (CAPTURE_FOLDER); scripts/record-portato-run.ts maps one to the other. */
-const SAMPLE_FOLDER = '/path/to/todo-lib';
+/** The Work session's folder as the pictures show it (scripts/record-portato-run.ts, patch 4). */
+const WORK_FOLDER = '~/workspace/github/woff-build';
+/** The session's one remote: the owner's public GitHub repository, approved to show. */
+const WORK_REMOTE = 'git@github.com:Brooooooklyn/woff-build.git';
+/** The scratch folder the agent made and removed in /tmp during the session: it names nothing private. */
+const AGENT_SCRATCH = '/tmp/preapprove-test';
+/** The capture folder of the old Work picture: it must stay out of every file. */
 const CAPTURE_FOLDER = '/private/var/tmp/todo-lib';
-if (recordedWork.folder !== SAMPLE_FOLDER) fail('recorded', `work: the folder is not ${SAMPLE_FOLDER}`);
+if (recordedWork.folder !== WORK_FOLDER) fail('recorded', `work: the folder is not ${WORK_FOLDER}`);
+if (JSON.stringify(workSession.detail.session.remotes) !== JSON.stringify([WORK_REMOTE]))
+  fail('recorded', `work-session.json: the remotes are not ${WORK_REMOTE}`);
 // No capture path remains: the recorded run and every text file of dist/client.
 for (const file of scanned) {
   const text = readFileSync(file, 'utf8');
@@ -416,11 +478,20 @@ const PATH_BEFORE = new Set([' ', '\n', '\t', '\r', '"', "'", '`', '(', '[', '{'
 const isPathChar = (ch) => isWordChar(ch) || ch === '.' || ch === '-' || ch === '~' || ch === '+' || ch === '@';
 const isLetter = (ch) => ch !== undefined && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'));
 
-/** The first absolute path ("/a/b"), home path ("~/a") or drive path ("C:\") outside the sample folder, or null. */
-function strayPath(text) {
+/** The first absolute path ("/a/b"), home path ("~/a") or drive path ("C:\") outside the given folders, or null. */
+function strayPath(text, folders) {
   for (let i = 0; i < text.length; i++) {
     if (i > 0 && !PATH_BEFORE.has(text[i - 1])) continue;
-    if (text[i] === '~' && text[i + 1] === '/') return text.slice(i, i + 40);
+    if (text[i] === '~' && text[i + 1] === '/') {
+      let j = i + 2;
+      while (isPathChar(text[j]) || text[j] === '/') j++;
+      const path = text.slice(i, j);
+      const inside = folders.some(
+        (folder) => path.startsWith(folder) && (path.length === folder.length || path[folder.length] === '/'),
+      );
+      if (inside && !path.includes('/..')) continue;
+      return text.slice(i, i + 40);
+    }
     if (isLetter(text[i]) && text[i + 1] === ':' && text[i + 2] === '\\') return text.slice(i, i + 40);
     if (text[i] !== '/') continue;
     let j = i + 1;
@@ -428,8 +499,9 @@ function strayPath(text) {
     if (j === i + 1 || text[j] !== '/' || !isPathChar(text[j + 1])) continue;
     while (isPathChar(text[j]) || text[j] === '/') j++;
     const path = text.slice(i, j);
-    const inFolder = path.length === SAMPLE_FOLDER.length || path[SAMPLE_FOLDER.length] === '/';
-    if (path.startsWith(SAMPLE_FOLDER) && inFolder && !path.includes('/..')) continue;
+    const inFolder = (folder) =>
+      path.startsWith(folder) && (path.length === folder.length || path[folder.length] === '/');
+    if (folders.some(inFolder) && !path.includes('/..')) continue;
     return path;
   }
   return null;
@@ -454,23 +526,36 @@ function holdsEmail(text) {
 }
 
 let stringCount = 0;
-const scanStrings = (value, where) => {
+const RECORDED_FOLDERS = [WORK_FOLDER, AGENT_SCRATCH];
+const scanStrings = (value, where, folders = RECORDED_FOLDERS) => {
   if (typeof value === 'string') {
     stringCount++;
-    if (holdsEmail(value)) fail('recorded', `${where} holds an e-mail address`);
-    const path = strayPath(value);
-    if (path !== null) fail('recorded', `${where} holds a path outside ${SAMPLE_FOLDER}: ${JSON.stringify(path)}`);
-  } else if (Array.isArray(value)) value.forEach((item, index) => scanStrings(item, `${where}[${index}]`));
+    if (holdsEmail(value.split(WORK_REMOTE).join(''))) fail('recorded', `${where} holds an e-mail address`);
+    const path = strayPath(value, folders);
+    if (path !== null) fail('recorded', `${where} holds a path outside ${folders.join(', ')}: ${JSON.stringify(path)}`);
+  } else if (Array.isArray(value)) value.forEach((item, index) => scanStrings(item, `${where}[${index}]`, folders));
   else if (value !== null && typeof value === 'object')
-    for (const [key, item] of Object.entries(value)) scanStrings(item, `${where}.${key}`);
+    for (const [key, item] of Object.entries(value)) scanStrings(item, `${where}.${key}`, folders);
 };
 scanStrings(recorded, 'portato-run.json');
+scanStrings(workSession, 'work-session.json');
+// The Control Panel data: the session's folder and two invented ones, the three folders its meta lists.
+const cp = JSON.parse(readFileSync(CONTROL_PANEL, 'utf8'));
+const CP_FOLDERS = [WORK_FOLDER, '/path/to/models', '/path/to/cache'];
+if (JSON.stringify(cp.meta.paths) !== JSON.stringify(CP_FOLDERS))
+  fail('recorded', `control-panel.json: meta.paths is not ${CP_FOLDERS.join(', ')}`);
+scanStrings(cp, 'control-panel.json', CP_FOLDERS);
 
 // ---------- 3. colored code, and 4. the mocks' share of the HTML ----------
 
 const pages = htmlFiles(DIST).map((path) => ({ where: path.slice(DIST.length), html: readFileSync(path, 'utf8') }));
 const blocksPerPage = [];
 const htmlShare = new Map();
+/** The only pictures a mock may draw. */
+const MOCK_PICTURES = ['/letter-tile.webp'];
+/** The whole photo behind that tile: the picture island loads it on demand. */
+const FULL_PICTURES = ['/letter.webp'];
+const picturesDrawn = new Set();
 for (const { where, html } of pages) {
   const doc = parse(html);
   const mocks = mocksIn(doc);
@@ -483,6 +568,10 @@ for (const { where, html } of pages) {
         (span.attrs.class ?? '').split(' ').some((name) => name.includes('role')),
       );
       if (!colored) fail('code', `${where}: a ${figure.attrs['data-language']} block in a mock has no role span`);
+    }
+    for (const img of all(mock, (element) => element.tag === 'img')) {
+      if (MOCK_PICTURES.includes(img.attrs.src)) picturesDrawn.add(img.attrs.src);
+      else fail('pictures', `${where}: a mock draws ${img.attrs.src}, which is not one of ${MOCK_PICTURES.join(', ')}`);
     }
   }
   blocksPerPage.push(`${where} ${mocks.length} mocks, ${blocks} code blocks`);
@@ -500,16 +589,46 @@ for (const { where, html } of pages) {
   });
 }
 if (blocksPerPage.length === 0) fail('code', 'no page in dist/client draws a mock');
+for (const picture of MOCK_PICTURES) {
+  if (!picturesDrawn.has(picture)) fail('pictures', `no mock draws ${picture}`);
+  const built = join(DIST, picture);
+  const source = join(SITE, 'public', picture);
+  if (!existsSync(built) || !existsSync(source) || !readFileSync(built).equals(readFileSync(source)))
+    fail('pictures', `${picture} is not in dist/client as public/ holds it`);
+}
+const clientScripts = readdirSync(join(DIST, 'assets'))
+  .filter((name) => name.endsWith('.js'))
+  .map((name) => readFileSync(join(DIST, 'assets', name), 'utf8'));
+for (const picture of FULL_PICTURES) {
+  const built = join(DIST, picture);
+  const source = join(SITE, 'public', picture);
+  if (!existsSync(built) || !existsSync(source) || !readFileSync(built).equals(readFileSync(source)))
+    fail('pictures', `${picture} is not in dist/client as public/ holds it`);
+  const quoted = [`"${picture}"`, `'${picture}'`, `\`${picture}\``];
+  if (!clientScripts.some((code) => quoted.some((name) => code.includes(name))))
+    fail('pictures', `no client script names ${picture}`);
+  for (const { where, html } of pages) if (html.includes(picture)) fail('pictures', `${where} names ${picture}`);
+}
 
 // ---------- 4. budget ----------
 
 /** Design section 6. Today's site CSS is the build before the mocks (stage comp-1: 182,032 B, 32.40 kB gzip). */
 const CSS_TODAY = { raw: 182_032, gzip: 32_400 };
+// The frame's limits below are the sizes measured on 2026-12-01, with seven views (Models and Engine, the Speed and
+// Speculation tabs, and their data), plus about 8 %: PanelViews-*.js 1,081,794 B (309,208 B gzip; its data alone,
+// control-panel.json, is 80.9 kB gzip, of which the Speed tab's 1,000 scatter rows are 42.5 kB), PanelViews-*.css
+// 83,099 B (13,847 B gzip), panel-frame.html 2,342 B.
 const CSS_BUDGET = { raw: 320_000, gzip: 55_000 };
 const HTML_BUDGET = { '/index.html': { raw: 180_000, gzip: 30_000 }, '/portato.html': { raw: 260_000, gzip: 40_000 } };
 
 const assets = readdirSync(join(DIST, 'assets'));
-const css = assets.filter((name) => name.endsWith('.css')).map((name) => readFileSync(join(DIST, 'assets', name)));
+/** The Control Panel frame's own files: they load only inside /panel-frame (design 5 B). */
+const FRAME_CHUNK = 'PanelViews-';
+const FRAME_ISLAND = 'PanelFrame-';
+const isFrameFile = (name) => name.startsWith(FRAME_CHUNK);
+const css = assets
+  .filter((name) => name.endsWith('.css') && !isFrameFile(name))
+  .map((name) => readFileSync(join(DIST, 'assets', name)));
 const cssRaw = css.reduce((sum, file) => sum + file.length, 0);
 const cssGzip = css.reduce((sum, file) => sum + gzipSync(file).length, 0);
 if (cssRaw > CSS_TODAY.raw + CSS_BUDGET.raw)
@@ -531,9 +650,801 @@ for (const name of assets) {
   const lower = name.toLowerCase();
   if (lower.includes('worker') || lower.includes('shiki') || lower.includes('code-highlight'))
     fail('budget', `dist/client/assets/${name}: the highlighter is not to be shipped`);
-  if (lower.endsWith('.js') && readFileSync(join(DIST, 'assets', name), 'utf8').includes(MOCK_ATTRIBUTE))
-    fail('budget', `dist/client/assets/${name} holds a mock: a picture needs no script`);
+  if (!lower.endsWith('.js')) continue;
+  const code = readFileSync(join(DIST, 'assets', name), 'utf8');
+  if (code.includes(MOCK_ATTRIBUTE) && !isFrameFile(name))
+    fail('budget', `dist/client/assets/${name} holds a mock: only the frame's chunk may draw one with script`);
+  if (code.includes(FRAME_CHUNK) && !name.startsWith(FRAME_ISLAND) && !isFrameFile(name))
+    fail('budget', `dist/client/assets/${name} names the frame's chunk: only the frame page's island may load it`);
 }
+for (const { where, html } of pages) {
+  if (html.includes(FRAME_CHUNK)) fail('budget', `${where} names the frame's chunk: no page may load it up front`);
+}
+
+const manifest = JSON.parse(readFileSync(join(DIST, '.vite', 'manifest.json'), 'utf8'));
+const closure = (keys) => {
+  const seen = new Set();
+  const todo = [...keys];
+  while (todo.length > 0) {
+    const key = todo.pop();
+    if (seen.has(key) || manifest[key] === undefined) continue;
+    seen.add(key);
+    todo.push(...(manifest[key].imports ?? []));
+  }
+  return seen;
+};
+const PICTURE_ISLAND = 'src/portato/LivePictures.tsx';
+/** The islands runtime: React's client and the runtime's own module, loaded for every island page. */
+const islandsRuntime = (manifest['virtual:void-islands-client']?.dynamicImports ?? []).filter(
+  (key) => !key.startsWith('src/'),
+);
+/** Bytes of the chunks `entry` loads that none of `base` does. */
+function ownScript(entry, base) {
+  const others = closure(['virtual:void-islands-client', ...islandsRuntime, ...base]);
+  let raw = 0;
+  let gzip = 0;
+  for (const key of closure([entry])) {
+    if (others.has(key)) continue;
+    const bytes = readFileSync(join(DIST, manifest[key].file));
+    raw += bytes.length;
+    gzip += gzipSync(bytes).length;
+  }
+  return { raw, gzip };
+}
+
+const FRAME_BUDGET = [
+  { what: 'PanelViews-*.css', test: (name) => isFrameFile(name) && name.endsWith('.css'), raw: 90_000, gzip: 15_000 },
+];
+const frameSizes = [];
+// The frame's script: PanelViews-*.js and the chunks it loads that no island of the site loads but the picture island
+// (the code the two share went to a chunk of its own on 2026-12-01).
+const FRAME_VIEWS = 'src/portato/cp/PanelViews.tsx';
+const FRAME_JS_BUDGET = { raw: 1_170_000, gzip: 334_000 };
+if (manifest[FRAME_VIEWS] === undefined) fail('budget', `the build manifest has no ${FRAME_VIEWS}`);
+else {
+  const siteIslands = (manifest['virtual:void-islands-client']?.dynamicImports ?? []).filter(
+    (key) => key.startsWith('src/') && key !== PICTURE_ISLAND,
+  );
+  const { raw, gzip } = ownScript(FRAME_VIEWS, siteIslands);
+  frameSizes.push(`PanelViews-*.js and its own chunks ${raw} B (${kB(gzip)} gzip)`);
+  if (raw > FRAME_JS_BUDGET.raw) fail('budget', `the frame's script is ${raw} B raw, over ${FRAME_JS_BUDGET.raw}`);
+  if (gzip > FRAME_JS_BUDGET.gzip) fail('budget', `the frame's script is ${gzip} B gzip, over ${FRAME_JS_BUDGET.gzip}`);
+}
+for (const { what, test, raw, gzip } of FRAME_BUDGET) {
+  const files = assets.filter(test);
+  if (files.length !== 1) {
+    fail('budget', `${files.length} files ${what} in dist/client/assets, expected 1`);
+    continue;
+  }
+  const bytes = readFileSync(join(DIST, 'assets', files[0]));
+  const zipped = gzipSync(bytes).length;
+  frameSizes.push(`${what} ${bytes.length} B (${kB(zipped)} gzip)`);
+  if (bytes.length > raw) fail('budget', `${files[0]} is ${bytes.length} B raw, over ${raw}`);
+  if (zipped > gzip) fail('budget', `${files[0]} is ${zipped} B gzip, over ${gzip}`);
+}
+// The picture island's own script on a page: the chunks it loads that the page's other islands do not. Measured on
+// 2026-12-01 at 186,790 B raw and 63.2 kB gzip on / and /portato alike (most of it is Radix's popover, dialog and
+// tooltip, floating-ui and the app's string table), plus about 8 %. It loads when the browser is idle.
+const PICTURE_BUDGET = { raw: 202_000, gzip: 68_300 };
+/** The `data-island` ids of a page, in order. */
+function islandIds(html) {
+  const ids = [];
+  const mark = 'data-island="';
+  for (let at = html.indexOf(mark); at !== -1; at = html.indexOf(mark, at + 1)) {
+    const end = html.indexOf('"', at + mark.length);
+    ids.push(html.slice(at + mark.length, end));
+  }
+  return ids;
+}
+const pictureSizes = [];
+if (manifest[PICTURE_ISLAND] === undefined) fail('budget', `the build manifest has no ${PICTURE_ISLAND}`);
+for (const where of ['/index.html', '/portato.html']) {
+  const page = pages.find((item) => item.where === where);
+  if (page === undefined) continue;
+  const ids = islandIds(page.html);
+  const keys = ids.map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
+  if (keys.some((key) => key === undefined)) fail('budget', `${where} has an island the build manifest does not list`);
+  if (!keys.includes(PICTURE_ISLAND)) fail('budget', `${where} has no picture island`);
+  const { raw, gzip } = ownScript(
+    PICTURE_ISLAND,
+    keys.filter((key) => key !== PICTURE_ISLAND),
+  );
+  pictureSizes.push(`${where} ${raw} B (${kB(gzip)} gzip)`);
+  if (raw > PICTURE_BUDGET.raw)
+    fail('budget', `the picture island adds ${raw} B raw to ${where}, over ${PICTURE_BUDGET.raw}`);
+  if (gzip > PICTURE_BUDGET.gzip)
+    fail('budget', `the picture island adds ${gzip} B gzip to ${where}, over ${PICTURE_BUDGET.gzip}`);
+}
+
+const FRAME_HTML_BUDGET = 6_000;
+const frameHtml = pages.find((item) => item.where === '/panel-frame.html');
+if (frameHtml === undefined) fail('budget', 'dist/client/panel-frame.html is missing');
+else {
+  const bytes = Buffer.byteLength(frameHtml.html);
+  frameSizes.push(`panel-frame.html ${bytes} B`);
+  if (bytes > FRAME_HTML_BUDGET) fail('budget', `panel-frame.html is ${bytes} B, over ${FRAME_HTML_BUDGET}`);
+}
+
+// ---------- 5. the Control Panel pictures ----------
+
+// Glue drift: each needle (white space squashed) is in the app's page and in the site's glue.
+const squashSpace = (text) => {
+  let out = '';
+  let gap = false;
+  for (const ch of text) {
+    if (isSpace(ch)) gap = out !== '';
+    else {
+      if (gap) out += ' ';
+      gap = false;
+      out += ch;
+    }
+  }
+  return out;
+};
+const GLUE = [
+  {
+    app: 'packages/dashboard/ui/src/pages/metrics.tsx',
+    glue: 'website/src/portato/cp/MetricsView.tsx',
+    needles: [
+      'title="Metrics"',
+      'description="Throughput, latency and token use from recorded turns."',
+      'sticky',
+      '<Select label="Model"',
+      "label: 'All models'",
+      'label="Range" options={width < 640 ? RANGE_OPTIONS_SHORT : RANGE_OPTIONS}',
+      'label="Refresh data"',
+      'useChartSize(sizer, 1180)',
+      '<div ref={sizer} className="min-w-0">',
+      '<TabsList aria-label="Metrics views">',
+      '<MetricsScopeContext.Provider value={scope}>',
+      "case 'summary': return <SummaryTab />;",
+      "case 'speed': return <SpeedTab />;",
+      "case 'speculation': return <SpeculationTab />;",
+    ],
+  },
+  {
+    app: 'packages/dashboard/ui/src/pages/session-detail.tsx',
+    glue: 'website/src/portato/cp/SessionView.tsx',
+    needles: [
+      "label: 'Directory'",
+      "label: 'Branch'",
+      "label: 'Models'",
+      "label: 'Created'",
+      "label: 'Last active'",
+      'label: AGENT_MESSAGES',
+      "label: 'Commit'",
+      "label: 'Remotes'",
+      "label: 'Reasoning'",
+      'maxChars={DIRECTORY_CHARS}',
+      'DIRECTORY_CHARS = 17',
+      '<ModelBadge',
+      'size="sm" maxChars={24}',
+      '<Panel ariaLabel="Session details">',
+      '<KeyValue ariaLabel="Session details"',
+      '<TabsList aria-label="Session views">',
+      '<TabsTrigger value="activity">Activity</TabsTrigger>',
+      '<TabsTrigger value="transcript" title={TRANSCRIPT_ROWS_TIP}>',
+      '{CHAT.commands.openInChat}',
+      'label="Refresh"',
+      '<Activity',
+    ],
+  },
+  {
+    app: 'packages/dashboard/ui/src/pages/models.tsx',
+    glue: 'website/src/portato/cp/ModelsView.tsx',
+    functions: ['loadedNow'],
+    ordered: true,
+    needles: [
+      "? 'including companions'",
+      "hint: used < localModels.length ? `${formatCount(localModels.length - used)} not used` : 'all in use',",
+      'title="Models"',
+      'description="Checkpoints on this Mac and the recommended list."',
+      '<StatGroup label="Models summary">',
+      'label="Installed"',
+      'hint={companions.length > 0 ? `${formatCount(companions.length)} companion weights` : undefined}',
+      'label="On disk"',
+      'label="Used in 30 days"',
+      '<StatTile label="Loaded now" value={loaded.value} hint={loaded.hint} to="/engine" />',
+      '<LocalModels',
+      '<div id="recommended-models" className="min-w-0">',
+      'title="Recommended models"',
+      'description="Curated checkpoints. Install downloads into the models directory."',
+      '{`${formatCount(present)} of ${formatCount(chatCatalogItems.length)} installed`}',
+      'Check for updates',
+      '<CatalogEntryCard',
+      '<div id="system-one-models" className="min-w-0">',
+      'title="System One models"',
+      'description="Clairic & CLEF checkpoints for structured extraction, forecasting, and calibrated decisions."',
+      '{`${formatCount(systemOnePresent)} of ${formatCount(systemOneCatalogItems.length)} installed`}',
+      '<Link className="link text-body" to="/system-one"> Open System One </Link>',
+      'systemOne',
+    ],
+  },
+  {
+    app: 'packages/dashboard/ui/src/pages/engine.tsx',
+    glue: 'website/src/portato/cp/EngineView.tsx',
+    ordered: true,
+    needles: [
+      'label="History range"',
+      'title="Engine"',
+      'description="The inference process, live."',
+      'meta={<StatusBadge status={live?.status} />}',
+      '<StatusAlert live={live} process={process} />',
+      '<NowTicker live={live} process={process} history={history} />',
+      '<RateAndMemory live={live} process={process} history={history} series={series.data} />',
+      '<FlightSection process={process} now={live.now} />',
+      '<ModelsSection',
+      '<PoolSection',
+      '<HistorySection',
+      '{live?.supervisor == null ? null : <SupervisorPanel supervisor={live.supervisor} />}',
+    ],
+  },
+];
+/** The text of `function name(` up to its closing brace at the start of a line, white space squashed. */
+const functionText = (text, name) => {
+  const start = text.indexOf(`function ${name}(`);
+  if (start < 0) return null;
+  const end = text.indexOf('\n}', start);
+  return end < 0 ? null : squashSpace(text.slice(start, end + 2));
+};
+let needleCount = 0;
+for (const { app, glue, needles, ordered = false, functions = [] } of GLUE) {
+  const appRaw = withoutComments(readFileSync(join(REPO, app), 'utf8'));
+  const glueRaw = withoutComments(readFileSync(join(REPO, glue), 'utf8'));
+  const appText = squashSpace(appRaw);
+  const glueText = squashSpace(glueRaw);
+  let appAt = -1;
+  let glueAt = -1;
+  for (const needle of needles) {
+    needleCount++;
+    if (!appText.includes(needle)) fail('glue', `${app} no longer holds ${needle}: update ${glue}`);
+    if (!glueText.includes(needle)) fail('glue', `${glue} does not hold ${needle}, which ${app} holds`);
+    if (!ordered) continue;
+    // In order: each needle after the one before it, in both files (the page's sections in the app's order).
+    const nextApp = appText.indexOf(needle, appAt + 1);
+    const nextGlue = glueText.indexOf(needle, glueAt + 1);
+    if (nextApp < 0 || nextGlue < 0) fail('glue', `${needle} is out of the app's order in ${glue}`);
+    else {
+      appAt = nextApp;
+      glueAt = nextGlue;
+    }
+  }
+  for (const name of functions) {
+    needleCount++;
+    const appFn = functionText(appRaw, name);
+    if (appFn === null || appFn !== functionText(glueRaw, name))
+      fail('glue', `${glue}: function ${name} is not the same as ${app}'s copy`);
+  }
+}
+/** The `key: '` entries of the app's facts(): the glue draws them for this session. */
+const SESSION_FACTS = 13;
+{
+  const app = withoutComments(readFileSync(join(REPO, GLUE[1].app), 'utf8'));
+  const start = app.indexOf('function facts(');
+  const end = app.indexOf('\nfunction ', start + 1) < 0 ? app.length : app.indexOf('\nfunction ', start + 1);
+  const body =
+    start < 0
+      ? ''
+      : app.slice(start, app.indexOf('\nexport ', start) < 0 ? end : Math.min(end, app.indexOf('\nexport ', start)));
+  let keys = 0;
+  for (let at = body.indexOf("key: '"); at >= 0; at = body.indexOf("key: '", at + 1)) keys++;
+  if (keys !== SESSION_FACTS)
+    fail('glue', `facts() of ${GLUE[1].app} has ${keys} facts, not ${SESSION_FACTS}: update SessionView.tsx`);
+}
+
+// Models: only the two the pictures use (design 3.1).
+const CP_MODELS = [
+  { id: 'Qwen3.8-27B-UD-Q4_K_XL', label: 'Qwen3.8-27B', type: 'qwen3_5' },
+  { id: 'Inkling-2-Mini-UD-Q4_K_M', label: 'Inkling-2-Mini', type: 'inkling2' },
+];
+const cpTypes = new Set(CP_MODELS.map((model) => model.type));
+/** Keys that hold an architecture family (the app's `modelType`), not a model name. */
+const TYPE_KEYS = new Set(['modelType', 'restoreFamilies']);
+const cpIds = new Set(CP_MODELS.map((model) => model.id));
+if (JSON.stringify(cp.meta.models.map((model) => model.id)) !== JSON.stringify([...cpIds]))
+  fail('models', `control-panel.json: meta.models is not ${[...cpIds].join(', ')}`);
+const OTHER_MODELS = [
+  'Hy4',
+  'Flash-Next',
+  'Gemma',
+  'Nemotron',
+  'DeepSeek',
+  'LFM',
+  'Muse',
+  'K2-',
+  'Qwen3.5',
+  'qwen3.5',
+  'Qwen3.6',
+];
+// The Models page's recommended list names the app's whole catalog; it is checked on its own below.
+const cpText = JSON.stringify({ ...cp, catalog: null });
+for (const word of OTHER_MODELS) if (cpText.includes(word)) fail('models', `control-panel.json holds "${word}"`);
+/** Words that start a model name; a string with one must name one of the two models (an id, a label, a folder). */
+const FAMILY_WORDS = [
+  'qwen',
+  'inkling',
+  'gemma',
+  'nemotron',
+  'deepseek',
+  'hy4',
+  'hy_v4',
+  'lfm',
+  'muse',
+  'glimmer',
+  'llama',
+  'mistral',
+  'kimi',
+  'glm',
+  'gpt-',
+  'phi-',
+  'harrier',
+  'paddle',
+  'flash',
+];
+const ID_KEYS = new Set(['model', 'modelId']);
+let modelStrings = 0;
+const scanModels = (value, where, key) => {
+  if (typeof value === 'string') {
+    if (TYPE_KEYS.has(key)) {
+      modelStrings++;
+      if (!cpTypes.has(value)) fail('models', `${where} is the family "${value}", not one of the two models`);
+      return;
+    }
+    // "*" is the app's one series of all models (groupBy=none).
+    const allModels =
+      value === '*' &&
+      (where.startsWith('control-panel.json.dailyAll.points[') ||
+        where.startsWith('control-panel.json.distributions7d.series['));
+    if ((ID_KEYS.has(key) || key === 'servedIds' || key === 'processModel') && !allModels) {
+      modelStrings++;
+      if (!cpIds.has(value)) fail('models', `${where} is "${value}", not one of the two models`);
+    }
+    const lower = value.toLowerCase();
+    if (FAMILY_WORDS.some((word) => lower.includes(word))) {
+      modelStrings++;
+      if (!CP_MODELS.some((model) => lower.includes(model.label.toLowerCase())))
+        fail('models', `${where} names a model outside the two: ${JSON.stringify(value.slice(0, 60))}`);
+    }
+  } else if (Array.isArray(value)) value.forEach((item, index) => scanModels(item, `${where}[${index}]`, key));
+  else if (value !== null && typeof value === 'object')
+    for (const [name, item] of Object.entries(value)) scanModels(item, `${where}.${name}`, name);
+};
+scanModels({ ...cp, catalog: null }, 'control-panel.json', '');
+// The catalog: the app's MODEL_CATALOG, in its order, with only the two builds (and their drafts) on this Mac.
+{
+  const catalogFile = 'packages/agent/src/catalog.ts';
+  const source = withoutComments(readFileSync(join(REPO, catalogFile), 'utf8'));
+  const start = source.indexOf('export const MODEL_CATALOG');
+  const labels = [];
+  const marker = "\n    label: '";
+  for (let at = source.indexOf(marker, start); start >= 0 && at >= 0; at = source.indexOf(marker, at + 1)) {
+    const from = at + marker.length;
+    labels.push(source.slice(from, source.indexOf("'", from)));
+  }
+  const items = cp.catalog.items;
+  if (JSON.stringify(items.map((item) => item.label)) !== JSON.stringify(labels))
+    fail('models', `catalog labels are not ${catalogFile}'s MODEL_CATALOG (${labels.join(', ')})`);
+  let installed = 0;
+  for (const item of items) {
+    for (const build of item.builds) {
+      const mine = cpIds.has(`${item.label}-${build.id}`);
+      if (build.present || build.installed || build.listed) {
+        installed++;
+        if (!mine) fail('models', `catalog: ${item.label} ${build.id} is on this Mac, not one of the two models`);
+      } else if (mine) fail('models', `catalog: ${item.label} ${build.id} is not marked installed`);
+    }
+    const mineItem = CP_MODELS.some((model) => model.label === item.label);
+    if (item.draft !== undefined && (item.draft.present || item.draft.installed) !== mineItem)
+      fail('models', `catalog: the draft of ${item.label} is ${mineItem ? 'not ' : ''}on this Mac`);
+  }
+  if (installed !== CP_MODELS.length)
+    fail('models', `catalog: ${installed} builds on this Mac, not ${CP_MODELS.length}`);
+}
+for (const process of cp.live.processes)
+  for (const model of process.models) scanModels(model.name, 'control-panel.json live model', 'processModel');
+
+// Numbers agree (design 5 F). All from the file; none from the generator.
+const DAY = 86_400_000;
+const NOW = Date.UTC(2026, 10, 30, 21, 30);
+const sumOf = (list, pick) => list.reduce((total, item) => total + pick(item), 0);
+const numbers = (check, ok, message) => {
+  if (!ok) fail(`numbers ${check}`, message);
+};
+const PHASES = [
+  'queue',
+  'loadWait',
+  'resolve',
+  'wait',
+  'slot',
+  'prepare',
+  'firstToken',
+  'setup',
+  'prefill',
+  'decode',
+  'other',
+];
+for (const [name, summary, series] of [
+  ['24 h', cp.summary24h, [cp.hourlyByModel]],
+  ['7 d', cp.summary7d, [cp.dailyAll, cp.dailyByModel]],
+]) {
+  const t = summary.totals;
+  for (const field of ['turns', 'outputTokens']) {
+    for (const each of series)
+      numbers(
+        name,
+        sumOf(each.points, (point) => point.totals[field]) === t[field],
+        `${field}: a series does not add up`,
+      );
+    numbers(name, sumOf(summary.byModel, (row) => row.totals[field]) === t[field], `${field}: byModel does not add up`);
+  }
+  numbers(name, t.ok + t.error + t.cancelled === t.turns, 'ok + error + cancelled is not turns');
+  numbers(name, t.error === 0, `${t.error} failed turns`);
+  const phases = sumOf(PHASES, (phase) => t[`${phase}WallMs`]);
+  numbers(name, Math.abs(phases - t.totalWallMs) <= 1000, `the phases sum to ${phases} ms of ${t.totalWallMs}`);
+}
+const activity = cp.tokenActivity;
+const dayIndex = new Map(activity.days.map((day) => [day.day, day]));
+for (const point of cp.dailyAll.points) {
+  const day = new Date(point.t).toISOString().slice(0, 10);
+  numbers('year', dayIndex.get(day)?.turns === point.totals.turns, `${day}: the year and the 7 days count other turns`);
+}
+for (const day of activity.days)
+  numbers(
+    'year',
+    day.tokens === day.cached + day.input + day.output,
+    `${day.day}: tokens is not cached + input + output`,
+  );
+numbers(
+  'year',
+  activity.stats.lifetime.tokens === activity.before + sumOf(activity.days, (day) => day.tokens),
+  'lifetime tokens is not before + the days',
+);
+numbers(
+  'year',
+  activity.today === cp.meta.today && activity.days.at(-1)?.day === cp.meta.today,
+  'the year ends before today',
+);
+
+const session = cp.session;
+const turnEnds = session.transcript.filter((entry) => entry.kind === 'turn-end');
+numbers('session', turnEnds.length === 7 && session.turns.length === 7, 'not seven turns');
+// The recorded session, unchanged but for the time form the site shifts (24-character ISO).
+{
+  const iso = (text) => new Date(Date.parse(text)).toISOString();
+  const recordedPage = workSession.detail;
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  numbers('session', same(session.transcript, recordedPage.transcript), 'the transcript is not the recorded one');
+  numbers('session', same(session.turns, recordedPage.turns), 'the turns are not the recorded ones');
+  numbers(
+    'session',
+    same(session.session, {
+      ...recordedPage.session,
+      createdAt: iso(recordedPage.session.createdAt),
+      lastActiveAt: iso(recordedPage.session.lastActiveAt),
+    }),
+    'the session facts are not the recorded ones',
+  );
+  numbers(
+    'timeline',
+    same({ ...cp.timeline, asOfMs: undefined }, { ...workSession.timeline, asOfMs: undefined }),
+    'the timeline is not the recorded one',
+  );
+  numbers(
+    'timeline',
+    cp.meta.timelineTurn === workSession.timelineTurn && cp.timeline.turn === workSession.timelineTurn,
+    'the timeline turn is not the recorded one',
+  );
+}
+// No subagent is drawn: the session spawned none.
+numbers(
+  'session',
+  session.session.subagentCount === 0 &&
+    session.session.subagents.length === 0 &&
+    !session.transcript.some((entry) => entry.kind === 'subagent'),
+  'the session holds a subagent',
+);
+for (const [field, metric] of [
+  ['input', 'inputTokens'],
+  ['output', 'outputTokens'],
+  ['cached', 'cachedTokens'],
+]) {
+  numbers(
+    'session',
+    session.session.tokens[field] === sumOf(session.turns, (turn) => turn[metric]),
+    `${field}: the turns do not add up`,
+  );
+}
+session.turns.forEach((turn, index) => {
+  const at = `turn ${index + 1}`;
+  numbers('session', turn.cachedTokens <= turn.inputTokens, `${at}: more cached than prompt tokens`);
+  const busy = turn.ttftMs + ((turn.outputTokens - turn.modelCalls) * 1000) / turn.decodeTps;
+  numbers('session', busy <= turn.elapsedMs, `${at}: first token and decode take longer than the turn`);
+  numbers('session', turn.prefillMs === null, `${at}: a prefill the app cannot read from a Work session file`);
+});
+
+// The engine scale (scripts/engine-scale.ts, PR #456), redone from the recorded figures: shown = rule(recorded).
+{
+  const capOf = (tokens) => 150 * (1 - (0.24 * Math.min(Math.max(tokens - 3_600, 0), 116_400)) / 116_400);
+  const ratioOf = (tokens) =>
+    tokens <= 3_600
+      ? 2.19
+      : tokens >= 42_800
+        ? 1.36
+        : 2.19 + ((1.36 - 2.19) * Math.log(tokens / 3_600)) / Math.log(42_800 / 3_600);
+  const r3 = (value) => Math.round(value * 1000) / 1000;
+  const decodeMs = (output, tps) => (Math.max(output - 1, 0) * 1000) / tps;
+  const scaled = workSession.calls.map(({ recorded: r, shown }, index) => {
+    const prefillMs = r.prefillMs / ratioOf(r.promptTokens);
+    const tps = Math.min(r.decodeTps * 1.62, capOf(r.promptTokens));
+    const saved = r.prefillMs - prefillMs;
+    const decodeSaved = decodeMs(r.outputTokens, r.decodeTps) - decodeMs(r.outputTokens, tps);
+    const want = {
+      prefillMs: r3(prefillMs),
+      ttftMs: r3(r.ttftMs - saved),
+      decodeTps: r3(tps),
+      durationMs: r3(r.durationMs - saved - decodeSaved),
+    };
+    for (const key of Object.keys(want))
+      numbers(
+        'engine scale',
+        shown[key] === want[key],
+        `call ${index + 1}: ${key} ${shown[key]}, the rule gives ${want[key]}`,
+      );
+    numbers('engine scale', tps <= 150, `call ${index + 1}: ${tps} tok/s, over the cap`);
+    return {
+      turn: workSession.calls[index].turn,
+      output: r.outputTokens,
+      tps,
+      saved,
+      decodeSaved,
+      recordedTps: r.decodeTps,
+    };
+  });
+  workSession.turnsRecorded.forEach((recordedTurn, index) => {
+    const at = `turn ${index + 1}`;
+    const mine = scaled.filter((call) => call.turn === index + 1);
+    const shown = session.turns[index];
+    numbers('engine scale', mine.length === recordedTurn.modelCalls, `${at}: ${mine.length} calls`);
+    const rate = (list, key) =>
+      (sumOf(list, (call) => Math.max(call.output - 1, 0)) * 1000) /
+      sumOf(list, (call) => decodeMs(call.output, call[key]));
+    numbers(
+      'engine scale',
+      Math.abs(rate(mine, 'recordedTps') - recordedTurn.decodeTps) < 0.01,
+      `${at}: the recorded calls do not give the recorded decode speed`,
+    );
+    numbers(
+      'engine scale',
+      Math.abs(rate(mine, 'tps') - shown.decodeTps) < 1e-9,
+      `${at}: decode ${shown.decodeTps}, the rule gives ${rate(mine, 'tps')}`,
+    );
+    numbers(
+      'engine scale',
+      shown.ttftMs === r3(recordedTurn.ttftMs - mine[0].saved),
+      `${at}: first token ${shown.ttftMs}`,
+    );
+    // The turn ends sooner by at most what its calls saved; tool time and the time between calls stay.
+    const cut = recordedTurn.elapsedMs - shown.elapsedMs;
+    const most = sumOf(mine, (call) => call.saved + call.decodeSaved);
+    numbers('engine scale', cut > 0 && cut <= most + 1, `${at}: ${cut} ms shorter, its calls save ${most.toFixed(0)}`);
+    for (const key of [
+      'inputTokens',
+      'outputTokens',
+      'cachedTokens',
+      'reasoningTokens',
+      'modelCalls',
+      'prefillMs',
+      'promptId',
+      'model',
+    ])
+      numbers('engine scale', shown[key] === recordedTurn[key], `${at}: ${key} is not the recorded one`);
+  });
+}
+
+const timeline = cp.timeline;
+const laneIds = new Set(timeline.lanes.map((lane) => lane.id));
+const spanEnd = timeline.range.endMs - timeline.range.startMs;
+numbers('timeline', timeline.lanes.length === 1, `${timeline.lanes.length} lanes, not the main agent's alone`);
+for (const span of timeline.spans) {
+  numbers('timeline', laneIds.has(span.lane), `span ${span.id} has no lane`);
+  numbers(
+    'timeline',
+    span.startMs >= 0 && span.startMs <= span.endMs && span.endMs <= spanEnd,
+    `span ${span.id} is out of the range`,
+  );
+}
+const timelineTurn = session.turns[timeline.turn - 1];
+const mainLane = timeline.lanes.find((lane) => lane.role === 'main');
+numbers(
+  'timeline',
+  sumOf(mainLane.tokenReports, (report) => report.tokens) === timelineTurn.inputTokens + timelineTurn.outputTokens,
+  "the main lane's tokens are not its turn's",
+);
+numbers(
+  'timeline',
+  spanEnd === timelineTurn.elapsedMs || Math.abs(spanEnd - timelineTurn.elapsedMs) <= 100,
+  `the timeline spans ${spanEnd} ms, its turn ${timelineTurn.elapsedMs}`,
+);
+
+const engine = cp.live.processes[0];
+const liveTurn = engine.turns[0];
+numbers(
+  'live',
+  Math.abs(liveTurn.generatedTokens - (liveTurn.decodeElapsedMs * engine.rates.outputTps) / 1000) <= 2,
+  'the live turn did not write its tokens at its rate',
+);
+numbers('live', engine.mem.active < engine.mem.wiredLimit, 'active memory is over the wired limit');
+
+numbers('clock', cp.meta.now === NOW, 'meta.now is not 2026-11-30 21:30');
+const { WALL_NOW } = await import('../src/portato/cp/clock.ts');
+numbers('clock', WALL_NOW === cp.meta.now, 'src/portato/cp/clock.ts WALL_NOW is not meta.now');
+const FIRST = Date.UTC(2026, 3, 13);
+const walkTimes = (value, where) => {
+  if (typeof value === 'number') {
+    if (value > 1.5e12 && value < 2e12)
+      numbers('clock', value >= FIRST && value <= NOW + DAY, `${where} = ${value} is not a time near the clock`);
+  } else if (Array.isArray(value)) value.forEach((item, index) => walkTimes(item, `${where}[${index}]`));
+  else if (value !== null && typeof value === 'object')
+    for (const [key, item] of Object.entries(value)) walkTimes(item, `${where}.${key}`);
+};
+walkTimes(cp, 'control-panel.json');
+
+/** Per-turn decode bands of design 3.2, and the bands of each model's 7-day decode. */
+const BANDS = {
+  'Qwen3.8-27B-UD-Q4_K_XL': { turn: [20, 99], week: [60, 90] },
+  'Inkling-2-Mini-UD-Q4_K_M': { turn: [70, 152], week: [110, 145] },
+};
+/** A model outside BANDS has no band, so its speed fails here too. */
+const inBand = (value, band) => band !== undefined && typeof value === 'number' && value >= band[0] && value <= band[1];
+let speedCount = 0;
+for (const row of cp.latestTurns.rows) {
+  speedCount++;
+  numbers(
+    'speeds',
+    inBand(row.decodeTps, BANDS[row.model]?.turn),
+    `a latest turn of ${row.model} at ${row.decodeTps} tok/s`,
+  );
+}
+for (const turn of session.turns) {
+  speedCount++;
+  numbers('speeds', inBand(turn.decodeTps, BANDS[turn.model]?.turn), `a session turn at ${turn.decodeTps} tok/s`);
+}
+speedCount++;
+numbers(
+  'speeds',
+  inBand(engine.rates.outputTps, BANDS[liveTurn.model]?.turn),
+  `the live rate ${engine.rates.outputTps} tok/s`,
+);
+for (const row of cp.summary7d.byModel) {
+  speedCount++;
+  const tps = (row.totals.decodeRatedTokens * 1000) / row.totals.decodeRatedMs;
+  numbers('speeds', inBand(tps, BANDS[row.model]?.week), `${row.model}: ${tps.toFixed(1)} tok/s over 7 days`);
+}
+
+// Speculation (the Speculation tab, 7 days): DFlash2 figures that agree with each other and with the turns.
+const PREFILL_BANDS = {
+  'Qwen3.8-27B-UD-Q4_K_XL': [640, 810],
+  'Inkling-2-Mini-UD-Q4_K_M': [2_200, 2_900],
+};
+const near = (a, b, share) => Math.abs(a - b) <= Math.abs(b) * share;
+for (const row of cp.speculative7d.models) {
+  const at = `speculative7d ${row.model}`;
+  const week = cp.summary7d.byModel.find((item) => item.model === row.model);
+  numbers('speculation', week !== undefined && row.turns === week.totals.turns, `${at}: ${row.turns} turns, not 7d's`);
+  numbers('speculation', row.mtpTurns <= row.turns, `${at}: more speculative turns than turns`);
+  numbers('speculation', near(row.meanAccepted, row.meanDrafts + 1, 1e-9), `${at}: tokens per cycle is not drafts + 1`);
+  const rates = row.acceptByPos.map((item) => item.rate);
+  numbers('speculation', rates.length === row.meanDepth, `${at}: ${rates.length} positions, depth ${row.meanDepth}`);
+  numbers(
+    'speculation',
+    rates.every((rate, index) => rate > 0 && rate < 1 && (index === 0 || rate <= rates[index - 1])),
+    `${at}: position shares are not falling inside 0..1`,
+  );
+  numbers(
+    'speculation',
+    near(
+      sumOf(rates, (rate) => rate),
+      row.meanDrafts,
+      0.01,
+    ),
+    `${at}: position shares sum to ${sumOf(rates, (rate) => rate).toFixed(3)}, drafts per cycle ${row.meanDrafts}`,
+  );
+  // Each cycle writes the anchor and its kept drafts: cycles x tokens per cycle is the speculative turns' output.
+  numbers(
+    'speculation',
+    near(row.cycles * row.meanAccepted, row.decodeWith.tokens, 0.01),
+    `${at}: ${row.cycles} cycles x ${row.meanAccepted.toFixed(2)} is not ${row.decodeWith.tokens} tokens`,
+  );
+  speedCount++;
+  const tps = (row.decodeWith.tokens * 1000) / row.decodeWith.ms;
+  numbers('speeds', inBand(tps, BANDS[row.model]?.week), `${at}: ${tps.toFixed(1)} tok/s with speculation`);
+}
+for (const summary of ['summary7d', 'summary30d']) {
+  for (const row of cp[summary].byModel) {
+    speedCount += 2;
+    const decode = (row.totals.decodeRatedTokens * 1000) / row.totals.decodeRatedMs;
+    numbers('speeds', inBand(decode, BANDS[row.model]?.week), `${summary} ${row.model}: ${decode.toFixed(1)} tok/s`);
+    const prefill = (row.totals.prefillRatedTokens * 1000) / row.totals.prefillRatedMs;
+    numbers(
+      'speeds',
+      inBand(prefill, PREFILL_BANDS[row.model]),
+      `${summary} ${row.model}: prefill ${prefill.toFixed(0)} tok/s`,
+    );
+  }
+}
+
+// Speed tab: the newest 1,000 completed turns of the 7 days.
+numbers('speed tab', cp.scatter7d.total === cp.summary7d.totals.ok, 'scatter total is not the 7 days completed turns');
+numbers(
+  'speed tab',
+  cp.scatter7d.rows.length === Math.min(1_000, cp.scatter7d.total),
+  `scatter holds ${cp.scatter7d.rows.length} rows of ${cp.scatter7d.total}`,
+);
+
+// Models: 30 days of use per model, the sizes on disk.
+for (const row of cp.summary30d.byModel) {
+  const days = cp.dailyByModel30d.points.filter((point) => point.model === row.model);
+  numbers(
+    'models',
+    sumOf(days, (point) => point.totals.turns) === row.totals.turns,
+    `dailyByModel30d ${row.model} does not add up to summary30d's ${row.totals.turns} turns`,
+  );
+}
+
+// Engine: memory of both models on a 128 GB Mac, its pool, its hour of runtime records, its uptime.
+const series = cp.runtimeSeries;
+const onDisk = sumOf(cp.models.models, (model) => model.sizeBytes);
+const proc = series.procs[0];
+numbers('engine', series.procs.length === 1 && proc.startedAt === engine.startedAt, 'not the live process history');
+numbers(
+  'engine',
+  cp.host.totalMemBytes === 128 * 2 ** 30 && proc.totalMemBytes === cp.host.totalMemBytes,
+  'not 128 GB',
+);
+numbers('engine', proc.wiredLimitBytes === engine.mem.wiredLimit, 'the series wired limit is not the live one');
+numbers('engine', engine.mem.active >= onDisk, `active memory ${engine.mem.active} is below the weights ${onDisk}`);
+numbers('engine', engine.mem.peak >= engine.mem.active, 'peak memory is below active memory');
+numbers('engine', engine.mem.rss < engine.mem.active, 'process RSS is over MLX active memory');
+numbers('engine', cp.live.now === NOW && NOW - engine.ts < 1_000, 'the live snapshot is not at the clock');
+numbers('engine', engine.startedAt < NOW - 12 * 3_600_000, 'the process started under 12 hours ago');
+numbers(
+  'engine',
+  engine.turns.length === 1 && liveTurn.phase === 'decode',
+  'the live process does not run exactly one decoding turn',
+);
+for (const model of engine.models) {
+  numbers('engine', model.loadedAt > engine.startedAt && model.loadedAt < NOW, `${model.name} loaded outside the run`);
+  const load = series.loads.find((item) => item.model === model.name);
+  if (load !== undefined)
+    numbers(
+      'engine',
+      load.ok && load.ts === model.loadedAt && load.ms === model.loadMs,
+      `${model.name}: its load record is not its live load`,
+    );
+  if (model.pool === null) continue;
+  const pool = model.pool;
+  numbers(
+    'engine',
+    pool.allocatedBlocks + pool.freeBlocks === pool.blockCapacity && pool.reclaimableBlocks <= pool.allocatedBlocks,
+    `${model.name}: the pool's blocks do not add up`,
+  );
+  const sched = series.sched.find((item) => item.model === model.name);
+  numbers(
+    'engine',
+    sched !== undefined && sched.latest.ts === pool.at && sched.latest.allocatedBlocks === pool.allocatedBlocks,
+    `${model.name}: the live pool is not the last pool record`,
+  );
+}
+numbers(
+  'engine',
+  series.bucketMs === 60_000 && series.points.length === 60 && series.range.to <= NOW + 60_000,
+  'the runtime series is not the last hour by minute',
+);
+numbers(
+  'engine',
+  series.points.every((point) => point.samples === 0 || point.memActiveMax < proc.wiredLimitBytes),
+  'a minute of the runtime series is over the wired limit',
+);
 
 // ---------- report ----------
 
@@ -547,7 +1458,16 @@ console.log(
 );
 for (const line of blocksPerPage) console.log(`check-portato-mock: ${line}`);
 console.log(
-  `check-portato-mock: site CSS ${cssRaw} B (${kB(cssGzip)} gzip), budget ${CSS_TODAY.raw + CSS_BUDGET.raw} B ` +
+  `check-portato-mock: mocks draw ${[...picturesDrawn].join(', ')}, the only pictures allowed; ${FULL_PICTURES.join(', ')} loads on demand`,
+);
+for (const line of frameSizes) console.log(`check-portato-mock: frame ${line}`);
+for (const line of pictureSizes) console.log(`check-portato-mock: picture island on ${line}`);
+console.log(
+  `check-portato-mock: control panel: ${needleCount} glue labels and ${SESSION_FACTS} session facts equal to the ` +
+    `app's; ${modelStrings} model strings name only the two models; ${speedCount} speeds in their bands`,
+);
+console.log(
+  `check-portato-mock: main CSS ${cssRaw} B (${kB(cssGzip)} gzip), budget ${CSS_TODAY.raw + CSS_BUDGET.raw} B ` +
     `(${kB(CSS_TODAY.gzip + CSS_BUDGET.gzip)} gzip)`,
 );
 for (const [where, share] of htmlShare) {

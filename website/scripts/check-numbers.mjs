@@ -11,8 +11,9 @@
 //    texts (setup, model, machine, source). The README section and those FAQ answers are also checked sentence by
 //    sentence, as in rule 1.
 // 3. 55.38 (the two-chat baseline) never shares a bar chart with 98.12 or 115.03.
-// 4. No tok/s figure from a gallery capture (capture.speedsInPictures in shots.ts) or from the recorded run the
-//    Portato mocks draw (run.speeds in portato-run.ts) appears with "tok/s" in any text outside a mock. Page text is
+// 4. No tok/s figure from the recorded run the Portato mocks draw (run.speeds in portato-run.ts) or from the example
+//    data of the Control Panel pictures (meta.speedsInPictures in control-panel.json: decode and prefill speeds)
+//    appears with "tok/s" in any text outside a mock. Page text is
 //    read with every [data-portato-mock] subtree removed, so a mock may print a speed of its own recorded reply and
 //    nothing else may.
 //
@@ -32,8 +33,8 @@ if (!existsSync(join(DIST, 'index.html'))) {
 
 const bench = JSON.parse(readFileSync(join(SITE, 'src/data/benchmarks.json'), 'utf8'));
 const { faq } = await import('../src/data/faq.ts');
-const { capture } = await import('../src/data/shots.ts');
 const { run } = await import('../src/data/portato-run.ts');
+const controlPanel = JSON.parse(readFileSync(join(SITE, 'src/data/control-panel.json'), 'utf8'));
 
 const failures = [];
 const fail = (check, message) => failures.push(`${check}: ${message}`);
@@ -882,7 +883,8 @@ for (const { path, html } of pages) {
 
 // ---------- 4. no speed from a picture in any text outside a mock ----------
 
-const pictureSpeeds = [...capture.speedsInPictures, ...run.speeds];
+const pictureSpeeds = [...run.speeds, ...controlPanel.meta.speedsInPictures];
+if (controlPanel.meta.speedsInPictures.length === 0) fail('picture speeds', 'control-panel.json lists no speeds');
 let mocksRemoved = 0;
 const texts = [
   ...pages.map(({ path, html }) => {

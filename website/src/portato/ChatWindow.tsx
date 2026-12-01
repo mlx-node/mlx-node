@@ -1,4 +1,4 @@
-import { conversations, run, type RecordedConversation } from '@/data/portato-run';
+import { conversations, run } from '@/data/portato-run';
 import { ChatFrame } from '@dashboard/components/arc-x/chat-frame/chat-frame';
 import type { ConversationGroup } from '@dashboard/components/arc-x/conversation-list/conversation-list';
 import { ChatThread } from '@dashboard/components/chat-thread';
@@ -9,23 +9,16 @@ import { AppWindow } from './AppWindow';
 import { composer, listPane, REMOVE, threadMenu } from './chat-parts';
 import { noop } from './still';
 
-export type ChatConversation = 'typescript' | 'python';
+export type ChatConversation = 'pdf' | 'letter';
 
-/** The list column as the capture showed it: the conversation on screen, and for Python the TypeScript one too. */
+/** The list column: the conversation on screen, the one row of its capture's list a picture keeps. */
 function groups(conversation: ChatConversation): ConversationGroup[] {
-  const shown: RecordedConversation[] =
-    conversation === 'python' ? [conversations.python, conversations.typescript] : [conversations.typescript];
+  const row = conversations[conversation];
   return [
     {
       key: 'today',
       label: 'Today',
-      items: shown.map((row) => ({
-        id: row.id,
-        title: row.title,
-        mode: 'chat' as const,
-        updatedAt: row.updatedAt,
-        state: 'idle' as const,
-      })),
+      items: [{ id: row.id, title: row.title, mode: 'chat', updatedAt: row.updatedAt, state: 'idle' }],
     },
   ];
 }
@@ -33,7 +26,7 @@ function groups(conversation: ChatConversation): ConversationGroup[] {
 /**
  * Portato's whole Chat window, built from the app's own parts the way pages/chat.tsx puts them together: the chat
  * frame with its list, the recorded thread and the message box, in the app's window (AppWindow). Its design width is
- * 1120: there the thread column holds every code row.
+ * 1120: there the thread column holds the PDF answer's table without a wrapped cell.
  */
 export function ChatWindow({ conversation, height }: { conversation: ChatConversation; height: number }) {
   const shown = conversations[conversation];

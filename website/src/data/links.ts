@@ -4,7 +4,9 @@ export const REPO = 'https://github.com/mlx-node/mlx-node';
 /** A file in the repository on the default branch. */
 export const gh = (path: string) => `${REPO}/blob/main/${path}`;
 
-/** Every download link on the site. Never a link to a file: file names carry a version (O14). */
+/** The site's own route (routes/download.ts): a redirect to the latest build for the visitor's system. */
+export const DOWNLOAD = '/download';
+/** Links to the release pages. Never a link to a file: file names carry a version (O14). */
 export const RELEASE = `${REPO}/releases/latest`;
 export const RELEASES = `${REPO}/releases`;
 export const ISSUES = `${REPO}/issues`;

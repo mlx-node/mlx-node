@@ -432,7 +432,7 @@ const typed = all.filter((sample) => sample.language === 'ts');
 if (!existsSync(join(repo, 'node_modules/@mlx-node/lm/package.json'))) {
   fail('types', 'the root install is missing (node_modules/@mlx-node/lm); run it before this check');
 } else if (!existsSync(tsc)) {
-  fail('types', 'typescript is not installed in website/; run vp install');
+  fail('types', 'typescript is not installed in website/node_modules; run the root yarn install');
 } else {
   // Inside website/node_modules so `@mlx-node/*` resolves through the root install, as a reader's project would.
   const dir = join(site, 'node_modules/.cache/check-samples');

@@ -60,6 +60,13 @@ const ITEMS: MegaMenuItem[] = navItems.map((item) =>
       },
 );
 
+const MLX_BRAND = { name: 'mlx-node', href: '/', mark: <MlxMark height={22} className="site-mark" /> };
+const PORTATO_BRAND = {
+  name: 'Portato',
+  href: '/portato',
+  mark: <img src="/portato-icon.png" width={22} height={22} alt="" />,
+};
+
 /**
  * The block closes its phone sheet on Escape and on a press outside, not when Tab moves focus out of it, so the sheet
  * would stay open over the page while focus walks the links under it. When focus leaves the header for another element
@@ -85,7 +92,7 @@ export default function SiteTop({ current, wide = false }: { current?: HeaderSec
   return (
     <div className="site-top" data-ready={ready || undefined} data-wide={wide || undefined} onBlur={closeSheetOnLeave}>
       <MegaMenuMorph
-        brand={{ name: 'mlx-node', href: '/', mark: <MlxMark height={22} className="site-mark" /> }}
+        brand={current === 'portato' ? PORTATO_BRAND : MLX_BRAND}
         items={ITEMS}
         current={current}
         actions={navActions}

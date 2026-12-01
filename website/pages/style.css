@@ -162,7 +162,7 @@ body {
   color: var(--syn-variable) !important;
 }
 
-/* Picture frames (E5): the line around a gallery capture and a Portato mock figure, in both themes. */
+/* Picture frames (E5): the line around a Portato mock figure, in both themes. */
 :root {
   --shot-border: #0000001a;
 }
@@ -173,45 +173,6 @@ body {
 }
 :root[data-theme='dark'] {
   --shot-border: #ffffff1f;
-}
-
-/* One picture per theme: data-theme once the theme script ran, the OS before. Used by the gallery wrapper. */
-[data-shot] {
-  display: block;
-}
-[data-shot='dark'] {
-  display: none;
-}
-:root[data-theme='dark'] [data-shot='light'] {
-  display: none;
-}
-:root[data-theme='dark'] [data-shot='dark'] {
-  display: block;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) [data-shot='light'] {
-    display: none;
-  }
-  :root:not([data-theme='light']) [data-shot='dark'] {
-    display: block;
-  }
-}
-
-/* The gallery viewer (Arc lightbox-gallery) is portaled to <body>, so its overrides live here; the Arc file stays as
-   installed. The caption under a photo is as wide as the window allows and wraps, so a long one is never cut at the
-   window's edges. */
-[role='dialog'][class*='_overlay_'] [class*='_caption_'] {
-  width: 100%;
-}
-[role='dialog'][class*='_overlay_'] :is([class*='_captionTitle_'], [class*='_captionText_']) {
-  overflow: visible;
-  white-space: normal;
-  text-wrap: balance;
-}
-/* A zoomed photo is drawn at its zoomed size once it rests. Chromium keeps a will-change layer at the size it was first
-   drawn, so the photo stays a layer only while it moves (opening, closing, panning). */
-[role='dialog'][class*='_overlay_'][data-zoomed]:not([data-panning]) [class*='_zoom_'] {
-  will-change: auto !important;
 }
 
 /* Package tabs (C5): every panel is in the server HTML and one shows. The <noscript> rule in layout.tsx shows them all. */
@@ -754,6 +715,23 @@ table.measure .bar[data-runtime='mlx-node'] {
 }
 .site-hero [class*='_copy_'] > ul > li {
   text-wrap: balance;
+}
+
+/* The landing hero's band: the mesh (src/sections/HeroBackdrop) paints behind the hero, so the hero's own page color
+   goes. Over the tints, the facts use the description's color and the full border color (4.5:1 at every drift phase). */
+.hero-band {
+  position: relative;
+  isolation: isolate;
+}
+.hero-band > [data-island] {
+  display: contents;
+}
+.hero-band > .site-hero {
+  background: transparent;
+}
+.hero-band .site-hero [class*='_copy_'] > ul {
+  border-top-color: var(--border);
+  color: var(--text-secondary);
 }
 
 /* On phones every section heading is 28px. The measured band and the closing card clamp their titles to 30px on their

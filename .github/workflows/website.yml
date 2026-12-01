@@ -1,10 +1,13 @@
 name: Website
 
 # Builds the project website in `website/` and checks it: build and checks only,
-# nothing is deployed and no secret is read. The site is its own yarn project
-# (its own `yarn.lock`, not a root workspace), so it installs on its own. The
-# Arc Pro components it uses are committed under `website/src/components/arc/`,
-# so the build needs no registry token.
+# nothing is deployed and no secret is read. The site is a root workspace with
+# `installConfig.hoistingLimits: workspaces`: the root `yarn install` resolves it
+# in the one root `yarn.lock` and links its packages into `website/node_modules`
+# (its own React, typescript and tailwindcss copies, as the build expects), and
+# its postinstall runs `void prepare`. The Arc Pro components it uses are
+# committed under `website/src/components/arc/`, so the build needs no
+# registry token.
 #
 # What the job reads outside `website/`, and so what re-runs it:
 #   - the Control Panel's UI sources, `packages/dashboard/ui/src/`: the site
@@ -12,7 +15,9 @@ name: Website
 #     styles at build time (`website/src/portato/`), with the app's code
 #     palette (`lib/code-theme.ts`, which `scripts/syntax-palette.mjs` also
 #     turns into the site's `--syn-*` colors); their packages come from the
-#     root install
+#     root install. The Control Panel pictures of /panel-frame ship the app's
+#     components as script, and the notices take one license text from
+#     `packages/dashboard/ui/license-overrides/`
 #   - README.md and docs/cuda.md (check-numbers, check-samples)
 #   - the repository files the site links on GitHub: the docs, the package
 #     READMEs, LICENSE, CONTRIBUTING.md, THIRD_PARTY_NOTICES (check-site)
@@ -34,6 +39,7 @@ on:
       - packages/*/src/**
       - packages/core/index.d.cts
       - packages/dashboard/ui/src/**
+      - packages/dashboard/ui/license-overrides/**
       - package.json
       - yarn.lock
       - .yarnrc.yml
@@ -54,6 +60,7 @@ on:
       - packages/*/src/**
       - packages/core/index.d.cts
       - packages/dashboard/ui/src/**
+      - packages/dashboard/ui/license-overrides/**
       - package.json
       - yarn.lock
       - .yarnrc.yml
@@ -86,26 +93,20 @@ jobs:
           node-version: '26'
           cache: 'yarn'
 
-      # check-samples type-checks every sample against the package sources,
-      # resolved through the root workspace links, and runs the root
-      # formatter. No native build: the samples only need the types.
-      - name: Install root dependencies
+      # One install for the site and the packages: check-samples type-checks
+      # every sample against the package sources, resolved through the root
+      # workspace links, and runs the root formatter. No native addon build:
+      # the samples only need the types.
+      - name: Install dependencies
         working-directory: .
         run: yarn install --immutable
 
-      # The Vite+ version comes from website/package.json (`vite-plus`).
+      # The Vite+ version comes from the root catalog (`.yarnrc.yml`).
       - name: Setup Vite+
         uses: voidzero-dev/setup-vp@v1
         with:
-          working-directory: website
           node-manager: false
           run-install: false
-
-      - name: Install dependencies
-        run: vp install --frozen-lockfile
-
-      - name: Generate Void types
-        run: vp exec void prepare
 
       - name: Build
         run: vp run build

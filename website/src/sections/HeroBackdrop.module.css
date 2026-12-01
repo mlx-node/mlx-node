@@ -1,0 +1,29 @@
+/* The band from the header line to about a third into the Chat window; the mask fades it into the page. */
+.mesh {
+  --mesh-base: var(--background);
+  --mesh-1: #e0ecdb;
+  --mesh-2: #dee3ef;
+  --mesh-3: #fbe6c9;
+  --mesh-4: #f7d6c1;
+  z-index: -1;
+  bottom: auto;
+  height: 900px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
+  mask-image: linear-gradient(to bottom, #000 55%, transparent);
+}
+
+/* Dark: from the OS setting before the theme script runs (and with no script), and from the theme switch. */
+@media (prefers-color-scheme: dark) {
+  :global(:root:not([data-theme='light'])) .mesh {
+    --mesh-1: #1b271d;
+    --mesh-2: #1c2131;
+    --mesh-3: #2f2619;
+    --mesh-4: #3d2618;
+  }
+}
+:global(:root[data-theme='dark']) .mesh {
+  --mesh-1: #1b271d;
+  --mesh-2: #1c2131;
+  --mesh-3: #2f2619;
+  --mesh-4: #3d2618;
+}

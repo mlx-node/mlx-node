@@ -7,7 +7,6 @@ dist
 .env
 .env.*
 *.tsbuildinfo
-.yarn/install-state.gz
 
 # Written by scripts/syntax-palette.mjs before every build.
 src/styles/syntax.gen.css

@@ -26,10 +26,11 @@
   isolation: isolate;
 }
 
-/* A picture does not move. */
-:root *,
-:root *::before,
-:root *::after {
+/* A picture does not move. A live tile strip and the layer its hover card and viewer open in (LivePictures,
+   portal.site.tsx) move as in the app. */
+:root *:not([data-portato-live] *),
+:root *:not([data-portato-live] *)::before,
+:root *:not([data-portato-live] *)::after {
   animation: none !important;
   transition: none !important;
 }

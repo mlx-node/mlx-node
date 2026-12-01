@@ -1,6 +1,7 @@
 // Writes dist/client/third-party-notices.txt: the license text of every npm package whose code or font the client
 // build ships (the minifier drops license comments, and the woff2 subsets carry no license text), plus `extra` for
-// material that is not a bundled package. A shipped package with no license file fails the build.
+// material that is not a bundled package. A shipped package with no license file fails the build, unless `texts` names
+// a file that holds its license text.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -18,13 +19,19 @@ function packageRoot(file: string): string | null {
   return file.slice(0, at + NM.length) + name;
 }
 
-function licenseText(dir: string): string {
-  const file = readdirSync(dir).find((name) => LICENSE_FILES.has(name.toLowerCase()));
-  if (file === undefined) throw new Error(`third-party-notices: ${dir} ships in the site and has no license file`);
-  return readFileSync(join(dir, file), 'utf8').trim();
+function licenseText(dir: string, name: string, texts: Readonly<Record<string, string>>): string {
+  const file = readdirSync(dir).find((item) => LICENSE_FILES.has(item.toLowerCase()));
+  if (file !== undefined) return readFileSync(join(dir, file), 'utf8').trim();
+  const text = texts[name];
+  if (text === undefined) throw new Error(`third-party-notices: ${dir} ships in the site and has no license file`);
+  return readFileSync(text, 'utf8').trim();
 }
 
-export function thirdPartyNotices(extra: Array<{ title: string; file: string }>, preface: string): Plugin {
+export function thirdPartyNotices(
+  extra: Array<{ title: string; file: string }>,
+  preface: string,
+  texts: Readonly<Record<string, string>> = {},
+): Plugin {
   let root = '';
   return {
     name: 'mlx-site-third-party-notices',
@@ -51,7 +58,7 @@ export function thirdPartyNotices(extra: Array<{ title: string; file: string }>,
           name: string;
           version: string;
         };
-        const text = licenseText(dir);
+        const text = licenseText(dir, name, texts);
         byText.set(text, [...(byText.get(text) ?? []), `${name} ${version}`]);
       }
       for (const { title, file } of extra) {

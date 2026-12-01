@@ -1,8 +1,9 @@
-// Vite plugin: the Portato mocks import the app's real components, and two app modules are swapped for site files.
-// `shell/routes.tsx` imports every page of the app; `highlighted-code.tsx` starts a worker and cannot render on a
-// server. `swaps` maps a path under `root` to the file served in its place; a swap file may import the module it
-// stands in for (the swap is skipped for that importer). `forbid` lists modules no mock may reach: the build stops
-// and prints the import chain, so a mock never pulls the whole app (364 files) by accident.
+// Vite plugin: the Portato mocks import the app's real components, and some app modules are swapped for site files
+// (vite.config.ts says why for each). `swaps` maps a path under `root` to the file served in its place; a swap file
+// may import the module it stands in for (the swap is skipped for that importer, and only for it). `packages` does
+// the same for a bare package name.
+// `forbid` lists modules no mock may reach: the build stops and prints the import chain, so a mock never pulls the
+// whole app (364 files) by accident.
 import { existsSync } from 'node:fs';
 import { dirname, resolve as resolvePath } from 'node:path';
 
@@ -17,6 +18,8 @@ export interface PortatoSwapOptions {
   swaps: Record<string, string>;
   /** Paths under `root` no import may reach. */
   forbid: readonly string[];
+  /** Bare package name -> absolute path of the file served in its place. */
+  packages?: Record<string, string>;
 }
 
 function withoutQuery(id: string): string {
@@ -28,6 +31,7 @@ export function portatoSwap(options: PortatoSwapOptions): Plugin {
   const swaps = new Map<string, string>();
   for (const [path, target] of Object.entries(options.swaps)) swaps.set(`${options.root}/${path}`, target);
   const forbidden = new Set(options.forbid.map((path) => `${options.root}/${path}`));
+  const packages = new Map(Object.entries(options.packages ?? {}));
   /** The first importer seen for each file: the chain printed when a forbidden module is reached. */
   const parents = new Map<string, string>();
 
@@ -48,6 +52,8 @@ export function portatoSwap(options: PortatoSwapOptions): Plugin {
       if (importer === undefined) return undefined;
       const from = withoutQuery(importer);
       const bare = withoutQuery(source);
+      const packageSwap = packages.get(bare);
+      if (packageSwap !== undefined) return from === packageSwap ? undefined : packageSwap;
       if (!(bare.startsWith('.') || bare.startsWith('/'))) return undefined;
       const base = bare.startsWith('/') ? bare : resolvePath(dirname(from), bare);
       for (const ext of EXTENSIONS) {

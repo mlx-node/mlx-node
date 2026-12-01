@@ -25,18 +25,17 @@
     "@fontsource/geist": "5.3.0",
     "@fontsource/inter": "5.3.0",
     "@resvg/resvg-js": "2.6.2",
-    "@shikijs/engine-javascript": "4.6.0",
-    "@shikijs/langs": "4.6.0",
-    "@shikijs/primitive": "4.6.0",
     "@tailwindcss/vite": "4.3.5",
-    "@types/node": "26.6.11",
+    "@types/node": "catalog:",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "satori": "0.64.2",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
-    "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
-    "vite-plus": "1.8.0"
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
   },
-  "packageManager": "yarn@4.19.0"
+  "installConfig": {
+    "hoistingLimits": "workspaces"
+  }
 }
