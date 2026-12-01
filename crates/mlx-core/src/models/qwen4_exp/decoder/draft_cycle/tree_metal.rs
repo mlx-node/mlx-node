@@ -1,0 +1,2309 @@
+//! Metal scheduled solo verify tree (`T <= 16`, +SAM prompt lookup, greedy AND
+//! 4-child sampled Plackett-Luce tree) for `qwen4_exp`.
+//!
+//! Zero recurrent-state copies during verify:
+//! - Layer-1 PLE: `ple_hash_ids_tree` + `ple_conv_stateless_tree`, rebuilt along
+//!   `keep_nodes` on commit.
+//! - 36× GDN: `qwen4::metal::gdn_verify_tree_deferred` folds prior accepted
+//!   `prev_path_mask: u32` in registers and emits a lightweight tape; commit
+//!   arms `MetalPendingGdn { path_mask }` with ZERO GPU work.
+//! - 12× Paged QSA: depth-indexed RoPE + `qwen4::metal::paged_qsa_attention_tree_batch`
+//!   with exact AR sparse top-k parity across newly completed tree blocks (GPU-lazy
+//!   top-k merge + `HAS_PRE_TAIL_MASK` upper bits in `tree_ancestors`); commit compacts
+//!   paged KV via `compact_kv_path_for` (`kv_mode = 2` BF16 / `kv_mode = 4` INT8) and
+//!   rebuilds `index_blocks` / `index_tail` along `keep_nodes`.
+//! - Final head: pure-greedy unmasked turns call `lm_head_greedy` directly
+//!   without materializing `[T, 248320]` logits; 4-child sampled turns call
+//!   `submit_sampled_tree_rows` (`mlx_dflash2_sampled_tree_rows`).
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use napi::{Error, Result};
+
+use super::super::super::Inner;
+use super::super::super::paged;
+use super::super::*;
+use super::tree_cuda::{env_flag_default, env_qwen4_tree_fixed_max_nodes};
+use super::{DRAFT_VERIFY_ROWS, follow_history, ring_rows};
+use crate::array::{DType, MxArray};
+use crate::engine::backend::DsparkTreeGreedyResult;
+use crate::engine::hybrid_scheduler::{
+    HybridSchedulerBackend, ScheduledSoloTreeVerifyRequest, ScheduledSoloTreeVerifyResult,
+};
+use crate::engine::penalties::mask_suppressed_token;
+use crate::models::inkling2::sampled_tree::{
+    build_sampled_verify_tree_with_budget, finalize_sampled_tree_walk_deferred,
+    plan_sampled_verify_tree_size, sampled_tree_params_supported, submit_sampled_tree_rows,
+};
+use crate::models::qwen3_5::verify_tree::cuda::{
+    TreeLookupSource, finalize_tree_greedy_walk, prepare_tree_lookup,
+};
+use crate::models::qwen3_5::verify_tree::{
+    MAX_TREE_NODES, TreeDeviceViews, VerifyTree, build_verify_tree, build_verify_tree_cost_aware,
+};
+use crate::sampling::is_greedy_temperature;
+use crate::transformer::paged_kv_cache_adapter::SeqId;
+
+/// Zero-clone speculative tree ticket held across `try_verify_scheduled_solo_tree`
+/// -> `commit_scheduled_solo_verify_tree` (or `abort_scheduled_solo_verify_tree`).
+pub(in super::super::super) struct MetalTreeVerifyTicket {
+    pub(super) base_history_len: usize,
+    pub(super) tree_tokens: Vec<u32>,
+    pub(super) hidden_rows: Vec<MxArray>,
+    pub(super) ple_tapes: Vec<Option<PleVerifyTape>>,
+    pub(super) gdn_tapes: Vec<Option<GdnVerifyTape>>,
+    pub(super) qsa_tapes: Vec<Option<QsaVerifyTape>>,
+    pub(super) taps: Option<TappedRows>,
+    pub(super) logits: MxArray,
+}
+
+impl MetalTreeVerifyTicket {
+    fn arrays(&self) -> Vec<&MxArray> {
+        let mut out = Vec::new();
+        out.extend(self.hidden_rows.iter());
+        for tape in self.ple_tapes.iter().flatten() {
+            if let Some(pre) = &tape.pre_conv {
+                out.push(pre);
+            }
+            out.push(&tape.conv_in);
+        }
+        for tape in self.gdn_tapes.iter().flatten() {
+            out.extend(tape.arrays());
+        }
+        for tape in self.qsa_tapes.iter().flatten() {
+            out.extend(tape.pre_index_tail.iter());
+            out.push(&tape.ik_rows);
+        }
+        if let Some(taps) = &self.taps {
+            out.extend(taps.hidden.iter());
+        }
+        out
+    }
+}
+
+/// Open uncommitted scheduled solo verify-tree cycle stored on `DraftLane`.
+pub(in super::super) struct OpenMetalSoloTree {
+    pub(super) anchor_pos: usize,
+    pub(super) tree_len: usize,
+    pub(super) ticket: MetalTreeVerifyTicket,
+}
+
+impl Decoder {
+    /// Whether this decoder can run the AOT Metal paged verify-tree kernels.
+    pub(super) fn metal_tree_capable(&self) -> bool {
+        let c = &self.config;
+        let ple_ok = c.ple_layer_ids.is_empty()
+            || (c.ple_conv_kernel_size == 4 && c.ngram_size == 3 && c.hc_count == 4);
+        self.paged.is_some()
+            && crate::accelerator::host_has_metal()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && self.weights.plan.direct
+            && !self.weights.direct_fill_pass()
+            && self.yarn.is_none()
+            && (
+                c.linear_num_key_heads,
+                c.linear_num_value_heads,
+                c.linear_key_head_dim,
+                c.linear_value_head_dim,
+            ) == (16, 48, 128, 128)
+            && c.linear_conv_kernel_dim == 4
+            && matches!(c.head_dim, 128 | 256)
+            && c.indexer_compress_ratio > 0
+            && c.indexer_compress_ratio <= 16
+            && c.indexer_budget >= c.indexer_compress_ratio
+            && c.output_gate_type == "sigmoid"
+            && c.rms_norm_eps.is_finite()
+            && c.rms_norm_eps > 0.0
+            && ple_ok
+            && env_flag_default("MLX_QWEN4_TREE", true)
+    }
+
+    /// Execute one single-sequence Metal verify-tree forward pass (`T in 1..=16`)
+    /// without mutating `caches[i]`, `metal_pending_gdn[i]`, `history`, or
+    /// `last_chunk_hidden`. Only `adapter.record_tokens` + KV pool writes occur;
+    /// on any error, `record_tokens` is rolled back cleanly.
+    pub(in super::super::super) fn verify_tree_metal(
+        &mut self,
+        seq: SeqId,
+        tree: &VerifyTree,
+        views: &TreeDeviceViews,
+        greedy_argmax: bool,
+        capture_taps: bool,
+    ) -> Result<(MxArray, MetalTreeVerifyTicket)> {
+        let t = tree.len();
+        if t == 0 || t > MAX_TREE_NODES {
+            return Err(Error::from_reason(format!(
+                "Qwen4 Metal verify tree width {t} outside 1..={MAX_TREE_NODES}"
+            )));
+        }
+        if self.has_media_rope() || self.yarn.is_some() {
+            return Err(Error::from_reason(
+                "Qwen4 Metal verify tree does not support MRoPE or YaRN",
+            ));
+        }
+        let base = self.history.len();
+        if base + t > self.context_window
+            || tree
+                .tokens
+                .iter()
+                .any(|&tok| tok as usize >= self.config.vocab_size)
+        {
+            return Err(Error::from_reason(
+                "Qwen4 Metal verify tree tokens exceed vocabulary or context window",
+            ));
+        }
+        self.settle_cuda_pending_gdn()?;
+        self.rotary_tables.get_mut().clear();
+        let started = Instant::now();
+        self.verification = Some(Vec::new());
+        if self.verify_routes_on_device() {
+            self.device_routes = DeviceRouteMode::DirectIdentity;
+        }
+        self.index_planes = Some(Vec::new());
+        let prev_pass = std::mem::replace(&mut self.decode_pass, true);
+        let mut recorded = false;
+        let result = (|| -> Result<(MxArray, MetalTreeVerifyTicket)> {
+            if cfg!(target_os = "macos") {
+                self.weights.check_forward_headroom()?;
+            }
+            self.paged_chunk_start = base;
+            {
+                let adapter = self.paged.as_mut().ok_or_else(|| {
+                    Error::from_reason("Qwen4 Metal verify tree has no paged cache")
+                })?;
+                adapter.activate_request(seq).map_err(Error::from_reason)?;
+                if adapter.request_tokens() != self.history {
+                    return Err(Error::from_reason(
+                        "Qwen4 Metal verify tree frontier mismatch",
+                    ));
+                }
+                adapter
+                    .record_tokens(&tree.tokens)
+                    .map_err(Error::from_reason)?;
+                recorded = true;
+            }
+            self.verify_tree_metal_pass(seq, base, tree, views, greedy_argmax, capture_taps)
+        })();
+        self.decode_pass = prev_pass;
+        self.verification = None;
+        self.device_routes = DeviceRouteMode::Off;
+        self.index_planes = None;
+        self.rotary_tables.get_mut().clear();
+        if result.is_ok() {
+            self.observe_pass(t, started.elapsed());
+        } else {
+            crate::array::synchronize();
+            if let Some(adapter) = &mut self.paged {
+                adapter.discard_pending_pool_writes();
+                if recorded && adapter.activate_request(seq).is_ok() {
+                    let _ = adapter.rollback_last_tokens(t as u32);
+                }
+            }
+        }
+        result
+    }
+
+    fn verify_tree_metal_pass(
+        &mut self,
+        seq: SeqId,
+        base: usize,
+        tree: &VerifyTree,
+        views: &TreeDeviceViews,
+        greedy_argmax: bool,
+        capture_taps: bool,
+    ) -> Result<(MxArray, MetalTreeVerifyTicket)> {
+        let c = self.config.clone();
+        let layers = c.num_hidden_layers;
+        let t = tree.len();
+
+        // Prefetch token embeddings and tree PLE rows ahead of layer 0.
+        self.prefetch_window_rows(&tree.tokens, &[], true)?;
+        self.prefetch_tree_ple_rows(&tree.tokens, &tree.parent)?;
+        let emb_key = self.key("embed_tokens.weight", "token_embd.weight");
+        let rows: Vec<usize> = tree.tokens.iter().map(|&tok| tok as usize).collect();
+        let emb = self.weights.lookup_rows(&emb_key, &rows)?.reshape(&[
+            1,
+            t as i64,
+            c.hidden_size as i64,
+        ])?;
+        let mut x = MxArray::tile(&emb, &[1, 1, c.hc_count as i32])?;
+        let dtype = x.dtype()?;
+
+        let tap_layers: Vec<usize> = if capture_taps {
+            self.hidden_tap_layers()
+                .map(<[usize]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut tap_buffers: Vec<Option<MxArray>> = vec![None; tap_layers.len()];
+
+        // Build tree-invariant QSA metadata ONCE across all 12 QSA layers.
+        let (page_size, block_tables, tree_slot_mapping) = {
+            let adapter = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 Metal verify tree has no paged cache"))?;
+            let page_size = adapter.block_size() as usize;
+            let table = adapter
+                .block_table_for(seq)
+                .ok_or_else(|| Error::from_reason("Qwen4 Metal verify tree missing block table"))?;
+            let bt = self.gather_block_cache.borrow_mut().get_or_build_row(
+                table,
+                page_size,
+                base + t,
+            )?;
+            let mut slots = Vec::with_capacity(t);
+            for j in 0..t {
+                let slot = table
+                    .absolute_slot_index((base + j) as u32)
+                    .ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "Qwen4 Metal verify tree missing slot for token {}",
+                            base + j
+                        ))
+                    })?;
+                slots.push(slot);
+            }
+            let slot_mapping = MxArray::from_int64(&slots, &[t as i64])?;
+            (page_size, bt, slot_mapping)
+        };
+        let tree_positions: Vec<[i64; 3]> = tree
+            .depth
+            .iter()
+            .map(|&d| [base as i64 + i64::from(d); 3])
+            .collect();
+        let tree_positions_i32_vals: Vec<i32> = tree
+            .depth
+            .iter()
+            .map(|&d| {
+                i32::try_from(base as i64 + i64::from(d)).map_err(|_| {
+                    Error::from_reason(format!(
+                        "Qwen4 Metal verify tree position overflow at base={base} depth={d}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tree_positions_i32 = MxArray::from_int32(&tree_positions_i32_vals, &[t as i64])?;
+        let row_to_lane = MxArray::from_int32(&vec![0i32; t], &[t as i64])?;
+        let query_ends_vals: Vec<i32> = (0..t).map(|j| (base + j + 1) as i32).collect();
+        let query_ends = MxArray::from_int32(&query_ends_vals, &[t as i64])?;
+        let tree_anchors = MxArray::from_int32(&vec![base as i32; t], &[t as i64])?;
+        let max_active_tokens = base + t;
+
+        let mut ple_tapes: Vec<Option<PleVerifyTape>> = (0..layers).map(|_| None).collect();
+        let mut gdn_tapes: Vec<Option<GdnVerifyTape>> = (0..layers).map(|_| None).collect();
+        let mut qsa_tapes: Vec<Option<QsaVerifyTape>> = (0..layers).map(|_| None).collect();
+
+        let direct_metal = self.weights.direct_identity_ready(layers)
+            && crate::engine::persistence::compiled_forward_backend_available();
+        let mut next_normed: Option<MxArray> = None;
+
+        for i in 0..layers {
+            let has_ple = c.ple_layer_ids.contains(&(i + 1));
+            let layer_x = if has_ple {
+                let width = x.shape_at(2)?;
+                let ple_emb = self.ple_embeddings_tree(&tree.tokens, &tree.parent, i, dtype)?;
+                let (key, value) = self.ple_projections(&ple_emb, i)?;
+                let pre_conv = self.caches[i].ple_conv.clone();
+                let (out, conv_in_2d) = if let Some((fused_out, fused_conv_in)) = self
+                    .ple_mix_tree_metal(&x, &key, &value, i, pre_conv.as_ref(), &views.parent_i32)?
+                {
+                    (fused_out, fused_conv_in)
+                } else {
+                    let (gated_value, conv_in) = self.ple_pre_conv(&x, &key, &value, i)?;
+                    let convolved =
+                        self.ple_conv_stateless_tree(&conv_in, pre_conv.as_ref(), &tree.parent, i)?;
+                    let out = x.add(&gated_value.add(&convolved)?)?;
+                    (out, conv_in.reshape(&[t as i64, width])?)
+                };
+                ple_tapes[i] = Some(PleVerifyTape {
+                    pre_conv,
+                    conv_in: conv_in_2d,
+                });
+                out
+            } else {
+                x.clone()
+            };
+
+            let (mixed, gate) = self.hyper_rows(
+                &layer_x,
+                &format!("layers.{i}.attn_hyper_connection"),
+                &format!("blk.{i}.hc_attn"),
+                true,
+                if has_ple { None } else { next_normed.as_ref() },
+            )?;
+
+            let branch = if c.linear(i) {
+                let p = format!("layers.{i}.linear_attn");
+                let g = format!("blk.{i}");
+                let projections = self.gdn_projections(&mixed, &p, &g)?;
+                let (out, tape) = self.gdn_verify_tree_metal_layer(&projections, views, i)?;
+                gdn_tapes[i] = Some(tape);
+                self.linear_rows(
+                    &out,
+                    &format!("{p}.out_proj.weight"),
+                    &format!("{g}.ssm_out.weight"),
+                )?
+            } else {
+                let projections = self.attention_projections(&mixed, i)?;
+                let (out, tape) = self.qsa_verify_tree_metal_layer(
+                    seq,
+                    base,
+                    dtype,
+                    tree,
+                    &projections,
+                    &tree_positions,
+                    &tree_positions_i32,
+                    &tree_slot_mapping,
+                    &block_tables,
+                    &row_to_lane,
+                    &query_ends,
+                    &views.mask_u32,
+                    &tree_anchors,
+                    page_size,
+                    max_active_tokens,
+                    i,
+                )?;
+                qsa_tapes[i] = Some(tape);
+                self.linear_rows(
+                    &out,
+                    &format!("layers.{i}.self_attn.o_proj.weight"),
+                    &format!("blk.{i}.attn_output.weight"),
+                )?
+            };
+
+            let gate = gate
+                .ok_or_else(|| Error::from_reason("Qwen4 tree attention missing injection gate"))?;
+            let (after_attn, mlp_normed) =
+                self.inject_for_mlp(&layer_x, &branch, &gate, i, true)?;
+            let (mixed_mlp, mlp_gate) = self.hyper_rows(
+                &after_attn,
+                &format!("layers.{i}.mlp_hyper_connection"),
+                &format!("blk.{i}.hc_ffn"),
+                true,
+                mlp_normed.as_ref(),
+            )?;
+            let mlp_branch = self.moe_rows(&mixed_mlp, i)?;
+            let mlp_gate = mlp_gate
+                .ok_or_else(|| Error::from_reason("Qwen4 tree MLP missing injection gate"))?;
+            let (next, carried_normed) =
+                self.inject_for_next_layer_or_output(&after_attn, &mlp_branch, &mlp_gate, i)?;
+
+            if !tap_layers.is_empty()
+                && let Some(slot) = tap_layers.iter().position(|&l| l == i)
+            {
+                let mean = hidden_taps::stream_mean(&next, c.hc_count, c.hidden_size)?;
+                tap_buffers[slot] = Some(mean);
+            }
+            if !direct_metal || matches!(i, 0 | 3 | 23) {
+                if let Some(ref normed) = carried_normed {
+                    self.submit(&[&next, normed], "qwen4::decoder::verify_tree_layer")?;
+                } else {
+                    self.submit(&[&next], "qwen4::decoder::verify_tree_layer")?;
+                }
+            }
+            x = next;
+            next_normed = carried_normed;
+        }
+
+        super::super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
+        let (mixed, _) = self.hyper_rows(
+            &x,
+            "hyper_connection_mixer",
+            "output_hc",
+            false,
+            next_normed.as_ref(),
+        )?;
+        let logits = if greedy_argmax {
+            if let Some(ids) = self.lm_head_greedy(&mixed)? {
+                ids
+            } else {
+                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                    .reshape(&[t as i64, -1])?
+                    .argmax(-1, Some(false))?
+            }
+        } else {
+            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                .reshape(&[t as i64, -1])?
+        };
+
+        let mut hidden_rows = Vec::with_capacity(t);
+        for j in 0..t {
+            hidden_rows.push(x.slice_axis(1, j as i64, j as i64 + 1)?);
+        }
+        let taps = if !tap_layers.is_empty() {
+            let hidden = tap_buffers
+                .into_iter()
+                .zip(&tap_layers)
+                .map(|(buf, &layer)| {
+                    buf.ok_or_else(|| {
+                        Error::from_reason(format!(
+                            "Qwen4 verify_tree tap at layer {layer} was not taken"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(TappedRows {
+                first: base,
+                hidden,
+            })
+        } else {
+            None
+        };
+
+        let ticket = MetalTreeVerifyTicket {
+            base_history_len: base,
+            tree_tokens: tree.tokens.clone(),
+            hidden_rows,
+            ple_tapes,
+            gdn_tapes,
+            qsa_tapes,
+            taps,
+            logits: logits.clone(),
+        };
+
+        let routes = self.device_routes.take_tentative();
+        let planes = self.index_planes.take().unwrap_or_default();
+        if routes.is_none() && direct_metal {
+            let pool_arrays = self.all_pending_pool_write_arrays();
+            let mut flush_list: Vec<&MxArray> = Vec::new();
+            if greedy_argmax && logits.dtype()? == DType::Int32 {
+                // Fused `lm_head_greedy` emits final `[T]` Int32 IDs directly:
+                // co-schedule with Layers 24..47 + tapes + pool writes so the
+                // caller's wait joins a single command buffer.
+                flush_list.push(&logits);
+            }
+            flush_list.push(&x);
+            flush_list.extend(self.caches.iter().flat_map(LayerCache::arrays));
+            flush_list.extend(ticket.arrays());
+            flush_list.extend(planes.iter());
+            flush_list.extend(pool_arrays.iter());
+            MxArray::flush_graph_barrier_with_context(&flush_list, "qwen4::decoder::verify_tree")?;
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_tree has no paged cache"))?
+                .async_eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+        } else {
+            let mut completed: Vec<&MxArray> = Vec::new();
+            completed.push(&logits);
+            completed.push(&x);
+            completed.extend(self.caches.iter().flat_map(LayerCache::arrays));
+            completed.extend(ticket.arrays());
+            completed.extend(planes.iter());
+            MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::verify_tree")?;
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_tree has no paged cache"))?
+                .eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+        }
+        Ok((logits, ticket))
+    }
+
+    fn gdn_verify_tree_metal_layer(
+        &mut self,
+        projections: &GdnProjections,
+        views: &TreeDeviceViews,
+        i: usize,
+    ) -> Result<(MxArray, GdnVerifyTape)> {
+        let c = self.config.clone();
+        let nh = c.linear_num_value_heads as i64;
+        let kh = c.linear_num_key_heads as i64;
+        let kd = c.linear_key_head_dim as i64;
+        let vd = c.linear_value_head_dim as i64;
+        let hist_len = (c.linear_conv_kernel_dim - 1) as i64;
+        let width = 2 * kh * kd + nh * vd;
+        let p = format!("layers.{i}.linear_attn");
+        let g = format!("blk.{i}");
+        let conv_w = self.dense(
+            &format!("{p}.conv1d.weight"),
+            &format!("{g}.ssm_conv1d.weight"),
+        )?;
+        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
+        let norm_w = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+
+        let state_in = match &self.caches[i].recurrent {
+            Some(s) => s.clone(),
+            None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+        };
+        let conv_in = match &self.caches[i].conv {
+            Some(h) => h.reshape(&[1, hist_len, width])?,
+            None => MxArray::zeros(&[1, hist_len, width], Some(DType::BFloat16))?,
+        };
+
+        let (prev_qkv, prev_k, prev_v, prev_g, prev_beta, prev_mask) = if let Some(pend) =
+            self.metal_pending_gdn.get(i).and_then(Option::as_ref)
+            && pend.path_mask != 0
+        {
+            (
+                pend.qkv.clone(),
+                pend.k.clone(),
+                pend.v.clone(),
+                pend.g.clone(),
+                pend.beta.clone(),
+                pend.path_mask,
+            )
+        } else {
+            (
+                MxArray::zeros(&[1, width], Some(DType::BFloat16))?,
+                MxArray::zeros(&[1, kh, kd], Some(DType::BFloat16))?,
+                MxArray::zeros(&[1, nh, vd], Some(DType::BFloat16))?,
+                MxArray::zeros(&[1, nh], Some(DType::Float32))?,
+                MxArray::zeros(&[1, nh], Some(DType::Float32))?,
+                0u32,
+            )
+        };
+        let prev_mask_arr = MxArray::from_uint32(&[prev_mask], &[1])?;
+        let res = crate::kernels::qwen4::metal::gdn_verify_tree_deferred(
+            &projections.qkv,
+            &projections.z,
+            &projections.a,
+            &projections.b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &state_in,
+            &conv_in,
+            &prev_qkv,
+            &prev_k,
+            &prev_v,
+            &prev_g,
+            &prev_beta,
+            &prev_mask_arr,
+            &views.mask_u32,
+            &views.conv_taps_i32,
+            c.rms_norm_eps,
+            self.gguf(),
+            c.output_gate_type == "sigmoid",
+        )?
+        .ok_or_else(|| Error::from_reason("Qwen4 Metal gdn_verify_tree_deferred declined"))?;
+
+        let t = views.tree_len as i64;
+        let qkv_2d = projections.qkv.reshape(&[t, width])?;
+        let tape = GdnVerifyTape::Deferred {
+            settled_state: res.state_out,
+            settled_conv: res.conv_out.reshape(&[hist_len, width])?,
+            qkv: qkv_2d,
+            k: res.k_tape,
+            v: res.v_tape,
+            g: res.g_tape,
+            beta: res.beta_tape,
+        };
+        Ok((res.out, tape))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_verify_tree_metal_layer(
+        &mut self,
+        seq: SeqId,
+        base: usize,
+        dtype: DType,
+        tree: &VerifyTree,
+        projections: &AttentionProjections,
+        tree_positions: &[[i64; 3]],
+        tree_positions_i32: &MxArray,
+        tree_slot_mapping: &MxArray,
+        block_tables: &MxArray,
+        row_to_lane: &MxArray,
+        query_ends: &MxArray,
+        tree_ancestors: &MxArray,
+        tree_anchors: &MxArray,
+        page_size: usize,
+        max_active_tokens: usize,
+        i: usize,
+    ) -> Result<(MxArray, QsaVerifyTape)> {
+        let c = self.config.clone();
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let hd = c.head_dim as i64;
+        let nh = c.num_attention_heads as i64;
+        let kh = c.num_key_value_heads as i64;
+        let ih = c.indexer_n_heads as i64;
+        let id = c.indexer_head_dim as i64;
+        let ratio = c.indexer_compress_ratio;
+        if ratio == 0 || ratio > 16 || c.indexer_budget < ratio {
+            return Err(Error::from_reason(format!(
+                "Qwen4 Metal tree QSA unsupported indexer config: ratio={ratio} budget={}",
+                c.indexer_budget
+            )));
+        }
+        let topk = c.indexer_budget / ratio;
+        let t = tree_positions.len();
+
+        let ik_rows = projections.ik.reshape(&[t as i64, id])?;
+        let layer = self.pool_layer(i);
+        let q_all = if let Some(q_fused) = self.metal_qsa_qkv_prep_store_indexed(
+            i,
+            layer,
+            &projections.qg,
+            &projections.k,
+            &projections.v,
+            tree_slot_mapping,
+            tree_positions,
+            false,
+            Some(tree_positions_i32),
+        )? {
+            q_fused
+        } else {
+            let qg_all = projections.qg.reshape(&[1, t as i64, nh, 2 * hd])?;
+            let q_pre = qg_all
+                .slice_axis(3, 0, hd)?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let k_pre = projections
+                .k
+                .reshape(&[1, t as i64, kh, hd])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+            let v_all = projections
+                .v
+                .reshape(&[1, t as i64, kh, hd])?
+                .transpose(Some(&[0, 2, 1, 3]))?;
+
+            let q_normed = self.norm(
+                &q_pre,
+                &format!("{p}.q_norm.weight"),
+                &format!("{g}.attn_q_norm.weight"),
+                c.head_dim,
+                true,
+            )?;
+            let k_normed = self.norm(
+                &k_pre,
+                &format!("{p}.k_norm.weight"),
+                &format!("{g}.attn_k_norm.weight"),
+                c.head_dim,
+                true,
+            )?;
+            let q_all = self.apply_rotary_explicit(&q_normed, tree_positions.to_vec(), false)?;
+            let k_all = self.apply_rotary_explicit(&k_normed, tree_positions.to_vec(), false)?;
+
+            let k_write = k_all
+                .transpose(Some(&[0, 2, 1, 3]))?
+                .reshape(&[t as i64, kh, hd])?;
+            let v_write = v_all
+                .transpose(Some(&[0, 2, 1, 3]))?
+                .reshape(&[t as i64, kh, hd])?;
+
+            let adapter = self
+                .paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 tree QSA lost paged cache"))?;
+            adapter.activate_request(seq).map_err(Error::from_reason)?;
+            paged::write_rows(adapter, layer, &k_write, &v_write, base as u32, base as u32)?;
+            q_all
+        };
+
+        // Exact AR sparse QSA mask parity without mutating `index_blocks` or
+        // `index_tail` during tree verify:
+        // - Node `j` has `nb[j] = (base + depth[j] + 1) / ratio` complete blocks.
+        // - Regime 1 (`!any_sparse`): all rows dense, zero indexer work.
+        // - Regime 2 (`any_sparse` && no sparse row completes a new block):
+        //   `pre_index_blocks` is already the exact complete block set for every
+        //   row; run `paged_indexer_select` directly.
+        // - Regime 3 (`any_sparse` && >= 1 sparse row completes `extra >= 1` new
+        //   blocks): GPU-lazy top-k merge of `top_k(old) U new_blocks(j)` with
+        //   exact earliest-block-ID tie-breaking, setting evicted old slots to
+        //   `-1` and clearing losing new blocks' bits in `eff_tree_ancestors`
+        //   (with bit 31 = `HAS_PRE_TAIL_MASK` and bits 16..30 for pre-tail).
+        let pre_index_blocks = self.caches[i].index_blocks;
+        let pre_index_tail = self.caches[i].index_tail.clone();
+        let tail_len = pre_index_tail.len();
+        if tail_len >= ratio || pre_index_blocks * ratio + tail_len != base {
+            return Err(Error::from_reason(format!(
+                "Qwen4 tree QSA indexer state mismatch: pre_blocks={pre_index_blocks} ratio={ratio} tail={tail_len} base={base}"
+            )));
+        }
+
+        let mut nb_per_row = Vec::with_capacity(t);
+        let mut dense_mode_vals = Vec::with_capacity(t);
+        let mut any_sparse = false;
+        let mut max_extra_sparse = 0usize;
+        for &depth_i32 in &tree.depth {
+            let depth = usize::try_from(depth_i32).map_err(|_| {
+                Error::from_reason(format!("Qwen4 Metal tree invalid depth {depth_i32}"))
+            })?;
+            let nb = (base + depth + 1) / ratio;
+            nb_per_row.push(nb);
+            if nb > topk {
+                any_sparse = true;
+                dense_mode_vals.push(0i32);
+                max_extra_sparse = max_extra_sparse.max(nb - pre_index_blocks);
+            } else {
+                dense_mode_vals.push(1i32);
+            }
+        }
+
+        let (dense_arr, selected_blocks, eff_tree_ancestors) = if !any_sparse {
+            (
+                MxArray::from_int32(&vec![1i32; t], &[t as i64])?,
+                MxArray::zeros(&[t as i64, 1], Some(DType::Int32))?,
+                tree_ancestors.clone(),
+            )
+        } else {
+            let iq_rot_bf16 = if let Some(iq_fused) = self.metal_block_indexer_q_prep_explicit(
+                i,
+                &projections.iq,
+                tree_positions,
+                false,
+                Some(tree_positions_i32),
+                None,
+            )? {
+                iq_fused
+            } else {
+                let iq_4d = projections
+                    .iq
+                    .reshape(&[1, t as i64, ih, id])?
+                    .transpose(Some(&[0, 2, 1, 3]))?;
+                let iq_norm = self.norm(
+                    &iq_4d,
+                    &format!("{p}.indexer.q_layernorm.weight"),
+                    &format!("{g}.indexer.q_norm.weight"),
+                    c.indexer_head_dim,
+                    true,
+                )?;
+                self.apply_rotary_explicit(&iq_norm, tree_positions.to_vec(), false)?
+                    .transpose(Some(&[0, 2, 1, 3]))?
+                    .reshape(&[t as i64, ih, id])?
+            };
+            let idx_scale = (1.0f32 / (c.indexer_head_dim as f32).sqrt()) as f64;
+            let plane_opt = self
+                .paged
+                .as_ref()
+                .and_then(|a| a.index_pool_array(layer).ok());
+
+            if max_extra_sparse == 0 {
+                // Regime 2: every sparse node sees `nb == pre_index_blocks > topk`.
+                let mut selected_opt: Option<MxArray> = None;
+                if dtype == DType::BFloat16
+                    && c.indexer_n_heads == 4
+                    && c.indexer_head_dim == 128
+                    && let Some(plane) = plane_opt.as_ref()
+                {
+                    let nb_arr =
+                        MxArray::from_int32(&vec![pre_index_blocks as i32; t], &[t as i64])?;
+                    selected_opt = crate::kernels::qwen4::metal::paged_indexer_select(
+                        &iq_rot_bf16,
+                        plane,
+                        block_tables,
+                        row_to_lane,
+                        &nb_arr,
+                        topk,
+                        pre_index_blocks,
+                    )?;
+                }
+                let selected = if let Some(sel) = selected_opt {
+                    sel
+                } else {
+                    let index_keys = self
+                        .paged
+                        .as_ref()
+                        .ok_or_else(|| Error::from_reason("Qwen4 tree QSA lost paged cache"))?
+                        .index_rows(layer, pre_index_blocks as u32)
+                        .map_err(Error::from_reason)?;
+                    let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
+                    let iq_rot_f32 = iq_rot_bf16.astype(DType::Float32)?;
+                    let scores = iq_rot_f32
+                        .matmul(&blocks_t)?
+                        .clip(Some(0.0), None)?
+                        .sum(Some(&[1]), Some(false))?
+                        .mul_scalar(idx_scale)?;
+                    scores
+                        .argpartition(-(topk as i32), Some(-1))?
+                        .slice_axis(1, (pre_index_blocks - topk) as i64, pre_index_blocks as i64)?
+                        .astype(DType::Int32)?
+                        .sort(Some(1))?
+                };
+                (
+                    MxArray::from_int32(&dense_mode_vals, &[t as i64])?,
+                    selected,
+                    tree_ancestors.clone(),
+                )
+            } else {
+                // Regime 3: exact GPU-lazy top-k merge across newly completed blocks.
+                let iq_rot_f32 = iq_rot_bf16.astype(DType::Float32)?;
+                let (sel_old, scores_old) = if pre_index_blocks > topk {
+                    let mut selected_opt: Option<MxArray> = None;
+                    if dtype == DType::BFloat16
+                        && c.indexer_n_heads == 4
+                        && c.indexer_head_dim == 128
+                        && let Some(plane) = plane_opt.as_ref()
+                    {
+                        let nb_arr =
+                            MxArray::from_int32(&vec![pre_index_blocks as i32; t], &[t as i64])?;
+                        selected_opt = crate::kernels::qwen4::metal::paged_indexer_select(
+                            &iq_rot_bf16,
+                            plane,
+                            block_tables,
+                            row_to_lane,
+                            &nb_arr,
+                            topk,
+                            pre_index_blocks,
+                        )?;
+                    }
+                    if let Some(sel) = selected_opt {
+                        // Gather ONLY the `<= topk` selected old block keys from the paged
+                        // index plane (zero full-context scan).
+                        let old_keys = if let Some(plane) = plane_opt.as_ref() {
+                            gather_plane_blocks(plane, block_tables, &sel)?
+                        } else {
+                            let all_old = self
+                                .paged
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Error::from_reason("Qwen4 tree QSA lost paged cache")
+                                })?
+                                .index_rows(layer, pre_index_blocks as u32)
+                                .map_err(Error::from_reason)?;
+                            all_old.take(&sel.reshape(&[-1])?, 0)?.reshape(&[
+                                t as i64,
+                                topk as i64,
+                                id,
+                            ])?
+                        };
+                        let old_keys_t = old_keys
+                            .astype(DType::Float32)?
+                            .transpose(Some(&[0, 2, 1]))?;
+                        let scores = iq_rot_f32
+                            .matmul(&old_keys_t)?
+                            .clip(Some(0.0), None)?
+                            .sum(Some(&[1]), Some(false))?
+                            .mul_scalar(idx_scale)?;
+                        (sel, scores)
+                    } else {
+                        let index_keys = self
+                            .paged
+                            .as_ref()
+                            .ok_or_else(|| Error::from_reason("Qwen4 tree QSA lost paged cache"))?
+                            .index_rows(layer, pre_index_blocks as u32)
+                            .map_err(Error::from_reason)?;
+                        let blocks_t = index_keys.astype(DType::Float32)?.transpose(None)?;
+                        let all_scores = iq_rot_f32
+                            .matmul(&blocks_t)?
+                            .clip(Some(0.0), None)?
+                            .sum(Some(&[1]), Some(false))?
+                            .mul_scalar(idx_scale)?;
+                        let sel = all_scores
+                            .argpartition(-(topk as i32), Some(-1))?
+                            .slice_axis(
+                                1,
+                                (pre_index_blocks - topk) as i64,
+                                pre_index_blocks as i64,
+                            )?
+                            .astype(DType::Int32)?
+                            .sort(Some(1))?;
+                        let scores = all_scores.take_along_axis(&sel, 1)?;
+                        (sel, scores)
+                    }
+                } else {
+                    // Boundary case (`pre_index_blocks <= topk`): every old block fits in `sel_old`,
+                    // remaining slots padded with `-1` at score `-1.0`.
+                    let mut sel_row = Vec::with_capacity(topk);
+                    for b in 0..pre_index_blocks {
+                        sel_row.push(b as i32);
+                    }
+                    sel_row.resize(topk, -1i32);
+                    let sel_old = MxArray::tile(
+                        &MxArray::from_int32(&sel_row, &[1, topk as i64])?,
+                        &[t as i32, 1],
+                    )?;
+                    let scores_old = if pre_index_blocks == 0 {
+                        MxArray::full(
+                            &[t as i64, topk as i64],
+                            napi::Either::A(-1.0),
+                            Some(DType::Float32),
+                        )?
+                    } else {
+                        let old_keys = if let Some(plane) = plane_opt.as_ref() {
+                            let ids: Vec<i32> = (0..pre_index_blocks as i32).collect();
+                            let id_arr = MxArray::from_int32(&ids, &[1, pre_index_blocks as i64])?;
+                            gather_plane_blocks(plane, block_tables, &id_arr)?
+                                .reshape(&[pre_index_blocks as i64, id])?
+                        } else {
+                            self.paged
+                                .as_ref()
+                                .ok_or_else(|| {
+                                    Error::from_reason("Qwen4 tree QSA lost paged cache")
+                                })?
+                                .index_rows(layer, pre_index_blocks as u32)
+                                .map_err(Error::from_reason)?
+                        };
+                        let old_keys_t = old_keys.astype(DType::Float32)?.transpose(None)?;
+                        let valid_scores = iq_rot_f32
+                            .matmul(&old_keys_t)?
+                            .clip(Some(0.0), None)?
+                            .sum(Some(&[1]), Some(false))?
+                            .mul_scalar(idx_scale)?;
+                        if pre_index_blocks == topk {
+                            valid_scores
+                        } else {
+                            let pad = MxArray::full(
+                                &[t as i64, (topk - pre_index_blocks) as i64],
+                                napi::Either::A(-1.0),
+                                Some(DType::Float32),
+                            )?;
+                            MxArray::concatenate(&valid_scores, &pad, 1)?
+                        }
+                    };
+                    (sel_old, scores_old)
+                };
+
+                // Collect unique newly completed blocks across all sparse tree nodes.
+                struct NewTreeBlock {
+                    sources: Vec<i32>,
+                    start_pos: usize,
+                }
+                let max_extra = max_extra_sparse;
+                let mut unique_blocks: Vec<NewTreeBlock> = Vec::new();
+                let mut row_new_uid = vec![0i32; t * max_extra];
+                let mut row_new_valid = vec![0i32; t * max_extra];
+                let mut bmasks_per_e: Vec<Vec<u32>> = vec![vec![0u32; t]; max_extra];
+                let pre_tail_bits: u32 = if tail_len == 0 {
+                    0
+                } else {
+                    ((1u32 << tail_len) - 1) << 16
+                };
+                let mut init_anc_vals = Vec::with_capacity(t);
+
+                for j in 0..t {
+                    if nb_per_row[j] <= topk {
+                        init_anc_vals.push(tree.ancestors_mask[j]);
+                        continue;
+                    }
+                    init_anc_vals.push(0x8000_0000u32 | pre_tail_bits | tree.ancestors_mask[j]);
+                    let extra_j = nb_per_row[j] - pre_index_blocks;
+                    if extra_j == 0 {
+                        continue;
+                    }
+                    let depth_j = tree.depth[j] as usize;
+                    let mut path_j = Vec::with_capacity(depth_j + 1);
+                    let mut cur = j as i32;
+                    while cur >= 0 {
+                        path_j.push(cur as usize);
+                        cur = tree.parent[cur as usize];
+                    }
+                    path_j.reverse();
+                    if path_j.len() != depth_j + 1 {
+                        return Err(Error::from_reason(format!(
+                            "Qwen4 Metal tree path len {} != depth+1 {}",
+                            path_j.len(),
+                            depth_j + 1
+                        )));
+                    }
+                    for e in 0..extra_j {
+                        let mut sources = Vec::with_capacity(ratio);
+                        let mut bmask = 0u32;
+                        for u in (e * ratio)..((e + 1) * ratio) {
+                            if u < tail_len {
+                                sources.push(u as i32);
+                                bmask |= 1u32 << (16 + u);
+                            } else {
+                                let node = path_j[u - tail_len];
+                                sources.push((tail_len + node) as i32);
+                                bmask |= 1u32 << node;
+                            }
+                        }
+                        let start_pos = (pre_index_blocks + e) * ratio;
+                        let uid = if let Some(pos) = unique_blocks
+                            .iter()
+                            .position(|b| b.start_pos == start_pos && b.sources == sources)
+                        {
+                            pos
+                        } else {
+                            let id_new = unique_blocks.len();
+                            unique_blocks.push(NewTreeBlock { sources, start_pos });
+                            id_new
+                        };
+                        row_new_uid[j * max_extra + e] = uid as i32;
+                        row_new_valid[j * max_extra + e] = 1i32;
+                        bmasks_per_e[e][j] = bmask;
+                    }
+                }
+
+                // Batch-compute `new_block_keys [K_new, id]` with exact AR formula:
+                // mean(F32) -> cast(dtype) -> indexer.k_layernorm -> RoPE(b_start_pos).
+                let k_new = unique_blocks.len();
+                let ik_pool = if tail_len == 0 {
+                    ik_rows.clone()
+                } else {
+                    let mut parts: Vec<&MxArray> = pre_index_tail.iter().collect();
+                    parts.push(&ik_rows);
+                    MxArray::concatenate_many(parts, Some(0))?
+                };
+                let mut gather_idx = Vec::with_capacity(k_new * ratio);
+                let mut block_positions = Vec::with_capacity(k_new);
+                for blk in &unique_blocks {
+                    gather_idx.extend_from_slice(&blk.sources);
+                    block_positions.push([blk.start_pos as i64; 3]);
+                }
+                let gather_idx_arr = MxArray::from_int32(&gather_idx, &[(k_new * ratio) as i64])?;
+                let new_block_keys = if let Some(fused_keys) = self
+                    .metal_block_indexer_k_pool_explicit(
+                        i,
+                        &ik_pool,
+                        Some(&gather_idx_arr),
+                        k_new,
+                        ratio,
+                        &block_positions,
+                        false,
+                    )? {
+                    fused_keys
+                } else {
+                    let pooled = ik_pool
+                        .take(&gather_idx_arr, 0)?
+                        .reshape(&[k_new as i64, ratio as i64, id])?
+                        .astype(DType::Float32)?
+                        .mean(Some(&[1]), Some(false))?
+                        .astype(dtype)?;
+                    let normed = self.norm(
+                        &pooled,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.apply_rotary_explicit(
+                        &normed.reshape(&[1, 1, k_new as i64, id])?,
+                        block_positions,
+                        false,
+                    )?
+                    .reshape(&[k_new as i64, id])?
+                };
+
+                let new_keys_t = new_block_keys.astype(DType::Float32)?.transpose(None)?;
+                let all_new_scores = iq_rot_f32
+                    .matmul(&new_keys_t)?
+                    .clip(Some(0.0), None)?
+                    .sum(Some(&[1]), Some(false))?
+                    .mul_scalar(idx_scale)?;
+                let row_new_uid_arr =
+                    MxArray::from_int32(&row_new_uid, &[t as i64, max_extra as i64])?;
+                let zero_i32 = MxArray::from_int32(&[0], &[1])?;
+                let neg_one_f32 = MxArray::from_float32(&[-1.0], &[1])?;
+                let valid_new_arr =
+                    MxArray::from_int32(&row_new_valid, &[t as i64, max_extra as i64])?
+                        .not_equal(&zero_i32)?;
+                let scores_new = valid_new_arr.where_(
+                    &all_new_scores.take_along_axis(&row_new_uid_arr, 1)?,
+                    &neg_one_f32,
+                )?;
+
+                let init_anc_arr = MxArray::from_uint32(&init_anc_vals, &[t as i64])?;
+                let bmasks_arr: Vec<MxArray> = bmasks_per_e
+                    .iter()
+                    .map(|m| MxArray::from_uint32(m, &[t as i64]))
+                    .collect::<Result<Vec<_>>>()?;
+
+                let (final_selected, eff_anc) = merge_sparse_tree_topk(
+                    &sel_old,
+                    &scores_old,
+                    &scores_new,
+                    &valid_new_arr,
+                    &init_anc_arr,
+                    &bmasks_arr,
+                    t,
+                    topk,
+                )?;
+                (
+                    MxArray::from_int32(&dense_mode_vals, &[t as i64])?,
+                    final_selected,
+                    eff_anc,
+                )
+            }
+        };
+
+        let adapter = self
+            .paged
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen4 tree QSA lost paged cache"))?;
+        let kp = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
+        let vp = adapter
+            .value_pool_array(layer)
+            .map_err(Error::from_reason)?;
+        let (ks, vs) = adapter
+            .scale_pool_arrays(layer)
+            .map_err(Error::from_reason)?;
+        let scale = (c.head_dim as f32).powf(-0.5);
+        let out = if let Some(gated_out) =
+            crate::kernels::qwen4::metal::paged_qsa_attention_tree_gated_batch(
+                &q_all,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                block_tables,
+                row_to_lane,
+                query_ends,
+                &selected_blocks,
+                &dense_arr,
+                &eff_tree_ancestors,
+                tree_anchors,
+                scale,
+                page_size,
+                ratio,
+                max_active_tokens,
+                &projections.qg,
+                crate::kernels::qwen4::metal::PAGED_QSA_GATE_INTERLEAVED_QG,
+            )? {
+            gated_out
+        } else {
+            let attn_all = crate::kernels::qwen4::metal::paged_qsa_attention_tree_batch(
+                &q_all,
+                &kp,
+                &vp,
+                &ks,
+                &vs,
+                block_tables,
+                row_to_lane,
+                query_ends,
+                &selected_blocks,
+                &dense_arr,
+                &eff_tree_ancestors,
+                tree_anchors,
+                scale,
+                page_size,
+                ratio,
+                max_active_tokens,
+            )?
+            .ok_or_else(|| {
+                Error::from_reason("Qwen4 Metal paged_qsa_attention_tree_batch declined")
+            })?;
+            let qg_all = projections.qg.reshape(&[1, t as i64, nh, 2 * hd])?;
+            math::attention_output(&attn_all, &qg_all)?
+        };
+        let tape = QsaVerifyTape {
+            pre_index_blocks,
+            pre_index_tail,
+            ik_rows,
+            flat_fallback: None,
+        };
+        Ok((out, tape))
+    }
+
+    /// Commit `keep_nodes` from an open [`MetalTreeVerifyTicket`]:
+    /// 1. Compact paged KV & recorded tokens when `!is_contiguous_prefix`, then
+    ///    roll back `T - keep` trailing slots.
+    /// 2. Rebuild Layer-1 PLE conv history along `keep_nodes`.
+    /// 3. Install settled GDN pre-tree state and arm `metal_pending_gdn` with
+    ///    `path_mask = mask_from_nodes(keep_nodes)` (ZERO GPU work for GDN!).
+    /// 4. Rebuild 12L QSA `index_blocks` + `index_tail` along `keep_nodes` and
+    ///    store any completed compressed blocks into the paged index pool.
+    /// 5. Advance `self.history` and `self.last_chunk_hidden`.
+    pub(in super::super::super) fn commit_tree_metal(
+        &mut self,
+        seq: SeqId,
+        ticket: MetalTreeVerifyTicket,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+    ) -> Result<Option<TappedRows>> {
+        let total = ticket.tree_tokens.len();
+        let keep = keep_nodes.len();
+        if keep == 0
+            || keep > total
+            || keep_nodes[0] != 0
+            || keep_nodes.iter().any(|&n| n >= total)
+            || keep_nodes.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(Error::from_reason(format!(
+                "Qwen4 Metal tree commit invalid keep_nodes={keep_nodes:?} for T={total}"
+            )));
+        }
+        let contiguous = is_contiguous_prefix
+            && keep_nodes
+                .iter()
+                .enumerate()
+                .all(|(idx, &node)| idx == node);
+        let base = ticket.base_history_len;
+        if self.history.len() != base {
+            return Err(Error::from_reason(format!(
+                "Qwen4 Metal tree commit frontier mismatch: history={} base={base}",
+                self.history.len()
+            )));
+        }
+
+        // Wait for verify output if still async before mutating KV pool pages.
+        if !unsafe { mlx_sys::mlx_array_is_available(ticket.logits.as_raw_ptr()) } {
+            MxArray::eval_arrays_with_context(&[&ticket.logits], "qwen4::tree_commit_wait")?;
+        }
+
+        // 1. Paged KV compaction (when branched) + rollback of rejected slots.
+        {
+            let adapter = self
+                .paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 Metal tree commit has no paged cache"))?;
+            adapter.activate_request(seq).map_err(Error::from_reason)?;
+            if !contiguous {
+                adapter
+                    .compact_kv_path_for(seq, base as u32, keep_nodes)
+                    .map_err(Error::from_reason)?;
+                adapter
+                    .compact_recorded_tree_tokens_for(seq, total, keep_nodes)
+                    .map_err(Error::from_reason)?;
+            }
+            if total > keep {
+                adapter
+                    .rollback_last_tokens((total - keep) as u32)
+                    .map_err(Error::from_reason)?;
+            }
+        }
+
+        let c = self.config.clone();
+        let layers = c.num_hidden_layers;
+        let ratio = c.indexer_compress_ratio;
+        let ple_keep = c.ple_conv_kernel_size.saturating_sub(1) * c.ngram_size;
+        let path_mask = MetalPendingGdn::mask_from_nodes(keep_nodes);
+        let accepted_i32 = if contiguous {
+            None
+        } else {
+            let vals: Vec<i32> = keep_nodes.iter().map(|&n| n as i32).collect();
+            Some(MxArray::from_int32(&vals, &[keep as i64])?)
+        };
+        let mut flush_arrays: Vec<MxArray> = Vec::new();
+        if self.metal_pending_gdn.len() != layers {
+            self.metal_pending_gdn.resize(layers, None);
+        }
+
+        // 2-4. Per-layer PLE, GDN (deferred mask), and QSA indexer updates.
+        for i in 0..layers {
+            if let Some(ple) = &ticket.ple_tapes[i] {
+                let width = ple.conv_in.shape_at(1)?;
+                let next_ple = if keep >= ple_keep {
+                    if contiguous {
+                        ple.conv_in
+                            .slice_axis(0, (keep - ple_keep) as i64, keep as i64)?
+                            .deep_copy()?
+                    } else {
+                        let tail_vals: Vec<i32> = keep_nodes[keep - ple_keep..]
+                            .iter()
+                            .map(|&n| n as i32)
+                            .collect();
+                        let tail_idx = MxArray::from_int32(&tail_vals, &[ple_keep as i64])?;
+                        ple.conv_in.take(&tail_idx, 0)?.deep_copy()?
+                    }
+                } else {
+                    let old = match &ple.pre_conv {
+                        Some(s) => s.clone(),
+                        None => {
+                            MxArray::zeros(&[ple_keep as i64, width], Some(ple.conv_in.dtype()?))?
+                        }
+                    };
+                    let kept_rows = if let Some(idx) = &accepted_i32 {
+                        ple.conv_in.take(idx, 0)?
+                    } else {
+                        ple.conv_in.slice_axis(0, 0, keep as i64)?
+                    };
+                    let old_tail = old.slice_axis(0, keep as i64, ple_keep as i64)?;
+                    MxArray::concatenate(&old_tail, &kept_rows, 0)?.deep_copy()?
+                };
+                flush_arrays.push(next_ple.clone());
+                self.caches[i].ple_conv = Some(next_ple);
+            }
+
+            if let Some(gdn) = &ticket.gdn_tapes[i]
+                && let GdnVerifyTape::Deferred {
+                    settled_state,
+                    settled_conv,
+                    qkv,
+                    k,
+                    v,
+                    g,
+                    beta,
+                } = gdn
+            {
+                self.caches[i].recurrent = Some(settled_state.clone());
+                self.caches[i].conv = Some(settled_conv.clone());
+                self.metal_pending_gdn[i] = Some(MetalPendingGdn {
+                    qkv: qkv.clone(),
+                    k: k.clone(),
+                    v: v.clone(),
+                    g: g.clone(),
+                    beta: beta.clone(),
+                    path_mask,
+                });
+            }
+
+            if let Some(qsa) = &ticket.qsa_tapes[i] {
+                let dtype = qsa.ik_rows.dtype()?;
+                let kept_ik = if let Some(idx) = &accepted_i32 {
+                    qsa.ik_rows.take(idx, 0)?
+                } else {
+                    qsa.ik_rows.slice_axis(0, 0, keep as i64)?
+                };
+                let pre_tail_len = qsa.pre_index_tail.len();
+                let total_ik = pre_tail_len + keep;
+                let new_blocks = total_ik / ratio;
+                let rem = total_ik % ratio;
+                if new_blocks == 0 {
+                    if !contiguous {
+                        flush_arrays.push(kept_ik.clone());
+                    }
+                    let mut next_tail = qsa.pre_index_tail.clone();
+                    for j in 0..keep {
+                        next_tail.push(kept_ik.slice_axis(0, j as i64, j as i64 + 1)?);
+                    }
+                    self.caches[i].index_blocks = qsa.pre_index_blocks;
+                    self.caches[i].index_tail = next_tail;
+                } else {
+                    let raw = if pre_tail_len == 0 {
+                        kept_ik.clone()
+                    } else {
+                        let mut parts: Vec<&MxArray> = qsa.pre_index_tail.iter().collect();
+                        parts.push(&kept_ik);
+                        MxArray::concatenate_many(parts, Some(0))?
+                    };
+                    let used = new_blocks * ratio;
+                    let first_block_pos = base.saturating_sub(pre_tail_len);
+                    let block_positions: Vec<[i64; 3]> = (0..new_blocks)
+                        .map(|b| [(first_block_pos + b * ratio) as i64; 3])
+                        .collect();
+                    let rotated_all = if let Some(fused_keys) = self
+                        .metal_block_indexer_k_pool_explicit(
+                            i,
+                            &raw,
+                            None,
+                            new_blocks,
+                            ratio,
+                            &block_positions,
+                            false,
+                        )? {
+                        fused_keys
+                    } else {
+                        let p = format!("layers.{i}.self_attn");
+                        let g = format!("blk.{i}");
+                        let pooled = raw
+                            .slice_axis(0, 0, used as i64)?
+                            .reshape(&[new_blocks as i64, ratio as i64, c.indexer_head_dim as i64])?
+                            .astype(DType::Float32)?
+                            .mean(Some(&[1]), Some(false))?
+                            .astype(dtype)?;
+                        let normed = self.norm(
+                            &pooled,
+                            &format!("{p}.indexer.k_layernorm.weight"),
+                            &format!("{g}.indexer.k_norm.weight"),
+                            c.indexer_head_dim,
+                            true,
+                        )?;
+                        let mut rot_blocks = Vec::with_capacity(new_blocks);
+                        for b in 0..new_blocks {
+                            let row = normed.slice_axis(0, b as i64, b as i64 + 1)?;
+                            let rotated = self.rope(&row, first_block_pos + b * ratio)?;
+                            rot_blocks.push(rotated);
+                        }
+                        if rot_blocks.len() == 1 {
+                            rot_blocks.remove(0)
+                        } else {
+                            MxArray::concatenate_many(rot_blocks.iter().collect(), Some(0))?
+                        }
+                    };
+                    let layer = self.pool_layer(i);
+                    let plane = self
+                        .paged
+                        .as_mut()
+                        .ok_or_else(|| {
+                            Error::from_reason("Qwen4 Metal tree commit lost paged cache")
+                        })?
+                        .store_index_rows(layer, &rotated_all, qsa.pre_index_blocks as u32)
+                        .map_err(Error::from_reason)?;
+                    flush_arrays.push(plane);
+
+                    let mut next_tail = Vec::with_capacity(rem);
+                    for j in used..total_ik {
+                        let tail_row = raw.slice_axis(0, j as i64, j as i64 + 1)?;
+                        flush_arrays.push(tail_row.clone());
+                        next_tail.push(tail_row);
+                    }
+                    self.caches[i].index_blocks = qsa.pre_index_blocks + new_blocks;
+                    self.caches[i].index_tail = next_tail;
+                }
+            }
+        }
+
+        // Flush PLE conv updates, index pool writes, and any KV compaction writes
+        // in ONE barrier (no extra CPU sync on Metal!).
+        let pool_arrays = self.all_pending_pool_write_arrays();
+        let all_refs: Vec<&MxArray> = flush_arrays.iter().chain(pool_arrays.iter()).collect();
+        if !all_refs.is_empty() {
+            MxArray::flush_graph_barrier_with_context(&all_refs, "qwen4::decoder::tree_commit")?;
+        }
+        if let Some(adapter) = self.paged.as_mut() {
+            adapter
+                .async_eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
+        }
+
+        // 5. Advance history & last_chunk_hidden along the accepted path.
+        for &node in keep_nodes {
+            self.history.push(ticket.tree_tokens[node]);
+        }
+        let last_node = keep_nodes[keep - 1];
+        self.last_chunk_hidden = vec![ticket.hidden_rows[last_node].clone()];
+
+        // 6. Gather accepted hidden taps along `keep_nodes`.
+        let accepted_taps = match ticket.taps {
+            Some(pass) => {
+                let rows =
+                    tapped_tree_rows(std::slice::from_ref(&pass), base, keep_nodes, contiguous)?;
+                Some(TappedRows {
+                    first: base,
+                    hidden: rows,
+                })
+            }
+            None => None,
+        };
+        Ok(accepted_taps)
+    }
+}
+
+impl Inner {
+    fn seq_has_media_rope(&self, seq: SeqId) -> bool {
+        if self.active_seq == Some(seq) {
+            self.decoder.has_media_rope()
+        } else if let Some(state) = self.rows.get(&seq) {
+            !state.positions.is_empty() || state.rope_delta != 0
+        } else {
+            true
+        }
+    }
+
+    /// Attempt one scheduled solo Metal verify-tree cycle (`T <= 16`, +SAM
+    /// prompt lookup, greedy OR unbiased 4-child Plackett-Luce sampled tree).
+    ///
+    /// Returns `Ok(None)` BEFORE touching `req.rng` or KV state whenever any
+    /// precondition misses, falling straight through to the 1D M=8 wave.
+    pub(in super::super::super) fn try_verify_scheduled_solo_tree_metal(
+        &mut self,
+        req: ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
+        // 1. Check all preconditions BEFORE mutating RNG or KV state.
+        if self.mtp.has_any_pending() || self.exclusive_turn {
+            return Ok(None);
+        }
+        if req.max_nodes < 2 || req.max_depth < 1 {
+            return Ok(None);
+        }
+        if !self.decoder.metal_tree_capable() || self.seq_has_media_rope(req.seq_id) {
+            return Ok(None);
+        }
+        let Some(slot) = self.draft.as_ref() else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        if slot.forced.is_some()
+            || slot.drawn.is_some()
+            || slot.drawn_once.is_some()
+            || slot.capture_context
+            || slot.fail_at.is_some()
+            || slot.confidence.is_some()
+        {
+            return Ok(None);
+        }
+        let draft_slots = slot.model.config.block_size.max(1);
+        let min_tree_depth = draft_slots.min(DRAFT_VERIFY_ROWS - 1);
+        if req.params.mtp_depth < min_tree_depth {
+            return Ok(None);
+        }
+        if !slot.is_drafting(req.seq_id) {
+            return Ok(None);
+        }
+        if slot
+            .lanes
+            .get(&req.seq_id)
+            .is_some_and(|l| l.open_tree.is_some())
+        {
+            return Ok(None);
+        }
+        let history_len = self.seq_history(req.seq_id).map(<[u32]>::len);
+        if history_len != Some(req.first_position as usize) {
+            return Ok(None);
+        }
+
+        // Mode check: pure unpenalized greedy OR exact 4-child sampled tree.
+        let sampling_cfg = req.params.sampling_config.unwrap_or_default();
+        let temperature = sampling_cfg.temperature.unwrap_or(1.0);
+        let penalties_no_op = req.params.repetition_penalty == 1.0
+            && req.params.presence_penalty == 0.0
+            && req.params.frequency_penalty == 0.0;
+        let is_greedy = is_greedy_temperature(temperature) && penalties_no_op;
+        let is_sampled =
+            !is_greedy_temperature(temperature) && sampled_tree_params_supported(req.params);
+        if !is_greedy && !is_sampled {
+            return Ok(None);
+        }
+
+        let model = Arc::clone(&slot.model);
+        let fixed_max_nodes = env_qwen4_tree_fixed_max_nodes();
+        let lookup_enabled = env_flag_default("MLX_QWEN4_TREE_LOOKUP", true);
+
+        // 2. Activate sequence, sync pending taps into DFlash2 context, and sync SAM.
+        if self.active_seq == Some(req.seq_id) {
+            self.drain_active_taps_to_lane(req.seq_id);
+        }
+        self.activate_paged_seq(req.seq_id)?;
+        let anchor_pos = self.decoder.history.len();
+        if anchor_pos != req.first_position as usize {
+            return Ok(None);
+        }
+
+        let lookup = {
+            let slot = self
+                .draft
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            let lane = slot
+                .lanes
+                .get_mut(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+            lane.pre_propose_rollback = None;
+            let passes = std::mem::take(&mut lane.pending_taps);
+            if !passes.is_empty()
+                || usize::try_from(lane.context.logical_len()).ok() != Some(anchor_pos)
+            {
+                follow_history(&model, &mut lane.context, &passes, &self.decoder.history)?;
+            }
+            if usize::try_from(lane.context.logical_len()).ok() != Some(anchor_pos) {
+                return Ok(None);
+            }
+            if lookup_enabled {
+                let synced = lane.lookup_index.len();
+                let diverged = synced > req.token_history.len()
+                    || (synced > 0
+                        && lane.lookup_index.tokens()[synced - 1] != req.token_history[synced - 1]);
+                if diverged {
+                    lane.lookup_index.reset();
+                }
+                let synced = lane.lookup_index.len();
+                if synced < req.token_history.len() {
+                    lane.lookup_index.append(&req.token_history[synced..]);
+                }
+            }
+            prepare_tree_lookup(&lane.lookup_index, lookup_enabled, req.max_depth)
+        };
+
+        // Overlap anchor + SAM proposal token embedding & PLE row prefetch with
+        // the 5-layer DFlash2 lattice proposal forward.
+        let mut prefetch_tokens = Vec::with_capacity(1 + lookup.proposals.len());
+        if (req.anchor as usize) < self.decoder.config.vocab_size {
+            prefetch_tokens.push(req.anchor);
+        }
+        for &tok in &lookup.proposals {
+            if (tok as usize) < self.decoder.config.vocab_size {
+                prefetch_tokens.push(tok);
+            }
+        }
+        if !prefetch_tokens.is_empty() {
+            let _ = self
+                .decoder
+                .prefetch_window_rows(&prefetch_tokens, &[], true);
+        }
+
+        // 3. Propose 7-slot DFlash2 transition lattice using fast Q4/spanned head.
+        let t_propose = Instant::now();
+        let lattice = {
+            let slot = self
+                .draft
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            let lane = slot
+                .lanes
+                .get_mut(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+            lane.context.save_pre_propose_handles();
+            let res = model
+                .propose_tree_lattice_arrays_embedded(
+                    &mut self.decoder.draft_view_with_limit(None),
+                    &mut lane.context,
+                    req.anchor,
+                    draft_slots,
+                )
+                .and_then(|(cands, scores)| {
+                    model.lattice_from_arrays(&cands, &scores, draft_slots)
+                });
+            match res {
+                Ok(lattice) => {
+                    lane.context.clear_pre_propose_handles();
+                    lattice
+                }
+                Err(err) => {
+                    lane.context.restore_pre_propose_handles();
+                    return Err(err);
+                }
+            }
+        };
+        let propose_ms = t_propose.elapsed().as_secs_f64() * 1e3;
+        let tree_cost_model = {
+            let slot = self
+                .draft
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            slot.cost_model.observe_propose(1, propose_ms);
+            slot.cost_model.tree_cost_model()
+        };
+
+        // 4. Deterministic tree sizing + KV lookahead reservation BEFORE RNG draws.
+        let cap = req
+            .max_nodes
+            .min(req.max_depth.saturating_add(1))
+            .clamp(1, MAX_TREE_NODES);
+        let effective_cap = match fixed_max_nodes {
+            Some(fixed) => cap.min(fixed).max(1),
+            None => cap,
+        };
+        let cost_opt = fixed_max_nodes.is_none().then_some(&tree_cost_model);
+
+        if is_greedy {
+            let mut tree = {
+                let slot = self
+                    .draft
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+                let lane = slot
+                    .lanes
+                    .get(&req.seq_id)
+                    .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+                if let Some(cost) = cost_opt {
+                    build_verify_tree_cost_aware(
+                        req.anchor,
+                        &lattice,
+                        &lookup.proposals,
+                        lookup.match_len,
+                        effective_cap,
+                        Some(lookup.eff_max_depth),
+                        false,
+                        &lane.verify_budget,
+                        &lane.lookup_acceptance,
+                        cost,
+                    )
+                } else {
+                    build_verify_tree(
+                        req.anchor,
+                        &lattice,
+                        &lookup.proposals,
+                        lookup.match_len,
+                        effective_cap,
+                        Some(lookup.eff_max_depth),
+                        false,
+                        &lane.verify_budget,
+                        &lane.lookup_acceptance,
+                    )
+                }
+            };
+            let mut reserved = self.reserve_scheduled_speculation(req.seq_id, tree.len())?;
+            if !reserved && tree.len() > 1 {
+                for fallback_cap in [8usize, 4, 1] {
+                    if fallback_cap >= tree.len() {
+                        continue;
+                    }
+                    let rebuilt =
+                        {
+                            let slot = self.draft.as_ref().ok_or_else(|| {
+                                Error::from_reason("Qwen4 solo tree lost draft slot")
+                            })?;
+                            let lane = slot.lanes.get(&req.seq_id).ok_or_else(|| {
+                                Error::from_reason("Qwen4 solo tree lost draft lane")
+                            })?;
+                            let c_cap = effective_cap.min(fallback_cap);
+                            if let Some(cost) = cost_opt {
+                                build_verify_tree_cost_aware(
+                                    req.anchor,
+                                    &lattice,
+                                    &lookup.proposals,
+                                    lookup.match_len,
+                                    c_cap,
+                                    Some(lookup.eff_max_depth),
+                                    false,
+                                    &lane.verify_budget,
+                                    &lane.lookup_acceptance,
+                                    cost,
+                                )
+                            } else {
+                                build_verify_tree(
+                                    req.anchor,
+                                    &lattice,
+                                    &lookup.proposals,
+                                    lookup.match_len,
+                                    c_cap,
+                                    Some(lookup.eff_max_depth),
+                                    false,
+                                    &lane.verify_budget,
+                                    &lane.lookup_acceptance,
+                                )
+                            }
+                        };
+                    if rebuilt.len() >= tree.len() {
+                        continue;
+                    }
+                    tree = rebuilt;
+                    reserved = self.reserve_scheduled_speculation(req.seq_id, tree.len())?;
+                    if reserved {
+                        break;
+                    }
+                }
+            }
+            if !reserved {
+                return Ok(None);
+            }
+
+            let views = tree.to_device_views()?;
+            let tree_len = tree.len();
+            let capture_taps = self.decoder.hidden_tap_layers().is_some();
+            let use_fused_greedy =
+                req.suppressed_open_token.is_none() && self.decoder.supports_lm_head_greedy();
+            let t_verify = Instant::now();
+            let (out, ticket) = self.decoder.verify_tree_metal(
+                req.seq_id,
+                &tree,
+                &views,
+                use_fused_greedy,
+                capture_taps,
+            )?;
+
+            let target_argmax: Vec<u32> = match (|| -> Result<Vec<u32>> {
+                let argmax_arr = if use_fused_greedy {
+                    if out.dtype()? == DType::Int32 {
+                        out
+                    } else {
+                        out.astype(DType::Int32)?
+                    }
+                } else {
+                    let masked = if let Some(open_id) = req.suppressed_open_token {
+                        mask_suppressed_token(&out, open_id)?
+                    } else {
+                        out
+                    };
+                    masked.argmax(-1, Some(false))?.astype(DType::Int32)?
+                };
+                MxArray::eval_arrays_with_context(&[&argmax_arr], "qwen4::solo_tree_greedy")?;
+                let raw = argmax_arr.to_int32()?;
+                if raw.len() != tree_len {
+                    return Err(Error::from_reason(format!(
+                        "Qwen4 solo tree greedy argmax len {} != tree_len {tree_len}",
+                        raw.len()
+                    )));
+                }
+                Ok(raw.as_ref().iter().map(|&v| v as u32).collect())
+            })() {
+                Ok(ids) => ids,
+                Err(err) => {
+                    crate::array::synchronize();
+                    if let Some(adapter) = self.decoder.paged.as_mut()
+                        && adapter.activate_request(req.seq_id).is_ok()
+                    {
+                        let _ = adapter.rollback_last_tokens(tree_len as u32);
+                    }
+                    return Err(err);
+                }
+            };
+            let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+            let slot = self
+                .draft
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            if tree_len <= super::cost_model::MAX_WAVE_ROWS {
+                slot.cost_model.observe_verify(1, tree_len, verify_ms);
+            }
+            let lane = slot
+                .lanes
+                .get_mut(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+            let (walk, _lookup_accepted) = finalize_tree_greedy_walk(
+                &tree,
+                &target_argmax,
+                &lookup,
+                TreeLookupSource::Lattice(&lattice),
+                &mut lane.verify_budget,
+                &mut lane.lookup_acceptance,
+            );
+            let draft_count = tree.depth.iter().copied().max().unwrap_or(0).max(0) as usize;
+            let accepted_draft_count = walk.accepted_nodes.len().saturating_sub(1);
+            lane.open_tree = Some(OpenMetalSoloTree {
+                anchor_pos,
+                tree_len,
+                ticket,
+            });
+            return Ok(Some(ScheduledSoloTreeVerifyResult {
+                tree: DsparkTreeGreedyResult {
+                    emitted_tokens: walk.emitted_tokens,
+                    accepted_nodes: walk.accepted_nodes,
+                    is_contiguous_prefix: walk.is_contiguous_prefix,
+                    draft_count,
+                    tree_nodes: tree_len,
+                    accepted_draft_count,
+                },
+                trailing_empty_row_error: None,
+            }));
+        }
+
+        // Exact 4-child sampled Plackett-Luce tree path.
+        let temp_f32 = temperature as f32;
+        let mut planned_nodes = {
+            let slot = self
+                .draft
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            let lane = slot
+                .lanes
+                .get(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+            plan_sampled_verify_tree_size(
+                req.anchor,
+                &lattice,
+                &lookup,
+                effective_cap,
+                temp_f32,
+                &lane.verify_budget,
+                &lane.lookup_acceptance,
+                cost_opt,
+            )
+        };
+        let mut reserved = self.reserve_scheduled_speculation(req.seq_id, planned_nodes)?;
+        if !reserved && planned_nodes > 1 {
+            for fallback_cap in [8usize, 4, 1] {
+                if fallback_cap >= planned_nodes {
+                    continue;
+                }
+                let candidate_nodes = {
+                    let slot = self
+                        .draft
+                        .as_ref()
+                        .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+                    let lane = slot
+                        .lanes
+                        .get(&req.seq_id)
+                        .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+                    plan_sampled_verify_tree_size(
+                        req.anchor,
+                        &lattice,
+                        &lookup,
+                        effective_cap.min(fallback_cap),
+                        temp_f32,
+                        &lane.verify_budget,
+                        &lane.lookup_acceptance,
+                        cost_opt,
+                    )
+                };
+                if candidate_nodes >= planned_nodes {
+                    continue;
+                }
+                planned_nodes = candidate_nodes;
+                reserved = self.reserve_scheduled_speculation(req.seq_id, planned_nodes)?;
+                if reserved {
+                    break;
+                }
+            }
+        }
+        if !reserved {
+            return Ok(None);
+        }
+
+        // Build unbiased 4-child sampled verify tree with `req.rng` AFTER reservation.
+        let sampled_tree = {
+            let slot = self
+                .draft
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            let lane = slot
+                .lanes
+                .get(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+            build_sampled_verify_tree_with_budget(
+                req.anchor,
+                &lattice,
+                &lookup,
+                planned_nodes,
+                temp_f32,
+                &lane.verify_budget,
+                &lane.lookup_acceptance,
+                req.rng,
+            )
+        };
+        if sampled_tree.tree.len() > planned_nodes {
+            return Err(Error::from_reason(format!(
+                "Qwen4 solo sampled verify tree exceeded reserved budget: {} > {planned_nodes}",
+                sampled_tree.tree.len()
+            )));
+        }
+
+        let views = sampled_tree.tree.to_device_views()?;
+        let tree_len = sampled_tree.tree.len();
+        let capture_taps = self.decoder.hidden_tap_layers().is_some();
+        let t_verify = Instant::now();
+        let (logits, ticket) = self.decoder.verify_tree_metal(
+            req.seq_id,
+            &sampled_tree.tree,
+            &views,
+            false,
+            capture_taps,
+        )?;
+
+        let drawn_tokens: Vec<i32> = match (|| -> Result<Vec<i32>> {
+            let masked_logits = if let Some(open_id) = req.suppressed_open_token {
+                mask_suppressed_token(&logits, open_id)?
+            } else {
+                logits
+            };
+            let drawn_arr =
+                submit_sampled_tree_rows(&masked_logits, &sampled_tree, sampling_cfg, req.rng)?;
+            MxArray::eval_arrays_with_context(&[&drawn_arr], "qwen4::solo_sampled_tree_accept")?;
+            let raw = drawn_arr.to_int32()?;
+            if raw.len() != tree_len {
+                return Err(Error::from_reason(format!(
+                    "Qwen4 solo sampled verify tree drawn len {} != tree_len {tree_len}",
+                    raw.len()
+                )));
+            }
+            Ok(raw.as_ref().to_vec())
+        })() {
+            Ok(ids) => ids,
+            Err(err) => {
+                crate::array::synchronize();
+                if let Some(adapter) = self.decoder.paged.as_mut()
+                    && adapter.activate_request(req.seq_id).is_ok()
+                {
+                    let _ = adapter.rollback_last_tokens(tree_len as u32);
+                }
+                return Err(err);
+            }
+        };
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+
+        let walk_res = {
+            let slot = self
+                .draft
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft slot"))?;
+            if tree_len <= super::cost_model::MAX_WAVE_ROWS {
+                slot.cost_model.observe_verify(1, tree_len, verify_ms);
+            }
+            let lane = slot
+                .lanes
+                .get_mut(&req.seq_id)
+                .ok_or_else(|| Error::from_reason("Qwen4 solo tree lost draft lane"))?;
+            finalize_sampled_tree_walk_deferred(
+                &sampled_tree.tree,
+                &drawn_tokens,
+                req.stop_tokens,
+                &lookup,
+                &lattice,
+                &mut lane.verify_budget,
+                &mut lane.lookup_acceptance,
+            )
+        };
+        let (walked, _lookup_accepted) = match walk_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                crate::array::synchronize();
+                if let Some(adapter) = self.decoder.paged.as_mut()
+                    && adapter.activate_request(req.seq_id).is_ok()
+                {
+                    let _ = adapter.rollback_last_tokens(tree_len as u32);
+                }
+                return Err(err);
+            }
+        };
+        let walk = walked.walk;
+        let draft_count = sampled_tree
+            .tree
+            .depth
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(0) as usize;
+        let accepted_draft_count = walk.accepted_nodes.len().saturating_sub(1);
+        if let Some(slot) = self.draft.as_mut()
+            && let Some(lane) = slot.lanes.get_mut(&req.seq_id)
+        {
+            lane.open_tree = Some(OpenMetalSoloTree {
+                anchor_pos,
+                tree_len,
+                ticket,
+            });
+        } else {
+            if let Some(adapter) = self.decoder.paged.as_mut()
+                && adapter.activate_request(req.seq_id).is_ok()
+            {
+                let _ = adapter.rollback_last_tokens(tree_len as u32);
+            }
+            return Err(Error::from_reason("Qwen4 solo tree lost draft lane"));
+        }
+
+        Ok(Some(ScheduledSoloTreeVerifyResult {
+            tree: DsparkTreeGreedyResult {
+                emitted_tokens: walk.emitted_tokens,
+                accepted_nodes: walk.accepted_nodes,
+                is_contiguous_prefix: walk.is_contiguous_prefix,
+                draft_count,
+                tree_nodes: tree_len,
+                accepted_draft_count,
+            },
+            trailing_empty_row_error: walked.trailing_empty_row_error,
+        }))
+    }
+
+    /// Commit the clamped accepted path from [`Self::try_verify_scheduled_solo_tree_metal`].
+    pub(in super::super::super) fn commit_scheduled_solo_verify_tree_metal(
+        &mut self,
+        seq: SeqId,
+        keep_nodes: &[usize],
+        is_contiguous_prefix: bool,
+        emitted_tokens: &[u32],
+    ) -> Result<()> {
+        let open = self
+            .draft
+            .as_mut()
+            .and_then(|slot| slot.lanes.get_mut(&seq))
+            .and_then(|lane| lane.open_tree.take())
+            .ok_or_else(|| {
+                Error::from_reason(format!(
+                    "Qwen4 scheduled solo tree commit without open verify tree for seq {seq}"
+                ))
+            })?;
+        self.activate_paged_seq(seq)?;
+        let accepted_taps =
+            match self
+                .decoder
+                .commit_tree_metal(seq, open.ticket, keep_nodes, is_contiguous_prefix)
+            {
+                Ok(taps) => taps,
+                Err(err) => {
+                    crate::array::synchronize();
+                    if let Some(adapter) = self.decoder.paged.as_mut()
+                        && adapter.activate_request(seq).is_ok()
+                        && adapter.request_tokens().len() == open.anchor_pos + open.tree_len
+                    {
+                        let _ = adapter.rollback_last_tokens(open.tree_len as u32);
+                    }
+                    return Err(err);
+                }
+            };
+        if let Some(slot) = self.draft.as_mut() {
+            let keep_window = ring_rows(&slot.model);
+            if let Some(lane) = slot.lanes.get_mut(&seq) {
+                lane.pre_propose_rollback = None;
+                lane.context.clear_pre_propose_handles();
+                if let Some(taps) = accepted_taps {
+                    lane.push_taps(vec![taps], keep_window);
+                }
+                if !emitted_tokens.is_empty() && env_flag_default("MLX_QWEN4_TREE_LOOKUP", true) {
+                    lane.lookup_index.append(emitted_tokens);
+                }
+            }
+        }
+        let _ = open.anchor_pos;
+        Ok(())
+    }
+
+    /// Abort and retract an uncommitted Metal solo verify-tree cycle for `seq`.
+    pub(in super::super::super) fn abort_scheduled_solo_verify_tree_metal(&mut self, seq: SeqId) {
+        let Some(open) = self
+            .draft
+            .as_mut()
+            .and_then(|slot| slot.lanes.get_mut(&seq))
+            .and_then(|lane| lane.open_tree.take())
+        else {
+            return;
+        };
+        crate::array::synchronize();
+        if let Some(adapter) = self.decoder.paged.as_mut() {
+            adapter.discard_pending_pool_writes();
+            if adapter.activate_request(seq).is_ok() {
+                let _ = adapter.rollback_last_tokens(open.tree_len as u32);
+            }
+        }
+    }
+}
+
+/// Gather indexer block keys from the paged index plane `[num_pages, rows_per_page, id]`
+/// for `[rows, k]` block IDs (`0 <= id < pre_index_blocks`) via `block_tables [1, max_pages]`,
+/// touching ONLY the `rows * k` requested blocks (zero full-context scan).
+fn gather_plane_blocks(
+    plane: &MxArray,
+    block_tables: &MxArray,
+    block_ids: &MxArray,
+) -> Result<MxArray> {
+    let num_pages = plane.shape_at(0)?;
+    let rows_per_page = plane.shape_at(1)?;
+    let id = plane.shape_at(2)?;
+    let rows = block_ids.shape_at(0)?;
+    let k = block_ids.shape_at(1)?;
+    let rpp = MxArray::from_int32(&[rows_per_page as i32], &[1])?;
+    let bt_1d = block_tables.reshape(&[-1])?;
+    let flat_ids = block_ids.reshape(&[-1])?;
+    let page_idx = flat_ids.floor_divide(&rpp)?.astype(DType::Int32)?;
+    let slot = flat_ids.sub(&page_idx.mul(&rpp)?)?;
+    let phys_page = bt_1d.take(&page_idx, 0)?;
+    let flat_plane_idx = phys_page.mul(&rpp)?.add(&slot)?;
+    let plane_2d = plane.reshape(&[num_pages * rows_per_page, id])?;
+    plane_2d.take(&flat_plane_idx, 0)?.reshape(&[rows, k, id])
+}
+
+/// Exact GPU-lazy top-`topk` merge of `sel_old [t, topk]` (`scores_old [t, topk]`)
+/// with `max_extra` per-row newly completed blocks (`scores_new [t, max_extra]`,
+/// `valid_new [t, max_extra]` Bool, `bmasks_new[e]` `[t]` UInt32).
+///
+/// Preserves strict earliest-block-ID tie-breaking (old blocks `< pre_index_blocks`
+/// beat new blocks, and earlier new blocks beat later new blocks on equal score).
+/// Returns `(final_selected [t, topk] Int32, eff_ancestors [t] UInt32)` with zero
+/// CPU synchronization.
+#[allow(clippy::too_many_arguments)]
+fn merge_sparse_tree_topk(
+    sel_old: &MxArray,
+    scores_old: &MxArray,
+    scores_new: &MxArray,
+    valid_new: &MxArray,
+    init_ancestors: &MxArray,
+    bmasks_new: &[MxArray],
+    t: usize,
+    topk: usize,
+) -> Result<(MxArray, MxArray)> {
+    let max_extra = bmasks_new.len();
+    let neg_one_i32 = MxArray::from_int32(&[-1], &[1, 1])?;
+    let zero_i32_1d = MxArray::from_int32(&[0], &[1])?;
+    let zero_u32_1d = MxArray::from_uint32(&[0], &[1])?;
+
+    let mut cur_scores = scores_old.clone();
+    let mut cur_origin = MxArray::full(
+        &[t as i64, topk as i64],
+        napi::Either::A(-1.0),
+        Some(DType::Int32),
+    )?;
+    let rank_row: Vec<i32> = (0..topk as i32).collect();
+    let mut cur_rank = MxArray::tile(
+        &MxArray::from_int32(&rank_row, &[1, topk as i64])?,
+        &[t as i32, 1],
+    )?;
+
+    for e in 0..max_extra {
+        let min_s = cur_scores.min(Some(&[1]), Some(true))?;
+        let is_min = cur_scores.equal(&min_s)?;
+        let tied_rank = is_min.where_(&cur_rank, &neg_one_i32)?;
+        let worst_idx = tied_rank.argmax(1, Some(true))?.astype(DType::Int32)?;
+
+        let cand_s = scores_new.slice_axis(1, e as i64, e as i64 + 1)?;
+        let cand_valid = valid_new.slice_axis(1, e as i64, e as i64 + 1)?;
+        let wins = cand_valid.logical_and(&cand_s.greater(&min_s)?)?;
+
+        let old_origin = cur_origin.take_along_axis(&worst_idx, 1)?;
+        let old_rank = cur_rank.take_along_axis(&worst_idx, 1)?;
+        let e_const = MxArray::from_int32(&[e as i32], &[1, 1])?;
+        let rank_e_const = MxArray::from_int32(&[(topk + e) as i32], &[1, 1])?;
+
+        let next_s = wins.where_(&cand_s, &min_s)?;
+        let next_origin = wins.where_(&e_const, &old_origin)?;
+        let next_rank = wins.where_(&rank_e_const, &old_rank)?;
+
+        cur_scores = cur_scores.put_along_axis(&worst_idx, &next_s, 1)?;
+        cur_origin = cur_origin.put_along_axis(&worst_idx, &next_origin, 1)?;
+        cur_rank = cur_rank.put_along_axis(&worst_idx, &next_rank, 1)?;
+    }
+
+    let kept_old = cur_origin.equal(&neg_one_i32)?;
+    let final_selected = kept_old.where_(sel_old, &neg_one_i32)?;
+
+    let mut eff_anc = init_ancestors.clone();
+    for (e, bmask_e) in bmasks_new.iter().enumerate() {
+        let e_const = MxArray::from_int32(&[e as i32], &[1, 1])?;
+        let survived = cur_origin
+            .equal(&e_const)?
+            .astype(DType::Int32)?
+            .sum(Some(&[1]), Some(false))?
+            .greater(&zero_i32_1d)?;
+        let clear_mask = survived.where_(&zero_u32_1d, bmask_e)?;
+        eff_anc = eff_anc.sub(&clear_mask)?;
+    }
+
+    Ok((final_selected, eff_anc))
+}
+
+#[cfg(test)]
+mod sparse_merge_tests {
+    use super::*;
+
+    /// Verifies `merge_sparse_tree_topk` handles exact earliest-ID tie-breaking,
+    /// winning/losing new blocks, empty `-1` pre-tree slots, dense passthrough,
+    /// and a later new block evicting an earlier tied new block.
+    #[test]
+    fn merge_sparse_tree_topk_exact_ties_evictions_and_empty_slots() {
+        let t = 5usize;
+        let topk = 2usize;
+        // Row 0: old=[0,1] scores=[2.0, 2.0], new=[2.0, 5.0] -> new0 loses tie, new1 evicts old1 (largest tied ID)!
+        // Row 1: old=[0,1] scores=[3.0, 1.0], new=[0.5, 1.0] -> both new0 & new1 lose (strict >)!
+        // Row 2: old=[0,-1] scores=[1.0, -1.0], new=[1.0, 4.0] -> new0 fills -1, then new1 evicts new0 (tied at 1.0 with old0, new0 has larger ID)!
+        // Row 3: old=[0,1] scores=[0.0, 0.0], new=[3.0, 4.0] -> both new0 & new1 win, evicting both old0 & old1!
+        // Row 4: dense row (valid_new=[0,0], bmask=[0,0]) -> untouched!
+        let sel_old =
+            MxArray::from_int32(&[0, 1, 0, 1, 0, -1, 0, 1, 0, 1], &[t as i64, 2]).unwrap();
+        let scores_old = MxArray::from_float32(
+            &[2.0, 2.0, 3.0, 1.0, 1.0, -1.0, 0.0, 0.0, 1.0, 1.0],
+            &[t as i64, 2],
+        )
+        .unwrap();
+        let scores_new = MxArray::from_float32(
+            &[2.0, 5.0, 0.5, 1.0, 1.0, 4.0, 3.0, 4.0, -1.0, -1.0],
+            &[t as i64, 2],
+        )
+        .unwrap();
+        let zero = MxArray::from_int32(&[0], &[1]).unwrap();
+        let valid_new = MxArray::from_int32(&[1, 1, 1, 1, 1, 1, 1, 1, 0, 0], &[t as i64, 2])
+            .unwrap()
+            .not_equal(&zero)
+            .unwrap();
+
+        let b0 = 0x0003_0003u32; // pre-tail bits 16,17 + tree bits 0,1
+        let b1 = 0x0000_003Cu32; // tree bits 2,3,4,5
+        let tail_bit = 0x0000_0040u32; // unindexed tree bit 6
+        let sparse_init = 0x8000_0000u32 | b0 | b1 | tail_bit;
+        let dense_init = 0x0000_000Fu32;
+        let init_anc = MxArray::from_uint32(
+            &[
+                sparse_init,
+                sparse_init,
+                sparse_init,
+                sparse_init,
+                dense_init,
+            ],
+            &[t as i64],
+        )
+        .unwrap();
+        let bm0 = MxArray::from_uint32(&[b0, b0, b0, b0, 0], &[t as i64]).unwrap();
+        let bm1 = MxArray::from_uint32(&[b1, b1, b1, b1, 0], &[t as i64]).unwrap();
+
+        let (sel, anc) = merge_sparse_tree_topk(
+            &sel_old,
+            &scores_old,
+            &scores_new,
+            &valid_new,
+            &init_anc,
+            &[bm0, bm1],
+            t,
+            topk,
+        )
+        .unwrap();
+        let sel_v = sel.to_int32().unwrap();
+        let anc_v = anc.to_uint32().unwrap();
+
+        assert_eq!(
+            sel_v.as_ref(),
+            &[
+                0, -1, // Row 0: old0 kept, old1 evicted by new1
+                0, 1, // Row 1: both old kept
+                0, -1, // Row 2: old0 kept, empty slot taken by new1
+                -1, -1, // Row 3: both old evicted by new0 & new1
+                0, 1, // Row 4: dense untouched
+            ]
+        );
+        assert_eq!(
+            anc_v.as_ref(),
+            &[
+                0x8000_0000 | b1 | tail_bit,      // Row 0: new0 cleared, new1 + tail kept
+                0x8000_0000 | tail_bit,           // Row 1: both new0 & new1 cleared, tail kept
+                0x8000_0000 | b1 | tail_bit,      // Row 2: new0 evicted by new1 -> cleared!
+                0x8000_0000 | b0 | b1 | tail_bit, // Row 3: both new0 & new1 kept
+                dense_init,                       // Row 4: dense untouched (bit 31 == 0)
+            ]
+        );
+    }
+}

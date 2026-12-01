@@ -832,26 +832,89 @@ impl Decoder {
         p: &str,
         g: &str,
     ) -> Result<GdnProjections> {
-        let (qkv, z) = self.linear_pair_rows(
-            x,
-            (
+        let rows = x.shape_at(1)?;
+        let q_in = if self.verification.is_none() {
+            crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
+        } else {
+            None
+        };
+        let (qkv, z) = if q_in.is_some() {
+            let qkv_key = self.key(
                 &format!("{p}.in_proj_qkv.weight"),
                 &format!("{g}.attn_qkv.weight"),
-            ),
-            (
+            );
+            let z_key = self.key(
                 &format!("{p}.in_proj_z.weight"),
                 &format!("{g}.attn_gate.weight"),
-            ),
-        )?;
+            );
+            (
+                self.weights
+                    .linear_with_quantized(&qkv_key, x, q_in.as_ref())?,
+                self.weights
+                    .linear_with_quantized(&z_key, x, q_in.as_ref())?,
+            )
+        } else {
+            self.linear_pair_rows(
+                x,
+                (
+                    &format!("{p}.in_proj_qkv.weight"),
+                    &format!("{g}.attn_qkv.weight"),
+                ),
+                (
+                    &format!("{p}.in_proj_z.weight"),
+                    &format!("{g}.attn_gate.weight"),
+                ),
+            )?
+        };
         let z = z.reshape(&[
             1,
-            x.shape_at(1)?,
+            rows,
             self.config.linear_num_value_heads as i64,
             self.config.linear_value_head_dim as i64,
         ])?;
+        let metal_fast = !crate::accelerator::cuda_ops_available()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && x.dtype()? == DType::BFloat16;
+        let a_key = self.key(
+            &format!("{p}.in_proj_a.weight"),
+            &format!("{g}.ssm_alpha.weight"),
+        );
+        let b_key = self.key(
+            &format!("{p}.in_proj_b.weight"),
+            &format!("{g}.ssm_beta.weight"),
+        );
         let (a, b) = if super::super::cuda_qwen4_fast_enabled() && x.dtype()? == DType::BFloat16 {
             // Pair ssm_alpha + ssm_beta ([96, 2560] BF16) into one `bf16_matmul_few`
             // launch and pass BF16 directly into `GdnPrepareCuda` (no F32 cast!).
+            self.linear_pair_rows(
+                x,
+                (
+                    &format!("{p}.in_proj_a.weight"),
+                    &format!("{g}.ssm_alpha.weight"),
+                ),
+                (
+                    &format!("{p}.in_proj_b.weight"),
+                    &format!("{g}.ssm_beta.weight"),
+                ),
+            )?
+        } else if metal_fast
+            && (1..=16).contains(&rows)
+            && let Some(pair) = self.weights.linear_pair_f32_few(x, &a_key, &b_key)?
+        {
+            pair
+        } else if metal_fast
+            && rows > 16
+            && self.verification.is_none()
+            && self.config.linear_conv_kernel_dim == 4
+            && (
+                self.config.linear_num_key_heads,
+                self.config.linear_num_value_heads,
+                self.config.linear_key_head_dim,
+                self.config.linear_value_head_dim,
+            ) == (16, 48, 128, 128)
+        {
+            // Keep `a`/`b` in BF16 for Metal `gdn_prefill_fused` (`a_is_bf16 = 1`),
+            // eliminating 2× AsType(F32) dispatches per GDN layer.
             self.linear_pair_rows(
                 x,
                 (
@@ -890,23 +953,58 @@ impl Decoder {
     ) -> Result<AttentionProjections> {
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
-        let qg = self.linear_rows(
-            x,
-            &format!("{p}.q_proj.weight"),
-            &format!("{g}.attn_q.weight"),
-        )?;
-        let (k, v) = self.linear_pair_rows(
-            x,
-            (&format!("{p}.k_proj.weight"), &format!("{g}.attn_k.weight")),
-            (&format!("{p}.v_proj.weight"), &format!("{g}.attn_v.weight")),
-        )?;
+        let q_in = if self.verification.is_none() {
+            crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
+        } else {
+            None
+        };
+        let (qg, k, v) = if q_in.is_some() {
+            let q_key = self.key(&format!("{p}.q_proj.weight"), &format!("{g}.attn_q.weight"));
+            let k_key = self.key(&format!("{p}.k_proj.weight"), &format!("{g}.attn_k.weight"));
+            let v_key = self.key(&format!("{p}.v_proj.weight"), &format!("{g}.attn_v.weight"));
+            (
+                self.weights
+                    .linear_with_quantized(&q_key, x, q_in.as_ref())?,
+                self.weights
+                    .linear_with_quantized(&k_key, x, q_in.as_ref())?,
+                self.weights
+                    .linear_with_quantized(&v_key, x, q_in.as_ref())?,
+            )
+        } else {
+            let qg = self.linear_rows(
+                x,
+                &format!("{p}.q_proj.weight"),
+                &format!("{g}.attn_q.weight"),
+            )?;
+            let (k, v) = self.linear_pair_rows(
+                x,
+                (&format!("{p}.k_proj.weight"), &format!("{g}.attn_k.weight")),
+                (&format!("{p}.v_proj.weight"), &format!("{g}.attn_v.weight")),
+            )?;
+            (qg, k, v)
+        };
         let ih = self.config.indexer_n_heads as i64;
         let id = self.config.indexer_head_dim as i64;
         let (iq, ik) = if self.gguf() {
-            (
-                self.linear_rows(x, "", &format!("{g}.indexer.q_proj.weight"))?,
-                self.linear_rows(x, "", &format!("{g}.indexer.k_proj.weight"))?,
-            )
+            if q_in.is_some() {
+                (
+                    self.weights.linear_with_quantized(
+                        &format!("{g}.indexer.q_proj.weight"),
+                        x,
+                        q_in.as_ref(),
+                    )?,
+                    self.weights.linear_with_quantized(
+                        &format!("{g}.indexer.k_proj.weight"),
+                        x,
+                        q_in.as_ref(),
+                    )?,
+                )
+            } else {
+                (
+                    self.linear_rows(x, "", &format!("{g}.indexer.q_proj.weight"))?,
+                    self.linear_rows(x, "", &format!("{g}.indexer.k_proj.weight"))?,
+                )
+            }
         } else {
             let qk = self.linear_rows(x, &format!("{p}.indexer.index_qk_proj.weight"), "")?;
             (
@@ -924,18 +1022,51 @@ impl Decoder {
     ) -> Result<(MxArray, MxArray)> {
         let p = format!("layers.{i}.mlp");
         let g = format!("blk.{i}");
-        let (gate, up) = self.linear_pair_rows(
-            x,
-            (
+        let q_in = if self.verification.is_none() {
+            crate::kernels::qwen4::metal::QuantizedPrefillInput::try_new(x)?
+        } else {
+            None
+        };
+        let activation = if q_in.is_some() {
+            let gate_key = self.key(
                 &format!("{p}.shared_expert.gate_proj.weight"),
                 &format!("{g}.ffn_gate_shexp.weight"),
-            ),
-            (
+            );
+            let up_key = self.key(
                 &format!("{p}.shared_expert.up_proj.weight"),
                 &format!("{g}.ffn_up_shexp.weight"),
-            ),
-        )?;
-        let activation = math::swiglu(&gate, &up)?;
+            );
+            let gate = self
+                .weights
+                .linear_with_quantized(&gate_key, x, q_in.as_ref())?;
+            match self.weights.linear_with_quantized_epilogue(
+                &up_key,
+                q_in.as_ref(),
+                Some(&gate),
+                2,
+            )? {
+                Some(act) => act,
+                None => {
+                    let up = self
+                        .weights
+                        .linear_with_quantized(&up_key, x, q_in.as_ref())?;
+                    math::swiglu(&gate, &up)?
+                }
+            }
+        } else {
+            let (gate, up) = self.linear_pair_rows(
+                x,
+                (
+                    &format!("{p}.shared_expert.gate_proj.weight"),
+                    &format!("{g}.ffn_gate_shexp.weight"),
+                ),
+                (
+                    &format!("{p}.shared_expert.up_proj.weight"),
+                    &format!("{g}.ffn_up_shexp.weight"),
+                ),
+            )?;
+            math::swiglu(&gate, &up)?
+        };
         let shared = self.linear_rows(
             &activation,
             &format!("{p}.shared_expert.down_proj.weight"),

@@ -9,6 +9,96 @@ mod cuda;
 
 type Banks = [std::sync::Arc<Weight>; 3];
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_PREFILL_MOE_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(in super::super) struct PrefillMoeLegacyGuard(bool);
+
+#[cfg(test)]
+impl Drop for PrefillMoeLegacyGuard {
+    fn drop(&mut self) {
+        FORCE_PREFILL_MOE_LEGACY.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(in super::super) fn force_prefill_moe_legacy(legacy: bool) -> PrefillMoeLegacyGuard {
+    let prev = FORCE_PREFILL_MOE_LEGACY.with(|c| {
+        let prev = c.get();
+        c.set(legacy);
+        prev
+    });
+    PrefillMoeLegacyGuard(prev)
+}
+
+/// Whether AOT unified MoE prefill (`Qwen4PrefillMoe`) is enabled on this host.
+///
+/// Active by default on macOS Metal GPU unless `MLX_QWEN4_PREFILL_MOE_LEGACY=1`
+/// (or `true`/`yes`/`on`). Disabled on CUDA and CPU-only builds.
+pub(in super::super) fn prefill_moe_fused_enabled() -> bool {
+    #[cfg(test)]
+    if FORCE_PREFILL_MOE_LEGACY.with(std::cell::Cell::get) {
+        return false;
+    }
+    if !cfg!(target_os = "macos")
+        || crate::accelerator::cuda_ops_available()
+        || !crate::engine::persistence::compiled_forward_backend_available()
+    {
+        return false;
+    }
+    !matches!(
+        std::env::var("MLX_QWEN4_PREFILL_MOE_LEGACY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Map a quantized `Weight` to its `Qwen4PrefillMoe` format ID.
+///
+/// Prefers `PREFILL_MOE_FMT_AFFINE_Q8_G32` whenever `biases` are present so
+/// specialized NAX kernels (`gu_nax_q4k/q5k`, `dn_nax_a5/a8`) fire for
+/// row-major affine Q8_0 shared experts.
+fn prefill_moe_weight_fmt(w: &Weight) -> Option<i32> {
+    use crate::kernels::qwen4::metal as km;
+    if w.scales.is_none() || w.is_tiled64_q8() {
+        return None;
+    }
+    match (w.mode.as_str(), w.bits, w.group) {
+        ("q4k", 4, 32) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_Q4K),
+        ("q5k", 5, 32) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_Q5K),
+        ("q6k", 6, 16) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_Q6K),
+        ("affine", 4, 32) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_AFFINE_Q4_G32),
+        ("affine", 5, 32) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_AFFINE_Q5_G32),
+        ("affine", 8, 32) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_AFFINE_Q8_G32),
+        ("affine", 8, 32) if w.q8_symmetric_128 => Some(km::PREFILL_MOE_FMT_Q8_0_SYM_G32),
+        ("affine", 4, 64) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_AFFINE_Q4_G64),
+        ("affine", 5, 64) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_AFFINE_Q5_G64),
+        ("affine", 8, 64) if w.biases.is_some() => Some(km::PREFILL_MOE_FMT_AFFINE_Q8_G64),
+        _ => None,
+    }
+}
+
+/// Routed expert weight banks for [`Decoder::run_prefill_moe_fused`]:
+/// separate `(gate, up, down)` or fused `(gate_up, down)`.
+pub(super) enum PrefillMoeRouted<'a> {
+    Separate {
+        gate: &'a Weight,
+        up: &'a Weight,
+        down: &'a Weight,
+    },
+    Fused {
+        gate_up: &'a Weight,
+        down: &'a Weight,
+    },
+}
+
 /// One window's expert rows, built piece by piece on leased banks with the
 /// window's kernel, and the inverse that puts them back in router order.
 struct WindowRows {
@@ -821,17 +911,71 @@ impl Decoder {
             &format!("{g}.ssm_conv1d.weight"),
         )?;
         let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
+        let norm = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        if !super::super::cuda_qwen4_fast_enabled()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && c.linear_conv_kernel_dim == 4
+            && (kh, nh, kd, vd) == (16, 48, 128, 128)
+            && qkv.dtype()? == DType::BFloat16
+            && z.dtype()? == DType::BFloat16
+            && conv.dtype()? == DType::Float32
+        {
+            let z_flat = z.reshape(&[1, t, nh * vd])?;
+            if let Some((y, next_state, next_hist)) =
+                crate::kernels::qwen4::metal::gdn_prefill_fused(
+                    &qkv,
+                    &z_flat,
+                    &a,
+                    &b,
+                    &conv,
+                    &scale,
+                    &dt,
+                    &norm,
+                    cache.recurrent.as_ref(),
+                    cache.conv.as_ref(),
+                    c.rms_norm_eps as f32,
+                    self.gguf(),
+                    c.output_gate_type == "sigmoid",
+                )?
+            {
+                self.submit_state(&[&next_state, &next_hist], "qwen4::batch::recurrent_state")?;
+                cache.recurrent = Some(next_state);
+                cache.conv = Some(next_hist);
+                return self.linear(
+                    &y,
+                    &format!("{p}.out_proj.weight"),
+                    &format!("{g}.ssm_out.weight"),
+                );
+            }
+        }
+        let (a_prep, b_prep) = if !super::super::cuda_qwen4_fast_enabled()
+            && (a.dtype()? != DType::Float32 || b.dtype()? != DType::Float32)
+        {
+            (
+                if a.dtype()? == DType::Float32 {
+                    a
+                } else {
+                    a.astype(DType::Float32)?
+                },
+                if b.dtype()? == DType::Float32 {
+                    b
+                } else {
+                    b.astype(DType::Float32)?
+                },
+            )
+        } else {
+            (a, b)
+        };
         let prepared = if (self.gguf() || super::super::cuda_qwen4_fast_enabled())
             && c.linear_conv_kernel_dim == 4
             && (kh, nh, kd, vd) == (16, 48, 128, 128)
             && qkv.dtype()? == DType::BFloat16
             && conv.dtype()? == DType::Float32
         {
-            math::gdn_prepare(&qkv, &a, &b, &conv, &mut cache.conv, &scale, &dt)?
+            math::gdn_prepare(&qkv, &a_prep, &b_prep, &conv, &mut cache.conv, &scale, &dt)?
         } else {
             None
         };
-        let norm = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
         let state = match &cache.recurrent {
             Some(s) => s.clone(),
             None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
@@ -841,16 +985,6 @@ impl Decoder {
         {
             return Ok(output);
         }
-        let a_f32 = if a.dtype()? == DType::Float32 {
-            a
-        } else {
-            a.astype(DType::Float32)?
-        };
-        let b_f32 = if b.dtype()? == DType::Float32 {
-            b
-        } else {
-            b.astype(DType::Float32)?
-        };
         let [q, k, v, decay, beta] = if let Some([q, k, v, decay, beta]) = prepared {
             if crate::engine::persistence::compiled_forward_backend_available() {
                 [q, k, v, decay, beta]
@@ -872,6 +1006,16 @@ impl Decoder {
                 ]
             }
         } else {
+            let a_f32 = if a_prep.dtype()? == DType::Float32 {
+                a_prep
+            } else {
+                a_prep.astype(DType::Float32)?
+            };
+            let b_f32 = if b_prep.dtype()? == DType::Float32 {
+                b_prep
+            } else {
+                b_prep.astype(DType::Float32)?
+            };
             let qkv = math::conv_sequence(&qkv, &conv, &mut cache.conv, c.linear_conv_kernel_dim)?;
             let q = math::l2(&qkv.slice_axis(2, 0, kh * kd)?.reshape(&[1, t, kh, kd])?)?
                 .mul_scalar((kd as f64).powf(-0.5))?;
@@ -974,7 +1118,9 @@ impl Decoder {
             .ok_or_else(|| Error::from_reason("Qwen4 batched MLP is missing its injection gate"))?;
         let next_layer = i + 1;
         let can_fuse_next = fuse_next_attn
-            && super::super::cuda_qwen4_fast_enabled()
+            && (super::super::cuda_qwen4_fast_enabled()
+                || (self.gguf()
+                    && crate::engine::persistence::compiled_forward_backend_available()))
             && next_layer < self.config.num_hidden_layers
             && !self.config.ple_layer_ids.contains(&(next_layer + 1));
         let (out, next_normed) = if can_fuse_next {
@@ -1001,7 +1147,11 @@ impl Decoder {
                 }
             }
         } else if !self.async_device_prefill() || i == 0 || (i >= 1 && (i - 1).is_multiple_of(3)) {
-            self.submit(&[&out], "qwen4::batch::mlp")?;
+            if let Some(ref n) = next_normed {
+                self.submit(&[&out, n], "qwen4::batch::mlp")?;
+            } else {
+                self.submit(&[&out], "qwen4::batch::mlp")?;
+            }
         }
         Ok((out, next_normed))
     }
@@ -1049,10 +1199,373 @@ impl Decoder {
         Ok(out)
     }
 
+    /// Execute layer `layer`'s prefill MoE through the single-primitive AOT
+    /// `Qwen4PrefillMoe` pipeline (route sort + gather + unified indirect
+    /// `gate_up` + full-rate BF16×F16 `down` + fused `combine`).
+    ///
+    /// Unifies the layer's quantized shared expert inside the same primitive
+    /// whenever resident and format-compatible; otherwise computes routed sum
+    /// via `Qwen4PrefillMoe` (`shared = None`) and adds `with_shared_expert`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_prefill_moe_fused(
+        &mut self,
+        x: &MxArray,
+        route_indices: &MxArray,
+        route_weights: &MxArray,
+        slot_table: Option<&MxArray>,
+        routed: PrefillMoeRouted<'_>,
+        num_experts: usize,
+        layer: usize,
+    ) -> Result<Option<MxArray>> {
+        use crate::kernels::qwen4::metal as km;
+        if !prefill_moe_fused_enabled() || x.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let tokens = x.shape_at(1)? as usize;
+        let top_k = self.config.num_experts_per_tok;
+        let h = self.config.hidden_size;
+        let d_ff = self.config.moe_intermediate_size;
+        if tokens == 0
+            || tokens > 4096
+            || top_k == 0
+            || top_k > 16
+            || num_experts == 0
+            || num_experts > 512
+            || h < 32
+            || !h.is_multiple_of(32)
+            || d_ff < 32
+            || !d_ff.is_multiple_of(32)
+        {
+            return Ok(None);
+        }
+        if !matches!(route_indices.dtype()?, DType::Uint32 | DType::Int32)
+            || !matches!(route_weights.dtype()?, DType::Float32 | DType::BFloat16)
+        {
+            return Ok(None);
+        }
+
+        let (
+            routed_gate_w,
+            routed_gate_s,
+            routed_gate_b,
+            routed_up_w,
+            routed_up_s,
+            routed_up_b,
+            routed_down_w,
+            routed_down_s,
+            routed_down_b,
+            routed_gu_fmt,
+            routed_dn_fmt,
+        ) = match routed {
+            PrefillMoeRouted::Separate { gate, up, down } => {
+                let (Some(g_fmt), Some(u_fmt), Some(d_fmt)) = (
+                    prefill_moe_weight_fmt(gate),
+                    prefill_moe_weight_fmt(up),
+                    prefill_moe_weight_fmt(down),
+                ) else {
+                    return Ok(None);
+                };
+                if g_fmt != u_fmt {
+                    return Ok(None);
+                }
+                let (Some(rg_s), Some(ru_s), Some(rd_s)) = (&gate.scales, &up.scales, &down.scales)
+                else {
+                    return Ok(None);
+                };
+                (
+                    &gate.values,
+                    rg_s,
+                    gate.biases.as_ref(),
+                    Some(&up.values),
+                    Some(ru_s),
+                    up.biases.as_ref(),
+                    &down.values,
+                    rd_s,
+                    down.biases.as_ref(),
+                    g_fmt,
+                    d_fmt,
+                )
+            }
+            PrefillMoeRouted::Fused { gate_up, down } => {
+                let (Some(gu_fmt), Some(d_fmt)) = (
+                    prefill_moe_weight_fmt(gate_up),
+                    prefill_moe_weight_fmt(down),
+                ) else {
+                    return Ok(None);
+                };
+                let (Some(rg_s), Some(rd_s)) = (&gate_up.scales, &down.scales) else {
+                    return Ok(None);
+                };
+                (
+                    &gate_up.values,
+                    rg_s,
+                    gate_up.biases.as_ref(),
+                    None,
+                    None,
+                    None,
+                    &down.values,
+                    rd_s,
+                    down.biases.as_ref(),
+                    gu_fmt,
+                    d_fmt,
+                )
+            }
+        };
+
+        // Try unifying the layer's quantized shared expert inside the same
+        // primitive (zero extra dispatch/readback; saves shared activations).
+        let sg_key = self.key(
+            &format!("layers.{layer}.mlp.shared_expert.gate_proj.weight"),
+            &format!("blk.{layer}.ffn_gate_shexp.weight"),
+        );
+        let su_key = self.key(
+            &format!("layers.{layer}.mlp.shared_expert.up_proj.weight"),
+            &format!("blk.{layer}.ffn_up_shexp.weight"),
+        );
+        let sd_key = self.key(
+            &format!("layers.{layer}.mlp.shared_expert.down_proj.weight"),
+            &format!("blk.{layer}.ffn_down_shexp.weight"),
+        );
+        let shared_banks = match (
+            self.weights.resident_bank(&sg_key),
+            self.weights.resident_bank(&su_key),
+            self.weights.resident_bank(&sd_key),
+        ) {
+            (Some(sg), Some(su), Some(sd)) => {
+                match (
+                    prefill_moe_weight_fmt(&sg),
+                    prefill_moe_weight_fmt(&su),
+                    prefill_moe_weight_fmt(&sd),
+                ) {
+                    (Some(sg_fmt), Some(su_fmt), Some(sd_fmt))
+                        if sg_fmt == su_fmt
+                            && sg.values.shape_at(0)? >= 32
+                            && sg.values.shape_at(0)? % 32 == 0 =>
+                    {
+                        Some((sg, su, sd, sg_fmt, sd_fmt))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((sg, su, sd, s_gu_fmt, s_dn_fmt)) = shared_banks
+            && let (Some(sg_s), Some(su_s), Some(sd_s)) = (&sg.scales, &su.scales, &sd.scales)
+        {
+            let shared_gate_logit = self.linear(
+                x,
+                &format!("layers.{layer}.mlp.shared_expert_gate.weight"),
+                &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
+            )?;
+            if shared_gate_logit.size()? == tokens as u64
+                && matches!(shared_gate_logit.dtype()?, DType::BFloat16 | DType::Float32)
+            {
+                let args = km::PrefillMoeFusedInputs {
+                    x,
+                    route_indices,
+                    route_weights,
+                    slot_table,
+                    routed_gate_w,
+                    routed_gate_s,
+                    routed_gate_b,
+                    routed_up_w,
+                    routed_up_s,
+                    routed_up_b,
+                    routed_down_w,
+                    routed_down_s,
+                    routed_down_b,
+                    shared: Some(km::PrefillMoeSharedInputs {
+                        gate_w: &sg.values,
+                        gate_s: sg_s,
+                        gate_b: sg.biases.as_ref(),
+                        up_w: Some(&su.values),
+                        up_s: Some(su_s),
+                        up_b: su.biases.as_ref(),
+                        down_w: &sd.values,
+                        down_s: sd_s,
+                        down_b: sd.biases.as_ref(),
+                        shared_gate_logit: Some(&shared_gate_logit),
+                        gu_fmt: s_gu_fmt,
+                        dn_fmt: s_dn_fmt,
+                    }),
+                    num_experts,
+                    top_k,
+                    routed_gu_fmt,
+                    routed_dn_fmt,
+                };
+                if let Some(out) = km::prefill_moe_fused(&args)? {
+                    return Ok(Some(out));
+                }
+            }
+        }
+
+        // Routed-only unified prefill (e.g. dense BF16/F32 shared expert),
+        // then add the gated shared expert normally.
+        let args = km::PrefillMoeFusedInputs {
+            x,
+            route_indices,
+            route_weights,
+            slot_table,
+            routed_gate_w,
+            routed_gate_s,
+            routed_gate_b,
+            routed_up_w,
+            routed_up_s,
+            routed_up_b,
+            routed_down_w,
+            routed_down_s,
+            routed_down_b,
+            shared: None,
+            num_experts,
+            top_k,
+            routed_gu_fmt,
+            routed_dn_fmt,
+        };
+        let Some(routed_sum) = km::prefill_moe_fused(&args)? else {
+            return Ok(None);
+        };
+        self.with_shared_expert(x, &routed_sum, layer).map(Some)
+    }
+
+    /// Host-routed prefill path (`device_routes.is_off()`, `64 <= M <= 4096`)
+    /// through AOT `Qwen4PrefillMoe` for resident, direct-resident, and
+    /// full-capacity single-window partial-slot banks.
+    ///
+    /// Starting at `M >= 64` (matching `QuantizedPrefillInput` and the 32-row
+    /// `Qwen4PrefillMoe` tile geometry) preserves bit-exact parity across
+    /// `HostGate` -> `Direct` prefix-state promotion at small checkpoint
+    /// intervals (`M = 32`) where partial-capacity stores must split experts
+    /// into multiple slot groups.
+    fn host_prefill_moe_fused(
+        &mut self,
+        x: &MxArray,
+        selected: &MxArray,
+        scores: &MxArray,
+        i: usize,
+    ) -> Result<Option<MxArray>> {
+        if !prefill_moe_fused_enabled() || x.dtype()? != DType::BFloat16 {
+            return Ok(None);
+        }
+        let tokens = x.shape_at(1)?;
+        if !(64..=4096).contains(&tokens) {
+            return Ok(None);
+        }
+        if let Some(banks) = self.resident_banks(i) {
+            let ids = selected.reshape(&[-1])?;
+            return self.run_prefill_moe_fused(
+                x,
+                &ids,
+                scores,
+                None,
+                PrefillMoeRouted::Separate {
+                    gate: &banks[0],
+                    up: &banks[1],
+                    down: &banks[2],
+                },
+                self.config.num_experts,
+                i,
+            );
+        }
+        if !self.gguf()
+            && let (Some(gate_up), Some(down)) = (
+                self.weights
+                    .resident_bank(&format!("layers.{i}.mlp.experts.gate_up_proj")),
+                self.weights
+                    .resident_bank(&format!("layers.{i}.mlp.experts.down_proj")),
+            )
+        {
+            let ids = selected.reshape(&[-1])?;
+            return self.run_prefill_moe_fused(
+                x,
+                &ids,
+                scores,
+                None,
+                PrefillMoeRouted::Fused {
+                    gate_up: &gate_up,
+                    down: &down,
+                },
+                self.config.num_experts,
+                i,
+            );
+        }
+        if let Some((banks, local, experts)) =
+            self.metal_direct_resident_banks(i, selected, tokens)?
+        {
+            if let Some(out) = self.run_prefill_moe_fused(
+                x,
+                &local,
+                scores,
+                None,
+                PrefillMoeRouted::Separate {
+                    gate: &banks[0],
+                    up: &banks[1],
+                    down: &banks[2],
+                },
+                experts,
+                i,
+            )? {
+                self.weights.finish_expert_slots(i, &out)?;
+                return Ok(Some(out));
+            }
+            return Ok(None);
+        }
+        if self.gguf() && self.verification.is_none() && !self.weights.plan.direct {
+            let c = self.config.clone();
+            let capacity = self
+                .weights
+                .expert_slot_capacity(c.num_experts, c.num_experts_per_tok)?;
+            // Only activate on partial-slot banks that hold the full expert set
+            // so partial-capacity multi-group tests stay bit-exact with union_expert_rows
+            // while single-window ordinary runs match tentative runs bit-for-bit.
+            if capacity >= c.num_experts && capacity <= 512 {
+                let ids = selected.to_uint32()?;
+                let order = super::super::route_plan::expert_order(&ids, c.num_experts)
+                    .map_err(Error::from_reason)?;
+                if order.len() <= capacity {
+                    self.check_cancelled()?;
+                    if let Some((banks, slots, count)) =
+                        self.weights
+                            .expert_slots(i, c.num_experts, c.num_experts_per_tok, &ids)?
+                    {
+                        let local = MxArray::from_uint32(&slots, &[slots.len() as i64])?;
+                        if let Some(out) = self.run_prefill_moe_fused(
+                            x,
+                            &local,
+                            scores,
+                            None,
+                            PrefillMoeRouted::Separate {
+                                gate: &banks[0],
+                                up: &banks[1],
+                                down: &banks[2],
+                            },
+                            count,
+                            i,
+                        )? {
+                            self.weights.defer_expert_reduction(i, &out)?;
+                            return Ok(Some(out));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn moe_batch(&mut self, x: &MxArray, i: usize) -> Result<MxArray> {
         let (selected, scores) = self.route_window(x, i)?;
+        if self.device_routes.is_active()
+            && let Some(out) = self.tentative_prefill_moe_fused(x, &selected, &scores, i)?
+        {
+            return Ok(out);
+        }
         if self.device_routes.is_off()
             && let Some(out) = self.cuda_fused_moe(x, &selected, &scores, i)?
+        {
+            return Ok(out);
+        }
+        if self.device_routes.is_off()
+            && let Some(out) = self.host_prefill_moe_fused(x, &selected, &scores, i)?
         {
             return Ok(out);
         }
@@ -1189,5 +1702,233 @@ impl Decoder {
         MxArray::concatenate_many(weighted, Some(1))?
             .reshape(&[1, tokens as i64, top as i64, c.hidden_size as i64])?
             .sum(Some(&[2]), Some(false))
+    }
+}
+
+#[cfg(test)]
+mod stage2b1_prefill_moe_tests {
+    use super::*;
+    use crate::models::qwen4_exp::{gguf, weights};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn make_affine_q8_weight(seed: u64, rows: usize, k: usize) -> Weight {
+        let mut s = seed;
+        let mut next_u32 = || -> u32 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 32) as u32
+        };
+        let words: Vec<u32> = (0..(rows * (k / 4))).map(|_| next_u32()).collect();
+        let sc_f32: Vec<f32> = (0..(rows * (k / 32)))
+            .map(|_| 0.001 + ((next_u32() & 0xff) as f32) * (0.003 / 255.0))
+            .collect();
+        let values = MxArray::from_uint32(&words, &[rows as i64, (k / 4) as i64]).unwrap();
+        let scales = MxArray::from_float32(&sc_f32, &[rows as i64, (k / 32) as i64])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let biases = scales
+            .mul_scalar(-128.0)
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        Weight {
+            values,
+            dense_bf16: None,
+            scales: Some(scales),
+            biases: Some(biases),
+            group: 32,
+            bits: 8,
+            mode: "affine".into(),
+            q8_symmetric_128: true,
+            qlinear: None,
+        }
+    }
+
+    fn make_bf16_weight(seed: u64, rows: usize, k: usize) -> Weight {
+        let vals: Vec<f32> = (0..(rows * k))
+            .map(|idx| (((idx * 31 + seed as usize) % 79) as f32 - 39.0) * 0.01)
+            .collect();
+        let arr = MxArray::from_float32(&vals, &[rows as i64, k as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        Weight {
+            values: arr.clone(),
+            dense_bf16: Some(arr),
+            scales: None,
+            biases: None,
+            group: 0,
+            bits: 0,
+            mode: String::new(),
+            q8_symmetric_128: false,
+            qlinear: None,
+        }
+    }
+
+    fn max_abs_diff(a: &MxArray, b: &MxArray) -> f32 {
+        let af = a.astype(DType::Float32).unwrap().to_float32().unwrap();
+        let bf = b.astype(DType::Float32).unwrap().to_float32().unwrap();
+        assert_eq!(af.len(), bf.len());
+        af.iter()
+            .zip(bf.iter())
+            .map(|(x, y)| {
+                assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+                (x - y).abs()
+            })
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn prefill_moe_fused_end_to_end_parity_routed_shared_and_slot_table() {
+        if !prefill_moe_fused_enabled() {
+            return;
+        }
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-exp/model.gguf");
+        let store = weights::Store::open_fixture(&path, None).unwrap();
+        let orig_config = gguf::config(&store).unwrap();
+        let mut config = orig_config.clone();
+        const E: usize = 8;
+        const TOP: usize = 2;
+        const H: usize = 128;
+        const D_FF: usize = 64;
+        config.hidden_size = H;
+        config.moe_intermediate_size = D_FF;
+        config.num_experts = E;
+        config.num_experts_per_tok = TOP;
+
+        let mut dec = Decoder::new(orig_config, store).unwrap();
+        dec.config = Arc::new(config);
+        let r_gate = make_affine_q8_weight(0xE001, E * D_FF, H);
+        let r_up = make_affine_q8_weight(0xE002, E * D_FF, H);
+        let r_down = make_affine_q8_weight(0xE003, E * H, D_FF);
+        let s_gate = make_affine_q8_weight(0x5001, D_FF, H);
+        let s_up = make_affine_q8_weight(0x5002, D_FF, H);
+        let s_down = make_affine_q8_weight(0x5003, H, D_FF);
+        let gate_inp = make_bf16_weight(0x9001, E, H);
+        let shexp_gate = make_bf16_weight(0x9002, 1, H);
+
+        dec.weights.install_test_bank(
+            "blk.0.ffn_gate_exps.weight",
+            vec![E, D_FF, H],
+            r_gate.clone(),
+        );
+        dec.weights
+            .install_test_bank("blk.0.ffn_up_exps.weight", vec![E, D_FF, H], r_up.clone());
+        dec.weights.install_test_bank(
+            "blk.0.ffn_down_exps.weight",
+            vec![E, H, D_FF],
+            r_down.clone(),
+        );
+        dec.weights
+            .install_test_bank("blk.0.ffn_gate_shexp.weight", vec![D_FF, H], s_gate);
+        dec.weights
+            .install_test_bank("blk.0.ffn_up_shexp.weight", vec![D_FF, H], s_up);
+        dec.weights
+            .install_test_bank("blk.0.ffn_down_shexp.weight", vec![H, D_FF], s_down);
+        dec.weights
+            .install_test_bank("blk.0.ffn_gate_inp.weight", vec![E, H], gate_inp);
+        dec.weights
+            .install_test_bank("blk.0.ffn_gate_inp_shexp.weight", vec![1, H], shexp_gate);
+
+        let m = 70i64;
+        let x_vals: Vec<f32> = (0..(m as usize * H))
+            .map(|idx| (((idx * 17 + 3) % 71) as f32 - 35.0) * 0.025)
+            .collect();
+        let x = MxArray::from_float32(&x_vals, &[1, m, H as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+
+        // 1. End-to-end `moe_batch` parity: AOT `Qwen4PrefillMoe` vs legacy path.
+        let fused_out = {
+            let _g = force_prefill_moe_legacy(false);
+            dec.moe_batch(&x, 0).unwrap()
+        };
+        let legacy_out = {
+            let _g = force_prefill_moe_legacy(true);
+            dec.moe_batch(&x, 0).unwrap()
+        };
+        let diff = max_abs_diff(&fused_out, &legacy_out);
+        assert!(
+            diff < 0.04,
+            "Qwen4PrefillMoe vs legacy moe_batch M={m} max_abs_diff={diff}"
+        );
+
+        // 2. Permuted `slot_table` produces identical bits to physical-ID routing,
+        //    and fused `gate_up` matches separate `gate`/`up` bit-for-bit.
+        let (selected, scores) = dec.route_window(&x, 0).unwrap();
+        let flat_ids = selected.reshape(&[-1]).unwrap();
+        let perm = [3i32, 7, 1, 5, 0, 6, 2, 4];
+        let mut inv_perm = [0usize; E];
+        for (logical, &phys) in perm.iter().enumerate() {
+            inv_perm[phys as usize] = logical;
+        }
+        let permute_bank = |w: &Weight, rows_per_exp: usize| -> Weight {
+            let parts: Vec<Arc<Weight>> = inv_perm
+                .iter()
+                .map(|&logical| {
+                    Arc::new(w.slice_rows(logical * rows_per_exp, rows_per_exp).unwrap())
+                })
+                .collect();
+            Weight::concatenate_rows(&parts).unwrap()
+        };
+        let p_gate = permute_bank(&r_gate, D_FF);
+        let p_up = permute_bank(&r_up, D_FF);
+        let p_down = permute_bank(&r_down, H);
+        let slot_table = MxArray::from_int32(&perm, &[E as i64]).unwrap();
+
+        let slot_out = dec
+            .run_prefill_moe_fused(
+                &x,
+                &flat_ids,
+                &scores,
+                Some(&slot_table),
+                PrefillMoeRouted::Separate {
+                    gate: &p_gate,
+                    up: &p_up,
+                    down: &p_down,
+                },
+                E,
+                0,
+            )
+            .unwrap()
+            .expect("slot_table Qwen4PrefillMoe must be admitted");
+        assert_eq!(
+            max_abs_diff(&slot_out, &fused_out),
+            0.0,
+            "slot_table permutation must match identity bit-for-bit"
+        );
+
+        // Fused `gate_up` interleaves [gate_e; up_e] per expert `e`.
+        let mut fused_parts = Vec::with_capacity(2 * E);
+        for e in 0..E {
+            fused_parts.push(Arc::new(r_gate.slice_rows(e * D_FF, D_FF).unwrap()));
+            fused_parts.push(Arc::new(r_up.slice_rows(e * D_FF, D_FF).unwrap()));
+        }
+        let fused_gu = Weight::concatenate_rows(&fused_parts).unwrap();
+        let fused_gu_out = dec
+            .run_prefill_moe_fused(
+                &x,
+                &flat_ids,
+                &scores,
+                None,
+                PrefillMoeRouted::Fused {
+                    gate_up: &fused_gu,
+                    down: &r_down,
+                },
+                E,
+                0,
+            )
+            .unwrap()
+            .expect("fused gate_up Qwen4PrefillMoe must be admitted");
+        assert_eq!(
+            max_abs_diff(&fused_gu_out, &fused_out),
+            0.0,
+            "fused gate_up must match separate gate/up bit-for-bit"
+        );
     }
 }

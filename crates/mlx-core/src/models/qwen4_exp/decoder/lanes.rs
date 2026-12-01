@@ -134,12 +134,31 @@ impl Decoder {
         Ok(logits)
     }
 
+    /// Pure-greedy [`lanes_step_with_taps`] returning `([rows] Int32, taps)`
+    /// via fused `lm_head_q8_argmax` without materializing `[rows, 248320]` logits.
+    pub(in super::super) fn lanes_step_greedy_with_taps(
+        &mut self,
+        lanes: &mut [Lane],
+        capture_taps: bool,
+    ) -> Result<(MxArray, Vec<Option<TappedRows>>)> {
+        self.lanes_step_inner(lanes, capture_taps, true)
+    }
+
     /// [`lanes_step`] with optional per-lane hidden tap capture (used when
     /// 0-draft multi-lane `verify_mtp` dispatches through `lanes_step`).
     pub(in super::super) fn lanes_step_with_taps(
         &mut self,
         lanes: &mut [Lane],
         capture_taps: bool,
+    ) -> Result<(MxArray, Vec<Option<TappedRows>>)> {
+        self.lanes_step_inner(lanes, capture_taps, false)
+    }
+
+    fn lanes_step_inner(
+        &mut self,
+        lanes: &mut [Lane],
+        capture_taps: bool,
+        greedy_argmax: bool,
     ) -> Result<(MxArray, Vec<Option<TappedRows>>)> {
         if !(2..=LANE_ROWS).contains(&lanes.len()) {
             return Err(Error::from_reason(format!(
@@ -155,7 +174,7 @@ impl Decoder {
         }
         self.index_planes = Some(Vec::new());
         let mut recorded: Vec<(SeqId, usize)> = Vec::with_capacity(lanes.len());
-        let result = self.lanes_pass(lanes, capture_taps, &mut recorded);
+        let result = self.lanes_pass(lanes, capture_taps, greedy_argmax, &mut recorded);
         self.verification = None;
         self.device_routes = DeviceRouteMode::Off;
         self.index_planes = None;
@@ -187,6 +206,7 @@ impl Decoder {
         &mut self,
         lanes: &mut [Lane],
         capture_taps: bool,
+        greedy_argmax: bool,
         recorded: &mut Vec<(SeqId, usize)>,
     ) -> Result<(MxArray, Vec<Option<TappedRows>>)> {
         let rows = lanes.len();
@@ -221,8 +241,10 @@ impl Decoder {
             .weights
             .direct_identity_ready(self.config.num_hidden_layers)
             && crate::engine::persistence::compiled_forward_backend_available();
+        let mut next_normed: Option<MxArray> = None;
         for i in 0..self.config.num_hidden_layers {
-            let next = self.lanes_layer(&x, lanes, i, wave_qsa_layout.as_ref())?;
+            let (next, carried_normed) =
+                self.lanes_layer(&x, lanes, i, wave_qsa_layout.as_ref(), next_normed.as_ref())?;
             if !tap_layers.is_empty()
                 && let Some(slot) = tap_layers.iter().position(|&l| l == i)
             {
@@ -232,16 +254,36 @@ impl Decoder {
                     buf[slot] = Some(mean.slice_axis(1, j as i64, j as i64 + 1)?);
                 }
             }
-            if !direct_metal || matches!(i, 0 | 8 | 16 | 24 | 32 | 40) {
-                self.submit(&[&next], "qwen4::decoder::lanes_layer")?;
+            if !direct_metal || matches!(i, 0 | 23) {
+                if let Some(ref normed) = carried_normed {
+                    self.submit(&[&next, normed], "qwen4::decoder::lanes_layer")?;
+                } else {
+                    self.submit(&[&next], "qwen4::decoder::lanes_layer")?;
+                }
             }
             x = next;
+            next_normed = carried_normed;
         }
         super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
-        let (mixed, _) = self.hyper_rows(&x, "hyper_connection_mixer", "output_hc", false, None)?;
-        let logits = self
-            .linear_rows(&mixed, "lm_head.weight", "output.weight")?
-            .reshape(&[rows as i64, 1, -1])?;
+        let (mixed, _) = self.hyper_rows(
+            &x,
+            "hyper_connection_mixer",
+            "output_hc",
+            false,
+            next_normed.as_ref(),
+        )?;
+        let logits = if greedy_argmax {
+            if let Some(ids) = self.lm_head_greedy(&mixed)? {
+                ids
+            } else {
+                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                    .reshape(&[rows as i64, -1])?
+                    .argmax(-1, Some(false))?
+            }
+        } else {
+            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                .reshape(&[rows as i64, 1, -1])?
+        };
         let lane_taps: Vec<Option<TappedRows>> = if tap_layers.is_empty() {
             (0..rows).map(|_| None).collect()
         } else {
@@ -267,13 +309,10 @@ impl Decoder {
         let routes = self.device_routes.take_tentative();
         let planes = self.index_planes.take().unwrap_or_default();
         if routes.is_none() && direct_metal {
-            // Direct-mode Metal: async pool writes + async barrier on states/planes/taps,
-            // returning lazy `logits` so decode + KV writes + sampling join in ONE sync.
-            self.paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
-                .async_eval_pending_pool_writes()
-                .map_err(Error::from_reason)?;
+            // Direct-mode Metal: ONE merged barrier flushing KV pool writes +
+            // recurrent/conv states + taps + index planes, returning lazy `logits`
+            // so decode + KV writes + sampling join in ONE sync.
+            let pool_arrays = self.all_pending_pool_write_arrays();
             let state_and_planes: Vec<_> = std::iter::once(&x)
                 .chain(
                     lanes
@@ -282,8 +321,14 @@ impl Decoder {
                 )
                 .chain(lane_taps.iter().flatten().flat_map(|t| t.hidden.iter()))
                 .chain(planes.iter())
+                .chain(pool_arrays.iter())
                 .collect();
             MxArray::flush_graph_barrier_with_context(&state_and_planes, "qwen4::decoder::lanes")?;
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 lane step has no paged cache"))?
+                .async_eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
         } else {
             let tape = routes
                 .as_ref()
@@ -342,13 +387,32 @@ impl Decoder {
         lanes: &mut [VerifyLane],
         capture_taps: bool,
     ) -> Result<MxArray> {
+        self.verify_lanes_inner(lanes, capture_taps, false)
+    }
+
+    /// Pure-greedy [`verify_lanes`] returning `[total_rows]` Int32 argmax token
+    /// IDs via fused `lm_head_q8_argmax` without materializing `[M, 248320]` logits.
+    pub(in super::super) fn verify_lanes_greedy(
+        &mut self,
+        lanes: &mut [VerifyLane],
+        capture_taps: bool,
+    ) -> Result<MxArray> {
+        self.verify_lanes_inner(lanes, capture_taps, true)
+    }
+
+    fn verify_lanes_inner(
+        &mut self,
+        lanes: &mut [VerifyLane],
+        capture_taps: bool,
+        greedy_argmax: bool,
+    ) -> Result<MxArray> {
         let total_rows: usize = lanes.iter().map(|l| l.tokens.len()).sum();
         if lanes.is_empty()
             || lanes.len() > LANE_ROWS
             || !(1..=VERIFY_LANE_MAX_TOTAL_ROWS).contains(&total_rows)
             || lanes
                 .iter()
-                .any(|l| l.tokens.is_empty() || l.tokens.len() > 4)
+                .any(|l| l.tokens.is_empty() || l.tokens.len() > 8)
         {
             return Err(Error::from_reason(format!(
                 "Qwen4 batched verify requires 1-{LANE_ROWS} lanes and 1-{VERIFY_LANE_MAX_TOTAL_ROWS} total rows (got {} lanes, {total_rows} rows)",
@@ -369,7 +433,13 @@ impl Decoder {
             if cfg!(target_os = "macos") {
                 self.weights.check_forward_headroom()?;
             }
-            self.verify_lanes_pass(lanes, total_rows, capture_taps, &mut recorded)
+            self.verify_lanes_pass(
+                lanes,
+                total_rows,
+                capture_taps,
+                greedy_argmax,
+                &mut recorded,
+            )
         })();
         self.decode_pass = pass;
         self.verification = None;
@@ -403,6 +473,7 @@ impl Decoder {
         lanes: &mut [VerifyLane],
         total_rows: usize,
         capture_taps: bool,
+        greedy_argmax: bool,
         recorded: &mut Vec<(SeqId, usize)>,
     ) -> Result<MxArray> {
         let layers = self.config.num_hidden_layers;
@@ -462,9 +533,15 @@ impl Decoder {
         };
         let direct_metal = self.weights.direct_identity_ready(layers)
             && crate::engine::persistence::compiled_forward_backend_available();
+        let mut next_normed: Option<MxArray> = None;
         for i in 0..layers {
-            let next =
-                self.verify_lanes_layer_with_layout(&x, lanes, i, wave_qsa_layout.as_ref())?;
+            let (next, carried_normed) = self.verify_lanes_layer_with_layout(
+                &x,
+                lanes,
+                i,
+                wave_qsa_layout.as_ref(),
+                next_normed.as_ref(),
+            )?;
             if !tap_layers.is_empty()
                 && let Some(slot) = tap_layers.iter().position(|&l| l == i)
             {
@@ -481,16 +558,36 @@ impl Decoder {
                     offset += len;
                 }
             }
-            if !direct_metal || matches!(i, 0 | 8 | 16 | 24 | 32 | 40) {
-                self.submit(&[&next], layer_ctx)?;
+            if !direct_metal || matches!(i, 0 | 23) {
+                if let Some(ref normed) = carried_normed {
+                    self.submit(&[&next, normed], layer_ctx)?;
+                } else {
+                    self.submit(&[&next], layer_ctx)?;
+                }
             }
             x = next;
+            next_normed = carried_normed;
         }
         super::super::memory::maintain_freelist(self.weights.plan.physical_bytes);
-        let (mixed, _) = self.hyper_rows(&x, "hyper_connection_mixer", "output_hc", false, None)?;
-        let logits = self
-            .linear_rows(&mixed, "lm_head.weight", "output.weight")?
-            .reshape(&[total_rows as i64, 1, -1])?;
+        let (mixed, _) = self.hyper_rows(
+            &x,
+            "hyper_connection_mixer",
+            "output_hc",
+            false,
+            next_normed.as_ref(),
+        )?;
+        let logits = if greedy_argmax {
+            if let Some(ids) = self.lm_head_greedy(&mixed)? {
+                ids
+            } else {
+                self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                    .reshape(&[total_rows as i64, -1])?
+                    .argmax(-1, Some(false))?
+            }
+        } else {
+            self.linear_rows(&mixed, "lm_head.weight", "output.weight")?
+                .reshape(&[total_rows as i64, 1, -1])?
+        };
         let mut offset = 0i64;
         for (lane_idx, lane) in lanes.iter_mut().enumerate() {
             let r_l = lane.tokens.len();
@@ -526,13 +623,9 @@ impl Decoder {
         let routes = self.device_routes.take_tentative();
         let planes = self.index_planes.take().unwrap_or_default();
         if routes.is_none() && direct_metal {
-            self.paged
-                .as_mut()
-                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
-                .async_eval_pending_pool_writes()
-                .map_err(Error::from_reason)?;
-            // Flush ONLY settled pre-wave states + tiny tapes + taps + planes
-            // (zero discarded speculative GDN states!).
+            // Flush ONLY settled pre-wave states + tiny tapes + taps + planes +
+            // dirty KV pool writes in ONE merged barrier (zero back-to-back CBs!).
+            let pool_arrays = self.all_pending_pool_write_arrays();
             let mut state_and_taps: Vec<&MxArray> = Vec::new();
             state_and_taps.push(&x);
             for lane in lanes.iter() {
@@ -542,7 +635,13 @@ impl Decoder {
                 }
             }
             state_and_taps.extend(planes.iter());
+            state_and_taps.extend(pool_arrays.iter());
             MxArray::flush_graph_barrier_with_context(&state_and_taps, finish_ctx)?;
+            self.paged
+                .as_mut()
+                .ok_or_else(|| Error::from_reason("Qwen4 verify_lanes has no paged cache"))?
+                .async_eval_pending_pool_writes()
+                .map_err(Error::from_reason)?;
         } else {
             let tape = routes
                 .as_ref()
@@ -632,7 +731,9 @@ impl Decoder {
         lanes: &mut [VerifyLane],
         i: usize,
     ) -> Result<MxArray> {
-        self.verify_lanes_layer_with_layout(x, lanes, i, None)
+        Ok(self
+            .verify_lanes_layer_with_layout(x, lanes, i, None, None)?
+            .0)
     }
 
     fn verify_lanes_layer_with_layout(
@@ -641,8 +742,10 @@ impl Decoder {
         lanes: &mut [VerifyLane],
         i: usize,
         wave_qsa_layout: Option<&WaveQsaLayout>,
-    ) -> Result<MxArray> {
-        let x = if self.config.ple_layer_ids.contains(&(i + 1)) {
+        attn_normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
+        let x = if has_ple {
             let dtype = x.dtype()?;
             let width = x.shape_at(2)?;
             let mut embeddings = Vec::with_capacity(lanes.len());
@@ -701,7 +804,7 @@ impl Decoder {
             &format!("layers.{i}.attn_hyper_connection"),
             &format!("blk.{i}.hc_attn"),
             true,
-            None,
+            if has_ple { None } else { attn_normed },
         )?;
         let branch = if self.config.linear(i) {
             let p = format!("layers.{i}.linear_attn");
@@ -737,7 +840,141 @@ impl Decoder {
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;
-        Self::inject(&x, &branch, &gate)
+        self.inject_for_next_layer_or_output(&x, &branch, &gate, i)
+    }
+
+    /// Inject `branch` into `x` and fuse the next layer's `hc_attn_norm` (when
+    /// not a PLE layer) or `output_hc_norm` (at the last layer) via AOT
+    /// `inject_norm` on Metal/CUDA.
+    pub(super) fn inject_for_next_layer_or_output(
+        &mut self,
+        x: &MxArray,
+        branch: &MxArray,
+        gate: &MxArray,
+        i: usize,
+    ) -> Result<(MxArray, Option<MxArray>)> {
+        let fuse_fast = super::super::cuda_qwen4_fast_enabled()
+            || (self.gguf() && crate::engine::persistence::compiled_forward_backend_available());
+        let next_layer = i + 1;
+        if fuse_fast && next_layer < self.config.num_hidden_layers {
+            if !self.config.ple_layer_ids.contains(&(next_layer + 1)) {
+                return self.inject_for_hyper(
+                    x,
+                    branch,
+                    gate,
+                    &format!("layers.{next_layer}.attn_hyper_connection.hc_norm.weight"),
+                    &format!("blk.{next_layer}.hc_attn_norm.weight"),
+                    true,
+                );
+            }
+        } else if fuse_fast && next_layer == self.config.num_hidden_layers {
+            return self.inject_for_hyper(
+                x,
+                branch,
+                gate,
+                "hyper_connection_mixer.hc_norm.weight",
+                "output_hc_norm.weight",
+                true,
+            );
+        }
+        Ok((Self::inject(x, branch, gate)?, None))
+    }
+
+    /// Batched Metal AOT `gdn_decode_batch` across all `L` AR lanes in ONE
+    /// dispatch (zero per-lane `row(j)` / `complete_gdn` / `concatenate_many`).
+    fn gdn_lanes_step_layer(
+        &mut self,
+        dtype: DType,
+        projections: &GdnProjections,
+        lanes: &mut [Lane],
+        i: usize,
+    ) -> Result<Option<MxArray>> {
+        let c = self.config.clone();
+        let (kh, nh, kd, vd) = (
+            c.linear_num_key_heads as i64,
+            c.linear_num_value_heads as i64,
+            c.linear_key_head_dim as i64,
+            c.linear_value_head_dim as i64,
+        );
+        if !self.gguf()
+            || super::super::cuda_qwen4_fast_enabled()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+            || dtype != DType::BFloat16
+            || (kh, nh, kd, vd) != (16, 48, 128, 128)
+            || !(2..=8).contains(&c.linear_conv_kernel_dim)
+            || c.output_gate_type != "sigmoid"
+            || projections.qkv.dtype()? != DType::BFloat16
+            || projections.z.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let p = format!("layers.{i}.linear_attn");
+        let g = format!("blk.{i}");
+        let conv_w = self.dense(
+            &format!("{p}.conv1d.weight"),
+            &format!("{g}.ssm_conv1d.weight"),
+        )?;
+        if conv_w.dtype()? != DType::Float32 {
+            return Ok(None);
+        }
+        let (scale, dt) = self.gdn_scale_dt(i, &p, &g)?;
+        let norm_raw = self.dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))?;
+        let norm_w = if norm_raw.dtype()? == DType::Float32 {
+            norm_raw
+        } else {
+            norm_raw.astype(DType::Float32)?
+        };
+        let hist_len = (c.linear_conv_kernel_dim - 1) as i64;
+        let qkv_width = 2 * kh * kd + nh * vd;
+        let mut states = Vec::with_capacity(lanes.len());
+        let mut convs = Vec::with_capacity(lanes.len());
+        for lane in lanes.iter() {
+            let s = match &lane.state.caches[i].recurrent {
+                Some(s) => {
+                    let s = if s.dtype()? == DType::Float32 {
+                        s.clone()
+                    } else {
+                        s.astype(DType::Float32)?
+                    };
+                    s.reshape(&[1, nh, vd, kd])?
+                }
+                None => MxArray::zeros(&[1, nh, vd, kd], Some(DType::Float32))?,
+            };
+            let h = match &lane.state.caches[i].conv {
+                Some(h) => h.reshape(&[1, hist_len, qkv_width])?,
+                None => MxArray::zeros(&[1, hist_len, qkv_width], Some(DType::BFloat16))?,
+            };
+            states.push(s);
+            convs.push(h);
+        }
+        let state_in = MxArray::concatenate_many(states.iter().collect(), Some(0))?;
+        let conv_in = MxArray::concatenate_many(convs.iter().collect(), Some(0))?;
+        let Some((y, state_out, conv_out)) = crate::kernels::qwen4::metal::gdn_decode_batch(
+            &projections.qkv,
+            &projections.z,
+            &projections.a,
+            &projections.b,
+            &conv_w,
+            &scale,
+            &dt,
+            &norm_w,
+            &state_in,
+            &conv_in,
+            c.rms_norm_eps,
+        )?
+        else {
+            return Ok(None);
+        };
+        for (j, lane) in lanes.iter_mut().enumerate() {
+            lane.state.caches[i].recurrent =
+                Some(state_out.slice_axis(0, j as i64, j as i64 + 1)?);
+            lane.state.caches[i].conv = Some(
+                conv_out
+                    .slice_axis(0, j as i64, j as i64 + 1)?
+                    .reshape(&[hist_len, qkv_width])?,
+            );
+        }
+        Ok(Some(y))
     }
 
     /// The lane's frontier check, its page cursor's record, its row
@@ -784,9 +1021,11 @@ impl Decoder {
         lanes: &mut [Lane],
         i: usize,
         wave_qsa_layout: Option<&WaveQsaLayout>,
-    ) -> Result<MxArray> {
+        attn_normed: Option<&MxArray>,
+    ) -> Result<(MxArray, Option<MxArray>)> {
         let row = |a: &MxArray, j: usize| a.slice_axis(1, j as i64, j as i64 + 1);
-        let x = if self.config.ple_layer_ids.contains(&(i + 1)) {
+        let has_ple = self.config.ple_layer_ids.contains(&(i + 1));
+        let x = if has_ple {
             let dtype = x.dtype()?;
             let mut embeddings = Vec::with_capacity(lanes.len());
             for lane in lanes.iter_mut() {
@@ -800,13 +1039,13 @@ impl Decoder {
             for (j, lane) in lanes.iter_mut().enumerate() {
                 let input = row(x, j)?;
                 let (key, value) = (row(&key, j)?, row(&value, j)?);
-                let ple = self.as_lane(lane, false, |d| {
+                let out = self.as_lane(lane, false, |d| {
                     let mut cache = std::mem::take(&mut d.caches[i]);
-                    let ple = d.ple_mix(&input, &key, &value, i, &mut cache);
+                    let out = d.ple_mix_with_residual(&input, &key, &value, i, &mut cache, true);
                     d.caches[i] = cache;
-                    ple
+                    out
                 })?;
-                parts.push(input.add(&ple)?);
+                parts.push(out);
             }
             MxArray::concatenate_many(parts.iter().collect(), Some(1))?
         } else {
@@ -817,24 +1056,29 @@ impl Decoder {
             &format!("layers.{i}.attn_hyper_connection"),
             &format!("blk.{i}.hc_attn"),
             true,
-            None,
+            if has_ple { None } else { attn_normed },
         )?;
         let branch = if self.config.linear(i) {
             let p = format!("layers.{i}.linear_attn");
             let g = format!("blk.{i}");
             let projections = self.gdn_projections(&mixed, &p, &g)?;
             let dtype = mixed.dtype()?;
-            let mut outputs = Vec::with_capacity(lanes.len());
-            for (j, lane) in lanes.iter_mut().enumerate() {
-                let projections = projections.row(j)?;
-                outputs.push(self.as_lane(lane, false, |d| {
-                    let mut cache = std::mem::take(&mut d.caches[i]);
-                    let out = d.gdn_mix(dtype, &projections, i, &mut cache);
-                    d.caches[i] = cache;
-                    out
-                })?);
-            }
-            let out = MxArray::concatenate_many(outputs.iter().collect(), Some(1))?;
+            let out =
+                if let Some(batched) = self.gdn_lanes_step_layer(dtype, &projections, lanes, i)? {
+                    batched
+                } else {
+                    let mut outputs = Vec::with_capacity(lanes.len());
+                    for (j, lane) in lanes.iter_mut().enumerate() {
+                        let projections = projections.row(j)?;
+                        outputs.push(self.as_lane(lane, false, |d| {
+                            let mut cache = std::mem::take(&mut d.caches[i]);
+                            let out = d.gdn_mix(dtype, &projections, i, &mut cache);
+                            d.caches[i] = cache;
+                            out
+                        })?);
+                    }
+                    MxArray::concatenate_many(outputs.iter().collect(), Some(1))?
+                };
             self.linear_rows(
                 &out,
                 &format!("{p}.out_proj.weight"),
@@ -881,6 +1125,6 @@ impl Decoder {
         let branch = self.moe_rows(&mixed, i)?;
         let gate =
             gate.ok_or_else(|| Error::from_reason("Qwen4 MLP is missing its injection gate"))?;
-        Self::inject(&x, &branch, &gate)
+        self.inject_for_next_layer_or_output(&x, &branch, &gate, i)
     }
 }

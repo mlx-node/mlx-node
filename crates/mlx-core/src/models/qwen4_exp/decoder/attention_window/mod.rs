@@ -67,6 +67,354 @@ impl Decoder {
         )
     }
 
+    /// Cached `[count, rope_dims/2]` BF16 `(cos, sin)` tables for `base..base + count`,
+    /// shared across all full-attention layers in one prefill window.
+    fn rotary_cos_sin_window(&self, base: usize, count: usize) -> Result<(MxArray, MxArray)> {
+        let media = self.scope.is_empty() && self.has_media_rope();
+        if let Some((b, c, m, ref cos, ref sin)) = *self.rotary_cos_sin_cache.borrow()
+            && b == base
+            && c == count
+            && m == media
+        {
+            return Ok((cos.clone(), sin.clone()));
+        }
+        let dims = self.config.rope_dims();
+        let half = dims / 2;
+        if half == 0 {
+            let empty = MxArray::zeros(&[count as i64, 0], Some(DType::BFloat16))?;
+            return Ok((empty.clone(), empty));
+        }
+        // `apply_rotary_window` computes `left = a*cos - b*sin`, `right = b*cos + a*sin`,
+        // so rotating `[a = 1, b = 0]` yields exact `(cos, sin)` including M-RoPE and YaRN.
+        let ones = MxArray::ones(&[1, 1, count as i64, half as i64], Some(DType::BFloat16))?;
+        let zeros = MxArray::zeros(&[1, 1, count as i64, half as i64], Some(DType::BFloat16))?;
+        let probe = MxArray::concatenate(&ones, &zeros, 3)?;
+        let rotated = self.rope_window_positions(&probe, base..base + count)?;
+        let cos = rotated
+            .slice_axis(3, 0, half as i64)?
+            .reshape(&[count as i64, half as i64])?;
+        let sin = rotated
+            .slice_axis(3, half as i64, dims as i64)?
+            .reshape(&[count as i64, half as i64])?;
+        *self.rotary_cos_sin_cache.borrow_mut() =
+            Some((base, count, media, cos.clone(), sin.clone()));
+        Ok((cos, sin))
+    }
+
+    /// Compute `[count, rope_dims/2]` BF16 `(cos, sin)` tables for arbitrary
+    /// 3D positions (supporting M-RoPE and YaRN) via `rotary_tables` cache.
+    pub(super) fn rotary_cos_sin_explicit(
+        &self,
+        positions: Vec<[i64; 3]>,
+        any_media: bool,
+    ) -> Result<(MxArray, MxArray)> {
+        let count = positions.len() as i64;
+        let dims = self.config.rope_dims();
+        let half = (dims / 2) as i64;
+        if half == 0 {
+            let empty = MxArray::zeros(&[count, 0], Some(DType::BFloat16))?;
+            return Ok((empty.clone(), empty));
+        }
+        let ones = MxArray::ones(&[1, 1, count, half], Some(DType::BFloat16))?;
+        let zeros = MxArray::zeros(&[1, 1, count, half], Some(DType::BFloat16))?;
+        let probe = MxArray::concatenate(&ones, &zeros, 3)?;
+        let rotated = self.apply_rotary_explicit(&probe, positions, any_media)?;
+        let cos = rotated.slice_axis(3, 0, half)?.reshape(&[count, half])?;
+        let sin = rotated
+            .slice_axis(3, half, dims as i64)?
+            .reshape(&[count, half])?;
+        Ok((cos, sin))
+    }
+
+    /// Extract 1D `i32` positions if every row has equal 3D axes (`p[0]==p[1]==p[2]`)
+    /// and fits in `i32` (so 1D RoPE kernels can run without cos/sin tables when
+    /// `self.yarn.is_none()`).
+    fn try_1d_positions_i32(positions: &[[i64; 3]]) -> Option<Vec<i32>> {
+        let mut out = Vec::with_capacity(positions.len());
+        for &p in positions {
+            if p[0] != p[1] || p[1] != p[2] {
+                return None;
+            }
+            out.push(i32::try_from(p[0]).ok()?);
+        }
+        Some(out)
+    }
+
+    /// Single-dispatch Metal block-indexer K mean-pool (`F32 sum / ratio -> BF16`)
+    /// + RMSNorm + 1D/mRoPE (`block_indexer_k_pool_store`, `emit_keys = true`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn metal_block_indexer_k_pool_explicit(
+        &mut self,
+        i: usize,
+        k_rows: &MxArray,
+        row_indices: Option<&MxArray>,
+        num_blocks: usize,
+        ratio: usize,
+        block_positions: &[[i64; 3]],
+        any_media: bool,
+    ) -> Result<Option<MxArray>> {
+        if super::super::cuda_qwen4_fast_enabled()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+            || k_rows.dtype()? != DType::BFloat16
+            || num_blocks == 0
+            || ratio == 0
+            || block_positions.len() != num_blocks
+        {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let k_norm_w = self.dense(
+            &format!("layers.{i}.self_attn.indexer.k_layernorm.weight"),
+            &format!("blk.{i}.indexer.k_norm.weight"),
+        )?;
+        let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+        let rope_dims = c.rope_dims();
+        let mut bpos_owned: Option<MxArray> = None;
+        let mut cos_sin_owned: Option<(MxArray, MxArray)> = None;
+        let mut base_pos = 0i32;
+        if rope_dims > 0 {
+            if self.yarn.is_none()
+                && let Some(pos_1d) = Self::try_1d_positions_i32(block_positions)
+            {
+                let p0 = pos_1d[0];
+                let stride = i32::try_from(ratio).ok();
+                let contiguous = stride.is_some_and(|st| {
+                    pos_1d.iter().enumerate().all(|(b, &p)| {
+                        i32::try_from(b)
+                            .ok()
+                            .and_then(|bi| bi.checked_mul(st))
+                            .and_then(|off| p0.checked_add(off))
+                            == Some(p)
+                    })
+                });
+                if contiguous {
+                    base_pos = p0;
+                } else {
+                    bpos_owned = Some(MxArray::from_int32(&pos_1d, &[num_blocks as i64])?);
+                }
+            } else {
+                cos_sin_owned =
+                    Some(self.rotary_cos_sin_explicit(block_positions.to_vec(), any_media)?);
+            }
+        }
+        let (cos_opt, sin_opt) = match &cos_sin_owned {
+            Some((cos, sin)) => (Some(cos), Some(sin)),
+            None => (None, None),
+        };
+        let res = crate::kernels::qwen4::metal::block_indexer_k_pool_store(
+            k_rows,
+            row_indices,
+            &k_norm_w,
+            bpos_owned.as_ref(),
+            cos_opt,
+            sin_opt,
+            None,
+            None,
+            num_blocks,
+            ratio,
+            base_pos,
+            rope_dims,
+            c.rope_theta() as f32,
+            c.rms_norm_eps as f32,
+            weight_offset,
+            true,
+        )?;
+        Ok(res.and_then(|(keys, _)| keys))
+    }
+
+    /// Single-dispatch Metal block-indexer Q RMSNorm + 1D/mRoPE
+    /// (`block_indexer_q_prep`), returning BF16 `[M, num_heads, id]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn metal_block_indexer_q_prep_explicit(
+        &mut self,
+        i: usize,
+        iq_raw: &MxArray,
+        positions: &[[i64; 3]],
+        any_media: bool,
+        prebuilt_pos_1d: Option<&MxArray>,
+        prebuilt_cos_sin: Option<(&MxArray, &MxArray)>,
+    ) -> Result<Option<MxArray>> {
+        if super::super::cuda_qwen4_fast_enabled()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+            || iq_raw.dtype()? != DType::BFloat16
+            || positions.is_empty()
+        {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let q_norm_w = self.dense(
+            &format!("layers.{i}.self_attn.indexer.q_layernorm.weight"),
+            &format!("blk.{i}.indexer.q_norm.weight"),
+        )?;
+        let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+        let rope_dims = c.rope_dims();
+        let mut pos_owned: Option<MxArray> = None;
+        let mut pos_ref: Option<&MxArray> = None;
+        let mut cos_sin_owned: Option<(MxArray, MxArray)> = None;
+        let mut cos_ref: Option<&MxArray> = None;
+        let mut sin_ref: Option<&MxArray> = None;
+        let mut base_pos = 0i32;
+        if rope_dims > 0 {
+            if let Some((cos, sin)) = prebuilt_cos_sin {
+                cos_ref = Some(cos);
+                sin_ref = Some(sin);
+            } else if self.yarn.is_none()
+                && let Some(pos_1d) = Self::try_1d_positions_i32(positions)
+            {
+                let p0 = pos_1d[0];
+                let contiguous = pos_1d.iter().enumerate().all(|(j, &p)| {
+                    i32::try_from(j).ok().and_then(|ji| p0.checked_add(ji)) == Some(p)
+                });
+                if contiguous {
+                    base_pos = p0;
+                } else if let Some(prebuilt) = prebuilt_pos_1d {
+                    pos_ref = Some(prebuilt);
+                } else {
+                    pos_owned = Some(MxArray::from_int32(&pos_1d, &[positions.len() as i64])?);
+                }
+            } else {
+                cos_sin_owned = Some(self.rotary_cos_sin_explicit(positions.to_vec(), any_media)?);
+            }
+        }
+        if let Some(arr) = pos_owned.as_ref() {
+            pos_ref = Some(arr);
+        }
+        if let Some((cos, sin)) = cos_sin_owned.as_ref() {
+            cos_ref = Some(cos);
+            sin_ref = Some(sin);
+        }
+        crate::kernels::qwen4::metal::block_indexer_q_prep(
+            iq_raw,
+            &q_norm_w,
+            pos_ref,
+            cos_ref,
+            sin_ref,
+            c.indexer_n_heads,
+            base_pos,
+            rope_dims,
+            c.rope_theta() as f32,
+            c.rms_norm_eps as f32,
+            weight_offset,
+        )
+    }
+
+    /// Single-dispatch Metal fused Q/K RMSNorm + 1D/mRoPE + head-major Q staging
+    /// (`[1, num_q_heads, M, D]`) + arbitrary `slot_mapping` paged KV store
+    /// (`sparse_qsa_qkv_prep_store_indexed`), committing the dependency-carrying
+    /// pool handles into `self.paged` so subsequent paged attention has an exact
+    /// MLX dataflow edge on the write.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn metal_qsa_qkv_prep_store_indexed(
+        &mut self,
+        i: usize,
+        layer: u32,
+        qg: &MxArray,
+        k_in: &MxArray,
+        v_in: &MxArray,
+        slot_mapping: &MxArray,
+        positions: &[[i64; 3]],
+        any_media: bool,
+        prebuilt_pos_1d: Option<&MxArray>,
+    ) -> Result<Option<MxArray>> {
+        if super::super::cuda_qwen4_fast_enabled()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+            || self.paged.is_none()
+            || positions.is_empty()
+            || qg.dtype()? != DType::BFloat16
+            || k_in.dtype()? != DType::BFloat16
+            || v_in.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let c = self.config.clone();
+        let p = format!("layers.{i}.self_attn");
+        let g = format!("blk.{i}");
+        let q_norm_w = self.dense(
+            &format!("{p}.q_norm.weight"),
+            &format!("{g}.attn_q_norm.weight"),
+        )?;
+        let k_norm_w = self.dense(
+            &format!("{p}.k_norm.weight"),
+            &format!("{g}.attn_k_norm.weight"),
+        )?;
+        let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+        let rope_dims = c.rope_dims();
+        let mut pos_owned: Option<MxArray> = None;
+        let mut pos_ref: Option<&MxArray> = None;
+        let mut cos_sin_owned: Option<(MxArray, MxArray)> = None;
+        if rope_dims > 0 {
+            if self.yarn.is_none()
+                && let Some(pos_1d) = Self::try_1d_positions_i32(positions)
+            {
+                if let Some(prebuilt) = prebuilt_pos_1d {
+                    pos_ref = Some(prebuilt);
+                } else {
+                    pos_owned = Some(MxArray::from_int32(&pos_1d, &[positions.len() as i64])?);
+                }
+            } else {
+                cos_sin_owned = Some(self.rotary_cos_sin_explicit(positions.to_vec(), any_media)?);
+            }
+        }
+        if let Some(arr) = pos_owned.as_ref() {
+            pos_ref = Some(arr);
+        }
+        let (cos_ref, sin_ref) = match cos_sin_owned.as_ref() {
+            Some((cos, sin)) => (Some(cos), Some(sin)),
+            None => (None, None),
+        };
+        let (page_size, k_pool, v_pool, k_scales, v_scales, is_int8) = {
+            let adapter = self
+                .paged
+                .as_ref()
+                .ok_or_else(|| Error::from_reason("Qwen4 paged adapter missing"))?;
+            let page_size = adapter.block_size() as usize;
+            let k_pool = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
+            let v_pool = adapter
+                .value_pool_array(layer)
+                .map_err(Error::from_reason)?;
+            let (k_scales, v_scales) = adapter
+                .scale_pool_arrays(layer)
+                .map_err(Error::from_reason)?;
+            let is_int8 = k_pool.dtype()? == DType::Int8;
+            (page_size, k_pool, v_pool, k_scales, v_scales, is_int8)
+        };
+        let Some(prep) = crate::kernels::qwen4::metal::sparse_qsa_qkv_prep_store_indexed(
+            qg,
+            k_in,
+            v_in,
+            &q_norm_w,
+            &k_norm_w,
+            pos_ref,
+            cos_ref,
+            sin_ref,
+            slot_mapping,
+            &k_pool,
+            &v_pool,
+            is_int8.then_some(&k_scales),
+            is_int8.then_some(&v_scales),
+            page_size,
+            rope_dims,
+            c.rope_theta() as f32,
+            c.rms_norm_eps as f32,
+            weight_offset,
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some(adapter) = &mut self.paged {
+            adapter
+                .commit_native_fused_write(
+                    layer,
+                    prep.k_pool,
+                    prep.v_pool,
+                    prep.k_scales.unwrap_or(k_scales),
+                    prep.v_scales.unwrap_or(v_scales),
+                )
+                .map_err(Error::from_reason)?;
+        }
+        Ok(Some(prep.q_staged))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_norm_rotary(
         &mut self,
@@ -119,6 +467,269 @@ impl Decoder {
         );
         let p = format!("layers.{i}.self_attn");
         let g = format!("blk.{i}");
+        // Keep the same complete-block compression and its physical first
+        // position, including blocks split across windows or media positions.
+        let id = c.indexer_head_dim as i64;
+        let tail = cache.index_tail.len();
+        let raw = if tail == 0 {
+            projections.ik.reshape(&[t as i64, id])?
+        } else {
+            let mut parts = cache.index_tail.clone();
+            parts.push(projections.ik.reshape(&[t as i64, id])?);
+            MxArray::concatenate_many(parts.iter().collect(), Some(0))?
+        };
+        let ratio = c.indexer_compress_ratio;
+        let blocks = (tail + t) / ratio;
+        let used = blocks * ratio;
+        if blocks > 0 {
+            let rotated = if !super::super::cuda_qwen4_fast_enabled()
+                && use_metal_qsa
+                && dtype == DType::BFloat16
+            {
+                let media = self.scope.is_empty() && self.has_media_rope();
+                if !media
+                    && self.yarn.is_none()
+                    && let Ok(base_pos) = i32::try_from(base - tail)
+                {
+                    let k_norm_w = self.dense(
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                    )?;
+                    let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+                    crate::kernels::qwen4::metal::block_indexer_k_pool_store(
+                        &raw,
+                        None,
+                        &k_norm_w,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        blocks,
+                        ratio,
+                        base_pos,
+                        c.rope_dims(),
+                        c.rope_theta() as f32,
+                        c.rms_norm_eps as f32,
+                        weight_offset,
+                        true,
+                    )?
+                    .and_then(|(keys, _)| keys)
+                } else {
+                    let (block_positions, _, _) =
+                        self.rotary_window_parameters((0..blocks).map(|b| base - tail + b * ratio));
+                    self.metal_block_indexer_k_pool_explicit(
+                        i,
+                        &raw,
+                        None,
+                        blocks,
+                        ratio,
+                        &block_positions,
+                        media,
+                    )?
+                }
+            } else {
+                None
+            };
+            let rotated = match rotated {
+                Some(keys) => keys,
+                None => {
+                    let means = raw
+                        .slice_axis(0, 0, used as i64)?
+                        .reshape(&[blocks as i64, ratio as i64, id])?
+                        .astype(DType::Float32)?
+                        .mean(Some(&[1]), Some(false))?
+                        .astype(x.dtype()?)?;
+                    let norms = self.norm(
+                        &means,
+                        &format!("{p}.indexer.k_layernorm.weight"),
+                        &format!("{g}.indexer.k_norm.weight"),
+                        c.indexer_head_dim,
+                        true,
+                    )?;
+                    self.rope_window_positions(
+                        &norms.reshape(&[1, 1, blocks as i64, id])?,
+                        (0..blocks).map(|b| base - tail + b * ratio),
+                    )?
+                    .reshape(&[blocks as i64, id])?
+                }
+            };
+            let keys = self.append_index_blocks(i, cache, rotated)?;
+            self.submit_state(&[&keys], "qwen4::window::index_keys")?;
+        }
+        cache.index_tail = (used..tail + t)
+            .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
+            .collect::<Result<_>>()?;
+        let scale = (c.head_dim as f64).powf(-0.5);
+        // Metal paged write-before-attention + AOT Sparse/Dense QSA prefill:
+        // writes the current window directly into the paged KV pool (zero
+        // `gather_pages` prefix copy!), selects blocks directly from the paged
+        // index plane (zero `index_rows().take()` + F32 cast!), and runs tiled
+        // MPP/SIMD paged QSA prefill with fused `sigmoid(gate)` epilogue.
+        if !super::super::cuda_qwen4_fast_enabled()
+            && use_metal_qsa
+            && self.paged.is_some()
+            && dtype == DType::BFloat16
+            && c.num_attention_heads == 24
+            && c.num_key_value_heads == 2
+            && c.head_dim == 256
+            && c.indexer_compress_ratio == 4
+            && c.indexer_n_heads == 4
+            && c.indexer_head_dim == 128
+            && self.paged.as_ref().is_some_and(|a| a.block_size() == 32)
+        {
+            let layer = (0..i).filter(|&l| !c.linear(l)).count() as u32;
+            let (cos_tbl, sin_tbl) = self.rotary_cos_sin_window(base, t)?;
+            let q_norm_w = self.dense(
+                &format!("{p}.q_norm.weight"),
+                &format!("{g}.attn_q_norm.weight"),
+            )?;
+            let k_norm_w = self.dense(
+                &format!("{p}.k_norm.weight"),
+                &format!("{g}.attn_k_norm.weight"),
+            )?;
+            let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+            let (block_table, k_pool, v_pool, k_scales, v_scales, is_int8, page_size) = {
+                let adapter = self
+                    .paged
+                    .as_ref()
+                    .ok_or_else(|| Error::from_reason("Qwen4 paged adapter missing"))?;
+                let page_size = adapter.block_size() as usize;
+                let table = adapter
+                    .block_table()
+                    .ok_or_else(|| Error::from_reason("Qwen4 missing page table"))?;
+                let block_table = self.gather_block_cache.borrow_mut().get_or_build_row(
+                    table,
+                    page_size,
+                    base + t,
+                )?;
+                let k_pool = adapter.key_pool_array(layer).map_err(Error::from_reason)?;
+                let v_pool = adapter
+                    .value_pool_array(layer)
+                    .map_err(Error::from_reason)?;
+                let (k_scales, v_scales) = adapter
+                    .scale_pool_arrays(layer)
+                    .map_err(Error::from_reason)?;
+                let is_int8 = k_pool.dtype()? == DType::Int8;
+                (
+                    block_table,
+                    k_pool,
+                    v_pool,
+                    k_scales,
+                    v_scales,
+                    is_int8,
+                    page_size,
+                )
+            };
+            if let Some(prep) = crate::kernels::qwen4::metal::sparse_qsa_qkv_prep_store(
+                &projections.qg,
+                &projections.k,
+                &projections.v,
+                &q_norm_w,
+                &k_norm_w,
+                &cos_tbl,
+                &sin_tbl,
+                &block_table,
+                &k_pool,
+                &v_pool,
+                is_int8.then_some(&k_scales),
+                is_int8.then_some(&v_scales),
+                base,
+                page_size,
+                c.rope_dims(),
+                c.rms_norm_eps as f32,
+                weight_offset,
+            )? {
+                let (selected, query_ends) = if sparse {
+                    let iq_norm_w = self.dense(
+                        &format!("{p}.indexer.q_layernorm.weight"),
+                        &format!("{g}.indexer.q_norm.weight"),
+                    )?;
+                    let rope_dims = c.rope_dims();
+                    let iq_rot = if let Some(q_prep) =
+                        crate::kernels::qwen4::metal::block_indexer_q_prep(
+                            &projections.iq,
+                            &iq_norm_w,
+                            None,
+                            (rope_dims > 0).then_some(&cos_tbl),
+                            (rope_dims > 0).then_some(&sin_tbl),
+                            c.indexer_n_heads,
+                            0,
+                            rope_dims,
+                            c.rope_theta() as f32,
+                            c.rms_norm_eps as f32,
+                            weight_offset,
+                        )? {
+                        q_prep
+                    } else {
+                        self.qsa_query(i, &projections.iq, base, t)?
+                            .transpose(Some(&[0, 2, 1, 3]))?
+                    };
+                    let row_to_lane = MxArray::zeros(&[t as i64], Some(DType::Int32))?;
+                    let nb_vals: Vec<i32> =
+                        (0..t).map(|r| ((base + r + 1) / ratio) as i32).collect();
+                    let max_nb = nb_vals.last().copied().unwrap_or(0).max(0) as usize;
+                    let nb_per_row = MxArray::from_int32(&nb_vals, &[t as i64])?;
+                    let topk = c.indexer_budget / ratio;
+                    let plane = self
+                        .paged
+                        .as_ref()
+                        .and_then(|a| a.index_pool_array(layer).ok());
+                    let sel = if let Some(ref plane) = plane
+                        && max_nb > 0
+                        && let Some(sel) = crate::kernels::qwen4::metal::paged_indexer_select(
+                            &iq_rot,
+                            plane,
+                            &block_table,
+                            &row_to_lane,
+                            &nb_per_row,
+                            topk,
+                            max_nb,
+                        )? {
+                        sel
+                    } else {
+                        self.qsa_select(i, cache, &projections.iq, base, t)?.0
+                    };
+                    let qe_vals: Vec<i32> = (0..t).map(|r| (base + r + 1) as i32).collect();
+                    let qe = MxArray::from_int32(&qe_vals, &[t as i64])?;
+                    (Some(sel), Some(qe))
+                } else {
+                    (None, None)
+                };
+                if let Some(gated) = crate::kernels::qwen4::metal::sparse_qsa_prefill(
+                    &prep.q_staged,
+                    &prep.k_pool,
+                    &prep.v_pool,
+                    prep.k_scales.as_ref(),
+                    prep.v_scales.as_ref(),
+                    &block_table,
+                    selected.as_ref(),
+                    query_ends.as_ref(),
+                    Some(&projections.qg),
+                    base,
+                    t,
+                    page_size,
+                    ratio,
+                    scale as f32,
+                )? {
+                    if let Some(adapter) = &mut self.paged {
+                        adapter
+                            .commit_native_fused_write(
+                                layer,
+                                prep.k_pool,
+                                prep.v_pool,
+                                prep.k_scales.unwrap_or(k_scales),
+                                prep.v_scales.unwrap_or(v_scales),
+                            )
+                            .map_err(Error::from_reason)?;
+                    }
+                    cache.keys = None;
+                    cache.values = None;
+                    cache.paged_kv_prewritten = true;
+                    return Ok(Some(gated));
+                }
+            }
+        }
         let qg = projections.qg.reshape(&[1, t as i64, nh, 2 * hd])?;
         let cuda_kv = self.cuda_flat_qk_rope_store(
             &qg,
@@ -143,42 +754,6 @@ impl Decoder {
             )?;
             (q, None)
         };
-        // Keep the same complete-block compression and its physical first
-        // position, including blocks split across windows or media positions.
-        let id = c.indexer_head_dim as i64;
-        let tail = cache.index_tail.len();
-        let mut raw = cache.index_tail.clone();
-        raw.push(projections.ik.reshape(&[t as i64, id])?);
-        let raw = MxArray::concatenate_many(raw.iter().collect(), Some(0))?;
-        let ratio = c.indexer_compress_ratio;
-        let blocks = (tail + t) / ratio;
-        let used = blocks * ratio;
-        if blocks > 0 {
-            let means = raw
-                .slice_axis(0, 0, used as i64)?
-                .reshape(&[blocks as i64, ratio as i64, id])?
-                .astype(DType::Float32)?
-                .mean(Some(&[1]), Some(false))?
-                .astype(x.dtype()?)?;
-            let norms = self.norm(
-                &means,
-                &format!("{p}.indexer.k_layernorm.weight"),
-                &format!("{g}.indexer.k_norm.weight"),
-                c.indexer_head_dim,
-                true,
-            )?;
-            let rotated = self
-                .rope_window_positions(
-                    &norms.reshape(&[1, 1, blocks as i64, id])?,
-                    (0..blocks).map(|b| base - tail + b * ratio),
-                )?
-                .reshape(&[blocks as i64, id])?;
-            let keys = self.append_index_blocks(i, cache, rotated)?;
-            self.submit_state(&[&keys], "qwen4::window::index_keys")?;
-        }
-        cache.index_tail = (used..tail + t)
-            .map(|r| raw.slice_axis(0, r as i64, r as i64 + 1))
-            .collect::<Result<_>>()?;
         let (k_buf_for_cuda, v_buf_for_cuda, kv_len_for_cuda, keys_values_fallback) =
             if let Some((k_buf, v_buf, kv_len)) = k_and_v_opt {
                 (Some(k_buf), Some(v_buf), kv_len, None)
@@ -233,7 +808,6 @@ impl Decoder {
                     Some((keys, values)),
                 )
             };
-        let scale = (c.head_dim as f64).powf(-0.5);
         let out = if self.paged.is_none()
             && let (Some(kb), Some(vb)) = (&k_buf_for_cuda, &v_buf_for_cuda)
             && let Some(cuda_out) = self.cuda_flat_sdpa(
@@ -321,6 +895,26 @@ impl Decoder {
         positions: impl Iterator<Item = usize>,
     ) -> Result<MxArray> {
         let c = self.config.clone();
+        let offsets: Vec<usize> = positions.collect();
+        if !super::super::cuda_qwen4_fast_enabled()
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && iq.dtype()? == DType::BFloat16
+        {
+            let media = self.scope.is_empty() && self.has_media_rope();
+            let (pos_3d, _, _) = self.rotary_window_parameters(offsets.iter().copied());
+            if let Some(q_prep) =
+                self.metal_block_indexer_q_prep_explicit(i, iq, &pos_3d, media, None, None)?
+            {
+                return q_prep
+                    .reshape(&[
+                        1,
+                        t as i64,
+                        c.indexer_n_heads as i64,
+                        c.indexer_head_dim as i64,
+                    ])?
+                    .transpose(Some(&[0, 2, 1, 3]));
+            }
+        }
         let query = self
             .norm(
                 &iq.reshape(&[
@@ -335,7 +929,7 @@ impl Decoder {
                 true,
             )?
             .transpose(Some(&[0, 2, 1, 3]))?;
-        self.rope_window_positions(&query, positions)
+        self.rope_window_positions(&query, offsets.into_iter())
     }
 
     /// Rows `base..base + t` choose among every block complete at that row,

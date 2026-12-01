@@ -10,6 +10,11 @@ use crate::nn::Embedding;
 pub(in super::super) struct TargetView<'a> {
     decoder: &'a mut Decoder,
     head_limit: Option<usize>,
+    /// Zero-copy `QuantizedLinear` view of resident `output.weight` on Metal
+    /// (clones existing `Arc<MxHandle>` handles only — 0 extra GPU bytes),
+    /// exposing the target `lm_head` to `DFlash2Model` for Q4 `a4g64@t64`
+    /// prebuild and zero-RAM spanned Q8_0 fallback.
+    metal_lm_head_qlinear: Option<QuantizedLinear>,
 }
 
 impl DFlash2TargetView for TargetView<'_> {
@@ -43,14 +48,14 @@ impl DFlash2TargetView for TargetView<'_> {
 
     fn logits(&mut self, hidden: &MxArray) -> Result<MxArray> {
         let shape = hidden.shape()?;
-        if shape.len() == 3 && shape[0] == 1 && (1..=4).contains(&shape[1]) {
+        if shape.len() == 3 && shape[0] == 1 && (1..=16).contains(&shape[1]) {
             let key = self.decoder.key("lm_head.weight", "output.weight");
             return self.decoder.weights.linear_rows(&key, hidden);
         }
         if shape.len() == 3 && shape[0] > 1 {
             let rows = shape[0] * shape[1];
             let flat = hidden.reshape(&[1, rows, shape[2]])?;
-            let out = if (1..=4).contains(&rows) {
+            let out = if (1..=16).contains(&rows) {
                 let key = self.decoder.key("lm_head.weight", "output.weight");
                 self.decoder.weights.linear_rows(&key, &flat)?
             } else {
@@ -73,11 +78,15 @@ impl DFlash2TargetView for TargetView<'_> {
     }
 
     fn target_lm_head_qlinear(&self) -> Option<&QuantizedLinear> {
-        if !super::super::cuda_qwen4_fast_enabled() {
+        let key = self.decoder.key("lm_head.weight", "output.weight");
+        if let Some(ql) = self.decoder.weights.resident_qlinear(&key) {
+            if super::super::cuda_qwen4_fast_enabled() || crate::accelerator::metal_ops_available()
+            {
+                return Some(ql);
+            }
             return None;
         }
-        let key = self.decoder.key("lm_head.weight", "output.weight");
-        self.decoder.weights.resident_qlinear(&key)
+        self.metal_lm_head_qlinear.as_ref()
     }
 
     fn proposal_head_limit(&self) -> Option<usize> {
@@ -86,6 +95,25 @@ impl DFlash2TargetView for TargetView<'_> {
 }
 
 impl Decoder {
+    /// Zero-copy `QuantizedLinear` view of resident `output.weight` /
+    /// `lm_head.weight` (shares existing `Arc<MxHandle>` buffers, 0 extra GPU
+    /// bytes), used on Metal for `DFlash2Model::prebuild_draft_af4g64_head_from_qlinear`
+    /// and zero-RAM spanned Q8_0 fallback.
+    pub(in super::super) fn lm_head_qlinear(&self) -> Option<QuantizedLinear> {
+        let key = self.key("lm_head.weight", "output.weight");
+        let bank = self.weights.resident_bank(&key)?;
+        let scales = bank.scales.as_ref()?;
+        Some(QuantizedLinear::new(
+            bank.values.clone(),
+            scales.clone(),
+            bank.biases.clone(),
+            None,
+            bank.group,
+            bank.bits,
+            bank.mode.clone(),
+        ))
+    }
+
     #[cfg(test)]
     pub(in super::super) fn draft_view(&mut self) -> TargetView<'_> {
         self.draft_view_with_limit(None)
@@ -95,9 +123,22 @@ impl Decoder {
         &mut self,
         head_limit: Option<usize>,
     ) -> TargetView<'_> {
+        let metal_lm_head_qlinear = if crate::accelerator::metal_ops_available()
+            && !super::super::cuda_qwen4_fast_enabled()
+        {
+            let key = self.key("lm_head.weight", "output.weight");
+            if self.weights.resident_qlinear(&key).is_none() {
+                self.lm_head_qlinear()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         TargetView {
             decoder: self,
             head_limit,
+            metal_lm_head_qlinear,
         }
     }
 
