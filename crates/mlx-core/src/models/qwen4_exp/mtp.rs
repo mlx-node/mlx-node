@@ -568,10 +568,21 @@ impl Inner {
         // Fast path 1 (P0-3): 0-draft multi-lane wave (all rows len == 1) ->
         // dispatch through ONE batched `lanes_step_with_taps` pass instead of
         // N serial 48-layer `verify_chunk` sweeps!
+        // Gate on `scheduled_state_capacity` headroom because Fast Path 1
+        // clones each lane's pre-step `DecoderState` into `bases` while
+        // `lanes_step_with_taps` produces the new frontier (`+rows.len() *
+        // row_state_bytes`); when tight, fall straight through to Fast Path 2
+        // (`verify_lanes`), which uses zero-clone `VerifyLaneTicket`.
+        let fast_path_1_headroom = self.scheduled_state_capacity().is_none_or(|cap| {
+            let clone_bytes = (rows.len() as u64)
+                .saturating_mul(super::memory::row_state_bytes(&self.decoder.config));
+            cap.held.saturating_add(clone_bytes) <= cap.budget
+        });
         if rows.len() >= 2
             && rows.len() <= super::decoder::LANE_ROWS
             && rows.iter().all(|r| r.tokens.len() == 1)
             && self.decoder.weights.plan.direct
+            && fast_path_1_headroom
         {
             for row in rows {
                 self.validate_verify_row(row)?;

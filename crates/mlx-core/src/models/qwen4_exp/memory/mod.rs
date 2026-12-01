@@ -535,8 +535,12 @@ pub(crate) fn row_state_bytes(c: &super::config::Config) -> u64 {
 }
 
 /// Transient per-lane wave scratch allocated by zero-clone `VerifyLaneTicket`
-/// and `MetalPendingGdn` for up to `rows` speculative verify rows (`~10.8 MiB`
-/// at `rows = 8` on Qwen3.8-Flash-Next, vs `8 * row_state_bytes` ~3.5 GiB).
+/// and `MetalPendingGdn` for up to `rows` speculative verify rows: one settled
+/// recurrent+conv frontier (`row_state_bytes`, ~110.3 MiB on Qwen3.8-Flash-Next,
+/// transiently live in `GdnVerifyTape::Deferred` beside the lane's pre-wave
+/// state until `commit_mtp` / `commit_tree_metal` replaces it) plus the
+/// per-row GDN/PLE/QSA/tap tape (~10.8 MiB at `rows = 8`, total ~121.1 MiB/lane
+/// vs `8 * row_state_bytes` ~882 MiB/lane).
 pub(crate) fn verify_wave_scratch_bytes(c: &super::config::Config, rows: usize) -> u64 {
     let linear = (0..c.num_hidden_layers).filter(|&i| c.linear(i)).count();
     let full = c.num_hidden_layers.saturating_sub(linear);
@@ -557,7 +561,8 @@ pub(crate) fn verify_wave_scratch_bytes(c: &super::config::Config, rows: usize) 
         .saturating_mul((c.indexer_head_dim * STATE_ACTIVATION_BYTES) as u64);
     let hidden_and_taps = (rows as u64)
         .saturating_mul(((c.hc_count + 5) * c.hidden_size * STATE_ACTIVATION_BYTES) as u64);
-    gdn_tape
+    row_state_bytes(c)
+        .saturating_add(gdn_tape)
         .saturating_add(ple_tape)
         .saturating_add(qsa_tape)
         .saturating_add(hidden_and_taps)

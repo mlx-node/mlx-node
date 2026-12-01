@@ -1035,6 +1035,59 @@ impl Qwen4ExpContextLimits {
     }
 }
 
+/// Outcome of one target planning / residency / pool-setup attempt.
+enum TargetLoadOutcome<T> {
+    Ready(T),
+    /// Target planning or actual residency degraded (`!store.whole` or
+    /// `!plan.direct`) while an auto-discovered draft was attached; drop the
+    /// auto-draft and retry target-only.
+    DegradedResidency(String),
+}
+
+/// Run target planning, residency selection, bank loading, and context checks
+/// with soft-skip recovery for an **auto-discovered** DFlash2 draft.
+///
+/// - When `auto_draft && draft.is_some()`, any target planning/residency/pool
+///   error OR actual residency degradation (`!store.whole` / `!plan.direct`)
+///   drops the auto-draft via `drop_draft`, logs a warning, and retries once
+///   target-only (`draft = None`).
+/// - When the draft was explicitly requested (`!auto_draft`), every error is
+///   propagated strictly without retrying.
+fn load_target_with_auto_draft_fallback<D, T>(
+    label: &str,
+    mut draft: Option<D>,
+    auto_draft: bool,
+    mut attempt: impl FnMut(&mut Option<D>, bool) -> Result<TargetLoadOutcome<T>>,
+    mut drop_draft: impl FnMut(Option<D>),
+) -> Result<(T, Option<D>)> {
+    loop {
+        let is_auto_attached = auto_draft && draft.is_some();
+        match attempt(&mut draft, is_auto_attached) {
+            Ok(TargetLoadOutcome::Ready(ready)) => return Ok((ready, draft)),
+            Ok(TargetLoadOutcome::DegradedResidency(reason)) => {
+                if !is_auto_attached {
+                    return Err(Error::from_reason(reason));
+                }
+                tracing::warn!(
+                    "{label} auto-draft: soft-skipping after load ({reason}); freeing draft and retrying target-only"
+                );
+                drop_draft(draft.take());
+            }
+            Err(err) => {
+                if is_auto_attached {
+                    tracing::warn!(
+                        "{label} auto-draft: target planning/load failed with auto-draft ({}); freeing draft and retrying target-only",
+                        err.reason
+                    );
+                    drop_draft(draft.take());
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Qwen3.8-Flash-Next with bounded SSD weights, native MTP, image input and
 /// paged scheduling. Inference and cache mutations run on one owned thread.
 #[napi]
@@ -1143,7 +1196,8 @@ impl Qwen4ExpModel {
                     crate::engine::persistence::parse_generation_defaults(Path::new(&assets));
                 let margin = load_plan::host_margin();
                 let inventory = weights.load_inventory(&config, supports_images)?;
-                let mut draft = match draft_req {
+                let auto_draft = matches!(draft_req, load_plan::DraftRequest::Auto { .. });
+                let draft = match draft_req {
                     load_plan::DraftRequest::Disabled => None,
                     load_plan::DraftRequest::Explicit(dir) => {
                         load_plan::refuse_head_with_draft(LABEL, has_mtp, dir.to_str())?;
@@ -1225,205 +1279,286 @@ impl Qwen4ExpModel {
                         }
                     }
                 };
-                let mut draft_price = draft
-                    .as_ref()
-                    .map_or_else(load_plan::DraftPrice::default, |d| {
-                        load_plan::DraftPrice::of(&config, &d.config, d.weight_bytes)
-                    });
-                let live = memory::live_memory().ok_or_else(|| {
-                    Error::from_reason(format!(
-                        "{LABEL} memory plan: the device working set is unreadable; refusing an unplanned load"
-                    ))
-                })?;
-                let decision = load_plan::plan_store_with_margin(
-                    LABEL,
-                    &config,
-                    &inventory,
-                    live,
-                    max_memory,
-                    max_context,
-                    has_mtp,
-                    disk,
-                    draft_price,
-                    margin,
-                )?;
-                weights.set_store_plan(decision.store, inventory.store_fixed_bytes);
-                let mut decoder = decoder::Decoder::new(config.clone(), weights)?;
-                decoder.register_cache_limit();
-                if crate::array::memory::get_cache_memory() > 0.0 {
-                    crate::array::memory::clear_cache();
-                }
-                decoder.weights.select_residency(
-                    inventory
-                        .store_fixed_bytes
-                        .saturating_add(decision.store.row_cache_bytes)
-                        .saturating_add(decision.allowance)
-                        .saturating_add(load_plan::state_staging(&config, has_mtp, disk)),
-                )?;
-                decoder.weights.prepare_hot()?;
-                decoder.weights.finish_load()?;
-                let (pool_guard, memory_plan, pool_bytes) = {
-                    let _growth_guard = crate::cache_limit::pool_growth_lock()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let held_back = decoder.weights.held_back_bytes();
-                    // Prebuild optional draft-only Q4 `a4g64@t64` lm_head (341 MiB on
-                    // Flash-Next) after `output.weight` is resident; auto-evict cleanly
-                    // to zero-RAM spanned Q8_0 if it shrinks `pool.lane.window` or
-                    // threatens `max_context` / `store.whole`.
-                    if let Some(ref mut arc_draft) = draft
-                        && let Some(output_ql) = decoder.lm_head_qlinear()
-                        && let Some(draft_mut) = Arc::get_mut(arc_draft)
-                    {
-                        let base_window = memory::live_memory()
-                            .and_then(|live_before| {
-                                load_plan::plan_engine_with_margin(
-                                    LABEL,
-                                    &config,
-                                    live_before,
-                                    held_back.saturating_add(inventory.vision_bytes),
-                                    max_memory,
-                                    has_mtp,
-                                    disk,
-                                    draft_price,
-                                    decision.states,
-                                    margin,
-                                )
-                                .ok()
-                            })
-                            .and_then(|plan| plan.pool.map(|p| p.lane.window.maximum()));
-                        let q4_bytes =
-                            draft_mut.prebuild_draft_af4g64_head_from_qlinear(&output_ql);
-                        if q4_bytes > 0 {
-                            let with_q4_price = load_plan::DraftPrice {
-                                weights: draft_mut.weight_bytes,
-                                ..draft_price
+                let mut initial_weights = Some(weights);
+                let ((decoder, pool_guard, memory_plan, has_paged_cache, context_limits), draft) =
+                    load_target_with_auto_draft_fallback(
+                        LABEL,
+                        draft,
+                        auto_draft,
+                        |draft_opt, is_auto_attached| {
+                            let mut weights = match initial_weights.take() {
+                                Some(w) => w,
+                                None => {
+                                    let mut reopened = weights::Store::open(&path)?;
+                                    let mut cfg_copy = config.clone();
+                                    let _ = load_plan::attach_auxiliary(
+                                        &mut reopened,
+                                        &mut cfg_copy,
+                                        &path,
+                                        options.auxiliary_model_path.as_deref(),
+                                    )?;
+                                    reopened
+                                }
                             };
-                            let q4_plan_ok = memory::live_memory()
-                                .and_then(|live_after| {
+                            let mut draft_price = draft_opt
+                                .as_ref()
+                                .map_or_else(load_plan::DraftPrice::default, |d| {
+                                    load_plan::DraftPrice::of(&config, &d.config, d.weight_bytes)
+                                });
+                            let live = match memory::live_memory() {
+                                Some(live) => live,
+                                None => {
+                                    initial_weights = Some(weights);
+                                    return Err(Error::from_reason(format!(
+                                        "{LABEL} memory plan: the device working set is unreadable; refusing an unplanned load"
+                                    )));
+                                }
+                            };
+                            let decision = match load_plan::plan_store_with_margin(
+                                LABEL,
+                                &config,
+                                &inventory,
+                                live,
+                                max_memory,
+                                max_context,
+                                has_mtp,
+                                disk,
+                                draft_price,
+                                margin,
+                            ) {
+                                Ok(decision) => decision,
+                                Err(err) => {
+                                    initial_weights = Some(weights);
+                                    return Err(err);
+                                }
+                            };
+                            if is_auto_attached && !decision.store.whole {
+                                initial_weights = Some(weights);
+                                return Ok(TargetLoadOutcome::DegradedResidency(
+                                    "store plan lost whole-store residency (store.whole == false)"
+                                        .into(),
+                                ));
+                            }
+                            weights.set_store_plan(decision.store, inventory.store_fixed_bytes);
+                            let mut decoder = decoder::Decoder::new(config.clone(), weights)?;
+                            decoder.register_cache_limit();
+                            if crate::array::memory::get_cache_memory() > 0.0 {
+                                crate::array::memory::clear_cache();
+                            }
+                            decoder.weights.select_residency(
+                                inventory
+                                    .store_fixed_bytes
+                                    .saturating_add(decision.store.row_cache_bytes)
+                                    .saturating_add(decision.allowance)
+                                    .saturating_add(load_plan::state_staging(
+                                        &config, has_mtp, disk,
+                                    )),
+                            )?;
+                            // Only treat `plan.direct == false` as a degraded residency when
+                            // the target is a GGUF direct-eligible store that actually fell
+                            // back (e.g. host-gate or store-plan). Off-Metal / safetensors
+                            // flat-KV loads never use direct expert banks (`fallback == None`)
+                            // and must keep a compatible auto-discovered draft.
+                            if is_auto_attached
+                                && !decoder.weights.plan.direct
+                                && decoder.weights.live.fallback().is_some()
+                            {
+                                return Ok(TargetLoadOutcome::DegradedResidency(
+                                    "actual target residency fell back from direct expert banks (plan.direct == false)"
+                                        .into(),
+                                ));
+                            }
+                            decoder.weights.prepare_hot()?;
+                            decoder.weights.finish_load()?;
+                            let (pool_guard, memory_plan, pool_bytes) = {
+                                let _growth_guard = crate::cache_limit::pool_growth_lock()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let held_back = decoder.weights.held_back_bytes();
+                                // Prebuild optional draft-only Q4 `a4g64@t64` lm_head (341 MiB on
+                                // Flash-Next) after `output.weight` is resident; auto-evict cleanly
+                                // to zero-RAM spanned Q8_0 if it shrinks `pool.lane.window` or
+                                // threatens `max_context` / `store.whole`.
+                                if let Some(ref mut arc_draft) = *draft_opt
+                                    && let Some(output_ql) = decoder.lm_head_qlinear()
+                                    && let Some(draft_mut) = Arc::get_mut(arc_draft)
+                                {
+                                    let base_window = memory::live_memory()
+                                        .and_then(|live_before| {
+                                            load_plan::plan_engine_with_margin(
+                                                LABEL,
+                                                &config,
+                                                live_before,
+                                                held_back.saturating_add(inventory.vision_bytes),
+                                                max_memory,
+                                                has_mtp,
+                                                disk,
+                                                draft_price,
+                                                decision.states,
+                                                margin,
+                                            )
+                                            .ok()
+                                        })
+                                        .and_then(|plan| {
+                                            plan.pool.map(|p| p.lane.window.maximum())
+                                        });
+                                    let q4_bytes = draft_mut
+                                        .prebuild_draft_af4g64_head_from_qlinear(&output_ql);
+                                    if q4_bytes > 0 {
+                                        let with_q4_price = load_plan::DraftPrice {
+                                            weights: draft_mut.weight_bytes,
+                                            ..draft_price
+                                        };
+                                        let q4_plan_ok = memory::live_memory()
+                                            .and_then(|live_after| {
+                                                load_plan::plan_engine_with_margin(
+                                                    LABEL,
+                                                    &config,
+                                                    live_after,
+                                                    held_back
+                                                        .saturating_add(inventory.vision_bytes),
+                                                    max_memory,
+                                                    has_mtp,
+                                                    disk,
+                                                    with_q4_price,
+                                                    decision.states,
+                                                    margin,
+                                                )
+                                                .ok()
+                                            })
+                                            .is_some_and(|plan| {
+                                                load_plan::check_context(LABEL, &plan, max_context)
+                                                    .is_ok()
+                                                    && match (
+                                                        base_window,
+                                                        plan.pool.map(|p| p.lane.window.maximum()),
+                                                    ) {
+                                                        (Some(base_w), Some(q4_w)) => {
+                                                            q4_w >= base_w
+                                                        }
+                                                        _ => true,
+                                                    }
+                                            });
+                                        if q4_plan_ok && decision.store.whole {
+                                            draft_price = with_q4_price;
+                                            tracing::info!(
+                                                "{LABEL} draft: prebuilt optional Q4 a4g64@t64 lm_head ({:.1} MiB)",
+                                                q4_bytes as f64 / (1024.0 * 1024.0)
+                                            );
+                                        } else {
+                                            let freed = draft_mut.disable_draft_af4g64_head();
+                                            draft_price.weights = draft_mut.weight_bytes;
+                                            crate::array::memory::clear_cache();
+                                            tracing::info!(
+                                                "{LABEL} draft: evicted optional Q4 draft lm_head ({:.1} MiB) to preserve KV window; falling back to zero-RAM spanned Q8_0",
+                                                freed as f64 / (1024.0 * 1024.0)
+                                            );
+                                        }
+                                    }
+                                }
+                                let engine = |held_back: u64| {
+                                    let live = memory::live_memory().ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "{LABEL} memory plan: the device working set is unreadable"
+                                    ))
+                                })?;
                                     load_plan::plan_engine_with_margin(
                                         LABEL,
                                         &config,
-                                        live_after,
+                                        live,
                                         held_back.saturating_add(inventory.vision_bytes),
                                         max_memory,
                                         has_mtp,
                                         disk,
-                                        with_q4_price,
+                                        draft_price,
                                         decision.states,
                                         margin,
                                     )
-                                    .ok()
-                                })
-                                .is_some_and(|plan| {
-                                    load_plan::check_context(LABEL, &plan, max_context).is_ok()
-                                        && match (
-                                            base_window,
-                                            plan.pool.map(|p| p.lane.window.maximum()),
-                                        ) {
-                                            (Some(base_w), Some(q4_w)) => q4_w >= base_w,
-                                            _ => true,
-                                        }
-                                });
-                            if q4_plan_ok && decision.store.whole {
-                                draft_price = with_q4_price;
-                                tracing::info!(
-                                    "{LABEL} draft: prebuilt optional Q4 a4g64@t64 lm_head ({:.1} MiB)",
-                                    q4_bytes as f64 / (1024.0 * 1024.0)
-                                );
-                            } else {
-                                let freed = draft_mut.disable_draft_af4g64_head();
-                                draft_price.weights = draft_mut.weight_bytes;
-                                crate::array::memory::clear_cache();
-                                tracing::info!(
-                                    "{LABEL} draft: evicted optional Q4 draft lm_head ({:.1} MiB) to preserve KV window; falling back to zero-RAM spanned Q8_0",
-                                    freed as f64 / (1024.0 * 1024.0)
-                                );
+                                };
+                                let weights = &mut decoder.weights;
+                                let plan = load_plan::settle(
+                                    &engine,
+                                    held_back,
+                                    decision.allowance,
+                                    &mut |bytes| weights.lower_store_cap(bytes),
+                                )?;
+                                load_plan::check_context(LABEL, &plan, max_context)?;
+                                let pool_plan = plan.pool.ok_or_else(|| {
+                                    Error::from_reason(format!(
+                                        "{LABEL} memory plan: the load planned no pool"
+                                    ))
+                                })?;
+                                if crate::accelerator::host_has_metal() {
+                                    let adapter =
+                                        paged::create(&config, &pool_plan, plan.ceiling_bytes())?;
+                                    let pool_bytes = adapter
+                                        .pool_allocated_bytes()
+                                        .map_err(Error::from_reason)?;
+                                    tracing::info!(
+                                        "{LABEL} pool: kv_format={}, {} B blocks",
+                                        config.kv_format.as_str(),
+                                        adapter.bytes_per_block().map_err(Error::from_reason)?
+                                    );
+                                    decoder.paged = Some(adapter);
+                                    let guard =
+                                        crate::cache_limit::coordinator().register_pool(pool_bytes);
+                                    (Some(guard), plan, pool_bytes)
+                                } else {
+                                    tracing::info!(
+                                        "{LABEL} flat KV cache: kv_format={}, window={} tokens",
+                                        config.kv_format.as_str(),
+                                        pool_plan.lane.window.maximum()
+                                    );
+                                    decoder.paged = None;
+                                    (None, plan, 0)
+                                }
+                            };
+                            if let (Some(adapter), Some(guard)) =
+                                (decoder.paged.as_mut(), pool_guard.as_ref())
+                            {
+                                let pool_id = guard.id();
+                                adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
+                                    crate::cache_limit::coordinator().update_pool(pool_id, bytes);
+                                })));
                             }
-                        }
-                    }
-                    let engine = |held_back: u64| {
-                        let live = memory::live_memory().ok_or_else(|| {
-                            Error::from_reason(format!(
-                                "{LABEL} memory plan: the device working set is unreadable"
-                            ))
-                        })?;
-                        load_plan::plan_engine_with_margin(
-                            LABEL,
-                            &config,
-                            live,
-                            held_back.saturating_add(inventory.vision_bytes),
-                            max_memory,
-                            has_mtp,
-                            disk,
-                            draft_price,
-                            decision.states,
-                            margin,
-                        )
-                    };
-                    let weights = &mut decoder.weights;
-                    let plan =
-                        load_plan::settle(&engine, held_back, decision.allowance, &mut |bytes| {
-                            weights.lower_store_cap(bytes)
-                        })?;
-                    load_plan::check_context(LABEL, &plan, max_context)?;
-                    let pool_plan = plan.pool.ok_or_else(|| {
-                        Error::from_reason(format!("{LABEL} memory plan: the load planned no pool"))
-                    })?;
-                    if crate::accelerator::host_has_metal() {
-                        let adapter = paged::create(&config, &pool_plan, plan.ceiling_bytes())?;
-                        let pool_bytes =
-                            adapter.pool_allocated_bytes().map_err(Error::from_reason)?;
-                        tracing::info!(
-                            "{LABEL} pool: kv_format={}, {} B blocks",
-                            config.kv_format.as_str(),
-                            adapter.bytes_per_block().map_err(Error::from_reason)?
-                        );
-                        decoder.paged = Some(adapter);
-                        let guard = crate::cache_limit::coordinator().register_pool(pool_bytes);
-                        (Some(guard), plan, pool_bytes)
-                    } else {
-                        tracing::info!(
-                            "{LABEL} flat KV cache: kv_format={}, window={} tokens",
-                            config.kv_format.as_str(),
-                            pool_plan.lane.window.maximum()
-                        );
-                        decoder.paged = None;
-                        (None, plan, 0)
-                    }
-                };
-                if let (Some(adapter), Some(guard)) = (decoder.paged.as_mut(), pool_guard.as_ref())
-                {
-                    let pool_id = guard.id();
-                    adapter.set_pool_growth_notifier(Some(Arc::new(move |bytes| {
-                        crate::cache_limit::coordinator().update_pool(pool_id, bytes);
-                    })));
-                }
-                tracing::info!("{LABEL} memory plan:\n{}", memory_plan.describe());
-                crate::models::qwen3_5::load_plan::audit_qwen35_load(
-                    LABEL,
-                    &memory_plan,
-                    pool_bytes,
-                )?;
-                let has_paged_cache = decoder.paged.is_some();
-                let mut context_limits = Qwen4ExpContextLimits::from_plan(
-                    &config,
-                    &memory_plan,
-                    max_context.unwrap_or_else(|| config.served_context_tokens()),
-                )?;
-                if !has_paged_cache {
-                    context_limits.paged_block_capacity = 0;
-                }
-                decoder
-                    .weights
-                    .set_active_ceiling(memory_plan.ceiling_bytes());
-                decoder.weights.publish_live();
-                // Register the final budget and the prefill window of the
-                // planned context.
-                decoder.adopt_plan(
-                    context_limits.effective_window_tokens as usize,
-                    decision.allowance_tokens,
-                );
+                            tracing::info!("{LABEL} memory plan:\n{}", memory_plan.describe());
+                            crate::models::qwen3_5::load_plan::audit_qwen35_load(
+                                LABEL,
+                                &memory_plan,
+                                pool_bytes,
+                            )?;
+                            let has_paged_cache = decoder.paged.is_some();
+                            let mut context_limits = Qwen4ExpContextLimits::from_plan(
+                                &config,
+                                &memory_plan,
+                                max_context.unwrap_or_else(|| config.served_context_tokens()),
+                            )?;
+                            if !has_paged_cache {
+                                context_limits.paged_block_capacity = 0;
+                            }
+                            decoder
+                                .weights
+                                .set_active_ceiling(memory_plan.ceiling_bytes());
+                            decoder.weights.publish_live();
+                            // Register the final budget and the prefill window of the
+                            // planned context.
+                            decoder.adopt_plan(
+                                context_limits.effective_window_tokens as usize,
+                                decision.allowance_tokens,
+                            );
+                            Ok(TargetLoadOutcome::Ready((
+                                decoder,
+                                pool_guard,
+                                memory_plan,
+                                has_paged_cache,
+                                context_limits,
+                            )))
+                        },
+                        |dropped| {
+                            drop(dropped);
+                            crate::array::memory::synchronize_and_clear_cache();
+                        },
+                    )?;
                 let residency = decoder.weights.plan.clone();
                 let live = Arc::clone(&decoder.weights.live);
                 let lookup = Arc::clone(&decoder.weights.lookup);

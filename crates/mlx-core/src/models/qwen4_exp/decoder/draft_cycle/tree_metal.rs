@@ -91,11 +91,11 @@ pub(in super::super) struct OpenMetalSoloTree {
 
 impl Decoder {
     /// Whether this decoder can run the AOT Metal paged verify-tree kernels.
-    pub(super) fn metal_tree_capable(&self) -> bool {
+    pub(in super::super::super) fn metal_tree_capable(&mut self) -> bool {
         let c = &self.config;
         let ple_ok = c.ple_layer_ids.is_empty()
             || (c.ple_conv_kernel_size == 4 && c.ngram_size == 3 && c.hc_count == 4);
-        self.paged.is_some()
+        let static_ok = self.paged.is_some()
             && crate::accelerator::host_has_metal()
             && crate::engine::persistence::compiled_forward_backend_available()
             && self.weights.plan.direct
@@ -109,6 +109,8 @@ impl Decoder {
             ) == (16, 48, 128, 128)
             && c.linear_conv_kernel_dim == 4
             && matches!(c.head_dim, 128 | 256)
+            && c.num_key_value_heads > 0
+            && c.num_attention_heads.is_multiple_of(c.num_key_value_heads)
             && c.indexer_compress_ratio > 0
             && c.indexer_compress_ratio <= 16
             && c.indexer_budget >= c.indexer_compress_ratio
@@ -116,7 +118,37 @@ impl Decoder {
             && c.rms_norm_eps.is_finite()
             && c.rms_norm_eps > 0.0
             && ple_ok
-            && env_flag_default("MLX_QWEN4_TREE", true)
+            && env_flag_default("MLX_QWEN4_TREE", true);
+        if !static_ok {
+            return false;
+        }
+        // `gdn_verify_tree_deferred` requires F32 GDN norm & conv1d weights
+        // (matching `qsa_batch.rs::gdn_verify_lanes_layer`). Reject up front so
+        // non-F32 checkpoints route cleanly to linear verification instead of
+        // declining mid-tree.
+        let layers = self.config.num_hidden_layers;
+        for i in 0..layers {
+            if !self.config.linear(i) {
+                continue;
+            }
+            let p = format!("layers.{i}.linear_attn");
+            let g = format!("blk.{i}");
+            let norm_f32 = self
+                .dense(&format!("{p}.norm.weight"), &format!("{g}.ssm_norm.weight"))
+                .and_then(|w| w.dtype())
+                .is_ok_and(|dt| dt == DType::Float32);
+            let conv_f32 = self
+                .dense(
+                    &format!("{p}.conv1d.weight"),
+                    &format!("{g}.ssm_conv1d.weight"),
+                )
+                .and_then(|w| w.dtype())
+                .is_ok_and(|dt| dt == DType::Float32);
+            if !norm_f32 || !conv_f32 {
+                return false;
+            }
+        }
+        true
     }
 
     /// Execute one single-sequence Metal verify-tree forward pass (`T in 1..=16`)
@@ -779,6 +811,8 @@ impl Decoder {
                 if dtype == DType::BFloat16
                     && c.indexer_n_heads == 4
                     && c.indexer_head_dim == 128
+                    && !super::super::super::cuda_qwen4_fast_enabled()
+                    && crate::engine::persistence::compiled_forward_backend_available()
                     && let Some(plane) = plane_opt.as_ref()
                 {
                     let nb_arr =
@@ -823,13 +857,18 @@ impl Decoder {
             } else {
                 // Regime 3: exact GPU-lazy top-k merge across newly completed blocks.
                 let iq_rot_f32 = iq_rot_bf16.astype(DType::Float32)?;
-                let (sel_old, scores_old) = if pre_index_blocks > topk {
+                let native_indexer_eligible = dtype == DType::BFloat16
+                    && c.indexer_n_heads == 4
+                    && c.indexer_head_dim == 128
+                    && !super::super::super::cuda_qwen4_fast_enabled()
+                    && crate::engine::persistence::compiled_forward_backend_available()
+                    && plane_opt.as_ref().is_some_and(|plane| {
+                        plane.dtype().ok() == Some(DType::BFloat16)
+                            && plane.shape_at(2).ok() == Some(128)
+                    });
+                let (sel_old, scores_old, used_native_indexer) = if pre_index_blocks > topk {
                     let mut selected_opt: Option<MxArray> = None;
-                    if dtype == DType::BFloat16
-                        && c.indexer_n_heads == 4
-                        && c.indexer_head_dim == 128
-                        && let Some(plane) = plane_opt.as_ref()
-                    {
+                    if native_indexer_eligible && let Some(plane) = plane_opt.as_ref() {
                         let nb_arr =
                             MxArray::from_int32(&vec![pre_index_blocks as i32; t], &[t as i64])?;
                         selected_opt = crate::kernels::qwen4::metal::paged_indexer_select(
@@ -870,7 +909,7 @@ impl Decoder {
                             .clip(Some(0.0), None)?
                             .sum(Some(&[1]), Some(false))?
                             .mul_scalar(idx_scale)?;
-                        (sel, scores)
+                        (sel, scores, true)
                     } else {
                         let index_keys = self
                             .paged
@@ -894,11 +933,12 @@ impl Decoder {
                             .astype(DType::Int32)?
                             .sort(Some(1))?;
                         let scores = all_scores.take_along_axis(&sel, 1)?;
-                        (sel, scores)
+                        (sel, scores, false)
                     }
                 } else {
                     // Boundary case (`pre_index_blocks <= topk`): every old block fits in `sel_old`,
-                    // remaining slots padded with `-1` at score `-1.0`.
+                    // remaining slots padded with `-1` at score `-1.0`. Match whichever selector
+                    // ordinary AR decode (`paged_indexer_select_single`) uses once `nb > topk`.
                     let mut sel_row = Vec::with_capacity(topk);
                     for b in 0..pre_index_blocks {
                         sel_row.push(b as i32);
@@ -946,7 +986,7 @@ impl Decoder {
                             MxArray::concatenate(&valid_scores, &pad, 1)?
                         }
                     };
-                    (sel_old, scores_old)
+                    (sel_old, scores_old, native_indexer_eligible)
                 };
 
                 // Collect unique newly completed blocks across all sparse tree nodes.
@@ -1104,6 +1144,7 @@ impl Decoder {
                     &bmasks_arr,
                     t,
                     topk,
+                    !used_native_indexer,
                 )?;
                 (
                     MxArray::from_int32(&dense_mode_vals, &[t as i64])?,
@@ -2144,8 +2185,12 @@ fn gather_plane_blocks(
 /// with `max_extra` per-row newly completed blocks (`scores_new [t, max_extra]`,
 /// `valid_new [t, max_extra]` Bool, `bmasks_new[e]` `[t]` UInt32).
 ///
-/// Preserves strict earliest-block-ID tie-breaking (old blocks `< pre_index_blocks`
-/// beat new blocks, and earlier new blocks beat later new blocks on equal score).
+/// Tie-breaking matches the active indexer selector bit-for-bit:
+/// - `prefer_latest_on_tie == false` (native Metal `qwen4_paged_indexer_select_radix11`):
+///   earliest block IDs win ties (strict `cand > min`, evicting max rank on ties).
+/// - `prefer_latest_on_tie == true` (MLX stable ascending `argpartition` fallback):
+///   latest block IDs win ties (`cand >= min`, evicting min rank on ties).
+///
 /// Returns `(final_selected [t, topk] Int32, eff_ancestors [t] UInt32)` with zero
 /// CPU synchronization.
 #[allow(clippy::too_many_arguments)]
@@ -2158,9 +2203,11 @@ fn merge_sparse_tree_topk(
     bmasks_new: &[MxArray],
     t: usize,
     topk: usize,
+    prefer_latest_on_tie: bool,
 ) -> Result<(MxArray, MxArray)> {
     let max_extra = bmasks_new.len();
     let neg_one_i32 = MxArray::from_int32(&[-1], &[1, 1])?;
+    let high_rank_sentinel = MxArray::from_int32(&[(topk + max_extra + 1) as i32], &[1, 1])?;
     let zero_i32_1d = MxArray::from_int32(&[0], &[1])?;
     let zero_u32_1d = MxArray::from_uint32(&[0], &[1])?;
 
@@ -2179,12 +2226,22 @@ fn merge_sparse_tree_topk(
     for e in 0..max_extra {
         let min_s = cur_scores.min(Some(&[1]), Some(true))?;
         let is_min = cur_scores.equal(&min_s)?;
-        let tied_rank = is_min.where_(&cur_rank, &neg_one_i32)?;
-        let worst_idx = tied_rank.argmax(1, Some(true))?.astype(DType::Int32)?;
+        let worst_idx = if prefer_latest_on_tie {
+            let tied_rank = is_min.where_(&cur_rank, &high_rank_sentinel)?;
+            tied_rank.argmin(1, Some(true))?.astype(DType::Int32)?
+        } else {
+            let tied_rank = is_min.where_(&cur_rank, &neg_one_i32)?;
+            tied_rank.argmax(1, Some(true))?.astype(DType::Int32)?
+        };
 
         let cand_s = scores_new.slice_axis(1, e as i64, e as i64 + 1)?;
         let cand_valid = valid_new.slice_axis(1, e as i64, e as i64 + 1)?;
-        let wins = cand_valid.logical_and(&cand_s.greater(&min_s)?)?;
+        let beats_min = if prefer_latest_on_tie {
+            cand_s.greater_equal(&min_s)?
+        } else {
+            cand_s.greater(&min_s)?
+        };
+        let wins = cand_valid.logical_and(&beats_min)?;
 
         let old_origin = cur_origin.take_along_axis(&worst_idx, 1)?;
         let old_rank = cur_rank.take_along_axis(&worst_idx, 1)?;
@@ -2222,18 +2279,26 @@ fn merge_sparse_tree_topk(
 mod sparse_merge_tests {
     use super::*;
 
-    /// Verifies `merge_sparse_tree_topk` handles exact earliest-ID tie-breaking,
-    /// winning/losing new blocks, empty `-1` pre-tree slots, dense passthrough,
-    /// and a later new block evicting an earlier tied new block.
+    /// Verifies `merge_sparse_tree_topk` handles exact earliest-ID tie-breaking
+    /// (`prefer_latest_on_tie == false`, native radix11), latest-ID tie-breaking
+    /// (`prefer_latest_on_tie == true`, MLX `argpartition` fallback), winning/losing
+    /// new blocks, empty `-1` pre-tree slots, dense passthrough, and exact ReLU-0
+    /// cutoff ties against MLX `argpartition`.
     #[test]
     fn merge_sparse_tree_topk_exact_ties_evictions_and_empty_slots() {
         let t = 5usize;
         let topk = 2usize;
-        // Row 0: old=[0,1] scores=[2.0, 2.0], new=[2.0, 5.0] -> new0 loses tie, new1 evicts old1 (largest tied ID)!
-        // Row 1: old=[0,1] scores=[3.0, 1.0], new=[0.5, 1.0] -> both new0 & new1 lose (strict >)!
-        // Row 2: old=[0,-1] scores=[1.0, -1.0], new=[1.0, 4.0] -> new0 fills -1, then new1 evicts new0 (tied at 1.0 with old0, new0 has larger ID)!
-        // Row 3: old=[0,1] scores=[0.0, 0.0], new=[3.0, 4.0] -> both new0 & new1 win, evicting both old0 & old1!
-        // Row 4: dense row (valid_new=[0,0], bmask=[0,0]) -> untouched!
+        // Row 0: old=[0,1] scores=[2.0, 2.0], new=[2.0, 5.0]
+        //   earliest: new0 loses tie, new1 evicts old1 (largest tied ID) -> [0,-1] + b1
+        //   latest:   new0 evicts old0 (smallest tied ID), new1 evicts old1 -> [-1,-1] + b0|b1
+        // Row 1: old=[0,1] scores=[3.0, 1.0], new=[0.5, 1.0]
+        //   earliest: both new0 & new1 lose -> [0,1] + none
+        //   latest:   new0 loses, new1 ties old1 (1.0 >= 1.0) and evicts old1 -> [0,-1] + b1
+        // Row 2: old=[0,-1] scores=[1.0, -1.0], new=[1.0, 4.0]
+        //   earliest: new0 fills -1, then new1 evicts new0 (larger tied ID than old0) -> [0,-1] + b1
+        //   latest:   new0 fills -1, then new1 evicts old0 (smaller tied ID than new0) -> [-1,-1] + b0|b1
+        // Row 3: old=[0,1] scores=[0.0, 0.0], new=[3.0, 4.0] -> both modes evict both old0 & old1
+        // Row 4: dense row (valid_new=[0,0], bmask=[0,0]) -> untouched in both modes!
         let sel_old =
             MxArray::from_int32(&[0, 1, 0, 1, 0, -1, 0, 1, 0, 1], &[t as i64, 2]).unwrap();
         let scores_old = MxArray::from_float32(
@@ -2271,15 +2336,17 @@ mod sparse_merge_tests {
         let bm0 = MxArray::from_uint32(&[b0, b0, b0, b0, 0], &[t as i64]).unwrap();
         let bm1 = MxArray::from_uint32(&[b1, b1, b1, b1, 0], &[t as i64]).unwrap();
 
+        // 1. Native radix11 mode (`prefer_latest_on_tie == false`): earliest IDs win ties.
         let (sel, anc) = merge_sparse_tree_topk(
             &sel_old,
             &scores_old,
             &scores_new,
             &valid_new,
             &init_anc,
-            &[bm0, bm1],
+            &[bm0.clone(), bm1.clone()],
             t,
             topk,
+            false,
         )
         .unwrap();
         let sel_v = sel.to_int32().unwrap();
@@ -2304,6 +2371,106 @@ mod sparse_merge_tests {
                 0x8000_0000 | b0 | b1 | tail_bit, // Row 3: both new0 & new1 kept
                 dense_init,                       // Row 4: dense untouched (bit 31 == 0)
             ]
+        );
+
+        // 2. MLX `argpartition` fallback mode (`prefer_latest_on_tie == true`): latest IDs win ties.
+        let (sel_l, anc_l) = merge_sparse_tree_topk(
+            &sel_old,
+            &scores_old,
+            &scores_new,
+            &valid_new,
+            &init_anc,
+            &[bm0, bm1],
+            t,
+            topk,
+            true,
+        )
+        .unwrap();
+        let sel_lv = sel_l.to_int32().unwrap();
+        let anc_lv = anc_l.to_uint32().unwrap();
+
+        assert_eq!(
+            sel_lv.as_ref(),
+            &[
+                -1, -1, // Row 0: new0 evicts old0, new1 evicts old1
+                0, -1, // Row 1: new1 ties old1 (1.0) and evicts old1
+                -1, -1, // Row 2: new0 fills -1, new1 evicts old0 (smaller tied ID)
+                -1, -1, // Row 3: both old evicted by new0 & new1
+                0, 1, // Row 4: dense untouched
+            ]
+        );
+        assert_eq!(
+            anc_lv.as_ref(),
+            &[
+                0x8000_0000 | b0 | b1 | tail_bit, // Row 0: new0 + new1 + tail kept
+                0x8000_0000 | b1 | tail_bit,      // Row 1: new0 cleared, new1 + tail kept
+                0x8000_0000 | b0 | b1 | tail_bit, // Row 2: old0 evicted, new0 + new1 + tail kept
+                0x8000_0000 | b0 | b1 | tail_bit, // Row 3: both new0 & new1 kept
+                dense_init,                       // Row 4: dense untouched (bit 31 == 0)
+            ]
+        );
+
+        // 3. ReLU-0 cutoff tie across 3 blocks (`topk = 2`, scores = [0.0, 0.0, 0.0]):
+        //    `prefer_latest_on_tie == true` MUST match MLX `argpartition(-2)[-2:]` (`[1, 2]`),
+        //    while `prefer_latest_on_tie == false` matches radix11 (`[0, 1]`).
+        let zero3 = MxArray::from_float32(&[0.0, 0.0, 0.0], &[1, 3]).unwrap();
+        let mlx_picks = zero3
+            .argpartition(-2, Some(-1))
+            .unwrap()
+            .slice_axis(1, 1, 3)
+            .unwrap()
+            .astype(DType::Int32)
+            .unwrap()
+            .sort(Some(1))
+            .unwrap()
+            .to_int32()
+            .unwrap()
+            .to_vec();
+        assert_eq!(mlx_picks, vec![1, 2]);
+
+        let tie_sel_old = MxArray::from_int32(&[0, 1], &[1, 2]).unwrap();
+        let tie_scores_old = MxArray::from_float32(&[0.0, 0.0], &[1, 2]).unwrap();
+        let tie_scores_new = MxArray::from_float32(&[0.0], &[1, 1]).unwrap();
+        let tie_valid_new = MxArray::from_int32(&[1], &[1, 1])
+            .unwrap()
+            .not_equal(&zero)
+            .unwrap();
+        let tie_b0 = 0x0000_000Fu32;
+        let tie_init = MxArray::from_uint32(&[0x8000_0000 | tie_b0], &[1]).unwrap();
+        let tie_bm0 = MxArray::from_uint32(&[tie_b0], &[1]).unwrap();
+
+        let (sel_native, anc_native) = merge_sparse_tree_topk(
+            &tie_sel_old,
+            &tie_scores_old,
+            &tie_scores_new,
+            &tie_valid_new,
+            &tie_init,
+            std::slice::from_ref(&tie_bm0),
+            1,
+            2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sel_native.to_int32().unwrap().as_ref(), &[0, 1]);
+        assert_eq!(anc_native.to_uint32().unwrap().as_ref(), &[0x8000_0000]);
+
+        let (sel_fallback, anc_fallback) = merge_sparse_tree_topk(
+            &tie_sel_old,
+            &tie_scores_old,
+            &tie_scores_new,
+            &tie_valid_new,
+            &tie_init,
+            std::slice::from_ref(&tie_bm0),
+            1,
+            2,
+            true,
+        )
+        .unwrap();
+        // Kept old block 1 + kept new block 2 (`tie_b0`) == MLX `argpartition` `[1, 2]`!
+        assert_eq!(sel_fallback.to_int32().unwrap().as_ref(), &[-1, 1]);
+        assert_eq!(
+            anc_fallback.to_uint32().unwrap().as_ref(),
+            &[0x8000_0000 | tie_b0]
         );
     }
 }

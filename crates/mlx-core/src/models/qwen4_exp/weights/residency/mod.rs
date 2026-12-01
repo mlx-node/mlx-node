@@ -107,19 +107,11 @@ impl Tensor {
     }
 
     fn bank_bytes(&self, name: &str) -> Result<u64> {
-        if is_tiled64_repack_candidate(name, self) {
-            // Splash Tiled64 Q8_0 stores `plane0` (1 B/elem) + `meta` (2 B/32 elems)
-            // with biases dropped -> 34/32 bytes per weight (~6% VRAM savings).
-            let n = self
-                .shape
-                .iter()
-                .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
-                .ok_or_else(|| err("Hot tensor size overflow"))?;
-            return n
-                .checked_mul(34)
-                .map(|v| v / 32)
-                .ok_or_else(|| err("Resident compute weight size overflow"));
-        }
+        // Plan conservatively at row-major `runtime_bytes()` (36/32 B/weight for
+        // Q8_0) even for `Tiled64Q8` repack candidates: if repack declines at
+        // load (e.g. OOM or missing symbol), falling back to row-major must not
+        // exceed the admitted load plan. After repack succeeds, `Weight::bytes()`
+        // records the actual reduced 34/32 B/weight footprint in `install_bank`.
         self.runtime_bytes()?
             .checked_add(self.dense_projection_cache_bytes(name)?)
             .ok_or_else(|| err("Resident compute weight size overflow"))

@@ -153,6 +153,17 @@ enum MemoryReserveOutcome {
 struct AdmissionReservePlan {
     outcome: MemoryReserveOutcome,
     release_own_stale: bool,
+    reclaimed_state: bool,
+}
+
+/// Prompt prefix probe inputs used to re-verify `stored_credit` after an
+/// in-loop reclaim evicts a RAM recurrent prefix cell while another active
+/// turn still pins its KV pages (`reclaimable_blocks` unchanged).
+#[derive(Clone, Copy)]
+struct PrefixCreditProbe<'a> {
+    tokens: &'a [u32],
+    cache_salt: u64,
+    keep_live: u32,
 }
 
 pub(crate) struct SchedulerOwnerContext<'a, S> {
@@ -3390,13 +3401,18 @@ fn synchronize_and_maybe_clear_cache_checked(
 ) -> Result<()> {
     let active_default = Stream::default(crate::accelerator::default_stream_device());
     if generation_stream.inner.index != active_default.inner.index {
-        generation_stream.synchronize();
+        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+            generation_stream,
+            context,
+        )?;
     }
     let thread_gen = Stream::generation();
     if thread_gen.inner.index != active_default.inner.index
         && thread_gen.inner.index != generation_stream.inner.index
     {
-        thread_gen.synchronize();
+        crate::transformer::paged_kv_cache_adapter::synchronize_stream_checked(
+            thread_gen, context,
+        )?;
     }
     if crate::accelerator::cuda_ops_available() {
         let res = crate::array::memory::synchronize_checked(context);
@@ -6001,6 +6017,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         snapshot: SchedulerCacheSnapshot,
         can_release_own_stale: bool,
         stored_credit: u32,
+        prefix_probe: Option<PrefixCreditProbe<'_>>,
     ) -> Result<AdmissionReservePlan> {
         let may_wait = self.scheduler.has_live_turns();
         self.try_reserve_with_policy_inner(
@@ -6012,6 +6029,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             may_wait,
             can_release_own_stale,
             stored_credit,
+            prefix_probe,
             B::release_scheduled_cache,
         )
     }
@@ -6124,6 +6142,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             may_wait,
             false,
             0,
+            None,
             release_cache,
         )
         .map(|plan| plan.outcome)
@@ -6215,6 +6234,46 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             <= raw_available
     }
 
+    /// Reconcile `reservation_blocks` and `stored_credit` after an in-loop
+    /// reclaim (state eviction or idle-owner release) may have moved prefix
+    /// blocks into `reclaimable_blocks` or evicted a matched RAM recurrent
+    /// prefix cell while another active turn still pins its KV pages.
+    fn reconcile_stored_credit_after_reclaim(
+        &self,
+        reservation_blocks: &mut u32,
+        stored_credit: &mut u32,
+        snapshot: &mut SchedulerCacheSnapshot,
+        updated: Option<SchedulerCacheSnapshot>,
+        prefix_probe: Option<PrefixCreditProbe<'_>>,
+    ) {
+        if let Some(updated) = updated {
+            let delta = updated
+                .blocks
+                .reclaimable_blocks
+                .saturating_sub(snapshot.blocks.reclaimable_blocks);
+            let transfer = delta.min(*stored_credit);
+            *reservation_blocks = reservation_blocks.saturating_add(transfer);
+            *stored_credit -= transfer;
+            *snapshot = updated;
+        }
+        if *stored_credit > 0
+            && let Some(probe) = prefix_probe
+        {
+            let fresh_tokens = self
+                .inner
+                .scheduled_prefix_probe(probe.tokens, probe.cache_salt);
+            let block_size = self.admission_block_size();
+            let fresh_stored_blocks =
+                (fresh_tokens / block_size).saturating_sub(snapshot.blocks.reclaimable_blocks);
+            let fresh_credit = fresh_stored_blocks
+                .saturating_sub(probe.keep_live)
+                .min(*stored_credit);
+            let lost = stored_credit.saturating_sub(fresh_credit);
+            *reservation_blocks = reservation_blocks.saturating_add(lost);
+            *stored_credit = fresh_credit;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_reserve_with_policy_inner<F>(
         &mut self,
@@ -6226,6 +6285,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         may_wait: bool,
         can_release_own_stale: bool,
         mut stored_credit: u32,
+        prefix_probe: Option<PrefixCreditProbe<'_>>,
         mut release_cache: F,
     ) -> Result<AdmissionReservePlan>
     where
@@ -6233,6 +6293,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
     {
         let mut grown_for_live_turns = false;
         let mut grown_before_reclaim = false;
+        let mut reclaimed_state = false;
         loop {
             // Idle same-owner non-continue planning: count the blocks that
             // releasing `seq_id`'s stale table will yield at commit WITHOUT
@@ -6265,6 +6326,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 return Ok(AdmissionReservePlan {
                     outcome: MemoryReserveOutcome::Admitted,
                     release_own_stale,
+                    reclaimed_state,
                 });
             }
             // Splash `Cache::takeReclaim`: free pool extents first, then idle
@@ -6279,16 +6341,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         .saturating_sub(capacity.budget),
                 )
             {
-                if let Some(updated) = self.inner.scheduler_cache_snapshot()? {
-                    let delta = updated
-                        .blocks
-                        .reclaimable_blocks
-                        .saturating_sub(snapshot.blocks.reclaimable_blocks);
-                    let transfer = delta.min(stored_credit);
-                    reservation_blocks = reservation_blocks.saturating_add(transfer);
-                    stored_credit -= transfer;
-                    snapshot = updated;
-                }
+                reclaimed_state = true;
+                let updated = self.inner.scheduler_cache_snapshot()?;
+                self.reconcile_stored_credit_after_reclaim(
+                    &mut reservation_blocks,
+                    &mut stored_credit,
+                    &mut snapshot,
+                    updated,
+                    prefix_probe,
+                );
                 continue;
             }
             // An on-demand family's pool starts at a runway: ask for at most
@@ -6346,6 +6407,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     return Ok(AdmissionReservePlan {
                         outcome: MemoryReserveOutcome::Defer,
                         release_own_stale: false,
+                        reclaimed_state,
                     });
                 }
                 if state != ScheduledStateFit::Fits {
@@ -6385,6 +6447,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         return Ok(AdmissionReservePlan {
                             outcome: MemoryReserveOutcome::Admitted,
                             release_own_stale,
+                            reclaimed_state,
                         });
                     }
                 }
@@ -6393,18 +6456,17 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                         total_blocks: snapshot.blocks.total_blocks,
                     },
                     release_own_stale: false,
+                    reclaimed_state,
                 });
             }
-            if let Some(updated) = self.inner.scheduler_cache_snapshot()? {
-                let delta = updated
-                    .blocks
-                    .reclaimable_blocks
-                    .saturating_sub(snapshot.blocks.reclaimable_blocks);
-                let transfer = delta.min(stored_credit);
-                reservation_blocks = reservation_blocks.saturating_add(transfer);
-                stored_credit -= transfer;
-                snapshot = updated;
-            }
+            let updated = self.inner.scheduler_cache_snapshot()?;
+            self.reconcile_stored_credit_after_reclaim(
+                &mut reservation_blocks,
+                &mut stored_credit,
+                &mut snapshot,
+                updated,
+                prefix_probe,
+            );
         }
     }
 
@@ -6463,6 +6525,15 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         ))
     }
 
+    fn admission_block_size(&self) -> u32 {
+        self.inner
+            .paged_adapter()
+            .map(PagedKVCacheAdapter::block_size)
+            .or_else(|| self.inner.scheduler_block_size().ok())
+            .unwrap_or(1)
+            .max(1)
+    }
+
     /// Blocks an admission charges: the reservation less kept live blocks
     /// (same-owner continuation) or hot pinned stored-prefix blocks (`reuse`),
     /// avoiding double-counting blocks already present in `reclaimable_blocks`.
@@ -6478,7 +6549,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         let adapter = self.inner.paged_adapter();
         let keep_live = reusable_keep_live_blocks(adapter, seq_id, tokens, reuse);
         let stored_blocks = if reuse {
-            let block_size = adapter.map_or(1, PagedKVCacheAdapter::block_size).max(1);
+            let block_size = self.admission_block_size();
             (stored_prefix_tokens / block_size).saturating_sub(reclaimable_blocks)
         } else {
             0
@@ -7062,6 +7133,11 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
             );
             scheduled_state_bytes = state_candidate_bytes
                 .saturating_add(self.inner.scheduled_state_held_bytes(prepared.seq_id));
+            let prefix_probe = (reuse && stored_credit > 0).then_some(PrefixCreditProbe {
+                tokens: &prepared.admitted.tokens,
+                cache_salt: prepared.admitted.params.cache_salt,
+                keep_live,
+            });
             let reserved = self.try_reserve_reclaiming_idle_for_admission(
                 prepared.seq_id,
                 charge,
@@ -7070,13 +7146,19 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 snapshot,
                 keep_live == 0,
                 stored_credit,
+                prefix_probe,
             );
             match reserved {
                 Ok(plan) => match plan.outcome {
                     MemoryReserveOutcome::Admitted => {
                         release_own_stale = plan.release_own_stale;
                     }
-                    MemoryReserveOutcome::Defer => return Err(prepared),
+                    MemoryReserveOutcome::Defer => {
+                        if plan.reclaimed_state {
+                            prepared.stored_prefix.set(None);
+                        }
+                        return Err(prepared);
+                    }
                     MemoryReserveOutcome::Reject { total_blocks } => {
                         self.cleanup_rejected_prepared(&mut prepared);
                         prepared.response.send_error(
@@ -12746,7 +12828,7 @@ pub(crate) mod tests {
 
         // Oversized turn (31 > max 30) must NOT release seq 1's prior session.
         let rejected = state
-            .try_reserve_reclaiming_idle_for_admission(1, 31, 0, 0, snapshot, true, 0)
+            .try_reserve_reclaiming_idle_for_admission(1, 31, 0, 0, snapshot, true, 0, None)
             .expect("oversized reject");
         assert!(matches!(
             rejected.outcome,
@@ -12767,7 +12849,7 @@ pub(crate) mod tests {
         // projecting own 9 stale blocks) grows ONLY 1 extent (10 -> 12), NOT 10 -> 20,
         // and leaves seq 1's live table intact until commit.
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(1, 11, 0, 0, snapshot, true, 0)
+            .try_reserve_reclaiming_idle_for_admission(1, 11, 0, 0, snapshot, true, 0, None)
             .expect("same-owner replace");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(
@@ -13166,7 +13248,7 @@ pub(crate) mod tests {
         // effective available = 10 < 12 -> shortfall = 2. With grow refused, MUST
         // reject (not falsely admit via double-counting) and preserve seq 1's table.
         let rejected = state
-            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8)
+            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8, None)
             .expect("refused grow reject");
         assert!(matches!(
             rejected.outcome,
@@ -13190,7 +13272,7 @@ pub(crate) mod tests {
             .unwrap()
             .set_grow_headroom_probe_override(Some(Arc::new(Ok)));
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8)
+            .try_reserve_reclaiming_idle_for_admission(1, 4, 0, 0, snapshot, true, 8, None)
             .expect("admit with 1-extent grow");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(plan.release_own_stale);
@@ -13246,7 +13328,7 @@ pub(crate) mod tests {
         );
         assert_eq!(charge, 2);
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 9)
+            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 9, None)
             .expect("shared prefix admit");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(!plan.release_own_stale);
@@ -13299,7 +13381,7 @@ pub(crate) mod tests {
             state.admission_charge(11, 2, &tokens, true, 0, snapshot.blocks.reclaimable_blocks);
         assert_eq!(charge, 11);
         let plan = state
-            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 0)
+            .try_reserve_reclaiming_idle_for_admission(2, charge, 0, 0, snapshot, true, 0, None)
             .expect("unrelated cross-owner admit");
         assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
         assert!(!plan.release_own_stale);
@@ -17903,6 +17985,376 @@ pub(crate) mod tests {
         let reply = ended.try_recv().expect("the turn ended");
         assert_eq!(reply.expect_err("it failed").reason, "landing failed");
         assert!(state.scheduler.turns().any(|turn| turn.seq_id == a));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn synchronize_and_maybe_clear_cache_checked_fails_generation_stream_without_clearing_cache() {
+        use crate::array::memory::TEST_CLEAR_CACHE_CALLS;
+
+        if !crate::accelerator::supports_secondary_gpu_streams() {
+            return;
+        }
+        let gen_stream = Stream::generation();
+        let active_default = Stream::default(crate::accelerator::default_stream_device());
+        assert_ne!(
+            gen_stream.inner.index, active_default.inner.index,
+            "generation stream must be distinct from the default GPU stream"
+        );
+
+        let clears_before = TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get);
+        {
+            let _armed = crate::array::fail_native_call_at(
+                "test_sched_gen_stream_sync_fail",
+                "synthetic metal oom on generation stream",
+            );
+            let err = synchronize_and_maybe_clear_cache_checked(
+                gen_stream,
+                "test_sched_gen_stream_sync_fail",
+            )
+            .expect_err("distinct generation_stream sync failure must propagate");
+            assert!(
+                err.reason
+                    .contains("synthetic metal oom on generation stream"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+        assert_eq!(
+            TEST_CLEAR_CACHE_CALLS.with(std::cell::Cell::get),
+            clears_before,
+            "failed generation_stream sync must return Err without wiping cache"
+        );
+        synchronize_and_maybe_clear_cache_checked(gen_stream, "test_sched_gen_stream_sync_fail")
+            .expect("unarmed synchronize succeeds");
+    }
+
+    /// Reproducing Qwen4 state reclaim: `reclaim_for_scheduled_state` evicts
+    /// the candidate's matched RAM recurrent cell while another active turn
+    /// still pins its KV pages (`reclaimable_blocks` stays 0 -> `delta == 0`).
+    /// Admission must re-probe `scheduled_prefix_probe` and add the lost
+    /// `stored_credit` back to `reservation_blocks` instead of admitting with a
+    /// stale prefix discount.
+    #[test]
+    fn reclaim_for_scheduled_state_reprobes_stored_credit_when_kv_pages_stay_pinned() {
+        struct DummyDecode;
+        impl crate::engine::backend::DecodeStep for DummyDecode {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                unreachable!("decode unused")
+            }
+        }
+        struct DummyPrefix {
+            cached: usize,
+            suffix: usize,
+        }
+        impl crate::engine::backend::PagedPrefix for DummyPrefix {
+            fn effective_cached_prefix_len(&self) -> usize {
+                self.cached
+            }
+            fn suffix_len(&self) -> usize {
+                self.suffix
+            }
+        }
+        struct StateReclaimDropsPrefixBackend {
+            block_size: u32,
+            snapshot: SchedulerCacheSnapshot,
+            state_capacity: ScheduledStateCapacity,
+            matched_prefix_tokens: u32,
+            reclaim_drops_prefix_to: u32,
+            reclaim_calls: usize,
+            cached_history: Vec<u32>,
+        }
+
+        impl ChatBackend for StateReclaimDropsPrefixBackend {
+            type Decode<'a> = DummyDecode;
+            fn family_name(&self) -> &'static str {
+                "StateReclaimDropsPrefixMock"
+            }
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                unreachable!("tokenizer unused")
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(0)
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &self.cached_history
+            }
+            fn reset_caches(&mut self, _scope: crate::engine::backend::ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: crate::engine::backend::SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _prompt_tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!("prefill unused")
+            }
+            fn begin_decode(
+                &mut self,
+                _turn: &crate::engine::backend::TurnSetup<'_>,
+            ) -> Result<Self::Decode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn execution_plan(&self) -> crate::engine::plan::ExecutionPlan {
+                crate::engine::plan::ExecutionPlan::TEXT_ONLY
+            }
+        }
+
+        impl crate::engine::backend::PagedBackend for StateReclaimDropsPrefixBackend {
+            type PagedDecode<'a> = DummyDecode;
+            type PrefixState = DummyPrefix;
+            fn prime_prefix_state(
+                &mut self,
+                plan: &[u32],
+                _reuse_cache: bool,
+                _block_size: usize,
+                _extra_keys: &[u64],
+                _cache_salt: u64,
+            ) -> Result<Self::PrefixState> {
+                Ok(DummyPrefix {
+                    cached: 0,
+                    suffix: plan.len(),
+                })
+            }
+            fn paged_prefill(
+                &mut self,
+                _suffix_tokens: &[u32],
+                _prefix: &Self::PrefixState,
+                _stream: Stream,
+            ) -> Result<MxArray> {
+                unreachable!("paged_prefill unused")
+            }
+            fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {}
+            fn abort_paged_turn(&mut self) {}
+            fn save_paged_history(
+                &mut self,
+                _save_tokens: &[u32],
+                _generated: &[u32],
+                _keep_all: bool,
+                _reuse_cache: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl HybridSchedulerBackend for StateReclaimDropsPrefixBackend {
+            type FamilyCommand = std::convert::Infallible;
+            type RestoreTicket = NoRestoreTicket;
+            type OwnerState = Vec<u32>;
+            type StepExecutor<'a> = HybridStepExecutor<'a, Self>;
+            const SCHEDULER_NAME: &'static str = "StateReclaimDropsPrefixMock";
+
+            fn paged_adapter(&self) -> Option<&PagedKVCacheAdapter> {
+                None
+            }
+            fn paged_adapter_mut(&mut self) -> Option<&mut PagedKVCacheAdapter> {
+                None
+            }
+            fn scheduler_cache_available(&self) -> bool {
+                true
+            }
+            fn scheduler_block_size(&self) -> Result<u32> {
+                Ok(self.block_size)
+            }
+            fn scheduler_cache_snapshot(&self) -> Result<Option<SchedulerCacheSnapshot>> {
+                Ok(Some(self.snapshot))
+            }
+            fn scheduled_state_capacity(&self) -> Option<ScheduledStateCapacity> {
+                Some(self.state_capacity)
+            }
+            fn reclaim_for_scheduled_state(&mut self, shortfall: u64) -> bool {
+                if self.state_capacity.held == 0 {
+                    return false;
+                }
+                self.reclaim_calls += 1;
+                // Evict the matched RAM recurrent cell to satisfy `shortfall`,
+                // while leaving `snapshot.blocks.reclaimable_blocks` unchanged
+                // (another active turn still pins the KV pages in the pool!).
+                self.state_capacity.held = self.state_capacity.held.saturating_sub(shortfall);
+                self.matched_prefix_tokens =
+                    self.matched_prefix_tokens.min(self.reclaim_drops_prefix_to);
+                true
+            }
+            fn scheduled_prefix_probe(&self, _tokens: &[u32], _cache_salt: u64) -> u32 {
+                self.matched_prefix_tokens
+            }
+            fn max_position_embeddings(&self) -> i32 {
+                1024
+            }
+            fn activate_paged_seq(&mut self, _seq_id: SeqId) -> Result<()> {
+                Ok(())
+            }
+            fn run_paged_decode_step_batched(&mut self, _rows: &[(SeqId, u32)]) -> Result<MxArray> {
+                unreachable!("batched decode unused")
+            }
+            fn replace_cached_token_history(&mut self, history: Vec<u32>) {
+                self.cached_history = history;
+            }
+            fn owner_tokens(state: &Self::OwnerState) -> &[u32] {
+                state
+            }
+            fn capture_owner_state(&mut self, _seq_id: SeqId) -> Self::OwnerState {
+                self.cached_history.clone()
+            }
+            fn release_owner_resources(
+                &mut self,
+                _seq_id: Option<SeqId>,
+                _state: Option<&Self::OwnerState>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn build_scheduled_prefix(
+                &self,
+                _base: &Self::PrefixState,
+                effective_cached_prefix_len: usize,
+                suffix_len: usize,
+                _full_tokens: Vec<u32>,
+                _first_chunk: bool,
+            ) -> Self::PrefixState {
+                DummyPrefix {
+                    cached: effective_cached_prefix_len,
+                    suffix: suffix_len,
+                }
+            }
+            fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+                HybridStepExecutor::new(self)
+            }
+        }
+
+        let make_state = |free_blocks: u32, drop_to_tokens: u32| {
+            let snapshot = SchedulerCacheSnapshot {
+                blocks: BlockTelemetry {
+                    total_blocks: 20,
+                    free_blocks,
+                    reclaimable_blocks: 0,
+                    allocated_blocks: 20 - free_blocks,
+                },
+                max_total_blocks: 20,
+                bytes_per_block: 1024,
+            };
+            let backend = StateReclaimDropsPrefixBackend {
+                block_size: 16,
+                snapshot,
+                // held(80) + candidate(30) > budget(100) triggers reclaim_for_scheduled_state(10).
+                state_capacity: ScheduledStateCapacity {
+                    budget: 100,
+                    held: 80,
+                },
+                matched_prefix_tokens: 8 * 16,
+                reclaim_drops_prefix_to: drop_to_tokens,
+                reclaim_calls: 0,
+                cached_history: Vec::new(),
+            };
+            (
+                HybridSchedulerState::new(backend).expect("scheduler"),
+                snapshot,
+            )
+        };
+
+        let prompt: Vec<u32> = (1..=12 * 16).collect();
+        let probe = Some(PrefixCreditProbe {
+            tokens: &prompt,
+            cache_salt: 0,
+            keep_live: 0,
+        });
+
+        // Case 1: Reclaim evicts the matched recurrent cell completely (8 -> 0 blocks)
+        // while KV pages stay pinned (`reclaimable_blocks == 0`). Discounted charge (4)
+        // fit in `free_blocks = 6` (4 + 5% watermark 1 = 5 <= 6), but full charge (12)
+        // does NOT fit -> MUST NOT admit!
+        {
+            let (mut state, snapshot) = make_state(6, 0);
+            let charge = state.admission_charge(12, 2, &prompt, true, 8 * 16, 0);
+            assert_eq!(charge, 4);
+            let stored_credit = 12 - charge;
+            assert_eq!(stored_credit, 8);
+
+            let plan = state
+                .try_reserve_reclaiming_idle_for_admission(
+                    2,
+                    charge,
+                    0,
+                    30,
+                    snapshot,
+                    true,
+                    stored_credit,
+                    probe,
+                )
+                .expect("reserve outcome");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(plan.reclaimed_state);
+            assert!(
+                matches!(
+                    plan.outcome,
+                    MemoryReserveOutcome::Reject { total_blocks: 20 }
+                ),
+                "evicting the matched recurrent cell must revoke stale stored_credit, got {:?}",
+                plan.outcome
+            );
+
+            // With another live turn pinning those KV pages (`may_wait = true`),
+            // revoking stale credit must defer rather than admit.
+            let (mut state, snapshot) = make_state(6, 0);
+            let deferred = state
+                .try_reserve_with_policy_inner(
+                    2,
+                    charge,
+                    0,
+                    30,
+                    snapshot,
+                    true,
+                    true,
+                    stored_credit,
+                    probe,
+                    StateReclaimDropsPrefixBackend::release_scheduled_cache,
+                )
+                .expect("defer outcome");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(deferred.reclaimed_state);
+            assert!(
+                matches!(deferred.outcome, MemoryReserveOutcome::Defer),
+                "evicting the matched recurrent cell with live turn pinning KV must defer, got {:?}",
+                deferred.outcome
+            );
+        }
+
+        // Case 2: Reclaim drops prefix partially (8 -> 5 blocks, lost = 3 -> charge 4 -> 7).
+        // With `free_blocks = 6` (7 + watermark 1 = 8 > 6): rejected; with `free_blocks = 8`: admitted.
+        {
+            let (mut state, snapshot) = make_state(6, 5 * 16);
+            let plan = state
+                .try_reserve_reclaiming_idle_for_admission(2, 4, 0, 30, snapshot, true, 8, probe)
+                .expect("partial drop reject");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(matches!(
+                plan.outcome,
+                MemoryReserveOutcome::Reject { total_blocks: 20 }
+            ));
+
+            let (mut state, snapshot) = make_state(8, 5 * 16);
+            let plan = state
+                .try_reserve_reclaiming_idle_for_admission(2, 4, 0, 30, snapshot, true, 8, probe)
+                .expect("partial drop fits");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+        }
+
+        // Case 3 (control): Reclaim frees unrelated state while keeping the matched
+        // recurrent cell intact (8 -> 8 blocks) -> retains credit and admits in `free_blocks = 6`.
+        {
+            let (mut state, snapshot) = make_state(6, 8 * 16);
+            let plan = state
+                .try_reserve_reclaiming_idle_for_admission(2, 4, 0, 30, snapshot, true, 8, probe)
+                .expect("control admit");
+            assert_eq!(state.inner.reclaim_calls, 1);
+            assert!(matches!(plan.outcome, MemoryReserveOutcome::Admitted));
+        }
     }
 }
 

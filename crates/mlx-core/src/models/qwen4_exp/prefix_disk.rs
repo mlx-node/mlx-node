@@ -1018,6 +1018,11 @@ fn fingerprint_with_gpu_cores(
             .to_vec(),
     );
     parts.push(gpu_cores.to_le_bytes().to_vec());
+    parts.push(
+        u64::from(super::decoder::prefix_state_fp32_enabled())
+            .to_le_bytes()
+            .to_vec(),
+    );
     Some(ColdCacheFingerprint::from_components(
         parts.iter().map(Vec::as_slice),
     ))
@@ -1176,6 +1181,43 @@ mod v5_tests {
             )
             .unwrap();
             assert_ne!(fp10, fp40, "fingerprint must bind gpu_cores");
+
+            let fp_int8 = {
+                let _g = super::super::decoder::scoped_prefix_state_fp32(false);
+                fingerprint_with_gpu_cores(
+                    "ckpt",
+                    None,
+                    None,
+                    &cfg,
+                    &pool,
+                    1024,
+                    &[],
+                    None,
+                    false,
+                    40,
+                )
+                .unwrap()
+            };
+            let fp_fp32 = {
+                let _g = super::super::decoder::scoped_prefix_state_fp32(true);
+                fingerprint_with_gpu_cores(
+                    "ckpt",
+                    None,
+                    None,
+                    &cfg,
+                    &pool,
+                    1024,
+                    &[],
+                    None,
+                    false,
+                    40,
+                )
+                .unwrap()
+            };
+            assert_ne!(
+                fp_int8, fp_fp32,
+                "fingerprint must bind prefix_state_fp32_enabled"
+            );
         }
     }
 }

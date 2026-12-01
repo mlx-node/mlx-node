@@ -3055,7 +3055,10 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
     let (cold_logits, cold_steps) = cold_on(make_kd32(), &b);
 
     // 2. Default mode (block-32 INT8 ON): RAM hit + SSD Q4PS v5 roundtrip hit.
-    {
+    // Keep `root` alive into step 4 so switching INT8 -> FP32 reopens the SAME
+    // SSD cache root and verifies fingerprint isolation + clean republish.
+    let root = Root::new();
+    let int8_fingerprint = {
         let _int8_default = decoder::scoped_prefix_state_fp32(false);
         let [_, fp32_rec, _, _] = memory::row_state_parts(&cfg);
         assert!(
@@ -3063,7 +3066,6 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
             "default kd=32 cached_recurrent_bytes must use INT8 block-32 sizing"
         );
 
-        let root = Root::new();
         let (ram_logits, ram_steps) = {
             let mut inner = on_disk(make_kd32(), &root);
             assert_eq!(turn(&mut inner, 1, &a).0, 0);
@@ -3093,6 +3095,7 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
 
         // 3. SSD Q4PS v5 prefix-state hit after restart.
         let mut restarted = on_disk(make_kd32(), &root);
+        let int8_fp = disk(&restarted).tier().state_fingerprint;
         assert_eq!(count(&restarted.telemetry.adopted), 1);
         assert!(entry_at(&restarted, 96).ram().is_none());
         let (cached, ssd_logits) = turn(&mut restarted, 1, &b);
@@ -3146,10 +3149,13 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
                 "kd=32 INT8 decode step {step_idx} KL {step_kl} >= 1e-3"
             );
         }
-    }
+        int8_fp
+    };
 
-    // 4. `MLX_QWEN4_PREFIX_STATE_FP32=1` opt-out: memory accounting switches to
-    //    FP32, `RecurrentCell::F32` is stored, and RAM + SSD hits match cold bit-for-bit!
+    // 4. `MLX_QWEN4_PREFIX_STATE_FP32=1` opt-out reopening the SAME SSD cache
+    //    root: fingerprint must differ from INT8, 0 INT8 cells may be adopted,
+    //    republishing under FP32 succeeds, and a second FP32 restart restores
+    //    FP32 bit-exact!
     {
         let _fp32 = decoder::scoped_prefix_state_fp32(true);
         let [conv, fp32_rec, ple, _] = memory::row_state_parts(&cfg);
@@ -3164,9 +3170,18 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
             fn_conv + fn_fp32_rec + fn_ple
         );
 
-        let root_fp32 = Root::new();
         {
-            let mut inner = on_disk(make_kd32(), &root_fp32);
+            let mut inner = on_disk(make_kd32(), &root);
+            assert_ne!(
+                disk(&inner).tier().state_fingerprint,
+                int8_fingerprint,
+                "FP32 opt-out must produce a distinct persistent fingerprint from INT8"
+            );
+            assert_eq!(
+                count(&inner.telemetry.adopted),
+                0,
+                "switching INT8 -> FP32 on the same SSD root must adopt 0 INT8 cells"
+            );
             assert_eq!(turn(&mut inner, 1, &a).0, 0);
             finish(&mut inner);
             let cell = entry_at(&inner, 96)
@@ -3196,7 +3211,7 @@ fn kd32_prefix_state_int8_ram_ssd_parity_and_fp32_opt_out() {
             settle(&mut inner);
         }
 
-        let mut restarted = on_disk(make_kd32(), &root_fp32);
+        let mut restarted = on_disk(make_kd32(), &root);
         assert_eq!(count(&restarted.telemetry.adopted), 1);
         let (cached, ssd_fp32_logits) = turn(&mut restarted, 1, &b);
         assert_eq!(cached, 96);

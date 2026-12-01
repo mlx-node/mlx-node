@@ -125,28 +125,53 @@ fn record_base_gpu_stream_if_default() {
     }
 }
 
-/// Drain `Stream::generation()` and the base/default GPU stream (plus any
-/// recorded `BASE_GPU_STREAM` when nested inside `StreamContext`) without
-/// calling `crate::array::memory::synchronize()`.
-pub(crate) fn synchronize_gpu_streams_without_active_sync() {
-    let default_dev = crate::accelerator::default_stream_device();
-    let generation = crate::stream::Stream::generation();
-    generation.synchronize();
-    let current_default = crate::stream::Stream::default(default_dev);
-    if current_default.inner.index != generation.inner.index {
-        BASE_GPU_STREAM.with(|slot| slot.set(Some(current_default)));
-        current_default.synchronize();
-    } else if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get) {
-        base.synchronize();
+/// Fallibly synchronize `stream` without swallowing C++ / Metal stream errors.
+///
+/// `Stream::synchronize()` calls `mlx_stream_synchronize`, which catches C++
+/// exceptions and clears Metal's stream error state. Instead, bind `stream` as
+/// the thread's active default stream for its device via `StreamContext` and
+/// call `crate::array::memory::synchronize_checked`, which invokes
+/// `mlx::core::synchronize()` on `default_stream(default_device())` and returns
+/// any native exception as `Err`.
+pub(crate) fn synchronize_stream_checked(
+    stream: crate::stream::Stream,
+    context: &str,
+) -> napi::Result<()> {
+    // `mlx::core::synchronize()` synchronizes `default_stream(default_device())`.
+    // When `default_device()` matches `stream.device()` (true for all GPU runs
+    // and CPU-only hosts), `StreamContext` directs `synchronize_checked` to
+    // `stream`. On a mixed-device host whose default device was temporarily
+    // flipped to CPU while passing a GPU stream, synchronize that stream
+    // directly so it is never skipped.
+    if unsafe { mlx_sys::mlx_default_device() } != (stream.device() as i32) {
+        stream.synchronize();
+        return Ok(());
     }
+    let _ctx = crate::stream::StreamContext::new(stream);
+    crate::array::memory::synchronize_checked(context)
 }
 
-/// Drain `Stream::generation()`, the base/default GPU stream, and the thread's
-/// active default stream before copying, compacting, or reallocating paged KV
-/// pool buffers.
-pub(crate) fn synchronize_pool_streams() {
-    synchronize_gpu_streams_without_active_sync();
-    crate::array::memory::synchronize();
+/// Fallibly drain `Stream::generation()`, the base/default GPU stream (plus
+/// any recorded `BASE_GPU_STREAM` when nested inside `StreamContext`), and the
+/// thread's active default stream without swallowing C++ / Metal stream errors.
+pub(crate) fn synchronize_gpu_streams_checked(context: &str) -> napi::Result<()> {
+    let default_dev = crate::accelerator::default_stream_device();
+    let generation = crate::stream::Stream::generation();
+    synchronize_stream_checked(generation, context)?;
+    let current_default = crate::stream::Stream::default(default_dev);
+    let synced_active_default = unsafe { mlx_sys::mlx_default_device() } == (default_dev as i32);
+    if current_default.inner.index != generation.inner.index {
+        BASE_GPU_STREAM.with(|slot| slot.set(Some(current_default)));
+        synchronize_stream_checked(current_default, context)?;
+    } else if let Some(base) = BASE_GPU_STREAM.with(std::cell::Cell::get)
+        && base.inner.index != generation.inner.index
+    {
+        synchronize_stream_checked(base, context)?;
+    }
+    if !synced_active_default {
+        crate::array::memory::synchronize_checked(context)?;
+    }
+    Ok(())
 }
 
 /// What a turn's prepare books past the prefix it reuses.
@@ -1315,6 +1340,11 @@ pub struct PagedKVCacheAdapter {
     /// While set the pool keeps its size: no grow, no extent release.
     growth_hold: bool,
 
+    /// Latched when a GPU stream synchronization or pool-write flush fails so
+    /// a cleared one-shot MLX stream error cannot let a subsequent retry copy
+    /// or publish incomplete KV pages before a full cache purge/reset.
+    gpu_sync_faulted: bool,
+
     /// The memory plan's ceiling a pool growth is probed against; `None`
     /// probes the automatic hard budget.
     memory_ceiling: Option<u64>,
@@ -1567,6 +1597,7 @@ impl PagedKVCacheAdapter {
             turn_end_stamps: HashMap::new(),
             refusals: Mutex::new(BTreeMap::new()),
             growth_hold: false,
+            gpu_sync_faulted: false,
             memory_ceiling: None,
             admission: None,
             #[cfg(test)]
@@ -3805,7 +3836,7 @@ impl PagedKVCacheAdapter {
     /// (`HybridSchedulerState::try_grow_reservation_pool`); admission runs
     /// on the model thread, so the same thread/contract holds there.
     pub(crate) fn try_grow_pool(&mut self, needed_additional_blocks: u32) -> bool {
-        if self.growth_hold {
+        if self.growth_hold || self.gpu_sync_faulted {
             return false;
         }
         let started = Instant::now();
@@ -3818,9 +3849,18 @@ impl PagedKVCacheAdapter {
             .unwrap_or_else(|e| e.into_inner());
         // Drain any in-flight GPU work on `Stream::generation()` and the
         // default GPU stream before flushing pending pool writes and
-        // reallocating the underlying GPU buffers.
-        synchronize_gpu_streams_without_active_sync();
+        // reallocating the underlying GPU buffers. Abort without calling
+        // `grow_to` if a prior GPU write failed.
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool grow aborted: GPU stream synchronize failed: {e}"
+            );
+            return false;
+        }
         if let Err(e) = self.eval_pending_pool_writes() {
+            self.gpu_sync_faulted = true;
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool grow aborted: could not flush pending pool writes: {e}"
@@ -3829,7 +3869,14 @@ impl PagedKVCacheAdapter {
         }
         // Wait for all queued GPU work on both generation and default streams
         // before the pool's blit reallocates the underlying GPU buffers.
-        synchronize_pool_streams();
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_grow_post_flush") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool grow aborted: post-flush GPU stream synchronize failed: {e}"
+            );
+            return false;
+        }
 
         let allocator = Arc::clone(&self.allocator);
         let mut guard = match allocator.lock() {
@@ -4194,7 +4241,7 @@ impl PagedKVCacheAdapter {
         let Some(extent) = self.extent_growth_blocks else {
             return 0;
         };
-        if want_bytes == 0 || self.growth_hold {
+        if want_bytes == 0 || self.growth_hold || self.gpu_sync_faulted {
             return 0;
         }
         let Ok(bytes_per_block) = self.bytes_per_block() else {
@@ -4220,15 +4267,30 @@ impl PagedKVCacheAdapter {
         let _growth_guard = crate::cache_limit::pool_growth_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        synchronize_gpu_streams_without_active_sync();
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool shrink aborted: GPU stream synchronize failed: {e}"
+            );
+            return 0;
+        }
         if let Err(e) = self.eval_pending_pool_writes() {
+            self.gpu_sync_faulted = true;
             tracing::warn!(
                 target: "mlx_core::paged_kv",
                 "paged KV pool shrink aborted: could not flush pending pool writes: {e}"
             );
             return 0;
         }
-        synchronize_pool_streams();
+        if let Err(e) = synchronize_gpu_streams_checked("paged_kv_pool_shrink_post_flush") {
+            self.gpu_sync_faulted = true;
+            tracing::warn!(
+                target: "mlx_core::paged_kv",
+                "paged KV pool shrink aborted: post-flush GPU stream synchronize failed: {e}"
+            );
+            return 0;
+        }
 
         let allocator = Arc::clone(&self.allocator);
         let mut guard = allocator.lock().unwrap_or_else(|e| e.into_inner());
@@ -9353,8 +9415,17 @@ impl PagedKVCacheAdapter {
         // arm a one-shot suppressor: the next lookup must NOT restore the
         // just-cleared prefix from disk (see `suppress_cold_restore_once`).
         self.suppress_cold_restore_once = true;
+        self.gpu_sync_faulted = false;
         self.clear_native_graph_state();
         Ok(released)
+    }
+
+    pub(crate) fn is_gpu_sync_faulted(&self) -> bool {
+        self.gpu_sync_faulted
+    }
+
+    pub(crate) fn mark_gpu_sync_faulted(&mut self) {
+        self.gpu_sync_faulted = true;
     }
 
     /// Finish the current turn but keep the request's live state in the
@@ -22050,6 +22121,84 @@ mod tests {
         assert!(!state.dirty, "dirty must clear after successful async_eval");
         assert_eq!(state.key.item_at_int32(0).expect("materialized key"), 6);
         assert_eq!(state.value.item_at_int32(0).expect("materialized val"), 9);
+    }
+
+    /// A failed GPU stream synchronize must abort `try_grow_pool` (returning
+    /// `false` without calling `grow_to`) and `release_pool_extents_above`
+    /// (returning `0` without shrinking).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_pool_grow_and_shrink_abort_on_stream_sync_failure() {
+        let cfg = mlx_paged_attn::PagedAttentionConfig {
+            block_size: 8,
+            num_kv_heads: 1,
+            head_size: 64,
+            num_layers: 1,
+            ..mlx_paged_attn::PagedAttentionConfig::default()
+        };
+        let Ok(pool) = mlx_paged_attn::LayerKVPool::new(
+            cfg,
+            4,
+            12,
+            mlx_paged_attn::metal::MetalDtype::Float16,
+        ) else {
+            return;
+        };
+        let allocator = Arc::new(Mutex::new(BlockAllocator::new(4, 12, 8)));
+        let mut adapter = PagedKVCacheAdapter::new(allocator, Arc::new(pool), 8).expect("adapter");
+        adapter.set_extent_growth(2);
+        adapter.set_grow_headroom_probe_override(Some(Arc::new(Ok)));
+
+        // Pre-flush and post-flush sync failures must abort `try_grow_pool` without growing,
+        // and latch `gpu_sync_faulted` so a retry cannot proceed until cache purge/reset.
+        for ctx in ["paged_kv_pool_grow", "paged_kv_pool_grow_post_flush"] {
+            {
+                let _armed = crate::array::fail_native_call_at(ctx, "synthetic gpu write failure");
+                assert!(
+                    !adapter.try_grow_pool(2),
+                    "try_grow_pool must abort when {ctx} fails"
+                );
+            }
+            assert!(
+                !adapter.try_grow_pool(2),
+                "try_grow_pool must stay latched after {ctx} failure until cache reset"
+            );
+            assert_eq!(
+                adapter.block_capacity(),
+                4,
+                "pool capacity must stay unchanged after {ctx} failure"
+            );
+            adapter
+                .release_request_and_purge_prefix_cache()
+                .expect("purge clears fault latch");
+        }
+
+        // Unarmed grow succeeds after reset: 4 -> 8 blocks.
+        assert!(adapter.try_grow_pool(4));
+        assert_eq!(adapter.block_capacity(), 8);
+
+        // Pre-flush and post-flush sync failures must abort `release_pool_extents_above`
+        // and keep the fault latched until cache reset.
+        for ctx in ["paged_kv_pool_shrink", "paged_kv_pool_shrink_post_flush"] {
+            {
+                let _armed = crate::array::fail_native_call_at(ctx, "synthetic gpu write failure");
+                let freed = adapter.release_free_extents(u64::MAX / 2, false);
+                assert_eq!(freed, 0, "pool shrink must abort when {ctx} fails");
+            }
+            assert_eq!(
+                adapter.release_free_extents(u64::MAX / 2, false),
+                0,
+                "pool shrink must stay latched after {ctx} failure until cache reset"
+            );
+            assert_eq!(
+                adapter.block_capacity(),
+                8,
+                "pool capacity must stay unchanged after {ctx} failure"
+            );
+            adapter
+                .release_request_and_purge_prefix_cache()
+                .expect("purge clears fault latch");
+        }
     }
 
     /// A grouped sliding sidecar is decoded as `[B, H, T, D]`, while the
