@@ -8,11 +8,11 @@
  * temp-dir `MetricsTrace`.
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { ChatResult, ChatStreamProgress, ColdCacheStats, ColdSidecarStats } from '@mlx-node/core';
+import type { ChatResult, ChatStreamProgress, ColdCacheStats, ColdSidecarStats, PromptParts } from '@mlx-node/core';
 import {
   ChatSession,
   type ChatStreamControl,
@@ -37,6 +37,7 @@ import { SessionRegistry } from '../../packages/server/src/session-registry.js';
 import {
   clientSessionOf,
   measuredPrefillOf,
+  stampClient,
   TurnTraceModel,
   turnCounters,
   type TracedChatConfig,
@@ -1145,14 +1146,193 @@ describe('TurnTraceModel', () => {
     expect(model.liveTurns()).toEqual([]);
   });
 
-  it('reads the session header: one trimmed value up to 128 characters', () => {
-    expect(clientSessionOf({ 'x-grok-session-id': ' acp-1 ' })).toBe('acp-1');
-    expect(clientSessionOf({ 'x-grok-session-id': 'a'.repeat(128) })).toBe('a'.repeat(128));
-    expect(clientSessionOf({ 'x-grok-session-id': 'a'.repeat(129) })).toBeUndefined();
-    expect(clientSessionOf({ 'x-grok-session-id': '  ' })).toBeUndefined();
-    expect(clientSessionOf({ 'x-grok-session-id': ['a', 'b'] })).toBeUndefined();
-    expect(clientSessionOf({ 'x-grok-conv-id': 'acp-1' })).toBeUndefined();
+  it('reads the session header only in the id shape: one trimmed value of 8 to 64 letters, digits and hyphens', () => {
+    const uuid = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const read = (value: string | string[]) => clientSessionOf({ 'x-grok-session-id': value });
+    expect(read(uuid)).toBe(uuid);
+    expect(read(` ${uuid} `)).toBe(uuid);
+    expect(read('ABCdef09')).toBe('ABCdef09');
+    expect(read('a'.repeat(64))).toBe('a'.repeat(64));
+    expect(read('a'.repeat(7))).toBeUndefined();
+    expect(read('a'.repeat(65))).toBeUndefined();
+    expect(read('  ')).toBeUndefined();
+    for (const bad of ['acp_1234', 'acp 1234', 'acp.1234', 'acp:1234', 'acpé1234', '1234\n5678', 'abcdefg%2F']) {
+      expect(read(bad)).toBeUndefined();
+    }
+    for (const path of ['../../etc/passwd', '..\\..\\x1234', '/tmp/abcdefgh', 'abcd/../efgh', '........']) {
+      expect(read(path)).toBeUndefined();
+    }
+    expect(read([uuid, uuid])).toBeUndefined();
+    expect(clientSessionOf({ 'x-grok-conv-id': uuid })).toBeUndefined();
     expect(clientSessionOf(undefined)).toBeUndefined();
+  });
+
+  it('stamps the call kind: turn with an index, compact by its request id, else side; nothing without an id', () => {
+    const uuid = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const stamp = (headers: Record<string, string | string[]>) => {
+      const config: TracedChatConfig = {};
+      stampClient(config, headers);
+      return [config.clientSession, config.clientCall, config.clientTurn];
+    };
+    const session = { 'x-grok-session-id': uuid };
+    expect(stamp({ ...session, 'x-grok-turn-idx': '12' })).toEqual([uuid, 'turn', 12]);
+    expect(stamp({ ...session, 'x-grok-turn-idx': '0', 'x-grok-req-id': 'xai-compact-1' })).toEqual([uuid, 'turn', 0]);
+    expect(stamp({ ...session, 'x-grok-req-id': 'xai-compact-9f1c' })).toEqual([uuid, 'compact', undefined]);
+    expect(stamp({ ...session, 'x-grok-req-id': 'xai-recap-9f1c' })).toEqual([uuid, 'side', undefined]);
+    expect(stamp({ ...session, 'x-grok-req-id': 'pre-xai-compact-1' })).toEqual([uuid, 'side', undefined]);
+    expect(stamp(session)).toEqual([uuid, 'side', undefined]);
+    for (const index of ['', '-1', '1.5', '1e3', '0x10', ' 1 2', '9'.repeat(16), '99999999999999999']) {
+      expect(stamp({ ...session, 'x-grok-turn-idx': index })).toEqual([uuid, 'side', undefined]);
+    }
+    expect(stamp({ ...session, 'x-grok-turn-idx': ['1', '2'] })).toEqual([uuid, 'side', undefined]);
+    expect(stamp({ 'x-grok-session-id': 'acp-1', 'x-grok-turn-idx': '3' })).toEqual([undefined, undefined, undefined]);
+    expect(stamp({ 'x-grok-turn-idx': '3', 'x-grok-req-id': 'xai-compact-1' })).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it('writes the agent session, call kind and turn index on every outcome, and nothing for a free-text session', async () => {
+    const uuid = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const failing = makeInner({
+      chatSessionContinue: vi.fn(async () => {
+        throw new Error('native exploded');
+      }),
+    });
+    const model = new TurnTraceModel(makeInner(), deps());
+    const broken = new TurnTraceModel(failing, deps());
+    const config = (over: Partial<TracedChatConfig>): TracedChatConfig => ({ cacheOwnerId: 'owner-1', ...over });
+    await model.chatSessionStart([], config({ clientSession: uuid, clientCall: 'turn', clientTurn: 4 }));
+    await model.chatSessionStart([], config({ clientSession: uuid, clientCall: 'compact' }));
+    await model.chatSessionStart([], config({ clientSession: uuid, clientCall: 'side', clientTurn: 4 }));
+    await expect(
+      broken.chatSessionContinue([], config({ clientSession: uuid, clientCall: 'turn', clientTurn: 5 })),
+    ).rejects.toThrow('native exploded');
+    await model.chatSessionStart([], config({ clientSession: '../../etc/passwd', clientCall: 'turn', clientTurn: 1 }));
+    await model.chatSessionStart([], config({ clientSession: uuid }));
+    await model.chatSessionStart([], config({}));
+
+    const lines = readTraceLines(dir);
+    expect(lines.map((line) => [line.outcome, line.clientSession, line.clientCall, line.clientTurn])).toEqual([
+      ['ok', uuid, 'turn', 4],
+      ['ok', uuid, 'compact', undefined],
+      ['ok', uuid, 'side', undefined],
+      ['error', uuid, 'turn', 5],
+      ['ok', undefined, undefined, undefined],
+      ['ok', undefined, undefined, undefined],
+      ['ok', undefined, undefined, undefined],
+    ]);
+    expect(lines.every((line) => line.sessionId === 'owner-1')).toBe(true);
+    expect(readFileSync(traceFile(dir), 'utf8')).not.toContain('passwd');
+  });
+
+  // Mutation: drop the `clientCall === 'turn'` check → the side call overwrites the file → red.
+  it("records native's prompt kinds and replaces the session's size file on each main turn only", async () => {
+    const uuid = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const contextDir = join(dir, 'context');
+    const promptParts = (user: number, tools: number): PromptParts => ({
+      system: 0,
+      tools,
+      user,
+      thinking: 10,
+      text: 20,
+      toolCalls: 0,
+      toolResults: 0,
+      images: 0,
+      opener: 3,
+      messages: [
+        { role: 'user', tokens: user, thinking: 0, toolCalls: 0, images: 0 },
+        { role: 'assistant', tokens: 27, thinking: 10, toolCalls: 0, images: 0 },
+      ],
+    });
+    const results = [
+      makeResult({ promptTokens: 100, promptParts: promptParts(50, 20) }),
+      makeResult({ promptTokens: 101, promptParts: promptParts(51, 20) }),
+      makeResult({ promptTokens: 120, promptParts: promptParts(30, 60) }),
+      makeResult({ promptTokens: 100, promptParts: promptParts(50, 20) }),
+      makeResult({ promptTokens: 100 }),
+    ];
+    const inner = makeInner({ chatSessionStart: vi.fn(async () => results.shift()) });
+    const model = new TurnTraceModel(inner, deps({ contextDir }));
+    const config = (over: Partial<TracedChatConfig>): TracedChatConfig => ({ cacheOwnerId: 'owner-1', ...over });
+    const file = join(contextDir, `${uuid}.json`);
+
+    await model.chatSessionStart([], config({ clientSession: uuid, clientCall: 'turn', clientTurn: 1 }));
+    const first = JSON.parse(readFileSync(file, 'utf8'));
+    expect(first).toEqual({
+      v: 1,
+      traceId: first.traceId,
+      ts: FIXED_NOW,
+      promptTokens: 100,
+      outputTokens: 7,
+      tools: 20,
+      open: 3,
+      messages: [
+        { r: 'u', n: 50 },
+        { r: 'a', n: 27, th: 10 },
+      ],
+    });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(contextDir).mode & 0o777).toBe(0o700);
+
+    await model.chatSessionStart([], config({ clientSession: uuid, clientCall: 'turn', clientTurn: 2 }));
+    expect(JSON.parse(readFileSync(file, 'utf8')).messages[0]).toEqual({ r: 'u', n: 51 });
+
+    await model.chatSessionStart([], config({ clientSession: uuid, clientCall: 'side' }));
+    await model.chatSessionStart([], config({ clientSession: '../../etc/passwd', clientCall: 'turn', clientTurn: 3 }));
+    await model.chatSessionStart([], config({ clientSession: uuid, clientCall: 'turn', clientTurn: 4 }));
+    expect(JSON.parse(readFileSync(file, 'utf8')).promptTokens).toBe(101);
+    expect(readdirSync(contextDir)).toEqual([`${uuid}.json`]);
+
+    const lines = readTraceLines(dir);
+    expect(lines.map((line) => line.promptParts?.user)).toEqual([50, 51, 30, 50, undefined]);
+    expect(lines[0]!.promptParts).toEqual({
+      system: 0,
+      tools: 20,
+      user: 50,
+      thinking: 10,
+      text: 20,
+      toolCalls: 0,
+      toolResults: 0,
+      images: 0,
+    });
+  });
+
+  it('writes no size file for a list that does not sum to the prompt or names a role outside the four', async () => {
+    const uuid = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const contextDir = join(dir, 'context');
+    const parts = {
+      system: 0,
+      tools: 0,
+      user: 97,
+      thinking: 0,
+      text: 3,
+      toolCalls: 0,
+      toolResults: 0,
+      images: 0,
+      opener: 3,
+      messages: [{ role: 'user', tokens: 97, thinking: 0, toolCalls: 0, images: 0 }],
+    } satisfies PromptParts;
+    const results = [
+      makeResult({ promptParts: { ...parts, messages: [{ ...parts.messages[0]!, tokens: 96 }] } }),
+      makeResult({
+        promptParts: { ...parts, messages: [{ ...parts.messages[0]!, role: 'developer' as 'user' }] },
+      }),
+      makeResult({ promptParts: { ...parts, messages: undefined } }),
+    ];
+    const inner = makeInner({ chatSessionStart: vi.fn(async () => results.shift()) });
+    const model = new TurnTraceModel(inner, deps({ contextDir }));
+    for (let turn = 0; turn < 3; turn++) {
+      await model.chatSessionStart([], {
+        cacheOwnerId: 'owner-1',
+        clientSession: uuid,
+        clientCall: 'turn',
+        clientTurn: turn,
+      } as TracedChatConfig);
+    }
+    expect(existsSync(contextDir)).toBe(false);
+    expect(readTraceLines(dir).every((line) => line.promptParts?.user === 97)).toBe(true);
   });
   it('reports concurrency and concurrencyPeak for overlapping turns', async () => {
     const gates: Array<() => void> = [];
@@ -1485,22 +1665,41 @@ describe('TurnTraceModel', () => {
     expect(lines[0]!.coldHits).toBe(1);
   });
 
-  it('writes nothing at all when the sink is disabled', async () => {
+  it('writes nothing at all when the sink is disabled, the size file included', async () => {
     process.env.MLX_AGENT_METRICS = '0';
-    const inner = makeInner();
+    const promptParts: PromptParts = {
+      system: 0,
+      tools: 0,
+      user: 97,
+      thinking: 0,
+      text: 3,
+      toolCalls: 0,
+      toolResults: 0,
+      images: 0,
+      opener: 3,
+      messages: [{ role: 'user', tokens: 97, thinking: 0, toolCalls: 0, images: 0 }],
+    };
+    const inner = makeInner({ chatSessionStart: vi.fn(async () => makeResult({ promptParts })) });
     const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const contextDir = join(dir, 'context');
     const model = new TurnTraceModel(inner, {
       modelName: 'qwen-small',
       trace,
       now: () => FIXED_NOW,
       watermarks: { cold: {}, sidecar: {} },
+      contextDir,
     });
 
-    await model.chatSessionStart([]);
+    await model.chatSessionStart([], {
+      clientSession: '019ad2b3-5c1e-7f00-8a1b-0123456789ab',
+      clientCall: 'turn',
+      clientTurn: 1,
+    } as TracedChatConfig);
     for await (const _ of model.chatStreamSessionStart([])) {
       // drains
     }
     expect(() => readFileSync(traceFile(dir), 'utf8')).toThrow();
+    expect(existsSync(contextDir)).toBe(false);
   });
 
   it('forwards optional capability members verbatim and omits absent ones', async () => {

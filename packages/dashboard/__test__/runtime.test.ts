@@ -278,6 +278,7 @@ describe('dashboard runtime — route ownership', () => {
       'DELETE /api/chat/pdf-stage/:stage',
       'GET /api/chat/work/hooks',
       'GET /api/chat/work/git',
+      'GET /api/chat/work/attach-folder',
       'POST /api/chat/work/git/switch',
       'GET /api/chat/work/settings',
       'PUT /api/chat/work/settings',

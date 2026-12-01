@@ -691,6 +691,17 @@ trait WireSink {
     /// Invoked after emitting each consecutive leading `user` message before
     /// any `assistant`, `tool`, or post-user `system`/`developer` message.
     fn on_leading_user_end(&mut self) {}
+    /// The blocks that follow belong to `owner`.
+    fn on_owner(&mut self, _owner: WireOwner) {}
+    /// A block of `kind` starts.
+    fn on_block(&mut self, _kind: BlockKind) {}
+}
+
+/// Who the wire tokens that follow belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireOwner {
+    Tools,
+    Message(usize),
 }
 
 struct IdSink<'a, T: InklingTokenizer> {
@@ -733,6 +744,77 @@ impl<T: InklingTokenizer> WireSink for BoundaryIdSink<'_, T> {
 
     fn on_leading_user_end(&mut self) {
         self.leading_user_ends.push(self.inner.ids.len());
+    }
+}
+
+/// [`BoundaryIdSink`] that also tallies each message's tokens by part.
+struct CountingSink<'a, T: InklingTokenizer> {
+    inner: BoundaryIdSink<'a, T>,
+    owner: Option<WireOwner>,
+    part: crate::engine::prompt_parts::MessagePart,
+    marked: usize,
+    tallies: Vec<crate::engine::prompt_parts::MessageTally>,
+    tools: u32,
+    lost: bool,
+}
+
+impl<T: InklingTokenizer> CountingSink<'_, T> {
+    fn close(&mut self) {
+        let now = self.inner.inner.ids.len();
+        let Ok(n) = u32::try_from(now - self.marked) else {
+            self.lost = true;
+            return;
+        };
+        self.marked = now;
+        if n == 0 {
+            return;
+        }
+        let counted = match self.owner {
+            Some(WireOwner::Tools) => self.tools.checked_add(n).map(|tools| self.tools = tools),
+            Some(WireOwner::Message(index)) => self
+                .tallies
+                .get_mut(index)
+                .and_then(|tally| tally.add(self.part, n)),
+            None => None,
+        };
+        if counted.is_none() {
+            self.lost = true;
+        }
+    }
+}
+
+impl<T: InklingTokenizer> WireSink for CountingSink<'_, T> {
+    fn push_special(&mut self, token: &'static str) -> Result<(), InklingRenderError> {
+        self.inner.push_special(token)
+    }
+
+    fn push_text(&mut self, text: &str) -> Result<(), InklingRenderError> {
+        self.inner.push_text(text)
+    }
+
+    fn on_preamble_end(&mut self) {
+        self.inner.on_preamble_end();
+    }
+
+    fn on_leading_user_end(&mut self) {
+        self.inner.on_leading_user_end();
+    }
+
+    fn on_owner(&mut self, owner: WireOwner) {
+        self.close();
+        self.owner = Some(owner);
+        self.part = crate::engine::prompt_parts::MessagePart::Body;
+    }
+
+    fn on_block(&mut self, kind: BlockKind) {
+        use crate::engine::prompt_parts::MessagePart;
+        self.close();
+        self.part = match kind {
+            BlockKind::Thinking => MessagePart::Thinking,
+            BlockKind::Image => MessagePart::Image,
+            BlockKind::InvokeToolJson => MessagePart::ToolCall,
+            BlockKind::Text | BlockKind::ToolError | BlockKind::Xml => MessagePart::Body,
+        };
     }
 }
 
@@ -798,6 +880,12 @@ pub fn render_inkling2_messages_to_ids_with_boundaries<T: InklingTokenizer>(
         leading_user_ends: Vec::new(),
     };
     render_inkling2_into(messages, options, &mut sink)?;
+    let breakpoints = boundary_breakpoints(&sink);
+    Ok((sink.inner.ids, breakpoints))
+}
+
+/// The structural breakpoints of a finished [`BoundaryIdSink`] render.
+fn boundary_breakpoints<T: InklingTokenizer>(sink: &BoundaryIdSink<'_, T>) -> Vec<u32> {
     let total = sink.inner.ids.len();
     let mut candidates: Vec<usize> = Vec::with_capacity(2);
     if let Some(p) = sink.preamble_end
@@ -818,11 +906,71 @@ pub fn render_inkling2_messages_to_ids_with_boundaries<T: InklingTokenizer>(
     {
         candidates.pop();
     }
-    let breakpoints: Vec<u32> = candidates
+    candidates
         .into_iter()
         .filter_map(|offset| u32::try_from(offset).ok())
+        .collect()
+}
+
+/// [`render_inkling2_messages_to_ids_with_boundaries`] plus each message's
+/// tokens by part and the tool declaration's tokens; the count is `None`
+/// when a token was left unowned.
+#[allow(clippy::type_complexity)]
+fn render_inkling2_messages_counted<T: InklingTokenizer>(
+    messages: &[InklingMessage],
+    tokenizer: &T,
+    options: &Inkling2RenderOptions,
+) -> Result<
+    (
+        Vec<u32>,
+        Vec<u32>,
+        Option<(Vec<crate::engine::prompt_parts::MessageTally>, u32)>,
+    ),
+    InklingRenderError,
+> {
+    let mut sink = CountingSink {
+        inner: BoundaryIdSink {
+            inner: IdSink {
+                tokenizer,
+                ids: Vec::new(),
+            },
+            preamble_end: None,
+            leading_user_ends: Vec::new(),
+        },
+        owner: None,
+        part: crate::engine::prompt_parts::MessagePart::Body,
+        marked: 0,
+        tallies: vec![Default::default(); messages.len()],
+        tools: 0,
+        lost: false,
+    };
+    render_inkling2_into(messages, options, &mut sink)?;
+    sink.close();
+    let breakpoints = boundary_breakpoints(&sink.inner);
+    let count = (!sink.lost).then_some((sink.tallies, sink.tools));
+    Ok((sink.inner.inner.ids, breakpoints, count))
+}
+
+/// [`render_inkling2_chat_messages_to_ids_with_boundaries`] with the count of
+/// [`render_inkling2_messages_counted`].
+#[allow(clippy::type_complexity)]
+pub(crate) fn render_inkling2_chat_messages_counted(
+    messages: &[ChatMessage],
+    tokenizer: &Qwen3Tokenizer,
+    options: &Inkling2RenderOptions,
+) -> Result<
+    (
+        Vec<u32>,
+        Vec<u32>,
+        Option<(Vec<crate::engine::prompt_parts::MessageTally>, u32)>,
+    ),
+    InklingRenderError,
+> {
+    let converted: Vec<InklingMessage> = messages
+        .iter()
+        .map(InklingMessage::from_chat_message)
         .collect();
-    Ok((sink.inner.ids, breakpoints))
+    render_inkling2_messages_counted(&converted, tokenizer, options)
 }
 
 /// Render `mlx-core` [`ChatMessage`] slices directly to Inkling2 token IDs
@@ -918,6 +1066,7 @@ fn append_block<S: WireSink>(
     payload: &str,
     author_name: Option<&str>,
 ) -> Result<(), InklingRenderError> {
+    sink.on_block(kind);
     sink.push_special(role_message_token(role)?)?;
     if let Some(author) = author_name
         && !author.is_empty()
@@ -989,6 +1138,7 @@ fn render_inkling2_into<S: WireSink>(
 
     if !declared_tools.is_empty() {
         let tool_declare_json = format_tool_declare_json(&declared_tools)?;
+        sink.on_owner(WireOwner::Tools);
         append_block(
             sink,
             "system",
@@ -1021,16 +1171,18 @@ fn render_inkling2_into<S: WireSink>(
     let mut in_leading_users = false;
     let mut leading_users_closed = false;
 
-    for msg in &working {
+    for (index, msg) in working.iter().enumerate() {
         let _ = role_message_token(&msg.role)?;
 
         if !is_system_role(&msg.role)
             && let Some(effort) = effort_text.take()
         {
             sink.on_preamble_end();
+            sink.on_owner(WireOwner::Message(index.saturating_sub(1)));
             append_block(sink, "system", BlockKind::Text, &effort, None)?;
             in_leading_users = true;
         }
+        sink.on_owner(WireOwner::Message(index));
 
         let tool_author: Option<String> = if msg.role == "tool" {
             msg.name
@@ -1054,6 +1206,7 @@ fn render_inkling2_into<S: WireSink>(
             append_block(sink, &msg.role, kind, &payload, author)?;
         }
         if msg.role == "assistant" && has_blocks {
+            sink.on_block(BlockKind::Text);
             sink.push_special(CONTENT_MODEL_END_SAMPLING)?;
         }
         if in_leading_users && !leading_users_closed {
@@ -1068,12 +1221,14 @@ fn render_inkling2_into<S: WireSink>(
     }
 
     if let Some(effort) = effort_text {
+        sink.on_owner(WireOwner::Message(working.len().saturating_sub(1)));
         append_block(sink, "system", BlockKind::Text, &effort, None)?;
     }
 
     // No trailing <|message_model|> generation prompt unless continuing a final
     // plain-text assistant message.
     if let Some(prefix) = assistant_prefix {
+        sink.on_owner(WireOwner::Message(working.len()));
         sink.push_special(MESSAGE_MODEL)?;
         sink.push_special(CONTENT_TEXT)?;
         sink.push_text(&prefix)?;
@@ -3427,5 +3582,71 @@ mod tests {
         );
         let bp1 = breaks_a[0] as usize;
         assert_eq!(&ids_a[..bp1], &ids_b[..bp1]);
+    }
+
+    #[test]
+    fn counted_render_tallies_every_block_and_keeps_the_wire() {
+        use crate::engine::prompt_parts::MessageTally;
+        let tok = MockInkling2Tokenizer;
+        let mut assistant = InklingMessage::assistant("");
+        assistant.reasoning_content = Some("rr".to_string());
+        assistant.tool_calls = vec![InklingToolCallInput {
+            id: Some("c1".to_string()),
+            name: "get_weather".to_string(),
+            arguments: r#"{"city": "x"}"#.to_string(),
+        }];
+        let messages = vec![
+            InklingMessage::system("sys"),
+            InklingMessage::user("hi"),
+            assistant,
+            InklingMessage::tool(None, Some("c1".to_string()), "sun"),
+            InklingMessage::user_parts(vec![
+                InklingContentPart::Text("look".to_string()),
+                InklingContentPart::Image,
+            ]),
+        ];
+        let options = Inkling2RenderOptions {
+            tools: vec![weather_tool()],
+            reasoning_effort: 0.9,
+            ..Default::default()
+        };
+        let (ids, breaks, count) =
+            render_inkling2_messages_counted(&messages, &tok, &options).unwrap();
+        let (plain_ids, plain_breaks) =
+            render_inkling2_messages_to_ids_with_boundaries(&messages, &tok, &options).unwrap();
+        assert_eq!(ids, plain_ids);
+        assert_eq!(breaks, plain_breaks);
+
+        let (tallies, tools) = count.expect("every token has an owner");
+        let block = |author: &str, payload: &str| (3 + author.len() + payload.len()) as u32;
+        let declare = format_tool_declare_json(&[weather_tool()]).unwrap();
+        assert_eq!(tools, block("tool_declare", &declare));
+        let effort = format_inkling2_effort(0.9).unwrap();
+        let call = r#"{"name":"get_weather","args":{"city":"x"}}"#;
+        let tally = |tokens, thinking, tool_calls, images| MessageTally {
+            tokens,
+            thinking,
+            tool_calls,
+            images,
+        };
+        assert_eq!(
+            tallies,
+            vec![
+                tally(block("", "sys") + block("", &effort), 0, 0, 0),
+                tally(block("", "hi"), 0, 0, 0),
+                tally(
+                    block("", "rr") + block("get_weather", call) + 1,
+                    block("", "rr"),
+                    block("get_weather", call),
+                    0,
+                ),
+                tally(block("get_weather", "sun"), 0, 0, 0),
+                tally(block("", "look") + 3, 0, 0, 3),
+            ]
+        );
+        assert_eq!(
+            tallies.iter().map(|t| t.tokens).sum::<u32>() + tools,
+            ids.len() as u32
+        );
     }
 }

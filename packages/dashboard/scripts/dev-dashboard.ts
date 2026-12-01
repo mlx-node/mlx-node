@@ -270,6 +270,8 @@ async function main(): Promise<void> {
   };
   const workFolder = join(home, 'work', ...(process.env.MLX_DEV_WORK_DEEP === '1' ? DEEP_FOLDER : []));
   mkdirSync(workFolder, { recursive: true });
+  const attachFolder = join(home, 'attach');
+  mkdirSync(attachFolder, { recursive: true });
   seedNeverRules(chat.root ?? join(home, 'chat'), realpathSync(workFolder));
   const devTrash = join(dirname(paths.modelsDir), '.dev-trash');
   const runtime = createDashboardRuntime({
@@ -291,7 +293,10 @@ async function main(): Promise<void> {
       root: UI_ROOT,
       configFile: join(UI_ROOT, 'vite.config.ts'),
       plugins: [
-        devHarness(runtime, { chat, folders: { work: workFolder, model: join(home, CATALOG_LOCATED.picked) } }),
+        devHarness(runtime, {
+          chat,
+          folders: { work: workFolder, model: join(home, CATALOG_LOCATED.picked), attach: attachFolder },
+        }),
       ],
       server: { host: '127.0.0.1', port, strictPort: true },
     });

@@ -45,6 +45,8 @@ export interface ChatPaths {
   webLedger: string;
   /** One file per conversation with queued messages (`composer-store.ts`): the user's words, mode 0600. */
   composer: string;
+  /** One file per conversation (`context-record.ts`): the agent's count at its last user turn's end, mode 0600. */
+  context: string;
   /** Work: the "never allow" rules of each Work folder (`never-rules.ts`): command words the user chose, mode 0600. */
   neverAllow: string;
   /** Work: the app-wide Work settings (`work-settings.ts`). */
@@ -77,6 +79,7 @@ export function chatPaths(root: string = defaultChatRoot()): ChatPaths {
     permissionLog: join(root, 'permission'),
     webLedger: join(root, 'web-ledger'),
     composer: join(root, 'composer'),
+    context: join(root, 'context'),
     neverAllow: join(root, 'never-allow.json'),
     workSettings: join(root, 'work-settings.json'),
     scratchFolders: join(root, 'scratch-folders.json'),

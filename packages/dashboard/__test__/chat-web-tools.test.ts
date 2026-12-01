@@ -106,7 +106,7 @@ describe('parseWebCall: both call shapes', () => {
 
 describe('webCallOf: results', () => {
   it('a result that does not fit its call is not read', () => {
-    const page = formatPageText('exa', { url: 'https://a.example/', title: 't', cut: false, text: 'x' });
+    const page = formatPageText('exa', { url: 'https://a.example/', title: 't', part: null, text: 'x' });
     expect(webCallOf(tool('mlx_web__web_search', { query: 'q' }, page))?.result).toBeNull();
     expect(webCallOf(tool('mlx_web__web_fetch', { url: 'https://a.example/' }, RUST_RESULTS))?.result).toBeNull();
     expect(
@@ -134,7 +134,7 @@ describe('webCallOf: results', () => {
     const other = refused('run_terminal_command', { command: 'ls' });
     expect(refusedCall([user('q'), cut, other], 'arguments-unreadable')).toEqual({ entry: cut, refusal: 'arguments' });
     expect(refusedCall([user('q'), cut, other], 'tool-refused')).toEqual({ entry: other, refusal: 'tool' });
-    const page = formatPageText('exa', { url: 'https://a.example/', title: 't', cut: false, text: 'x' });
+    const page = formatPageText('exa', { url: 'https://a.example/', title: 't', part: null, text: 'x' });
     expect(refusedCall([{ ...cut, output: page }], 'arguments-unreadable')).toBeNull();
     expect(refusedCall([{ ...cut, status: 'in_progress' }], 'arguments-unreadable')).toBeNull();
     expect(refusedCall([user('q'), cut], 'completed')).toBeNull();
@@ -162,7 +162,7 @@ describe('sources and hosts', () => {
       useToolSearch('b', RUST_RESULTS, 'completed', 'b'),
       directFetch(
         RUST_POST + '#top',
-        formatPageText('exa', { url: RUST_POST + '#top', title: 'post', cut: false, text: 'x' }),
+        formatPageText('exa', { url: RUST_POST + '#top', title: 'post', part: null, text: 'x' }),
       ),
     ]);
     expect(sources.map((source) => source.url)).toEqual([RUST_POST, RELEASES]);

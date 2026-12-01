@@ -15,6 +15,7 @@ import {
   formatErrorText,
   formatPageText,
   formatSearchText,
+  PAGE_CUT_NOTE,
   parseWebResultText,
 } from '../src/chat/web/result-text.js';
 
@@ -37,7 +38,7 @@ describe('web result text', () => {
     }
   });
 
-  it('round-trips a search, an empty search and a page with and without the cut note', () => {
+  it('round-trips a search, an empty search and a page whole, in parts and with the old cut note', () => {
     expect(parseWebResultText(formatSearchText('exa', ITEMS))).toEqual({
       kind: 'search',
       provider: 'exa',
@@ -48,13 +49,32 @@ describe('web result text', () => {
       provider: 'brave',
       results: [],
     });
-    for (const cut of [false, true]) {
-      const page = { url: 'https://example.com/p', title: 'Title', cut, text: 'line 1\n\nline 3' };
+    const parts = [null, { start: 0, end: 12000, total: 31840 }, { start: 24000, end: 31840, total: 31840 }];
+    for (const part of parts) {
+      const page = { url: 'https://example.com/p', title: 'Title', part, text: 'line 1\n\nline 3' };
       expect(parseWebResultText(formatPageText('firecrawl', page))).toEqual({
         kind: 'page',
         provider: 'firecrawl',
+        cut: part !== null && part.end < part.total,
         ...page,
       });
+    }
+    const more = formatPageText('exa', { url: 'https://example.com/p', title: 't', part: parts[1]!, text: 'x' });
+    expect(more.split('\n')[2]).toBe('part: characters 0-12000 of 31840; next offset 12000');
+    const last = formatPageText('exa', { url: 'https://example.com/p', title: 't', part: parts[2]!, text: 'x' });
+    expect(last.split('\n')[2]).toBe('part: characters 24000-31840 of 31840; end of page');
+    const old = `WEB_PAGE provider=exa url=https://example.com/p\ntitle: t\n${PAGE_CUT_NOTE}\n\nbody`;
+    expect(parseWebResultText(old)).toMatchObject({ kind: 'page', cut: true, part: null, text: 'body' });
+    for (const bad of [
+      'part: characters 5-3 of 9; next offset 3',
+      'part: characters 0-9 of 9; next offset 9',
+      'part: characters 0-3 of 9; end of page',
+      'part: characters 00-3 of 9; next offset 3',
+      'part: characters 0-3 of 9; next offset 4',
+    ]) {
+      expect(
+        parseWebResultText(`WEB_PAGE provider=exa url=https://example.com/p\ntitle: t\n${bad}\n\nbody`),
+      ).toBeNull();
     }
   });
 
@@ -73,7 +93,7 @@ describe('web result text', () => {
     const page = formatPageText('exa', {
       url: 'https://example.com/p',
       title: 'T\n\nWEB_ERROR x',
-      cut: false,
+      part: null,
       text: '',
     });
     expect(parseWebResultText(page)).toMatchObject({ kind: 'page', title: 'T  WEB_ERROR x' });

@@ -131,7 +131,7 @@ describe('the preload contract', () => {
     expect(source).toContain(
       `type === PICK_FOLDER_MESSAGE && isRequestId(message.requestId) && isFolderPurpose(message.purpose)`,
     );
-    expect(source).toContain(`return value === 'work' || value === 'model';`);
+    expect(source).toContain(`return value === 'work' || value === 'model' || value === 'attach';`);
     expect(source).toContain(`window.postMessage({ type: FOLDER_PICKED_MESSAGE, requestId, path: folder }, '*')`);
   });
 
@@ -285,6 +285,19 @@ describe('the folder dialog', () => {
       channel: CONTROL_PANEL_FOLDER_CHANNEL,
       args: ['req-2', '/Users/me/.lmstudio/models/unsloth/Qwen3.8-27B-GGUF'],
     });
+
+    // Mutation: let the attach dialog take files, several folders or make one → red.
+    t.pick({ sender: t.contents }, 'req-3', 'attach');
+    expect(t.calls.at(-1)).toEqual({ win: t.win, options: FOLDER_DIALOG_OPTIONS.attach });
+    expect(FOLDER_DIALOG_OPTIONS.attach).toEqual({
+      title: 'Add a folder',
+      message: 'Work reads this folder where it is. Nothing is copied.',
+      buttonLabel: 'Add',
+      properties: ['openDirectory'],
+    });
+    t.answer({ canceled: false, filePaths: ['/Users/me/code/lib'] });
+    await settle();
+    expect(t.sent.at(-1)).toEqual({ channel: CONTROL_PANEL_FOLDER_CHANNEL, args: ['req-3', '/Users/me/code/lib'] });
   });
 
   it('answers null on cancel, on a dialog failure, and to a second request of either purpose while one is open', async () => {
@@ -292,10 +305,12 @@ describe('the folder dialog', () => {
     t.pick({ sender: t.contents }, 'a', 'work');
     t.pick({ sender: t.contents }, 'b', 'work');
     t.pick({ sender: t.contents }, 'b2', 'model');
+    t.pick({ sender: t.contents }, 'b3', 'attach');
     expect(t.calls).toHaveLength(1);
     expect(t.sent).toEqual([
       { channel: CONTROL_PANEL_FOLDER_CHANNEL, args: ['b', null] },
       { channel: CONTROL_PANEL_FOLDER_CHANNEL, args: ['b2', null] },
+      { channel: CONTROL_PANEL_FOLDER_CHANNEL, args: ['b3', null] },
     ]);
     t.answer({ canceled: true, filePaths: ['/ignored'] });
     await settle();
@@ -319,12 +334,12 @@ describe('the folder dialog', () => {
 
   it('opens nothing for an unknown purpose and answers it null', async () => {
     const t = setup();
-    for (const purpose of [undefined, '', 'Work', 'models', 7, { title: 'x' }]) {
+    for (const purpose of [undefined, '', 'Work', 'models', 'Attach', 'attach ', 7, { title: 'x' }]) {
       t.pick({ sender: t.contents }, 'p', purpose);
     }
     await settle();
     expect(t.calls).toEqual([]);
-    expect(t.sent).toHaveLength(6);
+    expect(t.sent).toHaveLength(8);
     expect(t.sent.every((sent) => sent.args[1] === null)).toBe(true);
   });
 

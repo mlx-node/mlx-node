@@ -108,7 +108,7 @@ export function sameAddress(a: string, b: string): boolean {
   return left !== null && left === normal(b);
 }
 
-export async function braveFetch(url: string, ctx: AdapterContext): Promise<string> {
+export async function braveFetch(url: string, ctx: AdapterContext, offset = 0): Promise<string> {
   const reply = providerJson(
     await httpJson({
       fetch: ctx.fetch,
@@ -129,5 +129,5 @@ export async function braveFetch(url: string, ctx: AdapterContext): Promise<stri
   const entry = entries.find((e) => typeof e.url === 'string' && sameAddress(e.url, url));
   if (entry === undefined) return formatErrorText('no-content', 'brave');
   const snippets = list(entry.snippets).filter((s): s is string => typeof s === 'string');
-  return pageText('brave', url, text(entry.title), snippets.join('\n\n'), ctx.keys);
+  return pageText('brave', url, text(entry.title), snippets.join('\n\n'), ctx.keys, offset);
 }

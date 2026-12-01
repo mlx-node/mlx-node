@@ -62,6 +62,10 @@ export function conversationImagesMax(family: string | null | undefined): number
 }
 /** The first line of the note a PDF carries in the prompt; a text file that starts with it is refused. */
 export const PDF_NOTE_MARKER = 'Portato PDF note 1';
+/** The first line of the note a folder carries in the prompt; a text file that starts with it is refused. */
+export const FOLDER_NOTE_MARKER = 'Portato folder note 1';
+/** Characters of an attached folder's path at most. */
+export const FOLDER_PATH_MAX_CHARS = 4_096;
 /** Pages the PDF tool gives one reader agent. */
 export const PDF_READER_PAGES = 4;
 /**
@@ -83,7 +87,9 @@ export type AttachmentInput =
   /** The pages of a PDF, in order: base64 JPEG, no `data:` prefix. */
   | { kind: 'pdf'; name: string; images: string[] }
   /** A PDF for the PDF tool: its `pages` pages are already at the host, in the stage `stage`. */
-  | { kind: 'pdf'; name: string; stage: string; pages: number };
+  | { kind: 'pdf'; name: string; stage: string; pages: number }
+  /** Work: a folder by its real path. The prompt names the path; the app never reads the folder. */
+  | { kind: 'folder'; path: string };
 
 /** A PDF whose pages the PDF tool reads from files. */
 export type ToolPdfInput = Extract<AttachmentInput, { stage: string }>;
@@ -92,7 +98,8 @@ export type PdfWay = 'message' | 'tool';
 
 export type UserAttachment =
   | { kind: 'file'; name: string; bytes: number }
-  | { kind: 'image'; mediaType: string; bytes: number }
+  /** `block`: the picture's place among its prompt's image blocks, from 0, PDF pages counted. */
+  | { kind: 'image'; mediaType: string; bytes: number; block?: number }
   /**
    * `bytes`, `chars`: decoded size and stored base64 of the pages the message carries (none by the tool). `session`:
    * the conversation a stored tool note was sent in, which a fork's copy of the message keeps.
@@ -106,7 +113,23 @@ export type UserAttachment =
       chars: number;
       id?: string;
       session?: string;
-    };
+    }
+  /** No `bytes`: nothing of the folder is sent, only its path. */
+  | { kind: 'folder'; name: string; path: string };
+
+/** Why a folder cannot be attached: a path text the app does not take, or the Work folder rule's problem. */
+export type AttachFolderProblem =
+  | 'bad-path'
+  | 'not-absolute'
+  | 'missing'
+  | 'not-directory'
+  | 'unreadable'
+  | 'root'
+  | 'home'
+  | 'app-data';
+
+/** `GET /api/chat/work/attach-folder`: the folder's real path and its name, or why it cannot be attached. */
+export type AttachFolderReply = { ok: true; path: string; name: string } | { ok: false; problem: AttachFolderProblem };
 
 const URI_PREFIX = 'file:///attached/';
 /** UTF-8 length of '→', the agent's separator between a line number and its line. */
@@ -345,6 +368,7 @@ export function pdfToolId(stage: string, pages: number): string {
 export function attachmentView(input: AttachmentInput): UserAttachment {
   if (input.kind === 'file') return { kind: 'file', name: safeName(input.name), bytes: utf8Bytes(input.text) };
   if (input.kind === 'image') return { kind: 'image', mediaType: input.mediaType, bytes: base64Bytes(input.data) };
+  if (input.kind === 'folder') return { kind: 'folder', name: folderName(input.path), path: input.path };
   if (isToolPdf(input)) {
     const id = pdfToolId(input.stage, input.pages);
     return { kind: 'pdf', name: safeName(input.name), pages: input.pages, way: 'tool', bytes: 0, chars: 0, id };
@@ -357,6 +381,33 @@ export function attachmentView(input: AttachmentInput): UserAttachment {
     chars += storedChars(size);
   }
   return { kind: 'pdf', name: safeName(input.name), pages: input.images.length, way: 'message', bytes, chars };
+}
+
+/**
+ * The views of a message's attachments as it is sent: each picture's `block` is its place among the prompt's image
+ * blocks, which `promptParams` sends pictures first, in order, then the pages of each PDF.
+ */
+export function sentViews(attachments: readonly AttachmentInput[]): UserAttachment[] {
+  let block = 0;
+  return attachments.map((item) => {
+    const view = attachmentView(item);
+    return view.kind === 'image' ? { ...view, block: block++ } : view;
+  });
+}
+
+/** Keys of one prompt-pictures call at most. */
+export const PROMPT_PICTURES_MAX = 8;
+/** The start of a `picturesRef` the host made for a message of this app run, before its UUID. */
+export const LIVE_PICTURES_PREFIX = 'live:';
+
+/** The `picturesRef` of a stored prompt's pictures. */
+export function diskPicturesRef(promptIndex: number): string {
+  return `p${promptIndex}`;
+}
+
+/** One picture of a message: its entry's `picturesRef` and its view's `block`. */
+export function pictureKey(picturesRef: string, block: number): string {
+  return `${picturesRef}.${block}`;
 }
 
 /** The base64 characters the agent stores for the pictures and PDF pages among `attachments`. */
@@ -592,6 +643,74 @@ export function readPdfNote(text: string): PdfNote | null {
   return { name, pages, way, from };
 }
 
+/** A C0 or C1 control character or DEL: a line break would split the note's lines. */
+function isControl(code: number): boolean {
+  return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+/** `/…`, `X:\…`, `X:/…` or `\\server\…`: absolute on macOS, Linux or Windows. */
+function isAbsolutePathText(path: string): boolean {
+  const first = path.charCodeAt(0);
+  if (first === 0x2f) return true;
+  if (first === 0x5c) return path.charCodeAt(1) === 0x5c && path.length > 2;
+  const third = path.charCodeAt(2);
+  return isAsciiLetter(first) && path.charCodeAt(1) === 0x3a && (third === 0x5c || third === 0x2f);
+}
+
+/**
+ * A folder path the app takes: 1 to {@link FOLDER_PATH_MAX_CHARS} characters, well-formed, no control character,
+ * absolute. The host checks the folder itself.
+ */
+export function isFolderPathText(path: string): boolean {
+  if (path.length === 0 || path.length > FOLDER_PATH_MAX_CHARS || !wellFormed(path)) return false;
+  for (let i = 0; i < path.length; i += 1) if (isControl(path.charCodeAt(i))) return false;
+  return isAbsolutePathText(path);
+}
+
+/** The name shown and sent for a folder: its last part, as {@link safeName} makes a file's. */
+export function folderName(path: string): string {
+  return safeName(path);
+}
+
+/** The note a folder carries in the prompt: its name and path, then one line on how to use them. */
+export function folderNote(path: string): string {
+  const name = folderName(path);
+  return [
+    FOLDER_NOTE_MARKER,
+    `name: ${name}`,
+    `path: ${path}`,
+    `The user attached the folder at the path above. Its files are not in this message: list, read and search them with your file tools at that path. /attached/${name} is only the label of this note, not a folder. Change files there only when the user asks.`,
+  ].join('\n');
+}
+
+/** Whether the first line of `text` is a folder note's first line. */
+export function isFolderNoteText(text: string): boolean {
+  const end = text.indexOf('\n');
+  return lineAt([end === -1 ? text : text.slice(0, end)], 0) === FOLDER_NOTE_MARKER;
+}
+
+/** A folder note's name and path, read from its first three lines only; null when it is not one the app writes. */
+export function readFolderNote(text: string): { name: string; path: string } | null {
+  const lines = text.split('\n');
+  if (lineAt(lines, 0) !== FOLDER_NOTE_MARKER) return null;
+  const name = fieldOf(lineAt(lines, 1), 'name');
+  const path = fieldOf(lineAt(lines, 2), 'path');
+  if (name === null || name === '' || safeName(name) !== name) return null;
+  if (path === null || !isFolderPathText(path)) return null;
+  return { name, path };
+}
+
+/** The note of each folder among `attachments`, in order. */
+export function folderNotes(attachments: readonly AttachmentInput[]): string[] {
+  const notes: string[] = [];
+  for (const item of attachments) if (item.kind === 'folder') notes.push(folderNote(item.path));
+  return notes;
+}
+
 /**
  * The note of each PDF among `attachments`, in order: the pictures come first among the image blocks, then the pages
  * of the PDFs the message carries. A PDF for the tool names its id and the conversation `session` it is sent in.
@@ -659,13 +778,14 @@ function tokensOf(bytes: number, pictures: number, pages: number): number {
 
 /**
  * Prompt tokens of a message and its attachments, estimated: three bytes a token, {@link IMAGE_TOKENS} a picture, a
- * PDF its note and its pages by {@link pageTokens} for `family`.
+ * folder its note, a PDF its note and its pages by {@link pageTokens} for `family`.
  */
 export function estimateTokens(text: string, attachments: readonly TokenItem[], family: string | null = null): number {
   let bytes = utf8Bytes(text);
   let pictures = 0;
   for (const item of attachments) {
     if (item.kind === 'file') bytes += numberedBytes(item.text);
+    else if (item.kind === 'folder') bytes += numberedBytes(folderNote(item.path));
     else if (item.kind === 'image') pictures += 1;
   }
   let from = pictures + 1;
@@ -700,7 +820,7 @@ export interface PdfDraft {
 
 export interface PdfPlanInput {
   text: string;
-  /** The message's text files and pictures. */
+  /** The message's text files, folders and pictures. */
   attachments: readonly AttachmentInput[];
   /** Its PDFs, in the order added. */
   pdfs: readonly PdfDraft[];
@@ -736,6 +856,7 @@ export function planPdfs(input: PdfPlanInput): PdfPlan {
   let pictures = 0;
   for (const item of input.attachments) {
     if (item.kind === 'file') bytes += numberedBytes(item.text);
+    else if (item.kind === 'folder') bytes += numberedBytes(folderNote(item.path));
     else if (item.kind === 'image') pictures += 1;
   }
   let chars = storedPictureChars(input.attachments.map(attachmentView));

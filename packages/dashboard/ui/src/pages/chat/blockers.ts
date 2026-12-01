@@ -10,6 +10,7 @@ import {
   CHAT_PICTURES_MAX_BASE64,
   conversationImagesMax,
   estimateTokens,
+  folderNotes,
   imageCount,
   MESSAGE_FILES_MAX_BYTES,
   numberedBytes,
@@ -287,6 +288,8 @@ export function sendFailure(
 }
 
 export interface AttachFacts {
+  /** Only Work takes folders. */
+  mode: ChatMode;
   /** The model row has images = true, in either mode. */
   seesImages: boolean;
   text: string;
@@ -374,6 +377,9 @@ export function attachProblem(facts: AttachFacts): string | null {
   const a = CHAT.attach;
   if (facts.reading > 0) return a.reading;
   if (facts.files.length === 0) return null;
+  const folders = facts.files.filter((file) => file.kind === 'folder');
+  if (folders.length > 0 && facts.mode !== 'work') return a.blockedFolderChat;
+  if (folders.some((folder) => folder.checking)) return a.blockedFolderChecking;
   const pictures = facts.files.some((file) => file.kind === 'image');
   const pdfs = facts.files.some((file) => file.kind === 'pdf');
   if (pictures && !facts.seesImages) return a.blockedModel;
@@ -393,6 +399,7 @@ export function attachProblem(facts: AttachFacts): string | null {
   const ways = fileWays(facts.files, plan);
   let bytes = utf8Bytes(facts.text);
   for (const file of facts.files) if (file.kind === 'file') bytes += file.numbered;
+  for (const note of folderNotes(inputs)) bytes += numberedBytes(note);
   for (const note of pdfNotes(inputs, SESSION_ID_SIZED)) bytes += numberedBytes(note);
   if (bytes > MESSAGE_FILES_MAX_BYTES) return a.blockedLong;
   const window = facts.windowTokens;

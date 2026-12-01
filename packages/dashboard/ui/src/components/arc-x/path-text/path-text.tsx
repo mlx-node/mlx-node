@@ -3,7 +3,7 @@ import type { ReactElement } from 'react';
 import { cn } from '../../../lib/cn';
 import { useHomeDir } from '../../../lib/home-dir';
 import { truncateMiddle } from '../../../lib/labels';
-import { tildePath } from '../../../lib/paths';
+import { isWindowsPath, lastSeparator, tildePath } from '../../../lib/paths';
 import styles from './path-text.module.css';
 
 export interface PathTextProps {
@@ -33,7 +33,7 @@ export function PathText({
   className,
 }: PathTextProps): ReactElement {
   const short = tildePath(path, useHomeDir());
-  const cut = keepEnd ? short.lastIndexOf('/', short.length - 2) : -1;
+  const cut = keepEnd ? lastSeparator(short, short.length - 2, isWindowsPath(path)) : -1;
   if (cut > 0) {
     return (
       <span

@@ -4822,6 +4822,20 @@ impl ChatBackend for Qwen3Inner {
         "qwen3"
     }
 
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[crate::tokenizer::ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
+    }
+
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.turn_cancel = flag;
     }
@@ -6175,6 +6189,7 @@ mod tests {
             prefix_breakpoints: Vec::new(),
             prefix,
             is_delta: false,
+            prompt_parts: None,
             reuse_cache: false,
             response: engine::hybrid_scheduler::ScheduledReply::Sync(reply),
             generated_tokens: Vec::new(),

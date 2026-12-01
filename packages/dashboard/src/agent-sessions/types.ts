@@ -79,6 +79,11 @@ export type TranscriptEntry = (
       continued?: true;
       /** The files and pictures sent with the message: names and sizes only, never their content. */
       attachments?: UserAttachment[];
+      /**
+       * What the prompt-pictures route reads the pictures by, with each picture's `block`: `p<promptIndex>` from disk,
+       * `live:<uuid>` for a message the host sent in this app run. None when the pictures cannot be read back.
+       */
+      picturesRef?: string;
       /** The user's note on a denied call: part of the running answer, never a new turn. */
       note?: true;
       /**
@@ -353,6 +358,8 @@ export type TranscriptEntry = (
       lengthLimit?: true;
       /** A hook blocked the turn's prompt: the stored end is cancelled with the category `HookDenied`. */
       hookStopped?: true;
+      /** The agent ended the turn itself (a loop stop or a cap): no model answer closed it, so its count is not one. */
+      agentStopped?: true;
     }
   /**
    * A stored fact of the agent's that is no step of the answer. It never starts a turn and never counts as work; one
@@ -479,6 +486,19 @@ export interface SessionPictureResponse {
   mediaType: string;
   /** base64. */
   data: string;
+}
+
+/**
+ * One answer of `GET /api/sessions/:id/prompt-pictures?keys=…`, by its key (`<picturesRef>.<block>`): the picture as
+ * stored (base64), or why there is none. `no-key`: the ref names nothing this host can read back.
+ */
+export type PromptPictureAnswer =
+  | { key: string; mediaType: string; data: string }
+  | { key: string; error: 'not-found' | 'too-large' | 'unsupported' | 'no-key' };
+
+/** The answers in the order of the keys asked. */
+export interface SessionPromptPicturesResponse {
+  pictures: PromptPictureAnswer[];
 }
 
 export type TimelineLaneStatus = 'completed' | 'failed' | 'cancelled' | 'running' | 'unknown';

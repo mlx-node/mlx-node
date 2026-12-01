@@ -23,6 +23,7 @@ use crate::engine::params::{
 };
 use crate::engine::plan::{ExecutionPlan, MediaCapabilities, MediaInputs, TurnPlan};
 use crate::engine::progress::TurnProgress;
+use crate::engine::prompt_parts::PendingPromptParts;
 use crate::engine::types::{ChatConfig, ChatResult, ChatStreamChunk};
 use crate::nn::Embedding;
 use crate::profiling::PerformanceMetrics;
@@ -244,6 +245,14 @@ impl ChunkSink for crate::model_thread::StreamTx<ChatStreamChunk> {
             done.finish_reason = Some("stop".to_string());
         }
         if let Some(progress) = crate::model_thread::StreamTx::progress(self) {
+            if let Ok(done) = &mut chunk
+                && done.done
+                && done.prompt_parts.is_none()
+            {
+                done.prompt_parts = done
+                    .prompt_tokens
+                    .and_then(|tokens| progress.take_prompt_parts()?.settle(tokens));
+            }
             match &chunk {
                 Err(_) | Ok(ChatStreamChunk { done: true, .. }) => progress.finish(),
                 // Cores that never call `first_token()` (gemma4 paged/vision,
@@ -367,6 +376,7 @@ impl DefaultStreamEmitter {
                 cached_tokens: None,
                 performance: None,
                 is_reasoning: Some(is_reasoning),
+                prompt_parts: None,
             }));
         }
     }
@@ -419,6 +429,7 @@ impl StreamEmitter for DefaultStreamEmitter {
             cached_tokens: Some(result.cached_tokens),
             performance: result.performance.clone(),
             is_reasoning: None,
+            prompt_parts: None,
         }));
     }
 }
@@ -913,6 +924,21 @@ pub(crate) trait ChatBackend {
         ))
     }
 
+    /// [`Self::render_prompt_with_breakpoints`] plus the prompt's parts.
+    /// Default: no parts. A family opts in once its render is one the count
+    /// covers: the shared Jinja render ([`render_jinja_counted`]) or its own.
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(Vec<u32>, Vec<u32>, Option<PendingPromptParts>)> {
+        let (tokens, breakpoints) =
+            self.render_prompt_with_breakpoints(tok, messages, config, preserve_thinking)?;
+        Ok((tokens, breakpoints, None))
+    }
+
     /// Install normalized structural prefix breakpoints for the upcoming
     /// whole-turn paged or speculative execution on the active sequence.
     /// Default no-op.
@@ -1367,6 +1393,18 @@ pub(crate) fn paged_speculative_core_missing<T>() -> Result<T> {
         "paged speculative decode: this family's speculative plan publishes \
          supports_paged_attention but it implements no paged speculative core",
     ))
+}
+
+/// [`ChatBackend::render_prompt_counted`] for a family on the default Jinja
+/// render: the same tokens, counted from the same tokenize.
+pub(crate) fn render_jinja_counted(
+    tok: &Qwen3Tokenizer,
+    messages: &[ChatMessage],
+    config: &ChatConfig,
+    preserve_thinking: bool,
+) -> Result<(Vec<u32>, Vec<u32>, Option<PendingPromptParts>)> {
+    let (tokens, parts) = tok.apply_chat_template_counted(messages, config, preserve_thinking)?;
+    Ok((tokens, Vec::new(), parts))
 }
 
 pub(crate) struct PagedSpeculativeArgs<'a, 'b, 'c> {

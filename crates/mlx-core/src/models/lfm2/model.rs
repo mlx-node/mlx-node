@@ -1827,6 +1827,20 @@ impl ChatBackend for Lfm2Inner {
         "lfm2"
     }
 
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[crate::tokenizer::ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
+    }
+
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.turn_cancel = flag;
     }

@@ -2589,6 +2589,7 @@ mod run_decode_loop_tests {
                 cached_tokens: None,
                 performance: None,
                 is_reasoning: None,
+                prompt_parts: None,
             }),
         );
         let done = rx.try_recv().unwrap().unwrap();

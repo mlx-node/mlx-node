@@ -45,6 +45,15 @@ export function formatNumber(n: Maybe): string {
   return new Intl.NumberFormat('en-US').format(Math.round(n));
 }
 
+/** A token count in the base-1024 units of model windows: `980`, `11.7K`, `256K`, `1M`, `1.5M`. */
+export function formatTokenSize(n: number): string {
+  if (n < 1024) return formatNumber(n);
+  const [value, unit] = n < 1024 * 1024 ? [n / 1024, 'K'] : [n / (1024 * 1024), 'M'];
+  const digits = value >= 100 ? 0 : 1;
+  const text = value.toFixed(digits);
+  return `${text.endsWith('.0') ? text.slice(0, -2) : text}${unit}`;
+}
+
 /** A count and its noun, the noun agreeing with the count: `1 model`, `3 models`. */
 export function formatCountNoun(
   n: Maybe,

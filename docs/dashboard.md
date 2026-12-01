@@ -28,7 +28,7 @@ CONTROL PANEL  utilityProcess               no native addon
                   ChatService: one mlx-agent per mode (ACP over stdio)
                     ├─ Chat agent ─ mlx_web (stdio MCP: web_search, web_fetch)
                     └─ Work agent ─ shell, files, the user's MCP servers and hooks
-                  GithubService: gh (sign-in check, link lookups)
+                  GithubService: gh (sign-in check, token), HTTPS to api.github.com (link lookups)
     worker thread DashboardDb + every synchronous FS walk
                   (both session homes: ~/.mlx-agent and ~/.mlx-node/chat/chat-agent)
   ⟵ MessagePort ⟶ Control Panel renderer   (MAIN brokers the port once, then leaves)
@@ -42,7 +42,7 @@ made during a heavy query returns in 0.2 ms instead of 296 ms.
 Route ownership is data on the route (`mainRoute` / `workerRoute`), so a new route
 cannot silently land on the wrong thread. The transport thread keeps the five download
 routes (the Update plan is one), the catalog update check, the two coding-agent action
-routes, the three GitHub CLI routes (`/api/github/*`: `gh` is a child process that talks to the network) and
+routes, the three GitHub routes (`/api/github/*`: `gh` and the link lookups talk to the network) and
 `/api/runtime/live`: network I/O, progress events and the live snapshot must never
 queue behind a synchronous query. `/api/runtime/live` lists the runtime directory and
 reads each small heartbeat file and `supervisor.json` with async fs; none of the others
@@ -60,15 +60,25 @@ text is never written, logged or rendered as HTML by the app.
 
 What the Control Panel spawns, and nothing else:
 
-| Process    | Started                                                                                                                                                                                                                                                                                                                                                                                                    | cwd                                                            | `HOME` / `GROK_HOME`                                | Environment                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Chat agent | first Chat send, on demand                                                                                                                                                                                                                                                                                                                                                                                 | an empty app folder                                            | an empty app folder / `~/.mlx-node/chat/chat-agent` | built from nothing: no inherited variable, no key; no shell tool                                                                                                                                                                                                                                                                                                                                                                            |
-| `mlx_web`  | by the Chat agent, per session                                                                                                                                                                                                                                                                                                                                                                             | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
-| Work agent | first Work send, on demand                                                                                                                                                                                                                                                                                                                                                                                 | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals and grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, plus the selected providers' keys; the login shell's `PATH` first                                                                                                                                                                                                                                                                |
-| `gh`       | the sign-in check (`gh --version` and `gh auth status`): Settings, Coding, and a conversation's first link lookup when no sign-in state is kept; at most once per 30 minutes (1 minute after a failed check), or on Recheck. A link lookup (`gh api`): a conversation that shows a github.com pull request, issue, commit or security advisory link; one per link, at most 4 at once, only while signed in | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, the login shell's `PATH` first, `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` and the proxy and CA variables when the app's own environment has them, `LC_ALL=C`, `NO_COLOR`, `GH_PROMPT_DISABLED`, both `GH_NO_…UPDATE_NOTIFIER`, `GH_TELEMETRY=false`; no `GH_TOKEN` / `GITHUB_TOKEN`, no provider key; no shell, stdin closed, own process group, killed at its deadline (3 s, 10 s, 6 s) |
+| Process    | Started                                                                                                                                                                                                                                                                                                                                                                                                   | cwd                                                            | `HOME` / `GROK_HOME`                                | Environment                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chat agent | first Chat send, on demand                                                                                                                                                                                                                                                                                                                                                                                | an empty app folder                                            | an empty app folder / `~/.mlx-node/chat/chat-agent` | built from nothing: no inherited variable, no key; no shell tool                                                                                                                                                                                                                                                                                                                                                                            |
+| `mlx_web`  | by the Chat agent, per session                                                                                                                                                                                                                                                                                                                                                                            | —                                                              | —                                                   | the selected search / fetch key in its MCP `env` only                                                                                                                                                                                                                                                                                                                                                                                       |
+| Work agent | first Work send, on demand                                                                                                                                                                                                                                                                                                                                                                                | an empty app folder; each session in the folder the user chose | the real `HOME` / `~/.mlx-agent` (always set)       | the Control Panel's own, minus the app's internals and grok-build's `GROK_AUTH_PATH` / `GROK_CONFIG_PATH`, plus the selected providers' keys; the login shell's `PATH` first                                                                                                                                                                                                                                                                |
+| `gh`       | the sign-in check (`gh --version`, `gh auth status`, then `gh auth token` when signed in): Settings, Coding, and a conversation's first link lookup when no sign-in state is kept; at most once per 30 minutes (1 minute after a failed check), and again when gh's `hosts.yml` changes, after a 401, or on Recheck. No `gh` runs per link: the lookups are HTTPS requests from the Control Panel (below) | the Control Panel's own; not read                              | the real `HOME` / none                              | built from nothing: `HOME`, `USER`, `LOGNAME`, `TMPDIR`, the login shell's `PATH` first, `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` and the proxy and CA variables when the app's own environment has them, `LC_ALL=C`, `NO_COLOR`, `GH_PROMPT_DISABLED`, both `GH_NO_…UPDATE_NOTIFIER`, `GH_TELEMETRY=false`; no `GH_TOKEN` / `GITHUB_TOKEN`, no provider key; no shell, stdin closed, own process group, killed at its deadline (3 s, 10 s, 5 s) |
 
-- Only `owner/repo` and a number, a commit id or an advisory id reach a `gh` argument, each through `parseRefKey`
-  (`src/github/ref.ts`); message text never does. Answers stay in memory.
+- Only `owner/repo` and a number, a commit id or an advisory id reach a GraphQL variable or an API path, each through
+  `parseRefKey` (`src/github/ref.ts`); message text never does. The host keeps no answer.
+- The token `gh auth token` prints lives only in `GithubService`'s private state and in the `Authorization` header of
+  requests to `https://api.github.com`: never in a log line, an error, the sign-in state, a route answer, a file, a
+  child's env, a URL or the page (`__test__/github-service.test.ts` runs every error path with a marked token). A
+  token `gh` cannot hand over (a locked keychain) reads as `signed-out` / `bad-token`; no request goes out without one.
+- The lookups use the Control Panel's Node `fetch`, not `gh`'s network stack. It reads no system proxy setting and no
+  `HTTPS_PROXY` (Node reads that only with `NODE_USE_ENV_PROXY=1`), and it trusts Node's bundled CA list plus
+  `NODE_EXTRA_CA_CERTS`, not the macOS keychain. So behind a proxy, or a TLS-inspecting one whose root lives only in the
+  keychain, the links stay plain while `gh` itself still works. `GithubDeps.fetch` takes another `fetch` (e.g.
+  Electron's `net.fetch`, which uses the system proxy and certificates); the control-panel entry imports no
+  `electron`, pinned by `packages/desktop/__test__/child-entries.test.ts`.
 - Only `PATH` is read from the login shell. A sign-in that lives in `GH_TOKEN`, or a `gh` config folder
   (`GH_CONFIG_DIR`, `XDG_CONFIG_HOME`) exported only from a shell rc file, is not seen by the desktop app: Settings
   then reads "Signed out" although `gh` works in a terminal.
@@ -937,7 +947,7 @@ moves them.
 | Appearance | Colors | **Theme**: System, Light, Dark                                                           | `localStorage` `mlx-node:theme:v1`                           |
 | Appearance | Colors | **Model colors**: Reset colors (the row then reads "Model colors reset")                 | `localStorage` `mlx-node:model-colors:v1`                    |
 | Appearance | Fonts  | Reading text, Code, Interface: a font and a size each; Reset fonts (see [Fonts](#fonts)) | `localStorage` `mlx-node:fonts:v1`                           |
-| Coding     | GitHub | The GitHub CLI sign-in state and **Recheck** (below); what the link chips use            | the host's memory only                                       |
+| Coding     | GitHub | The GitHub CLI sign-in state and **Recheck** (below); what the GitHub links use          | the host's memory only                                       |
 | Coding     | Work   | **Claude Code in Work** (see [Where it runs](#where-it-runs))                            | `~/.mlx-node/chat/work-settings.json`, `/chat/work/settings` |
 | Data       | Data   | The Models, Traces and Runtime folders, read only, each with a copy button               | `GET /health`                                                |
 | Licenses   | Groups | Five groups of packages, each with its license text, read only (below)                   | `third-party-licenses.json` in the built UI                  |
@@ -959,7 +969,7 @@ id, never message text, and saves nothing. The group head is a badge and one sen
 The rows under it: Account ("{login} on github.com"), Command (the `gh` path, with copy), Version, and Last checked (a
 clock time, "Kept for 30 minutes", or for an `error` "Tried again after 1 minute"). **Recheck** posts
 `POST /api/github/auth/recheck`: the host runs a check that starts after the click (one already running is waited for
-and its answer dropped), clears its link cache, and the page clears its own, so open chips ask again. After
+and its answer dropped) and reads the token again, and the page clears its store, so open links ask again. After
 `gh auth login` in a terminal, Recheck never shows the old "Signed out". When the host does not answer, the group
 says "Could not reach the app. Try again." and keeps the last state it had. No toast: the button and the rows confirm
 in place.
@@ -1023,23 +1033,25 @@ three roles; `⌘K` **Fonts** opens it. **Reset fonts** beside its heading, or i
 
 ### GitHub links
 
-A github.com address in a conversation draws as a chip, as on GitHub. It shows at once from the address alone (parse
-only, no network): `[kind icon] owner/repo#91`. When the GitHub CLI answers it becomes rich: `[state icon]
-owner/repo#91 Title`. It stays parse only while `gh` is missing or not signed in, and for a link whose lookup failed.
-An answer that finds `gh` missing or not signed in turns the chips already rich back to parse only at once.
+A github.com address in a conversation draws as github.com draws it: one link, no box. A bare address shows at once
+from the address alone (parse only, no network): `[kind icon] owner/repo#91`. When GitHub answers it becomes rich:
+`[state icon] Title #91`. It stays parse only while `gh` is missing or not signed in, and for a link GitHub has no
+answer for. An answer that finds `gh` missing or not signed in turns the links already rich back to parse only at once.
+Every GitHub link, bare or with its own words, opens a hover card (below).
 
-| Address path (`https:` or `http:`, host `github.com` or `www.github.com`, no port or user)      | Kind       | Label                            | Rich data (`gh api`, GET)                                          |
-| ----------------------------------------------------------------------------------------------- | ---------- | -------------------------------- | ------------------------------------------------------------------ |
-| `/{owner}/{repo}/pull/{n}`, also with `/files`, `/commits`, `/checks` or `/changes`             | `pull`     | `owner/repo#n`                   | `repos/{o}/{r}/issues/{n}`: title, state, draft, merged            |
-| `/{owner}/{repo}/issues/{n}`                                                                    | `issue`    | `owner/repo#n`                   | the same endpoint: title, state, state reason                      |
-| `/{owner}/{repo}/commit/{sha}` or `/{owner}/{repo}/pull/{n}/commits/{sha}` (7 to 40 hex digits) | `commit`   | `owner/repo@abc1234`             | `repos/{o}/{r}/commits/{sha}`: the first line of the message       |
-| `/{owner}/{repo}/security/advisories/{GHSA id}`                                                 | `advisory` | `owner/repo GHSA-xxxx-xxxx-xxxx` | `repos/{o}/{r}/security-advisories/{id}`: summary, severity, state |
+| Address path (`https:` or `http:`, host `github.com` or `www.github.com`, no port or user)      | Kind       | Parse only / rich                                     | Rich data (pull requests, issues, commits: one GraphQL `POST` per batch; advisories: one REST `GET` each)                                                               |
+| ----------------------------------------------------------------------------------------------- | ---------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/{owner}/{repo}/pull/{n}`, also with `/files`, `/commits`, `/checks` or `/changes`             | `pull`     | `owner/repo#n` / `Title #n`                           | `repository.issueOrPullRequest(number)`: title, state, draft, merged; author, opened, merged or closed time, labels (at most 10), body, line counts                     |
+| `/{owner}/{repo}/issues/{n}`                                                                    | `issue`    | `owner/repo#n` / `Title #n`                           | the same field: title, state, state reason; author, opened and closed time, labels, body                                                                                |
+| `/{owner}/{repo}/commit/{sha}` or `/{owner}/{repo}/pull/{n}/commits/{sha}` (7 to 40 hex digits) | `commit`   | `owner/repo@abc1234` / `abc1234` (code font)          | `repository.object(expression: sha)`: the first line of the message, the rest of it, author login (else the commit's name), committer time, line counts                 |
+| `/{owner}/{repo}/security/advisories/{GHSA id}`                                                 | `advisory` | `GHSA-xxxx-xxxx-xxxx` / `Summary GHSA-xxxx-xxxx-xxxx` | REST `repos/{o}/{r}/security-advisories/{id}` (GraphQL has no repository advisories): summary, severity, state; author, created and published time, CVE id, description |
 
-- The issues endpoint answers both pull requests and issues, so a `/pull/9` that GitHub says is an issue draws an
-  issue icon: the rich icon follows the answer, not the address.
+- `issueOrPullRequest` answers both pull requests and issues, so a `/pull/9` that GitHub says is an issue draws an
+  issue icon: the rich icon follows the answer, not the address. GraphQL drops the `[bot]` of an app's login on a pull
+  request or an issue; the host adds it back (`dependabot[bot]`), as a commit's login already has it.
 - A commit opened from a pull request's Commits tab (`/pull/{n}/commits/{sha}`) is a commit chip with the key of
   `/commit/{sha}`, and opens the address as written; `/pull/{n}/commits` with no sha is the pull request. The
-  repository's commits endpoint answers such a commit even when it came from a fork.
+  repository's `object(expression:)` answers such a commit even when it came from a fork, and a short id too.
 - A repository security advisory is read from the repository endpoint, which also answers an unpublished advisory the
   account may see; never from the global `advisories/{id}`, which holds only published, reviewed ones. The id is
   `GHSA-` and three groups of 4 characters of `23456789cfghjmpqrvwx`, in that case. `github.com/advisories/GHSA-…`
@@ -1050,57 +1062,88 @@ An answer that finds `gh` missing or not signed in turns the chips already rich 
   and `.diff` addresses, `/compare`, `/tree`, `/blob`, discussions, releases, Actions, a repository or user page,
   `/security/policy`, and any part with `%`.
 - Where: the sent message (`ui/src/components/github-text.tsx` inside `ExpandableText`: an address ends before the
-  first character above U+007F and before trailing `. , ; : ! ? ' " ) ] > }`, at most 50 chips a message) and answer
+  first character above U+007F and before trailing `. , ; : ! ? ' " ) ] > }`, at most 50 links a message) and answer
   links (`ui/src/components/arc-x/chat-markdown/md-nodes.tsx` `Link`) in Chat, Work and the Sessions transcript. A bare
-  address is a full chip; a link with its own words keeps them and gets a compact chip after them, in place of the
-  ` (host)` suffix. The chip keeps the link rule of its place: the user's own address always opens; in Chat an
-  answer's chip opens only when `ui/src/lib/link-rule.ts` lets `github.com` open, else it is a `span` with the same
-  look. No chip in code, tool output, image links, link words, or a link that is still arriving, and no lookup while
-  an answer streams.
-- Looks (`ui/src/components/arc-x/github-chip/`): the chip is 2 px shorter than the line (`calc(1lh - 2px)`),
-  top-aligned and moved down 1 px, so it never changes the line height `ExpandableText` measures. It is an offset,
-  not block margins, so `ExpandableText`'s first- and last-child margin reset leaves the first chip of a message in
-  line with the others. Pull request: open (green), draft (muted), merged (violet), closed (red). Issue: open
-  (green), completed (violet), not planned (muted). Advisory: a shield whose shape is the state (triage, draft,
-  published, closed, withdrawn) and whose color is the severity (critical and high red, moderate amber, low and none
-  neutral; closed and withdrawn muted), and in rich form the severity word (Critical, High, Moderate for the API's
-  `medium`, Low) and a dot before the summary. A tooltip and visually hidden words name the state, so color never
-  carries it alone. The upgrade swaps the icon and fades the title in; the width is not animated, and nothing moves
-  with reduced motion.
-- Page store (`ui/src/lib/github-refs.ts`): each chip asks for its own key; the keys of one 50 ms burst (one
-  `setTimeout`, no interval) go out together, 12 per `GET /api/github/refs`, at most 2 requests at once. Answers live
-  for the page (at most 2,000 keys). A rich answer holds 5 minutes; a `null` answer, and a failed request, count as
-  an answer and hold 1 minute (a `null` may be a lookup still running past the host's 12 s wait, which the host then
-  answers from its cache). A chip that mounts after its key's answer runs out asks again, and a chip still on screen
-  asks again when its `null` runs out (one more `setTimeout` for the whole store), so a link is asked at most once a
-  minute. An answer whose `auth` is `signed-out`, `not-installed` or `outdated` turns every rich entry into a `null`
-  one, so open chips go parse only at once and ask again a minute later; an `error` answer keeps them. Recheck and a
-  new connection clear the store.
-- Host (`src/github/service.ts`): lookups run only while the cached sign-in state is `signed-in`; otherwise every
-  answer is `null` and no `gh` runs. One process per link, shared by the requests that want it at the same time (a
-  pull request and an issue of one number, and two spellings of one repository, share one), at most 4 at once and 64
-  waiting (past that the link answers `null`, not kept); a 6 s deadline per process, and each link of a request waits
-  at most 12 s (the lookup goes on and fills the cache). At most 1,000 answers, the oldest leaving first. A lookup
-  that started before a Recheck answers its caller but is not kept. A sign-in check that finds a different login, or
-  no usable sign-in (signed out, a refused token, `gh` too old, or no `gh` on `PATH`), empties the answers as Recheck
-  does, so signing back in looks up again; a check that ends in a timeout or a network failure keeps them.
+  address (an autolink, or link words that are an address of the same ref) draws the github.com form; a link with its
+  own words (`[#886](…)`, `[the fix](…)`, `[owner/repo#886](…)`) keeps them as an ordinary app link with no icon. Both
+  drop the ` (host)` suffix and the anchor's title: the card names the real target. The link keeps the rule of its
+  place: the user's own address always opens; in Chat an answer's link opens only when `ui/src/lib/link-rule.ts` lets
+  `github.com` open, else it is a `span` with the same words and card, a keyboard stop (`role="button"`; Enter or Space
+  opens the card) drawn in the text color with a dotted muted underline. No GitHub link in code, tool output, image
+  links, link words, or a link that is still arriving, and no lookup from the text while an answer streams.
+- Looks (`ui/src/components/arc-x/github-link/`): the app's link color and underline, no box, no tooltip. A bare
+  address is the state icon, then the title, then `#91` (an advisory: its summary, then its GHSA id; a commit: its
+  short sha in the code font), all one link. The icon is 1 em, lowered 0.14 em, spaced by a margin so the underline
+  skips it, and glued to the next character by a word joiner in one no-wrap run, so no line ends on a lone icon; a long title wraps
+  as text, and `#91` or a GHSA id never breaks. Nothing is taller than the text, so `ExpandableText`'s measured line
+  height holds. Pull request: open (green), draft (muted), merged (violet), closed (red). Issue: open (green),
+  completed (violet), not planned (muted). Advisory: a shield whose shape is the state (triage, draft, published,
+  closed, withdrawn) and whose color is the severity (critical and high red, moderate amber, low and none neutral;
+  closed and withdrawn muted). Parse-only icons are neutral. Visually hidden words on the link name the state
+  (", merged pull request", ", published security advisory, high severity"), so color never carries it alone. The
+  upgrade swaps the icon and fades the new words in; the width is not animated, and nothing moves with reduced
+  motion.
+- Hover card (`github-card.tsx` in Arc's `HoverCard`, `ui/src/components/arc/hover-card/`): opens after 500 ms of
+  hover, at once on keyboard focus, and on a tap; Esc closes it; one card on the page at a time; read only. Rich:
+  `owner/repo on {date}` (opened; a commit's time; an advisory's published, else created) with the state badge on the
+  right (Open, Draft, Merged, Closed; Open, Completed, Not planned; an advisory's state and severity), the state icon
+  with the title in medium and `#91` (GHSA id, short sha) muted, up to 3 lines of the description as plain text,
+  labels (name, with GitHub's color as a dot only), and a muted line: "Opened by {login}" (commit and advisory: "By
+  {login}"), "Merged {date}" or "Closed {date}", an advisory's CVE id, a commit's or a pull request's
+  `+added −removed`. Parse only: the repository, the kind with its number, and one muted line saying why: the answer
+  still streams, loading, sign in to the GitHub CLI, install or update it, no details from GitHub yet (`missing`),
+  GitHub refused the lookup for now (`refused`), or GitHub could not be reached (`failed`).
+  Opening a card asks for its ref (through the page store, so once and cached) even while the text around it still
+  streams, except for a bare autolink then, whose address may still be growing.
+- Page store (`ui/src/lib/github-refs.ts`), the only cache of the answers: each link asks for its own key, and an open
+  card for its; the keys of one 50 ms burst (one `setTimeout`, no interval) go out together, 12 per
+  `GET /api/github/refs`, at most 2 requests at once. Answers live for the page (at most 2,000 keys). How long an
+  answer holds follows its status (table below). A link that mounts after its key's answer runs out asks again, and a
+  link still on screen whose last answer was not rich asks again when it runs out (one more `setTimeout` for the whole
+  store). Stale while revalidate: a rich link stays rich while its key is asked again, and through an answer that is
+  `failed`, `refused`, a failed request, or `unasked` under an `error` sign-in check; only `missing` drops it. A new
+  rich answer equal to the one drawn keeps the drawn object, so the link neither draws again nor fades in again. An
+  answer whose `auth` is `signed-out`, `not-installed` or `outdated` turns every rich entry plain, so open links go
+  parse only at once and ask again a minute later. Each entry keeps its status and the sign-in state of its answer, so
+  a card can say why it has none. Recheck, a sign-in state with another kind or login, a signed-in answer whose
+  `login` is not the last one (`gh auth switch`), and a new connection clear the store (an answer to a request sent
+  before is dropped).
+- Host (`src/github/service.ts`, `api.ts`, `graphql.ts`): keeps no answer. Every answer body has the token removed
+  (`redactDeep` in `apiCall`) before any field is cut, so a token written into an issue, a commit or an advisory never
+  reaches the page, whole or in part. A `refs` call while the kept sign-in state is
+  `signed-in` sends one GraphQL `POST` to `https://api.github.com/graphql` for its pull requests, issues and commits
+  (an alias per lookup, every owner, repository, number and commit id a variable, only the fragments in use; a pull
+  request and an issue of one number, and two spellings of one repository, share one alias) and one REST `GET` per
+  advisory, side by side; otherwise every entry is `unasked` and nothing is sent. Each request has one 10 s deadline
+  for connect, headers and body, reads at most 4 MiB, and follows a redirect by hand: a `GET` at most twice and only to
+  `https://api.github.com/` on the default port; the `POST` follows none. A 401 drops the token, runs the sign-in check
+  once (two requests that meet it share one) and sends the batch once more; a second 401 reads as `signed-out` /
+  `bad-token`, kept like a check's answer. Before a call the host compares the mtime of gh's `hosts.yml`
+  (`GH_CONFIG_DIR`, else `XDG_CONFIG_HOME/gh`, else `~/.config/gh`) with the one read before the last check; a change (a
+  `gh auth login`, `logout` or `switch`) runs the check first. The host reads the first 4,000 characters of a description as plain text (`src/github/excerpt.ts`, a hand-written scanner: no comments,
+  code fences, tags, quote, heading, list or task markers, emphasis, link targets or commit trailers) of at most 300
+  UTF-16 units, cut on a word with `…`. A login must read as one, a time as ISO 8601, a label color as 6 hex digits, a
+  line count as a whole number, a CVE id as `CVE-{year}-{4+ digits}`; anything else is `null` and the rest of the
+  answer stays.
 
-| Answer of one lookup                                                                       | Chip  | Kept                                         |
-| ------------------------------------------------------------------------------------------ | ----- | -------------------------------------------- |
-| an open or draft pull request, an open issue, an advisory in triage or draft               | rich  | 5 min                                        |
-| a merged or closed pull request, a closed issue, a published, closed or withdrawn advisory | rich  | 60 min                                       |
-| a commit                                                                                   | rich  | 24 h                                         |
-| HTTP 404, 410, 422 (missing, or not visible to the account)                                | plain | 10 min                                       |
-| HTTP 403, 429 (forbidden, SSO, rate limit)                                                 | plain | 5 min                                        |
-| HTTP 401, exit code 4 (needs a sign-in), or `gh` could not start                           | plain | not kept; the sign-in state is checked again |
-| any other error, a timeout, output that does not read                                      | plain | 60 s                                         |
+| Answer of one ref (`GhRefResult`)                                                                                                                                                           | Link  | Page keeps it                                                         |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- | --------------------------------------------------------------------- |
+| `rich`                                                                                                                                                                                      | rich  | 5 min, a commit too (the answer is how the page sees another account) |
+| `missing`: HTTP 404, 410, 422, GraphQL `NOT_FOUND`, a commit id GitHub does not know (null with no error)                                                                                   | plain | 10 min                                                                |
+| `refused`: HTTP 403, 429, GraphQL `FORBIDDEN` (SAML SSO) or `RATE_LIMITED`, with `resetAt` when GitHub names it (`retry-after`, else `x-ratelimit-reset` once `x-ratelimit-remaining` is 0) | plain | until `resetAt` (1 min to 1 h), else 5 min                            |
+| `failed`: a 5xx, a query-level GraphQL error (every ref of the batch), a timeout, the network, a redirect not followed, an answer that does not read                                        | plain | 1 min                                                                 |
+| `unasked`: the answer's `auth` is not `signed-in`                                                                                                                                           | plain | 1 min                                                                 |
+
+`refused`, `failed`, a request with no answer (1 min), and `unasked` under an `error` sign-in check keep a rich link
+rich (stale while revalidate); `unasked` under any other sign-in state turns it plain.
 
 - The sign-in check (`src/github/parse.ts`, JSON with every field checked, no text scraping) is kept 30 minutes, an
   `error` 1 minute. `gh auth status --json` gives a refused token and a network failure the same `state: "error"`:
   only GitHub's `HTTP 401` text reads as a refused token (`signed-out` / `bad-token`); a refused connection, DNS, a
   proxy or TLS is `error` / `failed`, so an app opened offline gets its rich chips back a minute after the network
   does. `outdated` is a `gh` whose `auth status` has no `--json` (`unknown flag` on stderr). The check does not pass
-  `--no-refresh`, so like `gh auth status` in a terminal it may refresh an expiring token in `gh`'s own store.
+  `--no-refresh`, so like `gh auth status` in a terminal it may refresh an expiring token in `gh`'s own store. A
+  `signed-in` check then runs `gh auth token --hostname github.com` (5 s) and keeps the token with the state.
 - Wire types: `ui/src/lib/github-types.ts`; the host's copy `src/github/types.ts` is pinned equal by type in
   `__test__/github-routes.test.ts`.
 
@@ -1133,8 +1176,9 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   under 520 px of composer the chips are icons, under 320 px they wrap. The Bypass word and the Send button never give
   way. The reason Send is off keeps up to two lines beside the chips.
 - Tools menu (`+`; `arc-x/menu`, `pages/chat/composer-tools.tsx`): opens upward, `role="menu"`. It holds only what
-  exists: three rows. The first is Add files or photos (paperclip, `⌘U`, below). The second is Web search, whose right
-  side says the provider, `Off`, `Key rejected` or `No credit`. The third is Crawler (below). The Web search row
+  exists, the same rows on macOS, Windows and Linux. The first is Add files or photos (paperclip, `⌘U`, below), then
+  Add folder (folder icon, no key; Work only, below) and Commands. Then Web search, whose right
+  side says the provider, `Off`, `Key rejected` or `No credit`, and Crawler (below). The Web search row
   opens a panel beside it (pointer rest, click, Enter or the right arrow; the left arrow or Esc closes it) that picks
   the search provider:
   a list (`role="menu"`, the menu's keys) of Exa, DeepSeek, Brave and Off as `menuitemradio` rows with a check mark on
@@ -1180,7 +1224,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   (`ui/src/lib/chat-attachments.ts`). Small UTF-8 text files work in Chat and Work; PNG, JPEG and WebP pictures work
   in Chat and Work when the model row of `ChatHostState.models` has `images: true`; PDFs of up to 20 pages work in Chat
   and Work for the same rows, as page images the page draws itself (below). The page reads the bytes of what was picked,
-  pasted or dropped; it never learns a path. The text file goes to the agent as one ACP `resource` block
+  pasted or dropped; it never learns a file's path (a folder is sent by its path, below). The text file goes to the
+  agent as one ACP `resource` block
   (`file:///attached/<name>`, `text/plain`), a picture as one `image` block (no `uri`), a PDF as one `resource` note
   and one `image/jpeg` block per page, all after the one text block, in the order text files, PDF notes, pictures,
   PDF pages, and on the first `session/prompt` of a turn only (a Work continue sends text only). No block carries
@@ -1190,7 +1235,11 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     files held. The picker is one hidden `<input type="file" multiple>` with no `accept`; after it closes or is
     cancelled the focus goes back to the text field. Paste takes files only when the clipboard has no plain text.
   - Row note: a model that does not see images (Chat or Work): "Text files only. This model cannot see images or PDF
-    pages."; 4 files held (a PDF still drawing counts): the row is disabled with "Up to 4 files per message".
+    pages."; 4 held (a PDF still drawing and a folder still checked count): the row is disabled with "Up to 4 files
+    or folders per message".
+  - Drop and paste tell folders apart before any read (`webkitGetAsEntry().isDirectory`), so a folder, a folder named
+    `x.pdf` and a macOS package are never read as files. A folder is refused, in Work with "{name} is a folder. Use Add
+    folder in the + menu.", in Chat with "{name} is a folder. Only Work can read folders."; the files beside it go in.
   - The content decides, not the type the browser gives: only `image/png`, `image/jpeg` (also `image/jpg`) and
     `image/webp` take the picture path; `application/pdf`, and any file whose name ends in `.pdf` whatever its type,
     take the PDF path; every other file (`.ts` labelled `video/mp2t`, `.svg`, HEIC, a zip) gets the text path. A text file is first looked at in its first 8,192 bytes, so a
@@ -1228,15 +1277,18 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     moved to another place lands in the place it started in, and its refusal shows as a toast; one that ends after its
     conversation was deleted adds nothing. One queue serves the whole window (`attachDrafts`, `pages/chat/drafts.ts`),
     so a read started before Chat was closed ends before the next Chat page's read starts. A read adds only what still
-    fits under 4 when it ends and refuses the rest ("Up to 4 files per message"), and the composer on screen follows
+    fits under 4 when it ends and refuses the rest ("Up to 4 files or folders per message"), and the composer on screen follows
     the store, whichever page wrote it. With files and no text
     the field says "Add a message for these files": a message still needs text.
-  - Send is off, first match, after the reasons above: "Reading files…" (also while a PDF draws); a picture and a model
+  - Send is off, first match, after the reasons above: "Reading files…" (also while a PDF draws); a folder in Chat
+    ("Chat cannot read folders. Remove the folder or switch to Work."); a folder the host still checks ("Checking the
+    folder…"); a picture and a model
     that does not see images (the picture chips say why; nothing is removed); a PDF and such a model, after a model
     change ("This model cannot read PDF pages. Remove the PDF or pick another model.", its chip "This model cannot see
     images"); PDF pages that do not fit the message's limits below ("This conversation cannot carry these pages. Start a
     new chat to send them."); a picture when the conversation's stored pictures and the new ones pass 40 MiB of base64
-    or the conversation image cap (64, or 4 on Flash Next, below); text plus files and PDF notes over 90,000 bytes; the
+    or the conversation image cap (64, or 4 on Flash Next, below); text plus files, folder notes and PDF notes over
+    90,000 bytes; the
     estimate over 80 % of a known window. A window the host state does not know yet blocks nothing. `send()` runs the
     same checks, so Retry and Send again cannot pass them.
   - Retry and Send again resend the files while this window holds them. A failed send keeps one `failed` record per
@@ -1250,18 +1302,54 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     forgotten (a deleted conversation).
     `lastSent` is one record per window. After a reload, or once another message was sent, the thread's button reads
     "Send again without files" and sends the text only.
-  - Thread: the user message shows read-only chips, live and after a reload, in Chat and in the Sessions transcript,
-    whose find also matches file names. A file chip has its name and size, a picture chip "Image", its type and size
-    (the agent stores no picture name), a PDF chip its name and "{n} pages · {size}" (its name read "{name}, {n}
-    pages, {size}"). No thumbnail in the thread: it is rebuilt from the agent's file and a picture would send up to
-    1.3 MB on every read. A conversation that holds pictures or PDF pages on a model that does not see images shows
-    one warning line, in Chat and Work: "This model cannot see images. The images in this conversation are left out of
-    its answers." Until the turn shows work, its wait line names the pages its message carries: "Reading the
-    conversation and 3 pages · 8,087 of 121.3K tokens".
+  - Folders (Work only; `ui/src/lib/attach-folder.ts`, `src/chat/attach-folder.ts`): the row Add folder opens the
+    native folder dialog (`pickFolder('attach')`: one folder, "Work reads this folder where it is. Nothing is
+    copied.", button Add). The chip (folder icon, name, then the `~` path, whose folders above the name give way first;
+    `C:\…` and `\\server\…` paths too) shows at once and says "Checking…" while `GET /api/chat/work/attach-folder?path=`
+    runs the Work folder rule; the real path it answers replaces the one picked (a link shows its target's name), or
+    the chip goes and the reason shows ("{name} does not exist any more.", "Your home folder cannot be attached.
+    Choose a folder inside it.", "{name} holds app or agent data.", …). The same real path twice is refused ("{name}
+    is already attached."). A folder is one of the 4 and has no size; the page never lists or reads it. It goes to the
+    agent as one `resource` note after the text files and before the PDF notes (`file:///attached/<name>`): `Portato
+    folder note 1`, `name:`, `path:`, then one sentence (list, read and search the files with the file tools at that
+    path; `/attached/<name>` is only the note's label; change files there only when the user asks). The note's
+    numbered bytes count in the 90,000 and in the token estimate; it adds no image block, so picture block numbers do
+    not move. No Work rule line, no Auto root and no grant: the read tools already reach any path, and a shell
+    command or an edit there still asks in Ask and Auto. In Chat the row is off with "Work only"; a folder held on the
+    New screen when the mode turns to Chat shows "Work only" in its chip and keeps Send off. The service checks each
+    folder again in `create()` and before every prompt or queued send (Chat refused, the rule again, the same real
+    path, none twice); a failure is `attachment-refused` ("These files or folders could not be sent. Remove them and
+    try again."). The thread, the queue list, a reload and the Sessions tab show the same chip, read back from the
+    note's marker, `name:` and `path:` lines only.
+  - Thread: the user message shows its files and folders, live and after a reload, in Chat, Work, the Sessions
+    transcript and the agent view, whose find also matches file and folder names. A file chip has its name and size,
+    a folder chip its name and `~` path (read "Folder {name}, {path}"), a PDF chip its name and
+    "{n} pages · {size}" (its name read "{name}, {n} pages, {size}"). Pictures come first, in the order sent, as 48 px
+    tiles (96 × 48 for a picture wider than 2:1), then the chips on a line of their own, in one "Attached files" list.
+    A conversation that holds pictures or PDF pages on a model that does not see images shows one warning line, in
+    Chat and Work: "This model cannot see images. The images in this conversation are left out of its answers." Until
+    the turn shows work, its wait line names the pages its message carries: "Reading the conversation and 3 pages ·
+    8,087 of 121.3K tokens".
+  - Sent pictures (`arc-x/image-tile`, `arc-x/copy-action`): the view carries no bytes. A picture view has `block`, its
+    place among its prompt's image blocks (PDF pages counted, so it matches what `promptPictures` reads), and the user
+    entry has `picturesRef`: `p<promptIndex>` from disk, `live:<uuid>` for a message the host sent in this app run (the
+    host keeps those base64 strings, 64 MiB across chats, oldest ended turns read back from disk by prompt index). A
+    tile's key is `<picturesRef>.<block>`, and the store holds a picture for its key, size and message time (a rewind
+    reuses the prompt index); an entry with no ref shows "This image cannot be shown here." When a strip
+    comes within a view of its scroll box, the page's `PictureStore` asks `GET /api/sessions/:id/prompt-pictures?keys=`
+    (up to 8 keys per call, one read of `updates.jsonl` each; the host answers live keys first), reads width, height and
+    transparency from the header, and draws a few-KB WebP tile at 2x; only an open card or the viewer decodes the
+    full picture. Hover (500 ms) or keyboard focus opens Arc's hover card with the type, pixels and size, a pointer-only
+    Copy and the whole picture fitted by CSS; a click, Enter or Space opens `PictureViewer` on the message's pictures,
+    which has a Copy image button. ⌘C (Ctrl+C off macOS) copies on a focused tile or in the viewer; the card shows the
+    key only then. A copy writes `image/png` with `navigator.clipboard.write` (a JPEG is drawn to PNG first), the
+    `ClipboardItem` holding an unresolved Promise so the click or key stays the user gesture; the Edit menu's `copy`
+    event is the fallback and never empties the clipboard first.
 
   | Limit                                       | Value                                                                                     | Checked by                                                            |
   | ------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-  | attachments per message                     | 4                                                                                         | page (one queue per window, held again when a read ends); route       |
+  | attachments per message                     | 4, files and folders together                                                             | page (one queue per window, held again when a read ends); route       |
+  | folder path                                 | 1 to 4,096 characters, absolute, well-formed, no control character; each real path once   | page (host check when added); route; service in Work only             |
   | first look at a file that is not a picture  | 8,192 bytes; a NUL or bad UTF-8 = not a text file                                         | page                                                                  |
   | text file                                   | 20,000 bytes with line numbers (`N→line`, as the agent renders it; about 5,000 tokens)    | page; route                                                           |
   | message text plus all text files            | 90,000 bytes UTF-8 (the agent cuts a prompt over 100,000 bytes)                           | page; route                                                           |
@@ -1339,28 +1427,149 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   agent runs (after the 10 min idle stop, after a restart). Not drawn while either is unknown, beside a reason or the
   counter, or under 320 px of composer. The ring is the button of the Context panel (next bullet).
 - Context panel (Chat and Work): the ring (a `button`, `aria-haspopup="dialog"`, `aria-expanded`; tooltip kept), the
-  palette's "Show context and usage" and `historyActions.showContext` open it as a popover (`role="dialog"`, name
-  "Context") upward from the ring, right edge on the ring; while the ring is not drawn it hangs from the end of the
-  tools row. Esc closes it and gives focus back to the ring (to the message box when the ring is hidden). Top: "158K of
-  256K tokens · 62%" (the ring's own numbers), a bar and a list of the agent's parts ("System prompt", "Tools (42)",
-  "Messages", "Free"), the line "Compacts by itself at 85% · compacted once" with a dashed mark on the bar (under the
-  list instead when the bar cannot mark it: no window, or 0 or 100%), and a "Compact now" button (the `⋯` row's action
-  and off reasons; off, it stays focusable and reads its reason). The count of compactions is the agent's own: it grows
-  as a run starts, so a stopped or failed Compact now counts too. The parts are the agent's estimates (`messageTokens`
-  is bytes / 4), so they are scaled to the context's use (the three add up to it exactly) and the bar and the list show
-  the same numbers; the bar is `role="img"` whose name holds every part, and the list is a `<dl>`, so nothing depends
-  on color. They come from `GET /api/chat/conversations/:id/context`: `ChatService.context` asks
-  `AgentHost.contextInfo`, which sends `_x.ai/session/info` (mlx-agent v0.3.4 `agent/handlers/session.rs`,
-  `session/acp_types.rs` `ContextInfo`) only for a session loaded and guarded in the running process, under a soft 5 s
-  deadline (a miss shows no parts and keeps the agent). A cold conversation never starts or loads the agent for the
-  panel: the route answers `{used, parts: null}` (the stored use) and the panel shows a plain meter of the use and
-  "Send a message to see the parts."; a failed read looks the same, with no error text. Three placeholder rows show
-  while the first read runs; the panel reads again after each answer's end and each Compact now end while it stays
-  open. No window known: no bar, no "Free", "158K tokens". Bottom, "This conversation": Turns, Model calls, Read
-  ("2.1M tokens (1.8M from cache)"), Written, Turn time, summed by `ui/src/lib/session-usage.ts` from the stored turn
-  metrics (`turn_completed.usage` on disk), never from `x.ai/session/usage`, whose totals reset with the agent process.
-  A turn with no usage counts as a turn and adds no call and no tokens; rewound turns are not counted. No cost row:
-  "Runs on this Mac. No charge.", then "Inspect" to the Sessions page.
+  palette's "Show context and usage" and `historyActions.showContext` open it as a 40rem popover (`role="dialog"`,
+  name "Context") upward from the ring, right edge on the ring; while the ring is not drawn it hangs from the end of
+  the tools row. On open, focus goes to its ScrollArea region named "Context". Esc closes it and gives focus back to
+  the ring (to the message box when the ring is hidden, and during a manual compaction).
+  - Head: "158K of 256K tokens · 62%" (`~158K` while the use is an estimate), with "Compact now" at the top right;
+    when it is off, its reason is the tooltip and the description (the `⋯` row's action and off reasons). Compact now
+    keeps the panel open with focus on the button, and the message cells dim during the run. The use has no `~` only
+    when no answer or compaction runs, the page has a count and the route's `measured` is true
+    (`usedApprox = turn ∨ compaction ∨ ¬counted ∨ ¬measured`). A stored count is written before the answer's last
+    reply (0-65 % low on real sessions), and right after a load the agent counts by its bytes / 4 estimate (6-42 %
+    low): neither is measured. A live line's `_meta.totalTokens` moves the count only while a turn or a wake runs
+    (`countsMove` in `src/chat/agent/agent-host.ts`): the advertise the agent sends after a load carries its bytes / 4
+    restart value and no longer drops the ring.
+  - The 200-cell grid (`role="img"`, "Context window of {model}; …", the cell size in a tooltip) with the legend beside
+    it, parts in order: System prompt, Tools (n), Files and memory (`--model-2`, drawn when above 0), Summary
+    (`--model-6`, drawn when a summary item exists), Messages (the use minus the other four), In the draft (hatched),
+    Free; then the key and one status line (compacting, past, near, or "Last compacted at 12:04 · ~218K → ~30.5K
+    tokens"). System, tools, files and summary keep their sizes and Messages takes the rest; above the use the four
+    scale down to it. Files and memory and Messages open a disclosure under their legend row (closed by default; the
+    row's label is the button, described by the row's size and share, its focus lights the part; a chevron turn and a
+    fade, none under reduced motion): Rules and AGENTS.md, Skills and workflows, MCP servers; and User messages,
+    Attachments, Pictures (n), Assistant replies, Thinking, Tool calls (n), Tool results (n), Background events,
+    scaled into Messages, largest first, zero rows hidden. Sub-rows show a size, no share and no cells. While
+    compacting, the Messages and Summary cells dim; Files and memory stays. The key reads "Compacts by itself at {n}%
+    · {x} past the line" (x = window × (100 − n) %); at 0 or 100 it is the plain "Compacts by itself at {n}%"; no
+    threshold, no line. Every estimate carries `~` and is read as "about". With `parts.exact`, no part and no sub-row
+    carries `~`, but only while the use itself has none and the parts sum to it exactly (`exactOf` in
+    `ui/src/components/arc-x/context-panel/context-window.tsx`); a live count that moved since shows them with `~`.
+    The count of compactions is not shown.
+  - No parts: one "In use" part and "Send a message to see the parts."; a failed read: "Could not read the parts.
+    Open the panel again to retry."; a later cold or failed read keeps the last known parts. No window known: no grid,
+    "158K tokens", "The window of this model is not known yet."
+  - The answer is `GET /api/chat/conversations/:id/context` (`ChatService.context` in `src/chat/service.ts`). It never
+    starts or loads the agent and answers while the conversation works. Sources, first match per field:
+
+    ```
+    field                     hot (loaded in the running agent)          cold
+    ────────────────────────  ─────────────────────────────────────────  ───────────────────────────────────────────
+    every part, exact         the engine's size file of the newest turn's final call (below), when it lines up
+    used                      measured count, else the agent's           measured count, else the stored one
+    system, tools, threshold  _x.ai/session/info (soft 5 s)              context record while it holds, else the
+                                                                         session folder (+ derived threshold)
+    files, summary, kinds,    session folder (bytes / 4)                 session folder (bytes / 4)
+      counts
+    measured                  an answer's end in this load, the record   the record, else the engine's trace rows
+    ```
+
+    `AgentHost.contextInfo` sends `_x.ai/session/info` (mlx-agent `agent/handlers/session.rs`, `ContextInfo`) only
+    for a session loaded and guarded in the running process; a miss shows no parts and keeps the agent. The panel
+    reads again after each answer's end, each Compact now end, each load or unload of the conversation, and each model
+    change's start and end while it stays open.
+
+  - `measured` (`Conversation` in `src/chat/conversation.ts`): set by a `turn_completed` with `end_turn` and model
+    calls that the agent did not stop itself (no `_meta.cancellationCategory`, kept as the end's `agentStopped`), by a user turn's reply that passes the check below (`answerCounted`), by a trace count that checks out, and
+    by a reseed from disk (`seedFromDisk`: opening a conversation, reading a dropped base again, the agent's unload
+    with a page attached) when the context record holds; cleared by any new count line, a model change, a finished
+    compaction, a rewind's cut, and the agent's unload. A measured count wins over the agent's own `used` (its bytes /
+    4 restart value right after a load).
+  - Context record: `~/.mlx-node/chat/context/<id>.json` (`src/chat/context-record.ts`), mode 0600, written whole
+    through a temp file at each user turn's end, after one soft `_x.ai/session/info`. The count is the `session/prompt`
+    reply's `_meta.totalTokens`, taken only when the reply ended on the model's own answer (`stopReason` `end_turn`,
+    `max_tokens` or `refusal`, no `_meta.cancellationCategory`; `endsOnAnswer` in `src/chat/acp/messages.ts`) and
+    equals the reply's `inputTokens + outputTokens` (the last model call's prompt and output; a Stop, a turn cap or a
+    loop stop keeps an older answer's pair). A wake has no reply and writes nothing. Body `{v: 1, promptId, used,
+    model, at, parts}`; `parts` = `{system, toolCount, tools, threshold, categories}` or null; `categories` keeps only
+    the agent's own rows (Skills, Workflows, MCP servers, AGENTS.md) with their tokens and a `{n} {noun}` detail. It
+    holds while its `promptId` is the newest turn metric's, its `model` is the conversation's, and no prompt, wake,
+    answer text, thinking, tool call or finished compaction came after the newest turn end (a turn with no stored
+    end: the agent died, a wake never ended). A hot read with parts refreshes the record's parts while its prompt is
+    still the newest. Removed by delete (Chat and Work); a fork gets none. Reads and writes of one conversation run in
+    order; a write after the delete is refused.
+  - Session folder (`src/agent-sessions/context-parts.ts`, memo by each file's mtime and size; a line that does not
+    read is skipped): `chat_history.jsonl` and `tool_definitions.json`, sized by the agent's own bytes / 4 rule (765
+    per picture); `null` when the folder has no readable history, and the folder alone gives parts only with both a
+    system item and the tools file. What each item counts as: Rules and AGENTS.md, the session prefix (an untagged
+    item with no prompt index that starts `<user_info>`, or the compaction's copy of it) and `project_instructions`
+    items; Skills and workflows / MCP servers, `system_reminder` items whose text after the wrapper tag starts `The
+    following skills are available` or `The following workflows are available` / `MCP server connected`, `MCP servers
+    connected`, `MCP servers currently connecting`; Summary, the `compaction_meta` item that starts `This session is
+    being continued`; a typed prompt (and an interjection or relayed message) splits into User messages and
+    Attachments (its `<system-reminder>`, `<attached_files>`, `<file_contents>` and `<image_files>` blocks; the
+    `<user_query>` block is always the user's); Pictures, the image parts of prompts and tool results; every other
+    reminder, wake prompt and compaction item, Background events. Threshold with no agent and no record: the agent's
+    default 85 unless its env (`GROK_AUTO_COMPACT_THRESHOLD_PERCENT`, or a `GROK_CONFIG` naming the key; Work only,
+    Chat's agent gets a fixed env) or a file could set it (`config.toml`, `managed_config.toml`, `requirements.toml`,
+    `models_cache.json` in the agent home, `/etc/grok/managed_config.toml`, `/etc/grok/requirements.toml`): then
+    `null`. Remote settings and macOS managed preferences are not seen.
+  - Trace count: with no record that holds and no measured count, the engine's calls of the newest turn are read from
+    the database worker (`GET /api/metrics/context-calls`, the turn's model, from its first entry minus 1 s to its end
+    plus 3 s). The newest turn must have a stored end with `end_turn`, `max_tokens` or `refusal` and no
+    `agentStopped`, its model must be
+    the conversation's (case aside), no turn may run and nothing may come after its end. Rows that name the
+    conversation (`client_session`, `client_call = turn`): the newest `modelCalls` of them, all of one `client_turn`
+    (a turn a rewind removed can leave a call in the window); else rows naming no session
+    with the folder's tool count. Either set is taken only when its number, prompt sum and output sum equal the stored
+    turn's `modelCalls`, input and output (named rows that fail never fall back). The final call's `prompt + output`
+    is then shown as measured and written as that turn's context record. A miss is read again until a minute after the
+    turn's end, then not again for that prompt in this app run (a worker that did not answer is no miss); a hit is
+    kept by the turn's prompt id.
+  - Exact parts (`exactFromTraces`; `exactParts` in `src/chat/context-sources.ts`): when the server's size file of the
+    conversation exists (`~/.mlx-node/metrics/context/<id>.json`, below), the newest turn's final call found as above
+    names the conversation and is that file's `traceId`, the row's eight `prompt_*` kinds equal the file's messages,
+    and the history's request messages line up one to one with the engine's messages (same count, same roles), every
+    part is the engine's own size: System prompt and Tools from the file; each user message to the label its history
+    item has (Rules and AGENTS.md, Skills and workflows, MCP servers, Summary, Background events; a typed prompt's size
+    splits into User messages and Attachments in proportion to their bytes); assistant messages to Assistant replies,
+    Thinking and Tool calls; tool messages to Tool results; pictures to Pictures; the template's opener and the final
+    call's output (its `reasoning_tokens` as Thinking, the rest as Assistant replies) added. They sum to the final
+    call's `prompt + output`, which must equal the conversation's measured count; `parts.exact` is then true. When a
+    typed prompt split by bytes into two non-zero shares, `parts.bytesSplit` is true and those two rows keep their `~`
+    (the Messages total and every other row stay exact). The
+    history's request messages follow the agent's mapping: all system items fold into one leading message, each user
+    item is one message, adjacent answer items (reasoning, assistant) one assistant message, each tool result one
+    message (the engine splits the agent's result block), and the history's last answer is the final call's output.
+    An item kind with no known mapping, or a history line that does not read, gives no exact parts. Families whose
+    render the engine does not count (gemma4, k2_horizon, qianfan_ocr, hy_v4_flash, qwen4_exp) and turns before the
+    engine wrote the file show the estimates. A rewind's cut makes an older turn the newest; a call the cut turn made
+    replaced the file, so the older turn's exact parts are not taken. Deleting a conversation removes its size file.
+  - Engine sizes: native counts the prompt by kind at its one render site (`admit_paged_turn` in
+    `crates/mlx-core/src/engine/session.rs`) and returns `promptParts` on `ChatResult` and the last `ChatStreamChunk`:
+    `system, tools, user, thinking, text, toolCalls, toolResults, images` (sum = `promptTokens`), `opener` (the
+    template tokens after the last message, inside `text`) and `messages` (per message: `role`, `tokens`, `thinking`,
+    `toolCalls`, `images`; role markup counted in its message). Only a full render counts (every `/v1/messages`
+    request starts from history); a live continuation has none. Jinja families (qwen3, qwen3_moe, qwen3_5 dense and MoE, lfm2,
+    nemotron_h, muse_glimmer, deepseek_v41) count with shadow renders that swap each content field for a marker
+    (`crates/mlx-core/src/engine/prompt_parts.rs`); a template that rewrites a field, or any doubt, gives no parts.
+    Inkling2 counts through a counting `WireSink` (`render_inkling2_chat_messages_counted` in
+    `crates/mlx-core/src/tools/inkling.rs`). Pictures: the render counts their markers and the vision expansion
+    (`promptTokens` minus the rendered count) goes to the one picture message; pictures over several messages keep
+    the kinds and drop the list. A message that renders no counted token of its own (empty content, no thinking, calls
+    or pictures, e.g. an empty tool result) drops the list too, and gives no parts unless its nearest counted
+    neighbours share its role (one after it is required). The trace row keeps the eight kinds on ok rows that sum to `promptTokens`
+    (`packages/server/src/metrics-trace.ts`). After each ok `turn` call with an id-shaped session whose render was
+    counted, the server replaces `~/.mlx-node/metrics/context/<clientSession>.json`
+    (`packages/server/src/context-sizes.ts`; temp file and rename, mode 0600, folder 0700): `{v: 1, traceId, ts,
+    promptTokens, outputTokens, tools, open, messages: [{r: s|u|a|t, n, th?, tc?, im?}]}` with
+    `tools + open + Σ n = promptTokens`. Numbers, role codes and ids only; side and compact calls never touch it. The
+    server keeps at most 1,000 such files: on its first write and every 100th it removes the oldest by mtime and temp
+    files older than a minute (other clients never delete theirs).
+  - "This conversation" in one row each: Turns, Model calls, Read ("2.1M tokens (1.8M from cache)"), Written, Turn
+    time, summed by `ui/src/lib/session-usage.ts` from the stored turn metrics (`turn_completed.usage` on disk),
+    never from `x.ai/session/usage`, whose totals reset with the agent process. A turn with no usage counts as a
+    turn and adds no call and no tokens; rewound turns are not counted. No cost row and no Inspect link.
 - Model: before each message goes to the agent, the app selects the conversation's model on the engine
   (`POST /v1/messages/count_tokens` over `node:http` to 127.0.0.1 only, the token in the `x-api-key` header, a 30 min
   ceiling; `src/chat/agent/select-model.ts`). Only that model loads. While the engine loads it, the thread shows the
@@ -1400,8 +1609,14 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   | nothing known; after 3 s with no event                             | "Working…" ("Thinking…" before the first entry); "Waiting for the model…" |
 
   The link from a conversation to its engine request is exact: the agent sends `x-grok-session-id: <ACP session id>`
-  on every model request; `/v1/messages` and `/v1/responses` keep it on the traced config (`clientSession`,
-  `clientSessionOf` in `packages/server/src/turn-trace.ts`), the engine's live file lists it per turn
+  on every model request; `/v1/messages` and `/v1/responses` keep it on the traced config (`stampClient` in
+  `packages/server/src/turn-trace.ts`) only when it has the id shape: 8 to 64 letters, digits and `-` (agent ids are
+  UUIDs); any other value is dropped, so free text never reaches a trace row, the live file or a file name. The same
+  call stamps `clientCall`: `turn` when the request sends `x-grok-turn-idx` (the agent's main turns; `clientTurn` =
+  that index), `compact` when `x-grok-req-id` starts `xai-compact-`, else `side` (recap, title, memory and other
+  helper calls); a request with no valid session gets none of the three. Each trace row carries them too
+  (`clientSessionId` in `packages/server/src/metrics-trace.ts`), so the Control Panel finds a conversation's calls
+  after the agent stopped; rows written before have none. The engine's live file lists the session per turn
   (`turns[].clientSession`), and the host state lists the app engine's requests (`ChatHostState.requests`: session,
   model, phase, start, prefill counts, oldest first) on the host stream, pushed on each heartbeat. A request names this
   conversation when its session equals the conversation id. A request that named no session (an older engine, a
@@ -1424,13 +1639,13 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   with no typed turn (a model-family switch, a woken turn) shows too. While it runs the thread end shows ONE line in
   place of the wait line (never both): the `fold` orb (five dotted lines that squeeze into one bar, then the next page
   fades in; `arc-x/wait-orb/fold.ts`, a still frame under reduced motion), "Compacting the conversation", a quieter
-  note from the conversation's newest engine request since the start ("Reading 113.2K of 172.2K tokens" with the bar,
+  note from the conversation's newest engine request since the start ("Reading 111K of 168K tokens" with the bar,
   then "Writing the summary · 3,200 tokens" from the request's `generated`, nothing while it waits) and the clock from
   the start. Under the first compaction of a conversation one line says "Older messages are summarized to free space.
   This can take several minutes on a local model." Stop works as in any turn: `session/cancel` cancels the
   compaction. The agent writes the end updates to `updates.jsonl` (`_x.ai/session/update`), so the transcript reducer
   makes a `compaction` entry from them, live and from disk alike, and the marker survives a reload and an app restart:
-  "Conversation compacted · 222.8K → 31.2K tokens · 12:04" (counts only when the agent sent both), "Compaction
+  "Conversation compacted · 218K → 30.5K tokens · 12:04" (counts only when the agent sent both), "Compaction
   failed. The agent tries again." (or "Compaction failed." when it does not), "Compaction stopped." The Sessions
   transcript draws the same marker. The context ring drops through its usual path: the next update after the summary
   carries the smaller `totalTokens`.
@@ -1454,7 +1669,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   compaction line and the composer face reads Stop. Stop or Esc posts `cancel`: the host sends `session/cancel` (the
   agent cancels a compaction with no turn), or ends the run with nothing sent when the request has not gone out yet. A
   stop is a toast "Compaction stopped.", a failure an error toast "Compaction failed."; a done run leaves the marker and
-  the live region says "Conversation compacted, 41K to 9,000 tokens." The row's press closes the menu and leaves focus
+  the live region says "Conversation compacted, 40K to 8.8K tokens." The row's press closes the menu and leaves focus
   in the composer: a menu row whose action moves focus elsewhere keeps it there (`Menu` does not pull it back to its
   trigger when the panel unmounts after its exit).
 - Rewind to here (Chat: the conversation; Work: the conversation, the files, or both): a sent message has Copy and `⋯` ("Message actions") with one
@@ -1899,15 +2114,20 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   days, Previous 30 days, then months). Work in one group per folder (`groupByFolder` in `lib/conversations.ts`, the
   exact `cwd`), named by the folder's own name; two folders of one name each show the fewest parent parts that tell
   them apart, and the header's title is the `~` path. Groups order by the local day of their newest row, then by name,
-  then by path; rows are newest first and one line (a Bypass row keeps the word on a second line). A header click
+  then by path; rows are newest first and one line (a Bypass row shows only its red shield-off icon, named for screen readers). A header click
   folds its group; the folded keys stay in `localStorage` (`mlx-node:work-folded:v1`), a folded header shows a dot
   (waiting, else running) and the count, and going to a conversation in a folded group opens it (not on the window's
-  first look). An open group shows its 5 newest rows plus every running, waiting or open row, then "Show n more" (this
-  window only). The header's "+" opens New Work in that folder. Conversations started without a folder are one group,
-  "No folder" (last among the groups of its day; title "Each conversation here has its own folder in ~/Portato.";
-  its "+" starts another one). Search is flat over both modes and matches the title or the folder's own name, not the
-  folders above it; a No folder row matches "no folder". One tab stop: ↑ ↓ Home End move over headers, rows and "Show n
-  more"; → on a header opens it or reaches "+", ← folds it, and ← on a row goes to its header.
+  first look). An open group of more than 5 rows shows its 5 newest plus every running, waiting or open row (in time
+  order), then "Show more" / "Show less" (kept in `mlx-node:work-shown-all:v1`); a press keeps focus on it, and a
+  keyboard press of "Show more" or any press of "Show less" scrolls it into view. The header's "+" opens New Work in that folder. Conversations started without a folder sit
+  under "Recents" after the folders: one flat list, newest first, no fold, no cap, no "+", the label on the titles'
+  edge (its hint "Each conversation here has its own folder in ~/Portato." is the label's title and the list's
+  description). An open conversation whose row the list has not shown before (a new one, or one opened from elsewhere
+  while hidden) is scrolled into view once, unless the user scrolled or moved in the list meanwhile; a row shown when
+  the user last pressed in the list never scrolls it. Search is flat over both modes and matches the
+  title or the folder's own name, not the folders above it; a No folder row matches "no folder". One tab stop: ↑ ↓ Home
+  End move over headers, rows and "Show more"; → on a header opens it or reaches "+", ← folds it, and ← on a row goes
+  to its header.
 
 ### Work
 
@@ -1964,7 +2184,8 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   The Sessions page shows such a session by its real folder.
 - **Files.** Text files, pictures, and PDFs of up to 20 pages as in Chat (Files and photos, above): pictures and PDFs
   work for a model whose row has `images: true`, drawn in the composer and sent as the prompt's image blocks. A model
-  change keeps picture and PDF chips and holds Send as in Chat.
+  change keeps picture and PDF chips and holds Send as in Chat. Folders are Work's own (Add folder, above): the agent
+  gets the path and reads the folder where it is.
 - **The PDF tool** (`src/chat/agent/pdf-tool.ts`, `src/chat/pdf-store.ts`). A PDF of up to 320 pages that does not fit
   the message is read by the saved workflow `read-pdf`: reader agents of type `pdf-reader` read its page files 4 at a
   time, one after another, retry a group that gave no notes, and the run's report (at most 16,000 bytes, its first line
@@ -2553,6 +2774,14 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
   `no-plan-mode` "This agent version has no plan mode." and turns the chip off; the next message clears it. Until the
   stream brings the conversation the page cannot know the agent's mode, so Send, Try again and Queue wait ("Loading the
   conversation…") rather than send `plan: false`.
+- **Model switch mark** (Chat and Work). A model PATCH that changes the model pushes a `model` entry live (the agent
+  stores no `model_changed`, so a re-read from disk has none). The thread draws "Model switched to …" only right before
+  the next turn (a prompt or a wake), and only when that turn runs on another model than the turn before (its
+  `TurnMetric.model`, else its switch): several switches with no message between them draw the last one, a switch away and
+  back draws none, and switches after the last turn draw nothing until a message goes. A switch right after a
+  compaction always draws: a family switch makes the agent compact inside `session/set_model`, so the mark names the
+  compaction's cause. A switch inside a turn always draws. One derive (`shownSwitches`, `ui/src/lib/chat-turns.ts`)
+  serves the live thread and a page that syncs again.
 - **Thinking** (the Thinking effort column of `ui/src/components/arc-x/model-picker/model-picker.tsx`, Chat and
   Work). The model menu's last column: the levels of the quantization in view, one row each ("Off · Low · Medium ·
   High" for the Qwen line, two rows for a model with two), with a check on the level a pick of that quantization keeps
@@ -2931,6 +3160,7 @@ Chat and Work add, under `~/.mlx-node/chat` (0700):
 | `work-process/`                                        | the Work agent's process cwd: empty, so `$HOME` is never read as a project                                     |
 | `chat-agent/`, `chat-home/`, `chat-workspace/`, `tmp/` | the Chat agent's own home, cwd and temp folders; the agent writes its sessions there                           |
 | `composer/<id>.json`                                   | the messages queued while an answer runs (text and files) until they are sent, and the thinking level; 0600    |
+| `context/<id>.json`                                    | the context record (Context panel): counts, ids, the model id and the agent's fixed labels; 0600               |
 | `scratch-folders.json`                                 | the folders Work without a folder made: real path, device and inode numbers; 0600                              |
 | `web-ledger/<uuid>.json`                               | Chat: the normal forms of the addresses `web_fetch` may read; 0600 in a 0700 folder (see Web search providers) |
 | `never-allow.json`                                     | Work: the never-allow rules, the command words and the Work folder's real path; 0600                           |
@@ -3103,13 +3333,18 @@ when MAIN's pid is dead.
 ### The index
 
 `~/.mlx-node/dashboard.db` is **disposable**: deleting it loses nothing; it is rebuilt from the JSONL on next start.
-`SCHEMA_VERSION` is 14 (`src/db/open.ts`): `traces`, `trace_files`, and five runtime tables (`runtime_files`,
+`SCHEMA_VERSION` is 16 (`src/db/open.ts`): `traces`, `trace_files`, and five runtime tables (`runtime_files`,
 `runtime_procs`, `runtime_samples`, `runtime_sched`, `runtime_loads`). Any DDL change bumps the version; a file with
 another version, or a damaged one, is moved aside and rebuilt. Version 10 replaced `traces.prefill_tps` with
 `prefill_ms` and `prefill_tokens`; version 11 added `runtime_sched.turns`; version 12 added `traces.wait_ms`,
 `slot_ms`, `prepare_ms`, `pipelines_created` and `pipeline_create_ms`; version 14 added the ten work deltas of a
 sample to `runtime_samples` (`loading_ms`, `waiting_ms`, `prepare_ms`, `prefill_ms`, `decode_ms`, `running_ms`,
-`rate_out_tokens`, `rate_out_ms`, `rate_prefill_tokens`, `rate_prefill_ms`; NULL for a record that predates them).
+`rate_out_tokens`, `rate_out_ms`, `rate_prefill_tokens`, `rate_prefill_ms`; NULL for a record that predates them);
+version 15 added `traces.client_session`, `client_call` and `client_turn` (NULL for a row that predates them or names
+no valid session) and the index `idx_traces_client_session_ts` (`client_session`, `ts`), and ingest checks the id
+shape again (`src/ingest/traces.ts`); version 16 added `prompt_system`, `prompt_tools`, `prompt_user`,
+`prompt_thinking`, `prompt_text`, `prompt_tool_calls`, `prompt_tool_results` and `prompt_images`, kept only when all
+eight are whole counts that sum to `prompt_tokens`, else all NULL.
 
 Ingest runs on boot, then every 30 s, after a finished turn (see the live channel) and on `POST /api/ingest`. It reads
 only the tail appended since the last read of each file. Runtime series files older than 14 days are pruned after
@@ -3238,7 +3473,7 @@ yarn workspace @mlx-node/dashboard dev:shots         # PNGs, light/dark x 1180x8
   or no ack (`noAck`), or answers an error (`rpcError`). The live fixture session stores one recap after its 3rd
   answer, which the Sessions transcript draws too.
   The context ring opens the Context panel: the fake agent's `_x.ai/session/info` gives its parts from the last
-  `totalTokens` it sent (after Compact now the use drops and "compacted once" shows); a cold conversation reads "Send a
+  `totalTokens` it sent (after Compact now the use drops and "Last compacted at {time} · ~{before} → ~{after} tokens" shows); a cold conversation reads "Send a
   message to see the parts.". The live fixture session reads 61K (its turns store a growing `totalTokens`).
   The queue: send "slow" (Chat 30 s, Work 45 s), then type and press Enter to queue rows under the composer; they go
   one by one when it ends, Stop holds them (Send next sends them), and they come back held after a harness restart.
@@ -3575,8 +3810,10 @@ class of bug is deleted rather than mitigated. What remains:
   loudly instead of returning HTML labelled `text/javascript`.
 - **The folder dialog is the only main-process surface the page adds.** The renderer posts a request id; MAIN opens
   the native folder dialog for the Control Panel window only (one at a time) and answers that id with the chosen path
-  or null. Nothing else crosses: no path goes in, no file is read. An attached file is read by the page from what the
-  user picked, pasted or dropped; its path is never known (see [Chat and Work](#chat-and-work)).
+  or null. Nothing else crosses: no path goes in, no file is read. One purpose word picks the dialog (`work`, `model`,
+  `attach`). An attached file is read by the page from what the user picked, pasted or dropped; its path is never
+  known. An attached folder is known by the path the dialog answered, which the host checks; nothing in it is read
+  (see [Chat and Work](#chat-and-work)).
 - **A PDF is drawn in the page and only its drawn pages leave it.** pdf.js runs under the same CSP (no WASM, no eval)
   with its worker started from `/assets/` by the page itself, the bytes passed as `data` (no URL fetch), no system
   fonts, no XFA, and no annotation or text layer, so `enableScripting` is never read. The route takes a `pdf` item
@@ -3638,6 +3875,7 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/metrics/distributions`          | GET          | worker    | Histograms with bins chosen by the API                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `/api/metrics/speculative`            | GET          | worker    | MTP per model (acceptance per draft position; `decodeWith` / `decodeWithout` = `{tokens, ms}` sums for decode speed with and without MTP) and a trend                                                                                                                                                                                                                                                                                                           |
 | `/api/metrics/turns`                  | GET          | worker    | Turns, newest first; cursor paging (`beforeTs` + `beforeTraceId`), `limit` ≤ 2000, `traceId`, `outcome`                                                                                                                                                                                                                                                                                                                                                         |
+| `/api/metrics/context-calls`          | GET          | worker    | `model`, `from`, `to` (a window of at most 7 days) → `{calls: [{traceId, ts, promptTokens, outputTokens, reasoningTokens, promptParts, toolCount, clientSession, clientCall, clientTurn}]}`: the model's ok calls, oldest first, at most 2,000; numbers and ids only; 400 on a bad model or window (Context panel's trace count)                                                                                                                                |
 | `/api/runtime/series`                 | GET          | worker    | `from`, `to`, `bucketMs` (5 s … 1 h) → points (per bucket: samples, memory, in flight, `busyMs`, turn and token deltas, `phaseMs: { loading, waiting, prepare, prefill, decode, running }`, `rateOutTokens`, `rateOutMs`, `ratePrefillTokens`, `ratePrefillMs`; the work fields are sums, 0 for samples that predate them), scheduler deltas, processes, loads                                                                                                  |
 | `/api/runtime/live`                   | GET          | transport | `RuntimeLive` snapshot: status, supervisor, processes                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `/api/cache`                          | GET / DELETE | worker    | Cold-tier scan and daily trend over the last 30 local days (`trend[].t`, local day start) / clear all or evict older-than-N-days                                                                                                                                                                                                                                                                                                                                |
@@ -3651,8 +3889,8 @@ Common params of the metrics routes, parsed by hand: `from`, `to` (epoch ms), `m
 | `/api/sessions/:id`                   | PATCH        | worker    | Body `{title}` → `{id, title}`; 400 bad title, 404, 409 live/recent/changed                                                                                                                                                                                                                                                                                                                                                                                     |
 | `/api/sessions/:id`                   | DELETE       | worker    | `{deleted: [id, ...children]}`; 404, 409 when it or any child is live                                                                                                                                                                                                                                                                                                                                                                                           |
 | `/api/github/auth`                    | GET          | transport | `GhAuthState`: `kind` (`signed-in`, `signed-out`, `not-installed`, `outdated`, `error`), `reason`, `login`, `path`, `version`, `checkedAt`; from the cache (30 min, 1 min for `error`) or a new check. 503 with no service. See [GitHub links](#github-links)                                                                                                                                                                                                   |
-| `/api/github/auth/recheck`            | POST         | transport | No body (400). A sign-in check that starts after the call; clears the link cache; the same answer                                                                                                                                                                                                                                                                                                                                                               |
-| `/api/github/refs`                    | GET          | transport | `?ref=<owner/repo/kind/id>` repeated, 1 to 12 (else 400) → `{auth, refs}`: `refs` keyed by the exact strings sent, one entry per distinct string the scanner takes; `null` or no entry: the plain chip                                                                                                                                                                                                                                                          |
+| `/api/github/auth/recheck`            | POST         | transport | No body (400). A sign-in check that starts after the call (the token read again); the same answer                                                                                                                                                                                                                                                                                                                                                               |
+| `/api/github/refs`                    | GET          | transport | `?ref=<owner/repo/kind/id>` repeated, 1 to 12 (else 400) → `{auth, login, refs}`: `login` the account the answer was made under (null when not signed in); `refs` keyed by the exact strings sent, one entry per distinct string the scanner takes, a `GhRefResult` (`rich` with `info`, `missing`, `refused` with `resetAt`, `failed`, `unasked`); no entry: parse only                                                                                        |
 
 `/api/sessions`, `/api/sessions/:id` and its timeline read both session homes. `origin` is `agent`, `chat` (the Chat
 home) or `work` (an agent-home session the Work index `~/.mlx-node/chat/conversations.json` names). `resumeCommand` is
@@ -3662,56 +3900,59 @@ runs), not through the session routes.
 
 ### Chat routes
 
-| Route                                                      | Method | Thread    | Purpose                                                                                                                                                                                                                                                                                                                                                                                                          |
-| ---------------------------------------------------------- | ------ | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/api/chat/state`                                          | GET    | transport | `ChatHostState`: inference, the load, the models in memory, models, agent binary, both modes, providers, active turns, mode picks                                                                                                                                                                                                                                                                                |
-| `/api/chat/conversations`                                  | GET    | worker    | `?mode=chat\|work` → `{conversations: ConversationRow[]}`                                                                                                                                                                                                                                                                                                                                                        |
-| `/api/chat/conversations`                                  | POST   | transport | `{mode, text, modelId?, cwd?, noFolder?, draft?, attachments?, plan?, thinking?}` → 201 `{conversation, turnId}`; starts the first turn; `noFolder: true` (Work, never with `cwd`) runs in a new folder of `~/Portato`, 409 `folder-not-made`; `draft` (Work) applies its picked mode; `plan` Work only; `thinking` one of `none`, `low`, `medium`, `high`, `max`                                                |
-| `/api/chat/conversations/:id/prompt`                       | POST   | transport | `{text, attachments?, plan?, whenBusy?}` → 202 `{turnId}`; busy: `{queued}`, `{steered}` (`'now'`); `plan` Work only, 400 in Chat; 409 `queue-full`, `steer-busy`                                                                                                                                                                                                                                                |
-| `/api/chat/conversations/:id/queue/:qid`                   | PATCH  | transport | `{text}` (the row's new text, its edit ends) or `{editing}` → `{}`; 404 for a row that is gone                                                                                                                                                                                                                                                                                                                   |
-| `/api/chat/conversations/:id/queue/:qid`                   | DELETE | transport | no body → `{}`; Remove                                                                                                                                                                                                                                                                                                                                                                                           |
-| `/api/chat/conversations/:id/queue`                        | DELETE | transport | no body → `{}`; Clear                                                                                                                                                                                                                                                                                                                                                                                            |
-| `/api/chat/conversations/:id/queue/release`                | POST   | transport | no body → `{}`; Send next: the hold ends, the first row goes when the conversation is free                                                                                                                                                                                                                                                                                                                       |
-| `/api/chat/conversations/:id/queue/:qid/send`              | POST   | transport | `{how: "now"}` → `{steered: true}`; Send now, Work only (prompt's `whenBusy: 'now'` alike); 409 `steer-*`; 503 `steer-late`, the row stays; 404 a row that is gone                                                                                                                                                                                                                                               |
-| `/api/chat/conversations/:id/cancel`                       | POST   | transport | → `{cancelled}`                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `/api/chat/conversations/:id/compact`                      | POST   | transport | no body → 202 `{}` once the run started; the end is the stream's `compaction` `end`; 409 `conversation-busy` (turn, wake, run, op); 503 `inference-stopped`                                                                                                                                                                                                                                                      |
-| `/api/chat/conversations/:id/rewind/plan`                  | POST   | transport | `{entry, ts}` → `{token, removes, background, helpers, attachments, files, filesMore}` (Work: the agent's dry run); 409 `rewind-not-point`, `rewind-changed` (the entry at that place is another message), `rewind-goal` (the open goal began after it), `conversation-busy`, `engine-lost`; Work 503 `inference-stopped`, `agent-slow` (soft 20 s), `load-slow`                                                 |
-| `/api/chat/conversations/:id/rewind`                       | POST   | transport | `{token, mode: "all" \| "conversation" \| "files"}` (Chat: `conversation` only) → 202 `{}` once started; its end is the `rewind` event; 409 `rewind-changed`, `conversation-busy`, `engine-lost`; 503 `inference-stopped`                                                                                                                                                                                        |
-| `/api/chat/conversations/:id/fork`                         | POST   | transport | `{}` or `{entry, ts}` → `{id}` of the copy once it is on disk (Work: in the index); 409 `fork-changed` (another entry at `entry`), `fork-not-point`, `conversation-busy`, `engine-lost`; 503 `agent-slow` (soft 60 s)                                                                                                                                                                                            |
-| `/api/chat/conversations/:id/recap`                        | POST   | transport | no body → 202 `{}` once the wait started; its state and end ride the stream's `recap` events; 409 `conversation-busy` (turn, wake, history op, another recap); 503 `inference-stopped`                                                                                                                                                                                                                           |
-| `/api/chat/conversations/:id/goal`                         | POST   | transport | `{action}` (`pause`, `resume`, `clear`) → 202 `{turnId}` (the agent's `/goal <action>`) or `{stopped: true}` (Pause while an answer runs is Stop); 400 in Chat; 409 `conversation-busy` (Resume, Clear while busy)                                                                                                                                                                                               |
-| `/api/chat/conversations/:id/context`                      | GET    | transport | → `{used, parts}`: the agent's parts (`_x.ai/session/info`, soft 5 s) while loaded, else `parts: null` and the stored use; never starts the agent; answers while it works                                                                                                                                                                                                                                        |
-| `/api/chat/conversations/:id/runs/:runId/stop`             | POST   | transport | no body → `{}`; Stop run of one live workflow run; 404 "No such run." when the host does not hold it; 409 when the agent rejects the stop, 503 when its reply does not come                                                                                                                                                                                                                                      |
-| `/api/chat/conversations/:id/tasks/:taskId/stop`           | POST   | transport | no body → `{}`; Stop of one live command or monitor (`_x.ai/task/kill`, soft 10 s); 404 "No such task." when not live; 503 when the agent errs or does not answer                                                                                                                                                                                                                                                |
-| `/api/chat/conversations/:id/subagents/:childId/stop`      | POST   | transport | no body → `{}`; Stop of one of the conversation's own subagents; 404 "No such subagent." when it is not running here; 503 when the agent's reply does not come                                                                                                                                                                                                                                                   |
-| `/api/chat/conversations/:id/subagents/:childId/message`   | POST   | transport | `{text}` (at most 100,000 characters) → `{result}`, how the send ended; 404 "No such subagent." when it is not running here or the agent refused it as gone                                                                                                                                                                                                                                                      |
-| `/api/chat/conversations/:id/subagents/:childId/watch`     | POST   | transport | `{window}` → `{childId, attempts, entries, live}`: the Agent view; while `live`, the stream's `agent-entries` events for `window` carry its later ops; 404 "No such subagent." (not the conversation's own); 409 a third live view in one window                                                                                                                                                                 |
-| `/api/chat/conversations/:id/subagents/:childId/watch`     | DELETE | transport | `?window=<id>`, no body → `{}`; the view closed; 404 "No such subagent." (not the conversation's own)                                                                                                                                                                                                                                                                                                            |
-| `/api/chat/conversations/:id/schedules/:scheduleId/delete` | POST   | transport | no body → `{}`; Delete of one schedule the transcript lists (`_x.ai/scheduler/delete`, soft 10 s), the conversation loaded first when no running agent holds it; 404 "No such schedule." when not listed or the agent no longer holds it; 409 `engine-lost`; 503 `load-slow`, or when the agent errs or does not answer                                                                                          |
-| `/api/chat/conversations/:id/interactions/:iid`            | POST   | transport | `{optionId}` (`{optionId: 'reject-once', note}`: Deny with a note of at most 4,000 characters), `{never: 'short' \| 'exact'}` (Never allow: Deny, then the rule is saved; → `{never: {saved, ruleId?, words?}}`), `{decision, feedback?}`, `{answers}`, `{reply, answers?}` (a question), `{mcp: 'accept', values}` (`{fields}` when refused; a link: no `values`) or `{mcp: 'decline'}`; Work only; 404 in Chat |
-| `/api/chat/conversations/:id/never`                        | GET    | transport | → `{folder, rules: [{id, words, at}]}`: the never-allow rules of the Work folder, oldest first; 404 in Chat                                                                                                                                                                                                                                                                                                      |
-| `/api/chat/conversations/:id/never/:ruleId`                | DELETE | transport | no body → `{}`; removes the rule; 404 "No such rule."; 500 when the rule file was not written (the rule stays)                                                                                                                                                                                                                                                                                                   |
-| `/api/chat/conversations/:id/permission-mode`              | POST   | transport | `{mode, up}` → `{mode}`; Work only; 409 `card-open` or `mode-changed`; 503 if a line write fails: see [Chat and Work](#chat-and-work)                                                                                                                                                                                                                                                                            |
-| `/api/chat/drafts/:draft/permission-mode`                  | POST   | transport | `{mode, up, cwd?, noFolder?, temp?}` → `{mode}`; the New Work screen's pick; `up: true` needs `cwd` or `noFolder: true`, never both; 409 `mode-changed` or `temp-unnamed`                                                                                                                                                                                                                                        |
-| `/api/chat/work/hooks`                                     | GET    | transport | `?cwd=` or `?noFolder=1` → `{userHooks}`; the folder rule of create first (none for `noFolder`)                                                                                                                                                                                                                                                                                                                  |
-| `/api/chat/work/git`                                       | GET    | transport | `?cwd=` → `{kind: 'not-git' \| 'no-git' \| 'slow'}` or `{kind: 'repo', top, head, branches, total, busy, changes}`; `head` `{branch}`, `{detached}` or `{unborn}`; a branch `{name, at, current, elsewhere}`; `changes` the uncommitted change count, null when unknown; 400 `cwd-invalid` (the folder rule first)                                                                                               |
-| `/api/chat/work/git/switch`                                | POST   | transport | exactly `{cwd, branch}` (branch 1–1,024 characters) → `{outcome: 'switched', git}` or `{outcome: 'refused' \| 'timeout', text, git}`; 400 `cwd-invalid`; 404 `branch-unknown`; 409 `folder-busy`, `dirty`, `status-unknown`, `git-unavailable`                                                                                                                                                                   |
-| `/api/chat/work/settings`                                  | GET    | transport | `{claudeCode}`: the app-wide Work settings                                                                                                                                                                                                                                                                                                                                                                       |
-| `/api/chat/work/settings`                                  | PUT    | transport | exactly `{claudeCode: boolean}` → `{claudeCode}`; saved first, then the Work host goes stale                                                                                                                                                                                                                                                                                                                     |
-| `/api/chat/conversations/:id`                              | PATCH  | transport | `{title}`, `{modelId}` or `{thinking}` → `ConversationInfo`; `{thinking}` also while an answer runs                                                                                                                                                                                                                                                                                                              |
-| `/api/chat/conversations/:id`                              | DELETE | transport | → `{}`; open streams end with `gone`                                                                                                                                                                                                                                                                                                                                                                             |
-| `/api/chat/agent`                                          | POST   | transport | `{action: 'restart', mode?}` or `{action: 'install'}` → `ChatHostState`                                                                                                                                                                                                                                                                                                                                          |
-| `/api/chat/engine/unload`                                  | POST   | transport | no body → `{unloaded: string[]}`; 409 `engine-busy` while an answer, a workflow or a load runs                                                                                                                                                                                                                                                                                                                   |
+| Route                                                      | Method | Thread    | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------------------- | ------ | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/api/chat/state`                                          | GET    | transport | `ChatHostState`: inference, the load, the models in memory, models, agent binary, both modes, providers, active turns, mode picks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `/api/chat/conversations`                                  | GET    | worker    | `?mode=chat\|work` → `{conversations: ConversationRow[]}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `/api/chat/conversations`                                  | POST   | transport | `{mode, text, modelId?, cwd?, noFolder?, draft?, attachments?, plan?, thinking?}` → 201 `{conversation, turnId}`; starts the first turn; `noFolder: true` (Work, never with `cwd`) runs in a new folder of `~/Portato`, 409 `folder-not-made`; `draft` (Work) applies its picked mode; `plan` Work only; `thinking` one of `none`, `low`, `medium`, `high`, `max`                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `/api/chat/conversations/:id/prompt`                       | POST   | transport | `{text, attachments?, plan?, whenBusy?}` → 202 `{turnId}`; busy: `{queued}`, `{steered}` (`'now'`); `plan` Work only, 400 in Chat; 409 `queue-full`, `steer-busy`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `/api/chat/conversations/:id/queue/:qid`                   | PATCH  | transport | `{text}` (the row's new text, its edit ends) or `{editing}` → `{}`; 404 for a row that is gone                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `/api/chat/conversations/:id/queue/:qid`                   | DELETE | transport | no body → `{}`; Remove                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `/api/chat/conversations/:id/queue`                        | DELETE | transport | no body → `{}`; Clear                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `/api/chat/conversations/:id/queue/release`                | POST   | transport | no body → `{}`; Send next: the hold ends, the first row goes when the conversation is free                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `/api/chat/conversations/:id/queue/:qid/send`              | POST   | transport | `{how: "now"}` → `{steered: true}`; Send now, Work only (prompt's `whenBusy: 'now'` alike); 409 `steer-*`; 503 `steer-late`, the row stays; 404 a row that is gone                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `/api/chat/conversations/:id/cancel`                       | POST   | transport | → `{cancelled}`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `/api/chat/conversations/:id/compact`                      | POST   | transport | no body → 202 `{}` once the run started; the end is the stream's `compaction` `end`; 409 `conversation-busy` (turn, wake, run, op); 503 `inference-stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `/api/chat/conversations/:id/rewind/plan`                  | POST   | transport | `{entry, ts}` → `{token, removes, background, helpers, attachments, files, filesMore}` (Work: the agent's dry run); 409 `rewind-not-point`, `rewind-changed` (the entry at that place is another message), `rewind-goal` (the open goal began after it), `conversation-busy`, `engine-lost`; Work 503 `inference-stopped`, `agent-slow` (soft 20 s), `load-slow`                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `/api/chat/conversations/:id/rewind`                       | POST   | transport | `{token, mode: "all" \| "conversation" \| "files"}` (Chat: `conversation` only) → 202 `{}` once started; its end is the `rewind` event; 409 `rewind-changed`, `conversation-busy`, `engine-lost`; 503 `inference-stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `/api/chat/conversations/:id/fork`                         | POST   | transport | `{}` or `{entry, ts}` → `{id}` of the copy once it is on disk (Work: in the index); 409 `fork-changed` (another entry at `entry`), `fork-not-point`, `conversation-busy`, `engine-lost`; 503 `agent-slow` (soft 60 s)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `/api/chat/conversations/:id/recap`                        | POST   | transport | no body → 202 `{}` once the wait started; its state and end ride the stream's `recap` events; 409 `conversation-busy` (turn, wake, history op, another recap); 503 `inference-stopped`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `/api/chat/conversations/:id/goal`                         | POST   | transport | `{action}` (`pause`, `resume`, `clear`) → 202 `{turnId}` (the agent's `/goal <action>`) or `{stopped: true}` (Pause while an answer runs is Stop); 400 in Chat; 409 `conversation-busy` (Resume, Clear while busy)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `/api/chat/conversations/:id/context`                      | GET    | transport | → `{used, measured, parts}`: `parts` = `{systemTokens, toolCount, toolTokens, autoCompactPercent, files, summaryTokens, kinds, counts, exact}`; system, tools and threshold from `_x.ai/session/info` (soft 5 s) while loaded, else the context record while it holds, else the session folder; files, summary, kinds and counts from the session folder; every part the engine's exact size (`exact: true`) when its size file of the newest turn's final call lines up; `null` with neither agent, record nor folder parts; `used` the measured count when `measured`, else the agent's when loaded, else the stored one; `measured` from an answer's end in the current load, the context record, or the newest turn's trace rows (see Context panel); never starts the agent; answers while it works |
+| `/api/chat/conversations/:id/runs/:runId/stop`             | POST   | transport | no body → `{}`; Stop run of one live workflow run; 404 "No such run." when the host does not hold it; 409 when the agent rejects the stop, 503 when its reply does not come                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `/api/chat/conversations/:id/tasks/:taskId/stop`           | POST   | transport | no body → `{}`; Stop of one live command or monitor (`_x.ai/task/kill`, soft 10 s); 404 "No such task." when not live; 503 when the agent errs or does not answer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `/api/chat/conversations/:id/subagents/:childId/stop`      | POST   | transport | no body → `{}`; Stop of one of the conversation's own subagents; 404 "No such subagent." when it is not running here; 503 when the agent's reply does not come                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `/api/chat/conversations/:id/subagents/:childId/message`   | POST   | transport | `{text}` (at most 100,000 characters) → `{result}`, how the send ended; 404 "No such subagent." when it is not running here or the agent refused it as gone                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `/api/chat/conversations/:id/subagents/:childId/watch`     | POST   | transport | `{window}` → `{childId, attempts, entries, live}`: the Agent view; while `live`, the stream's `agent-entries` events for `window` carry its later ops; 404 "No such subagent." (not the conversation's own); 409 a third live view in one window                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `/api/chat/conversations/:id/subagents/:childId/watch`     | DELETE | transport | `?window=<id>`, no body → `{}`; the view closed; 404 "No such subagent." (not the conversation's own)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `/api/chat/conversations/:id/schedules/:scheduleId/delete` | POST   | transport | no body → `{}`; Delete of one schedule the transcript lists (`_x.ai/scheduler/delete`, soft 10 s), the conversation loaded first when no running agent holds it; 404 "No such schedule." when not listed or the agent no longer holds it; 409 `engine-lost`; 503 `load-slow`, or when the agent errs or does not answer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `/api/chat/conversations/:id/interactions/:iid`            | POST   | transport | `{optionId}` (`{optionId: 'reject-once', note}`: Deny with a note of at most 4,000 characters), `{never: 'short' \| 'exact'}` (Never allow: Deny, then the rule is saved; → `{never: {saved, ruleId?, words?}}`), `{decision, feedback?}`, `{answers}`, `{reply, answers?}` (a question), `{mcp: 'accept', values}` (`{fields}` when refused; a link: no `values`) or `{mcp: 'decline'}`; Work only; 404 in Chat                                                                                                                                                                                                                                                                                                                                                                                         |
+| `/api/chat/conversations/:id/never`                        | GET    | transport | → `{folder, rules: [{id, words, at}]}`: the never-allow rules of the Work folder, oldest first; 404 in Chat                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `/api/chat/conversations/:id/never/:ruleId`                | DELETE | transport | no body → `{}`; removes the rule; 404 "No such rule."; 500 when the rule file was not written (the rule stays)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `/api/chat/conversations/:id/permission-mode`              | POST   | transport | `{mode, up}` → `{mode}`; Work only; 409 `card-open` or `mode-changed`; 503 if a line write fails: see [Chat and Work](#chat-and-work)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `/api/chat/drafts/:draft/permission-mode`                  | POST   | transport | `{mode, up, cwd?, noFolder?, temp?}` → `{mode}`; the New Work screen's pick; `up: true` needs `cwd` or `noFolder: true`, never both; 409 `mode-changed` or `temp-unnamed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `/api/chat/work/hooks`                                     | GET    | transport | `?cwd=` or `?noFolder=1` → `{userHooks}`; the folder rule of create first (none for `noFolder`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `/api/chat/work/git`                                       | GET    | transport | `?cwd=` → `{kind: 'not-git' \| 'no-git' \| 'slow'}` or `{kind: 'repo', top, head, branches, total, busy, changes}`; `head` `{branch}`, `{detached}` or `{unborn}`; a branch `{name, at, current, elsewhere}`; `changes` the uncommitted change count, null when unknown; 400 `cwd-invalid` (the folder rule first)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `/api/chat/work/attach-folder`                             | GET    | transport | exactly `?path=` once → `{ok: true, path, name}` (the real path and its name) or `{ok: false, problem}`, `problem` one of `bad-path` (a path text the app does not take) and the folder rule's problems; 200 both ways                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `/api/chat/work/git/switch`                                | POST   | transport | exactly `{cwd, branch}` (branch 1–1,024 characters) → `{outcome: 'switched', git}` or `{outcome: 'refused' \| 'timeout', text, git}`; 400 `cwd-invalid`; 404 `branch-unknown`; 409 `folder-busy`, `dirty`, `status-unknown`, `git-unavailable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `/api/chat/work/settings`                                  | GET    | transport | `{claudeCode}`: the app-wide Work settings                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `/api/chat/work/settings`                                  | PUT    | transport | exactly `{claudeCode: boolean}` → `{claudeCode}`; saved first, then the Work host goes stale                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `/api/chat/conversations/:id`                              | PATCH  | transport | `{title}`, `{modelId}` or `{thinking}` → `ConversationInfo`; `{thinking}` also while an answer runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `/api/chat/conversations/:id`                              | DELETE | transport | → `{}`; open streams end with `gone`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `/api/chat/agent`                                          | POST   | transport | `{action: 'restart', mode?}` or `{action: 'install'}` → `ChatHostState`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `/api/chat/engine/unload`                                  | POST   | transport | no body → `{unloaded: string[]}`; 409 `engine-busy` while an answer, a workflow or a load runs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 Bodies hold exactly the listed fields: any other field (`_meta`, `mcpServers`, `pluginDirs`, `env`, …) is 400. Text is
 1–100,000 characters (413 above); text whose first non-space character is `/` is a slash command: a name the agent
 would not read, an app command, a blocked or a hidden built-in is 400 with `reason: 'slash-text'` ("No such command
 here.") at the route; the service then refuses what the conversation's mode and the agent's list do not allow
 (Slash commands, above), so such text never reaches the agent. `attachments` is a list of `{kind: 'file', name, text}`,
-`{kind: 'image', mediaType: 'image/png' | 'image/jpeg', data}` (base64, no `data:` prefix) and `{kind: 'pdf', name,
-images}` (1 to 20 base64 JPEG pages, in order); an empty list is no list, and an item that breaks a limit of [Chat and
-Work](#chat-and-work) is 400 with `reason: 'attachment-refused'` ("The attached files were refused."); a text file
-whose first line is a PDF note's first line is refused too. The service refuses a picture or a PDF for a model whose
+`{kind: 'image', mediaType: 'image/png' | 'image/jpeg', data}` (base64, no `data:` prefix), `{kind: 'pdf', name,
+images}` (1 to 20 base64 JPEG pages, in order) and `{kind: 'folder', path}`; an empty list is no list, and an item
+that breaks a limit of [Chat and Work](#chat-and-work) is 400 with `reason: 'attachment-refused'` ("The attached files
+or folders were refused."); a text file whose first line is a PDF note's or a folder note's first line is refused
+too, and so is the same folder path twice. The service refuses a folder in Chat, and in Work one that fails the
+folder rule again or whose real path is not the path sent, the same way, in `create()` and before each prompt. The service refuses a picture or a PDF for a model whose
 row is not `images: true` the same way, in Chat and Work; images past the 40 MiB store or the conversation image cap
 (64, or 4 on Flash Next) are 409 `pictures-full`. A `pdf` item may instead be `{kind: 'pdf', name, stage, pages}` (a stage id and 1 to
 320 pages; one such item per message): the service takes it only in Work while the PDF tool is there, for a model that
@@ -3804,6 +4045,14 @@ does every `web_fetch`; otherwise the search provider does.
   request is read; it is removed with the session and at host close, and a start removes the files of sessions the
   host does not know. Any other address, or no readable file, is `WEB_ERROR blocked`: a tool error, so the answer
   goes on.
+- **A long page is read in parts.** `web_fetch` takes `offset` (a whole number, 0 to 500,000, digits in a string
+  too; default 0) and returns at most 12,000 characters and 16,000 bytes of the page from there
+  (`src/chat/web/normalize.ts` `pageText`; the page itself is kept to its first 500,000 characters, and Exa is asked
+  for that many). A part that is not the whole page has the line `part: characters A-B of N; next offset B`, or
+  `...; end of page` for the last part; an offset inside a surrogate pair moves back one, and one past the end gives
+  an empty last part. Each call asks the provider again: the app keeps no copy of the page (Firecrawl answers a repeat
+  from its own cache). The Chat row shows "A–B of N". A transcript stored before `offset` holds
+  `note: cut at 12000 characters`; it still reads as a cut page with no part.
 - **The Web Search page**: the Use panel's second list, "Crawler · One at a time", shows Firecrawl only with a key,
   and Off (its note says who reads pages then); with no key "Add a Firecrawl key below." stands in place of the list.
   Both lists are locked while the Keychain is down.

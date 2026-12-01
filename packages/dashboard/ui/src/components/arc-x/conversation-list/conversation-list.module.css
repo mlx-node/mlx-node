@@ -28,6 +28,14 @@
   font-weight: 500;
 }
 
+.groupLabel[data-inset] {
+  padding-inline-start: calc(var(--space-1) + var(--space-3) + 14px);
+}
+
+.group:has(> .head) + .group > .groupLabel {
+  padding-top: var(--space-5);
+}
+
 .head {
   position: relative;
   display: grid;
@@ -177,7 +185,7 @@
 .more {
   --focus-outline-offset: -2px;
   display: flex;
-  min-height: var(--row-height-dense);
+  min-height: var(--row-height);
   align-items: center;
   border: 0;
   border-radius: var(--radius-control);
@@ -185,10 +193,16 @@
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   text-align: start;
   cursor: pointer;
   transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+/* Scrolled into view clear of the docked scroller's 28px edge fade. */
+.row,
+.more {
+  scroll-margin-block: var(--space-8);
 }
 
 .more:hover {
@@ -297,17 +311,6 @@
 
 .permission[data-permission-mode='bypass'] {
   color: var(--danger);
-}
-
-.folder[data-loud] {
-  display: flex;
-  min-width: 0;
-}
-
-.permissionWord {
-  flex: none;
-  white-space: pre;
-  color: color-mix(in oklab, var(--danger) 84%, var(--foreground));
 }
 
 .folder {

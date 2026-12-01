@@ -21,9 +21,9 @@ const goodInfo = {
   systemPromptTokens: 1,
   toolDefinitionsTokens: 1,
   usageCategories: [
-    { label: 'Skills', detail: '1 skill' },
-    { label: 'Workflows', detail: '1 workflow' },
-    { label: 'MCP servers', detail: '1 server' },
+    { label: 'Skills', detail: '1 skill', tokens: 94 },
+    { label: 'Workflows', detail: '1 workflow', tokens: 119 },
+    { label: 'MCP servers', detail: '1 server', tokens: 61 },
   ],
   used: null,
   total: null,
@@ -80,6 +80,11 @@ describe('readSessionInfo: the Context panel numbers', () => {
       compactionCount: 0,
       autoCompactThresholdPercent: 85,
       turnIndex: 1,
+      usageCategories: [
+        { label: 'Skills', detail: '1 skill', tokens: 94 },
+        { label: 'Workflows', detail: '1 workflow', tokens: 119 },
+        { label: 'MCP servers', detail: '1 server', tokens: 61 },
+      ],
     });
   });
 

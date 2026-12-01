@@ -53,13 +53,18 @@
   max-width: 100%;
 }
 
+/* The mark's bottom sits on the name's baseline, then moves up to the middle of its cap height. Layout containment
+   keeps a monogram's letters from giving the mark a baseline of its own. */
 .triggerMark {
   position: relative;
   display: inline-grid;
   width: 15px;
   height: 15px;
   flex: none;
+  align-self: baseline;
   overflow: clip;
+  contain: layout;
+  translate: 0 calc(50% - 0.5cap);
 }
 
 .triggerMarkLayer {
@@ -70,17 +75,19 @@
 }
 
 .mark {
-  display: block;
   width: 100%;
   height: 100%;
 }
 
+/* Full height and centred inside, so it stays where `center` puts it while it gives the mark its baseline. */
 .triggerText {
   position: relative;
   display: inline-flex;
+  height: 100%;
   min-width: 0;
   max-width: 100%;
   flex: 0 1 auto;
+  align-self: baseline;
   align-items: center;
   overflow: clip;
 }
@@ -159,25 +166,14 @@
   background: var(--warning);
 }
 
-/* Work: an effort suffix with no room beside the name wraps to a clipped second line, so it goes before the name shortens. */
-.trigger[data-crowded] .triggerText {
-  align-self: stretch;
-}
-
+/* Work: an effort suffix with no room beside the name wraps to a second line that .triggerText clips, so it goes before
+   the name shortens. One line tall, so the name stays centred and its first item stays the name. */
 .trigger[data-crowded] .triggerInner:not(.measure) {
-  align-self: stretch;
+  height: 1lh;
   flex-wrap: wrap;
   align-content: flex-start;
   align-items: center;
   row-gap: var(--space-2);
-  overflow: clip;
-}
-
-.trigger[data-crowded] .triggerInner:not(.measure)::before {
-  width: 0;
-  height: var(--control-height-sm);
-  margin-inline-end: calc(var(--space-1-5) * -1);
-  content: '';
 }
 
 .trigger[data-crowded] .triggerEffort[data-dropped] {

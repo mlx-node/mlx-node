@@ -20,6 +20,8 @@ export const SNIPPET_CHARS = 500;
 export const SEARCH_TEXT_CHARS = 6_000;
 export const PAGE_CHARS = 12_000;
 export const PAGE_BYTES = 16_000;
+/** The most of one page any offset reaches; past it the page reads as ended. */
+export const PAGE_MAX_CHARS = 500_000;
 export const REDACTED = '[redacted]';
 
 /** C0 controls except `\n` and `\t`, DEL, C1 controls, zero-width and bidi marks, the byte order mark. */
@@ -202,14 +204,21 @@ export function pageText(
   title: unknown,
   markdown: unknown,
   keys: readonly string[],
+  offset = 0,
 ): string {
-  const body = redactKeys(collapseBlankLines(cleanText(typeof markdown === 'string' ? markdown : '')).trim(), keys);
-  if (body === '') return formatErrorText('no-content', provider);
-  const capped = capBytes(capChars(body, PAGE_CHARS), PAGE_BYTES);
+  const whole = redactKeys(collapseBlankLines(cleanText(typeof markdown === 'string' ? markdown : '')).trim(), keys);
+  if (whole === '') return formatErrorText('no-content', provider);
+  const body = capChars(whole, PAGE_MAX_CHARS);
+  let start = Math.min(offset, body.length);
+  const at = body.charCodeAt(start);
+  // An offset the model chose may fall inside a surrogate pair.
+  if (start > 0 && at >= 0xdc00 && at <= 0xdfff) start -= 1;
+  const text = capBytes(capChars(body.slice(start), PAGE_CHARS), PAGE_BYTES);
+  const end = start + text.length;
   return formatPageText(provider, {
     url,
     title: field(title, TITLE_CHARS, keys),
-    cut: capped.length < body.length,
-    text: capped,
+    part: start === 0 && end === body.length ? null : { start, end, total: body.length },
+    text,
   });
 }

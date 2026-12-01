@@ -1,10 +1,13 @@
+/* The line is trimmed to the cap height and centred, so the letters' cap middle is the tile's middle. */
 .monogram {
-  display: grid;
-  place-items: center;
+  display: block;
+  align-content: center;
   border-radius: var(--radius-mark);
   background: color-mix(in oklab, var(--foreground) 10%, transparent);
   color: var(--foreground);
   font-size: calc(var(--text-xs) * 0.75);
   font-weight: 700;
   line-height: 1;
+  text-align: center;
+  text-box: trim-both cap alphabetic;
 }

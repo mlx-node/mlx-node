@@ -165,6 +165,7 @@ describe('sticky page header', () => {
     const row = Number(cssValue(cssRules('shell/page.module.css'), '.titleRow[data-sticky]', 'z-index'));
     const overlays = new Set([
       'components/arc/combobox/combobox.module.css .popover',
+      'components/arc/hover-card/hover-card.module.css .card',
       'components/arc/popover/popover.module.css .content',
       'components/arc/select/select.module.css .content',
       'components/arc/tooltip/tooltip.module.css .tooltip',

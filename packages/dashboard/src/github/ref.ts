@@ -1,7 +1,7 @@
 /**
- * The argument scanner: a page key `owner/repo/kind/id` is checked character by character before any part of it
- * reaches a `gh` argument. A key it rejects is never run, never cached and never named in an answer. No part it takes
- * can start with `-` or hold `/`, `%`, `?`, `#`, `@`, `{`, `}`, a space or a control character.
+ * The scanner: a page key `owner/repo/kind/id` is checked character by character before any part of it reaches a
+ * GraphQL variable or an API path. A key it rejects is never asked and never named in an answer. No part it takes can
+ * start with `-` or hold `/`, `%`, `?`, `#`, `@`, `{`, `}`, a space or a control character.
  */
 
 export type GhRefParts =
@@ -117,10 +117,10 @@ export function parseRefKey(key: string): GhRefParts | null {
 }
 
 /**
- * The host cache's key: owner and repo lower-cased (GitHub does not tell them apart), so `pull` and `issue` of one
- * number, and two spellings of one repository, share one lookup.
+ * The key of one lookup in a batch: owner and repo lower-cased (GitHub does not tell them apart), so `pull` and
+ * `issue` of one number, and two spellings of one repository, share one.
  */
-export function refCacheKey(parts: GhRefParts): string {
+export function refLookupKey(parts: GhRefParts): string {
   const repo = `${parts.owner.toLowerCase()}/${parts.repo.toLowerCase()}`;
   switch (parts.kind) {
     case 'number':

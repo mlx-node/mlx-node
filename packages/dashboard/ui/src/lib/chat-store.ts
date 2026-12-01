@@ -154,6 +154,42 @@ function endOf(end: Partial<TurnEnd>): NonNullable<ConversationState['lastEnd']>
   return out;
 }
 
+function plainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/** Deep equality of plain JSON data; anything else counts as different. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index += 1) if (!sameJson(a[index], b[index])) return false;
+    return true;
+  }
+  if (!plainObject(a) || !plainObject(b)) return false;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (const key of keys) if (!Object.hasOwn(b, key) || !sameJson(a[key], b[key])) return false;
+  return true;
+}
+
+/**
+ * `next`, with each entry deep-equal to the one at its index in `prev` replaced by `prev`'s (`prev` itself when all
+ * are): a sync re-sends every entry as a new object, and a row redraws when its entry is not the same object.
+ */
+function keptEntries(prev: readonly TranscriptEntry[], next: readonly TranscriptEntry[]): TranscriptEntry[] {
+  let same = prev.length === next.length;
+  const out = next.map((entry, index) => {
+    const old = prev[index];
+    if (old !== undefined && sameJson(old, entry)) return old;
+    same = false;
+    return entry;
+  });
+  return same ? (prev as TranscriptEntry[]) : out;
+}
+
 /** The next state, or `'resync'` when the event cannot be applied (no `sync` yet, or a `seq` gap). */
 export function applyConversationEvent(
   state: ConversationState | null,
@@ -163,7 +199,10 @@ export function applyConversationEvent(
     return {
       seq: event.seq,
       conversation: event.conversation,
-      entries: [...event.entries],
+      entries:
+        state !== null && state.conversation.id === event.conversation.id
+          ? keptEntries(state.entries, event.entries)
+          : [...event.entries],
       turns: [...event.turns],
       turn: event.turn,
       interactions: [...event.interactions],
@@ -390,23 +429,79 @@ export interface ChatHostSnapshot {
   conversationsVersion: number;
 }
 
-/** The Chat host state stream. It stays open while the window is hidden; a reconnect re-opens it. */
-export function createChatHostStore(): ChatStore<ChatHostSnapshot> {
+/**
+ * `next`, with every array or object deep-equal to the one at the same place in `prev` replaced by `prev`'s: `prev`
+ * itself when nothing differs. Only plain JSON data is compared; anything else counts as changed.
+ */
+function keepEqual<T>(prev: T, next: T): T {
+  if (Object.is(prev, next)) return prev;
+  if (Array.isArray(prev) && Array.isArray(next)) {
+    let same = prev.length === next.length;
+    const out = next.map((item: unknown, index) => {
+      const kept = index < prev.length ? keepEqual<unknown>(prev[index], item) : item;
+      if (kept !== prev[index]) same = false;
+      return kept;
+    });
+    return (same ? prev : out) as T;
+  }
+  if (plainObject(prev) && plainObject(next)) {
+    const keys = Object.keys(next);
+    let same = keys.length === Object.keys(prev).length;
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+      const had = Object.hasOwn(prev, key);
+      const kept = had ? keepEqual(prev[key], next[key]) : next[key];
+      if (!had || kept !== prev[key]) same = false;
+      out[key] = kept;
+    }
+    return (same ? prev : out) as T;
+  }
+  return next;
+}
+
+export interface ChatHostStore extends ChatStore<ChatHostSnapshot> {
+  /** When the last `state` came (epoch ms, 0 before one), equal or not. Reading it opens no stream. */
+  clock: ChatStore<number>;
+}
+
+/**
+ * The Chat host state stream. It stays open while the window is hidden; a reconnect re-opens it. Each notify re-renders
+ * the whole Chat page: a push keeps every part equal to the last state's, and an equal push moves only the clock.
+ */
+export function createChatHostStore(): ChatHostStore {
   let snapshot: ChatHostSnapshot = { state: null, conversationsVersion: 0 };
   const listeners = new Set<() => void>();
   let subscription: Subscription | null = null;
   let boundGeneration = getConnectionGeneration();
   let detach: (() => void) | null = null;
+  let received = 0;
+  const ticks = new Set<() => void>();
+  const clock: ChatStore<number> = {
+    subscribe(listener: () => void): () => void {
+      ticks.add(listener);
+      return () => {
+        ticks.delete(listener);
+      };
+    },
+    getSnapshot: () => received,
+  };
 
   const notify = (): void => {
     for (const listener of listeners) listener();
   };
 
   const onEvent = (event: ChatHostEvent): void => {
-    snapshot =
-      event.type === 'state'
-        ? { ...snapshot, state: event.state }
-        : { ...snapshot, conversationsVersion: snapshot.conversationsVersion + 1 };
+    if (event.type === 'state') {
+      received = Date.now();
+      const state = snapshot.state === null ? event.state : keepEqual(snapshot.state, event.state);
+      if (state !== snapshot.state) {
+        snapshot = { ...snapshot, state };
+        notify();
+      }
+      for (const tick of ticks) tick();
+      return;
+    }
+    snapshot = { ...snapshot, conversationsVersion: snapshot.conversationsVersion + 1 };
     notify();
   };
 
@@ -449,5 +544,6 @@ export function createChatHostStore(): ChatStore<ChatHostSnapshot> {
       };
     },
     getSnapshot: () => snapshot,
+    clock,
   };
 }

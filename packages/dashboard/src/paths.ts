@@ -11,6 +11,11 @@ export function metricsTraceDir(): string {
   return join(mlxNodeHome(), 'metrics', 'traces');
 }
 
+/** The server's per-session prompt size files, `<agent session>.json` (`packages/server/src/context-sizes.ts`). */
+export function metricsContextDir(): string {
+  return join(mlxNodeHome(), 'metrics', 'context');
+}
+
 /** The disposable SQLite index rebuilt from JSONL on demand. */
 export function dashboardDbPath(): string {
   return join(mlxNodeHome(), 'dashboard.db');

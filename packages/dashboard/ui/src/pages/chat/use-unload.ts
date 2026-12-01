@@ -52,9 +52,10 @@ export function useUnload(host: ChatHostState | null): Unload {
     }
   }, []);
 
+  const listed = host?.resident ?? null;
   const resident = useMemo(
-    () => (host === null ? [] : host.resident.filter((entry) => !hidden.has(entry.modelId))),
-    [host, hidden],
+    () => (listed === null ? [] : listed.filter((entry) => !hidden.has(entry.modelId))),
+    [listed, hidden],
   );
   const state: UnloadControl['state'] = working ? 'working' : busy ? 'off' : 'idle';
   const control = useCallback(

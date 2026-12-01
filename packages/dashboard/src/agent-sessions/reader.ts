@@ -43,7 +43,7 @@ import {
   timelineChildReads,
   type TimelineInput,
 } from './timeline.js';
-import { type ParsedUpdates, parseUpdates, toolPictureBlocks } from './transcript.js';
+import { type ParsedUpdates, parseUpdates, promptPictureBlocks, toolPictureBlocks } from './transcript.js';
 import type {
   SessionDetail,
   SessionDetailResponse,
@@ -65,9 +65,11 @@ export const MAX_PICTURE_BYTES = 4 * 1024 * 1024;
 const PICTURE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 /** One picture of a tool call, read from disk: its bytes as the agent stored them (base64), or why there are none. */
-export type PictureRead =
+export type PictureRead = PromptPictureRead | { ok: false; error: 'no-session' };
+/** One picture of a session that was found: its bytes, or why they are not served. */
+export type PromptPictureRead =
   | { ok: true; mediaType: string; data: string }
-  | { ok: false; error: 'no-session' | 'not-found' | 'unsupported' | 'too-large' };
+  | { ok: false; error: 'not-found' | 'unsupported' | 'too-large' };
 export const DEFAULT_LIST_LIMIT = 100;
 export const MAX_LIST_LIMIT = 500;
 const TRANSCRIPT_CACHE_ENTRIES = 4;
@@ -424,21 +426,24 @@ export class AgentSessionsReader {
   picture(id: string, callId: string, n: number): PictureRead {
     const ref = this.scan().sessions.get(id);
     if (ref === undefined) return { ok: false, error: 'no-session' };
-    const path = join(ref.dir, 'updates.jsonl');
-    const st = statUpdates(path);
-    if (st === null || st instanceof Error) return { ok: false, error: 'not-found' };
-    let text: string;
-    try {
-      text = readFileSync(path, 'utf8');
-    } catch {
-      return { ok: false, error: 'not-found' };
-    }
-    const block = toolPictureBlocks(text, callId)?.[n];
-    if (block === undefined) return { ok: false, error: 'not-found' };
-    const mediaType = block.mediaType.toLowerCase();
-    if (!PICTURE_TYPES.has(mediaType)) return { ok: false, error: 'unsupported' };
-    if (base64Bytes(block.data) > MAX_PICTURE_BYTES) return { ok: false, error: 'too-large' };
-    return { ok: true, mediaType, data: block.data };
+    const text = readUpdatesText(ref);
+    return text === null ? { ok: false, error: 'not-found' } : served(toolPictureBlocks(text, callId)?.[n]);
+  }
+
+  /**
+   * Pictures of typed prompts, each by its prompt index and its `block`, from one read of `updates.jsonl` with rewinds
+   * applied, by the rules of {@link picture}; one answer per picture asked, in order. `no-session` = unknown or
+   * ambiguous session.
+   */
+  promptPictures(
+    id: string,
+    wanted: ReadonlyArray<{ prompt: number; block: number }>,
+  ): { ok: true; pictures: PromptPictureRead[] } | { ok: false; error: 'no-session' } {
+    const ref = this.scan().sessions.get(id);
+    if (ref === undefined) return { ok: false, error: 'no-session' };
+    const text = readUpdatesText(ref);
+    const blocks = text === null ? null : promptPictureBlocks(text, new Set(wanted.map((w) => w.prompt)));
+    return { ok: true, pictures: wanted.map((w) => served(blocks?.get(w.prompt)?.[w.block])) };
   }
 
   /**
@@ -770,6 +775,27 @@ function withEvents(source: LaneSource, events: ParsedEvents | null): LaneSource
     lastTs: Math.max(source.lastTs, events.lastTs),
     ...(events.segments.length > 0 ? { eventSpans: events.segments } : {}),
   };
+}
+
+/** A session's whole `updates.jsonl`; null when it is missing, unusable or past {@link MAX_UPDATES_BYTES}. */
+function readUpdatesText(ref: SessionRef): string | null {
+  const path = join(ref.dir, 'updates.jsonl');
+  const st = statUpdates(path);
+  if (st === null || st instanceof Error) return null;
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** A stored picture as served: never SVG (it could carry script), never past {@link MAX_PICTURE_BYTES}. */
+function served(block: { mediaType: string; data: string } | undefined): PromptPictureRead {
+  if (block === undefined) return { ok: false, error: 'not-found' };
+  const mediaType = block.mediaType.toLowerCase();
+  if (!PICTURE_TYPES.has(mediaType)) return { ok: false, error: 'unsupported' };
+  if (base64Bytes(block.data) > MAX_PICTURE_BYTES) return { ok: false, error: 'too-large' };
+  return { ok: true, mediaType, data: block.data };
 }
 
 /** `null` = no file; an `Error` = present but unusable. */

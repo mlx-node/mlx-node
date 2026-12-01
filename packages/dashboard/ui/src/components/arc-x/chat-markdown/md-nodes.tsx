@@ -21,7 +21,7 @@ import { githubRef } from '../../../lib/github-ref';
 import { citeNumber, linkView, type LinkRule, type LinkView } from '../../../lib/link-rule';
 import { nodeWords } from '../../../lib/markstream-config';
 import { CodePanel } from '../code-panel/code-panel';
-import { GithubChip } from '../github-chip/github-chip';
+import { GithubLink, isShortRef, ShortRef } from '../github-link/github-link';
 import { CitationChip } from '../source-list/source-list';
 import styles from './chat-markdown.module.css';
 
@@ -31,7 +31,7 @@ export interface ChatMd {
   citations: ReadonlyMap<number, { title: string; host: string }> | undefined;
   onCite: ((n: number) => void) | undefined;
   imagesAsAlt: boolean;
-  /** The text no longer streams: GitHub chips may ask the host for their state. */
+  /** The text no longer streams: GitHub links may ask the host for their state. */
   settled: boolean;
 }
 
@@ -43,7 +43,7 @@ export const ChatMdContext = createContext<ChatMd>({
   settled: true,
 });
 
-/** Inside link words: no anchor, chip or image link is drawn there. */
+/** Inside link words: no anchor, GitHub link or image link is drawn there. */
 const InLinkContext = createContext(false);
 
 type NodeProps = NodeComponentProps<ParsedNode>;
@@ -159,12 +159,14 @@ function Link(props: NodeProps): ReactNode {
   const view = linkView(href, text, chat.links);
   const ref = githubRef(href);
   if (ref === null) return <LinkOut view={view} words={words} />;
-  // The chip names the real target, so it takes the place of the ` (host)` suffix and of the anchor's title.
-  if (githubRef(text)?.key === ref.key) return <GithubChip target={ref} href={view.href} lookup={chat.settled} />;
+  // Its card names the real target, so it takes the place of the ` (host)` suffix and of the anchor's title. A bare
+  // address may still be growing while the answer streams; a link with its own words or `<…>` has its whole address.
+  const bare = githubRef(text)?.key === ref.key;
+  const whole = chat.settled || node.markup !== 'linkify';
   return (
-    <GithubChip target={ref} href={view.href} form="compact" lookup={chat.settled} className={styles.link}>
-      {words}
-    </GithubChip>
+    <GithubLink target={ref} href={view.href} lookup={chat.settled} whole={whole} className={styles.link}>
+      {bare ? undefined : isShortRef(text, ref) ? <ShortRef target={ref} /> : words}
+    </GithubLink>
   );
 }
 

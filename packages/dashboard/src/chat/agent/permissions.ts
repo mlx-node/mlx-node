@@ -484,7 +484,7 @@ export function noteAnswer(optionId: string, note: string): Record<string, unkno
 export interface TurnEnd {
   mode: ChatMode;
   /** The `session/prompt` result, when it answered. */
-  result?: PromptResultFacts;
+  result?: Pick<PromptResultFacts, 'stopReason' | 'cancellationCategory'>;
   /** The `session/prompt` error: its code and fixed `error_kind`. */
   error?: { code: number; errorKind: string | null };
   /** The process exited before the reply. */

@@ -349,6 +349,7 @@ pub(crate) fn assemble_parsed_chat_result(
         // the value through intact.
         cached_tokens: 0,
         performance: args.performance,
+        prompt_parts: None,
     }
 }
 

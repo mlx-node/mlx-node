@@ -244,6 +244,106 @@ describe('ingestTraces', () => {
     });
   });
 
+  it('stores the agent session, call kind and turn index of a row, and nothing for a session that is not an id', async () => {
+    mkdirSync(dir, { recursive: true });
+    const session = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const line = (traceId: string, extra: Record<string, unknown>) =>
+      JSON.stringify({ v: 2, traceId, ts: 1782036402000, model: 'm', outcome: 'ok', ...extra });
+    writeFileSync(
+      join(dir, '2026-11-30-77.jsonl'),
+      [
+        line('turn', { clientSession: session, clientCall: 'turn', clientTurn: 12 }),
+        line('compact', { clientSession: session, clientCall: 'compact', clientTurn: 12 }),
+        line('side', { clientSession: session, clientCall: 'side' }),
+        line('bad-turn', { clientSession: session, clientCall: 'turn', clientTurn: 1.5 }),
+        line('bad-kind', { clientSession: session, clientCall: 'recap' }),
+        line('no-kind', { clientSession: session }),
+        line('short', { clientSession: 'acp-1', clientCall: 'turn', clientTurn: 1 }),
+        line('long', { clientSession: 'a'.repeat(65), clientCall: 'side' }),
+        line('path', { clientSession: '../../etc/passwd', clientCall: 'side' }),
+        line('old', {}),
+      ].join('\n') + '\n',
+    );
+    await ingestTraces(dash, dir);
+    const rows = new Map(
+      dash.db
+        .select()
+        .from(traces)
+        .all()
+        .map((r) => [r.traceId, [r.clientSession, r.clientCall, r.clientTurn]]),
+    );
+    expect(Object.fromEntries(rows)).toEqual({
+      turn: [session, 'turn', 12],
+      compact: [session, 'compact', null],
+      side: [session, 'side', null],
+      'bad-turn': [session, 'turn', null],
+      'bad-kind': [null, null, null],
+      'no-kind': [null, null, null],
+      short: [null, null, null],
+      long: [null, null, null],
+      path: [null, null, null],
+      old: [null, null, null],
+    });
+  });
+
+  it('stores the prompt kinds only when all eight are counts that sum to the prompt', async () => {
+    mkdirSync(dir, { recursive: true });
+    const parts = {
+      system: 10,
+      tools: 200,
+      user: 30,
+      thinking: 40,
+      text: 50,
+      toolCalls: 60,
+      toolResults: 70,
+      images: 0,
+    };
+    const line = (traceId: string, extra: Record<string, unknown>) =>
+      JSON.stringify({ v: 2, traceId, ts: 1782036402000, model: 'm', outcome: 'ok', promptTokens: 460, ...extra });
+    writeFileSync(
+      join(dir, '2026-11-30-78.jsonl'),
+      [
+        line('whole', { promptParts: parts }),
+        line('short-sum', { promptParts: { ...parts, user: 29 } }),
+        line('missing-kind', { promptParts: { ...parts, images: undefined } }),
+        line('negative', { promptParts: { ...parts, images: -1, user: 31 } }),
+        line('fraction', { promptParts: { ...parts, images: 0.5, user: 29.5 } }),
+        line('no-total', { promptTokens: undefined, promptParts: parts }),
+        line('old', {}),
+      ].join('\n') + '\n',
+    );
+    await ingestTraces(dash, dir);
+    const rows = new Map(
+      dash.db
+        .select()
+        .from(traces)
+        .all()
+        .map((r) => [
+          r.traceId,
+          [
+            r.promptSystem,
+            r.promptTools,
+            r.promptUser,
+            r.promptThinking,
+            r.promptText,
+            r.promptToolCalls,
+            r.promptToolResults,
+            r.promptImages,
+          ],
+        ]),
+    );
+    const none = [null, null, null, null, null, null, null, null];
+    expect(Object.fromEntries(rows)).toEqual({
+      whole: [10, 200, 30, 40, 50, 60, 70, 0],
+      'short-sum': none,
+      'missing-kind': none,
+      negative: none,
+      fraction: none,
+      'no-total': none,
+      old: none,
+    });
+  });
+
   it('fills the prefill window only from a valid measured pair', async () => {
     mkdirSync(dir, { recursive: true });
     const line = (traceId: string, extra: Record<string, unknown>) =>

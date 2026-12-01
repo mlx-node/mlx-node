@@ -1,17 +1,21 @@
 /**
- * The GitHub CLI on the transport thread: the sign-in check and the link lookups. `gh` runs through `runBin` (no
- * shell, stdin closed, its own process group, a deadline) with argument arrays only, and only parts that passed
- * `parseRefKey` reach them. Answers stay in memory; nothing is written to disk.
+ * GitHub on the transport thread: the sign-in check through the GitHub CLI, and the link lookups over HTTPS with the
+ * token `gh auth token` hands over. `gh` runs through `runBin` (no shell, stdin closed, its own process group, a
+ * deadline) with argument arrays only. The token lives in this object's private state and in the `Authorization`
+ * header of requests to api.github.com, nowhere else. Nothing is kept of the answers: the page's store is the cache.
  */
 
+import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 
 import { findOnPath, type FindOnPathOptions } from '../chat/skills/cli-check.js';
 import { runBin, type GitRun } from '../chat/work-git.js';
-import { ghEnv } from './env.js';
-import { apiErrorStatus, parseAdvisory, parseAuthStatus, parseCommit, parseIssue, parseVersion } from './parse.js';
-import { parseRefKey, refCacheKey, type GhRefParts } from './ref.js';
-import type { GhAuthState, GhRefInfo, GhRefsResponse } from './types.js';
+import { apiCall, API_HOST, type GhFetch, GRAPHQL_URL, resetAtOf } from './api.js';
+import { ghEnv, hostsFile } from './env.js';
+import { buildQuery, type GraphLookup, readBatch } from './graphql.js';
+import { parseAuthStatus, parseVersion, readAdvisory, readToken } from './parse.js';
+import { parseRefKey, refLookupKey, type GhRefParts } from './ref.js';
+import type { GhAuthState, GhRefResult, GhRefsResponse } from './types.js';
 
 export const VERSION_ARGS: readonly string[] = ['--version'];
 export const AUTH_ARGS: readonly string[] = [
@@ -23,44 +27,11 @@ export const AUTH_ARGS: readonly string[] = [
   '--json',
   'hosts',
 ];
-/** Always a GET with no field, so a lookup can never turn into a write. */
-export const API_HEAD: readonly string[] = [
-  'api',
-  '--hostname',
-  'github.com',
-  '--method',
-  'GET',
-  '-H',
-  'Accept: application/vnd.github+json',
-  '-H',
-  'X-GitHub-Api-Version: 2022-11-28',
-];
-export const ISSUE_JQ =
-  '{title: .title, state: .state, reason: .state_reason, draft: .draft, ' +
-  'pull: (.pull_request != null), merged: (.pull_request.merged_at != null)}';
-export const COMMIT_JQ = '{sha: .sha, message: (.commit.message | split("\\n") | .[0])}';
-export const ADVISORY_JQ = '{summary: .summary, severity: .severity, state: .state}';
+export const TOKEN_ARGS: readonly string[] = ['auth', 'token', '--hostname', 'github.com'];
 
 /** A definite sign-in answer is kept this long; an `error` only {@link AUTH_ERROR_MS}. */
 export const AUTH_FRESH_MS = 30 * 60_000;
 export const AUTH_ERROR_MS = 60_000;
-/** Lookup processes at once, and lookups waiting for one; the auth check's two processes are apart. */
-export const LOOKUP_PROCS = 4;
-export const LOOKUP_QUEUE = 64;
-export const REF_CACHE_MAX = 1_000;
-export const REF_TTL = {
-  /** An open or draft pull request, an open issue, an advisory in triage or draft. */
-  live: 5 * 60_000,
-  /** A merged or closed pull request, a closed issue, a published, closed or withdrawn advisory. */
-  settled: 60 * 60_000,
-  commit: 24 * 60 * 60_000,
-  /** HTTP 404, 410, 422. */
-  missing: 10 * 60_000,
-  /** HTTP 403, 429. */
-  refused: 5 * 60_000,
-  /** Any other failure, a timeout, output that does not read. */
-  failed: 60_000,
-} as const;
 
 export interface GithubDeps {
   platform: NodeJS.Platform;
@@ -76,138 +47,101 @@ export interface GithubDeps {
     env: Readonly<Record<string, string>>,
     options: { timeoutMs: number },
   ) => Promise<GitRun>;
+  fetch: GhFetch;
+  /** The mtime in ms of gh's `hosts.yml`; null when it cannot be read. */
+  hostsMtime: (path: string) => Promise<number | null>;
   now: () => number;
   versionMs: number;
   authMs: number;
-  lookupMs: number;
-  /** How long one key of a `refs` call waits; the lookup goes on after it and fills the cache. */
-  refWaitMs: number;
+  tokenMs: number;
+  /** One request with its redirects: connect, headers and body. */
+  fetchMs: number;
 }
 
-/** The argument array of one lookup. Pull requests and issues share the issues endpoint, which answers both. */
-export function lookupArgs(parts: GhRefParts): string[] {
-  const repo = `repos/${parts.owner}/${parts.repo}`;
-  switch (parts.kind) {
-    case 'number':
-      return [...API_HEAD, `${repo}/issues/${parts.number}`, '--jq', ISSUE_JQ];
-    case 'commit':
-      return [...API_HEAD, `${repo}/commits/${parts.sha}`, '--jq', COMMIT_JQ];
-    case 'advisory':
-      // The repository endpoint, never the global `advisories/{id}`: that one holds only published, reviewed ones.
-      return [...API_HEAD, `${repo}/security-advisories/${parts.ghsa}`, '--jq', ADVISORY_JQ];
+async function readMtime(path: string): Promise<number | null> {
+  try {
+    return (await stat(path)).mtimeMs;
+  } catch {
+    return null;
   }
 }
 
-function authTtl(state: GhAuthState): number {
-  return state.kind === 'error' ? AUTH_ERROR_MS : AUTH_FRESH_MS;
+/** The answer of one sign-in check. `token` is set exactly while `state` is 'signed-in'. */
+interface Session {
+  state: GhAuthState;
+  token: string | null;
+  at: number;
+  /** null when the check could not build gh's env. */
+  hostsPath: string | null;
+  hostsMtime: number | null;
 }
 
-function infoTtl(info: GhRefInfo): number {
-  switch (info.kind) {
-    case 'pull':
-      return info.status === 'open' || info.status === 'draft' ? REF_TTL.live : REF_TTL.settled;
-    case 'issue':
-      return info.status === 'open' ? REF_TTL.live : REF_TTL.settled;
-    case 'commit':
-      return REF_TTL.commit;
-    case 'advisory':
-      return info.status === 'triage' || info.status === 'draft' ? REF_TTL.live : REF_TTL.settled;
-  }
-}
-
-interface Outcome {
-  info: GhRefInfo | null;
-  /** null: not cached. */
-  ttl: number | null;
-  /** The sign-in is gone (401, exit code 4) or `gh` is: the next call checks again. */
-  dropAuth: boolean;
-}
-
-function outcomeOf(parts: GhRefParts, run: GitRun): Outcome {
-  const plain = (ttl: number | null, dropAuth = false): Outcome => ({ info: null, ttl, dropAuth });
-  if (run.ended === 'error') return plain(null, true);
-  if (run.ended === 'timeout') return plain(REF_TTL.failed);
-  if (run.code === 0) {
-    const info =
-      parts.kind === 'number'
-        ? parseIssue(run.stdout)
-        : parts.kind === 'commit'
-          ? parseCommit(run.stdout)
-          : parseAdvisory(run.stdout);
-    return info === null ? plain(REF_TTL.failed) : { info, ttl: infoTtl(info), dropAuth: false };
-  }
-  if (run.code === 4) return plain(null, true);
-  const status = apiErrorStatus(run.stdout);
-  if (status === 401) return plain(null, true);
-  if (status === 404 || status === 410 || status === 422) return plain(REF_TTL.missing);
-  if (status === 403 || status === 429) return plain(REF_TTL.refused);
-  return plain(REF_TTL.failed);
-}
-
-interface AuthFlight {
+interface Flight {
   seq: number;
-  promise: Promise<GhAuthState>;
+  promise: Promise<Session>;
+}
+
+const UNAUTHORIZED = Symbol('unauthorized');
+type Asked = Map<string, GhRefResult> | typeof UNAUTHORIZED;
+
+const FAILED: GhRefResult = { status: 'failed' };
+const MISSING: GhRefResult = { status: 'missing' };
+const UNASKED: GhRefResult = { status: 'unasked' };
+
+function sessionTtl(session: Session): number {
+  return session.state.kind === 'error' ? AUTH_ERROR_MS : AUTH_FRESH_MS;
 }
 
 export class GithubService {
-  private readonly deps: GithubDeps;
-  private authCache: { state: GhAuthState; at: number } | null = null;
+  readonly #deps: GithubDeps;
+  #current: Session | null = null;
   /** The number of the newest check started. */
-  private seq = 0;
-  private flight: AuthFlight | null = null;
-  /** Apart from `authCache`, which a 401 lookup empties: lookups run only while signed in, so this login owns the cache. */
-  private refsLogin: string | null = null;
-  private readonly refCache = new Map<string, { info: GhRefInfo | null; expires: number }>();
-  private readonly flying = new Map<string, Promise<GhRefInfo | null>>();
-  /** Raised by every clear; a lookup from an older one answers its caller but writes nothing. */
-  private generation = 0;
-  private active = 0;
-  private readonly waiting: Array<() => void> = [];
+  #seq = 0;
+  #flight: Flight | null = null;
 
   constructor(deps: Partial<GithubDeps> = {}) {
     const platform = deps.platform ?? process.platform;
-    this.deps = {
+    this.#deps = {
       platform,
       base: process.env,
       home: homedir(),
       loginPath: undefined,
       find: findOnPath,
       run: (bin, args, env, options) => runBin(bin, args, env, options, platform),
+      fetch: (url, init) => fetch(url, init),
+      hostsMtime: readMtime,
       now: Date.now,
       versionMs: 3_000,
       authMs: 10_000,
-      lookupMs: 6_000,
-      refWaitMs: 12_000,
+      tokenMs: 5_000,
+      fetchMs: 10_000,
       ...deps,
     };
   }
 
-  /** The cached sign-in state, or a new check when it has expired (a caller during a check joins it). */
-  auth(): Promise<GhAuthState> {
-    const cached = this.authCache;
-    if (cached !== null && this.deps.now() - cached.at < authTtl(cached.state)) return Promise.resolve(cached.state);
-    return this.startCheck().promise;
+  /**
+   * The kept sign-in state, or a new check when it has expired or gh's `hosts.yml` changed (a caller joins a running
+   * one).
+   */
+  async auth(): Promise<GhAuthState> {
+    return (await this.#session()).state;
   }
 
-  /**
-   * A state from a check that started after this call: one already running is waited for and its answer dropped.
-   * Clears the ref cache, so no answer made under the old sign-in is served again.
-   */
+  /** A state from a check that started after this call: one already running is waited for and its answer dropped. */
   async recheck(): Promise<GhAuthState> {
-    const after = this.seq;
+    const after = this.#seq;
     for (;;) {
-      const flight = this.startCheck();
-      const state = await flight.promise;
-      if (flight.seq > after) {
-        this.clearRefs();
-        return state;
-      }
+      const flight = this.#startCheck();
+      const session = await flight.promise;
+      if (flight.seq > after) return session.state;
     }
   }
 
   /**
-   * What GitHub says about each distinct key that passes the scanner, keyed by the strings sent. Not signed in: every
-   * entry is null and no lookup runs.
+   * What GitHub says about each distinct key that passes the scanner, keyed by the strings sent: one GraphQL request
+   * for the pull requests, issues and commits, one REST request per advisory. Not signed in: every entry is 'unasked'
+   * and nothing is sent. A 401 drops the token, checks the sign-in once and asks once more; a second 401 reads as a
+   * refused token.
    */
   async refs(keys: readonly string[]): Promise<GhRefsResponse> {
     const wanted = new Map<string, GhRefParts>();
@@ -216,46 +150,104 @@ export class GithubService {
       const parts = parseRefKey(key);
       if (parts !== null) wanted.set(key, parts);
     }
-    const auth = await this.auth();
-    const refs = new Map<string, GhRefInfo | null>();
-    for (const key of wanted.keys()) refs.set(key, null);
-    const bin = auth.path;
-    if (auth.kind === 'signed-in' && bin !== null) {
-      await Promise.all(
-        [...wanted].map(async ([key, parts]) => {
-          refs.set(key, await this.lookup(parts, bin));
-        }),
-      );
+    let session = await this.#session();
+    let asked = await this.#ask(wanted, session);
+    if (asked === UNAUTHORIZED) {
+      if (this.#current === session) this.#current = null;
+      session = await this.#session();
+      asked = await this.#ask(wanted, session);
+      if (asked === UNAUTHORIZED) {
+        if (this.#current === session) this.#current = this.#refusedToken(session);
+        return this.#unasked(wanted, 'signed-out', null);
+      }
     }
-    return { auth: auth.kind, refs: Object.fromEntries(refs) };
+    if (asked === null) return this.#unasked(wanted, session.state.kind, session.state.login);
+    const refs = new Map<string, GhRefResult>();
+    for (const [key, parts] of wanted) refs.set(key, asked.get(refLookupKey(parts)) ?? FAILED);
+    return { auth: session.state.kind, login: session.state.login, refs: Object.fromEntries(refs) };
   }
 
-  private startCheck(): AuthFlight {
-    if (this.flight !== null) return this.flight;
-    this.seq += 1;
-    const seq = this.seq;
-    const flight: AuthFlight = { seq, promise: this.check(seq) };
-    this.flight = flight;
+  #unasked(wanted: ReadonlyMap<string, GhRefParts>, auth: GhAuthState['kind'], login: string | null): GhRefsResponse {
+    const refs = new Map<string, GhRefResult>();
+    for (const key of wanted.keys()) refs.set(key, UNASKED);
+    return { auth, login: auth === 'signed-in' ? login : null, refs: Object.fromEntries(refs) };
+  }
+
+  #refusedToken(session: Session): Session {
+    const now = this.#deps.now();
+    return {
+      ...session,
+      state: { ...session.state, kind: 'signed-out', reason: 'bad-token', checkedAt: now },
+      token: null,
+      at: now,
+    };
+  }
+
+  async #session(): Promise<Session> {
+    for (;;) {
+      const cached = this.#current;
+      if (cached === null || this.#deps.now() - cached.at >= sessionTtl(cached)) return this.#startCheck().promise;
+      if (cached.hostsPath === null) return cached;
+      const mtime = await this.#deps.hostsMtime(cached.hostsPath);
+      if (this.#current !== cached) continue;
+      if (mtime === cached.hostsMtime) return cached;
+      // A login, logout or switch: the token may no longer be the account's.
+      this.#current = null;
+      return this.#startCheck().promise;
+    }
+  }
+
+  #startCheck(): Flight {
+    if (this.#flight !== null) return this.#flight;
+    this.#seq += 1;
+    const seq = this.#seq;
+    const flight: Flight = { seq, promise: this.#check(seq) };
+    this.#flight = flight;
     return flight;
   }
 
-  private async check(seq: number): Promise<GhAuthState> {
-    const state = await this.readAuth();
-    if (this.flight?.seq === seq) this.flight = null;
-    // An 'error' (a timeout, a network failure) says nothing about the sign-in, so it keeps the cache.
-    if (state.kind === 'signed-in' ? state.login !== this.refsLogin : state.kind !== 'error') {
-      this.clearRefs();
-      this.refsLogin = state.kind === 'signed-in' ? state.login : null;
+  async #check(seq: number): Promise<Session> {
+    let session: Session;
+    try {
+      session = await this.#readSession();
+    } catch {
+      session = {
+        state: { kind: 'error', reason: 'failed', login: null, path: null, version: null, checkedAt: this.#deps.now() },
+        token: null,
+        at: this.#deps.now(),
+        hostsPath: null,
+        hostsMtime: null,
+      };
     }
-    this.authCache = { state, at: this.deps.now() };
-    return state;
+    if (this.#flight?.seq === seq) this.#flight = null;
+    this.#current = session;
+    return session;
   }
 
-  private async readAuth(): Promise<GhAuthState> {
+  async #readSession(): Promise<Session> {
+    const env = await this.#env();
+    const hostsPath = hostsFile(env, this.#deps.platform);
+    // Read before gh runs, so a change during the check is seen by the next call.
+    const hostsMtime = await this.#deps.hostsMtime(hostsPath);
+    let state = await this.#readAuth(env);
+    let token: string | null = null;
+    if (state.kind === 'signed-in' && state.path !== null) {
+      const run = await this.#deps.run(state.path, TOKEN_ARGS, env, { timeoutMs: this.#deps.tokenMs });
+      if (run.ended === 'timeout') state = { ...state, kind: 'error', reason: 'timeout' };
+      else if (run.ended === 'error') state = { ...state, kind: 'error', reason: 'failed' };
+      else {
+        token = run.code === 0 ? readToken(run.stdout) : null;
+        // No anonymous calls: a token gh cannot hand over (a locked keychain) is a sign-in that does not work.
+        if (token === null) state = { ...state, kind: 'signed-out', reason: 'bad-token' };
+      }
+    }
+    return { state, token, at: this.#deps.now(), hostsPath, hostsMtime };
+  }
+
+  async #readAuth(env: Record<string, string>): Promise<GhAuthState> {
     let path: string | null = null;
     try {
-      const env = await this.env();
-      path = await this.deps.find('gh', env.PATH, { platform: this.deps.platform });
+      path = await this.#deps.find('gh', env.PATH, { platform: this.#deps.platform });
       if (path === null) {
         return {
           kind: 'not-installed',
@@ -263,102 +255,100 @@ export class GithubService {
           login: null,
           path: null,
           version: null,
-          checkedAt: this.deps.now(),
+          checkedAt: this.#deps.now(),
         };
       }
       const [version, status] = await Promise.all([
-        this.deps.run(path, VERSION_ARGS, env, { timeoutMs: this.deps.versionMs }),
-        this.deps.run(path, AUTH_ARGS, env, { timeoutMs: this.deps.authMs }),
+        this.#deps.run(path, VERSION_ARGS, env, { timeoutMs: this.#deps.versionMs }),
+        this.#deps.run(path, AUTH_ARGS, env, { timeoutMs: this.#deps.authMs }),
       ]);
       if (version.ended !== 'exit' || version.code !== 0) {
-        return { kind: 'error', reason: 'failed', login: null, path, version: null, checkedAt: this.deps.now() };
+        return { kind: 'error', reason: 'failed', login: null, path, version: null, checkedAt: this.#deps.now() };
       }
-      return parseAuthStatus(status, path, parseVersion(version.stdout), this.deps.now());
+      return parseAuthStatus(status, path, parseVersion(version.stdout), this.#deps.now());
     } catch {
-      return { kind: 'error', reason: 'failed', login: null, path, version: null, checkedAt: this.deps.now() };
+      return { kind: 'error', reason: 'failed', login: null, path, version: null, checkedAt: this.#deps.now() };
     }
   }
 
-  private async env(): Promise<Record<string, string>> {
-    const loginPath = (await this.deps.loginPath) ?? null;
-    return ghEnv(this.deps.base, this.deps.home, loginPath, this.deps.platform);
+  async #env(): Promise<Record<string, string>> {
+    const loginPath = (await this.#deps.loginPath) ?? null;
+    return ghEnv(this.#deps.base, this.#deps.home, loginPath, this.#deps.platform);
   }
 
-  private clearRefs(): void {
-    this.generation += 1;
-    this.refCache.clear();
-    this.flying.clear();
-  }
-
-  private lookup(parts: GhRefParts, bin: string): Promise<GhRefInfo | null> {
-    const key = refCacheKey(parts);
-    const hit = this.refCache.get(key);
-    if (hit !== undefined && this.deps.now() < hit.expires) return Promise.resolve(hit.info);
-    let flying = this.flying.get(key);
-    if (flying === undefined) {
-      const slot = this.acquire();
-      if (slot === null) return Promise.resolve(null);
-      flying = this.runLookup(key, parts, bin, slot);
-      this.flying.set(key, flying);
+  /** The result of each lookup key, {@link UNAUTHORIZED} on any 401, or null when the session has no token. */
+  async #ask(wanted: ReadonlyMap<string, GhRefParts>, session: Session): Promise<Asked | null> {
+    const token = session.state.kind === 'signed-in' ? session.token : null;
+    if (token === null) return null;
+    const lookups = new Map<string, GhRefParts>();
+    for (const parts of wanted.values()) {
+      const key = refLookupKey(parts);
+      if (!lookups.has(key)) lookups.set(key, parts);
     }
-    return this.within(flying);
-  }
-
-  private async runLookup(key: string, parts: GhRefParts, bin: string, slot: Promise<void>): Promise<GhRefInfo | null> {
-    const generation = this.generation;
-    await slot;
-    let outcome: Outcome;
-    try {
-      const env = await this.env();
-      const run = await this.deps.run(bin, lookupArgs(parts), env, { timeoutMs: this.deps.lookupMs });
-      outcome = outcomeOf(parts, run);
-    } catch {
-      outcome = { info: null, ttl: REF_TTL.failed, dropAuth: false };
-    } finally {
-      this.release();
+    const graphKeys: string[] = [];
+    const graph: GraphLookup[] = [];
+    const advisories: Array<[string, Extract<GhRefParts, { kind: 'advisory' }>]> = [];
+    for (const [key, parts] of lookups) {
+      if (parts.kind === 'advisory') advisories.push([key, parts]);
+      else {
+        graphKeys.push(key);
+        graph.push(parts);
+      }
     }
-    // After a clear the map holds only newer lookups, and this answer was made under the old sign-in.
-    if (generation === this.generation) {
-      this.flying.delete(key);
-      if (outcome.dropAuth) this.authCache = null;
-      if (outcome.ttl !== null) this.store(key, outcome.info, this.deps.now() + outcome.ttl);
+    const [batch, singles] = await Promise.all([
+      graph.length === 0 ? Promise.resolve<GhRefResult[]>([]) : this.#graphql(graph, token),
+      Promise.all(advisories.map(([, parts]) => this.#advisory(parts, token))),
+    ]);
+    if (batch === UNAUTHORIZED) return UNAUTHORIZED;
+    const results = new Map<string, GhRefResult>();
+    graphKeys.forEach((key, index) => results.set(key, batch[index] ?? FAILED));
+    for (const [index, [key]] of advisories.entries()) {
+      const result = singles[index];
+      if (result === UNAUTHORIZED) return UNAUTHORIZED;
+      results.set(key, result ?? FAILED);
     }
-    return outcome.info;
+    return results;
   }
 
-  private store(key: string, info: GhRefInfo | null, expires: number): void {
-    this.refCache.delete(key);
-    this.refCache.set(key, { info, expires });
-    for (const oldest of this.refCache.keys()) {
-      if (this.refCache.size <= REF_CACHE_MAX) break;
-      this.refCache.delete(oldest);
-    }
-  }
-
-  /** A slot for one lookup process, a promise of one when all are busy, or null when the queue is full. */
-  private acquire(): Promise<void> | null {
-    if (this.active < LOOKUP_PROCS) {
-      this.active += 1;
-      return Promise.resolve();
-    }
-    if (this.waiting.length >= LOOKUP_QUEUE) return null;
-    return new Promise((resolve) => this.waiting.push(resolve));
-  }
-
-  private release(): void {
-    const next = this.waiting.shift();
-    if (next !== undefined) next();
-    else this.active -= 1;
-  }
-
-  private within(lookup: Promise<GhRefInfo | null>): Promise<GhRefInfo | null> {
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), this.deps.refWaitMs);
-      timer.unref?.();
-      void lookup.then((info) => {
-        clearTimeout(timer);
-        resolve(info);
-      });
+  async #graphql(lookups: readonly GraphLookup[], token: string): Promise<GhRefResult[] | typeof UNAUTHORIZED> {
+    const reply = await apiCall(this.#deps.fetch, new URL(GRAPHQL_URL), {
+      method: 'POST',
+      body: JSON.stringify(buildQuery(lookups)),
+      token,
+      timeoutMs: this.#deps.fetchMs,
     });
+    if (!reply.ok) return lookups.map(() => FAILED);
+    if (reply.status === 401) return UNAUTHORIZED;
+    const resetAt = resetAtOf(reply.headers, this.#deps.now());
+    if (reply.status === 403 || reply.status === 429) return lookups.map(() => ({ status: 'refused', resetAt }));
+    if (reply.status !== 200) return lookups.map(() => FAILED);
+    return readBatch(reply.body, lookups, resetAt);
+  }
+
+  /** The repository endpoint, never the global `advisories/{id}`: that one holds only published, reviewed ones. */
+  async #advisory(
+    parts: Extract<GhRefParts, { kind: 'advisory' }>,
+    token: string,
+  ): Promise<GhRefResult | typeof UNAUTHORIZED> {
+    const url = new URL(`https://${API_HOST}/repos/${parts.owner}/${parts.repo}/security-advisories/${parts.ghsa}`);
+    const reply = await apiCall(this.#deps.fetch, url, { method: 'GET', token, timeoutMs: this.#deps.fetchMs });
+    if (!reply.ok) return FAILED;
+    switch (reply.status) {
+      case 200: {
+        const info = readAdvisory(reply.body);
+        return info === null ? FAILED : { status: 'rich', info };
+      }
+      case 401:
+        return UNAUTHORIZED;
+      case 404:
+      case 410:
+      case 422:
+        return MISSING;
+      case 403:
+      case 429:
+        return { status: 'refused', resetAt: resetAtOf(reply.headers, this.#deps.now()) };
+      default:
+        return FAILED;
+    }
   }
 }

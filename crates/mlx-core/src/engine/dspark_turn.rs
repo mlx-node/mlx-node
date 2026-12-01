@@ -7985,6 +7985,7 @@ mod tree_verify_tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: None,
+                    prompt_parts: None,
                 })
             }
         }
@@ -8110,6 +8111,7 @@ mod tree_verify_tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: None,
+                    prompt_parts: None,
                 })
             }
         }

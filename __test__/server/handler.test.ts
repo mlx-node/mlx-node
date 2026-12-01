@@ -14526,7 +14526,7 @@ describe('POST /v1/responses trace metadata', () => {
     });
   });
 
-  it('stamps the session the agent named in x-grok-session-id, and none without the header', async () => {
+  it('stamps the agent session, its call kind and turn index; nothing for a header that is not an id', async () => {
     const registry = new ModelRegistry();
     const mockModel = createMockModel();
     registry.register('test-model', mockModel);
@@ -14538,15 +14538,28 @@ describe('POST /v1/responses trace metadata', () => {
       await handler(req, res);
       await waitForEnd();
     };
-    await send({ 'x-grok-session-id': 'acp-1' });
+    const session = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    await send({ 'x-grok-session-id': session, 'x-grok-turn-idx': '0' });
+    await send({ 'x-grok-session-id': session, 'x-grok-req-id': 'xai-compact-1' });
+    await send({ 'x-grok-session-id': '../../etc/passwd' });
     await send({});
-    const calls = [
-      // oxlint-disable-next-line @typescript-eslint/unbound-method
-      ...(mockModel.chatSessionStart as unknown as ReturnType<typeof vi.fn>).mock.calls,
-      // oxlint-disable-next-line @typescript-eslint/unbound-method
-      ...(mockModel.chatSessionContinue as unknown as ReturnType<typeof vi.fn>).mock.calls,
-    ] as Array<[unknown, { clientSession?: string }]>;
-    expect(calls.map(([, config]) => config.clientSession)).toEqual(['acp-1', undefined]);
+    // oxlint-disable-next-line @typescript-eslint/unbound-method
+    const spies = [mockModel.chatSessionStart, mockModel.chatSessionContinue] as unknown as Array<
+      ReturnType<typeof vi.fn>
+    >;
+    const calls = spies
+      .flatMap((spy) => spy.mock.calls.map((call, i) => ({ at: spy.mock.invocationCallOrder[i]!, call })))
+      .sort((a, b) => a.at - b.at)
+      .map(({ call }) => {
+        const config = call[1] as { clientSession?: string; clientCall?: string; clientTurn?: number };
+        return [config.clientSession, config.clientCall, config.clientTurn];
+      });
+    expect(calls).toEqual([
+      [session, 'turn', 0],
+      [session, 'compact', undefined],
+      [undefined, undefined, undefined],
+      [undefined, undefined, undefined],
+    ]);
   });
 });
 

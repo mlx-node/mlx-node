@@ -10,10 +10,9 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import { parseUpdates } from '../src/agent-sessions/transcript.js';
 import { Transcript, type TranscriptProps } from '../ui/src/components/transcript.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
-import { formatBytes, formatClock } from '../ui/src/lib/format.js';
 import { LIVE_FRESH_MS, useFreshness, WAKE_ENDED } from '../ui/src/lib/sessions.js';
 import type { TranscriptEntry, TurnMetric } from '../ui/src/lib/types.js';
-import { allByRole, byRole, waitFor } from './render.js';
+import { byRole, waitFor } from './render.js';
 
 let mounted: { root: Root; container: HTMLElement } | undefined;
 
@@ -326,25 +325,6 @@ describe('Transcript', () => {
     expect(container.textContent).toContain('in progress');
   });
 
-  it('draws a compaction marker read from disk at its place in the turn', () => {
-    const { entries, turns } = closedTurns(1);
-    const marker: TranscriptEntry = {
-      kind: 'compaction',
-      ts: T0 + 60_700,
-      outcome: 'done',
-      tokensBefore: 222_822,
-      tokensAfter: 31_204,
-    };
-    entries.splice(2, 0, marker);
-    const container = mount(transcript({ entries, turns }));
-    const mark = container.querySelector('[data-compaction-mark="done"]');
-    expect(mark?.textContent).toBe(`Conversation compacted · 222.8K → 31.2K tokens · ${formatClock(T0 + 60_700)}`);
-    const order = [...container.querySelectorAll('[data-compaction-mark], [data-role]')].map(
-      (el) => el.getAttribute('data-compaction-mark') ?? el.getAttribute('data-role'),
-    );
-    expect(order.indexOf('done')).toBeLessThan(order.lastIndexOf('assistant'));
-  });
-
   it('shows the reader error and the empty state', () => {
     const container = mount(transcript({ entries: [], turns: [], transcriptError: 'bad line 3' }));
     expect(container.textContent).toContain('Transcript could not be read: bad line 3');
@@ -404,32 +384,6 @@ describe('Transcript: wake rows (H-b)', () => {
 });
 
 describe('Transcript: files on a message', () => {
-  it('a message sent with files shows read-only chips; one with only a picture is not an empty row', () => {
-    const { entries, turns } = closedTurns(2);
-    entries[0] = {
-      kind: 'user',
-      ts: T0 + 60_000,
-      text: 'Prompt number 1',
-      promptIndex: 1,
-      attachments: [{ kind: 'file', name: 'plan.md', bytes: 2048 }],
-    };
-    entries[4] = {
-      kind: 'user',
-      ts: T0 + 120_000,
-      text: '',
-      promptIndex: 2,
-      attachments: [{ kind: 'image', mediaType: 'image/png', bytes: 4096 }],
-    };
-    const container = mount(transcript({ entries, turns }));
-    const lists = allByRole(container, 'list', CHAT.attach.list);
-    expect(lists.map((list) => allByRole(list, 'listitem').map((item) => item.textContent))).toEqual([
-      [`plan.md${formatBytes(2048)}`],
-      [`${CHAT.attach.image}PNG · ${formatBytes(4096)}`],
-    ]);
-    expect(container.textContent).toContain('Prompt number 1');
-    for (const list of lists) expect(list.querySelector('button, img')).toBeNull();
-  });
-
   it('a message without files draws no chips', () => {
     const container = mount(transcript(closedTurns(1)));
     expect(byRole(container, 'list', CHAT.attach.list)).toBeNull();

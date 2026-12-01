@@ -24,6 +24,7 @@ import type {
   ChatStreamHandle,
   ChatStreamProgress,
   PerformanceMetrics,
+  PromptParts,
   ToolDefinition,
   ToolCallResult,
 } from '@mlx-node/core';
@@ -112,6 +113,8 @@ export interface ChatStreamFinal {
   reasoningCutAt?: number;
   reasoningCyclePeriod?: number;
   reasoningStrayCloses?: number;
+  /** The prompt's tokens by kind, from the terminal chunk; absent when native did not count the render. */
+  promptParts?: PromptParts;
 }
 
 export type ChatStreamEvent = ChatStreamDelta | ChatStreamFinal;
@@ -426,6 +429,9 @@ export async function* _runChatStream(
           }
           if (typeof chunk.reasoningStrayCloses === 'number') {
             finalEvent.reasoningStrayCloses = chunk.reasoningStrayCloses;
+          }
+          if (chunk.promptParts != null) {
+            finalEvent.promptParts = chunk.promptParts;
           }
           yield finalEvent;
           return;

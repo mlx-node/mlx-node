@@ -6736,6 +6736,7 @@ impl Inkling2StreamEmitter {
             cached_tokens: None,
             performance: None,
             is_reasoning: Some(is_reasoning),
+            prompt_parts: None,
         }));
     }
 
@@ -6861,6 +6862,7 @@ impl StreamEmitter for Inkling2StreamEmitter {
             cached_tokens: Some(result.cached_tokens),
             performance: result.performance.clone(),
             is_reasoning: None,
+            prompt_parts: None,
         }));
     }
 }
@@ -6902,6 +6904,7 @@ fn finalize_inkling2_turn(args: FinalizeArgs<'_>) -> Result<ChatResult> {
         public_raw_text: None,
         cached_tokens: 0,
         performance: args.performance,
+        prompt_parts: None,
     })
 }
 
@@ -6979,6 +6982,46 @@ pub(crate) fn render_inkling2_prompt_with_breakpoints(
     let opts = build_inkling2_render_options(tools, enable_thinking, reasoning_effort)?;
     render_inkling2_chat_messages_to_ids_with_boundaries(messages, tok, &opts)
         .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))
+}
+
+/// [`render_inkling2_prompt_with_breakpoints`] plus the prompt's parts, tallied
+/// block by block as the wire is written.
+pub(crate) fn render_inkling2_prompt_counted(
+    tok: &Qwen3Tokenizer,
+    messages: &[ChatMessage],
+    tools: Option<&[ToolDefinition]>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> Result<(
+    Vec<u32>,
+    Vec<u32>,
+    Option<crate::engine::prompt_parts::PendingPromptParts>,
+)> {
+    use crate::engine::prompt_parts::{PendingPromptParts, PromptRole};
+    let opts = build_inkling2_render_options(tools, enable_thinking, reasoning_effort)?;
+    let (ids, breakpoints, count) =
+        crate::tools::inkling::render_inkling2_chat_messages_counted(messages, tok, &opts)
+            .map_err(|e| Error::from_reason(format!("Inkling2 prompt render failed: {e}")))?;
+    let parts = count.and_then(|(tallies, tool_tokens)| {
+        let roles = messages
+            .iter()
+            .map(|message| PromptRole::of(&message.role))
+            .collect();
+        let image_messages = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message
+                    .images
+                    .as_ref()
+                    .is_some_and(|images| !images.is_empty())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        PendingPromptParts::new(roles, tallies, image_messages, tool_tokens, 0)
+            .filter(|parts| parts.rendered() as usize == ids.len())
+    });
+    Ok((ids, breakpoints, parts))
 }
 
 impl ChatBackend for Inkling2Inner {
@@ -7074,6 +7117,26 @@ impl ChatBackend for Inkling2Inner {
         _preserve_thinking: bool,
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         render_inkling2_prompt_with_breakpoints(
+            tok,
+            messages,
+            config.tools.as_deref(),
+            crate::engine::resolve_enable_thinking(config),
+            config.reasoning_effort.as_deref(),
+        )
+    }
+
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[ChatMessage],
+        config: &ChatConfig,
+        _preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        render_inkling2_prompt_counted(
             tok,
             messages,
             config.tools.as_deref(),
@@ -8629,6 +8692,7 @@ mod stream_emitter_tests {
             public_raw_text: None,
             cached_tokens: 0,
             performance: None,
+            prompt_parts: None,
         }
     }
 

@@ -14,7 +14,7 @@ import type {
   RewindMode,
   RewindPlan,
 } from '../../lib/chat-types';
-import { formatCount } from '../../lib/format';
+import { formatTokenSize } from '../../lib/format';
 import { folderName } from '../../lib/permission-text';
 import { toast } from '../../lib/toast';
 import type { TranscriptEntry } from '../../lib/types';
@@ -181,8 +181,8 @@ export function compactEndWords(
     return {
       toast: null,
       text: fill(CHAT.history.compactedSaid, {
-        before: formatCount(entry.tokensBefore),
-        after: formatCount(entry.tokensAfter),
+        before: formatTokenSize(entry.tokensBefore),
+        after: formatTokenSize(entry.tokensAfter),
       }),
     };
   }

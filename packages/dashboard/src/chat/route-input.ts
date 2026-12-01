@@ -20,9 +20,12 @@ import {
   attachmentView,
   base64Bytes,
   FILE_NUMBERED_MAX_BYTES,
+  folderNote,
   IMAGE_MAX_BASE64_CHARS,
   IMAGE_MAX_BYTES,
   isBase64,
+  isFolderNoteText,
+  isFolderPathText,
   isPdfNoteText,
   isStageId,
   isToolPdf,
@@ -142,8 +145,8 @@ function checkAttachment(item: unknown): { attachment: AttachmentInput; textByte
     const { name, text } = item;
     if (!checkName(name)) throw refused;
     if (typeof text !== 'string' || !wellFormed(text) || text.includes('\0') || text.trim() === '') throw refused;
-    // The transcript reader takes a resource that starts with the note's line as a PDF.
-    if (isPdfNoteText(text)) throw refused;
+    // The transcript reader takes a resource that starts with a note's line as a PDF or a folder.
+    if (isPdfNoteText(text) || isFolderNoteText(text)) throw refused;
     const textBytes = numberedBytes(text);
     if (textBytes > FILE_NUMBERED_MAX_BYTES) throw refused;
     return { attachment: { kind: 'file', name: safeName(name), text }, textBytes };
@@ -155,6 +158,12 @@ function checkAttachment(item: unknown): { attachment: AttachmentInput; textByte
     if (typeof data !== 'string' || data.length < 4 || data.length > IMAGE_MAX_BASE64_CHARS) throw refused;
     if (!isBase64(data) || base64Bytes(data) > IMAGE_MAX_BYTES || !magicMatches(mediaType, data)) throw refused;
     return { attachment: { kind: 'image', mediaType, data }, textBytes: 0 };
+  }
+  if (item.kind === 'folder') {
+    if (!hasExactKeys(item, ['kind', 'path'])) throw refused;
+    const { path } = item;
+    if (typeof path !== 'string' || !isFolderPathText(path)) throw refused;
+    return { attachment: { kind: 'folder', path }, textBytes: numberedBytes(folderNote(path)) };
   }
   if (item.kind === 'pdf' && Object.hasOwn(item, 'stage')) {
     if (!hasExactKeys(item, ['kind', 'name', 'stage', 'pages'])) throw refused;
@@ -192,9 +201,10 @@ function isPageData(page: unknown): page is string {
 
 /**
  * The attachments of a message, every limit checked: at most {@link ATTACH_MAX}; a file is well-formed text with no
- * NUL and a cleaned name, and does not start like a PDF note; a picture is PNG or JPEG base64 whose first bytes match
- * its type; a PDF is 1 to 20 JPEG pages of at most {@link PAGE_MAX_BYTES} each, as padded base64 with no whitespace,
- * or a stage id and its page count for the PDF tool (the service checks the stage). In all, at most
+ * NUL and a cleaned name, and does not start like a PDF or folder note; a picture is PNG or JPEG base64 whose first
+ * bytes match its type; a PDF is 1 to 20 JPEG pages of at most {@link PAGE_MAX_BYTES} each, as padded base64 with no
+ * whitespace, or a stage id and its page count for the PDF tool (the service checks the stage); a folder is a path
+ * text {@link isFolderPathText} takes, each path once (the service checks the folder). In all, at most
  * {@link PDF_MESSAGE_PAGES} pages, one PDF for the tool, {@link MESSAGE_IMAGES_MAX_BASE64} of picture and page base64,
  * and the message text with the numbered file and note text under the agent's prompt cut. Empty is no attachments.
  * Any failure is `attachment-refused`.
@@ -207,11 +217,16 @@ export function checkAttachments(value: unknown[], text: string): AttachmentInpu
   let pages = 0;
   let tool = 0;
   const out: AttachmentInput[] = [];
+  const folders = new Set<string>();
   for (const item of value) {
     const { attachment, textBytes } = checkAttachment(item);
     bytes += textBytes;
     if (isToolPdf(attachment)) tool += 1;
     else if (attachment.kind === 'pdf') pages += attachment.images.length;
+    else if (attachment.kind === 'folder') {
+      if (folders.has(attachment.path)) throw refused;
+      folders.add(attachment.path);
+    }
     out.push(attachment);
   }
   for (const note of pdfNotes(out, SESSION_ID_SIZED)) bytes += numberedBytes(note);
@@ -662,6 +677,14 @@ export function workHooksQuery(query: URLSearchParams): string | null {
 /** `?cwd=<path>`: the folder whose branch the New screen's tray shows. */
 export function workGitQuery(query: URLSearchParams): string {
   return folderQuery(query);
+}
+
+/** `?path=<path>`, once: the folder a message would attach. Its text is checked by the reply, not here. */
+export function attachFolderQuery(query: URLSearchParams): string {
+  const paths = query.getAll('path');
+  if (paths.length !== 1) throw bad('Query "path" is required once.');
+  for (const key of query.keys()) if (key !== 'path') throw bad(`Unknown query "${fieldName(key)}".`);
+  return paths[0]!;
 }
 
 const MAX_BRANCH_CHARS = 1_024;

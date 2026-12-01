@@ -31,6 +31,9 @@ const FAIL_PHASES = ['queued', 'slot', 'prepare', 'prefill', 'decode'];
 const ENDPOINTS = ['messages', 'responses', 'systemone', 'other'];
 const DISPATCHES = ['start', 'continue', 'continue_tool'];
 const STATE_TIER_MODES = ['persistent', 'temp', 'off'];
+const CLIENT_CALLS = ['turn', 'compact', 'side'];
+const CLIENT_SESSION_MIN = 8;
+const CLIENT_SESSION_MAX = 64;
 const MTP_ACCEPT_BY_POS_MAX = 16;
 
 function numOrNull(value: unknown): number | null {
@@ -52,6 +55,81 @@ function nonEmptyOrNull(value: unknown): string | null {
 
 function enumOrNull(value: unknown, allowed: readonly string[]): string | null {
   return typeof value === 'string' && allowed.includes(value) ? value : null;
+}
+
+/** The writer's id check (`clientSessionId` in `packages/server/src/metrics-trace.ts`); keep the two equal. */
+function clientSessionOrNull(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length < CLIENT_SESSION_MIN || value.length > CLIENT_SESSION_MAX) return null;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    const digit = c >= 48 && c <= 57;
+    const upper = c >= 65 && c <= 90;
+    const lower = c >= 97 && c <= 122;
+    if (!digit && !upper && !lower && c !== 45) return null;
+  }
+  return value;
+}
+
+/** The call kind and turn index ride only with a valid session; the index only on a `turn` call. */
+function clientOf(trace: ParsedTrace): Pick<typeof traces.$inferInsert, 'clientSession' | 'clientCall' | 'clientTurn'> {
+  const clientSession = clientSessionOrNull(trace.clientSession);
+  const clientCall = enumOrNull(trace.clientCall, CLIENT_CALLS);
+  if (clientSession === null || clientCall === null) return { clientSession: null, clientCall: null, clientTurn: null };
+  const turn = trace.clientTurn;
+  const clientTurn =
+    clientCall === 'turn' && typeof turn === 'number' && Number.isSafeInteger(turn) && turn >= 0 ? turn : null;
+  return { clientSession, clientCall, clientTurn };
+}
+
+type PromptPartColumns = Pick<
+  typeof traces.$inferInsert,
+  | 'promptSystem'
+  | 'promptTools'
+  | 'promptUser'
+  | 'promptThinking'
+  | 'promptText'
+  | 'promptToolCalls'
+  | 'promptToolResults'
+  | 'promptImages'
+>;
+
+const NO_PROMPT_PARTS: PromptPartColumns = {
+  promptSystem: null,
+  promptTools: null,
+  promptUser: null,
+  promptThinking: null,
+  promptText: null,
+  promptToolCalls: null,
+  promptToolResults: null,
+  promptImages: null,
+};
+
+function countOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** The eight kinds when each is a count and they sum to the row's prompt tokens, else all NULL. */
+function promptPartsOf(trace: ParsedTrace): PromptPartColumns {
+  const raw = trace.promptParts;
+  const total = countOrUndefined(trace.promptTokens);
+  if (total === undefined || typeof raw !== 'object' || raw === null) return NO_PROMPT_PARTS;
+  const parts = raw as Record<string, unknown>;
+  const cols: PromptPartColumns = {
+    promptSystem: countOrUndefined(parts.system),
+    promptTools: countOrUndefined(parts.tools),
+    promptUser: countOrUndefined(parts.user),
+    promptThinking: countOrUndefined(parts.thinking),
+    promptText: countOrUndefined(parts.text),
+    promptToolCalls: countOrUndefined(parts.toolCalls),
+    promptToolResults: countOrUndefined(parts.toolResults),
+    promptImages: countOrUndefined(parts.images),
+  };
+  let sum = 0;
+  for (const n of Object.values(cols)) {
+    if (typeof n !== 'number') return NO_PROMPT_PARTS;
+    sum += n;
+  }
+  return sum === total ? cols : NO_PROMPT_PARTS;
 }
 
 /** JSON text of an array of at most 16 finite numbers, else null. */
@@ -79,6 +157,7 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
   return {
     traceId: trace.traceId,
     sessionId: strOrNull(trace.sessionId),
+    ...clientOf(trace),
     ts: numOrNull(trace.ts) ?? 0,
     pid: numOrNull(trace.pid),
     model,
@@ -111,6 +190,7 @@ function traceRow(trace: ParsedTrace, sourceFile: string): typeof traces.$inferI
     prepareMs: numOrNull(trace.prepareMs),
     finishReason: strOrNull(trace.finishReason),
     promptTokens: numOrNull(trace.promptTokens),
+    ...promptPartsOf(trace),
     cachedTokens: numOrNull(trace.cachedTokens),
     outputTokens: numOrNull(trace.outputTokens),
     reasoningTokens: numOrNull(trace.reasoningTokens),

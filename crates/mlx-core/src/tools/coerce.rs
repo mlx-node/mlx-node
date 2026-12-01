@@ -790,6 +790,7 @@ mod tests {
             cached_tokens: None,
             performance: None,
             is_reasoning: None,
+            prompt_parts: None,
         };
 
         let mut done = Ok(chunk(Some(vec![raw_call(
@@ -856,6 +857,7 @@ mod tests {
             public_raw_text: None,
             cached_tokens: 0,
             performance: None,
+            prompt_parts: None,
         };
         tx.send(Ok(result)).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()

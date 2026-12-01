@@ -28,7 +28,7 @@ import { ApiError } from '../src/api/errors.js';
 import { CLAUDE_CODE_OFF_ENV } from '../src/chat/agent/env.js';
 import { readPdfCommand, readPdfScript } from '../src/chat/agent/pdf-tool.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
-import { attachmentView, type AttachmentInput, pdfToolId, readPdfNote } from '../src/chat/attachment-rule.js';
+import { type AttachmentInput, pdfToolId, readPdfNote, sentViews } from '../src/chat/attachment-rule.js';
 import { readWorkIndexSync } from '../src/chat/index-file.js';
 import type { ChatPaths } from '../src/chat/paths.js';
 import { MemorySecretStore, type SecretStore } from '../src/chat/providers/secrets.js';
@@ -1042,7 +1042,7 @@ describe('Chat service — attachments', () => {
   const SEES = { ...endpointModel('qwen3.5-4b', '/models/qwen3.5-4b'), images: true };
   const BLIND = endpointModel('qwen3.5-9b', '/models/qwen3.5-9b');
   const refusedAs = (error: ApiError) => [error.code, error.reason, error.message];
-  const REFUSED = ['E_BAD_REQUEST', 'attachment-refused', 'The attached files were refused.'];
+  const REFUSED = ['E_BAD_REQUEST', 'attachment-refused', 'The attached files or folders were refused.'];
 
   // Mutation: let a picture through on a model whose row has images false → red.
   it('a picture goes only to a model whose row takes images, refused before any session or prompt', async () => {
@@ -1062,7 +1062,7 @@ describe('Chat service — attachments', () => {
       await until(() => page.ends().length === 1, 5_000);
       expect(prompts().map((m) => m.params)).toEqual([promptParams(conversation.id, 'what is this', attachments)]);
       expect(page.state!.entries.filter((e) => e.kind === 'user')).toEqual([
-        expect.objectContaining({ text: 'what is this', attachments: attachments.map(attachmentView) }),
+        expect.objectContaining({ text: 'what is this', attachments: sentViews(attachments) }),
       ]);
       page.detach();
 
@@ -1147,7 +1147,7 @@ describe('Chat service — attachments', () => {
           promptParams(conversation.id, 'look', firstAttachments, { mode: 'agent' }),
         );
         expect(page.state!.entries.filter((e) => e.kind === 'user')).toEqual([
-          expect.objectContaining({ text: 'look', attachments: firstAttachments.map(attachmentView) }),
+          expect.objectContaining({ text: 'look', attachments: sentViews(firstAttachments) }),
         ]);
 
         await svc.prompt(conversation.id, 'another picture', [PICTURE]);
@@ -1172,6 +1172,72 @@ describe('Chat service — attachments', () => {
       { endpointModels: [SEES, BLIND], mutate: scripted },
     );
   }, 30_000);
+
+  const folder = (path: string): AttachmentInput => ({ kind: 'folder', path });
+
+  // Mutation: check folders only when a message is sent, not when the New screen creates → red.
+  it('a folder goes to Work by its real path, checked at create and at each send; a gone or doubled one is refused', async () => {
+    await withWork(
+      'work-always',
+      async (fake, project) => {
+        const svc = fake.service;
+        const prompts = () => fake.sent().filter((m) => m.method === 'session/prompt');
+        const lib = join(fake.root, 'home', 'code', 'lib');
+        mkdirSync(lib);
+        const real = realpathSync(lib);
+        symlinkSync(lib, join(project, 'lib-link'));
+        for (const path of [join(project, 'lib-link'), join(fake.root, 'home'), join(fake.root, 'home', 'gone')]) {
+          const refused = await apiError(
+            svc.create({ mode: 'work', text: 'look', cwd: project, attachments: [folder(path)] }),
+          );
+          expect([path, refusedAs(refused)]).toEqual([path, REFUSED]);
+        }
+        expect(fake.sent().filter((m) => m.method === 'session/new')).toEqual([]);
+
+        const attachments = [FILE, folder(real)];
+        const { conversation } = await svc.create({ mode: 'work', text: 'look', cwd: project, attachments });
+        const page = new Page(svc, conversation.id);
+        const done = () => {
+          const first = page.events[0];
+          return page.ends().length + (first?.type === 'sync' && first.turn === null ? 1 : 0);
+        };
+        await until(() => prompts().length === 1 && page.events.length > 0 && done() === 1, 5_000);
+        expect(prompts()[0]!.params).toEqual(promptParams(conversation.id, 'look', attachments, { mode: 'agent' }));
+        expect(page.state!.entries.filter((e) => e.kind === 'user')).toEqual([
+          expect.objectContaining({ text: 'look', attachments: sentViews(attachments) }),
+        ]);
+
+        const twice = await apiError(svc.prompt(conversation.id, 'twice', [folder(real), folder(real)]));
+        expect(refusedAs(twice)).toEqual(REFUSED);
+        rmSync(lib, { recursive: true });
+        expect(refusedAs(await apiError(svc.prompt(conversation.id, 'gone', [folder(real)])))).toEqual(REFUSED);
+        expect(prompts()).toHaveLength(1);
+        page.detach();
+      },
+      { mutate: scripted },
+    );
+  }, 30_000);
+
+  // Mutations: let Chat take a folder at create (the New screen) or at a send → red.
+  it('Chat takes no folder, at create or at a send, before any session or prompt', async () => {
+    const fake = fakeService('chat-basic', { mutate: scripted });
+    try {
+      const svc = fake.service;
+      const lib = join(fake.root, 'home', 'code', 'lib');
+      mkdirSync(lib, { recursive: true });
+      const held = [folder(realpathSync(lib))];
+      expect(refusedAs(await apiError(svc.create({ mode: 'chat', text: 'look', attachments: held })))).toEqual(REFUSED);
+      expect(fake.sent().filter((m) => m.method === 'session/new')).toEqual([]);
+      const { conversation } = await svc.create({ mode: 'chat', text: 'hello' });
+      const page = new Page(svc, conversation.id);
+      await until(() => page.ends().length === 1, 5_000);
+      expect(refusedAs(await apiError(svc.prompt(conversation.id, 'look', held)))).toEqual(REFUSED);
+      expect(fake.sent().filter((m) => m.method === 'session/prompt')).toHaveLength(1);
+      page.detach();
+    } finally {
+      await fake.close();
+    }
+  }, 20_000);
 
   const PAGE = '/9j/4AAQ';
   const pdf = (pages: number, name = 'paper.pdf'): AttachmentInput => ({

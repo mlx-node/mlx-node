@@ -31,7 +31,7 @@
   --chat-rail-width: 18rem;
   /* An agent's view in the rail's column. */
   --chat-view-width: 27.5rem;
-  --chat-column: 42.5rem;
+  --chat-column: clamp(42.5rem, 25vw + 12rem, 54rem);
   --chat-bubble-max: 80%;
   --chat-dock-fade: 1rem;
   --composer-max-height: min(calc(8lh + 0.5rem), 28vh);

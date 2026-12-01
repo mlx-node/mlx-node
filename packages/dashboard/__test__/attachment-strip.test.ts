@@ -68,16 +68,6 @@ describe('AttachmentStrip', () => {
     expect(document.activeElement).toBe(byRole(container, 'textbox', 'Message'));
   });
 
-  it('readOnly: no remove button and no thumbnail; a thread picture reads Image with its type and size', () => {
-    const thread: AttachmentChipItem = { id: 'u0', kind: 'image', mediaType: 'image/png', bytes: 1_024 };
-    const container = strip({ items: [FILE, PICTURE, thread], readOnly: true });
-    expect(allByRole(container, 'button')).toEqual([]);
-    expect(container.querySelector('img')).toBeNull();
-    const last = chips(container)[2]!;
-    expect(last.textContent).toContain(CHAT.attach.image);
-    expect(last.textContent).toContain('PNG · 1.0 KB');
-  });
-
   it('a problem chip shows its text in place of the size', () => {
     const container = strip({ items: [{ ...PICTURE, problem: CHAT.attach.chipModel }], onRemove: () => undefined });
     const chip = chips(container)[0]!;

@@ -874,6 +874,7 @@ impl Gemma4Inner {
             public_raw_text: None,
             cached_tokens: cached_prefix_len,
             performance,
+            prompt_parts: None,
         })
     }
 
@@ -1127,6 +1128,7 @@ impl Gemma4Inner {
                 cached_tokens: Some(cached_prefix_len),
                 performance,
                 is_reasoning: None,
+                prompt_parts: None,
             }),
             ThreadsafeFunctionCallMode::NonBlocking,
         );

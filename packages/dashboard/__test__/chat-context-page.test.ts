@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { ApiCall } from '../src/runtime.js';
-import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
+import { CHAT } from '../ui/src/lib/chat-strings.js';
 import type { ConversationContext, ConversationInfo } from '../ui/src/lib/chat-types.js';
 import Chat from '../ui/src/pages/chat.js';
 import { forgetPlace } from '../ui/src/pages/chat/drafts.js';
@@ -28,7 +28,6 @@ import {
 const NOW = Date.now();
 const ID = 'p-ctx';
 const CONTEXT_PATH = `/chat/conversations/${ID}/context`;
-const RING = 'Context: 16K of 32K tokens (50%)';
 
 let page: RenderedPage | undefined;
 let api: StubbedApi | undefined;
@@ -90,13 +89,17 @@ function sync(over: Partial<ChatSync> = {}): ChatSync {
 
 const HOT: ConversationContext = {
   used: 16_384,
+  measured: true,
   parts: {
     systemTokens: 432,
     toolCount: 2,
     toolTokens: 261,
-    messageTokens: 15_000,
     autoCompactPercent: 85,
-    compactions: 0,
+    files: null,
+    summaryTokens: null,
+    kinds: null,
+    counts: null,
+    exact: false,
   },
 };
 
@@ -122,7 +125,6 @@ function pathOf(call: ApiCall): string {
 
 const reads = (): number => calls.filter((c) => c.method === 'GET' && pathOf(c) === CONTEXT_PATH).length;
 const dialog = (): HTMLElement | null => byRole(document.body, 'dialog', CHAT.history.context);
-const ring = (): HTMLElement => byRole(page!.container, 'button', RING)!;
 
 beforeEach(() => {
   localStorage.clear();
@@ -138,29 +140,6 @@ afterEach(() => {
 });
 
 describe('Chat page: the Context panel', () => {
-  it('the ring opens it: the parts come from the context route, the totals from the stored turns', async () => {
-    await open({ [CONTEXT_PATH]: HOT });
-    expect(reads()).toBe(0);
-    act(() => ring().click());
-    await waitFor(() => dialog() !== null);
-    await waitFor(() => (dialog()!.textContent ?? '').includes(CHAT.history.partSystem));
-    expect(reads()).toBe(1);
-    const text = dialog()!.textContent ?? '';
-    expect(text).toContain(fill(CHAT.history.contextHead, { used: '16K', window: '32K', percent: '50%' }));
-    expect(text).toContain(fill(CHAT.history.partTools, { n: 2 }));
-    expect(text).toContain(fill(CHAT.history.usageReadValue, { n: '1,200', cached: '800' }));
-    expect(byRole(dialog()!, 'link', CHAT.inspect)!.getAttribute('href')).toBe(`/sessions/${ID}?tab=activity`);
-  });
-
-  it('cold: the line that asks for a message; Compact now closes it and posts compact', async () => {
-    await open({ [CONTEXT_PATH]: { used: 16_384, parts: null }, [`POST /chat/conversations/${ID}/compact`]: {} });
-    act(() => ring().click());
-    await waitFor(() => (dialog()?.textContent ?? '').includes(CHAT.history.contextCold));
-    act(() => byRole(dialog()!, 'button', CHAT.history.compact)!.click());
-    await waitFor(() => calls.some((c) => c.method === 'POST' && pathOf(c) === `/chat/conversations/${ID}/compact`));
-    await waitFor(() => dialog() === null);
-  });
-
   it('the palette and historyActions.showContext open it; an answer’s end while open reads the parts again', async () => {
     await open({ [CONTEXT_PATH]: sequence(HOT, { ...HOT, used: 20_000 }) });
     const command = commands.find((c) => c.id === 'chat:context');

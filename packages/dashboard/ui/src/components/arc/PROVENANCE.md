@@ -18,7 +18,7 @@ relative, as shipped. Formatting and linting skip this folder so every file stay
 lines the registry file starts with. It also wrote newer `motion-tokens.ts` and `lib/motion-tokens.ts` (shorter durations
 and springs); those were not taken, the copies here stay as fetched on 2026-11-10.
 
-## Vendored items (27)
+## Vendored items (28)
 
 | Item | Files |
 |---|---|
@@ -49,6 +49,7 @@ and springs); those were not taken, the copies here stay as fetched on 2026-11-1
 | switch | `switch/switch.tsx`, `switch/switch.module.css` (dependency `@radix-ui/react-switch` 1.4.1) |
 | combobox | `combobox/combobox.tsx`, `combobox/combobox.module.css` |
 | number-field | `number-field/number-field.tsx`, `number-field/number-field.module.css` |
+| hover-card | `hover-card/hover-card.tsx`, `hover-card/hover-card.module.css` (dependency `@radix-ui/react-popover` 1.3.1), fetched 2026-11-30 |
 
 ## Local changes
 
@@ -58,7 +59,8 @@ except `arc-foundation` and `arc-motion-tokens`. No other file changed except th
 (this app commits no regex; the replacements are hand-written scanners in `ui/src/lib/text-scan.ts`, or a plain
 list where the pattern matched four fixed key names), the `button/button.module.css` overflow clip, the
 `number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes, the one
-`drawer/drawer.tsx` fix and the `select` menu width option in the last rows of the table.
+`drawer/drawer.tsx` fix, the `select` menu width option and the `hover-card/hover-card.tsx` `clickOpens` prop in
+the last rows of the table.
 
 | File | Line (here) | Upstream | Here |
 |---|---|---|---|
@@ -73,6 +75,8 @@ list where the pattern matched four fixed key names), the `button/button.module.
 | `command-palette/command-palette.tsx` | 32 | `/[\p{L}\p{N}]/u.test(text.charAt(start - 1))` | `isWordChar(text.charAt(start - 1))` |
 | `command-palette/command-palette.tsx` | 59 | `query.trim().toLowerCase().split(/\s+/).filter(Boolean)` | `splitWhitespace(query.trim().toLowerCase())` |
 | `command-palette/command-palette.tsx` | 91 | `shortcut.split(/\s+\|\+(?=.)/).filter(Boolean)` | `splitShortcut(shortcut)` |
+| `hover-card/hover-card.tsx` | 7 | — | `import { splitWhitespace } from "../../../lib/text-scan";` |
+| `hover-card/hover-card.tsx` | 196 | `const initials = name.trim().split(/\s+/).slice(0, 2)…` | `const initials = splitWhitespace(name.trim()).slice(0, 2)…` |
 | `number-field/number-field.tsx` | 7 | — | `import { hasAsciiDigit, keepDigitsAnd } from "../../../lib/text-scan";` |
 | `number-field/number-field.tsx` | — | line 63: `const escape = (text: string) => text.replace(/[.*+?^${}()\|[\]\\-]/g, "\\$&");` | removed: `keepDigitsAnd` takes its characters as they are, so nothing needs escaping |
 | `number-field/number-field.tsx` | 138 | `const digits = word?.replace(/[^\d.-]/g, "");` | `const digits = word === undefined ? undefined : keepDigitsAnd(word, ".-");` |
@@ -93,6 +97,15 @@ list where the pattern matched four fixed key names), the `button/button.module.
 | `select/select.tsx` | 32 | `…, disabled, onValueChange, ...rootProps },` | `…, disabled, onValueChange, menuWidth = "trigger", ...rootProps },` |
 | `select/select.tsx` | 69 | `<SelectPrimitive.Content className={styles.content} position="popper" …>` | the same with `data-menu-width={menuWidth === "content" ? "content" : undefined}` after `className` |
 | `select/select.module.css` | 18 | — | `.content[data-menu-width="content"] { width: max-content; }` |
+| `hover-card/hover-card.tsx` | 52–53 | — | the `clickOpens?: boolean` prop and its doc line in `HoverCardProps` |
+| `hover-card/hover-card.tsx` | 57 | `SurfaceProps … { instant: boolean; reduced: boolean }` | the same with `exitNow: { current: boolean }` |
+| `hover-card/hover-card.tsx` | 61 | `function Surface({ instant, reduced, className, … })` | the same with `exitNow` after `reduced` |
+| `hover-card/hover-card.tsx` | 85–86 | — | a comment line, then: when the card leaves with `exitNow.current` set, clear it, `opacity.jump(0)`, `safeToRemove()` and return before any exit animation |
+| `hover-card/hover-card.tsx` | 96 | `}, [isPresent, still, reduced, progress, …]);` | the same with `exitNow` after `reduced` |
+| `hover-card/hover-card.tsx` | 103 | `…, closeDelay = CLOSE_DELAY, className }: HoverCardProps)` | the same with `clickOpens = true` before `className` |
+| `hover-card/hover-card.tsx` | 115 | — | `const exitNow = useRef(false);` |
+| `hover-card/hover-card.tsx` | 146 | — | first line of the trigger's `onClick`: with `clickOpens` false, clear the timers, close an open card with `exitNow.current = true`, and return |
+| `hover-card/hover-card.tsx` | 164 | `<Surface instant={state.instant} reduced={reduced} className={className}>` | the same with `exitNow={exitNow}` |
 
 The button fix: `Button` crossfades labels inside `<AnimatePresence mode="popLayout">`. Motion's `PopChild` measures
 past `position: sticky` ancestors, so when a button inside a sticky bar swaps children during a scroll-root reset, the
@@ -109,6 +122,12 @@ digits, and the minus sign only when `min` is below 0. With whole steps from 11,
 which Enter clamped to the maximum, and "-16" left "16", which applied at once. The draft now keeps both characters,
 so the commit snaps "13.5" to 14 and clamps "-16" to the minimum.
 
+The hover card change: upstream opens the card on every click of its trigger. A sent picture's tile opens the picture
+viewer on click, so the card would open over the viewer, or fade out over its scrim. With `clickOpens={false}` a click
+or tap never opens the card, cancels a pending open, and removes an open card at once with no exit animation (a ref the
+trigger sets and `Surface` reads for that one exit). The default `true` keeps upstream's behaviour, which the GitHub
+link card uses.
+
 The combobox fixes: upstream keeps the highlighted option as an index, so when `options` changed under an open menu
 (a list that arrives while the menu is open) Enter picked whatever option then sat at that index. The highlight is now
 kept by value, and an option that left the list has none. Upstream also closed the menu only on a pointer press
@@ -124,6 +143,8 @@ and at most `max-width`. Without the prop the menu and its markup are as upstrea
 All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
 
 ## Adapted from Arc Pro
+
+`components/arc-x/context-panel/context-window.tsx` follows the layout of the Arc Pro block `context-window` (the grid with its legend beside it, the threshold key in the legend). No Arc Pro source is copied: the grid is our `arc-x/cell-grid`.
 
 `components/arc-x/activity-terrain/` is adapted from the Arc Pro block `activity-terrain`. That block is Arc Pro source,
 licensed with the owner's Arc Pro plan. It is not MIT: the first line of this file and `LICENSE` in this folder do not

@@ -1029,7 +1029,8 @@ async function handle(message) {
     case 'session/load': {
       await slowLoad(params.sessionId, params.cwd);
       const session = newSession(params.sessionId, params, true);
-      commandsUpdate(session);
+      // `loadTotalTokens`: the count the agent restarts from after a load (its own estimate of the loaded items).
+      commandsUpdate(session, sess.loadTotalTokens);
       // `modelGoneOnLoad`: the stored model is gone (`session_setup.rs`). With a `next` the session takes it; with
       // none every later prompt is blocked with the agent's words.
       const gone = sess.modelGoneOnLoad;
@@ -2986,6 +2987,21 @@ async function runPrompt(id, params) {
       _meta: { eventId: `${session.id}-${++seq}`, agentTimestampMs: Date.now() },
     });
   }
+  // `storePictures`: the prompt's image blocks, each its own stored chunk after the notes, as the agent stores them.
+  if (scenario.storePictures === true) {
+    for (const block of Array.isArray(params.prompt) ? params.prompt : []) {
+      if (block?.type !== 'image') continue;
+      persistLine(session, 'session/update', {
+        sessionId: session.id,
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          content: block,
+          _meta: { modelId: session.model, promptIndex: session.messages - 1 },
+        },
+        _meta: { eventId: `${session.id}-${++seq}`, agentTimestampMs: Date.now() },
+      });
+    }
+  }
   // `promptPictures`: the agent's one-shots on the prompt's own pictures, made after its chunks (`turn.rs` writes the
   // chunks, then runs `normalize_images_with_notices`), sent and stored: `image_dropped` by default, or the
   // `sessionUpdate` named. The real store can put a later picture chunk of the prompt after them.
@@ -3507,13 +3523,14 @@ async function runPrompt(id, params) {
       update(session, 'model_changed', { model_id: step.modelChanged }, true);
     } else if (step.turnCompleted !== undefined) {
       // A turn the agent gave up on (after `retry_state` `failed`) stores `stop_reason` "error" with its words and kind.
+      // `stopReason`: any other stored end (`end_turn` when unset).
       const failed = step.turnCompleted.agentResult;
       update(
         session,
         'turn_completed',
         {
           prompt_id: session.turn.promptId,
-          stop_reason: failed === undefined ? 'end_turn' : 'error',
+          stop_reason: failed === undefined ? (step.turnCompleted.stopReason ?? 'end_turn') : 'error',
           ...(failed === undefined
             ? {}
             : {
@@ -3563,6 +3580,7 @@ async function runPrompt(id, params) {
       readSteers(session);
     } else if (step.end !== undefined) {
       const left = session.turn.steers ?? [];
+      const promptId = session.turn.promptId;
       session.turn = null;
       commandsUpdate(session);
       persistSummary(session);
@@ -3580,7 +3598,9 @@ async function runPrompt(id, params) {
           true,
         );
       }
-      reply(id, { stopReason: step.end.stopReason, _meta: { sessionId: session.id, ...step.end.meta } });
+      // `meta.promptId: true` names the turn's own prompt, as the agent's reply does.
+      const named = step.end.meta?.promptId === true ? { promptId } : {};
+      reply(id, { stopReason: step.end.stopReason, _meta: { sessionId: session.id, ...step.end.meta, ...named } });
       if (step.end.wake !== undefined) void wakeLater(session, step.end.wake);
       if (left.length > 0) void steerTurns(session, left);
       if (session.goal?.status === 'active' && (session.goal.wakeRounds > 0 || session.goal.after !== undefined))
