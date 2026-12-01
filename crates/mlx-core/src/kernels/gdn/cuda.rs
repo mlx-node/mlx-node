@@ -403,6 +403,57 @@ pub(super) fn prefill_chain_gated_with_gate(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
+pub(super) fn prefill_chain_gated_cap_with_gate(
+    q: &MxArray,
+    k: &MxArray,
+    v: &MxArray,
+    g: &MxArray,
+    beta: &MxArray,
+    state: &MxArray,
+    z: &MxArray,
+    norm_weight: &MxArray,
+    eps: f32,
+    tiled_heads: bool,
+    sigmoid_gate: bool,
+    capture_step: i32,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    if capture_step <= 0 {
+        return Ok(None);
+    }
+    let mut out_y = std::ptr::null_mut();
+    let mut out_state = std::ptr::null_mut();
+    let mut out_state_cap = std::ptr::null_mut();
+    let ok = unsafe {
+        sys::mlx_gdn_prefill_chain_gated_cuda_cap(
+            q.as_raw_ptr(),
+            k.as_raw_ptr(),
+            v.as_raw_ptr(),
+            g.as_raw_ptr(),
+            beta.as_raw_ptr(),
+            state.as_raw_ptr(),
+            z.as_raw_ptr(),
+            norm_weight.as_raw_ptr(),
+            eps,
+            i32::from(tiled_heads),
+            sigmoid_gate,
+            capture_step,
+            &mut out_y,
+            &mut out_state,
+            &mut out_state_cap,
+        )
+    };
+    if !ok || out_y.is_null() || out_state.is_null() || out_state_cap.is_null() {
+        return Ok(None);
+    }
+    Ok(Some((
+        MxArray::from_handle(out_y, "gdn_prefill_chain_gated_cap:y")?,
+        MxArray::from_handle(out_state, "gdn_prefill_chain_gated_cap:state")?,
+        MxArray::from_handle(out_state_cap, "gdn_prefill_chain_gated_cap:state_cap")?,
+    )))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn replay(
     k: &MxArray,
     v: &MxArray,

@@ -38,10 +38,10 @@ use crate::models::quantized_linear::{
     QuantizedLinear, QuantizedSwitchLinear, resolve_optional_outer_scale_3d,
     try_build_affine_quantized_linear_tiled, try_build_fp8_e4m3_quantized_linear,
     try_build_fp8_e4m3_quantized_switch_linear, try_build_kquant_quantized_linear,
-    try_build_kquant_quantized_linear_tiled, try_build_kquant_quantized_switch_linear,
-    try_build_mxfp4_quantized_linear, try_build_mxfp4_quantized_switch_linear,
-    try_build_mxfp8_quantized_linear, try_build_mxfp8_quantized_switch_linear,
-    try_build_nvfp4_quantized_linear_with_policy,
+    try_build_kquant_quantized_linear_tiled_with_host_policy,
+    try_build_kquant_quantized_switch_linear, try_build_mxfp4_quantized_linear,
+    try_build_mxfp4_quantized_switch_linear, try_build_mxfp8_quantized_linear,
+    try_build_mxfp8_quantized_switch_linear, try_build_nvfp4_quantized_linear_with_policy,
     try_build_nvfp4_quantized_switch_linear_with_policy, try_build_quantized_linear,
     try_build_quantized_switch_linear, try_build_sym8_quantized_linear,
 };
@@ -427,12 +427,32 @@ pub fn split_kquant_layout(mode: &str) -> (&str, bool) {
     }
 }
 
-/// Whether row-major K-quant linears are tiled at load: only the `_t64` Metal
-/// kernels read the layout, so a Metal host. (A checkpoint whose bytes are
-/// already stored `t64` is tiled regardless.) Read once per process.
+/// Whether row-major affine/DFlash2 linears are tiled at load: only the `_t64`
+/// Metal kernels read `a4g64@t64` / `a8g64@t64`, so a Metal host. (A checkpoint
+/// whose bytes are already stored `t64` is tiled regardless.)
 #[inline]
 pub fn kquant_tiled_enabled() -> bool {
     crate::accelerator::host_has_metal()
+}
+
+/// Whether a row-major K-quant linear of `mode` is tiled to `Tiled64` at load.
+/// Metal tiles every K-quant mode; CUDA tiles the 6 native K-quant modes that
+/// have packed `Tiled64` INT8 Tensor-Core prefill & small-M kernels (`q3k`,
+/// `q4k`, `q5k`, `q6k`, `iq4nl`, `iq4xs`), leaving unsupported modes (`q2k`,
+/// grid `iq1*`/`iq2*`/`iq3*`) row-major.
+#[inline]
+pub fn kquant_mode_tiled_enabled(mode: PerLayerMode) -> bool {
+    crate::accelerator::host_has_metal()
+        || (crate::accelerator::host_has_cuda()
+            && matches!(
+                mode,
+                PerLayerMode::Q3K
+                    | PerLayerMode::Q4K
+                    | PerLayerMode::Q5K
+                    | PerLayerMode::Q6K
+                    | PerLayerMode::IQ4NL
+                    | PerLayerMode::IQ4XS
+            ))
 }
 
 /// Whether a 2-D K-quant weight of `n` rows and `k` inputs may be tiled:
@@ -2019,6 +2039,10 @@ pub(crate) struct QlBuildSpec<'a> {
     pub nvfp4_outer_scale_policy: Nvfp4OuterScalePolicy,
     /// Optional Affine post-build guard (e.g. Nemotron-H `require_affine_sidecars`).
     pub validate_affine: Option<&'a dyn Fn(&HashMap<String, MxArray>, &str) -> Result<()>>,
+    /// When `true` on CUDA, preserve tensors already settled in CUDA
+    /// host-backed storage (`device < 0`) instead of repacking or promoting
+    /// them onto the GPU.
+    pub preserve_host_backed: bool,
 }
 
 impl<'a> QlBuildSpec<'a> {
@@ -2040,6 +2064,7 @@ impl<'a> QlBuildSpec<'a> {
             validate_nvfp4: None,
             nvfp4_outer_scale_policy: Nvfp4OuterScalePolicy::Standard,
             validate_affine: None,
+            preserve_host_backed: false,
         }
     }
 }
@@ -2135,10 +2160,21 @@ pub(crate) fn build_ql(
             match spec.promote_affine_sidecars {
                 AffineSidecarPromotion::None => built,
                 AffineSidecarPromotion::ToBf16 => built
-                    .map(|mut ql| ql.promote_affine_sidecars_to_bf16().map(|_| ql))
+                    .map(|mut ql| {
+                        ql.promote_affine_sidecars_to_bf16_with_host_policy(
+                            spec.preserve_host_backed,
+                        )
+                        .map(|_| ql)
+                    })
                     .transpose()?,
                 AffineSidecarPromotion::ToF32For(compute_dtype) => built
-                    .map(|mut ql| ql.promote_affine_sidecars_to_f32(compute_dtype).map(|_| ql))
+                    .map(|mut ql| {
+                        ql.promote_affine_sidecars_to_f32_with_host_policy(
+                            compute_dtype,
+                            spec.preserve_host_backed,
+                        )
+                        .map(|_| ql)
+                    })
                     .transpose()?,
             }
         }
@@ -2170,13 +2206,14 @@ pub(crate) fn build_ql(
         | PerLayerMode::IQ1M => match spec.kquant {
             QlModeAllow::ReturnNone => None,
             QlModeAllow::Allow => match tiled_collector {
-                Some(tiled) => try_build_kquant_quantized_linear_tiled(
+                Some(tiled) => try_build_kquant_quantized_linear_tiled_with_host_policy(
                     params,
                     prefix,
                     plq.mode,
                     plq.layout,
                     spec.family,
                     tiled,
+                    spec.preserve_host_backed,
                 )?,
                 None => try_build_kquant_quantized_linear(
                     params,

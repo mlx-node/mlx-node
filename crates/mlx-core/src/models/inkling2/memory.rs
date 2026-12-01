@@ -26,7 +26,7 @@ use crate::transformer::{Activations, KvFormat};
 
 use super::config::Inkling2Config;
 use super::kv_cache::{
-    INKLING2_PAGED_BLOCK_SIZE, INKLING2_PAGED_PREFILL_MAX_CHUNK, kv_format_metal_layout,
+    INKLING2_PAGED_BLOCK_SIZE, default_inkling2_paged_prefill_max_chunk, kv_format_metal_layout,
 };
 
 /// Concurrent decode lane cap at or above 256 GB physical RAM.
@@ -470,7 +470,7 @@ pub(crate) fn evaluate_inkling2_plan(
     dflash2: Option<&DFlash2Config>,
 ) -> Result<Inkling2PoolPlan> {
     let block_size = INKLING2_PAGED_BLOCK_SIZE;
-    let max_chunk = INKLING2_PAGED_PREFILL_MAX_CHUNK;
+    let max_chunk = default_inkling2_paged_prefill_max_chunk();
     let global_layers = global_visit_count(config);
     let swa_layers = swa_visit_count(config);
     if global_layers == 0 {

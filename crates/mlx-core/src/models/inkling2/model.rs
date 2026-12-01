@@ -538,6 +538,7 @@ impl Inkling2Inner {
             return Ok(());
         }
         const FLUSH_BYTES: usize = 256 << 20;
+        let cache_threshold = crate::accelerator::cuda_cache_clear_threshold_bytes();
         let started = Instant::now();
         let mut total_promoted = 0usize;
         let mut since_flush = 0usize;
@@ -546,7 +547,9 @@ impl Inkling2Inner {
             total_promoted += bytes;
             since_flush += bytes;
             if since_flush >= FLUSH_BYTES {
-                crate::array::clear_cache();
+                if crate::array::get_cache_memory() > cache_threshold {
+                    crate::array::clear_cache();
+                }
                 since_flush = 0;
             }
         };
@@ -578,7 +581,9 @@ impl Inkling2Inner {
             account(dspark.ensure_cuda_device()?);
         }
         if total_promoted > 0 {
-            crate::array::clear_cache();
+            if crate::array::get_cache_memory() > cache_threshold {
+                crate::array::clear_cache();
+            }
             tracing::info!(
                 "Inkling2 CUDA weight residency: promoted {:.1} MiB to GPU device in {:.2}s",
                 total_promoted as f64 / (1024.0 * 1024.0),

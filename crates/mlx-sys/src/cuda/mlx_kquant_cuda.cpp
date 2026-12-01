@@ -12,7 +12,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace mlx::core::kquant {
 namespace {
@@ -338,6 +341,130 @@ private:
   bool tiled_;
 };
 
+inline array alloc_persistent(
+    Shape shape, Dtype dtype, cu::CommandEncoder& encoder) {
+  array a(std::move(shape), dtype, nullptr, {});
+  a.set_data(cu::malloc_async(a.nbytes(), encoder));
+  return a;
+}
+
+// Persistent per-(device, stream) workspace for KQuantPrefill and
+// KQuantPrefillMulti. Eliminates per-GEMM cu::malloc_async churn for
+// xq ([K/64, M_pad, 64] uint8), x_scales ([K/256, M_pad] f32), and
+// x_qsums ([K/256, M_pad, 8] int16); generation-gated stream completion
+// handler returns all buffers to MLX's buffer_cache_ once the stream goes idle.
+struct KQuantPrefillWorkspace {
+  static constexpr size_t kMaxInt32Size =
+      static_cast<size_t>(std::numeric_limits<int32_t>::max());
+
+  std::mutex mu;
+  uint64_t use_gen = 0;
+  size_t cap_xq = 0;
+  size_t cap_scales = 0;
+  size_t cap_qsums = 0;
+  std::optional<array> xq;
+  std::optional<array> x_scales;
+  std::optional<array> x_qsums;
+
+  void reset_locked() {
+    xq.reset();
+    x_scales.reset();
+    x_qsums.reset();
+    cap_xq = 0;
+    cap_scales = 0;
+    cap_qsums = 0;
+  }
+
+  static size_t bucket_size(
+      size_t need, size_t b0, size_t b1, size_t b2, size_t b3, size_t step) {
+    if (need <= b0) return b0;
+    if (need <= b1) return b1;
+    if (need <= b2) return b2;
+    if (need <= b3) return b3;
+    const size_t rounded = ((need + step - 1) / step) * step;
+    return (rounded < need || rounded > kMaxInt32Size) ? kMaxInt32Size : rounded;
+  }
+
+  void ensure_locked(
+      size_t need_xq, size_t need_scales, size_t need_qsums,
+      cu::CommandEncoder& encoder) {
+    const bool grow_xq = (!xq || need_xq > cap_xq);
+    const bool grow_scales = (!x_scales || need_scales > cap_scales);
+    const bool grow_qsums = (!x_qsums || need_qsums > cap_qsums);
+    if (!grow_xq && !grow_scales && !grow_qsums) {
+      return;
+    }
+
+    // Allocate all replacement buffers into local temporaries first so any OOM
+    // leaves the existing workspace intact for subsequent requests.
+    size_t next_cap_xq = cap_xq;
+    size_t next_cap_scales = cap_scales;
+    size_t next_cap_qsums = cap_qsums;
+    std::optional<array> next_xq;
+    std::optional<array> next_scales;
+    std::optional<array> next_qsums;
+
+    if (grow_xq) {
+      next_cap_xq = bucket_size(
+          need_xq, 4u << 20, 16u << 20, 48u << 20, 96u << 20, 16u << 20);
+      next_xq =
+          alloc_persistent({static_cast<int>(next_cap_xq)}, uint8, encoder);
+    }
+    if (grow_scales) {
+      next_cap_scales = bucket_size(
+          need_scales, 65536, 262144, 524288, 1048576, 262144);
+      next_scales = alloc_persistent(
+          {static_cast<int>(next_cap_scales)}, float32, encoder);
+    }
+    if (grow_qsums) {
+      next_cap_qsums = bucket_size(
+          need_qsums, 262144, 1048576, 2097152, 4194304, 1048576);
+      next_qsums = alloc_persistent(
+          {static_cast<int>(next_cap_qsums)}, int16, encoder);
+    }
+
+    // Atomically publish new buffers + capacities, then retire replaced ones
+    // through encoder completion so prior enqueued kernels never see freed memory.
+    std::optional<array> old_bufs[3];
+    size_t n_old = 0;
+    auto stage_retire = [&](std::optional<array>& slot) {
+      if (slot) {
+        old_bufs[n_old++].emplace(std::move(*slot));
+        slot.reset();
+      }
+    };
+    if (grow_xq) {
+      stage_retire(xq);
+      xq = std::move(next_xq);
+      cap_xq = next_cap_xq;
+    }
+    if (grow_scales) {
+      stage_retire(x_scales);
+      x_scales = std::move(next_scales);
+      cap_scales = next_cap_scales;
+    }
+    if (grow_qsums) {
+      stage_retire(x_qsums);
+      x_qsums = std::move(next_qsums);
+      cap_qsums = next_cap_qsums;
+    }
+    for (size_t i = 0; i < n_old; ++i) {
+      encoder.add_temporary(std::move(*old_bufs[i]));
+    }
+  }
+};
+
+KQuantPrefillWorkspace& get_kquant_prefill_workspace(int dev, int stream_idx) {
+  static std::mutex mu;
+  // Intentionally leaked so GPU buffers are not destroyed during teardown.
+  static auto* map = new std::unordered_map<uint64_t, KQuantPrefillWorkspace>();
+  uint64_t key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(mu);
+  return map->try_emplace(key).first->second;
+}
+
 class KQuantPrefill : public UnaryPrimitive {
 public:
   explicit KQuantPrefill(Stream stream, int mode)
@@ -366,18 +493,42 @@ public:
     }
     const int M = static_cast<int>(M64);
     const int M_pad = ((M + 127) / 128) * 128;
+    const uint64_t need_xq64 =
+        static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
+    if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
+      throw std::invalid_argument("KQuantPrefill: workspace size exceeds int32");
+    }
     const int units = K / 256;
     const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
 
-    array xq(Shape{K / 64, M_pad, 64}, uint8, nullptr, {});
-    array x_scales(Shape{units, M_pad}, float32, nullptr, {});
-    array x_qsums(Shape{units, M_pad, 8}, int16, nullptr, {});
-    xq.set_data(cu::malloc_async(xq.nbytes(), encoder));
-    x_scales.set_data(cu::malloc_async(x_scales.nbytes(), encoder));
-    x_qsums.set_data(cu::malloc_async(x_qsums.nbytes(), encoder));
+    const size_t need_xq = static_cast<size_t>(need_xq64);
+    const size_t need_scales =
+        static_cast<size_t>(units) * static_cast<size_t>(M_pad);
+    const size_t need_qsums = need_scales * 8;
+    auto& ws = get_kquant_prefill_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> xq_ref, x_scales_ref, x_qsums_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(need_xq, need_scales, need_qsums, encoder);
+      my_gen = ++ws.use_gen;
+      xq_ref = *ws.xq;
+      x_scales_ref = *ws.x_scales;
+      x_qsums_ref = *ws.x_qsums;
+    }
+    const array& xq = *xq_ref;
+    const array& x_scales = *x_scales_ref;
+    const array& x_qsums = *x_qsums_ref;
     encoder.add_temporary(xq);
     encoder.add_temporary(x_scales);
     encoder.add_temporary(x_qsums);
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.reset_locked();
+      }
+    });
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
@@ -416,6 +567,11 @@ public:
     encoder.set_input_array(x_scales);
     encoder.set_input_array(x_qsums);
     encoder.set_output_array(out);
+    // Mark persistent workspace buffers as outputs of the GEMM so CUDA Graph
+    // dependency tracking enforces strict happens-before before reuse.
+    encoder.set_output_array(xq);
+    encoder.set_output_array(x_scales);
+    encoder.set_output_array(x_qsums);
     cu::KernelArgs args;
     args.append(w);
     args.append(scales);
@@ -566,18 +722,42 @@ public:
     }
     const int M = static_cast<int>(M64);
     const int M_pad = ((M + 127) / 128) * 128;
+    const uint64_t need_xq64 =
+        static_cast<uint64_t>(M_pad) * static_cast<uint64_t>(K);
+    if (need_xq64 > KQuantPrefillWorkspace::kMaxInt32Size) {
+      throw std::invalid_argument("KQuantPrefillMulti: workspace size exceeds int32");
+    }
     const int units = K / 256;
     const int64_t total_groups = static_cast<int64_t>(M_pad) * units;
 
-    array xq(Shape{K / 64, M_pad, 64}, uint8, nullptr, {});
-    array x_scales(Shape{units, M_pad}, float32, nullptr, {});
-    array x_qsums(Shape{units, M_pad, 8}, int16, nullptr, {});
-    xq.set_data(cu::malloc_async(xq.nbytes(), encoder));
-    x_scales.set_data(cu::malloc_async(x_scales.nbytes(), encoder));
-    x_qsums.set_data(cu::malloc_async(x_qsums.nbytes(), encoder));
+    const size_t need_xq = static_cast<size_t>(need_xq64);
+    const size_t need_scales =
+        static_cast<size_t>(units) * static_cast<size_t>(M_pad);
+    const size_t need_qsums = need_scales * 8;
+    auto& ws = get_kquant_prefill_workspace(
+        encoder.device().cuda_device(), stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> xq_ref, x_scales_ref, x_qsums_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(need_xq, need_scales, need_qsums, encoder);
+      my_gen = ++ws.use_gen;
+      xq_ref = *ws.xq;
+      x_scales_ref = *ws.x_scales;
+      x_qsums_ref = *ws.x_qsums;
+    }
+    const array& xq = *xq_ref;
+    const array& x_scales = *x_scales_ref;
+    const array& x_qsums = *x_qsums_ref;
     encoder.add_temporary(xq);
     encoder.add_temporary(x_scales);
     encoder.add_temporary(x_qsums);
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.reset_locked();
+      }
+    });
 
     encoder.set_input_array(x);
     encoder.set_output_array(xq);
@@ -621,6 +801,11 @@ public:
       encoder.set_input_array(x_scales);
       encoder.set_input_array(x_qsums);
       encoder.set_output_array(out);
+      // Mark persistent workspace buffers as outputs of each GEMM so CUDA Graph
+      // dependency tracking enforces strict happens-before before reuse.
+      encoder.set_output_array(xq);
+      encoder.set_output_array(x_scales);
+      encoder.set_output_array(x_qsums);
       cu::KernelArgs args;
       args.append(w);
       args.append(scales);
@@ -746,7 +931,7 @@ extern "C" mlx_array* mlx_kquant_few(
     const int scale_cols = (mode == 3 || mode == 5) ? K / 32 : K / 16;
     const int bias_cols = mode == 5 ? K / 32 : ((mode == 0 || mode == 1) ? K / 128 : K / 256);
     const Dtype scale_dtype = (mode == 0 || mode == 1) ? uint8 : int8;
-    if (M64 < 1 || M64 > 16 || K < 2048 || K % 256 != 0 ||
+    if (M64 < 1 || M64 > 16 || K < 512 || K % 256 != 0 ||
         w.ndim() != 2 || w.shape(0) <= 0 || w.dtype() != uint32 ||
         w.shape(1) != K * bits / 32 ||
         scales.ndim() != 2 || scales.dtype() != scale_dtype ||
@@ -814,8 +999,13 @@ extern "C" mlx_array* mlx_kquant_prefill(
     const int scale_cols = (mode == 3 || mode == 5) ? K / 32 : K / 16;
     const int bias_cols = mode == 5 ? K / 32 : ((mode == 0 || mode == 1) ? K / 128 : K / 256);
     const Dtype scale_dtype = (mode == 0 || mode == 1) ? uint8 : int8;
+    const uint64_t m_pad64 = (M64 > 0)
+        ? static_cast<uint64_t>(((M64 + 127) / 128) * 128)
+        : 0;
     if (M64 < 9 || M64 > (std::numeric_limits<int32_t>::max() - 127) ||
-        K < 2048 || K % 256 != 0 ||
+        K < 512 || K % 256 != 0 ||
+        m_pad64 * static_cast<uint64_t>(K) >
+            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
         w.ndim() != 2 || w.shape(0) <= 0 || w.shape(0) % 64 != 0 ||
         w.dtype() != uint32 || w.shape(1) != K * bits / 32 ||
         scales.ndim() != 2 || scales.dtype() != scale_dtype ||
@@ -863,7 +1053,7 @@ extern "C" bool mlx_kquant_few_multi(
     }
     const int K = x.shape(-1);
     const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
-    if (M64 < 1 || M64 > 16 || K < 2048 || K % 256 != 0) {
+    if (M64 < 1 || M64 > 16 || K < 512 || K % 256 != 0) {
       return false;
     }
     std::vector<array> inputs;
@@ -962,8 +1152,13 @@ extern "C" bool mlx_kquant_prefill_multi(
     }
     const int K = x.shape(-1);
     const int64_t M64 = (K > 0) ? (static_cast<int64_t>(x.size()) / K) : 0;
+    const uint64_t m_pad64 = (M64 > 0)
+        ? static_cast<uint64_t>(((M64 + 127) / 128) * 128)
+        : 0;
     if (M64 < 9 || M64 > (std::numeric_limits<int32_t>::max() - 127) ||
-        K < 2048 || K % 256 != 0) {
+        K < 512 || K % 256 != 0 ||
+        m_pad64 * static_cast<uint64_t>(K) >
+            static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
       return false;
     }
     std::vector<array> inputs;

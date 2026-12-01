@@ -1,6 +1,8 @@
 R"cuda(
+#include <cuda_bf16.h>
+
 // Inkling-2-Mini CUDA NVRTC Paged-Attention & Paged-Prefill kernels
-// (header-free, D = 128, INT8 32-token KTM & BF16 vLLM bs in {16, 32}).
+// (D = 128, INT8 32-token KTM & BF16 vLLM bs in {16, 32}).
 //
 // Kernels:
 //   1. ink2_paged_attention_cuda<IsInt8Ktm, IsV2, HasTree>
@@ -16,6 +18,9 @@ R"cuda(
 //      rel_mode in {0, 1, 2}, tree_rows, direct writeout when splits == 1.
 //   4. ink2_paged_prefill_reduce_cuda
 //      FP32 split reducer emitting BF16 out (+ optional gate+sink) + optional LSE.
+//   5. ink2_paged_prefill_tc_cuda<IS_INT8, LOCAL, HAS_REL_W, HAS_GATE_SINK, WANT_LSE>
+//      SM80+ Tensor Core FlashAttention-2 paged prefill Turbo (GQA-3 BQ=128 pairs,
+//      BK=64, D=128, 8 warps, TC R @ W_rel^T + Toeplitz warp-shuffle).
 
 typedef signed char i8_t;
 typedef unsigned char u8_t;
@@ -273,8 +278,12 @@ __global__ void ink2_paged_attention_cuda(
       (sliding_window > 0 && (q_pos + 1) > sliding_window)
           ? (q_pos + 1 - sliding_window)
           : 0;
+  // Rebase SWA partitions onto `sliding_lower` so long-context SWA layers only
+  // launch partitions covering the active window instead of empty expired pages.
+  const i32_t part_base = (sliding_window > 0) ? sliding_lower : 0;
 
-  const i32_t start_token = IsV2 ? (part_idx * kInk2PartitionSize) : 0;
+  const i32_t start_token =
+      IsV2 ? (part_base + part_idx * kInk2PartitionSize) : part_base;
   const i32_t end_token = IsV2
       ? ((start_token + kInk2PartitionSize < eff_len)
              ? (start_token + kInk2PartitionSize)
@@ -695,8 +704,10 @@ extern "C" __global__ void ink2_paged_attention_v2_reduce_cuda(
     return;
   }
 
-  const i32_t num_parts =
+  const i32_t raw_parts =
       (eff_len + kInk2PartitionSize - 1) / kInk2PartitionSize;
+  const i32_t num_parts =
+      (raw_parts < max_num_partitions) ? raw_parts : max_num_partitions;
   const i64_t base_part = qh_idx * max_num_partitions;
 
   float local_max = ink2_neg_inf();
@@ -1352,6 +1363,1173 @@ extern "C" __global__ void ink2_paged_prefill_reduce_cuda(
     out[qh_idx * kInk2HeadDim + tid] = ink2_f32_to_bf16(o_f);
     if (tid == 0 && extra.write_lse != 0u) {
       lse_out[qh_idx] = lse_val;
+    }
+  }
+}
+)cuda"
+R"cuda(
+// =============================================================================
+// Kernel 5: SM80+ Tensor Core FlashAttention-2 Paged Prefill Turbo
+//   GQA-3 Packed (BQ_PAIRS=128 = 43-44 toks x 3 heads, BK=64 = 2x32-tok blocks,
+//   D=128, 8 warps = 256 threads, __launch_bounds__(256, 1), static SMEM 36.5 KB).
+//   - IS_INT8 == false: K [nb, Hkv, 16, 32, 8] bf16, V [nb, Hkv, 128, 32] bf16
+//   - IS_INT8 == true:  K [nb, Hkv, 32, 128] i8, V [nb, Hkv, 128, 32] i8,
+//                       k_scale / v_scale [nb, Hkv, 32] f32
+//   - HAS_REL_W == true: CTA-shared sW_rel[128, 16] BF16 (4 KB, pre-scaled by
+//     log2e) + Tensor Core R[16, 16] @ sW_rel^T (9 m16n8k16 MMAs/warp) +
+//     register Toeplitz warp-shuffle (ZERO sB_rel SMEM, ZERO DRAM rel_bias_w
+//     inner-loop thrashing!).
+//   - Direct BF16 (+ optional gate/sink & LSE) writeout when splits == 1;
+//     exact workspace FP32 partials + natural-log stats when splits > 1.
+// Grid:  dim3((rows * 3 + 127) / 128, num_kv_heads, splits)
+// Block: dim3(256, 1, 1), Dynamic SMEM: 0
+// =============================================================================
+static constexpr float kInk2Log2E = 1.4426950408889634f;
+static constexpr float kInk2Ln2 = 0.6931471805599453f;
+
+__device__ __forceinline__ u32_t ink2_tc_pack_bf16x2(float lo, float hi) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+  const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+  return *reinterpret_cast<const u32_t*>(&v);
+#else
+  return static_cast<u32_t>(ink2_f32_to_bf16(lo)) |
+      (static_cast<u32_t>(ink2_f32_to_bf16(hi)) << 16);
+#endif
+}
+
+__device__ __forceinline__ u32_t ink2_tc_s8x2_to_bf16x2(u32_t packed16) {
+  const float f0 = static_cast<float>(static_cast<i8_t>(packed16 & 0xFFu));
+  const float f1 = static_cast<float>(static_cast<i8_t>((packed16 >> 8) & 0xFFu));
+  return ink2_tc_pack_bf16x2(f0, f1);
+}
+
+__device__ __forceinline__ uint4 ink2_tc_s8x8_to_bf16x8(u32_t w0, u32_t w1) {
+  uint4 out;
+  out.x = ink2_tc_s8x2_to_bf16x2(w0 & 0xFFFFu);
+  out.y = ink2_tc_s8x2_to_bf16x2(w0 >> 16);
+  out.z = ink2_tc_s8x2_to_bf16x2(w1 & 0xFFFFu);
+  out.w = ink2_tc_s8x2_to_bf16x2(w1 >> 16);
+  return out;
+}
+
+__device__ __forceinline__ i32_t ink2_tc_swiz_k_bf16(i32_t row, i32_t c8) {
+  return row * 128 + ((c8 ^ (row & 7)) << 3);
+}
+
+__device__ __forceinline__ i32_t ink2_tc_swiz_v64_bf16(i32_t d, i32_t c8) {
+  return d * 64 + ((c8 ^ (d & 7)) << 3);
+}
+
+__device__ __forceinline__ i32_t ink2_tc_swiz_wrel(i32_t row, i32_t c8) {
+  return row * 16 + ((c8 ^ ((row >> 2) & 1)) << 3);
+}
+
+__device__ __forceinline__ void ink2_tc_fetch_wrel(
+    float4& f0, float4& f1,
+    const float4* __restrict__ w4_base,
+    i32_t cta_d_hi,
+    i32_t rel_extent,
+    i32_t tid) {
+  const i32_t w_row = tid >> 1;
+  const i32_t w_c8 = tid & 1;
+  const i32_t d = cta_d_hi - w_row;
+  if (static_cast<u32_t>(d) < static_cast<u32_t>(rel_extent)) {
+    const float4* src = w4_base + static_cast<i64_t>(d) * 4 + w_c8 * 2;
+    f0 = __ldg(src + 0);
+    f1 = __ldg(src + 1);
+  } else {
+    f0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    f1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+}
+
+__device__ __forceinline__ void ink2_tc_store_wrel_bf16(
+    u16_t* sW_rel, float4 f0, float4 f1, i32_t tid) {
+  const i32_t w_row = tid >> 1;
+  const i32_t w_c8 = tid & 1;
+  uint4 packed;
+  packed.x = ink2_tc_pack_bf16x2(f0.x * kInk2Log2E, f0.y * kInk2Log2E);
+  packed.y = ink2_tc_pack_bf16x2(f0.z * kInk2Log2E, f0.w * kInk2Log2E);
+  packed.z = ink2_tc_pack_bf16x2(f1.x * kInk2Log2E, f1.y * kInk2Log2E);
+  packed.w = ink2_tc_pack_bf16x2(f1.z * kInk2Log2E, f1.w * kInk2Log2E);
+  *reinterpret_cast<uint4*>(&sW_rel[ink2_tc_swiz_wrel(w_row, w_c8)]) = packed;
+}
+
+__device__ __forceinline__ void ink2_tc_load_wrel_bf16(
+    u16_t* sW_rel,
+    const float4* __restrict__ w4_base,
+    i32_t cta_d_hi,
+    i32_t rel_extent,
+    i32_t tid) {
+  float4 f0, f1;
+  ink2_tc_fetch_wrel(f0, f1, w4_base, cta_d_hi, rel_extent, tid);
+  ink2_tc_store_wrel_bf16(sW_rel, f0, f1, tid);
+}
+
+__device__ __forceinline__ void ink2_tc_shfl_bias_tile(
+    float out_s[4],
+    const float raw_b[4],
+    i32_t lane0_e, i32_t lane0_o,
+    i32_t lane1_e, i32_t lane1_o) {
+  out_s[0] = __shfl_sync(0xffffffffu, raw_b[0], lane0_e);
+  out_s[1] = __shfl_sync(0xffffffffu, raw_b[1], lane0_o);
+  out_s[2] = __shfl_sync(0xffffffffu, raw_b[2], lane1_e);
+  out_s[3] = __shfl_sync(0xffffffffu, raw_b[3], lane1_o);
+}
+
+__device__ __forceinline__ void ink2_tc_load_k64_bf16(
+    u16_t* sK_bf,
+    const uint4* __restrict__ k_pool_u4,
+    i64_t bh0,
+    i32_t blk_tokens0,
+    bool has_b1,
+    i64_t bh1,
+    i32_t blk_tokens1,
+    i32_t tid) {
+  const uint4* base0 = k_pool_u4 + bh0 * 512;
+  if (blk_tokens0 == 32 && has_b1 && blk_tokens1 == 32) {
+    const uint4* base1 = k_pool_u4 + bh1 * 512;
+    #pragma unroll
+    for (i32_t i = 0; i < 2; ++i) {
+      const i32_t idx = i * 256 + tid;
+      const i32_t c8 = idx >> 5;
+      const i32_t row = idx & 31;
+      ptx_cp_async16_cg(&sK_bf[ink2_tc_swiz_k_bf16(row, c8)], base0 + idx);
+      ptx_cp_async16_cg(&sK_bf[ink2_tc_swiz_k_bf16(32 + row, c8)], base1 + idx);
+    }
+  } else {
+    const uint4* base1 = has_b1 ? (k_pool_u4 + bh1 * 512) : base0;
+    #pragma unroll
+    for (i32_t i = 0; i < 2; ++i) {
+      const i32_t idx = i * 256 + tid;
+      const i32_t c8 = idx >> 5;
+      const i32_t row = idx & 31;
+      ptx_cp_async16_cg_zfill(
+          &sK_bf[ink2_tc_swiz_k_bf16(row, c8)], base0 + idx, row < blk_tokens0);
+      ptx_cp_async16_cg_zfill(
+          &sK_bf[ink2_tc_swiz_k_bf16(32 + row, c8)], base1 + idx,
+          has_b1 && (row < blk_tokens1));
+    }
+  }
+  ptx_cp_commit();
+}
+
+__device__ __forceinline__ void ink2_tc_load_v64_bf16(
+    u16_t* sV_bf,
+    const uint4* __restrict__ v_pool_u4,
+    i64_t bh0,
+    i32_t blk_tokens0,
+    bool has_b1,
+    i64_t bh1,
+    i32_t blk_tokens1,
+    i32_t tid) {
+  const uint4* base0 = v_pool_u4 + bh0 * 512;
+  if (blk_tokens0 == 32 && has_b1 && blk_tokens1 == 32) {
+    const uint4* base1 = v_pool_u4 + bh1 * 512;
+    #pragma unroll
+    for (i32_t i = 0; i < 2; ++i) {
+      const i32_t idx = i * 256 + tid;
+      const i32_t d = idx >> 2;
+      const i32_t c8 = idx & 3;
+      ptx_cp_async16_cg(&sV_bf[ink2_tc_swiz_v64_bf16(d, c8)], base0 + idx);
+      ptx_cp_async16_cg(&sV_bf[ink2_tc_swiz_v64_bf16(d, 4 + c8)], base1 + idx);
+    }
+  } else {
+    const uint4* base1 = has_b1 ? (v_pool_u4 + bh1 * 512) : base0;
+    #pragma unroll
+    for (i32_t i = 0; i < 2; ++i) {
+      const i32_t idx = i * 256 + tid;
+      const i32_t d = idx >> 2;
+      const i32_t c8 = idx & 3;
+      ptx_cp_async16_cg_zfill(
+          &sV_bf[ink2_tc_swiz_v64_bf16(d, c8)], base0 + idx, (c8 << 3) < blk_tokens0);
+      ptx_cp_async16_cg_zfill(
+          &sV_bf[ink2_tc_swiz_v64_bf16(d, 4 + c8)], base1 + idx,
+          has_b1 && ((c8 << 3) < blk_tokens1));
+    }
+  }
+  ptx_cp_commit();
+}
+
+__device__ __forceinline__ void ink2_tc_fetch_i8_64(
+    uint4& v0, uint4& v1,
+    const uint4* __restrict__ pool_u4,
+    i64_t bh0,
+    bool has_b1,
+    i64_t bh1,
+    i32_t tid) {
+  v0 = __ldg(pool_u4 + bh0 * 256 + tid);
+  v1 = has_b1 ? __ldg(pool_u4 + bh1 * 256 + tid) : make_uint4(0u, 0u, 0u, 0u);
+}
+
+__device__ __forceinline__ void ink2_tc_store_k64_i8_to_bf16(
+    u16_t* sK_bf, uint4 v0, uint4 v1, i32_t tid) {
+  const i32_t c16 = tid & 7;
+  const i32_t row0 = tid >> 3;
+  *reinterpret_cast<uint4*>(&sK_bf[ink2_tc_swiz_k_bf16(row0, c16 * 2)]) =
+      ink2_tc_s8x8_to_bf16x8(v0.x, v0.y);
+  *reinterpret_cast<uint4*>(&sK_bf[ink2_tc_swiz_k_bf16(row0, c16 * 2 + 1)]) =
+      ink2_tc_s8x8_to_bf16x8(v0.z, v0.w);
+  const i32_t row1 = 32 + row0;
+  *reinterpret_cast<uint4*>(&sK_bf[ink2_tc_swiz_k_bf16(row1, c16 * 2)]) =
+      ink2_tc_s8x8_to_bf16x8(v1.x, v1.y);
+  *reinterpret_cast<uint4*>(&sK_bf[ink2_tc_swiz_k_bf16(row1, c16 * 2 + 1)]) =
+      ink2_tc_s8x8_to_bf16x8(v1.z, v1.w);
+}
+
+__device__ __forceinline__ void ink2_tc_store_v64_i8_to_bf16(
+    u16_t* sV_bf, uint4 v0, uint4 v1, i32_t tid) {
+  const i32_t c16 = tid & 1;
+  const i32_t d = tid >> 1;
+  *reinterpret_cast<uint4*>(&sV_bf[ink2_tc_swiz_v64_bf16(d, c16 * 2)]) =
+      ink2_tc_s8x8_to_bf16x8(v0.x, v0.y);
+  *reinterpret_cast<uint4*>(&sV_bf[ink2_tc_swiz_v64_bf16(d, c16 * 2 + 1)]) =
+      ink2_tc_s8x8_to_bf16x8(v0.z, v0.w);
+  *reinterpret_cast<uint4*>(&sV_bf[ink2_tc_swiz_v64_bf16(d, 4 + c16 * 2)]) =
+      ink2_tc_s8x8_to_bf16x8(v1.x, v1.y);
+  *reinterpret_cast<uint4*>(&sV_bf[ink2_tc_swiz_v64_bf16(d, 4 + c16 * 2 + 1)]) =
+      ink2_tc_s8x8_to_bf16x8(v1.z, v1.w);
+}
+
+__device__ __forceinline__ void ink2_tc_load_scales64(
+    float* sKScale,
+    float* sVScale,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    i64_t bh0,
+    i32_t blk_tokens0,
+    bool has_b1,
+    i64_t bh1,
+    i32_t blk_tokens1,
+    float scale_log2,
+    i32_t tid) {
+  if (tid < 64) {
+    if (tid < 32) {
+      if (tid < blk_tokens0) {
+        const i64_t sc_idx = bh0 * 32 + tid;
+        sKScale[tid] = __ldg(k_scale + sc_idx) * scale_log2;
+        sVScale[tid] = __ldg(v_scale + sc_idx);
+      } else {
+        sKScale[tid] = 0.0f;
+        sVScale[tid] = 0.0f;
+      }
+    } else {
+      const i32_t j = tid - 32;
+      if (has_b1 && j < blk_tokens1) {
+        const i64_t sc_idx = bh1 * 32 + j;
+        sKScale[tid] = __ldg(k_scale + sc_idx) * scale_log2;
+        sVScale[tid] = __ldg(v_scale + sc_idx);
+      } else {
+        sKScale[tid] = 0.0f;
+        sVScale[tid] = 0.0f;
+      }
+    }
+  }
+}
+)cuda"
+R"cuda(
+template <bool IS_INT8, bool LOCAL>
+__device__ __forceinline__ void ink2_tc_apply_relw_tile_nt(
+    float s_nt[4],
+    const float cur_s[4],
+    const float nxt_s[4],
+    const float* sKScale,
+    float scale_log2,
+    i32_t nt,
+    i32_t tid_in_grp,
+    i32_t k_start,
+    i32_t tile_tokens,
+    i32_t q_pos0,
+    i32_t q_pos1,
+    i32_t sliding_window,
+    bool warp_is_full,
+    bool e0_cur, bool o0_cur, bool odd0,
+    bool e1_cur, bool o1_cur, bool odd1,
+    float& local_max0,
+    float& local_max1) {
+  const float ve0 = e0_cur ? cur_s[0] : nxt_s[0];
+  const float vo0 = o0_cur ? cur_s[1] : nxt_s[1];
+  const float b00 = odd0 ? vo0 : ve0;
+  const float b01 = odd0 ? ve0 : vo0;
+  const float ve1 = e1_cur ? cur_s[2] : nxt_s[2];
+  const float vo1 = o1_cur ? cur_s[3] : nxt_s[3];
+  const float b10 = odd1 ? vo1 : ve1;
+  const float b11 = odd1 ? ve1 : vo1;
+  const i32_t col0 = nt * 8 + 2 * tid_in_grp;
+  const i32_t col1 = col0 + 1;
+  const float sc0 = IS_INT8 ? sKScale[col0] : scale_log2;
+  const float sc1 = IS_INT8 ? sKScale[col1] : scale_log2;
+  if (warp_is_full) {
+    const float v00 = fmaf(s_nt[0], sc0, b00);
+    const float v01 = fmaf(s_nt[1], sc1, b01);
+    const float v10 = fmaf(s_nt[2], sc0, b10);
+    const float v11 = fmaf(s_nt[3], sc1, b11);
+    s_nt[0] = v00;
+    s_nt[1] = v01;
+    s_nt[2] = v10;
+    s_nt[3] = v11;
+    local_max0 = fmaxf(local_max0, fmaxf(v00, v01));
+    local_max1 = fmaxf(local_max1, fmaxf(v10, v11));
+  } else {
+    float v00 = ink2_neg_inf();
+    if (col0 < tile_tokens) {
+      const i32_t dist = q_pos0 - (k_start + col0);
+      if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+        v00 = fmaf(s_nt[0], sc0, b00);
+      }
+    }
+    float v01 = ink2_neg_inf();
+    if (col1 < tile_tokens) {
+      const i32_t dist = q_pos0 - (k_start + col1);
+      if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+        v01 = fmaf(s_nt[1], sc1, b01);
+      }
+    }
+    float v10 = ink2_neg_inf();
+    if (col0 < tile_tokens) {
+      const i32_t dist = q_pos1 - (k_start + col0);
+      if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+        v10 = fmaf(s_nt[2], sc0, b10);
+      }
+    }
+    float v11 = ink2_neg_inf();
+    if (col1 < tile_tokens) {
+      const i32_t dist = q_pos1 - (k_start + col1);
+      if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+        v11 = fmaf(s_nt[3], sc1, b11);
+      }
+    }
+    s_nt[0] = v00;
+    s_nt[1] = v01;
+    s_nt[2] = v10;
+    s_nt[3] = v11;
+    local_max0 = fmaxf(local_max0, fmaxf(v00, v01));
+    local_max1 = fmaxf(local_max1, fmaxf(v10, v11));
+  }
+}
+
+template <bool IS_INT8, bool LOCAL, bool HAS_REL_W, bool HAS_GATE_SINK, bool WANT_LSE>
+__global__ __launch_bounds__(256, 1)
+void ink2_paged_prefill_tc_cuda(
+    const u16_t* __restrict__ q,
+    const void* __restrict__ k_pool_raw,
+    const void* __restrict__ v_pool_raw,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    const i32_t* __restrict__ block_table,
+    const u8_t* __restrict__ rel_bias_raw,
+    const float* __restrict__ rel_bias_w,
+    const u8_t* __restrict__ gate_raw,
+    const u8_t* __restrict__ sink_raw,
+    float* __restrict__ workspace,
+    u16_t* __restrict__ out,
+    float* __restrict__ lse_out,
+    i64_t stats_offset,
+    i32_t committed_tokens,
+    i32_t rows,
+    i32_t splits,
+    i32_t num_q_heads,
+    i32_t num_kv_heads,
+    i32_t sliding_window,
+    i32_t rel_extent,
+    float scale,
+    Ink2AttnExtra extra) {
+  constexpr i32_t GQA = 3;
+  constexpr i32_t BQ_PAIRS = 128;
+  constexpr i32_t BK = 64;
+  constexpr i32_t D = 128;
+  constexpr i32_t D_TILES = 16;
+
+  const i32_t total_pairs = rows * GQA;
+  const i32_t num_q_blocks = (total_pairs + BQ_PAIRS - 1) / BQ_PAIRS;
+  const i32_t q_block = num_q_blocks - 1 - static_cast<i32_t>(blockIdx.x);
+  const i32_t kv_head = static_cast<i32_t>(blockIdx.y);
+  const i32_t split = static_cast<i32_t>(blockIdx.z);
+
+  const i32_t tid = static_cast<i32_t>(threadIdx.x);
+  const i32_t warp = tid >> 5;
+  const i32_t lane = tid & 31;
+  const i32_t group_id = lane >> 2;
+  const i32_t tid_in_grp = lane & 3;
+
+  const i32_t cta_pair_start = q_block * BQ_PAIRS;
+  const i32_t cta_pair_last =
+      (cta_pair_start + BQ_PAIRS - 1 < total_pairs - 1)
+          ? (cta_pair_start + BQ_PAIRS - 1)
+          : (total_pairs - 1);
+  const i32_t cta_first_tok = cta_pair_start / GQA;
+  const i32_t cta_last_tok = cta_pair_last / GQA;
+  const i32_t cta_min_q_pos = committed_tokens + cta_first_tok;
+  const i32_t cta_max_q_pos = committed_tokens + cta_last_tok;
+  const i32_t tile_visible_tokens = cta_max_q_pos + 1;
+
+  const i32_t w0 = cta_pair_start + warp * 16;
+  const bool warp_active = (w0 < total_pairs);
+  const i32_t w_last_pair =
+      (w0 + 15 < total_pairs - 1) ? (w0 + 15) : (total_pairs - 1);
+  const i32_t w_first_tok = warp_active ? (w0 / GQA) : 0;
+  const i32_t w_last_tok = warp_active ? (w_last_pair / GQA) : 0;
+  const i32_t w_min_q_pos = committed_tokens + w_first_tok;
+  const i32_t w_max_q_pos = committed_tokens + w_last_tok;
+  const i32_t w_idx_base = cta_last_tok - w_last_tok;
+
+  const i32_t pair0 = w0 + group_id;
+  const i32_t pair1 = pair0 + 8;
+  const bool ok0 = (pair0 < total_pairs);
+  const bool ok1 = (pair1 < total_pairs);
+  const i32_t row0 = ok0 ? (pair0 / GQA) : w_last_tok;
+  const i32_t row1 = ok1 ? (pair1 / GQA) : w_last_tok;
+  const i32_t q_head0 = ok0 ? (kv_head * GQA + (pair0 - row0 * GQA)) : (kv_head * GQA);
+  const i32_t q_head1 = ok1 ? (kv_head * GQA + (pair1 - row1 * GQA)) : (kv_head * GQA);
+  const i32_t q_pos0 = committed_tokens + row0;
+  const i32_t q_pos1 = committed_tokens + row1;
+
+  i32_t first_blk = 0;
+  if constexpr (LOCAL) {
+    const i32_t win_lo = (cta_min_q_pos + 1 > sliding_window)
+        ? (cta_min_q_pos + 1 - sliding_window)
+        : 0;
+    first_blk = win_lo >> 5;
+  }
+  const i32_t last_blk = (tile_visible_tokens + 31) >> 5;
+  const i32_t active_blks = (last_blk > first_blk) ? (last_blk - first_blk) : 0;
+  const i32_t blocks_per_split =
+      (active_blks > 0) ? ((active_blks + splits - 1) / splits) : 0;
+  const i32_t blk_begin = first_blk + split * blocks_per_split;
+  const i32_t blk_end = (blk_begin + blocks_per_split < last_blk)
+      ? (blk_begin + blocks_per_split)
+      : last_blk;
+
+  float* stats = workspace + stats_offset;
+
+  if (active_blks == 0 || blk_begin >= blk_end) {
+    if (splits == 1) {
+      if (ok0) {
+        const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+        if constexpr (WANT_LSE) {
+          if (tid_in_grp == 0) lse_out[qh_idx0] = ink2_neg_inf();
+        }
+        u16_t* dst0 = out + qh_idx0 * D;
+        #pragma unroll
+        for (i32_t t = 0; t < D_TILES; ++t) {
+          *reinterpret_cast<u32_t*>(&dst0[t * 8 + 2 * tid_in_grp]) = 0u;
+        }
+      }
+      if (ok1) {
+        const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+        if constexpr (WANT_LSE) {
+          if (tid_in_grp == 0) lse_out[qh_idx1] = ink2_neg_inf();
+        }
+        u16_t* dst1 = out + qh_idx1 * D;
+        #pragma unroll
+        for (i32_t t = 0; t < D_TILES; ++t) {
+          *reinterpret_cast<u32_t*>(&dst1[t * 8 + 2 * tid_in_grp]) = 0u;
+        }
+      }
+    } else {
+      if (ok0) {
+        const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+        const i64_t slot0 = qh_idx0 * splits + split;
+        if (tid_in_grp == 0) {
+          stats[slot0 * 2 + 0] = ink2_neg_inf();
+          stats[slot0 * 2 + 1] = 0.0f;
+        }
+        float* part0 = workspace + slot0 * D;
+        #pragma unroll
+        for (i32_t t = 0; t < D_TILES; ++t) {
+          *reinterpret_cast<float2*>(&part0[t * 8 + 2 * tid_in_grp]) =
+              make_float2(0.0f, 0.0f);
+        }
+      }
+      if (ok1) {
+        const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+        const i64_t slot1 = qh_idx1 * splits + split;
+        if (tid_in_grp == 0) {
+          stats[slot1 * 2 + 0] = ink2_neg_inf();
+          stats[slot1 * 2 + 1] = 0.0f;
+        }
+        float* part1 = workspace + slot1 * D;
+        #pragma unroll
+        for (i32_t t = 0; t < D_TILES; ++t) {
+          *reinterpret_cast<float2*>(&part1[t * 8 + 2 * tid_in_grp]) =
+              make_float2(0.0f, 0.0f);
+        }
+      }
+    }
+    return;
+  }
+)cuda"
+R"cuda(
+  __shared__ __align__(128) u16_t sK_bf[BK * D];
+  __shared__ __align__(128) u16_t sV_bf[D * BK];
+  __shared__ __align__(128) u16_t sW_rel[HAS_REL_W ? (128 * 16) : 8];
+  __shared__ float sKScale[IS_INT8 ? BK : 1];
+  __shared__ float sVScale[IS_INT8 ? BK : 1];
+  (void)sW_rel;
+  (void)sKScale;
+  (void)sVScale;
+
+  // Load R[16, 16] permanently into 4 BF16x2 warp registers (zero sR SMEM!).
+  // Pack shifts into 1 register and materialize Toeplitz lanes inside the bias block.
+  u32_t a_r[4] = {0u, 0u, 0u, 0u};
+  const i32_t shifts_packed =
+      (ok0 ? (w_last_tok - row0) : 0) | ((ok1 ? (w_last_tok - row1) : 0) << 4);
+  (void)a_r;
+  (void)shifts_packed;
+  (void)w_idx_base;
+
+  if constexpr (HAS_REL_W) {
+    const float* R_base = reinterpret_cast<const float*>(rel_bias_raw);
+    if (ok0) {
+      const float* rp0 = R_base + (static_cast<i64_t>(row0) * num_q_heads + q_head0) * 16;
+      const float2 r0a = __ldg(reinterpret_cast<const float2*>(rp0 + 2 * tid_in_grp));
+      const float2 r0b = __ldg(reinterpret_cast<const float2*>(rp0 + 8 + 2 * tid_in_grp));
+      a_r[0] = ink2_tc_pack_bf16x2(r0a.x, r0a.y);
+      a_r[2] = ink2_tc_pack_bf16x2(r0b.x, r0b.y);
+    }
+    if (ok1) {
+      const float* rp1 = R_base + (static_cast<i64_t>(row1) * num_q_heads + q_head1) * 16;
+      const float2 r1a = __ldg(reinterpret_cast<const float2*>(rp1 + 2 * tid_in_grp));
+      const float2 r1b = __ldg(reinterpret_cast<const float2*>(rp1 + 8 + 2 * tid_in_grp));
+      a_r[1] = ink2_tc_pack_bf16x2(r1a.x, r1a.y);
+      a_r[3] = ink2_tc_pack_bf16x2(r1b.x, r1b.y);
+    }
+  }
+
+  const u16_t* q_ptr0 = ok0
+      ? (q + (static_cast<i64_t>(row0) * num_q_heads + q_head0) * D)
+      : nullptr;
+  const u16_t* q_ptr1 = ok1
+      ? (q + (static_cast<i64_t>(row1) * num_q_heads + q_head1) * D)
+      : nullptr;
+
+  u32_t q_lo[8][4];
+  #pragma unroll
+  for (i32_t kt = 0; kt < 8; ++kt) {
+    const i32_t k = kt * 16;
+    q_lo[kt][0] = q_ptr0
+        ? __ldg(reinterpret_cast<const u32_t*>(q_ptr0 + k + 2 * tid_in_grp))
+        : 0u;
+    q_lo[kt][2] = q_ptr0
+        ? __ldg(reinterpret_cast<const u32_t*>(q_ptr0 + k + 8 + 2 * tid_in_grp))
+        : 0u;
+    q_lo[kt][1] = q_ptr1
+        ? __ldg(reinterpret_cast<const u32_t*>(q_ptr1 + k + 2 * tid_in_grp))
+        : 0u;
+    q_lo[kt][3] = q_ptr1
+        ? __ldg(reinterpret_cast<const u32_t*>(q_ptr1 + k + 8 + 2 * tid_in_grp))
+        : 0u;
+  }
+
+  float accO[D_TILES][4];
+  #pragma unroll
+  for (i32_t t = 0; t < D_TILES; ++t) {
+    accO[t][0] = 0.0f;
+    accO[t][1] = 0.0f;
+    accO[t][2] = 0.0f;
+    accO[t][3] = 0.0f;
+  }
+  float m_row0 = ink2_neg_inf();
+  float m_row1 = ink2_neg_inf();
+  float l_row0 = 0.0f;
+  float l_row1 = 0.0f;
+
+  const uint4* k_pool_u4 = reinterpret_cast<const uint4*>(k_pool_raw);
+  const uint4* v_pool_u4 = reinterpret_cast<const uint4*>(v_pool_raw);
+  const float4* w4_base = reinterpret_cast<const float4*>(rel_bias_w);
+  const float scale_log2 = scale * kInk2Log2E;
+  const i64_t rb_base0 = (static_cast<i64_t>(row0) * num_q_heads + q_head0) *
+      static_cast<i64_t>(rel_extent);
+  const i64_t rb_base1 = (static_cast<i64_t>(row1) * num_q_heads + q_head1) *
+      static_cast<i64_t>(rel_extent);
+  (void)w4_base;
+  (void)rb_base0;
+  (void)rb_base1;
+
+  const i32_t ld_r0 = ((lane >> 4) * 8) + (lane & 7);
+  const i32_t ld_c8 = (lane >> 3) & 1;
+
+  i64_t bh0 = static_cast<i64_t>(block_table[blk_begin]) * num_kv_heads + kv_head;
+  i32_t blk_tokens0 = tile_visible_tokens - (blk_begin << 5);
+  if (blk_tokens0 > 32) blk_tokens0 = 32;
+  bool has_b1 = (blk_begin + 1 < blk_end);
+  i64_t bh1 = has_b1
+      ? (static_cast<i64_t>(block_table[blk_begin + 1]) * num_kv_heads + kv_head)
+      : 0;
+  i32_t blk_tokens1 = 0;
+  if (has_b1) {
+    blk_tokens1 = tile_visible_tokens - ((blk_begin + 1) << 5);
+    if (blk_tokens1 > 32) blk_tokens1 = 32;
+  }
+
+  uint4 k_pref0 = {}, k_pref1 = {};
+  if constexpr (IS_INT8) {
+    ink2_tc_fetch_i8_64(k_pref0, k_pref1, k_pool_u4, bh0, has_b1, bh1, tid);
+    ink2_tc_load_scales64(
+        sKScale, sVScale, k_scale, v_scale, bh0, blk_tokens0,
+        has_b1, bh1, blk_tokens1, scale_log2, tid);
+    ink2_tc_store_k64_i8_to_bf16(sK_bf, k_pref0, k_pref1, tid);
+  } else {
+    ink2_tc_load_k64_bf16(
+        sK_bf, k_pool_u4, bh0, blk_tokens0, has_b1, bh1, blk_tokens1, tid);
+  }
+  if constexpr (HAS_REL_W) {
+    const i32_t k_start0 = blk_begin << 5;
+    const i32_t tile_last0 = k_start0 + blk_tokens0 + blk_tokens1 - 1;
+    if (rel_extent > 0 && (cta_min_q_pos - tile_last0) < rel_extent) {
+      ink2_tc_load_wrel_bf16(sW_rel, w4_base, cta_max_q_pos - k_start0, rel_extent, tid);
+    }
+  }
+)cuda"
+R"cuda(
+  for (i32_t lb = blk_begin; lb < blk_end; lb += 2) {
+    const i32_t k_start = lb << 5;
+    const i32_t tile_tokens = blk_tokens0 + blk_tokens1;
+
+    if constexpr (!IS_INT8) {
+      ptx_cp_wait<0>();
+    }
+    __syncthreads();
+
+    uint4 v_pref0 = {}, v_pref1 = {};
+    if constexpr (IS_INT8) {
+      ink2_tc_fetch_i8_64(v_pref0, v_pref1, v_pool_u4, bh0, has_b1, bh1, tid);
+    } else {
+      ink2_tc_load_v64_bf16(
+          sV_bf, v_pool_u4, bh0, blk_tokens0, has_b1, bh1, blk_tokens1, tid);
+    }
+
+    const i32_t tile_last_k = k_start + tile_tokens - 1;
+    const bool warp_tile_active = warp_active &&
+        (k_start <= w_max_q_pos) &&
+        (!LOCAL || (w_min_q_pos - tile_last_k < sliding_window));
+
+    u32_t p_frag[4][4];
+    if (warp_tile_active) {
+      float s_acc[8][4];
+      #pragma unroll
+      for (i32_t kt = 0; kt < 8; ++kt) {
+        const i32_t c8 = ld_c8 + kt * 2;
+        #pragma unroll
+        for (i32_t np = 0; np < 4; ++np) {
+          u32_t b0, b1, b2, b3;
+          ptx_ldmatrix_x4(b0, b1, b2, b3, &sK_bf[ink2_tc_swiz_k_bf16(np * 16 + ld_r0, c8)]);
+          const i32_t nt0 = np * 2;
+          const i32_t nt1 = np * 2 + 1;
+          if (kt == 0) {
+            ptx_mma_m16n8k16_bf16_z(
+                s_acc[nt0][0], s_acc[nt0][1], s_acc[nt0][2], s_acc[nt0][3],
+                q_lo[kt][0], q_lo[kt][1], q_lo[kt][2], q_lo[kt][3], b0, b1);
+            ptx_mma_m16n8k16_bf16_z(
+                s_acc[nt1][0], s_acc[nt1][1], s_acc[nt1][2], s_acc[nt1][3],
+                q_lo[kt][0], q_lo[kt][1], q_lo[kt][2], q_lo[kt][3], b2, b3);
+          } else {
+            ptx_mma_m16n8k16_bf16(
+                s_acc[nt0][0], s_acc[nt0][1], s_acc[nt0][2], s_acc[nt0][3],
+                q_lo[kt][0], q_lo[kt][1], q_lo[kt][2], q_lo[kt][3], b0, b1);
+            ptx_mma_m16n8k16_bf16(
+                s_acc[nt1][0], s_acc[nt1][1], s_acc[nt1][2], s_acc[nt1][3],
+                q_lo[kt][0], q_lo[kt][1], q_lo[kt][2], q_lo[kt][3], b2, b3);
+          }
+        }
+      }
+
+      const bool warp_is_full = (tile_tokens == BK) &&
+          (w_min_q_pos >= k_start + (BK - 1)) &&
+          (!LOCAL || (w_max_q_pos - k_start < sliding_window));
+      const bool warp_needs_rel = (rel_extent > 0) &&
+          (HAS_REL_W || extra.rel_mode != 0u) &&
+          ((w_min_q_pos - tile_last_k) < rel_extent);
+
+      float local_max0 = ink2_neg_inf();
+      float local_max1 = ink2_neg_inf();
+
+      if (warp_is_full && !warp_needs_rel) {
+        #pragma unroll
+        for (i32_t nt = 0; nt < 8; ++nt) {
+          const i32_t col0 = nt * 8 + 2 * tid_in_grp;
+          const float sc0 = IS_INT8 ? sKScale[col0] : scale_log2;
+          const float sc1 = IS_INT8 ? sKScale[col0 + 1] : scale_log2;
+          s_acc[nt][0] *= sc0;
+          s_acc[nt][1] *= sc1;
+          s_acc[nt][2] *= sc0;
+          s_acc[nt][3] *= sc1;
+          local_max0 = fmaxf(local_max0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+          local_max1 = fmaxf(local_max1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+        }
+      } else if constexpr (HAS_REL_W) {
+        if (warp_needs_rel) {
+          const i32_t shift0 = shifts_packed & 15;
+          const i32_t shift1 = shifts_packed >> 4;
+          const i32_t s0_even = tid_in_grp + ((shift0 + 1) >> 1);
+          const i32_t s0_odd = tid_in_grp + (shift0 >> 1);
+          const i32_t lane0_e = (group_id << 2) | (s0_even & 3);
+          const i32_t lane0_o = (group_id << 2) | (s0_odd & 3);
+          const bool e0_cur = (s0_even < 4);
+          const bool o0_cur = (s0_odd < 4);
+          const bool odd0 = ((shift0 & 1) != 0);
+          const i32_t s1_even = tid_in_grp + ((shift1 + 1) >> 1);
+          const i32_t s1_odd = tid_in_grp + (shift1 >> 1);
+          const i32_t lane1_e = (group_id << 2) | (s1_even & 3);
+          const i32_t lane1_o = (group_id << 2) | (s1_odd & 3);
+          const bool e1_cur = (s1_even < 4);
+          const bool o1_cur = (s1_odd < 4);
+          const bool odd1 = ((shift1 & 1) != 0);
+          float raw_b[4], cur_s[4], nxt_s[4];
+          u32_t wb0, wb1, wb2, wb3;
+          ptx_ldmatrix_x4(wb0, wb1, wb2, wb3, &sW_rel[ink2_tc_swiz_wrel(w_idx_base + ld_r0, ld_c8)]);
+          ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb0, wb1);
+          ink2_tc_shfl_bias_tile(cur_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
+          ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb2, wb3);
+          ink2_tc_shfl_bias_tile(nxt_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
+          ink2_tc_apply_relw_tile_nt<IS_INT8, LOCAL>(
+              s_acc[0], cur_s, nxt_s, sKScale, scale_log2, 0, tid_in_grp,
+              k_start, tile_tokens, q_pos0, q_pos1, sliding_window, warp_is_full,
+              e0_cur, o0_cur, odd0, e1_cur, o1_cur, odd1, local_max0, local_max1);
+          cur_s[0] = nxt_s[0]; cur_s[1] = nxt_s[1]; cur_s[2] = nxt_s[2]; cur_s[3] = nxt_s[3];
+
+          #pragma unroll
+          for (i32_t m = 1; m < 4; ++m) {
+            ptx_ldmatrix_x4(wb0, wb1, wb2, wb3, &sW_rel[ink2_tc_swiz_wrel(w_idx_base + m * 16 + ld_r0, ld_c8)]);
+            ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb0, wb1);
+            ink2_tc_shfl_bias_tile(nxt_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
+            ink2_tc_apply_relw_tile_nt<IS_INT8, LOCAL>(
+                s_acc[m * 2 - 1], cur_s, nxt_s, sKScale, scale_log2, m * 2 - 1, tid_in_grp,
+                k_start, tile_tokens, q_pos0, q_pos1, sliding_window, warp_is_full,
+                e0_cur, o0_cur, odd0, e1_cur, o1_cur, odd1, local_max0, local_max1);
+            cur_s[0] = nxt_s[0]; cur_s[1] = nxt_s[1]; cur_s[2] = nxt_s[2]; cur_s[3] = nxt_s[3];
+
+            ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb2, wb3);
+            ink2_tc_shfl_bias_tile(nxt_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
+            ink2_tc_apply_relw_tile_nt<IS_INT8, LOCAL>(
+                s_acc[m * 2], cur_s, nxt_s, sKScale, scale_log2, m * 2, tid_in_grp,
+                k_start, tile_tokens, q_pos0, q_pos1, sliding_window, warp_is_full,
+                e0_cur, o0_cur, odd0, e1_cur, o1_cur, odd1, local_max0, local_max1);
+            cur_s[0] = nxt_s[0]; cur_s[1] = nxt_s[1]; cur_s[2] = nxt_s[2]; cur_s[3] = nxt_s[3];
+          }
+
+          ptx_ldmatrix_x2(wb0, wb1, &sW_rel[ink2_tc_swiz_wrel(w_idx_base + 64 + (lane & 7), ld_c8)]);
+          ptx_mma_m16n8k16_bf16_z(raw_b[0], raw_b[1], raw_b[2], raw_b[3], a_r[0], a_r[1], a_r[2], a_r[3], wb0, wb1);
+          ink2_tc_shfl_bias_tile(nxt_s, raw_b, lane0_e, lane0_o, lane1_e, lane1_o);
+          ink2_tc_apply_relw_tile_nt<IS_INT8, LOCAL>(
+              s_acc[7], cur_s, nxt_s, sKScale, scale_log2, 7, tid_in_grp,
+              k_start, tile_tokens, q_pos0, q_pos1, sliding_window, warp_is_full,
+              e0_cur, o0_cur, odd0, e1_cur, o1_cur, odd1, local_max0, local_max1);
+        } else {
+          #pragma unroll
+          for (i32_t nt = 0; nt < 8; ++nt) {
+            const i32_t col0 = nt * 8 + 2 * tid_in_grp;
+            const i32_t col1 = col0 + 1;
+            const float sc0 = IS_INT8 ? sKScale[col0] : scale_log2;
+            const float sc1 = IS_INT8 ? sKScale[col1] : scale_log2;
+            float v00 = ink2_neg_inf();
+            if (col0 < tile_tokens) {
+              const i32_t dist = q_pos0 - (k_start + col0);
+              if (dist >= 0 && (!LOCAL || dist < sliding_window)) v00 = s_acc[nt][0] * sc0;
+            }
+            float v01 = ink2_neg_inf();
+            if (col1 < tile_tokens) {
+              const i32_t dist = q_pos0 - (k_start + col1);
+              if (dist >= 0 && (!LOCAL || dist < sliding_window)) v01 = s_acc[nt][1] * sc1;
+            }
+            float v10 = ink2_neg_inf();
+            if (col0 < tile_tokens) {
+              const i32_t dist = q_pos1 - (k_start + col0);
+              if (dist >= 0 && (!LOCAL || dist < sliding_window)) v10 = s_acc[nt][2] * sc0;
+            }
+            float v11 = ink2_neg_inf();
+            if (col1 < tile_tokens) {
+              const i32_t dist = q_pos1 - (k_start + col1);
+              if (dist >= 0 && (!LOCAL || dist < sliding_window)) v11 = s_acc[nt][3] * sc1;
+            }
+            s_acc[nt][0] = v00;
+            s_acc[nt][1] = v01;
+            s_acc[nt][2] = v10;
+            s_acc[nt][3] = v11;
+            local_max0 = fmaxf(local_max0, fmaxf(v00, v01));
+            local_max1 = fmaxf(local_max1, fmaxf(v10, v11));
+          }
+        }
+      } else if (warp_is_full) {
+)cuda"
+R"cuda(
+        #pragma unroll
+        for (i32_t nt = 0; nt < 8; ++nt) {
+          const i32_t col0 = nt * 8 + 2 * tid_in_grp;
+          const float sc0 = IS_INT8 ? sKScale[col0] : scale_log2;
+          const float sc1 = IS_INT8 ? sKScale[col0 + 1] : scale_log2;
+          const i32_t d00 = q_pos0 - (k_start + col0);
+          const i32_t d01 = d00 - 1;
+          float v00 = s_acc[nt][0] * sc0;
+          float v01 = s_acc[nt][1] * sc1;
+          if (static_cast<u32_t>(d00) < static_cast<u32_t>(rel_extent)) {
+            v00 += ink2_read_bf16_or_f32(
+                rel_bias_raw, rb_base0 + d00, extra.rel_bias_is_f32) * kInk2Log2E;
+          }
+          if (static_cast<u32_t>(d01) < static_cast<u32_t>(rel_extent)) {
+            v01 += ink2_read_bf16_or_f32(
+                rel_bias_raw, rb_base0 + d01, extra.rel_bias_is_f32) * kInk2Log2E;
+          }
+          s_acc[nt][0] = v00;
+          s_acc[nt][1] = v01;
+          local_max0 = fmaxf(local_max0, fmaxf(v00, v01));
+
+          const i32_t d10 = q_pos1 - (k_start + col0);
+          const i32_t d11 = d10 - 1;
+          float v10 = s_acc[nt][2] * sc0;
+          float v11 = s_acc[nt][3] * sc1;
+          if (static_cast<u32_t>(d10) < static_cast<u32_t>(rel_extent)) {
+            v10 += ink2_read_bf16_or_f32(
+                rel_bias_raw, rb_base1 + d10, extra.rel_bias_is_f32) * kInk2Log2E;
+          }
+          if (static_cast<u32_t>(d11) < static_cast<u32_t>(rel_extent)) {
+            v11 += ink2_read_bf16_or_f32(
+                rel_bias_raw, rb_base1 + d11, extra.rel_bias_is_f32) * kInk2Log2E;
+          }
+          s_acc[nt][2] = v10;
+          s_acc[nt][3] = v11;
+          local_max1 = fmaxf(local_max1, fmaxf(v10, v11));
+        }
+      } else {
+        #pragma unroll
+        for (i32_t nt = 0; nt < 8; ++nt) {
+          const i32_t col0 = nt * 8 + 2 * tid_in_grp;
+          const i32_t col1 = col0 + 1;
+          const float sc0 = IS_INT8 ? sKScale[col0] : scale_log2;
+          const float sc1 = IS_INT8 ? sKScale[col1] : scale_log2;
+          float v00 = ink2_neg_inf();
+          if (col0 < tile_tokens) {
+            const i32_t dist = q_pos0 - (k_start + col0);
+            if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+              v00 = s_acc[nt][0] * sc0;
+              if (warp_needs_rel && static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                v00 += ink2_read_bf16_or_f32(
+                    rel_bias_raw, rb_base0 + dist, extra.rel_bias_is_f32) * kInk2Log2E;
+              }
+            }
+          }
+          float v01 = ink2_neg_inf();
+          if (col1 < tile_tokens) {
+            const i32_t dist = q_pos0 - (k_start + col1);
+            if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+              v01 = s_acc[nt][1] * sc1;
+              if (warp_needs_rel && static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                v01 += ink2_read_bf16_or_f32(
+                    rel_bias_raw, rb_base0 + dist, extra.rel_bias_is_f32) * kInk2Log2E;
+              }
+            }
+          }
+          float v10 = ink2_neg_inf();
+          if (col0 < tile_tokens) {
+            const i32_t dist = q_pos1 - (k_start + col0);
+            if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+              v10 = s_acc[nt][2] * sc0;
+              if (warp_needs_rel && static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                v10 += ink2_read_bf16_or_f32(
+                    rel_bias_raw, rb_base1 + dist, extra.rel_bias_is_f32) * kInk2Log2E;
+              }
+            }
+          }
+          float v11 = ink2_neg_inf();
+          if (col1 < tile_tokens) {
+            const i32_t dist = q_pos1 - (k_start + col1);
+            if (dist >= 0 && (!LOCAL || dist < sliding_window)) {
+              v11 = s_acc[nt][3] * sc1;
+              if (warp_needs_rel && static_cast<u32_t>(dist) < static_cast<u32_t>(rel_extent)) {
+                v11 += ink2_read_bf16_or_f32(
+                    rel_bias_raw, rb_base1 + dist, extra.rel_bias_is_f32) * kInk2Log2E;
+              }
+            }
+          }
+          s_acc[nt][0] = v00;
+          s_acc[nt][1] = v01;
+          s_acc[nt][2] = v10;
+          s_acc[nt][3] = v11;
+          local_max0 = fmaxf(local_max0, fmaxf(v00, v01));
+          local_max1 = fmaxf(local_max1, fmaxf(v10, v11));
+        }
+      }
+)cuda"
+R"cuda(
+      local_max0 = fmaxf(local_max0, __shfl_xor_sync(0xffffffffu, local_max0, 1));
+      local_max0 = fmaxf(local_max0, __shfl_xor_sync(0xffffffffu, local_max0, 2));
+      local_max1 = fmaxf(local_max1, __shfl_xor_sync(0xffffffffu, local_max1, 1));
+      local_max1 = fmaxf(local_max1, __shfl_xor_sync(0xffffffffu, local_max1, 2));
+
+      const float new_m0 = fmaxf(m_row0, local_max0);
+      const float new_m1 = fmaxf(m_row1, local_max1);
+      const float alpha0 =
+          (m_row0 != ink2_neg_inf()) ? ptx_ex2_approx_ftz(m_row0 - new_m0) : 0.0f;
+      const float alpha1 =
+          (m_row1 != ink2_neg_inf()) ? ptx_ex2_approx_ftz(m_row1 - new_m1) : 0.0f;
+
+      float local_sum0 = 0.0f;
+      float local_sum1 = 0.0f;
+      #pragma unroll
+      for (i32_t ks = 0; ks < 4; ++ks) {
+        const i32_t nt0 = ks * 2;
+        const i32_t nt1 = ks * 2 + 1;
+        float p00, p01, p10, p11, p02, p03, p12, p13;
+        if (warp_is_full) {
+          p00 = ptx_ex2_approx_ftz(s_acc[nt0][0] - new_m0);
+          p01 = ptx_ex2_approx_ftz(s_acc[nt0][1] - new_m0);
+          p10 = ptx_ex2_approx_ftz(s_acc[nt0][2] - new_m1);
+          p11 = ptx_ex2_approx_ftz(s_acc[nt0][3] - new_m1);
+          p02 = ptx_ex2_approx_ftz(s_acc[nt1][0] - new_m0);
+          p03 = ptx_ex2_approx_ftz(s_acc[nt1][1] - new_m0);
+          p12 = ptx_ex2_approx_ftz(s_acc[nt1][2] - new_m1);
+          p13 = ptx_ex2_approx_ftz(s_acc[nt1][3] - new_m1);
+        } else {
+          p00 = (s_acc[nt0][0] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt0][0] - new_m0) : 0.0f;
+          p01 = (s_acc[nt0][1] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt0][1] - new_m0) : 0.0f;
+          p10 = (s_acc[nt0][2] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt0][2] - new_m1) : 0.0f;
+          p11 = (s_acc[nt0][3] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt0][3] - new_m1) : 0.0f;
+          p02 = (s_acc[nt1][0] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt1][0] - new_m0) : 0.0f;
+          p03 = (s_acc[nt1][1] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt1][1] - new_m0) : 0.0f;
+          p12 = (s_acc[nt1][2] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt1][2] - new_m1) : 0.0f;
+          p13 = (s_acc[nt1][3] != ink2_neg_inf()) ? ptx_ex2_approx_ftz(s_acc[nt1][3] - new_m1) : 0.0f;
+        }
+        local_sum0 += (p00 + p01) + (p02 + p03);
+        local_sum1 += (p10 + p11) + (p12 + p13);
+        if constexpr (IS_INT8) {
+          const i32_t c0 = ks * 16 + 2 * tid_in_grp;
+          const float vs0 = sVScale[c0];
+          const float vs1 = sVScale[c0 + 1];
+          const float vs2 = sVScale[c0 + 8];
+          const float vs3 = sVScale[c0 + 9];
+          p_frag[ks][0] = ink2_tc_pack_bf16x2(p00 * vs0, p01 * vs1);
+          p_frag[ks][1] = ink2_tc_pack_bf16x2(p10 * vs0, p11 * vs1);
+          p_frag[ks][2] = ink2_tc_pack_bf16x2(p02 * vs2, p03 * vs3);
+          p_frag[ks][3] = ink2_tc_pack_bf16x2(p12 * vs2, p13 * vs3);
+        } else {
+          p_frag[ks][0] = ink2_tc_pack_bf16x2(p00, p01);
+          p_frag[ks][1] = ink2_tc_pack_bf16x2(p10, p11);
+          p_frag[ks][2] = ink2_tc_pack_bf16x2(p02, p03);
+          p_frag[ks][3] = ink2_tc_pack_bf16x2(p12, p13);
+        }
+      }
+      local_sum0 += __shfl_xor_sync(0xffffffffu, local_sum0, 1);
+      local_sum0 += __shfl_xor_sync(0xffffffffu, local_sum0, 2);
+      local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 1);
+      local_sum1 += __shfl_xor_sync(0xffffffffu, local_sum1, 2);
+
+      #pragma unroll
+      for (i32_t t = 0; t < D_TILES; ++t) {
+        accO[t][0] *= alpha0;
+        accO[t][1] *= alpha0;
+        accO[t][2] *= alpha1;
+        accO[t][3] *= alpha1;
+      }
+      l_row0 = l_row0 * alpha0 + local_sum0;
+      l_row1 = l_row1 * alpha1 + local_sum1;
+      m_row0 = new_m0;
+      m_row1 = new_m1;
+    }
+
+    if constexpr (IS_INT8) {
+      ink2_tc_store_v64_i8_to_bf16(sV_bf, v_pref0, v_pref1, tid);
+      __syncthreads();
+    } else {
+      ptx_cp_wait<0>();
+      __syncthreads();
+      if (tile_tokens < BK) {
+        const i32_t tail_rem = tile_tokens & 7;
+        if (tail_rem != 0) {
+          if (tid < D) {
+            const i32_t tail_c8 = tile_tokens >> 3;
+            u16_t* row_ptr = &sV_bf[ink2_tc_swiz_v64_bf16(tid, tail_c8)];
+            for (i32_t r = tail_rem; r < 8; ++r) {
+              row_ptr[r] = 0u;
+            }
+          }
+          __syncthreads();
+        }
+      }
+    }
+
+    i64_t next_bh0 = 0, next_bh1 = 0;
+    i32_t next_bt0 = 0, next_bt1 = 0;
+    bool next_has_b1 = false;
+    bool next_has_wrel = false;
+    float4 w_pref0 = {}, w_pref1 = {};
+    if (lb + 2 < blk_end) {
+      const i32_t nlb = lb + 2;
+      next_bh0 = static_cast<i64_t>(block_table[nlb]) * num_kv_heads + kv_head;
+      next_bt0 = tile_visible_tokens - (nlb << 5);
+      if (next_bt0 > 32) next_bt0 = 32;
+      next_has_b1 = (nlb + 1 < blk_end);
+      if (next_has_b1) {
+        next_bh1 = static_cast<i64_t>(block_table[nlb + 1]) * num_kv_heads + kv_head;
+        next_bt1 = tile_visible_tokens - ((nlb + 1) << 5);
+        if (next_bt1 > 32) next_bt1 = 32;
+      }
+      if constexpr (IS_INT8) {
+        ink2_tc_fetch_i8_64(k_pref0, k_pref1, k_pool_u4, next_bh0, next_has_b1, next_bh1, tid);
+        ink2_tc_load_scales64(
+            sKScale, sVScale, k_scale, v_scale, next_bh0, next_bt0,
+            next_has_b1, next_bh1, next_bt1, scale_log2, tid);
+      } else {
+        ink2_tc_load_k64_bf16(
+            sK_bf, k_pool_u4, next_bh0, next_bt0, next_has_b1, next_bh1, next_bt1, tid);
+      }
+      if constexpr (HAS_REL_W) {
+        const i32_t next_k_start = nlb << 5;
+        const i32_t next_tile_last = next_k_start + next_bt0 + next_bt1 - 1;
+        if (rel_extent > 0 && (cta_min_q_pos - next_tile_last) < rel_extent) {
+          next_has_wrel = true;
+          ink2_tc_fetch_wrel(w_pref0, w_pref1, w4_base, cta_max_q_pos - next_k_start, rel_extent, tid);
+        }
+      }
+    }
+
+    if (warp_tile_active) {
+      #pragma unroll
+      for (i32_t ks = 0; ks < 4; ++ks) {
+        const i32_t c8 = ld_c8 + ks * 2;
+        #pragma unroll
+        for (i32_t dt = 0; dt < D_TILES / 2; ++dt) {
+          u32_t b0, b1, b2, b3;
+          ptx_ldmatrix_x4(
+              b0, b1, b2, b3, &sV_bf[ink2_tc_swiz_v64_bf16(dt * 16 + ld_r0, c8)]);
+          const i32_t nt0 = dt * 2;
+          const i32_t nt1 = dt * 2 + 1;
+          ptx_mma_m16n8k16_bf16(
+              accO[nt0][0], accO[nt0][1], accO[nt0][2], accO[nt0][3],
+              p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b0, b1);
+          ptx_mma_m16n8k16_bf16(
+              accO[nt1][0], accO[nt1][1], accO[nt1][2], accO[nt1][3],
+              p_frag[ks][0], p_frag[ks][1], p_frag[ks][2], p_frag[ks][3], b2, b3);
+        }
+      }
+    }
+
+    if (lb + 2 < blk_end) {
+      if constexpr (IS_INT8) {
+        ink2_tc_store_k64_i8_to_bf16(sK_bf, k_pref0, k_pref1, tid);
+      }
+      if constexpr (HAS_REL_W) {
+        if (next_has_wrel) {
+          ink2_tc_store_wrel_bf16(sW_rel, w_pref0, w_pref1, tid);
+        }
+      }
+      bh0 = next_bh0;
+      blk_tokens0 = next_bt0;
+      has_b1 = next_has_b1;
+      bh1 = next_bh1;
+      blk_tokens1 = next_bt1;
+    }
+  }
+)cuda"
+R"cuda(
+  // Epilogue: direct BF16 (+ optional gate/sink & LSE) when splits == 1,
+  // or FP32 partials + natural-log stats into workspace when splits > 1.
+  if (splits == 1) {
+    if (ok0) {
+      const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+      const bool has_sum0 = (l_row0 > 0.0f || l_row0 != l_row0);
+      const float inv_l0 = has_sum0 ? __fdiv_rn(1.0f, l_row0) : 0.0f;
+      const float lse0 =
+          has_sum0 ? __fadd_rn(m_row0 * kInk2Ln2, logf(l_row0)) : ink2_neg_inf();
+      if constexpr (WANT_LSE) {
+        if (tid_in_grp == 0) lse_out[qh_idx0] = lse0;
+      }
+      float sink_scale0 = 1.0f;
+      if constexpr (HAS_GATE_SINK) {
+        const float sink_val0 = ink2_read_bf16_or_f32(
+            sink_raw,
+            static_cast<i64_t>(row0) * extra.sink_row_stride + q_head0,
+            extra.sink_is_f32);
+        sink_scale0 = ink2_precise_sigmoid(__fsub_rn(lse0, sink_val0));
+      }
+      const i64_t gate_base0 = HAS_GATE_SINK
+          ? (static_cast<i64_t>(row0) * extra.gate_row_stride +
+             static_cast<i64_t>(q_head0) * D)
+          : 0;
+      u16_t* dst0 = out + qh_idx0 * D;
+      #pragma unroll
+      for (i32_t t = 0; t < D_TILES; ++t) {
+        const i32_t col = t * 8 + 2 * tid_in_grp;
+        float y0 = has_sum0 ? (accO[t][0] * inv_l0) : 0.0f;
+        float y1 = has_sum0 ? (accO[t][1] * inv_l0) : 0.0f;
+        if constexpr (HAS_GATE_SINK) {
+          const float g0 =
+              ink2_read_bf16_or_f32(gate_raw, gate_base0 + col, extra.gate_is_f32);
+          const float g1 =
+              ink2_read_bf16_or_f32(gate_raw, gate_base0 + col + 1, extra.gate_is_f32);
+          y0 = ink2_apply_gate_sink(y0, g0, sink_scale0);
+          y1 = ink2_apply_gate_sink(y1, g1, sink_scale0);
+        }
+        *reinterpret_cast<u32_t*>(&dst0[col]) = ink2_tc_pack_bf16x2(y0, y1);
+      }
+    }
+    if (ok1) {
+      const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+      const bool has_sum1 = (l_row1 > 0.0f || l_row1 != l_row1);
+      const float inv_l1 = has_sum1 ? __fdiv_rn(1.0f, l_row1) : 0.0f;
+      const float lse1 =
+          has_sum1 ? __fadd_rn(m_row1 * kInk2Ln2, logf(l_row1)) : ink2_neg_inf();
+      if constexpr (WANT_LSE) {
+        if (tid_in_grp == 0) lse_out[qh_idx1] = lse1;
+      }
+      float sink_scale1 = 1.0f;
+      if constexpr (HAS_GATE_SINK) {
+        const float sink_val1 = ink2_read_bf16_or_f32(
+            sink_raw,
+            static_cast<i64_t>(row1) * extra.sink_row_stride + q_head1,
+            extra.sink_is_f32);
+        sink_scale1 = ink2_precise_sigmoid(__fsub_rn(lse1, sink_val1));
+      }
+      const i64_t gate_base1 = HAS_GATE_SINK
+          ? (static_cast<i64_t>(row1) * extra.gate_row_stride +
+             static_cast<i64_t>(q_head1) * D)
+          : 0;
+      u16_t* dst1 = out + qh_idx1 * D;
+      #pragma unroll
+      for (i32_t t = 0; t < D_TILES; ++t) {
+        const i32_t col = t * 8 + 2 * tid_in_grp;
+        float y0 = has_sum1 ? (accO[t][2] * inv_l1) : 0.0f;
+        float y1 = has_sum1 ? (accO[t][3] * inv_l1) : 0.0f;
+        if constexpr (HAS_GATE_SINK) {
+          const float g0 =
+              ink2_read_bf16_or_f32(gate_raw, gate_base1 + col, extra.gate_is_f32);
+          const float g1 =
+              ink2_read_bf16_or_f32(gate_raw, gate_base1 + col + 1, extra.gate_is_f32);
+          y0 = ink2_apply_gate_sink(y0, g0, sink_scale1);
+          y1 = ink2_apply_gate_sink(y1, g1, sink_scale1);
+        }
+        *reinterpret_cast<u32_t*>(&dst1[col]) = ink2_tc_pack_bf16x2(y0, y1);
+      }
+    }
+  } else {
+    if (ok0) {
+      const i64_t qh_idx0 = static_cast<i64_t>(row0) * num_q_heads + q_head0;
+      const i64_t slot0 = qh_idx0 * splits + split;
+      if (tid_in_grp == 0) {
+        const bool has_sum0 = (l_row0 > 0.0f || l_row0 != l_row0);
+        stats[slot0 * 2 + 0] = has_sum0 ? (m_row0 * kInk2Ln2) : ink2_neg_inf();
+        stats[slot0 * 2 + 1] = l_row0;
+      }
+      float* part0 = workspace + slot0 * D;
+      #pragma unroll
+      for (i32_t t = 0; t < D_TILES; ++t) {
+        *reinterpret_cast<float2*>(&part0[t * 8 + 2 * tid_in_grp]) =
+            make_float2(accO[t][0], accO[t][1]);
+      }
+    }
+    if (ok1) {
+      const i64_t qh_idx1 = static_cast<i64_t>(row1) * num_q_heads + q_head1;
+      const i64_t slot1 = qh_idx1 * splits + split;
+      if (tid_in_grp == 0) {
+        const bool has_sum1 = (l_row1 > 0.0f || l_row1 != l_row1);
+        stats[slot1 * 2 + 0] = has_sum1 ? (m_row1 * kInk2Ln2) : ink2_neg_inf();
+        stats[slot1 * 2 + 1] = l_row1;
+      }
+      float* part1 = workspace + slot1 * D;
+      #pragma unroll
+      for (i32_t t = 0; t < D_TILES; ++t) {
+        *reinterpret_cast<float2*>(&part1[t * 8 + 2 * tid_in_grp]) =
+            make_float2(accO[t][2], accO[t][3]);
+      }
     }
   }
 }

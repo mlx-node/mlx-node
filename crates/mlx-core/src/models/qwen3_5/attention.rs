@@ -127,6 +127,65 @@ impl Drop for PrefillScopeGuard {
     }
 }
 
+/// RAII guard for the CUDA thread-local paged prefill gate scope. Always
+/// disarms on drop so an error or panic never leaks thread-local state into
+/// later calls.
+#[cfg(not(target_os = "macos"))]
+struct CudaPrefillGateScopeGuard {
+    armed: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl CudaPrefillGateScopeGuard {
+    fn arm(
+        gate: Option<&MxArray>,
+        base_committed: i32,
+        total_rows: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+    ) -> Self {
+        let Some(gate) = gate else {
+            return Self { armed: false };
+        };
+        // SAFETY: `gate` handle remains live for the duration of the FFI call;
+        // the C++ side retains a ref-counted copy in thread-local storage.
+        let armed = unsafe {
+            mlx_sys::mlx_paged_prefill_gate_scope_arm_cuda(
+                gate.as_raw_ptr(),
+                base_committed,
+                total_rows,
+                num_q_heads,
+                num_kv_heads,
+                head_size,
+            )
+        };
+        Self { armed }
+    }
+
+    fn disarm(mut self) -> i32 {
+        if !self.armed {
+            return 0;
+        }
+        self.armed = false;
+        // SAFETY: clears thread-local prefill gate scope and returns fused row count.
+        unsafe { mlx_sys::mlx_paged_prefill_gate_scope_disarm_cuda() }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for CudaPrefillGateScopeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            // SAFETY: clears thread-local prefill gate scope on early return or unwind.
+            unsafe {
+                let _ = mlx_sys::mlx_paged_prefill_gate_scope_disarm_cuda();
+            }
+        }
+    }
+}
+
 /// Rotary position embedding mode for full-attention layers when 3D M-RoPE
 /// `position_ids` (`[3, B, T]`) are provided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -152,6 +211,7 @@ pub(crate) enum AttentionMask<'a> {
     CausalValid(&'a MxArray),
 }
 
+#[derive(Clone, Copy)]
 enum AttnInput<'a> {
     Normed(&'a MxArray),
     PrequantSym8 { x_i8: &'a MxArray, s_x: &'a MxArray },
@@ -1842,7 +1902,35 @@ impl Qwen3_5Attention {
         mrope_cache: &mut Option<(MxArray, MxArray)>,
     ) -> Result<MxArray> {
         self.forward_paged_impl(
-            x,
+            AttnInput::Normed(x),
+            adapter,
+            attn_layer_idx,
+            first_logical_position,
+            pass,
+            position_ids,
+            rope_position_offset,
+            mrope_cache,
+            None,
+        )
+    }
+
+    /// CUDA Sym8 pre-quantized variant of [`Self::forward_paged`] consuming
+    /// `(x_i8, s_x)` directly from `sym8::add_rmsnorm_hadamard_quant`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_paged_prequant_sym8(
+        &self,
+        x_i8: &MxArray,
+        s_x: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        attn_layer_idx: u32,
+        first_logical_position: u32,
+        pass: PagedPass,
+        position_ids: Option<&MxArray>,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+    ) -> Result<MxArray> {
+        self.forward_paged_impl(
+            AttnInput::PrequantSym8 { x_i8, s_x },
             adapter,
             attn_layer_idx,
             first_logical_position,
@@ -1872,7 +1960,7 @@ impl Qwen3_5Attention {
         residual: &MxArray,
     ) -> Result<MxArray> {
         self.forward_paged_impl(
-            x,
+            AttnInput::Normed(x),
             adapter,
             attn_layer_idx,
             first_logical_position,
@@ -1898,7 +1986,7 @@ impl Qwen3_5Attention {
         residual: &MxArray,
     ) -> Result<MxArray> {
         self.forward_paged_impl(
-            x,
+            AttnInput::Normed(x),
             adapter,
             attn_layer_idx,
             first_logical_position,
@@ -1935,7 +2023,7 @@ impl Qwen3_5Attention {
     #[allow(clippy::too_many_arguments)]
     fn forward_paged_impl(
         &self,
-        x: &MxArray,
+        input: AttnInput<'_>,
         adapter: &mut PagedKVCacheAdapter,
         attn_layer_idx: u32,
         first_logical_position: u32,
@@ -1945,15 +2033,23 @@ impl Qwen3_5Attention {
         mrope_cache: &mut Option<(MxArray, MxArray)>,
         residual: Option<MixerResidual<'_>>,
     ) -> Result<MxArray> {
-        let batch = x.shape_at(0)?;
-        let seq_len = x.shape_at(1)?;
+        let (batch, seq_len, out_dtype) = match input {
+            AttnInput::Normed(x) => (x.shape_at(0)?, x.shape_at(1)?, x.dtype()?),
+            AttnInput::PrequantSym8 { x_i8, .. } => {
+                (x_i8.shape_at(0)?, x_i8.shape_at(1)?, DType::BFloat16)
+            }
+        };
         let int8_act = pass == PagedPass::Prefill
             && adapter.activations() == crate::transformer::Activations::Auto;
 
-        let (queries, gate, keys, values) = if int8_act {
-            self.project_mixer_int8_prefill(x, batch, seq_len)?
-        } else {
-            self.project_mixer(x, batch, seq_len)?
+        let (queries, gate, keys, values) = match input {
+            AttnInput::Normed(x) if int8_act => {
+                self.project_mixer_int8_prefill(x, batch, seq_len)?
+            }
+            AttnInput::Normed(x) => self.project_mixer(x, batch, seq_len)?,
+            AttnInput::PrequantSym8 { x_i8, s_x } => {
+                self.project_mixer_prequant_sym8_cuda(x_i8, s_x, batch, seq_len, out_dtype)?
+            }
         };
         let (output, gate_fused) = self.attend_projected(
             &queries,
@@ -1967,7 +2063,7 @@ impl Qwen3_5Attention {
             position_ids,
             rope_position_offset,
             mrope_cache,
-            x.dtype()?,
+            out_dtype,
         )?;
 
         // Apply gate: output * sigmoid(gate) — skipped when fused inside paged
@@ -2030,10 +2126,11 @@ impl Qwen3_5Attention {
             self.head_dim as i64,
         ])?;
 
-        #[cfg(target_os = "macos")]
         let gate_for_scope = if pass != PagedPass::Decode
             && batch == 1
             && out_dtype == DType::BFloat16
+            && i32::try_from(seq_len).is_ok()
+            && i32::try_from(first_logical_position).is_ok()
             && gate.is_some_and(|g| g.dtype().ok() == Some(DType::BFloat16))
         {
             gate
@@ -2191,6 +2288,158 @@ impl Qwen3_5Attention {
             }
         }
 
+        #[cfg(not(target_os = "macos"))]
+        {
+            let precise_f32 = self.q_norm.is_precise_f32();
+            let expected_w_dtype = if precise_f32 {
+                DType::Float32
+            } else {
+                DType::BFloat16
+            };
+            let seq_len_i32 = i32::try_from(seq_len).ok();
+            let can_fuse_qkv = pass != PagedPass::Decode
+                && batch == 1
+                && self.head_dim == 256
+                && position_ids.is_none()
+                && !self.rope.is_scaled()
+                && !self.rope.traditional
+                && rope_position_offset >= 0
+                && precise_f32 == self.k_norm.is_precise_f32()
+                && self.q_norm.eps_f32().to_bits() == self.k_norm.eps_f32().to_bits()
+                && self.q_norm.weight().dtype()? == expected_w_dtype
+                && self.k_norm.weight().dtype()? == expected_w_dtype
+                && queries.dtype()? == DType::BFloat16
+                && keys.dtype()? == DType::BFloat16
+                && values.dtype()? == DType::BFloat16
+                && adapter
+                    .paged_operand_dtype()
+                    .is_none_or(|d| d == DType::BFloat16)
+                && seq_len > 0
+                && seq_len_i32.is_some_and(|n| rope_position_offset.checked_add(n).is_some())
+                && self.num_kv_heads > 0
+                && self.num_heads > 0
+                && self.num_heads % self.num_kv_heads == 0
+                && (attn_layer_idx as usize) < adapter.physical_layer_count()
+                && adapter.layer_kv_pool().config().num_kv_heads as i32 == self.num_kv_heads
+                && adapter.layer_kv_pool().config().head_size as i32 == self.head_dim
+                && first_logical_position.checked_add(seq_len as u32)
+                    == Some(adapter.current_token_count())
+                && crate::accelerator::cuda_ops_available();
+
+            if can_fuse_qkv
+                && let Some(seq_len_i32) = seq_len_i32
+                && let Some(seq_id) = adapter.active_seq_id()
+                && let Ok((k_pool_in, v_pool_in, k_scale_in, v_scale_in, kv_mode)) =
+                    adapter.native_cuda_fused_write_pool_arrays(attn_layer_idx)
+            {
+                let block_size = adapter.block_size();
+                let mode_ok = block_size >= 1 && (kv_mode != 0 || block_size == 32);
+                if mode_ok
+                    && let Ok((slot_mapping, _)) = adapter.build_single_write_slot_mapping(
+                        seq_id,
+                        first_logical_position,
+                        seq_len as u32,
+                        first_logical_position,
+                    )
+                {
+                    let mut out_q: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+                    let mut out_k_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+                    let mut out_v_pool: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+                    let mut out_k_scale: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+                    let mut out_v_scale: *mut mlx_sys::mlx_array = std::ptr::null_mut();
+                    // SAFETY: all input handles remain live for the duration of the FFI call.
+                    let ok = unsafe {
+                        mlx_sys::mlx_paged_qk_norm_rope_kv_write_cuda(
+                            queries.as_raw_ptr(),
+                            keys.as_raw_ptr(),
+                            values.as_raw_ptr(),
+                            self.q_norm.weight().as_raw_ptr(),
+                            self.k_norm.weight().as_raw_ptr(),
+                            slot_mapping.as_raw_ptr(),
+                            k_pool_in.as_raw_ptr(),
+                            v_pool_in.as_raw_ptr(),
+                            k_scale_in.as_raw_ptr(),
+                            v_scale_in.as_raw_ptr(),
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            block_size as i32,
+                            self.rope.dims,
+                            rope_position_offset,
+                            self.q_norm.eps_f32(),
+                            self.rope.base,
+                            self.rope.scale,
+                            kv_mode,
+                            precise_f32,
+                            &mut out_q,
+                            &mut out_k_pool,
+                            &mut out_v_pool,
+                            &mut out_k_scale,
+                            &mut out_v_scale,
+                        )
+                    };
+                    if ok
+                        && !out_q.is_null()
+                        && !out_k_pool.is_null()
+                        && !out_v_pool.is_null()
+                        && !out_k_scale.is_null()
+                        && !out_v_scale.is_null()
+                    {
+                        let q_rot = MxArray::from_handle(out_q, "qwen35_cuda_paged_qkv_prep.q")?;
+                        let kp_out =
+                            MxArray::from_handle(out_k_pool, "qwen35_cuda_paged_qkv_prep.k_pool")?;
+                        let vp_out =
+                            MxArray::from_handle(out_v_pool, "qwen35_cuda_paged_qkv_prep.v_pool")?;
+                        let ks_out = MxArray::from_handle(
+                            out_k_scale,
+                            "qwen35_cuda_paged_qkv_prep.k_scale",
+                        )?;
+                        let vs_out = MxArray::from_handle(
+                            out_v_scale,
+                            "qwen35_cuda_paged_qkv_prep.v_scale",
+                        )?;
+                        adapter
+                            .commit_native_fused_write(
+                                attn_layer_idx,
+                                kp_out,
+                                vp_out,
+                                ks_out,
+                                vs_out,
+                            )
+                            .map_err(Error::from_reason)?;
+                        let q_4d = q_rot.reshape(&[
+                            1,
+                            seq_len,
+                            self.num_heads as i64,
+                            self.head_dim as i64,
+                        ])?;
+                        let guard = CudaPrefillGateScopeGuard::arm(
+                            gate_for_scope,
+                            first_logical_position as i32,
+                            seq_len_i32,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                        );
+                        let output = paged_attend(
+                            adapter,
+                            attn_layer_idx,
+                            first_logical_position,
+                            pass,
+                            &q_4d,
+                            self.scale,
+                            out_dtype,
+                        )?;
+                        let fused_rows = guard.disarm();
+                        return Ok((
+                            output,
+                            gate_for_scope.is_some() && fused_rows == seq_len_i32,
+                        ));
+                    }
+                }
+            }
+        }
+
         // QK normalization on the last dim.
         let queries = self.q_norm.forward(queries)?;
         let keys = self.k_norm.forward(&keys)?;
@@ -2302,7 +2551,14 @@ impl Qwen3_5Attention {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = gate;
+            let guard = CudaPrefillGateScopeGuard::arm(
+                gate_for_scope,
+                first_logical_position as i32,
+                seq_len as i32,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+            );
             let output = paged_attend(
                 adapter,
                 attn_layer_idx,
@@ -2312,7 +2568,11 @@ impl Qwen3_5Attention {
                 self.scale,
                 out_dtype,
             )?;
-            Ok((output, false))
+            let fused_rows = guard.disarm();
+            Ok((
+                output,
+                gate_for_scope.is_some() && fused_rows == seq_len as i32,
+            ))
         }
     }
 
@@ -2494,13 +2754,73 @@ impl Qwen3_5Attention {
         first_logical_position: u32,
         rope_position_offset: i32,
     ) -> Result<()> {
-        let batch = x.shape_at(0)?;
-        let seq_len = x.shape_at(1)?;
+        self.store_paged_kv_impl(
+            AttnInput::Normed(x),
+            adapter,
+            attn_layer_idx,
+            first_logical_position,
+            rope_position_offset,
+        )
+    }
+
+    /// CUDA Sym8 pre-quantized variant of [`Self::store_paged_kv`].
+    pub(crate) fn store_paged_kv_prequant_sym8(
+        &self,
+        x_i8: &MxArray,
+        s_x: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        attn_layer_idx: u32,
+        first_logical_position: u32,
+        rope_position_offset: i32,
+    ) -> Result<()> {
+        self.store_paged_kv_impl(
+            AttnInput::PrequantSym8 { x_i8, s_x },
+            adapter,
+            attn_layer_idx,
+            first_logical_position,
+            rope_position_offset,
+        )
+    }
+
+    fn store_paged_kv_impl(
+        &self,
+        input: AttnInput<'_>,
+        adapter: &mut PagedKVCacheAdapter,
+        attn_layer_idx: u32,
+        first_logical_position: u32,
+        rope_position_offset: i32,
+    ) -> Result<()> {
+        let (batch, seq_len) = match input {
+            AttnInput::Normed(x) => (x.shape_at(0)?, x.shape_at(1)?),
+            AttnInput::PrequantSym8 { x_i8, .. } => (x_i8.shape_at(0)?, x_i8.shape_at(1)?),
+        };
         let int8_act = adapter.activations() == crate::transformer::Activations::Auto;
-        let (keys, values) = match self.project_mixer_fused(x, batch, seq_len)? {
-            Some((_, _, keys, values)) => (keys, values),
-            None if int8_act => self.project_kv_int8_prefill(x)?,
-            None => self.project_kv(x)?,
+        let (keys, values) = match input {
+            AttnInput::Normed(x) => match self.project_mixer_fused(x, batch, seq_len)? {
+                Some((_, _, keys, values)) => (keys, values),
+                None if int8_act => self.project_kv_int8_prefill(x)?,
+                None => self.project_kv(x)?,
+            },
+            AttnInput::PrequantSym8 { x_i8, s_x } => {
+                let Some((_, kv_target)) = self.sym8_mixer_targets()? else {
+                    return Err(Error::from_reason(
+                        "Qwen3_5Attention::store_paged_kv_prequant_sym8 called on non-Sym8 layer",
+                    ));
+                };
+                let prefix = [batch, seq_len];
+                match kv_target {
+                    Sym8KvTarget::Merged(kv_ql, k_rows) => {
+                        let kv =
+                            kv_ql.forward_prequantized_sym8(x_i8, s_x, &prefix, DType::BFloat16)?;
+                        let kv_split = kv.split_sections(&[k_rows], 2)?;
+                        (kv_split[0].clone(), kv_split[1].clone())
+                    }
+                    Sym8KvTarget::Split(k_ql, v_ql) => (
+                        k_ql.forward_prequantized_sym8(x_i8, s_x, &prefix, DType::BFloat16)?,
+                        v_ql.forward_prequantized_sym8(x_i8, s_x, &prefix, DType::BFloat16)?,
+                    ),
+                }
+            }
         };
         let keys = keys.reshape(&[
             batch,
@@ -2551,6 +2871,144 @@ impl Qwen3_5Attention {
             &keys,
             &values,
         )
+    }
+
+    /// Paged prefill tail pruning (final chunk, final `FullAttentionPaged` layer):
+    /// stores K/V for ALL rows `[0..seq_len)` into the paged pool, then runs
+    /// Q/gate, `q_norm`, scalar RoPE, `paged_attend`, sigmoid gate, and `o_proj`
+    /// on ONLY the last row (`seq_len - 1`), returning `[1, 1, hidden_size]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_paged_last_row_prefill(
+        &self,
+        x: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        attn_layer_idx: u32,
+        first_logical_position: u32,
+        rope_position_offset: i32,
+    ) -> Result<MxArray> {
+        self.forward_paged_last_row_prefill_impl(
+            AttnInput::Normed(x),
+            adapter,
+            attn_layer_idx,
+            first_logical_position,
+            rope_position_offset,
+        )
+    }
+
+    /// CUDA Sym8 pre-quantized variant of [`Self::forward_paged_last_row_prefill`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_paged_last_row_prefill_prequant_sym8(
+        &self,
+        x_i8: &MxArray,
+        s_x: &MxArray,
+        adapter: &mut PagedKVCacheAdapter,
+        attn_layer_idx: u32,
+        first_logical_position: u32,
+        rope_position_offset: i32,
+    ) -> Result<MxArray> {
+        self.forward_paged_last_row_prefill_impl(
+            AttnInput::PrequantSym8 { x_i8, s_x },
+            adapter,
+            attn_layer_idx,
+            first_logical_position,
+            rope_position_offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_paged_last_row_prefill_impl(
+        &self,
+        input: AttnInput<'_>,
+        adapter: &mut PagedKVCacheAdapter,
+        attn_layer_idx: u32,
+        first_logical_position: u32,
+        rope_position_offset: i32,
+    ) -> Result<MxArray> {
+        let (batch, seq_len, out_dtype) = match input {
+            AttnInput::Normed(x) => (x.shape_at(0)?, x.shape_at(1)?, x.dtype()?),
+            AttnInput::PrequantSym8 { x_i8, .. } => {
+                (x_i8.shape_at(0)?, x_i8.shape_at(1)?, DType::BFloat16)
+            }
+        };
+        if batch != 1 || seq_len <= 1 {
+            return Err(Error::from_reason(format!(
+                "Qwen3_5Attention::forward_paged_last_row_prefill expects [1, T > 1, H], got [{batch}, {seq_len}]"
+            )));
+        }
+        // Step 1: Store K/V for ALL rows into the paged pool.
+        self.store_paged_kv_impl(
+            input,
+            adapter,
+            attn_layer_idx,
+            first_logical_position,
+            rope_position_offset,
+        )?;
+        // Step 2: Project Q and gate on ONLY the last row (`seq_len - 1`).
+        let (queries, gate) = match input {
+            AttnInput::Normed(x) => {
+                let x_last = x.slice_axis(1, seq_len - 1, seq_len)?;
+                self.project_q_gate(&x_last, batch, 1)?
+            }
+            AttnInput::PrequantSym8 { x_i8, s_x } => {
+                let Some((q_ql, _)) = self.sym8_mixer_targets()? else {
+                    return Err(Error::from_reason(
+                        "Qwen3_5Attention::forward_paged_last_row_prefill_prequant_sym8 called on non-Sym8 layer",
+                    ));
+                };
+                let x_i8_last = x_i8.slice_axis(1, seq_len - 1, seq_len)?;
+                let s_x_last = s_x.slice_axis(1, seq_len - 1, seq_len)?;
+                let q_out =
+                    q_ql.forward_prequantized_sym8(&x_i8_last, &s_x_last, &[batch, 1], out_dtype)?;
+                let hd = i64::from(self.num_heads * self.head_dim);
+                if q_ql.has_q_gate_block_layout() {
+                    let qg = q_out.split_sections(&[hd], 2)?;
+                    let queries = qg[0].reshape(&[
+                        batch,
+                        1,
+                        i64::from(self.num_heads),
+                        i64::from(self.head_dim),
+                    ])?;
+                    (queries, qg[1].clone())
+                } else {
+                    let q_per_head = q_out.reshape(&[
+                        batch,
+                        1,
+                        i64::from(self.num_heads),
+                        i64::from(self.head_dim * 2),
+                    ])?;
+                    let queries = q_per_head.slice_axis(3, 0, i64::from(self.head_dim))?;
+                    let gate = q_per_head
+                        .slice_axis(3, i64::from(self.head_dim), i64::from(self.head_dim * 2))?
+                        .reshape(&[batch, 1, hd])?;
+                    (queries, gate)
+                }
+            }
+        };
+        let queries = self.q_norm.forward(&queries)?;
+        let q_t = queries.transpose(Some(&[0, 2, 1, 3]))?;
+        let last_rope_offset = rope_position_offset + (seq_len as i32) - 1;
+        let queries = self
+            .rope
+            .forward(&q_t, Some(last_rope_offset))?
+            .transpose(Some(&[0, 2, 1, 3]))?;
+        let cache_dtype = adapter.paged_operand_dtype();
+        let queries = self.paged_attention_operand(&queries, cache_dtype)?;
+        let queries = match cache_dtype {
+            Some(dtype) if queries.dtype()? != dtype => queries.astype(dtype)?,
+            _ => queries,
+        };
+        let last_logical_position = first_logical_position + (seq_len as u32) - 1;
+        let output = paged_attend(
+            adapter,
+            attn_layer_idx,
+            last_logical_position,
+            PagedPass::Prefill,
+            &queries,
+            self.scale,
+            out_dtype,
+        )?;
+        let gated_output = Activations::sigmoid_mul_compiled(&gate, &output)?;
+        self.o_proj.forward(&gated_output)
     }
 
     /// Uniform-width hybrid decode and MTP verification. GDN keeps [N,T,H];

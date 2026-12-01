@@ -608,6 +608,123 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, not(target_os = "macos")))]
+thread_local! {
+    /// Optional test observer receiving `(live_plus_staged_bytes, batch_len)`
+    /// right before each CUDA `grow_to` / `shrink_to` batch D2D copy.
+    static RESIZE_BATCH_OBSERVER: std::cell::RefCell<Option<Vec<(u64, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+
+    /// Layer at which a CUDA `grow_to` / `shrink_to` allocation injects one
+    /// transient OOM error (auto-cleared on trigger) to exercise mid-batch
+    /// flush + single-layer retry recovery.
+    static RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Peak total pool bytes reached when swapping changed layers one at a time in
+/// ascending layer order.
+///
+/// For `grow_to` (`needs_replace[i] = old != target`), this is the exact peak
+/// modeled by `pool_grow_reserved_bytes` (governor admission and headroom
+/// probe): `new_total + pool_grow_reserved_bytes`. For `shrink_to`
+/// (`needs_replace[i] = old > target`), every swapped layer strictly reduces
+/// live bytes, so the peak is `initial_total + new_layer_bytes` whenever at
+/// least one layer shrinks.
+#[cfg(any(not(target_os = "macos"), test))]
+fn sequential_resize_peak_bytes(
+    layer_bytes: &[u64],
+    new_layer_bytes: u64,
+    needs_replace: &[bool],
+) -> u128 {
+    debug_assert_eq!(layer_bytes.len(), needs_replace.len());
+    let new_u128 = u128::from(new_layer_bytes);
+    let mut live: u128 = layer_bytes.iter().map(|&b| u128::from(b)).sum();
+    let mut peak = live;
+    for (&old, &replace) in layer_bytes.iter().zip(needs_replace.iter()) {
+        if !replace {
+            continue;
+        }
+        let next = live + new_u128;
+        if next > peak {
+            peak = next;
+        }
+        live = next - u128::from(old);
+    }
+    peak
+}
+
+/// Partition changed layers (in ascending layer order) into sequential batches
+/// whose simultaneous live bytes (`existing_layers + staged_replacements`)
+/// never exceed [`sequential_resize_peak_bytes`].
+///
+/// Each batch commits its D2D copies and drops its replaced old layers before
+/// the next batch allocates. Because `live` at the start of every batch equals
+/// the single-layer sequential walk's `live` at that batch's first layer, at
+/// least one layer always fits within `peak_budget`, guaranteeing forward
+/// progress while still coalescing multiple layers per sync whenever headroom
+/// within the admitted peak allows (e.g., O(log L) batches for 2x grows and
+/// 2x shrinks, and only a few batches for large prefill jumps).
+#[cfg(any(not(target_os = "macos"), test))]
+fn plan_resize_batches(
+    layer_bytes: &[u64],
+    new_layer_bytes: u64,
+    needs_replace: &[bool],
+) -> Vec<Vec<usize>> {
+    debug_assert_eq!(layer_bytes.len(), needs_replace.len());
+    let peak_budget = sequential_resize_peak_bytes(layer_bytes, new_layer_bytes, needs_replace);
+    let new_u128 = u128::from(new_layer_bytes);
+    let mut live: u128 = layer_bytes.iter().map(|&b| u128::from(b)).sum();
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut staged_bytes: u128 = 0;
+
+    for (layer, &replace) in needs_replace.iter().enumerate() {
+        if !replace {
+            continue;
+        }
+        let next_staged = staged_bytes + new_u128;
+        if !current.is_empty() && live + next_staged > peak_budget {
+            for &done_layer in &current {
+                live = live + new_u128 - u128::from(layer_bytes[done_layer]);
+            }
+            batches.push(std::mem::take(&mut current));
+            staged_bytes = 0;
+        }
+        current.push(layer);
+        staged_bytes += new_u128;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy)]
+enum CudaResizeOp {
+    Grow,
+    Shrink,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl CudaResizeOp {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Grow => "LayerKVPool::grow_to",
+            Self::Shrink => "LayerKVPool::shrink_to",
+        }
+    }
+
+    #[cfg(test)]
+    fn injected_fail_layer(self) -> Option<usize> {
+        match self {
+            Self::Grow => GROW_FAIL_AT_LAYER.with(std::cell::Cell::get),
+            Self::Shrink => SHRINK_FAIL_AT_LAYER.with(std::cell::Cell::get),
+        }
+    }
+}
+
 /// Make `LayerKVPool::shrink_to` fail on this thread at `layer`, before
 /// allocating it; `None` clears it.
 #[cfg(all(feature = "test-hooks", target_os = "macos"))]
@@ -996,6 +1113,29 @@ impl LayerKVPool {
         Ok(())
     }
 
+    /// Synchronize any pending async KV plane zero-initializations queued by
+    /// `mlx_array_alloc_cuda_kv_plane` in one barrier (zero new FFI symbols:
+    /// `mlx_cuda_kv_copy_d2d_batch(..., 0)` flushes `cuda_alloc_stream`).
+    #[cfg(not(target_os = "macos"))]
+    fn sync_cuda_kv_allocs(context: &str) -> Result<(), String> {
+        // SAFETY: `count == 0` dereferences none of the pointer arguments and
+        // synchronizes `cuda_alloc_stream` iff async KV plane zero-inits are pending.
+        let ok = unsafe {
+            mlx_sys::mlx_cuda_kv_copy_d2d_batch(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        if !ok {
+            return Err(format!("{context}: CUDA KV allocation sync failed"));
+        }
+        Ok(())
+    }
+
     /// Allocate one (K, V) `metal::Buffer` pair per layer.
     ///
     /// Unified-memory devices use shared storage so completed SSD capture and
@@ -1236,6 +1376,7 @@ impl LayerKVPool {
                     .map_err(|error| format!("LayerKVPool::new: {error}"))?,
                 );
             }
+            Self::sync_cuda_kv_allocs("LayerKVPool::new")?;
             Ok(Self {
                 config,
                 max_num_blocks,
@@ -1403,6 +1544,7 @@ impl LayerKVPool {
                     .map_err(|error| format!("LayerKVPool::new_for_test: {error}"))?,
                 );
             }
+            Self::sync_cuda_kv_allocs("LayerKVPool::new_for_test")?;
             Ok(Self {
                 config: cfg,
                 max_num_blocks: num_blocks,
@@ -1636,6 +1778,194 @@ impl LayerKVPool {
         Ok(true)
     }
 
+    /// Execute peak-bounded CUDA layer resize batches for `grow_to` / `shrink_to`.
+    ///
+    /// Each batch allocates its replacement planes asynchronously on
+    /// `cuda_alloc_stream` (zero per-plane host syncs), copies `[0..copy_blocks)`
+    /// in one `mlx_cuda_kv_copy_d2d_batch` call, and commits + drops its replaced
+    /// old layers before the next batch allocates. Because `batches` is planned
+    /// against [`sequential_resize_peak_bytes`], simultaneous live + staged bytes
+    /// never exceed the single-layer-swap peak modeled by
+    /// `pool_grow_reserved_bytes` / governor admission.
+    ///
+    /// If an allocation fails mid-batch due to external memory pressure while
+    /// earlier layers in that batch are already staged, those staged layers are
+    /// copied and committed first (releasing their replaced buffers), then the
+    /// failed layer is retried alone and remaining layers proceed one at a time.
+    #[cfg(not(target_os = "macos"))]
+    fn resize_cuda_layers(
+        &self,
+        inner: &mut CudaPoolInner,
+        bytes: &PlaneBytes,
+        new_num_blocks: u32,
+        copy_blocks: u32,
+        batches: Vec<Vec<usize>>,
+        op: CudaResizeOp,
+    ) -> Result<bool, String> {
+        let op_name = op.name();
+        let copy_size = |per_block: u64| {
+            per_block
+                .checked_mul(u64::from(copy_blocks))
+                .ok_or_else(|| {
+                    format!(
+                        "{op_name}: cache size overflows u64 ({per_block} bytes per \
+                     block x {copy_blocks} blocks)"
+                    )
+                })
+        };
+
+        let flush_staged = |inner: &mut CudaPoolInner,
+                            staged: &mut Vec<(usize, CudaLayerPlanes)>,
+                            swapped: &mut bool|
+         -> Result<(), String> {
+            if staged.is_empty() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            RESIZE_BATCH_OBSERVER.with(|obs| {
+                if let Some(log) = obs.borrow_mut().as_mut() {
+                    let existing_bytes: u64 = inner
+                        .layers
+                        .iter()
+                        .fold(0u64, |acc, l| acc.saturating_add(l.length()));
+                    let staged_bytes: u64 = staged
+                        .iter()
+                        .fold(0u64, |acc, (_, l)| acc.saturating_add(l.length()));
+                    log.push((existing_bytes.saturating_add(staged_bytes), staged.len()));
+                }
+            });
+            let est_ops = staged.len().saturating_mul(5);
+            let mut dsts = Vec::with_capacity(est_ops);
+            let mut dst_offsets = Vec::with_capacity(est_ops);
+            let mut srcs = Vec::with_capacity(est_ops);
+            let mut src_offsets = Vec::with_capacity(est_ops);
+            let mut nbytes = Vec::with_capacity(est_ops);
+            for &(layer, ref replacement) in staged.iter() {
+                let old = &inner.layers[layer];
+                for ((plane, from), (_, to)) in old.planes().zip(replacement.planes()) {
+                    let copy_len_u64 = copy_size(bytes.of(plane))?;
+                    let copy_len = usize::try_from(copy_len_u64).map_err(|_| {
+                        format!(
+                            "{op_name}: layer {layer} {plane:?} copy size {copy_len_u64} \
+                             overflows usize"
+                        )
+                    })?;
+                    dsts.push(to.as_ptr());
+                    dst_offsets.push(0);
+                    srcs.push(from.as_ptr() as *const mlx_sys::mlx_array);
+                    src_offsets.push(0);
+                    nbytes.push(copy_len);
+                }
+            }
+            // SAFETY: all source/destination arrays are owned and valid for the
+            // duration of this synchronized D2D batch copy; `inner` write lock
+            // excludes concurrent swaps.
+            let ok = unsafe {
+                mlx_sys::mlx_cuda_kv_copy_d2d_batch(
+                    dsts.as_ptr(),
+                    dst_offsets.as_ptr(),
+                    srcs.as_ptr(),
+                    src_offsets.as_ptr(),
+                    nbytes.as_ptr(),
+                    dsts.len(),
+                )
+            };
+            if !ok {
+                staged.clear();
+                return Err(format!("{op_name}: CUDA D2D batch copy failed"));
+            }
+            for (layer, replacement) in staged.drain(..) {
+                inner.layers[layer] = replacement;
+            }
+            *swapped = true;
+            Ok(())
+        };
+
+        let allocate_layer = |layer: usize| -> Result<CudaLayerPlanes, String> {
+            let _ = layer;
+            #[cfg(test)]
+            if RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(std::cell::Cell::get) == Some(layer) {
+                RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(None));
+                return Err(format!("injected transient OOM at layer {layer}"));
+            }
+            CudaLayerPlanes::allocate(
+                &self.config,
+                self.cache_dtype,
+                self.layout,
+                self.index_dtype,
+                bytes,
+                new_num_blocks,
+            )
+        };
+
+        let mut swapped = false;
+        let mut single_layer_fallback = false;
+        let mut outcome: Result<(), String> = Ok(());
+
+        'outer: for batch in batches {
+            let mut staged: Vec<(usize, CudaLayerPlanes)> = Vec::with_capacity(batch.len());
+            for layer in batch {
+                #[cfg(test)]
+                if op.injected_fail_layer() == Some(layer) {
+                    let err = format!("{op_name}: injected failure at layer {layer}");
+                    if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                        outcome = Err(copy_err);
+                    } else {
+                        outcome = Err(err);
+                    }
+                    break 'outer;
+                }
+                let allocated = match allocate_layer(layer) {
+                    Ok(planes) => planes,
+                    Err(_) if !staged.is_empty() => {
+                        if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                            outcome = Err(copy_err);
+                            break 'outer;
+                        }
+                        let _ = Self::sync_cuda_kv_allocs(op_name);
+                        single_layer_fallback = true;
+                        match allocate_layer(layer) {
+                            Ok(planes) => planes,
+                            Err(retry_err) => {
+                                outcome = Err(format!("{op_name}: layer {layer}: {retry_err}"));
+                                break 'outer;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        outcome = Err(format!("{op_name}: layer {layer}: {error}"));
+                        break 'outer;
+                    }
+                };
+                staged.push((layer, allocated));
+                if single_layer_fallback
+                    && let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped)
+                {
+                    outcome = Err(copy_err);
+                    break 'outer;
+                }
+            }
+            if let Err(copy_err) = flush_staged(inner, &mut staged, &mut swapped) {
+                outcome = Err(copy_err);
+                break 'outer;
+            }
+        }
+
+        if swapped {
+            // Drain the final batch's `cudaFreeAsync` calls on `cuda_alloc_stream`
+            // so freed VRAM is immediately visible to MLX's default GPU stream.
+            let sync_res = Self::sync_cuda_kv_allocs(op_name);
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            if outcome.is_ok() {
+                outcome = sync_res;
+            }
+        } else if outcome.is_err() {
+            let _ = Self::sync_cuda_kv_allocs(op_name);
+        }
+
+        outcome.map(|()| swapped)
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub fn grow_to(&self, new_num_blocks: u32) -> Result<bool, String> {
         {
@@ -1665,83 +1995,27 @@ impl LayerKVPool {
                 )
             })
         };
-
-        let mut swapped = false;
-        let mut grow_layer = |layer: usize, inner: &mut CudaPoolInner| -> Result<(), String> {
-            let old = &inner.layers[layer];
+        let new_layer_bytes = size(bytes.total(), new_num_blocks)?;
+        let mut layer_bytes = Vec::with_capacity(inner.layers.len());
+        let mut needs_replace = Vec::with_capacity(inner.layers.len());
+        for old in &inner.layers {
             let mut at_target = true;
             for (plane, arr) in old.planes() {
                 at_target &= arr.length() == size(bytes.of(plane), new_num_blocks)?;
             }
-            if at_target {
-                return Ok(());
-            }
-            #[cfg(test)]
-            if GROW_FAIL_AT_LAYER.with(std::cell::Cell::get) == Some(layer) {
-                return Err(format!(
-                    "LayerKVPool::grow_to: injected failure at layer {layer}"
-                ));
-            }
-            // Newly allocated CUDA planes are already zero-initialized on the
-            // device before returning, so blocks `[old_num_blocks..new_num_blocks)`
-            // start as zeros without a separate fill pass.
-            let grown = CudaLayerPlanes::allocate(
-                &self.config,
-                self.cache_dtype,
-                self.layout,
-                self.index_dtype,
-                &bytes,
-                new_num_blocks,
-            )
-            .map_err(|error| format!("LayerKVPool::grow_to: layer {layer}: {error}"))?;
-
-            let mut dsts = Vec::with_capacity(5);
-            let mut dst_offsets = Vec::with_capacity(5);
-            let mut srcs = Vec::with_capacity(5);
-            let mut src_offsets = Vec::with_capacity(5);
-            let mut nbytes = Vec::with_capacity(5);
-            for ((plane, from), (_, to)) in old.planes().zip(grown.planes()) {
-                let copy_len_u64 = size(bytes.of(plane), old_num_blocks)?;
-                let copy_len = usize::try_from(copy_len_u64).map_err(|_| {
-                    format!(
-                        "LayerKVPool::grow_to: layer {layer} {plane:?} copy size {copy_len_u64} \
-                         overflows usize"
-                    )
-                })?;
-                dsts.push(to.as_ptr());
-                dst_offsets.push(0);
-                srcs.push(from.as_ptr() as *const mlx_sys::mlx_array);
-                src_offsets.push(0);
-                nbytes.push(copy_len);
-            }
-            // SAFETY: all source/destination arrays are owned and valid for the
-            // duration of this synchronized D2D batch copy; `inner` write lock
-            // excludes concurrent swaps.
-            let ok = unsafe {
-                mlx_sys::mlx_cuda_kv_copy_d2d_batch(
-                    dsts.as_ptr(),
-                    dst_offsets.as_ptr(),
-                    srcs.as_ptr(),
-                    src_offsets.as_ptr(),
-                    nbytes.as_ptr(),
-                    dsts.len(),
-                )
-            };
-            if !ok {
-                return Err(format!(
-                    "LayerKVPool::grow_to: layer {layer}: CUDA D2D copy failed"
-                ));
-            }
-            inner.layers[layer] = grown;
-            swapped = true;
-            Ok(())
-        };
-
-        let grown = (0..inner.layers.len()).try_for_each(|layer| grow_layer(layer, &mut inner));
-        if swapped {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            layer_bytes.push(old.length());
+            needs_replace.push(!at_target);
         }
-        grown?;
+
+        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
+        self.resize_cuda_layers(
+            &mut inner,
+            &bytes,
+            new_num_blocks,
+            old_num_blocks,
+            batches,
+            CudaResizeOp::Grow,
+        )?;
         inner.num_blocks = new_num_blocks;
         Ok(true)
     }
@@ -2091,80 +2365,28 @@ impl LayerKVPool {
         if new_num_blocks > inner.num_blocks {
             return Ok(false);
         }
-        inner.num_blocks = new_num_blocks;
-        let mut swapped = false;
-        let mut shrink_layer = |layer: usize, inner: &mut CudaPoolInner| -> Result<(), String> {
-            let old = &inner.layers[layer];
+        let new_layer_bytes = size(bytes.total())?;
+        let mut layer_bytes = Vec::with_capacity(inner.layers.len());
+        let mut needs_replace = Vec::with_capacity(inner.layers.len());
+        for old in &inner.layers {
             let mut within = true;
             for (plane, arr) in old.planes() {
                 within &= arr.length() <= size(bytes.of(plane))?;
             }
-            if within {
-                return Ok(());
-            }
-            #[cfg(test)]
-            if SHRINK_FAIL_AT_LAYER.with(std::cell::Cell::get) == Some(layer) {
-                return Err(format!(
-                    "LayerKVPool::shrink_to: injected failure at layer {layer}"
-                ));
-            }
-            let shrunk = CudaLayerPlanes::allocate(
-                &self.config,
-                self.cache_dtype,
-                self.layout,
-                self.index_dtype,
-                &bytes,
-                new_num_blocks,
-            )
-            .map_err(|error| format!("LayerKVPool::shrink_to: layer {layer}: {error}"))?;
-
-            let mut dsts = Vec::with_capacity(5);
-            let mut dst_offsets = Vec::with_capacity(5);
-            let mut srcs = Vec::with_capacity(5);
-            let mut src_offsets = Vec::with_capacity(5);
-            let mut nbytes = Vec::with_capacity(5);
-            for ((plane, from), (_, to)) in old.planes().zip(shrunk.planes()) {
-                let copy_len_u64 = size(bytes.of(plane))?;
-                let copy_len = usize::try_from(copy_len_u64).map_err(|_| {
-                    format!(
-                        "LayerKVPool::shrink_to: layer {layer} {plane:?} copy size {copy_len_u64} \
-                         overflows usize"
-                    )
-                })?;
-                dsts.push(to.as_ptr());
-                dst_offsets.push(0);
-                srcs.push(from.as_ptr() as *const mlx_sys::mlx_array);
-                src_offsets.push(0);
-                nbytes.push(copy_len);
-            }
-            // SAFETY: all source/destination arrays are owned and valid for the
-            // duration of this synchronized D2D batch copy under `inner` write lock.
-            let ok = unsafe {
-                mlx_sys::mlx_cuda_kv_copy_d2d_batch(
-                    dsts.as_ptr(),
-                    dst_offsets.as_ptr(),
-                    srcs.as_ptr(),
-                    src_offsets.as_ptr(),
-                    nbytes.as_ptr(),
-                    dsts.len(),
-                )
-            };
-            if !ok {
-                return Err(format!(
-                    "LayerKVPool::shrink_to: layer {layer}: CUDA D2D copy failed"
-                ));
-            }
-            inner.layers[layer] = shrunk;
-            swapped = true;
-            Ok(())
-        };
-
-        let shrunk = (0..inner.layers.len()).try_for_each(|layer| shrink_layer(layer, &mut inner));
-        if swapped {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            layer_bytes.push(old.length());
+            needs_replace.push(!within);
         }
-        shrunk?;
-        Ok(swapped)
+        inner.num_blocks = new_num_blocks;
+
+        let batches = plan_resize_batches(&layer_bytes, new_layer_bytes, &needs_replace);
+        self.resize_cuda_layers(
+            &mut inner,
+            &bytes,
+            new_num_blocks,
+            new_num_blocks,
+            batches,
+            CudaResizeOp::Shrink,
+        )
     }
 
     /// Whether a layer's K or V buffer still holds more than
@@ -3541,6 +3763,304 @@ impl LayerKVPool {
         Ok(())
     }
 
+    /// Capture multiple physical blocks' native packed bytes for every layer directly
+    /// into caller-owned flat buffer `dst` in one batched transfer.
+    ///
+    /// `dst.len()` must equal `block_ids.len() * num_layers * (key_blob + value_blob)`.
+    /// Byte layout is identical to calling [`Self::read_block_all_layers_into`] for each
+    /// `block_id` into `&mut dst[i * block_stride .. (i + 1) * block_stride]`.
+    #[cfg(target_os = "macos")]
+    pub fn read_blocks_all_layers_into(
+        &self,
+        block_ids: &[u32],
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let (num_layers, num_blocks) = {
+            let inner = self.inner_read();
+            (inner.layers.len(), inner.num_blocks)
+        };
+        if num_layers == 0 {
+            return Err(
+                "LayerKVPool::read_blocks_all_layers_into: pool has zero layers".to_string(),
+            );
+        }
+        for &block_id in block_ids {
+            if block_id >= num_blocks {
+                return Err(format!(
+                    "LayerKVPool::read_blocks_all_layers_into: block_id {block_id} >= num_blocks \
+                     {num_blocks} (out-of-range physical block)"
+                ));
+            }
+        }
+        let bytes = self.plane_bytes()?;
+        let (key_blob, value_blob) = bytes.blob();
+        let per_layer_bytes = key_blob.checked_add(value_blob).ok_or_else(|| {
+            format!(
+                "LayerKVPool::read_blocks_all_layers_into: per-layer size overflows u64 \
+                 (key_blob={key_blob}, value_blob={value_blob})"
+            )
+        })?;
+        let block_stride_u64 = per_layer_bytes
+            .checked_mul(num_layers as u64)
+            .ok_or_else(|| {
+                format!(
+                    "LayerKVPool::read_blocks_all_layers_into: block size overflows u64 \
+                     ({per_layer_bytes} bytes x {num_layers} layers)"
+                )
+            })?;
+        let expected_len_u64 = block_stride_u64
+            .checked_mul(block_ids.len() as u64)
+            .ok_or_else(|| {
+                format!(
+                    "LayerKVPool::read_blocks_all_layers_into: total size overflows u64 \
+                     ({block_stride_u64} bytes x {} blocks)",
+                    block_ids.len()
+                )
+            })?;
+        let block_stride = usize::try_from(block_stride_u64).map_err(|_| {
+            format!(
+                "LayerKVPool::read_blocks_all_layers_into: block size {block_stride_u64} \
+                 overflows usize"
+            )
+        })?;
+        let expected_len = usize::try_from(expected_len_u64).map_err(|_| {
+            format!(
+                "LayerKVPool::read_blocks_all_layers_into: total size {expected_len_u64} \
+                 overflows usize"
+            )
+        })?;
+        if dst.len() != expected_len {
+            return Err(format!(
+                "LayerKVPool::read_blocks_all_layers_into: destination length {} != expected {} \
+                 ({} blocks x {num_layers} layers x ({key_blob} + {value_blob}) bytes)",
+                dst.len(),
+                expected_len,
+                block_ids.len()
+            ));
+        }
+        if block_ids.is_empty() {
+            return Ok(());
+        }
+        for (slot_idx, &block_id) in block_ids.iter().enumerate() {
+            let start = slot_idx * block_stride;
+            self.read_block_all_layers_into(block_id, &mut dst[start..start + block_stride])?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::read_blocks_all_layers_into`], but accepts an uninitialized
+    /// destination slice so callers avoid zero-faulting multi-MiB host buffers
+    /// before GPU D2H overwrites every byte.
+    ///
+    /// On `Ok(())`, every byte in `dst` is guaranteed initialized.
+    #[cfg(target_os = "macos")]
+    pub fn read_blocks_all_layers_into_uninit(
+        &self,
+        block_ids: &[u32],
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<(), String> {
+        // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`; zeroing every
+        // byte initializes the slice before delegating to the Metal path.
+        unsafe {
+            std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
+            let init_dst = std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len());
+            self.read_blocks_all_layers_into(block_ids, init_dst)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn read_blocks_all_layers_into(
+        &self,
+        block_ids: &[u32],
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and
+        // `read_blocks_all_layers_into_uninit_impl` never writes uninitialized
+        // bytes into `dst`.
+        let dst_uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr() as *mut std::mem::MaybeUninit<u8>,
+                dst.len(),
+            )
+        };
+        self.read_blocks_all_layers_into_uninit_impl(
+            "LayerKVPool::read_blocks_all_layers_into",
+            block_ids,
+            dst_uninit,
+            false,
+        )
+    }
+
+    /// Like [`Self::read_blocks_all_layers_into`], but writes directly into an
+    /// uninitialized slice via `mlx_cuda_kv_copy_d2h_batch` so callers avoid
+    /// zero-faulting multi-MiB host buffers before GPU D2H overwrites every byte.
+    ///
+    /// On `Ok(())`, every byte in `dst` is guaranteed initialized.
+    #[cfg(not(target_os = "macos"))]
+    pub fn read_blocks_all_layers_into_uninit(
+        &self,
+        block_ids: &[u32],
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<(), String> {
+        self.read_blocks_all_layers_into_uninit_impl(
+            "LayerKVPool::read_blocks_all_layers_into_uninit",
+            block_ids,
+            dst,
+            true,
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn read_blocks_all_layers_into_uninit_impl(
+        &self,
+        context: &str,
+        block_ids: &[u32],
+        dst: &mut [std::mem::MaybeUninit<u8>],
+        zero_before_fallback: bool,
+    ) -> Result<(), String> {
+        Self::ensure_cuda_available()?;
+        let inner = self.inner_read();
+        if inner.layers.is_empty() {
+            return Err(format!("{context}: pool has zero layers"));
+        }
+        for &block_id in block_ids {
+            if block_id >= inner.num_blocks {
+                return Err(format!(
+                    "{context}: block_id {block_id} >= num_blocks {} (out-of-range physical block)",
+                    inner.num_blocks
+                ));
+            }
+        }
+        let bytes = self.plane_bytes()?;
+        let (key_blob, value_blob) = bytes.blob();
+        let num_layers = inner.layers.len();
+        let per_layer_bytes = key_blob.checked_add(value_blob).ok_or_else(|| {
+            format!(
+                "{context}: per-layer size overflows u64 \
+                 (key_blob={key_blob}, value_blob={value_blob})"
+            )
+        })?;
+        let block_stride_u64 = per_layer_bytes
+            .checked_mul(num_layers as u64)
+            .ok_or_else(|| {
+                format!(
+                    "{context}: block size overflows u64 \
+                     ({per_layer_bytes} bytes x {num_layers} layers)"
+                )
+            })?;
+        let expected_len_u64 = block_stride_u64
+            .checked_mul(block_ids.len() as u64)
+            .ok_or_else(|| {
+                format!(
+                    "{context}: total size overflows u64 \
+                     ({block_stride_u64} bytes x {} blocks)",
+                    block_ids.len()
+                )
+            })?;
+        let block_stride = usize::try_from(block_stride_u64)
+            .map_err(|_| format!("{context}: block size {block_stride_u64} overflows usize"))?;
+        let expected_len = usize::try_from(expected_len_u64)
+            .map_err(|_| format!("{context}: total size {expected_len_u64} overflows usize"))?;
+        if dst.len() != expected_len {
+            return Err(format!(
+                "{context}: destination length {} != expected {} \
+                 ({} blocks x {num_layers} layers x ({key_blob} + {value_blob}) bytes)",
+                dst.len(),
+                expected_len,
+                block_ids.len()
+            ));
+        }
+        if block_ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(&max_block_id) = block_ids.iter().max() {
+            for (layer_idx, layer) in inner.layers.iter().enumerate() {
+                Self::check_slot_fits_cuda_layer(context, layer_idx, layer, max_block_id, &bytes)?;
+            }
+        }
+
+        let key_bytes = usize::try_from(key_blob)
+            .map_err(|_| format!("{context}: key blob overflows usize"))?;
+        let layer_stride = usize::try_from(per_layer_bytes)
+            .map_err(|_| format!("{context}: layer stride overflows usize"))?;
+
+        let ok = {
+            let _io_guard = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let est_ops = block_ids.len().saturating_mul(num_layers).saturating_mul(5);
+            let mut srcs = Vec::with_capacity(est_ops);
+            let mut src_offsets = Vec::with_capacity(est_ops);
+            let mut host_dsts = Vec::with_capacity(est_ops);
+            let mut nbytes = Vec::with_capacity(est_ops);
+
+            let dst_base = dst.as_mut_ptr() as *mut u8;
+            let mut written_bytes: usize = 0;
+            for (slot_idx, &block_id) in block_ids.iter().enumerate() {
+                let block_base = slot_idx * block_stride;
+                for (layer_idx, layer) in inner.layers.iter().enumerate() {
+                    let layer_base = block_base + layer_idx * layer_stride;
+                    for (plane, arr) in layer.planes() {
+                        let plane_len = bytes.of(plane);
+                        let len = usize::try_from(plane_len)
+                            .map_err(|_| format!("{context}: {plane:?} size overflows usize"))?;
+                        let src_off = usize::try_from(u64::from(block_id) * plane_len)
+                            .map_err(|_| format!("{context}: {plane:?} offset overflows usize"))?;
+                        let side_offset = if plane.is_key_side() { 0 } else { key_bytes };
+                        let blob_off = usize::try_from(bytes.blob_offset(plane)).map_err(|_| {
+                            format!("{context}: {plane:?} blob offset overflows usize")
+                        })?;
+                        let dst_off = layer_base + side_offset + blob_off;
+                        srcs.push(arr.as_ptr() as *const mlx_sys::mlx_array);
+                        src_offsets.push(src_off);
+                        // SAFETY: `dst.len() == block_ids.len() * num_layers * (key_bytes + value_bytes)`
+                        // was validated above and every `(block, layer, plane)` window is disjoint
+                        // within `dst`.
+                        host_dsts.push(unsafe { dst_base.add(dst_off) } as *mut std::ffi::c_void);
+                        nbytes.push(len);
+                        written_bytes = written_bytes.checked_add(len).ok_or_else(|| {
+                            format!("{context}: written byte count overflows usize")
+                        })?;
+                    }
+                }
+            }
+            if written_bytes != expected_len {
+                return Err(format!(
+                    "{context}: internal plane coverage mismatch ({written_bytes} != {expected_len})"
+                ));
+            }
+
+            // SAFETY: `inner` read lock keeps every CUDA plane alive, `dst` is
+            // exclusively borrowed through completion of this synchronized copy,
+            // and the disjoint descriptors cover every byte `[0..expected_len)`.
+            unsafe {
+                mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+                    srcs.as_ptr(),
+                    src_offsets.as_ptr(),
+                    host_dsts.as_ptr(),
+                    nbytes.as_ptr(),
+                    srcs.len(),
+                )
+            }
+        };
+        if ok {
+            return Ok(());
+        }
+        drop(inner);
+        // SAFETY: when `zero_before_fallback` is true, zero-initializing all
+        // `dst.len()` bytes makes the `&mut [u8]` slice sound before calling
+        // `read_block_all_layers_into`; when false, `dst` came from `&mut [u8]`.
+        let init_dst = unsafe {
+            if zero_before_fallback {
+                std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
+            }
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, dst.len())
+        };
+        for (slot_idx, &block_id) in block_ids.iter().enumerate() {
+            let start = slot_idx * block_stride;
+            self.read_block_all_layers_into(block_id, &mut init_dst[start..start + block_stride])?;
+        }
+        Ok(())
+    }
+
     /// Restore raw cache-layout bytes for physical blocks in one layer.
     ///
     /// This is the exact inverse of [`Self::read_blocks_to_host`]. The input
@@ -4185,6 +4705,153 @@ mod tests {
             msg.contains("Float32"),
             "error must mention Float32, got: {msg}"
         );
+    }
+
+    #[test]
+    fn resize_batch_planner_stays_within_admitted_peak_for_grow_and_shrink() {
+        fn simulate_batches(
+            layer_bytes: &[u64],
+            new_layer_bytes: u64,
+            needs_replace: &[bool],
+            batches: &[Vec<usize>],
+        ) -> u128 {
+            let expected: Vec<usize> = needs_replace
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &r)| r.then_some(i))
+                .collect();
+            let flattened: Vec<usize> = batches.iter().flatten().copied().collect();
+            assert_eq!(
+                flattened, expected,
+                "batches must cover every replaced layer exactly once in ascending order"
+            );
+            assert!(
+                batches.iter().all(|b| !b.is_empty()),
+                "batches must never contain an empty entry"
+            );
+
+            let mut cur: Vec<u128> = layer_bytes.iter().map(|&b| u128::from(b)).collect();
+            let mut live: u128 = cur.iter().sum();
+            let mut peak = live;
+            let new_u128 = u128::from(new_layer_bytes);
+            for batch in batches {
+                let mut staged = 0u128;
+                for _ in batch {
+                    staged += new_u128;
+                    peak = peak.max(live + staged);
+                }
+                for &layer in batch {
+                    live = live + new_u128 - cur[layer];
+                    cur[layer] = new_u128;
+                }
+            }
+            peak
+        }
+
+        // 1. Uniform 32-layer 2x geometric grow: coalesces into O(log L) batches
+        //    while keeping peak <= new_total + 1 * old_layer (never new + full old).
+        let grow_2x = [16u64; 32];
+        let replace_all = [true; 32];
+        let batches = plan_resize_batches(&grow_2x, 32, &replace_all);
+        let lens: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(lens, vec![16, 8, 4, 2, 1, 1]);
+        let peak = simulate_batches(&grow_2x, 32, &replace_all, &batches);
+        assert_eq!(peak, 32 * 32 + 16);
+
+        // 2. Large prefill jump (16 -> 256 across 32 layers): room is 32*240 + 16 = 7696
+        //    so Batch 1 takes 30 layers; remaining room is 496 < 2*256 -> [30, 1, 1].
+        let batches = plan_resize_batches(&grow_2x, 256, &replace_all);
+        let lens: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(lens, vec![30, 1, 1]);
+        let peak = simulate_batches(&grow_2x, 256, &replace_all, &batches);
+        assert_eq!(peak, 32 * 256 + 16);
+
+        // 3. Near-ceiling small step (512 -> 520 across 32 layers): room is
+        //    32*8 + 512 = 768 < 2*520, so planner stays strictly 1 layer/batch.
+        let near_ceiling = [512u64; 32];
+        let batches = plan_resize_batches(&near_ceiling, 520, &replace_all);
+        assert_eq!(batches.len(), 32);
+        assert!(batches.iter().all(|b| b.len() == 1));
+        let peak = simulate_batches(&near_ceiling, 520, &replace_all, &batches);
+        assert_eq!(peak, 32 * 520 + 512);
+
+        // 4. Uniform 32-layer 2x shrink (256 -> 128): starts with 1 layer (so
+        //    peak <= old_total + 1 * new_layer) then doubles as freed bytes grow.
+        let shrink_2x = [256u64; 32];
+        let batches = plan_resize_batches(&shrink_2x, 128, &replace_all);
+        let lens: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(lens, vec![1, 2, 4, 8, 16, 1]);
+        let peak = simulate_batches(&shrink_2x, 128, &replace_all, &batches);
+        assert_eq!(peak, 32 * 256 + 128);
+
+        // 5. Uniform 16-layer 4x shrink (16 -> 4): only 3 batches [1, 4, 11].
+        let shrink_4x = [16u64; 16];
+        let replace_16 = [true; 16];
+        let batches = plan_resize_batches(&shrink_4x, 4, &replace_16);
+        let lens: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(lens, vec![1, 4, 11]);
+        let peak = simulate_batches(&shrink_4x, 4, &replace_16, &batches);
+        assert_eq!(peak, 16 * 16 + 4);
+
+        // 6. Heterogeneous cases matching `paged_kv_cache_adapter::pool_grow_reserved_bytes`:
+        //    peak == new_total + pool_grow_reserved_bytes.
+        for (layers, target, expected_peak) in [
+            ([4u64, 4, 10, 10], 7u64, 41u128),
+            ([10, 10, 10, 4], 7, 41),
+            ([4, 4, 4, 4], 7, 32),
+            ([4, 4, 7, 7], 7, 32),
+            ([10, 4, 4, 4], 7, 32),
+        ] {
+            let mask: Vec<bool> = layers.iter().map(|&b| b != target).collect();
+            let budget = sequential_resize_peak_bytes(&layers, target, &mask);
+            assert_eq!(budget, expected_peak, "layers={layers:?} target={target}");
+            let batches = plan_resize_batches(&layers, target, &mask);
+            let observed = simulate_batches(&layers, target, &mask, &batches);
+            assert!(
+                observed <= budget,
+                "layers={layers:?} target={target}: observed {observed} > budget {budget}"
+            );
+        }
+
+        // 7. Huge u64 values do not saturate/clamp the budget comparison.
+        let huge = [u64::MAX / 4; 4];
+        let huge_target = u64::MAX / 4 + 1;
+        let mask = [true; 4];
+        let budget = sequential_resize_peak_bytes(&huge, huge_target, &mask);
+        let batches = plan_resize_batches(&huge, huge_target, &mask);
+        let observed = simulate_batches(&huge, huge_target, &mask, &batches);
+        assert!(observed <= budget);
+        assert_eq!(batches.len(), 4);
+
+        // 8. Property sweep across heterogeneous layer vectors for both grow and shrink.
+        let cases: &[(&[u64], u64)] = &[
+            (&[], 4),
+            (&[8], 8),
+            (&[8], 16),
+            (&[8], 4),
+            (&[4, 4, 4, 4, 4, 4, 4, 4], 5),
+            (&[10, 10, 4, 4], 4),
+            (&[12, 4, 12, 4, 8, 8, 4, 12], 9),
+            (&[12, 4, 12, 4, 8, 8, 4, 12], 6),
+            (&[100; 16], 96),
+            (&[100; 16], 104),
+        ];
+        for &(layers, target) in cases {
+            for is_shrink in [false, true] {
+                let mask: Vec<bool> = layers
+                    .iter()
+                    .map(|&b| if is_shrink { b > target } else { b != target })
+                    .collect();
+                let budget = sequential_resize_peak_bytes(layers, target, &mask);
+                let batches = plan_resize_batches(layers, target, &mask);
+                let observed = simulate_batches(layers, target, &mask, &batches);
+                assert!(
+                    observed <= budget,
+                    "is_shrink={is_shrink} layers={layers:?} target={target}: \
+                     observed {observed} > budget {budget}"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -8092,5 +8759,240 @@ mod cuda_tests {
             after_drop, before,
             "dropping external CUDA KV pool must leave mlx_get_active_memory() unchanged"
         );
+    }
+
+    #[test]
+    fn cuda_grow_and_shrink_stay_within_governor_admitted_peak() {
+        if !cuda() {
+            eprintln!(
+                "skipping cuda_grow_and_shrink_stay_within_governor_admitted_peak: CUDA unavailable"
+            );
+            return;
+        }
+
+        fn observe_resize<F: FnOnce() -> Result<bool, String>>(
+            f: F,
+        ) -> (Result<bool, String>, Vec<(u64, usize)>) {
+            RESIZE_BATCH_OBSERVER.with(|obs| *obs.borrow_mut() = Some(Vec::new()));
+            let res = f();
+            let log = RESIZE_BATCH_OBSERVER
+                .with(|obs| obs.borrow_mut().take())
+                .unwrap_or_default();
+            (res, log)
+        }
+
+        // 16-layer pool (4 -> 8 -> 9 -> 4) exercises geometric batching,
+        // near-ceiling stepping, and shrink batching on real CUDA planes.
+        let pool =
+            LayerKVPool::new(vllm_config(16, 16, 2, 64), 4, 32, MetalDtype::BFloat16).unwrap();
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let seeds: Vec<_> = (0..4)
+            .map(|b| distinct_block(b, 16, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+        let per_layer_block = pool.layer_bytes_for(1).unwrap();
+
+        // 1. 2x grow (4 -> 8): admitted peak = 16*8 + 4 = 132 layer-blocks
+        //    (naive full staging would hit 16*8 + 16*4 = 192).
+        let (res, log) = observe_resize(|| pool.grow_to(8));
+        assert!(res.unwrap());
+        let batch_lens: Vec<usize> = log.iter().map(|&(_, n)| n).collect();
+        assert_eq!(batch_lens, vec![8, 4, 2, 1, 1]);
+        let max_live = log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_live <= 132 * per_layer_block,
+            "4->8 peak {max_live} exceeded governor admitted peak {}",
+            132 * per_layer_block
+        );
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+        assert!(all_zero_pool(&pool, 4..8));
+
+        // 2. Small near-ceiling grow (8 -> 9): admitted peak = 16*9 + 8 = 152
+        //    layer-blocks (naive full staging would hit 272).
+        let (res, log) = observe_resize(|| pool.grow_to(9));
+        assert!(res.unwrap());
+        let max_live = log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_live <= 152 * per_layer_block,
+            "8->9 peak {max_live} exceeded governor admitted peak {}",
+            152 * per_layer_block
+        );
+        assert!(all_zero_pool(&pool, 4..9));
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        // 3. Shrink (9 -> 4): admitted peak = 16*9 + 4 = 148 layer-blocks
+        //    (naive full staging would hit 16*9 + 16*4 = 208).
+        let (res, log) = observe_resize(|| pool.shrink_to(4));
+        assert!(res.unwrap());
+        assert_eq!(log[0].1, 1, "first shrink batch must stage at most 1 layer");
+        assert!(
+            log.len() < 16,
+            "shrink 9->4 must coalesce later batches as freed bytes accumulate (got {} batches)",
+            log.len()
+        );
+        let max_live = log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_live <= 148 * per_layer_block,
+            "9->4 shrink peak {max_live} exceeded single-layer peak {}",
+            148 * per_layer_block
+        );
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        // 4. Tiny step where room < 2 * new_layer (8-layer pool 16 -> 17):
+        //    admitted peak = 8*17 + 16 = 152; room = 24 < 34 -> strictly 1 layer/batch.
+        let tight =
+            LayerKVPool::new(vllm_config(8, 16, 2, 64), 16, 32, MetalDtype::BFloat16).unwrap();
+        let tight_unit = tight.layer_bytes_for(1).unwrap();
+        let (res, log) = observe_resize(|| tight.grow_to(17));
+        assert!(res.unwrap());
+        assert_eq!(log.len(), 8);
+        assert!(log.iter().all(|&(_, n)| n == 1));
+        assert!(log.iter().all(|&(bytes, _)| bytes <= 152 * tight_unit));
+
+        // 5. Heterogeneous post-failed-shrink grow ([4, 4, 10, 10] -> 7):
+        //    admitted peak = 41 layer-blocks (28 + 13), matching `pool_grow_reserved_bytes`.
+        let het =
+            LayerKVPool::new(vllm_config(4, 16, 2, 64), 10, 16, MetalDtype::BFloat16).unwrap();
+        let het_unit = het.layer_bytes_for(1).unwrap();
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(Some(2)));
+        let cut = het.shrink_to(4);
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(None));
+        assert!(cut.is_err());
+        assert_eq!(
+            het.layer_bytes(),
+            [4, 4, 10, 10].map(|b| b * het_unit).to_vec()
+        );
+        let (res, log) = observe_resize(|| het.grow_to(7));
+        assert!(res.unwrap());
+        let max_live = log.iter().map(|&(bytes, _)| bytes).max().unwrap();
+        assert!(
+            max_live <= 41 * het_unit,
+            "heterogeneous [4,4,10,10]->7 peak {max_live} exceeded admitted peak {}",
+            41 * het_unit
+        );
+        assert_eq!(het.num_blocks(), 7);
+        assert!(!het.shrink_pending());
+    }
+
+    #[test]
+    fn cuda_batched_resize_partial_failure_and_mid_batch_oom_recovery() {
+        if !cuda() {
+            eprintln!(
+                "skipping cuda_batched_resize_partial_failure_and_mid_batch_oom_recovery: CUDA unavailable"
+            );
+            return;
+        }
+
+        let pool =
+            LayerKVPool::new(vllm_config(16, 16, 2, 64), 4, 16, MetalDtype::BFloat16).unwrap();
+        let (k_len, v_len) = pool.block_blob_bytes().unwrap();
+        let seeds: Vec<_> = (0..4)
+            .map(|b| distinct_block(b, 16, k_len as usize, v_len as usize))
+            .collect();
+        let uploads: Vec<BlockUpload<'_>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(b, p)| upload(b as u32, p))
+            .collect();
+        pool.write_blocks_all_layers(&uploads).unwrap();
+        let unit = pool.layer_bytes_for(1).unwrap();
+
+        // A. Partial grow failure inside Batch 2 (layer 10 of batches [0..8], [8..12], ...):
+        //    must commit Batch 1 (0..8) + layers 8..10, bump generation ONCE, and retry cleanly.
+        GROW_FAIL_AT_LAYER.with(|c| c.set(Some(10)));
+        let failed = pool.grow_to(8);
+        GROW_FAIL_AT_LAYER.with(|c| c.set(None));
+        assert!(failed.is_err());
+        assert_eq!(pool.num_blocks(), 4);
+        assert_eq!(
+            pool.generation(),
+            1,
+            "generation must bump once across multiple committed batches"
+        );
+        assert!(pool.shrink_pending());
+        let expected_partial: Vec<u64> = (0..16)
+            .map(|l| if l < 10 { 8 * unit } else { 4 * unit })
+            .collect();
+        assert_eq!(pool.layer_bytes(), expected_partial);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        assert!(pool.grow_to(8).unwrap());
+        assert_eq!(pool.num_blocks(), 8);
+        assert_eq!(pool.generation(), 2);
+        assert!(!pool.shrink_pending());
+        assert!(all_zero_pool(&pool, 4..8));
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        // B. Transient mid-batch OOM at layer 3 of Batch 1 during 8 -> 16:
+        //    must flush layers 0..3 (releasing their old buffers), retry layer 3
+        //    alone, and finish remaining layers one at a time cleanly.
+        RESIZE_BATCH_OBSERVER.with(|obs| *obs.borrow_mut() = Some(Vec::new()));
+        RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(Some(3)));
+        let res = pool.grow_to(16);
+        RESIZE_TRANSIENT_OOM_ONCE_AT_LAYER.with(|c| c.set(None));
+        let log = RESIZE_BATCH_OBSERVER
+            .with(|obs| obs.borrow_mut().take())
+            .unwrap_or_default();
+        assert!(res.unwrap(), "transient mid-batch OOM must recover");
+        assert_eq!(pool.num_blocks(), 16);
+        assert_eq!(pool.generation(), 3);
+        let batch_lens: Vec<usize> = log.iter().map(|&(_, n)| n).collect();
+        assert_eq!(
+            batch_lens[0], 3,
+            "layers 0..3 must commit before retrying layer 3"
+        );
+        assert!(
+            batch_lens[1..].iter().all(|&n| n == 1),
+            "remaining layers must proceed one at a time after mid-batch OOM: {batch_lens:?}"
+        );
+        let admitted_peak = (16 * 16 + 8) * unit;
+        assert!(
+            log.iter().all(|&(bytes, _)| bytes <= admitted_peak),
+            "mid-batch OOM fallback exceeded admitted peak"
+        );
+        assert!(all_zero_pool(&pool, 4..16));
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        // C. Partial shrink failure inside Batch 2 (layer 2 of batches [0], [1..5], ...):
+        //    must commit layers 0..2, bump generation ONCE, preserve 0..4, and retry cleanly.
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(Some(2)));
+        let failed = pool.shrink_to(4);
+        SHRINK_FAIL_AT_LAYER.with(|c| c.set(None));
+        assert!(failed.is_err());
+        assert_eq!(pool.num_blocks(), 4);
+        assert_eq!(pool.generation(), 4);
+        assert!(pool.shrink_pending());
+        let expected_shrink_partial: Vec<u64> = (0..16)
+            .map(|l| if l < 2 { 4 * unit } else { 16 * unit })
+            .collect();
+        assert_eq!(pool.layer_bytes(), expected_shrink_partial);
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
+
+        assert!(pool.shrink_to(4).unwrap());
+        assert_eq!(pool.num_blocks(), 4);
+        assert_eq!(pool.generation(), 5);
+        assert!(!pool.shrink_pending());
+        for (b, seed) in seeds.iter().enumerate() {
+            assert_eq!(&pool.read_block_all_layers(b as u32).unwrap(), seed);
+        }
     }
 }

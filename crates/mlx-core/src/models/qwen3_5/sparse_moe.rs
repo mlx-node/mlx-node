@@ -115,13 +115,13 @@ impl SparseMoeBlock {
         let k = self.num_experts_per_tok as i64;
 
         let x_flat = x.reshape(&[ne, hidden_size])?;
-        let router_logits = self.gate.forward(&x_flat)?;
 
         if self.num_experts_per_tok <= 8
             && self
                 .switch_mlp
                 .supports_grouped(&self.shared_expert, &x_flat)?
         {
+            let router_logits = self.gate.forward(&x_flat)?;
             let shared_logits = self.shared_expert_gate.forward(&x_flat)?;
             return self
                 .switch_mlp
@@ -136,6 +136,55 @@ impl SparseMoeBlock {
                 )?
                 .reshape(&[batch, seq_len, hidden_size]);
         }
+
+        let mut cached_router_logits: Option<MxArray> = None;
+        if self.switch_mlp.supports_grouped_cuda(
+            &x_flat,
+            self.num_experts,
+            self.num_experts_per_tok,
+        )? {
+            let direct_router_w = match &self.gate {
+                LinearProj::Standard(lin) if !lin.is_quantized() && lin.get_bias().is_none() => {
+                    let w = lin.get_weight();
+                    if matches!(
+                        w.dtype()?,
+                        crate::array::DType::Float32 | crate::array::DType::BFloat16
+                    ) && w.ndim()? == 2
+                        && w.shape_at(0)? == i64::from(self.num_experts)
+                        && w.shape_at(1)? == hidden_size
+                    {
+                        Some(w)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let shared_out = self.shared_expert.forward(&x_flat)?;
+            let shared_logits = self.shared_expert_gate.forward(&x_flat)?;
+            let (router_input, router_is_weight) = if let Some(ref w) = direct_router_w {
+                (w, true)
+            } else {
+                let logits = cached_router_logits.insert(self.gate.forward(&x_flat)?);
+                (&*logits, false)
+            };
+            if let Some(output) = self.switch_mlp.forward_grouped_cuda(
+                &x_flat,
+                router_input,
+                router_is_weight,
+                &shared_out,
+                &shared_logits,
+                self.num_experts_per_tok,
+                self.norm_topk_prob,
+            )? {
+                return output.reshape(&[batch, seq_len, hidden_size]);
+            }
+        }
+
+        let router_logits = match cached_router_logits {
+            Some(logits) => logits,
+            None => self.gate.forward(&x_flat)?,
+        };
 
         // Routing math (softmax-then-topk, optionally renormalized) is shared
         // with the gpt-oss / privacy-filter path via `moe::topk_from_logits`.

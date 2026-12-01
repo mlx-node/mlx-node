@@ -164,10 +164,10 @@ __global__ __launch_bounds__(1024, 1) void mlx_gdn_fused_step_cuda_kernel(
     for (int r = 0; r < 4; ++r) {
       const float4 kv4 = gdn_widen_bf16x4(kt[r * 8 + lane_in_col]);
       const float4 qv4 = gdn_widen_bf16x4(qt[r * 8 + lane_in_col]);
-      s[r].x = decay * s[r].x + kv4.x * delta;
-      s[r].y = decay * s[r].y + kv4.y * delta;
-      s[r].z = decay * s[r].z + kv4.z * delta;
-      s[r].w = decay * s[r].w + kv4.w * delta;
+      s[r].x = fmaf(kv4.x, delta, __fmul_rn(decay, s[r].x));
+      s[r].y = fmaf(kv4.y, delta, __fmul_rn(decay, s[r].y));
+      s[r].z = fmaf(kv4.z, delta, __fmul_rn(decay, s[r].z));
+      s[r].w = fmaf(kv4.w, delta, __fmul_rn(decay, s[r].w));
       y += s[r].x * qv4.x + s[r].y * qv4.y +
            s[r].z * qv4.z + s[r].w * qv4.w;
     }
@@ -270,10 +270,10 @@ __global__ __launch_bounds__(256, 4) void mlx_gdn_replay_cuda_kernel(
           s_beta[lt];
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
-        s[r].x = decay * s[r].x + kv4[r].x * delta;
-        s[r].y = decay * s[r].y + kv4[r].y * delta;
-        s[r].z = decay * s[r].z + kv4[r].z * delta;
-        s[r].w = decay * s[r].w + kv4[r].w * delta;
+        s[r].x = fmaf(kv4[r].x, delta, __fmul_rn(decay, s[r].x));
+        s[r].y = fmaf(kv4[r].y, delta, __fmul_rn(decay, s[r].y));
+        s[r].z = fmaf(kv4[r].z, delta, __fmul_rn(decay, s[r].z));
+        s[r].w = fmaf(kv4[r].w, delta, __fmul_rn(decay, s[r].w));
       }
     }
     if (t0 + CHUNK < accepted_steps) {
@@ -398,10 +398,10 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_deferred_step_cuda_kernel(
             (__bfloat162float(s_pv[lt * D + col]) - decay * kv) * s_pbeta[lt];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-          s[r].x = decay * s[r].x + kv4[r].x * delta;
-          s[r].y = decay * s[r].y + kv4[r].y * delta;
-          s[r].z = decay * s[r].z + kv4[r].z * delta;
-          s[r].w = decay * s[r].w + kv4[r].w * delta;
+          s[r].x = fmaf(kv4[r].x, delta, __fmul_rn(decay, s[r].x));
+          s[r].y = fmaf(kv4[r].y, delta, __fmul_rn(decay, s[r].y));
+          s[r].z = fmaf(kv4[r].z, delta, __fmul_rn(decay, s[r].z));
+          s[r].w = fmaf(kv4[r].w, delta, __fmul_rn(decay, s[r].w));
         }
       }
     } else if (prev_keep > CHUNK) {
@@ -437,10 +437,10 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_deferred_step_cuda_kernel(
               (__bfloat162float(s_pv[lt * D + col]) - decay * kv) * s_pbeta[lt];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            s[r].x = decay * s[r].x + kv4[r].x * delta;
-            s[r].y = decay * s[r].y + kv4[r].y * delta;
-            s[r].z = decay * s[r].z + kv4[r].z * delta;
-            s[r].w = decay * s[r].w + kv4[r].w * delta;
+            s[r].x = fmaf(kv4[r].x, delta, __fmul_rn(decay, s[r].x));
+            s[r].y = fmaf(kv4[r].y, delta, __fmul_rn(decay, s[r].y));
+            s[r].z = fmaf(kv4[r].z, delta, __fmul_rn(decay, s[r].z));
+            s[r].w = fmaf(kv4[r].w, delta, __fmul_rn(decay, s[r].w));
           }
         }
         __syncthreads();
@@ -482,10 +482,10 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_deferred_step_cuda_kernel(
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         const float4 qv4 = gdn_widen_bf16x4(qt[r * 8 + lane_in_col]);
-        s[r].x = decay * s[r].x + kv4[r].x * delta;
-        s[r].y = decay * s[r].y + kv4[r].y * delta;
-        s[r].z = decay * s[r].z + kv4[r].z * delta;
-        s[r].w = decay * s[r].w + kv4[r].w * delta;
+        s[r].x = fmaf(kv4[r].x, delta, __fmul_rn(decay, s[r].x));
+        s[r].y = fmaf(kv4[r].y, delta, __fmul_rn(decay, s[r].y));
+        s[r].z = fmaf(kv4[r].z, delta, __fmul_rn(decay, s[r].z));
+        s[r].w = fmaf(kv4[r].w, delta, __fmul_rn(decay, s[r].w));
         y += s[r].x * qv4.x + s[r].y * qv4.y +
              s[r].z * qv4.z + s[r].w * qv4.w;
       }
@@ -663,10 +663,10 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_tree_step_cuda_kernel(
             (__bfloat162float(s_pv[lt * D + col]) - decay * kv) * s_pbeta[lt];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-          s[r].x = decay * s[r].x + kv4[r].x * delta;
-          s[r].y = decay * s[r].y + kv4[r].y * delta;
-          s[r].z = decay * s[r].z + kv4[r].z * delta;
-          s[r].w = decay * s[r].w + kv4[r].w * delta;
+          s[r].x = fmaf(kv4[r].x, delta, __fmul_rn(decay, s[r].x));
+          s[r].y = fmaf(kv4[r].y, delta, __fmul_rn(decay, s[r].y));
+          s[r].z = fmaf(kv4[r].z, delta, __fmul_rn(decay, s[r].z));
+          s[r].w = fmaf(kv4[r].w, delta, __fmul_rn(decay, s[r].w));
         }
       }
     } else if (prev_keep > CHUNK) {
@@ -708,10 +708,10 @@ __global__ __launch_bounds__(512, 2) void mlx_gdn_tree_step_cuda_kernel(
               (__bfloat162float(s_pv[lt * D + col]) - decay * kv) * s_pbeta[lt];
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
-            s[r].x = decay * s[r].x + kv4[r].x * delta;
-            s[r].y = decay * s[r].y + kv4[r].y * delta;
-            s[r].z = decay * s[r].z + kv4[r].z * delta;
-            s[r].w = decay * s[r].w + kv4[r].w * delta;
+            s[r].x = fmaf(kv4[r].x, delta, __fmul_rn(decay, s[r].x));
+            s[r].y = fmaf(kv4[r].y, delta, __fmul_rn(decay, s[r].y));
+            s[r].z = fmaf(kv4[r].z, delta, __fmul_rn(decay, s[r].z));
+            s[r].w = fmaf(kv4[r].w, delta, __fmul_rn(decay, s[r].w));
           }
         }
         __syncthreads();

@@ -1465,6 +1465,57 @@ unsafe extern "C-unwind" {
     /// builds (the q8q entries only on Apple10 and later).
     pub fn mlx_paged_prefill_mpp_builds() -> bool;
 
+    /// Arm a thread-local CUDA gate scope for the next
+    /// `mlx_paged_prefill_attention_forward` call(s) covering `total_rows`.
+    /// Returns false on non-CUDA builds or validation failure.
+    pub fn mlx_paged_prefill_gate_scope_arm_cuda(
+        gate: *mut mlx_array,
+        base_committed: i32,
+        total_rows: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+    ) -> bool;
+
+    /// Disarm the thread-local CUDA gate scope and return the number of rows
+    /// fused into `mlx_paged_prefill_attention_forward`.
+    pub fn mlx_paged_prefill_gate_scope_disarm_cuda() -> i32;
+
+    /// Single-launch fused CUDA QK-Norm + partial NeoX RoPE + paged KV write
+    /// for D=256 (`kv_mode`: 0=INT8-KTM, 1=BF16-vLLM, 2=BF16-VT, 3=INT8-vLLM,
+    /// 4=INT8-VT). Accepts strided `[1, T, H, 256]` views from merged Q/gate
+    /// and K/V projections with zero copy. Returns false on non-CUDA builds or
+    /// validation failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_paged_qk_norm_rope_kv_write_cuda(
+        q_raw: *mut mlx_array,
+        k_raw: *mut mlx_array,
+        v_raw: *mut mlx_array,
+        wq: *mut mlx_array,
+        wk: *mut mlx_array,
+        slot_mapping: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scale: *mut mlx_array,
+        v_scale: *mut mlx_array,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        head_size: i32,
+        block_size: i32,
+        rope_dims: i32,
+        rope_offset: i32,
+        eps: f32,
+        rope_base: f32,
+        rope_scale: f32,
+        kv_mode: u32,
+        precise_f32: bool,
+        out_q: *mut *mut mlx_array,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+        out_k_scale: *mut *mut mlx_array,
+        out_v_scale: *mut *mut mlx_array,
+    ) -> bool;
+
     /// Inkling-2-Mini relative-bias + natural-log LSE varlen paged attention
     /// (INT8 32-token KTM and BF16 vLLM pools, head_size=128), with optional
     /// on-the-fly `rel_bias_w [rel_extent, 16]` and optional fused `gate`/`sink`.
@@ -3579,6 +3630,29 @@ unsafe extern "C-unwind" {
         out_state: *mut *mut mlx_array,
     ) -> bool;
 
+    /// CUDA prefill GDN recurrence with fused RMSNormGated and optional
+    /// mid-pass recurrent state capture after `capture_step` tokens (`1..=W`)
+    /// into `out_state_cap` (pass `capture_step <= 0` / null `out_state_cap`
+    /// for no mid-pass capture).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_gdn_prefill_chain_gated_cuda_cap(
+        q: *mut mlx_array,
+        k: *mut mlx_array,
+        v: *mut mlx_array,
+        g: *mut mlx_array,
+        beta: *mut mlx_array,
+        state: *mut mlx_array,
+        z: *mut mlx_array,
+        norm_weight: *mut mlx_array,
+        eps: f32,
+        tiled_heads: i32,
+        sigmoid_gate: bool,
+        capture_step: i32,
+        out_y: *mut *mut mlx_array,
+        out_state: *mut *mut mlx_array,
+        out_state_cap: *mut *mut mlx_array,
+    ) -> bool;
+
     // The complete fused GDN layer core: `qwen4_gdn_prepare` (conv + SiLU +
     // q/k norm + gates) + recurrence + gated RMSNorm + z gate in one
     // dispatch (B = 1, Dk = Dv = 128, T <= 16, value head hv on key head
@@ -4805,6 +4879,36 @@ unsafe extern "C" {
         bits_dn: i32,
         shared_out: *mut mlx_array,
         shared_gate: *mut mlx_array,
+    ) -> *mut mlx_array;
+
+    /// Qwen3.5 grouped CUDA MoE (decode `M <= 16` + prefill `M >= 17`) with fused
+    /// softmax-then-topK router, K-Quant (`Q4_K`/`Q5_K`/`Q6_K`) INT8-TC / NVFP4
+    /// Blackwell FP4-TC (`m16n8k64`) + BF16-TC fallback, and fused shared-expert
+    /// sigmoid combine. Returns null if unsupported (caller falls back cleanly).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_qwen35_moe_cuda(
+        x: *mut mlx_array,
+        router_input: *mut mlx_array,
+        router_is_weight: bool,
+        shared_out: *mut mlx_array,
+        shared_logits: *mut mlx_array,
+        wg: *mut mlx_array,
+        sg: *mut mlx_array,
+        bg: *mut mlx_array,
+        g_outer: *mut mlx_array,
+        wu: *mut mlx_array,
+        su: *mut mlx_array,
+        bu: *mut mlx_array,
+        u_outer: *mut mlx_array,
+        wd: *mut mlx_array,
+        sd: *mut mlx_array,
+        bd: *mut mlx_array,
+        d_outer: *mut mlx_array,
+        g_fmt: i32,
+        u_fmt: i32,
+        d_fmt: i32,
+        top_k: i32,
+        norm_topk_prob: bool,
     ) -> *mut mlx_array;
 
     pub fn mlx_qwen4_inject_norm_cuda(

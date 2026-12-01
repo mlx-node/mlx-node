@@ -2233,9 +2233,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         turn.payload.profiler.end_prefill();
         if end < source_len {
             if !self.inner.prefill_slice_already_synchronized()
-                && let Err(error) = crate::array::memory::synchronize_and_clear_cache_checked(
-                    "scheduled_prefill_slice",
-                )
+                && let Err(error) =
+                    synchronize_and_maybe_clear_cache_checked("scheduled_prefill_slice")
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -2265,9 +2264,8 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .is_some_and(|replay| replay.suppress_sample)
         {
             if !self.inner.prefill_slice_already_synchronized()
-                && let Err(error) = crate::array::memory::synchronize_and_clear_cache_checked(
-                    "scheduled_replay_slice",
-                )
+                && let Err(error) =
+                    synchronize_and_maybe_clear_cache_checked("scheduled_replay_slice")
             {
                 return Ok(Self::fail(turn, row, error));
             }
@@ -2332,11 +2330,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
         }
         if let Err(error) =
             MxArray::eval_arrays_with_context(&[&sampled], "scheduled_prefill_sample").and_then(
-                |()| {
-                    crate::array::memory::synchronize_and_clear_cache_checked(
-                        "scheduled_prefill_sample_sync",
-                    )
-                },
+                |()| synchronize_and_maybe_clear_cache_checked("scheduled_prefill_sample_sync"),
             )
         {
             return Ok(Self::fail(turn, row, error));
@@ -3290,6 +3284,25 @@ pub(crate) fn prefill_breaks<B: HybridSchedulerBackend>(
 ) -> (Vec<u32>, bool) {
     let plan = plan_prefill_breaks(inner, seq_id, cached_prefix, prompt_tokens, extra_breaks);
     (plan.breaks, plan.whole)
+}
+
+/// Synchronize the GPU and clear the allocator cache, gating `clear_cache()` on
+/// `cuda_cache_clear_threshold_bytes()` on CUDA so WDDM/unified-memory hosts do not
+/// pay ~150–500 ms `cudaMemPoolTrimTo(0)` stalls on every prefill slice/turn while
+/// macOS Metal keeps its unconditional clear behavior.
+fn synchronize_and_maybe_clear_cache_checked(context: &str) -> Result<()> {
+    if crate::accelerator::cuda_ops_available() {
+        let res = crate::array::memory::synchronize_checked(context);
+        if res.is_err()
+            || crate::array::get_cache_memory()
+                > crate::accelerator::cuda_cache_clear_threshold_bytes()
+        {
+            crate::array::clear_cache();
+        }
+        res
+    } else {
+        crate::array::memory::synchronize_and_clear_cache_checked(context)
+    }
 }
 
 /// A final prefill slice's sampling distribution as the one row the dense

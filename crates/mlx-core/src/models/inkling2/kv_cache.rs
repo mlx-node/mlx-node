@@ -36,8 +36,21 @@ use super::memory::Inkling2PoolPlan;
 /// INT8 KTM requires `block_size = 32`; BF16 supports `16` or `32` (default `32`).
 pub const INKLING2_PAGED_BLOCK_SIZE: u32 = 32;
 
-/// Maximum prefill chunk size (rows per in-place MPP chunk).
+/// Maximum prefill chunk size (rows per in-place MPP chunk) on Metal/default backends.
 pub const INKLING2_PAGED_PREFILL_MAX_CHUNK: u32 = 2048;
+
+/// Maximum prefill chunk size on CUDA (4096 rows doubles expert batching and aligns
+/// with the 4096-token rolling checkpoint interval).
+pub const INKLING2_PAGED_PREFILL_MAX_CHUNK_CUDA: u32 = 4096;
+
+/// Effective maximum prefill chunk size for the active backend.
+pub fn default_inkling2_paged_prefill_max_chunk() -> u32 {
+    if crate::accelerator::cuda_ops_available() {
+        INKLING2_PAGED_PREFILL_MAX_CHUNK_CUDA
+    } else {
+        INKLING2_PAGED_PREFILL_MAX_CHUNK
+    }
+}
 
 /// Default logical context window budgeted for paged KV pools (grows/configures up to
 /// `config.max_position_embeddings`). 32K tokens is ~786 MiB in INT8 KTM across both groups.
@@ -78,7 +91,7 @@ impl Inkling2PagedConfig {
             kv_format: default_inkling2_kv_format(),
             block_size: INKLING2_PAGED_BLOCK_SIZE,
             max_model_len: model_cap.clamp(1, INKLING2_DEFAULT_MAX_MODEL_LEN),
-            max_chunk: INKLING2_PAGED_PREFILL_MAX_CHUNK,
+            max_chunk: default_inkling2_paged_prefill_max_chunk(),
             max_concurrent_sequences: INKLING2_DEFAULT_MAX_CONCURRENT_SEQS,
             gpu_memory_mb: None,
         }

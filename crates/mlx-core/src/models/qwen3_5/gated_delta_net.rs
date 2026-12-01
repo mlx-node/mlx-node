@@ -31,9 +31,7 @@ pub(crate) struct GdnCapturePlan<'a> {
 /// fresh buffers: no cache slot, state blob or later chunk can write them.
 #[derive(Clone)]
 pub(crate) struct GdnLayerCapture {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub conv: MxArray,
-    #[cfg_attr(not(test), expect(dead_code))]
     pub rec: MxArray,
 }
 
@@ -1176,6 +1174,37 @@ impl GatedDeltaNet {
         Ok((out, captured))
     }
 
+    /// Unmasked batch-1 prefill forward (no tape) with optional CUDA Sym8
+    /// pre-quantized input and INT8 activation flag, capturing the layer state
+    /// at every row of `plan` (including single-pass mid-chunk capture on CUDA).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_captured_with_options(
+        &self,
+        x: &MxArray,
+        prequant_sym8: Option<(&MxArray, &MxArray)>,
+        cache: Option<&mut ArraysCache>,
+        use_kernel: bool,
+        plan: &GdnCapturePlan<'_>,
+        int8_act: bool,
+    ) -> Result<(MxArray, Vec<GdnLayerCapture>)> {
+        let mut captured = Vec::with_capacity(plan.rows.len());
+        let out = self.forward_with_tape_core(
+            x,
+            prequant_sym8,
+            None,
+            None,
+            cache,
+            use_kernel,
+            None,
+            None,
+            Some((plan, &mut captured)),
+            None,
+            None,
+            int8_act,
+        )?;
+        Ok((out, captured))
+    }
+
     /// The conv history after chunk row `c`: the raw conv-input rows
     /// `[c - (K-1), c)`, reaching into the incoming history when `c < K-1`.
     /// This is what the conv slot holds after a forward of rows `[0, c)`.
@@ -1945,6 +1974,63 @@ impl GatedDeltaNet {
         }
 
         let (y, new_state) = if let Some(rows) = rows {
+            // Single-pass CUDA mid-chunk capture: run one `GdnPrefillChainCuda`
+            // dispatch over the whole chunk and dump `state_cap` at `cap`
+            // directly from registers, avoiding a second recurrence launch and
+            // eliminating trailing `prompt_replay` micro-chunks.
+            if let [cap] = *rows
+                && cap >= 1
+                && cap <= seq
+                && let Ok(cap_i32) = i32::try_from(cap)
+                && batch == 1
+                && use_kernel
+                && crate::accelerator::cuda_ops_available()
+                && self.key_head_dim == 128
+                && self.value_head_dim == 128
+                && let Some((decay, beta)) = precomputed.as_ref()
+                && matches!(
+                    self.norm.weight().dtype().ok(),
+                    Some(crate::array::DType::BFloat16 | crate::array::DType::Float32)
+                )
+            {
+                let start_state = match recurrent_state {
+                    Some(s) => s.clone(),
+                    None => MxArray::zeros(
+                        &[
+                            batch,
+                            self.num_v_heads as i64,
+                            self.value_head_dim as i64,
+                            self.key_head_dim as i64,
+                        ],
+                        Some(crate::array::DType::Float32),
+                    )?,
+                };
+                if let Some((y_flat, new_state, state_cap)) =
+                    crate::kernels::gdn::prefill_chain_gated_cap(
+                        &q,
+                        &k,
+                        &v,
+                        decay,
+                        beta,
+                        &start_state,
+                        &z,
+                        self.norm.weight(),
+                        self.norm.eps(),
+                        self.tiled_gguf_layout,
+                        cap_i32,
+                    )?
+                {
+                    if let Some(cache) = cache {
+                        cache.set(1, new_state)?;
+                    }
+                    #[cfg(test)]
+                    note_route(GdnRoute::Chain);
+                    self.record_captures(capture, &qkv, incoming_conv.as_ref(), vec![state_cap])?;
+                    return self
+                        .out_proj
+                        .forward_mixer_output_int8_prefill(&y_flat, residual, int8_act);
+                }
+            }
             // `gated_delta_update` is this call with untiled heads.
             let split = gated_delta_split_at(
                 seq,

@@ -2,14 +2,21 @@
 
 #ifdef MLX_NODE_CUDA_ENABLED
 
+#include <cublasLt.h>
+#include <cuda_runtime.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace mlx::core::inkling2_ops {
@@ -266,16 +273,25 @@ class Inkling2BlockAttnResNormCuda final : public UnaryPrimitive {
     }
     encoder.set_output_array(out);
 
+    const bool use_u8 = ((D & 7) == 0) && (D <= 2304) && (Q <= 4);
+    const bool all_bf16 = (src_f32_mask == 0u);
     const bool vec4 = (D % 4) == 0;
+    static constexpr const char* kU8Entries[2][2] = {
+        {"ink2_block_attn_res_norm_u8_cuda<false, false>",
+         "ink2_block_attn_res_norm_u8_cuda<false, true>"},
+        {"ink2_block_attn_res_norm_u8_cuda<true, false>",
+         "ink2_block_attn_res_norm_u8_cuda<true, true>"},
+    };
     static constexpr const char* kEntries[2][2] = {
         {"ink2_block_attn_res_norm_cuda<false, false>",
          "ink2_block_attn_res_norm_cuda<false, true>"},
         {"ink2_block_attn_res_norm_cuda<true, false>",
          "ink2_block_attn_res_norm_cuda<true, true>"},
     };
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source,
-        kEntries[has_norm_ ? 1 : 0][vec4 ? 1 : 0]);
+    const char* entry = use_u8
+        ? kU8Entries[has_norm_ ? 1 : 0][all_bf16 ? 1 : 0]
+        : kEntries[has_norm_ ? 1 : 0][vec4 ? 1 : 0];
+    auto fn = cu::jit_kernel(encoder.device(), inkling2_ops_source, entry);
 
     cu::KernelArgs args;
     for (int i = 0; i < 8; ++i) {
@@ -295,13 +311,15 @@ class Inkling2BlockAttnResNormCuda final : public UnaryPrimitive {
     args.append<int32_t>(T);
     args.append<int32_t>(D);
     args.append<int32_t>(n_sources_);
+    args.append<int32_t>(Q);
     args.append<uint32_t>(src_f32_mask);
     args.append<int32_t>(norm_w_bcast);
     args.append<float>(eps_);
 
+    const uint32_t threads = use_u8 ? 288u : 256u;
     encoder.add_kernel_node_raw(
-        fn, dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(Q), 1),
-        dim3(256, 1, 1), {}, 0, args.args());
+        fn, dim3(static_cast<uint32_t>(T), 1, 1),
+        dim3(threads, 1, 1), {}, 0, args.args());
   }
 
   DEFINE_NAME(Inkling2BlockAttnResNormCuda)
@@ -363,6 +381,79 @@ class Inkling2LoopCtrlNormCuda final : public UnaryPrimitive {
     const int msg_is_f32 = (msg.dtype() == float32) ? 1 : 0;
     const bool down_bf16 = (down_w.dtype() == bfloat16);
     const bool gf_bf16 = (gf_w.dtype() == bfloat16);
+
+    // Prefill (T > 16, BF16 weights, SM >= 8.0): 2-stage fused TC MMA pipeline:
+    //   Stage 1: ink2_loop_pair_norm_down_mma_cuda (eliminates [G, T, 2*D] pair DRAM!)
+    //   Stage 2: ink2_loop_up_blend_rms_norm_cuda (TILE_T=8, 256 thr, 2 CTAs/SM, direct __ldg)
+    const bool use_prefill_fused = T > 16 && down_bf16 && gf_bf16 && D >= 16 &&
+        D <= 2304 && (D & 15) == 0 && ((T + 7) / 8) <= 65535 &&
+        encoder.device().compute_capability_major() >= 8;
+    if (use_prefill_fused) {
+      array h_bf16 = alloc_temp({g_count_, T, kLoopRank}, bfloat16, encoder);
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+      // Stage 1: Fused pair RMSNorm + down_proj -> h_bf16 [G, T, 64] BF16
+      {
+        encoder.set_input_array(dest);
+        encoder.set_input_array(msg);
+        encoder.set_input_array(down_w);
+        encoder.set_output_array(h_bf16);
+        auto fn = cu::jit_kernel(
+            encoder.device(), inkling2_ops_source,
+            "ink2_loop_pair_norm_down_mma_cuda");
+        cu::KernelArgs args;
+        args.append(dest);
+        args.append(msg);
+        args.append(down_w);
+        args.append(h_bf16);
+        args.append<int32_t>(T);
+        args.append<int32_t>(D);
+        args.append<int32_t>(dest_bcast);
+        args.append<int32_t>(msg_bcast);
+        args.append<int32_t>(dest_is_f32);
+        args.append<int32_t>(msg_is_f32);
+        args.append<float>(eps_);
+        const uint32_t t_blocks_down = static_cast<uint32_t>((T + 31) / 32);
+        encoder.add_kernel_node_raw(
+            fn, dim3(static_cast<uint32_t>(g_count_), t_blocks_down, 1),
+            dim3(32, 8, 1), {}, 0, args.args());
+      }
+
+      // Stage 2: Fused up_proj + tanh blend + sublayer RMSNorm -> out BF16
+      {
+        encoder.set_input_array(dest);
+        encoder.set_input_array(msg);
+        encoder.set_input_array(h_bf16);
+        encoder.set_input_array(gf_w);
+        encoder.set_input_array(norm_w);
+        encoder.set_output_array(out);
+        auto fn = cu::jit_kernel(
+            encoder.device(), inkling2_ops_source,
+            "ink2_loop_up_blend_rms_norm_cuda");
+        ops_ensure_smem_carveout(fn, 100);
+        cu::KernelArgs args;
+        args.append(dest);
+        args.append(msg);
+        args.append(h_bf16);
+        args.append(gf_w);
+        args.append(norm_w);
+        args.append(out);
+        args.append<int32_t>(T);
+        args.append<int32_t>(D);
+        args.append<int32_t>(dest_bcast);
+        args.append<int32_t>(msg_bcast);
+        args.append<int32_t>(norm_w_bcast);
+        args.append<int32_t>(dest_is_f32);
+        args.append<int32_t>(msg_is_f32);
+        args.append<int32_t>(0);
+        args.append<float>(eps_);
+        const uint32_t t_blocks_up = static_cast<uint32_t>((T + 7) / 8);
+        encoder.add_kernel_node_raw(
+            fn, dim3(static_cast<uint32_t>(g_count_), t_blocks_up, 1),
+            dim3(32, 8, 1), {}, 0, args.args());
+      }
+      return;
+    }
 
     array h_part = alloc_temp({2, g_count_, T, kLoopRank}, float32, encoder);
     array blended = alloc_temp({g_count_, T, D}, float32, encoder);
@@ -1204,8 +1295,257 @@ class Inkling2LmHeadSoftcapCuda final : public UnaryPrimitive {
 };
 
 // ============================================================================
-// 6. High-Occupancy Small-N BF16 Projection (N in 1..=128, M in 1..=16, K%8==0)
+// 6. Small-N BF16 Projection (M<=16, N<=128, K%8==0) + Reusable-Workspace
+//    cuBLASLt BF16 Dense Prefill Linear (M>=17, any N>=1, K>=8, 2D or 3D batch)
+//    Splits per-device cuBLASLt handles/plans from per-(device, stream)
+//    MLX-owned cu::malloc_async workspace (released on idle via generation-
+//    gated completion handler, serialized in CUDA Graphs via set_output_array).
+//    Avoids MLX CublasGemm's per-call cu::malloc_async(32 MiB) churn which
+//    trips max_mb_per_graph_=25 MiB on RTX Spark (~112 forced commits!).
 // ============================================================================
+struct CublasLtPlanKey {
+  int32_t batch;
+  int32_t M;
+  int32_t N;
+  int32_t K;
+  uint8_t align_bits;
+
+  bool operator==(const CublasLtPlanKey& o) const noexcept {
+    return batch == o.batch && M == o.M && N == o.N && K == o.K &&
+        align_bits == o.align_bits;
+  }
+};
+
+struct CublasLtPlanKeyHash {
+  size_t operator()(const CublasLtPlanKey& k) const noexcept {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.batch));
+    h = h * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(static_cast<uint32_t>(k.M));
+    h = h * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(static_cast<uint32_t>(k.N));
+    h = h * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(static_cast<uint32_t>(k.K));
+    h = h * 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(k.align_bits);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    return static_cast<size_t>(h ^ (h >> 31));
+  }
+};
+
+struct CublasLtPlanEntry {
+  cublasLtMatmulDesc_t matmul_desc{nullptr};
+  cublasLtMatrixLayout_t a_desc{nullptr};
+  cublasLtMatrixLayout_t b_desc{nullptr};
+  cublasLtMatrixLayout_t out_desc{nullptr};
+  cublasLtMatmulHeuristicResult_t heuristic{};
+
+  // Lazily populated subgraph topology metadata for add_captured_graph_cached.
+  // Guarded by subgraph_mu on cold write; lock-free read once has_subgraph_key is true.
+  std::mutex subgraph_mu;
+  std::string subgraph_key;
+  bool is_updatable{true};
+  std::atomic<bool> has_subgraph_key{false};
+
+  CublasLtPlanEntry() = default;
+  CublasLtPlanEntry(const CublasLtPlanEntry&) = delete;
+  CublasLtPlanEntry& operator=(const CublasLtPlanEntry&) = delete;
+
+  ~CublasLtPlanEntry() noexcept {
+    if (out_desc) {
+      (void)cublasLtMatrixLayoutDestroy(out_desc);
+      out_desc = nullptr;
+    }
+    if (b_desc) {
+      (void)cublasLtMatrixLayoutDestroy(b_desc);
+      b_desc = nullptr;
+    }
+    if (a_desc) {
+      (void)cublasLtMatrixLayoutDestroy(a_desc);
+      a_desc = nullptr;
+    }
+    if (matmul_desc) {
+      (void)cublasLtMatmulDescDestroy(matmul_desc);
+      matmul_desc = nullptr;
+    }
+  }
+};
+
+struct CublasLtDeviceState {
+  std::mutex mu;
+  cublasLtHandle_t handle{nullptr};
+  cublasLtMatmulPreference_t pref{nullptr};
+  uint64_t max_workspace_bytes{0};
+  std::unordered_map<
+      CublasLtPlanKey,
+      std::shared_ptr<CublasLtPlanEntry>,
+      CublasLtPlanKeyHash>
+      plans;
+};
+
+void check_cublas_lt(cublasStatus_t st, const char* what) {
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error(
+        std::string(what) + " failed with cublasStatus_t=" +
+        std::to_string(static_cast<int>(st)));
+  }
+}
+
+CublasLtDeviceState* get_cublas_lt_device_state(cu::Device& device) {
+  static std::mutex map_mu;
+  // Keyed solely by CUDA device ordinal (bounded by GPU count, zero leak across reloads).
+  // Intentionally leaked on process exit so static destruction never races CUDA driver unload.
+  static auto* states = new std::unordered_map<int, CublasLtDeviceState*>();
+  const int cuda_dev = device.cuda_device();
+  std::lock_guard<std::mutex> lock(map_mu);
+  auto it = states->find(cuda_dev);
+  if (it != states->end()) {
+    return it->second;
+  }
+  device.make_current();
+  auto* st = new CublasLtDeviceState();
+  try {
+    check_cublas_lt(cublasLtCreate(&st->handle), "cublasLtCreate");
+    check_cublas_lt(
+        cublasLtMatmulPreferenceCreate(&st->pref),
+        "cublasLtMatmulPreferenceCreate");
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    st->max_workspace_bytes =
+        device.compute_capability_major() >= 9 ? 32ULL * kMiB : 4ULL * kMiB;
+    check_cublas_lt(
+        cublasLtMatmulPreferenceSetAttribute(
+            st->pref,
+            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            &st->max_workspace_bytes,
+            sizeof(uint64_t)),
+        "cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE_BYTES)");
+    (*states)[cuda_dev] = st;
+  } catch (...) {
+    if (st->pref) {
+      (void)cublasLtMatmulPreferenceDestroy(st->pref);
+    }
+    if (st->handle) {
+      (void)cublasLtDestroy(st->handle);
+    }
+    delete st;
+    throw;
+  }
+  return st;
+}
+
+// Per-(device, stream) MLX-owned workspace for cuBLASLt prefill matmuls.
+// Reused across queued projections on the same stream, serialized inside CUDA
+// Graphs via encoder.set_output_array(*ws_arr), and released back to MLX's
+// buffer_cache_ once the stream goes idle.
+struct CublasLtWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+  size_t cap_bytes = 0;
+  std::optional<array> buf;
+
+  void reset_locked() {
+    buf.reset();
+    cap_bytes = 0;
+  }
+
+  static size_t bucket_size(size_t need_bytes, size_t max_bytes) {
+    constexpr size_t kB0 = 4u << 20;
+    constexpr size_t kB1 = 8u << 20;
+    constexpr size_t kB2 = 16u << 20;
+    size_t bucket = max_bytes;
+    if (need_bytes <= kB0) {
+      bucket = kB0;
+    } else if (need_bytes <= kB1) {
+      bucket = kB1;
+    } else if (need_bytes <= kB2) {
+      bucket = kB2;
+    }
+    return std::min(bucket, max_bytes);
+  }
+
+  void ensure_locked(
+      size_t need_bytes,
+      size_t max_bytes,
+      cu::CommandEncoder& encoder) {
+    if (buf && need_bytes <= cap_bytes) {
+      return;
+    }
+    const size_t next_cap = bucket_size(need_bytes, max_bytes);
+    // Allocate into a local temporary first so OOM leaves existing workspace intact.
+    array next({static_cast<int>(next_cap)}, uint8, nullptr, {});
+    next.set_data(cu::malloc_async(next.nbytes(), encoder));
+    std::optional<array> old_buf;
+    if (buf) {
+      old_buf.emplace(std::move(*buf));
+      buf.reset();
+    }
+    buf = std::move(next);
+    cap_bytes = next_cap;
+    if (old_buf) {
+      encoder.add_temporary(std::move(*old_buf));
+    }
+  }
+};
+
+CublasLtWorkspace& get_cublas_lt_workspace(int dev, int stream_idx) {
+  static std::mutex map_mu;
+  // Intentionally leaked on process exit so GPU buffers are not destroyed during teardown.
+  static auto* map = new std::unordered_map<uint64_t, CublasLtWorkspace>();
+  const uint64_t key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(map_mu);
+  return map->try_emplace(key).first->second;
+}
+
+uint32_t bf16_eff_align_bytes(
+    const void* ptr, int32_t batch, int64_t batch_stride_elems) noexcept {
+  uintptr_t bits = reinterpret_cast<uintptr_t>(ptr);
+  if (batch > 1) {
+    bits |= static_cast<uintptr_t>(batch_stride_elems * 2);
+  }
+  if ((bits & 15u) == 0u) return 16u;
+  if ((bits & 7u) == 0u) return 8u;
+  if ((bits & 3u) == 0u) return 4u;
+  return 2u;
+}
+
+uint8_t bf16_align_bucket(uint32_t align_bytes) noexcept {
+  if (align_bytes >= 16u) return 3u;
+  if (align_bytes >= 8u) return 2u;
+  if (align_bytes >= 4u) return 1u;
+  return 0u;
+}
+
+cublasLtMatrixLayout_t create_bf16_col_layout(
+    uint64_t rows,
+    uint64_t cols,
+    int64_t ld,
+    int32_t batch,
+    int64_t batch_stride) {
+  cublasLtMatrixLayout_t desc = nullptr;
+  check_cublas_lt(
+      cublasLtMatrixLayoutCreate(&desc, CUDA_R_16BF, rows, cols, ld),
+      "cublasLtMatrixLayoutCreate");
+  try {
+    if (batch > 1) {
+      check_cublas_lt(
+          cublasLtMatrixLayoutSetAttribute(
+              desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(int32_t)),
+          "cublasLtMatrixLayoutSetAttribute(BATCH_COUNT)");
+      check_cublas_lt(
+          cublasLtMatrixLayoutSetAttribute(
+              desc,
+              CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+              &batch_stride,
+              sizeof(int64_t)),
+          "cublasLtMatrixLayoutSetAttribute(STRIDED_BATCH_OFFSET)");
+    }
+  } catch (...) {
+    (void)cublasLtMatrixLayoutDestroy(desc);
+    throw;
+  }
+  return desc;
+}
+
 class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
  public:
   explicit Inkling2SmallBf16ProjCuda(Stream stream) : UnaryPrimitive(stream) {}
@@ -1216,64 +1556,301 @@ class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
 
   void eval_gpu(const std::vector<array>& inputs, array& out) override {
     auto& encoder = cu::get_command_encoder(stream());
-    array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
-    array w = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
-
-    const int K = x.shape(-1);
-    const int M = (K > 0) ? static_cast<int>(x.size() / static_cast<size_t>(K)) : 0;
-    const int N = w.shape(0);
-    if (M < 1 || M > 16 || N < 1 || N > 128 || K < 8 || (K & 7) != 0) {
+    const bool is_batched = (inputs[1].ndim() == 3);
+    const int32_t batch = is_batched ? inputs[1].shape(0) : 1;
+    const int32_t K = inputs[0].shape(-1);
+    const int32_t N = is_batched ? inputs[1].shape(1) : inputs[1].shape(0);
+    const int64_t M64 = is_batched
+        ? static_cast<int64_t>(inputs[0].shape(1))
+        : (K > 0 ? static_cast<int64_t>(inputs[0].size() / static_cast<size_t>(K)) : 0);
+    if (batch < 1 || M64 < 1 || M64 > std::numeric_limits<int32_t>::max() ||
+        N < 1 || K < 8) {
       throw std::invalid_argument("Inkling2SmallBf16ProjCuda: unsupported shape");
     }
+    const int32_t M = static_cast<int32_t>(M64);
+
+    if (!is_batched && M <= 16) {
+      if (N > 128 || (K & 7) != 0) {
+        throw std::invalid_argument("Inkling2SmallBf16ProjCuda: unsupported small-M shape");
+      }
+      array x = cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder);
+      array w = cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder);
+
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      encoder.set_input_array(x);
+      encoder.set_input_array(w);
+      encoder.set_output_array(out);
+
+      static constexpr const char* kEntries[5][4] = {
+          {"ink2_small_bf16_proj_cuda<1, 4>", "ink2_small_bf16_proj_cuda<1, 6>",
+           "ink2_small_bf16_proj_cuda<1, 8>", "ink2_small_bf16_proj_cuda<1, 9>"},
+          {"ink2_small_bf16_proj_cuda<2, 4>", "ink2_small_bf16_proj_cuda<2, 6>",
+           "ink2_small_bf16_proj_cuda<2, 8>", "ink2_small_bf16_proj_cuda<2, 9>"},
+          {"ink2_small_bf16_proj_cuda<4, 4>", "ink2_small_bf16_proj_cuda<4, 6>",
+           "ink2_small_bf16_proj_cuda<4, 8>", "ink2_small_bf16_proj_cuda<4, 9>"},
+          {"ink2_small_bf16_proj_cuda<8, 4>", "ink2_small_bf16_proj_cuda<8, 6>",
+           "ink2_small_bf16_proj_cuda<8, 8>", "ink2_small_bf16_proj_cuda<8, 9>"},
+          {"ink2_small_bf16_proj_cuda<16, 4>", "ink2_small_bf16_proj_cuda<16, 6>",
+           "ink2_small_bf16_proj_cuda<16, 8>", "ink2_small_bf16_proj_cuda<16, 9>"},
+      };
+      const int m_bucket =
+          (M == 1) ? 0 : (M == 2 ? 1 : (M <= 4 ? 2 : (M <= 8 ? 3 : 4)));
+      const int kv_end = K >> 3;
+      int nw_idx = 0;
+      int num_warps = 4;
+      // Keep num_warps independent of M so M=1 AR and M=2..=16 speculative verify
+      // share identical 0-ULP FP32 warp-reduction order (at K=2304, kv_end=288=9*32
+      // so 9 warps execute exactly 1 uint4 load per thread with zero loop overhead).
+      if (kv_end >= 288 && (kv_end % 9) == 0) {
+        nw_idx = 3;
+        num_warps = 9;
+      } else if (kv_end >= 256) {
+        nw_idx = 2;
+        num_warps = 8;
+      } else if (kv_end >= 192 && (kv_end % 6) == 0) {
+        nw_idx = 1;
+        num_warps = 6;
+      }
+
+      auto fn = cu::jit_kernel(
+          encoder.device(), inkling2_ops_source, kEntries[m_bucket][nw_idx]);
+      cu::KernelArgs args;
+      args.append(x);
+      args.append(w);
+      args.append(out);
+      args.append<int32_t>(M);
+      args.append<int32_t>(N);
+      args.append<int32_t>(K);
+      encoder.add_kernel_node_raw(
+          fn, dim3(static_cast<uint32_t>(N), 1, 1),
+          dim3(32, static_cast<uint32_t>(num_warps), 1), {}, 0, args.args());
+      return;
+    }
+
+    if (M < 17) {
+      throw std::invalid_argument("Inkling2SmallBf16ProjCuda: batched path requires M >= 17");
+    }
+
+    // Reusable-workspace cuBLASLt BF16 prefill path (M >= 17):
+    // Row-major out[B, M, N] = x[B, M, K] @ weight[B, N, K]^T
+    // Col-major swapped: C(N, M) = A(K, N)^T @ B(K, M) with A=weight, B=x.
+    array x = ((K & 7) == 0)
+        ? cu::ensure_row_contiguous_aligned<16>(inputs[0], stream(), encoder)
+        : cu::ensure_row_contiguous_aligned<2>(inputs[0], stream(), encoder);
+    array w = ((K & 7) == 0)
+        ? cu::ensure_row_contiguous_aligned<16>(inputs[1], stream(), encoder)
+        : cu::ensure_row_contiguous_aligned<2>(inputs[1], stream(), encoder);
 
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
+
+    const void* w_ptr = gpu_ptr<void>(w);
+    const void* x_ptr = gpu_ptr<void>(x);
+    void* out_ptr = gpu_ptr<void>(out);
+
+    const int64_t a_stride = static_cast<int64_t>(N) * static_cast<int64_t>(K);
+    const int64_t b_stride = static_cast<int64_t>(M) * static_cast<int64_t>(K);
+    const int64_t out_stride = static_cast<int64_t>(M) * static_cast<int64_t>(N);
+    const uint32_t align_a = bf16_eff_align_bytes(w_ptr, batch, a_stride);
+    const uint32_t align_b = bf16_eff_align_bytes(x_ptr, batch, b_stride);
+    const uint32_t align_out = bf16_eff_align_bytes(out_ptr, batch, out_stride);
+    const uint8_t align_bits = static_cast<uint8_t>(
+        bf16_align_bucket(align_out) |
+        (bf16_align_bucket(align_a) << 2) |
+        (bf16_align_bucket(align_b) << 4));
+
+    auto* dev_state = get_cublas_lt_device_state(encoder.device());
+    std::shared_ptr<CublasLtPlanEntry> entry;
+    cublasLtHandle_t handle = nullptr;
+    uint64_t max_ws_bytes = 0;
+    {
+      std::lock_guard<std::mutex> lock(dev_state->mu);
+      handle = dev_state->handle;
+      max_ws_bytes = dev_state->max_workspace_bytes;
+
+      const CublasLtPlanKey key{batch, M, N, K, align_bits};
+      auto it = dev_state->plans.find(key);
+      if (it == dev_state->plans.end()) {
+        if (dev_state->plans.size() >= 512u) {
+          dev_state->plans.clear();
+        }
+        encoder.device().make_current();
+        auto plan = std::make_shared<CublasLtPlanEntry>();
+        check_cublas_lt(
+            cublasLtMatmulDescCreate(
+                &plan->matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+            "cublasLtMatmulDescCreate");
+        cublasOperation_t op_a = CUBLAS_OP_T;
+        cublasOperation_t op_b = CUBLAS_OP_N;
+        check_cublas_lt(
+            cublasLtMatmulDescSetAttribute(
+                plan->matmul_desc,
+                CUBLASLT_MATMUL_DESC_TRANSA,
+                &op_a,
+                sizeof(cublasOperation_t)),
+            "cublasLtMatmulDescSetAttribute(TRANSA)");
+        check_cublas_lt(
+            cublasLtMatmulDescSetAttribute(
+                plan->matmul_desc,
+                CUBLASLT_MATMUL_DESC_TRANSB,
+                &op_b,
+                sizeof(cublasOperation_t)),
+            "cublasLtMatmulDescSetAttribute(TRANSB)");
+
+        plan->a_desc = create_bf16_col_layout(
+            static_cast<uint64_t>(K),
+            static_cast<uint64_t>(N),
+            static_cast<int64_t>(K),
+            batch,
+            a_stride);
+        plan->b_desc = create_bf16_col_layout(
+            static_cast<uint64_t>(K),
+            static_cast<uint64_t>(M),
+            static_cast<int64_t>(K),
+            batch,
+            b_stride);
+        plan->out_desc = create_bf16_col_layout(
+            static_cast<uint64_t>(N),
+            static_cast<uint64_t>(M),
+            static_cast<int64_t>(N),
+            batch,
+            out_stride);
+
+        check_cublas_lt(
+            cublasLtMatmulPreferenceSetAttribute(
+                dev_state->pref,
+                CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
+                &align_a,
+                sizeof(uint32_t)),
+            "cublasLtMatmulPreferenceSetAttribute(ALIGN_A)");
+        check_cublas_lt(
+            cublasLtMatmulPreferenceSetAttribute(
+                dev_state->pref,
+                CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES,
+                &align_b,
+                sizeof(uint32_t)),
+            "cublasLtMatmulPreferenceSetAttribute(ALIGN_B)");
+        check_cublas_lt(
+            cublasLtMatmulPreferenceSetAttribute(
+                dev_state->pref,
+                CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
+                &align_out,
+                sizeof(uint32_t)),
+            "cublasLtMatmulPreferenceSetAttribute(ALIGN_C)");
+        check_cublas_lt(
+            cublasLtMatmulPreferenceSetAttribute(
+                dev_state->pref,
+                CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES,
+                &align_out,
+                sizeof(uint32_t)),
+            "cublasLtMatmulPreferenceSetAttribute(ALIGN_D)");
+
+        int ret = 0;
+        check_cublas_lt(
+            cublasLtMatmulAlgoGetHeuristic(
+                dev_state->handle,
+                plan->matmul_desc,
+                plan->a_desc,
+                plan->b_desc,
+                plan->out_desc,
+                plan->out_desc,
+                dev_state->pref,
+                1,
+                &plan->heuristic,
+                &ret),
+            "cublasLtMatmulAlgoGetHeuristic");
+        if (ret == 0 || plan->heuristic.state != CUBLAS_STATUS_SUCCESS) {
+          throw std::runtime_error(
+              "Inkling2SmallBf16ProjCuda: no cuBLASLt heuristic found");
+        }
+        if (plan->heuristic.workspaceSize > dev_state->max_workspace_bytes) {
+          throw std::runtime_error(
+              "Inkling2SmallBf16ProjCuda: heuristic workspace exceeds cap");
+        }
+        it = dev_state->plans.emplace(key, std::move(plan)).first;
+      }
+      entry = it->second;
+    }
+
+    const size_t ws_need = entry->heuristic.workspaceSize;
+    std::optional<array> ws_arr;
+    if (ws_need > 0) {
+      auto& ws = get_cublas_lt_workspace(
+          encoder.device().cuda_device(), stream().index);
+      uint64_t my_gen = 0;
+      {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        ws.ensure_locked(ws_need, static_cast<size_t>(max_ws_bytes), encoder);
+        my_gen = ++ws.use_gen;
+        ws_arr.emplace(*ws.buf);
+      }
+      encoder.add_temporary(*ws_arr);
+      encoder.add_completed_handler([&ws, my_gen]() {
+        std::lock_guard<std::mutex> lk(ws.mu);
+        if (ws.use_gen == my_gen) {
+          ws.reset_locked();
+        }
+      });
+    }
+
     encoder.set_input_array(x);
     encoder.set_input_array(w);
     encoder.set_output_array(out);
-
-    static constexpr const char* kEntries[5][4] = {
-        {"ink2_small_bf16_proj_cuda<1, 4>", "ink2_small_bf16_proj_cuda<1, 6>",
-         "ink2_small_bf16_proj_cuda<1, 8>", "ink2_small_bf16_proj_cuda<1, 9>"},
-        {"ink2_small_bf16_proj_cuda<2, 4>", "ink2_small_bf16_proj_cuda<2, 6>",
-         "ink2_small_bf16_proj_cuda<2, 8>", "ink2_small_bf16_proj_cuda<2, 9>"},
-        {"ink2_small_bf16_proj_cuda<4, 4>", "ink2_small_bf16_proj_cuda<4, 6>",
-         "ink2_small_bf16_proj_cuda<4, 8>", "ink2_small_bf16_proj_cuda<4, 9>"},
-        {"ink2_small_bf16_proj_cuda<8, 4>", "ink2_small_bf16_proj_cuda<8, 6>",
-         "ink2_small_bf16_proj_cuda<8, 8>", "ink2_small_bf16_proj_cuda<8, 9>"},
-        {"ink2_small_bf16_proj_cuda<16, 4>", "ink2_small_bf16_proj_cuda<16, 6>",
-         "ink2_small_bf16_proj_cuda<16, 8>", "ink2_small_bf16_proj_cuda<16, 9>"},
-    };
-    const int m_bucket =
-        (M == 1) ? 0 : (M == 2 ? 1 : (M <= 4 ? 2 : (M <= 8 ? 3 : 4)));
-    const int kv_end = K >> 3;
-    int nw_idx = 0;
-    int num_warps = 4;
-    // Keep num_warps independent of M so M=1 AR and M=2..=16 speculative verify
-    // share identical 0-ULP FP32 warp-reduction order (at K=2304, kv_end=288=9*32
-    // so 9 warps execute exactly 1 uint4 load per thread with zero loop overhead).
-    if (kv_end >= 288 && (kv_end % 9) == 0) {
-      nw_idx = 3;
-      num_warps = 9;
-    } else if (kv_end >= 256) {
-      nw_idx = 2;
-      num_warps = 8;
-    } else if (kv_end >= 192 && (kv_end % 6) == 0) {
-      nw_idx = 1;
-      num_warps = 6;
+    if (ws_arr) {
+      // Track shared workspace as a graph output so sibling workspace-using
+      // projections in the same CUDA Graph are strictly serialized.
+      encoder.set_output_array(*ws_arr);
     }
 
-    auto fn = cu::jit_kernel(
-        encoder.device(), inkling2_ops_source, kEntries[m_bucket][nw_idx]);
-    cu::KernelArgs args;
-    args.append(x);
-    args.append(w);
-    args.append(out);
-    args.append<int32_t>(M);
-    args.append<int32_t>(N);
-    args.append<int32_t>(K);
-    encoder.add_kernel_node_raw(
-        fn, dim3(static_cast<uint32_t>(N), 1, 1),
-        dim3(32, static_cast<uint32_t>(num_warps), 1), {}, 0, args.args());
+    void* ws_ptr = ws_arr ? gpu_ptr<void>(*ws_arr) : nullptr;
+    const size_t ws_bytes = ws_arr ? ws_need : 0;
+
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    auto capture = encoder.capture_context();
+    cublasStatus_t st = cublasLtMatmul(
+        handle,
+        entry->matmul_desc,
+        &alpha,
+        w_ptr,
+        entry->a_desc,
+        x_ptr,
+        entry->b_desc,
+        &beta,
+        out_ptr,
+        entry->out_desc,
+        out_ptr,
+        entry->out_desc,
+        &entry->heuristic.algo,
+        ws_ptr,
+        ws_bytes,
+        encoder.stream());
+    capture.discard = true;
+    check_cublas_lt(st, "cublasLtMatmul");
+    if (entry->has_subgraph_key.load(std::memory_order_acquire)) {
+      bool has_key = true;
+      encoder.add_captured_graph_cached(
+          capture.graph,
+          entry->subgraph_key,
+          entry->is_updatable,
+          has_key);
+    } else {
+      std::string key;
+      bool is_updatable = true;
+      bool has_key = false;
+      encoder.add_captured_graph_cached(
+          capture.graph,
+          key,
+          is_updatable,
+          has_key);
+      if (has_key) {
+        std::lock_guard<std::mutex> lk(entry->subgraph_mu);
+        if (!entry->has_subgraph_key.load(std::memory_order_relaxed)) {
+          entry->subgraph_key = std::move(key);
+          entry->is_updatable = is_updatable;
+          entry->has_subgraph_key.store(true, std::memory_order_release);
+        }
+      }
+    }
   }
 
   DEFINE_NAME(Inkling2SmallBf16ProjCuda)
@@ -1282,7 +1859,7 @@ class Inkling2SmallBf16ProjCuda final : public UnaryPrimitive {
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
     auto shape = inputs[0].shape();
-    shape.back() = inputs[1].shape(0);
+    shape.back() = (inputs[1].ndim() == 3) ? inputs[1].shape(1) : inputs[1].shape(0);
     return {std::move(shape)};
   }
 };
@@ -1748,6 +2325,7 @@ class Inkling2LoopPairRmsNormCuda final : public UnaryPrimitive {
       throw std::invalid_argument("Inkling2LoopPairRmsNormCuda: invalid shape");
     }
 
+    const bool use_u8 = ((D & 7) == 0) && (D <= 2304);
     const bool vec4 = (D & 3) == 0;
     auto align_in = [&](const array& a) -> array {
       if (vec4) {
@@ -1769,6 +2347,32 @@ class Inkling2LoopPairRmsNormCuda final : public UnaryPrimitive {
     encoder.set_input_array(dest);
     encoder.set_input_array(msg);
     encoder.set_output_array(out);
+
+    if (use_u8) {
+      auto fn = cu::jit_kernel(
+          encoder.device(), inkling2_ops_source,
+          out_is_bf16_ ? "ink2_loop_pair_rms_norm_u8_cuda<true>"
+                       : "ink2_loop_pair_rms_norm_u8_cuda<false>");
+      cu::KernelArgs args;
+      args.append(dest);
+      args.append(msg);
+      args.append(out);
+      args.append<int32_t>(T);
+      args.append<int32_t>(D);
+      args.append<int32_t>(g_count_);
+      args.append<int32_t>(dest_bcast);
+      args.append<int32_t>(msg_bcast);
+      args.append<int32_t>(dest_is_f32);
+      args.append<int32_t>(msg_is_f32);
+      args.append<float>(eps_);
+
+      const uint32_t grid_x =
+          (dest_bcast != 0 && g_count_ > 1) ? 1u : static_cast<uint32_t>(g_count_);
+      encoder.add_kernel_node_raw(
+          fn, dim3(grid_x, static_cast<uint32_t>(std::min(T, 65535)), 1),
+          dim3(288, 1, 1), {}, 0, args.args());
+      return;
+    }
 
     static constexpr const char* kEntries[2][2] = {
         {"ink2_loop_pair_rms_norm_cuda<false, false>",
@@ -1958,13 +2562,7 @@ class Inkling2LoopUpBlendRmsNormCuda final : public UnaryPrimitive {
 
     auto fn = cu::jit_kernel(
         encoder.device(), inkling2_ops_source, "ink2_loop_up_blend_rms_norm_cuda");
-    const int blend_stride = D + 4;
-    const int smem_bytes =
-        8 * blend_stride * static_cast<int>(sizeof(float)) +
-        8 * 72 * static_cast<int>(sizeof(uint16_t)) +
-        8 * 8 * static_cast<int>(sizeof(float)) +
-        8 * static_cast<int>(sizeof(float));
-    ensure_dynamic_smem(fn, smem_bytes);
+    ops_ensure_smem_carveout(fn, 100);
 
     cu::KernelArgs args;
     args.append(dest);
@@ -1986,7 +2584,7 @@ class Inkling2LoopUpBlendRmsNormCuda final : public UnaryPrimitive {
     encoder.add_kernel_node_raw(
         fn,
         dim3(static_cast<uint32_t>(g_count_), static_cast<uint32_t>(t_blocks), 1),
-        dim3(32, 8, 1), {}, static_cast<uint32_t>(smem_bytes), args.args());
+        dim3(32, 8, 1), {}, 0, args.args());
   }
 
   DEFINE_NAME(Inkling2LoopUpBlendRmsNormCuda)
@@ -2583,17 +3181,38 @@ extern "C" mlx_array* mlx_inkling2_small_bf16_proj_cuda(
     }
     const auto& xa = *reinterpret_cast<array*>(x);
     const auto& wa = *reinterpret_cast<array*>(weight);
-    if (xa.dtype() != bfloat16 || wa.dtype() != bfloat16 ||
-        xa.ndim() < 2 || wa.ndim() != 2) {
+    if (xa.dtype() != bfloat16 || wa.dtype() != bfloat16) {
       return nullptr;
     }
-    const int K = xa.shape(-1);
-    const int N = wa.shape(0);
-    if (K < 8 || (K & 7) != 0 || wa.shape(1) != K || N < 1 || N > 128) {
-      return nullptr;
-    }
-    const int64_t rows = static_cast<int64_t>(xa.size()) / K;
-    if (rows < 1 || rows > 16) {
+    int N = 0;
+    if (wa.ndim() == 2) {
+      if (xa.ndim() < 2) {
+        return nullptr;
+      }
+      const int K = xa.shape(-1);
+      N = wa.shape(0);
+      if (K < 8 || wa.shape(1) != K || N < 1) {
+        return nullptr;
+      }
+      const int64_t rows = static_cast<int64_t>(xa.size()) / K;
+      if (rows < 1 || rows > std::numeric_limits<int32_t>::max()) {
+        return nullptr;
+      }
+      if (rows <= 16 && ((K & 7) != 0 || N > 128)) {
+        return nullptr;
+      }
+    } else if (wa.ndim() == 3) {
+      if (xa.ndim() != 3) {
+        return nullptr;
+      }
+      const int B = wa.shape(0);
+      N = wa.shape(1);
+      const int K = wa.shape(2);
+      const int M = xa.shape(1);
+      if (B < 1 || xa.shape(0) != B || M < 17 || xa.shape(2) != K || N < 1 || K < 8) {
+        return nullptr;
+      }
+    } else {
       return nullptr;
     }
     auto out_shape = xa.shape();

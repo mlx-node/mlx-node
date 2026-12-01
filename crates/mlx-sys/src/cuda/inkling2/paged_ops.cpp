@@ -21,17 +21,29 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 extern "C" uint32_t mlx_inkling2_attn_res_vec4_max_t();
 
 namespace mlx_node::inkling2_cuda {
+
+void clear_kv_pool_reads(const mlx::core::cu::CommandEncoder& encoder);
+void commit_if_kv_pool_read(
+    mlx::core::cu::CommandEncoder& encoder,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array* k_scale,
+    const mlx::core::array* v_scale);
+
 namespace {
 
 using namespace mlx::core;
@@ -323,6 +335,65 @@ inline std::tuple<array, uint32_t, uint64_t> ensure_3d_stream_strided_cuda(
                     : static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols)};
 }
 
+// Copy already-available GPU-resident metadata (e.g. >= 16 KiB host arrays
+// promoted via move_to_device_memory during construction, such as 2048-row i64
+// slot_mapping) on a dedicated non-blocking D2H stream with a small pinned
+// staging buffer so we never commit or stall `encoder.stream()`.
+inline void copy_available_device_to_host(
+    int device_id, void* dst, const void* src, size_t nbytes) {
+  constexpr size_t kMaxPinnedStagingBytes = size_t{1} << 20;  // 1 MiB
+  struct D2HStreamEntry {
+    std::mutex mu;
+    cudaStream_t stream{nullptr};
+    void* pinned_buf{nullptr};
+    size_t pinned_cap{0};
+  };
+  static auto& entries = *[]() {
+    return new std::unordered_map<int, std::unique_ptr<D2HStreamEntry>>();
+  }();
+  static std::mutex map_mu;
+  D2HStreamEntry* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(map_mu);
+    auto& ptr = entries[device_id];
+    if (!ptr) {
+      ptr = std::make_unique<D2HStreamEntry>();
+    }
+    entry = ptr.get();
+  }
+  std::lock_guard<std::mutex> lk(entry->mu);
+  cu::device(device_id).make_current();
+  if (entry->stream == nullptr) {
+    CHECK_CUDA_ERROR(
+        cudaStreamCreateWithFlags(&entry->stream, cudaStreamNonBlocking));
+  }
+  if (nbytes <= kMaxPinnedStagingBytes) {
+    if (entry->pinned_cap < nbytes) {
+      void* next_buf = nullptr;
+      if (cudaMallocHost(&next_buf, nbytes) == cudaSuccess) {
+        if (entry->pinned_buf != nullptr) {
+          cudaFreeHost(entry->pinned_buf);
+        }
+        entry->pinned_buf = next_buf;
+        entry->pinned_cap = nbytes;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    if (entry->pinned_buf != nullptr && entry->pinned_cap >= nbytes) {
+      CHECK_CUDA_ERROR(cudaMemcpyAsync(
+          entry->pinned_buf, src, nbytes, cudaMemcpyDeviceToHost,
+          entry->stream));
+      CHECK_CUDA_ERROR(cudaStreamSynchronize(entry->stream));
+      std::memcpy(dst, entry->pinned_buf, nbytes);
+      return;
+    }
+  }
+  CHECK_CUDA_ERROR(cudaMemcpyAsync(
+      dst, src, nbytes, cudaMemcpyDeviceToHost, entry->stream));
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(entry->stream));
+}
+
 // Safely copy a contiguous 1D/N-D metadata array (`slot_mapping`, `src_slots`,
 // `dst_slots`) to host without calling `arr.data<T>()`.
 template <typename T>
@@ -338,12 +409,34 @@ void read_metadata_host(
     throw std::runtime_error("read_metadata_host: null backing CudaBuffer");
   }
   const char* src = static_cast<const char*>(cbuf->data) + arr.offset();
-  if (arr.status() == array::Status::available && cbuf->device == -1) {
-    std::memcpy(out.data(), src, n * sizeof(T));
+  // Safe fast path ONLY when `arr` was already available prior to this eval
+  // tape (`Status::available`) OR carries an already-signaled async event.
+  // Never call `arr.is_available()` blindly on `Status::evaluated` with no
+  // event inside `eval_gpu`: during synchronous `eval_impl(async=false)`, an
+  // upstream GPU primitive marks its output `Status::evaluated` with no event
+  // before its kernel finishes (and <= 8 B outputs land in small_pool with
+  // `cbuf->device == -1`).
+  const bool is_ready =
+      (arr.status() == array::Status::available) ||
+      (arr.status() == array::Status::evaluated &&
+       arr.event().valid() && arr.event().is_signaled());
+  if (is_ready) {
+    if (arr.status() != array::Status::available) {
+      (void)arr.is_available();
+    }
+    if (cbuf->device == -1) {
+      std::memcpy(out.data(), src, n * sizeof(T));
+      return;
+    }
+    copy_available_device_to_host(cbuf->device, out.data(), src, n * sizeof(T));
+    if (cbuf->device != encoder.device().cuda_device()) {
+      encoder.device().make_current();
+    }
     return;
   }
   encoder.device().make_current();
   encoder.commit();
+  clear_kv_pool_reads(encoder);
   if (cbuf->device >= 0) {
     CHECK_CUDA_ERROR(cudaMemcpyAsync(
         out.data(), src, n * sizeof(T), cudaMemcpyDeviceToHost,
@@ -390,6 +483,7 @@ bool read_available_1d_i64_host(const array& arr, std::vector<int64_t>& out) {
   auto& enc = cu::get_command_encoder(to_stream(Device::gpu));
   enc.device().make_current();
   enc.commit();
+  clear_kv_pool_reads(enc);
   CHECK_CUDA_ERROR(cudaStreamSynchronize(enc.stream()));
 
   const int64_t last_off = (n - 1) * stride;
@@ -414,6 +508,226 @@ bool read_available_1d_i64_host(const array& arr, std::vector<int64_t>& out) {
           sizeof(int64_t),
           cudaMemcpyDeviceToHost));
     }
+  }
+  return true;
+}
+
+struct I64SlotBounds {
+  int64_t min_slot{0};
+  int64_t max_slot{-1};
+};
+
+// ABA-safe LRU cache of `(min_slot, max_slot)` bounds for immutable,
+// already-available, row-contiguous `int64` metadata arrays (`slot_mapping`,
+// `src_slots`, `dst_slots`).
+//
+// Holding `std::weak_ptr<array::Data>` adds zero active-memory retention while
+// preventing ABA pointer reuse: a cache entry matches only when
+// `weak_data.lock().get() == arr.data_shared_ptr().get()` AND `(cbuf->data,
+// offset, size)` match exactly.
+class VerifiedI64BoundsCache {
+ public:
+  static VerifiedI64BoundsCache& instance() {
+    static auto* cache = new VerifiedI64BoundsCache();
+    return *cache;
+  }
+
+  std::optional<I64SlotBounds> lookup(
+      const array& arr, const cu::CudaBuffer* cbuf) {
+    if (!arr.flags().row_contiguous || arr.dtype() != int64 ||
+        arr.size() == 0 || !arr.data_shared_ptr() || cbuf == nullptr ||
+        cbuf->data == nullptr) {
+      return std::nullopt;
+    }
+    const array::Data* owner = arr.data_shared_ptr().get();
+    const void* data_ptr = cbuf->data;
+    const int64_t offset = arr.offset();
+    const size_t size = arr.size();
+
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t i = 0; i < kCapacity; ++i) {
+      auto& e = entries_[i];
+      if (e.data_owner == owner && e.cbuf_data == data_ptr &&
+          e.offset == offset && e.size == size) {
+        auto alive = e.weak_data.lock();
+        if (alive.get() == owner) {
+          e.stamp = ++clock_;
+          return e.bounds;
+        }
+        e.data_owner = nullptr;
+        e.cbuf_data = nullptr;
+      }
+    }
+    return std::nullopt;
+  }
+
+  void insert(
+      const array& arr, const cu::CudaBuffer* cbuf, I64SlotBounds bounds) {
+    if (!arr.flags().row_contiguous || arr.dtype() != int64 ||
+        arr.size() == 0 || !arr.data_shared_ptr() || cbuf == nullptr ||
+        cbuf->data == nullptr) {
+      return;
+    }
+    const auto& owner_sp = arr.data_shared_ptr();
+    const array::Data* owner = owner_sp.get();
+    const void* data_ptr = cbuf->data;
+    const int64_t offset = arr.offset();
+    const size_t size = arr.size();
+
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t victim = 0;
+    uint64_t min_stamp = std::numeric_limits<uint64_t>::max();
+    bool found_expired = false;
+    for (size_t i = 0; i < kCapacity; ++i) {
+      auto& e = entries_[i];
+      if (e.data_owner == owner && e.cbuf_data == data_ptr &&
+          e.offset == offset && e.size == size) {
+        auto alive = e.weak_data.lock();
+        if (alive.get() == owner) {
+          e.bounds = bounds;
+          e.stamp = ++clock_;
+          return;
+        }
+      }
+      if (!found_expired &&
+          (e.data_owner == nullptr || e.weak_data.expired())) {
+        victim = i;
+        found_expired = true;
+      } else if (!found_expired && e.stamp < min_stamp) {
+        min_stamp = e.stamp;
+        victim = i;
+      }
+    }
+    auto& dst = entries_[victim];
+    dst.weak_data = owner_sp;
+    dst.data_owner = owner;
+    dst.cbuf_data = data_ptr;
+    dst.offset = offset;
+    dst.size = size;
+    dst.bounds = bounds;
+    dst.stamp = ++clock_;
+  }
+
+ private:
+  static constexpr size_t kCapacity = 8;
+
+  struct Entry {
+    std::weak_ptr<array::Data> weak_data;
+    const array::Data* data_owner{nullptr};
+    const void* cbuf_data{nullptr};
+    int64_t offset{0};
+    size_t size{0};
+    I64SlotBounds bounds{};
+    uint64_t stamp{0};
+  };
+
+  std::mutex mu_;
+  uint64_t clock_{0};
+  Entry entries_[kCapacity]{};
+};
+
+I64SlotBounds read_or_cache_i64_slot_bounds(
+    const array& arr, cu::CommandEncoder& encoder) {
+  const size_t n = arr.size();
+  if (n == 0) {
+    return I64SlotBounds{0, -1};
+  }
+  const auto* cbuf = static_cast<const cu::CudaBuffer*>(arr.buffer().ptr());
+  if (cbuf == nullptr || cbuf->data == nullptr) {
+    throw std::runtime_error(
+        "read_or_cache_i64_slot_bounds: null backing CudaBuffer");
+  }
+  const bool is_ready =
+      (arr.status() == array::Status::available) ||
+      (arr.status() == array::Status::evaluated &&
+       arr.event().valid() && arr.event().is_signaled());
+
+  // Fast path for tiny host-resident metadata (decode T=1..64): scan directly
+  // without mutex contention or evicting larger prefill slot_mapping entries.
+  if (is_ready && arr.flags().row_contiguous && cbuf->device == -1 && n <= 64) {
+    if (arr.status() != array::Status::available) {
+      (void)arr.is_available();
+    }
+    const char* raw = static_cast<const char*>(cbuf->data) + arr.offset();
+    int64_t first = 0;
+    std::memcpy(&first, raw, sizeof(int64_t));
+    int64_t min_slot = first;
+    int64_t max_slot = first;
+    for (size_t i = 1; i < n; ++i) {
+      int64_t sl = 0;
+      std::memcpy(&sl, raw + i * sizeof(int64_t), sizeof(int64_t));
+      if (sl < min_slot) min_slot = sl;
+      if (sl > max_slot) max_slot = sl;
+    }
+    return I64SlotBounds{min_slot, max_slot};
+  }
+
+  if (is_ready && arr.flags().row_contiguous) {
+    if (auto cached = VerifiedI64BoundsCache::instance().lookup(arr, cbuf)) {
+      if (arr.status() != array::Status::available) {
+        (void)arr.is_available();
+      }
+      return *cached;
+    }
+  }
+
+  std::vector<int64_t> host_slots;
+  read_metadata_host<int64_t>(arr, encoder, host_slots);
+  int64_t min_slot = host_slots[0];
+  int64_t max_slot = host_slots[0];
+  for (size_t i = 1; i < host_slots.size(); ++i) {
+    const int64_t sl = host_slots[i];
+    if (sl < min_slot) min_slot = sl;
+    if (sl > max_slot) max_slot = sl;
+  }
+  const I64SlotBounds bounds{min_slot, max_slot};
+  if (is_ready && arr.flags().row_contiguous) {
+    const auto* post_cbuf =
+        static_cast<const cu::CudaBuffer*>(arr.buffer().ptr());
+    VerifiedI64BoundsCache::instance().insert(arr, post_cbuf, bounds);
+  }
+  return bounds;
+}
+
+bool read_or_cache_available_1d_i64_bounds(
+    const array& arr, I64SlotBounds& out_bounds) {
+  if (arr.ndim() != 1 || arr.dtype() != int64) {
+    return false;
+  }
+  const int64_t n = static_cast<int64_t>(arr.shape(0));
+  if (n == 0) {
+    out_bounds = I64SlotBounds{0, -1};
+    return true;
+  }
+  if (!arr.is_available() || !arr.data_shared_ptr()) {
+    return false;
+  }
+  const auto* cbuf = static_cast<const cu::CudaBuffer*>(arr.buffer().ptr());
+  if (cbuf == nullptr || cbuf->data == nullptr) {
+    return false;
+  }
+  if (arr.flags().row_contiguous) {
+    if (auto cached = VerifiedI64BoundsCache::instance().lookup(arr, cbuf)) {
+      out_bounds = *cached;
+      return true;
+    }
+  }
+  std::vector<int64_t> host_vals;
+  if (!read_available_1d_i64_host(arr, host_vals)) {
+    return false;
+  }
+  int64_t min_slot = host_vals[0];
+  int64_t max_slot = host_vals[0];
+  for (size_t i = 1; i < host_vals.size(); ++i) {
+    const int64_t v = host_vals[i];
+    if (v < min_slot) min_slot = v;
+    if (v > max_slot) max_slot = v;
+  }
+  out_bounds = I64SlotBounds{min_slot, max_slot};
+  if (arr.flags().row_contiguous) {
+    const auto* post_cbuf =
+        static_cast<const cu::CudaBuffer*>(arr.buffer().ptr());
+    VerifiedI64BoundsCache::instance().insert(arr, post_cbuf, out_bounds);
   }
   return true;
 }
@@ -1587,29 +1901,26 @@ class Inkling2ShortConvK4KvPrepPagedCuda final : public Primitive {
     }
 
     // Validate slot_mapping bounds on host BEFORE staging kernel inputs/outputs,
-    // since `read_metadata_host` may commit `encoder` for GPU-resident metadata.
+    // since `read_or_cache_i64_slot_bounds` may commit `encoder` for non-ready metadata.
     const bool slots_copied = !slot_mapping.flags().row_contiguous;
     array slots = ensure_row_contiguous_cuda(slot_mapping, s, encoder);
     if (seq_len > 0u) {
-      std::vector<int64_t> host_slots;
-      read_metadata_host<int64_t>(slots, encoder, host_slots);
+      const I64SlotBounds bounds = read_or_cache_i64_slot_bounds(slots, encoder);
       const int64_t pool_capacity =
           static_cast<int64_t>(k_pool.shape(0)) * static_cast<int64_t>(block_size_);
-      int64_t max_slot = -1;
-      for (int64_t sl : host_slots) {
-        if (sl >= 0 && sl > max_slot) {
-          max_slot = sl;
-        }
-      }
-      if (max_slot >= pool_capacity) {
+      if (bounds.max_slot >= pool_capacity) {
         throw std::invalid_argument(
             "Inkling2ShortConvK4KvPrepPagedCuda: slot_mapping exceeds pool capacity");
       }
     }
     if (cu::get_use_cuda_graphs()) {
-      // Flush any uncommitted reader node in the active CUDA graph onto the
-      // stream before encoding an in-place KV pool overwrite (prevents WAR).
-      encoder.commit();
+      // Only flush the active CUDA graph if one of these KV pool buffers was
+      // already read by an uncommitted attention node (prevents WAR without
+      // shattering a 48-visit step into 48 single-layer graphs).
+      commit_if_kv_pool_read(
+          encoder, k_pool, v_pool,
+          kv_mode_ == 0u ? &k_scale : nullptr,
+          kv_mode_ == 0u ? &v_scale : nullptr);
     }
     if (slots_copied) {
       encoder.add_temporary(slots);
@@ -1740,8 +2051,14 @@ class Inkling2ShortConvK4KvPrepPagedCuda final : public Primitive {
         {kh_strides[0], kh_strides[1], kh_strides[2], kh_strides[3]},
         {vh_strides[0], vh_strides[1], vh_strides[2], vh_strides[3]}};
 
+    const bool use_tile32 = seq_len >= 32u && kv_mode_ == 0u &&
+        block_size_ == 32u && head_dim_ == 128u &&
+        is_ptr_aligned(outputs[1], 16u);
     CUfunction fn = cu::jit_kernel(
-        encoder.device(), kInk2PagedOpsCudaSrc, "ink2_sconv_k4_kv_prep_paged_cuda");
+        encoder.device(),
+        kInk2PagedOpsCudaSrc,
+        use_tile32 ? "ink2_sconv_k4_kv_prep_paged_i8_tile32_cuda"
+                   : "ink2_sconv_k4_kv_prep_paged_cuda");
 
     cu::KernelArgs args;
     args.append(k_in);
@@ -1777,8 +2094,18 @@ class Inkling2ShortConvK4KvPrepPagedCuda final : public Primitive {
     if (has_tree_) args.append(*tree_arr); else args.append<CUdeviceptr>(0);
     args.append_ptr(&params);
 
-    encoder.add_kernel_node_raw(
-        fn, dim3(seq_len, 2u * num_kv_heads_, 1), dim3(32, 1, 1), {}, 0, args.args());
+    if (use_tile32) {
+      encoder.add_kernel_node_raw(
+          fn,
+          dim3((seq_len + 31u) / 32u, 2u * num_kv_heads_, 1),
+          dim3(32, 8, 1),
+          {},
+          0,
+          args.args());
+    } else {
+      encoder.add_kernel_node_raw(
+          fn, dim3(seq_len, 2u * num_kv_heads_, 1), dim3(32, 1, 1), {}, 0, args.args());
+    }
   }
 
  private:
@@ -1906,25 +2233,22 @@ class Inkling2QrClipSconvK4KvPrepPagedCuda final : public Primitive {
     const bool slots_copied = !slot_mapping.flags().row_contiguous;
     array slots = ensure_row_contiguous_cuda(slot_mapping, s, encoder);
     if (seq_len > 0u) {
-      std::vector<int64_t> host_slots;
-      read_metadata_host<int64_t>(slots, encoder, host_slots);
+      const I64SlotBounds bounds = read_or_cache_i64_slot_bounds(slots, encoder);
       const int64_t pool_capacity =
           static_cast<int64_t>(k_pool.shape(0)) * static_cast<int64_t>(block_size_);
-      int64_t max_slot = -1;
-      for (int64_t sl : host_slots) {
-        if (sl >= 0 && sl > max_slot) {
-          max_slot = sl;
-        }
-      }
-      if (max_slot >= pool_capacity) {
+      if (bounds.max_slot >= pool_capacity) {
         throw std::invalid_argument(
             "Inkling2QrClipSconvK4KvPrepPagedCuda: slot_mapping exceeds pool capacity");
       }
     }
     if (cu::get_use_cuda_graphs()) {
-      // Flush any uncommitted reader node in the active CUDA graph onto the
-      // stream before encoding an in-place KV pool overwrite (prevents WAR).
-      encoder.commit();
+      // Only flush the active CUDA graph if one of these KV pool buffers was
+      // already read by an uncommitted attention node (prevents WAR without
+      // shattering a 48-visit step into 48 single-layer graphs).
+      commit_if_kv_pool_read(
+          encoder, k_pool, v_pool,
+          kv_mode_ == 0u ? &k_scale : nullptr,
+          kv_mode_ == 0u ? &v_scale : nullptr);
     }
     if (slots_copied) {
       encoder.add_temporary(slots);
@@ -2095,10 +2419,14 @@ class Inkling2QrClipSconvK4KvPrepPagedCuda final : public Primitive {
             {kh_strides[0], kh_strides[1], kh_strides[2], kh_strides[3]},
             {vh_strides[0], vh_strides[1], vh_strides[2], vh_strides[3]}}};
 
+    const bool use_tile32 = seq_len >= 32u && kv_mode_ == 0u &&
+        block_size_ == 32u && head_dim_ == 128u &&
+        is_ptr_aligned(outputs[3], 16u);
     CUfunction fn = cu::jit_kernel(
         encoder.device(),
         kInk2PagedOpsCudaSrc,
-        "ink2_qr_clip_sconv_k4_kv_prep_paged_cuda");
+        use_tile32 ? "ink2_qr_clip_sconv_k4_kv_prep_paged_i8_tile32_cuda"
+                   : "ink2_qr_clip_sconv_k4_kv_prep_paged_cuda");
 
     cu::KernelArgs args;
     args.append(q_in);
@@ -2141,13 +2469,23 @@ class Inkling2QrClipSconvK4KvPrepPagedCuda final : public Primitive {
     if (has_tree_) args.append(*tree_arr); else args.append<CUdeviceptr>(0);
     args.append_ptr(&params);
 
-    encoder.add_kernel_node_raw(
-        fn,
-        dim3(seq_len, num_q_heads_ + 2u * num_kv_heads_, 1),
-        dim3(32, 1, 1),
-        {},
-        0,
-        args.args());
+    if (use_tile32) {
+      encoder.add_kernel_node_raw(
+          fn,
+          dim3((seq_len + 31u) / 32u, num_q_heads_ + 2u * num_kv_heads_, 1),
+          dim3(32, 8, 1),
+          {},
+          0,
+          args.args());
+    } else {
+      encoder.add_kernel_node_raw(
+          fn,
+          dim3(seq_len, num_q_heads_ + 2u * num_kv_heads_, 1),
+          dim3(32, 1, 1),
+          {},
+          0,
+          args.args());
+    }
   }
 
  private:
@@ -2240,21 +2578,21 @@ class Inkling2PagedKvPathCommitCuda final : public Primitive {
 
     const int64_t pool_capacity =
         static_cast<int64_t>(k_pool.shape(0)) * static_cast<int64_t>(block_size_);
-    std::vector<int64_t> host_src;
-    std::vector<int64_t> host_dst;
-    read_metadata_host<int64_t>(src_c, encoder, host_src);
-    read_metadata_host<int64_t>(dst_c, encoder, host_dst);
-    for (uint32_t i = 0; i < num_copies; ++i) {
-      if (host_src[i] < 0 || host_dst[i] < 0 ||
-          host_src[i] >= pool_capacity || host_dst[i] >= pool_capacity) {
-        throw std::invalid_argument(
-            "Inkling2PagedKvPathCommitCuda: slot index out of pool bounds");
-      }
+    const I64SlotBounds src_bounds = read_or_cache_i64_slot_bounds(src_c, encoder);
+    const I64SlotBounds dst_bounds = read_or_cache_i64_slot_bounds(dst_c, encoder);
+    if (src_bounds.min_slot < 0 || dst_bounds.min_slot < 0 ||
+        src_bounds.max_slot >= pool_capacity || dst_bounds.max_slot >= pool_capacity) {
+      throw std::invalid_argument(
+          "Inkling2PagedKvPathCommitCuda: slot index out of pool bounds");
     }
     if (cu::get_use_cuda_graphs()) {
-      // Flush any uncommitted reader node in the active CUDA graph onto the
-      // stream before encoding an in-place KV pool compaction (prevents WAR).
-      encoder.commit();
+      // Only flush the active CUDA graph if one of these KV pool buffers was
+      // already read by an uncommitted attention node (prevents WAR without
+      // shattering 48-visit tree compaction into 48 single-layer graphs).
+      commit_if_kv_pool_read(
+          encoder, k_pool, v_pool,
+          kv_mode_ == 0u ? &k_scale : nullptr,
+          kv_mode_ == 0u ? &v_scale : nullptr);
     }
     if (src_copied) encoder.add_temporary(src_c);
     if (dst_copied) encoder.add_temporary(dst_c);
@@ -2415,28 +2753,40 @@ class Inkling2BlockAttnResCuda final : public Primitive {
     bool vec4_ok = (rows <= vec4_max_t) && ((dim % 4u) == 0u) &&
         is_ptr_aligned(queries, 16u) &&
         is_ptr_aligned(out, out_align);
-    if (vec4_ok) {
+    bool vec8_ok = (rows <= vec4_max_t) && ((dim % 8u) == 0u) &&
+        (dim <= 2304u) && (num_queries_ <= 4u) &&
+        is_ptr_aligned(queries, 16u) &&
+        is_ptr_aligned(out, 16u);
+    if (vec4_ok || vec8_ok) {
       for (uint32_t k = 0; k < num_sources_; ++k) {
         const size_t align = src_arrs[k].dtype() == float32 ? 16u : 8u;
         if ((params.src_strides[k] % 4u) != 0u || !is_ptr_aligned(src_arrs[k], align)) {
           vec4_ok = false;
-          break;
+        }
+        if ((params.src_strides[k] % 8u) != 0u || !is_ptr_aligned(src_arrs[k], 16u)) {
+          vec8_ok = false;
         }
       }
     }
-    if (vec4_ok && has_addend_) {
+    if ((vec4_ok || vec8_ok) && has_addend_) {
       const size_t align = add_arr->dtype() == float32 ? 16u : 8u;
       if ((params.addend_stride % 4u) != 0u || !is_ptr_aligned(*add_arr, align)) {
         vec4_ok = false;
       }
+      if ((params.addend_stride % 8u) != 0u || !is_ptr_aligned(*add_arr, 16u)) {
+        vec8_ok = false;
+      }
     }
-    if (vec4_ok && has_norm_weight_) {
+    if ((vec4_ok || vec8_ok) && has_norm_weight_) {
       const size_t align = nw_arr->dtype() == float32 ? 16u : 8u;
       if (!is_ptr_aligned(*nw_arr, align)) {
         vec4_ok = false;
       }
+      if (!is_ptr_aligned(*nw_arr, 16u)) {
+        vec8_ok = false;
+      }
     }
-    if (vec4_ok) {
+    if (vec4_ok || vec8_ok) {
       flags |= (1u << 5u);
     }
     params.flags = flags;
@@ -2449,9 +2799,22 @@ class Inkling2BlockAttnResCuda final : public Primitive {
     if (has_norm_weight_) encoder.set_input_array(*nw_arr);
     encoder.set_output_array(out);
 
-    const char* entry = (out_dtype_ == float32)
-        ? "ink2_block_attn_res_cuda<true>"
-        : "ink2_block_attn_res_cuda<false>";
+    const bool all_bf16 = (params.src_f32_mask == 0u) && !has_addend_;
+    static constexpr const char* kU8Entries[2][2] = {
+        {"ink2_block_attn_res_u8_cuda<false, false>",
+         "ink2_block_attn_res_u8_cuda<false, true>"},
+        {"ink2_block_attn_res_u8_cuda<true, false>",
+         "ink2_block_attn_res_u8_cuda<true, true>"},
+    };
+    static constexpr const char* kEntries[2][2] = {
+        {"ink2_block_attn_res_cuda<false, false>",
+         "ink2_block_attn_res_cuda<false, true>"},
+        {"ink2_block_attn_res_cuda<true, false>",
+         "ink2_block_attn_res_cuda<true, true>"},
+    };
+    const char* entry = vec8_ok
+        ? kU8Entries[out_dtype_ == float32 ? 1 : 0][all_bf16 ? 1 : 0]
+        : kEntries[out_dtype_ == float32 ? 1 : 0][vec4_ok ? 1 : 0];
     CUfunction fn = cu::jit_kernel(encoder.device(), kInk2PagedOpsCudaSrc, entry);
 
     cu::KernelArgs args;
@@ -2464,8 +2827,9 @@ class Inkling2BlockAttnResCuda final : public Primitive {
     args.append(out);
     args.append_ptr(&params);
 
+    const uint32_t threads = vec8_ok ? 288u : 256u;
     encoder.add_kernel_node_raw(
-        fn, dim3(rows, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+        fn, dim3(rows, 1, 1), dim3(threads, 1, 1), {}, 0, args.args());
   }
 
  private:
@@ -3209,6 +3573,7 @@ bool sconv_k4_kv_prep_paged_cuda(
     const auto& k_scale = *reinterpret_cast<array*>(k_scale_ptr);
     const auto& v_scale = *reinterpret_cast<array*>(v_scale_ptr);
     const auto& slot_mapping = *reinterpret_cast<array*>(slot_mapping_ptr);
+    (void)slot_mapping.is_available();
     const int kv_dim = static_cast<int>(num_kv_heads * head_dim);
     if (k_in.ndim() != 2 || v_in.ndim() != 2 ||
         k_in.shape(0) <= 0 || k_in.shape(0) != v_in.shape(0) ||
@@ -3433,6 +3798,7 @@ bool qr_clip_sconv_k4_kv_prep_paged_cuda(
     const auto& k_scale = *reinterpret_cast<array*>(k_scale_ptr);
     const auto& v_scale = *reinterpret_cast<array*>(v_scale_ptr);
     const auto& slot_mapping = *reinterpret_cast<array*>(slot_mapping_ptr);
+    (void)slot_mapping.is_available();
     const int kv_dim = static_cast<int>(num_kv_heads * head_dim);
     if (q_in.ndim() != 2 || r_in.ndim() != 2 ||
         q_in.shape(0) <= 0 || r_in.shape(0) != q_in.shape(0) ||
@@ -3674,18 +4040,16 @@ bool paged_kv_path_commit_cuda(
     const int64_t pool_capacity =
         static_cast<int64_t>(k_pool.shape(0)) * static_cast<int64_t>(block_size);
     if (src_slots.shape(0) > 0) {
-      std::vector<int64_t> host_src;
-      std::vector<int64_t> host_dst;
-      if (!read_available_1d_i64_host(src_slots, host_src) ||
-          !read_available_1d_i64_host(dst_slots, host_dst)) {
+      I64SlotBounds src_bounds{};
+      I64SlotBounds dst_bounds{};
+      if (!read_or_cache_available_1d_i64_bounds(src_slots, src_bounds) ||
+          !read_or_cache_available_1d_i64_bounds(dst_slots, dst_bounds)) {
         return false;
       }
-      for (int i = 0; i < src_slots.shape(0); ++i) {
-        const int64_t sv = host_src[static_cast<size_t>(i)];
-        const int64_t dv = host_dst[static_cast<size_t>(i)];
-        if (sv < 0 || dv < 0 || sv >= pool_capacity || dv >= pool_capacity) {
-          return false;
-        }
+      if (src_bounds.min_slot < 0 || dst_bounds.min_slot < 0 ||
+          src_bounds.max_slot >= pool_capacity ||
+          dst_bounds.max_slot >= pool_capacity) {
+        return false;
       }
     }
     auto s = to_stream(Device::gpu);

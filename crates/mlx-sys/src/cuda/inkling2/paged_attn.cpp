@@ -15,10 +15,13 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,6 +34,92 @@
 #include "mlx_cuda_ops.h"
 #include "mlx_paged_ops.h"
 
+namespace mlx_node::inkling2_cuda {
+
+namespace {
+
+struct KvPoolReadState {
+  std::mutex mu;
+  std::unordered_map<
+      const mlx::core::cu::CommandEncoder*,
+      std::unordered_set<uintptr_t>>
+      read_ptrs;
+};
+
+KvPoolReadState& kv_pool_read_state() {
+  static auto* state = new KvPoolReadState();
+  return *state;
+}
+
+}  // namespace
+
+void record_kv_pool_read(
+    const mlx::core::cu::CommandEncoder& encoder,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array* k_scale,
+    const mlx::core::array* v_scale) {
+  if (!mlx::core::cu::get_use_cuda_graphs()) {
+    return;
+  }
+  auto& st = kv_pool_read_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  auto& set = st.read_ptrs[&encoder];
+  set.insert(reinterpret_cast<uintptr_t>(k_pool.buffer().ptr()));
+  set.insert(reinterpret_cast<uintptr_t>(v_pool.buffer().ptr()));
+  if (k_scale != nullptr) {
+    set.insert(reinterpret_cast<uintptr_t>(k_scale->buffer().ptr()));
+  }
+  if (v_scale != nullptr) {
+    set.insert(reinterpret_cast<uintptr_t>(v_scale->buffer().ptr()));
+  }
+}
+
+void clear_kv_pool_reads(const mlx::core::cu::CommandEncoder& encoder) {
+  auto& st = kv_pool_read_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.read_ptrs.erase(&encoder);
+}
+
+void commit_if_kv_pool_read(
+    mlx::core::cu::CommandEncoder& encoder,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array* k_scale,
+    const mlx::core::array* v_scale) {
+  if (!mlx::core::cu::get_use_cuda_graphs()) {
+    return;
+  }
+  bool needs_commit = false;
+  {
+    auto& st = kv_pool_read_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (auto it = st.read_ptrs.find(&encoder); it != st.read_ptrs.end()) {
+      const auto& set = it->second;
+      needs_commit =
+          set.count(reinterpret_cast<uintptr_t>(k_pool.buffer().ptr())) != 0 ||
+          set.count(reinterpret_cast<uintptr_t>(v_pool.buffer().ptr())) != 0 ||
+          (k_scale != nullptr &&
+           set.count(reinterpret_cast<uintptr_t>(k_scale->buffer().ptr())) !=
+               0) ||
+          (v_scale != nullptr &&
+           set.count(reinterpret_cast<uintptr_t>(v_scale->buffer().ptr())) !=
+               0);
+      if (needs_commit) {
+        it->second.clear();
+      }
+    }
+  }
+  if (needs_commit) {
+    // Flush uncommitted reader nodes in the active CUDA graph before encoding
+    // an in-place KV pool overwrite (prevents intra-graph WAR without
+    // shattering independent per-layer writes within the same 48-visit step).
+    encoder.commit();
+  }
+}
+
+}  // namespace mlx_node::inkling2_cuda
+
 namespace {
 
 using namespace mlx::core;
@@ -38,6 +127,7 @@ using mlx::core::fast::KvDtype;
 using mlx::core::fast::require_known_kv_dtype;
 
 constexpr char kInk2PagedAttnCudaSrc[] =
+#include "cuda/ptx_helpers.cu.inc"
 #include "cuda/inkling2_paged_attn.cu.inc"
     ;
 
@@ -45,7 +135,7 @@ constexpr int kInk2PartitionSize = 512;
 constexpr int kInk2AttnThreads = 256;
 constexpr int64_t kInk2VarlenWorkspaceRows = 2048;
 constexpr int kInk2PrefillTileRows = 8;
-constexpr int kInk2PrefillMaxRows = 2048;
+constexpr int kInk2PrefillMaxRows = 4096;
 constexpr int kInk2PrefillMaxSplits = 32;
 constexpr int kInk2VerifyMaxSplits = 128;
 constexpr int kInk2VerifyRows = 16;
@@ -96,6 +186,65 @@ Dtype cache_dtype_for_kv_dtype(KvDtype kv_dtype) {
   return bfloat16;
 }
 
+// Copy already-available GPU-resident metadata (e.g. >= 16 KiB host arrays
+// promoted via move_to_device_memory during construction, such as long-context
+// block_table) on a dedicated non-blocking D2H stream with a small pinned
+// staging buffer so we never commit or stall `encoder.stream()`.
+inline void copy_available_device_to_host(
+    int device_id, void* dst, const void* src, size_t nbytes) {
+  constexpr size_t kMaxPinnedStagingBytes = size_t{1} << 20;  // 1 MiB
+  struct D2HStreamEntry {
+    std::mutex mu;
+    cudaStream_t stream{nullptr};
+    void* pinned_buf{nullptr};
+    size_t pinned_cap{0};
+  };
+  static auto& entries = *[]() {
+    return new std::unordered_map<int, std::unique_ptr<D2HStreamEntry>>();
+  }();
+  static std::mutex map_mu;
+  D2HStreamEntry* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(map_mu);
+    auto& ptr = entries[device_id];
+    if (!ptr) {
+      ptr = std::make_unique<D2HStreamEntry>();
+    }
+    entry = ptr.get();
+  }
+  std::lock_guard<std::mutex> lk(entry->mu);
+  cu::device(device_id).make_current();
+  if (entry->stream == nullptr) {
+    CHECK_CUDA_ERROR(
+        cudaStreamCreateWithFlags(&entry->stream, cudaStreamNonBlocking));
+  }
+  if (nbytes <= kMaxPinnedStagingBytes) {
+    if (entry->pinned_cap < nbytes) {
+      void* next_buf = nullptr;
+      if (cudaMallocHost(&next_buf, nbytes) == cudaSuccess) {
+        if (entry->pinned_buf != nullptr) {
+          cudaFreeHost(entry->pinned_buf);
+        }
+        entry->pinned_buf = next_buf;
+        entry->pinned_cap = nbytes;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    if (entry->pinned_buf != nullptr && entry->pinned_cap >= nbytes) {
+      CHECK_CUDA_ERROR(cudaMemcpyAsync(
+          entry->pinned_buf, src, nbytes, cudaMemcpyDeviceToHost,
+          entry->stream));
+      CHECK_CUDA_ERROR(cudaStreamSynchronize(entry->stream));
+      std::memcpy(dst, entry->pinned_buf, nbytes);
+      return;
+    }
+  }
+  CHECK_CUDA_ERROR(cudaMemcpyAsync(
+      dst, src, nbytes, cudaMemcpyDeviceToHost, entry->stream));
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(entry->stream));
+}
+
 // Safely copy small contiguous metadata arrays to host without ever calling
 // `arr.data<T>()` (which would migrate CUDA buffers to managed memory).
 template <typename T>
@@ -111,12 +260,34 @@ void read_metadata_host(
     throw std::runtime_error("read_metadata_host: null backing CudaBuffer");
   }
   const char* src = static_cast<const char*>(cbuf->data) + arr.offset();
-  if (arr.status() == array::Status::available && cbuf->device == -1) {
-    std::memcpy(out.data(), src, n * sizeof(T));
+  // Safe fast path ONLY when `arr` was already available prior to this eval
+  // tape (`Status::available`) OR carries an already-signaled async event.
+  // Never call `arr.is_available()` blindly on `Status::evaluated` with no
+  // event inside `eval_gpu`: during synchronous `eval_impl(async=false)`, an
+  // upstream GPU primitive marks its output `Status::evaluated` with no event
+  // before its kernel finishes (and <= 8 B outputs land in small_pool with
+  // `cbuf->device == -1`).
+  const bool is_ready =
+      (arr.status() == array::Status::available) ||
+      (arr.status() == array::Status::evaluated &&
+       arr.event().valid() && arr.event().is_signaled());
+  if (is_ready) {
+    if (arr.status() != array::Status::available) {
+      (void)arr.is_available();
+    }
+    if (cbuf->device == -1) {
+      std::memcpy(out.data(), src, n * sizeof(T));
+      return;
+    }
+    copy_available_device_to_host(cbuf->device, out.data(), src, n * sizeof(T));
+    if (cbuf->device != encoder.device().cuda_device()) {
+      encoder.device().make_current();
+    }
     return;
   }
   encoder.device().make_current();
   encoder.commit();
+  mlx_node::inkling2_cuda::clear_kv_pool_reads(encoder);
   if (cbuf->device >= 0) {
     CHECK_CUDA_ERROR(cudaMemcpyAsync(
         out.data(), src, n * sizeof(T), cudaMemcpyDeviceToHost,
@@ -543,10 +714,15 @@ void validate_inkling2_paged_prefill_inputs(
   if (static_cast<int64_t>(block_table.size()) < needed) {
     ink2_reject(op_name, "block_table too short for committed_tokens + rows");
   }
+  // When `splits == 1`, `ink2_paged_prefill_split_cuda` writes directly to
+  // `out_attn` / `lse_out` and never dereferences `workspace`, and Stage 2
+  // `ink2_paged_prefill_reduce_cuda` does not run.
+  const int64_t min_ws_floats = (splits == 1)
+      ? int64_t{1}
+      : ink2_paged_prefill_workspace_floats(
+            rows, splits, num_q_heads, head_size);
   if (workspace.dtype() != float32 ||
-      static_cast<int64_t>(workspace.size()) <
-          ink2_paged_prefill_workspace_floats(
-              rows, splits, num_q_heads, head_size)) {
+      static_cast<int64_t>(workspace.size()) < min_ws_floats) {
     ink2_reject(op_name, "workspace too small");
   }
   validate_inkling2_rel_bias_ex(
@@ -680,12 +856,24 @@ class Inkling2PagedAttentionCuda final : public Primitive {
       throw std::invalid_argument(
           "[runtime] Inkling2PagedAttentionCuda::eval_gpu: invalid cu_seqlens_q endpoints");
     }
+    int32_t max_active_len = 0;
     for (int i = 0; i < num_seqs; ++i) {
       const int32_t span =
           host_cu[static_cast<size_t>(i + 1)] - host_cu[static_cast<size_t>(i)];
-      if (span < 0 || span > host_seq_lens[static_cast<size_t>(i)]) {
+      const int32_t s = host_seq_lens[static_cast<size_t>(i)];
+      if (span < 0 || span > s) {
         throw std::invalid_argument(
             "[runtime] Inkling2PagedAttentionCuda::eval_gpu: invalid query span");
+      }
+      int32_t active = s;
+      if (sliding_window_ > 0) {
+        const int64_t swa_cap = has_tree_
+            ? (static_cast<int64_t>(sliding_window_) + std::max(0, span - 1))
+            : static_cast<int64_t>(sliding_window_);
+        active = static_cast<int32_t>(std::min<int64_t>(s, swa_cap));
+      }
+      if (active > max_active_len) {
+        max_active_len = active;
       }
     }
     if (max_context_len <= 0) {
@@ -714,7 +902,7 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         (rel_bias != nullptr && rel_bias->dtype() == float32) ? 1u : 0u};
 
     const bool is_int8_ktm = (kv_dtype_ == KvDtype::Int8);
-    const bool use_v1 = (max_context_len <= kInk2PartitionSize);
+    const bool use_v1 = (max_active_len <= kInk2PartitionSize);
     static constexpr const char* kStage1Entries[2][2][2] = {
         {{"ink2_paged_attention_cuda<false,false,false>",
           "ink2_paged_attention_cuda<false,false,true>"},
@@ -727,6 +915,10 @@ class Inkling2PagedAttentionCuda final : public Primitive {
     };
 
     if (use_v1) {
+      mlx_node::inkling2_cuda::record_kv_pool_read(
+          encoder, k_pool, v_pool,
+          is_int8_ktm ? &k_scale : nullptr,
+          is_int8_ktm ? &v_scale : nullptr);
       encoder.set_input_array(q);
       encoder.set_input_array(k_pool);
       encoder.set_input_array(v_pool);
@@ -792,7 +984,7 @@ class Inkling2PagedAttentionCuda final : public Primitive {
     }
 
     const int max_num_partitions =
-        (max_context_len + kInk2PartitionSize - 1) / kInk2PartitionSize;
+        (max_active_len + kInk2PartitionSize - 1) / kInk2PartitionSize;
     if (max_num_partitions > 65535) {
       throw std::runtime_error(
           "Inkling2PagedAttentionCuda: max_num_partitions exceeds CUDA grid.z limit (65535)");
@@ -885,6 +1077,11 @@ class Inkling2PagedAttentionCuda final : public Primitive {
         ? (static_cast<int64_t>(extra.sink_row_stride) *
            static_cast<int64_t>(sink->itemsize()))
         : int64_t{0};
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool,
+        is_int8_ktm ? &k_scale : nullptr,
+        is_int8_ktm ? &v_scale : nullptr);
 
     for (int t = 0; t < num_tiles; ++t) {
       const int first = t * tile_rows;
@@ -1197,86 +1394,248 @@ class Inkling2PagedPrefillAttentionCuda final : public Primitive {
         (rel_bias != nullptr && rel_bias->dtype() == float32) ? 1u : 0u};
 
     const bool is_int8_ktm = (kv_dtype_ == KvDtype::Int8);
-    static constexpr const char* kSplitEntries[2][2][2] = {
-        {{"ink2_paged_prefill_split_cuda<false,false,false>",
-          "ink2_paged_prefill_split_cuda<false,false,true>"},
-         {nullptr, nullptr}},
-        {{"ink2_paged_prefill_split_cuda<true,false,false>",
-          "ink2_paged_prefill_split_cuda<true,false,true>"},
-         {"ink2_paged_prefill_split_cuda<true,true,false>",
-          "ink2_paged_prefill_split_cuda<true,true,true>"}},
-    };
-    const char* split_entry =
-        kSplitEntries[is_int8_ktm ? 1 : 0][int8_queries_ ? 1 : 0]
-                     [has_tree_ ? 1 : 0];
-
     const int group = num_q_heads_ / num_kv_heads_;
-    const int num_fused = rows_ * group;
-    const int num_fused_tiles = (num_fused + 7) / 8;
     const int64_t stats_offset = static_cast<int64_t>(rows_) *
         static_cast<int64_t>(num_q_heads_) * static_cast<int64_t>(splits_) *
         static_cast<int64_t>(head_size_);
-    const uint32_t elem_bytes = is_int8_ktm ? 1u : 2u;
-    const uint32_t smem_bytes = static_cast<uint32_t>(block_size_) *
-        static_cast<uint32_t>(head_size_) * elem_bytes;
 
-    // Stage 1: Split kernel (writes directly to out_attn/lse_out when splits == 1).
-    encoder.set_input_array(q_staged);
-    encoder.set_input_array(k_pool);
-    encoder.set_input_array(v_pool);
-    encoder.set_input_array(k_scale);
-    encoder.set_input_array(v_scale);
-    encoder.set_input_array(block_table);
-    if (rel_bias != nullptr) encoder.set_input_array(*rel_bias);
-    if (rel_bias_w != nullptr) encoder.set_input_array(*rel_bias_w);
-    if (tree_rows != nullptr) encoder.set_input_array(*tree_rows);
-    if (splits_ == 1) {
-      if (gate != nullptr) encoder.set_input_array(*gate);
-      if (sink != nullptr) encoder.set_input_array(*sink);
-      encoder.set_output_array(out_attn);
-      if (lse_out != nullptr) encoder.set_output_array(*lse_out);
+    const bool use_tc_prefill =
+        (encoder.device().compute_capability_major() >= 8) &&
+        (rows_ >= 17) &&
+        (head_size_ == 128) &&
+        (block_size_ == 32) &&
+        (group == 3) &&
+        !has_tree_ &&
+        !int8_queries_;
+
+    mlx_node::inkling2_cuda::record_kv_pool_read(
+        encoder, k_pool, v_pool,
+        is_int8_ktm ? &k_scale : nullptr,
+        is_int8_ktm ? &v_scale : nullptr);
+
+    if (use_tc_prefill) {
+      std::optional<array> rel_bias_aligned;
+      std::optional<array> rel_bias_w_aligned;
+      const array* tc_rel_bias = rel_bias;
+      const array* tc_rel_bias_w = rel_bias_w;
+      if (rel_mode == 2u) {
+        rel_bias_aligned =
+            cu::ensure_row_contiguous_aligned<16>(*rel_bias, stream(), encoder);
+        rel_bias_w_aligned = cu::ensure_row_contiguous_aligned<16>(
+            *rel_bias_w, stream(), encoder);
+        tc_rel_bias = &(*rel_bias_aligned);
+        tc_rel_bias_w = &(*rel_bias_w_aligned);
+      }
+
+      // [IS_INT8][LOCAL][HAS_REL_W][HAS_GATE_SINK][WANT_LSE]
+      static constexpr const char* kTcPrefillEntries[2][2][2][2][2] = {
+          {{{{
+                 "ink2_paged_prefill_tc_cuda<false,false,false,false,false>",
+                 "ink2_paged_prefill_tc_cuda<false,false,false,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<false,false,false,true,false>",
+                 "ink2_paged_prefill_tc_cuda<false,false,false,true,true>",
+             }},
+            {{
+                 "ink2_paged_prefill_tc_cuda<false,false,true,false,false>",
+                 "ink2_paged_prefill_tc_cuda<false,false,true,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<false,false,true,true,false>",
+                 "ink2_paged_prefill_tc_cuda<false,false,true,true,true>",
+             }}},
+           {{{
+                 "ink2_paged_prefill_tc_cuda<false,true,false,false,false>",
+                 "ink2_paged_prefill_tc_cuda<false,true,false,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<false,true,false,true,false>",
+                 "ink2_paged_prefill_tc_cuda<false,true,false,true,true>",
+             }},
+            {{
+                 "ink2_paged_prefill_tc_cuda<false,true,true,false,false>",
+                 "ink2_paged_prefill_tc_cuda<false,true,true,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<false,true,true,true,false>",
+                 "ink2_paged_prefill_tc_cuda<false,true,true,true,true>",
+             }}}},
+          {{{{
+                 "ink2_paged_prefill_tc_cuda<true,false,false,false,false>",
+                 "ink2_paged_prefill_tc_cuda<true,false,false,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<true,false,false,true,false>",
+                 "ink2_paged_prefill_tc_cuda<true,false,false,true,true>",
+             }},
+            {{
+                 "ink2_paged_prefill_tc_cuda<true,false,true,false,false>",
+                 "ink2_paged_prefill_tc_cuda<true,false,true,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<true,false,true,true,false>",
+                 "ink2_paged_prefill_tc_cuda<true,false,true,true,true>",
+             }}},
+           {{{
+                 "ink2_paged_prefill_tc_cuda<true,true,false,false,false>",
+                 "ink2_paged_prefill_tc_cuda<true,true,false,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<true,true,false,true,false>",
+                 "ink2_paged_prefill_tc_cuda<true,true,false,true,true>",
+             }},
+            {{
+                 "ink2_paged_prefill_tc_cuda<true,true,true,false,false>",
+                 "ink2_paged_prefill_tc_cuda<true,true,true,false,true>",
+             },
+             {
+                 "ink2_paged_prefill_tc_cuda<true,true,true,true,false>",
+                 "ink2_paged_prefill_tc_cuda<true,true,true,true,true>",
+             }}}},
+      };
+
+      const bool is_local = (sliding_window_ > 0);
+      const bool use_rel_w = (rel_mode == 2u);
+      const bool tc_gate_sink = (splits_ == 1) && has_gate_sink_;
+      const bool tc_want_lse = (splits_ == 1) && write_lse_;
+      const char* tc_entry =
+          kTcPrefillEntries[is_int8_ktm ? 1 : 0][is_local ? 1 : 0]
+                           [use_rel_w ? 1 : 0][tc_gate_sink ? 1 : 0]
+                           [tc_want_lse ? 1 : 0];
+
+      encoder.set_input_array(q_staged);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(k_scale);
+      encoder.set_input_array(v_scale);
+      encoder.set_input_array(block_table);
+      if (tc_rel_bias != nullptr) encoder.set_input_array(*tc_rel_bias);
+      if (tc_rel_bias_w != nullptr) encoder.set_input_array(*tc_rel_bias_w);
+      if (splits_ == 1) {
+        if (gate != nullptr) encoder.set_input_array(*gate);
+        if (sink != nullptr) encoder.set_input_array(*sink);
+        encoder.set_output_array(out_attn);
+        if (lse_out != nullptr) encoder.set_output_array(*lse_out);
+      }
+      // Never call set_input_array(workspace): out_ws aliases workspace.
+      encoder.set_output_array(out_ws);
+
+      auto tc_kernel =
+          cu::jit_kernel(encoder.device(), kInk2PagedAttnCudaSrc, tc_entry);
+      cu::KernelArgs tc_args;
+      tc_args.append(q_staged);
+      tc_args.append(k_pool);
+      tc_args.append(v_pool);
+      tc_args.append(k_scale);
+      tc_args.append(v_scale);
+      tc_args.append(block_table);
+      if (tc_rel_bias != nullptr) tc_args.append(*tc_rel_bias);
+      else tc_args.append<CUdeviceptr>(0);
+      if (tc_rel_bias_w != nullptr) tc_args.append(*tc_rel_bias_w);
+      else tc_args.append<CUdeviceptr>(0);
+      if (splits_ == 1 && gate != nullptr) tc_args.append(*gate);
+      else tc_args.append<CUdeviceptr>(0);
+      if (splits_ == 1 && sink != nullptr) tc_args.append(*sink);
+      else tc_args.append<CUdeviceptr>(0);
+      tc_args.append(out_ws);
+      tc_args.append(out_attn);
+      if (splits_ == 1 && lse_out != nullptr) tc_args.append(*lse_out);
+      else tc_args.append<CUdeviceptr>(0);
+      tc_args.append<int64_t>(stats_offset);
+      tc_args.append<int32_t>(committed_tokens_);
+      tc_args.append<int32_t>(rows_);
+      tc_args.append<int32_t>(splits_);
+      tc_args.append<int32_t>(num_q_heads_);
+      tc_args.append<int32_t>(num_kv_heads_);
+      tc_args.append<int32_t>(sliding_window_);
+      tc_args.append<int32_t>(rel_extent_);
+      tc_args.append<float>(scale_);
+      tc_args.append_ptr(&extra);
+
+      const int total_pairs = rows_ * group;
+      const int num_q_blocks = (total_pairs + 127) / 128;
+      encoder.add_kernel_node_raw(
+          tc_kernel, dim3(num_q_blocks, num_kv_heads_, splits_),
+          dim3(256, 1, 1), {}, 0, tc_args.args());
+    } else {
+      static constexpr const char* kSplitEntries[2][2][2] = {
+          {{"ink2_paged_prefill_split_cuda<false,false,false>",
+            "ink2_paged_prefill_split_cuda<false,false,true>"},
+           {nullptr, nullptr}},
+          {{"ink2_paged_prefill_split_cuda<true,false,false>",
+            "ink2_paged_prefill_split_cuda<true,false,true>"},
+           {"ink2_paged_prefill_split_cuda<true,true,false>",
+            "ink2_paged_prefill_split_cuda<true,true,true>"}},
+      };
+      const char* split_entry =
+          kSplitEntries[is_int8_ktm ? 1 : 0][int8_queries_ ? 1 : 0]
+                       [has_tree_ ? 1 : 0];
+
+      const int num_fused = rows_ * group;
+      const int num_fused_tiles = (num_fused + 7) / 8;
+      const uint32_t elem_bytes = is_int8_ktm ? 1u : 2u;
+      const uint32_t smem_bytes = static_cast<uint32_t>(block_size_) *
+          static_cast<uint32_t>(head_size_) * elem_bytes;
+
+      // Stage 1: Split kernel (writes directly to out_attn/lse_out when splits == 1).
+      encoder.set_input_array(q_staged);
+      encoder.set_input_array(k_pool);
+      encoder.set_input_array(v_pool);
+      encoder.set_input_array(k_scale);
+      encoder.set_input_array(v_scale);
+      encoder.set_input_array(block_table);
+      if (rel_bias != nullptr) encoder.set_input_array(*rel_bias);
+      if (rel_bias_w != nullptr) encoder.set_input_array(*rel_bias_w);
+      if (tree_rows != nullptr) encoder.set_input_array(*tree_rows);
+      if (splits_ == 1) {
+        if (gate != nullptr) encoder.set_input_array(*gate);
+        if (sink != nullptr) encoder.set_input_array(*sink);
+        encoder.set_output_array(out_attn);
+        if (lse_out != nullptr) encoder.set_output_array(*lse_out);
+      }
+      // Never call set_input_array(workspace): out_ws aliases workspace.
+      encoder.set_output_array(out_ws);
+
+      auto split_kernel =
+          cu::jit_kernel(encoder.device(), kInk2PagedAttnCudaSrc, split_entry);
+      cu::KernelArgs split_args;
+      split_args.append(q_staged);
+      split_args.append(k_pool);
+      split_args.append(v_pool);
+      split_args.append(k_scale);
+      split_args.append(v_scale);
+      split_args.append(block_table);
+      if (rel_bias != nullptr) split_args.append(*rel_bias);
+      else split_args.append<CUdeviceptr>(0);
+      if (rel_bias_w != nullptr) split_args.append(*rel_bias_w);
+      else split_args.append<CUdeviceptr>(0);
+      if (splits_ == 1 && gate != nullptr) split_args.append(*gate);
+      else split_args.append<CUdeviceptr>(0);
+      if (splits_ == 1 && sink != nullptr) split_args.append(*sink);
+      else split_args.append<CUdeviceptr>(0);
+      if (tree_rows != nullptr) split_args.append(*tree_rows);
+      else split_args.append<CUdeviceptr>(0);
+      split_args.append(out_ws);
+      split_args.append(out_attn);
+      if (splits_ == 1 && lse_out != nullptr) split_args.append(*lse_out);
+      else split_args.append<CUdeviceptr>(0);
+      split_args.append<int64_t>(stats_offset);
+      split_args.append<int32_t>(committed_tokens_);
+      split_args.append<int32_t>(rows_);
+      split_args.append<int32_t>(splits_);
+      split_args.append<int32_t>(block_size_);
+      split_args.append<int32_t>(num_q_heads_);
+      split_args.append<int32_t>(num_kv_heads_);
+      split_args.append<int32_t>(sliding_window_);
+      split_args.append<int32_t>(rel_extent_);
+      split_args.append<float>(scale_);
+      split_args.append_ptr(&extra);
+
+      encoder.add_kernel_node_raw(
+          split_kernel, dim3(num_fused_tiles, num_kv_heads_, splits_),
+          dim3(kInk2AttnThreads, 1, 1), {}, smem_bytes, split_args.args());
     }
-    // Never call set_input_array(workspace): out_ws aliases workspace.
-    encoder.set_output_array(out_ws);
-
-    auto split_kernel =
-        cu::jit_kernel(encoder.device(), kInk2PagedAttnCudaSrc, split_entry);
-    cu::KernelArgs split_args;
-    split_args.append(q_staged);
-    split_args.append(k_pool);
-    split_args.append(v_pool);
-    split_args.append(k_scale);
-    split_args.append(v_scale);
-    split_args.append(block_table);
-    if (rel_bias != nullptr) split_args.append(*rel_bias);
-    else split_args.append<CUdeviceptr>(0);
-    if (rel_bias_w != nullptr) split_args.append(*rel_bias_w);
-    else split_args.append<CUdeviceptr>(0);
-    if (splits_ == 1 && gate != nullptr) split_args.append(*gate);
-    else split_args.append<CUdeviceptr>(0);
-    if (splits_ == 1 && sink != nullptr) split_args.append(*sink);
-    else split_args.append<CUdeviceptr>(0);
-    if (tree_rows != nullptr) split_args.append(*tree_rows);
-    else split_args.append<CUdeviceptr>(0);
-    split_args.append(out_ws);
-    split_args.append(out_attn);
-    if (splits_ == 1 && lse_out != nullptr) split_args.append(*lse_out);
-    else split_args.append<CUdeviceptr>(0);
-    split_args.append<int64_t>(stats_offset);
-    split_args.append<int32_t>(committed_tokens_);
-    split_args.append<int32_t>(rows_);
-    split_args.append<int32_t>(splits_);
-    split_args.append<int32_t>(block_size_);
-    split_args.append<int32_t>(num_q_heads_);
-    split_args.append<int32_t>(num_kv_heads_);
-    split_args.append<int32_t>(sliding_window_);
-    split_args.append<int32_t>(rel_extent_);
-    split_args.append<float>(scale_);
-    split_args.append_ptr(&extra);
-
-    encoder.add_kernel_node_raw(
-        split_kernel, dim3(num_fused_tiles, num_kv_heads_, splits_),
-        dim3(kInk2AttnThreads, 1, 1), {}, smem_bytes, split_args.args());
 
     if (splits_ > 1) {
       // Stage 2: Reduce splits from out_ws into BF16 out_attn (+ gate/sink) + LSE.
@@ -1664,14 +2023,23 @@ bool mlx_inkling2_paged_attention_forward(
           ? tr_raw
           : contiguous(tr_raw, false, s);
     }
+    const auto& block_table = *reinterpret_cast<array*>(block_table_ptr);
+    const auto& seq_lens = *reinterpret_cast<array*>(seq_lens_ptr);
+    const auto& cu_seqlens_q = *reinterpret_cast<array*>(cu_seqlens_q_ptr);
+    // Promote any already-completed prior-eval metadata arrays to
+    // Status::available before eval_impl begins so eval_gpu takes the zero-sync
+    // fast path while still synchronizing on unscheduled/in-flight producers.
+    (void)block_table.is_available();
+    (void)seq_lens.is_available();
+    (void)cu_seqlens_q.is_available();
     const bool write_lse = (out_lse != nullptr);
     auto results = inkling2_paged_attention_cuda_impl(
         q,
         *reinterpret_cast<array*>(k_pool_ptr),
         *reinterpret_cast<array*>(v_pool_ptr),
-        *reinterpret_cast<array*>(block_table_ptr),
-        *reinterpret_cast<array*>(seq_lens_ptr),
-        *reinterpret_cast<array*>(cu_seqlens_q_ptr),
+        block_table,
+        seq_lens,
+        cu_seqlens_q,
         *reinterpret_cast<array*>(k_scale_ptr),
         *reinterpret_cast<array*>(v_scale_ptr),
         rel_bias,
@@ -1778,6 +2146,11 @@ bool mlx_inkling2_paged_prefill_attention_forward(
           ? tr_raw
           : contiguous(tr_raw, false, s);
     }
+    const auto& block_table = *reinterpret_cast<array*>(block_table_ptr);
+    // Promote any already-completed prior-eval block_table to Status::available
+    // before eval_impl begins so eval_gpu takes the zero-sync fast path while
+    // still synchronizing on unscheduled/in-flight producers.
+    (void)block_table.is_available();
     const bool write_lse = (out_lse != nullptr);
     auto results = inkling2_paged_prefill_attention_cuda_impl(
         *reinterpret_cast<array*>(q_ptr),
@@ -1785,7 +2158,7 @@ bool mlx_inkling2_paged_prefill_attention_forward(
         *reinterpret_cast<array*>(v_pool_ptr),
         *reinterpret_cast<array*>(k_scale_ptr),
         *reinterpret_cast<array*>(v_scale_ptr),
-        *reinterpret_cast<array*>(block_table_ptr),
+        block_table,
         *reinterpret_cast<array*>(workspace_ptr),
         rel_bias,
         committed_tokens,
