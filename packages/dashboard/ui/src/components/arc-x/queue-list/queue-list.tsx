@@ -1,4 +1,4 @@
-import { ArrowUpToLine, FileText, Image as ImageIcon, Pencil, X } from 'lucide-react';
+import { ArrowUpToLine, FileText, Folder, Image as ImageIcon, Pencil, X } from 'lucide-react';
 import {
   useEffect,
   useLayoutEffect,
@@ -16,6 +16,7 @@ import { hasNonWhitespace } from '../../../lib/text-scan';
 import { Button } from '../../arc/button/button';
 import { Tooltip } from '../../arc/tooltip/tooltip';
 import { IconButton } from '../icon-button/icon-button';
+import { PathText } from '../path-text/path-text';
 import styles from './queue-list.module.css';
 
 export interface QueueListProps {
@@ -136,6 +137,15 @@ function Files({ item }: { item: QueuedMessage }): ReactElement | null {
   return (
     <span className={styles.files}>
       {item.files.map((file, i) => {
+        if (file.kind === 'folder') {
+          return (
+            <span key={i} className={styles.file}>
+              <Folder size={12} strokeWidth={1.75} aria-hidden="true" />
+              <span className={styles.fileName}>{file.name}</span>
+              <PathText path={file.path} keepEnd mono={false} className={styles.fileSize} />
+            </span>
+          );
+        }
         const Icon = file.kind === 'image' ? ImageIcon : FileText;
         const name = file.kind === 'image' ? CHAT.attach.image : file.name;
         return (

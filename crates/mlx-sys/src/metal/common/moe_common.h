@@ -1,12 +1,14 @@
 #pragma once
 #include <metal_stdlib>
 
-// Shared safe AOT MoE Metal scaffolding for Splash MoE and Inkling-2 MoE.
+// Shared safe AOT MoE Metal scaffolding for Splash MoE, Inkling-2 MoE, and Qwen4 MoE.
 //
 // NOTE: Do NOT place `#pragma clang fp contract(off)` at file scope in this
-// header, because `splash_moe/moe.metal` compiles without global FP contraction
-// disabled while Inkling-2 kernels require it. Any helper needing strict
-// no-FMA semantics scopes `#pragma clang fp contract(off)` inside its body.
+// header, because `splash_moe/moe.metal` and `qwen4/qwen4_moe.metal` compile
+// without global FP contraction disabled while Inkling-2 kernels require it.
+// Any helper needing strict no-FMA semantics scopes `#pragma clang fp contract(off)`
+// inside its body. Helpers that perform only loads, bitcasts, integer shifts, or
+// pure additions (no multiplies) are invariant to FP contraction.
 
 // Round a live tile row count up to the smallest supported NAX/MPP matmul
 // tile height (8, 16, or `tile_rows`).
@@ -49,6 +51,67 @@ inline float moe_read_f32(device const uchar *ptr, ulong idx, uint is_f32) {
     return reinterpret_cast<device const float *>(ptr)[idx];
   }
   return float(reinterpret_cast<device const bfloat *>(ptr)[idx]);
+}
+
+// Load 32 BF16 activations into two float4[4] packs using 4 parallel 128-bit
+// uint4 loads. Pure bitcast + exact BF16->FP32 widen (invariant to fp contract).
+inline void moe_load_bf16_32(
+    device const bfloat *src,
+    thread float4 (&x0)[4],
+    thread float4 (&x1)[4]) {
+  const device uint4 *p = reinterpret_cast<device const uint4 *>(src);
+  const uint4 a = p[0];
+  const uint4 b = p[1];
+  const uint4 c = p[2];
+  const uint4 d = p[3];
+  x0[0] = float4(as_type<bfloat4>(a.xy));
+  x0[1] = float4(as_type<bfloat4>(a.zw));
+  x0[2] = float4(as_type<bfloat4>(b.xy));
+  x0[3] = float4(as_type<bfloat4>(b.zw));
+  x1[0] = float4(as_type<bfloat4>(c.xy));
+  x1[1] = float4(as_type<bfloat4>(c.zw));
+  x1[2] = float4(as_type<bfloat4>(d.xy));
+  x1[3] = float4(as_type<bfloat4>(d.zw));
+}
+
+// Unpack 4 consecutive 5-bit unsigned codes (0..31) from the low 20 bits of
+// `bits20`. Pure integer bit manipulation (zero FP ops).
+inline uchar4 moe_unpack_q5_4(uint bits20) {
+  return uchar4(
+      uchar(bits20 & 31u),
+      uchar((bits20 >> 5u) & 31u),
+      uchar((bits20 >> 10u) & 31u),
+      uchar((bits20 >> 15u) & 31u));
+}
+
+// Unpack one 32-element RowMajor 5-bit group (5 uint32 words = 160 bits,
+// LSB-first) into 8 uchar4 registers. Pure integer bit manipulation.
+inline void moe_decode_q5_32_regs(const device uint *w_ptr, thread uchar4 (&cw)[8]) {
+  const uint w0 = w_ptr[0];
+  const uint w1 = w_ptr[1];
+  const uint w2 = w_ptr[2];
+  const uint w3 = w_ptr[3];
+  const uint w4 = w_ptr[4];
+  cw[0] = moe_unpack_q5_4(w0);
+  cw[1] = moe_unpack_q5_4((w0 >> 20u) | (w1 << 12u));
+  cw[2] = moe_unpack_q5_4(w1 >> 8u);
+  cw[3] = moe_unpack_q5_4((w1 >> 28u) | (w2 << 4u));
+  cw[4] = moe_unpack_q5_4((w2 >> 16u) | (w3 << 16u));
+  cw[5] = moe_unpack_q5_4(w3 >> 4u);
+  cw[6] = moe_unpack_q5_4((w3 >> 24u) | (w4 << 8u));
+  cw[7] = moe_unpack_q5_4(w4 >> 12u);
+}
+
+// Ordered simd_shuffle_down tree reduction across KLanes (power of 2 in 1..32).
+// Pure FP32 additions (no multiplies, invariant to `#pragma clang fp contract`).
+template <int KLanes>
+inline float moe_reduce_k_lanes(float v) {
+  if constexpr (KLanes >= 32) v += metal::simd_shuffle_down(v, 16);
+  if constexpr (KLanes >= 16) v += metal::simd_shuffle_down(v, 8);
+  if constexpr (KLanes >= 8)  v += metal::simd_shuffle_down(v, 4);
+  if constexpr (KLanes >= 4)  v += metal::simd_shuffle_down(v, 2);
+  if constexpr (KLanes >= 2)  v += metal::simd_shuffle_down(v, 1);
+  return v;
 }
 
 // Single-simdgroup (32-lane) exact FP32 sigmoid + optional bias + 5-step

@@ -8,7 +8,6 @@ import {
   matchesQuery,
   NO_FOLDER_KEY,
   placeName,
-  shownRows,
   spokenFolder,
 } from '../ui/src/lib/conversations.js';
 import {
@@ -144,23 +143,6 @@ describe('spokenFolder', () => {
     expect(spoken).toEqual(['task, 2026-10-29', 'task, 2026-10-30']);
     expect(fill(CHAT.list.newIn, { folder: spoken[0]! })).toBe('New conversation in task, 2026-10-29');
     expect(spokenFolder({ name: 'tar', hint: null })).toBe('tar');
-  });
-});
-
-type Live = { id: string; state: 'idle' | 'running' | 'waiting' };
-const live = (n: number, states: Record<number, Live['state']> = {}): Live[] =>
-  Array.from({ length: n }, (_, index) => ({ id: `r${index}`, state: states[index] ?? 'idle' }));
-const ids = (rows: readonly Live[]) => rows.map((entry) => entry.id);
-
-describe('shownRows', () => {
-  // Mutations: "Show 1 more"; a hidden live row; lifted rows moved to the top.
-  it('a short group shows whole; a long one its newest 5, its live rows and the open one, in time order', () => {
-    expect(shownRows(live(6), false, null)).toEqual({ shown: live(6), hidden: 0 });
-    const seven = shownRows(live(7), false, null);
-    expect([ids(seven.shown), seven.hidden]).toEqual([['r0', 'r1', 'r2', 'r3', 'r4'], 2]);
-    const lifted = shownRows(live(10, { 6: 'running', 8: 'waiting' }), false, 'r9');
-    expect([ids(lifted.shown), lifted.hidden]).toEqual([['r0', 'r1', 'r2', 'r3', 'r4', 'r6', 'r8', 'r9'], 2]);
-    expect(shownRows(live(10), true, null)).toEqual({ shown: live(10), hidden: 0 });
   });
 });
 

@@ -140,6 +140,8 @@ export interface ControlPanelBroker<Target> {
   generation(): number;
   /** Whether a CONTROL PANEL child is currently up. */
   running(): boolean;
+  /** Number of open turns reported by the live CONTROL PANEL child's last pong, or 0. */
+  openTurns(): number;
   /**
    * SIGTERM the child and resolve when it is gone, escalating after
    * `killGraceMs`. Awaited during quit: CONTROL PANEL owns the download manager, whose
@@ -543,6 +545,7 @@ export function createControlPanelBroker<Target>(
     attach,
     generation: () => generation,
     running: () => child !== null,
+    openTurns: () => watch?.open ?? 0,
     async dispose(): Promise<void> {
       if (disposed) return;
       disposed = true;

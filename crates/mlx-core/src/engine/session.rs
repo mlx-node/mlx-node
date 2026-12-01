@@ -33,8 +33,11 @@ use crate::engine::cache::IMAGE_CHANGE_RESTART_PREFIX;
 use crate::engine::decode::{DecodeLoopArgs, TurnStreaming, run_decode_loop};
 use crate::engine::finalize::compute_performance_metrics;
 use crate::engine::params::{ChatParams, generated_capacity_hint};
-use crate::engine::penalties::{ReasoningTracker, apply_all_penalties};
+use crate::engine::penalties::{
+    ReasoningTracker, apply_all_penalties, apply_suppressed_open_token,
+};
 use crate::engine::plan::{MediaCapabilities, MediaInputs, TurnPath, TurnPlan, TurnRequest};
+use crate::engine::prompt_parts::PendingPromptParts;
 use crate::engine::types::{ChatConfig, ChatResult};
 use crate::stream::Stream;
 use crate::tokenizer::ChatMessage;
@@ -75,6 +78,8 @@ pub(crate) struct AdmittedPagedTurn {
     pub images: Vec<Vec<u8>>,
     pub audio: Vec<Vec<u8>>,
     pub plan: TurnPlan,
+    /// The full render's count; `None` for a delta prompt.
+    pub prompt_parts: Option<PendingPromptParts>,
 }
 
 // =====================================================================
@@ -1019,7 +1024,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
         )));
     }
 
-    let (full_tokens, mut prefix_breakpoints) = backend.render_prompt_with_breakpoints(
+    let (full_tokens, mut prefix_breakpoints, prompt_parts) = backend.render_prompt_counted(
         &setup.tokenizer,
         &messages,
         &config,
@@ -1038,6 +1043,7 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
         None
     };
     let is_delta = live_continuation.is_some();
+    let prompt_parts = prompt_parts.filter(|_| !is_delta);
     let tokens = live_continuation.unwrap_or(full_tokens);
     if crate::inference_trace::enabled() {
         use sha2::{Digest, Sha256};
@@ -1098,7 +1104,9 @@ pub(crate) fn admit_paged_turn<B: ChatBackend>(
             streaming,
         },
     );
-    Ok(setup.admitted(config, tokens, prefix_breakpoints, images, audio, plan))
+    let mut admitted = setup.admitted(config, tokens, prefix_breakpoints, images, audio, plan);
+    admitted.prompt_parts = prompt_parts;
+    Ok(admitted)
 }
 
 /// [`admit_paged_turn`] for a turn whose tokens are given: no render, no
@@ -1179,6 +1187,7 @@ impl AdmissionSetup {
             images,
             audio,
             plan,
+            prompt_parts: None,
         }
     }
 }
@@ -1205,7 +1214,24 @@ fn chat_turn_core<B: ChatBackend>(
     streaming: Option<StreamingHooks<'_>>,
     turn_cancel: Option<&AtomicBool>,
 ) -> Result<Option<ChatResult>> {
-    let admitted = admit_paged_turn(backend, messages, config, turn_kind, streaming.is_some())?;
+    let mut admitted = admit_paged_turn(backend, messages, config, turn_kind, streaming.is_some())?;
+    let prompt_parts = admitted.prompt_parts.take();
+    if let Some(progress) = streaming.as_ref().and_then(|hooks| hooks.sink.progress()) {
+        progress.set_prompt_parts(prompt_parts.clone());
+    }
+    let mut out = run_admitted_turn(backend, admitted, streaming, turn_cancel)?;
+    if let (Some(result), Some(parts)) = (out.as_mut(), prompt_parts) {
+        result.prompt_parts = parts.settle(result.prompt_tokens);
+    }
+    Ok(out)
+}
+
+fn run_admitted_turn<B: ChatBackend>(
+    backend: &mut B,
+    admitted: AdmittedPagedTurn,
+    streaming: Option<StreamingHooks<'_>>,
+    turn_cancel: Option<&AtomicBool>,
+) -> Result<Option<ChatResult>> {
     let tokenizer = admitted.tokenizer;
     let eos_id = admitted.eos_id;
     let close = admitted.close;
@@ -1385,6 +1411,7 @@ fn chat_turn_core<B: ChatBackend>(
 
         // --- first-token sample ---
         let last_logits = apply_all_penalties(last_logits, &token_history, &p)?;
+        let last_logits = apply_suppressed_open_token(last_logits, &reasoning_tracker)?;
         let y = crate::sampling::sample(&last_logits, p.sampling_config)?;
         y.eval();
         if let Some(progress) = progress {
@@ -1818,9 +1845,10 @@ mod continuation_comparison_tests {
             Arc::new(tok)
         }
 
-        fn one_hot_1d(tok: u32) -> MxArray {
+        fn ranked_1d(first: u32, second: u32) -> MxArray {
             let mut v = vec![-100.0f32; VOCAB];
-            v[tok as usize] = 100.0;
+            v[first as usize] = 100.0;
+            v[second as usize] = 50.0;
             MxArray::from_float32(&v, &[VOCAB as i64]).unwrap()
         }
 
@@ -1836,21 +1864,43 @@ mod continuation_comparison_tests {
         }
 
         struct ScriptDecode {
-            tokens: Vec<u32>,
+            tokens: Vec<(u32, u32)>,
             cursor: usize,
+            supports_pipeline: bool,
+            lazy_forward_calls: Arc<AtomicUsize>,
         }
         impl DecodeStep for ScriptDecode {
             fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
-                let next = self.tokens.get(self.cursor).copied().unwrap_or(EOS);
+                let (first, second) = self
+                    .tokens
+                    .get(self.cursor)
+                    .copied()
+                    .unwrap_or((EOS, ANSWER));
                 self.cursor += 1;
-                Ok((one_hot_1d(next), false))
+                Ok((ranked_1d(first, second), false))
+            }
+            fn supports_token_pipeline(&self) -> bool {
+                self.supports_pipeline
+            }
+            fn forward_with_lazy_token(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                self.lazy_forward_calls.fetch_add(1, Ordering::Relaxed);
+                self.forward(input_ids)
+            }
+            fn commit_lazy_token(&mut self, _token_id: u32) -> Result<()> {
+                Ok(())
+            }
+            fn rollback_lazy_step(&mut self) -> Result<()> {
+                Ok(())
             }
         }
 
         struct MockOpenTokenFlatArBackend {
             tok: Arc<Qwen3Tokenizer>,
-            first_token: u32,
-            decode_tokens: Vec<u32>,
+            first_pair: (u32, u32),
+            decode_pairs: Vec<(u32, u32)>,
+            supports_pipeline: bool,
+            lazy_forward_calls: Arc<AtomicUsize>,
+            captured_generated: Arc<Mutex<Vec<u32>>>,
         }
 
         impl ChatBackend for MockOpenTokenFlatArBackend {
@@ -1901,18 +1951,21 @@ mod continuation_comparison_tests {
                 Ok(())
             }
             fn prefill(&mut self, _tokens: &[u32], _stream: Stream) -> Result<MxArray> {
-                Ok(one_hot_1d(self.first_token))
+                Ok(ranked_1d(self.first_pair.0, self.first_pair.1))
             }
             fn begin_decode(&mut self, _turn: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
                 Ok(ScriptDecode {
-                    tokens: self.decode_tokens.clone(),
+                    tokens: self.decode_pairs.clone(),
                     cursor: 0,
+                    supports_pipeline: self.supports_pipeline,
+                    lazy_forward_calls: self.lazy_forward_calls.clone(),
                 })
             }
             fn stream_emitter(&self) -> Box<dyn StreamEmitter> {
                 Box::new(DefaultStreamEmitter)
             }
             fn finalize_turn(&self, args: FinalizeArgs<'_>) -> Result<ChatResult> {
+                *self.captured_generated.lock().unwrap() = args.generated_tokens.to_vec();
                 Ok(ChatResult {
                     text: "ok".to_string(),
                     tool_calls: Vec::new(),
@@ -1930,6 +1983,7 @@ mod continuation_comparison_tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: None,
+                    prompt_parts: None,
                 })
             }
         }
@@ -1949,7 +2003,7 @@ mod continuation_comparison_tests {
             }]
         };
 
-        for (effort, expected_public, expect_budget_cut) in [
+        for (effort, expected_public, expect_zero_budget) in [
             (Some("none"), false, true),
             (Some("0"), false, true),
             (Some("0.0"), false, true),
@@ -1957,50 +2011,130 @@ mod continuation_comparison_tests {
             (Some("low"), true, false),
             (None, true, false),
         ] {
+            for supports_pipeline in [false, true] {
+                let cfg = ChatConfig {
+                    max_new_tokens: Some(4),
+                    temperature: Some(0.0),
+                    top_k: Some(0),
+                    top_p: Some(1.0),
+                    min_p: Some(0.0),
+                    max_consecutive_tokens: Some(0),
+                    max_ngram_repeats: Some(0),
+                    reasoning_effort: effort.map(str::to_string),
+                    ..ChatConfig::default()
+                };
+                let lazy_forward_calls = Arc::new(AtomicUsize::new(0));
+                let captured_generated = Arc::new(Mutex::new(Vec::new()));
+                let mut backend = MockOpenTokenFlatArBackend {
+                    tok: tok.clone(),
+                    first_pair: if expect_zero_budget {
+                        (OPEN, ANSWER)
+                    } else {
+                        (ANSWER, OPEN)
+                    },
+                    decode_pairs: if expect_zero_budget {
+                        vec![(OPEN, ANSWER), (OPEN, EOS)]
+                    } else {
+                        vec![(ANSWER, OPEN), (EOS, OPEN)]
+                    },
+                    supports_pipeline,
+                    lazy_forward_calls: lazy_forward_calls.clone(),
+                    captured_generated: captured_generated.clone(),
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+
+                // Sync flat AR session turn
+                let res = session_start(&mut backend, make_msg(), cfg.clone(), &cancel)
+                    .expect("flat AR sync turn");
+                assert_eq!(
+                    res.thinking_enabled, expected_public,
+                    "flat AR sync thinking_enabled mismatch for effort={effort:?}"
+                );
+                let sync_generated = captured_generated.lock().unwrap().clone();
+                assert_eq!(
+                    sync_generated,
+                    vec![ANSWER, ANSWER, EOS],
+                    "flat AR sync tokens mismatch for effort={effort:?}, supports_pipeline={supports_pipeline}"
+                );
+                if expect_zero_budget {
+                    assert!(!sync_generated.contains(&OPEN));
+                    assert!(!sync_generated.contains(&CLOSE));
+                    assert_eq!(res.reasoning_tokens, 0);
+                    assert_eq!(res.reasoning_close.as_deref(), None);
+                    assert_eq!(res.reasoning_cut_at, None);
+                    assert_eq!(
+                        lazy_forward_calls.load(Ordering::Relaxed),
+                        0,
+                        "zero-budget open-token suppression must disable lazy lookahead"
+                    );
+                }
+
+                // Streaming flat AR session turn
+                lazy_forward_calls.store(0, Ordering::Relaxed);
+                let sink = Sink {
+                    chunks: Mutex::new(Vec::new()),
+                };
+                session_start_stream(&mut backend, make_msg(), cfg, &sink, &cancel);
+                let chunks = sink.chunks.lock().unwrap();
+                let done = chunks.iter().find(|c| c.done).expect("terminal chunk");
+                assert_eq!(
+                    done.thinking_enabled,
+                    Some(expected_public),
+                    "flat AR streaming terminal thinking_enabled mismatch for effort={effort:?}"
+                );
+                let stream_generated = captured_generated.lock().unwrap().clone();
+                assert_eq!(
+                    stream_generated,
+                    vec![ANSWER, ANSWER, EOS],
+                    "flat AR stream tokens mismatch for effort={effort:?}, supports_pipeline={supports_pipeline}"
+                );
+                if expect_zero_budget {
+                    assert!(!stream_generated.contains(&OPEN));
+                    assert!(!stream_generated.contains(&CLOSE));
+                    assert_eq!(done.reasoning_close.as_deref(), None);
+                    assert_eq!(done.reasoning_cut_at, None);
+                    assert_eq!(lazy_forward_calls.load(Ordering::Relaxed), 0);
+                }
+            }
+        }
+
+        // Explicit thinking_token_budget = Some(0) with default reasoning_effort:
+        // opener ranked #1 on both prefill and decode must be masked on both
+        // serial and pipelined steppers.
+        for supports_pipeline in [false, true] {
             let cfg = ChatConfig {
                 max_new_tokens: Some(4),
                 temperature: Some(0.0),
                 top_k: Some(0),
                 top_p: Some(1.0),
                 min_p: Some(0.0),
-                reasoning_effort: effort.map(str::to_string),
+                max_consecutive_tokens: Some(0),
+                max_ngram_repeats: Some(0),
+                thinking_token_budget: Some(0),
                 ..ChatConfig::default()
             };
+            let lazy_forward_calls = Arc::new(AtomicUsize::new(0));
+            let captured_generated = Arc::new(Mutex::new(Vec::new()));
             let mut backend = MockOpenTokenFlatArBackend {
                 tok: tok.clone(),
-                first_token: if expect_budget_cut { OPEN } else { ANSWER },
-                decode_tokens: vec![ANSWER, EOS],
+                first_pair: (OPEN, ANSWER),
+                decode_pairs: vec![(OPEN, ANSWER), (OPEN, EOS)],
+                supports_pipeline,
+                lazy_forward_calls: lazy_forward_calls.clone(),
+                captured_generated: captured_generated.clone(),
             };
             let cancel = Arc::new(AtomicBool::new(false));
-
-            // Sync flat AR session turn
-            let res = session_start(&mut backend, make_msg(), cfg.clone(), &cancel)
-                .expect("flat AR sync turn");
-            assert_eq!(
-                res.thinking_enabled, expected_public,
-                "flat AR sync thinking_enabled mismatch for effort={effort:?}"
-            );
-            if expect_budget_cut {
-                assert_eq!(res.reasoning_close.as_deref(), Some("budget"));
-                assert_eq!(res.reasoning_cut_at, Some(0));
-            }
-
-            // Streaming flat AR session turn
-            let sink = Sink {
-                chunks: Mutex::new(Vec::new()),
-            };
-            session_start_stream(&mut backend, make_msg(), cfg, &sink, &cancel);
-            let chunks = sink.chunks.lock().unwrap();
-            let done = chunks.iter().find(|c| c.done).expect("terminal chunk");
-            assert_eq!(
-                done.thinking_enabled,
-                Some(expected_public),
-                "flat AR streaming terminal thinking_enabled mismatch for effort={effort:?}"
-            );
-            if expect_budget_cut {
-                assert_eq!(done.reasoning_close.as_deref(), Some("budget"));
-                assert_eq!(done.reasoning_cut_at, Some(0));
-            }
+            let res = session_start(&mut backend, make_msg(), cfg, &cancel)
+                .expect("flat AR budget=0 sync turn");
+            let generated = captured_generated.lock().unwrap().clone();
+            assert_eq!(generated, vec![ANSWER, ANSWER, EOS]);
+            assert!(!generated.contains(&OPEN));
+            assert!(!generated.contains(&CLOSE));
+            assert!(!res.thinking_enabled);
+            assert_eq!(res.reasoning_tokens, 0);
+            assert_eq!(res.reasoning_close, None);
+            assert_eq!(res.reasoning_cut_at, None);
+            assert_eq!(lazy_forward_calls.load(Ordering::Relaxed), 0);
         }
     }
 }

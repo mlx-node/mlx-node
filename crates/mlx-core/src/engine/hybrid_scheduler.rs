@@ -175,6 +175,31 @@ pub(crate) struct ScheduledVerifyCommit {
     pub keep: usize,
 }
 
+/// Per-step request for [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`].
+pub(crate) struct ScheduledSoloTreeVerifyRequest<'a> {
+    pub seq_id: SeqId,
+    pub anchor: u32,
+    pub first_position: u32,
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub token_history: &'a [u32],
+    pub params: &'a engine::params::ChatParams,
+    pub suppressed_open_token: Option<u32>,
+    pub stop_tokens: &'a [u32],
+    pub rng: &'a mut dyn rand::Rng,
+}
+
+/// Output of [`HybridSchedulerBackend::try_verify_scheduled_solo_tree`].
+pub(crate) struct ScheduledSoloTreeVerifyResult {
+    pub tree: engine::backend::DsparkTreeGreedyResult,
+    /// Deferred empty-row error when a non-root child node matched by the last
+    /// emitted token returned the `-1` sentinel (`SAMPLED_TREE_NO_DRAW`). Ignored
+    /// if post-walk stop/budget/repetition/cancel clamping already ended or cut
+    /// the cycle within `tree.emitted_tokens`; otherwise the caller aborts the
+    /// open tree cycle and fails the turn with this error.
+    pub trailing_empty_row_error: Option<String>,
+}
+
 #[cfg(test)]
 type TestValidateVerifyRowFn =
     Arc<dyn Fn(Option<&PagedKVCacheAdapter>, &ScheduledVerifyRow) -> Result<()> + Send + Sync>;
@@ -705,6 +730,32 @@ pub(crate) trait HybridSchedulerBackend: PagedBackend + Sized {
             "scheduled verification commit is unavailable",
         ))
     }
+    /// Attempt a single-cycle solo verify-tree step (up to `max_nodes <= 16` nodes)
+    /// when only one speculative decode row is active in the current scheduler step.
+    ///
+    /// Returning `Ok(None)` falls back seamlessly to the existing 1D speculative wave
+    /// without consuming `req.rng` or mutating KV/ShortConv state.
+    fn try_verify_scheduled_solo_tree(
+        &mut self,
+        _req: ScheduledSoloTreeVerifyRequest<'_>,
+    ) -> Result<Option<ScheduledSoloTreeVerifyResult>> {
+        Ok(None)
+    }
+    /// Commit the clamped accepted path from [`Self::try_verify_scheduled_solo_tree`].
+    fn commit_scheduled_solo_verify_tree(
+        &mut self,
+        _seq_id: SeqId,
+        _keep_nodes: &[usize],
+        _is_contiguous_prefix: bool,
+        _emitted_tokens: &[u32],
+    ) -> Result<()> {
+        Err(Error::from_reason(
+            "scheduled solo verify tree is unavailable",
+        ))
+    }
+    /// Abort and retract an uncommitted solo verify-tree cycle opened by
+    /// [`Self::try_verify_scheduled_solo_tree`].
+    fn abort_scheduled_solo_verify_tree(&mut self, _seq_id: SeqId) {}
     fn release_scheduled_speculation(&mut self, _seq_id: SeqId) {}
 
     fn replace_cached_token_history(&mut self, history: Vec<u32>);
@@ -1741,6 +1792,8 @@ pub(crate) struct ScheduledTurn<P> {
     /// its first step until its first decode step ran.
     pub(crate) draft_lane: Option<Reservation<'static>>,
     pub(crate) clock: TurnClock,
+    /// The admitted render's count; a sync reply settles it.
+    pub(crate) prompt_parts: Option<engine::prompt_parts::PendingPromptParts>,
 }
 
 /// A scheduled request's clocks: what held it before its first tokens
@@ -2239,7 +2292,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             logits,
             &turn.token_history,
             &turn.payload.params,
-        ) {
+        )
+        .and_then(|logits| {
+            engine::penalties::apply_suppressed_open_token(logits, &turn.payload.reasoning_tracker)
+        }) {
             Ok(logits) => logits,
             Err(error) => return Ok(Self::fail(turn, row, error)),
         };
@@ -2368,6 +2424,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                 logits,
                 &turn.token_history,
                 &turn.payload.params,
+            )?;
+            logits = engine::penalties::apply_suppressed_open_token(
+                logits,
+                &turn.payload.reasoning_tracker,
             )?;
             turn.payload.profiler.end();
             turn.payload.profiler.begin("sample");
@@ -2523,6 +2583,7 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                     turn.payload.reasoning_tracker.observe_token(row.token_id);
             }
         }
+        let mut any_suppressed_open = false;
         let greedy_wave = work
             .iter()
             .filter(|row| row.batch_index.is_some())
@@ -2537,6 +2598,14 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
                             row.seq_id
                         ))
                     })?;
+                if turn
+                    .payload
+                    .reasoning_tracker
+                    .suppressed_open_token()
+                    .is_some()
+                {
+                    any_suppressed_open = true;
+                }
                 Ok((
                     &turn.payload.params,
                     turn.payload.reasoning_tracker.ending(),
@@ -2545,7 +2614,10 @@ impl<B: HybridSchedulerBackend> HybridStepExecutor<'_, B> {
             .collect::<Result<Vec<_>>>()?;
         let sampled_forward = greedy_wave.iter().all(|(_, forced)| !forced);
         let greedy_tokens = match &logits {
-            Ok(Some(logits)) if engine::batch_sampling::can_batch_greedy_wave(greedy_wave) => {
+            Ok(Some(logits))
+                if !any_suppressed_open
+                    && engine::batch_sampling::can_batch_greedy_wave(greedy_wave) =>
+            {
                 engine::batch_sampling::batch_greedy_tokens_or_fallback(logits)
             }
             _ => Ok(None),
@@ -4646,6 +4718,26 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
         );
         turn.payload.generated_tokens.pop();
         repetition.is_some()
+    }
+
+    /// Read-only view of a currently running scheduled turn, for family-specific
+    /// `claim_step_rows` headroom checks.
+    pub(crate) fn running_turn(
+        &self,
+        seq_id: SeqId,
+    ) -> Option<&TurnState<ScheduledTurn<B::PrefixState>>> {
+        self.scheduler
+            .running()
+            .iter()
+            .find(|turn| turn.seq_id == seq_id)
+    }
+
+    /// Whether `seq_id` is a running decode turn whose un-emitted pending seed
+    /// token already ends the turn (so this step writes 0 KV rows).
+    pub(crate) fn decode_row_pending_ends_turn(&mut self, seq_id: SeqId) -> bool {
+        self.scheduler
+            .running_turn_mut(seq_id)
+            .is_some_and(Self::pending_ends_turn)
     }
 
     /// Splash `Engine::prepare`'s claims: in plan order each row grows its
@@ -6857,6 +6949,10 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 state.wrapping_mul(0x100_0000_01B3) ^ u64::from(byte)
             })
         });
+        let prompt_parts = admitted.prompt_parts;
+        if let Some(progress) = response.sink().and_then(|sink| sink.progress()) {
+            progress.set_prompt_parts(prompt_parts.clone());
+        }
         let payload = ScheduledTurn {
             owner_id,
             scheduled_speculation: matches!(
@@ -6922,6 +7018,7 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                 ttft,
                 ..TurnClock::default()
             },
+            prompt_parts,
         };
         let prompt_len = admitted.tokens.len() as u32;
         let cached_prefix = payload.prefix.effective_cached_prefix_len() as u32;
@@ -7940,7 +8037,14 @@ impl<B: HybridSchedulerBackend> HybridSchedulerState<B> {
                     Err(Error::from_reason(engine::session::CHAT_SESSION_CANCELLED))
                 } else {
                     match outcome {
-                        Ok(TurnOutput::Complete(result)) => Ok(*result),
+                        Ok(TurnOutput::Complete(mut result)) => {
+                            result.prompt_parts = turn
+                                .payload
+                                .prompt_parts
+                                .as_ref()
+                                .and_then(|parts| parts.settle(result.prompt_tokens));
+                            Ok(*result)
+                        }
                         Ok(TurnOutput::Streamed) => Err(Error::from_reason(format!(
                             "{} scheduler returned streamed output for a sync turn",
                             B::SCHEDULER_NAME
@@ -9490,7 +9594,7 @@ pub(crate) mod tests {
         use crate::disk_tier::DiskTierOptions;
         use crate::models::gemma4::dspark_decode::tests::tiny_qwen_tokenizer;
         use crate::models::inkling2::config::Inkling2Config;
-        use crate::models::inkling2::dflash2::Inkling2VerifyTreePolicy;
+        use crate::models::inkling2::dflash2::{Inkling2VerifyTreeMode, Inkling2VerifyTreePolicy};
         use crate::models::inkling2::dspark::{
             Inkling2DsparkDraftConfig, Inkling2DsparkModel, Inkling2MarkovHead,
         };
@@ -9762,6 +9866,7 @@ pub(crate) mod tests {
                 images: Vec::new(),
                 audio: Vec::new(),
                 plan,
+                prompt_parts: None,
             };
             let owner_id = format!("owner-{label}-{streaming}");
             let seq_id = state.next_seq_id;
@@ -9816,7 +9921,8 @@ pub(crate) mod tests {
             }
         };
 
-        let expected_tree = Inkling2VerifyTreePolicy::from_env().tree_path_active();
+        let policy = Inkling2VerifyTreePolicy::from_env();
+        let expected_tree = policy.tree_path_active();
         if std::env::var_os("MLX_INKLING2_VERIFY_TREE").is_none() {
             assert!(
                 expected_tree,
@@ -9871,6 +9977,8 @@ pub(crate) mod tests {
                 false,
                 "dflash2-greedy-pinned-depth-6",
             );
+            let expected_sampled_tree = policy.mode == Inkling2VerifyTreeMode::Always
+                && crate::models::inkling2::sampled_tree::sampled_tree_active();
             check_turn(
                 &mut dflash_state,
                 ChatConfig {
@@ -9878,7 +9986,7 @@ pub(crate) mod tests {
                     ..base_greedy.clone()
                 },
                 streaming,
-                false,
+                expected_sampled_tree,
                 "dflash2-sampled",
             );
             check_turn(
@@ -9888,8 +9996,19 @@ pub(crate) mod tests {
                     ..base_greedy.clone()
                 },
                 streaming,
-                false,
+                expected_sampled_tree,
                 "dflash2-default-temp-sampled",
+            );
+            check_turn(
+                &mut dflash_state,
+                ChatConfig {
+                    temperature: Some(1.0),
+                    top_k: Some(512),
+                    ..base_greedy.clone()
+                },
+                streaming,
+                false,
+                "dflash2-sampled-topk-over-256",
             );
             check_turn(
                 &mut dflash_state,
@@ -10367,6 +10486,244 @@ pub(crate) mod tests {
         }
     }
 
+    /// Serving regression test: under default `Inkling2VerifyTreeMode::Auto` (with
+    /// `MLX_INKLING2_SAMPLED_TREE` enabled), a streaming sampled Inkling2 DFlash2
+    /// turn (`owner-a`, `T=1.0`, `enable_mtp=true`) MUST stay on the multi-lane
+    /// scheduler so a second owner (`owner-b`) arriving mid-turn after `owner-a`
+    /// has already begun streaming is admitted immediately and makes progress
+    /// concurrently without waiting for `owner-a` to finish (zero HOL blocking).
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn inkling2_dflash2_auto_sampled_staggered_arrival_no_mid_turn_hol_blocking() {
+        use crate::models::inkling2::dflash2::{
+            Inkling2VerifyTreeMode, TEST_VERIFY_TREE_MODE_OVERRIDE,
+        };
+        use crate::models::inkling2::sampled_tree::TEST_SAMPLED_TREE_OVERRIDE;
+        use crate::models::inkling2::scheduler::tests::build_synthetic_dflash2_inner_with_window;
+        use crate::tokenizer::ChatMessage;
+
+        if !crate::engine::persistence::compiled_forward_backend_available() {
+            return;
+        }
+
+        struct AutoSampledGuard {
+            prev_mode: Option<Inkling2VerifyTreeMode>,
+            prev_sampled: Option<bool>,
+        }
+        impl AutoSampledGuard {
+            fn enter() -> Self {
+                Self {
+                    prev_mode: TEST_VERIFY_TREE_MODE_OVERRIDE
+                        .with(|c| c.replace(Some(Inkling2VerifyTreeMode::Auto))),
+                    prev_sampled: TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.replace(Some(true))),
+                }
+            }
+        }
+        impl Drop for AutoSampledGuard {
+            fn drop(&mut self) {
+                TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.set(self.prev_mode));
+                TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.set(self.prev_sampled));
+            }
+        }
+
+        let _guard = AutoSampledGuard::enter();
+
+        // Configure a 2-axis synthetic embedding + lm_head on the zero-residual backbone:
+        // - Prompt terminates with `<|end_message|>` (axis 1) -> predicts `<|content_text|>`
+        //   (logit ~14.6 vs 0.0) so `InklingStreamParser` opens `Content` state on token 1
+        //   instead of buffering text in `MessageHeader` until turn flush.
+        // - Every other token (axis 0, including `<|content_text|>` and `'a'`) -> predicts
+        //   token 65 (`'a'`, logit ~14.6 vs 0.0) so `min_p = 0.05` eliminates EOS
+        //   deterministically while streaming visible `'a'` deltas immediately mid-turn.
+        let mut inner = build_synthetic_dflash2_inner_with_window(512, Some(65), 64, 4);
+        {
+            use crate::array::{DType, MxArray};
+            use crate::models::quantized_linear::LinearProj;
+            use crate::nn::{Embedding, Linear};
+            use crate::tools::inkling::{CONTENT_TEXT, END_MESSAGE};
+
+            let tok = inner.tokenizer.as_ref().expect("synthetic tokenizer");
+            let end_msg_id = tok
+                .inner()
+                .token_to_id(END_MESSAGE)
+                .expect("END_MESSAGE id") as usize;
+            let content_text_id = tok
+                .inner()
+                .token_to_id(CONTENT_TEXT)
+                .expect("CONTENT_TEXT id") as usize;
+            let d = inner.config.hidden_size;
+            let vocab = inner.config.vocab_size;
+
+            let mut emb_vals = vec![0.0f32; vocab * d];
+            for row in 0..vocab {
+                if row == end_msg_id {
+                    emb_vals[row * d + 1] = 1.0;
+                } else {
+                    emb_vals[row * d] = 1.0;
+                }
+            }
+            let emb_w = MxArray::from_float32(&emb_vals, &[vocab as i64, d as i64])
+                .expect("emb_w")
+                .astype(DType::BFloat16)
+                .expect("emb_w bf16");
+            inner.embed_tokens = Embedding::from_weight(&emb_w).expect("Embedding::from_weight");
+
+            let mut lm_vals = vec![0.0f32; vocab * d];
+            lm_vals[65 * d] = 1.0;
+            lm_vals[content_text_id * d + 1] = 1.0;
+            let lm_w = MxArray::from_float32(&lm_vals, &[vocab as i64, d as i64])
+                .expect("lm_w")
+                .astype(DType::BFloat16)
+                .expect("lm_w bf16");
+            inner.lm_head =
+                LinearProj::Standard(Linear::from_weights(&lm_w, None).expect("lm_head"));
+            inner.lm_head_bf16_unpadded = Some(lm_w);
+        }
+        let mut state = HybridSchedulerState::new(inner).expect("dflash2 scheduler");
+
+        let user_msg = |text: &str| {
+            vec![ChatMessage {
+                role: "user".to_string(),
+                content: text.to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                is_error: None,
+                reasoning_content: None,
+                thinking_enabled: None,
+                images: None,
+                audio: None,
+            }]
+        };
+        let sampled_cfg = |owner: &str, max_tokens: i32| ChatConfig {
+            enable_mtp: Some(true),
+            max_new_tokens: Some(max_tokens),
+            temperature: Some(1.0),
+            top_p: Some(1.0),
+            top_k: Some(0),
+            min_p: Some(0.05),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+            cache_owner_id: Some(owner.to_string()),
+            ..ChatConfig::default()
+        };
+        let make_stream = |text: &str, config: ChatConfig| {
+            let (stream_tx, rx) = crate::model_thread::stream_channel(128);
+            let cmd = ChatCmd::StreamSessionStart {
+                messages: user_msg(text),
+                config,
+                stream_tx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            (cmd, rx)
+        };
+
+        // Give owner-a enough output budget to remain active across multiple
+        // concurrent 2-lane waves even when solo sampled VerifyTree emits up to
+        // 16 tokens/cycle while owner-b prepares and prefills under heavy GPU load.
+        let (cmd_a, mut rx_a) = make_stream("first sampled turn", sampled_cfg("owner-a", 128));
+        assert!(
+            !state.chat_requires_barrier(&cmd_a),
+            "solo sampled Auto Inkling2 DFlash2 turn must stay on scheduled lane (no barrier)"
+        );
+        state.receive(ModelCommand::from_chat(cmd_a));
+
+        let (_cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut a_tokens = 0usize;
+        let mut a_done = false;
+        let mut a_finish_reason: Option<String> = None;
+        for _ in 0..32 {
+            assert!(matches!(state.drive(&mut cmd_rx), LoopControl::Continue));
+            while let Ok(item) = rx_a.try_recv() {
+                let chunk = item.expect("owner-a stream chunk");
+                if chunk.done {
+                    a_done = true;
+                    a_finish_reason = chunk.finish_reason;
+                } else {
+                    a_tokens += 1;
+                }
+            }
+            if a_tokens > 0 {
+                break;
+            }
+        }
+        assert!(
+            a_tokens > 0 && !a_done,
+            "owner-a must have emitted streaming tokens while still in progress (tokens={a_tokens}, done={a_done})"
+        );
+        assert_eq!(
+            state.scheduler.running_len(),
+            1,
+            "owner-a must remain actively running on a scheduled lane"
+        );
+        assert!(
+            !state.scheduler.has_pending_control(),
+            "owner-a must not have queued an exclusive barrier"
+        );
+
+        // Now submit owner-b while owner-a is mid-stream.
+        let (cmd_b, mut rx_b) = make_stream("staggered second turn", sampled_cfg("owner-b", 32));
+        assert!(
+            !state.chat_requires_barrier(&cmd_b),
+            "second sampled Auto Inkling2 DFlash2 turn must also stay on scheduled lane"
+        );
+        state.receive(ModelCommand::from_chat(cmd_b));
+
+        let mut b_tokens = 0usize;
+        let mut b_done = false;
+        let mut b_finish_reason: Option<String> = None;
+        let mut saw_concurrent_running = false;
+        let mut b_emitted_while_a_active = false;
+        for _ in 0..256 {
+            if a_done
+                && b_done
+                && !state.scheduler.has_work()
+                && state.pending.is_empty()
+                && state.prepared_waiting.is_none()
+            {
+                break;
+            }
+            assert!(matches!(state.drive(&mut cmd_rx), LoopControl::Continue));
+            if !a_done && !b_done && state.scheduler.running_len() == 2 {
+                saw_concurrent_running = true;
+            }
+            while let Ok(item) = rx_a.try_recv() {
+                let chunk = item.expect("owner-a stream chunk");
+                if chunk.done {
+                    a_done = true;
+                    a_finish_reason = chunk.finish_reason;
+                } else {
+                    a_tokens += 1;
+                }
+            }
+            while let Ok(item) = rx_b.try_recv() {
+                let chunk = item.expect("owner-b stream chunk");
+                if chunk.done {
+                    b_done = true;
+                    b_finish_reason = chunk.finish_reason;
+                } else {
+                    b_tokens += 1;
+                    if !a_done {
+                        b_emitted_while_a_active = true;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            saw_concurrent_running,
+            "owner-a and staggered owner-b must execute concurrently on 2 scheduled lanes"
+        );
+        assert!(
+            b_emitted_while_a_active,
+            "owner-b must stream tokens while owner-a is still active (no mid-turn HOL blocking)"
+        );
+        assert!(a_done && b_done, "both sampled turns must finish cleanly");
+        assert_eq!(a_finish_reason.as_deref(), Some("length"));
+        assert_eq!(b_finish_reason.as_deref(), Some("length"));
+        assert!(a_tokens > 0 && b_tokens > 0);
+    }
+
     #[test]
     fn inkling2_sampled_adaptive_scheduled_vs_qwen35_exclusive() {
         use std::collections::HashMap;
@@ -10375,6 +10732,9 @@ pub(crate) mod tests {
         use crate::disk_tier::DiskTierOptions;
         use crate::models::gemma4::dspark_decode::tests::tiny_qwen_tokenizer;
         use crate::models::inkling2::config::Inkling2Config;
+        use crate::models::inkling2::dflash2::{
+            Inkling2VerifyTreeMode, TEST_VERIFY_TREE_MODE_OVERRIDE,
+        };
         use crate::models::inkling2::dspark::{
             Inkling2DsparkDraftConfig, Inkling2DsparkModel, Inkling2MarkovHead,
         };
@@ -10395,6 +10755,16 @@ pub(crate) mod tests {
         ) {
             return;
         }
+
+        struct AutoModeGuard(Option<Inkling2VerifyTreeMode>);
+        impl Drop for AutoModeGuard {
+            fn drop(&mut self) {
+                TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+        let _auto_mode = AutoModeGuard(
+            TEST_VERIFY_TREE_MODE_OVERRIDE.with(|c| c.replace(Some(Inkling2VerifyTreeMode::Auto))),
+        );
 
         let make_inkling2 = |with_dflash2: bool, with_dspark: bool| {
             let d = 256usize;
@@ -10632,6 +11002,7 @@ pub(crate) mod tests {
                     images: Vec::new(),
                     audio: Vec::new(),
                     plan,
+                    prompt_parts: None,
                 }
             };
 
@@ -10750,15 +11121,21 @@ pub(crate) mod tests {
                 inkling_state.owner_sequences.remove(&ink_owner);
                 inkling_state.owner_states.remove(&ink_owner);
 
-                // (b) Inkling2 DFlash2 + default `mtp_adaptive_depth=None` (resolves `false`): scheduled.
+                // (b) Inkling2 DFlash2 + default `mtp_adaptive_depth=None` (resolves `false`):
+                //     stays on the multi-lane scheduler under default `Auto` mode (zero mid-turn
+                //     HOL blocking), only routing to exclusive VerifyTree under explicit `Always`.
                 assert!(
                     !inkling_dflash2_state
                         .adaptive_requires_exclusive_lane(&df2_default_params, streaming),
                     "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must stay scheduled"
                 );
                 assert!(
+                    !inkling_dflash2_state.chat_requires_barrier_with_concurrency(&cmd, true),
+                    "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must stay scheduled under concurrent demand"
+                );
+                assert!(
                     !inkling_dflash2_state.chat_requires_barrier(&cmd),
-                    "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must not require barrier"
+                    "Inkling2 DFlash2 sampled default mtp_adaptive_depth=None (temp={temperature:?}, streaming={streaming}) must stay scheduled under default Auto mode"
                 );
                 let df2_plan = TurnPlan::resolve(
                     inkling_dflash2_state.inner.execution_plan(),
@@ -12865,6 +13242,7 @@ pub(crate) mod tests {
                     use_paged_attention: true,
                     decoder: engine::plan::DecoderPlan::Autoregressive,
                 },
+                prompt_parts: None,
             },
             response: ScheduledReply::Sync(reply),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -17631,6 +18009,7 @@ mod coalesce_tests {
                 use_paged_attention: true,
                 decoder: engine::plan::DecoderPlan::Autoregressive,
             },
+            prompt_parts: None,
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -19471,6 +19850,7 @@ mod dual_lane_session_start_tests {
                 public_raw_text: None,
                 cached_tokens: 0,
                 performance: None,
+                prompt_parts: None,
             })))
         }
     }

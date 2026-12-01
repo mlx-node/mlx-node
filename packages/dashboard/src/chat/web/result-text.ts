@@ -52,10 +52,36 @@ export interface WebSearchItem {
 
 export type WebResult =
   | { kind: 'search'; provider: WebSearchProvider; results: WebSearchItem[] }
-  | { kind: 'page'; provider: WebFetchProvider; url: string; title: string; cut: boolean; text: string }
+  | {
+      kind: 'page';
+      provider: WebFetchProvider;
+      url: string;
+      title: string;
+      /** More of the page follows this text. */
+      cut: boolean;
+      /** Where this text sits in the whole page; null when it is the whole page or an old fixed-length cut. */
+      part: PagePart | null;
+      text: string;
+    }
   | { kind: 'error'; code: WebErrorCode; provider: WebFetchProvider | 'none'; sentence: string };
 
+/** Characters `start` to `end` of a page of `total`, counted on the cleaned text. */
+export interface PagePart {
+  start: number;
+  end: number;
+  total: number;
+}
+
+/** The note of a page cut before `offset` existed; stored transcripts still hold it. */
 export const PAGE_CUT_NOTE = 'note: cut at 12000 characters';
+const PART_PREFIX = 'part: characters ';
+const PART_NEXT = '; next offset ';
+const PART_LAST = '; end of page';
+
+function partLine(part: PagePart): string {
+  const span = `${PART_PREFIX}${part.start}-${part.end} of ${part.total}`;
+  return part.end < part.total ? `${span}${PART_NEXT}${part.end}` : `${span}${PART_LAST}`;
+}
 
 /** Line breaks and tabs become one space each, so a field can never add a line. */
 function oneLine(text: string): string {
@@ -87,10 +113,10 @@ export function formatSearchText(
 
 export function formatPageText(
   provider: WebFetchProvider,
-  page: { url: string; title: string; cut: boolean; text: string },
+  page: { url: string; title: string; part: PagePart | null; text: string },
 ): string {
   const head = [`WEB_PAGE provider=${provider} url=${oneLine(page.url)}`, `title: ${oneLine(page.title)}`];
-  if (page.cut) head.push(PAGE_CUT_NOTE);
+  if (page.part !== null) head.push(partLine(page.part));
   return `${head.join('\n')}\n\n${page.text}`;
 }
 
@@ -125,6 +151,32 @@ function count(text: string): number | null {
     if (c < 48 || c > 57) return null;
   }
   return Number(text);
+}
+
+/** A decimal integer of up to 9 digits without a leading zero (0 itself is fine), else null. */
+function offsetCount(text: string): number | null {
+  if (text === '' || text.length > 9 || (text.length > 1 && text[0] === '0')) return null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 48 || c > 57) return null;
+  }
+  return Number(text);
+}
+
+/** The part line exactly as {@link partLine} writes it, else null. */
+function parsePart(line: string): PagePart | null {
+  const rest = after(line, PART_PREFIX);
+  if (rest === null) return null;
+  const dash = rest.indexOf('-');
+  const of = rest.indexOf(' of ');
+  const semi = rest.indexOf(';');
+  if (dash === -1 || of === -1 || semi === -1 || !(dash < of && of < semi)) return null;
+  const start = offsetCount(rest.slice(0, dash));
+  const end = offsetCount(rest.slice(dash + 1, of));
+  const total = offsetCount(rest.slice(of + 4, semi));
+  if (start === null || end === null || total === null || start > end || end > total) return null;
+  const part = { start, end, total };
+  return partLine(part) === line ? part : null;
 }
 
 function after(line: string, prefix: string): string | null {
@@ -178,15 +230,17 @@ export function parseWebResultText(text: string): WebResult | null {
     const title = after(lines[0] ?? '', 'title: ');
     if (title === null) return null;
     let at = 1;
-    const cut = lines[at] === PAGE_CUT_NOTE;
-    if (cut) at += 1;
+    const oldCut = lines[at] === PAGE_CUT_NOTE;
+    const part = oldCut ? null : parsePart(lines[at] ?? '');
+    if (oldCut || part !== null) at += 1;
     if (lines[at] !== '') return null;
     return {
       kind: 'page',
       provider: provider as WebFetchProvider,
       url,
       title,
-      cut,
+      cut: oldCut || (part !== null && part.end < part.total),
+      part,
       text: lines.slice(at + 1).join('\n'),
     };
   }

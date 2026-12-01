@@ -6,6 +6,7 @@ import { Badge } from '../../components/arc/badge/badge';
 import { CopyButton } from '../../components/arc/copy-button/copy-button';
 import { Drawer, DrawerContent } from '../../components/arc/drawer/drawer';
 import SegmentedControl from '../../components/arc/segmented-control/segmented-control';
+import type { CodeLang } from '../../lib/code-lang';
 import type { SystemOneMode } from '../../lib/system-one';
 import styles from './system-one.module.css';
 
@@ -94,6 +95,7 @@ export function ApiGuideDrawer({
         : lang === 'curl'
           ? 'cURL snippet'
           : '@mlx-node/lm in-process SDK snippet';
+  const activeLanguage: CodeLang = lang === 'python' ? 'python' : lang === 'curl' ? 'shell' : 'typescript';
   const tips = mode === 'decide' ? DECIDE_TIPS : EXTRACT_TIPS;
 
   return (
@@ -177,7 +179,7 @@ export function ApiGuideDrawer({
               />
             </div>
 
-            <CodePanel code={activeCode} label={activeLabel} wrap maxLines={22} />
+            <CodePanel code={activeCode} label={activeLabel} language={activeLanguage} ownText wrap maxLines={22} />
 
             {lang === 'sdk' ? (
               <p className={styles.apiCmdHint}>

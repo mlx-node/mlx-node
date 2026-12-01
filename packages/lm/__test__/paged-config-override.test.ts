@@ -264,6 +264,7 @@ describe('PagedConfigOverrideManager persist-paged-cache', () => {
     expect([...CHAT_FAMILY_IDS].sort()).toEqual(
       [
         'qwen3',
+        'qwen3_moe',
         'qwen3_5',
         'qwen3_5_moe',
         'qwen4_exp',

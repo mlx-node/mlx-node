@@ -15,12 +15,16 @@
   height: var(--shell-titlebar-height);
   box-sizing: border-box;
   align-items: center;
-  padding-right: 12px;
+  padding-inline: 12px;
   gap: 6px;
   border-bottom: 1px solid var(--border);
   background: var(--shell-chrome);
   grid-column: 1 / -1;
   grid-row: 1;
+}
+
+.titlebar[data-inset-lights] {
+  padding-left: 0;
   -webkit-app-region: drag;
 }
 
@@ -201,6 +205,9 @@
 
 .dragStrip {
   height: var(--shell-titlebar-height);
+}
+
+.dragStrip[data-inset-lights] {
   padding-left: 78px;
   -webkit-app-region: drag;
 }

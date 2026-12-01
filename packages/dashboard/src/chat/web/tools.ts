@@ -11,7 +11,7 @@ import { exaFetch, exaSearch } from './adapters/exa.js';
 import { firecrawlFetch } from './adapters/firecrawl.js';
 import { type AdapterContext, PROVIDER_ORIGINS, type SearchArgs } from './http.js';
 import { ledgerAllows, readLedgerFile } from './ledger-file.js';
-import { redactKeys } from './normalize.js';
+import { PAGE_MAX_CHARS, redactKeys } from './normalize.js';
 import { formatErrorText, type WebFetchProvider, type WebSearchProvider } from './result-text.js';
 import { fetchAllowed, forwardedAddress } from './url-policy.js';
 
@@ -39,12 +39,21 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'web_fetch',
-    description: 'Read one web page. Returns its main text as Markdown, cut to a fixed length.',
+    description:
+      'Read one web page. Returns its main text as Markdown, 12000 characters at a time. When the result says "next offset N", call again with the same url and offset N to read on.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['url'],
-      properties: { url: { type: 'string', maxLength: 2048, description: 'Full https address' } },
+      properties: {
+        url: { type: 'string', maxLength: 2048, description: 'Full https address' },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          maximum: PAGE_MAX_CHARS,
+          description: 'Character to start at, from "next offset" of the last result. Default 0.',
+        },
+      },
     },
   },
 ] as const;
@@ -131,12 +140,28 @@ export function searchArgs(args: unknown): SearchArgs | null {
 }
 
 /** The address to read, without its fragment, or null for a missing, empty or over-long one. */
-export function fetchArgs(args: unknown): { url: string } | null {
+export function fetchArgs(args: unknown): { url: string; offset: number } | null {
   const r = record(args);
   if (r === null || typeof r.url !== 'string') return null;
   const url = forwardedAddress(r.url);
   if (url === '' || url.length > MAX_URL_CHARS) return null;
-  return { url };
+  const offset = offsetOf(r.offset);
+  return offset === null ? null : { url, offset };
+}
+
+/** A whole number from 0 to {@link PAGE_MAX_CHARS}, also when a model writes it as digits in a string; absent is 0. */
+function offsetOf(value: unknown): number | null {
+  if (value === undefined || value === null) return 0;
+  let n: number;
+  if (typeof value === 'number') n = value;
+  else if (typeof value === 'string' && value !== '' && value.length <= 9) {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      if (c < 48 || c > 57) return null;
+    }
+    n = Number(value);
+  } else return null;
+  return Number.isInteger(n) && n >= 0 && n <= PAGE_MAX_CHARS ? n : null;
 }
 
 /** Every occurrence of a key is replaced: a provider may echo it. */
@@ -163,12 +188,13 @@ const SEARCH: Readonly<Record<WebSearchProvider, (args: SearchArgs, ctx: Adapter
   brave: braveSearch,
 };
 
-const FETCH: Readonly<Record<WebFetchProvider, (url: string, ctx: AdapterContext) => Promise<string>>> = {
-  exa: exaFetch,
-  deepseek: deepseekFetch,
-  brave: braveFetch,
-  firecrawl: firecrawlFetch,
-};
+const FETCH: Readonly<Record<WebFetchProvider, (url: string, ctx: AdapterContext, offset: number) => Promise<string>>> =
+  {
+    exa: exaFetch,
+    deepseek: deepseekFetch,
+    brave: braveFetch,
+    firecrawl: firecrawlFetch,
+  };
 
 export class WebTools {
   private inFlight = 0;
@@ -201,7 +227,7 @@ export class WebTools {
     if (!fetchAllowed(parsed.url)) return formatErrorText('blocked', provider);
     if (!ledgerAllows(readLedgerFile(this.config.ledgerFile), parsed.url)) return formatErrorText('blocked', provider);
     const ctx = this.context(provider, this.config.fetchKey);
-    return this.run(provider, () => FETCH[provider](parsed.url, ctx));
+    return this.run(provider, () => FETCH[provider](parsed.url, ctx, parsed.offset));
   }
 
   private context(provider: WebFetchProvider, key: string): AdapterContext {

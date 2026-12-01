@@ -6,12 +6,29 @@
 
 import { useCallback, useRef, useSyncExternalStore } from 'react';
 
-import { createConversationStore, type ConversationSnapshot, type ConversationStore } from '../../lib/chat-store';
+import {
+  createConversationStore,
+  type ConversationSnapshot,
+  type ConversationState,
+  type ConversationStore,
+} from '../../lib/chat-store';
 import type { ConversationEvent } from '../../lib/chat-types';
 
 const stores = new Map<string, ConversationStore>();
 const arrivals = new Map<string, number>();
 const EMPTY: ConversationSnapshot = { state: null, gone: null };
+/** The state an `ops` event moves. */
+const TRANSCRIPT: ReadonlySet<string> = new Set(['seq', 'entries', 'turns', 'contextUsed']);
+
+/** Whether `next` differs from `prev` in the transcript alone. */
+function transcriptOnly(prev: ConversationSnapshot, next: ConversationSnapshot): boolean {
+  const before = prev.state;
+  const after = next.state;
+  if (before === null || after === null || prev.gone !== next.gone) return prev === next;
+  return (Object.keys(after) as (keyof ConversationState)[]).every(
+    (key) => TRANSCRIPT.has(key) || Object.is(before[key], after[key]),
+  );
+}
 
 function storeFor(id: string): ConversationStore {
   let store = stores.get(id);
@@ -61,15 +78,27 @@ export interface ConversationView extends ConversationSnapshot {
   asOfMs: number | undefined;
 }
 
-/** The open conversation (null on the New screen). */
-export function useConversation(id: string | null): ConversationView {
+/**
+ * The open conversation (null on the New screen). While `paused` the page is not told of a change to the transcript
+ * alone; any other event still re-renders it, since a leaving page acts on some (a hook-blocked prompt goes back to
+ * the drafts). A render always reads the latest state.
+ */
+export function useConversation(id: string | null, paused = false): ConversationView {
   const pending = useRef<(() => void) | null>(null);
+  // `paused` is a dependency: the re-subscribe when it clears makes React re-check the state the page missed.
   const subscribe = useCallback(
     (listener: () => void): (() => void) => {
       if (id === null) return () => {};
       const store = storeFor(id);
+      let last = store.getSnapshot();
       const stop = store.subscribe(() => {
         arrivals.set(id, Date.now());
+        if (paused) {
+          const now = store.getSnapshot();
+          const skip = transcriptOnly(last, now);
+          last = now;
+          if (skip) return;
+        }
         if (pending.current !== null) return;
         pending.current = nextFrame(() => {
           pending.current = null;
@@ -77,12 +106,13 @@ export function useConversation(id: string | null): ConversationView {
         });
       });
       return () => {
-        stop();
         pending.current?.();
         pending.current = null;
+        // React drops the old subscription before it adds the new one: stopping now would close the stream between.
+        queueMicrotask(stop);
       };
     },
-    [id],
+    [id, paused],
   );
   const getSnapshot = useCallback(() => (id === null ? EMPTY : storeFor(id).getSnapshot()), [id]);
   const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

@@ -1,0 +1,60 @@
+.map {
+  container-type: inline-size;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  list-style: none;
+}
+
+.row {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-5);
+}
+
+.row + .row {
+  border-top: 1px solid var(--border);
+}
+
+.path {
+  color: var(--foreground);
+  font-family: var(--font-code);
+  font-size: var(--text-sm);
+}
+
+.text {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.link {
+  justify-self: start;
+  color: var(--accent);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover {
+    color: var(--accent-strong);
+    text-decoration: underline;
+  }
+}
+
+@container (min-width: 700px) {
+  .row {
+    grid-template-columns: 11rem minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: var(--space-8);
+    padding: var(--space-5) var(--space-8);
+  }
+
+  .link {
+    justify-self: end;
+  }
+}

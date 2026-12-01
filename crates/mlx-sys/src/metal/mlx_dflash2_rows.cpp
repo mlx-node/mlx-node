@@ -1,6 +1,10 @@
-// The target rows of a sampled DFlash2 cycle in two dispatches
+// The target rows of a sampled DFlash2 cycle on Metal
 // (metal/sampling/dflash2_rows.metal; structure of Splash
-// runtime/ops/Sampling.cpp addSelection, Apache-2.0).
+// runtime/ops/Sampling.cpp addSelection, Apache-2.0): two dispatches for
+// top_k in 1..=256 (`dflash2_rows_mass`, `dflash2_rows_select`) and
+// full-vocabulary dispatches for top_k == 0 (`dflash2_rows_mass`, optional
+// `dflash2_rows_full_search`, `dflash2_rows_full_ranges`,
+// `dflash2_rows_full_finalize`).
 #include "mlx_common.h"
 #include "mlx/allocator.h"
 #include "mlx/fast_primitives.h"
@@ -27,6 +31,13 @@ constexpr float kGreedyTemperature = 1e-6f;
 constexpr int kMaximumVocabulary = 1 << 24;
 constexpr int kMaximumRows = 64;
 
+static_assert(sizeof(Dflash2RowsMass) == 3 * sizeof(float),
+              "Dflash2RowsMass matches [rows * shards, 3] float32");
+static_assert(sizeof(Dflash2RowsRule) == 4 * sizeof(uint32_t),
+              "Dflash2RowsRule matches [rows, 4] uint32");
+static_assert(sizeof(Dflash2RowsRange) == 6 * sizeof(uint32_t),
+              "Dflash2RowsRange matches [rows * ranges, 6] uint32");
+
 #ifdef MLX_NODE_METAL_ENABLED
 bool fits(metal::Device& device, MTL::ComputePipelineState* pipeline,
           NS::UInteger threads) {
@@ -51,7 +62,19 @@ bool launches() {
                   DFLASH2_ROWS_SHARD_THREADS) &&
           fits(device, fast::paged::get_prebuilt_kernel(
                            device, "dflash2_rows", "select", "dflash2_rows_select"),
-               DFLASH2_ROWS_THREADS);
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "full_search",
+                           "dflash2_rows_full_search"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "full_ranges",
+                           "dflash2_rows_full_ranges"),
+               DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "full_finalize",
+                           "dflash2_rows_full_finalize"),
+               DFLASH2_ROWS_FINALIZE_THREADS);
     } catch (const std::exception& e) {
       mlx_trace_native_error("dflash2_sampled_rows", e.what());
       return false;
@@ -76,7 +99,7 @@ bool available() {
 // [D] i32, candidate ids [D, C] i32, candidate probabilities [D, C] f32.
 bool supported(const std::vector<array>& a, int drafted, int top_k) {
   if (a.size() != (drafted > 0 ? 5 : 2)) return false;
-  if (top_k < 1 || top_k > int(DFLASH2_ROWS_MAX_TOP_K)) return false;
+  if (top_k < 0 || top_k > int(DFLASH2_ROWS_MAX_TOP_K)) return false;
   const auto& logits = a[0];
   if (logits.ndim() != 2 || logits.dtype() != float32 || logits.shape(0) < 1 ||
       logits.shape(0) > kMaximumRows || logits.shape(1) < 1 ||
@@ -146,19 +169,241 @@ class Dflash2SampledRows : public fast::Custom {
     enc.set_bytes(params_, 2);
     enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_SHARDS, 1, 1),
                               MTL::Size(DFLASH2_ROWS_SHARD_THREADS, 1, 1));
-    enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
-        device, "dflash2_rows", "select", "dflash2_rows_select"));
-    enc.set_input_array(in[0], 0);
-    enc.set_input_array(masses, 1);
-    // A cycle with no drafted row reads none of the draft buffers.
-    for (unsigned i = 0; i < 3; ++i)
-      enc.set_input_array(drafted > 0 ? in[2 + i] : in[0], 2 + i);
-    enc.set_input_array(in[1], 5);
-    enc.set_output_array(out, 6);
-    enc.set_bytes(params_, 7);
-    enc.dispatch_threadgroups(MTL::Size(rows, 1, 1), MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+    if (params_.top_k > 0) {
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows", "select", "dflash2_rows_select"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      // A cycle with no drafted row reads none of the draft buffers.
+      for (unsigned i = 0; i < 3; ++i)
+        enc.set_input_array(drafted > 0 ? in[2 + i] : in[0], 2 + i);
+      enc.set_input_array(in[1], 5);
+      enc.set_output_array(out, 6);
+      enc.set_bytes(params_, 7);
+      enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+    } else {
+      const bool has_rules = (params_.filters & DFLASH2_ROWS_HAS_RULES) != 0u;
+      array rules = in[0];
+      if (has_rules) {
+        rules = array({rows, 4}, uint32, nullptr, {});
+        rules.set_data(allocator::malloc(rules.nbytes()));
+        enc.add_temporary(rules);
+        enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+            device, "dflash2_rows", "full_search", "dflash2_rows_full_search"));
+        enc.set_input_array(in[0], 0);
+        enc.set_input_array(masses, 1);
+        enc.set_output_array(rules, 2);
+        enc.set_bytes(params_, 3);
+        enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                  MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+      }
+      array ranges({rows * int(DFLASH2_ROWS_FULL_RANGES), 6}, uint32, nullptr, {});
+      ranges.set_data(allocator::malloc(ranges.nbytes()));
+      enc.add_temporary(ranges);
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows", "full_ranges", "dflash2_rows_full_ranges"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(rules, 2);
+      enc.set_output_array(ranges, 3);
+      enc.set_bytes(params_, 4);
+      enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_FULL_GROUPS, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows", "full_finalize", "dflash2_rows_full_finalize"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(rules, 2);
+      enc.set_input_array(ranges, 3);
+      // A cycle with no drafted row reads none of the draft buffers.
+      for (unsigned i = 0; i < 3; ++i)
+        enc.set_input_array(drafted > 0 ? in[2 + i] : in[0], 4 + i);
+      enc.set_input_array(in[1], 7);
+      enc.set_output_array(out, 8);
+      enc.set_bytes(params_, 9);
+      enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_FINALIZE_THREADS, 1, 1));
+    }
 #else
     throw std::runtime_error("DFlash2 sampled rows require Metal");
+#endif
+  }
+ private:
+  Dflash2RowsParams params_;
+};
+
+bool launches_tree() {
+#ifdef MLX_NODE_METAL_ENABLED
+  static const bool launch = [] {
+    try {
+      if (!launches()) return false;
+      auto& device = metal::device(Device::gpu);
+      return fits(device, fast::paged::get_prebuilt_kernel(
+                              device, "dflash2_rows", "tree_select",
+                              "dflash2_rows_tree_select"),
+                  DFLASH2_ROWS_THREADS) &&
+          fits(device, fast::paged::get_prebuilt_kernel(
+                           device, "dflash2_rows", "tree_finalize",
+                           "dflash2_rows_tree_finalize"),
+               DFLASH2_ROWS_FINALIZE_THREADS);
+    } catch (const std::exception& e) {
+      mlx_trace_native_error("dflash2_sampled_tree_rows", e.what());
+      return false;
+    }
+  }();
+  return launch;
+#else
+  return false;
+#endif
+}
+
+bool available_tree() {
+#ifdef MLX_NODE_METAL_ENABLED
+  return !detail::in_grad_tracing() && default_device() == Device::gpu &&
+      launches_tree();
+#else
+  return false;
+#endif
+}
+
+// logits [R, V] f32, candidate_ids [R, C] i32, candidate_probabilities [R, C]
+// f32, child_draws [R, 4] i32, child_uniforms [R, 4] f32, residual_uniforms
+// [R] f32.
+bool supported_tree(const std::vector<array>& a, int top_k) {
+  if (a.size() != 6) return false;
+  if (top_k < 0 || top_k > int(DFLASH2_ROWS_MAX_TOP_K)) return false;
+  const auto& logits = a[0];
+  if (logits.ndim() != 2 || logits.dtype() != float32 || logits.shape(0) < 1 ||
+      logits.shape(0) > kMaximumRows || logits.shape(1) < 1 ||
+      logits.shape(1) > kMaximumVocabulary)
+    return false;
+  const int rows = logits.shape(0);
+  if (a[1].dtype() != int32 || a[1].ndim() != 2 || a[1].shape(0) != rows ||
+      a[1].shape(1) < 1 || a[1].shape(1) > int(DFLASH2_ROWS_MAX_CANDIDATES))
+    return false;
+  if (a[2].dtype() != float32 || a[2].shape() != a[1].shape()) return false;
+  if (a[3].dtype() != int32 || a[3].ndim() != 2 || a[3].shape(0) != rows ||
+      a[3].shape(1) != int(DFLASH2_ROWS_TREE_CHILDREN))
+    return false;
+  if (a[4].dtype() != float32 || a[4].shape() != a[3].shape()) return false;
+  return a[5].dtype() == float32 && a[5].ndim() == 1 && a[5].shape(0) == rows;
+}
+
+class Dflash2SampledTreeRows : public fast::Custom {
+ public:
+  Dflash2SampledTreeRows(Stream s, Dflash2RowsParams params)
+      : Custom(s, [](std::vector<array>) -> std::vector<array> {
+          throw std::runtime_error("DFlash2 sampled tree rows require Metal");
+        }), params_(params) {}
+  DEFINE_NAME(Dflash2SampledTreeRows)
+  bool is_equivalent(const Primitive& other) const override {
+    const auto& rhs = static_cast<const Dflash2SampledTreeRows&>(other);
+    return std::memcmp(&params_, &rhs.params_, sizeof(params_)) == 0;
+  }
+  std::vector<Shape> output_shapes(const std::vector<array>& a) override {
+    return {{a[0].shape(0)}};
+  }
+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
+    throw std::runtime_error("DFlash2 sampled tree rows require Metal");
+  }
+  void eval_gpu(const std::vector<array>& a, std::vector<array>& outputs) override {
+#ifdef MLX_NODE_METAL_ENABLED
+    if (!supported_tree(a, int(params_.top_k)) ||
+        a[0].shape(0) != int(params_.rows) ||
+        a[0].shape(1) != int(params_.vocabulary) ||
+        a[1].shape(1) != int(params_.candidates))
+      throw std::invalid_argument(
+          "DFlash2 sampled tree rows replay changed its contract");
+    auto& s = stream();
+    auto& device = metal::device(s.device);
+    auto& enc = metal::get_command_encoder(s);
+    auto& out = outputs[0];
+    out.set_data(allocator::malloc(out.nbytes()));
+    std::vector<array> in;
+    in.reserve(a.size());
+    for (const auto& input : a) {
+      if (input.flags().row_contiguous) {
+        in.push_back(input);
+        continue;
+      }
+      array contiguous(input.shape(), input.dtype(), nullptr, {});
+      contiguous.set_data(allocator::malloc(contiguous.nbytes()));
+      copy_gpu(input, contiguous, CopyType::General, s);
+      enc.add_temporary(contiguous);
+      in.push_back(std::move(contiguous));
+    }
+    const int rows = int(params_.rows);
+    array masses({rows * int(DFLASH2_ROWS_SHARDS), 3}, float32, nullptr, {});
+    masses.set_data(allocator::malloc(masses.nbytes()));
+    enc.add_temporary(masses);
+    enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+        device, "dflash2_rows", "mass", "dflash2_rows_mass"));
+    enc.set_input_array(in[0], 0);
+    enc.set_output_array(masses, 1);
+    enc.set_bytes(params_, 2);
+    enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_SHARDS, 1, 1),
+                              MTL::Size(DFLASH2_ROWS_SHARD_THREADS, 1, 1));
+    if (params_.top_k > 0) {
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows", "tree_select", "dflash2_rows_tree_select"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(in[1], 2);
+      enc.set_input_array(in[2], 3);
+      enc.set_input_array(in[3], 4);
+      enc.set_input_array(in[4], 5);
+      enc.set_input_array(in[5], 6);
+      enc.set_output_array(out, 7);
+      enc.set_bytes(params_, 8);
+      enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+    } else {
+      const bool has_rules = (params_.filters & DFLASH2_ROWS_HAS_RULES) != 0u;
+      array rules = in[0];
+      if (has_rules) {
+        rules = array({rows, 4}, uint32, nullptr, {});
+        rules.set_data(allocator::malloc(rules.nbytes()));
+        enc.add_temporary(rules);
+        enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+            device, "dflash2_rows", "full_search", "dflash2_rows_full_search"));
+        enc.set_input_array(in[0], 0);
+        enc.set_input_array(masses, 1);
+        enc.set_output_array(rules, 2);
+        enc.set_bytes(params_, 3);
+        enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                  MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+      }
+      array ranges({rows * int(DFLASH2_ROWS_FULL_RANGES), 6}, uint32, nullptr, {});
+      ranges.set_data(allocator::malloc(ranges.nbytes()));
+      enc.add_temporary(ranges);
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows", "full_ranges", "dflash2_rows_full_ranges"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(rules, 2);
+      enc.set_output_array(ranges, 3);
+      enc.set_bytes(params_, 4);
+      enc.dispatch_threadgroups(MTL::Size(rows * DFLASH2_ROWS_FULL_GROUPS, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_THREADS, 1, 1));
+      enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(
+          device, "dflash2_rows", "tree_finalize", "dflash2_rows_tree_finalize"));
+      enc.set_input_array(in[0], 0);
+      enc.set_input_array(masses, 1);
+      enc.set_input_array(rules, 2);
+      enc.set_input_array(ranges, 3);
+      enc.set_input_array(in[1], 4);
+      enc.set_input_array(in[2], 5);
+      enc.set_input_array(in[3], 6);
+      enc.set_input_array(in[4], 7);
+      enc.set_input_array(in[5], 8);
+      enc.set_output_array(out, 9);
+      enc.set_bytes(params_, 10);
+      enc.dispatch_threadgroups(MTL::Size(rows, 1, 1),
+                                MTL::Size(DFLASH2_ROWS_FINALIZE_THREADS, 1, 1));
+    }
+#else
+    throw std::runtime_error("DFlash2 sampled tree rows require Metal");
 #endif
   }
  private:
@@ -170,6 +415,69 @@ class Dflash2SampledRows : public fast::Custom {
 
 extern "C" bool mlx_dflash2_sampled_rows_supported() {
   return mlx::core::dflash2_rows::launches();
+}
+
+extern "C" bool mlx_dflash2_sampled_tree_supported() {
+  return mlx::core::dflash2_rows::launches_tree();
+}
+
+// 1: constructed; 0: not taken (no Metal, a GPU the kernels do not launch on,
+// or a shape, dtype or top_k outside the kernels' contract); -1: invalid
+// argument or construction error. Output is `[rows]` int32 drawn token per
+// tree node (`-1` when a row has no selectable logit).
+extern "C" int mlx_dflash2_sampled_tree_rows(
+    mlx_array* logits, mlx_array* candidate_ids,
+    mlx_array* candidate_probabilities, mlx_array* child_draws,
+    mlx_array* child_uniforms, mlx_array* residual_uniforms, float temperature,
+    int top_k, float top_p, float min_p, mlx_array** output) {
+  if (output) *output = nullptr;
+  try {
+    using namespace mlx::core;
+    if (!logits || !candidate_ids || !candidate_probabilities || !child_draws ||
+        !child_uniforms || !residual_uniforms || !output ||
+        !std::isfinite(temperature) ||
+        temperature <= dflash2_rows::kGreedyTemperature)
+      return -1;
+    if (!dflash2_rows::available_tree()) return 0;
+    std::vector<array> a{*reinterpret_cast<array*>(logits),
+                         *reinterpret_cast<array*>(candidate_ids),
+                         *reinterpret_cast<array*>(candidate_probabilities),
+                         *reinterpret_cast<array*>(child_draws),
+                         *reinterpret_cast<array*>(child_uniforms),
+                         *reinterpret_cast<array*>(residual_uniforms)};
+    if (!dflash2_rows::supported_tree(a, top_k)) return 0;
+    Dflash2RowsParams params{};
+    params.vocabulary = a[0].shape(1);
+    params.rows = a[0].shape(0);
+    params.drafted_rows = a[0].shape(0);
+    params.candidates = a[1].shape(1);
+    params.top_k = top_k;
+    if (top_p > 0.0f && top_p < 1.0f) {
+      params.filters |= DFLASH2_ROWS_TOP_P;
+      params.top_p_threshold = 1.0f - (top_p - 1e-7f);
+    }
+    if (min_p > 0.0f) {
+      params.filters |= DFLASH2_ROWS_MIN_P;
+      params.min_p = min_p;
+    }
+    if (top_k == 0 &&
+        ((params.filters & DFLASH2_ROWS_TOP_P) != 0u ||
+         ((params.filters & DFLASH2_ROWS_MIN_P) != 0u && min_p > 1.0f))) {
+      params.filters |= DFLASH2_ROWS_HAS_RULES;
+    }
+    params.inverse_temperature = 1.0f / temperature;
+    const Shape shape{a[0].shape(0)};
+    auto result = array(
+        shape, int32,
+        std::make_shared<dflash2_rows::Dflash2SampledTreeRows>(
+            to_stream(Device::gpu), params),
+        std::move(a));
+    *output = reinterpret_cast<mlx_array*>(new array(std::move(result)));
+    return 1;
+  } catch (const std::exception& e) {
+    mlx_trace_native_error("dflash2_sampled_tree_rows", e.what());
+    return -1;
+  }
 }
 
 // 1: constructed; 0: not taken (no Metal, a GPU the kernels do not launch on,
@@ -218,6 +526,11 @@ extern "C" int mlx_dflash2_sampled_rows(
     if (min_p > 0.0f) {
       params.filters |= DFLASH2_ROWS_MIN_P;
       params.min_p = min_p;
+    }
+    if (top_k == 0 &&
+        ((params.filters & DFLASH2_ROWS_TOP_P) != 0u ||
+         ((params.filters & DFLASH2_ROWS_MIN_P) != 0u && min_p > 1.0f))) {
+      params.filters |= DFLASH2_ROWS_HAS_RULES;
     }
     params.inverse_temperature = 1.0f / temperature;
     const Shape shape{a[0].shape(0), int(DFLASH2_ROWS_RECORD)};

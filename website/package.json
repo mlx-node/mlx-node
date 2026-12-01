@@ -1,0 +1,42 @@
+{
+  "name": "mlx-node-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/syntax-palette.mjs && vp build",
+    "dev": "vp dev",
+    "postinstall": "void prepare",
+    "preview": "vp preview"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "5.3.0",
+    "@fontsource-variable/geist-mono": "5.3.0",
+    "@fontsource-variable/inter": "5.3.0",
+    "@radix-ui/react-tabs": "1.2.1",
+    "@void/md": "1.12.2",
+    "@void/react": "1.12.2",
+    "lucide-react": "1.84.0",
+    "motion": "14.14.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "void": "1.12.2"
+  },
+  "devDependencies": {
+    "@fontsource/geist": "5.3.0",
+    "@fontsource/inter": "5.3.0",
+    "@resvg/resvg-js": "2.6.2",
+    "@shikijs/engine-javascript": "4.6.0",
+    "@shikijs/langs": "4.6.0",
+    "@shikijs/primitive": "4.6.0",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "satori": "0.64.2",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
+    "vite-plus": "1.8.0"
+  },
+  "packageManager": "yarn@4.19.0"
+}

@@ -75,7 +75,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 ] }
 
 # Windows
-windows-sys = "0.61"
+windows-sys = "0.101"
 
 # NAPI-RS
 napi = { version = "3.12", features = ["napi10", "async", "tokio_fs", "serde-json"] }

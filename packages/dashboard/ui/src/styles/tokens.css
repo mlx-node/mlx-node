@@ -31,7 +31,7 @@
   --chat-rail-width: 18rem;
   /* An agent's view in the rail's column. */
   --chat-view-width: 27.5rem;
-  --chat-column: 42.5rem;
+  --chat-column: clamp(42.5rem, 25vw + 12rem, 54rem);
   --chat-bubble-max: 80%;
   --chat-dock-fade: 1rem;
   --composer-max-height: min(calc(8lh + 0.5rem), 28vh);
@@ -115,6 +115,27 @@
   --scrim-blur: 7px;
   --shine: color-mix(in oklab, var(--background) 62%, transparent);
 
+  /*
+   * Syntax colors of code blocks, on --surface-muted. Every one is at least 4.9:1 on the well in its theme. The same
+   * colors are CODE_PALETTE in lib/code-theme.ts: change both.
+   */
+  --code-variable: var(--foreground);
+  --code-comment: oklch(53% 0 0);
+  --code-keyword: var(--tone-violet);
+  --code-string: var(--tone-green);
+  --code-number: oklch(52% 0.12 62);
+  --code-constant: var(--code-number);
+  --code-function: var(--tone-sky);
+  --code-type: oklch(50% 0.09 200);
+  --code-tag: var(--code-function);
+  --code-attribute: var(--code-number);
+  --code-property: var(--code-function);
+  --code-regexp: var(--tone-orchid);
+  --code-operator: var(--text-secondary);
+  --code-punctuation: var(--text-secondary);
+  --code-inserted: var(--success);
+  --code-deleted: var(--danger);
+
   scrollbar-color: var(--border-strong) transparent;
 }
 
@@ -134,6 +155,9 @@
   --model-8: #e66767;
   --model-other: oklch(58% 0 0);
   --series-1: var(--accent);
+  --code-comment: oklch(66% 0 0);
+  --code-number: var(--tone-amber);
+  --code-type: oklch(79% 0.11 198);
 }
 
 body {

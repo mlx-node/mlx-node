@@ -133,7 +133,7 @@ import {
   writeFallbackErrorSSE,
 } from '../transport-visibility.js';
 import { QUARANTINE_MESSAGE, requestFingerprint, type TurnJournal } from '../turn-journal.js';
-import { clientSessionOf, measuredPrefillOf, type TracedChatConfig } from '../turn-trace.js';
+import { measuredPrefillOf, stampClient, type TracedChatConfig } from '../turn-trace.js';
 import type { AnthropicMessagesRequest } from '../types-anthropic.js';
 
 /**
@@ -1676,8 +1676,7 @@ export async function handleCreateMessage(
     // Stamp the requesting alias so the shared model wrapper attributes the
     // turn to the name the client used, not the binding's first registration.
     (config as TracedChatConfig).modelAlias = body.model;
-    const clientSession = clientSessionOf(httpReq?.headers);
-    if (clientSession !== undefined) (config as TracedChatConfig).clientSession = clientSession;
+    stampClient(config as TracedChatConfig, httpReq?.headers);
 
     // Canonicalize every assistant fan-out's trailing tool block against its
     // declared sibling order. Several native session backends pair tool results

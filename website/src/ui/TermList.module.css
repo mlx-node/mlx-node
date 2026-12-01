@@ -1,0 +1,59 @@
+.root {
+  container-type: inline-size;
+}
+
+/* The 1px gaps over the border color draw the hairlines between rows. */
+.list {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--border);
+}
+
+.item {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-4) var(--space-5);
+  background: var(--background);
+}
+
+.term {
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.detail {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+/* A path never breaks at its hyphen; the longest one (27 characters, about 14.5rem) fits a phone line. */
+.detail code {
+  font-family: var(--font-code);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+/* With large text the longest path is wider than the row (40 px of padding plus the path), so paths may break. */
+@container (width < calc(40px + 14.5rem)) {
+  .detail code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+@container (min-width: 640px) {
+  .item {
+    grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr);
+    gap: var(--space-6);
+    padding: var(--space-5) var(--space-8);
+  }
+}

@@ -445,6 +445,23 @@ impl GgufMetaValue {
         }
     }
 
+    /// Checked conversion of non-negative integer metadata values to `u64`.
+    /// Rejects negative signed integers (`Int8`/`Int16`/`Int32`/`Int64`) and
+    /// non-integer variants instead of wrapping them into large unsigned values.
+    pub(crate) fn as_checked_u64(&self) -> Option<u64> {
+        match self {
+            Self::Uint8(v) => Some(u64::from(*v)),
+            Self::Int8(v) => u64::try_from(*v).ok(),
+            Self::Uint16(v) => Some(u64::from(*v)),
+            Self::Int16(v) => u64::try_from(*v).ok(),
+            Self::Uint32(v) => Some(u64::from(*v)),
+            Self::Int32(v) => u64::try_from(*v).ok(),
+            Self::Uint64(v) => Some(*v),
+            Self::Int64(v) => u64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
     pub fn as_f32(&self) -> Option<f32> {
         match self {
             Self::Float32(v) => Some(*v),
@@ -954,8 +971,10 @@ pub fn check_gguf_headers(dir: String) -> Result<()> {
         .unwrap_or_default()
         .to_string();
     let family = match architecture.as_str() {
+        "qwen3" => None,
         "qwen35" => Some(NativeGgufFamily::Qwen35),
         "qwen35moe" => Some(NativeGgufFamily::Qwen35Moe),
+        "qwen3moe" => Some(NativeGgufFamily::Qwen3Moe),
         "gemma4" | "clef" | "muse-glimmer" | "qwen4exp" | "deepseek41" => None,
         _ => return Ok(()),
     };
@@ -975,6 +994,11 @@ pub fn check_gguf_headers(dir: String) -> Result<()> {
             .collect::<Vec<_>>(),
     )
     .map_err(named)?;
+    let family = if architecture == "qwen3" {
+        is_qwen3_dense_main_gguf(&merged).then_some(NativeGgufFamily::Qwen3)
+    } else {
+        family
+    };
     let Some(family) = family else {
         return Ok(());
     };
@@ -990,6 +1014,11 @@ pub fn check_gguf_headers(dir: String) -> Result<()> {
 /// Splash `GgufFile::parse`: at most this many tensors and metadata keys in
 /// one GGUF file.
 const GGUF_MAX_HEADER_COUNT: u64 = 16384;
+
+/// Maximum decoder block count accepted when validating/synthesizing GGUF
+/// headers (bounds per-layer metadata allocations such as `mlp_only_layers`
+/// and per-layer weight validation loops).
+pub(crate) const GGUF_MAX_BLOCK_COUNT: u64 = 4096;
 
 fn align_offset(offset: u64, alignment: u64) -> u64 {
     let remainder = offset % alignment;
@@ -2094,6 +2123,54 @@ fn is_qwen35_moe_main_gguf(metadata: &HashMap<String, GgufMetaValue>) -> bool {
         == Some("qwen35moe")
 }
 
+/// llama.cpp writes Qwen3-MoE (e.g. Qwen3-30B-A3B, Qwen3-235B-A22B, Qwen3-Coder)
+/// under `general.architecture = "qwen3moe"`.
+pub(crate) fn is_qwen3_moe_main_gguf(metadata: &HashMap<String, GgufMetaValue>) -> bool {
+    metadata
+        .get("general.architecture")
+        .and_then(GgufMetaValue::as_str)
+        == Some("qwen3moe")
+}
+
+/// True when GGUF metadata describes a plain dense Qwen3 architecture
+/// (`general.architecture = "qwen3"`) without hybrid Qwen3.5 (`full_attention_interval`,
+/// `qwen3.ssm.*`) or MoE (`qwen3.expert_count`) metadata markers.
+fn is_qwen3_dense_metadata(metadata: &HashMap<String, GgufMetaValue>) -> bool {
+    metadata
+        .get("general.architecture")
+        .and_then(GgufMetaValue::as_str)
+        == Some("qwen3")
+        && !metadata.contains_key("qwen3.full_attention_interval")
+        && !metadata.contains_key("qwen3.expert_count")
+        && !metadata.keys().any(|k| k.starts_with("qwen3.ssm."))
+}
+
+/// True when `gguf` is a plain dense Qwen3 GGUF (`general.architecture = "qwen3"`)
+/// and NOT a legacy Qwen3.5 hybrid GGUF (some older Qwen3.5 writers emitted
+/// `general.architecture = "qwen3"` with `full_attention_interval`, `ssm.*`
+/// metadata, or GDN/SSM tensors) or a sparse MoE GGUF.
+pub(crate) fn is_qwen3_dense_main_gguf(gguf: &GgufFile) -> bool {
+    if !is_qwen3_dense_metadata(&gguf.metadata) {
+        return false;
+    }
+    let weight_keys: Vec<String> = gguf
+        .tensors
+        .iter()
+        .map(|tensor| gguf_name_to_hf(&tensor.name))
+        .collect();
+    if is_qwen35_hybrid_gguf(&gguf.metadata, &weight_keys) {
+        return false;
+    }
+    !gguf.tensors.iter().any(|tensor| {
+        tensor.name.contains(".ssm_")
+            || tensor.name.contains(".attn_qkv.")
+            || tensor.name.contains(".attn_gate.")
+            || tensor.name.contains(".ffn_gate_exps.")
+            || tensor.name.contains(".ffn_gate_inp.")
+            || tensor.name.contains(".linear_attn.")
+    })
+}
+
 pub(super) fn is_muse_glimmer_mmproj_gguf(metadata: &HashMap<String, GgufMetaValue>) -> bool {
     metadata
         .get("general.architecture")
@@ -2670,6 +2747,8 @@ pub(crate) fn gguf_name_to_hf_for_metadata(
         Some(clef_name_to_hf(name, metadata))
     } else if is_qwen35_moe_main_gguf(metadata) {
         Some(qwen35_moe_name_to_hf(name, metadata))
+    } else if is_qwen3_moe_main_gguf(metadata) {
+        Some(qwen3_moe_name_to_hf(name))
     } else {
         Some(qwen35_name_to_hf(name, metadata))
     }
@@ -2969,6 +3048,20 @@ fn qwen35_moe_name_to_hf(name: &str, metadata: &HashMap<String, GgufMetaValue>) 
         result = result.replace(".ffn_down_shexp.", ".mlp.shared_expert.down_proj.");
     }
     qwen35_name_to_hf(&result, metadata)
+}
+
+/// Sparse Qwen3-MoE layers ship a router gate and 3-D stacked routed experts
+/// (no shared expert). Every rule is a dot-delimited infix `replace()`, so the
+/// `.scales` / `.biases` sidecars of quantized groups ride along unchanged.
+fn qwen3_moe_name_to_hf(name: &str) -> String {
+    let mut result = name.to_string();
+    if result.starts_with("blk.") {
+        result = result.replace(".ffn_gate_inp.", ".mlp.gate.");
+        result = result.replace(".ffn_gate_exps.", ".mlp.switch_mlp.gate_proj.");
+        result = result.replace(".ffn_up_exps.", ".mlp.switch_mlp.up_proj.");
+        result = result.replace(".ffn_down_exps.", ".mlp.switch_mlp.down_proj.");
+    }
+    gguf_name_to_hf(&result)
 }
 
 /// Qwen3.5 GGUFs with inline MTP encode the draft layer as the final block and
@@ -4102,41 +4195,10 @@ fn is_qwen35_hybrid_gguf(
     is_qwen35_arch && crate::convert::has_qwen35_hybrid_weight_shape(weight_keys)
 }
 
-/// Return the first quantized tensor in an ordinary Qwen3 GGUF.
-///
-/// The Qwen3 runtime is deliberately dense-only. Source-quantized GGUF tensors
-/// would otherwise be preserved as affine/K-quant groups and written with a
-/// non-empty quantization block that the loader must reject. Some older
-/// Qwen3.5 writers also use `general.architecture = "qwen3"`, so exempt the
-/// characteristic full-attention + GatedDeltaNet hybrid shape.
-pub(super) fn plain_qwen3_quantized_source(gguf: &GgufFile) -> Option<&GgufTensorInfo> {
-    let arch = gguf
-        .metadata
-        .get("general.architecture")
-        .and_then(GgufMetaValue::as_str);
-    if arch != Some("qwen3") {
-        return None;
-    }
-
-    let weight_keys = gguf
-        .tensors
-        .iter()
-        .filter_map(|tensor| gguf_name_to_hf_for_metadata(&tensor.name, &gguf.metadata))
-        .collect::<Vec<_>>();
-    if is_qwen35_hybrid_gguf(&gguf.metadata, &weight_keys) {
-        return None;
-    }
-
-    gguf.tensors.iter().find(|tensor| {
-        !is_gather_only_mxfp8(tensor)
-            && SourceQuantProfile::for_gguf_type(tensor.tensor_type).is_some()
-    })
-}
-
 // ── Config Extraction ───────────────────────────────────────────────────────
 
 /// Extract HuggingFace-compatible config.json fields from GGUF metadata
-pub fn extract_config(metadata: &HashMap<String, GgufMetaValue>) -> serde_json::Value {
+pub fn extract_config(metadata: &HashMap<String, GgufMetaValue>) -> Result<serde_json::Value> {
     let mut config = serde_json::Map::new();
 
     // Detect architecture name (e.g., "qwen3" from "qwen3.embedding_length")
@@ -4160,6 +4222,7 @@ pub fn extract_config(metadata: &HashMap<String, GgufMetaValue>) -> serde_json::
     let model_type = match arch.as_str() {
         "qwen35" => "qwen3_5",
         "qwen35moe" => "qwen3_5_moe",
+        "qwen3moe" => "qwen3_moe",
         // CLEF decides on a plain dense Qwen3.5 backbone: the synthesized
         // config must spell the backbone family so the directory loads
         // through the qwen3_5 loader.
@@ -4254,7 +4317,10 @@ pub fn extract_config(metadata: &HashMap<String, GgufMetaValue>) -> serde_json::
     // legacy `hidden / heads` derivation — both to keep the field byte-identical
     // with existing Gemma4 K-quant conversions and because neither GGUF value is
     // the whole story there.
-    let is_qwen_family = matches!(arch.as_str(), "qwen3" | "qwen35" | "qwen35moe" | "clef");
+    let is_qwen_family = matches!(
+        arch.as_str(),
+        "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "clef"
+    );
     let has_independent_head_dim =
         is_qwen_family || matches!(arch.as_str(), "muse-glimmer" | "inkling2" | "inkling2_loop");
     // A key_length of 0 is not a head dim; fall through to the derivation
@@ -4295,9 +4361,130 @@ pub fn extract_config(metadata: &HashMap<String, GgufMetaValue>) -> serde_json::
 
     let mut config = serde_json::Value::Object(config);
     apply_qwen35_gdn_config(&mut config, metadata);
+    apply_qwen3_dense_config(&mut config, metadata)?;
+    apply_qwen3_moe_config(&mut config, metadata)?;
     apply_inkling2_config(&mut config, metadata);
 
-    config
+    Ok(config)
+}
+
+/// Validate `qwen3.block_count` with checked integer conversion and a bounded
+/// upper limit before any per-block config synthesis or weight validation.
+pub(crate) fn validate_qwen3_dense_block_count(
+    metadata: &HashMap<String, GgufMetaValue>,
+) -> Result<u64> {
+    let raw_block_count = metadata
+        .get("qwen3.block_count")
+        .ok_or_else(|| Error::from_reason("GGUF metadata 'qwen3.block_count' is missing"))?;
+    let block_count = raw_block_count.as_checked_u64().ok_or_else(|| {
+        Error::from_reason(format!(
+            "GGUF metadata 'qwen3.block_count' must be a non-negative integer, got {raw_block_count:?}"
+        ))
+    })?;
+    if block_count == 0 || block_count > GGUF_MAX_BLOCK_COUNT {
+        return Err(Error::from_reason(format!(
+            "GGUF metadata 'qwen3.block_count' must be in 1..={GGUF_MAX_BLOCK_COUNT}, got {block_count}"
+        )));
+    }
+    Ok(block_count)
+}
+
+/// Validate and normalize dense Qwen3 `num_hidden_layers` during config synthesis.
+fn apply_qwen3_dense_config(
+    config: &mut serde_json::Value,
+    metadata: &HashMap<String, GgufMetaValue>,
+) -> Result<()> {
+    if !is_qwen3_dense_metadata(metadata) {
+        return Ok(());
+    }
+    let block_count = validate_qwen3_dense_block_count(metadata)?;
+    if let Some(obj) = config.as_object_mut() {
+        obj.insert(
+            "num_hidden_layers".to_string(),
+            serde_json::Value::Number(block_count.into()),
+        );
+    }
+    Ok(())
+}
+
+/// Validate `qwen3moe.block_count` and optional `qwen3moe.leading_dense_block_count`
+/// with checked integer conversions and bounded limits before any per-block
+/// allocation. Returns `(block_count, leading_dense_block_count)`.
+pub(crate) fn validate_qwen3_moe_block_counts(
+    metadata: &HashMap<String, GgufMetaValue>,
+) -> Result<(u64, usize)> {
+    let raw_block_count = metadata
+        .get("qwen3moe.block_count")
+        .ok_or_else(|| Error::from_reason("GGUF metadata 'qwen3moe.block_count' is missing"))?;
+    let block_count = raw_block_count.as_checked_u64().ok_or_else(|| {
+        Error::from_reason(format!(
+            "GGUF metadata 'qwen3moe.block_count' must be a non-negative integer, got {raw_block_count:?}"
+        ))
+    })?;
+    if block_count == 0 || block_count > GGUF_MAX_BLOCK_COUNT {
+        return Err(Error::from_reason(format!(
+            "GGUF metadata 'qwen3moe.block_count' must be in 1..={GGUF_MAX_BLOCK_COUNT}, got {block_count}"
+        )));
+    }
+
+    let leading_dense = match metadata.get("qwen3moe.leading_dense_block_count") {
+        None => 0u64,
+        Some(raw) => {
+            let count = raw.as_checked_u64().ok_or_else(|| {
+                Error::from_reason(format!(
+                    "GGUF metadata 'qwen3moe.leading_dense_block_count' must be a non-negative integer, got {raw:?}"
+                ))
+            })?;
+            if count > block_count {
+                return Err(Error::from_reason(format!(
+                    "GGUF metadata 'qwen3moe.leading_dense_block_count' ({count}) exceeds 'qwen3moe.block_count' ({block_count})"
+                )));
+            }
+            count
+        }
+    };
+
+    let leading_dense_usize = usize::try_from(leading_dense).map_err(|_| {
+        Error::from_reason(format!(
+            "GGUF metadata 'qwen3moe.leading_dense_block_count' ({leading_dense}) overflows usize"
+        ))
+    })?;
+    Ok((block_count, leading_dense_usize))
+}
+
+/// Populate Qwen3-MoE specific config fields from GGUF metadata:
+/// - `qwen3moe.expert_weights_norm` -> `norm_topk_prob` (defaults to `true` when
+///   absent, matching llama.cpp's Qwen3-MoE default and real Qwen3-30B-A3B GGUFs).
+/// - `qwen3moe.leading_dense_block_count` -> `mlp_only_layers: [0..n]` (else `[]`).
+/// - `decoder_sparse_step: 1`.
+fn apply_qwen3_moe_config(
+    config: &mut serde_json::Value,
+    metadata: &HashMap<String, GgufMetaValue>,
+) -> Result<()> {
+    if !is_qwen3_moe_main_gguf(metadata) {
+        return Ok(());
+    }
+    let (block_count, leading_dense) = validate_qwen3_moe_block_counts(metadata)?;
+    let Some(obj) = config.as_object_mut() else {
+        return Ok(());
+    };
+    obj.entry("num_hidden_layers".to_string())
+        .or_insert_with(|| serde_json::Value::Number(block_count.into()));
+    let norm_topk_prob = match metadata.get("qwen3moe.expert_weights_norm") {
+        Some(GgufMetaValue::Bool(b)) => *b,
+        _ => true,
+    };
+    obj.insert(
+        "norm_topk_prob".to_string(),
+        serde_json::Value::Bool(norm_topk_prob),
+    );
+    let mlp_only_layers: Vec<u64> = (0..leading_dense as u64).collect();
+    obj.insert(
+        "mlp_only_layers".to_string(),
+        serde_json::json!(mlp_only_layers),
+    );
+    obj.insert("decoder_sparse_step".to_string(), serde_json::json!(1));
+    Ok(())
 }
 
 /// Populate Inkling2 / Inkling2-Loop config fields from GGUF metadata,
@@ -4928,7 +5115,7 @@ pub(super) fn validate_prism_supplied_config(
             )));
         }
     }
-    let synthesized = extract_config(&gguf.metadata);
+    let synthesized = extract_config(&gguf.metadata)?;
     if supplied
         .get("tie_word_embeddings")
         .and_then(|v| v.as_bool())
@@ -8367,6 +8554,40 @@ pub(crate) fn resolve_inkling2_gguf_source(path: &Path) -> Result<Option<PathBuf
     )
 }
 
+/// Resolve a Qwen3-MoE GGUF file or directory without overriding an existing
+/// SafeTensors checkpoint. Skips non-first split parts (`split.no > 0`).
+pub(crate) fn resolve_qwen3_moe_gguf_source(path: &Path) -> Result<Option<PathBuf>> {
+    resolve_native_gguf_source_matching(
+        path,
+        |meta| {
+            is_qwen3_moe_main_gguf(meta)
+                && !meta
+                    .get("split.no")
+                    .and_then(GgufMetaValue::as_u64)
+                    .is_some_and(|no| no > 0)
+        },
+        "Qwen3-MoE",
+    )
+}
+
+/// Resolve a dense Qwen3 GGUF file or directory without overriding an existing
+/// SafeTensors checkpoint. Skips non-first split parts (`split.no > 0`) and
+/// legacy Qwen3.5 hybrid GGUFs tagged `general.architecture = "qwen3"`.
+pub(crate) fn resolve_qwen3_gguf_source(path: &Path) -> Result<Option<PathBuf>> {
+    resolve_native_gguf_source_matching_gguf(
+        path,
+        |gguf| {
+            is_qwen3_dense_main_gguf(gguf)
+                && !gguf
+                    .metadata
+                    .get("split.no")
+                    .and_then(GgufMetaValue::as_u64)
+                    .is_some_and(|no| no > 0)
+        },
+        "Qwen3",
+    )
+}
+
 fn resolve_native_gguf_source(
     path: &Path,
     architecture: &str,
@@ -8386,6 +8607,14 @@ fn resolve_native_gguf_source(
 fn resolve_native_gguf_source_matching(
     path: &Path,
     matches_main: impl Fn(&HashMap<String, GgufMetaValue>) -> bool,
+    family: &str,
+) -> Result<Option<PathBuf>> {
+    resolve_native_gguf_source_matching_gguf(path, |gguf| matches_main(&gguf.metadata), family)
+}
+
+fn resolve_native_gguf_source_matching_gguf(
+    path: &Path,
+    matches_main: impl Fn(&GgufFile) -> bool,
     family: &str,
 ) -> Result<Option<PathBuf>> {
     let is_gguf = |p: &Path| {
@@ -8411,10 +8640,7 @@ fn resolve_native_gguf_source_matching(
     let mut targets = Vec::new();
     for entry in entries {
         let candidate = entry.path();
-        if candidate.is_file()
-            && is_gguf(&candidate)
-            && matches_main(&parse_gguf(&candidate)?.metadata)
-        {
+        if candidate.is_file() && is_gguf(&candidate) && matches_main(&parse_gguf(&candidate)?) {
             targets.push(candidate);
         }
     }
@@ -8848,8 +9074,10 @@ fn inkling2_native_preflight(input: &Path) -> Result<(Vec<PathBuf>, Option<PathB
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NativeGgufFamily {
+    Qwen3,
     Qwen35,
     Qwen35Moe,
+    Qwen3Moe,
     Clef,
     Gemma4,
     MuseGlimmer,
@@ -8893,11 +9121,21 @@ impl NativeGgufFamily {
         // GgufFile does before any architecture read.
         super::gguf_source::reject_split(header, path)?;
         let (ok, message) = match self {
+            Self::Qwen3 => (
+                is_qwen3_dense_main_gguf(header),
+                "Qwen3 load requires a plain dense 'qwen3' text GGUF; a Qwen3.5 hybrid, MoE, \
+                 projector, draft, or another architecture cannot be loaded through this family",
+            ),
             Self::Qwen35 => (true, ""),
             Self::Qwen35Moe => (
                 is_qwen35_moe_main_gguf(&header.metadata),
                 "Qwen3.5 MoE load requires a sparse 'qwen35moe' text GGUF; a dense qwen35, \
                  projector, draft or another architecture cannot be loaded through this family",
+            ),
+            Self::Qwen3Moe => (
+                is_qwen3_moe_main_gguf(&header.metadata),
+                "Qwen3-MoE load requires a sparse 'qwen3moe' text GGUF; another architecture \
+                 cannot be loaded through this family",
             ),
             Self::Clef => (
                 is_clef_main_gguf(&header.metadata),
@@ -8918,6 +9156,15 @@ impl NativeGgufFamily {
             ),
         };
         if ok {
+            match self {
+                Self::Qwen3 => {
+                    validate_qwen3_dense_block_count(&header.metadata)?;
+                }
+                Self::Qwen3Moe => {
+                    validate_qwen3_moe_block_counts(&header.metadata)?;
+                }
+                _ => {}
+            }
             Ok(())
         } else {
             Err(Error::from_reason(message))
@@ -8926,10 +9173,12 @@ impl NativeGgufFamily {
 
     fn layout(self) -> &'static str {
         match self {
+            Self::Qwen3 => "qwen3-v1",
             Self::Qwen35 => "tiled",
             // A distinct string keeps the sparse family's cache key from
             // aliasing the dense one on the same source filename.
             Self::Qwen35Moe => "tiled-moe-v2-source-operands-v1",
+            Self::Qwen3Moe => "qwen3-moe-v1",
             // CLEF shares the dense Qwen3.5 tiled GDN layout; the tag keeps
             // its head-bearing staging output from aliasing a plain qwen35
             // conversion of a (hypothetical) same-named file.
@@ -8949,9 +9198,13 @@ impl NativeGgufFamily {
                 "tokenizer.json",
                 GGUF_SOURCE_FILE,
             ],
-            Self::Qwen35 | Self::Qwen35Moe | Self::Gemma4 | Self::MuseGlimmer | Self::Inkling2 => {
-                &["config.json", GGUF_SOURCE_FILE]
-            }
+            Self::Qwen3
+            | Self::Qwen35
+            | Self::Qwen35Moe
+            | Self::Qwen3Moe
+            | Self::Gemma4
+            | Self::MuseGlimmer
+            | Self::Inkling2 => &["config.json", GGUF_SOURCE_FILE],
         }
     }
 }
@@ -9180,7 +9433,7 @@ pub(crate) fn native_gguf_preflight(
             let mmproj = qwen35_native_mmproj(&parts[0])?;
             Ok((parts, mmproj))
         }
-        NativeGgufFamily::Qwen35Moe => {
+        NativeGgufFamily::Qwen3 | NativeGgufFamily::Qwen35Moe | NativeGgufFamily::Qwen3Moe => {
             let parts = resolve_main_parts(input)?;
             let headers = parts.iter().map(parse_gguf).collect::<Result<Vec<_>>>()?;
             let merged = merge_split_headers(
@@ -11434,7 +11687,7 @@ mod tests {
             "the rename table must cover the file exactly"
         );
 
-        let config = extract_config(&gguf.metadata);
+        let config = extract_config(&gguf.metadata).unwrap();
         assert_eq!(config["model_type"], serde_json::json!("qwen3_5_moe"));
         assert_eq!(config["num_hidden_layers"], serde_json::json!(40));
         assert_eq!(config["hidden_size"], serde_json::json!(2048));
@@ -11623,7 +11876,7 @@ mod tests {
         ]);
 
         validate_qwen35_standalone_geometry(&metadata).unwrap();
-        let mut config = extract_config(&metadata);
+        let mut config = extract_config(&metadata).unwrap();
         apply_qwen35_inline_mtp_config(&mut config, Some(64));
         assert_eq!(config["num_hidden_layers"], serde_json::json!(64));
         assert_eq!(config["linear_num_value_heads"], serde_json::json!(48));
@@ -11693,7 +11946,7 @@ mod tests {
         );
         metadata.remove("qwen35.ssm.time_step_rank");
         validate_qwen35_standalone_geometry(&metadata).unwrap();
-        let config = extract_config(&metadata);
+        let config = extract_config(&metadata).unwrap();
         assert_eq!(config["linear_num_value_heads"], serde_json::json!(48));
 
         metadata.insert(
@@ -12247,7 +12500,7 @@ mod tests {
 
         let mtp_index = qwen35_inline_mtp_index(&gguf).unwrap();
         assert_eq!(mtp_index, None);
-        let mut config = extract_config(&gguf.metadata);
+        let mut config = extract_config(&gguf.metadata).unwrap();
         apply_qwen35_inline_mtp_config(&mut config, mtp_index);
         assert_eq!(config["num_hidden_layers"], serde_json::json!(2));
         assert!(config.get("mtp_num_hidden_layers").is_none());
@@ -13656,26 +13909,35 @@ mod tests {
     }
 
     #[test]
-    fn plain_qwen3_quantized_source_has_no_runtime_but_hybrid_and_float_remain_allowed() {
+    fn plain_qwen3_gguf_routes_to_qwen3_while_legacy_qwen35_hybrid_stays_on_qwen35() {
         let mut plain = source_quant_fixture(&[("blk.0.attn_q.weight", GgufTensorType::Q4_0)]);
         plain.metadata.insert(
             "general.architecture".to_string(),
             GgufMetaValue::String("qwen3".to_string()),
         );
-        let rejected = plain_qwen3_quantized_source(&plain)
-            .expect("source-quantized plain Qwen3 must fail closed");
-        assert_eq!(rejected.name, "blk.0.attn_q.weight");
-        assert_eq!(rejected.tensor_type, GgufTensorType::Q4_0);
+        plain
+            .metadata
+            .insert("qwen3.block_count".to_string(), GgufMetaValue::Uint32(1));
+        assert!(
+            is_qwen3_dense_main_gguf(&plain),
+            "plain quantized Qwen3 GGUF must match NativeGgufFamily::Qwen3"
+        );
+        assert!(
+            NativeGgufFamily::Qwen3
+                .check_main_header(&plain, Path::new("plain.gguf"))
+                .is_ok()
+        );
 
         let mut floating = source_quant_fixture(&[("blk.0.attn_q.weight", GgufTensorType::BF16)]);
         floating.metadata = plain.metadata.clone();
         assert!(
-            plain_qwen3_quantized_source(&floating).is_none(),
-            "floating Qwen3 conversion must remain available"
+            is_qwen3_dense_main_gguf(&floating),
+            "floating plain Qwen3 GGUF must match NativeGgufFamily::Qwen3"
         );
 
         // Old writers can label Qwen3.5 as `qwen3`. Its characteristic full
-        // attention + GDN shape must win over the raw architecture string.
+        // attention + GDN shape (or `qwen3.ssm.*` / `full_attention_interval`)
+        // must NOT match dense Qwen3 and must remain accepted by Qwen3.5.
         let hybrid_keys = qwen35_hybrid_test_keys();
         let hybrid_tensors = hybrid_keys
             .iter()
@@ -13692,11 +13954,39 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut hybrid = source_quant_fixture(&hybrid_tensors);
-        hybrid.metadata = plain.metadata;
+        hybrid.metadata = plain.metadata.clone();
         assert!(
-            plain_qwen3_quantized_source(&hybrid).is_none(),
-            "Qwen3.5 hybrid checkpoints must remain on their quantized runtime"
+            !is_qwen3_dense_main_gguf(&hybrid),
+            "legacy Qwen3.5 hybrid GGUF tagged 'qwen3' must NOT match dense Qwen3"
         );
+        assert!(
+            NativeGgufFamily::Qwen3
+                .check_main_header(&hybrid, Path::new("hybrid.gguf"))
+                .is_err(),
+            "NativeGgufFamily::Qwen3 must reject legacy Qwen3.5 hybrid GGUFs"
+        );
+        assert!(
+            NativeGgufFamily::Qwen35
+                .check_main_header(&hybrid, Path::new("hybrid.gguf"))
+                .is_ok(),
+            "legacy Qwen3.5 hybrid GGUFs must remain accepted by NativeGgufFamily::Qwen35"
+        );
+
+        // Metadata-only Qwen3.5 hybrid marker (`qwen3.full_attention_interval` / `qwen3.ssm.*`)
+        // also excludes the file from dense Qwen3 even before GDN tensors are inspected.
+        plain.metadata.insert(
+            "qwen3.full_attention_interval".to_string(),
+            GgufMetaValue::Uint32(4),
+        );
+        assert!(!is_qwen3_dense_main_gguf(&plain));
+        plain.metadata.remove("qwen3.full_attention_interval");
+        assert!(is_qwen3_dense_main_gguf(&plain));
+
+        plain.metadata.insert(
+            "qwen3.ssm.conv_kernel".to_string(),
+            GgufMetaValue::Uint32(4),
+        );
+        assert!(!is_qwen3_dense_main_gguf(&plain));
     }
 
     #[test]
@@ -17757,7 +18047,7 @@ mod tests {
             GgufMetaValue::Float32(1e-6),
         );
 
-        let config = extract_config(&metadata);
+        let config = extract_config(&metadata).unwrap();
         assert_eq!(config["model_type"], "qwen3");
         assert_eq!(config["hidden_size"], 1024);
         assert_eq!(config["num_hidden_layers"], 28);
@@ -17783,6 +18073,7 @@ mod tests {
             "qwen3.embedding_length".to_string(),
             GgufMetaValue::Uint32(1024),
         );
+        metadata.insert("qwen3.block_count".to_string(), GgufMetaValue::Uint32(28));
         metadata.insert(
             "qwen3.attention.head_count".to_string(),
             GgufMetaValue::Uint32(16),
@@ -17797,7 +18088,7 @@ mod tests {
             GgufMetaValue::Uint32(128),
         );
 
-        let config = extract_config(&metadata);
+        let config = extract_config(&metadata).unwrap();
         assert_eq!(config["head_dim"], 128);
     }
 
@@ -17828,7 +18119,7 @@ mod tests {
             GgufMetaValue::Uint32(512),
         );
 
-        let config = extract_config(&metadata);
+        let config = extract_config(&metadata).unwrap();
         assert_eq!(config["head_dim"], 240); // 3840/16 — key_length ignored
     }
 
@@ -20585,8 +20876,8 @@ mod tests {
         assert!(is_inkling2_main_gguf(&unsloth));
         assert!(is_inkling2_main_gguf(&mainline));
 
-        let cfg_u = extract_config(&unsloth);
-        let cfg_m = extract_config(&mainline);
+        let cfg_u = extract_config(&unsloth).unwrap();
+        let cfg_m = extract_config(&mainline).unwrap();
         for field in [
             "model_type",
             "num_hidden_layers",
@@ -21065,5 +21356,317 @@ mod tests {
             "dropped companion must not pollute companion_digest / cache key"
         );
         native_gguf_unlease_in_use(&ckpt_text_only.asset_dir);
+    }
+
+    #[test]
+    fn qwen3_moe_leading_dense_block_count_validation_rejects_invalid_and_bounds_allocation() {
+        let base_meta = |block_count: Option<GgufMetaValue>,
+                         leading_dense: Option<GgufMetaValue>| {
+            let mut m = HashMap::new();
+            m.insert(
+                "general.architecture".to_string(),
+                GgufMetaValue::String("qwen3moe".to_string()),
+            );
+            if let Some(bc) = block_count {
+                m.insert("qwen3moe.block_count".to_string(), bc);
+            }
+            if let Some(ld) = leading_dense {
+                m.insert("qwen3moe.leading_dense_block_count".to_string(), ld);
+            }
+            m
+        };
+
+        // 1. Negative signed integers must return Err cleanly (no wrap to u64::MAX / OOM).
+        for neg in [
+            GgufMetaValue::Int8(-1),
+            GgufMetaValue::Int16(-1),
+            GgufMetaValue::Int32(-1),
+            GgufMetaValue::Int64(-5),
+        ] {
+            let meta = base_meta(Some(GgufMetaValue::Uint32(4)), Some(neg));
+            let err = extract_config(&meta).expect_err("negative leading_dense must fail");
+            assert!(
+                err.reason.contains("leading_dense_block_count")
+                    && err.reason.contains("non-negative integer"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 2. Non-integer types must return Err cleanly.
+        for bad_type in [
+            GgufMetaValue::String("2".to_string()),
+            GgufMetaValue::Float32(2.0),
+            GgufMetaValue::Bool(true),
+        ] {
+            let meta = base_meta(Some(GgufMetaValue::Uint32(4)), Some(bad_type));
+            let err = extract_config(&meta).expect_err("non-integer leading_dense must fail");
+            assert!(
+                err.reason.contains("leading_dense_block_count"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 3. Huge unsigned counts (both with small block_count and with huge block_count)
+        //    must return Err cleanly without allocating.
+        for (bc, ld) in [
+            (GgufMetaValue::Uint32(4), GgufMetaValue::Uint32(u32::MAX)),
+            (
+                GgufMetaValue::Uint32(4),
+                GgufMetaValue::Uint64(1_000_000_000),
+            ),
+            (
+                GgufMetaValue::Uint64(1_000_000_000),
+                GgufMetaValue::Uint64(1_000_000_000),
+            ),
+        ] {
+            let meta = base_meta(Some(bc), Some(ld));
+            assert!(
+                extract_config(&meta).is_err(),
+                "huge block / leading_dense count must fail cleanly"
+            );
+        }
+
+        // 4. leading_dense_block_count > block_count must fail.
+        let exceeds = base_meta(
+            Some(GgufMetaValue::Uint32(4)),
+            Some(GgufMetaValue::Uint32(5)),
+        );
+        let err = extract_config(&exceeds).expect_err("5 > 4 must fail");
+        assert!(
+            err.reason.contains("leading_dense_block_count") && err.reason.contains("exceeds"),
+            "unexpected error: {}",
+            err.reason
+        );
+
+        // 5. Missing, zero, or negative block_count must fail.
+        for bad_bc in [
+            None,
+            Some(GgufMetaValue::Uint32(0)),
+            Some(GgufMetaValue::Int32(-1)),
+        ] {
+            let meta = base_meta(bad_bc, Some(GgufMetaValue::Uint32(1)));
+            let err = extract_config(&meta).expect_err("invalid block_count must fail");
+            assert!(
+                err.reason.contains("qwen3moe.block_count"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 6. Valid leading_dense_block_count = 2 with block_count = 4 -> mlp_only_layers: [0, 1].
+        let valid = base_meta(
+            Some(GgufMetaValue::Uint32(4)),
+            Some(GgufMetaValue::Uint32(2)),
+        );
+        let cfg = extract_config(&valid).expect("valid qwen3moe config");
+        assert_eq!(cfg["mlp_only_layers"], serde_json::json!([0, 1]));
+
+        // 7. Absent leading_dense_block_count with valid block_count -> mlp_only_layers: [].
+        let absent = base_meta(Some(GgufMetaValue::Uint32(4)), None);
+        let cfg_absent = extract_config(&absent).expect("absent leading_dense must succeed");
+        assert_eq!(cfg_absent["mlp_only_layers"], serde_json::json!([]));
+
+        // 8. End-to-end check_gguf_headers must also reject malformed leading_dense_block_count
+        //    on disk before planning/allocation.
+        use super::super::gguf_test_fixtures::build_minimal_gguf;
+        for (tag, bad_ld) in [
+            ("neg", GgufMetaValue::Int32(-1)),
+            ("huge", GgufMetaValue::Uint32(u32::MAX)),
+            ("exceeds", GgufMetaValue::Uint32(5)),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "mlx-qwen3moe-bad-ld-{tag}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            struct DirGuard(PathBuf);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _guard = DirGuard(dir.clone());
+            let bytes = build_minimal_gguf(
+                &[
+                    (
+                        "general.architecture",
+                        GgufMetaValue::String("qwen3moe".into()),
+                    ),
+                    ("qwen3moe.block_count", GgufMetaValue::Uint32(4)),
+                    ("qwen3moe.leading_dense_block_count", bad_ld),
+                ],
+                &[(
+                    "token_embd.weight",
+                    &[16, 4],
+                    GgufTensorType::F32,
+                    &[0u8; 16 * 4 * 4],
+                )],
+            );
+            fs::write(dir.join("malformed.gguf"), bytes).expect("write malformed gguf");
+            let err = check_gguf_headers(dir.to_string_lossy().into_owned())
+                .expect_err("check_gguf_headers must reject malformed leading_dense_block_count");
+            assert!(
+                err.reason.contains("leading_dense_block_count"),
+                "unexpected check_gguf_headers error ({tag}): {}",
+                err.reason
+            );
+        }
+    }
+
+    #[test]
+    fn qwen3_dense_block_count_validation_rejects_invalid_and_bounds_allocation() {
+        let base_meta = |block_count: Option<GgufMetaValue>| {
+            let mut m = HashMap::new();
+            m.insert(
+                "general.architecture".to_string(),
+                GgufMetaValue::String("qwen3".to_string()),
+            );
+            if let Some(bc) = block_count {
+                m.insert("qwen3.block_count".to_string(), bc);
+            }
+            m
+        };
+
+        // 1. Missing block_count must fail cleanly.
+        let missing = base_meta(None);
+        for res in [
+            validate_qwen3_dense_block_count(&missing).map(|_| ()),
+            extract_config(&missing).map(|_| ()),
+        ] {
+            let err = res.expect_err("missing qwen3.block_count must fail");
+            assert!(
+                err.reason.contains("qwen3.block_count") && err.reason.contains("missing"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 2. Negative signed integers must fail cleanly without wrapping to huge u64.
+        for neg in [
+            GgufMetaValue::Int8(-1),
+            GgufMetaValue::Int16(-1),
+            GgufMetaValue::Int32(-1),
+            GgufMetaValue::Int64(-5),
+        ] {
+            let meta = base_meta(Some(neg));
+            let err = extract_config(&meta).expect_err("negative qwen3.block_count must fail");
+            assert!(
+                err.reason.contains("qwen3.block_count")
+                    && err.reason.contains("non-negative integer"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 3. Non-integer types must fail cleanly.
+        for bad_type in [
+            GgufMetaValue::String("28".to_string()),
+            GgufMetaValue::Float32(28.0),
+            GgufMetaValue::Bool(true),
+        ] {
+            let meta = base_meta(Some(bad_type));
+            let err = extract_config(&meta).expect_err("non-integer qwen3.block_count must fail");
+            assert!(
+                err.reason.contains("qwen3.block_count"),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 4. Zero and huge counts (> GGUF_MAX_BLOCK_COUNT) must fail cleanly.
+        for out_of_range in [
+            GgufMetaValue::Uint32(0),
+            GgufMetaValue::Uint64(GGUF_MAX_BLOCK_COUNT + 1),
+            GgufMetaValue::Uint32(u32::MAX),
+            GgufMetaValue::Uint64(1_000_000_000),
+        ] {
+            let meta = base_meta(Some(out_of_range));
+            let err = extract_config(&meta).expect_err("out-of-range qwen3.block_count must fail");
+            assert!(
+                err.reason.contains("qwen3.block_count")
+                    && err.reason.contains(&format!("1..={GGUF_MAX_BLOCK_COUNT}")),
+                "unexpected error: {}",
+                err.reason
+            );
+        }
+
+        // 5. Valid block counts (including boundary 1 and GGUF_MAX_BLOCK_COUNT, and Int64/Uint8).
+        for (val, expected) in [
+            (GgufMetaValue::Uint8(1), 1u64),
+            (GgufMetaValue::Int64(28), 28u64),
+            (
+                GgufMetaValue::Uint64(GGUF_MAX_BLOCK_COUNT),
+                GGUF_MAX_BLOCK_COUNT,
+            ),
+        ] {
+            let meta = base_meta(Some(val));
+            let cfg = extract_config(&meta).expect("valid qwen3.block_count must succeed");
+            assert_eq!(cfg["num_hidden_layers"], serde_json::json!(expected));
+        }
+
+        // 6. End-to-end check_gguf_headers and NativeGgufFamily::Qwen3::check_main_header
+        //    must reject missing, zero, negative, and huge qwen3.block_count on disk before
+        //    planning or weight validation.
+        use super::super::gguf_test_fixtures::build_minimal_gguf;
+        for (tag, bad_bc) in [
+            ("missing", None),
+            ("zero", Some(GgufMetaValue::Uint32(0))),
+            ("neg", Some(GgufMetaValue::Int32(-1))),
+            ("u32_max", Some(GgufMetaValue::Uint32(u32::MAX))),
+            ("billion", Some(GgufMetaValue::Uint64(1_000_000_000))),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "mlx-qwen3-dense-bad-bc-{tag}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            struct DirGuard(PathBuf);
+            impl Drop for DirGuard {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _guard = DirGuard(dir.clone());
+            let mut kvs: Vec<(&str, GgufMetaValue)> = vec![(
+                "general.architecture",
+                GgufMetaValue::String("qwen3".into()),
+            )];
+            if let Some(bc) = bad_bc {
+                kvs.push(("qwen3.block_count", bc));
+            }
+            let bytes = build_minimal_gguf(
+                &kvs,
+                &[(
+                    "token_embd.weight",
+                    &[16, 4],
+                    GgufTensorType::F32,
+                    &[0u8; 16 * 4 * 4],
+                )],
+            );
+            let file_path = dir.join("malformed.gguf");
+            fs::write(&file_path, bytes).expect("write malformed gguf");
+
+            let parsed = parse_gguf(&file_path).expect("parse malformed gguf header");
+            let header_err = NativeGgufFamily::Qwen3
+                .check_main_header(&parsed, &file_path)
+                .expect_err("check_main_header must reject invalid qwen3.block_count");
+            assert!(
+                header_err.reason.contains("qwen3.block_count"),
+                "unexpected check_main_header error ({tag}): {}",
+                header_err.reason
+            );
+
+            let err = check_gguf_headers(dir.to_string_lossy().into_owned())
+                .expect_err("check_gguf_headers must reject invalid qwen3.block_count");
+            assert!(
+                err.reason.contains("qwen3.block_count"),
+                "unexpected check_gguf_headers error ({tag}): {}",
+                err.reason
+            );
+        }
     }
 }

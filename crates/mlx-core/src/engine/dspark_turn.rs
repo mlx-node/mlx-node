@@ -28,7 +28,10 @@ use crate::engine::dspark_timeline::{self as timeline, Mark};
 use crate::engine::finalize::compute_performance_metrics;
 use crate::engine::paged_turn::FinishPagedTurnArgs;
 use crate::engine::params::{ChatParams, generated_capacity_hint};
-use crate::engine::penalties::{CutTargets, ReasoningTracker, ThinkingCut, apply_all_penalties};
+use crate::engine::penalties::{
+    CutTargets, ReasoningTracker, ThinkingCut, apply_all_penalties, apply_suppressed_open_token,
+    mask_suppressed_token,
+};
 use crate::engine::plan::SpeculativeDraftWidth;
 use crate::engine::spec_paged::SpecTurnEpilogue;
 use crate::sampling;
@@ -484,15 +487,16 @@ thread_local! {
 }
 
 /// Whether the device rows take a turn with these parameters: sampled, no
-/// penalty, `top_k` within the kernels' list, mlx-node's filter order, a GPU
-/// that launches the kernels.
+/// penalty, `top_k` in `0..=SAMPLED_ROWS_MAX_TOP_K` (`0` disables top-k and
+/// runs the full-vocabulary kernels), mlx-node's filter order, a GPU that
+/// launches the kernels.
 pub(crate) fn sampled_rows_take(p: &ChatParams) -> bool {
     let config = p.sampling_config.unwrap_or_default();
     !sampling::is_greedy_temperature(config.temperature.unwrap_or(1.0))
         && p.repetition_penalty == 1.0
         && p.presence_penalty == 0.0
         && p.frequency_penalty == 0.0
-        && (1..=SAMPLED_ROWS_MAX_TOP_K).contains(&config.top_k.unwrap_or(0))
+        && (0..=SAMPLED_ROWS_MAX_TOP_K).contains(&config.top_k.unwrap_or(0))
         && sampling::default_filter_order()
         && unsafe { mlx_sys::mlx_dflash2_sampled_rows_supported() }
 }
@@ -1346,6 +1350,25 @@ pub(crate) fn thinking_budget_wave_limit(
     tracker.speculative_wave_limit(tokens)
 }
 
+/// Whether emitting `tokens` leaves `tracker` in an active dynamic thinking cut
+/// where the next token must be forced (so no target sample is needed from a
+/// child row following `tokens.last()`).
+pub(crate) fn reasoning_tracker_cuts_after_prefix(
+    tracker: &ReasoningTracker,
+    tokens: &[u32],
+) -> bool {
+    let mut probe = Vec::with_capacity(tokens.len() + 1);
+    probe.extend_from_slice(tokens);
+    probe.push(u32::MAX);
+    if tracker.speculative_wave_limit(&probe) <= tokens.len() {
+        return true;
+    }
+    if let Some(last) = probe.last_mut() {
+        *last = u32::MAX - 1;
+    }
+    tracker.speculative_wave_limit(&probe) <= tokens.len()
+}
+
 /// The rows `cut` decides for `drafts`.
 fn cut_targets(cut: Option<&ThinkingCut>, drafts: &[i32]) -> Option<CutTargets> {
     cut.map(|c| c.targets(drafts))
@@ -1670,6 +1693,80 @@ impl DsparkBreakEvenPolicy {
     }
 }
 
+/// Scoped per-cycle tree verification context set by [`run_dspark_turn`] around
+/// [`DsparkStepper::verify_tree_greedy`] so steppers supporting exact `temp > 0`
+/// multi-child VerifyTree and/or `thinkingBudget = 0` `open_id` suppression read
+/// the active sampling configuration, RNG seed, stop token IDs, and suppressed
+/// token without altering the model-neutral `DsparkStepper` trait signature.
+#[derive(Clone)]
+pub(crate) struct ActiveTreeVerifyContext {
+    pub(crate) sampling: crate::sampling::SamplingConfig,
+    pub(crate) is_sampled: bool,
+    pub(crate) suppressed_open_token: Option<u32>,
+    pub(crate) cycle_seed: u64,
+    pub(crate) stop_tokens: std::sync::Arc<[u32]>,
+}
+
+thread_local! {
+    static ACTIVE_TREE_VERIFY_CTX: std::cell::RefCell<Option<ActiveTreeVerifyContext>> =
+        const { std::cell::RefCell::new(None) };
+    static ACTIVE_TREE_TRAILING_EMPTY_ROW_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveTreeVerifyGuard {
+    prev_ctx: Option<ActiveTreeVerifyContext>,
+    prev_trailing_err: Option<String>,
+}
+
+impl ActiveTreeVerifyGuard {
+    fn enter(ctx: ActiveTreeVerifyContext) -> Self {
+        let prev_ctx = ACTIVE_TREE_VERIFY_CTX.with(|c| c.borrow_mut().replace(ctx));
+        let prev_trailing_err =
+            ACTIVE_TREE_TRAILING_EMPTY_ROW_ERROR.with(|c| c.borrow_mut().take());
+        Self {
+            prev_ctx,
+            prev_trailing_err,
+        }
+    }
+}
+
+impl Drop for ActiveTreeVerifyGuard {
+    fn drop(&mut self) {
+        ACTIVE_TREE_VERIFY_CTX.with(|c| {
+            *c.borrow_mut() = self.prev_ctx.take();
+        });
+        ACTIVE_TREE_TRAILING_EMPTY_ROW_ERROR.with(|c| {
+            *c.borrow_mut() = self.prev_trailing_err.take();
+        });
+    }
+}
+
+/// Active per-cycle tree verification context inside [`DsparkStepper::verify_tree_greedy`].
+#[inline]
+pub(crate) fn active_tree_verify_context() -> Option<ActiveTreeVerifyContext> {
+    ACTIVE_TREE_VERIFY_CTX.with(|c| c.borrow().clone())
+}
+
+/// Record a deferred non-root empty-row error from sampled tree walking while
+/// inside [`ActiveTreeVerifyGuard`]. Returns `true` when the guard took ownership
+/// (so [`run_dspark_turn`] will apply stop/budget/repetition/cancel clamping first),
+/// and `false` outside a guard so standalone callers fail immediately.
+pub(crate) fn record_active_tree_trailing_empty_row_error(err: String) -> bool {
+    let active = ACTIVE_TREE_VERIFY_CTX.with(|c| c.borrow().is_some());
+    if !active {
+        return false;
+    }
+    ACTIVE_TREE_TRAILING_EMPTY_ROW_ERROR.with(|c| {
+        *c.borrow_mut() = Some(err);
+    });
+    true
+}
+
+fn take_active_tree_trailing_empty_row_error() -> Option<String> {
+    ACTIVE_TREE_TRAILING_EMPTY_ROW_ERROR.with(|c| c.borrow_mut().take())
+}
+
 /// Engine-owned DSpark propose/verify whole-turn loop.
 ///
 /// Per cycle: pre-checks (mtp_turn's exact order) → propose (skipped on the
@@ -1725,6 +1822,17 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
         plan.lookahead_rows_for(SpeculativeDraftWidth::DraftBlockSize(block_size))
     });
 
+    let is_inkling2 = backend.family_name() == "inkling2";
+    let tree_stop_tokens: std::sync::Arc<[u32]> = {
+        let mut stops = Vec::with_capacity(1 + p.extra_eos_ids.len());
+        stops.push(eos_id);
+        for &id in &p.extra_eos_ids {
+            if !stops.contains(&id) {
+                stops.push(id);
+            }
+        }
+        std::sync::Arc::from(stops)
+    };
     let mut tf = super::tf_research::TfMode::begin(hist)?;
     let mut step = backend.begin_dspark_decode(block_size)?;
     if step.supports_tree_verify() {
@@ -1973,20 +2081,55 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
         }
         timeline::mark(Mark::Plan);
 
+        let suppressed_open = tracker.suppressed_open_token();
         let tree_max_nodes: usize = 16;
         let tree_max_depth: usize = remaining.saturating_sub(1).min(15);
+        // Mirror scheduler admission (`scheduler.rs`): only enter multi-node
+        // tree verification when the caller's `mtp_depth` covers the full draft
+        // block; pinned shorter `mtp_depth < block_size` (e.g., exclusive
+        // ownerless or multimodal turns with `mtp_depth = 1`) must stay on the
+        // linear verifier so the per-cycle draft cap is strictly honored.
+        let tree_depth_ok = p.mtp_depth >= block_size.max(1);
+        let tree_sampled_eligible = !sampling::is_greedy_temperature(tree_temperature)
+            && p.repetition_penalty == 1.0
+            && p.presence_penalty == 0.0
+            && p.frequency_penalty == 0.0
+            && is_inkling2
+            && step.device_sampled_rows()
+            && crate::models::inkling2::sampled_tree::sampled_tree_params_supported(p);
+        let tree_suppressed_ok =
+            suppressed_open.is_none() || !is_inkling2 || step.device_sampled_rows();
         let use_tree = step.supports_tree_verify()
+            && tree_depth_ok
             && remaining > 1
             && l_cap >= 1
             && measurement_cycle == DsparkMeasurementCycle::None
-            && tree_greedy_unpenalized
+            && (tree_greedy_unpenalized || tree_sampled_eligible)
+            && tree_suppressed_ok
             && !tf.is_forcing()
             && !cut.as_ref().is_some_and(|c| c.touches(tree_max_depth));
 
         let (accepted, emit_count, kept_drafts, stop, boundary_id, device_budget_observation) =
             if use_tree {
+                let cycle_seed = if tree_sampled_eligible {
+                    use rand::RngExt;
+                    rng.random::<u64>()
+                } else {
+                    0
+                };
                 profiler.begin("dspark_verify");
-                let tree_res = step.verify_tree_greedy(anchor, tree_max_nodes, tree_max_depth);
+                let (tree_res, trailing_empty_row_error) = {
+                    let _tree_ctx = ActiveTreeVerifyGuard::enter(ActiveTreeVerifyContext {
+                        sampling: p.sampling_config.unwrap_or_default(),
+                        is_sampled: tree_sampled_eligible,
+                        suppressed_open_token: suppressed_open,
+                        cycle_seed,
+                        stop_tokens: std::sync::Arc::clone(&tree_stop_tokens),
+                    });
+                    let res = step.verify_tree_greedy(anchor, tree_max_nodes, tree_max_depth);
+                    let trailing_err = take_active_tree_trailing_empty_row_error();
+                    (res, trailing_err)
+                };
                 profiler.end();
                 let tree_out = tree_res?;
                 if tree_out.emitted_tokens.is_empty()
@@ -2000,10 +2143,13 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                         tree_out.accepted_nodes,
                     )));
                 }
+                let raw_emitted_len = tree_out.emitted_tokens.len();
                 let mut accepted = tree_out.emitted_tokens;
+                let mut truncated_by_budget = false;
                 let (accepted_drafts_k, boundary_id) = if let Some((setup, close)) = thinking {
                     let budget_limit = thinking_budget_wave_limit(tracker, setup, close, &accepted);
                     if budget_limit < accepted.len() {
+                        truncated_by_budget = true;
                         accepted.truncate(budget_limit);
                         let new_k = budget_limit.saturating_sub(1);
                         (new_k, accepted[new_k])
@@ -2016,12 +2162,20 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                         (tree_out.accepted_nodes.len() - 1, boundary_id)
                     }
                 } else {
-                    let Some(&boundary_id) = accepted.last() else {
-                        return Err(Error::from_reason(
-                            "DSpark tree verify emitted_tokens unexpectedly empty",
-                        ));
-                    };
-                    (tree_out.accepted_nodes.len() - 1, boundary_id)
+                    let budget_limit = tracker.speculative_wave_limit(&accepted);
+                    if budget_limit < accepted.len() {
+                        truncated_by_budget = true;
+                        accepted.truncate(budget_limit);
+                        let new_k = budget_limit.saturating_sub(1);
+                        (new_k, accepted[new_k])
+                    } else {
+                        let Some(&boundary_id) = accepted.last() else {
+                            return Err(Error::from_reason(
+                                "DSpark tree verify emitted_tokens unexpectedly empty",
+                            ));
+                        };
+                        (tree_out.accepted_nodes.len() - 1, boundary_id)
+                    }
                 };
                 let DsparkCycleDecision {
                     emit_count,
@@ -2046,6 +2200,18 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                             .is_some_and(|observer| observer.observe_token_id(token))
                     },
                 );
+                if let Some(err_msg) = trailing_empty_row_error {
+                    let prefix_ends_or_cuts = stop.is_some()
+                        || generated.len().saturating_add(emit_count) >= max_as_usize
+                        || truncated_by_budget
+                        || emit_count < raw_emitted_len
+                        || reasoning_tracker_cuts_after_prefix(tracker, &accepted[..emit_count]);
+                    if !prefix_ends_or_cuts {
+                        crate::array::synchronize();
+                        let _ = step.commit_tree(&[], false);
+                        return Err(Error::from_reason(err_msg));
+                    }
+                }
                 let kept_drafts = keep - 1;
                 timeline::cycle_counts(tree_out.draft_count, accepted_drafts_k, emit_count);
                 timeline::mark(Mark::StopClamp);
@@ -2148,6 +2314,7 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                 let use_fused_greedy = step.supports_fused_greedy_verify()
                     && measurement_cycle != DsparkMeasurementCycle::ArProbe
                     && tf_ids.is_none()
+                    && suppressed_open.is_none()
                     && !(!touched && step.device_verification_budget().is_some())
                     && sampling::is_greedy_temperature(temperature)
                     && penalties_no_op;
@@ -2190,7 +2357,13 @@ pub(crate) fn run_dspark_turn<B: DsparkBackend, R: rand::Rng>(
                     };
                     profiler.end();
                     let verify_out = verify_res?;
-                    let logits = verify_out.logits; // [1, 1+L, vocab]
+                    let logits = if tf_ids.is_none()
+                        && let Some(open_id) = suppressed_open
+                    {
+                        mask_suppressed_token(&verify_out.logits, open_id)?
+                    } else {
+                        verify_out.logits
+                    }; // [1, 1+L, vocab]
 
                     // Acceptance: `k` accepted drafts (prefix of `draft_ids`) + ONE
                     // boundary token (bonus on full accept, residual on rejection).
@@ -2721,7 +2894,9 @@ pub(crate) fn run_paged_dspark_turn<B: PagedDsparkBackend>(
         };
     profiler.end_prefill();
 
-    let last_logits = match apply_all_penalties(last_logits, &token_history, &p) {
+    let last_logits = match apply_all_penalties(last_logits, &token_history, &p)
+        .and_then(|logits| apply_suppressed_open_token(logits, &reasoning_tracker))
+    {
         Ok(logits) => logits,
         Err(error) => {
             epilogue.abort(backend);
@@ -3038,6 +3213,7 @@ pub(crate) fn run_flat_dspark_turn<B: FlatDsparkBackend>(
     profiler.end_prefill();
 
     let y = match apply_all_penalties(last_logits, &token_history, &params)
+        .and_then(|logits| apply_suppressed_open_token(logits, &reasoning_tracker))
         .and_then(|logits| sampling::sample(&logits, params.sampling_config))
     {
         Ok(token) => token,
@@ -4842,10 +5018,16 @@ mod tests {
             "a stepper that does not ask keeps the filter chain ({chain} of {drafted})"
         );
         let (rows, chain, drafted) = turn(true, true, app(0));
+        assert!(drafted > 0);
+        assert!(
+            rows >= drafted && chain == 0,
+            "top_k 0 takes the fused full-vocabulary device rows ({rows} rows, {chain} chain, {drafted} drafted)"
+        );
+        let (rows, chain, drafted) = turn(true, true, app(257));
         assert_eq!(
             (rows, chain >= drafted),
             (0, true),
-            "top_k 0 keeps the filter chain"
+            "top_k > 256 keeps the filter chain"
         );
         let mut penalized = app(20);
         penalized.repetition_penalty = 1.1;
@@ -7278,6 +7460,431 @@ mod tree_verify_tests {
         );
     }
 
+    #[test]
+    fn exclusive_sampled_inkling2_tree_verify_respects_pinned_short_mtp_depth() {
+        use crate::models::inkling2::sampled_tree::{
+            TEST_SAMPLED_TREE_OVERRIDE, sampled_tree_kernel_supported,
+        };
+        use crate::sampling::SparseDistribution;
+
+        struct SampledOverrideGuard(Option<bool>);
+        impl SampledOverrideGuard {
+            fn set(v: Option<bool>) -> Self {
+                Self(TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.replace(v)))
+            }
+        }
+        impl Drop for SampledOverrideGuard {
+            fn drop(&mut self) {
+                TEST_SAMPLED_TREE_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+
+        struct Inkling2SampledTreeMockBackend {
+            tree_steps: VecDeque<TreeScriptStep>,
+            linear_next_token: u32,
+            calls: Rc<RefCell<Vec<TreeCall>>>,
+            saw_sampled_tree_ctx: Rc<RefCell<Vec<bool>>>,
+        }
+
+        struct Inkling2SampledTreeMockStepper<'a> {
+            backend: &'a mut Inkling2SampledTreeMockBackend,
+        }
+
+        impl DsparkStepper for Inkling2SampledTreeMockStepper<'_> {
+            fn supports_tree_verify(&self) -> bool {
+                true
+            }
+
+            fn device_sampled_rows(&self) -> bool {
+                true
+            }
+
+            fn observe_emitted_tokens(&mut self, tokens: &[u32]) {
+                self.backend
+                    .calls
+                    .borrow_mut()
+                    .push(TreeCall::Observe(tokens.to_vec()));
+            }
+
+            fn verify_tree_greedy(
+                &mut self,
+                anchor: u32,
+                max_nodes: usize,
+                max_depth: usize,
+            ) -> Result<DsparkTreeGreedyResult> {
+                self.backend
+                    .saw_sampled_tree_ctx
+                    .borrow_mut()
+                    .push(active_tree_verify_context().is_some_and(|ctx| ctx.is_sampled));
+                self.backend.calls.borrow_mut().push(TreeCall::VerifyTree {
+                    anchor,
+                    max_nodes,
+                    max_depth,
+                });
+                let step = self
+                    .backend
+                    .tree_steps
+                    .pop_front()
+                    .ok_or_else(|| Error::from_reason("unexpected verify_tree_greedy call"))?;
+                let is_contiguous_prefix =
+                    step.accepted_nodes.iter().enumerate().all(|(i, &n)| n == i);
+                let accepted_draft_count = step.accepted_nodes.len().saturating_sub(1);
+                Ok(DsparkTreeGreedyResult {
+                    emitted_tokens: step.emitted_tokens,
+                    accepted_nodes: step.accepted_nodes,
+                    is_contiguous_prefix,
+                    draft_count: step.draft_count,
+                    tree_nodes: step.tree_nodes,
+                    accepted_draft_count,
+                })
+            }
+
+            fn commit_tree(
+                &mut self,
+                accepted_nodes: &[usize],
+                is_contiguous_prefix: bool,
+            ) -> Result<()> {
+                self.backend.calls.borrow_mut().push(TreeCall::CommitTree {
+                    nodes: accepted_nodes.to_vec(),
+                    contiguous: is_contiguous_prefix,
+                });
+                Ok(())
+            }
+
+            fn propose(
+                &mut self,
+                anchor_id: u32,
+                max_len: usize,
+                _params: &ChatParams,
+                _rng: &mut dyn rand::Rng,
+            ) -> Result<DsparkProposal> {
+                self.backend
+                    .calls
+                    .borrow_mut()
+                    .push(TreeCall::LinearPropose {
+                        anchor: anchor_id,
+                        max_len,
+                    });
+                let tok = self.backend.linear_next_token;
+                let draft_ids = vec![tok as i32; max_len];
+                let draft_sparse_dists = (0..max_len)
+                    .map(|_| SparseDistribution::from_parts(vec![tok as i32], vec![1.0], 32))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(DsparkProposal {
+                    draft_ids,
+                    device_draft_ids: None,
+                    device_draft_sparse: None,
+                    draft_dists: Vec::new(),
+                    draft_sparse_dists,
+                    keep_probabilities: None,
+                })
+            }
+
+            fn verify(&mut self, verify_ids: &[u32]) -> Result<DsparkVerifyOutput> {
+                self.backend
+                    .calls
+                    .borrow_mut()
+                    .push(TreeCall::LinearVerify(verify_ids.to_vec()));
+                let rows = verify_ids.len();
+                let mut data = vec![-30.0f32; rows * 32];
+                for r in 0..rows {
+                    data[r * 32 + self.backend.linear_next_token as usize] = 30.0;
+                }
+                let logits = MxArray::from_float32(&data, &[1, rows as i64, 32])?;
+                Ok(DsparkVerifyOutput { logits })
+            }
+
+            fn commit(&mut self, keep: usize, total_written: usize) -> Result<()> {
+                self.backend
+                    .calls
+                    .borrow_mut()
+                    .push(TreeCall::LinearCommit {
+                        keep,
+                        total: total_written,
+                    });
+                Ok(())
+            }
+
+            fn eval_boundary(&self, _token: &MxArray) {}
+        }
+
+        impl ChatBackend for Inkling2SampledTreeMockBackend {
+            type Decode<'a>
+                = DummyDecode
+            where
+                Self: 'a;
+
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                unreachable!()
+            }
+            fn family_name(&self) -> &'static str {
+                "inkling2"
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(31)
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &[]
+            }
+            fn reset_caches(&mut self, _scope: ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!()
+            }
+            fn begin_decode(&mut self, _setup: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_turn(&self, _args: FinalizeArgs<'_>) -> Result<ChatResult> {
+                unreachable!()
+            }
+        }
+
+        impl DsparkBackend for Inkling2SampledTreeMockBackend {
+            type DsparkDecode<'a>
+                = Inkling2SampledTreeMockStepper<'a>
+            where
+                Self: 'a;
+
+            fn begin_dspark_decode(
+                &mut self,
+                _block_size: usize,
+            ) -> Result<Self::DsparkDecode<'_>> {
+                Ok(Inkling2SampledTreeMockStepper { backend: self })
+            }
+        }
+
+        let _override = SampledOverrideGuard::set(Some(true));
+
+        // 1. Sampled exclusive Inkling2 turn with pinned short `mtp_depth = 1 < block_size = 7`:
+        //    must NOT invoke `verify_tree_greedy` and must draft at most 1 token per cycle.
+        {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let saw_sampled = Rc::new(RefCell::new(Vec::new()));
+            let mut backend = Inkling2SampledTreeMockBackend {
+                tree_steps: VecDeque::new(),
+                linear_next_token: 31,
+                calls: Rc::clone(&calls),
+                saw_sampled_tree_ctx: Rc::clone(&saw_sampled),
+            };
+            let mut params = greedy_tree_params(5);
+            params.mtp_depth = 1;
+            params.sampling_config = Some(SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(0),
+                top_p: Some(1.0),
+                min_p: Some(0.05),
+            });
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut profiler = DecodeProfiler::new("test", "inkling2");
+            let mut generated = Vec::new();
+            let mut history = vec![1, 2, 3];
+            let mut finish_reason = String::new();
+            let mut first_tok = None;
+            let mut rng = rand::rng();
+
+            let _ = run_dspark_turn(
+                &mut backend,
+                &mut rng,
+                DsparkTurnArgs {
+                    y: MxArray::from_int32(&[4], &[1]).unwrap(),
+                    block_size: 7,
+                    params: &params,
+                    reasoning_tracker: &mut tracker,
+                    thinking: None,
+                    profiler: &mut profiler,
+                    max_new_tokens: 5,
+                    eos_id: 31,
+                    generated_tokens: &mut generated,
+                    token_history: &mut history,
+                    finish_reason: &mut finish_reason,
+                    first_token_instant: &mut first_tok,
+                    report_perf: false,
+                    generation_stream: Stream::generation(),
+                    cancel_flag: None,
+                    turn_token_observer: None,
+                },
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(finish_reason, "stop");
+            assert!(
+                calls
+                    .borrow()
+                    .iter()
+                    .all(|c| !matches!(c, TreeCall::VerifyTree { .. })),
+                "pinned short mtp_depth=1 (< block_size=7) sampled turn must not invoke verify_tree_greedy: {:?}",
+                calls.borrow()
+            );
+            let propose_caps: Vec<usize> = calls
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    TreeCall::LinearPropose { max_len, .. } => Some(*max_len),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !propose_caps.is_empty() && propose_caps.iter().all(|&len| len == 1),
+                "pinned short mtp_depth=1 sampled turn must cap linear propose to 1 draft: {propose_caps:?}"
+            );
+            assert!(
+                calls.borrow().iter().all(|c| match c {
+                    TreeCall::LinearVerify(ids) => ids.len() <= 2,
+                    _ => true,
+                }),
+                "pinned short mtp_depth=1 sampled turn must verify at most anchor + 1 draft: {:?}",
+                calls.borrow()
+            );
+        }
+
+        // 2. Greedy exclusive turn with pinned short `mtp_depth = 1 < block_size = 7`:
+        //    also respects the caller's cap instead of invoking `verify_tree_greedy`.
+        {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let saw_sampled = Rc::new(RefCell::new(Vec::new()));
+            let mut backend = Inkling2SampledTreeMockBackend {
+                tree_steps: VecDeque::new(),
+                linear_next_token: 31,
+                calls: Rc::clone(&calls),
+                saw_sampled_tree_ctx: Rc::clone(&saw_sampled),
+            };
+            let mut params = greedy_tree_params(5);
+            params.mtp_depth = 1;
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut profiler = DecodeProfiler::new("test", "inkling2");
+            let mut generated = Vec::new();
+            let mut history = vec![1, 2, 3];
+            let mut finish_reason = String::new();
+            let mut first_tok = None;
+            let mut rng = rand::rng();
+
+            let _ = run_dspark_turn(
+                &mut backend,
+                &mut rng,
+                DsparkTurnArgs {
+                    y: MxArray::from_int32(&[4], &[1]).unwrap(),
+                    block_size: 7,
+                    params: &params,
+                    reasoning_tracker: &mut tracker,
+                    thinking: None,
+                    profiler: &mut profiler,
+                    max_new_tokens: 5,
+                    eos_id: 31,
+                    generated_tokens: &mut generated,
+                    token_history: &mut history,
+                    finish_reason: &mut finish_reason,
+                    first_token_instant: &mut first_tok,
+                    report_perf: false,
+                    generation_stream: Stream::generation(),
+                    cancel_flag: None,
+                    turn_token_observer: None,
+                },
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(finish_reason, "stop");
+            assert!(
+                calls
+                    .borrow()
+                    .iter()
+                    .all(|c| !matches!(c, TreeCall::VerifyTree { .. })),
+                "pinned short mtp_depth=1 greedy turn must not invoke verify_tree_greedy"
+            );
+            assert!(
+                calls
+                    .borrow()
+                    .iter()
+                    .any(|c| matches!(c, TreeCall::LinearPropose { max_len: 1, .. })),
+                "pinned short mtp_depth=1 greedy turn must route through linear propose(max_len=1)"
+            );
+        }
+
+        // 3. Control: full-depth `mtp_depth = 7 == block_size` sampled exclusive Inkling2 turn
+        //    DOES invoke `verify_tree_greedy` (with `is_sampled = true`) when Metal tree kernels
+        //    are available.
+        if sampled_tree_kernel_supported() {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let saw_sampled = Rc::new(RefCell::new(Vec::new()));
+            let mut backend = Inkling2SampledTreeMockBackend {
+                tree_steps: VecDeque::from([TreeScriptStep {
+                    emitted_tokens: vec![5, 31],
+                    accepted_nodes: vec![0, 2],
+                    draft_count: 7,
+                    tree_nodes: 12,
+                }]),
+                linear_next_token: 31,
+                calls: Rc::clone(&calls),
+                saw_sampled_tree_ctx: Rc::clone(&saw_sampled),
+            };
+            let mut params = greedy_tree_params(5);
+            params.mtp_depth = 7;
+            params.sampling_config = Some(SamplingConfig {
+                temperature: Some(1.0),
+                top_k: Some(0),
+                top_p: Some(1.0),
+                min_p: Some(0.05),
+            });
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut profiler = DecodeProfiler::new("test", "inkling2");
+            let mut generated = Vec::new();
+            let mut history = vec![1, 2, 3];
+            let mut finish_reason = String::new();
+            let mut first_tok = None;
+            let mut rng = rand::rng();
+
+            let _ = run_dspark_turn(
+                &mut backend,
+                &mut rng,
+                DsparkTurnArgs {
+                    y: MxArray::from_int32(&[4], &[1]).unwrap(),
+                    block_size: 7,
+                    params: &params,
+                    reasoning_tracker: &mut tracker,
+                    thinking: None,
+                    profiler: &mut profiler,
+                    max_new_tokens: 5,
+                    eos_id: 31,
+                    generated_tokens: &mut generated,
+                    token_history: &mut history,
+                    finish_reason: &mut finish_reason,
+                    first_token_instant: &mut first_tok,
+                    report_perf: false,
+                    generation_stream: Stream::generation(),
+                    cancel_flag: None,
+                    turn_token_observer: None,
+                },
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(generated, vec![4, 5, 31]);
+            assert_eq!(finish_reason, "stop");
+            assert!(
+                calls
+                    .borrow()
+                    .iter()
+                    .any(|c| matches!(c, TreeCall::VerifyTree { .. })),
+                "full-depth mtp_depth=7 sampled Inkling2 turn must invoke verify_tree_greedy: {:?}",
+                calls.borrow()
+            );
+            assert_eq!(
+                *saw_sampled.borrow(),
+                vec![true],
+                "control sampled tree call must enter ActiveTreeVerifyContext with is_sampled=true"
+            );
+        }
+    }
+
     /// Finding 1 regression (exclusive verify-tree route): a dynamic open-token
     /// verify-tree wave starting outside thinking (`cut == None`) that accepts
     /// `[..., open_id, thought_1, ...]` must truncate BEFORE `commit_tree`,
@@ -7456,6 +8063,252 @@ mod tree_verify_tests {
         }
     }
 
+    #[test]
+    fn exclusive_tree_deferred_empty_row_commits_on_stop_and_aborts_otherwise() {
+        const EMPTY_ERR: &str = "speculative target distribution has no positive probability mass";
+
+        struct DeferredEmptyRowMockBackend {
+            emitted: Vec<u32>,
+            accepted_nodes: Vec<usize>,
+            calls: Rc<RefCell<Vec<TreeCall>>>,
+        }
+        struct DeferredEmptyRowMockStepper<'a> {
+            backend: &'a mut DeferredEmptyRowMockBackend,
+        }
+        impl DsparkStepper for DeferredEmptyRowMockStepper<'_> {
+            fn supports_tree_verify(&self) -> bool {
+                true
+            }
+            fn observe_emitted_tokens(&mut self, tokens: &[u32]) {
+                self.backend
+                    .calls
+                    .borrow_mut()
+                    .push(TreeCall::Observe(tokens.to_vec()));
+            }
+            fn verify_tree_greedy(
+                &mut self,
+                anchor: u32,
+                max_nodes: usize,
+                max_depth: usize,
+            ) -> Result<DsparkTreeGreedyResult> {
+                self.backend.calls.borrow_mut().push(TreeCall::VerifyTree {
+                    anchor,
+                    max_nodes,
+                    max_depth,
+                });
+                assert!(
+                    record_active_tree_trailing_empty_row_error(EMPTY_ERR.to_string()),
+                    "ActiveTreeVerifyGuard must be active during verify_tree_greedy"
+                );
+                let is_contiguous_prefix = self
+                    .backend
+                    .accepted_nodes
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &n)| n == i);
+                let accepted_draft_count = self.backend.accepted_nodes.len().saturating_sub(1);
+                Ok(DsparkTreeGreedyResult {
+                    emitted_tokens: self.backend.emitted.clone(),
+                    accepted_nodes: self.backend.accepted_nodes.clone(),
+                    is_contiguous_prefix,
+                    draft_count: 3,
+                    tree_nodes: 8,
+                    accepted_draft_count,
+                })
+            }
+            fn commit_tree(
+                &mut self,
+                accepted_nodes: &[usize],
+                is_contiguous_prefix: bool,
+            ) -> Result<()> {
+                self.backend.calls.borrow_mut().push(TreeCall::CommitTree {
+                    nodes: accepted_nodes.to_vec(),
+                    contiguous: is_contiguous_prefix,
+                });
+                Ok(())
+            }
+            fn propose(
+                &mut self,
+                _anchor_id: u32,
+                _max_len: usize,
+                _params: &ChatParams,
+                _rng: &mut dyn rand::Rng,
+            ) -> Result<DsparkProposal> {
+                unreachable!()
+            }
+            fn verify(&mut self, _verify_ids: &[u32]) -> Result<DsparkVerifyOutput> {
+                unreachable!()
+            }
+            fn commit(&mut self, _keep: usize, _total_written: usize) -> Result<()> {
+                unreachable!()
+            }
+            fn eval_boundary(&self, _token: &MxArray) {}
+        }
+        impl ChatBackend for DeferredEmptyRowMockBackend {
+            type Decode<'a>
+                = DummyDecode
+            where
+                Self: 'a;
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                unreachable!()
+            }
+            fn family_name(&self) -> &'static str {
+                "tree_mock"
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(31)
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &[]
+            }
+            fn reset_caches(&mut self, _scope: ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!()
+            }
+            fn begin_decode(&mut self, _setup: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_turn(&self, _args: FinalizeArgs<'_>) -> Result<ChatResult> {
+                unreachable!()
+            }
+        }
+        impl DsparkBackend for DeferredEmptyRowMockBackend {
+            type DsparkDecode<'a>
+                = DeferredEmptyRowMockStepper<'a>
+            where
+                Self: 'a;
+            fn begin_dspark_decode(
+                &mut self,
+                _block_size: usize,
+            ) -> Result<Self::DsparkDecode<'_>> {
+                Ok(DeferredEmptyRowMockStepper { backend: self })
+            }
+        }
+
+        // Case 1: max_tokens reached within accepted prefix before -1 child row -> commits cleanly.
+        {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let mut backend = DeferredEmptyRowMockBackend {
+                emitted: vec![5, 6],
+                accepted_nodes: vec![0, 2],
+                calls: Rc::clone(&calls),
+            };
+            let params = greedy_tree_params(3);
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut profiler = DecodeProfiler::new("test", "tree_mock");
+            let mut generated = Vec::new();
+            let mut history = vec![1, 2];
+            let mut finish_reason = String::new();
+            let mut first_tok = None;
+            let mut rng = rand::rng();
+
+            let _ = run_dspark_turn(
+                &mut backend,
+                &mut rng,
+                DsparkTurnArgs {
+                    y: MxArray::from_int32(&[4], &[1]).unwrap(),
+                    block_size: 7,
+                    params: &params,
+                    reasoning_tracker: &mut tracker,
+                    thinking: None,
+                    profiler: &mut profiler,
+                    max_new_tokens: 3,
+                    eos_id: 31,
+                    generated_tokens: &mut generated,
+                    token_history: &mut history,
+                    finish_reason: &mut finish_reason,
+                    first_token_instant: &mut first_tok,
+                    report_perf: false,
+                    generation_stream: Stream::generation(),
+                    cancel_flag: None,
+                    turn_token_observer: None,
+                },
+                None,
+            )
+            .expect("stopped prefix before -1 child row must succeed in exclusive tree loop");
+
+            assert_eq!(generated, vec![4, 5, 6]);
+            assert_eq!(finish_reason, "length");
+            assert!(calls.borrow().contains(&TreeCall::CommitTree {
+                nodes: vec![0, 2],
+                contiguous: false,
+            }));
+        }
+
+        // Case 2: non-stopping prefix before -1 child row -> retracts via commit_tree(&[], false)
+        // and surfaces the deferred empty-row error.
+        {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let mut backend = DeferredEmptyRowMockBackend {
+                emitted: vec![5],
+                accepted_nodes: vec![0],
+                calls: Rc::clone(&calls),
+            };
+            let params = greedy_tree_params(10);
+            let mut tracker = ReasoningTracker::new(false, None, &[]);
+            let mut profiler = DecodeProfiler::new("test", "tree_mock");
+            let mut generated = Vec::new();
+            let mut history = vec![1, 2];
+            let mut finish_reason = String::new();
+            let mut first_tok = None;
+            let mut rng = rand::rng();
+
+            let res = run_dspark_turn(
+                &mut backend,
+                &mut rng,
+                DsparkTurnArgs {
+                    y: MxArray::from_int32(&[4], &[1]).unwrap(),
+                    block_size: 7,
+                    params: &params,
+                    reasoning_tracker: &mut tracker,
+                    thinking: None,
+                    profiler: &mut profiler,
+                    max_new_tokens: 10,
+                    eos_id: 31,
+                    generated_tokens: &mut generated,
+                    token_history: &mut history,
+                    finish_reason: &mut finish_reason,
+                    first_token_instant: &mut first_tok,
+                    report_perf: false,
+                    generation_stream: Stream::generation(),
+                    cancel_flag: None,
+                    turn_token_observer: None,
+                },
+                None,
+            );
+            let err = match res {
+                Err(err) => err,
+                Ok(_) => panic!(
+                    "non-stopping prefix before -1 child row must fail in exclusive tree loop"
+                ),
+            };
+
+            assert!(
+                err.reason.contains("no positive probability mass"),
+                "unexpected error: {}",
+                err.reason
+            );
+            assert_eq!(generated, vec![4], "aborted cycle must not emit tokens");
+            assert!(
+                calls.borrow().contains(&TreeCall::CommitTree {
+                    nodes: Vec::new(),
+                    contiguous: false,
+                }),
+                "aborted exclusive tree cycle must retract open ticket via empty commit_tree: {:?}",
+                calls.borrow()
+            );
+        }
+    }
+
     /// Finding 1 regression (exclusive linear DSpark/DFlash2 route): a dynamic
     /// open-token linear speculative wave starting outside thinking (`cut == None`)
     /// that accepts `[..., open_id, thought_1, ...]` must truncate BEFORE `commit`,
@@ -7603,8 +8456,9 @@ mod tree_verify_tests {
             }
         }
 
-        // Case 1: budget == 0 -> Wave 1 proposes [OPEN, 20, 21] and target accepts all + bonus 22.
-        // Must truncate to [OPEN], commit keep=1 of total=4, set next anchor = OPEN, and force [CLOSE_0, CLOSE_1].
+        // Case 1: budget == 0 -> Wave 1 proposes [OPEN, 20, 21] and target puts highest logit on OPEN.
+        // Masking `OPEN` to -INFINITY in target logits rejects draft OPEN at row 0, rolls back all 3
+        // draft slots (keep=1 of total=4), never enters thinking, and continues directly to ANSWER.
         {
             let calls = Rc::new(RefCell::new(Vec::new()));
             let mut backend = LinearDynamicBackend {
@@ -7654,12 +8508,14 @@ mod tree_verify_tests {
 
             assert_eq!(
                 generated,
-                vec![4, OPEN, CLOSE_0, CLOSE_1, ANSWER],
-                "budget=0 linear wave must commit zero thought tokens past open_id"
+                vec![4, 0, ANSWER, ANSWER, ANSWER],
+                "budget=0 logit masking must suppress OPEN and continue without opening thinking"
             );
+            assert!(!generated.contains(&OPEN));
             assert!(!outcome.last_in_cache);
-            assert_eq!(tracker.outcome().close, Some(ReasoningClose::Budget));
-            assert_eq!(tracker.outcome().cut_at, Some(0));
+            assert_eq!(tracker.outcome().tokens, 0);
+            assert_eq!(tracker.outcome().close, None);
+            assert_eq!(tracker.outcome().cut_at, None);
             let ledger = calls.borrow();
             assert_eq!(
                 ledger[0],
@@ -7673,13 +8529,13 @@ mod tree_verify_tests {
             );
             assert_eq!(
                 ledger[2],
-                LinearCall::EvalBoundary(OPEN as i32),
-                "next cycle anchor must be the truncated boundary OPEN, not dropped bonus 22"
+                LinearCall::EvalBoundary(0),
+                "next cycle anchor must be the masked fallback token (0), not suppressed OPEN"
             );
             assert_eq!(
                 ledger[3],
-                LinearCall::Verify(vec![OPEN]),
-                "Cycle 2 must start from anchor OPEN and force CLOSE_0"
+                LinearCall::Verify(vec![0]),
+                "Cycle 2 must start from anchor 0"
             );
         }
 
@@ -7985,6 +8841,7 @@ mod tree_verify_tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: None,
+                    prompt_parts: None,
                 })
             }
         }
@@ -8110,6 +8967,7 @@ mod tree_verify_tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: None,
+                    prompt_parts: None,
                 })
             }
         }
@@ -8243,11 +9101,15 @@ mod tree_verify_tests {
             );
             if expect_budget_cut {
                 assert_eq!(
-                    result.reasoning_close.as_deref(),
-                    Some("budget"),
-                    "tracker must cut unexpected open token even when effort={effort:?}"
+                    result.reasoning_tokens, 0,
+                    "budget=0 open_id masking must prevent any reasoning tokens for effort={effort:?}"
                 );
-                assert_eq!(result.reasoning_cut_at, Some(0));
+                assert_eq!(
+                    result.reasoning_close.as_deref(),
+                    None,
+                    "masked open_id must prevent entering thinking when effort={effort:?}"
+                );
+                assert_eq!(result.reasoning_cut_at, None);
             }
 
             // Streaming turn
@@ -8278,8 +9140,8 @@ mod tree_verify_tests {
                 "streaming flat DSpark terminal thinking_enabled mismatch for effort={effort:?}"
             );
             if expect_budget_cut {
-                assert_eq!(done.reasoning_close.as_deref(), Some("budget"));
-                assert_eq!(done.reasoning_cut_at, Some(0));
+                assert_eq!(done.reasoning_close.as_deref(), None);
+                assert_eq!(done.reasoning_cut_at, None);
             }
         }
 

@@ -34,6 +34,14 @@ pub const VERIFY_MAX_SPLITS: u32 = 128;
 pub const VERIFY_PAGES_PER_SPLIT: u32 = 16;
 /// Splash `RelativeAttention::kDecodeCorePages`: decode/verify split density numerator.
 pub const INKLING2_DECODE_CORE_PAGES: u32 = 80;
+/// Inkling-2-Mini KV head count (`8` KV heads; `24` Q heads at `G = 3`).
+pub const INKLING2_KV_HEADS: u32 = 8;
+/// Active page threshold at or below which SWA / short verify caps splits to
+/// `ceil(active_pages / 8)` (`5` splits = `40` TGs = 1 exact full wave on 40 cores at 33 pages).
+pub const INKLING2_SHORT_VERIFY_MAX_PAGES: u32 = 64;
+/// Active page threshold (`>= 64K` context = `2000` 32-token pages) above which
+/// long-context Global verify steps up by one extra full GPU wave of splits.
+pub const INKLING2_LONG_VERIFY_PAGES: u32 = 2000;
 
 /// A prefill chunk or a verify block: the split rule and the workspace bound
 /// differ (Splash `prefillSplits` vs `verifyAttentionSplits`).
@@ -83,26 +91,72 @@ pub fn verify_splits(committed: u32) -> u32 {
     scaled.clamp(u64::from(VERIFY_MIN_SPLITS), u64::from(VERIFY_MAX_SPLITS)) as u32
 }
 
-/// Splash `RelativeAttention::decodeMostSplits`: resident split cap for one Inkling2
-/// decode/verify lane on a GPU of `reported_cores` cores (`18` for `M <= 8` and `12` for
-/// `9 <= M <= 16` on a 40-core M5 Max; `16`/`10` on 32-core; `12`/`7` on 20-core).
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Smallest positive split step such that `INKLING2_KV_HEADS * step` is an exact
+/// multiple of `cores` (`5` on 40-core M5 Max, `4` on 32-core, `5` on 20-core, `2` on 16-core).
+#[inline]
+fn inkling2_wave_split_step(cores: u32) -> u32 {
+    let c = cores.max(1);
+    c / gcd_u32(c, INKLING2_KV_HEADS)
+}
+
+/// Base core-fitted resident split cap (aligned up to a whole GPU wave when `step <= raw`,
+/// before the `>= 64K` extra-wave bump).
+fn inkling2_verify_base_splits(rows: u32, cores: u32) -> u32 {
+    let raw = if rows > TILE_ROWS {
+        (cores + 8) / 4
+    } else {
+        (cores + 16) / 3
+    };
+    let step = inkling2_wave_split_step(cores);
+    let aligned = if step <= raw {
+        raw.div_ceil(step) * step
+    } else {
+        raw
+    };
+    aligned.clamp(1, VERIFY_MAX_SPLITS)
+}
+
+/// Core-fitted resident split cap for one Inkling2 decode/verify lane on a GPU of
+/// `reported_cores` cores, aligned to whole GPU waves (`cores / gcd(cores, 8)`) and
+/// sized to the `6 TGs/core` long-context saturation wave at `>= 64K` context
+/// (`30` splits = `240` TGs on 40-core M5 Max for both `M <= 8` [1 full 6-TG/core
+/// wave right before the `s35` wave-2 cliff] and `9 <= M <= 16` [2 full 3-TG/core
+/// waves, avoiding the `s20` partial-wave regression]; `24` on 32-core; `15` on 20-core).
 pub fn inkling2_verify_most_splits(rows: u32, reported_cores: u32) -> u32 {
     let cores = if reported_cores == 0 {
         ASSUMED_GPU_CORES
     } else {
         reported_cores
     };
-    let most = if rows > TILE_ROWS {
-        (cores + 8) / 4
+    let base = inkling2_verify_base_splits(rows, cores);
+    let six_per_core = (cores * 6) / INKLING2_KV_HEADS;
+    let step = inkling2_wave_split_step(cores);
+    let aligned = if step <= six_per_core {
+        (six_per_core / step) * step
     } else {
-        (cores + 16) / 3
+        six_per_core
     };
-    most.clamp(1, VERIFY_MAX_SPLITS)
+    base.max(aligned).clamp(1, VERIFY_MAX_SPLITS)
 }
 
-/// Splash `RelativeAttention::decodeSplits` for Inkling2 MPP verify (`1..=16` rows):
-/// 1 split per `max(2, 80 / cores)` active pages, capped at [`inkling2_verify_most_splits`]
-/// (18 for `M <= 8`, 12 for `M > 8` on 40-core Apple10), normalized so no split is empty.
+/// Core-fitted split count for Inkling2 MPP verify (`1..=16` rows):
+/// - SWA / short verify (`active_pages <= 64`, e.g. `33` pages for `sliding_window = 1024`):
+///   capped at `ceil(active_pages / 8)` (`5` splits for `33` pages = `8 * 5 = 40` TGs =
+///   1 exact full wave on 40-core M5 Max, ~7 pages/TG).
+/// - Long Global verify (`active_pages > 64`): wave-aligned base cap (`20` for `M <= 8`,
+///   `15` for `9 <= M <= 16` = 3 TGs/core on 40-core M5 Max), stepping up to the full
+///   `6 TGs/core` saturation wave (`30` splits = `240` TGs for both `r8` and `r16`,
+///   avoiding the `s20` partial-wave regression on `r16`) at `active_pages >= 2000`
+///   (`>= 64K` context), normalized so no split is empty.
 pub fn inkling2_verify_splits(active_pages: u32, rows: u32, reported_cores: u32) -> u32 {
     if active_pages <= 1 {
         return 1;
@@ -112,10 +166,18 @@ pub fn inkling2_verify_splits(active_pages: u32, rows: u32, reported_cores: u32)
     } else {
         reported_cores
     };
-    let most = u64::from(inkling2_verify_most_splits(rows, cores));
+    let cap = if active_pages >= INKLING2_LONG_VERIFY_PAGES {
+        u64::from(inkling2_verify_most_splits(rows, cores))
+    } else {
+        u64::from(inkling2_verify_base_splits(rows, cores))
+    };
     let pages = u64::from(active_pages);
     let pages_per_split = u64::from((INKLING2_DECODE_CORE_PAGES / cores).max(2));
-    let raw = pages.div_ceil(pages_per_split).clamp(1, most);
+    let mut raw = pages.div_ceil(pages_per_split).clamp(1, cap);
+    if active_pages <= INKLING2_SHORT_VERIFY_MAX_PAGES {
+        let short_cap = pages.div_ceil(8).max(1);
+        raw = raw.min(short_cap);
+    }
     let per_split = pages.div_ceil(raw).max(1);
     pages.div_ceil(per_split).max(1) as u32
 }
@@ -340,17 +402,57 @@ mod tests {
             workspace_floats(2048, 1, 24, 256),
             workspace_bound_floats(Pass::Prefill, 24, 256)
         );
-        assert_eq!(inkling2_verify_most_splits(8, 40), 18);
-        assert_eq!(inkling2_verify_most_splits(16, 40), 12);
-        assert_eq!(inkling2_verify_most_splits(8, 32), 16);
-        assert_eq!(inkling2_verify_most_splits(16, 32), 10);
-        assert_eq!(inkling2_verify_most_splits(8, 20), 12);
-        assert_eq!(inkling2_verify_most_splits(16, 20), 7);
-        assert_eq!(inkling2_verify_splits(32, 8, 40), 16);
-        assert_eq!(inkling2_verify_splits(64, 8, 40), 16);
-        assert_eq!(inkling2_verify_splits(64, 16, 40), 11);
-        assert_eq!(inkling2_verify_splits(256, 8, 40), 18);
-        assert_eq!(inkling2_verify_splits(256, 16, 40), 12);
+        assert_eq!(inkling2_verify_most_splits(8, 40), 30);
+        assert_eq!(inkling2_verify_most_splits(16, 40), 30);
+        assert_eq!(inkling2_verify_most_splits(8, 32), 24);
+        assert_eq!(inkling2_verify_most_splits(16, 32), 24);
+        assert_eq!(inkling2_verify_most_splits(8, 20), 15);
+        assert_eq!(inkling2_verify_most_splits(16, 20), 15);
+        // SWA / short verify (<= 64 active pages) caps to ~8 pages/split (5 splits = 40 TGs = 1 wave at 33 pages).
+        assert_eq!(inkling2_verify_splits(32, 8, 40), 4);
+        assert_eq!(inkling2_verify_splits(33, 8, 40), 5);
+        assert_eq!(inkling2_verify_splits(33, 16, 40), 5);
+        assert_eq!(inkling2_verify_splits(64, 8, 40), 8);
+        assert_eq!(inkling2_verify_splits(64, 16, 40), 8);
+        // Global verify aligns to whole GPU waves (multiples of 5 on 40-core M5 Max) and saturates
+        // at 6 TGs/core (`s30` = 240 TGs) at >= 64K, skipping the `s20` partial-wave cliff on r16.
+        assert_eq!(inkling2_verify_splits(256, 8, 40), 20);
+        assert_eq!(inkling2_verify_splits(256, 16, 40), 15);
+        assert_eq!(inkling2_verify_splits(1313, 8, 40), 20);
+        assert_eq!(inkling2_verify_splits(1313, 16, 40), 15);
+        assert_eq!(inkling2_verify_splits(1999, 16, 40), 15);
+        assert_eq!(inkling2_verify_splits(2000, 8, 40), 30);
+        assert_eq!(inkling2_verify_splits(2000, 16, 40), 30);
+        assert_eq!(inkling2_verify_splits(3569, 8, 40), 30);
+        assert_eq!(inkling2_verify_splits(3569, 16, 40), 30);
+        assert_eq!(inkling2_verify_splits(6250, 8, 40), 30);
+        assert_eq!(inkling2_verify_splits(6250, 16, 40), 30);
+        // Regression guard: on 40-core M5 Max, r16 verify NEVER lands on the s20 partial wave.
+        for rows in 9..=16 {
+            for pages in 0..=8000 {
+                let s = inkling2_verify_splits(pages, rows, 40);
+                assert_ne!(
+                    s, 20,
+                    "40-core r16 verify must avoid s20 partial-wave regression (rows={rows}, pages={pages})"
+                );
+            }
+        }
+        // Workspace sizing invariant: splits <= most_splits <= VERIFY_MAX_SPLITS everywhere.
+        for cores in [0, 10, 14, 16, 19, 20, 30, 32, 38, 40, 64, 76, 80] {
+            for rows in [1, 4, 8, 9, 16] {
+                let most = inkling2_verify_most_splits(rows, cores);
+                assert!((1..=VERIFY_MAX_SPLITS).contains(&most));
+                for pages in [
+                    0, 1, 2, 8, 16, 32, 33, 40, 64, 65, 128, 256, 1313, 2000, 3569, 6250,
+                ] {
+                    let s = inkling2_verify_splits(pages, rows, cores);
+                    assert!(
+                        (1..=most).contains(&s),
+                        "cores={cores} rows={rows} pages={pages}: {s} not in 1..={most}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

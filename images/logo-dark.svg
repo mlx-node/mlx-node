@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 828 226" width="828" height="226" role="img" aria-label="mlx-node">
+  <defs>
+    <linearGradient id="mlx-x" gradientUnits="userSpaceOnUse" x1="455" y1="0" x2="682" y2="0">
+      <stop offset="0" stop-color="#bdbdbb"/>
+      <stop offset="0.3" stop-color="#bdbdbb"/>
+      <stop offset="0.62" stop-color="#c3967f"/>
+      <stop offset="1" stop-color="#c9714a"/>
+    </linearGradient>
+  </defs>
+  <polygon fill="#f2f2f2" points="1,1 54,1 125,124 196,1 249,1 249,215 194,215 194,99 139,193 109,193 55,99 55,215 1,215"/>
+  <polygon fill="#f2f2f2" points="288,1 347,1 347,166 448,166 448,215 288,215"/>
+  <polygon fill="url(#mlx-x)" points="460,1 527,1 568.5,63 611,1 677,1 606,107 682,215 612,215 567,149 524,215 455,215 531,107"/>
+  <polygon fill="#639860" points="763.5,77.5 827,114.5 827,188 763.5,225 700,188 700,114.5"/>
+</svg>

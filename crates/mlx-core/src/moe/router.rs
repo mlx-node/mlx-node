@@ -1,16 +1,24 @@
 //! Shared top-k router for Mixture-of-Experts.
 //!
-//! Two routing conventions are supported, mirroring the upstream Python
-//! implementations in `mlx-lm`:
+//! Three routing conventions are supported, mirroring the upstream Python
+//! implementations in `mlx-lm` / HuggingFace `transformers`:
 //!
-//! - [`RoutingMode::Qwen35`] — softmax-then-top-k, with conditional
-//!   renormalization (mirrors `Qwen3MoeSparseMoeBlock` in
-//!   `mlx-lm/mlx_lm/models/qwen3_moe.py` and that model's
-//!   `config.norm_topk_prob` flag):
+//! - [`RoutingMode::Qwen35`] — softmax-then-top-k in the input logit dtype,
+//!   with conditional renormalization:
 //!     1. `logits = hidden @ weight.T + bias`  → `[B, T, E]`
 //!     2. `probs = softmax(logits, axis=-1)`
 //!     3. `(top_probs, top_indices) = topk(probs)` along axis=-1
 //!     4. If `renormalize_topk`, divide `top_probs` by their sum.
+//!
+//! - [`RoutingMode::Qwen3Moe`] — F32-precise softmax-then-top-k (mirrors HF
+//!   `Qwen3MoeSparseMoeBlock`, `mlx-lm` `softmax(..., precise=True)`, and
+//!   `mlx_splash_moe_routed` with Float32 logits):
+//!     1. `logits_f32 = logits.astype(Float32)` (skips cast when already F32)
+//!     2. `probs = softmax(logits_f32, axis=-1)` in Float32
+//!     3. `(top_probs, top_indices) = topk(probs)` along axis=-1
+//!     4. If `renormalize_topk`, divide `top_probs` by their sum in Float32
+//!     5. Returns `(top_probs_f32, top_indices)` so callers accumulate
+//!        `(y * top_weights[..., None]).sum(axis=-2).astype(y.dtype())`.
 //!
 //! - [`RoutingMode::GptOss`] — top-k-then-softmax (mirrors `MLPBlock` in
 //!   `mlx-lm/mlx_lm/models/gpt_oss.py`):
@@ -20,13 +28,13 @@
 //!        renormalization needed. Mathematically the cheaper path because
 //!        softmax is taken over `k`, not the full `E`.
 //!
-//! Both modes return `(weights, indices)` with shape `[B, T, top_k]` each.
+//! All modes return `(weights, indices)` with shape `[B, T, top_k]` each.
 //!
 //! This module is intentionally minimal: it owns no expert MLPs and no
 //! shared-expert branch. Dispatch (token → expert routing) lives in
 //! [`crate::moe::dispatch`].
 
-use crate::array::MxArray;
+use crate::array::{DType, MxArray};
 use crate::nn::Activations;
 use napi::bindgen_prelude::*;
 
@@ -41,6 +49,14 @@ pub enum RoutingMode {
     /// If `renormalize_topk` is true, divide the top-k weights by their sum
     /// (so they sum to 1.0). Mirrors Qwen3.5's `config.norm_topk_prob`.
     Qwen35 { renormalize_topk: bool },
+    /// Qwen3-MoE style: upcast router logits to `Float32` before softmax over
+    /// all experts, top-k selection, and optional top-k sum renormalization.
+    ///
+    /// Always returns `Float32` routing weights so the caller promotes
+    /// `(y * top_weights[..., None]).sum(axis=-2)` to `Float32` before casting
+    /// back to `y.dtype()` — matching HF `Qwen3MoeSparseMoeBlock`, `mlx-lm`
+    /// `softmax(..., precise=True)`, and `mlx_splash_moe_routed`.
+    Qwen3Moe { renormalize_topk: bool },
 }
 
 /// Compute top-k routing weights and indices from raw router logits.
@@ -90,6 +106,29 @@ pub fn topk_from_logits(
             // Softmax over all experts, then top-k of probs, with
             // optional renormalization.
             let routing_weights = Activations::softmax(logits, Some(-1))?;
+            let top_indices_full = routing_weights.argpartition(-top_k, Some(-1))?;
+            let top_indices =
+                top_indices_full.slice_axis(1, num_experts_i64 - top_k_i64, num_experts_i64)?;
+            let top_weights = routing_weights.take_along_axis(&top_indices, -1)?;
+            let top_weights = if renormalize_topk {
+                let sum = top_weights.sum(Some(&[-1]), Some(true))?;
+                top_weights.div(&sum)?
+            } else {
+                top_weights
+            };
+            Ok((top_weights, top_indices))
+        }
+        RoutingMode::Qwen3Moe { renormalize_topk } => {
+            // Upcast logits to Float32 so softmax, top-k selection, and
+            // optional renormalization stay in F32 (matching HF
+            // Qwen3MoeSparseMoeBlock, mlx-lm `softmax(..., precise=True)`,
+            // and `mlx_splash_moe_routed` with F32 logits).
+            let logits_f32 = if logits.dtype()? == DType::Float32 {
+                logits.clone()
+            } else {
+                logits.astype(DType::Float32)?
+            };
+            let routing_weights = Activations::softmax(&logits_f32, Some(-1))?;
             let top_indices_full = routing_weights.argpartition(-top_k, Some(-1))?;
             let top_indices =
                 top_indices_full.slice_axis(1, num_experts_i64 - top_k_i64, num_experts_i64)?;
@@ -680,5 +719,127 @@ mod tests {
 
         assert!(sigmoid_biased_topk_from_logits(&l, None, 0, 1e-6, 1.0, true, false).is_err());
         assert!(sigmoid_biased_topk_from_logits(&l, None, 5, 1e-6, 1.0, true, false).is_err());
+    }
+
+    // ---------- RoutingMode::Qwen3Moe tests ----------
+
+    #[test]
+    fn test_topk_from_logits_qwen3_moe_renorm_on_and_off_bf16_vs_f32() {
+        let num_experts = 16i32;
+        let top_k = 4i32;
+        let n = 5i64;
+        // Deterministic spread logits across experts with varied magnitudes so
+        // BF16 vs F32 softmax precision is genuinely exercised.
+        let vals: Vec<f32> = (0..(n * num_experts as i64) as usize)
+            .map(|i| ((i as f32) * 0.41).sin() * 3.0 + ((i % 7) as f32) * 0.25)
+            .collect();
+        let logits_bf16 = MxArray::from_float32(&vals, &[n, num_experts as i64])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let logits_f32_from_bf16 = logits_bf16.astype(DType::Float32).unwrap();
+
+        for renormalize_topk in [true, false] {
+            let mode = RoutingMode::Qwen3Moe { renormalize_topk };
+            let (w_from_bf16, idx_from_bf16) =
+                topk_from_logits(&logits_bf16, num_experts, top_k, mode).unwrap();
+            let (w_from_f32, idx_from_f32) =
+                topk_from_logits(&logits_f32_from_bf16, num_experts, top_k, mode).unwrap();
+
+            // Always emits Float32 routing weights even for BF16 input logits.
+            assert_eq!(w_from_bf16.dtype().unwrap(), DType::Float32);
+            assert_eq!(w_from_f32.dtype().unwrap(), DType::Float32);
+            assert_eq!(w_from_bf16.shape().unwrap().as_ref(), &[n, top_k as i64]);
+
+            // Upcasting BF16 inside Qwen3Moe must match passing pre-upcast F32
+            // bit-for-bit.
+            assert_eq!(
+                idx_from_bf16.to_uint32().unwrap().as_ref(),
+                idx_from_f32.to_uint32().unwrap().as_ref()
+            );
+            let wb = w_from_bf16.to_float32().unwrap();
+            let wf = w_from_f32.to_float32().unwrap();
+            assert_eq!(
+                wb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                wf.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            // Check against direct F32 CPU softmax reference.
+            let raw_f32 = logits_f32_from_bf16.to_float32().unwrap();
+            let idx_u32 = idx_from_bf16.to_uint32().unwrap();
+            for row in 0..n as usize {
+                let row_logits =
+                    &raw_f32[row * num_experts as usize..(row + 1) * num_experts as usize];
+                let max_l = row_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = row_logits.iter().map(|&z| (z - max_l).exp()).collect();
+                let denom: f32 = exps.iter().sum();
+                let probs: Vec<f32> = exps.iter().map(|&e| e / denom).collect();
+
+                let row_idx = &idx_u32[row * top_k as usize..(row + 1) * top_k as usize];
+                let row_w = &wb[row * top_k as usize..(row + 1) * top_k as usize];
+                let raw_top_sum: f32 = row_idx.iter().map(|&e| probs[e as usize]).sum();
+                let got_sum: f32 = row_w.iter().sum();
+
+                if renormalize_topk {
+                    assert!(
+                        (got_sum - 1.0).abs() < 1e-6,
+                        "renorm=true row {row} sum={got_sum}"
+                    );
+                } else {
+                    assert!(
+                        got_sum > 0.0 && got_sum < 1.0 - 1e-5,
+                        "renorm=false row {row} sum={got_sum}"
+                    );
+                }
+
+                for (&e, &got) in row_idx.iter().zip(row_w.iter()) {
+                    let expected = if renormalize_topk {
+                        probs[e as usize] / raw_top_sum
+                    } else {
+                        probs[e as usize]
+                    };
+                    assert!(
+                        (got - expected).abs() < 1e-6,
+                        "renorm={renormalize_topk} row {row} expert {e}: got {got}, expected {expected}"
+                    );
+                }
+            }
+        }
+
+        // Verify Qwen35 remains unchanged (keeps BF16 output dtype on BF16 input).
+        let (w_q35, _) = topk_from_logits(
+            &logits_bf16,
+            num_experts,
+            top_k,
+            RoutingMode::Qwen35 {
+                renormalize_topk: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(w_q35.dtype().unwrap(), DType::BFloat16);
+
+        // Invalid top_k rejected.
+        assert!(
+            topk_from_logits(
+                &logits_bf16,
+                num_experts,
+                0,
+                RoutingMode::Qwen3Moe {
+                    renormalize_topk: true
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            topk_from_logits(
+                &logits_bf16,
+                num_experts,
+                num_experts + 1,
+                RoutingMode::Qwen3Moe {
+                    renormalize_topk: false
+                }
+            )
+            .is_err()
+        );
     }
 }

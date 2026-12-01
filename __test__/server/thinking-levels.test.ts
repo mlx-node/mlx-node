@@ -35,6 +35,7 @@ const ALWAYS_ON = {
 };
 const TABLE: Record<string, { levels: string[]; settings: Record<string, LevelSetting> } | null> = {
   qwen3: BUDGET_FAMILY,
+  qwen3_moe: BUDGET_FAMILY,
   qwen3_5: BUDGET_EFFORT_FAMILY,
   qwen3_5_moe: BUDGET_FAMILY,
   qwen4_exp: BUDGET_EFFORT_FAMILY,

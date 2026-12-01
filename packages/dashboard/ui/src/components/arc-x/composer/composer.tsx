@@ -84,9 +84,10 @@ export interface ComposerProps {
   context?: ContextUse;
   /**
    * The Context panel: the ring becomes its button and the panel opens upward from it; while the ring is not drawn the
-   * panel hangs from the end of the tools row.
+   * panel hangs from the end of the tools row. `preferFallback`: on close, focus goes to the message box even while the
+   * ring is drawn.
    */
-  contextPanel?: { open: boolean; onOpenChange: (open: boolean) => void; content: ReactNode };
+  contextPanel?: { open: boolean; onOpenChange: (open: boolean) => void; content: ReactNode; preferFallback?: boolean };
   /** Default 100_000. */
   maxLength?: number;
   /** Accessible name of the textarea. Default 'Message'. */
@@ -94,12 +95,22 @@ export interface ComposerProps {
   textareaRef?: Ref<HTMLTextAreaElement>;
   /** The attached files, between the notice and the text field. */
   attachments?: ReactNode;
-  /** Files pasted (with no plain text beside them) or dropped on the box. Without it the box ignores files. */
-  onFiles?: (files: File[]) => void;
+  /**
+   * Files pasted (with no plain text beside them) or dropped on the box. Without it the box ignores files. `folders`:
+   * the names of the folders among them, left out of `files` and never read; passed only when there are some.
+   */
+  onFiles?: (files: File[], folders?: string[]) => void;
 }
 
 const MAX_LENGTH = 100_000;
 const INSTANT = { duration: 0 } as const;
+
+/** The name of a dropped or pasted entry that is a folder; null for a file. */
+function folderEntryName(item: DataTransferItem | undefined): string | null {
+  if (item === undefined || typeof item.webkitGetAsEntry !== 'function') return null;
+  const entry = item.webkitGetAsEntry();
+  return entry?.isDirectory === true ? entry.name : null;
+}
 
 /** Send is on: idle, text that is not blank, nothing blocks it and it is not too long. */
 export function composerCanSend(
@@ -364,19 +375,31 @@ export function Composer(props: ComposerProps): ReactElement {
   const onFiles = props.onFiles;
   const [dragging, setDragging] = useState(false);
 
+  const deliver = (files: File[], folders: string[]): boolean => {
+    if (onFiles === undefined) return false;
+    if (folders.length > 0) onFiles(files, folders);
+    else if (files.length > 0) onFiles(files);
+    else return false;
+    return true;
+  };
+
   const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
     if (onFiles === undefined) return;
     const data = event.clipboardData;
     if (data.types.includes('text/plain')) return;
     const files: File[] = [];
+    const folders: string[] = [];
     for (const item of Array.from(data.items)) {
       if (item.kind !== 'file') continue;
+      const folder = folderEntryName(item);
+      if (folder !== null) {
+        folders.push(folder);
+        continue;
+      }
       const file = item.getAsFile();
       if (file !== null) files.push(file);
     }
-    if (files.length === 0) return;
-    event.preventDefault();
-    onFiles(files);
+    if (deliver(files, folders)) event.preventDefault();
   };
 
   const onDragOver = (event: DragEvent<HTMLFormElement>): void => {
@@ -394,8 +417,16 @@ export function Composer(props: ComposerProps): ReactElement {
     if (onFiles === undefined || !event.dataTransfer.types.includes('Files')) return;
     event.preventDefault();
     setDragging(false);
-    const files = Array.from(event.dataTransfer.files);
-    if (files.length > 0) onFiles(files);
+    // `files` lists the file-kind items in their order, so index i of both is one entry.
+    const entries = Array.from(event.dataTransfer.items).filter((item) => item.kind === 'file');
+    const files: File[] = [];
+    const folders: string[] = [];
+    Array.from(event.dataTransfer.files).forEach((file, i) => {
+      const folder = folderEntryName(entries[i]);
+      if (folder === null) files.push(file);
+      else folders.push(folder);
+    });
+    deliver(files, folders);
   };
 
   return (
@@ -499,6 +530,7 @@ export function Composer(props: ComposerProps): ReactElement {
               ring={ring}
               fallback={end}
               focusFallback={() => area.current?.focus()}
+              preferFallback={props.contextPanel.preferFallback}
             >
               {props.contextPanel.content}
             </ContextPopover>

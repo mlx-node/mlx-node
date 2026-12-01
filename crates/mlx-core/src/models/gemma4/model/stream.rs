@@ -41,6 +41,7 @@ fn emit_stream_delta(text: String, is_reasoning: bool, cb: &StreamSender<'_>) {
             cached_tokens: None,
             performance: None,
             is_reasoning: Some(is_reasoning),
+            prompt_parts: None,
         }),
         ThreadsafeFunctionCallMode::NonBlocking,
     );
@@ -235,6 +236,7 @@ impl StreamEmitter for Gemma4Emitter {
                 cached_tokens: Some(result.cached_tokens),
                 performance: result.performance.clone(),
                 is_reasoning: None,
+                prompt_parts: None,
             }),
             ThreadsafeFunctionCallMode::NonBlocking,
         );

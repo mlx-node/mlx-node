@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crate::engine::prompt_parts::PendingPromptParts;
 use crate::engine::types::ChatStreamProgress;
 
 const PHASE_QUEUED: u8 = 0;
@@ -116,6 +117,8 @@ pub(crate) struct TurnProgress {
     /// Microseconds since `created`, at least 1 once set. The elapsed
     /// clocks stop here.
     end_us: AtomicU64,
+    /// The admitted prompt's count, taken by the terminal chunk.
+    prompt_parts: std::sync::Mutex<Option<PendingPromptParts>>,
 }
 
 impl Default for TurnProgress {
@@ -140,7 +143,19 @@ impl TurnProgress {
             prefill_start_us: AtomicU64::new(UNSET),
             first_token_us: AtomicU64::new(UNSET),
             end_us: AtomicU64::new(UNSET),
+            prompt_parts: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The admitted prompt's count; a later admission (a preemption replay) replaces it.
+    pub(crate) fn set_prompt_parts(&self, parts: Option<PendingPromptParts>) {
+        if let Ok(mut slot) = self.prompt_parts.lock() {
+            *slot = parts;
+        }
+    }
+
+    pub(crate) fn take_prompt_parts(&self) -> Option<PendingPromptParts> {
+        self.prompt_parts.lock().ok()?.take()
     }
 
     fn now_us(&self) -> u64 {
@@ -785,6 +800,7 @@ mod tests {
             cached_tokens: None,
             performance: None,
             is_reasoning: None,
+            prompt_parts: None,
         };
         let p = Arc::new(TurnProgress::new());
         let (tx, mut rx) =

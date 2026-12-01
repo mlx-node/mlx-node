@@ -5,6 +5,7 @@ import { IconButton } from '../components/arc-x/icon-button/icon-button';
 import { Breadcrumb, type BreadcrumbItem } from '../components/arc/breadcrumb/breadcrumb';
 import { titleWhileCut } from '../lib/hover-title';
 import { truncateMiddle } from '../lib/labels';
+import { hasInsetTrafficLights } from '../lib/platform';
 import styles from './app-shell.module.css';
 import type { Crumb } from './crumbs';
 
@@ -15,6 +16,8 @@ export interface TitleBarProps {
   /** Below 880 px the sidebar is always a rail: no toggle, and search shrinks to an icon. */
   narrow: boolean;
   rail: boolean;
+  /** Reserve the left inset for macOS traffic lights and drag region; defaults to the host platform. */
+  insetTrafficLights?: boolean;
   onToggleSidebar: () => void;
   onSearch: () => void;
 }
@@ -28,11 +31,19 @@ export function breadcrumbItems(crumbs: readonly Crumb[]): BreadcrumbItem[] {
   });
 }
 
-/** Full-width 40 px bar: traffic-light gap, sidebar toggle, breadcrumb, search. The bar drags the window. */
-export function TitleBar({ crumbs, narrow, rail, onToggleSidebar, onSearch }: TitleBarProps): ReactElement {
+/** Full-width 40 px bar: optional macOS traffic-light gap, sidebar toggle, breadcrumb, search. */
+export function TitleBar({
+  crumbs,
+  narrow,
+  rail,
+  insetTrafficLights,
+  onToggleSidebar,
+  onSearch,
+}: TitleBarProps): ReactElement {
+  const insetLights = insetTrafficLights ?? hasInsetTrafficLights();
   return (
-    <header data-titlebar="" className={styles.titlebar}>
-      <div className={styles.lights} aria-hidden="true" />
+    <header data-titlebar="" data-inset-lights={insetLights ? '' : undefined} className={styles.titlebar}>
+      {insetLights ? <div className={styles.lights} aria-hidden="true" /> : null}
       {narrow ? null : (
         <IconButton
           className={styles.noDrag}
@@ -62,7 +73,7 @@ export function TitleBar({ crumbs, narrow, rail, onToggleSidebar, onSearch }: Ti
           <Search size={14} strokeWidth={1.75} aria-hidden />
           <span className={styles.searchText}>Search or jump to…</span>
           <span className={styles.keys} aria-hidden="true">
-            <kbd>⌘</kbd>
+            <kbd>{insetLights ? '⌘' : 'Ctrl'}</kbd>
             <kbd>K</kbd>
           </span>
         </button>

@@ -6,6 +6,7 @@ export const SETTINGS = {
     appearance: 'Appearance',
     coding: 'Coding',
     data: 'Data',
+    licenses: 'Licenses',
   },
   colors: {
     title: 'Colors',
@@ -19,7 +20,7 @@ export const SETTINGS = {
   github: {
     title: 'GitHub',
     description:
-      'Portato asks the GitHub CLI (gh) for the title and state of pull request, issue, commit and security advisory links in conversations. It sends the repository and the number, commit id or advisory id, never message text, and saves nothing.',
+      'Portato uses the sign-in of the GitHub CLI (gh) to ask api.github.com for the title and state of pull request, issue, commit and security advisory links in conversations. It sends the repository and the number, commit id or advisory id, never message text, and saves nothing.',
     recheck: 'Recheck',
     checking: 'Checking',
     group: 'GitHub CLI',

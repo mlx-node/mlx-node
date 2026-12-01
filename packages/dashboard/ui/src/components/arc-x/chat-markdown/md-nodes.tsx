@@ -16,11 +16,12 @@ import type {
 } from 'stream-markdown-parser';
 
 import { CHAT, fill } from '../../../lib/chat-strings';
+import { codeLabel, codeLanguage } from '../../../lib/code-lang';
 import { githubRef } from '../../../lib/github-ref';
 import { citeNumber, linkView, type LinkRule, type LinkView } from '../../../lib/link-rule';
 import { nodeWords } from '../../../lib/markstream-config';
 import { CodePanel } from '../code-panel/code-panel';
-import { GithubChip } from '../github-chip/github-chip';
+import { GithubLink, isShortRef, ShortRef } from '../github-link/github-link';
 import { CitationChip } from '../source-list/source-list';
 import styles from './chat-markdown.module.css';
 
@@ -30,7 +31,7 @@ export interface ChatMd {
   citations: ReadonlyMap<number, { title: string; host: string }> | undefined;
   onCite: ((n: number) => void) | undefined;
   imagesAsAlt: boolean;
-  /** The text no longer streams: GitHub chips may ask the host for their state. */
+  /** The text no longer streams: GitHub links may ask the host for their state. */
   settled: boolean;
 }
 
@@ -42,7 +43,7 @@ export const ChatMdContext = createContext<ChatMd>({
   settled: true,
 });
 
-/** Inside link words: no anchor, chip or image link is drawn there. */
+/** Inside link words: no anchor, GitHub link or image link is drawn there. */
 const InLinkContext = createContext(false);
 
 type NodeProps = NodeComponentProps<ParsedNode>;
@@ -64,9 +65,16 @@ function Code(props: NodeProps): ReactNode {
   const code = String(node.diff === true ? node.raw : (node.code ?? ''));
   // A fence whose first line is still arriving draws nothing yet.
   if (node.loading === true && code === '') return null;
+  // A diff fence shows its +/- text. Any other fence names its language in its info text, which is model text.
+  const language = node.diff === true ? 'diff' : codeLanguage(node.language);
   return (
     <div className={styles.block}>
-      <CodePanel code={code.endsWith('\n') ? code.slice(0, -1) : code} label="code" wrap />
+      <CodePanel
+        code={code.endsWith('\n') ? code.slice(0, -1) : code}
+        label={codeLabel(language)}
+        language={language}
+        wrap
+      />
     </div>
   );
 }
@@ -151,12 +159,14 @@ function Link(props: NodeProps): ReactNode {
   const view = linkView(href, text, chat.links);
   const ref = githubRef(href);
   if (ref === null) return <LinkOut view={view} words={words} />;
-  // The chip names the real target, so it takes the place of the ` (host)` suffix and of the anchor's title.
-  if (githubRef(text)?.key === ref.key) return <GithubChip target={ref} href={view.href} lookup={chat.settled} />;
+  // Its card names the real target, so it takes the place of the ` (host)` suffix and of the anchor's title. A bare
+  // address may still be growing while the answer streams; a link with its own words or `<…>` has its whole address.
+  const bare = githubRef(text)?.key === ref.key;
+  const whole = chat.settled || node.markup !== 'linkify';
   return (
-    <GithubChip target={ref} href={view.href} form="compact" lookup={chat.settled} className={styles.link}>
-      {words}
-    </GithubChip>
+    <GithubLink target={ref} href={view.href} lookup={chat.settled} whole={whole} className={styles.link}>
+      {bare ? undefined : isShortRef(text, ref) ? <ShortRef target={ref} /> : words}
+    </GithubLink>
   );
 }
 
@@ -257,7 +267,8 @@ function Rule(): ReactElement {
 
 /**
  * Every node type ChatMarkdown draws itself. markstream keeps paragraph, strong, emphasis, strikethrough and hard
- * break; its text component draws the words (through `Text`). Code, Mermaid, D2 and infographic fences are all code.
+ * break; its text component draws the words (through `Text`). Code, Mermaid, D2 and infographic fences are all code;
+ * a fence that names a known language is drawn in syntax colors.
  */
 export const NODES: CustomComponentMap = {
   text: only('text', Text),
@@ -280,3 +291,8 @@ export const NODES: CustomComponentMap = {
   inline_code: only('inline_code', InlineCode),
   thematic_break: only('thematic_break', Rule),
 };
+
+// markstream looks a fence up by its lowercased first info word in a spread copy of this map (so a null prototype
+// does not survive): `constructor` and `__proto__`, the lowercase members of Object.prototype, reached Object and
+// crashed the whole answer. As own entries they draw the fence as plain code.
+for (const name of ['constructor', '__proto__']) Object.defineProperty(NODES, name, { value: Code, enumerable: true });

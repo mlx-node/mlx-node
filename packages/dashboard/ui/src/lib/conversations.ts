@@ -46,7 +46,7 @@ export const NO_FOLDER_KEY = '';
 export interface FolderGroup<T> {
   /** The folder's path as stored, or NO_FOLDER_KEY. */
   key: string;
-  /** The folder's own name; null for the No folder group, whose words the page puts. */
+  /** The folder's own name; null for the No folder group, which the page lists as Recents. */
   name: string | null;
   /** Parent folders that tell this group from another of the same name. */
   hint: string | null;
@@ -136,13 +136,10 @@ export function folderHints(paths: readonly string[]): Map<string, string> {
   return hints;
 }
 
-/** Rows an open group shows before its "Show n more" row. */
+/** Rows an open folder group shows before its "Show more" row. */
 export const GROUP_CAP = 5;
 
-/**
- * The rows a group shows: all of a short group, else the newest `cap` plus every row that runs, waits or is open, in
- * their time order. A cut that would hide one row hides none.
- */
+/** The rows a group shows: all of them, else the newest `cap` plus every row that runs, waits or is open, in time order. */
 export function shownRows<T extends { id: string; state: 'idle' | 'running' | 'waiting' }>(
   items: readonly T[],
   all: boolean,
@@ -151,8 +148,7 @@ export function shownRows<T extends { id: string; state: 'idle' | 'running' | 'w
 ): { shown: T[]; hidden: number } {
   if (all) return { shown: [...items], hidden: 0 };
   const shown = items.filter((item, index) => index < cap || item.state !== 'idle' || item.id === currentId);
-  const hidden = items.length - shown.length;
-  return hidden < 2 ? { shown: [...items], hidden: 0 } : { shown, hidden };
+  return { shown, hidden: items.length - shown.length };
 }
 
 /** A folded group's dot: a row that waits for the person wins over a row that runs. */

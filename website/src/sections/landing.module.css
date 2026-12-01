@@ -1,0 +1,99 @@
+/* Shared parts of the landing sections (C0): the 1120 px box with its 24 px gutter (16 px on phones), so every custom
+   section sits on the same edge as the Arc blocks, and the h2 and text roles of E2. */
+.section {
+  /* Two custom sections in a row leave about 160 px between them at 1280, in step with the gaps around Arc blocks. */
+  padding-block: clamp(48px, 6vw, 80px);
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.inner {
+  max-width: 1120px;
+  margin-inline: auto;
+  padding-inline: var(--space-8);
+}
+
+@media (max-width: 559px) {
+  .inner {
+    padding-inline: var(--space-4);
+  }
+}
+
+.header {
+  display: grid;
+  gap: var(--space-3);
+  max-width: 40rem;
+  margin-bottom: var(--space-10);
+}
+
+.heading {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(var(--text-3xl), 4vw, var(--text-4xl));
+  font-weight: 500;
+  letter-spacing: var(--tracking-display);
+  line-height: var(--leading-display);
+  text-wrap: balance;
+}
+
+.subheading {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  line-height: var(--leading-body);
+}
+
+.lead {
+  max-width: 60ch;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.note {
+  max-width: 72ch;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  text-wrap: pretty;
+}
+
+.muted {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+.link {
+  color: var(--accent);
+  text-decoration: none;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover {
+    color: var(--accent-strong);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+}
+
+.code {
+  font-family: var(--font-code);
+}
+
+/* A path or a package name in running text stays on one line; the line breaks before it, not at its hyphen. */
+.nowrap {
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .link {
+    transition: none;
+  }
+}

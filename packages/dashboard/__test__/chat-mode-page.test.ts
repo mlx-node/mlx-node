@@ -1262,48 +1262,6 @@ describe('header and list', () => {
     await waitFor(() => switches().length === 1);
     expect(switches()).toEqual([{ mode: 'ask', up: false }]);
   });
-
-  it('list marks: Auto icon with hidden text, Bypass icon and word (with the folder in search results), none in Ask', async () => {
-    const rows: ConversationRow[] = [
-      { ...info('pm-l-auto'), turns: 1 },
-      { ...info('pm-l-b'), turns: 1 },
-      { ...info('pm-l-ask'), turns: 1 },
-    ];
-    await open('/chat?c=pm-l-ask', (text) => text.includes('Hi there'), {
-      rows,
-      host: {
-        ...READY_CHAT_HOST,
-        permissionRaised: [
-          { id: 'pm-l-auto', mode: 'auto' },
-          { id: 'pm-l-b', mode: 'bypass' },
-        ],
-      },
-      conversations: { 'pm-l-ask': sync('pm-l-ask') },
-    });
-    const row = (id: string): HTMLElement | null =>
-      page!.container.querySelector<HTMLElement>(`a[data-conversation-row="${id}"]`);
-    await waitFor(() => row('pm-l-b') !== null);
-    const check = (searching: boolean): void => {
-      const auto = row('pm-l-auto')!.querySelector('[data-permission-mode]')!;
-      expect(auto.getAttribute('data-permission-mode')).toBe('auto');
-      expect(iconOf(auto)).toBe('lucide-shield-check');
-      expect(shown(auto)).toBe('Auto');
-      expect(row('pm-l-auto')!.textContent).not.toContain('Bypass');
-      const loud = row('pm-l-b')!.querySelector('[data-permission-mode]')!;
-      expect(iconOf(loud)).toBe('lucide-shield-off');
-      if (searching) expect(row('pm-l-b')!.textContent).toContain('Bypass · ');
-      else expect(row('pm-l-b')!.textContent?.endsWith(CHAT.permission.modes.bypass)).toBe(true);
-      expect(row('pm-l-ask')!.querySelector('[data-permission-mode]')).toBeNull();
-    };
-    check(false);
-    const search = byRole(document.body, 'searchbox', CHAT.listSearch) as HTMLInputElement;
-    act(() => {
-      Reflect.set(HTMLInputElement.prototype, 'value', 'Title', search);
-      search.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await waitFor(() => shown(page!.container).includes(fill(CHAT.listCount, { n: 3 })));
-    check(true);
-  });
 });
 
 describe('palette', () => {

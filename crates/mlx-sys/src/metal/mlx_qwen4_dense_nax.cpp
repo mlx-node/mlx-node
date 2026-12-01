@@ -6,9 +6,9 @@
 #include "mlx/transforms_impl.h"
 
 #ifdef MLX_NODE_METAL_ENABLED
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #endif
 
@@ -36,25 +36,6 @@ struct Qwen4DenseNaxParams {
 static_assert(sizeof(Qwen4DenseNaxParams) == 16, "Qwen4DenseNaxParams ABI");
 
 #ifdef MLX_NODE_METAL_ENABLED
-inline array ensure_aligned_contiguous(
-    const array& input,
-    Stream s,
-    metal::CommandEncoder& enc) {
-  if (input.flags().row_contiguous && (input.offset() % 16 == 0)) {
-    return input;
-  }
-  // Let `copy_gpu` allocate `copy`'s buffer once via `set_copy_output_data`
-  // (avoiding a redundant pre-allocation that would temporarily double peak RAM).
-  array copy(input.shape(), input.dtype(), nullptr, {});
-  copy_gpu(
-      input,
-      copy,
-      input.ndim() == 0 ? CopyType::Scalar : CopyType::General,
-      s);
-  enc.add_temporary(copy);
-  return copy;
-}
-
 MTL::ComputePipelineState* get_cached_dense_nax_pipe(
     metal::Device& d,
     const std::string& name) {
@@ -120,10 +101,10 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& enc = metal::get_command_encoder(s);
 
   // Normalize all inputs strictly BEFORE binding pipelines/buffers.
-  const array x = ensure_aligned_contiguous(inputs[0], s, enc);
-  const array w = ensure_aligned_contiguous(inputs[1], s, enc);
-  const array scales = ensure_aligned_contiguous(inputs[2], s, enc);
-  const array biases = ensure_aligned_contiguous(inputs[3], s, enc);
+  const array x = metal_helpers::ensure_aligned_contiguous(inputs[0], s, enc);
+  const array w = metal_helpers::ensure_aligned_contiguous(inputs[1], s, enc);
+  const array scales = metal_helpers::ensure_aligned_contiguous(inputs[2], s, enc);
+  const array biases = metal_helpers::ensure_aligned_contiguous(inputs[3], s, enc);
 
   const uint32_t k = static_cast<uint32_t>(x.shape(-1));
   const uint32_t m = static_cast<uint32_t>(x.size() / k);

@@ -2371,6 +2371,11 @@ export declare class Qwen3AsrTask {
  */
 export declare class Qwen3Model {
   /**
+   * Resolved directory containing this model's tokenizer/config assets,
+   * including the native-packed cache directory after a direct GGUF load.
+   */
+  modelAssetsPath(): string;
+  /**
    * Whether the block-paged KV cache adapter is active on this model
    * instance.
    *
@@ -2567,13 +2572,15 @@ export declare class Qwen3Model {
   /**
    * Load a pretrained model from disk
    *
-   * This loads a model from a directory containing:
-   * - config.json: Model configuration
-   * - weights.safetensors or model.safetensors (single-file SafeTensors)
-   * - model-*-of-*.safetensors (sharded SafeTensors)
+   * Supports:
+   * - Dense BF16/F32 SafeTensors directories (trainable GRPO/SFT backend)
+   * - Quantized SafeTensors directories (MLX affine 4/8-bit, MXFP4/8,
+   *   NVFP4, Sym8, FP8) -> optimized inference backend
+   * - Direct `qwen3` `.gguf` files or directories containing a single
+   *   `qwen3` `.gguf` -> optimized inference backend
    *
    * # Arguments
-   * * `model_path` - Path to the model directory
+   * * `model_path` - Path to the model directory or `.gguf` file
    *
    * # Returns
    * * A fully initialized Qwen3Model with loaded weights
@@ -2595,6 +2602,135 @@ export declare class Qwen3Model {
    * * `save_path` - Directory to save the model
    */
   saveModel(savePath: string): Promise<undefined>;
+}
+
+/**
+ * Qwen3-MoE sparse Mixture-of-Experts language model (`Qwen3MoeForCausalLM`).
+ *
+ * Supports HF per-expert BF16/FP8, Transformers v5 fused 3-D, MLX quantized
+ * (affine / MXFP4 / MXFP8 / NVFP4 / sym8 with per-layer overrides), and direct
+ * `qwen3moe` GGUF checkpoints across flat, block-paged, and continuous-batching
+ * scheduler paths.
+ */
+export declare class Qwen3MoeModel {
+  /**
+   * Load a Qwen3-MoE model from a directory (safetensors + config.json) or
+   * directly from a `qwen3moe` `.gguf` file / directory containing `.gguf`
+   * shards.
+   */
+  static load(modelPath: string): Promise<Qwen3MoeModel>;
+  /**
+   * Free weights, caches, and model thread immediately; subsequent calls
+   * fail.
+   */
+  dispose(): Promise<void>;
+  /**
+   * Resolved directory containing this model's tokenizer/config assets,
+   * including the native-packed cache directory after a direct GGUF load.
+   */
+  modelAssetsPath(): string;
+  /** Apply the loaded model's chat template and encode to token IDs. */
+  applyChatTemplate(
+    messages: Array<ChatMessage>,
+    addGenerationPrompt?: boolean | undefined | null,
+    tools?: Array<ToolDefinition> | undefined | null,
+    enableThinking?: boolean | undefined | null,
+    reasoningEffort?: string | undefined | null,
+  ): Promise<Uint32Array>;
+  /** Get the model configuration. */
+  getConfig(): Qwen3MoeConfig;
+  /** Whether the block-paged KV cache adapter is active on this instance. */
+  hasBlockPagedCache(): boolean;
+  /**
+   * Trained and physically available active-context limits snapshotted at
+   * load time.
+   */
+  contextLimits(): Qwen3MoeContextLimits;
+  /** Native admission capacity for the server's per-model semaphore. */
+  maxConcurrentSequences(): number;
+  /**
+   * Estimated total parameter count across embeddings, attention, norms,
+   * router gates, routed experts, and any dense MLP layers.
+   */
+  numParameters(): number;
+  /** Snapshot scheduler occupancy and paged-pool admission telemetry. */
+  schedulerStats(): Promise<SchedulerStats>;
+  /**
+   * Reset all caches and clear cached token history. Async so a reset
+   * queued behind an in-flight turn parks a tokio future, never the
+   * Node event loop (H1: a dead prefill used to freeze all HTTP traffic).
+   */
+  resetCaches(): Promise<void>;
+  /**
+   * Release scheduler-owned KV/history state for one logical
+   * session owner without purging content-addressed prefix blocks.
+   */
+  releaseCacheOwner(ownerId: string): Promise<void>;
+  /**
+   * Start a new chat session.
+   *
+   * Renders the complete conversation through the loaded chat
+   * template, decodes until the family's session stop token, and
+   * preserves the resulting KV state for exact-prefix reuse.
+   */
+  chatSessionStart(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionStart` (H2). Resolves
+   * IMMEDIATELY with a `ChatSessionCall` whose `cancel()`
+   * can cancel the queued/running turn; the reply arrives via
+   * `call.result()`. A cancelled turn rejects `result()` with
+   * the exact string `"chat session cancelled"`. The LM wrapper
+   * keeps this two-phase operation private and exposes cancellation
+   * through the ordinary method's `AbortSignal` argument.
+   */
+  beginChatSessionStart(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatSessionCall>;
+  /**
+   * Continue an existing chat session from the complete
+   * structured conversation. The loaded model template is the
+   * sole authority for the rendered suffix; native cache reuse
+   * occurs only after the completed structured history is verified
+   * against the saved token history.
+   */
+  chatSessionContinue(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionContinue` (H2). Same
+   * contract as `beginChatSessionStart`.
+   */
+  beginChatSessionContinue(
+    messages: Array<ChatMessage>,
+    config?: ChatConfig | undefined | null,
+  ): Promise<ChatSessionCall>;
+  /**
+   * Continue an existing chat session from a complete
+   * structured conversation ending in a tool-role message.
+   */
+  chatSessionContinueTool(messages: Array<ChatMessage>, config?: ChatConfig | undefined | null): Promise<ChatResult>;
+  /**
+   * Internal operation bridge for `chatSessionContinueTool` (H2). Same
+   * contract as `beginChatSessionStart`.
+   */
+  beginChatSessionContinueTool(
+    messages: Array<ChatMessage>,
+    config?: ChatConfig | undefined | null,
+  ): Promise<ChatSessionCall>;
+  /** Streaming variant of `chatSessionStart`. */
+  chatStreamSessionStart(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+  /** Streaming variant of `chatSessionContinue`. */
+  chatStreamSessionContinue(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
+  /** Streaming variant of `chatSessionContinueTool`. */
+  chatStreamSessionContinueTool(
+    messages: ChatMessage[],
+    config: ChatConfig | null,
+    callback: (err: Error | null, chunk: ChatStreamChunk) => void,
+  ): Promise<ChatStreamHandle>;
 }
 
 /** Qwen3 Tokenizer class with NAPI bindings */
@@ -3563,6 +3699,11 @@ export interface ChatResult {
   cachedTokens: number;
   /** Performance metrics (present when `reportPerformance: true` in config) */
   performance?: PerformanceMetrics;
+  /**
+   * The prompt's tokens by kind. Absent for a delta prompt and for a
+   * family whose render the count does not cover.
+   */
+  promptParts?: PromptParts | undefined;
 }
 
 /** Chat message role (lowercase values matching standard convention). */
@@ -3617,6 +3758,8 @@ export interface ChatStreamChunk {
   cachedTokens?: number | undefined;
   /** Performance metrics (only present in the final chunk when `reportPerformance: true`) */
   performance?: PerformanceMetrics;
+  /** `ChatResult::prompt_parts`, on the terminal chunk only. */
+  promptParts?: PromptParts | undefined;
   /**
    * Whether this delta chunk contains reasoning/thinking content.
    * true = reasoning (inside <think>...</think>), false = content (after </think>).
@@ -6103,6 +6246,41 @@ export interface ProfilingSummary {
   avgPrefillMs: number;
 }
 
+/** One request message's share of the prompt. */
+export interface PromptMessageTokens {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  /** Every token of the message, its markup included. */
+  tokens: number;
+  thinking: number;
+  toolCalls: number;
+  images: number;
+}
+
+/**
+ * A turn's prompt tokens by kind, counted at the render. The eight kinds sum
+ * to the turn's `prompt_tokens`; template markup counts with its message.
+ */
+export interface PromptParts {
+  system: number;
+  /** The tool definitions block the template writes. */
+  tools: number;
+  user: number;
+  thinking: number;
+  /** Assistant replies and their markup, with `opener`. */
+  text: number;
+  toolCalls: number;
+  toolResults: number;
+  images: number;
+  /** Template tokens after the last message that open the answer. */
+  opener: number;
+  /**
+   * One entry per request message, in order; with `tools` and `opener`
+   * they sum to the prompt. Absent when an image expansion spans several
+   * messages.
+   */
+  messages?: Array<PromptMessageTokens>;
+}
+
 /** Full Qianfan-OCR model configuration */
 export interface QianfanOcrConfig {
   visionConfig: InternVisionConfig;
@@ -6571,6 +6749,18 @@ export interface Qwen3Config {
    * survive process restarts. Off unless explicitly enabled.
    */
   persistPagedCache?: boolean | undefined;
+  /**
+   * Whether attention projections carry additive biases (`attention_bias` /
+   * `qkv_bias`). Optional so existing JS/TS callers remain compatible.
+   */
+  attentionBias?: boolean | undefined;
+  /**
+   * Optional `rope_scaling` object (e.g. YaRN). `None` / `null` means plain
+   * unscaled RoPE.
+   */
+  ropeScaling?: Record<string, unknown> | undefined;
+  /** Optional nested `rope_parameters` object (Transformers v5 style). */
+  ropeParameters?: Record<string, unknown> | undefined;
 }
 
 /** Qwen3 language model configuration */
@@ -6587,6 +6777,83 @@ export interface Qwen3LmConfig {
   ropeTheta: number;
   useQkNorm: boolean;
   tieWordEmbeddings: boolean;
+}
+
+/**
+ * Qwen3-MoE model configuration (`model_type: "qwen3_moe"`).
+ *
+ * Covers Qwen3-30B-A3B, Qwen3-30B-A3B-Instruct-2507, Qwen3-Coder-30B-A3B,
+ * Qwen3-235B-A22B, and mixed dense+MoE variants (`mlp_only_layers` /
+ * `decoder_sparse_step`).
+ */
+export interface Qwen3MoeConfig {
+  vocabSize: number;
+  hiddenSize: number;
+  numHiddenLayers: number;
+  numAttentionHeads: number;
+  numKeyValueHeads: number;
+  /**
+   * Per-head dimension. Qwen3-MoE decouples `head_dim` from
+   * `hidden_size / num_attention_heads` (e.g. 128 on 30B-A3B, not 64).
+   */
+  headDim?: number | undefined;
+  /**
+   * Dense FFN intermediate width (only required when at least one layer is
+   * dense via `mlp_only_layers` or `decoder_sparse_step > 1`).
+   */
+  intermediateSize: number;
+  /** Routed MoE expert intermediate width. */
+  moeIntermediateSize: number;
+  /**
+   * Total number of routed experts per MoE layer (`num_experts` or
+   * `num_local_experts`).
+   */
+  numExperts: number;
+  /** Number of routed experts selected per token. */
+  numExpertsPerTok: number;
+  /** Frequency of sparse MoE layers (`(layer_idx + 1) % decoder_sparse_step == 0`). */
+  decoderSparseStep: number;
+  /** Explicit layer indices that stay dense MLP instead of MoE. */
+  mlpOnlyLayers: Array<number>;
+  /** Whether top-k routing probabilities are renormalized to sum to 1. */
+  normTopkProb: boolean;
+  /** RMSNorm epsilon (`rms_norm_eps` in `config.json`). */
+  rmsNormEps: number;
+  /**
+   * Base RoPE frequency (`rope_theta`, default `1_000_000.0`).
+   * When top-level `rope_theta` is omitted in `config.json`, `from_json_str`
+   * populates it from `rope_parameters.rope_theta` if present.
+   */
+  ropeTheta: number;
+  /**
+   * Optional `rope_scaling` object (e.g. YaRN). `None` / `null` means plain
+   * unscaled RoPE.
+   */
+  ropeScaling?: Record<string, unknown> | undefined;
+  /** Optional nested `rope_parameters` object (Transformers v5 style). */
+  ropeParameters?: Record<string, unknown> | undefined;
+  maxPositionEmbeddings: number;
+  tieWordEmbeddings: boolean;
+  attentionBias: boolean;
+  eosTokenId?: number | undefined;
+  bosTokenId?: number | undefined;
+  useBlockPagedCache?: boolean | undefined;
+  pagedCacheBlockSize?: number | undefined;
+  pagedCacheMemoryMb?: number | undefined;
+  pagedCacheBlocks?: number | undefined;
+  persistPagedCache?: boolean | undefined;
+}
+
+/**
+ * Trained and physically available active-context limits for a loaded
+ * Qwen3-MoE model. Snapshotted at load time because the physical pool size is
+ * fixed for the lifetime of the resident model.
+ */
+export interface Qwen3MoeContextLimits {
+  trainedWindowTokens: number;
+  effectiveWindowTokens: number;
+  pagedBlockCapacity: number;
+  pagedBlockSize: number;
 }
 
 /**

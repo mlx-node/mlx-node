@@ -5,6 +5,7 @@ import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import {
+  clientSessionId,
   MetricsTrace,
   RESIDENCY_DELTA_FIELDS,
   type MetricsTraceRecord,
@@ -205,6 +206,73 @@ describe('MetricsTrace', () => {
     expect('failPhase' in lines[3]!).toBe(false);
   });
 
+  it('writes the agent session and its call only as an id with a known kind; the turn index on turn calls only', () => {
+    const uuid = '019ad2b3-5c1e-7f00-8a1b-0123456789ab';
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const client = (traceId: string, over: Record<string, unknown>) =>
+      trace.record(baseRecord({ traceId, ...over } as Partial<RecordInput>));
+    client('turn', { clientSession: uuid, clientCall: 'turn', clientTurn: 7 });
+    client('compact', { clientSession: uuid, clientCall: 'compact', clientTurn: 7 });
+    client('side', { clientSession: uuid, clientCall: 'side' });
+    client('bad-turn', { clientSession: uuid, clientCall: 'turn', clientTurn: -1 });
+    client('bad-kind', { clientSession: uuid, clientCall: 'recap', clientTurn: 7 });
+    client('no-kind', { clientSession: uuid });
+    client('short', { clientSession: 'acp-1', clientCall: 'turn', clientTurn: 7 });
+    client('long', { clientSession: 'a'.repeat(65), clientCall: 'side' });
+    client('path', { clientSession: '../../etc/passwd', clientCall: 'side' });
+    client('text', { clientSession: 'fix the parser please', clientCall: 'side' });
+    client('number', { clientSession: 12345678, clientCall: 'side' });
+
+    const lines = readLines(trace.currentFile()) as MetricsTraceRecord[];
+    expect(lines.map((l) => [l.traceId, l.clientSession, l.clientCall, l.clientTurn])).toEqual([
+      ['turn', uuid, 'turn', 7],
+      ['compact', uuid, 'compact', undefined],
+      ['side', uuid, 'side', undefined],
+      ['bad-turn', uuid, 'turn', undefined],
+      ['bad-kind', undefined, undefined, undefined],
+      ['no-kind', undefined, undefined, undefined],
+      ['short', undefined, undefined, undefined],
+      ['long', undefined, undefined, undefined],
+      ['path', undefined, undefined, undefined],
+      ['text', undefined, undefined, undefined],
+      ['number', undefined, undefined, undefined],
+    ]);
+    const raw = readFileSync(trace.currentFile(), 'utf8');
+    expect(raw).not.toContain('passwd');
+    expect(raw).not.toContain('parser');
+  });
+
+  it('accepts an id of 8 to 64 letters, digits and hyphens, and nothing else', () => {
+    for (const good of [
+      'abcdefgh',
+      'ABCDEFGH',
+      '01234567',
+      '--------',
+      'a'.repeat(64),
+      '019ad2b3-5c1e-7f00-8a1b-0123456789ab',
+    ]) {
+      expect(clientSessionId(good)).toBe(good);
+    }
+    for (const bad of [
+      'abcdefg',
+      'a'.repeat(65),
+      '',
+      'abcd efgh',
+      'abcd_efgh',
+      'abcd.efgh',
+      'abcd/efgh',
+      'abcd\\efgh',
+      '../abcdef',
+      'abcdéfgh',
+      'abcd\u0000efgh',
+    ]) {
+      expect(clientSessionId(bad)).toBeUndefined();
+    }
+    for (const notText of [undefined, null, 12345678, ['abcdefgh'], { id: 'abcdefgh' }]) {
+      expect(clientSessionId(notText)).toBeUndefined();
+    }
+  });
+
   it('caps mtpAcceptByPos at 16 rounded rates', () => {
     const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
     const rates = [0.123456, -0.5, 1.5, Number.NaN, ...Array.from({ length: 20 }, () => 0.5)];
@@ -326,6 +394,33 @@ describe('MetricsTrace', () => {
       expect(key in invalid!).toBe(false);
     }
     expect('pipelinesCreated' in countOnly!).toBe(false);
+  });
+
+  it('writes the prompt kinds only on an ok turn, as eight counts that sum to the prompt', () => {
+    const trace = new MetricsTrace({ dir, now: () => FIXED_NOW });
+    const parts = { system: 5, tools: 20, user: 30, thinking: 10, text: 15, toolCalls: 8, toolResults: 12, images: 0 };
+    const cases: Array<[string, Partial<RecordInput>]> = [
+      ['valid', { promptParts: parts }],
+      ['short-sum', { promptParts: { ...parts, user: 29 } }],
+      ['fraction', { promptParts: { ...parts, user: 29.5, images: 0.5 } }],
+      ['negative', { promptParts: { ...parts, user: 31, images: -1 } }],
+      ['no-total', { promptTokens: undefined, promptParts: parts }],
+      ['error', { outcome: 'error', errorKind: 'exception', promptParts: parts }],
+      ['cancelled', { outcome: 'cancelled', promptParts: parts }],
+    ];
+    for (const [traceId, fields] of cases) trace.record(baseRecord({ traceId, ...fields }));
+    const { images: _dropped, ...missing } = parts;
+    trace.record({ ...baseRecord({ traceId: 'missing-kind' }), promptParts: missing } as unknown as RecordInput);
+    trace.record({
+      ...baseRecord({ traceId: 'extra-key' }),
+      promptParts: { ...parts, messages: [{ role: 'user', tokens: 30 }], label: 'free text' },
+    } as unknown as RecordInput);
+    const lines = readLines(trace.currentFile()) as Record<string, unknown>[];
+    expect(lines.map((l) => l.traceId)).toEqual([...cases.map(([id]) => id), 'missing-kind', 'extra-key']);
+    expect(lines[0]!.promptParts).toEqual(parts);
+    expect(lines.at(-1)!.promptParts).toEqual(parts);
+    for (const line of lines.slice(1, -1)) expect('promptParts' in line).toBe(false);
+    expect(readFileSync(trace.currentFile(), 'utf8')).not.toContain('free text');
   });
 
   it('writes the prefill window only as a valid pair on an ok turn', () => {

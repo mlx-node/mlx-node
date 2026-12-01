@@ -48,9 +48,9 @@ use super::dflash2::{discover_inkling2_dflash2_candidates, is_dflash2_dir};
 use super::dspark::{Inkling2DsparkModel, resolve_inkling2_dspark_candidates};
 use super::kv_cache::{Inkling2KVCacheCoordinator, Inkling2PagedConfig};
 use super::memory::{
-    Inkling2ContextLimits, evaluate_inkling2_plan, inkling2_scheduler_lanes, resolve_activations,
-    resolve_decode_share, resolve_effective_kv_format, resolve_kv_format, resolve_max_context,
-    resolve_max_memory,
+    Inkling2ContextLimits, Inkling2PoolPlan, evaluate_inkling2_plan, inkling2_scheduler_lanes,
+    resolve_activations, resolve_decode_share, resolve_effective_kv_format, resolve_kv_format,
+    resolve_max_context, resolve_max_memory,
 };
 use super::model::{
     AttnInputNorm, Inkling2Inner, Inkling2LoadOptions, Inkling2Model, Inkling2PhysicalLayer,
@@ -253,6 +253,10 @@ pub(crate) async fn load_model_with_options(
             synchronize_and_clear_cache();
 
             // 2. Load & materialize optional DFlash2 / DSpark drafter weights.
+            // When the memory-planned paged runtime is active, defer prebuilding the
+            // optional ~247 MiB Q4 draft `lm_head` until right after a baseline
+            // `evaluate_inkling2_plan` probe so the optional Q4 head can never silently
+            // reduce usable context length or concurrent decode lanes.
             let (draft_kind, initial_draft_resident) = load_inkling2_draft_into(
                 &mut inner,
                 &source_dir,
@@ -261,6 +265,7 @@ pub(crate) async fn load_model_with_options(
                 explicit_draft_path.as_deref(),
                 auto_draft_path.as_deref(),
                 auto_load_draft,
+                !paged_enabled,
             )?;
             load_guard.record_read();
 
@@ -291,15 +296,70 @@ pub(crate) async fn load_model_with_options(
             // If an auto-discovered draft does not fit the KV/memory budget, step down cleanly
             // (`AutoDflash2 -> AutoDspark -> pure AR`) while keeping explicit drafts strict.
             if paged_enabled {
+                // Probe baseline serving capacity (context window + concurrent decode lanes)
+                // with DFlash2 + target `lm_head` BEFORE allocating the optional ~247 MiB Q4
+                // draft `lm_head`. If the baseline probe succeeds, prebuild the optional Q4
+                // head now so its bytes are present in `live_memory()` for KV budgeting; if it
+                // shrinks capacity or fails to fit, `plan_kv_with_auto_draft_fallback` evicts
+                // and disables the Q4 head before allocating KV pools.
+                let mut q4_baseline_capacity: Option<PlannedCapacity> = None;
+                if inner.dflash2.is_some() {
+                    let baseline_live = {
+                        let _growth = crate::cache_limit::pool_growth_lock()
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        live_memory()
+                    };
+                    let baseline_probe = baseline_live.and_then(|live| {
+                        evaluate_inkling2_plan(
+                            "Inkling2",
+                            &inner.config,
+                            kv_format,
+                            live,
+                            max_memory_bytes,
+                            max_context,
+                            max_lanes,
+                            disk_options.cache_disk,
+                            inner.dflash2.as_ref().map(|d| &d.config),
+                        )
+                        .ok()
+                        .map(|plan| PlannedCapacity::from_pool_plan(&plan))
+                    });
+                    if let Some(baseline) = baseline_probe {
+                        let draft_head_bytes = inner
+                            .dflash2
+                            .as_mut()
+                            .map_or(0, |draft| draft.prebuild_draft_af4g64_head(&inner.lm_head));
+                        synchronize_and_clear_cache();
+                        if draft_head_bytes > 0 {
+                            q4_baseline_capacity = Some(baseline);
+                            tracing::info!(
+                                "Inkling2 DFlash2 prebuilt optional Q4 draft lm_head ({:.1} MiB; baseline capacity: {} tokens, {} lanes)",
+                                draft_head_bytes as f64 / (1024.0 * 1024.0),
+                                baseline.effective_window_tokens,
+                                baseline.lanes,
+                            );
+                        }
+                    } else if let Some(draft) = inner.dflash2.as_mut() {
+                        // Baseline DFlash2 with target lm_head already did not fit (or
+                        // live_memory was unavailable); permanently disable the optional Q4
+                        // draft lm_head so it can never lazily allocate unbudgeted memory
+                        // later if a subsequent planning attempt succeeds.
+                        draft.disable_draft_af4g64_head();
+                    }
+                }
+
                 struct KvPlanFallbackCtx<'a> {
                     inner: &'a mut Inkling2Inner,
                     extra_resident: Option<WeightsResident>,
+                    q4_baseline_capacity: Option<PlannedCapacity>,
                 }
 
                 let model_id = inner.model_id;
                 let mut plan_ctx = KvPlanFallbackCtx {
                     inner: &mut inner,
                     extra_resident: initial_draft_resident,
+                    q4_baseline_capacity,
                 };
                 let ((pool_plan, guard, mut coordinator), _final_draft_kind) =
                     plan_kv_with_auto_draft_fallback(
@@ -309,6 +369,12 @@ pub(crate) async fn load_model_with_options(
                             let recency = Arc::clone(&ctx.inner.cache_recency);
                             let cfg_ref = &ctx.inner.config;
                             let dflash2_cfg = ctx.inner.dflash2.as_ref().map(|d| &d.config);
+                            let q4_head_resident = ctx
+                                .inner
+                                .dflash2
+                                .as_ref()
+                                .is_some_and(|d| d.has_prebuilt_draft_af4g64_head());
+                            let q4_baseline = ctx.q4_baseline_capacity;
                             start_under_growth_lock(memory_governor(), || {
                                 let live = live_memory().ok_or_else(|| {
                                     Error::from_reason(
@@ -326,6 +392,13 @@ pub(crate) async fn load_model_with_options(
                                     disk_options.cache_disk,
                                     dflash2_cfg,
                                 )?;
+                                if let Some((planned, baseline)) = reduced_capacity_for_q4_head(
+                                    &plan,
+                                    q4_baseline,
+                                    q4_head_resident,
+                                ) {
+                                    return Ok(KvPlanAttempt::ReducedCapacity { planned, baseline });
+                                }
                                 let (reg_guard, coord) =
                                     Inkling2KVCacheCoordinator::new_with_memory_plan(
                                         cfg_ref,
@@ -335,8 +408,23 @@ pub(crate) async fn load_model_with_options(
                                         Arc::clone(&recency),
                                         activations,
                                     )?;
-                                Ok((plan, reg_guard, coord))
+                                Ok(KvPlanAttempt::Ready((plan, reg_guard, coord)))
                             })
+                        },
+                        |ctx| {
+                            let Some(draft) = ctx.inner.dflash2.as_mut() else {
+                                return false;
+                            };
+                            if !draft.has_prebuilt_draft_af4g64_head() {
+                                return false;
+                            }
+                            let freed = draft.disable_draft_af4g64_head();
+                            synchronize_and_clear_cache();
+                            tracing::info!(
+                                "Evicted and disabled optional DFlash2 Q4 draft lm_head ({:.1} MiB reclaimed)",
+                                freed as f64 / (1024.0 * 1024.0),
+                            );
+                            true
                         },
                         |ctx| {
                             ctx.inner.dflash2 = None;
@@ -591,43 +679,143 @@ fn is_memory_or_fit_error(err: &Error) -> bool {
         || msg.to_ascii_lowercase().contains("out of memory")
 }
 
+/// Planned serving capacity tuple (`effective_window_tokens`, `lanes`) captured from
+/// [`Inkling2PoolPlan`] to ensure optional weights (the ~247 MiB Q4 draft `lm_head`) never
+/// silently reduce usable context length or concurrent decode lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlannedCapacity {
+    effective_window_tokens: u32,
+    lanes: u32,
+}
+
+impl PlannedCapacity {
+    fn from_pool_plan(plan: &Inkling2PoolPlan) -> Self {
+        Self {
+            effective_window_tokens: plan.effective_window_tokens,
+            lanes: plan.lanes,
+        }
+    }
+
+    fn preserves(self, baseline: Self) -> bool {
+        self.effective_window_tokens >= baseline.effective_window_tokens
+            && self.lanes >= baseline.lanes
+    }
+}
+
+/// Returns `Some((planned, baseline))` when a resident optional Q4 draft `lm_head` reduced
+/// planned context window or decode lanes strictly below `q4_baseline`, allowing startup to
+/// skip KV pool allocation, evict & disable the Q4 head, and retry at full capacity.
+fn reduced_capacity_for_q4_head(
+    plan: &Inkling2PoolPlan,
+    q4_baseline: Option<PlannedCapacity>,
+    q4_head_resident: bool,
+) -> Option<(PlannedCapacity, PlannedCapacity)> {
+    if !q4_head_resident {
+        return None;
+    }
+    let baseline = q4_baseline?;
+    let planned = PlannedCapacity::from_pool_plan(plan);
+    (!planned.preserves(baseline)).then_some((planned, baseline))
+}
+
+/// Outcome of one startup KV planning attempt before or after pool allocation.
+#[derive(Debug)]
+enum KvPlanAttempt<T> {
+    /// Planning and pool allocation succeeded with acceptable serving capacity.
+    Ready(T),
+    /// Planning succeeded, but resident optional weights (the Q4 draft `lm_head`) reduced
+    /// planned context tokens or concurrent lanes below `baseline`; KV pools were NOT
+    /// allocated so the caller can evict & disable the optional Q4 head and retry.
+    ReducedCapacity {
+        planned: PlannedCapacity,
+        baseline: PlannedCapacity,
+    },
+}
+
 /// Execute startup KV planning & pool allocation with bounded automatic draft step-down on
-/// memory/fit failures:
-/// - `AutoDflash2` -> release DFlash2 -> try bundled `AutoDspark` (or `None` if absent) -> retry.
+/// memory/fit failures or optional-Q4-head capacity reductions:
+/// - `Explicit` / `AutoDflash2` with resident optional Q4 draft `lm_head` -> if planning fails
+///   with a memory/fit error OR succeeds with strictly smaller capacity than the target-`lm_head`
+///   baseline (`KvPlanAttempt::ReducedCapacity`), evict & disable the optional Q4 draft `lm_head`
+///   first (before allocating KV pools for a reduced plan) and retry with the same DFlash2 draft
+///   using the target `lm_head`.
+/// - `AutoDflash2` (after Q4 head eviction or if none was built) -> release DFlash2 -> try
+///   bundled `AutoDspark` (or `None` if absent) -> retry.
 /// - `AutoDspark` -> release DSpark -> retry as `None` (pure autoregressive).
-/// - `Explicit` / `None` -> single attempt, propagate errors immediately.
-/// - Non-memory/structural errors -> propagate immediately without releasing any draft.
+/// - `Explicit` (without a resident Q4 draft `lm_head`, or still failing after eviction) /
+///   `None` -> propagate errors immediately.
+/// - Non-memory/structural errors -> propagate immediately without evicting or releasing any draft.
 fn plan_kv_with_auto_draft_fallback<C, T>(
     ctx: &mut C,
     mut draft_kind: LoadedDraftKind,
-    mut plan_fn: impl FnMut(&C, LoadedDraftKind) -> Result<T>,
+    mut plan_fn: impl FnMut(&C, LoadedDraftKind) -> Result<KvPlanAttempt<T>>,
+    mut drop_draft_lm_head_q4_fn: impl FnMut(&mut C) -> bool,
     mut drop_dflash2_fn: impl FnMut(&mut C),
     mut try_load_dspark_fn: impl FnMut(&mut C) -> LoadedDraftKind,
     mut drop_dspark_fn: impl FnMut(&mut C),
 ) -> Result<(T, LoadedDraftKind)> {
     loop {
         match plan_fn(ctx, draft_kind) {
-            Ok(planned) => return Ok((planned, draft_kind)),
-            Err(err) => match draft_kind {
-                LoadedDraftKind::AutoDflash2 if is_memory_or_fit_error(&err) => {
+            Ok(KvPlanAttempt::Ready(planned)) => return Ok((planned, draft_kind)),
+            Ok(KvPlanAttempt::ReducedCapacity { planned, baseline }) => {
+                if matches!(
+                    draft_kind,
+                    LoadedDraftKind::Explicit | LoadedDraftKind::AutoDflash2
+                ) && drop_draft_lm_head_q4_fn(ctx)
+                {
                     tracing::warn!(
-                        "Auto-discovered Inkling2 DFlash2 draft does not fit memory/KV budget ({err}); releasing DFlash2 and retrying with bundled DSpark / AR fallback"
+                        "Inkling2 DFlash2 with optional Q4 draft lm_head reduced planned capacity \
+                         from {} tokens / {} lanes to {} tokens / {} lanes; evicting and disabling \
+                         optional Q4 draft lm_head and retrying KV planning with target lm_head",
+                        baseline.effective_window_tokens,
+                        baseline.lanes,
+                        planned.effective_window_tokens,
+                        planned.lanes,
                     );
-                    drop_dflash2_fn(ctx);
-                    draft_kind = match try_load_dspark_fn(ctx) {
-                        LoadedDraftKind::AutoDspark => LoadedDraftKind::AutoDspark,
-                        _ => LoadedDraftKind::None,
-                    };
+                    continue;
                 }
-                LoadedDraftKind::AutoDspark if is_memory_or_fit_error(&err) => {
+                return Err(Error::from_reason(format!(
+                    "Inkling2 KV plan reduced capacity ({} tokens / {} lanes vs baseline {} tokens / {} lanes) without an evictable optional Q4 draft lm_head",
+                    planned.effective_window_tokens,
+                    planned.lanes,
+                    baseline.effective_window_tokens,
+                    baseline.lanes,
+                )));
+            }
+            Err(err) => {
+                if is_memory_or_fit_error(&err)
+                    && matches!(
+                        draft_kind,
+                        LoadedDraftKind::Explicit | LoadedDraftKind::AutoDflash2
+                    )
+                    && drop_draft_lm_head_q4_fn(ctx)
+                {
                     tracing::warn!(
-                        "Auto-discovered Inkling2 DSpark draft does not fit memory/KV budget ({err}); releasing DSpark and retrying as pure autoregressive"
+                        "Inkling2 DFlash2 with optional Q4 draft lm_head does not fit memory/KV budget ({err}); evicting and disabling optional Q4 draft lm_head and retrying KV planning with DFlash2 using target lm_head"
                     );
-                    drop_dspark_fn(ctx);
-                    draft_kind = LoadedDraftKind::None;
+                    continue;
                 }
-                _ => return Err(err),
-            },
+                match draft_kind {
+                    LoadedDraftKind::AutoDflash2 if is_memory_or_fit_error(&err) => {
+                        tracing::warn!(
+                            "Auto-discovered Inkling2 DFlash2 draft does not fit memory/KV budget ({err}); releasing DFlash2 and retrying with bundled DSpark / AR fallback"
+                        );
+                        drop_dflash2_fn(ctx);
+                        draft_kind = match try_load_dspark_fn(ctx) {
+                            LoadedDraftKind::AutoDspark => LoadedDraftKind::AutoDspark,
+                            _ => LoadedDraftKind::None,
+                        };
+                    }
+                    LoadedDraftKind::AutoDspark if is_memory_or_fit_error(&err) => {
+                        tracing::warn!(
+                            "Auto-discovered Inkling2 DSpark draft does not fit memory/KV budget ({err}); releasing DSpark and retrying as pure autoregressive"
+                        );
+                        drop_dspark_fn(ctx);
+                        draft_kind = LoadedDraftKind::None;
+                    }
+                    _ => return Err(err),
+                }
+            }
         }
     }
 }
@@ -726,6 +914,7 @@ fn load_auto_dspark_into_with(
 /// DSpark's materialization witness when DSpark is attached so callers can fold it into the
 /// backbone witness or drop it if DSpark is later released during KV-fit fallback. (`load_dflash2`
 /// already materializes DFlash2 weights internally.)
+#[allow(clippy::too_many_arguments)]
 fn load_inkling2_draft_into(
     inner: &mut Inkling2Inner,
     source_dir: &Path,
@@ -734,6 +923,7 @@ fn load_inkling2_draft_into(
     explicit: Option<&str>,
     auto_draft_path: Option<&str>,
     auto_load_draft: bool,
+    prebuild_q4_draft_head: bool,
 ) -> Result<(LoadedDraftKind, Option<WeightsResident>)> {
     load_inkling2_draft_into_with(
         inner,
@@ -743,6 +933,7 @@ fn load_inkling2_draft_into(
         explicit,
         auto_draft_path,
         auto_load_draft,
+        prebuild_q4_draft_head,
         load_dflash2,
         materialize_weights,
     )
@@ -757,6 +948,7 @@ fn load_inkling2_draft_into_with(
     explicit: Option<&str>,
     auto_draft_path: Option<&str>,
     auto_load_draft: bool,
+    prebuild_q4_draft_head: bool,
     mut load_dflash2_fn: impl FnMut(
         &Path,
     ) -> Result<(crate::models::qwen3_5::dflash2::DFlash2Model, u64)>,
@@ -788,6 +980,14 @@ fn load_inkling2_draft_into_with(
             if crate::accelerator::cuda_ops_available() {
                 draft.configure_dense_execution();
             }
+            // Eagerly materialize and budget the optional Q4 draft lm_head when requested
+            // (`load_from_dir` / non-paged paths); `load_model_with_options` defers this
+            // until right after its pure-arithmetic baseline capacity probe.
+            let draft_head_bytes = if prebuild_q4_draft_head {
+                draft.prebuild_draft_af4g64_head(&inner.lm_head)
+            } else {
+                0
+            };
             synchronize_and_clear_cache();
             let verified_identity = match draft.context_fusion_fingerprint() {
                 Ok(fp) => Some(fp),
@@ -800,13 +1000,17 @@ fn load_inkling2_draft_into_with(
                 }
             };
             tracing::info!(
-                "Inkling2 DFlash2 loaded from {} in {:.2}s (block_size={}, taps={:?}, softcap={:?}, weights={:.1} MiB)",
+                "Inkling2 DFlash2 loaded from {} in {:.2}s (block_size={}, taps={:?}, softcap={:?}, weights={:.1} MiB, draft_lm_head={:.1} MiB)",
                 explicit_path.display(),
                 t_draft.elapsed().as_secs_f64(),
                 draft.config.block_size,
                 draft.config.target_layers,
                 draft.config.final_logit_softcapping,
-                bytes as f64 / (1024.0 * 1024.0),
+                draft
+                    .weight_bytes
+                    .max(bytes.saturating_add(draft_head_bytes)) as f64
+                    / (1024.0 * 1024.0),
+                draft_head_bytes as f64 / (1024.0 * 1024.0),
             );
             inner.dflash2 = Some(draft);
             inner.dflash2_identity = verified_identity;
@@ -885,9 +1089,14 @@ fn load_inkling2_draft_into_with(
                 if crate::accelerator::cuda_ops_available() {
                     draft.configure_dense_execution();
                 }
-                Ok((draft, bytes))
+                let draft_head_bytes = if prebuild_q4_draft_head {
+                    draft.prebuild_draft_af4g64_head(&inner.lm_head)
+                } else {
+                    0
+                };
+                Ok((draft, bytes, draft_head_bytes))
             }) {
-            Ok((draft, bytes)) => {
+            Ok((draft, bytes, draft_head_bytes)) => {
                 synchronize_and_clear_cache();
                 let verified_identity = match draft.context_fusion_fingerprint() {
                     Ok(fp) => Some(fp),
@@ -900,13 +1109,17 @@ fn load_inkling2_draft_into_with(
                     }
                 };
                 tracing::info!(
-                    "Inkling2 DFlash2 auto-loaded from {} in {:.2}s (block_size={}, taps={:?}, softcap={:?}, weights={:.1} MiB)",
+                    "Inkling2 DFlash2 auto-loaded from {} in {:.2}s (block_size={}, taps={:?}, softcap={:?}, weights={:.1} MiB, draft_lm_head={:.1} MiB)",
                     dflash_path.display(),
                     t_draft.elapsed().as_secs_f64(),
                     draft.config.block_size,
                     draft.config.target_layers,
                     draft.config.final_logit_softcapping,
-                    bytes as f64 / (1024.0 * 1024.0),
+                    draft
+                        .weight_bytes
+                        .max(bytes.saturating_add(draft_head_bytes)) as f64
+                        / (1024.0 * 1024.0),
+                    draft_head_bytes as f64 / (1024.0 * 1024.0),
                 );
                 inner.dflash2 = Some(draft);
                 inner.dflash2_identity = verified_identity;
@@ -950,8 +1163,11 @@ fn load_sync(
 
     // Auto-discover DFlash2 (`draft/` -> sibling `inkling-2-mini-dflash2/`) before bundled DSpark
     // (`mtp.safetensors` / `dspark-*.gguf`), falling back cleanly to pure AR if none load.
-    let (_draft_kind, _draft_resident) =
-        load_inkling2_draft_into(&mut model, source_dir, asset_dir, is_gguf, None, None, true)?;
+    // `load_from_dir` / `load_sync` does not run `load_model_with_options`'s memory-planned phase,
+    // so keep eagerly prebuilding the optional Q4 draft lm_head here.
+    let (_draft_kind, _draft_resident) = load_inkling2_draft_into(
+        &mut model, source_dir, asset_dir, is_gguf, None, None, true, true,
+    )?;
 
     // Initialize block-paged hybrid KV runtime on Metal or CUDA (default INT8 32-token KTM).
     if inkling2_paged_backend_enabled() {
@@ -4652,6 +4868,7 @@ mod tests {
             None,
             Some(&corrupt_weights.to_string_lossy()),
             true,
+            true,
         )
         .expect("corrupt auto_draft_model_path must soft-fallback, never Err");
         assert!(inner.dflash2.is_none());
@@ -4671,6 +4888,7 @@ mod tests {
             false,
             None,
             Some(&corrupt_config.to_string_lossy()),
+            true,
             true,
         )
         .expect("corrupt config.json in auto_draft_model_path must soft-fallback");
@@ -4695,6 +4913,7 @@ mod tests {
             None,
             Some(&mismatched.to_string_lossy()),
             true,
+            true,
         )
         .expect("mismatched auto_draft_model_path must soft-fallback");
         assert!(inner.dflash2.is_none());
@@ -4709,6 +4928,7 @@ mod tests {
             false,
             None,
             Some(&missing.to_string_lossy()),
+            true,
             true,
         )
         .expect("nonexistent auto_draft_model_path must soft-fallback");
@@ -4730,6 +4950,7 @@ mod tests {
             false,
             None,
             Some(&corrupt_weights.to_string_lossy()),
+            true,
             true,
         )
         .expect("corrupt auto_draft_model_path must fall through to valid sibling");
@@ -4764,6 +4985,7 @@ mod tests {
             None,
             Some(&valid_auto.to_string_lossy()),
             true,
+            true,
         )
         .expect("valid external auto_draft_model_path must load");
         assert!(sanity_inner.dflash2.is_some());
@@ -4787,6 +5009,7 @@ mod tests {
             false,
             Some(&corrupt_weights.to_string_lossy()),
             Some(&valid_auto.to_string_lossy()),
+            true,
             true,
         )
         .map(|(k, _)| k)
@@ -4813,6 +5036,7 @@ mod tests {
             Some(&mismatched.to_string_lossy()),
             Some(&valid_auto.to_string_lossy()),
             true,
+            true,
         )
         .map(|(k, _)| k)
         .expect_err("explicit draft_model_path with mismatched shape must fail hard");
@@ -4834,6 +5058,7 @@ mod tests {
                 Some(disable),
                 Some(&valid_auto.to_string_lossy()),
                 true,
+                true,
             )
             .expect("explicit disable sentinel must succeed");
             assert!(
@@ -4852,6 +5077,7 @@ mod tests {
             None,
             Some(&valid_auto.to_string_lossy()),
             false,
+            true,
         )
         .expect("auto_load_draft=false must succeed without loading");
         assert!(inner.dflash2.is_none());
@@ -4959,6 +5185,7 @@ mod tests {
             Some(&external_dir.to_string_lossy()),
             None,
             true,
+            true,
         )
         .expect("explicit DFlash2 should load");
         assert_eq!(kind, LoadedDraftKind::Explicit);
@@ -4974,6 +5201,7 @@ mod tests {
             false,
             None,
             Some(&external_dir.to_string_lossy()),
+            true,
             true,
         )
         .expect("auto DFlash2 should load");
@@ -4991,6 +5219,7 @@ mod tests {
             Some("none"),
             Some(&external_dir.to_string_lossy()),
             true,
+            true,
         )
         .expect("explicit none should succeed");
         assert_eq!(kind, LoadedDraftKind::None);
@@ -5006,6 +5235,7 @@ mod tests {
             None,
             Some(&external_dir.to_string_lossy()),
             false,
+            true,
         )
         .expect("auto_load_draft=false should succeed");
         assert_eq!(kind, LoadedDraftKind::None);
@@ -5145,8 +5375,10 @@ mod tests {
         let mut inner = build_synthetic_draft_target_inner();
         let (kind, resident) = {
             let _oom = crate::array::fail_native_call_at("weight_materialize_chunk", oom_msg);
-            load_inkling2_draft_into(&mut inner, &model_dir, &model_dir, false, None, None, true)
-                .expect("auto DFlash2 OOM must soft-fallback to auto DSpark")
+            load_inkling2_draft_into(
+                &mut inner, &model_dir, &model_dir, false, None, None, true, true,
+            )
+            .expect("auto DFlash2 OOM must soft-fallback to auto DSpark")
         };
         assert_eq!(kind, LoadedDraftKind::AutoDspark);
         assert!(
@@ -5170,6 +5402,7 @@ mod tests {
                 None,
                 None,
                 true,
+                true,
             )
             .expect("auto DSpark OOM must soft-fallback to pure AR")
         };
@@ -5189,6 +5422,7 @@ mod tests {
             false,
             None,
             None,
+            true,
             true,
             |_path| {
                 attempted.borrow_mut().push("dflash2");
@@ -5220,6 +5454,7 @@ mod tests {
                 Some(&dflash_dir.to_string_lossy()),
                 None,
                 true,
+                true,
             )
             .map(|(k, _)| k)
             .expect_err("explicit DFlash2 materialization failure must fail hard")
@@ -5245,6 +5480,7 @@ mod tests {
                 false,
                 Some(&mtp_path.to_string_lossy()),
                 None,
+                true,
                 true,
             )
             .map(|(k, _)| k)
@@ -5383,12 +5619,24 @@ mod tests {
         #[derive(Default)]
         struct FakeState {
             dflash2_loaded: bool,
+            draft_q4_head_resident: bool,
+            draft_q4_head_disabled: bool,
             dspark_loaded: bool,
             has_bundled_dspark: bool,
+            dropped_q4_head: usize,
             dropped_dflash2: usize,
             tried_load_dspark: usize,
             dropped_dspark: usize,
         }
+        let drop_q4 = |s: &mut FakeState| -> bool {
+            if !s.dflash2_loaded || !s.draft_q4_head_resident {
+                return false;
+            }
+            s.draft_q4_head_resident = false;
+            s.draft_q4_head_disabled = true;
+            s.dropped_q4_head += 1;
+            true
+        };
 
         let kv_fit_err = || {
             Error::from_reason(
@@ -5431,11 +5679,12 @@ mod tests {
                     }
                     LoadedDraftKind::AutoDspark => {
                         assert!(!s.dflash2_loaded && s.dspark_loaded);
-                        Ok("planned-with-dspark")
+                        Ok(KvPlanAttempt::Ready("planned-with-dspark"))
                     }
                     other => panic!("unexpected plan attempt kind: {other:?}"),
                 }
             },
+            drop_q4,
             |s| {
                 s.dflash2_loaded = false;
                 s.dropped_dflash2 += 1;
@@ -5490,11 +5739,12 @@ mod tests {
                     }
                     LoadedDraftKind::None => {
                         assert!(!s.dflash2_loaded && !s.dspark_loaded);
-                        Ok("planned-pure-ar")
+                        Ok(KvPlanAttempt::Ready("planned-pure-ar"))
                     }
                     LoadedDraftKind::Explicit => panic!("unexpected Explicit"),
                 }
             },
+            drop_q4,
             |s| {
                 s.dflash2_loaded = false;
                 s.dropped_dflash2 += 1;
@@ -5542,11 +5792,12 @@ mod tests {
                     LoadedDraftKind::AutoDflash2 => Err(kv_fit_err()),
                     LoadedDraftKind::None => {
                         assert!(!s.dflash2_loaded && !s.dspark_loaded);
-                        Ok("planned-direct-ar")
+                        Ok(KvPlanAttempt::Ready("planned-direct-ar"))
                     }
                     other => panic!("unexpected attempt kind: {other:?}"),
                 }
             },
+            drop_q4,
             |s| {
                 s.dflash2_loaded = false;
                 s.dropped_dflash2 += 1;
@@ -5570,8 +5821,8 @@ mod tests {
         assert_eq!(st.tried_load_dspark, 1);
         assert_eq!(st.dropped_dspark, 0);
 
-        // (d) Explicit draft fails with fit error -> immediately propagates Err without dropping
-        //     the explicit draft or retrying.
+        // (d) Explicit draft without optional Q4 head fails with fit error -> immediately
+        //     propagates Err without dropping the explicit draft or retrying.
         let mut st = FakeState {
             dflash2_loaded: true,
             has_bundled_dspark: true,
@@ -5581,10 +5832,11 @@ mod tests {
         let err = plan_kv_with_auto_draft_fallback(
             &mut st,
             LoadedDraftKind::Explicit,
-            |_s, kind| -> Result<()> {
+            |_s, kind| -> Result<KvPlanAttempt<()>> {
                 attempts.push(kind);
                 Err(kv_fit_err())
             },
+            drop_q4,
             |s| {
                 s.dflash2_loaded = false;
                 s.dropped_dflash2 += 1;
@@ -5605,9 +5857,10 @@ mod tests {
         assert_eq!(st.tried_load_dspark, 0);
         assert_eq!(st.dropped_dspark, 0);
 
-        // (e) Non-memory structural error propagates immediately without dropping auto draft.
+        // (e) Non-memory structural error propagates immediately without evicting Q4 head or dropping auto draft.
         let mut st = FakeState {
             dflash2_loaded: true,
+            draft_q4_head_resident: true,
             has_bundled_dspark: true,
             ..Default::default()
         };
@@ -5615,12 +5868,13 @@ mod tests {
         let err = plan_kv_with_auto_draft_fallback(
             &mut st,
             LoadedDraftKind::AutoDflash2,
-            |_s, kind| -> Result<()> {
+            |_s, kind| -> Result<KvPlanAttempt<()>> {
                 attempts.push(kind);
                 Err(Error::from_reason(
                     "Inkling2 memory plan: config has zero global attention visits",
                 ))
             },
+            drop_q4,
             |s| {
                 s.dflash2_loaded = false;
                 s.dropped_dflash2 += 1;
@@ -5637,9 +5891,10 @@ mod tests {
         assert!(err.reason.contains("zero global attention visits"));
         assert_eq!(attempts, vec![LoadedDraftKind::AutoDflash2]);
         assert!(
-            st.dflash2_loaded,
-            "structural error must not drop auto draft"
+            st.dflash2_loaded && st.draft_q4_head_resident && !st.draft_q4_head_disabled,
+            "structural error must not evict Q4 head or drop auto draft"
         );
+        assert_eq!(st.dropped_q4_head, 0);
         assert_eq!(st.dropped_dflash2, 0);
         assert_eq!(st.tried_load_dspark, 0);
         assert_eq!(st.dropped_dspark, 0);
@@ -5659,11 +5914,12 @@ mod tests {
                     LoadedDraftKind::AutoDspark => Err(kv_fit_err()),
                     LoadedDraftKind::None => {
                         assert!(!s.dspark_loaded);
-                        Ok("planned-after-dspark-drop")
+                        Ok(KvPlanAttempt::Ready("planned-after-dspark-drop"))
                     }
                     other => panic!("unexpected attempt kind: {other:?}"),
                 }
             },
+            drop_q4,
             |s| {
                 s.dropped_dflash2 += 1;
             },
@@ -5698,7 +5954,7 @@ mod tests {
         let err = plan_kv_with_auto_draft_fallback(
             &mut st,
             LoadedDraftKind::AutoDflash2,
-            |_s, kind| -> Result<()> {
+            |_s, kind| -> Result<KvPlanAttempt<()>> {
                 attempts.push(kind);
                 match kind {
                     LoadedDraftKind::AutoDflash2 => Err(kv_fit_err()),
@@ -5714,6 +5970,7 @@ mod tests {
                     LoadedDraftKind::Explicit => panic!("unexpected Explicit"),
                 }
             },
+            drop_q4,
             |s| {
                 s.dflash2_loaded = false;
                 s.dropped_dflash2 += 1;
@@ -5742,6 +5999,564 @@ mod tests {
         assert_eq!(st.dropped_dflash2, 1);
         assert_eq!(st.tried_load_dspark, 1);
         assert_eq!(st.dropped_dspark, 1);
+
+        // (h) Tight budget fits DFlash2 WITHOUT the optional Q4 draft lm_head (fails WITH it):
+        //     Explicit DFlash2 evicts & disables Q4 head, retries, and KEEPS DFlash2 active!
+        let mut st = FakeState {
+            dflash2_loaded: true,
+            draft_q4_head_resident: true,
+            has_bundled_dspark: true,
+            ..Default::default()
+        };
+        let mut attempts = Vec::new();
+        let (res, final_kind) = plan_kv_with_auto_draft_fallback(
+            &mut st,
+            LoadedDraftKind::Explicit,
+            |s, kind| {
+                attempts.push((kind, s.draft_q4_head_resident));
+                assert_eq!(kind, LoadedDraftKind::Explicit);
+                assert!(s.dflash2_loaded);
+                if s.draft_q4_head_resident {
+                    Err(kv_fit_err())
+                } else {
+                    Ok(KvPlanAttempt::Ready("explicit-dflash2-with-target-lm-head"))
+                }
+            },
+            drop_q4,
+            |s| {
+                s.dflash2_loaded = false;
+                s.dropped_dflash2 += 1;
+            },
+            |s| {
+                s.tried_load_dspark += 1;
+                LoadedDraftKind::AutoDspark
+            },
+            |s| {
+                s.dropped_dspark += 1;
+            },
+        )
+        .expect("Explicit DFlash2 must succeed after evicting optional Q4 draft head");
+        assert_eq!(res, "explicit-dflash2-with-target-lm-head");
+        assert_eq!(final_kind, LoadedDraftKind::Explicit);
+        assert_eq!(
+            attempts,
+            vec![
+                (LoadedDraftKind::Explicit, true),
+                (LoadedDraftKind::Explicit, false),
+            ]
+        );
+        assert!(st.dflash2_loaded, "Explicit DFlash2 must stay active");
+        assert!(!st.draft_q4_head_resident && st.draft_q4_head_disabled);
+        assert_eq!(st.dropped_q4_head, 1);
+        assert_eq!(st.dropped_dflash2, 0);
+        assert_eq!(st.tried_load_dspark, 0);
+
+        // (i) Tight budget fits DFlash2 WITHOUT the optional Q4 draft lm_head (fails WITH it):
+        //     AutoDflash2 evicts & disables Q4 head, retries, and KEEPS DFlash2 active (no DSpark/AR drop)!
+        let mut st = FakeState {
+            dflash2_loaded: true,
+            draft_q4_head_resident: true,
+            has_bundled_dspark: true,
+            ..Default::default()
+        };
+        let mut attempts = Vec::new();
+        let (res, final_kind) = plan_kv_with_auto_draft_fallback(
+            &mut st,
+            LoadedDraftKind::AutoDflash2,
+            |s, kind| {
+                attempts.push((kind, s.draft_q4_head_resident));
+                assert_eq!(kind, LoadedDraftKind::AutoDflash2);
+                assert!(s.dflash2_loaded);
+                if s.draft_q4_head_resident {
+                    Err(context_fit_err())
+                } else {
+                    Ok(KvPlanAttempt::Ready("auto-dflash2-with-target-lm-head"))
+                }
+            },
+            drop_q4,
+            |s| {
+                s.dflash2_loaded = false;
+                s.dropped_dflash2 += 1;
+            },
+            |s| {
+                s.tried_load_dspark += 1;
+                s.dspark_loaded = true;
+                LoadedDraftKind::AutoDspark
+            },
+            |s| {
+                s.dropped_dspark += 1;
+            },
+        )
+        .expect("AutoDflash2 must succeed after evicting optional Q4 draft head");
+        assert_eq!(res, "auto-dflash2-with-target-lm-head");
+        assert_eq!(final_kind, LoadedDraftKind::AutoDflash2);
+        assert_eq!(
+            attempts,
+            vec![
+                (LoadedDraftKind::AutoDflash2, true),
+                (LoadedDraftKind::AutoDflash2, false),
+            ]
+        );
+        assert!(st.dflash2_loaded && !st.dspark_loaded);
+        assert!(!st.draft_q4_head_resident && st.draft_q4_head_disabled);
+        assert_eq!(st.dropped_q4_head, 1);
+        assert_eq!(st.dropped_dflash2, 0);
+        assert_eq!(st.tried_load_dspark, 0);
+
+        // (j) Explicit DFlash2 STILL fails even after evicting optional Q4 draft head ->
+        //     evicts Q4 head once, retries once, then propagates error cleanly.
+        let mut st = FakeState {
+            dflash2_loaded: true,
+            draft_q4_head_resident: true,
+            has_bundled_dspark: true,
+            ..Default::default()
+        };
+        let mut attempts = Vec::new();
+        let err = plan_kv_with_auto_draft_fallback(
+            &mut st,
+            LoadedDraftKind::Explicit,
+            |s, kind| -> Result<KvPlanAttempt<()>> {
+                attempts.push((kind, s.draft_q4_head_resident));
+                Err(kv_fit_err())
+            },
+            drop_q4,
+            |s| {
+                s.dflash2_loaded = false;
+                s.dropped_dflash2 += 1;
+            },
+            |s| {
+                s.tried_load_dspark += 1;
+                LoadedDraftKind::AutoDspark
+            },
+            |s| {
+                s.dropped_dspark += 1;
+            },
+        )
+        .expect_err("Explicit DFlash2 must fail if retry without Q4 head still does not fit");
+        assert!(is_memory_or_fit_error(&err));
+        assert_eq!(
+            attempts,
+            vec![
+                (LoadedDraftKind::Explicit, true),
+                (LoadedDraftKind::Explicit, false),
+            ]
+        );
+        assert!(st.dflash2_loaded, "Explicit DFlash2 must not be dropped");
+        assert!(!st.draft_q4_head_resident && st.draft_q4_head_disabled);
+        assert_eq!(st.dropped_q4_head, 1);
+        assert_eq!(st.dropped_dflash2, 0);
+        assert_eq!(st.tried_load_dspark, 0);
+
+        // (k) AutoDflash2 STILL fails even after evicting optional Q4 draft head ->
+        //     evicts Q4 head -> retries AutoDflash2 -> STILL fails -> drops DFlash2 -> loads AutoDspark -> succeeds!
+        let mut st = FakeState {
+            dflash2_loaded: true,
+            draft_q4_head_resident: true,
+            has_bundled_dspark: true,
+            ..Default::default()
+        };
+        let mut attempts = Vec::new();
+        let (res, final_kind) = plan_kv_with_auto_draft_fallback(
+            &mut st,
+            LoadedDraftKind::AutoDflash2,
+            |s, kind| {
+                attempts.push((kind, s.draft_q4_head_resident));
+                match kind {
+                    LoadedDraftKind::AutoDflash2 => Err(kv_fit_err()),
+                    LoadedDraftKind::AutoDspark => {
+                        assert!(!s.dflash2_loaded && s.dspark_loaded);
+                        Ok(KvPlanAttempt::Ready(
+                            "auto-dspark-after-q4-evict-and-dflash2-drop",
+                        ))
+                    }
+                    other => panic!("unexpected attempt kind: {other:?}"),
+                }
+            },
+            drop_q4,
+            |s| {
+                s.dflash2_loaded = false;
+                s.dropped_dflash2 += 1;
+            },
+            |s| {
+                s.tried_load_dspark += 1;
+                s.dspark_loaded = true;
+                LoadedDraftKind::AutoDspark
+            },
+            |s| {
+                s.dspark_loaded = false;
+                s.dropped_dspark += 1;
+            },
+        )
+        .expect("AutoDflash2 must step down to AutoDspark if retry without Q4 head still fails");
+        assert_eq!(res, "auto-dspark-after-q4-evict-and-dflash2-drop");
+        assert_eq!(final_kind, LoadedDraftKind::AutoDspark);
+        assert_eq!(
+            attempts,
+            vec![
+                (LoadedDraftKind::AutoDflash2, true),
+                (LoadedDraftKind::AutoDflash2, false),
+                (LoadedDraftKind::AutoDspark, false),
+            ]
+        );
+        assert!(!st.dflash2_loaded && st.dspark_loaded);
+        assert!(!st.draft_q4_head_resident && st.draft_q4_head_disabled);
+        assert_eq!(st.dropped_q4_head, 1);
+        assert_eq!(st.dropped_dflash2, 1);
+        assert_eq!(st.tried_load_dspark, 1);
+    }
+
+    #[test]
+    fn q4_draft_lm_head_reduced_capacity_evicts_before_pool_allocation_for_explicit_and_auto() {
+        use crate::disk_tier::CacheDisk;
+        use crate::engine::memory_plan::LiveMemory;
+        use crate::transformer::kv_cache::KvFormat;
+
+        let cfg = Inkling2Config::from_json_str(
+            r#"{
+                "model_type": "inkling2",
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "max_position_embeddings": 1048576,
+                "sliding_window": 1024,
+                "sliding_window_pattern": [
+                    true,true,true,true,true,false,
+                    true,true,true,true,true,false,
+                    true,true,true,true,true,false,
+                    true,true,true,true,true,false
+                ],
+                "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3}
+            }"#,
+            true,
+        )
+        .expect("Inkling2 mini config");
+        let dflash_cfg =
+            crate::models::qwen3_5::dflash2::dflash2_config_with_context(cfg.hidden_size, 2048);
+        let q4_head_bytes: u64 = 247 << 20;
+
+        struct RealPlanCtx {
+            dflash2_loaded: bool,
+            q4_head_resident: bool,
+            q4_head_disabled: bool,
+            dropped_q4_head: usize,
+            dropped_dflash2: usize,
+            tried_dspark: usize,
+        }
+
+        let run_scenario = |draft_kind: LoadedDraftKind,
+                            working_set_bytes: u64,
+                            base_active_bytes: u64,
+                            max_memory_bytes: Option<u64>,
+                            max_context: Option<u32>,
+                            max_lanes: u32| {
+            let baseline_live = LiveMemory {
+                working_set_bytes,
+                active_bytes: base_active_bytes,
+                registered_pool_bytes: 0,
+            };
+            let baseline_plan = evaluate_inkling2_plan(
+                "Inkling2",
+                &cfg,
+                KvFormat::Int8,
+                baseline_live,
+                max_memory_bytes,
+                max_context,
+                max_lanes,
+                CacheDisk::Off,
+                Some(&dflash_cfg),
+            )
+            .expect("baseline plan without Q4 head must succeed");
+            let baseline_cap = PlannedCapacity::from_pool_plan(&baseline_plan);
+
+            let q4_live = LiveMemory {
+                working_set_bytes,
+                active_bytes: base_active_bytes + q4_head_bytes,
+                registered_pool_bytes: 0,
+            };
+            let q4_probe_plan = evaluate_inkling2_plan(
+                "Inkling2",
+                &cfg,
+                KvFormat::Int8,
+                q4_live,
+                max_memory_bytes,
+                max_context,
+                max_lanes,
+                CacheDisk::Off,
+                Some(&dflash_cfg),
+            )
+            .expect("reduced-but-successful plan WITH Q4 head must still return Ok");
+            let q4_cap = PlannedCapacity::from_pool_plan(&q4_probe_plan);
+
+            let mut st = RealPlanCtx {
+                dflash2_loaded: true,
+                q4_head_resident: true,
+                q4_head_disabled: false,
+                dropped_q4_head: 0,
+                dropped_dflash2: 0,
+                tried_dspark: 0,
+            };
+            let mut plan_evals = 0usize;
+            let mut pool_allocs = 0usize;
+            let (final_plan, final_kind) = plan_kv_with_auto_draft_fallback(
+                &mut st,
+                draft_kind,
+                |ctx, _kind| {
+                    plan_evals += 1;
+                    let live = LiveMemory {
+                        working_set_bytes,
+                        active_bytes: base_active_bytes
+                            + if ctx.q4_head_resident {
+                                q4_head_bytes
+                            } else {
+                                0
+                            },
+                        registered_pool_bytes: 0,
+                    };
+                    let plan = evaluate_inkling2_plan(
+                        "Inkling2",
+                        &cfg,
+                        KvFormat::Int8,
+                        live,
+                        max_memory_bytes,
+                        max_context,
+                        max_lanes,
+                        CacheDisk::Off,
+                        ctx.dflash2_loaded.then_some(&dflash_cfg),
+                    )?;
+                    if let Some((planned, baseline)) = reduced_capacity_for_q4_head(
+                        &plan,
+                        Some(baseline_cap),
+                        ctx.q4_head_resident,
+                    ) {
+                        return Ok(KvPlanAttempt::ReducedCapacity { planned, baseline });
+                    }
+                    // Simulates `Inkling2KVCacheCoordinator::new_with_memory_plan` — must
+                    // NEVER be reached for a rejected reduced-capacity plan.
+                    pool_allocs += 1;
+                    Ok(KvPlanAttempt::Ready(plan))
+                },
+                |ctx| {
+                    if !ctx.dflash2_loaded || !ctx.q4_head_resident {
+                        return false;
+                    }
+                    ctx.q4_head_resident = false;
+                    ctx.q4_head_disabled = true;
+                    ctx.dropped_q4_head += 1;
+                    true
+                },
+                |ctx| {
+                    ctx.dflash2_loaded = false;
+                    ctx.dropped_dflash2 += 1;
+                },
+                |ctx| {
+                    ctx.tried_dspark += 1;
+                    LoadedDraftKind::None
+                },
+                |_ctx| {},
+            )
+            .expect("planning must succeed");
+
+            (
+                baseline_cap,
+                q4_cap,
+                PlannedCapacity::from_pool_plan(&final_plan),
+                final_kind,
+                st,
+                plan_evals,
+                pool_allocs,
+            )
+        };
+
+        // 1. Reduced-but-successful CONTEXT WINDOW under a tight memory budget:
+        //    both `Explicit` and `AutoDflash2` must skip KV pool allocation for the shrunk plan,
+        //    evict & disable the optional Q4 head, keep DFlash2 active, and restore full baseline
+        //    context tokens on retry.
+        for draft_kind in [LoadedDraftKind::Explicit, LoadedDraftKind::AutoDflash2] {
+            let (baseline, with_q4, final_cap, final_kind, st, plan_evals, pool_allocs) =
+                run_scenario(
+                    draft_kind,
+                    36u64 << 30,
+                    19u64 << 30,
+                    Some(26u64 << 30),
+                    None,
+                    4,
+                );
+            assert!(
+                with_q4.effective_window_tokens < baseline.effective_window_tokens,
+                "fixture must exercise a real context shrink ({with_q4:?} vs {baseline:?})"
+            );
+            assert_eq!(final_kind, draft_kind, "DFlash2 must remain active");
+            assert_eq!(
+                final_cap, baseline,
+                "evicting Q4 head must restore full baseline context capacity"
+            );
+            assert!(st.dflash2_loaded);
+            assert!(!st.q4_head_resident && st.q4_head_disabled);
+            assert_eq!(st.dropped_q4_head, 1);
+            assert_eq!(st.dropped_dflash2, 0);
+            assert_eq!(st.tried_dspark, 0);
+            assert_eq!(plan_evals, 2);
+            assert_eq!(
+                pool_allocs, 1,
+                "KV pools must NOT be allocated for the rejected reduced-context plan"
+            );
+        }
+
+        // 2. Reduced-but-successful LANE COUNT with a capped context window (`65_536` tokens):
+        //    locate a tight `max_memory_bytes` where baseline holds 4 lanes @ 65_536 tokens while
+        //    adding the 247 MiB Q4 head still succeeds at 65_536 tokens but drops lanes (< 4).
+        let lane_cap_ctx = 65_536u32;
+        let lane_ws = 48u64 << 30;
+        let lane_active = 19u64 << 30;
+        let lane_tight_max_mem = (22_000u64..26_000u64)
+            .step_by(32)
+            .map(|mib| mib << 20)
+            .find(|&cap| {
+                let base_ok = evaluate_inkling2_plan(
+                    "Inkling2",
+                    &cfg,
+                    KvFormat::Int8,
+                    LiveMemory {
+                        working_set_bytes: lane_ws,
+                        active_bytes: lane_active,
+                        registered_pool_bytes: 0,
+                    },
+                    Some(cap),
+                    Some(lane_cap_ctx),
+                    4,
+                    CacheDisk::Off,
+                    Some(&dflash_cfg),
+                )
+                .ok();
+                let q4_ok = evaluate_inkling2_plan(
+                    "Inkling2",
+                    &cfg,
+                    KvFormat::Int8,
+                    LiveMemory {
+                        working_set_bytes: lane_ws,
+                        active_bytes: lane_active + q4_head_bytes,
+                        registered_pool_bytes: 0,
+                    },
+                    Some(cap),
+                    Some(lane_cap_ctx),
+                    4,
+                    CacheDisk::Off,
+                    Some(&dflash_cfg),
+                )
+                .ok();
+                matches!(
+                    (base_ok, q4_ok),
+                    (Some(b), Some(q))
+                        if b.effective_window_tokens == lane_cap_ctx
+                            && q.effective_window_tokens == lane_cap_ctx
+                            && b.lanes == 4
+                            && q.lanes < b.lanes
+                )
+            })
+            .expect("must find a memory ceiling where +247 MiB shrinks lanes while preserving 64K context");
+
+        for draft_kind in [LoadedDraftKind::Explicit, LoadedDraftKind::AutoDflash2] {
+            let (baseline, with_q4, final_cap, final_kind, st, plan_evals, pool_allocs) =
+                run_scenario(
+                    draft_kind,
+                    lane_ws,
+                    lane_active,
+                    Some(lane_tight_max_mem),
+                    Some(lane_cap_ctx),
+                    4,
+                );
+            assert_eq!(baseline.lanes, 4);
+            assert_eq!(with_q4.effective_window_tokens, lane_cap_ctx);
+            assert!(
+                with_q4.lanes < baseline.lanes,
+                "fixture must exercise a real lane-count shrink ({with_q4:?} vs {baseline:?})"
+            );
+            assert_eq!(final_kind, draft_kind, "DFlash2 must remain active");
+            assert_eq!(
+                final_cap, baseline,
+                "evicting Q4 head must restore all 4 concurrent decode lanes"
+            );
+            assert!(st.dflash2_loaded);
+            assert!(!st.q4_head_resident && st.q4_head_disabled);
+            assert_eq!(st.dropped_q4_head, 1);
+            assert_eq!(st.dropped_dflash2, 0);
+            assert_eq!(st.tried_dspark, 0);
+            assert_eq!(plan_evals, 2);
+            assert_eq!(
+                pool_allocs, 1,
+                "KV pools must NOT be allocated for the rejected reduced-lane plan"
+            );
+        }
+
+        // 3. Roomy budget where full baseline capacity (context AND lanes) fits WITH Q4 head:
+        //    both `Explicit` and `AutoDflash2` must KEEP the optional Q4 head on attempt 1.
+        for draft_kind in [LoadedDraftKind::Explicit, LoadedDraftKind::AutoDflash2] {
+            let (baseline, with_q4, final_cap, final_kind, st, plan_evals, pool_allocs) =
+                run_scenario(
+                    draft_kind,
+                    96u64 << 30,
+                    19u64 << 30,
+                    Some(64u64 << 30),
+                    Some(lane_cap_ctx),
+                    4,
+                );
+            assert_eq!(with_q4, baseline);
+            assert_eq!(final_kind, draft_kind);
+            assert_eq!(final_cap, baseline);
+            assert!(st.dflash2_loaded);
+            assert!(
+                st.q4_head_resident && !st.q4_head_disabled,
+                "optional Q4 head must be kept when full baseline capacity fits"
+            );
+            assert_eq!(st.dropped_q4_head, 0);
+            assert_eq!(st.dropped_dflash2, 0);
+            assert_eq!(st.tried_dspark, 0);
+            assert_eq!(plan_evals, 1);
+            assert_eq!(pool_allocs, 1);
+        }
+    }
+
+    #[test]
+    fn load_inkling2_draft_into_defers_q4_head_when_flag_is_false() {
+        let root = TempDirGuard::new("draft-prebuild-flag");
+        let model_dir = root.path().join("inkling-2-mini");
+        let dflash_dir = model_dir.join("draft");
+        fs::create_dir_all(&model_dir).expect("create model_dir");
+        crate::models::qwen3_5::dflash2::write_test_checkpoint(
+            &dflash_dir,
+            &dflash2_config_json(256, 2, 64, 60),
+        )
+        .expect("write DFlash2 checkpoint");
+
+        for explicit in [Some(dflash_dir.to_string_lossy().into_owned()), None] {
+            let mut inner = build_synthetic_draft_target_inner();
+            let (kind, _) = load_inkling2_draft_into(
+                &mut inner,
+                &model_dir,
+                &model_dir,
+                false,
+                explicit.as_deref(),
+                None,
+                true,
+                false,
+            )
+            .expect("load with prebuild_q4_draft_head=false must succeed");
+            assert_eq!(
+                kind,
+                if explicit.is_some() {
+                    LoadedDraftKind::Explicit
+                } else {
+                    LoadedDraftKind::AutoDflash2
+                }
+            );
+            let draft = inner.dflash2.as_ref().expect("DFlash2 loaded");
+            assert!(
+                !draft.has_prebuilt_draft_af4g64_head(),
+                "prebuild_q4_draft_head=false must not eagerly build the optional Q4 draft lm_head"
+            );
+        }
     }
 
     #[test]
@@ -5833,6 +6648,7 @@ mod tests {
             Some(&dir_base.to_string_lossy()),
             None,
             true,
+            true,
             load_dflash2,
             materialize_weights,
         )
@@ -5862,6 +6678,7 @@ mod tests {
             None,
             Some(&dir_base.to_string_lossy()),
             true,
+            true,
             load_dflash2,
             materialize_weights,
         )
@@ -5882,6 +6699,7 @@ mod tests {
             false,
             Some(&dir_fc_mut.to_string_lossy()),
             None,
+            true,
             true,
             load_dflash2,
             materialize_weights,
@@ -5905,6 +6723,7 @@ mod tests {
             None,
             Some(&dir_fc_mut.to_string_lossy()),
             true,
+            true,
             load_dflash2,
             materialize_weights,
         )
@@ -5923,6 +6742,7 @@ mod tests {
             false,
             Some(&dir_norm_mut.to_string_lossy()),
             None,
+            true,
             true,
             load_dflash2,
             materialize_weights,

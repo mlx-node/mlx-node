@@ -135,7 +135,7 @@ describe('provider requests', () => {
     });
     expect(JSON.parse(server.requests[0]!.body)).toEqual({
       urls: ['https://example.com/a'],
-      text: { maxCharacters: 12000 },
+      text: { maxCharacters: 500000 },
     });
     expect(parseWebResultText(await exaFetch('https://example.com/empty', ctx(server)))).toMatchObject({
       code: 'no-content',

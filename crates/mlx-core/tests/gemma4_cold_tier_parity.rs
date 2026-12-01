@@ -505,6 +505,7 @@ mod tests {
             public_raw_text: None,
             cached_tokens,
             performance: None,
+            prompt_parts: None,
         }
     }
 

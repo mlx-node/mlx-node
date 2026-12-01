@@ -1,18 +1,25 @@
-import { FileText, Image as ImageIcon, X } from 'lucide-react';
+import { FileText, Folder, Image as ImageIcon, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { type MouseEvent, type ReactElement } from 'react';
 
-import type { PdfWay, UserAttachment } from '../../../../../src/chat/attachment-rule.js';
+import { type PdfWay, pictureKey, type UserAttachment } from '../../../../../src/chat/attachment-rule.js';
 import { CHAT, fill } from '../../../lib/chat-strings';
+import { cn } from '../../../lib/cn';
 import { formatBytes } from '../../../lib/format';
+import { useHomeDir } from '../../../lib/home-dir';
+import { tildePath } from '../../../lib/paths';
 import { IconButton } from '../icon-button/icon-button';
+import { typeLabel } from '../image-tile/image-card';
+import { ImageTiles } from '../image-tile/image-tile';
 import { MiddleText } from '../middle-text/middle-text';
 import { motionX } from '../motion/motion';
 import { useStaticMotion } from '../motion/use-static-motion';
+import { PathText } from '../path-text/path-text';
 import { Meter } from '../split-bar/split-bar';
 import styles from './attachment-strip.module.css';
 
-export interface AttachmentChipItem {
+/** A file, a picture or a PDF. */
+export interface FileChipItem {
   id: string;
   kind: 'file' | 'image' | 'pdf';
   /** A thread picture has no name and reads `CHAT.attach.image`. */
@@ -30,12 +37,30 @@ export interface AttachmentChipItem {
   drawing?: boolean;
   /** Why this chip keeps Send off; shown in place of the size. */
   problem?: string;
+  /** A sent picture's key on the prompt-pictures route (`<picturesRef>.<block>`); none: it cannot be read back. */
+  pictureKey?: string;
+  /** The time of the message that sent the picture: after a rewind one key can name another picture. */
+  stamp?: number;
 }
+
+/** A Work folder: its name and its path, the only thing of it the message carries. */
+export interface FolderChipItem {
+  id: string;
+  kind: 'folder';
+  name: string;
+  path: string;
+  /** The host still checks it. */
+  checking?: boolean;
+  /** Why this chip keeps Send off; shown in place of the path. */
+  problem?: string;
+}
+
+export type AttachmentChipItem = FileChipItem | FolderChipItem;
 
 export interface AttachmentStripProps {
   items: readonly AttachmentChipItem[];
   onRemove?: (id: string) => void;
-  /** Thread chips: no remove button and no thumbnail. */
+  /** A sent message: no remove button; pictures are tiles, before the chips. */
   readOnly?: boolean;
   /** One line under the chips: why the last files were not added. */
   note?: string;
@@ -46,25 +71,35 @@ export interface AttachmentStripProps {
   label?: string;
 }
 
-/** The chips of a sent message: a file or a PDF by name and size, a picture by type and size (the agent keeps no name). */
-export function sentChips(attachments: readonly UserAttachment[]): AttachmentChipItem[] {
+/**
+ * The items of a sent message: a file or a PDF by name and size, a picture by type and size (the agent keeps no name)
+ * and, with the entry's `picturesRef`, the key its tile reads it by; `stamp` is the message's time.
+ */
+export function sentChips(
+  attachments: readonly UserAttachment[],
+  picturesRef?: string,
+  stamp = 0,
+): AttachmentChipItem[] {
   return attachments.map((item, index) => {
-    if (item.kind === 'image') return { id: `${index}`, kind: 'image', mediaType: item.mediaType, bytes: item.bytes };
+    if (item.kind === 'image') {
+      const key = picturesRef !== undefined && item.block !== undefined ? pictureKey(picturesRef, item.block) : null;
+      return {
+        id: `${index}`,
+        kind: 'image',
+        mediaType: item.mediaType,
+        bytes: item.bytes,
+        ...(key === null ? {} : { pictureKey: key, stamp }),
+      };
+    }
     if (item.kind === 'pdf') {
       return { id: `${index}`, kind: 'pdf', name: item.name, bytes: item.bytes, pages: item.pages, way: item.way };
     }
+    if (item.kind === 'folder') return { id: `${index}`, kind: 'folder', name: item.name, path: item.path };
     return { id: `${index}`, kind: 'file', name: item.name, bytes: item.bytes };
   });
 }
 
-/** `JPEG` for `image/jpeg`; '' for a type with no subtype. */
-function typeLabel(mediaType: string | undefined): string {
-  if (mediaType === undefined) return '';
-  const slash = mediaType.indexOf('/');
-  return slash === -1 ? '' : mediaType.slice(slash + 1).toUpperCase();
-}
-
-function metaOf(item: AttachmentChipItem): string {
+function metaOf(item: FileChipItem): string {
   const a = CHAT.attach;
   const size = formatBytes(item.bytes);
   if (item.kind === 'file') return size;
@@ -79,7 +114,7 @@ function metaOf(item: AttachmentChipItem): string {
 }
 
 /** A sent PDF's spoken name: its name, its pages and its size in one phrase. */
-function spokenPdf(item: AttachmentChipItem, name: string): string {
+function spokenPdf(item: FileChipItem, name: string): string {
   const a = CHAT.attach;
   const n = item.pages ?? 0;
   const size = formatBytes(item.bytes);
@@ -98,8 +133,11 @@ export function AttachmentStrip({
   label = CHAT.attach.list,
 }: AttachmentStripProps): ReactElement | null {
   const staticMotion = useStaticMotion();
+  const home = useHomeDir();
   if (items.length === 0 && note === undefined) return null;
   const ids = items.map((item) => item.id).join(' ');
+  const tiles = readOnly ? items.filter((item): item is FileChipItem => item.kind === 'image') : [];
+  const chips = readOnly ? items.filter((item) => item.kind !== 'image') : items;
 
   // Focus goes to the next chip's remove button, else to the message field of the form around the strip.
   const remove = (event: MouseEvent<HTMLButtonElement>, index: number): void => {
@@ -118,17 +156,34 @@ export function AttachmentStrip({
     <div className={styles.root}>
       {items.length > 0 ? (
         <div className={styles.row}>
-          <div className={styles.list} role="list" aria-label={label}>
+          <div
+            className={cn(styles.list, readOnly && styles.sent)}
+            role="list"
+            aria-label={label}
+            data-split={tiles.length > 0 && chips.length > 0 ? '' : undefined}
+          >
+            {tiles.length > 0 ? <ImageTiles images={tiles} itemClassName={styles.tileItem} /> : null}
             <AnimatePresence initial={false}>
-              {items.map((item, index) => {
+              {chips.map((item, index) => {
                 const name = item.name ?? CHAT.attach.image;
-                const thumb = !readOnly && item.kind !== 'file' && item.thumbnail !== undefined;
-                const Icon = item.kind === 'image' ? ImageIcon : FileText;
+                const thumbnail =
+                  readOnly || item.kind === 'file' || item.kind === 'folder' ? undefined : item.thumbnail;
+                const Icon = item.kind === 'image' ? ImageIcon : item.kind === 'folder' ? Folder : FileText;
+                const folderNote =
+                  item.kind !== 'folder'
+                    ? undefined
+                    : (item.problem ?? (item.checking === true ? CHAT.attach.folderChecking : undefined));
+                const spoken =
+                  item.kind === 'folder'
+                    ? fill(CHAT.attach.folderSpoken, { name, path: folderNote ?? tildePath(item.path, home) })
+                    : readOnly && item.kind === 'pdf'
+                      ? spokenPdf(item, name)
+                      : undefined;
                 return (
                   <motion.div
                     key={item.id}
                     role="listitem"
-                    aria-label={readOnly && item.kind === 'pdf' ? spokenPdf(item, name) : undefined}
+                    aria-label={spoken}
                     data-id={item.id}
                     className={styles.chip}
                     data-problem={item.problem !== undefined ? '' : undefined}
@@ -139,9 +194,9 @@ export function AttachmentStrip({
                     exit={staticMotion ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, scale: 0.95 }}
                     transition={staticMotion ? { duration: 0 } : motionX.spring.expand}
                   >
-                    {thumb && item.kind === 'pdf' ? (
+                    {thumbnail !== undefined && item.kind === 'pdf' ? (
                       <motion.img
-                        src={item.thumbnail}
+                        src={thumbnail}
                         alt=""
                         className={styles.thumb}
                         data-page=""
@@ -149,14 +204,26 @@ export function AttachmentStrip({
                         animate={{ opacity: 1 }}
                         transition={staticMotion ? { duration: 0 } : motionX.spring.expand}
                       />
-                    ) : thumb ? (
-                      <img src={item.thumbnail} alt="" className={styles.thumb} />
+                    ) : thumbnail !== undefined ? (
+                      <img src={thumbnail} alt="" className={styles.thumb} />
                     ) : (
                       <Icon className={styles.icon} size={14} strokeWidth={1.75} aria-hidden="true" />
                     )}
                     <span className={styles.text}>
-                      <MiddleText text={name} className={styles.name} />
-                      <span className={styles.meta}>{item.problem ?? metaOf(item)}</span>
+                      <MiddleText
+                        text={name}
+                        className={styles.name}
+                        title={item.kind === 'folder' ? item.path : undefined}
+                      />
+                      {item.kind !== 'folder' ? (
+                        <span className={styles.meta}>{item.problem ?? metaOf(item)}</span>
+                      ) : folderNote !== undefined ? (
+                        <span className={styles.meta}>{folderNote}</span>
+                      ) : (
+                        <span className={cn(styles.meta, styles.path)}>
+                          <PathText path={item.path} keepEnd mono={false} />
+                        </span>
+                      )}
                     </span>
                     {readOnly ? null : (
                       <IconButton

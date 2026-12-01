@@ -641,6 +641,8 @@ mod mock_backend_tests {
         decode_max_new_tokens: Vec<i32>,
         /// `config.max_new_tokens` seen by each speculative whole turn.
         speculative_max_new_tokens: Vec<Option<i32>>,
+        /// Count the prompt's parts like a family on the shared Jinja render.
+        count_prompt_knob: bool,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -689,6 +691,7 @@ mod mock_backend_tests {
                 context_window_knob: None,
                 decode_max_new_tokens: Vec::new(),
                 speculative_max_new_tokens: Vec::new(),
+                count_prompt_knob: false,
             }
         }
     }
@@ -735,6 +738,31 @@ mod mock_backend_tests {
                 return Ok(vec![TOK_HELLO]);
             }
             tok.apply_chat_template_with_config(messages, true, config, preserve_thinking)
+        }
+
+        fn render_prompt_counted(
+            &self,
+            tok: &Qwen3Tokenizer,
+            messages: &[ChatMessage],
+            config: &ChatConfig,
+            preserve_thinking: bool,
+        ) -> Result<(
+            Vec<u32>,
+            Vec<u32>,
+            Option<crate::engine::prompt_parts::PendingPromptParts>,
+        )> {
+            let tokens = self.render_prompt(tok, messages, config, preserve_thinking)?;
+            if !self.count_prompt_knob {
+                return Ok((tokens, Vec::new(), None));
+            }
+            let (counted, _, parts) = crate::engine::backend::render_jinja_counted(
+                tok,
+                messages,
+                config,
+                preserve_thinking,
+            )?;
+            assert_eq!(counted, tokens);
+            Ok((tokens, Vec::new(), parts))
         }
 
         fn cached_token_history(&self) -> &[u32] {
@@ -882,6 +910,7 @@ mod mock_backend_tests {
                 public_raw_text: None,
                 cached_tokens: 0,
                 performance: None,
+                prompt_parts: None,
             })))
         }
 
@@ -912,6 +941,7 @@ mod mock_backend_tests {
                 public_raw_text: None,
                 cached_tokens: 0,
                 performance: None,
+                prompt_parts: None,
             })))
         }
 
@@ -2454,6 +2484,83 @@ mod mock_backend_tests {
         );
         // cached_tokens still reports the full prior history.
         assert_eq!(last.cached_tokens, Some(h1_len as u32));
+    }
+
+    fn parts_sum(parts: &crate::engine::types::PromptParts) -> u32 {
+        parts.system
+            + parts.tools
+            + parts.user
+            + parts.thinking
+            + parts.text
+            + parts.tool_calls
+            + parts.tool_results
+            + parts.images
+    }
+
+    /// A counted family's sync and streamed whole turns carry the parts of
+    /// their full prompt; a delta prompt carries none.
+    #[test]
+    fn whole_turns_report_the_parts_of_a_full_prompt_only() {
+        let mut backend = MockBackend::new(vec![
+            vec![TOK_HELLO, TOK_IM_END],
+            vec![TOK_WORLD, TOK_IM_END],
+            vec![TOK_OK, TOK_IM_END],
+        ]);
+        backend.count_prompt_knob = true;
+
+        let r1 = run_sync(&mut backend, |reply| ChatCmd::SessionStart {
+            cancelled: test_cancel_flag(),
+            messages: user_messages("hello world"),
+            config: greedy_config(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("start failed: {}", e.reason));
+        let parts = r1
+            .prompt_parts
+            .clone()
+            .expect("sync start carries its parts");
+        assert_eq!(parts_sum(&parts), r1.prompt_tokens);
+        assert_eq!(
+            parts.user, r1.prompt_tokens,
+            "one user message and its markup"
+        );
+        let per_message = parts.messages.expect("one entry per message");
+        assert_eq!(per_message.len(), 1);
+        assert_eq!(per_message[0].tokens, r1.prompt_tokens);
+
+        let mut messages = user_messages("hello world");
+        messages.push(assistant_message(&r1));
+        messages.extend(user_messages("again"));
+        let r2 = run_sync(&mut backend, |reply| ChatCmd::SessionContinue {
+            cancelled: test_cancel_flag(),
+            messages,
+            config: greedy_config(),
+            reply,
+        })
+        .unwrap_or_else(|e| panic!("continue failed: {}", e.reason));
+        assert!(r2.cached_tokens > 0, "the continuation is a delta");
+        assert!(r2.prompt_parts.is_none(), "a delta prompt has no count");
+
+        let (plumbing, mut stream_rx) = crate::engine::napi_glue::chat_stream_plumbing();
+        handle_chat_cmd(
+            &mut backend,
+            ChatCmd::StreamSessionStart {
+                messages: user_messages("hello again"),
+                config: greedy_config(),
+                stream_tx: plumbing.stream_tx,
+                cancelled: plumbing.cancelled,
+            },
+        );
+        let mut last = None;
+        while let Some(item) = stream_rx.blocking_recv() {
+            last = Some(item.unwrap_or_else(|e| panic!("stream error: {}", e.reason)));
+        }
+        let last = last.expect("a terminal chunk");
+        assert!(last.done);
+        let parts = last
+            .prompt_parts
+            .expect("the terminal chunk carries the parts");
+        assert_eq!(Some(parts_sum(&parts)), last.prompt_tokens);
     }
 
     /// Streaming continuation guards name the streaming entry points.

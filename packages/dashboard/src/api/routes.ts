@@ -52,6 +52,7 @@ import {
   handleChatQueueRemove,
   handleChatQueueSend,
   handleChatState,
+  handleChatWorkAttachFolder,
   handleChatWorkGit,
   handleChatWorkGitSwitch,
   handleChatWorkHooks,
@@ -59,6 +60,7 @@ import {
   handleChatWorkSettingsPut,
 } from './handlers/chat.js';
 import { handleCodingAgents, handleCodingAgentAction } from './handlers/coding-agents.js';
+import { handleContextCalls } from './handlers/context-calls.js';
 import {
   handleDownloadAdoptPlan,
   handleDownloadLocatePlan,
@@ -100,6 +102,7 @@ import {
   handleSessionDelete,
   handleSessionDetail,
   handleSessionPicture,
+  handleSessionPromptPictures,
   handleSessionRename,
   handleSessionsList,
   handleSessionTimeline,
@@ -199,6 +202,7 @@ export const ROUTES: Route[] = [
   workerRoute('GET', '/api/metrics/summary', handleMetricsSummary),
   workerRoute('GET', '/api/metrics/timeseries', handleMetricsTimeseries),
   workerRoute('GET', '/api/metrics/token-activity', handleTokenActivity),
+  workerRoute('GET', '/api/metrics/context-calls', handleContextCalls),
   workerRoute('GET', '/api/metrics/distributions', handleMetricsDistributions),
   workerRoute('GET', '/api/metrics/speculative', handleMetricsSpeculative),
   workerRoute('GET', '/api/metrics/turns', handleMetricsTurns),
@@ -214,6 +218,8 @@ export const ROUTES: Route[] = [
   workerRoute('GET', '/api/sessions/:id', handleSessionDetail),
   workerRoute('GET', '/api/sessions/:id/timeline', handleSessionTimeline),
   workerRoute('GET', '/api/sessions/:id/pictures/:call/:n', handleSessionPicture),
+  // The transport answers its live keys from the Chat service first (`runtime.ts`); the worker reads the disk ones.
+  workerRoute('GET', '/api/sessions/:id/prompt-pictures', handleSessionPromptPictures),
   workerRoute('PATCH', '/api/sessions/:id', handleSessionRename),
   workerRoute('DELETE', '/api/sessions/:id', handleSessionDelete),
   // Chat routes own agent processes and their streams, so they live with the transport. Only the list reads the
@@ -252,6 +258,7 @@ export const ROUTES: Route[] = [
   mainRoute('DELETE', '/api/chat/pdf-stage/:stage', handleChatPdfStageDelete),
   mainRoute('GET', '/api/chat/work/hooks', handleChatWorkHooks),
   mainRoute('GET', '/api/chat/work/git', handleChatWorkGit),
+  mainRoute('GET', '/api/chat/work/attach-folder', handleChatWorkAttachFolder),
   mainRoute('POST', '/api/chat/work/git/switch', handleChatWorkGitSwitch),
   mainRoute('GET', '/api/chat/work/settings', handleChatWorkSettings),
   mainRoute('PUT', '/api/chat/work/settings', handleChatWorkSettingsPut),

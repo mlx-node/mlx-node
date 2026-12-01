@@ -575,6 +575,62 @@ describe('discoverMlxModels', () => {
     }
   });
 
+  it('discovers dense qwen3 and sparse qwen3_moe standalone and split GGUFs without sidecars', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mlx-agent-qwen3-gguf-'));
+    try {
+      const denseDir = join(root, 'qwen3-gguf');
+      const moeDir = join(root, 'qwen3-moe-gguf');
+      await mkdir(denseDir, { recursive: true });
+      await mkdir(moeDir, { recursive: true });
+
+      const denseQ4 = join(denseDir, 'Qwen3-0.6B-Q4_K_M.gguf');
+      const denseQ5 = join(denseDir, 'Qwen3-0.6B-UD-Q5_K_XL.gguf');
+      const dense8b = join(root, 'Qwen3-8B-UD-Q4_K_XL.gguf');
+      const moeSingle = join(moeDir, 'Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL.gguf');
+      const moeSplit1 = join(moeDir, 'Qwen3-235B-A22B-UD-Q4_K_XL-00001-of-00002.gguf');
+      const moeSplit2 = join(moeDir, 'Qwen3-235B-A22B-UD-Q4_K_XL-00002-of-00002.gguf');
+      const legacyHybrid = join(root, 'Qwen3.5-Legacy-Hybrid-Q4_K_M.gguf');
+
+      await Promise.all([
+        writeFile(denseQ4, minimalGguf('qwen3')),
+        writeFile(denseQ5, minimalGguf('qwen3')),
+        writeFile(dense8b, minimalGguf('qwen3')),
+        writeFile(moeSingle, minimalGguf('qwen3moe')),
+        writeFile(moeSplit1, minimalGguf('qwen3moe')),
+        writeFile(moeSplit2, 'shard'),
+        writeFile(
+          legacyHybrid,
+          Buffer.concat([
+            Buffer.from('GGUF'),
+            u32(3),
+            u64(0),
+            u64(2),
+            ggufString('general.architecture'),
+            u32(8),
+            ggufString('qwen3'),
+            ggufString('qwen3.full_attention_interval'),
+            u32(4),
+            u32(4),
+          ]),
+        ),
+      ]);
+
+      const discovered = await discoverMlxModels(root);
+      expect(discovered.map((model) => model.discovered)).toEqual([
+        { name: 'Qwen3-0.6B-Q4_K_M', path: denseQ4, modelType: 'qwen3' },
+        { name: 'Qwen3-0.6B-UD-Q5_K_XL', path: denseQ5, modelType: 'qwen3' },
+        { name: 'Qwen3-235B-A22B-UD-Q4_K_XL', path: moeSplit1, modelType: 'qwen3_moe' },
+        { name: 'Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL', path: moeSingle, modelType: 'qwen3_moe' },
+        { name: 'Qwen3-8B-UD-Q4_K_XL', path: dense8b, modelType: 'qwen3' },
+      ]);
+      expect(discovered.find((m) => m.discovered.modelType === 'qwen3')?.agentModel.contextWindow).toBe(40960);
+      expect(discovered.find((m) => m.discovered.modelType === 'qwen3_moe')?.agentModel.contextWindow).toBe(262144);
+      expect(discovered.every((m) => m.agentModel.input.join() === 'text')).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('does not advertise DFlash2 companions or XL files from unsupported direct-GGUF families', async () => {
     const root = await mkdtemp(join(tmpdir(), 'mlx-agent-nontarget-gguf-'));
     try {
@@ -585,10 +641,15 @@ describe('discoverMlxModels', () => {
         JSON.stringify({ model_type: 'qwen3', architectures: ['DFlash2DraftModel'] }),
       );
 
-      const qwen3 = join(root, 'qwen3-gguf');
-      await mkdir(qwen3, { recursive: true });
-      await writeFile(join(qwen3, 'config.json'), JSON.stringify({ model_type: 'qwen3' }));
-      await writeFile(join(qwen3, 'Qwen3-8B-UD-Q5_K_XL.gguf'), 'unsupported direct qwen3');
+      const lfm2 = join(root, 'lfm2-gguf');
+      await mkdir(lfm2, { recursive: true });
+      await writeFile(join(lfm2, 'config.json'), JSON.stringify({ model_type: 'lfm2' }));
+      await writeFile(join(lfm2, 'LFM2-8B-UD-Q5_K_XL.gguf'), 'unsupported direct lfm2');
+
+      const nemotron = join(root, 'nemotron-gguf');
+      await mkdir(nemotron, { recursive: true });
+      await writeFile(join(nemotron, 'config.json'), JSON.stringify({ model_type: 'nemotron_h' }));
+      await writeFile(join(nemotron, 'Nemotron-30B-UD-Q4_K_XL.gguf'), 'unsupported direct nemotron_h');
 
       const ordinary = join(root, 'qwen38-q4km-gguf');
       await mkdir(ordinary, { recursive: true });

@@ -242,7 +242,7 @@ pub(crate) fn loop_bf16_override_tag() -> &'static str {
 /// fused Metal LoopController kernels, plus zero-copy transpose views (`down_proj_t` and
 /// `gain_forget_proj_t`) for large-T prefill fallback!
 pub struct LoopController {
-    /// Row-major `[rank, 2 * D]` FP32 (`down_proj`, coalesced for `inkling2_loop_ctrl_down_f32`).
+    /// Row-major `[rank, 2 * D]` FP32 (`down_proj`, coalesced for `inkling2_loop_ctrl_down_f32_v2`).
     pub down_proj_w: MxArray,
     /// Pre-transposed `[2 * D, rank]` FP32 (`down_proj_w.T`, zero-copy view).
     pub down_proj_t: MxArray,
@@ -306,23 +306,28 @@ pub(crate) fn resolve_loop_controller_weight_dtype(
 /// - On the CUDA fast path (`cuda_fast_enabled()`), compacts F32/mixed controller tensors back to
 ///   `DType::BFloat16` ONLY when all three tensors (`down_proj`, `gain_proj`, `forget_proj`)
 ///   round-trip through BF16 bit-for-bit losslessly (e.g. GGUF exports widened from BF16).
+/// - On Metal hosts (`crate::accelerator::host_has_metal()`), compacts all-FP32 controller tensors
+///   back to `DType::BFloat16` ONLY when all three tensors are `Float32` and round-trip through BF16
+///   bit-for-bit losslessly (e.g. GGUF exports widened from BF16; mixed BF16 + quantized-to-F32
+///   controllers still widen losslessly to `Float32`).
 /// - Preserves native FP32 precision whenever any tensor has non-BF16-exact FP32 values (widening
 ///   any BF16 peers losslessly to FP32 instead of truncating F32 mantissa bits), when
-///   `MLX_INKLING2_CUDA_FAST=0`, or on macOS Metal / CPU.
+///   `MLX_INKLING2_CUDA_FAST=0` on CUDA, or on CPU-only hosts.
 pub(crate) fn loop_controller_weight_dtype(
     down_proj: &MxArray,
     gain_proj: &MxArray,
     forget_proj: &MxArray,
 ) -> Result<DType> {
     let tag = loop_bf16_override_tag();
-    let base = resolve_loop_controller_weight_dtype(
-        tag,
-        &[down_proj.dtype()?, gain_proj.dtype()?, forget_proj.dtype()?],
-    );
+    let dtypes = [down_proj.dtype()?, gain_proj.dtype()?, forget_proj.dtype()?];
+    let base = resolve_loop_controller_weight_dtype(tag, &dtypes);
     if tag != "auto" || base == DType::BFloat16 {
         return Ok(base);
     }
-    if super::cuda_forward::cuda_fast_enabled()
+    let compact_on_cuda = super::cuda_forward::cuda_fast_enabled();
+    let compact_on_metal =
+        crate::accelerator::host_has_metal() && dtypes.iter().all(|&d| d == DType::Float32);
+    if (compact_on_cuda || compact_on_metal)
         && is_exact_bf16_roundtrip(down_proj)?
         && is_exact_bf16_roundtrip(gain_proj)?
         && is_exact_bf16_roundtrip(forget_proj)?
@@ -476,7 +481,9 @@ impl LoopController {
     }
 
     /// Fused GPU path:
-    /// - Metal: for `T <= 32` with FP32/BF16 weights, runs coalesced `inkling2_loop_ctrl_fused_single`.
+    /// - Metal: for `T <= 1024` with FP32/BF16 weights, runs coalesced
+    ///   `inkling2_loop_ctrl_fused_single_at` (reading stream `msg_stream_offset` directly from
+    ///   a batched `[total_q, T, D]` cross-pass buffer with zero Slice/Squeeze view nodes!).
     /// - CUDA: runs `run_cuda_loop_ctrl_norm` (single-launch fused `loop_ctrl_norm_cuda` for
     ///   `T <= 16` and Tensor Core `loop_up_blend_rms_norm_cuda` for `T > 16` when `out_dtype == BF16`).
     /// - Shared GPU fallback (large prefill / tiny test dims / FP32 `out_dtype`): runs
@@ -490,11 +497,25 @@ impl LoopController {
         eps: f32,
         out_dtype: DType,
     ) -> Result<MxArray> {
-        let t = msg.shape_at(0)?;
+        self.forward_fused_rms_norm_at(dest, msg, None, norm_weight, eps, out_dtype)
+    }
+
+    /// Same as [`Self::forward_fused_rms_norm`], optionally reading `msg[msg_stream_offset]`
+    /// directly from a 3D `[total_q, T, D]` batched cross-pass buffer without emitting a Slice op.
+    pub fn forward_fused_rms_norm_at(
+        &self,
+        dest: &MxArray,
+        msg: &MxArray,
+        msg_stream_offset: Option<usize>,
+        norm_weight: &MxArray,
+        eps: f32,
+        out_dtype: DType,
+    ) -> Result<MxArray> {
+        let t = dest.shape_at(0)?;
         let d = self.dim;
         #[cfg(target_os = "macos")]
         {
-            if unsafe { mlx_sys::mlx_metal_is_available() } {
+            if super::kernels::metal_is_available() {
                 let rank = self.down_proj_w.shape_at(0)?;
                 let w_dtype = self.down_proj_w.dtype()?;
                 let (min_t, max_t) = fused_loop_ctrl_range();
@@ -505,9 +526,10 @@ impl LoopController {
                     && d % 4 == 0
                     && rank % 4 == 0
                 {
-                    return super::kernels::inkling2_loop_ctrl_fused_single(
+                    return super::kernels::inkling2_loop_ctrl_fused_single_at(
                         dest,
                         msg,
+                        msg_stream_offset.unwrap_or(0),
                         &self.down_proj_w,
                         &self.gain_forget_w,
                         norm_weight,
@@ -518,12 +540,22 @@ impl LoopController {
                 }
             }
         }
+        let msg_sliced;
+        let msg_2d = if let Some(off) = msg_stream_offset {
+            let off_i64 = off as i64;
+            msg_sliced = msg
+                .slice(&[off_i64, 0, 0], &[off_i64 + 1, t, d])?
+                .squeeze(Some(&[0]))?;
+            &msg_sliced
+        } else {
+            msg
+        };
         if crate::kernels::inkling2::available()
             && out_dtype == DType::BFloat16
             && let Ok(t_usize) = usize::try_from(t)
             && let Some(out) = super::cuda_forward::run_cuda_loop_ctrl_norm(
                 dest,
-                msg,
+                msg_2d,
                 &self.down_proj_w,
                 &self.down_proj_t,
                 &self.gain_forget_w,
@@ -539,7 +571,7 @@ impl LoopController {
         }
         if crate::engine::persistence::paged_kv_backend_available() {
             let w_dtype = self.down_proj_w.dtype()?;
-            let pair = super::kernels::inkling2_pair_rms_norm(dest, msg, ATTN_RES_EPS, w_dtype)?;
+            let pair = super::kernels::inkling2_pair_rms_norm(dest, msg_2d, ATTN_RES_EPS, w_dtype)?;
             let h = if crate::kernels::inkling2::available()
                 && w_dtype == DType::BFloat16
                 && t >= 17
@@ -564,7 +596,7 @@ impl LoopController {
             let forget_raw = gf.slice(&[0, d], &[t, 2 * d])?;
             return super::kernels::inkling2_loop_blend_rms_norm(
                 dest,
-                msg,
+                msg_2d,
                 &gain_raw,
                 &forget_raw,
                 norm_weight,
@@ -572,7 +604,7 @@ impl LoopController {
                 out_dtype,
             );
         }
-        self.forward_fused_rms_norm_with_hats(dest, msg, None, None, norm_weight, eps, out_dtype)
+        self.forward_fused_rms_norm_with_hats(dest, msg_2d, None, None, norm_weight, eps, out_dtype)
     }
 
     /// Same as [`Self::forward_fused_rms_norm`], reusing optional pre-computed `d_hat` and `m_hat`.
@@ -675,22 +707,24 @@ impl LoopLayerControllers {
         // Cross-stream Q/K/V dtype unification (keeping `mlp_ctrl` independent, matching
         // Splash `kInkling2LoopGateCalls = {{0,3},{3,4}}`): if any Q/K/V controller is F32,
         // widen BF16 peers losslessly to F32 before stacking (or compact losslessly to BF16
-        // on the CUDA fast path iff all 6 participating tensors round-trip through BF16).
+        // on the CUDA fast path, or on Metal when all 6 tensors are F32, iff all 6 round-trip
+        // through BF16 bit-for-bit).
         let tag = loop_bf16_override_tag();
-        let qkv_base = resolve_loop_controller_weight_dtype(
-            tag,
-            &[
-                q_ctrl.down_proj_w.dtype()?,
-                q_ctrl.gain_forget_w.dtype()?,
-                k_ctrl.down_proj_w.dtype()?,
-                k_ctrl.gain_forget_w.dtype()?,
-                v_ctrl.down_proj_w.dtype()?,
-                v_ctrl.gain_forget_w.dtype()?,
-            ],
-        );
+        let qkv_dtypes = [
+            q_ctrl.down_proj_w.dtype()?,
+            q_ctrl.gain_forget_w.dtype()?,
+            k_ctrl.down_proj_w.dtype()?,
+            k_ctrl.gain_forget_w.dtype()?,
+            v_ctrl.down_proj_w.dtype()?,
+            v_ctrl.gain_forget_w.dtype()?,
+        ];
+        let qkv_base = resolve_loop_controller_weight_dtype(tag, &qkv_dtypes);
+        let compact_on_cuda = super::cuda_forward::cuda_fast_enabled();
+        let compact_on_metal =
+            crate::accelerator::host_has_metal() && qkv_dtypes.iter().all(|&d| d == DType::Float32);
         let qkv_dtype = if tag != "auto" || qkv_base == DType::BFloat16 {
             qkv_base
-        } else if super::cuda_forward::cuda_fast_enabled()
+        } else if (compact_on_cuda || compact_on_metal)
             && is_exact_bf16_roundtrip(&q_ctrl.down_proj_w)?
             && is_exact_bf16_roundtrip(&q_ctrl.gain_forget_w)?
             && is_exact_bf16_roundtrip(&k_ctrl.down_proj_w)?
@@ -774,11 +808,25 @@ impl LoopLayerControllers {
         eps: f32,
         out_dtype: DType,
     ) -> Result<(MxArray, MxArray, MxArray)> {
+        self.forward_qkv_fused_rms_norm_at(dest, msgs_qkv, None, norm_weight, eps, out_dtype)
+    }
+
+    /// Same as [`Self::forward_qkv_fused_rms_norm`], optionally reading `msgs[off..off+3]`
+    /// directly from a 3D `[total_q, T, D]` batched cross-pass buffer without emitting Slice ops.
+    pub fn forward_qkv_fused_rms_norm_at(
+        &self,
+        dest: &MxArray,
+        msgs_qkv: &MxArray,
+        msg_stream_offset: Option<usize>,
+        norm_weight: &MxArray,
+        eps: f32,
+        out_dtype: DType,
+    ) -> Result<(MxArray, MxArray, MxArray)> {
         let t = msgs_qkv.shape_at(1)?;
         let d = msgs_qkv.shape_at(2)?;
         #[cfg(target_os = "macos")]
         {
-            if unsafe { mlx_sys::mlx_metal_is_available() } {
+            if super::kernels::metal_is_available() {
                 let rank = self.qkv_down_w.shape_at(1)?;
                 let w_dtype = self.qkv_down_w.dtype()?;
                 let (min_t, max_t) = fused_loop_ctrl_range();
@@ -789,9 +837,10 @@ impl LoopLayerControllers {
                     && d % 4 == 0
                     && rank % 4 == 0
                 {
-                    return super::kernels::inkling2_loop_ctrl_fused_qkv(
+                    return super::kernels::inkling2_loop_ctrl_fused_qkv_at(
                         dest,
                         msgs_qkv,
+                        msg_stream_offset.unwrap_or(0),
                         &self.qkv_down_w,
                         &self.qkv_gain_forget_w,
                         norm_weight,
@@ -802,12 +851,20 @@ impl LoopLayerControllers {
                 }
             }
         }
+        let msgs_sliced;
+        let msgs_3 = if let Some(off) = msg_stream_offset {
+            let off_i64 = off as i64;
+            msgs_sliced = msgs_qkv.slice(&[off_i64, 0, 0], &[off_i64 + 3, t, d])?;
+            &msgs_sliced
+        } else {
+            msgs_qkv
+        };
         if crate::kernels::inkling2::available()
             && out_dtype == DType::BFloat16
             && let Ok(t_usize) = usize::try_from(t)
             && let Some(out_3) = super::cuda_forward::run_cuda_loop_ctrl_norm(
                 dest,
-                msgs_qkv,
+                msgs_3,
                 &self.qkv_down_w,
                 &self.qkv_down_proj_t,
                 &self.qkv_gain_forget_w,
@@ -827,7 +884,7 @@ impl LoopLayerControllers {
         if crate::engine::persistence::paged_kv_backend_available() {
             let w_dtype = self.qkv_down_w.dtype()?;
             let pair_3 =
-                super::kernels::inkling2_pair_rms_norm(dest, msgs_qkv, ATTN_RES_EPS, w_dtype)?;
+                super::kernels::inkling2_pair_rms_norm(dest, msgs_3, ATTN_RES_EPS, w_dtype)?;
             let h_3 = if crate::kernels::inkling2::available()
                 && w_dtype == DType::BFloat16
                 && t >= 17
@@ -852,7 +909,7 @@ impl LoopLayerControllers {
             let forget_3 = gf_3.slice(&[0, 0, d], &[3, t, 2 * d])?;
             let out_3 = super::kernels::inkling2_loop_blend_rms_norm(
                 dest,
-                msgs_qkv,
+                msgs_3,
                 &gain_3,
                 &forget_3,
                 norm_weight,
@@ -864,15 +921,9 @@ impl LoopLayerControllers {
             let x_v = out_3.slice(&[2, 0, 0], &[3, t, d])?.squeeze(Some(&[0]))?;
             return Ok((x_q, x_k, x_v));
         }
-        let msg_q = msgs_qkv
-            .slice(&[0, 0, 0], &[1, t, d])?
-            .squeeze(Some(&[0]))?;
-        let msg_k = msgs_qkv
-            .slice(&[1, 0, 0], &[2, t, d])?
-            .squeeze(Some(&[0]))?;
-        let msg_v = msgs_qkv
-            .slice(&[2, 0, 0], &[3, t, d])?
-            .squeeze(Some(&[0]))?;
+        let msg_q = msgs_3.slice(&[0, 0, 0], &[1, t, d])?.squeeze(Some(&[0]))?;
+        let msg_k = msgs_3.slice(&[1, 0, 0], &[2, t, d])?.squeeze(Some(&[0]))?;
+        let msg_v = msgs_3.slice(&[2, 0, 0], &[3, t, d])?.squeeze(Some(&[0]))?;
         let (dq, dk, dv) = if dest.ndim()? == 3 {
             (
                 dest.slice(&[0, 0, 0], &[1, t, d])?.squeeze(Some(&[0]))?,
@@ -1061,12 +1112,14 @@ mod tests {
             assert_eq!(ctrl_f32.gain_forget_w.dtype().unwrap(), DType::Float32);
         }
 
-        // Exact BF16-representable F32 tensors compact to BF16 iff CUDA fast path is active.
+        // Exact BF16-representable all-F32 tensors compact to BF16 on CUDA fast path and Metal.
         let exact_d =
             MxArray::from_float32(&vec![1.25_f32; (r * 2 * d) as usize], &[r, 2 * d]).unwrap();
         let ctrl_exact = LoopController::new(exact_d, exact_g, exact_f).unwrap();
         if loop_bf16_override_tag() == "auto" {
-            let expected = if super::super::cuda_forward::cuda_fast_enabled() {
+            let expected = if super::super::cuda_forward::cuda_fast_enabled()
+                || crate::accelerator::host_has_metal()
+            {
                 DType::BFloat16
             } else {
                 DType::Float32

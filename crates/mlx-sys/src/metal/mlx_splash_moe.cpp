@@ -9,9 +9,9 @@
 #include "metal/splash_moe/abi.h"
 
 #ifdef MLX_NODE_METAL_ENABLED
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #include "mlx_splash_moe_workspace.h"
 #endif
@@ -33,8 +33,12 @@ class GroupedMoe : public UnaryPrimitive {
     return workspace_==rhs.workspace_ && std::memcmp(&p_, &rhs.p_, sizeof(p_)) == 0;
   }
   std::vector<Shape> output_shapes(const std::vector<array> &inputs) override {
-    if (p_.normalize >> 16) return {{1}};
-    if ((p_.normalize >> 8)&255) return {{inputs[0].shape(0), int(p_.top_k+1), int((p_.normalize>>8)==4 ? p_.hidden : p_.intermediate)}};
+    if ((p_.normalize >> 16) & SPLASH_MOE_PROFILE_MASK) return {{1}};
+    const uint32_t probe = (p_.normalize >> 8) & SPLASH_MOE_PROBE_MASK;
+    if (probe) {
+      const int rpr = int(p_.top_k + (splash_moe_has_shared(p_.normalize) ? 1u : 0u));
+      return {{inputs[0].shape(0), rpr, int(probe == 4 ? p_.hidden : p_.intermediate)}};
+    }
     return {inputs[0].shape()};
   }
   void eval_cpu(const std::vector<array> &, array &) override {
@@ -47,33 +51,74 @@ class GroupedMoe : public UnaryPrimitive {
 };
 
 #ifdef MLX_NODE_METAL_ENABLED
+namespace {
+uint64_t splash_moe_workspace_identity(const SplashMoeParams &p, bool has_shared) {
+  // Preserve the exact legacy identity for the Qwen3.5-35B-A3B decode shape
+  // tested by `kquant_suite::splash_moe::workspace`.
+  constexpr uint64_t kLegacyQwen35Identity = 0x53504c4153480001ULL;
+  if (has_shared && p.rows == 8 && p.hidden == 2048 && p.intermediate == 512 &&
+      p.experts == 256 && p.top_k == 8 && p.tile_rows == 8) {
+    return kLegacyQwen35Identity;
+  }
+  auto mix = [](uint64_t h, uint64_t v) -> uint64_t {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+  };
+  uint64_t h = 0x53504c4153480002ULL;
+  h = mix(h, p.rows);
+  h = mix(h, p.hidden);
+  h = mix(h, p.intermediate);
+  h = mix(h, p.experts);
+  h = mix(h, p.top_k);
+  h = mix(h, p.tile_rows);
+  h = mix(h, uint64_t(has_shared ? 1u : 0u));
+  if (h == 0 || h == kLegacyQwen35Identity) {
+    h ^= 0x53504c4153480003ULL;
+  }
+  return h;
+}
+} // namespace
+
 void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
   // A shapeless compile may replay a different token count. The weight
   // geometry stays fixed, but rows, tiers and workspaces are replay-local.
   SplashMoeParams p = p_;
+  const bool has_shared = splash_moe_has_shared(p.normalize);
+  const size_t base_inputs = has_shared ? 21 : 11;
+  const size_t weight_offset = has_shared ? 3 : 2;
+  const int num_projs = has_shared ? 6 : 3;
   if (inputs[0].ndim() != 2 || inputs[0].shape(1) != int(p.hidden)) {
     throw std::invalid_argument("grouped GGUF MoE replay changed its hidden dimension");
   }
-  if ((p.normalize&8) && (inputs.size()!=22 || inputs[21].dtype()!=int32 || inputs[21].size()!=1))
+  const size_t expected_inputs = (p.normalize & 8) ? base_inputs + 1 : base_inputs;
+  if (inputs.size() != expected_inputs) {
+    throw std::invalid_argument("grouped GGUF MoE replay changed its input count");
+  }
+  if ((p.normalize & 8) && (inputs[base_inputs].dtype() != int32 || inputs[base_inputs].size() != 1))
     throw std::invalid_argument("grouped GGUF MoE replay changed its budget shape/type");
   p.rows = inputs[0].shape(0);
   if (p.rows < 1 || p.rows > 2048) {
     throw std::invalid_argument("grouped GGUF MoE replay exceeds its token budget");
   }
   p.tile_rows = p.rows * p.top_k <= p.experts ? 8 : 32;
-  if (inputs[1].size() != size_t(p.rows) * p.experts || inputs[2].size() != p.rows) {
+  if (inputs[1].size() != size_t(p.rows) * p.experts || (has_shared && inputs[2].size() != p.rows)) {
     throw std::invalid_argument("grouped GGUF MoE replay changed its routing shape");
   }
-  for (int j = 0; j < 6; ++j) {
+  for (int j = 0; j < num_projs; ++j) {
     size_t elements = size_t(j < 3 ? p.experts : 1) * p.hidden * p.intermediate;
     uint32_t bits = p.formats[j] & 255;
-    if (inputs[3 + j * 3].size() != elements * bits / 32 ||
-        inputs[4 + j * 3].size() != elements / 16 ||
-        inputs[5 + j * 3].size() != elements / 256 * (bits == 6 ? 1 : 2)) {
+    if (inputs[weight_offset + j * 3].size() != elements * bits / 32 ||
+        inputs[weight_offset + j * 3 + 1].size() != elements / 16 ||
+        inputs[weight_offset + j * 3 + 2].size() != elements / 256 * (bits == 6 ? 1 : 2)) {
       throw std::invalid_argument("grouped GGUF MoE replay changed its weight geometry");
     }
   }
-  const bool register_experts = (p.normalize & 16) && p.rows == 8 &&
+  const bool register_experts = has_shared && (p.normalize & 16) && p.rows == 8 &&
       metal::device(stream().device).get_architecture_gen() >= 17 &&
       (p.formats[0]&255)==4 && (p.formats[1]&255)==4 &&
       ((p.formats[2]&255)==4 || (p.formats[2]&255)==6) &&
@@ -87,7 +132,7 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
   // shared projection uses the small-M half tier only at M=8 before its
   // normal GEMM cutoff; the GEMM stages BF16.
   const bool routed_bf16 = p.rows*p.top_k >= 64 && p.rows*p.top_k/p.experts >= 4;
-  for (int j=0;j<6;++j) {
+  for (int j = 0; j < num_projs; ++j) {
     uint32_t precision=0; // 0 F32, 1 half, 2 BF16 decoded weights.
     if(j<3) precision=routed_bf16 ? 2u : 0u;
     else {
@@ -102,31 +147,17 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
   auto &s = stream();
   auto &d = metal::device(s.device);
   auto &enc = metal::get_command_encoder(s);
-  std::vector<array> a;
-  a.reserve(inputs.size());
-  for (const auto &input : inputs) {
-    // A contiguous slice can still start inside a Metal allocation. The
-    // activation, payload and subscale vector loads require uint4 alignment.
-    if (input.flags().row_contiguous && input.offset() % 16 == 0) a.push_back(input);
-    else {
-      array contiguous(input.shape(), input.dtype(), nullptr, {});
-      contiguous.set_data(allocator::malloc(contiguous.nbytes()));
-      // General copy has no rank-zero Metal specialization (g0). Scalar
-      // always allocates fresh storage; Vector may donate the misaligned
-      // input and would defeat this alignment normalization.
-      copy_gpu(input, contiguous,
-               input.ndim() == 0 ? CopyType::Scalar : CopyType::General, s);
-      enc.add_temporary(contiguous);
-      a.push_back(std::move(contiguous));
-    }
-  }
+  // A contiguous slice can still start inside a Metal allocation. The
+  // activation, payload and subscale vector loads require uint4 alignment.
+  auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
   out.set_data(allocator::malloc(out.nbytes()));
-  const uint32_t route_count = p.rows * (p.top_k + 1);
+  const uint32_t rpr = p.top_k + (has_shared ? 1u : 0u);
+  const uint32_t route_count = p.rows * rpr;
   const uint32_t routed = p.rows * p.top_k;
   // Sum_e ceil(count_e / tile_rows) <= ceil(routes/tile_rows)+E-1,
   // also bounded by the number of routes. No CPU routing readback.
   const uint32_t max_tiles = std::min(routed, (routed + p.tile_rows - 1) / p.tile_rows + p.experts - 1) +
-                            (p.rows + p.tile_rows - 1) / p.tile_rows;
+                            (has_shared ? (p.rows + p.tile_rows - 1) / p.tile_rows : 0u);
   const int grouped_rows = int(max_tiles * p.tile_rows);
   auto temporary = [&](Shape shape, Dtype dtype) {
     array a(std::move(shape), dtype, nullptr, {});
@@ -134,25 +165,171 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
     enc.add_temporary(a);
     return a;
   };
-  const uint32_t probe = (p.normalize >> 8)&255;
-  const uint32_t profile = p.normalize >> 16;
+  const uint32_t probe = (p.normalize >> 8) & SPLASH_MOE_PROBE_MASK;
+  const uint32_t profile = (p.normalize >> 16) & SPLASH_MOE_PROFILE_MASK;
   const std::vector<array>* workspace = nullptr;
-  if (workspace_ && p.rows==8 && p.hidden==2048 && p.intermediate==512 &&
-      p.experts==256 && p.top_k==8 && p.tile_rows==8 &&
-      !register_experts && !probe && !profile) {
+  if (workspace_ && !register_experts && !probe && !profile) {
     // Borrow immutable descriptors, then copy handles locally for ordinary
     // tracked bindings. Never donate, expose, replace Data, or add_temporary.
-    static const std::vector<persistent_workspace::Spec> specs = {
-      {{72},uint32},{{72},float32},{{65,2},uint32},{{7},uint32},
-      {{520},uint32},{{72},uint32},{{520,2048},bfloat16},
-      {{520,512},bfloat16},{{520,2048},bfloat16}};
-    static_assert(sizeof(SplashMoeTileCount)==7*sizeof(uint32_t));
-    workspace=persistent_workspace::try_workspace(s,enc,0x53504c4153480001ULL,specs);
-    if(workspace) bridge_testing::record("splash_moe_workspace");
+    static_assert(sizeof(SplashMoeTileCount) == 7 * sizeof(uint32_t));
+    constexpr size_t kMaxWorkspaceBytes = size_t(8) << 20;
+    auto fits_workspace = [&](uint32_t cand_rows, uint32_t &out_route_count,
+                              uint32_t &out_max_tiles,
+                              int &out_grouped_rows) -> bool {
+      const uint32_t cand_route_count = cand_rows * rpr;
+      const uint32_t cand_routed = cand_rows * p.top_k;
+      const uint32_t cand_max_tiles =
+          std::min(cand_routed,
+                   (cand_routed + p.tile_rows - 1) / p.tile_rows + p.experts - 1) +
+          (has_shared ? (cand_rows + p.tile_rows - 1) / p.tile_rows : 0u);
+      const int cand_grouped_rows = int(cand_max_tiles * p.tile_rows);
+      const uint64_t meta_bytes =
+          uint64_t(cand_route_count) * 12u +
+          uint64_t(cand_max_tiles) * 8u +
+          sizeof(SplashMoeTileCount) +
+          uint64_t(cand_grouped_rows) * 4u;
+      const uint64_t tensor_bytes =
+          uint64_t(cand_grouped_rows) *
+          (2u * uint64_t(p.hidden) + uint64_t(p.intermediate)) * 2u;
+      if (meta_bytes <= kMaxWorkspaceBytes &&
+          tensor_bytes <= kMaxWorkspaceBytes - meta_bytes) {
+        out_route_count = cand_route_count;
+        out_max_tiles = cand_max_tiles;
+        out_grouped_rows = cand_grouped_rows;
+        return true;
+      }
+      return false;
+    };
+    // For routed-only MoE at tile_rows == 8, find the exact largest row count
+    // r_max <= E / top_k that fits within kMaxWorkspaceBytes and size/key EVERY
+    // call with p.rows <= r_max to ws_rows = r_max. That ensures M=1..r_max
+    // (e.g. M=1..13 for Qwen3-30B-A3B) all share ONE workspace identity on the
+    // stream, while M > r_max (or tile_rows == 32 prefills) fall back to
+    // temporaries without ever poisoning the stream's persistent workspace.
+    // `has_shared == true` preserves the exact legacy 8-row Qwen3.5-35B-A3B
+    // eligibility guard so small-row shared calls cannot claim the stream's
+    // single workspace slot before M=8 decode calls.
+    uint32_t ws_rows = p.rows;
+    uint32_t ws_route_count = 0;
+    uint32_t ws_max_tiles = 0;
+    int ws_grouped_rows = 0;
+    bool ws_fits = false;
+    if (!has_shared) {
+      if (p.tile_rows == 8) {
+        const uint32_t max_tile8_rows = p.experts / p.top_k;
+        uint32_t r_max = 0;
+        uint32_t cand_rc = 0, cand_mt = 0;
+        int cand_gr = 0;
+        uint32_t lo = 1u, hi = max_tile8_rows;
+        while (lo <= hi) {
+          const uint32_t mid = lo + (hi - lo) / 2u;
+          uint32_t rc = 0, mt = 0;
+          int gr = 0;
+          if (fits_workspace(mid, rc, mt, gr)) {
+            r_max = mid;
+            cand_rc = rc;
+            cand_mt = mt;
+            cand_gr = gr;
+            lo = mid + 1u;
+          } else {
+            hi = mid - 1u;
+          }
+        }
+        if (r_max > 0 && p.rows <= r_max) {
+          ws_rows = r_max;
+          ws_route_count = cand_rc;
+          ws_max_tiles = cand_mt;
+          ws_grouped_rows = cand_gr;
+          ws_fits = true;
+        }
+      }
+    } else if (p.rows == 8 && p.hidden == 2048 && p.intermediate == 512 &&
+               p.experts == 256 && p.top_k == 8 && p.tile_rows == 8 &&
+               fits_workspace(p.rows, ws_route_count, ws_max_tiles,
+                              ws_grouped_rows)) {
+      ws_rows = p.rows;
+      ws_fits = true;
+    }
+    if (ws_fits) {
+      const std::vector<persistent_workspace::Spec> specs = {
+          {{int(ws_route_count)}, uint32},
+          {{int(ws_route_count)}, float32},
+          {{int(ws_max_tiles), 2}, uint32},
+          {{int(sizeof(SplashMoeTileCount) / sizeof(uint32_t))}, uint32},
+          {{ws_grouped_rows}, uint32},
+          {{int(ws_route_count)}, uint32},
+          {{ws_grouped_rows, int(p.hidden)}, bfloat16},
+          {{ws_grouped_rows, int(p.intermediate)}, bfloat16},
+          {{ws_grouped_rows, int(p.hidden)}, bfloat16}};
+      SplashMoeParams ws_key = p;
+      ws_key.rows = ws_rows;
+      const uint64_t identity = splash_moe_workspace_identity(ws_key, has_shared);
+      workspace = persistent_workspace::try_workspace(s, enc, identity, specs);
+      if (workspace) bridge_testing::record("splash_moe_workspace");
+    }
   }
   auto scratch = [&](size_t slot, Shape shape, Dtype dtype) {
     return workspace ? (*workspace)[slot] : temporary(std::move(shape),dtype);
   };
+  auto kernel = [&](const std::string &name) {
+    enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(d, "splash_moe", "grouped", name));
+  };
+  const uint32_t expert_bound = std::min(p.experts, p.rows * p.top_k);
+  auto bind_routed = [&](const array& weight, int index) {
+    // T64 and row-major layouts keep complete, equally sized expert blocks.
+    // Never guess a budget for strided/suballocation/shared-view descriptors.
+    // The bound uses physical rows, not the device-resident adaptive budget.
+    const bool bounded = (p.normalize & 128) && expert_bound < p.experts &&
+        weight.ndim() == 3 && weight.shape(0) == int(p.experts) &&
+        weight.flags().row_contiguous && weight.offset() == 0 &&
+        weight.data_size() == weight.size() && weight.strides(0) > 0 &&
+        size_t(weight.strides(0)) * p.experts == weight.data_size();
+    if (bounded) {
+      enc.set_input_array_with_budget(
+          weight, index, size_t(weight.strides(0)) * expert_bound);
+    } else {
+      enc.set_input_array(weight, index);
+    }
+  };
+  const char *m1_flag = std::getenv("MLX_SPLASH_MOE_M1");
+  const bool m1_enabled = !m1_flag || std::strcmp(m1_flag, "0") != 0;
+  const bool m1_fast_path = m1_enabled && !has_shared && p.rows == 1 &&
+      !probe && !profile && !(p.normalize & 8) &&
+      ((p.formats[0] & 256u) != 0u) &&
+      ((p.formats[1] & 256u) != 0u) &&
+      ((p.formats[2] & 256u) != 0u);
+  if (m1_fast_path) {
+    bridge_testing::record("splash_moe_m1_fast");
+    auto selected = scratch(0, {int(p.top_k)}, uint32);
+    auto weights = scratch(1, {int(p.top_k)}, float32);
+    auto hidden = scratch(7, {int(p.top_k), int(p.intermediate)}, bfloat16);
+
+    kernel("splash_moe_route");
+    enc.set_input_array(a[1], 0); enc.set_input_array(a[1], 1);
+    enc.set_output_array(selected, 2); enc.set_output_array(weights, 3);
+    enc.set_bytes(p, 4); enc.set_input_array(a[0], 5);
+    enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(64, 1, 1));
+
+    kernel("splash_moe_m1_gate_up");
+    enc.set_input_array(a[0], 0);
+    enc.set_input_array(selected, 1);
+    for (int i = 0; i < 6; ++i) bind_routed(a[weight_offset + i], 2 + i);
+    enc.set_output_array(hidden, 8);
+    enc.set_bytes(p, 9);
+    enc.dispatch_threadgroups(MTL::Size(1, p.intermediate / 16, p.top_k), MTL::Size(128, 1, 1));
+
+    kernel("splash_moe_m1_down_combine");
+    enc.set_input_array(hidden, 0);
+    enc.set_input_array(selected, 1);
+    enc.set_input_array(weights, 2);
+    for (int i = 0; i < 3; ++i) bind_routed(a[weight_offset + 6 + i], 3 + i);
+    enc.set_output_array(out, 6);
+    enc.set_bytes(p, 7);
+    const uint32_t down_nsb = p.intermediate / 256u;
+    const uint32_t down_sgs = down_nsb == 1u ? 2u : (down_nsb == 3u ? 3u : 4u);
+    enc.dispatch_threadgroups(MTL::Size(1, p.hidden / 8, 1), MTL::Size(down_sgs * 32u, 1, 1));
+    return;
+  }
   auto selected = scratch(0,{int(route_count)}, uint32);
   auto weights = scratch(1,{int(route_count)}, float32);
   auto tiles = scratch(2,{int(max_tiles), 2}, uint32);
@@ -180,9 +357,6 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
     return true;
   };
   auto diagnostic = probe==1 || probe==2 ? temporary({grouped_rows,int(p.intermediate)},bfloat16) : hidden;
-  auto kernel = [&](const std::string &name) {
-    enc.set_compute_pipeline_state(fast::paged::get_prebuilt_kernel(d, "splash_moe", "grouped", name));
-  };
   const char *indirect_flag = std::getenv("MLX_SPLASH_MOE_INDIRECT");
   const bool indirect = !indirect_flag || std::strcmp(indirect_flag, "1") == 0;
   if (indirect) bridge_testing::record("splash_moe_indirect");
@@ -197,27 +371,11 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
       enc.dispatch_threadgroups(MTL::Size(columns, max_tiles, 1), MTL::Size(register_experts ? 256 : 64, 1, 1));
     }
   };
-  const uint32_t expert_bound = std::min(p.experts, p.rows * p.top_k);
-  auto bind_routed = [&](const array& weight, int index) {
-    // T64 and row-major layouts keep complete, equally sized expert blocks.
-    // Never guess a budget for strided/suballocation/shared-view descriptors.
-    // The bound uses physical rows, not the device-resident adaptive budget.
-    const bool bounded = (p.normalize & 128) && expert_bound < p.experts &&
-        weight.ndim() == 3 && weight.shape(0) == int(p.experts) &&
-        weight.flags().row_contiguous && weight.offset() == 0 &&
-        weight.data_size() == weight.size() && weight.strides(0) > 0 &&
-        size_t(weight.strides(0)) * p.experts == weight.data_size();
-    if (bounded) {
-      enc.set_input_array_with_budget(
-          weight, index, size_t(weight.strides(0)) * expert_bound);
-    } else {
-      enc.set_input_array(weight, index);
-    }
-  };
+  const array &budget_arr = (p.normalize & 8) ? a[base_inputs] : a[0];
   kernel("splash_moe_route");
-  enc.set_input_array(a[1], 0); enc.set_input_array(a[2], 1);
+  enc.set_input_array(a[1], 0); enc.set_input_array(has_shared ? a[2] : a[1], 1);
   enc.set_output_array(selected, 2); enc.set_output_array(weights, 3);
-  enc.set_bytes(p, 4); enc.set_input_array((p.normalize&8) ? a[21] : a[0],5);
+  enc.set_bytes(p, 4); enc.set_input_array(budget_arr, 5);
   enc.dispatch_threadgroups(MTL::Size(p.rows, 1, 1), MTL::Size(64, 1, 1));
   if (profile_done(1, selected)) return;
 
@@ -225,7 +383,7 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
   enc.set_input_array(selected, 0); enc.set_output_array(tiles, 1);
   enc.set_output_array(count, 2); enc.set_output_array(routes, 3);
   enc.set_output_array(inverse, 4); enc.set_bytes(p, 5);
-  enc.set_input_array((p.normalize&8) ? a[21] : a[0],6);
+  enc.set_input_array(budget_arr, 6);
   enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
   if (profile_done(2, count)) return;
 
@@ -241,9 +399,11 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
 
   kernel(register_experts ? "splash_moe_gate_up_sg8" : "splash_moe_gate_up_" + std::to_string(p.tile_rows));
   enc.set_input_array(gathered, 0); enc.set_input_array(tiles, 1); enc.set_input_array(count, 2);
-  // Routed gate/up and shared gate/up, allowing all four quant formats to differ.
-  for (int i=0; i<6; ++i) bind_routed(a[3+i], 3+i);
-  for (int i=0; i<6; ++i) enc.set_input_array(a[12+i], 9+i);
+  // Routed gate/up and (when present) shared gate/up, allowing all quant formats to differ.
+  // Unused shared slots bind `count` (already bound at slot 2) so sparse-budget
+  // tracking on routed expert weights is unaffected.
+  for (int i=0; i<6; ++i) bind_routed(a[weight_offset+i], 3+i);
+  for (int i=0; i<6; ++i) enc.set_input_array(has_shared ? a[12+i] : count, 9+i);
   enc.set_output_array(hidden, 15); enc.set_bytes(p, 16);
   enc.set_output_array(diagnostic, 17);
   if (register_experts) {
@@ -256,8 +416,8 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
 
   kernel(register_experts ? "splash_moe_down_sg8" : "splash_moe_down_" + std::to_string(p.tile_rows));
   enc.set_input_array(register_experts ? hidden_packed : hidden, 0); enc.set_input_array(tiles, 1); enc.set_input_array(count, 2);
-  for (int i=0; i<3; ++i) bind_routed(a[9+i], 3+i);
-  for (int i=0; i<3; ++i) enc.set_input_array(a[18+i], 6+i);
+  for (int i=0; i<3; ++i) bind_routed(a[weight_offset+6+i], 3+i);
+  for (int i=0; i<3; ++i) enc.set_input_array(has_shared ? a[18+i] : count, 6+i);
   enc.set_output_array(projected, 9); enc.set_bytes(p, 10);
   if (register_experts) { enc.set_input_array(hidden_sums,11); bridge_testing::record("splash_moe_register_down"); }
   expert_grid(p.hidden / 64, offsetof(SplashMoeTileCount, down_grid));
@@ -270,11 +430,12 @@ void GroupedMoe::eval_gpu(const std::vector<array> &inputs, array &out) {
     enc.dispatch_threadgroups(MTL::Size(route_count,(probe==4 ? p.hidden : p.intermediate)/256,1),MTL::Size(256,1,1));
     return;
   }
-  auto combined = profile ? temporary({int(p.rows),int(p.hidden)},(p.normalize&6)==6 ? bfloat16 : float32) : out;
+  const Dtype out_dtype = splash_moe_out_bf16(p.normalize) ? bfloat16 : float32;
+  auto combined = profile ? temporary({int(p.rows), int(p.hidden)}, out_dtype) : out;
   kernel("splash_moe_combine");
   enc.set_input_array(projected, 0); enc.set_input_array(inverse, 1);
   enc.set_input_array(weights, 2); enc.set_output_array(combined, 3); enc.set_bytes(p, 4);
-  enc.set_input_array((p.normalize&8) ? a[21] : a[0],5);
+  enc.set_input_array(budget_arr, 5);
   enc.dispatch_threadgroups(MTL::Size(p.rows, p.hidden / 256, 1), MTL::Size(256, 1, 1));
   if (profile) profile_done(6, count);
 }
@@ -350,9 +511,57 @@ array grouped(std::vector<array> a, const uint32_t *formats, int top_k, bool nor
   if(budget_flag && std::strcmp(budget_flag,"1")==0) p.normalize |=128;
   p.normalize |= (a.size()==22 ? 8u : 0u) | uint32_t(probe)<<8 | uint32_t(profile)<<16;
   const char* workspace_flag=std::getenv("MLX_SPLASH_MOE_WORKSPACE");
-  const bool workspace=workspace_flag && std::strcmp(workspace_flag,"1")==0;
+  const bool workspace=!workspace_flag || std::strcmp(workspace_flag,"0")!=0;
   auto shape=profile ? Shape{1} : probe ? Shape{int(rows),top_k+1,int(probe==4?H:I)} : a[0].shape();
-  return array(shape,profile ? uint32 : probe || (p.normalize&6)==6 ? bfloat16 : float32,std::make_shared<GroupedMoe>(to_stream(Device::gpu),p,workspace),std::move(a));
+  return array(shape,profile ? uint32 : probe || splash_moe_out_bf16(p.normalize) ? bfloat16 : float32,std::make_shared<GroupedMoe>(to_stream(Device::gpu),p,workspace),std::move(a));
+}
+
+array grouped_routed(std::vector<array> a, const uint32_t *formats, int top_k, bool normalize) {
+  if (!available()) throw std::invalid_argument("grouped GGUF MoE is unavailable");
+  if ((a.size()!=11 && a.size()!=12) || a[0].ndim()!=2 || a[0].dtype()!=bfloat16 || a[1].ndim()!=2 ||
+      (a[1].dtype()!=float32 && a[1].dtype()!=bfloat16) || a[0].shape(0)<1 || a[0].shape(0)>2048 ||
+      a[1].shape(0)!=a[0].shape(0) || top_k<1 || top_k>8 || a[1].shape(1)<top_k || a[1].shape(1)>256)
+    throw std::invalid_argument("invalid routed grouped GGUF MoE activation/router inputs");
+  if (a.size()==12 && (a[11].dtype()!=int32 || a[11].size()!=1))
+    throw std::invalid_argument("routed grouped GGUF MoE row budget must be scalar int32");
+  uint32_t rows=a[0].shape(0), H=a[0].shape(1), E=a[1].shape(1);
+  if (a[2].ndim()!=3 || a[2].shape(0)!=int(E))
+    throw std::invalid_argument("invalid routed grouped GGUF expert stack");
+  uint32_t I=a[2].shape(1);
+  if (H%256 || I%256 || H<256 || I<256)
+    throw std::invalid_argument("routed grouped GGUF MoE needs whole 256-column blocks");
+  SplashMoeParams p{};
+  p.rows=rows; p.hidden=H; p.intermediate=I; p.experts=E; p.top_k=top_k;
+  p.tile_rows=rows*uint32_t(top_k)<=E ? 8 : 32;
+  p.normalize=uint32_t(normalize) |
+              (a[1].dtype()==bfloat16 ? (2u | SPLASH_MOE_ROUTER_F32_MATH) : 0u) |
+              (a.size()==12 ? 8u : 0u) | SPLASH_MOE_NO_SHARED | SPLASH_MOE_OUT_BF16;
+  for (int j=0;j<3;++j) {
+    uint32_t format=formats[j], bits=format&255;
+    if ((format&~511u) || bits<4 || bits>6)
+      throw std::invalid_argument("unsupported routed grouped GGUF quant format");
+    uint32_t N=j==2?H:I, K=j==2?I:H;
+    const auto &w=a[2+j*3], &sc=a[3+j*3], &b=a[4+j*3];
+    Shape ws{int(E),int(N),int(K*bits/32)};
+    Shape ss{int(E),int(N),int(K/256*16)};
+    Shape bs{int(E),int(N),int(K/256*(bits==6?1:2))};
+    if (w.shape()!=ws || w.dtype()!=uint32 || sc.shape()!=ss || sc.dtype()!=(bits==6?int8:uint8) ||
+        b.shape()!=bs || b.dtype()!=float16)
+      throw std::invalid_argument("malformed routed grouped GGUF quantized projection "+std::to_string(j));
+    p.formats[j]=format;
+  }
+  const char* paired_flag=std::getenv("MLX_SPLASH_MOE_PAIRED_STAGE");
+  if (paired_flag && std::strcmp(paired_flag,"1")==0) p.normalize |= 32u;
+  const char* budget_flag=std::getenv("MLX_SPLASH_MOE_LOGICAL_BUDGET");
+  if (budget_flag && std::strcmp(budget_flag,"1")==0) p.normalize |= 128u;
+  const char* workspace_flag=std::getenv("MLX_SPLASH_MOE_WORKSPACE");
+  const bool workspace=!workspace_flag || std::strcmp(workspace_flag,"0")!=0;
+  auto out_shape = a[0].shape();
+  return array(
+      std::move(out_shape),
+      bfloat16,
+      std::make_shared<GroupedMoe>(to_stream(Device::gpu), p, workspace),
+      std::move(a));
 }
 
 // Test-only view of the actual route/group kernels. It permits checking the
@@ -439,6 +648,24 @@ extern "C" mlx_array *mlx_splash_moe(mlx_array *const *inputs, size_t count,
   }
 }
 
+extern "C" mlx_array *mlx_splash_moe_routed(mlx_array *const *inputs, size_t count,
+                                            const uint32_t *formats, int top_k, bool normalize) {
+  try {
+    if (!inputs || !formats || (count!=11 && count!=12))
+      throw std::invalid_argument("routed grouped GGUF MoE requires 11 arrays and an optional row budget");
+    std::vector<mlx::core::array> a; a.reserve(count);
+    for (size_t i=0;i<count;++i) {
+      if (!inputs[i]) throw std::invalid_argument("null routed grouped GGUF MoE input");
+      a.push_back(*reinterpret_cast<mlx::core::array *>(inputs[i]));
+    }
+    return reinterpret_cast<mlx_array *>(new mlx::core::array(
+        mlx::core::splash_moe::grouped_routed(std::move(a),formats,top_k,normalize)));
+  } catch (const std::exception &e) {
+    std::cerr << "mlx_splash_moe_routed: " << e.what() << std::endl;
+    return nullptr;
+  }
+}
+
 // Test-only stage view; the production primitive has no diagnostic output.
 extern "C" mlx_array *mlx_test_splash_moe_stage(mlx_array *const *inputs, size_t count,
     const uint32_t *formats, int top_k, bool normalize, int stage) {
@@ -497,11 +724,7 @@ class Sg8PackProbe final : public UnaryPrimitive {
     if(a[0].shape(0)!=8 || a[0].dtype()!=bfloat16 || a[0].shape(1)%256)
       throw std::invalid_argument("SG8 packing probe replay shape");
     auto s=stream();auto& d=metal::device(s.device);auto& enc=metal::get_command_encoder(s);
-    array x=a[0];
-    if(!x.flags().row_contiguous || x.offset()%16) {
-      array copy(x.shape(),x.dtype(),nullptr,{});copy.set_data(allocator::malloc(copy.nbytes()));
-      copy_gpu(x,copy,CopyType::General,s);enc.add_temporary(copy);x=std::move(copy);
-    }
+    array x = metal_helpers::ensure_aligned_contiguous(a[0], s, enc);
     int K=x.shape(1);out.set_data(allocator::malloc(out.nbytes()));
     if(bits_==0) {
       if(a.size()!=3 || a[1].dtype()!=uint32 || a[1].shape()!=Shape{8} || a[2].dtype()!=uint32 || a[2].size()!=1)

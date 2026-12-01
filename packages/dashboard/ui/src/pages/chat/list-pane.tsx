@@ -1,5 +1,5 @@
 import { Trash2 } from 'lucide-react';
-import { type ReactElement, type RefObject, useEffect, useMemo, useState } from 'react';
+import { type ReactElement, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { CompactField } from '../../components/arc-x/compact-field/compact-field';
 import { ConfirmPopover } from '../../components/arc-x/confirm-popover/confirm-popover';
@@ -12,6 +12,7 @@ import { SwapCell } from '../../components/arc-x/swap-cell/swap-cell';
 import { Alert } from '../../components/arc/alert/alert';
 import { Button } from '../../components/arc/button/button';
 import { SearchField } from '../../components/arc/search-field/search-field';
+import { useHostTime } from '../../lib/chat-host';
 import { CHAT, fill } from '../../lib/chat-strings';
 import { chatTitle } from '../../lib/chat-turns';
 import type { ChatHostState, ChatMode, ConversationRow } from '../../lib/chat-types';
@@ -30,7 +31,16 @@ import { useHomeDir } from '../../lib/home-dir';
 import { scratchShown, tildePath } from '../../lib/paths';
 import { deleteContent } from './conversation-actions';
 import type { FolderPick } from './drafts';
-import { nextFolded, readFolded, revealed, setShownAll, shownAll, toReveal, writeFolded } from './work/folds';
+import {
+  nextFolded,
+  nextShownAll,
+  readFolded,
+  readShownAll,
+  revealed,
+  toReveal,
+  writeFolded,
+  writeShownAll,
+} from './work/folds';
 
 export interface ListSource {
   rows: readonly ConversationRow[] | undefined;
@@ -52,7 +62,7 @@ export interface ListPaneProps {
   onRename: (item: ConversationItem) => void;
   onDeleted: (id: string) => void;
   onRetry: () => void;
-  /** A group's "+": the New Work screen with that folder, or with no folder. */
+  /** A folder header's "+": the New Work screen in that folder. */
   onNewIn: (pick: FolderPick) => void;
   /** The host's scratch root of Work without a folder; null while the host state is not known. */
   scratchRoot: string | null;
@@ -96,8 +106,38 @@ function deleteBlock(id: string, active: ChatHostState['active']): string | null
 
 /** The conversation list column: search over both workspaces, else Chat by day and Work by folder. */
 export function ListPane(props: ListPaneProps): ReactElement {
-  const { mode, active, raised, currentId, onNewIn } = props;
+  const { mode, active, raised, onNewIn } = props;
+  // A picked row is current at once and opens two frames later, so the click paints before the page draws the
+  // thread: an update made in the first frame can still join a render that frame paints.
+  const [picked, setPicked] = useState<string | null>(null);
+  const stopPick = useRef<(() => void) | null>(null);
+  const openNow = useRef(props.onOpen);
+  useLayoutEffect(() => {
+    openNow.current = props.onOpen;
+  });
+  useEffect(() => () => stopPick.current?.(), []);
+  const pick = (id: string): void => {
+    stopPick.current?.();
+    stopPick.current = null;
+    if (id === props.currentId || typeof requestAnimationFrame !== 'function') {
+      setPicked(null);
+      openNow.current(id);
+      return;
+    }
+    setPicked(id);
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        stopPick.current = null;
+        setPicked(null);
+        openNow.current(id);
+      });
+    });
+    stopPick.current = () => cancelAnimationFrame(frame);
+  };
+  const currentId = picked ?? props.currentId;
   const now = Date.now();
+  // Chat's day groups: a host push past midnight draws the list again.
+  useHostTime(now, (at) => new Date(at).toDateString());
   const home = useHomeDir();
   const root = scratchShown(props.scratchRoot, home);
   const own = mode === 'chat' ? props.chat : props.work;
@@ -109,7 +149,7 @@ export function ListPane(props: ListPaneProps): ReactElement {
   }, [props.chat, props.work, active, raised]);
 
   const [folded, setFolded] = useState(readFolded);
-  const [allKeys, setAllKeys] = useState(shownAll);
+  const [allKeys, setAllKeys] = useState(readShownAll);
   const keysNow = useMemo(() => new Set(items.work.map(placeKey)), [items.work]);
   const setFold = (key: string, open: boolean): void => {
     const next = nextFolded(folded, key, open, keysNow);
@@ -117,11 +157,9 @@ export function ListPane(props: ListPaneProps): ReactElement {
     writeFolded(next);
   };
   const setAll = (key: string, on: boolean): void => {
-    const next = new Set(allKeys);
-    if (on) next.add(key);
-    else next.delete(key);
-    setShownAll(next);
+    const next = nextShownAll(allKeys, key, on, keysNow);
     setAllKeys(next);
+    writeShownAll(next);
   };
   // Going to a conversation in a folded group opens that group; the window's first look does not.
   useEffect(() => {
@@ -146,36 +184,46 @@ export function ListPane(props: ListPaneProps): ReactElement {
   } else if (mode === 'chat') {
     groups = groupByDay(items.chat, now);
   } else {
-    groups = groupByFolder(items.work).map((group): ConversationGroup => {
+    const placed = groupByFolder(items.work);
+    groups = placed.flatMap((group): ConversationGroup[] => {
       const { key } = group;
+      if (key === NO_FOLDER_KEY || group.name === null) return [];
+      const { name } = group;
       const all = allKeys.has(key);
-      const { shown, hidden } = shownRows(group.items, all, currentId);
-      const long = hidden > 0 || (all && shownRows(group.items, false, currentId).hidden > 0);
-      const name = group.name ?? CHAT.folderNone;
-      const none = key === NO_FOLDER_KEY;
+      const long = shownRows(group.items, false, currentId).hidden > 0;
       const open = !folded.has(key);
-      return {
-        key,
-        label: null,
-        items: shown,
-        fold: {
-          open,
-          onToggle: () => setFold(key, !open),
-          count: group.items.length,
-          live: groupLive(group.items),
-          name,
-          hint: group.hint,
-          title: none ? fill(CHAT.list.noneTitle, { root }) : tildePath(key, home),
-          action: none
-            ? { label: CHAT.list.newNone, onPress: () => onNewIn({ kind: 'none' }) }
-            : {
-                label: fill(CHAT.list.newIn, { folder: spokenFolder({ name, hint: group.hint }) }),
-                onPress: () => onNewIn({ kind: 'folder', path: key }),
-              },
+      return [
+        {
+          key,
+          label: null,
+          items: shownRows(group.items, all, currentId).shown,
+          fold: {
+            open,
+            onToggle: () => setFold(key, !open),
+            count: group.items.length,
+            live: groupLive(group.items),
+            name,
+            hint: group.hint,
+            title: tildePath(key, home),
+            action: {
+              label: fill(CHAT.list.newIn, { folder: spokenFolder({ name, hint: group.hint }) }),
+              onPress: () => onNewIn({ kind: 'folder', path: key }),
+            },
+          },
+          more: long ? { all, onToggle: () => setAll(key, !all) } : undefined,
         },
-        more: long ? { hidden, onMore: () => setAll(key, true), onFewer: () => setAll(key, false) } : undefined,
-      };
+      ];
     });
+    const recents = placed.find((group) => group.key === NO_FOLDER_KEY);
+    if (recents !== undefined) {
+      groups.push({
+        key: NO_FOLDER_KEY,
+        label: CHAT.list.recents,
+        title: fill(CHAT.list.noneTitle, { root }),
+        inset: true,
+        items: recents.items,
+      });
+    }
   }
   const count = groups.reduce((sum, group) => sum + group.items.length, 0);
   const [emptyTitle, emptyText] = mode === 'work' ? CHAT.listEmptyWork : CHAT.listEmptyChat;
@@ -196,9 +244,9 @@ export function ListPane(props: ListPaneProps): ReactElement {
       <ConversationList
         label={CHAT.conversations}
         groups={groups}
-        currentId={props.currentId}
+        currentId={currentId}
         hrefFor={(id) => `/chat?c=${encodeURIComponent(id)}`}
-        onOpen={props.onOpen}
+        onOpen={pick}
         onRename={props.onRename}
         renderDelete={(item) => {
           const block = deleteBlock(item.id, active);

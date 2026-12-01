@@ -51,15 +51,15 @@ export function isFolderRequestId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 64;
 }
 
-/** What the folder is for: a Work folder, or the model files Locate uses. */
-export type FolderPurpose = 'work' | 'model';
+/** What the folder is for: a Work folder, the model files Locate uses, or a folder a Work message attaches. */
+export type FolderPurpose = 'work' | 'model' | 'attach';
 
 export function isFolderPurpose(value: unknown): value is FolderPurpose {
-  return value === 'work' || value === 'model';
+  return value === 'work' || value === 'model' || value === 'attach';
 }
 
 /**
- * The folder dialog of each purpose. Every option is fixed here: the page sends only a request id and one of the two
+ * The folder dialog of each purpose. Every option is fixed here: the page sends only a request id and one of the
  * purpose words, so it can never choose a path, a title, a default folder or dialog flags. The answer is the path the
  * user picked, or `null`. `showHiddenFiles` lets Locate reach `~/.lmstudio` and `~/.cache`.
  */
@@ -74,6 +74,12 @@ export const FOLDER_DIALOG_OPTIONS = {
     message: 'Choose the folder that holds the model files.',
     buttonLabel: 'Locate',
     properties: ['openDirectory', 'showHiddenFiles'],
+  },
+  attach: {
+    title: 'Add a folder',
+    message: 'Work reads this folder where it is. Nothing is copied.',
+    buttonLabel: 'Add',
+    properties: ['openDirectory'],
   },
 } as const;
 

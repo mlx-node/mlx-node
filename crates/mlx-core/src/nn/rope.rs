@@ -110,6 +110,34 @@ impl RoPE {
         self.periods.is_some()
     }
 
+    /// Number of leading head dimensions rotated by this layer.
+    pub fn dims(&self) -> i32 {
+        self.dims
+    }
+
+    /// Whether traditional interleaved pairing (`(2i, 2i+1)`) is used instead
+    /// of split-half pairing (`(i, i + dims/2)`).
+    pub fn traditional(&self) -> bool {
+        self.traditional
+    }
+
+    /// Base rotary frequency (`rope_theta`).
+    pub fn base(&self) -> f32 {
+        self.base
+    }
+
+    /// Position scale factor applied to token indices.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Whether this layer carries custom frequency periods or pre-rotation
+    /// scaling (e.g. YaRN or proportional RoPE), disqualifying plain
+    /// `base`/`scale` fused kernels.
+    pub fn has_custom_freqs(&self) -> bool {
+        self.periods.is_some() || self.rotated_scale.is_some()
+    }
+
     /// Apply `mlx_fast_rope_with_freqs` using `self.periods` and optional pre-rotation scale.
     fn freqs_rope(&self, x: &MxArray, offsets: &MxArray) -> Result<MxArray> {
         let Some(periods) = &self.periods else {

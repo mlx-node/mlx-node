@@ -108,8 +108,10 @@ impl GateRow {
 
 fn family_from_class(class: &str) -> Option<NativeGgufFamily> {
     match class {
+        "Qwen3Model" => Some(NativeGgufFamily::Qwen3),
         "Qwen35Model" => Some(NativeGgufFamily::Qwen35),
         "Qwen35MoeModel" => Some(NativeGgufFamily::Qwen35Moe),
+        "Qwen3MoeModel" => Some(NativeGgufFamily::Qwen3Moe),
         "Gemma4Model" => Some(NativeGgufFamily::Gemma4),
         "MuseGlimmerModel" => Some(NativeGgufFamily::MuseGlimmer),
         "ClefModel" => Some(NativeGgufFamily::Clef),

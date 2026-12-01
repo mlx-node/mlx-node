@@ -821,7 +821,7 @@ fn mark_posix_delete_on_close(file: &File) -> bool {
     }
     // Fall back to standard delete-on-close on volumes without POSIX unlink
     // support (e.g., FAT32/exFAT) while still holding the exclusive lock.
-    let basic = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let basic = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: `file` owns a valid Windows handle opened with `DELETE` access,
     // and `basic` is an initialized `FILE_DISPOSITION_INFO`.
     unsafe {

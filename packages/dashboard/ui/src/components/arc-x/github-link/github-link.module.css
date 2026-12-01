@@ -1,0 +1,96 @@
+/* The app's link look; a bare address adds github.com's state icon, with no box. */
+.link {
+  color: var(--accent-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* A ref that does not open: the app's dotted muted underline for words with more on hover or focus, not a link's. */
+.still {
+  color: inherit;
+  cursor: help;
+  text-decoration: underline dotted;
+  text-decoration-color: var(--text-muted);
+  text-underline-offset: 3px;
+}
+
+/* `#886`, `repo#886` and a GHSA id never break. */
+.id {
+  white-space: nowrap;
+}
+
+.glyph {
+  white-space: nowrap;
+  user-select: none;
+}
+
+/*
+ * A margin, not a space, so the underline does not run under the gap. Lowered so the glyph centres on the x-height
+ * of the text, and no taller than the font, so no line it sits in grows.
+ */
+.icon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-inline-end: 0.25em;
+  color: var(--text-secondary);
+  vertical-align: -0.14em;
+}
+
+.icon[data-tone='success'] {
+  color: var(--success);
+}
+
+.icon[data-tone='violet'] {
+  color: var(--tone-violet);
+}
+
+.icon[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.icon[data-tone='warning'] {
+  color: var(--warning);
+}
+
+.icon[data-tone='muted'] {
+  color: var(--text-muted);
+}
+
+/* A commit's sha, in the code font with no box, as github.com sets it; its own line box never taller than the text's. */
+.code {
+  font-family: var(--font-code);
+  font-size: calc(1em * 12 / 13);
+  letter-spacing: 0;
+  line-height: 1;
+}
+
+.hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+@keyframes github-link-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+/* The answer swaps the label for the title: the new words fade in, the width is not animated. */
+.words[data-fresh] {
+  animation: github-link-in var(--duration-standard) var(--ease-enter) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .words[data-fresh] {
+    animation: none;
+  }
+}

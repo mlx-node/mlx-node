@@ -44,7 +44,7 @@ export async function deepseekSearch(args: SearchArgs, ctx: AdapterContext): Pro
   return searchText('deepseek', raw, args.count, ctx.keys);
 }
 
-export async function deepseekFetch(url: string, ctx: AdapterContext): Promise<string> {
+export async function deepseekFetch(url: string, ctx: AdapterContext, offset = 0): Promise<string> {
   const reply = providerJson(
     await httpJson({
       fetch: ctx.fetch,
@@ -58,5 +58,5 @@ export async function deepseekFetch(url: string, ctx: AdapterContext): Promise<s
     (status) => (status === 403 ? 'blocked' : status === 404 ? 'no-content' : null),
   );
   if (!reply.ok) return formatErrorText(reply.code, 'deepseek');
-  return pageText('deepseek', url, reply.json.title, reply.json.content, ctx.keys);
+  return pageText('deepseek', url, reply.json.title, reply.json.content, ctx.keys, offset);
 }

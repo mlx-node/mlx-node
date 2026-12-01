@@ -11,6 +11,7 @@ import {
   NemotronHModel as NemotronHModelNative,
   Qwen3Tokenizer,
   Qwen3Model as Qwen3ModelNative,
+  Qwen3MoeModel as Qwen3MoeModelNative,
   Qwen35Model as Qwen35ModelNative,
   Qwen35MoeModel as Qwen35MoeModelNative,
   Qwen4ExpModel as Qwen4ExpModelNative,
@@ -23,6 +24,7 @@ import type {
   ChatStreamHandle,
   ChatStreamProgress,
   PerformanceMetrics,
+  PromptParts,
   ToolDefinition,
   ToolCallResult,
 } from '@mlx-node/core';
@@ -111,6 +113,8 @@ export interface ChatStreamFinal {
   reasoningCutAt?: number;
   reasoningCyclePeriod?: number;
   reasoningStrayCloses?: number;
+  /** The prompt's tokens by kind, from the terminal chunk; absent when native did not count the render. */
+  promptParts?: PromptParts;
 }
 
 export type ChatStreamEvent = ChatStreamDelta | ChatStreamFinal;
@@ -425,6 +429,9 @@ export async function* _runChatStream(
           }
           if (typeof chunk.reasoningStrayCloses === 'number') {
             finalEvent.reasoningStrayCloses = chunk.reasoningStrayCloses;
+          }
+          if (chunk.promptParts != null) {
+            finalEvent.promptParts = chunk.promptParts;
           }
           yield finalEvent;
           return;
@@ -908,6 +915,15 @@ export class MuseGlimmerModel extends makeStreamingModel(MuseGlimmerModelNative,
  */
 export class Qwen3Model extends makeStreamingModel(Qwen3ModelNative, FAMILY_ROWS.qwen3.streamOpts) {}
 
+/**
+ * Qwen3-MoE (sparse Mixture-of-Experts, text-only) model.
+ *
+ * Records its model path while retaining the native tokenizer-backed
+ * `applyChatTemplate` so both SafeTensors directories and bare `.gguf`
+ * checkpoints render through the loaded `Qwen3Tokenizer`.
+ */
+export class Qwen3MoeModel extends makeStreamingModel(Qwen3MoeModelNative, FAMILY_ROWS.qwen3_moe.streamOpts) {}
+
 // -------------------------------------------------------------------
 // Compile-time conformance check
 // -------------------------------------------------------------------
@@ -948,6 +964,7 @@ const FAMILY_WRAPPERS = {
   gemma4: { wrapper: Gemma4Model, native: Gemma4ModelNative },
   muse_glimmer: { wrapper: MuseGlimmerModel, native: MuseGlimmerModelNative },
   qwen3: { wrapper: Qwen3Model, native: Qwen3ModelNative },
+  qwen3_moe: { wrapper: Qwen3MoeModel, native: Qwen3MoeModelNative },
   qwen3_5: { wrapper: Qwen35Model, native: Qwen35ModelNative, vision: true },
   qwen3_5_moe: { wrapper: Qwen35MoeModel, native: Qwen35MoeModelNative, vision: true },
   qwen4_exp: { wrapper: Qwen4ExpModel, native: Qwen4ExpModelNative, vision: true },

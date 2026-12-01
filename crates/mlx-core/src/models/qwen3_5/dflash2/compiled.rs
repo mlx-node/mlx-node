@@ -7,7 +7,7 @@ use napi::bindgen_prelude::*;
 use super::cache::DFlash2ContextCache;
 use super::layers::{DraftLayerOutput, DraftResidual};
 use super::selector::SelectorPath;
-use super::spanned_head::{CachedDraftAf4G64, ResolvedDraftHead, SpannedDraftHeads};
+use super::spanned_head::{DraftAf4G64CacheEntry, ResolvedDraftHead, SpannedDraftHeads};
 use super::{DFlash2Model, EmbeddedLmHead};
 use crate::array::{DType, MxArray};
 use crate::models::quantized_linear::LinearProj;
@@ -65,7 +65,15 @@ pub(super) struct CompiledDraft {
     pub(super) disabled: AtomicBool,
     pub(super) prepared: AtomicBool,
     pub(super) spanned_heads: Mutex<Option<Arc<SpannedDraftHeads>>>,
-    pub(super) draft_af4g64: Mutex<Option<Arc<CachedDraftAf4G64>>>,
+    pub(super) draft_af4g64: Mutex<Option<DraftAf4G64CacheEntry>>,
+    /// Per-instance kill-switch disabling the optional draft-only `af4g64`
+    /// `lm_head` after startup KV-budget eviction so runtime proposals keep
+    /// using the exact target `lm_head` instead of reallocating ~247 MiB.
+    pub(super) draft_af4g64_disabled: AtomicBool,
+    /// Resident bytes of the currently accounted draft-only `af4g64` `lm_head`
+    /// already folded into `DFlash2Model::weight_bytes`, preventing double-counting
+    /// if `prebuild_draft_af4g64_head` is called repeatedly or after invalidation.
+    pub(super) draft_af4g64_accounted_bytes: AtomicU64,
     #[cfg(test)]
     pub(super) traces: AtomicU64,
 }
@@ -78,6 +86,8 @@ impl Default for CompiledDraft {
             prepared: AtomicBool::new(false),
             spanned_heads: Mutex::new(None),
             draft_af4g64: Mutex::new(None),
+            draft_af4g64_disabled: AtomicBool::new(false),
+            draft_af4g64_accounted_bytes: AtomicU64::new(0),
             #[cfg(test)]
             traces: AtomicU64::new(0),
         }

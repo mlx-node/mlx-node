@@ -716,6 +716,13 @@ describe('ModelRegistry.servedContext', () => {
       ) as SessionCapableModel;
       registry.register('hy4-direct', hy4);
 
+      class Qwen3MoeModel {}
+      const qwen3Moe = Object.assign(
+        Object.create(Qwen3MoeModel.prototype),
+        createMockSessionModel(),
+      ) as SessionCapableModel;
+      registry.register('qwen3-moe-direct', qwen3Moe);
+
       // Unknown identity modelType and bare plain-object mocks must still pin api_backend='messages'
       // without advertising reasoning_efforts.
       registry.register('bare-mock', createMockSessionModel());
@@ -765,6 +772,15 @@ describe('ModelRegistry.servedContext', () => {
           { value: 'max', label: 'Max' },
         ],
       });
+      expect(byId.get('qwen3-moe-direct')).toMatchObject({
+        owned_by: 'mlx-node',
+        api_backend: 'messages',
+        model_family: 'qwen3_moe',
+        reasoning_efforts: [
+          { value: 'none', label: 'Off' },
+          { value: 'high', label: 'High', default: true },
+        ],
+      });
       expect(byId.get('bare-mock')?.api_backend).toBe('messages');
       expect('reasoning_efforts' in byId.get('bare-mock')!).toBe(false);
       expect('model_family' in byId.get('bare-mock')!).toBe(false);
@@ -774,6 +790,7 @@ describe('ModelRegistry.servedContext', () => {
 
       expect(registry.modelFamily('Qwen3.8-27B-UD-Q4_K_XL')).toBe('qwen3_5');
       expect(registry.modelFamily('hy4-direct')).toBe('hy_v4_flash');
+      expect(registry.modelFamily('qwen3-moe-direct')).toBe('qwen3_moe');
       expect(registry.modelFamily('bare-mock')).toBeUndefined();
       expect(registry.modelFamily('foreign-model')).toBeUndefined();
       expect(registry.reasoningEfforts('Qwen3.8-27B-UD-Q4_K_XL')).toEqual(

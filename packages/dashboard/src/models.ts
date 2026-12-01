@@ -34,7 +34,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 import { matchFamily } from '@mlx-node/agent/catalog';
 import { isDraftOnlyConfig } from '@mlx-node/lm/draft-companion';
-import { readGgufArchitectureSync } from '@mlx-node/lm/gguf-metadata';
+import { readGgufDiscoveryMetadataSync, type GgufDiscoveryMetadata } from '@mlx-node/lm/gguf-metadata';
 import { bareGgufFamily, ggufSplitPartNames, isGgufCompanionName } from '@mlx-node/lm/model-discovery';
 import { ggufNames, ggufVariant } from '@mlx-node/lm/model-variant';
 
@@ -477,29 +477,44 @@ function ggufBuildLabel(builds: readonly string[]): string | undefined {
 }
 
 /** Header reads by path, kept while the file's `dev`, `ino`, size, `mtime` and `ctime` (a mode change) stay. */
-const ggufArchitectures = new Map<string, { stamp: string; architecture: string | null }>();
-const GGUF_ARCHITECTURE_CACHE_MAX = 256;
+type CachedGgufHeader = Pick<GgufDiscoveryMetadata, 'architecture' | 'isQwen3NonDense'>;
+const ggufHeaders = new Map<string, { stamp: string; header: CachedGgufHeader | null }>();
+const GGUF_HEADER_CACHE_MAX = 256;
 
-/** The `general.architecture` of the GGUF at `path` (a link followed), or `null` when its header cannot be read. */
-function ggufArchitecture(path: string): string | null {
-  let stamp: string;
+function ggufPartStamp(path: string): string | null {
   try {
     const stat = statSync(path, { bigint: true });
-    stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch {
     return null;
   }
-  const known = ggufArchitectures.get(path);
-  if (known?.stamp === stamp) return known.architecture;
-  let architecture: string | null;
-  try {
-    architecture = readGgufArchitectureSync(path);
-  } catch {
-    architecture = null;
+}
+
+/** The header classification of a GGUF (and any split siblings), or `null` when its header cannot be read. */
+function ggufHeader(dir: string, parts: readonly string[]): CachedGgufHeader | null {
+  const path = join(dir, parts[0]!);
+  const stamps: string[] = [];
+  for (const part of parts) {
+    const partStamp = ggufPartStamp(join(dir, part));
+    if (partStamp === null) return null;
+    stamps.push(partStamp);
   }
-  if (ggufArchitectures.size >= GGUF_ARCHITECTURE_CACHE_MAX) ggufArchitectures.clear();
-  ggufArchitectures.set(path, { stamp, architecture });
-  return architecture;
+  const stamp = stamps.join('|');
+  const known = ggufHeaders.get(path);
+  if (known?.stamp === stamp) return known.header;
+  let header: CachedGgufHeader | null;
+  try {
+    const metadata = readGgufDiscoveryMetadataSync(path);
+    header = {
+      architecture: metadata.architecture,
+      ...(metadata.isQwen3NonDense ? { isQwen3NonDense: true } : {}),
+    };
+  } catch {
+    header = null;
+  }
+  if (ggufHeaders.size >= GGUF_HEADER_CACHE_MAX) ggufHeaders.clear();
+  ggufHeaders.set(path, { stamp, header });
+  return header;
 }
 
 /**
@@ -524,8 +539,8 @@ function bareGgufFiles(modelDir: string): (GgufFile & { family: string })[] {
       continue;
     }
     if (existsSync(join(realDir, 'config.json'))) continue;
-    const architecture = ggufArchitecture(path);
-    const family = architecture === null ? undefined : bareGgufFamily(file.name, architecture);
+    const header = ggufHeader(dir, file.parts);
+    const family = header === null ? undefined : bareGgufFamily(file.name, header);
     if (family !== undefined) found.push({ ...file, family });
   }
   return found;

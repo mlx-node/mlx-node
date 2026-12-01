@@ -951,6 +951,7 @@ impl QianfanOCRInner {
             public_raw_text: Some(public_raw_text),
             cached_tokens: cached_tokens as u32,
             performance,
+            prompt_parts: None,
         })
     }
 
@@ -1163,6 +1164,7 @@ impl QianfanOCRInner {
                         cached_tokens: None,
                         performance: None,
                         is_reasoning: Some(is_reasoning),
+                        prompt_parts: None,
                     });
                 }
 
@@ -1336,6 +1338,7 @@ impl QianfanOCRInner {
                 cached_tokens: Some(cached_tokens as u32),
                 performance,
                 is_reasoning: None,
+                prompt_parts: None,
             });
 
             Ok(())
@@ -2019,6 +2022,7 @@ mod stream_progress_tests {
             cached_tokens: None,
             performance: None,
             is_reasoning: None,
+            prompt_parts: None,
         }
     }
 

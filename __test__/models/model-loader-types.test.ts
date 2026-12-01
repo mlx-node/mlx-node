@@ -9,6 +9,7 @@ import {
   type HarrierModel as NativeHarrierModel,
   type Lfm2Model as NativeLfm2Model,
   type QianfanOCRModel as NativeQianfanOCRModel,
+  type Qwen3MoeModel as NativeQwen3MoeModel,
   type SftEngineConfig,
 } from '@mlx-node/core';
 import {
@@ -47,6 +48,7 @@ function expectedTrainableToRegistry(model: ExpectedTrainableModel): TrainableMo
  */
 type NativeCoreLoadable =
   | NativeQwen3Model
+  | NativeQwen3MoeModel
   | NativeQwen35Model
   | NativeQwen35MoeModel
   | NativeGemma4Model

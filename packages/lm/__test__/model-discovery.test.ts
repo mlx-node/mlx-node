@@ -735,6 +735,184 @@ describe('discoverLocalChatModels', () => {
     ]);
   });
 
+  it('discovers standalone and split dense qwen3 and sparse qwen3_moe GGUFs across all quant variants', async () => {
+    const dir = modelsDir('qwen3-and-qwen3moe-gguf', {
+      'qwen3-dense/Qwen3-0.6B-Q4_K_M.gguf': minimalGguf('qwen3'),
+      'qwen3-dense/Qwen3-0.6B-UD-Q5_K_XL.gguf': minimalGguf('qwen3'),
+      'Qwen3-8B-UD-Q4_K_XL.gguf': minimalGguf('qwen3'),
+      'qwen3-moe/Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL.gguf': minimalGguf('qwen3moe'),
+      'qwen3-moe-split/UD-Q4_K_XL/Qwen3-235B-A22B-UD-Q4_K_XL-00001-of-00002.gguf': minimalGguf('qwen3moe'),
+      'qwen3-moe-split/UD-Q4_K_XL/Qwen3-235B-A22B-UD-Q4_K_XL-00002-of-00002.gguf': 'shard',
+    });
+    const found = await discoverLocalChatModels(dir);
+    expect(
+      found.map(({ name, path, modelType, contextWindow, format, supportsImages }) => ({
+        name,
+        path,
+        modelType,
+        contextWindow,
+        format,
+        supportsImages,
+      })),
+    ).toEqual([
+      {
+        name: 'Qwen3-0.6B-Q4_K_M',
+        path: join(dir, 'qwen3-dense', 'Qwen3-0.6B-Q4_K_M.gguf'),
+        modelType: 'qwen3',
+        contextWindow: 40960,
+        format: 'gguf',
+        supportsImages: false,
+      },
+      {
+        name: 'Qwen3-0.6B-UD-Q5_K_XL',
+        path: join(dir, 'qwen3-dense', 'Qwen3-0.6B-UD-Q5_K_XL.gguf'),
+        modelType: 'qwen3',
+        contextWindow: 40960,
+        format: 'gguf',
+        supportsImages: false,
+      },
+      {
+        name: 'Qwen3-235B-A22B-UD-Q4_K_XL',
+        path: join(dir, 'qwen3-moe-split', 'UD-Q4_K_XL', 'Qwen3-235B-A22B-UD-Q4_K_XL-00001-of-00002.gguf'),
+        modelType: 'qwen3_moe',
+        contextWindow: 262144,
+        format: 'gguf',
+        supportsImages: false,
+      },
+      {
+        name: 'Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL',
+        path: join(dir, 'qwen3-moe', 'Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL.gguf'),
+        modelType: 'qwen3_moe',
+        contextWindow: 262144,
+        format: 'gguf',
+        supportsImages: false,
+      },
+      {
+        name: 'Qwen3-8B-UD-Q4_K_XL',
+        path: join(dir, 'Qwen3-8B-UD-Q4_K_XL.gguf'),
+        modelType: 'qwen3',
+        contextWindow: 40960,
+        format: 'gguf',
+        supportsImages: false,
+      },
+    ]);
+  });
+
+  it('omits legacy Qwen3.5 hybrid and MoE GGUFs tagged general.architecture = "qwen3" from discovery', async () => {
+    const u32 = (value: number): Buffer => {
+      const buf = Buffer.alloc(4);
+      buf.writeUInt32LE(value);
+      return buf;
+    };
+    const u64 = (value: number): Buffer => {
+      const buf = Buffer.alloc(8);
+      buf.writeBigUInt64LE(BigInt(value));
+      return buf;
+    };
+    const str = (value: string): Buffer => {
+      const bytes = Buffer.from(value, 'utf8');
+      return Buffer.concat([u64(bytes.length), bytes]);
+    };
+    const buildGguf = (
+      metadata: ReadonlyArray<readonly [string, string | number]>,
+      tensors: ReadonlyArray<string> = [],
+    ): Buffer => {
+      const kv = metadata.map(([key, value]) =>
+        typeof value === 'string'
+          ? Buffer.concat([str(key), u32(8), str(value)])
+          : Buffer.concat([str(key), u32(4), u32(value)]),
+      );
+      const tensorInfos = tensors.map((name, index) =>
+        Buffer.concat([str(name), u32(2), u64(8), u64(8), u32(0), u64(index * 256)]),
+      );
+      return Buffer.concat([
+        Buffer.from('GGUF'),
+        u32(3),
+        u64(tensors.length),
+        u64(metadata.length),
+        ...kv,
+        ...tensorInfos,
+      ]);
+    };
+
+    const dir = modelsDir('qwen3-legacy-hybrid-filter', {
+      'Qwen3-0.6B-Q4_K_M.gguf': buildGguf(
+        [
+          ['general.architecture', 'qwen3'],
+          ['qwen3.block_count', 1],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+      'Legacy-Qwen35-Interval-Q4_K_M.gguf': buildGguf([
+        ['general.architecture', 'qwen3'],
+        ['qwen3.full_attention_interval', 4],
+      ]),
+      'Legacy-Qwen35-Ssm-Q4_K_M.gguf': buildGguf([
+        ['general.architecture', 'qwen3'],
+        ['qwen3.ssm.state_size', 128],
+      ]),
+      'Legacy-Qwen3-Moe-Tag-Q4_K_M.gguf': buildGguf([
+        ['general.architecture', 'qwen3'],
+        ['qwen3.expert_count', 128],
+      ]),
+      'Legacy-Qwen35-TensorOnly-Q4_K_M.gguf': buildGguf(
+        [
+          ['general.architecture', 'qwen3'],
+          ['qwen3.block_count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.1.attn_qkv.weight', 'blk.1.attn_gate.weight', 'blk.1.ssm_out.weight'],
+      ),
+      'stale-config/config.json': JSON.stringify({ model_type: 'qwen3' }),
+      'stale-config/Legacy-Hybrid-StaleConfig.gguf': buildGguf([
+        ['general.architecture', 'qwen3'],
+        ['qwen3.full_attention_interval', 4],
+      ]),
+      // 2-shard split legacy hybrid qwen3: shard 1 is clean dense, shard 2 omits
+      // general.architecture and carries hybrid/MoE descriptors.
+      'split-legacy-hybrid/Legacy-Split-Hybrid-Q4_K_M-00001-of-00002.gguf': buildGguf(
+        [
+          ['general.architecture', 'qwen3'],
+          ['qwen3.block_count', 2],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+      'split-legacy-hybrid/Legacy-Split-Hybrid-Q4_K_M-00002-of-00002.gguf': buildGguf(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.ssm_a', 'blk.1.attn_qkv.weight'],
+      ),
+      // 2-shard split dense qwen3 (shard 2 omits general.architecture, dense tensors only) stays discovered.
+      'split-dense-qwen3/Qwen3-Split-Dense-Q4_K_M-00001-of-00002.gguf': buildGguf(
+        [
+          ['general.architecture', 'qwen3'],
+          ['qwen3.block_count', 2],
+          ['split.no', 0],
+          ['split.count', 2],
+        ],
+        ['blk.0.attn_q.weight', 'blk.0.ffn_gate.weight'],
+      ),
+      'split-dense-qwen3/Qwen3-Split-Dense-Q4_K_M-00002-of-00002.gguf': buildGguf(
+        [
+          ['split.no', 1],
+          ['split.count', 2],
+        ],
+        ['blk.1.attn_q.weight', 'blk.1.ffn_gate.weight'],
+      ),
+    });
+
+    const failures: string[] = [];
+    const found = await discoverLocalChatModels(dir, { onEntryFailure: (_e, path) => failures.push(path) });
+    expect(failures).toEqual([]);
+    expect(found.map(({ name, modelType }) => ({ name, modelType }))).toEqual([
+      { name: 'Qwen3-0.6B-Q4_K_M', modelType: 'qwen3' },
+      { name: 'Qwen3-Split-Dense-Q4_K_M', modelType: 'qwen3' },
+    ]);
+  });
+
   it('parses split GGUF part names without a pattern', () => {
     expect(ggufSplitPart('M-UD-Q4_K_XL-00002-of-00003.GGUF')).toEqual({ stem: 'M-UD-Q4_K_XL', part: 2, total: 3 });
     expect(ggufSplitPart('M-00004-of-00003.gguf')).toBeNull();
@@ -1504,9 +1682,16 @@ describe('bareGgufFamily — a GGUF with no config.json beside it', () => {
     },
   );
 
-  it('names the family of Hy4-flash and Qwen3.8-Flash-Next, and none for an asset-requiring family', () => {
+  it('names the family of Hy4-flash, Qwen3.8-Flash-Next, Qwen3 and Qwen3-MoE, and none for an asset-requiring family', () => {
     expect(bareGgufFamily('Hy4-flash-Q4_K_M-00001-of-00002.gguf', 'hy_v4_flash')).toBe('hy_v4_flash');
     expect(bareGgufFamily('Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf', 'qwen4exp')).toBe('qwen4_exp');
+    expect(bareGgufFamily('Qwen3-0.6B-Q4_K_M.gguf', 'qwen3')).toBe('qwen3');
+    expect(bareGgufFamily('Qwen3-0.6B-Q4_K_M.gguf', { architecture: 'qwen3' })).toBe('qwen3');
+    expect(
+      bareGgufFamily('Legacy-Qwen35-Q4_K_M.gguf', { architecture: 'qwen3', isQwen3NonDense: true }),
+    ).toBeUndefined();
+    expect(bareGgufFamily('Qwen3-30B-A3B-Instruct-2507-UD-Q4_K_XL.gguf', 'qwen3moe')).toBe('qwen3_moe');
+    expect(bareGgufFamily('Qwen3-235B-A22B-UD-Q4_K_XL-00001-of-00002.gguf', 'qwen3moe')).toBe('qwen3_moe');
     expect(bareGgufFamily('gemma-4-UD-Q4_K_XL.gguf', 'gemma4')).toBeUndefined();
     expect(bareGgufFamily('Model-Q4_K_M.gguf', 'llama')).toBeUndefined();
     expect(bareGgufFamily('Hy4-flash-Q4_K_M-00002-of-00002.gguf', 'hy_v4_flash')).toBeUndefined();

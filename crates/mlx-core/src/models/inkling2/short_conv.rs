@@ -289,6 +289,9 @@ impl StreamShortConvTape {
     /// Compute the exact `[history_len, C]` rolling ShortConv history after committing `keep`
     /// tokens (`0 <= keep <= rows.shape()[0]`).
     pub fn commit_prefix(&self, keep: usize) -> Result<MxArray> {
+        if keep == 0 {
+            return Ok(self.hist_before.clone());
+        }
         let hist_len = self.hist_before.shape_at(0)? as usize;
         let total_rows = self.rows.shape_at(0)? as usize;
         let c = self.rows.shape_at(1)?;
@@ -296,9 +299,6 @@ impl StreamShortConvTape {
             return Err(Error::from_reason(format!(
                 "StreamShortConvTape::commit_prefix: keep={keep} exceeds verified rows={total_rows}"
             )));
-        }
-        if keep == 0 {
-            return Ok(self.hist_before.clone());
         }
         if keep >= hist_len {
             let start = (keep - hist_len) as i64;
@@ -333,16 +333,13 @@ impl StreamShortConvTape {
         is_contiguous: bool,
         hoisted_idx: Option<&MxArray>,
     ) -> Result<MxArray> {
-        if is_contiguous {
+        if is_contiguous || accepted_nodes.is_empty() {
             return self.commit_prefix(accepted_nodes.len());
         }
         let hist_len = self.hist_before.shape_at(0)? as usize;
         let total_rows = self.rows.shape_at(0)? as usize;
         let c = self.rows.shape_at(1)?;
         let keep = accepted_nodes.len();
-        if keep == 0 {
-            return Ok(self.hist_before.clone());
-        }
         for &node in accepted_nodes {
             if (node as usize) >= total_rows {
                 return Err(Error::from_reason(format!(
@@ -411,6 +408,9 @@ impl StreamShortConvTape {
         accepted_rows: &[usize],
         hoisted_idx: Option<&MxArray>,
     ) -> Result<MxArray> {
+        if accepted_rows.is_empty() {
+            return Ok(self.hist_before.clone());
+        }
         let hist_len = self.hist_before.shape_at(0)? as usize;
         let total_rows = self.rows.shape_at(0)? as usize;
         let c = self.rows.shape_at(1)?;
@@ -428,9 +428,6 @@ impl StreamShortConvTape {
             }
         }
         let keep = accepted_rows.len();
-        if keep == 0 {
-            return Ok(self.hist_before.clone());
-        }
         if accepted_rows.iter().enumerate().all(|(d, &row)| row == d) {
             return self.commit_prefix(keep);
         }
@@ -573,17 +570,35 @@ pub struct Inkling2ShortConvTape {
     pub visits: Vec<VisitShortConvTape>,
 }
 
-/// Batch-commit a homogeneous channel-width group of `k=4` ShortConv rollback tapes on CUDA
-/// (`<= 96` streams per single kernel launch -> guarantees contiguous `[3, C]` BF16 outputs with
-/// zero `copy_g_nd` or per-stream gathers). Returns `Ok(false)` off CUDA or on non-uniform /
-/// non-BF16 inputs so callers fall back cleanly per stream.
-fn try_commit_stream_group_cuda(
+/// Returns `true` when either the CUDA or Metal batched `k=4` ShortConv tape commit kernel
+/// is available on this host.
+#[inline]
+fn batched_commit_backend_available() -> bool {
+    if crate::kernels::inkling2::available() {
+        return true;
+    }
+    // SAFETY: nullary runtime availability query that catches internally.
+    unsafe { mlx_sys::mlx_metal_is_available() }
+}
+
+/// Batch-commit a homogeneous channel-width group of `k=4` ShortConv rollback tapes on GPU
+/// (CUDA or Metal: `<= 96` streams per single MLX graph primitive -> guarantees contiguous
+/// `[3, C]` BF16 outputs with zero `copy_g_nd` or per-stream gathers). Returns `Ok(false)` off
+/// GPU or on non-uniform / non-BF16 inputs so callers fall back cleanly per stream.
+fn try_commit_stream_group_gpu(
     streams: &mut [(&StreamShortConvTape, &mut MxArray)],
     nodes_arr: Option<&MxArray>,
     accepted_nodes: Option<&[u32]>,
     contiguous_keep: usize,
 ) -> Result<bool> {
-    if !crate::kernels::inkling2::available() || streams.is_empty() {
+    let use_cuda = crate::kernels::inkling2::available();
+    // SAFETY: nullary runtime availability query that catches internally.
+    let use_metal = !use_cuda && unsafe { mlx_sys::mlx_metal_is_available() };
+    if (!use_cuda && !use_metal)
+        || streams.is_empty()
+        || (nodes_arr.is_none() && contiguous_keep == 0)
+        || accepted_nodes.is_some_and(|nodes| nodes.is_empty())
+    {
         return Ok(false);
     }
     let first_h = streams[0].0.hist_before.shape()?;
@@ -601,7 +616,7 @@ fn try_commit_stream_group_cuda(
     let expected_t = first_r[0];
     let expected_t_usize = expected_t as usize;
 
-    // Validate bounds BEFORE launching CUDA so invalid indices error identically to the CPU path.
+    // Validate bounds BEFORE launching GPU so invalid indices error identically to the CPU path.
     if let Some(nodes) = accepted_nodes {
         for &node in nodes {
             if (node as usize) >= expected_t_usize {
@@ -637,13 +652,22 @@ fn try_commit_stream_group_cuda(
     for chunk in streams.chunks(MAX_CHUNK) {
         let h_refs: Vec<&MxArray> = chunk.iter().map(|(t, _)| &t.hist_before).collect();
         let r_refs: Vec<&MxArray> = chunk.iter().map(|(t, _)| &t.rows).collect();
-        let Some(outs) = crate::kernels::inkling2::commit_short_conv_tapes_cuda(
-            &h_refs,
-            &r_refs,
-            nodes_arr,
-            contiguous_keep,
-        )?
-        else {
+        let outs_opt = if use_cuda {
+            crate::kernels::inkling2::commit_short_conv_tapes_cuda(
+                &h_refs,
+                &r_refs,
+                nodes_arr,
+                contiguous_keep,
+            )?
+        } else {
+            super::kernels::inkling2_commit_short_conv_tapes(
+                &h_refs,
+                &r_refs,
+                nodes_arr,
+                contiguous_keep,
+            )?
+        };
+        let Some(outs) = outs_opt else {
             return Ok(false);
         };
         if outs.len() != chunk.len() {
@@ -669,9 +693,9 @@ impl Inkling2ShortConvTape {
 
     /// Commit ONLY the accepted prefix (`0..=verify_rows`) into `state` across all 48 visits.
     ///
-    /// On CUDA (`kernel_size == 4`), batches all `k` + `v` (`C=1024`, 96 streams) into 1 launch
-    /// and all `attn_post` + `mlp_post` (`C=2304`, 96 streams) into 1 launch — guaranteeing
-    /// contiguous `[3, C]` histories with zero `copy_g_nd` on the next step.
+    /// On GPU (CUDA or Metal, `kernel_size == 4`), batches all `k` + `v` (`C=1024`, 96 streams)
+    /// into 1 primitive and all `attn_post` + `mlp_post` (`C=2304`, 96 streams) into 1 primitive —
+    /// guaranteeing contiguous `[3, C]` histories with zero `copy_g_nd` on the next step.
     pub fn commit_prefix(&self, keep: usize, state: &mut Inkling2ShortConvState) -> Result<()> {
         if self.visits.len() != state.visits.len() {
             return Err(Error::from_reason(format!(
@@ -680,7 +704,16 @@ impl Inkling2ShortConvTape {
                 state.visits.len()
             )));
         }
-        if crate::kernels::inkling2::available() && state.kernel_size == 4 {
+        // Full rollback (`keep == 0`) must restore the original `hist_before` handles directly
+        // without entering the GPU batched commit primitive, whose MLX graph inputs capture
+        // `tape.rows` (rejected unevaluated verify work whose KV slots may already be freed).
+        if keep == 0 {
+            for (tape_v, state_v) in self.visits.iter().zip(state.visits.iter_mut()) {
+                tape_v.commit_prefix(0, state_v)?;
+            }
+            return Ok(());
+        }
+        if batched_commit_backend_available() && state.kernel_size == 4 {
             let mut kv_streams: Vec<(&StreamShortConvTape, &mut MxArray)> =
                 Vec::with_capacity(self.visits.len() * 2);
             let mut hidden_streams: Vec<(&StreamShortConvTape, &mut MxArray)> =
@@ -700,14 +733,14 @@ impl Inkling2ShortConvTape {
                 }
             }
             if !kv_streams.is_empty()
-                && !try_commit_stream_group_cuda(&mut kv_streams, None, None, keep)?
+                && !try_commit_stream_group_gpu(&mut kv_streams, None, None, keep)?
             {
                 for (t, dst) in kv_streams {
                     *dst = t.commit_prefix(keep)?;
                 }
             }
             if !hidden_streams.is_empty()
-                && !try_commit_stream_group_cuda(&mut hidden_streams, None, None, keep)?
+                && !try_commit_stream_group_gpu(&mut hidden_streams, None, None, keep)?
             {
                 for (t, dst) in hidden_streams {
                     *dst = t.commit_prefix(keep)?;
@@ -781,9 +814,9 @@ impl Inkling2ShortConvTape {
 
     /// Commit an arbitrary accepted tree path `accepted_nodes` into `state` across all 48 visits.
     ///
-    /// On CUDA (`kernel_size == 4`), batches all 96 `k`/`v` streams into 1 launch and all 96
-    /// `attn_post`/`mlp_post` streams into 1 launch (both contiguous prefix & non-contiguous
-    /// tree branches), eliminating 196 gather kernels + 40 `copy_g_nd` copies.
+    /// On GPU (CUDA or Metal, `kernel_size == 4`), batches all 96 `k`/`v` streams into 1 primitive
+    /// and all 96 `attn_post`/`mlp_post` streams into 1 primitive (both contiguous prefix &
+    /// non-contiguous tree branches), eliminating 196 gather kernels + 40 `copy_g_nd` copies.
     pub fn commit_tree(
         &self,
         accepted_nodes: &[u32],
@@ -800,7 +833,7 @@ impl Inkling2ShortConvTape {
         if is_contiguous || accepted_nodes.is_empty() {
             return self.commit_prefix(accepted_nodes.len(), state);
         }
-        if crate::kernels::inkling2::available() && state.kernel_size == 4 {
+        if batched_commit_backend_available() && state.kernel_size == 4 {
             let mut idx_i32 = Vec::with_capacity(accepted_nodes.len());
             for &node in accepted_nodes {
                 idx_i32.push(i32::try_from(node).map_err(|_| {
@@ -829,7 +862,7 @@ impl Inkling2ShortConvTape {
                 }
             }
             if !kv_streams.is_empty()
-                && !try_commit_stream_group_cuda(
+                && !try_commit_stream_group_gpu(
                     &mut kv_streams,
                     Some(&nodes_arr),
                     Some(accepted_nodes),
@@ -841,7 +874,7 @@ impl Inkling2ShortConvTape {
                 }
             }
             if !hidden_streams.is_empty()
-                && !try_commit_stream_group_cuda(
+                && !try_commit_stream_group_gpu(
                     &mut hidden_streams,
                     Some(&nodes_arr),
                     Some(accepted_nodes),
@@ -2119,6 +2152,132 @@ mod tests {
                     let mut bad = post_state.clone();
                     assert!(tape.commit_path(&[0, 3, 3], &mut bad).is_err());
                     assert!(tape.commit_path(&[0, 8], &mut bad).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_conv_keep_zero_rollback_preserves_hist_without_evaluating_lazy_rows() {
+        let num_visits = 48usize;
+        let kv_dim = 16usize;
+        let hidden = 32usize;
+        let verify_rows = 8usize;
+
+        let mut tape = Inkling2ShortConvTape::new(num_visits);
+        let zero_state =
+            Inkling2ShortConvState::new(num_visits, 4, kv_dim, hidden, DType::BFloat16).unwrap();
+
+        for (v_idx, tv) in tape.visits.iter_mut().enumerate() {
+            let base_val = (v_idx as f32 + 1.0) * 0.125;
+            let make_stream = |c: usize, salt: f32| {
+                let h_vals: Vec<f32> = (0..(3 * c))
+                    .map(|i| base_val + salt - (i as f32) * 0.03125)
+                    .collect();
+                let hist_before = MxArray::from_float32(&h_vals, &[3, c as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                hist_before.eval();
+                assert!(
+                    hist_before.is_available(),
+                    "hist_before must start evaluated"
+                );
+
+                let r_vals: Vec<f32> = (0..(verify_rows * c))
+                    .map(|i| base_val + salt + (i as f32) * 0.0625)
+                    .collect();
+                let base = MxArray::from_float32(&r_vals, &[verify_rows as i64, c as i64])
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap();
+                let delta =
+                    MxArray::ones(&[verify_rows as i64, c as i64], Some(DType::BFloat16)).unwrap();
+                base.eval();
+                delta.eval();
+                let rows = base.add(&delta).unwrap();
+                assert!(
+                    !rows.is_available(),
+                    "verify rows must start as an unevaluated lazy graph node"
+                );
+                StreamShortConvTape { hist_before, rows }
+            };
+            tv.k = Some(make_stream(kv_dim, 1.0));
+            tv.v = Some(make_stream(kv_dim, 2.0));
+            tv.attn_post = Some(make_stream(hidden, 3.0));
+            tv.mlp_post = Some(make_stream(hidden, 4.0));
+        }
+
+        let mut state_prefix = zero_state.clone();
+        let mut state_tree_noncontig = zero_state.clone();
+        let mut state_tree_contig = zero_state.clone();
+        let mut state_linear = zero_state.clone();
+        let mut state_path = zero_state;
+
+        tape.commit_prefix(0, &mut state_prefix).unwrap();
+        tape.commit_tree(&[], false, &mut state_tree_noncontig)
+            .unwrap();
+        tape.commit_tree(&[], true, &mut state_tree_contig).unwrap();
+        tape.commit_prefix_after_linear_forward(0, &mut state_linear)
+            .unwrap();
+        tape.commit_path(&[], &mut state_path).unwrap();
+
+        let states = [
+            ("commit_prefix(0)", &state_prefix),
+            ("commit_tree(&[], false)", &state_tree_noncontig),
+            ("commit_tree(&[], true)", &state_tree_contig),
+            ("commit_prefix_after_linear_forward(0)", &state_linear),
+            ("commit_path(&[])", &state_path),
+        ];
+
+        // Evaluate all restored state arrays; none may pull `tape.rows` into the MLX graph.
+        let mut restored_refs: Vec<&MxArray> = Vec::with_capacity(states.len() * num_visits * 4);
+        for (_, st) in &states {
+            for sv in &st.visits {
+                restored_refs.push(&sv.k);
+                restored_refs.push(&sv.v);
+                restored_refs.push(&sv.attn_post);
+                restored_refs.push(&sv.mlp_post);
+            }
+        }
+        MxArray::eval_arrays(&restored_refs).unwrap();
+
+        // Every rejected `tape.rows` tensor across all 48 visits x 4 streams must remain unevaluated.
+        for (v_idx, tv) in tape.visits.iter().enumerate() {
+            for (name, stream_tape) in [
+                ("k", tv.k.as_ref().unwrap()),
+                ("v", tv.v.as_ref().unwrap()),
+                ("attn_post", tv.attn_post.as_ref().unwrap()),
+                ("mlp_post", tv.mlp_post.as_ref().unwrap()),
+            ] {
+                assert!(
+                    !stream_tape.rows.is_available(),
+                    "keep==0 rollback must not capture or evaluate rejected verify rows (visit={v_idx} stream={name})"
+                );
+            }
+        }
+
+        // Every restored state must match `hist_before` bit-for-bit across all 48 visits x 4 streams.
+        for (label, st) in &states {
+            for (v_idx, (tv, sv)) in tape.visits.iter().zip(st.visits.iter()).enumerate() {
+                for (name, stream_tape, got) in [
+                    ("k", tv.k.as_ref().unwrap(), &sv.k),
+                    ("v", tv.v.as_ref().unwrap(), &sv.v),
+                    ("attn_post", tv.attn_post.as_ref().unwrap(), &sv.attn_post),
+                    ("mlp_post", tv.mlp_post.as_ref().unwrap(), &sv.mlp_post),
+                ] {
+                    let g = got.astype(DType::Float32).unwrap().to_float32().unwrap();
+                    let w = stream_tape
+                        .hist_before
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .to_float32()
+                        .unwrap();
+                    assert_eq!(
+                        g.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        w.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "{label}: visit={v_idx} stream={name} mismatch vs hist_before"
+                    );
                 }
             }
         }

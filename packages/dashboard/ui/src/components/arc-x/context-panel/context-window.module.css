@@ -1,0 +1,136 @@
+/* The wide popover. [data-state] outranks Arc's `.content` max-width by specificity, not by import order. */
+.popover[data-state] {
+  display: flex;
+  width: min(40rem, calc(100vw - 20px));
+  max-width: min(40rem, calc(100vw - 20px));
+  max-height: var(--radix-popover-content-available-height);
+  flex-direction: column;
+  padding: 0;
+}
+
+.scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.viewport {
+  --focus-outline-offset: -2px;
+  padding: var(--space-4);
+}
+
+/* Compact now comes after the grid in the DOM (legend rows first in tab order) and sits on the head row. */
+.root {
+  container: context-window / inline-size;
+  display: grid;
+  min-width: 0;
+  grid-template-areas:
+    'head action'
+    'body body'
+    'usage usage';
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+}
+
+.head {
+  grid-area: head;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+.body {
+  grid-area: body;
+  min-width: 0;
+}
+
+.action {
+  display: flex;
+  grid-area: action;
+  justify-self: end;
+}
+
+.compact[aria-disabled='true'] {
+  border-color: var(--border);
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.notes {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.note {
+  margin: 0;
+}
+
+.slot:empty {
+  display: none;
+}
+
+.status {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1-5);
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.status > svg {
+  flex: none;
+  color: var(--warning);
+}
+
+.busyLabel {
+  color: var(--text-secondary);
+}
+
+.usage {
+  display: grid;
+  grid-area: usage;
+  min-width: 0;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.title {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+/* KeyValue's auto-fit would give 3 + 2; the five values sit in one row and Read takes the rest. */
+.usage > .kv[data-layout='grid'] {
+  grid-template-columns: max-content max-content minmax(0, 1fr) max-content max-content;
+  column-gap: var(--space-5);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The same width as CellGrid's beside-to-stack query, so the legend and the usage values switch together. */
+@container context-window (max-width: 28rem) {
+  .usage > .kv[data-layout='grid'] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .usage > .kv > :nth-child(3) {
+    grid-column: 1 / -1;
+  }
+}

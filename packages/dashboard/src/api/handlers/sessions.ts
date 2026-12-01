@@ -1,10 +1,12 @@
 import { type AgentSessionsReader, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT } from '../../agent-sessions/reader.js';
 import { instantKey } from '../../agent-sessions/summary.js';
 import type {
+  PromptPictureAnswer,
   SessionDetailResponse,
   SessionListQuery,
   SessionListResponse,
   SessionPictureResponse,
+  SessionPromptPicturesResponse,
   SessionRow,
 } from '../../agent-sessions/types.js';
 import {
@@ -14,10 +16,11 @@ import {
   SessionWriteError,
   validateRenameTitle,
 } from '../../agent-sessions/writes.js';
+import { LIVE_PICTURES_PREFIX, pictureKey, PROMPT_PICTURES_MAX } from '../../chat/attachment-rule.js';
 import { workIds } from '../../chat/index-file.js';
 import type { ApiRequest, WorkerApiContext } from '../context.js';
 import { queryInt, requireBody } from '../context.js';
-import { ApiError } from '../errors.js';
+import { ApiError, failure, type ApiResponse } from '../errors.js';
 
 function toApiError(err: unknown): unknown {
   if (!(err instanceof SessionWriteError)) return err;
@@ -122,6 +125,132 @@ export function handleSessionPicture(ctx: WorkerApiContext, req: ApiRequest): Se
     case 'too-large':
       throw ApiError.payloadTooLarge('This picture is too large to show');
   }
+}
+
+/** One picture a prompt-pictures key names: a stored prompt's (`p<n>.<block>`) or a live message's. */
+export type PictureKey = { key: string; block: number } & (
+  | { kind: 'disk'; prompt: number }
+  | { kind: 'live'; ref: string }
+);
+
+/** The pattern `routePatternFor` gives the prompt-pictures route. */
+export const PROMPT_PICTURES_ROUTE = 'GET /api/sessions/:id/prompt-pictures';
+
+function isLowerHex(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66);
+}
+
+/** A lowercase UUID as `randomUUID` writes it: 8-4-4-4-12 hex digits. */
+function isUuid(text: string): boolean {
+  if (text.length !== 36) return false;
+  for (let i = 0; i < text.length; i++) {
+    const dash = i === 8 || i === 13 || i === 18 || i === 23;
+    if (dash ? text.charCodeAt(i) !== 0x2d : !isLowerHex(text.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+/** `<ref>.<block>`, split at the last dot; null for anything else. */
+function parsePictureKey(key: string): PictureKey | null {
+  const dot = key.lastIndexOf('.');
+  if (dot === -1) return null;
+  const ref = key.slice(0, dot);
+  const block = indexParam(key.slice(dot + 1));
+  if (block === null) return null;
+  if (ref.startsWith(LIVE_PICTURES_PREFIX)) {
+    return isUuid(ref.slice(LIVE_PICTURES_PREFIX.length)) ? { key, block, kind: 'live', ref } : null;
+  }
+  if (!ref.startsWith('p')) return null;
+  const prompt = indexParam(ref.slice(1));
+  return prompt === null ? null : { key, block, kind: 'disk', prompt };
+}
+
+/** `keys`: 1 to {@link PROMPT_PICTURES_MAX} picture keys split at commas; else the sentence a 400 says. */
+export function parsePictureKeys(text: string | null): PictureKey[] | string {
+  if (text === null || text === '') return 'keys must name at least one picture';
+  const parts = text.split(',');
+  if (parts.length > PROMPT_PICTURES_MAX) return `keys must name at most ${PROMPT_PICTURES_MAX} pictures`;
+  const keys: PictureKey[] = [];
+  for (const part of parts) {
+    const key = parsePictureKey(part);
+    if (key === null) return `keys holds a bad picture key: ${part.slice(0, 64)}`;
+    keys.push(key);
+  }
+  return keys;
+}
+
+function readKeys(query: URLSearchParams): PictureKey[] {
+  const keys = parsePictureKeys(query.get('keys'));
+  if (typeof keys === 'string') throw ApiError.badRequest(keys);
+  return keys;
+}
+
+/**
+ * `?keys=p3.0,p3.2,…`: pictures of the session's typed prompts, from either agent home, in one read. A live key is
+ * `no-key` here: only the host holds those (see {@link answerPromptPictures}).
+ */
+export function handleSessionPromptPictures(ctx: WorkerApiContext, req: ApiRequest): SessionPromptPicturesResponse {
+  const keys = readKeys(req.query);
+  const id = req.params.id;
+  const wanted = keys.flatMap((k) => (k.kind === 'disk' ? [{ prompt: k.prompt, block: k.block }] : []));
+  let read = ctx.agentSessions.promptPictures(id, wanted);
+  if (!read.ok) read = ctx.chatSessions.promptPictures(id, wanted);
+  if (!read.ok) throw ApiError.notFound(`Session ${id} not found`);
+  const found = read.pictures;
+  let next = 0;
+  const pictures = keys.map((k): PromptPictureAnswer => {
+    if (k.kind === 'live') return { key: k.key, error: 'no-key' };
+    const picture = found[next++]!;
+    return picture.ok
+      ? { key: k.key, mediaType: picture.mediaType, data: picture.data }
+      : { key: k.key, error: picture.error };
+  });
+  return { pictures };
+}
+
+/** A picture of a message the host sent in this app run: its bytes, the disk ref it moved to, or null when not held. */
+export type LivePicture = { mediaType: string; data: string } | { disk: string } | null;
+
+/**
+ * The prompt-pictures route as the host answers it: live keys from `live`, the rest (and live pictures that moved to
+ * disk) read on the worker by `disk` in one call, given the disk keys joined by commas. Answers in key order.
+ */
+export async function answerPromptPictures(
+  query: URLSearchParams,
+  live: (ref: string, block: number) => LivePicture,
+  disk: (keys: string) => Promise<ApiResponse>,
+): Promise<ApiResponse> {
+  const keys = parsePictureKeys(query.get('keys'));
+  if (typeof keys === 'string') return failure('E_BAD_REQUEST', keys);
+  const answers: Array<PromptPictureAnswer | { key: string; ask: string }> = [];
+  let held = false;
+  for (const k of keys) {
+    if (k.kind === 'disk') {
+      answers.push({ key: k.key, ask: k.key });
+      continue;
+    }
+    const picture = live(k.ref, k.block);
+    if (picture !== null && 'disk' in picture) answers.push({ key: k.key, ask: pictureKey(picture.disk, k.block) });
+    else {
+      held = true;
+      answers.push(picture === null ? { key: k.key, error: 'no-key' } : { key: k.key, ...picture });
+    }
+  }
+  const asks = [...new Set(answers.flatMap((a) => ('ask' in a ? [a.ask] : [])))];
+  let read = new Map<string, PromptPictureAnswer>();
+  if (asks.length > 0) {
+    const response = await disk(asks.join(','));
+    if (!response.ok && !held) return response;
+    if (response.ok) {
+      const body = response.body as SessionPromptPicturesResponse;
+      read = new Map(body.pictures.map((p) => [p.key, p]));
+    }
+  }
+  const pictures = answers.map((a): PromptPictureAnswer => {
+    if (!('ask' in a)) return a;
+    return { ...(read.get(a.ask) ?? { error: 'not-found' }), key: a.key };
+  });
+  return { ok: true, status: 200, body: { pictures } satisfies SessionPromptPicturesResponse };
 }
 
 /** `?turn=<n>`: one turn as an agent timeline. Metadata only. */

@@ -1090,7 +1090,10 @@ impl DFlash2Model {
             let rows = max_len as i64 + 1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
             let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-                (head.forward_logits(&draft_hidden)?, head.spanned_layout())
+                (
+                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
+                    head.spanned_layout(),
+                )
             } else if crate::accelerator::cuda_ops_available() {
                 let draft_logits = match target_lm_head {
                     Some(head) => head.forward_logits(&draft_hidden)?,
@@ -1203,7 +1206,10 @@ impl DFlash2Model {
             let rows = max_len as i64 + 1;
             let draft_hidden = hidden.slice_axis(1, 1, rows)?;
             let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-                (head.forward_logits(&draft_hidden)?, head.spanned_layout())
+                (
+                    head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
+                    head.spanned_layout(),
+                )
             } else if target.project_proposals_only() || crate::accelerator::cuda_ops_available() {
                 // Project only the `block_size` proposal rows (skipping unused anchor
                 // row 0) when the target requests proposal-only logits (e.g. Metal
@@ -1447,7 +1453,7 @@ impl DFlash2Model {
         let rows = head_len as i64 + 1;
         let draft_hidden = hidden.slice_axis(1, 1, rows)?;
         let (hidden, logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-            let draft_logits = head.forward_logits(&draft_hidden)?;
+            let draft_logits = head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?;
             (draft_hidden, draft_logits, head.spanned_layout())
         } else if target.project_proposals_only() || crate::accelerator::cuda_ops_available() {
             // Project only the proposal rows (skipping unused anchor row 0) when
@@ -1629,9 +1635,15 @@ impl DFlash2Model {
             lane.context.observe_token(lane.anchor);
         }
 
-        // On CUDA, lanes with mismatched `wide_vocab` select different spanned vs
-        // full draft heads, so run each lane independently through `propose_with`.
-        if crate::accelerator::cuda_ops_available()
+        // Lanes with mismatched `wide_vocab` select different spanned vs full
+        // draft heads when adaptive spanned heads are active (CUDA, or Metal
+        // Inkling-2-Mini), so run each lane independently through `propose_with`.
+        let spanned_varies_by_wide_vocab = crate::accelerator::cuda_ops_available()
+            || (crate::accelerator::metal_ops_available()
+                && self.config.vocab_size == spanned_head::INKLING2_VOCAB_SIZE as usize
+                && spanned_head::spanned_head_enabled()
+                && spanned_head::draft_lm_head_q4_enabled());
+        if spanned_varies_by_wide_vocab
             && lanes
                 .windows(2)
                 .any(|w| w[0].context.wide_vocab() != w[1].context.wide_vocab())
@@ -1700,7 +1712,10 @@ impl DFlash2Model {
                 let rows = head_len as i64 + 1;
                 let draft_hidden = hidden.slice_axis(1, 1, rows)?;
                 let (draft_logits, spanned_layout) = if let Some(head) = draft_head.as_ref() {
-                    (head.forward_logits(&draft_hidden)?, head.spanned_layout())
+                    (
+                        head.forward_proposal_logits(&hidden, &draft_hidden, 1, rows)?,
+                        head.spanned_layout(),
+                    )
                 } else if target.project_proposals_only()
                     || crate::accelerator::cuda_ops_available()
                 {

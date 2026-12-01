@@ -1,6 +1,7 @@
 /**
- * The three GitHub routes through `createDashboardRuntime({ github })`, with a scripted `gh`: request checks, the
- * answer keyed by the strings sent, and the seam with the page's types (`ui/src/lib/github-types.ts`).
+ * The three GitHub routes through `createDashboardRuntime({ github })`, with a scripted `gh` and a scripted GitHub
+ * API: request checks, the answer keyed by the strings sent, and the seam with the page's types
+ * (`ui/src/lib/github-types.ts`).
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -17,14 +18,16 @@ import { createDashboardRuntime, type DashboardRuntime } from '../src/runtime.js
 import type * as Page from '../ui/src/lib/github-types.js';
 import { GH_REFS_MAX, GH_REFS_PARAM } from '../ui/src/lib/github-types.js';
 import {
-  apiError,
   fakeGh,
   type FakeGh,
   type FakeGhScript,
   GH,
-  issueOut,
+  json,
+  NO_ADVISORY,
+  NO_PULL,
   signedIn,
   signedOut,
+  TOKEN,
 } from './helpers/fake-gh.js';
 
 let base: string;
@@ -71,6 +74,9 @@ describe('GitHub routes: the page types', () => {
     expectTypeOf<Page.GhAuthState>().branded.toEqualTypeOf<Host.GhAuthState>();
     expectTypeOf<Page.GhRefsResponse>().branded.toEqualTypeOf<Host.GhRefsResponse>();
     expectTypeOf<Page.GhRefInfo>().branded.toEqualTypeOf<Host.GhRefInfo>();
+    expectTypeOf<Page.GhRefResult>().branded.toEqualTypeOf<Host.GhRefResult>();
+    expectTypeOf<Page.GhLabel>().branded.toEqualTypeOf<Host.GhLabel>();
+    expectTypeOf<Page.GhThreadDetail>().branded.toEqualTypeOf<Host.GhThreadDetail>();
     expectTypeOf<Page.GhRefKind>().branded.toEqualTypeOf<Host.GhRefKind>();
     expectTypeOf<Page.GhAuthKind>().branded.toEqualTypeOf<Host.GhAuthKind>();
     expectTypeOf<Page.GhAuthReason>().branded.toEqualTypeOf<Host.GhAuthReason>();
@@ -137,27 +143,29 @@ describe('POST /api/github/auth/recheck', () => {
 describe('GET /api/github/refs', () => {
   it('answers the page its GhRefsResponse, keyed by the strings sent', async () => {
     const gh = start({
-      api: (endpoint) =>
-        endpoint.endsWith('/security-advisories/GHSA-2mgv-3h6m-5c38')
-          ? {
-              ended: 'exit',
-              code: 0,
-              stdout: '{"severity":null,"state":"closed","summary":"Advisory request"}',
-              stderr: '',
-            }
-          : issueOut(),
+      rest: (url) =>
+        url.pathname.endsWith('/security-advisories/GHSA-2mgv-3h6m-5c38')
+          ? json({ severity: null, state: 'closed', summary: 'Advisory request' })
+          : json({ message: 'Not Found' }, 404),
     });
     const sent = ['Cli/CLI/pull/1', 'cli/cli/issue/1', 'napi-rs/napi-rs/advisory/GHSA-2mgv-3h6m-5c38'];
     const answer = await body<Page.GhRefsResponse>(runtime!.call({ method: 'GET', path: refsPath(sent) }));
-    expect(Object.keys(answer).sort()).toEqual(['auth', 'refs']);
+    expect(Object.keys(answer).sort()).toEqual(['auth', 'login', 'refs']);
     expect(answer.auth).toBe('signed-in');
     expect(Object.keys(answer.refs)).toEqual(sent);
-    const pull: Page.GhRefInfo | null | undefined = answer.refs['Cli/CLI/pull/1'];
-    expect(pull).toEqual({ kind: 'pull', status: 'open', title: 'Fix the scheduler deadlock' });
+    const pull: Page.GhRefResult | undefined = answer.refs['Cli/CLI/pull/1'];
+    expect(pull).toEqual({
+      status: 'rich',
+      info: { kind: 'pull', status: 'open', title: 'Fix the scheduler deadlock', ...NO_PULL },
+    });
     expect(answer.refs['cli/cli/issue/1']).toEqual(pull);
-    const advisory: Page.GhRefInfo | null | undefined = answer.refs['napi-rs/napi-rs/advisory/GHSA-2mgv-3h6m-5c38'];
-    expect(advisory).toEqual({ kind: 'advisory', status: 'closed', severity: null, title: 'Advisory request' });
-    expect(gh.apiRuns()).toBe(2);
+    const advisory: Page.GhRefResult | undefined = answer.refs['napi-rs/napi-rs/advisory/GHSA-2mgv-3h6m-5c38'];
+    expect(advisory).toEqual({
+      status: 'rich',
+      info: { kind: 'advisory', status: 'closed', severity: null, title: 'Advisory request', ...NO_ADVISORY },
+    });
+    expect([gh.graphCalls.length, gh.restRuns()]).toEqual([1, 1]);
+    expect(JSON.stringify(answer).includes(TOKEN)).toBe(false);
   });
 
   it('gives no entry to a value the scanner rejects, and keeps one entry per distinct string', async () => {
@@ -169,25 +177,29 @@ describe('GET /api/github/refs', () => {
       expect(Object.hasOwn(answer.refs, value)).toBe(false);
     }
     expect(Object.getPrototypeOf(answer.refs)).toBe(Object.prototype);
-    expect(gh.apiRuns()).toBe(1);
+    expect(gh.graphCalls).toHaveLength(1);
   });
 
-  it('answers every key null with no lookup when signed out', async () => {
+  it('answers every key unasked, with no request, when signed out', async () => {
     const gh = start({ auth: () => signedOut() });
     const answer = await body<Page.GhRefsResponse>(
       runtime!.call({ method: 'GET', path: refsPath(['o/r/pull/1', 'o/r/commit/abcdef0']) }),
     );
-    expect(answer).toEqual({ auth: 'signed-out', refs: { 'o/r/pull/1': null, 'o/r/commit/abcdef0': null } });
-    expect(gh.apiRuns()).toBe(0);
+    expect(answer).toEqual({
+      auth: 'signed-out',
+      login: null,
+      refs: { 'o/r/pull/1': { status: 'unasked' }, 'o/r/commit/abcdef0': { status: 'unasked' } },
+    });
+    expect(gh.requests).toHaveLength(0);
   });
 
-  it('gives a 404 ref the plain chip', async () => {
-    start({ api: () => apiError('404') });
+  it('answers a ref GitHub does not have as missing', async () => {
+    start({ graphql: () => json({ data: { r0: null }, errors: [{ type: 'NOT_FOUND', path: ['r0'] }] }) });
     const answer = await body<Page.GhRefsResponse>(runtime!.call({ method: 'GET', path: refsPath(['o/r/issue/404']) }));
-    expect(answer.refs).toEqual({ 'o/r/issue/404': null });
+    expect(answer.refs).toEqual({ 'o/r/issue/404': { status: 'missing' } });
   });
 
-  it(`takes 1 to ${String(GH_REFS_MAX)} values`, async () => {
+  it(`takes 1 to ${String(GH_REFS_MAX)} values, and asks GitHub once for ${String(GH_REFS_MAX)}`, async () => {
     const gh = start();
     const none = await runtime!.call({ method: 'GET', path: '/api/github/refs' });
     expect(none.status).toBe(400);
@@ -200,5 +212,7 @@ describe('GET /api/github/refs', () => {
       runtime!.call({ method: 'GET', path: refsPath(keys.slice(0, GH_REFS_MAX)) }),
     );
     expect(Object.keys(answer.refs)).toHaveLength(GH_REFS_MAX);
+    expect(gh.graphCalls).toHaveLength(1);
+    expect(gh.graphCalls[0]!.aliases).toHaveLength(GH_REFS_MAX);
   });
 });

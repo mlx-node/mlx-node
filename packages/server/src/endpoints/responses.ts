@@ -92,7 +92,7 @@ import {
   writeFallbackErrorSSE,
 } from '../transport-visibility.js';
 import { QUARANTINE_MESSAGE, requestFingerprint, type TurnJournal } from '../turn-journal.js';
-import { clientSessionOf, type TracedChatConfig } from '../turn-trace.js';
+import { stampClient, type TracedChatConfig } from '../turn-trace.js';
 import type {
   FunctionCallOutputItem,
   MessageOutputItem,
@@ -2297,8 +2297,7 @@ export async function handleCreateResponse(
     // Stamp the requesting alias so the shared model wrapper attributes the
     // turn to the name the client used, not the binding's first registration.
     (config as TracedChatConfig).modelAlias = body.model;
-    const clientSession = clientSessionOf(httpReq?.headers);
-    if (clientSession !== undefined) (config as TracedChatConfig).clientSession = clientSession;
+    stampClient(config as TracedChatConfig, httpReq?.headers);
 
     // Every tool message in the continuation delta must carry a
     // non-empty `tool_call_id`. Correctness-critical: the id-set gate

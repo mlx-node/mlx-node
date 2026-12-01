@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 
+import { createLaunchVisibility } from '../src/main/launch-visibility.js';
 import { createQuitHandler } from '../src/main/quit.js';
+import type { HandoffTarget } from '../src/main/single-instance.js';
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -96,5 +98,73 @@ describe('desktop quit', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(install).toHaveBeenCalledTimes(1);
     expect(options.forceExit).not.toHaveBeenCalled();
+  });
+
+  it('lets a macOS updater that becomes ready during shutdown own the restart while preserving relaunch intent', async () => {
+    const visibility = createLaunchVisibility();
+    const install = vi.fn();
+    const relaunch = vi.fn();
+    const quit = vi.fn();
+    const approved: HandoffTarget = {
+      execPath: '/Applications/Portato.app/Contents/MacOS/Portato',
+      version: '0.0.28',
+      size: 65_536,
+      mtimeMs: 1_700_000_000_000,
+    };
+
+    visibility.requestHandoff(approved);
+
+    const handler = createQuitHandler({
+      beginShutdown: () => visibility.beginShutdown(),
+      shutdown: vi.fn(() => Promise.resolve()),
+      deadlineMs: 14_000,
+      installUpdate: (completeQuit) => {
+        // Squirrel finishes staging during drain and claims the final quit with relaunchRequested=true.
+        completeQuit(install);
+        return true;
+      },
+      shouldRelaunch: () => visibility.takeRelaunchRequest(),
+      relaunch,
+      quit,
+      report: vi.fn(),
+    });
+
+    handler({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(install).toHaveBeenCalledWith(true);
+    expect(relaunch).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it('relaunches the approved handoff target when no updater update claims quit', async () => {
+    const visibility = createLaunchVisibility();
+    const relaunchedTargets: Array<HandoffTarget | null> = [];
+    const quit = vi.fn();
+    const approved: HandoffTarget = {
+      execPath: '/Applications/Portato.app/Contents/MacOS/Portato',
+      version: '0.0.28',
+      size: 65_536,
+      mtimeMs: 1_700_000_000_000,
+    };
+
+    visibility.requestHandoff(approved);
+
+    const handler = createQuitHandler({
+      beginShutdown: () => visibility.beginShutdown(),
+      shutdown: vi.fn(() => Promise.resolve()),
+      deadlineMs: 14_000,
+      installUpdate: () => false,
+      shouldRelaunch: () => visibility.takeRelaunchRequest(),
+      relaunch: () => {
+        relaunchedTargets.push(visibility.takeHandoffTarget());
+      },
+      quit,
+      report: vi.fn(),
+    });
+
+    handler({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(relaunchedTargets).toEqual([approved]);
+    expect(quit).toHaveBeenCalledTimes(1);
   });
 });

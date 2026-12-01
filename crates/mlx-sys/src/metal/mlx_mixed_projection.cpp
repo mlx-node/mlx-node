@@ -8,9 +8,9 @@
 #include "metal/mixed_projection/abi.h"
 
 #ifdef MLX_NODE_METAL_ENABLED
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #include "mlx_test_counters.h"
 #endif
@@ -158,18 +158,7 @@ class MixedProjection : public fast::Custom {
     // The tensor tile and packed weight readers use 16-byte vector loads.
     // A contiguous slice may still start inside its allocation: normalize
     // that offset as well as strides before binding any operand.
-    std::vector<array> a;
-    a.reserve(inputs.size());
-    for (const auto& input : inputs) {
-      if (input.flags().row_contiguous && input.offset() % 16 == 0) a.push_back(input);
-      else {
-        array contiguous(input.shape(), input.dtype(), nullptr, {});
-        contiguous.set_data(allocator::malloc(contiguous.nbytes()));
-        copy_gpu(input, contiguous, CopyType::General, s);
-        enc.add_temporary(contiguous);
-        a.push_back(std::move(contiguous));
-      }
-    }
+    auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
     for (auto& output : outputs) output.set_data(allocator::malloc(output.nbytes()));
     const unsigned last = p_.segments - 1;
     const unsigned partial_count = p_.partial_offset[last] + 8 * p_.columns[last] * p_.splits[last];

@@ -218,9 +218,19 @@ impl Linear {
         self.weight.clone()
     }
 
+    /// Borrow the weight matrix without cloning the underlying handle
+    pub fn weight_ref(&self) -> &MxArray {
+        &self.weight
+    }
+
     /// Get the bias vector (if present)
     pub fn get_bias(&self) -> Option<MxArray> {
         self.bias.clone()
+    }
+
+    /// Borrow the bias vector (if present) without cloning the underlying handle
+    pub fn bias_ref(&self) -> Option<&MxArray> {
+        self.bias.as_ref()
     }
 
     /// Whether this linear layer uses quantized weights

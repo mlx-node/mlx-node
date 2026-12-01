@@ -275,7 +275,8 @@ describe('the end swap and the window cap (T38)', () => {
 
   // Mutation: the late list from the file alone → the message the file never got is gone.
   it('a file that never holds the turn end gives, past the wait, the file and the kept lines past the seam', async () => {
-    const r = rig({ swapMaxMs: 50 });
+    // Kept lines must outlive the swap wait, as in production (30 s against 5 s); a 10 ms margin lost the race under load.
+    const r = rig({ swapMaxMs: 50, keepMs: 5_000 });
     r.running.add('c3');
     r.files.set('c3', fileOf('c3', [prompt(0)]));
     r.feed('c3', [prompt(0)]);

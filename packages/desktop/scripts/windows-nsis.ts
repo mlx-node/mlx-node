@@ -57,6 +57,8 @@ export const NSIS_MANIFEST_HEADER = '# portato-manifest-v1';
 export const NSIS_UNINSTALL_REG_KEY = `Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_NAME}`;
 export const NSIS_AUMID_REG_KEY = `Software\\Classes\\AppUserModelId\\${APP_ID}`;
 export const WINDOWS_EXECUTABLE_NAME = `${APP_NAME}.exe`;
+/** Legacy Windows executable name shipped by v0.0.21..v0.0.24 before the Portato rename. */
+export const LEGACY_WINDOWS_EXECUTABLE_NAME = 'mlx-node.exe';
 
 /** Windows keeps a handle on a just-run or just-written exe (AV scan, process teardown); rmSync retries EPERM/EBUSY only with maxRetries. */
 const STAGE_DIR_REMOVE = { recursive: true, force: true, maxRetries: 10, retryDelay: 250 } as const;
@@ -93,6 +95,22 @@ export const PS_KILL_RUNNING_SCRIPT =
 
 const PS_CHECK_RUNNING_B64 = Buffer.from(PS_CHECK_RUNNING_SCRIPT, 'utf16le').toString('base64');
 const PS_KILL_RUNNING_B64 = Buffer.from(PS_KILL_RUNNING_SCRIPT, 'utf16le').toString('base64');
+
+/**
+ * Compact PowerShell script (passed via `-EncodedCommand` with `$env:PI` = `$INSTDIR`,
+ * `$env:PF` = `Name='${APP_EXE}' OR Name='${LEGACY_APP_EXE}'`, and
+ * `$env:PM` = `\resources\app\package.json`) that exits 42 iff at least one running
+ * standalone copy of `Portato.exe` or legacy `mlx-node.exe` in the installing user's
+ * Windows session (`SessionId`) exists outside `$INSTDIR` and `*\WindowsApps\*` with
+ * a packaged Electron `resources\app\package.json` beside it, or exits 43 when none do.
+ * Uses `[IO.File]::Exists` (never `Test-Path`) so paths containing `[` / `]` never fail
+ * wildcard matching, and `-EA Stop` with non-1 sentinel codes so PS errors fail closed.
+ * (`StartsWith($d, 5)` uses `[StringComparison]::OrdinalIgnoreCase`.)
+ */
+export const PS_CHECK_OTHER_STANDALONE_SCRIPT =
+  "$s=(ps -id $PID).SI;$d=[IO.Path]::GetFullPath($env:PI).TrimEnd('\\')+'\\';if(gcim Win32_Process -EA Stop -f \"SessionId=$s AND ($env:PF)\"|?{($p=$_.ExecutablePath) -and !$p.StartsWith($d,5) -and $p -notlike '*\\WindowsApps\\*' -and [IO.File]::Exists((Split-Path $p)+$env:PM)}){exit 42};exit 43";
+
+const PS_CHECK_OTHER_STANDALONE_B64 = Buffer.from(PS_CHECK_OTHER_STANDALONE_SCRIPT, 'utf16le').toString('base64');
 
 const NSIS_HEADER_SIGNATURE = Buffer.from([
   0xef, 0xbe, 0xad, 0xde, 0x4e, 0x75, 0x6c, 0x6c, 0x73, 0x6f, 0x66, 0x74, 0x49, 0x6e, 0x73, 0x74,
@@ -437,6 +455,7 @@ export function renderNsisScript(options: RenderNsisScriptOptions): string {
     '',
     `!define APP_NAME "${escapeNsisString(APP_NAME)}"`,
     `!define APP_EXE "${escapeNsisString(WINDOWS_EXECUTABLE_NAME)}"`,
+    ...(hasInstallSection ? [`!define LEGACY_APP_EXE "${escapeNsisString(LEGACY_WINDOWS_EXECUTABLE_NAME)}"`] : []),
     `!define APP_ID "${escapeNsisString(APP_ID)}"`,
     `!define APP_PUBLISHER "${escapeNsisString(publisher)}"`,
     `!define APP_VERSION "${escapeNsisString(version)}"`,
@@ -547,6 +566,35 @@ export function renderNsisScript(options: RenderNsisScriptOptions): string {
 
   if (hasInstallSection) {
     lines.push(
+      '; In interactive installs, check BEFORE stopping $INSTDIR whether another standalone',
+      '; Portato.exe or legacy mlx-node.exe copy is running from a different folder in this',
+      '; Windows session (excluding $INSTDIR and Microsoft Store copies under WindowsApps)',
+      '; and ask the user to quit it cleanly from the system tray before retrying — never',
+      '; force-killing external copies. Silent installs (/S) skip this check so external',
+      '; copies are never blocked or terminated mid-work.',
+      '!macro StopOtherStandaloneApp',
+      '  ${IfNot} ${Silent}',
+      '    System::Call \'Kernel32::SetEnvironmentVariable(t "PI", t "$INSTDIR")\'',
+      '    System::Call `Kernel32::SetEnvironmentVariable(t "PF", t "Name=\'${APP_EXE}\' OR Name=\'${LEGACY_APP_EXE}\'")`',
+      '    System::Call \'Kernel32::SetEnvironmentVariable(t "PM", t "\\resources\\app\\package.json")\'',
+      '    stop_other_recheck:',
+      `    nsExec::Exec '"$SYSDIR\\WindowsPowerShell\\v1.0\\powershell.exe" -NoP -NonI -EP Bypass -Enc ${PS_CHECK_OTHER_STANDALONE_B64}'`,
+      '    Pop $0',
+      '    ${If} $0 == 42',
+      '      ${IfNot} ${Silent}',
+      '        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Another copy of ${APP_NAME} is currently running from a different folder (for example, an older or portable copy in the system tray).$\\r$\\n$\\r$\\nQuit it from the system tray so active downloads and caches finish cleanly, then click Retry to check again, or Cancel to abort." IDRETRY stop_other_recheck',
+      '      ${EndIf}',
+      '      Abort',
+      '    ${ElseIf} $0 != 43',
+      '      ${IfNot} ${Silent}',
+      '        MessageBox MB_ICONSTOP "Could not verify whether another copy of ${APP_NAME} is running. Please exit ${APP_NAME} manually and try again."',
+      '      ${EndIf}',
+      '      SetErrorLevel 1',
+      '      Abort',
+      '    ${EndIf}',
+      '  ${EndIf}',
+      '!macroend',
+      '',
       '; Refuse to overwrite an existing non-empty or unreadable folder that lacks our manifest.',
       '!macro AssertSafeInstallDir',
       '  ${IfNot} ${FileExists} "$INSTDIR\\${MANIFEST_FILE}"',
@@ -650,6 +698,7 @@ export function renderNsisScript(options: RenderNsisScriptOptions): string {
       'Section "Install"',
       '  SetRegView 64',
       '  !insertmacro AssertSafeInstallDir',
+      '  !insertmacro StopOtherStandaloneApp',
       '  !insertmacro StopRunningApp install',
       ...emitCleanManifestedFiles('install'),
       '',

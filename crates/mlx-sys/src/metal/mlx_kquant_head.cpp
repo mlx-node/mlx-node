@@ -7,9 +7,9 @@
 #include "mlx/transforms_impl.h"
 #include "mlx_kquant.h"
 #ifdef MLX_NODE_METAL_ENABLED
-#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx_metal_helpers.h"
 #include "mlx_paged_metallib.h"
 #endif
 #include <memory>
@@ -59,17 +59,7 @@ class Q6HeadF32 : public fast::Custom {
     auto& s = stream();
     auto& d = metal::device(s.device);
     auto& enc = metal::get_command_encoder(s);
-    std::vector<array> a;
-    for (const auto& input : inputs) {
-      if (input.flags().row_contiguous && input.offset() % 16 == 0) a.push_back(input);
-      else {
-        array copy(input.shape(), input.dtype(), nullptr, {});
-        copy.set_data(allocator::malloc(copy.nbytes()));
-        copy_gpu(input, copy, CopyType::General, s);
-        enc.add_temporary(copy);
-        a.push_back(std::move(copy));
-      }
-    }
+    auto a = metal_helpers::ensure_aligned_contiguous(inputs, s, enc);
     auto& out = outputs[0];
     out.set_data(allocator::malloc(out.nbytes()));
     const uint32_t K = a[0].shape(-1), N = a[1].shape(0), M = 8;

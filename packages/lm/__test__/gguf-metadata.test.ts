@@ -268,6 +268,291 @@ describe('native-free GGUF metadata', () => {
     await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual(expectedHy4Backbone);
     expect(readGgufDiscoveryMetadataSync(path)).toEqual(expectedHy4Backbone);
   });
+
+  it('classifies plain dense qwen3 vs legacy Qwen3.5 hybrid and MoE headers consistently in async and sync readers', async () => {
+    // Plain dense Qwen3 with dense tensors stays dense (isQwen3NonDense omitted).
+    writeFileSync(
+      path,
+      tinyGguf(
+        [architecture('qwen3'), entry('qwen3.block_count', 4, u32(1))],
+        [
+          ['blk.0.attn_q.weight', [8, 8]],
+          ['blk.0.ffn_gate.weight', [8, 8]],
+        ],
+      ).bytes,
+    );
+    await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual({ architecture: 'qwen3' });
+    expect(readGgufDiscoveryMetadataSync(path)).toEqual({ architecture: 'qwen3' });
+
+    // Metadata markers (even appearing BEFORE general.architecture) mark non-dense qwen3.
+    for (const marker of [
+      entry('qwen3.full_attention_interval', 4, u32(4)),
+      entry('qwen3.ssm.state_size', 4, u32(128)),
+      entry('qwen3.ssm.conv_kernel', 4, u32(4)),
+      entry('qwen3.expert_count', 4, u32(128)),
+    ]) {
+      writeFileSync(path, header([marker, architecture('qwen3')]));
+      await expect(readGgufDiscoveryMetadata(path)).resolves.toEqual({ architecture: 'qwen3', isQwen3NonDense: true });
+      expect(readGgufDiscoveryMetadataSync(path)).toEqual({ architecture: 'qwen3', isQwen3NonDense: true });
+    }
+
+    // Tensor-only hybrid / MoE markers (plain metadata) also mark non-dense qwen3.
+    for (const tensorName of [
+      'blk.0.ssm_out.weight',
+      'blk.0.attn_qkv.weight',
+      'blk.0.attn_gate.weight',
+      'blk.0.ffn_gate_exps.weight',
+      'blk.0.ffn_gate_inp.weight',
+      'model.layers.1.linear_attn.in_proj_qkv.weight',
+    ]) {
+      writeFileSync(
+        path,
+        tinyGguf(
+          [architecture('qwen3'), entry('qwen3.block_count', 4, u32(1))],
+          [
+            ['blk.0.attn_q.weight', [8, 8]],
+            [tensorName, [8, 8]],
+          ],
+        ).bytes,
+      );
+      await expect(readGgufDiscoveryMetadata(path), tensorName).resolves.toEqual({
+        architecture: 'qwen3',
+        isQwen3NonDense: true,
+      });
+      expect(readGgufDiscoveryMetadataSync(path), tensorName).toEqual({
+        architecture: 'qwen3',
+        isQwen3NonDense: true,
+      });
+    }
+  });
+
+  it('classifies split qwen3 GGUF sets across all shard headers, including later shards without general.architecture', async () => {
+    const u16 = (value: number): Buffer => {
+      const result = Buffer.alloc(2);
+      result.writeUInt16LE(value);
+      return result;
+    };
+    const splitDir = mkdtempSync(join(root, 'split-qwen3-'));
+    const denseShard1 = join(splitDir, 'Qwen3-Dense-Q4_K_M-00001-of-00002.gguf');
+    const denseShard2 = join(splitDir, 'Qwen3-Dense-Q4_K_M-00002-of-00002.gguf');
+    writeFileSync(
+      denseShard1,
+      tinyGguf(
+        [
+          architecture('qwen3'),
+          entry('qwen3.block_count', 4, u32(2)),
+          entry('split.no', 2, u16(0)),
+          entry('split.count', 2, u16(2)),
+        ],
+        [
+          ['blk.0.attn_q.weight', [8, 8]],
+          ['blk.0.ffn_gate.weight', [8, 8]],
+        ],
+      ).bytes,
+    );
+    // Later llama.cpp split shards omit general.architecture.
+    writeFileSync(
+      denseShard2,
+      tinyGguf(
+        [entry('split.no', 2, u16(1)), entry('split.count', 2, u16(2))],
+        [
+          ['blk.1.attn_q.weight', [8, 8]],
+          ['blk.1.ffn_gate.weight', [8, 8]],
+        ],
+      ).bytes,
+    );
+    await expect(readGgufDiscoveryMetadata(denseShard1)).resolves.toEqual({ architecture: 'qwen3' });
+    expect(readGgufDiscoveryMetadataSync(denseShard1)).toEqual({ architecture: 'qwen3' });
+
+    // Missing sibling shard (incomplete split set) does not crash discovery.
+    const incompleteShard1 = join(splitDir, 'Qwen3-Incomplete-Q4_K_M-00001-of-00002.gguf');
+    writeFileSync(
+      incompleteShard1,
+      tinyGguf(
+        [architecture('qwen3'), entry('split.no', 2, u16(0)), entry('split.count', 2, u16(2))],
+        [['blk.0.attn_q.weight', [8, 8]]],
+      ).bytes,
+    );
+    await expect(readGgufDiscoveryMetadata(incompleteShard1)).resolves.toEqual({ architecture: 'qwen3' });
+    expect(readGgufDiscoveryMetadataSync(incompleteShard1)).toEqual({ architecture: 'qwen3' });
+
+    // Hybrid/MoE tensor descriptors on shard 2 (without general.architecture) mark non-dense in async & sync.
+    const shard2Cases: ReadonlyArray<readonly [string, Buffer[], Buffer[], [string, number[]][]]> = [
+      [
+        'ssm-tensor',
+        [entry('split.no', 2, u16(0)), entry('split.count', 2, u16(2))],
+        [entry('split.no', 2, u16(1)), entry('split.count', 2, u16(2))],
+        [['blk.1.ssm_a', [8]]],
+      ],
+      [
+        'ssm-tensor-implicit-split-no',
+        [entry('split.count', 2, u16(2))],
+        [entry('split.no', 2, u16(1)), entry('split.count', 2, u16(2))],
+        [['blk.1.ssm_a', [8]]],
+      ],
+      [
+        'moe-tensor',
+        [entry('split.no', 2, u16(0)), entry('split.count', 2, u16(2))],
+        [entry('split.no', 2, u16(1)), entry('split.count', 2, u16(2))],
+        [['blk.1.ffn_gate_exps.weight', [8, 8]]],
+      ],
+      [
+        'hybrid-shape-across-shards',
+        [entry('split.no', 2, u16(0)), entry('split.count', 2, u16(2))],
+        [entry('split.no', 2, u16(1)), entry('split.count', 2, u16(2))],
+        [
+          ['linear_attn.in_proj_qkv.weight', [8, 8]],
+          ['linear_attn.in_proj_z.weight', [8, 8]],
+          ['linear_attn.out_proj.weight', [8, 8]],
+        ],
+      ],
+    ];
+    for (const [label, shard1SplitKv, shard2Kv, shard2Tensors] of shard2Cases) {
+      const caseDir = mkdtempSync(join(splitDir, `${label}-`));
+      const shard1 = join(caseDir, `Legacy-Qwen3-${label}-00001-of-00002.gguf`);
+      const shard2 = join(caseDir, `Legacy-Qwen3-${label}-00002-of-00002.GGUF`);
+      writeFileSync(
+        shard1,
+        tinyGguf(
+          [architecture('qwen3'), entry('qwen3.block_count', 4, u32(2)), ...shard1SplitKv],
+          [
+            ['blk.0.attn_q.weight', [8, 8]],
+            ['blk.0.ffn_gate.weight', [8, 8]],
+          ],
+        ).bytes,
+      );
+      writeFileSync(shard2, tinyGguf(shard2Kv, shard2Tensors).bytes);
+      await expect(readGgufDiscoveryMetadata(shard1), label).resolves.toEqual({
+        architecture: 'qwen3',
+        isQwen3NonDense: true,
+      });
+      expect(readGgufDiscoveryMetadataSync(shard1), label).toEqual({
+        architecture: 'qwen3',
+        isQwen3NonDense: true,
+      });
+    }
+  });
+
+  it('ignores sibling KV metadata on split dense qwen3 shards, matching native merge_split_headers', async () => {
+    const u16 = (value: number): Buffer => {
+      const result = Buffer.alloc(2);
+      result.writeUInt16LE(value);
+      return result;
+    };
+    const splitDir = mkdtempSync(join(root, 'split-qwen3-stale-kv-'));
+    const shard1 = join(splitDir, 'Qwen3-Dense-StaleKv-00001-of-00002.gguf');
+    const shard2 = join(splitDir, 'Qwen3-Dense-StaleKv-00002-of-00002.gguf');
+    writeFileSync(
+      shard1,
+      tinyGguf(
+        [
+          architecture('qwen3'),
+          entry('qwen3.block_count', 4, u32(2)),
+          entry('split.no', 2, u16(0)),
+          entry('split.count', 2, u16(2)),
+        ],
+        [
+          ['blk.0.attn_q.weight', [8, 8]],
+          ['blk.0.ffn_gate.weight', [8, 8]],
+        ],
+      ).bytes,
+    );
+    // Native `merge_split_headers` keeps only part 1's metadata and merges only
+    // tensors from parts 2..N, so stale KV keys on shard 2 must not reject a dense model.
+    writeFileSync(
+      shard2,
+      tinyGguf(
+        [
+          entry('split.no', 2, u16(1)),
+          entry('split.count', 2, u16(2)),
+          entry('qwen3.full_attention_interval', 4, u32(4)),
+          entry('qwen3.ssm.state_size', 4, u32(128)),
+          entry('qwen3.expert_count', 4, u32(128)),
+        ],
+        [
+          ['blk.1.attn_q.weight', [8, 8]],
+          ['blk.1.ffn_gate.weight', [8, 8]],
+        ],
+      ).bytes,
+    );
+    await expect(readGgufDiscoveryMetadata(shard1)).resolves.toEqual({ architecture: 'qwen3' });
+    expect(readGgufDiscoveryMetadataSync(shard1)).toEqual({ architecture: 'qwen3' });
+  });
+
+  it('never scans sibling shards when split.count <= 1, absent, invalid, non-first, or mismatched with filename', async () => {
+    const u16 = (value: number): Buffer => {
+      const result = Buffer.alloc(2);
+      result.writeUInt16LE(value);
+      return result;
+    };
+    const i32 = (value: number): Buffer => {
+      const result = Buffer.alloc(4);
+      result.writeInt32LE(value);
+      return result;
+    };
+    const hybridShard2 = tinyGguf(
+      [entry('split.no', 2, u16(1)), entry('split.count', 2, u16(2))],
+      [['blk.1.ssm_a', [8]]],
+    ).bytes;
+
+    // Single/merged files named `*-00001-of-00002.gguf` (split.count 0, 1, absent, bool, negative,
+    // or non-zero split.no) must match native `resolve_main_parts` and never read shard 2.
+    const sameNameCases: ReadonlyArray<readonly [string, Buffer[]]> = [
+      ['merged-split-count-0', [entry('split.count', 2, u16(0))]],
+      ['single-split-count-1', [entry('split.count', 2, u16(1))]],
+      ['absent-split-count', []],
+      ['bool-true-split-count', [entry('split.count', 7, Buffer.from([1]))]],
+      ['negative-i32-split-count', [entry('split.count', 5, i32(-1))]],
+      ['non-zero-split-no', [entry('split.count', 2, u16(2)), entry('split.no', 2, u16(1))]],
+      ['bool-true-split-no', [entry('split.count', 2, u16(2)), entry('split.no', 7, Buffer.from([1]))]],
+      ['negative-i32-split-no', [entry('split.count', 2, u16(2)), entry('split.no', 5, i32(-1))]],
+    ];
+    for (const [label, extraKv] of sameNameCases) {
+      const caseDir = mkdtempSync(join(root, `no-split-${label}-`));
+      const part1 = join(caseDir, 'model-00001-of-00002.gguf');
+      const part2 = join(caseDir, 'model-00002-of-00002.gguf');
+      writeFileSync(
+        part1,
+        tinyGguf(
+          [architecture('qwen3'), entry('qwen3.block_count', 4, u32(1)), ...extraKv],
+          [
+            ['blk.0.attn_q.weight', [8, 8]],
+            ['blk.0.ffn_gate.weight', [8, 8]],
+          ],
+        ).bytes,
+      );
+      writeFileSync(part2, hybridShard2);
+      await expect(readGgufDiscoveryMetadata(part1), label).resolves.toEqual({ architecture: 'qwen3' });
+      expect(readGgufDiscoveryMetadataSync(part1), label).toEqual({ architecture: 'qwen3' });
+    }
+
+    // Mismatched filenames (`split.count: 2` does not match `-00001-of-00002.gguf`) must not scan siblings.
+    const filenameMismatchCases: ReadonlyArray<readonly [string, string, string[]]> = [
+      ['plain-name', 'model.gguf', ['model-00001-of-00002.gguf', 'model-00002-of-00002.gguf']],
+      ['wrong-total', 'model-00001-of-00003.gguf', ['model-00002-of-00003.gguf', 'model-00002-of-00002.gguf']],
+      ['uppercase-of', 'model-00001-OF-00002.gguf', ['model-00002-OF-00002.gguf', 'model-00002-of-00002.gguf']],
+      ['second-part-name', 'model-00002-of-00002.gguf', ['model-00001-of-00002.gguf']],
+    ];
+    for (const [label, fileName, siblingNames] of filenameMismatchCases) {
+      const caseDir = mkdtempSync(join(root, `mismatch-${label}-`));
+      const target = join(caseDir, fileName);
+      writeFileSync(
+        target,
+        tinyGguf(
+          [
+            architecture('qwen3'),
+            entry('qwen3.block_count', 4, u32(1)),
+            entry('split.no', 2, u16(0)),
+            entry('split.count', 2, u16(2)),
+          ],
+          [['blk.0.attn_q.weight', [8, 8]]],
+        ).bytes,
+      );
+      for (const siblingName of siblingNames) writeFileSync(join(caseDir, siblingName), hybridShard2);
+      await expect(readGgufDiscoveryMetadata(target), label).resolves.toEqual({ architecture: 'qwen3' });
+      expect(readGgufDiscoveryMetadataSync(target), label).toEqual({ architecture: 'qwen3' });
+    }
+  });
 });
 
 /** A GGUF of `entries` and F32 `tensors`, and the length of its header. */

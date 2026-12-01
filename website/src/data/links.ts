@@ -1,0 +1,23 @@
+/** Every external link the site uses, written once. */
+export const REPO = 'https://github.com/mlx-node/mlx-node';
+
+/** A file in the repository on the default branch. */
+export const gh = (path: string) => `${REPO}/blob/main/${path}`;
+
+/** Every download link on the site. Never a link to a file: file names carry a version (O14). */
+export const RELEASE = `${REPO}/releases/latest`;
+export const RELEASES = `${REPO}/releases`;
+export const ISSUES = `${REPO}/issues`;
+export const I142 = `${REPO}/issues/142`;
+
+/** The organization page. The org owns the ten public packages and the native ones (checked against the registry's org package list). */
+export const NPM_ORG = 'https://www.npmjs.com/org/mlx-node';
+
+export const LICENSE = gh('LICENSE');
+/** Names the Arc Pro files, which the MIT license does not cover. */
+export const NOTICES = gh('THIRD_PARTY_NOTICES');
+export const CONTRIBUTING = gh('CONTRIBUTING.md');
+export const ARCHITECTURE = gh('docs/architecture.md');
+export const CONCURRENT_NOTES = gh('docs/concurrent-inference.md#dflash2-lanes-qwen35-dense');
+export const DEEPSEEK_NOTES = gh('docs/models.md#deepseek-v41-flash');
+export const DESKTOP_UPDATES = gh('packages/desktop/README.md#updates');

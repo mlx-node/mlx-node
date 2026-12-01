@@ -1,0 +1,13 @@
+node_modules
+dist
+.void
+.wrangler
+.cloudflare
+.void-wrangler.jsonc
+.env
+.env.*
+*.tsbuildinfo
+.yarn/install-state.gz
+
+# Written by scripts/syntax-palette.mjs before every build.
+src/styles/syntax.gen.css

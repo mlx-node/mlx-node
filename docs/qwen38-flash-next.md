@@ -45,6 +45,10 @@ const session = await loadSession('/models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K
 `auxiliaryModelPath` supplies the matching original checkpoint's MTP and vision
 weights when GGUF omits them. Geometry is checked before attachment, and those
 weights load only when used. Text-only GGUF generation needs no auxiliary model.
+Without `auxiliaryModelPath`, a GGUF load takes its vision tower from a Qwen3-VL
+`mmproj-*.gguf` (F32, F16 or BF16 tensors, no DeepStack) in the shard folder, else
+in its parent folder, BF16 before F16 before F32; the catalog build downloads the
+repo-root `mmproj-BF16.gguf`. With neither, the model takes text only.
 
 ## Memory and SSD residency
 

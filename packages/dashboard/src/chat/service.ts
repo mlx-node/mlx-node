@@ -5,7 +5,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, stat } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,7 @@ import { agentConfigDir } from '@mlx-node/agent/paths';
 import { ggufSplitPartNames, parseGgufFileName } from '@mlx-node/lm/model-discovery';
 import { levelsFor } from '@mlx-node/server/host/thinking-levels';
 
+import { ContextPartsReader, type DiskContextParts } from '../agent-sessions/context-parts.js';
 import { AgentSessionsReader } from '../agent-sessions/reader.js';
 import type { UpdateLine } from '../agent-sessions/transcript.js';
 import type { SessionDetailResponse, TranscriptEntry } from '../agent-sessions/types.js';
@@ -54,22 +55,47 @@ import { ALLOW_ONCE_OPTION_ID, chatPrompt, REJECT_ONCE_OPTION_ID } from './agent
 import { tempRoots, type AllowedRoot } from './agent/roots.js';
 import { UNLOAD_MAX_MS, unloadModels } from './agent/select-model.js';
 import { visibleText } from './agent/visible-text.js';
+import { assertSendFolders, checkAttachFolder } from './attach-folder.js';
 import {
+  type AttachFolderReply,
   attachmentView,
   type AttachmentInput,
   CHAT_PICTURES_MAX_BASE64,
   conversationImagesMax,
+  diskPicturesRef,
   imageCount,
   isToolPdf,
   pdfToolId,
   type PdfStartBy,
+  sentViews,
   storedPictureChars,
 } from './attachment-rule.js';
 import { checkCommand } from './commands.js';
 import { ComposerStore } from './composer-store.js';
+import {
+  ContextStore,
+  measuredReply,
+  recordMatches,
+  recordParts,
+  wireParts,
+  type AgentParts,
+  type ContextRecord,
+  type ContextRecordParts,
+} from './context-record.js';
+import {
+  exactParts,
+  newestTurn,
+  readContextSizes,
+  ThresholdReader,
+  turnCall,
+  type ExactParts,
+  type TraceCall,
+  type TurnQuery,
+} from './context-sources.js';
 import { Conversation, type ConversationSink, type HostView } from './conversation.js';
 import { PermissionDraft } from './draft-mode.js';
 import { readWorkIndexSync, writeWorkIndex, type WorkIndex } from './index-file.js';
+import { type LiveAnswer, LivePictures } from './live-pictures.js';
 import { readModelWindowsSync, writeModelWindows } from './model-windows.js';
 import { removeChatPromptHistory, type ChatPaths } from './paths.js';
 import { PdfStore, readPdfMeta, removePdf, removeSessionPdfs } from './pdf-store.js';
@@ -77,6 +103,7 @@ import {
   changedSettings,
   markOf,
   PermissionLog,
+  safeId,
   settingsPrints,
   storedServer,
   type PermissionLine,
@@ -165,33 +192,68 @@ const MODE_RANK: Readonly<Record<PermissionMode, number>> = { ask: 0, auto: 1, b
 type AllowedMark = Extract<PermissionMark, { kind: 'allowed' }>;
 
 /**
- * The Context panel's answer from the agent's facts (null: not loaded, or the read failed) and the stored use. The
- * parts need every number; an agent whose session gave no answer sends zeros with no window, which is no parts.
+ * The Context panel's answer from the agent's facts (null: not loaded, or the read failed), the conversation's use,
+ * whether that use is measured, the parts a matching context record kept, the parts of the agent's session folder and
+ * the threshold no record kept. A measured use wins over the agent's, which right after a load is its own estimate of
+ * the loaded items. The system prompt and tools come from the agent, else the record, else the folder; `exact`, the
+ * engine's sizes of the newest turn's final call, wins over all of them.
  */
-export function conversationContext(info: SessionInfoFacts | null, stored: number | null): ConversationContext {
-  if (
-    info === null ||
-    info.total === null ||
-    info.total === 0 ||
-    info.systemPromptTokens === null ||
-    info.toolDefinitionsCount === null ||
-    info.toolDefinitionsTokens === null ||
-    info.messageTokens === null ||
-    info.autoCompactThresholdPercent === null ||
-    info.compactionCount === null
-  ) {
-    return { used: stored, parts: null };
+export function conversationContext(
+  info: SessionInfoFacts | null,
+  stored: number | null,
+  measured: boolean,
+  kept: ContextRecordParts | null = null,
+  disk: DiskContextParts | null = null,
+  threshold: number | null = null,
+  exact: ExactParts | null = null,
+): ConversationContext {
+  const live = recordParts(info);
+  const agent = live ?? kept;
+  const agents = live === null || info === null ? stored : (info.used ?? stored);
+  let base: AgentParts | null = agent === null ? null : wireParts(agent);
+  if (base === null && disk !== null && disk.system !== null && disk.tools !== null) {
+    base = {
+      systemTokens: disk.system,
+      toolCount: disk.tools.count,
+      toolTokens: disk.tools.tokens,
+      autoCompactPercent: threshold,
+    };
+  }
+  if (exact !== null && disk !== null) {
+    const toolCount = exact.toolCount ?? base?.toolCount ?? disk.tools?.count ?? null;
+    if (toolCount !== null) {
+      return {
+        used: exact.used,
+        measured: true,
+        parts: {
+          systemTokens: exact.system,
+          toolCount,
+          toolTokens: exact.tools,
+          autoCompactPercent: base === null ? threshold : base.autoCompactPercent,
+          files: exact.files,
+          summaryTokens: exact.summary,
+          kinds: exact.kinds,
+          counts: disk.counts,
+          exact: true,
+          ...(exact.bytesSplit ? { bytesSplit: true as const } : {}),
+        },
+      };
+    }
   }
   return {
-    used: info.used ?? stored,
-    parts: {
-      systemTokens: info.systemPromptTokens,
-      toolCount: info.toolDefinitionsCount,
-      toolTokens: info.toolDefinitionsTokens,
-      messageTokens: info.messageTokens,
-      autoCompactPercent: info.autoCompactThresholdPercent,
-      compactions: info.compactionCount,
-    },
+    used: measured && stored !== null ? stored : agents,
+    measured,
+    parts:
+      base === null
+        ? null
+        : {
+            ...base,
+            files: disk?.files ?? null,
+            summaryTokens: disk?.summary ?? null,
+            kinds: disk?.kinds ?? null,
+            counts: disk?.counts ?? null,
+            exact: false,
+          },
   };
 }
 
@@ -205,6 +267,8 @@ const HOST_START_OUTCOMES: ReadonlySet<TurnOutcome> = new Set(['completed', 'out
 const STEER_NOT_NOW = 'No answer takes it now. The message stays queued.';
 const STEER_BUSY = 'The answer takes no message at this step.';
 const STEER_LATE = 'The agent did not answer in time. The message stays queued.';
+/** Trace rows reach the index a while after the turn ends: a miss inside this is read again. */
+const JOIN_SETTLE_MS = 60_000;
 const REWIND_CHANGED = 'The conversation changed. Open Rewind again.';
 const REWIND_NOT_POINT = 'This message is not a rewind point.';
 const REWIND_GOAL = 'A goal started after this message. Clear it first.';
@@ -362,11 +426,17 @@ export interface ChatServiceOptions {
   unloadMaxMs?: number;
   /** Override for the per-chat base64 picture cap (default {@link CHAT_PICTURES_MAX_BASE64}). */
   maxPicturesBase64?: number;
+  /** Override for the base64 of sent pictures kept across chats (default `LIVE_PICTURES_MAX_BASE64`). */
+  maxLivePicturesBase64?: number;
   now?: () => number;
   /** How earlier Control Panel lives ended (MAIN's ledger), carried in the host state. */
   appEnds?: Promise<readonly AppEnd[]>;
   /** Called when a turn starts or ends. */
   onBusyChange?: () => void;
+  /** The engine's trace rows of one model in a time window (the database worker's); without it no row is read. */
+  readTraceCalls?: (query: TurnQuery) => Promise<readonly TraceCall[] | null>;
+  /** The server's per-session size files (`~/.mlx-node/metrics/context`); without it none is read or removed. */
+  contextSizes?: string;
   /** Tests: how the branch tray finds and runs git. */
   gitDeps?: Partial<GitDeps>;
 }
@@ -404,6 +474,11 @@ export class ChatService {
   private indexChain: Promise<void> = Promise.resolve();
   private pageGoneTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly conversations = new Map<string, Conversation>();
+  /**
+   * Conversations `create` made whose turns have never reached the agent: the stored list hides them until the agent
+   * stores a prompt.
+   */
+  private readonly unstored = new Set<string>();
   private readonly resolving = new Map<string, Promise<Conversation | null>>();
   /** Conversations a delete holds: no prompt, rename or model change starts while the delete awaits. */
   private readonly deleting = new Set<string>();
@@ -445,6 +520,15 @@ export class ChatService {
   /** The queues that hold rows or a hold, by conversation; read from the composer store once per app run. */
   private readonly queues = new Map<string, ConversationQueue>();
   private readonly composerStore: ComposerStore;
+  private readonly contextStore: ContextStore;
+  private readonly contextParts = new ContextPartsReader();
+  private readonly thresholds = new ThresholdReader();
+  /** Chat session folders the reader found, by session id; they never move. */
+  private readonly chatDirs = new Map<string, string>();
+  /** The newest prompt whose trace rows did not check out, by conversation: they are not read again. */
+  private readonly joinMisses = new Map<string, string>();
+  /** The final call of each conversation's newest turn whose rows checked out, by that turn's prompt id. */
+  private readonly turnCalls = new Map<string, { promptId: string; call: TraceCall }>();
   /** The last rewind plan per conversation, until its commit or the next plan. */
   private readonly rewindPlans = new Map<string, RewindHeld>();
   /** Conversations whose queue is sending its next row now (its checks run). */
@@ -493,9 +577,12 @@ export class ChatService {
     string,
     { pdf: string; turnId: string; started: Promise<{ turnId: string } | null> }
   >();
+  /** The pictures of the messages sent in this app run, while a view shows them. */
+  private readonly livePictures: LivePictures;
 
   constructor(options: ChatServiceOptions) {
     this.opts = options;
+    this.livePictures = new LivePictures((id, ref) => this.pictureDiskRef(id, ref), options.maxLivePicturesBase64);
     this.gitDeps = { ...GIT_DEPS, ...options.gitDeps };
     this.windows = readModelWindowsSync(options.paths.modelWindows);
     this.workSettings = readWorkSettingsSync(options.paths.workSettings);
@@ -544,6 +631,7 @@ export class ChatService {
     this.permissionLog = new PermissionLog(options.paths.permissionLog);
     this.never = new NeverRules(options.paths.neverAllow, { now: this.now });
     this.composerStore = new ComposerStore(options.paths.composer);
+    this.contextStore = new ContextStore(options.paths.context);
     const appTemps = [tmpdir(), (options.baseEnv ?? process.env).TMPDIR].filter(
       (t): t is string => t !== undefined && t !== '',
     );
@@ -657,11 +745,17 @@ export class ChatService {
     return needleList(this.needles());
   }
 
+  /** A picture of a message conversation `id` sent in this app run, by its entry's `picturesRef` and its `block`. */
+  livePicture(id: string, ref: string, block: number): LiveAnswer {
+    return this.livePictures.get(id, ref, block);
+  }
+
   async create(input: CreateConversationInput): Promise<{ conversation: ConversationInfo; turnId: string }> {
     this.assertOpen();
     const mode = input.mode;
-    // Before the session exists: a refused command must not leave a conversation behind.
+    // Before the session exists: a refused command or folder must not leave a conversation behind.
     if (checkCommand(mode, input.text, null) === 'refused') throw chatRouteError('slash-text');
+    await assertSendFolders(mode, input.attachments ?? [], this.folderRules);
     const none = mode === 'work' && input.noFolder === true;
     let cwd: string | undefined;
     if (mode === 'work' && !none) {
@@ -855,6 +949,8 @@ export class ChatService {
       if (this.modeOf(session.sessionId) !== 'ask') this.lower(conversation, 'ask', 'user');
       throw error;
     }
+    this.unstored.add(session.sessionId);
+    this.scheduleState();
     this.emitHost({ type: 'conversations-changed' });
     return { conversation: conversation.publicInfo(), turnId };
   }
@@ -966,6 +1062,11 @@ export class ChatService {
     }
     const place: SettingsPlace = { home: this.home, agentHome: this.workHome, cwd: path };
     return { userHooks: await findUserHooks(place).catch(() => true) };
+  }
+
+  /** A folder a Work message would attach, checked when it is added: its real path and name, or why not. */
+  async attachFolder(path: string): Promise<AttachFolderReply> {
+    return checkAttachFolder(path, this.folderRules);
   }
 
   /** The New screen's branch tray: the work tree of a Work folder, its branches and its uncommitted change count. */
@@ -1148,9 +1249,10 @@ export class ChatService {
   }
 
   /**
-   * What a message must pass before its turn starts, sent by the user or by the queue: pictures, the Work folder or
-   * the Chat skill, the stored transcript, the picture room, a fresh read of the engine, last no branch switch in the
-   * Work folder. `busyFails`: a busy conversation is refused before the transcript is read. Returns the Work folder.
+   * What a message must pass before its turn starts, sent by the user or by the queue: its folders, pictures, the Work
+   * folder or the Chat skill, the stored transcript, the picture room, a fresh read of the engine, last no branch
+   * switch in the Work folder. `busyFails`: a busy conversation is refused before the transcript is read. Returns the
+   * Work folder.
    */
   private async sendChecks(
     conversation: Conversation,
@@ -1158,6 +1260,7 @@ export class ChatService {
     busyFails: boolean,
   ): Promise<string | undefined> {
     const mode = conversation.info.mode;
+    await assertSendFolders(mode, attachments, this.folderRules);
     const hasMedia = attachments.some((a) => a.kind === 'image' || a.kind === 'pdf');
     let checkedModelId = conversation.info.modelId;
     let family = await this.checkImages(mode, checkedModelId, attachments);
@@ -1863,14 +1966,137 @@ export class ChatService {
 
   /**
    * The Context panel: the agent's split of the context while the conversation is loaded in the running agent, else
-   * the last use stored. Never starts or loads the agent; answers while the conversation works too.
+   * the split its context record kept while that record holds, else its session folder's; the messages by kind from
+   * that folder. With no record that holds, the engine's own count of the newest turn is taken when its trace rows
+   * check out. When the engine sized that turn's final call message by message, every part is its exact size. Never
+   * starts or loads the agent; answers while the conversation works too.
    */
   async context(id: string): Promise<ConversationContext> {
     this.assertOpen();
     const conversation = await this.known(id);
     if (!conversation.hasBase()) await this.loadBase(conversation);
-    const info = await this.hosts[conversation.info.mode].contextInfo(id);
-    return conversationContext(info, conversation.contextUsed());
+    const { mode } = conversation.info;
+    const [info, record, disk] = await Promise.all([
+      this.hosts[mode].contextInfo(id),
+      this.contextStore.read(id),
+      this.diskParts(mode, id),
+    ]);
+    const holds =
+      record !== null &&
+      recordMatches(record, conversation.shownEntries(), conversation.turnMetrics(), conversation.info.modelId);
+    const live = recordParts(info);
+    if (holds && live !== null) void this.contextStore.refresh(id, record.promptId, live).catch(() => {});
+    const tools = disk?.tools?.count ?? null;
+    const counted = holds || conversation.contextMeasured();
+    if (!counted && disk !== null) await this.countFromTraces(conversation, info, tools);
+    const exact = disk === null ? null : await this.exactFromTraces(conversation, disk, tools);
+    const kept = holds ? record.parts : null;
+    const threshold = live === null && kept === null && disk !== null ? await this.agentThreshold(mode) : null;
+    const used = conversation.contextUsed();
+    return conversationContext(info, used, conversation.contextMeasured(), kept, disk, threshold, exact);
+  }
+
+  /** The parts the agent's session folder holds; null when the folder or its items are not found. */
+  private async diskParts(mode: ChatMode, id: string): Promise<DiskContextParts | null> {
+    let dir: string | null;
+    if (mode === 'work') {
+      dir = this.workSessionDir(id);
+    } else {
+      dir = this.chatDirs.get(id) ?? this.chatReader.scan().sessions.get(id)?.dir ?? null;
+      if (dir !== null) this.chatDirs.set(id, dir);
+    }
+    return dir === null ? null : this.contextParts.read(dir).catch(() => null);
+  }
+
+  private agentThreshold(mode: ChatMode): Promise<number | null> {
+    const home = mode === 'work' ? this.workHome : this.opts.paths.chatAgent;
+    // Chat's agent inherits none of the app's environment, and its own overlay carries no threshold.
+    const env = mode === 'work' ? (this.opts.baseEnv ?? process.env) : {};
+    return this.thresholds.read(home, env).catch(() => null);
+  }
+
+  /**
+   * The final call of the newest turn, from the engine's trace rows when they check out (kept by the turn's prompt id).
+   * Null while a turn runs, for another model, or when anything came after the turn's end.
+   */
+  private async newestCall(conversation: Conversation, tools: number | null): Promise<TraceCall | null> {
+    const read = this.opts.readTraceCalls;
+    const { id, mode, modelId } = conversation.info;
+    const turn = newestTurn(conversation.shownEntries(), conversation.turnMetrics());
+    if (read === undefined || turn === null || modelId === '' || this.joinMisses.get(id) === turn.promptId) return null;
+    if (turn.model.toLowerCase() !== modelId.toLowerCase() || this.hosts[mode].isBusy(id)) return null;
+    const kept = this.turnCalls.get(id);
+    let call = kept?.promptId === turn.promptId ? kept.call : null;
+    if (call === null) {
+      const rows = await read(turn.query).catch(() => null);
+      const found = rows === null ? null : turnCall(rows, id, turn, tools);
+      if (found === null || found.promptTokens + found.outputTokens === 0) {
+        // A read that failed (the worker restarting) says nothing about the rows: ask again next time.
+        if (rows !== null && this.now() - turn.query.to > JOIN_SETTLE_MS) this.joinMisses.set(id, turn.promptId);
+        return null;
+      }
+      call = found;
+      this.turnCalls.set(id, { promptId: turn.promptId, call });
+    }
+    const probe: ContextRecord = {
+      v: 1,
+      promptId: turn.promptId,
+      used: call.promptTokens + call.outputTokens,
+      model: modelId,
+      at: 0,
+      parts: null,
+    };
+    const still =
+      conversation.info.modelId === modelId &&
+      !this.hosts[mode].isBusy(id) &&
+      recordMatches(probe, conversation.shownEntries(), conversation.turnMetrics(), modelId);
+    return still ? call : null;
+  }
+
+  /** The newest turn's count from its trace rows, kept as the context record of that turn and shown as measured. */
+  private async countFromTraces(
+    conversation: Conversation,
+    info: SessionInfoFacts | null,
+    tools: number | null,
+  ): Promise<void> {
+    const { id, modelId } = conversation.info;
+    const promptId = conversation.turnMetrics().at(-1)?.promptId;
+    const call = await this.newestCall(conversation, tools);
+    if (call === null || promptId === undefined || conversation.contextMeasured()) return;
+    const used = call.promptTokens + call.outputTokens;
+    const record: ContextRecord = { v: 1, promptId, used, model: modelId, at: this.now(), parts: recordParts(info) };
+    conversation.answerCounted(used);
+    void this.contextStore.write(id, Promise.resolve(record)).catch(() => {});
+  }
+
+  /**
+   * The exact parts of the newest turn's final call: the server's size file of the session is that call's, and the
+   * count shown is that call's prompt plus its output. Null otherwise; the folder's estimates stand.
+   */
+  private async exactFromTraces(
+    conversation: Conversation,
+    disk: DiskContextParts,
+    tools: number | null,
+  ): Promise<ExactParts | null> {
+    const dir = this.opts.contextSizes;
+    const { id } = conversation.info;
+    if (dir === undefined || disk.wire === null || !safeId(id)) return null;
+    const text = await readFile(join(dir, `${id}.json`), 'utf8').catch(() => null);
+    const sizes = text === null ? null : readContextSizes(text);
+    if (sizes === null) return null;
+    const call = await this.newestCall(conversation, tools);
+    if (call === null || call.clientSession !== id) return null;
+    const exact = exactParts(call, sizes, disk.wire);
+    if (exact === null || !conversation.contextMeasured() || conversation.contextUsed() !== exact.used) return null;
+    return exact;
+  }
+
+  /** The server's size file of a deleted conversation. */
+  private async removeSizes(id: string): Promise<void> {
+    this.turnCalls.delete(id);
+    const dir = this.opts.contextSizes;
+    if (dir === undefined || !safeId(id)) return;
+    await rm(join(dir, `${id}.json`), { force: true }).catch(() => {});
   }
 
   /** Work: the user's Stop of one workflow run. */
@@ -2613,8 +2839,12 @@ export class ChatService {
       }
       await removeChatPromptHistory(this.opts.paths);
       await this.forgetQueue(id);
+      await this.contextStore.remove(id).catch(() => {});
+      await this.removeSizes(id);
       conversation.gone('deleted');
       this.conversations.delete(id);
+      this.livePictures.keep(id);
+      this.unstored.delete(id);
       this.hostStarts.delete(id);
       this.originChanged(id, null);
       this.emitHost({ type: 'conversations-changed' });
@@ -2689,8 +2919,12 @@ export class ChatService {
       await this.permissionLog.remove(id).catch(() => {});
       await removeSessionPdfs(this.opts.paths.workPdf, id).catch(() => {});
       await this.forgetQueue(id);
+      await this.contextStore.remove(id).catch(() => {});
+      await this.removeSizes(id);
       conversation.gone('deleted');
       this.conversations.delete(id);
+      this.livePictures.keep(id);
+      this.unstored.delete(id);
       this.hostStarts.delete(id);
       this.originChanged(id, null);
       const cwd = conversation.info.cwd;
@@ -2725,8 +2959,22 @@ export class ChatService {
   watchHost(send: (event: ChatHostEvent) => void): () => void {
     let live = true;
     let started = false;
+    // Per sink: a state equal to the last one sent goes only once the floor passed; the page's relative times tick on it.
+    const floorMs = 5_000;
+    let lastState: string | null = null;
+    let lastSent = 0;
+    const sendState = (state: ChatHostState): void => {
+      const json = JSON.stringify(state);
+      const now = performance.now();
+      if (json === lastState && now - lastSent < floorMs) return;
+      lastState = json;
+      lastSent = now;
+      send({ type: 'state', state });
+    };
     const sink = (event: ChatHostEvent): void => {
-      if (live && started) send(event);
+      if (!live || !started) return;
+      if (event.type === 'state') sendState(event.state);
+      else send(event);
     };
     this.hostSinks.add(sink);
     this.watchPage();
@@ -2735,7 +2983,7 @@ export class ChatService {
       (state) => {
         if (!live) return;
         started = true;
-        send({ type: 'state', state });
+        sendState(state);
       },
       () => {},
     );
@@ -2806,9 +3054,11 @@ export class ChatService {
     this.draft.clear();
     await Promise.all([this.hosts.chat.close(), this.hosts.work.close()]);
     for (const conversation of this.conversations.values()) conversation.flush();
+    this.livePictures.clear();
     this.hostSinks.clear();
     await this.windowsWrite;
     await this.composerStore.settled();
+    await this.contextStore.settled();
   }
 
   // ── internals ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -2951,14 +3201,18 @@ export class ChatService {
   }
 
   private async readConversation(id: string): Promise<Conversation | null> {
-    const [detail] = await Promise.all([this.opts.readSession(id), this.loadNeedles()]);
+    const [detail, , record] = await Promise.all([
+      this.opts.readSession(id),
+      this.loadNeedles(),
+      this.contextStore.read(id),
+    ]);
     if (detail === null) return null;
     const origin = detail.session.origin;
     if (origin !== 'chat' && origin !== 'work') return null;
     const existing = this.conversations.get(id);
     if (existing !== undefined) return existing;
     const conversation = this.newConversation(infoOf(detail, origin, this.hosts[origin].isHot(id)));
-    conversation.seed(detail.transcript, detail.turns, detail.transcriptError ?? null, detail.contextUsed ?? null);
+    this.seedFromDisk(conversation, detail, record);
     await this.loadMarks(conversation);
     await this.loadQueue(conversation);
     const raced = this.conversations.get(id);
@@ -2968,14 +3222,29 @@ export class ChatService {
   }
 
   private async loadBase(conversation: Conversation): Promise<void> {
-    const [detail] = await Promise.all([this.opts.readSession(conversation.info.id), this.loadNeedles()]);
+    const id = conversation.info.id;
+    const [detail, , record] = await Promise.all([
+      this.opts.readSession(id),
+      this.loadNeedles(),
+      this.contextStore.read(id),
+    ]);
     if (conversation.hasBase()) return;
     if (detail === null) {
       conversation.seed([], [], null);
       return;
     }
     conversation.info = { ...conversation.info, title: agentTitle(detail.session.title) || conversation.info.title };
-    conversation.seed(detail.transcript, detail.turns, detail.transcriptError ?? null, detail.contextUsed ?? null);
+    this.seedFromDisk(conversation, detail, record);
+  }
+
+  /**
+   * The transcript and count on disk. The stored count is the agent's estimate from before the last answer: the
+   * context record's count wins while the record holds.
+   */
+  private seedFromDisk(conversation: Conversation, detail: SessionDetailResponse, record: ContextRecord | null): void {
+    const holds = record !== null && recordMatches(record, detail.transcript, detail.turns, conversation.info.modelId);
+    const used = holds ? record.used : (detail.contextUsed ?? null);
+    conversation.seed(detail.transcript, detail.turns, detail.transcriptError ?? null, used, holds);
   }
 
   // ── the queue ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -3147,6 +3416,7 @@ export class ChatService {
     if (mode !== 'files') {
       const kept = conversation.cut(plan.entry, hostView(host, id));
       host.rebuildLedger(id, kept);
+      this.keepLivePictures(conversation);
     }
     if (conversation.info.mode === 'work') {
       const line: PermissionLine = {
@@ -3297,7 +3567,8 @@ export class ChatService {
     } else {
       this.planAsked.delete(id);
     }
-    conversation.userPrompt(text, attachments.map(attachmentView));
+    const picturesRef = conversation.hasBase() ? this.livePictures.add(id, started.turnId, attachments) : null;
+    conversation.userPrompt(text, sentViews(attachments), picturesRef ?? undefined);
     void started.done.catch(() => {});
     const toolPdf = conversation.info.mode === 'work' ? attachments.find(isToolPdf) : undefined;
     if (toolPdf !== undefined) {
@@ -3376,6 +3647,7 @@ export class ChatService {
       onAgentEntries: (id, event) => conv(id)?.agentEntries(event),
       onTurnEnd: (id, result: TurnResult) => {
         const c = conv(id);
+        if (reachedAgent(result) && result.outcome !== 'hook-stopped') this.unstored.delete(id);
         const asked = this.planAsked.get(id);
         if (asked?.turnId === result.turnId) {
           this.planAsked.delete(id);
@@ -3391,11 +3663,16 @@ export class ChatService {
           // A start held back by its send gate: nobody typed it and it never went, so it leaves the thread.
           const held = result.unsent === true && result.outcome === undefined && result.failure === undefined;
           if (result.unsent === true) c.promptUnsent();
+          this.turnCounted(c, result);
           c.turnEnded(blocked === null || blocked.continued === true ? result : { ...result, blocked: blocked.text });
-          if (blocked !== null || held) c.dropTypedPrompt(hostView(this.hosts[mode], id));
+          if (blocked !== null || held) {
+            c.dropTypedPrompt(hostView(this.hosts[mode], id));
+            this.keepLivePictures(c);
+          }
           c.info = { ...c.info, updatedAt: this.now(), hot: this.hosts[mode].isHot(id) };
           this.emitHost({ type: 'conversations-changed' });
         }
+        this.livePictures.ended(id, result.turnId);
         this.updateLive();
         this.scheduleState();
         this.busyChanged();
@@ -3436,24 +3713,82 @@ export class ChatService {
     };
   }
 
+  /**
+   * A user turn's reply whose count is its answer's own: the conversation shows it as measured, and its context record
+   * keeps it with the split the agent gives now. A wake has no reply.
+   */
+  private turnCounted(conversation: Conversation, result: TurnResult): void {
+    const counted = measuredReply(result);
+    if (counted === null) return;
+    conversation.answerCounted(counted.used);
+    const { id, mode, modelId } = conversation.info;
+    if (modelId === '') return;
+    const record = this.hosts[mode].contextInfo(id).then((info): ContextRecord => ({
+      v: 1,
+      promptId: counted.promptId,
+      used: counted.used,
+      model: modelId,
+      at: this.now(),
+      parts: recordParts(info),
+    }));
+    void this.contextStore.write(id, record).catch(() => {});
+  }
+
   /** Hot → cold: attached pages get a fresh `sync` read from disk; with none attached the base is dropped. */
   private async goCold(conversation: Conversation): Promise<void> {
     conversation.info = { ...conversation.info, hot: false };
+    conversation.agentUnloaded();
     if (conversation.listeners === 0) {
       conversation.dropBase();
+      this.keepLivePictures(conversation);
       return;
     }
     conversation.flush();
     const version = conversation.baseVersion;
-    const detail = await this.opts.readSession(conversation.info.id).catch(() => null);
+    const [detail, record] = await Promise.all([
+      this.opts.readSession(conversation.info.id).catch(() => null),
+      this.contextStore.read(conversation.info.id),
+    ]);
     const host = this.hosts[conversation.info.mode];
     const id = conversation.info.id;
     if (host.isHot(id)) return;
     // A prompt sent during the read is in the base and not on disk yet: a reseed would drop it.
     const reseed = detail !== null && !host.isBusy(id) && conversation.baseVersion === version;
-    if (reseed)
-      conversation.seed(detail.transcript, detail.turns, detail.transcriptError ?? null, detail.contextUsed ?? null);
+    if (reseed) this.seedFromDisk(conversation, detail, record);
     conversation.resync(hostView(host, id));
+    this.keepLivePictures(conversation);
+  }
+
+  /** Live pictures last while a view of their conversation shows their message. */
+  private keepLivePictures(conversation: Conversation): void {
+    const refs = new Set<string>();
+    for (const entry of conversation.shownEntries()) {
+      if (entry.kind === 'user' && entry.picturesRef !== undefined) refs.add(entry.picturesRef);
+    }
+    this.livePictures.keep(conversation.info.id, refs);
+  }
+
+  /**
+   * The disk ref of a message this app run sent, read as a rewind reads its target: by order and text against the
+   * stored prompts. Null when the message is gone from the view or the disk has no sure pair for it.
+   */
+  private async pictureDiskRef(id: string, ref: string): Promise<string | null> {
+    const conversation = this.conversations.get(id);
+    if (conversation === undefined) return null;
+    const detail = await this.opts.readSession(id);
+    if (detail === null || this.conversations.get(id) !== conversation) return null;
+    const view = conversation.shownEntries();
+    const at = view.findIndex((entry) => entry.kind === 'user' && entry.picturesRef === ref);
+    if (at === -1) return null;
+    const needles = needleList(this.needles());
+    const target = targetOf(
+      view,
+      detail.transcript,
+      at,
+      (text) => redactText(text, needles),
+      conversation.unsentPrompts(),
+    );
+    return 'refused' in target ? null : diskPicturesRef(target.target);
   }
 
   private installDone(result: 'idle' | 'failed'): void {
@@ -3658,6 +3993,7 @@ export class ChatService {
         });
       }
     }
+    const busyIds = new Set(active.filter((a) => a.busy).map((a) => a.conversationId));
     return {
       inference,
       loading: loading.map((load) => ({
@@ -3676,6 +4012,10 @@ export class ChatService {
       modes: { chat: this.modeState('chat'), work: this.modeState('work') },
       providers: this.providers.summary(),
       active,
+      unlisted: [...this.unstored].flatMap((id) => {
+        const c = this.conversations.get(id);
+        return c === undefined || !busyIds.has(id) ? [] : [c.publicInfo()];
+      }),
       permissionRaised: [...this.permissionModes].map(([id, mode]) => ({ id, mode })),
       permissionDraft: this.draft.shown(),
       tempRoot: typedTop(this.tempRoots[0]),

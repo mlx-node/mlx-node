@@ -29,18 +29,20 @@ inline bfloat splash_swiglu(bfloat gate, bfloat up) {
 
 // Same 4 contiguous values per lane and BF16 accumulation contract as
 // MLX softmax_single_row<T,T,4>. The second simdgroup is idle below E=129.
-template <class T>
-inline void splash_softmax(device const T *input, threadgroup float *scratch,
+// When InT=bfloat and MathT=float, logits are promoted to F32 on read so
+// BF16 router logits run exact F32 softmax without a separate AsType pass.
+template <class InT, class MathT = InT>
+inline void splash_softmax(device const InT *input, threadgroup float *scratch,
                            threadgroup float *probabilities, uint experts,
                            uint lane, uint sg) {
-  threadgroup T *maxima=reinterpret_cast<threadgroup T *>(scratch);
-  threadgroup T *sums=maxima+32;
+  threadgroup MathT *maxima=reinterpret_cast<threadgroup MathT *>(scratch);
+  threadgroup MathT *sums=maxima+32;
   uint origin=(sg*32+lane)*4;
-  T ld[4];
-  for(uint j=0;j<4;++j) ld[j]=origin+j<experts ? input[origin+j] : Limits<T>::min;
-  if(sg==0) { maxima[lane]=Limits<T>::min; sums[lane]=T(0); }
+  MathT ld[4];
+  for(uint j=0;j<4;++j) ld[j]=origin+j<experts ? MathT(input[origin+j]) : Limits<MathT>::min;
+  if(sg==0) { maxima[lane]=Limits<MathT>::min; sums[lane]=MathT(0); }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  T maximum=Limits<T>::finite_min;
+  MathT maximum=Limits<MathT>::finite_min;
   for(uint j=0;j<4;++j) maximum=max(maximum,ld[j]);
   maximum=simd_max(maximum);
   if(lane==0) maxima[sg]=maximum;
@@ -48,18 +50,18 @@ inline void splash_softmax(device const T *input, threadgroup float *scratch,
   if(sg==0) { maximum=simd_max(maxima[lane]); if(lane==0) maxima[0]=maximum; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   maximum=maxima[0];
-  T normalizer=T(0);
+  MathT normalizer=MathT(0);
   for(uint j=0;j<4;++j) {
-    T e=fast::exp(T(ld[j]-maximum));
-    ld[j]=e; normalizer=T(normalizer+e);
+    MathT e=fast::exp(MathT(ld[j]-maximum));
+    ld[j]=e; normalizer=MathT(normalizer+e);
   }
   normalizer=simd_sum(normalizer);
   if(lane==0) sums[sg]=normalizer;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if(sg==0) { normalizer=simd_sum(sums[lane]); if(lane==0) sums[0]=normalizer; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  normalizer=T(1/sums[0]);
-  for(uint j=0;j<4;++j) if(origin+j<experts) probabilities[origin+j]=float(T(ld[j]*normalizer));
+  normalizer=MathT(1/sums[0]);
+  for(uint j=0;j<4;++j) if(origin+j<experts) probabilities[origin+j]=float(MathT(ld[j]*normalizer));
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
@@ -72,9 +74,18 @@ kernel void splash_moe_route(
     uint sg [[simdgroup_index_in_threadgroup]]) {
   if((p.normalize&8) && row>=uint(clamp(*row_budget,1,int(p.rows)))) return;
   threadgroup float scratch[64], probabilities[256];
-  const bool normalize=p.normalize&1, router_bf16=p.normalize&2;
-  if(router_bf16) splash_softmax(static_cast<device const bfloat *>(logits)+row*p.experts,scratch,probabilities,p.experts,lane,sg);
-  else splash_softmax(static_cast<device const float *>(logits)+row*p.experts,scratch,probabilities,p.experts,lane,sg);
+  const bool normalize=p.normalize&1, logits_bf16=(p.normalize&2)!=0u;
+  const bool router_bf16_math = splash_moe_router_bf16_math(p.normalize);
+  const bool has_shared = splash_moe_has_shared(p.normalize);
+  const uint rpr = p.top_k + uint(has_shared);
+  if (logits_bf16) {
+    if (router_bf16_math)
+      splash_softmax<bfloat, bfloat>(static_cast<device const bfloat *>(logits)+row*p.experts,scratch,probabilities,p.experts,lane,sg);
+    else
+      splash_softmax<bfloat, float>(static_cast<device const bfloat *>(logits)+row*p.experts,scratch,probabilities,p.experts,lane,sg);
+  } else {
+    splash_softmax<float, float>(static_cast<device const float *>(logits)+row*p.experts,scratch,probabilities,p.experts,lane,sg);
+  }
   if(sg!=0) return;
   float scores[8]; uint available=0; bool has_nan=false;
   for(uint j=0;j<8;++j) {
@@ -88,7 +99,7 @@ kernel void splash_moe_route(
   }
   has_nan=simd_any(has_nan);
   float denominator;
-  const uint base = row * (p.top_k + 1);
+  const uint base = row * rpr;
   float chosen[8];
   for (uint rank = 0; rank < p.top_k; ++rank) {
     float best = -INFINITY; uint slot = ~0u;
@@ -110,19 +121,21 @@ kernel void splash_moe_route(
     // Native row_reduce_small accumulates in the output dtype at EACH add.
     for (uint rank = 0; rank < p.top_k; ++rank) {
       denominator += chosen[rank];
-      if (router_bf16) denominator = float(bfloat(denominator));
+      if (router_bf16_math) denominator = float(bfloat(denominator));
     }
   }
   if (lane == 0) {
     for (uint rank = 0; rank < p.top_k; ++rank) {
       float w = has_nan ? NAN : chosen[rank] / denominator;
-      weights[base + rank] = router_bf16 ? float(bfloat(w)) : w;
+      weights[base + rank] = router_bf16_math ? float(bfloat(w)) : w;
     }
-    selected[base + p.top_k] = p.experts;
-    float shared = p.normalize & 4 ? float(static_cast<device const bfloat *>(shared_logits)[row])
-                                  : static_cast<device const float *>(shared_logits)[row];
-    float w = p.normalize & 4 ? float(splash_sigmoid(bfloat(shared))) : splash_sigmoid(shared);
-    weights[base + p.top_k] = p.normalize & 4 ? float(bfloat(w)) : w;
+    if (has_shared) {
+      selected[base + p.top_k] = p.experts;
+      float shared = p.normalize & 4 ? float(static_cast<device const bfloat *>(shared_logits)[row])
+                                    : static_cast<device const float *>(shared_logits)[row];
+      float w = p.normalize & 4 ? float(splash_sigmoid(bfloat(shared))) : splash_sigmoid(shared);
+      weights[base + p.top_k] = p.normalize & 4 ? float(bfloat(w)) : w;
+    }
   }
 }
 
@@ -145,10 +158,11 @@ kernel void splash_moe_group(
   atomic_store_explicit(counts + tid, 0u, memory_order_relaxed);
   atomic_store_explicit(cursors + tid, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint rpr = p.top_k + 1;
+  const bool has_shared = splash_moe_has_shared(p.normalize);
+  const uint rpr = p.top_k + uint(has_shared);
   const uint live_rows=(p.normalize&8) ? uint(clamp(*row_budget,1,int(p.rows))) : p.rows;
   for (uint r = tid; r < live_rows * rpr; r += 256)
-    if (r % rpr != p.top_k) atomic_fetch_add_explicit(counts + selected[r], 1u, memory_order_relaxed);
+    if (!has_shared || r % rpr != p.top_k) atomic_fetch_add_explicit(counts + selected[r], 1u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint count = atomic_load_explicit(counts + tid, memory_order_relaxed);
   uint nt = (count + p.tile_rows - 1) / p.tile_rows;
@@ -163,20 +177,23 @@ kernel void splash_moe_group(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint r = tid; r < live_rows * rpr; r += 256) {
-    if (r % rpr == p.top_k) continue;
+    if (has_shared && r % rpr == p.top_k) continue;
     uint e = selected[r];
     uint slot = atomic_fetch_add_explicit(cursors + e, 1u, memory_order_relaxed);
     uint pos = offsets[e] * p.tile_rows + slot;
     routes[pos] = r; inverse[r] = pos;
   }
-  uint shared_tiles = (p.rows + p.tile_rows - 1) / p.tile_rows;
-  uint shared_base = routed_tiles * p.tile_rows;
-  uint shared_rows = (shared_tiles - 1) * p.tile_rows + moe_matmul_rows(p.rows - (shared_tiles - 1) * p.tile_rows, p.tile_rows);
-  for (uint t = tid; t < shared_tiles; t += 256)
-    tiles[routed_tiles + t] = {p.experts, min(p.tile_rows, p.rows - t * p.tile_rows)};
-  for (uint r = tid; r < shared_rows; r += 256) {
-    routes[shared_base + r] = r < p.rows ? r * rpr + p.top_k : ~0u;
-    if (r < p.rows) inverse[r * rpr + p.top_k] = shared_base + r;
+  uint shared_tiles = 0;
+  if (has_shared) {
+    shared_tiles = (p.rows + p.tile_rows - 1) / p.tile_rows;
+    uint shared_base = routed_tiles * p.tile_rows;
+    uint shared_rows = (shared_tiles - 1) * p.tile_rows + moe_matmul_rows(p.rows - (shared_tiles - 1) * p.tile_rows, p.tile_rows);
+    for (uint t = tid; t < shared_tiles; t += 256)
+      tiles[routed_tiles + t] = {p.experts, min(p.tile_rows, p.rows - t * p.tile_rows)};
+    for (uint r = tid; r < shared_rows; r += 256) {
+      routes[shared_base + r] = r < p.rows ? r * rpr + p.top_k : ~0u;
+      if (r < p.rows) inverse[r * rpr + p.top_k] = shared_base + r;
+    }
   }
   if (tid == 0) {
     const uint live_tiles = routed_tiles + shared_tiles;
@@ -196,12 +213,13 @@ kernel void splash_moe_gather(
     device bfloat *out [[buffer(4)]], constant SplashMoeParams &p [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   if (group.x >= *count) return;
+  const uint rpr = p.top_k + uint(splash_moe_has_shared(p.normalize));
   uint rows = splash_column_tile(tiles, group.x, p) ? tiles[group.x].rows : moe_matmul_rows(tiles[group.x].rows, p.tile_rows);
   uint col = group.y * 256 + (tid % 32) * 8;
   for (uint i = tid / 32; i < rows; i += 8) {
     uint row = group.x * p.tile_rows + i, route = routes[row];
     *reinterpret_cast<device uint4 *>(out + ulong(row) * p.hidden + col) =
-        route == ~0u ? uint4(0) : *reinterpret_cast<device const uint4 *>(x + ulong(route / (p.top_k + 1)) * p.hidden + col);
+        route == ~0u ? uint4(0) : *reinterpret_cast<device const uint4 *>(x + ulong(route / rpr) * p.hidden + col);
   }
 }
 
@@ -376,7 +394,7 @@ kernel void splash_moe_gate_up(
   threadgroup half stage[4096];
   if (group.y>=*count) return;
   SplashMoeTile t=tiles[group.y];
-  bool shared=t.expert==p.experts, up=sg==1;
+  bool shared=splash_moe_has_shared(p.normalize) && t.expert==p.experts, up=sg==1;
   uint projection=shared ? (up?4:3) : (up?1:0);
   SplashWeights w=splash_weights(shared?(up?suw:sgw):(up?uw:gw),shared?(up?sus:sgs):(up?us:gs),
                                  shared?(up?sub:sgb):(up?ub:gb),p.formats[projection],shared?0:t.expert,p.intermediate,p.hidden);
@@ -387,7 +405,7 @@ kernel void splash_moe_gate_up(
   if (splash_column_tile(tiles,group.y,p)) {
     float sums[2];
     splash_column(w,input,t.rows,p.hidden,origin+lane,sums);
-    if((p.normalize>>8)==(up?2u:1u)) for(uint r=0;r<t.rows;++r) diagnostic[base+ulong(r)*p.intermediate+origin+lane]=bfloat(sums[r]);
+    if(((p.normalize>>8)&SPLASH_MOE_PROBE_MASK)==(up?2u:1u)) for(uint r=0;r<t.rows;++r) diagnostic[base+ulong(r)*p.intermediate+origin+lane]=bfloat(sums[r]);
     if (!up) for (uint r=0;r<t.rows;++r) gate[r*32+lane]=bfloat(sums[r]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (up) for (uint r=0;r<t.rows;++r) {
@@ -398,7 +416,7 @@ kernel void splash_moe_gate_up(
   }
   splash_live<Rows>(t.rows,[&](auto n) {
     auto finish=[&](uint r,uint c,float v) {
-      if((p.normalize>>8)==(up?2u:1u)) diagnostic[base+ulong(r)*p.intermediate+origin+c]=bfloat(v);
+      if(((p.normalize>>8)&SPLASH_MOE_PROBE_MASK)==(up?2u:1u)) diagnostic[base+ulong(r)*p.intermediate+origin+c]=bfloat(v);
       // All matrix work completes before the gate stage is reused.
       if (!up) gate[r*32+c]=bfloat(v);
       else out[base+ulong(r)*p.intermediate+origin+c]=bfloat(v);
@@ -422,7 +440,7 @@ kernel void splash_moe_down(
     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup half stage[4096];
   if (group.y>=*count) return;
-  SplashMoeTile t=tiles[group.y]; bool shared=t.expert==p.experts;
+  SplashMoeTile t=tiles[group.y]; bool shared=splash_moe_has_shared(p.normalize) && t.expert==p.experts;
   SplashWeights weights=splash_weights(shared?sw:w,shared?ss:s,shared?sb:b,p.formats[shared?5:2],shared?0:t.expert,p.hidden,p.intermediate);
   device bfloat *input=x+ulong(group.y)*Rows*p.intermediate;
   ulong base=ulong(group.y)*Rows*p.hidden; uint origin=group.x*64+sg*32;
@@ -439,25 +457,33 @@ kernel void splash_moe_down(
 kernel void splash_moe_combine(device const bfloat *experts [[buffer(0)]], device const uint *inverse [[buffer(1)]],
     device const float *weights [[buffer(2)]], device void *out [[buffer(3)]], constant SplashMoeParams &p [[buffer(4)]], device const int *row_budget [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  uint row=group.x,col=group.y*256+tid; float routed=0.0f; uint base=row*(p.top_k+1);
+  const bool has_shared = splash_moe_has_shared(p.normalize);
+  const bool out_bf16 = splash_moe_out_bf16(p.normalize);
+  const bool router_bf16_math = splash_moe_router_bf16_math(p.normalize);
+  const uint rpr = p.top_k + uint(has_shared);
+  uint row=group.x,col=group.y*256+tid; float routed=0.0f; uint base=row*rpr;
   // Dead routed slots have no inverse entry. Initialize their physical output
   // without reading inverse/weights; shared tiles still run at physical M.
   if((p.normalize&8) && row>=uint(clamp(*row_budget,1,int(p.rows)))) {
-    if((p.normalize&6)==6) static_cast<device bfloat *>(out)[ulong(row)*p.hidden+col]=bfloat(0);
+    if(out_bf16) static_cast<device bfloat *>(out)[ulong(row)*p.hidden+col]=bfloat(0);
     else static_cast<device float *>(out)[ulong(row)*p.hidden+col]=0.0f;
     return;
   }
   for (uint k=0;k<p.top_k;++k) {
     float product=weights[base+k]*float(experts[ulong(inverse[base+k])*p.hidden+col]);
-    routed += p.normalize & 2 ? float(bfloat(product)) : product;
+    routed += router_bf16_math ? float(bfloat(product)) : product;
     // The native <=8-expert strided reduction folds BF16 partials in slot
     // order, with a BF16 rounding boundary after every addition.
-    if (p.normalize & 2) routed=float(bfloat(routed));
+    if (router_bf16_math) routed=float(bfloat(routed));
   }
-  float shared=weights[base+p.top_k]*float(experts[ulong(inverse[base+p.top_k])*p.hidden+col]);
-  if (p.normalize & 4) shared=float(bfloat(shared));
-  if ((p.normalize & 6)==6) static_cast<device bfloat *>(out)[ulong(row)*p.hidden+col]=bfloat(routed+shared);
-  else static_cast<device float *>(out)[ulong(row)*p.hidden+col]=routed+shared;
+  float total = routed;
+  if (has_shared) {
+    float shared=weights[base+p.top_k]*float(experts[ulong(inverse[base+p.top_k])*p.hidden+col]);
+    if (p.normalize & 4) shared=float(bfloat(shared));
+    total = routed + shared;
+  }
+  if (out_bf16) static_cast<device bfloat *>(out)[ulong(row)*p.hidden+col]=bfloat(total);
+  else static_cast<device float *>(out)[ulong(row)*p.hidden+col]=total;
 }
 
 template [[host_name("splash_moe_gate_up_8")]] kernel decltype(splash_moe_gate_up<8>) splash_moe_gate_up<8>;
@@ -469,7 +495,7 @@ kernel void splash_moe_probe_scatter(device const bfloat *source [[buffer(0)]],
     device const uint *inverse [[buffer(1)]], device bfloat *out [[buffer(2)]],
     constant SplashMoeParams &p [[buffer(3)]], uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-  uint width=(p.normalize>>8)==4 ? p.hidden : p.intermediate;
+  uint width=((p.normalize>>8)&SPLASH_MOE_PROBE_MASK)==4 ? p.hidden : p.intermediate;
   uint column=group.y*256+tid;
   out[ulong(group.x)*width+column]=source[ulong(inverse[group.x])*width+column];
 }
@@ -560,11 +586,12 @@ kernel void splash_moe_gather_sg8(device const bfloat* input [[buffer(0)]],
     uint lane [[thread_index_in_simdgroup]]) {
   if(group.x>=count[0]) return;
   using namespace kq_sg8;
+  const uint rpr = p.top_k + uint(splash_moe_has_shared(p.normalize));
   const uint unit=group.y*4+sg,qid=lane>>2;
   const uint fm=(qid&4u)|((lane>>1)&3u),fn=((qid&2u)<<1)|((lane&1u)<<1);
   uint ra=routes[group.x*8+fn],rb=routes[group.x*8+fn+1];
-  uint2 a=ra==~0u ? uint2(0) : *reinterpret_cast<device const uint2*>(input+ulong(ra/(p.top_k+1))*p.hidden+unit*32+4*fm);
-  uint2 b=rb==~0u ? uint2(0) : *reinterpret_cast<device const uint2*>(input+ulong(rb/(p.top_k+1))*p.hidden+unit*32+4*fm);
+  uint2 a=ra==~0u ? uint2(0) : *reinterpret_cast<device const uint2*>(input+ulong(ra/rpr)*p.hidden+unit*32+4*fm);
+  uint2 b=rb==~0u ? uint2(0) : *reinterpret_cast<device const uint2*>(input+ulong(rb/rpr)*p.hidden+unit*32+4*fm);
   // Each tile owns the same 8*K*2 bytes in either representation. Small
   // tiles retain row-major BF16 for the unchanged column dot; dense tiles
   // keep native SG8 packing. No extra buffer, conversion, or dispatch.
@@ -616,7 +643,7 @@ kernel void splash_moe_gate_up_sg8(
     uint2 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) {
   if(group.y>=count[0]) return;
   threadgroup bfloat rounded[8*32];
-  const auto tile=tiles[group.y];const bool shared=tile.expert==p.experts;
+  const auto tile=tiles[group.y];const bool shared=splash_moe_has_shared(p.normalize) && tile.expert==p.experts;
   if ((p.normalize&64) && splash_column_tile(tiles,group.y,p)) {
     // Source M5's low-occupancy split (moe_expert_slab.h), retaining this
     // bridge's F32 decoded-weight order and native BF16 SwiGLU boundaries.
@@ -680,7 +707,7 @@ kernel void splash_moe_down_sg8(device const uint4* input [[buffer(0)]],device c
     device bfloat* output [[buffer(9)]],constant SplashMoeParams& p [[buffer(10)]],device const float* sums [[buffer(11)]],
     uint2 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) {
   if(group.y>=count[0]) return;
-  const auto tile=tiles[group.y];const bool shared=tile.expert==p.experts;
+  const auto tile=tiles[group.y];const bool shared=splash_moe_has_shared(p.normalize) && tile.expert==p.experts;
   if ((p.normalize&64) && splash_column_tile(tiles,group.y,p)) {
     if(sg>=2) return;
     const uint column=group.x*64+sg*32+lane;
@@ -708,4 +735,336 @@ kernel void splash_moe_sg8_pack_probe(device const bfloat* x [[buffer(0)]],
   tile[tid]=x[(tid/32)*uint(K)+unit*32+tid%32];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if(sg==0) splash_sg8_pack_hidden(tile,uint(bits),packed+unit*32,sums+unit*(bits==6?16:8),lane);
+}
+
+// --- Dedicated M=1 zero-gather coalesced Tiled64 fast path (routed-only) ---
+//
+// Mirrors kquant_qmv_t64's lane = row mapping so consecutive SIMD lanes read
+// consecutive rows within the same 64-row Tiled64 tile and the same 32-code
+// unit u (100% coalesced 128B/256B+ cache-line loads for weights, scales, and
+// biases) while broadcasting the exact same 32 BF16 input activations from L1.
+template <kq_m8::Format F>
+struct SplashM1SbCache {
+  static constexpr constant uint kBits =
+      (F == kq_m8::Q4K) ? 4u : (F == kq_m8::Q5K ? 5u : 6u);
+  static constexpr constant uint kBiasEntries = (F == kq_m8::Q6K) ? 1u : 2u;
+
+  const device uchar *s_row;
+  const device half *b_row;
+  uint cur_sb = ~0u;
+  uint4 sc = uint4(0u);
+  half2 d = half2(0.0h);
+
+  SplashM1SbCache(const device uchar *s_row_, const device half *b_row_)
+      : s_row(s_row_), b_row(b_row_) {}
+
+  inline kq_m8::Coef at(uint u) {
+    const uint sb = u >> 3u;
+    if (sb != cur_sb) {
+      cur_sb = sb;
+      sc = *reinterpret_cast<const device uint4 *>(s_row + ulong(sb) * 1024u);
+      if constexpr (F == kq_m8::Q6K) {
+        d = half2(b_row[ulong(sb) * 64u], 0.0h);
+      } else {
+        d = *reinterpret_cast<const device half2 *>(b_row + ulong(sb) * 128u);
+      }
+    }
+    const uint j = u & 7u;
+    const uint pair = (sc[j >> 1u] >> (16u * (j & 1u))) & 0xFFFFu;
+    kq_m8::Coef c;
+    if constexpr (F == kq_m8::Q6K) {
+      const float dd = float(d.x);
+      c.s = float2(
+          dd * float(as_type<char>(uchar(pair & 0xFFu))),
+          dd * float(as_type<char>(uchar(pair >> 8u))));
+      c.m = -32.0f * c.s;
+    } else {
+      c.s = float2(float(d.x) * float(pair & 0xFFu));
+      c.m = float2(-(float(d.y) * float(pair >> 8u)));
+    }
+    return c;
+  }
+};
+
+inline void splash_m1_load_x8(
+    const device uint4 *x4, ushort c,
+    thread float4 &xe, thread float4 &xo, thread float &x_sum) {
+  const uint4 raw = x4[c];
+  const float4 a = float4(as_type<bfloat4>(raw.xy));
+  const float4 b4 = float4(as_type<bfloat4>(raw.zw));
+  xe = float4(a.x, a.z, b4.x, b4.z);
+  xo = float4(a.y, a.w, b4.y, b4.w);
+  x_sum = ((a.x + a.y) + (a.z + a.w)) + ((b4.x + b4.y) + (b4.z + b4.w));
+}
+
+inline void splash_m1_accum8_codes(
+    uint2 q, float4 xe, float4 xo, thread float4 &d) {
+  const float4 fe = float4(as_type<uchar4>(q.x));
+  const float4 fo = float4(as_type<uchar4>(q.y));
+  d = fma(fe, xe, fma(fo, xo, d));
+}
+
+template <kq_m8::Format F>
+inline float splash_m1_dot_range(
+    const device bfloat *x,
+    const device uint *w_row,
+    const device uchar *s_row,
+    const device half *b_row,
+    uint u_begin, uint u_end) {
+  constexpr uint kBits = SplashM1SbCache<F>::kBits;
+  constexpr uint w_stride = 64u * kBits;
+
+  const device uint *w_ptr = w_row + ulong(u_begin) * w_stride;
+  SplashM1SbCache<F> sb(s_row, b_row);
+  float acc = 0.0f;
+
+  for (uint u = u_begin; u < u_end; ++u) {
+    const auto codes = kq_m8::Codes<F>::load(w_ptr, 0u, 0u);
+    const kq_m8::Coef coef = sb.at(u);
+    const device uint4 *x4 = reinterpret_cast<const device uint4 *>(x + u * 32u);
+
+    float4 d = float4(0.0f);
+    float xs0 = 0.0f;
+#pragma unroll
+    for (ushort c = 0; c < 2; ++c) {
+      float4 xe, xo;
+      float xs;
+      splash_m1_load_x8(x4, c, xe, xo, xs);
+      xs0 += xs;
+      splash_m1_accum8_codes(kq_m8::bytes8<F>(codes, c), xe, xo, d);
+    }
+    if constexpr (F == kq_m8::Q6K) {
+      acc += fma(coef.s.x, (d.x + d.y) + (d.z + d.w), coef.m.x * xs0);
+      d = float4(0.0f);
+    }
+
+    float xs1 = 0.0f;
+#pragma unroll
+    for (ushort c = 2; c < 4; ++c) {
+      float4 xe, xo;
+      float xs;
+      splash_m1_load_x8(x4, c, xe, xo, xs);
+      xs1 += xs;
+      splash_m1_accum8_codes(kq_m8::bytes8<F>(codes, c), xe, xo, d);
+    }
+    if constexpr (F == kq_m8::Q6K) {
+      acc += fma(coef.s.y, (d.x + d.y) + (d.z + d.w), coef.m.y * xs1);
+    } else {
+      acc += fma(coef.s.x, (d.x + d.y) + (d.z + d.w), coef.m.x * (xs0 + xs1));
+    }
+    w_ptr += w_stride;
+  }
+  return acc;
+}
+
+inline float splash_m1_dot_range_any(
+    uint bits,
+    const device bfloat *x,
+    const device uint *w_row,
+    const device uchar *s_row,
+    const device half *b_row,
+    uint u_begin, uint u_end) {
+  if (bits == 4u) {
+    return splash_m1_dot_range<kq_m8::Q4K>(x, w_row, s_row, b_row, u_begin, u_end);
+  } else if (bits == 5u) {
+    return splash_m1_dot_range<kq_m8::Q5K>(x, w_row, s_row, b_row, u_begin, u_end);
+  } else {
+    return splash_m1_dot_range<kq_m8::Q6K>(x, w_row, s_row, b_row, u_begin, u_end);
+  }
+}
+
+// Grid: (1, I / 16, top_k), Threadgroup: (128, 1, 1) = 4 SGs x 32 lanes.
+// rows_per_tg = 16, k_splits = 4, lane_groups = 2, k_chunks = 8.
+[[kernel, max_total_threads_per_threadgroup(128)]] void splash_moe_m1_gate_up(
+    device const bfloat *x [[buffer(0)]],
+    device const uint *selected [[buffer(1)]],
+    device const uint *gw [[buffer(2)]], device const uchar *gs [[buffer(3)]], device const half *gb [[buffer(4)]],
+    device const uint *uw [[buffer(5)]], device const uchar *us [[buffer(6)]], device const half *ub [[buffer(7)]],
+    device bfloat *hidden [[buffer(8)]],
+    constant SplashMoeParams &p [[buffer(9)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kRowsPerTg = 16u;
+  constexpr uint kLaneGroups = 32u / kRowsPerTg;
+  constexpr uint kChunks = 4u * kLaneGroups;
+
+  threadgroup float partial_g[4][kRowsPerTg];
+  threadgroup float partial_u[4][kRowsPerTg];
+
+  const uint lane_row = lane & (kRowsPerTg - 1u);
+  const uint k_chunk = sg * kLaneGroups + (lane / kRowsPerTg);
+  const uint row = tid.y * kRowsPerTg + lane_row;
+  const uint tile = row >> 6u;
+  const uint r_in_tile = row & 63u;
+
+  const uint expert = selected[tid.z];
+  const uint H = p.hidden;
+  const uint I = p.intermediate;
+  const uint units = H / 32u;
+  const uint nsb = H / 256u;
+  const uint per = (units + kChunks - 1u) / kChunks;
+  const uint u_begin = min(k_chunk * per, units);
+  const uint u_end = min(u_begin + per, units);
+
+  const uint g_bits = p.formats[0] & 255u;
+  const uint u_bits = p.formats[1] & 255u;
+  const uint g_b_entries = g_bits == 6u ? 1u : 2u;
+  const uint u_b_entries = u_bits == 6u ? 1u : 2u;
+
+  const ulong w_row_base = ulong(tile) * units * 64u + r_in_tile;
+  const ulong sb_row_base = ulong(tile) * nsb * 64u + r_in_tile;
+
+  const SplashWeights wg = splash_weights(gw, gs, gb, p.formats[0], expert, I, H);
+  float gate_acc = splash_m1_dot_range_any(
+      g_bits, x,
+      wg.w + w_row_base * g_bits,
+      wg.s + sb_row_base * 16u,
+      wg.b + sb_row_base * g_b_entries,
+      u_begin, u_end);
+
+  const SplashWeights wu = splash_weights(uw, us, ub, p.formats[1], expert, I, H);
+  float up_acc = splash_m1_dot_range_any(
+      u_bits, x,
+      wu.w + w_row_base * u_bits,
+      wu.s + sb_row_base * 16u,
+      wu.b + sb_row_base * u_b_entries,
+      u_begin, u_end);
+
+  gate_acc += simd_shuffle_down(gate_acc, 16u);
+  up_acc += simd_shuffle_down(up_acc, 16u);
+  if (lane < kRowsPerTg) {
+    partial_g[sg][lane] = gate_acc;
+    partial_u[sg][lane] = up_acc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < kRowsPerTg) {
+    const float g_sum =
+        (partial_g[0][lane] + partial_g[1][lane]) +
+        (partial_g[2][lane] + partial_g[3][lane]);
+    const float u_sum =
+        (partial_u[0][lane] + partial_u[1][lane]) +
+        (partial_u[2][lane] + partial_u[3][lane]);
+    hidden[ulong(tid.z) * I + row] = splash_swiglu(bfloat(g_sum), bfloat(u_sum));
+  }
+}
+
+template <kq_m8::Format F>
+inline float splash_m1_down_combine_body(
+    const device bfloat *hidden,
+    const device uint *selected,
+    const device float *weights,
+    const device uint *w,
+    const device uchar *s,
+    const device half *b,
+    uint top_k, uint H, uint I,
+    uint tile, uint r_in_tile,
+    uint u_begin, uint u_end,
+    uint lane, uint sg, uint num_sgs,
+    bool router_bf16_math,
+    threadgroup float (&partial)[2][4][8]) {
+  constexpr uint kBits = SplashM1SbCache<F>::kBits;
+  constexpr uint kBiasEntries = SplashM1SbCache<F>::kBiasEntries;
+
+  const uint nsb = I / 256u;
+  const uint units = I / 32u;
+  const ulong w_exp_stride = ulong(H) * (I * kBits / 32u);
+  const ulong s_exp_stride = ulong(H) * nsb * 16u;
+  const ulong b_exp_stride = ulong(H) * nsb * kBiasEntries;
+  const ulong w_row_off = (ulong(tile) * units * 64u + r_in_tile) * kBits;
+  const ulong s_row_off = (ulong(tile) * nsb * 64u + r_in_tile) * 16u;
+  const ulong b_row_off = (ulong(tile) * nsb * 64u + r_in_tile) * kBiasEntries;
+
+  // Keep exact per-expert bfloat(expert_sum) boundary matching splash_moe_down
+  // + splash_moe_combine and the CPU F64 oracle. Double-buffering `partial`
+  // guarantees a single threadgroup_barrier per expert is race-free across
+  // loop iterations.
+  float final_acc = 0.0f;
+  for (uint e_idx = 0; e_idx < top_k; ++e_idx) {
+    const uint expert = selected[e_idx];
+    const float wt = weights[e_idx];
+    float down_acc = 0.0f;
+    if (u_begin < u_end) {
+      down_acc = splash_m1_dot_range<F>(
+          hidden + ulong(e_idx) * I,
+          w + ulong(expert) * w_exp_stride + w_row_off,
+          s + ulong(expert) * s_exp_stride + s_row_off,
+          b + ulong(expert) * b_exp_stride + b_row_off,
+          u_begin, u_end);
+    }
+    down_acc += simd_shuffle_down(down_acc, 16u);
+    down_acc += simd_shuffle_down(down_acc, 8u);
+    const uint buf = e_idx & 1u;
+    if (lane < 8u) partial[buf][sg][lane] = down_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 8u) {
+      float expert_sum = 0.0f;
+      for (uint s_idx = 0; s_idx < num_sgs; ++s_idx) {
+        expert_sum += partial[buf][s_idx][lane];
+      }
+      const float prod = wt * float(bfloat(expert_sum));
+      final_acc += router_bf16_math ? float(bfloat(prod)) : prod;
+      if (router_bf16_math) final_acc = float(bfloat(final_acc));
+    }
+  }
+  return final_acc;
+}
+
+// Grid: (1, H / 8, 1), Threadgroup: (k_splits * 32, 1, 1) with k_splits <= 4.
+// rows_per_tg = 8, lane_groups = 4, k_chunks = k_splits * 4.
+// Consecutive 8 lanes read 8 consecutive rows of @t64 (100% coalesced) and all
+// SGs in a TG stream through the same routed expert together for DRAM locality.
+[[kernel, max_total_threads_per_threadgroup(128)]] void splash_moe_m1_down_combine(
+    device const bfloat *hidden [[buffer(0)]],
+    device const uint *selected [[buffer(1)]],
+    device const float *weights [[buffer(2)]],
+    device const uint *w [[buffer(3)]], device const uchar *s [[buffer(4)]], device const half *b [[buffer(5)]],
+    device void *out [[buffer(6)]],
+    constant SplashMoeParams &p [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint num_sgs [[simdgroups_per_threadgroup]]) {
+  constexpr uint kRowsPerTg = 8u;
+  constexpr uint kLaneGroups = 32u / kRowsPerTg;
+
+  threadgroup float partial[2][4][kRowsPerTg];
+
+  const uint lane_row = lane & (kRowsPerTg - 1u);
+  const uint k_chunks = num_sgs * kLaneGroups;
+  const uint k_chunk = sg * kLaneGroups + (lane / kRowsPerTg);
+  const uint row = tid.y * kRowsPerTg + lane_row;
+  const uint tile = row >> 6u;
+  const uint r_in_tile = row & 63u;
+
+  const uint units = p.intermediate / 32u;
+  const uint per = (units + k_chunks - 1u) / k_chunks;
+  const uint u_begin = min(k_chunk * per, units);
+  const uint u_end = min(u_begin + per, units);
+
+  const uint bits = p.formats[2] & 255u;
+  const bool router_bf16_math = splash_moe_router_bf16_math(p.normalize);
+
+  float final_acc;
+  if (bits == 4u) {
+    final_acc = splash_m1_down_combine_body<kq_m8::Q4K>(
+        hidden, selected, weights, w, s, b, p.top_k, p.hidden, p.intermediate,
+        tile, r_in_tile, u_begin, u_end, lane, sg, num_sgs, router_bf16_math, partial);
+  } else if (bits == 5u) {
+    final_acc = splash_m1_down_combine_body<kq_m8::Q5K>(
+        hidden, selected, weights, w, s, b, p.top_k, p.hidden, p.intermediate,
+        tile, r_in_tile, u_begin, u_end, lane, sg, num_sgs, router_bf16_math, partial);
+  } else {
+    final_acc = splash_m1_down_combine_body<kq_m8::Q6K>(
+        hidden, selected, weights, w, s, b, p.top_k, p.hidden, p.intermediate,
+        tile, r_in_tile, u_begin, u_end, lane, sg, num_sgs, router_bf16_math, partial);
+  }
+
+  if (sg == 0u && lane < kRowsPerTg) {
+    if (splash_moe_out_bf16(p.normalize)) {
+      static_cast<device bfloat *>(out)[row] = bfloat(final_acc);
+    } else {
+      static_cast<device float *>(out)[row] = final_acc;
+    }
+  }
 }

@@ -135,7 +135,7 @@ export interface SessionInfoFacts {
   toolDefinitionsCount: number | null;
   systemPromptTokens: number | null;
   toolDefinitionsTokens: number | null;
-  usageCategories: Array<{ label: string; detail: string }>;
+  usageCategories: Array<{ label: string; detail: string; tokens: number | null }>;
   /** The agent's own count of the context now, and its window. */
   used: number | null;
   total: number | null;
@@ -161,7 +161,9 @@ export function readSessionInfo(result: unknown): SessionInfoFacts | null {
   const categories: SessionInfoFacts['usageCategories'] = [];
   if (Array.isArray(ctx.usageCategories)) {
     for (const c of ctx.usageCategories) {
-      if (isRecord(c) && typeof c.label === 'string') categories.push({ label: c.label, detail: str(c.detail) ?? '' });
+      if (isRecord(c) && typeof c.label === 'string') {
+        categories.push({ label: c.label, detail: str(c.detail) ?? '', tokens: count(c.tokens) });
+      }
     }
   }
   const percent = count(ctx.autoCompactThresholdPercent);
@@ -324,12 +326,36 @@ export function readAskSignal(update: Json): { kind: 'opened' | 'resolved'; tool
 export interface PromptResultFacts {
   stopReason: string | null;
   cancellationCategory: string | null;
+  /** The prompt the reply ends: the `prompt_id` of its stored `turn_completed`. */
+  promptId: string | null;
+  /** The agent's count of the context as its newest model answer gave it. */
+  totalTokens: number | null;
+  /** The last model call's prompt (cache hits included) and output. */
+  inputTokens: number | null;
+  outputTokens: number | null;
 }
 
 export function readPromptResult(result: unknown): PromptResultFacts {
   const r = isRecord(result) ? result : {};
   const meta = metaOf(r);
-  return { stopReason: str(r.stopReason), cancellationCategory: str(meta.cancellationCategory) };
+  const promptId = str(meta.promptId);
+  return {
+    stopReason: str(r.stopReason),
+    cancellationCategory: str(meta.cancellationCategory),
+    promptId: promptId === '' ? null : promptId,
+    totalTokens: count(meta.totalTokens),
+    inputTokens: count(meta.inputTokens),
+    outputTokens: count(meta.outputTokens),
+  };
+}
+
+/**
+ * The turn ended on the model's own answer. The agent's total and last call move only with an answer, so after a stop,
+ * a turn cap or a loop stop (`end_turn` with a category) they are an older answer's and still add up.
+ */
+export function endsOnAnswer(facts: PromptResultFacts): boolean {
+  const stop = facts.stopReason;
+  return (stop === 'end_turn' || stop === 'max_tokens' || stop === 'refusal') && facts.cancellationCategory === null;
 }
 
 /**

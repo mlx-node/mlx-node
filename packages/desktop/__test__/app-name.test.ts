@@ -23,7 +23,7 @@ describe('app name, ID, and userData folder', () => {
   it('pins userData before the single-instance lock takes its file there', () => {
     const source = readFileSync(join(DESKTOP, 'src', 'main', 'index.ts'), 'utf-8');
     const pin = source.indexOf("app.setPath('userData'");
-    const lock = source.indexOf('app.requestSingleInstanceLock()');
+    const lock = source.indexOf('app.requestSingleInstanceLock(');
     expect(pin).toBeGreaterThanOrEqual(0);
     expect(lock).toBeGreaterThan(pin);
   });
@@ -40,7 +40,7 @@ describe('app name, ID, and userData folder', () => {
     const source = readFileSync(join(DESKTOP, 'src', 'main', 'index.ts'), 'utf-8');
     const aumid = source.indexOf('app.setAppUserModelId(APP_ID)');
     const guard = source.indexOf("process.platform === 'win32' && !isWindowsStoreRuntime()");
-    const lock = source.indexOf('app.requestSingleInstanceLock()');
+    const lock = source.indexOf('app.requestSingleInstanceLock(');
     expect(guard).toBeGreaterThanOrEqual(0);
     expect(aumid).toBeGreaterThan(guard);
     expect(lock).toBeGreaterThan(aumid);

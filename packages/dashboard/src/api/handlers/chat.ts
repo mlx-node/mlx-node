@@ -11,6 +11,7 @@ import {
   agentActionInput,
   agentWatchInput,
   agentWatchQuery,
+  attachFolderQuery,
   createConversationInput,
   draftPermissionModeInput,
   forkInput,
@@ -484,6 +485,17 @@ export function handleChatWorkGit(ctx: MainApiContext, req: ApiRequest): Promise
   return guarded('chat', () => {
     noBody(req.body);
     return service(ctx).workGit(workGitQuery(req.query));
+  });
+}
+
+/**
+ * `GET /api/chat/work/attach-folder?path=`: the folder a Work message would attach, `{ok, path, name}` with its real
+ * path, or `{ok: false, problem}`; a path text the app does not take is the problem `bad-path`.
+ */
+export function handleChatWorkAttachFolder(ctx: MainApiContext, req: ApiRequest): Promise<unknown> {
+  return guarded('chat', () => {
+    noBody(req.body);
+    return service(ctx).attachFolder(attachFolderQuery(req.query));
   });
 }
 

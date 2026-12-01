@@ -16,8 +16,9 @@
  * debounced.
  */
 
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -28,6 +29,7 @@ import {
   app,
   autoUpdater,
   clipboard,
+  dialog,
   Menu,
   screen,
   shell,
@@ -37,7 +39,7 @@ import {
 } from 'electron';
 import electronUpdater from 'electron-updater';
 
-import { APP_ID, DATA_DIR_NAME } from '../app-name.js';
+import { APP_ID, APP_NAME, DATA_DIR_NAME } from '../app-name.js';
 import { createCliLauncher, type DesktopCliConfig } from '../cli-launcher.js';
 import { DESKTOP_QUIT_DEADLINE_MS } from '../control-panel/shutdown-timings.js';
 import { createPanelLedger, ledgerFileName, sweepLedger, type PanelLedger } from '../panel-ledger.js';
@@ -65,6 +67,26 @@ import {
   type Rect,
   type WindowBounds,
 } from './settings.js';
+import {
+  classifyInstanceActivity,
+  classifyLockLoss,
+  classifyResolvedHandoffTarget,
+  detectLegacyRunningVersion,
+  formatLockLossWarning,
+  formatStagedUpdateNotice,
+  formatVersionHandoffPrompt,
+  HANDOFF_VALIDATE_TIMEOUT_MS,
+  isSameHandoffTarget,
+  readLiveInstanceOwner,
+  removeInstanceOwnerFile,
+  resolveHandoffTargetAsync,
+  shouldInspectSecondInstance,
+  SINGLE_INSTANCE_PROTOCOL,
+  withHandoffTimeout,
+  writeInstanceOwner,
+  type HandoffTarget,
+  type SingleInstancePayload,
+} from './single-instance.js';
 import { createSmokeObserver, isSmokeRun } from './smoke.js';
 import {
   createSupervisorStateWriter,
@@ -123,6 +145,17 @@ let quitting = false;
  */
 let preflightScanPending = false;
 
+/** Single-flight guard covering both async target validation and the handoff dialog. */
+let handoffInFlight = false;
+
+/**
+ * Number of unsettled `resolveHandoffTargetAsync` filesystem probes still running in
+ * Node's threadpool (even after a `withHandoffTimeout` deadline fired). Tracked so
+ * stalled network/removable-volume probes cannot accumulate and `quit.ts`'s
+ * `exitBlocked` guard can still force-exit cleanly if a probe never settles.
+ */
+let pendingHandoffProbes = 0;
+
 // Before the single-instance lock, whose file lives in userData. setPath throws on a missing directory.
 const userDataDir = join(app.getPath('appData'), DATA_DIR_NAME);
 mkdirSync(userDataDir, { recursive: true });
@@ -146,12 +179,245 @@ registerAppScheme();
  * same models directory and the same GPU, and the first thing the user sees is
  * an inference server that mysteriously restarts.
  *
- * The loser surfaces the winner's window (via `second-instance`) and quits.
+ * The loser forwards its version and executable path (via `additionalData`) so a
+ * running older post-fix instance can hand off cleanly to a newer version, or
+ * surfaces a clear message if a pre-fix instance holds the lock and ignores it.
  */
-if (app.requestSingleInstanceLock()) {
+const currentInstancePayload: SingleInstancePayload = {
+  protocol: SINGLE_INSTANCE_PROTOCOL,
+  version: app.getVersion(),
+  execPath: process.execPath,
+  pid: process.pid,
+  windowsStore: isWindowsStoreRuntime(),
+  ...(isSmokeRun() ? { smoke: true } : {}),
+};
+
+let instanceOwnerFilePath: string | null = null;
+let instanceOwnershipReleased = false;
+function releaseSingleInstanceOwnership(): void {
+  if (instanceOwnershipReleased) return;
+  instanceOwnershipReleased = true;
+  app.releaseSingleInstanceLock();
+  if (instanceOwnerFilePath !== null) {
+    removeInstanceOwnerFile(instanceOwnerFilePath);
+    instanceOwnerFilePath = null;
+  }
+}
+
+function startAsPrimaryInstance(): void {
+  try {
+    instanceOwnerFilePath = writeInstanceOwner(userDataDir, {
+      protocol: SINGLE_INSTANCE_PROTOCOL,
+      version: currentInstancePayload.version,
+      execPath: currentInstancePayload.execPath,
+      pid: currentInstancePayload.pid,
+      windowsStore: currentInstancePayload.windowsStore,
+      startedAt: Date.now(),
+    });
+  } catch (error) {
+    console.warn('[mlx] could not record single-instance owner:', error);
+  }
+  process.on('exit', () => {
+    if (instanceOwnerFilePath !== null) {
+      removeInstanceOwnerFile(instanceOwnerFilePath);
+      instanceOwnerFilePath = null;
+    }
+  });
   wire();
-} else {
+}
+
+if (app.requestSingleInstanceLock(currentInstancePayload)) {
+  startAsPrimaryInstance();
+} else if (isSmokeRun()) {
   app.quit();
+} else {
+  const owner = readLiveInstanceOwner(userDataDir, process.pid);
+  if (owner !== null) {
+    // Live post-fix owner received our additionalData and owns activation/handoff UX.
+    app.quit();
+  } else if (app.requestSingleInstanceLock(currentInstancePayload)) {
+    // The exiting owner released its lock between our first attempt and checking owner records.
+    startAsPrimaryInstance();
+  } else {
+    void handleLockLoss(userDataDir);
+  }
+}
+
+async function handleLockLoss(primaryUserDataDir: string): Promise<void> {
+  // Redirect userData to a fresh throwaway temp directory BEFORE `whenReady()` so
+  // Chromium never touches the running winner's `%APPDATA%\mlx-node` profile files.
+  let tempUserData: string | null = null;
+  try {
+    tempUserData = mkdtempSync(join(tmpdir(), 'portato-handoff-'));
+    app.setPath('userData', tempUserData);
+  } catch (error) {
+    if (tempUserData !== null) {
+      try {
+        rmSync(tempUserData, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    console.warn('[mlx] could not isolate lock-loss profile directory:', error);
+    app.quit();
+    return;
+  }
+  try {
+    await app.whenReady();
+    // Re-read after ready: if a concurrent post-fix winner was mid-startup when we
+    // first checked, its per-owner record is now on disk and it owns the UX.
+    const recheckedOwner = readLiveInstanceOwner(primaryUserDataDir, process.pid);
+    const decision = classifyLockLoss(
+      recheckedOwner,
+      {
+        version: app.getVersion(),
+        execPath: process.execPath,
+        pid: process.pid,
+        smoke: isSmokeRun(),
+      },
+      {
+        legacyVersion: () =>
+          detectLegacyRunningVersion(resolveMlxNodeHome(), {
+            version: app.getVersion(),
+            pid: process.pid,
+          }),
+      },
+    );
+    if (decision.action === 'warn-older-running') {
+      const warning = formatLockLossWarning({
+        appName: APP_NAME,
+        currentVersion: app.getVersion(),
+        runningVersion: decision.runningVersion,
+        platform: process.platform,
+      });
+      await dialog.showMessageBox({
+        type: 'warning',
+        title: warning.title,
+        message: warning.message,
+        detail: warning.detail,
+        buttons: ['OK'],
+      });
+    }
+  } catch (error) {
+    console.error('[mlx] lock-loss handling failed:', error);
+  } finally {
+    try {
+      rmSync(tempUserData, { recursive: true, force: true });
+    } catch {
+      // Best effort: Windows may hold temp profile handles until exit completes.
+    }
+    app.exit(0);
+  }
+}
+
+async function showStagedUpdateNotice(incomingVersion: string): Promise<void> {
+  await app.whenReady();
+  if (quitting) return;
+  const notice = formatStagedUpdateNotice({
+    appName: APP_NAME,
+    incomingVersion,
+    platform: process.platform,
+  });
+  const options = {
+    type: 'info' as const,
+    title: notice.title,
+    message: notice.message,
+    detail: notice.detail,
+    buttons: notice.buttons,
+  };
+  const win = controlPanel?.current() ?? null;
+  if (win !== null && win.isVisible()) {
+    await dialog.showMessageBox(win, options);
+  } else {
+    await dialog.showMessageBox(options);
+  }
+}
+
+function probeHandoffTarget(execPath: string): Promise<HandoffTarget | null> {
+  pendingHandoffProbes += 1;
+  const probe = resolveHandoffTargetAsync(execPath, {
+    platform: process.platform,
+    currentWindowsStore: isWindowsStoreRuntime(),
+  }).finally(() => {
+    pendingHandoffProbes -= 1;
+  });
+  return withHandoffTimeout(probe, HANDOFF_VALIDATE_TIMEOUT_MS, null);
+}
+
+async function handleSecondInstanceHandoff(candidateExecPath: string): Promise<void> {
+  try {
+    const resolved = await probeHandoffTarget(candidateExecPath);
+    if (quitting) {
+      launchVisibility.activate();
+      return;
+    }
+    const target = classifyResolvedHandoffTarget(app.getVersion(), resolved);
+    if (target === null) {
+      launchVisibility.activate();
+      return;
+    }
+    if (updates?.status() === 'ready') {
+      launchVisibility.activate();
+      await showStagedUpdateNotice(target.version);
+      return;
+    }
+    const snapshot = supervisor?.snapshot();
+    const activity = classifyInstanceActivity({
+      supervisorState: snapshot?.state,
+      health: snapshot?.health,
+      openTurns: broker?.openTurns() ?? 0,
+    });
+    launchVisibility.activate();
+    const prompt = formatVersionHandoffPrompt({
+      appName: APP_NAME,
+      currentVersion: app.getVersion(),
+      incomingVersion: target.version,
+      execPath: target.execPath,
+      activity,
+    });
+    const options = {
+      type: 'question' as const,
+      title: prompt.title,
+      message: prompt.message,
+      detail: prompt.detail,
+      buttons: prompt.buttons,
+      defaultId: prompt.defaultId,
+      cancelId: prompt.cancelId,
+    };
+    await app.whenReady();
+    if (quitting) return;
+    if (updates?.status() === 'ready') {
+      await showStagedUpdateNotice(target.version);
+      return;
+    }
+    const win = controlPanel?.current() ?? null;
+    const { response } =
+      win !== null && win.isVisible()
+        ? await dialog.showMessageBox(win, options)
+        : await dialog.showMessageBox(options);
+    if (response === 1 && !quitting) {
+      if (updates?.status() === 'ready') {
+        await showStagedUpdateNotice(target.version);
+        return;
+      }
+      const rechecked = await probeHandoffTarget(target.execPath);
+      if (quitting) return;
+      if (updates?.status() === 'ready') {
+        await showStagedUpdateNotice(target.version);
+        return;
+      }
+      if (rechecked === null || !isSameHandoffTarget(rechecked, target)) {
+        console.warn(
+          `[mlx] handoff target changed or is no longer valid; keeping current instance (${target.execPath})`,
+        );
+        return;
+      }
+      launchVisibility.requestHandoff(rechecked);
+      app.quit();
+    }
+  } catch (error) {
+    console.error('[mlx] handoff prompt:', error);
+  }
 }
 
 function wire(): void {
@@ -177,8 +443,27 @@ function wire(): void {
       app.exit(1);
     });
 
-  app.on('second-instance', () => {
-    launchVisibility.activate();
+  app.on('second-instance', (_event, _argv, _cwd, additionalData) => {
+    if (quitting || handoffInFlight || pendingHandoffProbes > 0) {
+      launchVisibility.activate();
+      return;
+    }
+    const candidate = shouldInspectSecondInstance(
+      {
+        execPath: process.execPath,
+        packaged: app.isPackaged,
+        windowsStore: isWindowsStoreRuntime(),
+      },
+      additionalData,
+    );
+    if (candidate === null) {
+      launchVisibility.activate();
+      return;
+    }
+    handoffInFlight = true;
+    void handleSecondInstanceHandoff(candidate.execPath).finally(() => {
+      handoffInFlight = false;
+    });
   });
 
   // This handler must exist and must NOT quit. Electron's default, when nothing
@@ -197,6 +482,8 @@ function wire(): void {
     launchVisibility.activate();
   });
 
+  app.on('will-quit', releaseSingleInstanceOwnership);
+
   app.on(
     'before-quit',
     createQuitHandler({
@@ -211,9 +498,17 @@ function wire(): void {
       deadlineMs: DESKTOP_QUIT_DEADLINE_MS,
       installUpdate: (completeQuit) => updates?.installOnQuit(completeQuit) ?? false,
       shouldRelaunch: () => launchVisibility.takeRelaunchRequest(),
-      relaunch: () => app.relaunch(),
+      relaunch: () => {
+        const approvedTarget = launchVisibility.takeHandoffTarget();
+        releaseSingleInstanceOwnership();
+        if (approvedTarget !== null) {
+          app.relaunch({ execPath: approvedTarget.execPath, args: [] });
+        } else {
+          app.relaunch();
+        }
+      },
       quit: () => app.quit(),
-      exitBlocked: () => preflightScanPending,
+      exitBlocked: () => preflightScanPending || pendingHandoffProbes > 0,
       // Children and settings are drained by now; SIGKILL is the one exit that
       // does not wait for the stuck request.
       forceExit: () => process.kill(process.pid, 'SIGKILL'),

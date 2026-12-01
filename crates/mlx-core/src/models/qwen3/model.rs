@@ -35,6 +35,8 @@ use crate::engine::scheduler::{
 };
 use crate::model_thread::{ModelThread, ResponseTx, send_and_await};
 use crate::models::forward as fwd;
+use crate::models::quantized_linear::LinearProj;
+use crate::models::qwen3_moe::layer::{LayerResidual, Qwen3MoeDecoderLayer};
 use crate::nn::{Embedding, Linear, RMSNorm};
 use crate::sampling::{
     SamplingConfig, apply_frequency_penalty, apply_presence_penalty, apply_repetition_penalty,
@@ -62,6 +64,82 @@ fn scheduler_ragged_step_enabled() -> bool {
     })
 }
 
+const INFERENCE_ONLY_TRAINING_ERR: &str = "Qwen3 quantized/GGUF checkpoints are inference-only and do not support training or dense parameter export";
+
+/// Default prefill activation precision policy for Qwen3 inference layers:
+/// `Auto` (enables per-64 symmetric INT8-activation NAX prefill on Metal NAX
+/// for supported Tiled64 K-quants at `M >= 65`), with opt-out via
+/// `MLX_KQUANT_INT8_PREFILL=0`.
+fn default_qwen3_activations() -> crate::transformer::Activations {
+    if std::env::var_os("MLX_KQUANT_INT8_PREFILL").is_some_and(|v| v == "0") {
+        crate::transformer::Activations::Bf16
+    } else {
+        crate::transformer::Activations::Auto
+    }
+}
+
+/// Dual-backend layer stack for dense Qwen3 (`model_type: "qwen3"`).
+pub(crate) enum Qwen3Layers {
+    /// Trainable dense BF16/F32 TransformerBlocks (used by `Qwen3Inner::new()` and
+    /// unquantized BF16/F32 safetensors loads for full GRPO/SFT autograd parity).
+    Dense(Vec<TransformerBlock>),
+    /// Optimized inference-only layers (reusing `Qwen3MoeDecoderLayer` with
+    /// `Qwen3MoeMlp::Dense(MLPVariant)`, `PagedAttentionCore`, `Tiled64`, fused QKV,
+    /// fused `qk_norm_rope_offsets`, cross-layer `Add+RMSNorm`, Splash MPP cache-hit
+    /// prefill, `ForceD128` grouped striped decode, `_swiglu`/`_res` store epilogues,
+    /// and M5 Max INT8-act NAX prefill). Used for all quantized safetensors AND GGUF loads.
+    Inference(Vec<Qwen3MoeDecoderLayer>),
+}
+
+impl Qwen3Layers {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Dense(layers) => layers.len(),
+            Self::Inference(layers) => layers.len(),
+        }
+    }
+
+    pub(crate) fn is_inference(&self) -> bool {
+        matches!(self, Self::Inference(_))
+    }
+
+    pub(crate) fn as_dense(&self) -> Result<&[TransformerBlock]> {
+        match self {
+            Self::Dense(layers) => Ok(layers),
+            Self::Inference(_) => Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR)),
+        }
+    }
+
+    pub(crate) fn as_dense_mut(&mut self) -> Result<&mut [TransformerBlock]> {
+        match self {
+            Self::Dense(layers) => Ok(layers),
+            Self::Inference(_) => Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR)),
+        }
+    }
+}
+
+/// Dual-backend output projection for dense Qwen3.
+pub(crate) enum Qwen3LmHead {
+    Dense(Linear),
+    Inference(Option<LinearProj>),
+}
+
+impl Qwen3LmHead {
+    pub(crate) fn as_dense(&self) -> Result<&Linear> {
+        match self {
+            Self::Dense(head) => Ok(head),
+            Self::Inference(_) => Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR)),
+        }
+    }
+
+    pub(crate) fn as_dense_mut(&mut self) -> Result<&mut Linear> {
+        match self {
+            Self::Dense(head) => Ok(head),
+            Self::Inference(_) => Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR)),
+        }
+    }
+}
+
 /// Internal model state owned exclusively by the dedicated model thread.
 ///
 /// No `Arc<RwLock<>>` — the model thread has sole ownership of all inference
@@ -69,10 +147,14 @@ fn scheduler_ragged_step_enabled() -> bool {
 pub(crate) struct Qwen3Inner {
     pub(crate) config: Qwen3Config,
     pub(crate) embedding: Embedding,
-    pub(crate) layers: Vec<TransformerBlock>,
+    pub(crate) layers: Qwen3Layers,
     pub(crate) final_norm: RMSNorm,
-    pub(crate) lm_head: Linear,
+    pub(crate) lm_head: Qwen3LmHead,
     pub(crate) kv_caches: Option<Vec<KVCache>>,
+    /// Flat-path per-layer KV caches used by `Qwen3Layers::Inference`.
+    pub(crate) inference_caches: Vec<KVCache>,
+    /// Prefill activation precision policy (propagated to `PagedKVCacheAdapter`).
+    pub(crate) activations: crate::transformer::Activations,
     pub(crate) tokenizer: Option<Arc<Qwen3Tokenizer>>,
     /// Block-paged KV adapter (vLLM-style refcounted prefix cache).
     ///
@@ -1069,9 +1151,10 @@ impl HybridSchedulerBackend for Qwen3Inner {
     }
 
     fn step_executor(&mut self) -> Self::StepExecutor<'_> {
+        let ragged_step = scheduler_ragged_step_enabled() && !self.layers.is_inference();
         QwenStepExecutor {
             inner: self,
-            ragged_step: scheduler_ragged_step_enabled(),
+            ragged_step,
         }
     }
 }
@@ -1214,10 +1297,12 @@ impl Qwen3Inner {
         Ok(Self {
             config,
             embedding,
-            layers,
+            layers: Qwen3Layers::Dense(layers),
             final_norm,
-            lm_head,
+            lm_head: Qwen3LmHead::Dense(lm_head),
             kv_caches: None,
+            inference_caches: Vec::new(),
+            activations: crate::transformer::Activations::Bf16,
             tokenizer: None,
             paged_adapter,
             pool_cache_limit_guard: None,
@@ -1237,12 +1322,217 @@ impl Qwen3Inner {
         })
     }
 
+    /// Construct directly from loaded inference components (quantized
+    /// safetensors, FP8, direct GGUF, YaRN, or biased-attention checkpoints).
+    ///
+    /// When paged attention is enabled without an explicit
+    /// `paged_cache_memory_mb` override, defers `paged_adapter` construction so
+    /// [`Self::size_paged_pool_after_weight_load`] allocates the final pool
+    /// once after weights materialize.
+    pub(crate) fn from_loaded_inference(
+        config: Qwen3Config,
+        embedding: Embedding,
+        layers: Vec<Qwen3MoeDecoderLayer>,
+        final_norm: RMSNorm,
+        lm_head: Option<LinearProj>,
+    ) -> Result<Self> {
+        let activations = default_qwen3_activations();
+        let paged_adapter = if config.use_block_paged_cache.unwrap_or(true)
+            && crate::engine::persistence::paged_kv_backend_available()
+            && let Some(gpu_memory_mb) = config.paged_cache_memory_mb
+        {
+            let block_size = config.paged_block_size.unwrap_or(16);
+            let cache_dtype = mlx_paged_attn::metal::MetalDtype::BFloat16;
+            let pa_config = mlx_paged_attn::PagedAttentionConfig {
+                block_size,
+                gpu_memory_mb,
+                head_size: config.head_dim as u32,
+                num_kv_heads: config.num_kv_heads as u32,
+                num_layers: config.num_layers as u32,
+                max_seq_len: Some(config.max_position_embeddings as u32),
+                max_batch_size: Some(scheduler_max_num_seqs_for(32) as u32),
+            };
+            let num_blocks = pa_config.calculate_num_blocks(cache_dtype);
+            if num_blocks == 0 {
+                return Err(Error::from_reason(format!(
+                    "Block-paged adapter: gpu_memory_mb={gpu_memory_mb} too small to hold any \
+                     blocks (head_size={}, num_kv_heads={}, block_size={}, num_layers={})",
+                    pa_config.head_size,
+                    pa_config.num_kv_heads,
+                    pa_config.block_size,
+                    pa_config.num_layers,
+                )));
+            }
+            let mut adapter = crate::engine::persistence::build_paged_kv_adapter(
+                pa_config,
+                num_blocks,
+                block_size,
+                cache_dtype,
+                "Qwen3",
+            )?;
+            adapter.set_activations(activations);
+            info!(
+                "Qwen3 block-paged adapter enabled: num_blocks={num_blocks}, \
+                 block_size={block_size}, gpu_memory_mb={gpu_memory_mb}, cache_dtype=BFloat16"
+            );
+            Some(adapter)
+        } else {
+            None
+        };
+        let inference_caches = (0..layers.len()).map(|_| KVCache::new()).collect();
+        Ok(Self {
+            config,
+            embedding,
+            layers: Qwen3Layers::Inference(layers),
+            final_norm,
+            lm_head: Qwen3LmHead::Inference(lm_head),
+            kv_caches: None,
+            inference_caches,
+            activations,
+            tokenizer: None,
+            paged_adapter,
+            pool_cache_limit_guard: None,
+            cached_kv_keys: Vec::new(),
+            cached_kv_values: Vec::new(),
+            cached_cache_idx: 0,
+            cached_token_history: Vec::new(),
+            cached_image_key: None,
+            turn_kv_keys: Vec::new(),
+            turn_kv_values: Vec::new(),
+            turn_cache_idx: 0,
+            pending_exact_match_rewind: Cell::new(false),
+            turn_is_streaming: Cell::new(false),
+            turn_cancel: None,
+            training_state: None,
+            gen_defaults: crate::engine::ModelGenerationDefaults::default(),
+        })
+    }
+
+    /// Look up token embeddings and align their dtype to the residual stream
+    /// (`self.final_norm.weight_ref().dtype()`).
+    ///
+    /// Packed GGUF K-quant embeddings (`q4k`/`q5k`/`q6k`) dequantize to
+    /// `Float16` because their super-block `.biases` sidecar is `Float16`.
+    /// Without this cast, the first `BFloat16` RMSNorm promotes the entire
+    /// residual stream to `Float32`, silently disabling fused
+    /// `qk_norm_rope_offsets`. When the embedding already produces the
+    /// residual dtype (BF16/F32), this is a zero-cost no-op.
+    pub(crate) fn embed_tokens_aligned(&self, input_ids: &MxArray) -> Result<MxArray> {
+        let h = self.embedding.forward(input_ids)?;
+        let target_dtype = self.final_norm.weight_ref().dtype()?;
+        if h.dtype()? != target_dtype {
+            h.astype(target_dtype)
+        } else {
+            Ok(h)
+        }
+    }
+
+    /// Project normalized hidden states through the output head (dense or
+    /// quantized/tied embedding).
+    fn project_logits(&self, hidden_states: &MxArray) -> Result<MxArray> {
+        match &self.lm_head {
+            Qwen3LmHead::Dense(head) => {
+                if self.config.tie_word_embeddings {
+                    let embedding_weight = self.embedding.get_weight();
+                    hidden_states.matmul(&embedding_weight.transpose(Some(&[1, 0]))?)
+                } else {
+                    head.forward(hidden_states)
+                }
+            }
+            Qwen3LmHead::Inference(head) => {
+                fwd::project_logits(hidden_states, head.as_ref(), &self.embedding)
+            }
+        }
+    }
+
+    /// Slice the last token along axis 1 BEFORE `final_norm` + `lm_head`,
+    /// fusing a pending cross-layer residual into `final_norm.forward_residual_add`,
+    /// then squeeze `[0, 1]` → `[vocab]`.
+    fn project_last_token_logits_residual(&self, residual: LayerResidual) -> Result<MxArray> {
+        let normed = residual
+            .slice_last_token()?
+            .apply_final_norm_only(&self.final_norm)?;
+        self.project_logits(&normed)?.squeeze(Some(&[0, 1]))
+    }
+
+    /// Run embed + per-layer flat forward over `Qwen3Layers::Inference` with an
+    /// explicit slice of `KVCache`s (used by both session flat prefill/decode
+    /// and local-cache `generate_sync`).
+    fn forward_body_inference_with_caches(
+        &self,
+        input_ids: &MxArray,
+        caches: &mut [KVCache],
+        is_prefill: bool,
+    ) -> Result<LayerResidual> {
+        let Qwen3Layers::Inference(ref layers) = self.layers else {
+            return Err(Error::from_reason(
+                "forward_body_inference_with_caches called on dense Qwen3 layers",
+            ));
+        };
+        let int8_prefill = is_prefill && self.activations == crate::transformer::Activations::Auto;
+        let base_offset = caches.first().map_or(0, KVCache::get_offset);
+        let rope_offset_arr = (base_offset >= 0)
+            .then(|| MxArray::from_int32(&[base_offset], &[1]))
+            .transpose()?;
+        let mut residual = LayerResidual::Hidden(self.embed_tokens_aligned(input_ids)?);
+        for (i, layer) in layers.iter().enumerate() {
+            let rope_offset = rope_offset_arr
+                .as_ref()
+                .filter(|_| caches[i].get_offset() == base_offset);
+            residual = layer.forward_residual(
+                residual,
+                None,
+                Some(&mut caches[i]),
+                is_prefill,
+                int8_prefill,
+                rope_offset,
+            )?;
+        }
+        Ok(residual)
+    }
+
+    /// Full flat forward over `Qwen3Layers::Inference` using `self.inference_caches`.
+    pub(crate) fn forward_inference_flat(&mut self, input_ids: &MxArray) -> Result<MxArray> {
+        let is_prefill = input_ids.shape_at(1)? > 1;
+        let Qwen3Layers::Inference(ref layers) = self.layers else {
+            return Err(Error::from_reason(
+                "forward_inference_flat called on dense Qwen3 layers",
+            ));
+        };
+        let int8_prefill = is_prefill && self.activations == crate::transformer::Activations::Auto;
+        let base_offset = self.inference_caches.first().map_or(0, KVCache::get_offset);
+        let rope_offset_arr = (base_offset >= 0)
+            .then(|| MxArray::from_int32(&[base_offset], &[1]))
+            .transpose()?;
+        let mut residual = LayerResidual::Hidden(self.embed_tokens_aligned(input_ids)?);
+        for (i, layer) in layers.iter().enumerate() {
+            let rope_offset = rope_offset_arr
+                .as_ref()
+                .filter(|_| self.inference_caches[i].get_offset() == base_offset);
+            residual = layer.forward_residual(
+                residual,
+                None,
+                Some(&mut self.inference_caches[i]),
+                is_prefill,
+                int8_prefill,
+                rope_offset,
+            )?;
+        }
+        let h = residual.apply_final_norm_only(&self.final_norm)?;
+        self.project_logits(&h)
+    }
+
     /// Rebuild the provisional constructor-time pool after weights are
     /// materialized, using the scheduler policy and live Metal budget. The
     /// load-time probe can now see the model weights, so the selected pool is
     /// capped against the real working set instead of double-budgeting them.
     pub(crate) fn size_paged_pool_after_weight_load(&mut self) -> Result<()> {
-        if self.paged_adapter.is_none() || self.config.paged_cache_memory_mb.is_some() {
+        if !self.config.use_block_paged_cache.unwrap_or(true)
+            || !crate::engine::persistence::paged_kv_backend_available()
+        {
+            return Ok(());
+        }
+        if self.paged_adapter.is_some() && self.config.paged_cache_memory_mb.is_some() {
             return Ok(());
         }
         // Drop the provisional pool before sizing/allocating its replacement.
@@ -1275,7 +1565,10 @@ impl Qwen3Inner {
                 extra_fixed_bytes: 0,
             },
             |selected_blocks, selected_bytes| {
-                let selected_mb = selected_bytes.div_ceil(1024 * 1024).max(1) as u32;
+                let selected_mb = selected_bytes
+                    .div_ceil(1024 * 1024)
+                    .max(u64::from(mlx_paged_attn::MIN_GPU_MEMORY_MB))
+                    as u32;
                 let pa_config = mlx_paged_attn::PagedAttentionConfig {
                     block_size,
                     gpu_memory_mb: selected_mb,
@@ -1294,7 +1587,9 @@ impl Qwen3Inner {
                 )
             },
         )?;
-        self.paged_adapter = Some(sized.pool);
+        let mut pool = sized.pool;
+        pool.set_activations(self.activations);
+        self.paged_adapter = Some(pool);
         self.pool_cache_limit_guard = Some(sized.guard);
         info!(
             "Qwen3 scheduler pool enabled: requested_blocks={}, selected_blocks={}, bytes={:.2} GiB, per_seq_context={}, max_num_seqs={}",
@@ -1344,6 +1639,7 @@ impl Qwen3Inner {
     pub(crate) fn build_cold_tier_context(
         &self,
         model_path: &str,
+        checkpoint_files: crate::cold_tier::CheckpointFiles<'_>,
         weights: &crate::array::memory::WeightsResident,
     ) -> Option<crate::transformer::paged_kv_cache_adapter::ColdTierContext> {
         let adapter = self.paged_adapter.as_ref()?;
@@ -1359,7 +1655,7 @@ impl Qwen3Inner {
         };
         match crate::cold_tier::build_model_fingerprint(
             "qwen3",
-            crate::cold_tier::CheckpointFiles::Dir(std::path::Path::new(model_path)),
+            checkpoint_files,
             config_json.as_deref(),
             &geometry,
             weights,
@@ -1416,6 +1712,9 @@ impl Qwen3Inner {
                 cache.reset();
             }
         }
+        for cache in self.inference_caches.iter_mut() {
+            cache.reset();
+        }
         self.cached_kv_keys.clear();
         self.cached_kv_values.clear();
         self.cached_cache_idx = 0;
@@ -1461,7 +1760,7 @@ impl Qwen3Inner {
     /// `final_norm` + `lm_head` only run on the last sub-chunk (vocab
     /// projection is throwaway work for non-final chunks; matches vLLM's
     /// `is_prefill_chunk` skip).
-    fn run_paged_prefill_chunk(
+    pub(crate) fn run_paged_prefill_chunk(
         &mut self,
         suffix_tokens: &[u32],
         first_logical_position: u32,
@@ -1522,7 +1821,7 @@ impl Qwen3Inner {
         // builds an explicit causal mask aligned at the suffix).
         let chunk_size_usize = chunk_size as usize;
         let total_chunks = suffix_tokens.len().div_ceil(chunk_size_usize);
-        let mut last_hidden: Option<MxArray> = None;
+        let mut last_residual: Option<LayerResidual> = None;
         let mut tokens_consumed: u32 = 0;
         for (chunk_idx, chunk) in suffix_tokens.chunks(chunk_size_usize).enumerate() {
             // Cooperative-cancel checkpoint (H1b): abort at the chunk
@@ -1538,23 +1837,27 @@ impl Qwen3Inner {
             }
             let chunk_start_pos = first_logical_position + tokens_consumed;
             let is_last_chunk = chunk_idx + 1 == total_chunks;
-            let hidden =
-                self.run_paged_prefill_one_chunk(chunk, chunk_start_pos, num_layers, positions)?;
+            let residual = self.run_paged_prefill_one_chunk_residual(
+                chunk,
+                chunk_start_pos,
+                num_layers,
+                positions,
+            )?;
             tokens_consumed += chunk.len() as u32;
 
             if is_last_chunk {
-                last_hidden = Some(hidden);
+                last_residual = Some(residual);
             } else {
                 // Materialize the residual stream so MLX can release every
                 // upstream node (embedding + per-layer attention/MLP
                 // intermediates) before we start building the next chunk's
                 // graph. Without this the lazy DAG accumulates across
                 // chunks and defeats the entire memory-bounding purpose.
-                hidden.eval();
+                residual.eval()?;
                 synchronize_and_clear_cache();
             }
         }
-        let hidden_states = last_hidden
+        let residual = last_residual
             .ok_or_else(|| Error::from_reason("Qwen3 chunked prefill produced no hidden state"))?;
 
         // Final norm + lm_head ONLY on the last chunk's residual stream
@@ -1562,7 +1865,7 @@ impl Qwen3Inner {
         // token; intermediate chunks' vocab-projections would be discarded
         // anyway, and skipping them saves [chunk_len, vocab] worth of FLOPs
         // per non-final chunk).
-        self.project_last_token_logits(&hidden_states)
+        self.project_last_token_logits_residual(residual)
     }
 
     /// Single-shot prefill: feed the entire suffix through every layer in
@@ -1575,23 +1878,102 @@ impl Qwen3Inner {
         num_layers: usize,
         positions: &MxArray,
     ) -> Result<MxArray> {
-        let hidden_states = self.run_paged_prefill_one_chunk(
+        let residual = self.run_paged_prefill_one_chunk_residual(
             suffix_tokens,
             first_logical_position,
             num_layers,
             positions,
         )?;
-        self.project_last_token_logits(&hidden_states)
+        self.project_last_token_logits_residual(residual)
     }
 
-    /// Run a single prefill chunk through `record_tokens` + every layer's
-    /// `forward_paged_adapter`. Returns the post-last-layer residual
-    /// stream (NOT logits — caller decides whether to project to vocab).
-    ///
-    /// This is the per-chunk inner loop shared between the single-shot
-    /// path and the chunked driver. It must NOT touch `final_norm` /
-    /// `lm_head` so the chunked path can skip those on intermediate
-    /// chunks.
+    /// Run a single prefill chunk through `record_tokens` + every layer,
+    /// returning a [`LayerResidual`] so the `Inference` path preserves
+    /// cross-layer residual fusion directly into `final_norm`.
+    fn run_paged_prefill_one_chunk_residual(
+        &mut self,
+        chunk_tokens: &[u32],
+        chunk_first_position: u32,
+        num_layers: usize,
+        positions: &MxArray,
+    ) -> Result<LayerResidual> {
+        let chunk_len = chunk_tokens.len() as u32;
+        // 1. record_tokens BEFORE forward (forward_paged_adapter expects
+        //    the cursor to be advanced by the chunk so update_keys_values
+        //    aligns).
+        let int8_prefill = {
+            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                napi::Error::from_reason("run_paged_prefill_chunk: paged_adapter is None")
+            })?;
+            adapter
+                .record_tokens(chunk_tokens)
+                .map_err(napi::Error::from_reason)?;
+            adapter.activations() == crate::transformer::Activations::Auto
+        };
+
+        // 2. Embed input ids.
+        let input_ids = MxArray::from_uint32(chunk_tokens, &[1, chunk_len as i64])?;
+        let cached_prefix_len = chunk_first_position;
+
+        match &self.layers {
+            Qwen3Layers::Dense(dense_layers) => {
+                let mut hidden_states = self.embedding.forward(&input_ids)?;
+                let layers_ptr = dense_layers.as_ptr();
+                let num_heads = self.config.num_heads as u32;
+                for layer_idx in 0..num_layers {
+                    let layer: &TransformerBlock = unsafe { &*layers_ptr.add(layer_idx) };
+                    let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                        napi::Error::from_reason("run_paged_prefill_chunk: paged_adapter dropped")
+                    })?;
+                    hidden_states = layer.forward_paged_adapter(
+                        &hidden_states,
+                        adapter,
+                        layer_idx as u32,
+                        chunk_first_position,
+                        cached_prefix_len,
+                        num_heads,
+                        positions,
+                        /* num_seqs */ 1,
+                        /* seq_len */ chunk_len as i64,
+                        /* is_prefill */ true,
+                    )?;
+                    crate::array::maybe_eval_clear_for_paged_prefill_layer(
+                        layer_idx,
+                        &hidden_states,
+                    )?;
+                }
+                Ok(LayerResidual::Hidden(hidden_states))
+            }
+            Qwen3Layers::Inference(inf_layers) => {
+                let rope_offset_arr = MxArray::from_int32(&[chunk_first_position as i32], &[1])?;
+                let mut residual = LayerResidual::Hidden(self.embed_tokens_aligned(&input_ids)?);
+                let layers_ptr = inf_layers.as_ptr();
+                for layer_idx in 0..num_layers {
+                    let layer: &Qwen3MoeDecoderLayer = unsafe { &*layers_ptr.add(layer_idx) };
+                    let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                        napi::Error::from_reason("run_paged_prefill_chunk: paged_adapter dropped")
+                    })?;
+                    residual = layer.forward_paged_residual(
+                        residual,
+                        adapter,
+                        layer_idx as u32,
+                        chunk_first_position,
+                        cached_prefix_len,
+                        /* is_prefill */ true,
+                        int8_prefill,
+                        Some(&rope_offset_arr),
+                    )?;
+                    residual.maybe_eval_clear_for_paged_prefill_layer(layer_idx)?;
+                }
+                Ok(residual)
+            }
+        }
+    }
+
+    /// Run a single prefill chunk through `record_tokens` + every layer,
+    /// returning the materialized post-last-layer residual stream (used by
+    /// chunk-advancement unit tests).
+    #[cfg(test)]
     fn run_paged_prefill_one_chunk(
         &mut self,
         chunk_tokens: &[u32],
@@ -1599,102 +1981,30 @@ impl Qwen3Inner {
         num_layers: usize,
         positions: &MxArray,
     ) -> Result<MxArray> {
-        let chunk_len = chunk_tokens.len() as u32;
-        // 1. record_tokens BEFORE forward (forward_paged_adapter expects
-        //    the cursor to be advanced by the chunk so update_keys_values
-        //    aligns).
-        {
-            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
-                napi::Error::from_reason("run_paged_prefill_chunk: paged_adapter is None")
-            })?;
-            adapter
-                .record_tokens(chunk_tokens)
-                .map_err(napi::Error::from_reason)?;
-        }
-
-        // 2. Embed input ids.
-        let input_ids = MxArray::from_uint32(chunk_tokens, &[1, chunk_len as i64])?;
-        let mut hidden_states = self.embedding.forward(&input_ids)?;
-
-        // 3. Run forward through every layer, dispatching the adapter.
-        //    We have to split the borrow of `self.layers` (immutable) from
-        //    `self.paged_adapter` (mutable) — the layer slice is captured
-        //    as a separate reference and passed in, while the adapter is
-        //    accessed via `self.paged_adapter` per-layer.
-        //
-        //    `cached_prefix_len = chunk_first_position`: every token
-        //    already in the paged pool (prior cache hit + prior chunks
-        //    written by earlier iterations of the chunked driver) lives at
-        //    logical positions `[0, chunk_first_position)`. The new chunk
-        //    occupies `[chunk_first_position, chunk_first_position+chunk_len)`.
-        //    `forward_paged_adapter` already handles the `cached_prefix_len
-        //    > 0` branch (Q = chunk only, K/V = cumulative `[0,
-        //    total_ctx)`, with `create_causal_mask(num_tokens=chunk_len,
-        //    offset=cached_prefix_len)` aligning the mask at the suffix).
-        let cached_prefix_len = chunk_first_position;
-        for layer_idx in 0..num_layers {
-            // Re-borrow per layer to avoid holding the mutable borrow
-            // across the immutable layer access. `self.layers[idx]` and
-            // `self.paged_adapter` are disjoint fields, so we use a
-            // raw-ptr split borrow trick: read the layer reference up
-            // front, then re-borrow the adapter.
-            let layer: &TransformerBlock = unsafe {
-                let ptr = self.layers.as_ptr().add(layer_idx);
-                &*ptr
-            };
-            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
-                napi::Error::from_reason("run_paged_prefill_chunk: paged_adapter dropped")
-            })?;
-            hidden_states = layer.forward_paged_adapter(
-                &hidden_states,
-                adapter,
-                layer_idx as u32,
-                chunk_first_position,
-                cached_prefix_len,
-                self.config.num_heads as u32,
-                positions,
-                /* num_seqs */ 1,
-                /* seq_len */ chunk_len as i64,
-                /* is_prefill */ true,
-            )?;
-            // Smooth the prefill memory peak: every K layers, materialize the
-            // residual stream so MLX can release the upstream graph nodes
-            // (embedding + every prior layer's attention/MLP intermediates)
-            // from the cache pool. Without this the in-flight lazy graph
-            // accumulates ~50 GB on long contexts before the post-prefill
-            // sync fires. Cadence is `MLX_PAGED_PREFILL_EVAL_INTERVAL` (default 8).
-            crate::array::maybe_eval_clear_for_paged_prefill_layer(layer_idx, &hidden_states)?;
-        }
-        Ok(hidden_states)
+        self.run_paged_prefill_one_chunk_residual(
+            chunk_tokens,
+            chunk_first_position,
+            num_layers,
+            positions,
+        )?
+        .into_hidden()
     }
 
     /// Project the per-token residual stream through `final_norm` + the
     /// LM head and slice the last position's logits down to `[vocab]`.
-    /// Shared between the single-shot path and the chunked path's
-    /// final-chunk return path. Hidden state shape on entry: `[1,
-    /// chunk_len, hidden]`.
+    #[cfg(test)]
     fn project_last_token_logits(&self, hidden_states: &MxArray) -> Result<MxArray> {
-        fwd::project_last_token_logits(hidden_states, &self.final_norm, |normed| {
-            if self.config.tie_word_embeddings {
-                let embedding_weight = self.embedding.get_weight();
-                normed.matmul(&embedding_weight.transpose(Some(&[1, 0]))?)
-            } else {
-                self.lm_head.forward(normed)
-            }
-        })
+        self.project_last_token_logits_residual(LayerResidual::Hidden(hidden_states.clone()))
     }
 
     /// Run one decode step through the paged forward path. Mirrors
     /// `run_paged_prefill_chunk` for a single-token chunk.
-    fn run_paged_decode_step(
+    pub(crate) fn run_paged_decode_step(
         &mut self,
         token_value: u32,
         num_layers: usize,
         positions: &MxArray,
     ) -> Result<MxArray> {
-        // 1. record_tokens for the new token. The decode-step's logical
-        //    position is `current_token_count` BEFORE record (=
-        //    after-record - 1).
         let first_logical_position = {
             let adapter = self.paged_adapter.as_ref().ok_or_else(|| {
                 napi::Error::from_reason("run_paged_decode_step: paged_adapter is None")
@@ -1710,41 +2020,106 @@ impl Qwen3Inner {
                 .map_err(napi::Error::from_reason)?;
         }
 
-        // 2. Embed and forward.
         let input_ids = MxArray::from_uint32(&[token_value], &[1, 1])?;
-        let mut hidden_states = self.embedding.forward(&input_ids)?;
+        self.run_paged_decode_step_body(&input_ids, first_logical_position, num_layers, positions)
+    }
 
-        for layer_idx in 0..num_layers {
-            let layer: &TransformerBlock = unsafe {
-                let ptr = self.layers.as_ptr().add(layer_idx);
-                &*ptr
-            };
-            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
-                napi::Error::from_reason("run_paged_decode_step: paged_adapter dropped")
+    /// Submit-ahead paged decode step for the lazy-token pipeline: records a
+    /// placeholder token and builds this step's forward directly from the lazy
+    /// `[1, 1]` `input_ids` without draining it on the host.
+    fn run_paged_decode_step_lazy(
+        &mut self,
+        input_ids: &MxArray,
+        num_layers: usize,
+        positions: &MxArray,
+    ) -> Result<MxArray> {
+        let first_logical_position = {
+            let adapter = self.paged_adapter.as_ref().ok_or_else(|| {
+                napi::Error::from_reason("run_paged_decode_step_lazy: paged_adapter is None")
             })?;
-            hidden_states = layer.forward_paged_adapter(
-                &hidden_states,
-                adapter,
-                layer_idx as u32,
-                first_logical_position,
-                /* cached_prefix_len */ 0, // unused in decode path
-                self.config.num_heads as u32,
-                positions,
-                /* num_seqs */ 1,
-                /* seq_len */ 1,
-                /* is_prefill */ false,
-            )?;
+            adapter.current_token_count()
+        };
+        {
+            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                napi::Error::from_reason("run_paged_decode_step_lazy: paged_adapter dropped")
+            })?;
+            adapter
+                .record_placeholder_token()
+                .map_err(napi::Error::from_reason)?;
         }
 
-        // 3. Final norm + lm_head.
-        hidden_states = self.final_norm.forward(&hidden_states)?;
-        let logits = if self.config.tie_word_embeddings {
-            let embedding_weight = self.embedding.get_weight();
-            hidden_states.matmul(&embedding_weight.transpose(Some(&[1, 0]))?)?
-        } else {
-            self.lm_head.forward(&hidden_states)?
+        let result = self.run_paged_decode_step_body(
+            input_ids,
+            first_logical_position,
+            num_layers,
+            positions,
+        );
+        if result.is_err()
+            && let Some(adapter) = self.paged_adapter.as_mut()
+        {
+            let _ = adapter.rollback_last_tokens(1);
+        }
+        result
+    }
+
+    fn run_paged_decode_step_body(
+        &mut self,
+        input_ids: &MxArray,
+        first_logical_position: u32,
+        num_layers: usize,
+        positions: &MxArray,
+    ) -> Result<MxArray> {
+        let residual = match &self.layers {
+            Qwen3Layers::Dense(dense_layers) => {
+                let mut hidden_states = self.embedding.forward(input_ids)?;
+                let layers_ptr = dense_layers.as_ptr();
+                let num_heads = self.config.num_heads as u32;
+                for layer_idx in 0..num_layers {
+                    let layer: &TransformerBlock = unsafe { &*layers_ptr.add(layer_idx) };
+                    let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                        napi::Error::from_reason("run_paged_decode_step: paged_adapter dropped")
+                    })?;
+                    hidden_states = layer.forward_paged_adapter(
+                        &hidden_states,
+                        adapter,
+                        layer_idx as u32,
+                        first_logical_position,
+                        /* cached_prefix_len */ 0,
+                        num_heads,
+                        positions,
+                        /* num_seqs */ 1,
+                        /* seq_len */ 1,
+                        /* is_prefill */ false,
+                    )?;
+                }
+                LayerResidual::Hidden(hidden_states)
+            }
+            Qwen3Layers::Inference(inf_layers) => {
+                let rope_offset_arr = MxArray::from_int32(&[first_logical_position as i32], &[1])?;
+                let mut residual = LayerResidual::Hidden(self.embed_tokens_aligned(input_ids)?);
+                let layers_ptr = inf_layers.as_ptr();
+                for layer_idx in 0..num_layers {
+                    let layer: &Qwen3MoeDecoderLayer = unsafe { &*layers_ptr.add(layer_idx) };
+                    let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                        napi::Error::from_reason("run_paged_decode_step: paged_adapter dropped")
+                    })?;
+                    residual = layer.forward_paged_residual(
+                        residual,
+                        adapter,
+                        layer_idx as u32,
+                        first_logical_position,
+                        /* cached_prefix_len */ 0,
+                        /* is_prefill */ false,
+                        /* int8_prefill */ false,
+                        Some(&rope_offset_arr),
+                    )?;
+                }
+                residual
+            }
         };
-        Ok(logits)
+
+        let hidden_states = residual.apply_final_norm_only(&self.final_norm)?;
+        self.project_logits(&hidden_states)
     }
 
     /// Run one uniform paged decode step for multiple live requests.
@@ -1775,29 +2150,71 @@ impl Qwen3Inner {
 
         let token_ids = rows.iter().map(|&(_, token)| token).collect::<Vec<_>>();
         let input_ids = MxArray::from_uint32(&token_ids, &[rows.len() as i64, 1])?;
-        let mut hidden_states = self.embedding.forward(&input_ids)?;
-        for layer_idx in 0..self.layers.len() {
-            let layer: &TransformerBlock = unsafe {
-                let pointer = self.layers.as_ptr().add(layer_idx);
-                &*pointer
-            };
-            let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
-                Error::from_reason("run_paged_decode_step_batched: paged_adapter dropped")
-            })?;
-            hidden_states = layer.forward_paged_adapter_batched(
-                &hidden_states,
-                adapter,
-                layer_idx as u32,
-                &planned_rows,
-            )?;
-        }
-        hidden_states = self.final_norm.forward(&hidden_states)?;
-        if self.config.tie_word_embeddings {
-            let embedding_weight = self.embedding.get_weight();
-            hidden_states.matmul(&embedding_weight.transpose(Some(&[1, 0]))?)
-        } else {
-            self.lm_head.forward(&hidden_states)
-        }
+        let residual = match &self.layers {
+            Qwen3Layers::Dense(dense_layers) => {
+                let mut hidden_states = self.embedding.forward(&input_ids)?;
+                let layers_ptr = dense_layers.as_ptr();
+                let num_layers = dense_layers.len();
+                for layer_idx in 0..num_layers {
+                    let layer: &TransformerBlock = unsafe { &*layers_ptr.add(layer_idx) };
+                    let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                        Error::from_reason("run_paged_decode_step_batched: paged_adapter dropped")
+                    })?;
+                    hidden_states = layer.forward_paged_adapter_batched(
+                        &hidden_states,
+                        adapter,
+                        layer_idx as u32,
+                        &planned_rows,
+                    )?;
+                }
+                LayerResidual::Hidden(hidden_states)
+            }
+            Qwen3Layers::Inference(inf_layers) => {
+                let mut residual = LayerResidual::Hidden(self.embed_tokens_aligned(&input_ids)?);
+                let layers_ptr = inf_layers.as_ptr();
+                let num_layers = inf_layers.len();
+                if planned_rows.len() == 1 {
+                    let position = planned_rows[0].1;
+                    let rope_offset_arr = MxArray::from_int32(&[position as i32], &[1])?;
+                    for layer_idx in 0..num_layers {
+                        let layer: &Qwen3MoeDecoderLayer = unsafe { &*layers_ptr.add(layer_idx) };
+                        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                            Error::from_reason(
+                                "run_paged_decode_step_batched: paged_adapter dropped",
+                            )
+                        })?;
+                        residual = layer.forward_paged_residual(
+                            residual,
+                            adapter,
+                            layer_idx as u32,
+                            position,
+                            /* cached_prefix_len */ 0,
+                            /* is_prefill */ false,
+                            /* int8_prefill */ false,
+                            Some(&rope_offset_arr),
+                        )?;
+                    }
+                } else {
+                    for layer_idx in 0..num_layers {
+                        let layer: &Qwen3MoeDecoderLayer = unsafe { &*layers_ptr.add(layer_idx) };
+                        let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
+                            Error::from_reason(
+                                "run_paged_decode_step_batched: paged_adapter dropped",
+                            )
+                        })?;
+                        residual = layer.forward_paged_batched_residual(
+                            residual,
+                            adapter,
+                            layer_idx as u32,
+                            &planned_rows,
+                        )?;
+                    }
+                }
+                residual
+            }
+        };
+        let hidden_states = residual.apply_final_norm_only(&self.final_norm)?;
+        self.project_logits(&hidden_states)
     }
 
     /// Execute the scheduler's mixed token-budget plan as one packed varlen
@@ -1809,6 +2226,11 @@ impl Qwen3Inner {
         rows: &[(SeqId, Vec<u32>)],
         contains_prefill: bool,
     ) -> Result<MxArray> {
+        if self.layers.is_inference() {
+            return Err(Error::from_reason(
+                "run_paged_ragged_step is only supported for dense Qwen3 layers",
+            ));
+        }
         if rows.is_empty() {
             return Err(Error::from_reason(
                 "run_paged_ragged_step requires at least one row",
@@ -1901,11 +2323,12 @@ impl Qwen3Inner {
         }
         let input_ids = MxArray::from_uint32(&token_ids, &[i64::from(total_queries), 1])?;
         let mut hidden_states = self.embedding.forward(&input_ids)?;
-        for layer_idx in 0..self.layers.len() {
-            let layer: &TransformerBlock = unsafe {
-                let pointer = self.layers.as_ptr().add(layer_idx);
-                &*pointer
-            };
+        let (layers_ptr, num_layers) = {
+            let dense_layers = self.layers.as_dense()?;
+            (dense_layers.as_ptr(), dense_layers.len())
+        };
+        for layer_idx in 0..num_layers {
+            let layer: &TransformerBlock = unsafe { &*layers_ptr.add(layer_idx) };
             let adapter = self.paged_adapter.as_mut().ok_or_else(|| {
                 Error::from_reason("run_paged_ragged_step: paged_adapter dropped")
             })?;
@@ -1923,12 +2346,7 @@ impl Qwen3Inner {
         let last_indices = MxArray::from_int32(&last_indices, &[rows.len() as i64])?;
         hidden_states = hidden_states.take(&last_indices, 0)?;
         hidden_states = self.final_norm.forward(&hidden_states)?;
-        if self.config.tie_word_embeddings {
-            let embedding_weight = self.embedding.get_weight();
-            hidden_states.matmul(&embedding_weight.transpose(Some(&[1, 0]))?)
-        } else {
-            self.lm_head.forward(&hidden_states)
-        }
+        self.project_logits(&hidden_states)
     }
 
     /// Generate synchronous (runs on model thread).
@@ -2008,17 +2426,24 @@ impl Qwen3Inner {
         let return_logprobs = config.return_logprobs.unwrap_or(true);
         let prefill_step_size = config.prefill_step_size.unwrap_or(2048) as usize;
 
-        let embedding_weight = self.embedding.get_weight();
-        let layers = &self.layers;
-        let final_norm = &self.final_norm;
-        let lm_head = &self.lm_head;
-        let model_config = &self.config;
-
         let generation_stream = Stream::generation();
 
-        let num_layers = layers.len();
-        let mut kv_keys: Vec<Option<MxArray>> = vec![None; num_layers];
-        let mut kv_values: Vec<Option<MxArray>> = vec![None; num_layers];
+        let num_layers = self.layers.len();
+        let mut kv_keys: Vec<Option<MxArray>> = if self.layers.is_inference() {
+            Vec::new()
+        } else {
+            vec![None; num_layers]
+        };
+        let mut kv_values: Vec<Option<MxArray>> = if self.layers.is_inference() {
+            Vec::new()
+        } else {
+            vec![None; num_layers]
+        };
+        let mut local_inference_caches: Vec<KVCache> = if self.layers.is_inference() {
+            (0..num_layers).map(|_| KVCache::new()).collect()
+        } else {
+            Vec::new()
+        };
         let mut cache_idx: i32 = 0;
 
         let mut rope_offsets = MxArray::from_int32(&[0], &[1])?;
@@ -2048,50 +2473,83 @@ impl Qwen3Inner {
         };
 
         // PREFILL
-        let mut last_logits = {
-            let mut prefill_ctx = (
-                &mut kv_keys,
-                &mut kv_values,
-                &mut cache_idx,
-                &mut rope_offsets,
-            );
-            let logits = fwd::chunked_prefill(
-                &mut prefill_ctx,
-                &current_ids,
-                generation_stream,
-                prefill_step_size as i64,
-                true,
-                |_| None,
-                |ctx, chunk, _is_final| {
-                    // `cache_idx` equals the chunk's start offset at each
-                    // boundary (forward_fused advances it by chunk length).
-                    *ctx.3 = MxArray::from_int32(&[*ctx.2], &[1])?;
-                    Qwen3Model::forward_fused(
-                        chunk,
-                        &embedding_weight,
-                        layers,
-                        final_norm,
-                        lm_head,
-                        model_config,
-                        ctx.0,
-                        ctx.1,
-                        ctx.2,
-                        ctx.3,
-                        &left_padding,
-                    )
-                },
-                |ctx| {
-                    for kv_key in ctx.0.iter().flatten() {
-                        kv_key.eval();
-                    }
-                    for kv_value in ctx.1.iter().flatten() {
-                        kv_value.eval();
-                    }
-                    synchronize_and_clear_cache();
-                    Ok(fwd::ChunkBarrier::Finished)
-                },
-            )?;
-            fwd::slice_last_logits_to_vocab(&logits)?
+        let mut last_logits = match (&self.layers, &self.lm_head) {
+            (Qwen3Layers::Dense(dense_layers), Qwen3LmHead::Dense(dense_lm_head)) => {
+                let embedding_weight = self.embedding.get_weight();
+                let final_norm = &self.final_norm;
+                let model_config = &self.config;
+                let mut prefill_ctx = (
+                    &mut kv_keys,
+                    &mut kv_values,
+                    &mut cache_idx,
+                    &mut rope_offsets,
+                );
+                let logits = fwd::chunked_prefill(
+                    &mut prefill_ctx,
+                    &current_ids,
+                    generation_stream,
+                    prefill_step_size as i64,
+                    true,
+                    |_| None,
+                    |ctx, chunk, _is_final| {
+                        // `cache_idx` equals the chunk's start offset at each
+                        // boundary (forward_fused advances it by chunk length).
+                        *ctx.3 = MxArray::from_int32(&[*ctx.2], &[1])?;
+                        Qwen3Model::forward_fused(
+                            chunk,
+                            &embedding_weight,
+                            dense_layers,
+                            final_norm,
+                            dense_lm_head,
+                            model_config,
+                            ctx.0,
+                            ctx.1,
+                            ctx.2,
+                            ctx.3,
+                            &left_padding,
+                        )
+                    },
+                    |ctx| {
+                        for kv_key in ctx.0.iter().flatten() {
+                            kv_key.eval();
+                        }
+                        for kv_value in ctx.1.iter().flatten() {
+                            kv_value.eval();
+                        }
+                        synchronize_and_clear_cache();
+                        Ok(fwd::ChunkBarrier::Finished)
+                    },
+                )?;
+                fwd::slice_last_logits_to_vocab(&logits)?
+            }
+            (Qwen3Layers::Inference(_), Qwen3LmHead::Inference(_)) => {
+                let logits = fwd::chunked_prefill(
+                    &mut local_inference_caches,
+                    &current_ids,
+                    generation_stream,
+                    prefill_step_size as i64,
+                    true,
+                    |_| None,
+                    |caches, chunk, is_final| {
+                        let residual =
+                            self.forward_body_inference_with_caches(chunk, caches, true)?;
+                        if !is_final {
+                            return Ok(residual.into_discard_array());
+                        }
+                        let normed = residual
+                            .slice_last_token()?
+                            .apply_final_norm_only(&self.final_norm)?;
+                        self.project_logits(&normed)
+                    },
+                    |caches| fwd::eval_caches_and_clear(caches),
+                )?;
+                fwd::slice_last_logits_to_vocab(&logits)?
+            }
+            _ => {
+                return Err(Error::from_reason(
+                    "Qwen3 internal state mismatch between layers and lm_head",
+                ));
+            }
         };
 
         rope_offsets = MxArray::from_int32(&[cache_idx], &[1])?;
@@ -2131,6 +2589,8 @@ impl Qwen3Inner {
         // DECODE
         const DECODE_CLEANUP_INTERVAL: i32 = 256;
         let one_arr = MxArray::from_int32(&[1], &[1])?;
+        let dense_embedding_weight =
+            (!self.layers.is_inference()).then(|| self.embedding.get_weight());
         for step in 0..max_new_tokens {
             let _stream_ctx = StreamContext::new(generation_stream);
             token.eval();
@@ -2165,20 +2625,42 @@ impl Qwen3Inner {
                 break;
             }
             let next_input = MxArray::from_uint32(&[token_value], &[1, 1])?;
-            let next_logits = Qwen3Model::forward_fused(
-                &next_input,
-                &embedding_weight,
-                layers,
-                final_norm,
-                lm_head,
-                model_config,
-                &mut kv_keys,
-                &mut kv_values,
-                &mut cache_idx,
-                &rope_offsets,
-                &left_padding,
-            )?;
-            rope_offsets = rope_offsets.add(&one_arr)?;
+            let next_logits = match (&self.layers, &self.lm_head) {
+                (Qwen3Layers::Dense(dense_layers), Qwen3LmHead::Dense(dense_lm_head)) => {
+                    let embedding_weight = dense_embedding_weight.as_ref().ok_or_else(|| {
+                        Error::from_reason("generate_sync: missing cached dense embedding weight")
+                    })?;
+                    let logits = Qwen3Model::forward_fused(
+                        &next_input,
+                        embedding_weight,
+                        dense_layers,
+                        &self.final_norm,
+                        dense_lm_head,
+                        &self.config,
+                        &mut kv_keys,
+                        &mut kv_values,
+                        &mut cache_idx,
+                        &rope_offsets,
+                        &left_padding,
+                    )?;
+                    rope_offsets = rope_offsets.add(&one_arr)?;
+                    logits
+                }
+                (Qwen3Layers::Inference(_), Qwen3LmHead::Inference(_)) => {
+                    let residual = self.forward_body_inference_with_caches(
+                        &next_input,
+                        &mut local_inference_caches,
+                        false,
+                    )?;
+                    let h = residual.apply_final_norm_only(&self.final_norm)?;
+                    self.project_logits(&h)?
+                }
+                _ => {
+                    return Err(Error::from_reason(
+                        "Qwen3 internal state mismatch between layers and lm_head",
+                    ));
+                }
+            };
             let next_last_logits = next_logits.slice_axis(1, 0, 1)?.squeeze(Some(&[0, 1]))?;
             last_logits = next_last_logits;
             if repetition_penalty != 1.0 || presence_penalty != 0.0 || frequency_penalty != 0.0 {
@@ -2339,11 +2821,14 @@ impl Qwen3Inner {
 
     /// Initialize training state with optimizer and configuration.
     /// Inherent body of [`TrainBackend::init_training_sync`].
-    fn init_training_sync_impl(
+    pub(crate) fn init_training_sync_impl(
         &mut self,
         config: crate::grpo::engine::GRPOEngineConfig,
         _model_type: ModelType,
     ) -> Result<()> {
+        if self.layers.is_inference() {
+            return Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR));
+        }
         if self.training_state.is_some() {
             return Err(napi::Error::from_reason(
                 "Training state already initialized. A single model thread can host only one active training run.",
@@ -2392,13 +2877,15 @@ impl Qwen3Inner {
     /// writes them as SafeTensors, and emits a `config.json` tagged with
     /// `model_type: "qwen3"` for `detectModelType` on reload.
     pub(crate) fn save_model_sync(&self, save_path: &str) -> Result<()> {
+        let dense_layers = self.layers.as_dense()?;
+        let dense_lm_head = self.lm_head.as_dense()?;
         let mut params: HashMap<String, MxArray> = HashMap::new();
 
         // Embedding
         params.insert("embedding.weight".to_string(), self.embedding.get_weight());
 
         // Transformer layers
-        for (i, layer) in self.layers.iter().enumerate() {
+        for (i, layer) in dense_layers.iter().enumerate() {
             let prefix = format!("layers.{}", i);
 
             let attn = &layer.self_attn;
@@ -2461,7 +2948,7 @@ impl Qwen3Inner {
 
         // LM head (only if not tied to embeddings)
         if !self.config.tie_word_embeddings {
-            params.insert("lm_head.weight".to_string(), self.lm_head.get_weight());
+            params.insert("lm_head.weight".to_string(), dense_lm_head.get_weight());
         }
 
         // Validate every parameter for NaN/Inf before touching the filesystem.
@@ -2570,6 +3057,9 @@ impl Qwen3Inner {
         enable_thinking: Option<bool>,
         tools: Option<Vec<ToolDefinition>>,
     ) -> Result<crate::training_model::GenerationPlainData> {
+        if self.layers.is_inference() {
+            return Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR));
+        }
         let tokenizer = self
             .tokenizer
             .as_ref()
@@ -2692,9 +3182,9 @@ impl Qwen3Inner {
         let prefill_step_size = config.prefill_step_size.unwrap_or(2048) as usize;
 
         let embedding_weight = self.embedding.get_weight();
-        let layers = &self.layers;
+        let layers = self.layers.as_dense()?;
         let final_norm = &self.final_norm;
-        let lm_head = &self.lm_head;
+        let lm_head = self.lm_head.as_dense()?;
         let model_config = &self.config;
 
         let generation_stream = Stream::generation();
@@ -2931,6 +3421,9 @@ impl Qwen3Inner {
         loss_config: crate::grpo::loss::GRPOLossConfig,
         valid_indices: Option<Vec<usize>>,
     ) -> Result<crate::training_model::TrainStepPlainMetrics> {
+        if self.layers.is_inference() {
+            return Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR));
+        }
         use crate::array::memory::{get_active_memory, get_peak_memory, reset_peak_memory};
         use crate::grpo::advantages::compute_advantages;
         use crate::grpo::autograd::compute_loss_and_gradients_autograd;
@@ -3292,6 +3785,9 @@ impl Qwen3Inner {
         labels_shape: Vec<i64>,
         config: crate::sft::engine::SftEngineConfig,
     ) -> Result<crate::training_model::TrainStepPlainMetrics> {
+        if self.layers.is_inference() {
+            return Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR));
+        }
         use crate::array::memory::{get_active_memory, get_peak_memory, reset_peak_memory};
         use crate::optimizers::GradientUtils;
 
@@ -3658,24 +4154,28 @@ impl Qwen3Inner {
         learning_rate: f64,
         current_params: &HashMap<String, MxArray>,
     ) -> Result<()> {
+        if self.layers.is_inference() {
+            return Err(Error::from_reason(INFERENCE_ONLY_TRAINING_ERR));
+        }
         let updated_params =
             crate::training_model::compute_sgd_updates(&gradients, learning_rate, current_params)?;
 
         // Apply updated parameters directly to model fields
         for (name, updated_param) in updated_params.iter() {
             if name == "lm_head.weight" {
-                self.lm_head.set_weight(updated_param)?;
+                self.lm_head.as_dense_mut()?.set_weight(updated_param)?;
             } else if name == "final_norm.weight" {
                 self.final_norm.set_weight(updated_param)?;
             } else if name == "embedding.weight" {
                 self.embedding.set_weight(updated_param)?;
             } else if name.starts_with("layers.") {
                 let parts: Vec<&str> = name.split('.').collect();
+                let dense_layers = self.layers.as_dense_mut()?;
                 if parts.len() >= 3
                     && let Ok(layer_idx) = parts[1].parse::<usize>()
-                    && layer_idx < self.layers.len()
+                    && layer_idx < dense_layers.len()
                 {
-                    let layer = &mut self.layers[layer_idx];
+                    let layer = &mut dense_layers[layer_idx];
                     if name.contains(".self_attn.q_proj.weight") {
                         layer.self_attn.set_q_proj_weight(updated_param)?;
                     } else if name.contains(".self_attn.k_proj.weight") {
@@ -3705,13 +4205,15 @@ impl Qwen3Inner {
     /// Extract all trainable parameters from the model.
     /// Direct field access — no locks needed on model thread.
     pub(crate) fn get_parameters_sync(&self) -> Result<HashMap<String, MxArray>> {
+        let dense_layers = self.layers.as_dense()?;
+        let dense_lm_head = self.lm_head.as_dense()?;
         let mut params = HashMap::new();
 
         // Embedding
         params.insert("embedding.weight".to_string(), self.embedding.get_weight());
 
         // Transformer layers
-        for (i, layer) in self.layers.iter().enumerate() {
+        for (i, layer) in dense_layers.iter().enumerate() {
             let prefix = format!("layers.{}", i);
 
             let attn = &layer.self_attn;
@@ -3773,7 +4275,7 @@ impl Qwen3Inner {
 
         // LM head (only if not tied to embeddings)
         if !self.config.tie_word_embeddings {
-            params.insert("lm_head.weight".to_string(), self.lm_head.get_weight());
+            params.insert("lm_head.weight".to_string(), dense_lm_head.get_weight());
         }
 
         Ok(params)
@@ -3814,8 +4316,62 @@ impl Qwen3Inner {
                 "qwen3 flat prefill requires a non-empty prompt",
             ));
         }
-        let num_layers = self.layers.len();
         let rewind = self.pending_exact_match_rewind.replace(false);
+        if self.layers.is_inference() {
+            if rewind {
+                for cache in self.inference_caches.iter_mut() {
+                    cache.trim(cache.get_offset() - 1);
+                }
+            }
+            let total_len = prompt_tokens.len();
+            let prefill_input = MxArray::from_uint32(prompt_tokens, &[1, total_len as i64])?;
+            let logits = fwd::chunked_prefill(
+                self,
+                &prefill_input,
+                stream,
+                fwd::PREFILL_STEP_SIZE,
+                true,
+                |inner: &Qwen3Inner| inner.turn_cancel.as_deref(),
+                |inner, chunk, is_final| {
+                    let Qwen3Layers::Inference(ref layers) = inner.layers else {
+                        return Err(Error::from_reason("expected inference layers"));
+                    };
+                    let int8_prefill = inner.activations == crate::transformer::Activations::Auto;
+                    let base_offset = inner
+                        .inference_caches
+                        .first()
+                        .map_or(0, KVCache::get_offset);
+                    let rope_offset_arr = (base_offset >= 0)
+                        .then(|| MxArray::from_int32(&[base_offset], &[1]))
+                        .transpose()?;
+                    let mut residual = LayerResidual::Hidden(inner.embed_tokens_aligned(chunk)?);
+                    for (i, layer) in layers.iter().enumerate() {
+                        let rope_offset = rope_offset_arr
+                            .as_ref()
+                            .filter(|_| inner.inference_caches[i].get_offset() == base_offset);
+                        residual = layer.forward_residual(
+                            residual,
+                            None,
+                            Some(&mut inner.inference_caches[i]),
+                            true,
+                            int8_prefill,
+                            rope_offset,
+                        )?;
+                    }
+                    if !is_final {
+                        return Ok(residual.into_discard_array());
+                    }
+                    let normed = residual
+                        .slice_last_token()?
+                        .apply_final_norm_only(&inner.final_norm)?;
+                    inner.project_logits(&normed)
+                },
+                |inner| fwd::eval_caches_and_clear(&inner.inference_caches),
+            )?;
+            return fwd::slice_last_logits_keep_batch(&logits);
+        }
+
+        let num_layers = self.layers.len();
         self.turn_kv_keys = if self.cached_kv_keys.is_empty() {
             vec![None; num_layers]
         } else {
@@ -3851,12 +4407,14 @@ impl Qwen3Inner {
                 // `turn_cache_idx` equals the chunk's start offset at each
                 // boundary (forward_fused advances it by the chunk length).
                 rope_offsets = MxArray::from_int32(&[inner.turn_cache_idx], &[1])?;
+                let dense_layers = inner.layers.as_dense()?;
+                let dense_lm_head = inner.lm_head.as_dense()?;
                 Qwen3Model::forward_fused(
                     chunk,
                     &embedding_weight,
-                    &inner.layers,
+                    dense_layers,
                     &inner.final_norm,
-                    &inner.lm_head,
+                    dense_lm_head,
                     &inner.config,
                     &mut inner.turn_kv_keys,
                     &mut inner.turn_kv_values,
@@ -3889,7 +4447,9 @@ impl Qwen3Inner {
 /// lifecycle/reset guard fields); wrapped by [`PagedStepper`] for the
 /// `DecodeStep` impl. The paged analog of [`Qwen3Decode`]: drives
 /// [`crate::engine::decode::run_decode_loop`] through the
-/// `forward_paged_adapter` path via [`Qwen3Inner::run_paged_decode_step`].
+/// `forward_paged_adapter` / `forward_paged_residual` path via
+/// [`Qwen3Inner::run_paged_decode_step`] and submit-ahead pipelining via
+/// [`Qwen3Inner::run_paged_decode_step_lazy`].
 pub(crate) struct Qwen3PagedDecode<'a> {
     inner: &'a mut Qwen3Inner,
     num_layers: usize,
@@ -3900,33 +4460,43 @@ pub(crate) struct Qwen3PagedDecode<'a> {
 }
 
 impl PagedStepModel for Qwen3PagedDecode<'_> {
-    /// `AsyncTokenAndLogits`: schedule next_token (+ logits, matching the
-    /// flat `Qwen3Decode`) for async eval; the loop-top `y.eval()` forces
-    /// materialization next iteration.
-    const EVAL: EvalPolicy = EvalPolicy::AsyncTokenAndLogits;
+    const EVAL: EvalPolicy = EvalPolicy::SyncToken;
+    const PIPELINED: bool = true;
     const FINAL_TOKEN_POLICY: FinalTokenPolicy = FinalTokenPolicy::KeepAllOnLength;
 
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray> {
-        // The paged forward needs the concrete token id (record_tokens +
-        // re-embed as [1, 1]) — handed by the engine, so the absorbed
-        // per-step `item_at_int32` the old `forward` paid is gone.
         self.inner
             .run_paged_decode_step(token_id, self.num_layers, &self.positions_dummy)
     }
 
+    fn paged_step_lazy(&mut self, input_ids: &MxArray) -> Result<MxArray> {
+        self.inner
+            .run_paged_decode_step_lazy(input_ids, self.num_layers, &self.positions_dummy)
+    }
+
+    fn commit_placeholder(&mut self, token_id: u32) -> Result<()> {
+        self.inner
+            .paged_adapter
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("commit_lazy_token: paged_adapter is None"))?
+            .patch_last_recorded_token(token_id)
+            .map_err(Error::from_reason)
+    }
+
+    fn rollback_placeholder(&mut self) -> Result<()> {
+        self.inner
+            .paged_adapter
+            .as_mut()
+            .ok_or_else(|| Error::from_reason("rollback_lazy_step: paged_adapter is None"))?
+            .rollback_last_tokens(1)
+            .map_err(Error::from_reason)
+    }
+
     fn materialize_final_token(&mut self, token_id: u32) -> Result<()> {
-        // LENGTH-exit only (the engine gates the call): run ONE more
-        // `run_paged_decode_step` for the final committed token so its
-        // K/V lands in the paged adapter, then DISCARD the logits. This
-        // runs `record_tokens(&[token]) + forward_paged_adapter`, so the
-        // adapter's `request_tokens()` / cursor advances by exactly 1 to
-        // equal the saved keep-all history.
-        //
-        // No sample / no `generated_tokens` push / no chunk / no
-        // finish_reason change: the produced logits are simply dropped.
-        let _logits =
+        let logits =
             self.inner
                 .run_paged_decode_step(token_id, self.num_layers, &self.positions_dummy)?;
+        logits.eval();
         Ok(())
     }
     // end_decode → default Ok(()).
@@ -4114,13 +4684,13 @@ impl PagedBackend for Qwen3Inner {
 }
 
 /// Eager flat decode stepper for one qwen3 turn
-/// ([`ChatBackend::begin_decode`]). Owns the turn-constant arrays
-/// (embedding weight, RoPE offset cursor, left padding, the `+1`
-/// increment) and threads the turn-scratch KV state on [`Qwen3Inner`]
-/// through [`Qwen3Model::forward_fused`].
+/// ([`ChatBackend::begin_decode`]). For `Dense` layers it owns the turn-constant
+/// arrays and threads the turn-scratch KV state through
+/// [`Qwen3Model::forward_fused`]; for `Inference` layers it drives
+/// [`Qwen3Inner::forward_inference_flat`] with submit-ahead token pipelining.
 pub(crate) struct Qwen3Decode<'a> {
     inner: &'a mut Qwen3Inner,
-    embedding_weight: MxArray,
+    embedding_weight: Option<MxArray>,
     rope_offsets: MxArray,
     left_padding: MxArray,
     one_arr: MxArray,
@@ -4132,13 +4702,22 @@ pub(crate) struct Qwen3Decode<'a> {
 
 impl DecodeStep for Qwen3Decode<'_> {
     fn forward(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
+        if self.inner.layers.is_inference() {
+            return Ok((self.inner.forward_inference_flat(input_ids)?, true));
+        }
         let inner = &mut *self.inner;
+        let dense_layers = inner.layers.as_dense()?;
+        let dense_lm_head = inner.lm_head.as_dense()?;
+        let embedding_weight = self
+            .embedding_weight
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen3Decode missing dense embedding weight"))?;
         let logits = Qwen3Model::forward_fused(
             input_ids,
-            &self.embedding_weight,
-            &inner.layers,
+            embedding_weight,
+            dense_layers,
             &inner.final_norm,
-            &inner.lm_head,
+            dense_lm_head,
             &inner.config,
             &mut inner.turn_kv_keys,
             &mut inner.turn_kv_values,
@@ -4153,7 +4732,44 @@ impl DecodeStep for Qwen3Decode<'_> {
     }
 
     fn eval_step(&mut self, next_token: &MxArray, logits: &MxArray, _budget_forced: bool) {
-        MxArray::async_eval_arrays(&[next_token, logits]);
+        if self.inner.layers.is_inference() {
+            MxArray::async_eval_arrays(&[next_token]);
+        } else {
+            MxArray::async_eval_arrays(&[next_token, logits]);
+        }
+    }
+
+    fn supports_token_pipeline(&self) -> bool {
+        self.inner.layers.is_inference()
+    }
+
+    fn forward_with_lazy_token(&mut self, input_ids: &MxArray) -> Result<(MxArray, bool)> {
+        let offsets: Vec<i32> = self
+            .inner
+            .inference_caches
+            .iter()
+            .map(|cache| cache.get_offset())
+            .collect();
+        match self.inner.forward_inference_flat(input_ids) {
+            Ok(logits) => Ok((logits, true)),
+            Err(error) => {
+                for (cache, offset) in self.inner.inference_caches.iter_mut().zip(offsets) {
+                    cache.trim(offset);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn commit_lazy_token(&mut self, _token_id: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn rollback_lazy_step(&mut self) -> Result<()> {
+        for cache in self.inner.inference_caches.iter_mut() {
+            cache.trim(cache.get_offset() - 1);
+        }
+        Ok(())
     }
 
     fn profiler_relabel(&self) -> Option<&'static str> {
@@ -4161,20 +4777,28 @@ impl DecodeStep for Qwen3Decode<'_> {
     }
 
     fn materialize_final(&mut self, token_id: u32) -> Result<()> {
-        // LENGTH-exit only (the engine gates the call): run ONE more
-        // `forward_fused` for the final committed token so its K/V lands in
-        // the flat turn KV (advancing `turn_cache_idx` + `rope_offsets`
-        // exactly as a normal decode step), then DISCARD the logits. This
-        // makes `turn_cache_idx` (→ `cached_cache_idx` at save) equal the
-        // keep-all-on-length saved history. No sample / push / emit.
+        // LENGTH-exit only (the engine gates the call): run ONE more forward
+        // for the final committed token so its K/V lands in the flat turn KV,
+        // then DISCARD the logits.
         let input_ids = MxArray::from_int32(&[token_id as i32], &[1, 1])?;
+        if self.inner.layers.is_inference() {
+            let logits = self.inner.forward_inference_flat(&input_ids)?;
+            logits.eval();
+            return Ok(());
+        }
         let inner = &mut *self.inner;
+        let dense_layers = inner.layers.as_dense()?;
+        let dense_lm_head = inner.lm_head.as_dense()?;
+        let embedding_weight = self
+            .embedding_weight
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("Qwen3Decode missing dense embedding weight"))?;
         let _logits = Qwen3Model::forward_fused(
             &input_ids,
-            &self.embedding_weight,
-            &inner.layers,
+            embedding_weight,
+            dense_layers,
             &inner.final_norm,
-            &inner.lm_head,
+            dense_lm_head,
             &inner.config,
             &mut inner.turn_kv_keys,
             &mut inner.turn_kv_values,
@@ -4196,6 +4820,20 @@ impl ChatBackend for Qwen3Inner {
 
     fn family_name(&self) -> &'static str {
         "qwen3"
+    }
+
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[crate::tokenizer::ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
     }
 
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
@@ -4266,10 +4904,17 @@ impl ChatBackend for Qwen3Inner {
     /// rewind from an empty effective cache).
     fn verify_cache_prefix(&self, tokens: &[u32], reuse_cache: bool) -> usize {
         self.pending_exact_match_rewind.set(false);
+        let has_kv_caches = if self.layers.is_inference() {
+            self.inference_caches
+                .first()
+                .is_some_and(|c| c.get_offset() > 0)
+        } else {
+            !self.cached_kv_keys.is_empty() && !self.cached_kv_values.is_empty()
+        };
         let hit = verify_cache_prefix_pure(
             tokens,
             &self.cached_token_history,
-            !self.cached_kv_keys.is_empty() && !self.cached_kv_values.is_empty(),
+            has_kv_caches,
             reuse_cache,
         );
         if hit > 1 && hit == tokens.len() {
@@ -4280,6 +4925,23 @@ impl ChatBackend for Qwen3Inner {
     }
 
     fn save_cache_state(&mut self, args: SaveStateArgs<'_>) {
+        if self.layers.is_inference() {
+            let keep_cache = args.is_delta || args.reuse_cache;
+            if !fwd::save_flat_token_history(
+                args.save_tokens,
+                args.generated_tokens,
+                args.finish_reason == "length",
+                keep_cache,
+                FinalTokenPolicy::KeepAllOnLength,
+                &mut self.cached_token_history,
+            ) {
+                for cache in self.inference_caches.iter_mut() {
+                    cache.reset();
+                }
+            }
+            self.cached_image_key = None;
+            return;
+        }
         // Delta turns persist unconditionally (the engine's delta guards
         // guarantee `reuse_cache`); fresh turns take the
         // `if reuse_cache { .. } else { clear }` split.
@@ -4317,7 +4979,10 @@ impl ChatBackend for Qwen3Inner {
     }
 
     fn eval_caches(&self) -> Result<()> {
-        // No post-prefill cache sync on qwen3's flat path: the chunked
+        if self.layers.is_inference() {
+            return fwd::eval_layer_caches(&self.inference_caches);
+        }
+        // No post-prefill cache sync on qwen3's dense flat path: the chunked
         // prefill already evals per chunk inside `flat_prefill`, and the
         // decode loop schedules async evals. A blocking sync here would
         // introduce a needless stall.
@@ -4345,7 +5010,7 @@ impl ChatBackend for Qwen3Inner {
         } else {
             None
         };
-        let embedding_weight = self.embedding.get_weight();
+        let embedding_weight = (!self.layers.is_inference()).then(|| self.embedding.get_weight());
         // First decode step sees position `cache_idx`: seed
         // `rope_offsets` from the post-prefill cursor.
         let rope_offsets = MxArray::from_int32(&[self.turn_cache_idx], &[1])?;
@@ -4433,6 +5098,9 @@ pub struct Qwen3Model {
     /// `/v1/messages` endpoint can bypass the (now-redundant) JS warm
     /// slot when paged is active.
     pub(crate) paged_active: bool,
+    /// Resolved directory containing this model's tokenizer/config assets,
+    /// including the native-packed cache directory after a direct GGUF load.
+    pub(crate) model_assets_path: String,
     /// RAII: on drop (JS GC'd the wrapper) unregister this model's
     /// baseline from the cache-limit coordinator so the global cap can
     /// shrink back. Held as a field rather than consumed because the
@@ -4443,6 +5111,12 @@ pub struct Qwen3Model {
 
 #[napi]
 impl Qwen3Model {
+    /// Resolved directory containing this model's tokenizer/config assets,
+    /// including the native-packed cache directory after a direct GGUF load.
+    #[napi]
+    pub fn model_assets_path(&self) -> String {
+        self.model_assets_path.clone()
+    }
     /// Whether the block-paged KV cache adapter is active on this model
     /// instance.
     ///
@@ -5361,6 +6035,9 @@ mod tests {
             // The flag under test.
             use_block_paged_cache: use_block_paged,
             persist_paged_cache: None,
+            attention_bias: None,
+            rope_scaling: None,
+            rope_parameters: None,
         }
     }
 
@@ -5379,12 +6056,12 @@ mod tests {
             .final_norm
             .set_weight(&cast(&weight))
             .expect("set final_norm");
-        let weight = inner.lm_head.get_weight();
-        inner
-            .lm_head
+        let dense_lm_head = inner.lm_head.as_dense_mut().expect("dense lm_head");
+        let weight = dense_lm_head.get_weight();
+        dense_lm_head
             .set_weight(&cast(&weight))
             .expect("set lm_head");
-        for layer in &mut inner.layers {
+        for layer in inner.layers.as_dense_mut().expect("dense layers") {
             let weight = layer.get_input_layernorm_weight();
             layer
                 .set_input_layernorm_weight(&cast(&weight))
@@ -5512,6 +6189,7 @@ mod tests {
             prefix_breakpoints: Vec::new(),
             prefix,
             is_delta: false,
+            prompt_parts: None,
             reuse_cache: false,
             response: engine::hybrid_scheduler::ScheduledReply::Sync(reply),
             generated_tokens: Vec::new(),
@@ -5570,6 +6248,8 @@ mod tests {
         // reasoning enforcement, so no random early close can hide an overshoot.
         inner
             .lm_head
+            .as_dense_mut()
+            .unwrap()
             .set_weight(&MxArray::zeros(&[100, 64], Some(DType::BFloat16)).unwrap())
             .unwrap();
         let cases = [
@@ -5666,6 +6346,8 @@ mod tests {
         cast_paged_inner_to_bf16(&mut inner);
         inner
             .lm_head
+            .as_dense_mut()
+            .unwrap()
             .set_weight(&MxArray::zeros(&[100, 64], Some(DType::BFloat16)).unwrap())
             .unwrap();
         const MAX_NEW: i32 = 72;
@@ -6144,9 +6826,9 @@ mod tests {
 
         let mut serial = super::Qwen3Inner::new(config.clone()).expect("serial inner");
         serial.embedding = batched.embedding.clone();
-        serial.layers = batched.layers.clone();
+        serial.layers = Qwen3Layers::Dense(batched.layers.as_dense().unwrap().to_vec());
         serial.final_norm = batched.final_norm.clone();
-        serial.lm_head = batched.lm_head.clone();
+        serial.lm_head = Qwen3LmHead::Dense(batched.lm_head.as_dense().unwrap().clone());
 
         let requests = [
             (11, vec![10, 20, 30, 40]),
@@ -6326,9 +7008,9 @@ mod tests {
         cast_paged_inner_to_bf16(&mut ragged);
         let mut serial = super::Qwen3Inner::new(config.clone()).expect("serial inner");
         serial.embedding = ragged.embedding.clone();
-        serial.layers = ragged.layers.clone();
+        serial.layers = Qwen3Layers::Dense(ragged.layers.as_dense().unwrap().to_vec());
         serial.final_norm = ragged.final_norm.clone();
-        serial.lm_head = ragged.lm_head.clone();
+        serial.lm_head = Qwen3LmHead::Dense(ragged.lm_head.as_dense().unwrap().clone());
 
         let decode_prompt = vec![10, 20, 30, 40];
         for inner in [&mut ragged, &mut serial] {
@@ -6562,53 +7244,7 @@ mod tests {
 
         // Cast all model weights to BFloat16 (paged pool dtype). Same
         // rationale as `test_paged_turn_sync_core_smoke_via_helpers`.
-        use crate::array::DType;
-        let cast = |a: &MxArray| -> MxArray { a.astype(DType::BFloat16).expect("astype BFloat16") };
-        let w = inner.embedding.get_weight();
-        inner.embedding.set_weight(&cast(&w)).expect("set embed");
-        let w = inner.final_norm.get_weight();
-        inner
-            .final_norm
-            .set_weight(&cast(&w))
-            .expect("set final_norm");
-        let w = inner.lm_head.get_weight();
-        inner.lm_head.set_weight(&cast(&w)).expect("set lm_head");
-        for layer in inner.layers.iter_mut() {
-            let w = layer.get_input_layernorm_weight();
-            layer
-                .set_input_layernorm_weight(&cast(&w))
-                .expect("set in ln");
-            let w = layer.get_post_attention_layernorm_weight();
-            layer
-                .set_post_attention_layernorm_weight(&cast(&w))
-                .expect("set post ln");
-            let w = layer.self_attn.get_q_proj_weight();
-            layer.self_attn.set_q_proj_weight(&cast(&w)).expect("set q");
-            let w = layer.self_attn.get_k_proj_weight();
-            layer.self_attn.set_k_proj_weight(&cast(&w)).expect("set k");
-            let w = layer.self_attn.get_v_proj_weight();
-            layer.self_attn.set_v_proj_weight(&cast(&w)).expect("set v");
-            let w = layer.self_attn.get_o_proj_weight();
-            layer.self_attn.set_o_proj_weight(&cast(&w)).expect("set o");
-            if let Some(qn) = layer.self_attn.get_q_norm_weight() {
-                layer
-                    .self_attn
-                    .set_q_norm_weight(&cast(&qn))
-                    .expect("set qn");
-            }
-            if let Some(kn) = layer.self_attn.get_k_norm_weight() {
-                layer
-                    .self_attn
-                    .set_k_norm_weight(&cast(&kn))
-                    .expect("set kn");
-            }
-            let w = layer.mlp.get_gate_proj_weight();
-            layer.mlp.set_gate_proj_weight(&cast(&w)).expect("set gate");
-            let w = layer.mlp.get_up_proj_weight();
-            layer.mlp.set_up_proj_weight(&cast(&w)).expect("set up");
-            let w = layer.mlp.get_down_proj_weight();
-            layer.mlp.set_down_proj_weight(&cast(&w)).expect("set down");
-        }
+        cast_paged_inner_to_bf16(&mut inner);
 
         // Drive the adapter lifecycle the same way
         // `paged_turn_stream_core` does.
@@ -6808,57 +7444,7 @@ mod tests {
     /// random-init weights would otherwise produce.
     #[cfg(test)]
     fn cast_qwen3_inner_weights_bf16(inner: &mut super::Qwen3Inner) {
-        use crate::array::DType;
-        let cast = |a: &MxArray| -> MxArray { a.astype(DType::BFloat16).expect("astype BFloat16") };
-        // Embedding.
-        let w = inner.embedding.get_weight();
-        inner.embedding.set_weight(&cast(&w)).expect("set embed");
-        // Final norm.
-        let w = inner.final_norm.get_weight();
-        inner
-            .final_norm
-            .set_weight(&cast(&w))
-            .expect("set final_norm");
-        // LM head.
-        let w = inner.lm_head.get_weight();
-        inner.lm_head.set_weight(&cast(&w)).expect("set lm_head");
-        // Per-layer.
-        for layer in inner.layers.iter_mut() {
-            let w = layer.get_input_layernorm_weight();
-            layer
-                .set_input_layernorm_weight(&cast(&w))
-                .expect("set in ln");
-            let w = layer.get_post_attention_layernorm_weight();
-            layer
-                .set_post_attention_layernorm_weight(&cast(&w))
-                .expect("set post ln");
-            let w = layer.self_attn.get_q_proj_weight();
-            layer.self_attn.set_q_proj_weight(&cast(&w)).expect("set q");
-            let w = layer.self_attn.get_k_proj_weight();
-            layer.self_attn.set_k_proj_weight(&cast(&w)).expect("set k");
-            let w = layer.self_attn.get_v_proj_weight();
-            layer.self_attn.set_v_proj_weight(&cast(&w)).expect("set v");
-            let w = layer.self_attn.get_o_proj_weight();
-            layer.self_attn.set_o_proj_weight(&cast(&w)).expect("set o");
-            if let Some(qn) = layer.self_attn.get_q_norm_weight() {
-                layer
-                    .self_attn
-                    .set_q_norm_weight(&cast(&qn))
-                    .expect("set qn");
-            }
-            if let Some(kn) = layer.self_attn.get_k_norm_weight() {
-                layer
-                    .self_attn
-                    .set_k_norm_weight(&cast(&kn))
-                    .expect("set kn");
-            }
-            let w = layer.mlp.get_gate_proj_weight();
-            layer.mlp.set_gate_proj_weight(&cast(&w)).expect("set gate");
-            let w = layer.mlp.get_up_proj_weight();
-            layer.mlp.set_up_proj_weight(&cast(&w)).expect("set up");
-            let w = layer.mlp.get_down_proj_weight();
-            layer.mlp.set_down_proj_weight(&cast(&w)).expect("set down");
-        }
+        cast_paged_inner_to_bf16(inner);
     }
 
     /// Read the full contents of a 1-D `[vocab]` `MxArray` to a host

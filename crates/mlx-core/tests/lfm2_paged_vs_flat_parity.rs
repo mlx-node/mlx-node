@@ -965,6 +965,7 @@ fn answer_surface_prefers_the_committed_answer() {
             public_raw_text: None,
             cached_tokens: 0,
             performance: None,
+            prompt_parts: None,
         }
     }
 

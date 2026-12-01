@@ -1,8 +1,8 @@
-/** The argument scanner of the GitHub routes (`src/github/ref.ts`): only these keys may reach a `gh` argument. */
+/** The argument scanner of the GitHub routes (`src/github/ref.ts`): only these keys may reach a GitHub request. */
 
 import { describe, expect, it } from 'vite-plus/test';
 
-import { parseRefKey, refCacheKey } from '../src/github/ref.js';
+import { parseRefKey, refLookupKey } from '../src/github/ref.js';
 
 describe('parseRefKey', () => {
   it('takes the four kinds', () => {
@@ -114,13 +114,13 @@ describe('parseRefKey', () => {
   });
 });
 
-describe('refCacheKey', () => {
+describe('refLookupKey', () => {
   it('shares one key for pull and issue of a number, whatever the case of the repository', () => {
     const pull = parseRefKey('Cli/CLI/pull/1')!;
     const issue = parseRefKey('cli/cli/issue/1')!;
-    expect(refCacheKey(pull)).toBe('cli/cli#1');
-    expect(refCacheKey(issue)).toBe('cli/cli#1');
-    expect(refCacheKey(parseRefKey('o/r/commit/ABCDEF0')!)).toBe('o/r@abcdef0');
-    expect(refCacheKey(parseRefKey('N/R/advisory/GHSA-2mgv-3h6m-5c38')!)).toBe('n/r!GHSA-2mgv-3h6m-5c38');
+    expect(refLookupKey(pull)).toBe('cli/cli#1');
+    expect(refLookupKey(issue)).toBe('cli/cli#1');
+    expect(refLookupKey(parseRefKey('o/r/commit/ABCDEF0')!)).toBe('o/r@abcdef0');
+    expect(refLookupKey(parseRefKey('N/R/advisory/GHSA-2mgv-3h6m-5c38')!)).toBe('n/r!GHSA-2mgv-3h6m-5c38');
   });
 });

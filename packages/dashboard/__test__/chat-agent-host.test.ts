@@ -521,7 +521,8 @@ describe('Chat host', () => {
     });
   });
 
-  it('an agent that does not take embedded resources: a file or PDF turn ends agent-incompatible unsent, a text turn runs', async () => {
+  // Mutation: drop `folder` from the embedded-resource test → the folder turn is sent and its note dropped.
+  it('an agent that does not take embedded resources: a file, PDF or folder turn ends agent-incompatible unsent, a text turn runs', async () => {
     await withFake(
       'chat-basic',
       async (fake) => {
@@ -535,6 +536,10 @@ describe('Chat host', () => {
         expect(fake.sent().filter((m) => m.method === 'session/prompt')).toEqual([]);
         const pdf = await fake.host.startTurn(sessionId, 'read this', { modelId: MODEL }, [PDF]).done;
         expect(pdf).toMatchObject({ failure: { code: 'agent-incompatible' }, unsent: true });
+        expect(fake.sent().filter((m) => m.method === 'session/prompt')).toEqual([]);
+        const folder: AttachmentInput = { kind: 'folder', path: '/Users/me/code/lib' };
+        const folders = await fake.host.startTurn(sessionId, 'look here', { modelId: MODEL }, [folder]).done;
+        expect(folders).toMatchObject({ failure: { code: 'agent-incompatible' }, unsent: true });
         expect(fake.sent().filter((m) => m.method === 'session/prompt')).toEqual([]);
         expect((await fake.host.startTurn(sessionId, 'hello', { modelId: MODEL }).done).outcome).toBe('completed');
         expect(fake.sent().filter((m) => m.method === 'session/prompt')).toHaveLength(1);

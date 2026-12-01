@@ -1,0 +1,259 @@
+/* Fit: a component scaled to its container below its smallest good width (Fit.tsx).
+
+   --fit-w is the container's width as a length (registered, so it is computed once, on .scale, against .fit);
+   the box is never narrower than --fit-min and never wider than --fit-max. */
+@property --fit-w {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+
+.fit {
+  container: fit / inline-size;
+  width: 100%;
+  min-width: 0;
+}
+
+.scale {
+  --fit-w: 100cqw;
+}
+
+.box {
+  width: max(var(--fit-min), min(var(--fit-w), var(--fit-max, var(--fit-w))));
+  margin-inline: auto;
+  /* The app's own container queries see the design width. */
+  container-type: inline-size;
+  zoom: var(--fit-s0, 1);
+}
+
+/* Stepped scale, for a browser without the rule at the end: at each container width the box is drawn at that step
+   (Fit.tsx writes --fit-s<step> for every step under --fit-min; at or past --fit-min the step is 1). */
+
+@container fit (min-width: 120px) {
+  .box {
+    zoom: var(--fit-s120, 1);
+  }
+}
+
+@container fit (min-width: 140px) {
+  .box {
+    zoom: var(--fit-s140, 1);
+  }
+}
+
+@container fit (min-width: 160px) {
+  .box {
+    zoom: var(--fit-s160, 1);
+  }
+}
+
+@container fit (min-width: 180px) {
+  .box {
+    zoom: var(--fit-s180, 1);
+  }
+}
+
+@container fit (min-width: 200px) {
+  .box {
+    zoom: var(--fit-s200, 1);
+  }
+}
+
+@container fit (min-width: 240px) {
+  .box {
+    zoom: var(--fit-s240, 1);
+  }
+}
+
+@container fit (min-width: 260px) {
+  .box {
+    zoom: var(--fit-s260, 1);
+  }
+}
+
+@container fit (min-width: 279px) {
+  .box {
+    zoom: var(--fit-s279, 1);
+  }
+}
+
+@container fit (min-width: 288px) {
+  .box {
+    zoom: var(--fit-s288, 1);
+  }
+}
+
+@container fit (min-width: 300px) {
+  .box {
+    zoom: var(--fit-s300, 1);
+  }
+}
+
+@container fit (min-width: 311px) {
+  .box {
+    zoom: var(--fit-s311, 1);
+  }
+}
+
+@container fit (min-width: 324px) {
+  .box {
+    zoom: var(--fit-s324, 1);
+  }
+}
+
+@container fit (min-width: 340px) {
+  .box {
+    zoom: var(--fit-s340, 1);
+  }
+}
+
+@container fit (min-width: 358px) {
+  .box {
+    zoom: var(--fit-s358, 1);
+  }
+}
+
+@container fit (min-width: 380px) {
+  .box {
+    zoom: var(--fit-s380, 1);
+  }
+}
+
+@container fit (min-width: 400px) {
+  .box {
+    zoom: var(--fit-s400, 1);
+  }
+}
+
+@container fit (min-width: 420px) {
+  .box {
+    zoom: var(--fit-s420, 1);
+  }
+}
+
+@container fit (min-width: 440px) {
+  .box {
+    zoom: var(--fit-s440, 1);
+  }
+}
+
+@container fit (min-width: 460px) {
+  .box {
+    zoom: var(--fit-s460, 1);
+  }
+}
+
+@container fit (min-width: 480px) {
+  .box {
+    zoom: var(--fit-s480, 1);
+  }
+}
+
+@container fit (min-width: 500px) {
+  .box {
+    zoom: var(--fit-s500, 1);
+  }
+}
+
+@container fit (min-width: 520px) {
+  .box {
+    zoom: var(--fit-s520, 1);
+  }
+}
+
+@container fit (min-width: 560px) {
+  .box {
+    zoom: var(--fit-s560, 1);
+  }
+}
+
+@container fit (min-width: 600px) {
+  .box {
+    zoom: var(--fit-s600, 1);
+  }
+}
+
+@container fit (min-width: 640px) {
+  .box {
+    zoom: var(--fit-s640, 1);
+  }
+}
+
+@container fit (min-width: 680px) {
+  .box {
+    zoom: var(--fit-s680, 1);
+  }
+}
+
+@container fit (min-width: 720px) {
+  .box {
+    zoom: var(--fit-s720, 1);
+  }
+}
+
+@container fit (min-width: 760px) {
+  .box {
+    zoom: var(--fit-s760, 1);
+  }
+}
+
+@container fit (min-width: 800px) {
+  .box {
+    zoom: var(--fit-s800, 1);
+  }
+}
+
+@container fit (min-width: 840px) {
+  .box {
+    zoom: var(--fit-s840, 1);
+  }
+}
+
+@container fit (min-width: 880px) {
+  .box {
+    zoom: var(--fit-s880, 1);
+  }
+}
+
+@container fit (min-width: 920px) {
+  .box {
+    zoom: var(--fit-s920, 1);
+  }
+}
+
+@container fit (min-width: 960px) {
+  .box {
+    zoom: var(--fit-s960, 1);
+  }
+}
+
+@container fit (min-width: 1000px) {
+  .box {
+    zoom: var(--fit-s1000, 1);
+  }
+}
+
+@container fit (min-width: 1040px) {
+  .box {
+    zoom: var(--fit-s1040, 1);
+  }
+}
+
+@container fit (min-width: 1080px) {
+  .box {
+    zoom: var(--fit-s1080, 1);
+  }
+}
+
+@container fit (min-width: 1120px) {
+  .box {
+    zoom: var(--fit-s1120, 1);
+  }
+}
+
+/* Fluid scale: tan(atan2(a, b)) is the ratio of two lengths as a plain number. */
+@supports (zoom: tan(atan2(1px, 1px))) {
+  .scale > .box {
+    zoom: min(1, tan(atan2(var(--fit-w), var(--fit-min))));
+  }
+}

@@ -18,13 +18,16 @@ export interface DashboardDb {
  * rather than migrated in place. The index is disposable and repopulated from
  * JSONL on boot, so a rebuild never loses source-of-truth data.
  */
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 16;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS traces (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   trace_id TEXT NOT NULL UNIQUE,
   session_id TEXT,
+  client_session TEXT,
+  client_call TEXT,
+  client_turn INTEGER,
   ts INTEGER NOT NULL,
   pid INTEGER,
   model TEXT,
@@ -56,6 +59,14 @@ CREATE TABLE IF NOT EXISTS traces (
   prepare_ms REAL,
   finish_reason TEXT,
   prompt_tokens INTEGER,
+  prompt_system INTEGER,
+  prompt_tools INTEGER,
+  prompt_user INTEGER,
+  prompt_thinking INTEGER,
+  prompt_text INTEGER,
+  prompt_tool_calls INTEGER,
+  prompt_tool_results INTEGER,
+  prompt_images INTEGER,
   cached_tokens INTEGER,
   output_tokens INTEGER,
   reasoning_tokens INTEGER,
@@ -209,6 +220,7 @@ CREATE TABLE IF NOT EXISTS runtime_loads (
 CREATE INDEX IF NOT EXISTS idx_traces_ts ON traces (ts);
 CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON traces (model_key, ts);
 CREATE INDEX IF NOT EXISTS idx_traces_session_id ON traces (session_id);
+CREATE INDEX IF NOT EXISTS idx_traces_client_session_ts ON traces (client_session, ts);
 CREATE INDEX IF NOT EXISTS idx_traces_cold_root ON traces (cold_root);
 CREATE INDEX IF NOT EXISTS idx_traces_source_file ON traces (source_file);
 CREATE INDEX IF NOT EXISTS idx_runtime_samples_ts ON runtime_samples (ts);

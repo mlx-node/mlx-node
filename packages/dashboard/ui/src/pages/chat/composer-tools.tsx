@@ -1,4 +1,4 @@
-import { FileText, Globe, NotebookPen, Paperclip, Plus, SquareSlash } from 'lucide-react';
+import { FileText, Folder, Globe, NotebookPen, Paperclip, Plus, SquareSlash } from 'lucide-react';
 import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 
@@ -877,6 +877,13 @@ export interface AttachRow {
   full: boolean;
 }
 
+/** The "Add folder" row: `open` opens the native folder dialog; off in Chat and when the message is full. */
+export interface FolderRow {
+  open: () => void;
+  note?: string;
+  off: boolean;
+}
+
 /**
  * A modal dialog is open (Rename, Confirm, the palette, a permission ask). A popover or a tooltip is not: Radix wraps
  * those in a popper wrapper, and the web search and crawler panels' `dialog` role sits inside one.
@@ -889,18 +896,21 @@ function modalOpen(): boolean {
 }
 
 /**
- * The `+` at the start of the composer's tools row and its menu: Add files or photos, Commands (it opens the `/` list;
- * no key, since `/` outside a text field is the page search), then web search and the crawler, each with its panel.
+ * The `+` at the start of the composer's tools row and its menu: Add files or photos, Add folder (no key), Commands (it
+ * opens the `/` list; no key, since `/` outside a text field is the page search), then web search and the crawler,
+ * each with its panel.
  */
 export function ComposerMenu({
   providers,
   mode,
   attach,
+  folder,
   onCommands,
 }: {
   providers: ChatHostState['providers'] | null;
   mode: ChatMode;
   attach: AttachRow;
+  folder?: FolderRow;
   /** Puts `/` in the message box and focuses it. */
   onCommands: () => void;
 }): ReactElement {
@@ -951,6 +961,15 @@ export function ComposerMenu({
             disabled={attach.full}
             onSelect={attach.open}
           />
+          {folder !== undefined ? (
+            <MenuItem
+              icon={<Folder size={14} strokeWidth={1.75} />}
+              label={CHAT.attach.folderRow}
+              note={folder.note}
+              disabled={folder.off}
+              onSelect={folder.open}
+            />
+          ) : null}
           <MenuItem
             icon={<SquareSlash size={14} strokeWidth={1.75} />}
             label={CHAT.slash.menuRow}

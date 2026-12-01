@@ -662,6 +662,29 @@ bool grouped_d512_shape_matches(
       max_context_len >= 3072 && max_context_len <= 16384;
 }
 
+bool grouped_d128_heads_supported(int num_q_heads, int num_kv_heads) {
+  // Validated D=128 BF16 geometries:
+  //   16q/8kv (Qwen3-0.6B/1.7B, GQA 2,  64 threads/TG)
+  //   32q/2kv (Muse-Glimmer,    GQA 16, 512 threads/TG)
+  //   32q/4kv (Qwen3-30B-A3B,   GQA 8,  256 threads/TG)
+  //   32q/8kv (K2-Horizon / Qwen3-4B/8B, GQA 4, 128 threads/TG)
+  //   40q/8kv (Qwen3-14B,       GQA 5,  160 threads/TG)
+  //   64q/4kv (Qwen3-235B-A22B, GQA 16, 512 threads/TG)
+  //   64q/8kv (Qwen3-32B,       GQA 8,  256 threads/TG)
+  // The kernel derives the GQA fan-out from the threadgroup shape
+  // (`32 * (num_q_heads / num_kv_heads)` threads, <= 512) and reads
+  // `num_heads = q_stride / 128`, with no power-of-two assumption on GQA or
+  // query head count; `grouped_pipelines_supported` gates the required stage
+  // width downstream.
+  return (num_q_heads == 16 && num_kv_heads == 8) ||
+      (num_q_heads == 32 && num_kv_heads == 2) ||
+      (num_q_heads == 32 && num_kv_heads == 4) ||
+      (num_q_heads == 32 && num_kv_heads == 8) ||
+      (num_q_heads == 40 && num_kv_heads == 8) ||
+      (num_q_heads == 64 && num_kv_heads == 4) ||
+      (num_q_heads == 64 && num_kv_heads == 8);
+}
+
 GroupedPagedAttentionKind select_grouped_paged_attention(
     KvDtype io_dtype,
     KvDtype cache_dtype,
@@ -693,15 +716,8 @@ GroupedPagedAttentionKind select_grouped_paged_attention(
         : GroupedPagedAttentionKind::None;
   }
   if (route_hint == PagedAttentionRouteHint::ForceD128) {
-    // Validated geometries: 32q/2kv (Muse-Glimmer, GQA 16) and 32q/8kv
-    // (K2-Horizon, GQA 4). The kernel derives the GQA fan-out from the
-    // threadgroup shape; `grouped_pipelines_supported` still gates the
-    // required stage width downstream.
-    const bool supported_heads =
-        (num_q_heads == 32 && num_kv_heads == 2) ||
-        (num_q_heads == 32 && num_kv_heads == 8);
     return io_dtype == KvDtype::Bf16 && cache_dtype == KvDtype::Bf16 &&
-        num_seqs == 1 && supported_heads &&
+        num_seqs == 1 && grouped_d128_heads_supported(num_q_heads, num_kv_heads) &&
         head_size == 128 && block_size == 16 && query_rows == 1 &&
         max_context_len > static_cast<int>(kPartitionSize)
         ? GroupedPagedAttentionKind::D128Direct
@@ -1096,14 +1112,32 @@ extern "C" uint64_t mlx_paged_decode_test_probe_count(int kind) {
 }
 
 extern "C" uint32_t mlx_paged_grouped_d128_max_stripes(
-    uint32_t context, uint32_t attention_layers) {
-  if (context <= kPartitionSize || attention_layers == 0) return 0;
+    uint32_t context,
+    uint32_t attention_layers,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads) {
+  if (context <= kPartitionSize || attention_layers == 0 ||
+      num_q_heads == 0 || num_kv_heads == 0 ||
+      num_q_heads > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      num_kv_heads > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+    return 0;
+  }
+  const int q_heads = static_cast<int>(num_q_heads);
+  const int kv_heads = static_cast<int>(num_kv_heads);
+  if (!grouped_d128_heads_supported(q_heads, kv_heads)) {
+    return 0;
+  }
   try {
     auto stream = mlx::core::default_stream(mlx::core::Device::gpu);
     auto& device = mlx::core::metal::device(stream.device);
     if (!grouped_pipelines_supported(
-            device, GroupedPagedAttentionKind::D128Direct, KvDtype::Bf16, 32, 2))
+            device,
+            GroupedPagedAttentionKind::D128Direct,
+            KvDtype::Bf16,
+            q_heads,
+            kv_heads)) {
       return 0;
+    }
     const size_t memory_limit = std::min(
         mlx::core::get_memory_limit(),
         static_cast<size_t>(device.mtl_device()->recommendedMaxWorkingSetSize()));
@@ -1111,9 +1145,12 @@ extern "C" uint32_t mlx_paged_grouped_d128_max_stripes(
     const size_t available = memory_limit > active ? memory_limit - active : 0;
     // FP32 sum/max plus BF16 partial output per Q head. Account for all
     // global layers retaining temporaries in an in-flight command buffer.
-    constexpr size_t bytes_per_stripe = 32 * (2 * sizeof(float) + 128 * sizeof(uint16_t));
+    const size_t bytes_per_stripe =
+        static_cast<size_t>(num_q_heads) * (2 * sizeof(float) + 128 * sizeof(uint16_t));
     const size_t memory_stripes = available / attention_layers / bytes_per_stripe;
-    const size_t buffer_stripes = device.mtl_device()->maxBufferLength() / (32 * 128 * sizeof(uint16_t));
+    const size_t buffer_stripes =
+        device.mtl_device()->maxBufferLength() /
+        (static_cast<size_t>(num_q_heads) * 128 * sizeof(uint16_t));
     const size_t tiles = (static_cast<size_t>(context) + 15) / 16;
     // 1024 is the tested kernel/ABI limit, shared with the existing D256
     // reducer. No device name, core-count guess, or fixed chosen plan.
@@ -1353,6 +1390,33 @@ void bind_pool_planes(
   bind_pool_plane(encoder, v_pool, 5, live_blocks);
   bind_pool_plane(encoder, k_scale, 6, live_blocks);
   bind_pool_plane(encoder, v_scale, 7, live_blocks);
+}
+
+// Inkling2's KV pools are persistent resident allocations (pinned in
+// ResidencySets and retained per-op by `eval.cpp::retain_inputs`). Charging
+// `live_blocks` (~223 MiB per Global layer at 114k context) against MLX's
+// 50 MB `max_mb_per_buffer_` threshold forces 8 premature mid-verify command
+// buffer splits; `set_input_array_with_budget(plane, idx, 0)` preserves all
+// Metal binding, intra-encoder barriers, cross-encoder fences, tracing, and
+// debug-graph verification while charging 0 to `buffer_sizes_` (matching
+// `bind_inplace_pool_output` in `mlx_inkling2_ops.cpp`).
+void bind_inkling2_pool_plane(
+    mlx::core::metal::CommandEncoder& encoder,
+    const mlx::core::array& plane,
+    int idx) {
+  encoder.set_input_array_with_budget(plane, idx, 0);
+}
+
+void bind_inkling2_pool_planes(
+    mlx::core::metal::CommandEncoder& encoder,
+    const mlx::core::array& k_pool,
+    const mlx::core::array& v_pool,
+    const mlx::core::array& k_scale,
+    const mlx::core::array& v_scale) {
+  bind_inkling2_pool_plane(encoder, k_pool, 4);
+  bind_inkling2_pool_plane(encoder, v_pool, 5);
+  bind_inkling2_pool_plane(encoder, k_scale, 6);
+  bind_inkling2_pool_plane(encoder, v_scale, 7);
 }
 
 // buffer(21) / buffer(22) of the int8 decode-family kernels: the rows' score
@@ -2995,17 +3059,17 @@ const std::string& inkling2_decode_kernel_name(
     bool partitioned,
     bool has_tree) {
   static const std::string ktm_v1 = "paged_attention_inkling2_ktm_hs128_ps0";
-  static const std::string ktm_v2 = "paged_attention_inkling2_ktm_hs128_ps512";
+  static const std::string ktm_v2 = "paged_attention_inkling2_ktm_hs128_ps512_sw2";
   static const std::string ktm_v1_tree = "paged_attention_inkling2_ktm_hs128_ps0_tree";
-  static const std::string ktm_v2_tree = "paged_attention_inkling2_ktm_hs128_ps512_tree";
+  static const std::string ktm_v2_tree = "paged_attention_inkling2_ktm_hs128_ps512_tree_sw2";
   static const std::string bf16_b16_v1 = "paged_attention_inkling2_bf16_hs128_bs16_ps0";
-  static const std::string bf16_b16_v2 = "paged_attention_inkling2_bf16_hs128_bs16_ps512";
+  static const std::string bf16_b16_v2 = "paged_attention_inkling2_bf16_hs128_bs16_ps512_sw2";
   static const std::string bf16_b16_v1_tree = "paged_attention_inkling2_bf16_hs128_bs16_ps0_tree";
-  static const std::string bf16_b16_v2_tree = "paged_attention_inkling2_bf16_hs128_bs16_ps512_tree";
+  static const std::string bf16_b16_v2_tree = "paged_attention_inkling2_bf16_hs128_bs16_ps512_tree_sw2";
   static const std::string bf16_b32_v1 = "paged_attention_inkling2_bf16_hs128_bs32_ps0";
-  static const std::string bf16_b32_v2 = "paged_attention_inkling2_bf16_hs128_bs32_ps512";
+  static const std::string bf16_b32_v2 = "paged_attention_inkling2_bf16_hs128_bs32_ps512_sw2";
   static const std::string bf16_b32_v1_tree = "paged_attention_inkling2_bf16_hs128_bs32_ps0_tree";
-  static const std::string bf16_b32_v2_tree = "paged_attention_inkling2_bf16_hs128_bs32_ps512_tree";
+  static const std::string bf16_b32_v2_tree = "paged_attention_inkling2_bf16_hs128_bs32_ps512_tree_sw2";
   if (cache_dtype == KvDtype::Int8) {
     if (has_tree) {
       return partitioned ? ktm_v2_tree : ktm_v1_tree;
@@ -3025,30 +3089,54 @@ const std::string& inkling2_decode_kernel_name(
 }
 
 const std::string& inkling2_decode_reduce_kernel_name() {
-  static const std::string name = "paged_attention_inkling2_v2_reduce_hs128_ps512";
+  static const std::string name = "paged_attention_inkling2_v2_reduce_hs128_ps512_sw2";
   return name;
 }
 
 const std::string& inkling2_prefill_split_name(
     KvDtype cache_dtype,
     bool int8_queries,
-    bool r16 = false) {
+    bool r16 = false,
+    bool has_window = false) {
   static const std::string q8_ktm = "inkling2_paged_prefill_q8_split_g3_d128_ktm";
   static const std::string q8q_ktm = "inkling2_paged_prefill_q8q_split_g3_d128_ktm";
+  static const std::string q8_ktm_swa = "inkling2_paged_prefill_q8_split_g3_d128_ktm_swa";
+  static const std::string q8q_ktm_swa = "inkling2_paged_prefill_q8q_split_g3_d128_ktm_swa";
   static const std::string bf16 = "inkling2_paged_prefill_bf16_split_g3_d128";
   static const std::string q8_ktm_r16 = "inkling2_paged_prefill_q8_split_g3_d128_ktm_r16";
   static const std::string q8q_ktm_r16 = "inkling2_paged_prefill_q8q_split_g3_d128_ktm_r16";
+  static const std::string q8_ktm_r16_swa = "inkling2_paged_prefill_q8_split_g3_d128_ktm_r16_swa";
+  static const std::string q8q_ktm_r16_swa = "inkling2_paged_prefill_q8q_split_g3_d128_ktm_r16_swa";
   static const std::string bf16_r16 = "inkling2_paged_prefill_bf16_split_g3_d128_r16";
   if (r16) {
     if (cache_dtype == KvDtype::Int8) {
+      if (has_window) {
+        return int8_queries ? q8q_ktm_r16_swa : q8_ktm_r16_swa;
+      }
       return int8_queries ? q8q_ktm_r16 : q8_ktm_r16;
     }
     return bf16_r16;
   }
   if (cache_dtype == KvDtype::Int8) {
+    if (has_window) {
+      return int8_queries ? q8q_ktm_swa : q8_ktm_swa;
+    }
     return int8_queries ? q8q_ktm : q8_ktm;
   }
   return bf16;
+}
+
+const std::string& inkling2_prefill_direct_r21_name(
+    bool int8_queries,
+    bool has_window) {
+  static const std::string q8_r21 = "inkling2_paged_prefill_q8_direct_g3_d128_ktm_r21";
+  static const std::string q8q_r21 = "inkling2_paged_prefill_q8q_direct_g3_d128_ktm_r21";
+  static const std::string q8_r21_swa = "inkling2_paged_prefill_q8_direct_g3_d128_ktm_r21_swa";
+  static const std::string q8q_r21_swa = "inkling2_paged_prefill_q8q_direct_g3_d128_ktm_r21_swa";
+  if (has_window) {
+    return int8_queries ? q8q_r21_swa : q8_r21_swa;
+  }
+  return int8_queries ? q8q_r21 : q8_r21;
 }
 
 const std::string& inkling2_prefill_reduce_name(bool r16 = false) {
@@ -3165,31 +3253,98 @@ void clear_inkling2_v2_scratch() {
 std::vector<std::string> inkling2_paged_kernel_names() {
   return {
       "paged_attention_inkling2_ktm_hs128_ps0",
-      "paged_attention_inkling2_ktm_hs128_ps512",
+      "paged_attention_inkling2_ktm_hs128_ps512_sw2",
       "paged_attention_inkling2_ktm_hs128_ps0_tree",
-      "paged_attention_inkling2_ktm_hs128_ps512_tree",
+      "paged_attention_inkling2_ktm_hs128_ps512_tree_sw2",
       "paged_attention_inkling2_bf16_hs128_bs16_ps0",
-      "paged_attention_inkling2_bf16_hs128_bs16_ps512",
+      "paged_attention_inkling2_bf16_hs128_bs16_ps512_sw2",
       "paged_attention_inkling2_bf16_hs128_bs16_ps0_tree",
-      "paged_attention_inkling2_bf16_hs128_bs16_ps512_tree",
+      "paged_attention_inkling2_bf16_hs128_bs16_ps512_tree_sw2",
       "paged_attention_inkling2_bf16_hs128_bs32_ps0",
-      "paged_attention_inkling2_bf16_hs128_bs32_ps512",
+      "paged_attention_inkling2_bf16_hs128_bs32_ps512_sw2",
       "paged_attention_inkling2_bf16_hs128_bs32_ps0_tree",
-      "paged_attention_inkling2_bf16_hs128_bs32_ps512_tree",
-      "paged_attention_inkling2_v2_reduce_hs128_ps512",
+      "paged_attention_inkling2_bf16_hs128_bs32_ps512_tree_sw2",
+      "paged_attention_inkling2_v2_reduce_hs128_ps512_sw2",
       "inkling2_paged_prefill_q8_split_g3_d128_ktm",
       "inkling2_paged_prefill_q8q_split_g3_d128_ktm",
+      "inkling2_paged_prefill_q8_split_g3_d128_ktm_swa",
+      "inkling2_paged_prefill_q8q_split_g3_d128_ktm_swa",
       "inkling2_paged_prefill_bf16_split_g3_d128",
       "inkling2_paged_prefill_reduce_g3_d128",
       "inkling2_paged_prefill_q8_split_g3_d128_ktm_r16",
       "inkling2_paged_prefill_q8q_split_g3_d128_ktm_r16",
+      "inkling2_paged_prefill_q8_split_g3_d128_ktm_r16_swa",
+      "inkling2_paged_prefill_q8q_split_g3_d128_ktm_r16_swa",
       "inkling2_paged_prefill_bf16_split_g3_d128_r16",
       "inkling2_paged_prefill_reduce_g3_d128_r16",
+      "inkling2_paged_prefill_q8_direct_g3_d128_ktm_r21",
+      "inkling2_paged_prefill_q8q_direct_g3_d128_ktm_r21",
+      "inkling2_paged_prefill_q8_direct_g3_d128_ktm_r21_swa",
+      "inkling2_paged_prefill_q8q_direct_g3_d128_ktm_r21_swa",
   };
 }
 
-bool inkling2_paged_prefill_mpp_supported(mlx::core::metal::Device& device) {
+thread_local bool g_inkling2_test_force_swa_split_unavailable = false;
+
+bool inkling2_paged_prefill_swa_split_hw_supported(
+    mlx::core::metal::Device& device) {
   static const bool supported = [&]() noexcept {
+    try {
+      if (!device.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
+        return false;
+      }
+      auto* q8_swa = paged_prefill_pipeline(
+          device, inkling2_prefill_split_name(KvDtype::Int8, false, false, true));
+      auto* q8_r16_swa = paged_prefill_pipeline(
+          device, inkling2_prefill_split_name(KvDtype::Int8, false, true, true));
+      if (q8_swa == nullptr || q8_r16_swa == nullptr) {
+        return false;
+      }
+      if (paged_prefill_int8_queries_supported(device)) {
+        auto* q8q_swa = paged_prefill_pipeline(
+            device, inkling2_prefill_split_name(KvDtype::Int8, true, false, true));
+        auto* q8q_r16_swa = paged_prefill_pipeline(
+            device, inkling2_prefill_split_name(KvDtype::Int8, true, true, true));
+        if (q8q_swa == nullptr || q8q_r16_swa == nullptr) {
+          return false;
+        }
+      }
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  }();
+  return supported;
+}
+
+const std::string& select_inkling2_prefill_split_kernel(
+    KvDtype cache_dtype,
+    bool int8_queries,
+    bool use_r16,
+    bool has_window,
+    bool swa_split_supported) {
+  // INT8 KTM non-`_swa` kernels compile with `NoWindow = true` (page 0 start,
+  // no sliding-window lower-bound mask). Never silently fall back to them when
+  // `has_window` is true; fail closed so callers cannot get corrupted attention.
+  const bool need_swa_split = cache_dtype == KvDtype::Int8 && has_window;
+  if (need_swa_split && !swa_split_supported) {
+    throw std::runtime_error(
+        "[mlx_paged_dispatch] inkling2 sliding-window INT8 paged prefill "
+        "requires _swa split pipeline (refusing to dispatch unwindowed kernel)");
+  }
+  return inkling2_prefill_split_name(
+      cache_dtype, int8_queries, use_r16, need_swa_split);
+}
+
+bool inkling2_paged_prefill_swa_split_supported(mlx::core::metal::Device& device) {
+  if (g_inkling2_test_force_swa_split_unavailable) {
+    return false;
+  }
+  return inkling2_paged_prefill_swa_split_hw_supported(device);
+}
+
+bool inkling2_paged_prefill_mpp_supported(mlx::core::metal::Device& device) {
+  static const bool base_supported = [&]() noexcept {
     try {
       if (!device.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
         return false;
@@ -3208,6 +3363,39 @@ bool inkling2_paged_prefill_mpp_supported(mlx::core::metal::Device& device) {
         auto* q8q = paged_prefill_pipeline(device, inkling2_prefill_split_name(KvDtype::Int8, true, false));
         auto* q8q_r16 = paged_prefill_pipeline(device, inkling2_prefill_split_name(KvDtype::Int8, true, true));
         if (q8q == nullptr || q8q_r16 == nullptr) {
+          return false;
+        }
+      }
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  }();
+  // Require window-aware `_swa` split pipelines so an older metallib lacking
+  // `_swa` cleanly routes callers onto the window-aware `inkling2_paged_attention`
+  // fallback rather than entering MPP and risking unwindowed dispatch.
+  return base_supported && inkling2_paged_prefill_swa_split_supported(device);
+}
+
+bool inkling2_paged_prefill_direct_r21_supported(mlx::core::metal::Device& device) {
+  static const bool supported = [&]() noexcept {
+    try {
+      if (!device.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
+        return false;
+      }
+      auto* q8 = paged_prefill_pipeline(
+          device, inkling2_prefill_direct_r21_name(false, false));
+      auto* q8_swa = paged_prefill_pipeline(
+          device, inkling2_prefill_direct_r21_name(false, true));
+      if (q8 == nullptr || q8_swa == nullptr) {
+        return false;
+      }
+      if (paged_prefill_int8_queries_supported(device)) {
+        auto* q8q = paged_prefill_pipeline(
+            device, inkling2_prefill_direct_r21_name(true, false));
+        auto* q8q_swa = paged_prefill_pipeline(
+            device, inkling2_prefill_direct_r21_name(true, true));
+        if (q8q == nullptr || q8q_swa == nullptr) {
           return false;
         }
       }
@@ -3279,8 +3467,9 @@ void dispatch_inkling2_paged_attention_auto(
                                 int64_t lse_byte_off,
                                 const Inkling2AttnExtraParams& stage1_extra) {
     encoder.set_input_array(q, 3, q_byte_off);
+    (void)live_blocks;
     if (is_ktm) {
-      bind_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale, live_blocks);
+      bind_inkling2_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
       encoder.set_bytes<int32_t>(num_kv_heads, 8);
       encoder.set_bytes<float>(scale, 9);
       encoder.set_input_array(block_table, 10);
@@ -3330,8 +3519,8 @@ void dispatch_inkling2_paged_attention_auto(
         encoder.set_bytes(dummy_zero, 29);
       }
     } else {
-      bind_pool_plane(encoder, k_pool, 4, live_blocks);
-      bind_pool_plane(encoder, v_pool, 5, live_blocks);
+      bind_inkling2_pool_plane(encoder, k_pool, 4);
+      bind_inkling2_pool_plane(encoder, v_pool, 5);
       encoder.set_bytes<int32_t>(num_kv_heads, 6);
       encoder.set_bytes<float>(scale, 7);
       encoder.set_input_array(block_table, 8);
@@ -3407,9 +3596,21 @@ void dispatch_inkling2_paged_attention_auto(
 
   // V2 partitioned path (context > 512) with single-sequence tiling to bound
   // temporary workspace memory even for large prefill fallbacks.
-  const uint32_t max_num_partitions =
+  // When sliding_window > 0, Stage 1 and Stage 2 both index local partitions
+  // starting at `first_part = part_lower / kPartitionSize`, so only the active
+  // window's partitions are dispatched and allocated in scratch.
+  const uint32_t full_parts =
       (static_cast<uint32_t>(max_context_len) + kPartitionSize - 1) /
       kPartitionSize;
+  uint32_t max_num_partitions = full_parts;
+  if (sliding_window > 0) {
+    const uint64_t span = static_cast<uint64_t>(sliding_window) +
+        (has_tree ? static_cast<uint64_t>(std::max(total_queries, 1) - 1)
+                  : 0ULL);
+    const uint32_t max_window_parts = static_cast<uint32_t>(
+        (span + kPartitionSize - 1) / kPartitionSize + 1);
+    max_num_partitions = std::min(full_parts, max_window_parts);
+  }
   const bool can_tile = (num_seqs == 1) && !has_tree;
   const int tile_rows = can_tile
       ? static_cast<int>(std::clamp<int64_t>(
@@ -3470,6 +3671,10 @@ void dispatch_inkling2_paged_attention_auto(
   Inkling2AttnExtraParams stage1_extra = extra;
   stage1_extra.has_gate_sink = 0u;
   stage1_extra.write_lse = 0u;
+  stage1_extra.has_tree = has_tree ? 1u : 0u;
+
+  Inkling2AttnExtraParams reduce_extra = extra;
+  reduce_extra.has_tree = has_tree ? 1u : 0u;
 
   for (int t = 0; t < num_tiles; ++t) {
     const int first = t * tile_rows;
@@ -3544,7 +3749,8 @@ void dispatch_inkling2_paged_attention_auto(
       encoder.set_bytes(dummy_zero, 9);
       encoder.set_bytes(dummy_zero, 10);
     }
-    encoder.set_bytes(extra, 11);
+    encoder.set_bytes(reduce_extra, 11);
+    encoder.set_bytes<int32_t>(sliding_window, 12);
     encoder.set_threadgroup_memory_length(reduce_tg_mem, 0);
     encoder.dispatch_threadgroups(
         MTL::Size::Make(
@@ -3586,8 +3792,101 @@ void dispatch_inkling2_paged_prefill_attention(
     bool int8_queries,
     int64_t live_blocks,
     const mlx::core::array* tree_rows) {
+  (void)live_blocks;
   const int kv_heads = static_cast<int>(params.kv_heads);
   const int group = num_q_heads / kv_heads;
+  const bool has_window = params.sliding_window > 0u;
+  const float dummy_zero = 0.0f;
+
+  // Direct single-pass r21 prefill (`Rows = 21, M = 63 -> MM = 64`): skips FP32
+  // partials/statistics + Stage 2 reduce completely for `split_count == 1 &&
+  // rows > 16 && !has_tree` over INT8 32-token KTM pages.
+  constexpr int kInkling2DirectR21Rows = 21;
+  constexpr size_t kInkling2DirectR21MM = 64u;
+  const bool use_direct_r21 =
+      params.split_count == 1u &&
+      params.rows > 16u &&
+      params.has_tree == 0u &&
+      cache_dtype == KvDtype::Int8 &&
+      params.block_size == 32u &&
+      group == 3 &&
+      head_size == 128 &&
+      inkling2_paged_prefill_direct_r21_supported(device);
+
+  if (use_direct_r21) {
+    const int tiles_r21 =
+        (static_cast<int>(params.rows) + kInkling2DirectR21Rows - 1) /
+        kInkling2DirectR21Rows;
+    auto* pipeline = paged_prefill_pipeline(
+        device, inkling2_prefill_direct_r21_name(int8_queries, has_window));
+    encoder.set_compute_pipeline_state(pipeline);
+    encoder.set_input_array(q_staged, 0);
+
+    std::optional<mlx::core::array> q_codes_temp;
+    if (int8_queries) {
+      const size_t q_codes_bytes =
+          static_cast<size_t>(tiles_r21) * static_cast<size_t>(kv_heads) *
+          kInkling2DirectR21MM * static_cast<size_t>(head_size);
+      if (workspace.nbytes() >= q_codes_bytes) {
+        encoder.set_output_array(workspace, 1);
+      } else {
+        const size_t words =
+            (q_codes_bytes + sizeof(uint32_t) - 1u) / sizeof(uint32_t);
+        if (words > static_cast<size_t>(std::numeric_limits<int>::max())) {
+          throw std::runtime_error(
+              "[mlx_paged_dispatch] inkling2 direct_r21 q_codes scratch exceeds INT_MAX");
+        }
+        mlx::core::array scratch(
+            mlx::core::Shape{static_cast<int>(words)},
+            mlx::core::uint32,
+            nullptr,
+            {});
+        scratch.set_data(mlx::core::allocator::malloc(scratch.nbytes()));
+        encoder.set_output_array(scratch, 1);
+        q_codes_temp.emplace(std::move(scratch));
+      }
+    } else {
+      encoder.set_bytes(dummy_zero, 1);
+    }
+
+    encoder.set_output_array(out, 2);
+    encoder.set_input_array(block_table, 3);
+    bind_inkling2_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
+    if (rel_bias != nullptr && params.rel_extent > 0) {
+      encoder.set_input_array(*rel_bias, 8);
+    } else {
+      encoder.set_bytes(dummy_zero, 8);
+    }
+    encoder.set_bytes(params, 9);
+    if (params.rel_mode == 2u && rel_bias_w != nullptr) {
+      encoder.set_input_array(*rel_bias_w, 10);
+    } else {
+      encoder.set_bytes(dummy_zero, 10);
+    }
+    if (lse_out != nullptr && params.write_lse != 0u) {
+      encoder.set_output_array(*lse_out, 11);
+    } else {
+      encoder.set_bytes(dummy_zero, 11);
+    }
+    if (params.has_gate_sink != 0u && gate != nullptr && sink != nullptr) {
+      encoder.set_input_array(*gate, 12);
+      encoder.set_input_array(*sink, 13);
+    } else {
+      encoder.set_bytes(dummy_zero, 12);
+      encoder.set_bytes(dummy_zero, 13);
+    }
+    encoder.dispatch_threadgroups(
+        MTL::Size::Make(
+            static_cast<size_t>(kv_heads),
+            static_cast<size_t>(tiles_r21),
+            1),
+        MTL::Size::Make(kNumThreads, 1, 1));
+    if (q_codes_temp.has_value()) {
+      encoder.add_temporary(std::move(*q_codes_temp));
+    }
+    return;
+  }
+
   const bool use_r16 =
       params.rows > static_cast<uint32_t>(kPagedPrefillTileRows) &&
       params.rows <= 16u;
@@ -3595,19 +3894,23 @@ void dispatch_inkling2_paged_prefill_attention(
   const int tiles = (static_cast<int>(params.rows) + tile_rows - 1) / tile_rows;
   const int64_t partial_floats = static_cast<int64_t>(tiles) *
       params.split_count * tile_rows * num_q_heads * head_size;
-  const float dummy_zero = 0.0f;
+  const std::string& split_kernel_name = select_inkling2_prefill_split_kernel(
+      cache_dtype,
+      int8_queries,
+      use_r16,
+      has_window,
+      inkling2_paged_prefill_swa_split_supported(device));
 
   // Stage 1: MPP split
   {
-    auto* pipeline = paged_prefill_pipeline(
-        device, inkling2_prefill_split_name(cache_dtype, int8_queries, use_r16));
+    auto* pipeline = paged_prefill_pipeline(device, split_kernel_name);
     encoder.set_compute_pipeline_state(pipeline);
     encoder.set_input_array(q_staged, 0);
     encoder.set_output_array(workspace, 1);
     encoder.set_output_array(workspace, 2, partial_floats * 4);
     encoder.set_input_array(block_table, 3);
     if (cache_dtype == KvDtype::Int8) {
-      bind_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale, live_blocks);
+      bind_inkling2_pool_planes(encoder, k_pool, v_pool, k_scale, v_scale);
       if (rel_bias != nullptr && params.rel_extent > 0) {
         encoder.set_input_array(*rel_bias, 8);
       } else {
@@ -3625,8 +3928,8 @@ void dispatch_inkling2_paged_prefill_attention(
         encoder.set_bytes(dummy_zero, 11);
       }
     } else {
-      bind_pool_plane(encoder, k_pool, 4, live_blocks);
-      bind_pool_plane(encoder, v_pool, 5, live_blocks);
+      bind_inkling2_pool_plane(encoder, k_pool, 4);
+      bind_inkling2_pool_plane(encoder, v_pool, 5);
       if (rel_bias != nullptr && params.rel_extent > 0) {
         encoder.set_input_array(*rel_bias, 6);
       } else {
@@ -3742,4 +4045,38 @@ extern "C" uint32_t mlx_paged_prefill_test_last_splits() {
 extern "C" uint32_t mlx_paged_prefill_test_last_max_splits() {
   using namespace mlx::core::fast::paged;
   return paged_prefill_probe_last_max_splits().load(std::memory_order_relaxed);
+}
+
+// Test-only thread-local hook to simulate a metallib missing Inkling2 `_swa`
+// split kernels without affecting other test threads.
+extern "C" void mlx_inkling2_paged_prefill_test_set_force_no_swa(bool disable) {
+  mlx::core::fast::paged::g_inkling2_test_force_swa_split_unavailable = disable;
+}
+
+// Test-only probe for `select_inkling2_prefill_split_kernel`:
+//   returns  1 if an `_swa` split kernel was selected,
+//            0 if a non-`_swa` (global/BF16) split kernel was selected,
+//           -1 if selection refused (threw) to prevent dropping the sliding-window mask.
+extern "C" int mlx_inkling2_paged_prefill_test_split_guard(
+    bool is_int8_cache,
+    bool int8_queries,
+    bool use_r16,
+    bool has_window,
+    bool swa_split_supported) {
+  using mlx::core::fast::paged::KvDtype;
+  const KvDtype cache_dtype = is_int8_cache ? KvDtype::Int8 : KvDtype::Bf16;
+  try {
+    const std::string& name =
+        mlx::core::fast::paged::select_inkling2_prefill_split_kernel(
+            cache_dtype,
+            int8_queries,
+            use_r16,
+            has_window,
+            swa_split_supported);
+    const bool is_swa =
+        name.size() >= 4 && name.compare(name.size() - 4, 4, "_swa") == 0;
+    return is_swa ? 1 : 0;
+  } catch (const std::exception&) {
+    return -1;
+  }
 }

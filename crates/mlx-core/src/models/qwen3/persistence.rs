@@ -1,7 +1,14 @@
 /**
  * Qwen3 Model - Persistence Methods
  *
- * Contains methods for saving and loading model weights and configuration.
+ * Contains methods for saving and loading model weights and configuration:
+ * - Unquantized BF16/F32 SafeTensors -> trainable `Qwen3Layers::Dense` backend
+ *   (full GRPO/SFT autograd parity).
+ * - Quantized SafeTensors (MLX affine 4/8-bit, MXFP4/8, NVFP4, Sym8, FP8),
+ *   YaRN / biased-attention checkpoints, and direct `qwen3` GGUFs
+ *   (`NativeGgufFamily::Qwen3`) -> optimized `Qwen3Layers::Inference` backend
+ *   reusing `Qwen3MoeDecoderLayer` / `PagedAttentionCore` / `MLPVariant` /
+ *   `LinearProj` / `Tiled64`.
  */
 use std::collections::HashMap;
 use std::fs;
@@ -13,40 +20,52 @@ use napi_derive::napi;
 use serde_json::Value;
 use tracing::info;
 
-use crate::array::MxArray;
+use crate::array::{DType, MxArray};
 // The cold-tier load guard (shard-identity bracket + persistence precedence)
 // is shared with every other family that attaches a `ColdTierContext`.
 #[cfg(test)]
 use crate::cold_tier::parse_bool_env;
 use crate::cold_tier::{CheckpointFiles, CheckpointLoadGuard, resolve_persist_cold};
+use crate::engine::checkpoint_source::CheckpointSource;
 use crate::engine::persistence::{
-    KeyRule, RenameSpec, apply_rename_spec, load_all_safetensors, params_weight_bytes,
-    prewarm_checkpoint_pages, register_loaded_weights_and_pool, spawn_loaded_model_thread,
+    CheckpointLeaseGuard, GgufPreloadGuard, KeyRule, RenameSpec, apply_rename_spec,
+    cast_f32_tensors_to_bf16, dequant_fp8_block_scale, dequant_fp8_weights, load_checkpoint,
+    params_weight_bytes, parse_generation_defaults, prewarm_checkpoint_pages,
+    register_loaded_weights_and_pool, spawn_loaded_model_thread,
 };
 use crate::models::paged_config::PagedCacheConfig;
+use crate::models::quant_dispatch::{
+    PerLayerMode, PerLayerQuant, QlBuildSpec, QlFp8Policy, QlSym8Policy, QlTiling, build_ql,
+    default_per_layer_quant, dense_mlp_is_quantized, dense_mlp_proj_bases, effective_plq_for,
+    ensure_dense_weight_floating, load_embedding_quantized_or_bf16, load_quant_settings_from_disk,
+    resolve_default_mode, select_quantization_block,
+};
+use crate::models::quantized_linear::{
+    DEFAULT_QUANT_BITS, DEFAULT_QUANT_GROUP_SIZE, LinearProj, MLPVariant, is_mxfp8_checkpoint,
+    release_tiled_kquant_sources,
+};
+use crate::models::qwen3_moe::attention::Qwen3MoeAttention;
+use crate::models::qwen3_moe::layer::{Qwen3MoeDecoderLayer, Qwen3MoeMlp};
+use crate::nn::{Embedding, Linear, RMSNorm};
 use crate::tokenizer::Qwen3Tokenizer;
+use crate::transformer::MLP;
+use crate::utils::gguf::NativeGgufFamily;
+use crate::utils::gguf_import::PreloadInput;
 
+use super::config::MAX_NUM_LAYERS;
 use super::model::Qwen3FamilyCommand;
 use super::model::{Qwen3Cmd, Qwen3Inner, QwenSchedulerState};
 use super::{Qwen3Config, Qwen3Model};
 
+const FAMILY: &str = "qwen3";
+
 /// Validate that all required parameters were loaded with correct shapes
-///
-/// This function verifies:
-/// 1. All required weights exist in the parameter map
-/// 2. Loaded shapes match expected dimensions based on config
-///
-/// # Arguments
-/// * `params` - HashMap of parameter names to MxArray values
-/// * `config` - Qwen3Config specifying model dimensions
-///
-/// # Returns
-/// * Ok(()) if all validations pass
-/// * Err with descriptive message if validation fails
+/// (dense trainable path).
 fn validate_loaded_parameters(
     params: &HashMap<String, MxArray>,
     config: &Qwen3Config,
 ) -> Result<()> {
+    config.validate_num_layers()?;
     let num_layers = config.num_layers as usize;
     let hidden_size = config.hidden_size as usize;
     let intermediate_size = config.intermediate_size as usize;
@@ -204,13 +223,15 @@ fn validate_loaded_parameters(
 impl Qwen3Model {
     /// Load a pretrained model from disk
     ///
-    /// This loads a model from a directory containing:
-    /// - config.json: Model configuration
-    /// - weights.safetensors or model.safetensors (single-file SafeTensors)
-    /// - model-*-of-*.safetensors (sharded SafeTensors)
+    /// Supports:
+    /// - Dense BF16/F32 SafeTensors directories (trainable GRPO/SFT backend)
+    /// - Quantized SafeTensors directories (MLX affine 4/8-bit, MXFP4/8,
+    ///   NVFP4, Sym8, FP8) -> optimized inference backend
+    /// - Direct `qwen3` `.gguf` files or directories containing a single
+    ///   `qwen3` `.gguf` -> optimized inference backend
     ///
     /// # Arguments
-    /// * `model_path` - Path to the model directory
+    /// * `model_path` - Path to the model directory or `.gguf` file
     ///
     /// # Returns
     /// * A fully initialized Qwen3Model with loaded weights
@@ -295,54 +316,76 @@ pub fn create_random_qwen3_checkpoint<'env>(
     })
 }
 
-/// Reject a quantized checkpoint for the dense Qwen3 family.
-///
-/// The dense Qwen3 model (model_type `"qwen3"`) is the shared-autograd training
-/// model (GRPO/SFT); its `Embedding` / `Linear` / `Attention` / `MLP` are
-/// dense-only and it has no quantized-weight kernels — it never even parses the
-/// `quantization` block. Without this guard a converted quantized GGUF (ggml
-/// K-quant q4k/q5k/q6k OR affine Q4_0/Q8_0) is read as dense and surfaces as one
-/// opaque shape mismatch per packed tensor — 198 of them for Qwen3-0.6B, led by
-/// `embedding.weight: expected [151936, 1024], got [151936, 128]`, i.e.
-/// `[V, H]` against `[V, H*bits/32]`. A `quantization` config that resolves to
-/// no runtime kernel
-/// must be a loud, actionable error rather than a silently-ignored shrug —
-/// exactly the fail-open hole that let a mislabeled quantization config go
-/// unnoticed. Quantized Qwen3.5 / Gemma4 route to their own quant-capable
-/// loaders; a quantized plain-Qwen3 checkpoint has no runtime home today.
-///
-/// Fires only when a non-empty `quantization` / `quantization_config` block is
-/// present, so ordinary dense checkpoints (and the training path) are
-/// untouched. `select_quantization_block` is the same helper the quant-capable
-/// families use, so alias validation (empty/non-object/divergent pair) stays in
-/// lockstep with them.
-fn reject_quantized_checkpoint(raw_config: &Value, model_path: &str) -> Result<()> {
-    let Some(block) = crate::models::quant_dispatch::select_quantization_block(raw_config)? else {
-        return Ok(());
-    };
-    if !block.as_object().is_some_and(|o| !o.is_empty()) {
-        return Ok(());
+/// Parse an integer token ID that may be stored as a scalar integer or an
+/// array of integers (taking the first element, e.g. `"eos_token_id": [151645, 151643]`).
+fn parse_opt_token_id(value: &Value) -> Option<i32> {
+    match value {
+        Value::Number(n) => n.as_i64().and_then(|v| i32::try_from(v).ok()),
+        Value::Array(arr) => arr
+            .first()
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok()),
+        _ => None,
     }
-    let mode = block
-        .get("mode")
-        .and_then(|m| m.as_str())
-        .unwrap_or("affine");
-    Err(Error::from_reason(format!(
-        "Model at '{model_path}' carries a '{mode}' quantization config, but the dense Qwen3 \
-         loader (model_type \"qwen3\") has no quantized-weight support — it can only load dense \
-         (bf16/f16/f32) checkpoints. Re-convert without quantization, or use a quant-capable \
-         family (qwen3_5 / gemma4). This includes ggml K-quant (q4k/q5k/q6k) and affine \
-         (Q4_0/Q8_0) GGUF imports, which currently have no plain-Qwen3 runtime path."
-    )))
 }
 
 /// Parse Qwen3Config from a serde_json::Value (shared between load paths).
 fn parse_config(raw_config: &Value) -> Result<Qwen3Config> {
-    let bos_token_id = raw_config["bos_token_id"]
-        .as_i64()
-        .or_else(|| raw_config["bosTokenId"].as_i64())
-        .unwrap_or(151643) as i32;
+    let bos_token_id = parse_opt_token_id(&raw_config["bos_token_id"])
+        .or_else(|| parse_opt_token_id(&raw_config["bosTokenId"]))
+        .unwrap_or(151643);
+    let eos_token_id = parse_opt_token_id(&raw_config["eos_token_id"])
+        .or_else(|| parse_opt_token_id(&raw_config["eosTokenId"]))
+        .unwrap_or(151645);
+    let pad_token_id = parse_opt_token_id(&raw_config["pad_token_id"])
+        .or_else(|| parse_opt_token_id(&raw_config["padTokenId"]))
+        .unwrap_or(bos_token_id);
     let paged = PagedCacheConfig::from_raw_json_camel_aliases(raw_config);
+    let rope_theta = raw_config["rope_theta"]
+        .as_f64()
+        .or_else(|| raw_config["ropeTheta"].as_f64())
+        .or_else(|| {
+            raw_config
+                .get("rope_parameters")
+                .and_then(|p| p.get("rope_theta"))
+                .and_then(Value::as_f64)
+        })
+        .unwrap_or(1_000_000.0);
+    let attention_bias = raw_config
+        .get("attention_bias")
+        .and_then(Value::as_bool)
+        .or_else(|| raw_config.get("attentionBias").and_then(Value::as_bool))
+        .or_else(|| raw_config.get("qkv_bias").and_then(Value::as_bool))
+        .or_else(|| raw_config.get("qkvBias").and_then(Value::as_bool));
+    let rope_scaling = raw_config
+        .get("rope_scaling")
+        .filter(|v| !v.is_null())
+        .cloned();
+    let rope_parameters = raw_config
+        .get("rope_parameters")
+        .filter(|v| !v.is_null())
+        .cloned();
+
+    let raw_num_layers = raw_config
+        .get("num_hidden_layers")
+        .or_else(|| raw_config.get("num_layers"))
+        .or_else(|| raw_config.get("numLayers"));
+    let num_layers = match raw_num_layers {
+        None | Some(Value::Null) => 0i32,
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| {
+                Error::from_reason(format!(
+                    "{FAMILY} config: num_hidden_layers must be an integer, got {v}"
+                ))
+            })?;
+            if n < 0 || n > i64::from(MAX_NUM_LAYERS) {
+                return Err(Error::from_reason(format!(
+                    "{FAMILY} config: num_hidden_layers ({n}) must be in 0..={MAX_NUM_LAYERS}"
+                )));
+            }
+            n as i32
+        }
+    };
 
     Ok(Qwen3Config {
         vocab_size: raw_config["vocab_size"]
@@ -353,11 +396,7 @@ fn parse_config(raw_config: &Value) -> Result<Qwen3Config> {
             .as_i64()
             .or_else(|| raw_config["hiddenSize"].as_i64())
             .unwrap_or(0) as i32,
-        num_layers: raw_config["num_hidden_layers"]
-            .as_i64()
-            .or_else(|| raw_config["num_layers"].as_i64())
-            .or_else(|| raw_config["numLayers"].as_i64())
-            .unwrap_or(0) as i32,
+        num_layers,
         num_heads: raw_config["num_attention_heads"]
             .as_i64()
             .or_else(|| raw_config["num_heads"].as_i64())
@@ -376,10 +415,7 @@ fn parse_config(raw_config: &Value) -> Result<Qwen3Config> {
             .as_f64()
             .or_else(|| raw_config["rmsNormEps"].as_f64())
             .unwrap_or(1e-6),
-        rope_theta: raw_config["rope_theta"]
-            .as_f64()
-            .or_else(|| raw_config["ropeTheta"].as_f64())
-            .unwrap_or(1000000.0),
+        rope_theta,
         max_position_embeddings: raw_config["max_position_embeddings"]
             .as_i64()
             .or_else(|| raw_config["maxPositionEmbeddings"].as_i64())
@@ -393,33 +429,27 @@ fn parse_config(raw_config: &Value) -> Result<Qwen3Config> {
             .as_bool()
             .or_else(|| raw_config["tieWordEmbeddings"].as_bool())
             .unwrap_or(false),
-        pad_token_id: raw_config["pad_token_id"]
-            .as_i64()
-            .or_else(|| raw_config["padTokenId"].as_i64())
-            .unwrap_or(bos_token_id as i64) as i32,
-        eos_token_id: raw_config["eos_token_id"]
-            .as_i64()
-            .or_else(|| raw_config["eosTokenId"].as_i64())
-            .unwrap_or(151645) as i32,
+        pad_token_id,
+        eos_token_id,
         bos_token_id,
         paged_cache_memory_mb: paged.paged_cache_memory_mb,
         paged_block_size: paged.paged_block_size,
         use_block_paged_cache: paged.use_block_paged_cache,
         persist_paged_cache: paged.persist_paged_cache,
+        attention_bias,
+        rope_scaling,
+        rope_parameters,
     })
 }
 
-/// HF → internal key map for `model.`-prefixed tensors. Renames are gated on
-/// the `model.` strip (`rules_require_strip`) — an unprefixed
-/// `embed_tokens.weight` passes through untouched, exactly like the original
-/// `if let Some(stripped) = name.strip_prefix("model.")` arm did.
+/// HF → internal key map for `model.`-prefixed tensors (dense trainable path).
+/// Renames are gated on the `model.` strip (`rules_require_strip`) — an
+/// unprefixed `embed_tokens.weight` passes through untouched.
 static QWEN3_RENAME_SPEC: RenameSpec<'static> = RenameSpec {
     raw_rules: &[],
     strip_prefixes: &["model."],
     rules_require_strip: true,
     rules: &[
-        // `embed_tokens.weight` and `embed_tokens.*` — the original was a
-        // `str::replace`, so replace-all semantics are kept verbatim.
         KeyRule::ReplaceIfPrefixed {
             scope: "embed_tokens.",
             from: "embed_tokens",
@@ -433,22 +463,476 @@ static QWEN3_RENAME_SPEC: RenameSpec<'static> = RenameSpec {
     reject_duplicate_keys_as: None,
 };
 
-/// Load weights from SafeTensors, mapping HuggingFace names to our naming convention.
-fn load_safetensors_mapped(path: &Path) -> Result<HashMap<String, MxArray>> {
-    // Qwen3-8B checkpoints are normally published as multiple safetensors
-    // shards. Use the shared mmap loader so the dense family accepts the same
-    // single-file and sharded layouts as LFM2/Qwen3.5/Gemma4.
-    let param_map = load_all_safetensors(path, false)?;
-    info!("  Loaded {} tensors", param_map.len());
+/// Canonical inference key map: strips `model.`, drops `rotary_emb`, and also
+/// accepts mlx-node `save_model_sync` names (`embedding.*` -> `embed_tokens.*`,
+/// `final_norm.weight` -> `norm.weight`).
+static QWEN3_INFERENCE_RENAME_SPEC: RenameSpec<'static> = RenameSpec {
+    raw_rules: &[],
+    strip_prefixes: &["model."],
+    rules_require_strip: false,
+    rules: &[
+        KeyRule::DropContains("rotary_emb"),
+        KeyRule::ReplaceIfPrefixed {
+            scope: "embedding.",
+            from: "embedding",
+            to: "embed_tokens",
+        },
+        KeyRule::RenameExact {
+            from: "final_norm.weight",
+            to: "norm.weight",
+        },
+    ],
+    reject_duplicate_keys_as: Some(FAMILY),
+};
 
-    let mapped_params = apply_rename_spec(param_map, &QWEN3_RENAME_SPEC)?;
+fn is_outer_scale_key(key: &str) -> bool {
+    key.ends_with(".scale")
+        || key.ends_with(".global_scale")
+        || key.ends_with(".weight_scale_2")
+        || key.ends_with(".weight_global_scale")
+}
 
+/// Sanitize raw checkpoint weights into canonical `qwen3` inference keys:
+/// strip `model.`, drop `rotary_emb`, drop `lm_head.*` when tied, and cast F32
+/// weights (except sym8 `.scales` and NVFP4 outer scales) to BF16.
+fn sanitize_inference_weights(
+    params: HashMap<String, MxArray>,
+    config: &Qwen3Config,
+) -> Result<HashMap<String, MxArray>> {
+    let mut sanitized = apply_rename_spec(params, &QWEN3_INFERENCE_RENAME_SPEC)?;
+    if config.tie_word_embeddings {
+        sanitized.retain(|k, _| !k.starts_with("lm_head."));
+    }
+    cast_f32_tensors_to_bf16(&mut sanitized, is_outer_scale_key);
+    Ok(sanitized)
+}
+
+fn validate_inference_geometry(config: &Qwen3Config) -> Result<()> {
+    if config.hidden_size <= 0
+        || config.num_layers <= 0
+        || config.num_heads <= 0
+        || config.num_kv_heads <= 0
+        || config.intermediate_size <= 0
+        || config.vocab_size <= 0
+        || config.max_position_embeddings <= 0
+    {
+        return Err(Error::from_reason(format!(
+            "{FAMILY} config has non-positive geometry: hidden_size={}, layers={}, \
+             heads={}, kv_heads={}, intermediate_size={}, vocab={}, max_position_embeddings={}",
+            config.hidden_size,
+            config.num_layers,
+            config.num_heads,
+            config.num_kv_heads,
+            config.intermediate_size,
+            config.vocab_size,
+            config.max_position_embeddings,
+        )));
+    }
+    config.validate_num_layers()?;
+    if config.head_dim <= 0 || config.head_dim % 2 != 0 {
+        return Err(Error::from_reason(format!(
+            "{FAMILY} config: head_dim ({}) must be a positive even integer",
+            config.head_dim
+        )));
+    }
+    if config.num_heads % config.num_kv_heads != 0 {
+        return Err(Error::from_reason(format!(
+            "{FAMILY} config: num_heads ({}) must be a multiple of num_kv_heads ({})",
+            config.num_heads, config.num_kv_heads
+        )));
+    }
+    if !config.rms_norm_eps.is_finite() || config.rms_norm_eps <= 0.0 {
+        return Err(Error::from_reason(format!(
+            "{FAMILY} config: rms_norm_eps ({}) must be positive and finite",
+            config.rms_norm_eps
+        )));
+    }
+    if !config.rope_theta.is_finite() || config.rope_theta <= 0.0 {
+        return Err(Error::from_reason(format!(
+            "{FAMILY} config: rope_theta ({}) must be positive and finite",
+            config.rope_theta
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that every mandatory tensor is present on the inference path and
+/// no projection group is truncated or partially quantized.
+fn validate_inference_weights(
+    params: &HashMap<String, MxArray>,
+    config: &Qwen3Config,
+) -> Result<()> {
+    config.validate_num_layers()?;
+    let mut missing: Vec<String> = Vec::new();
+    let check_req = |missing: &mut Vec<String>, key: String| {
+        if !params.contains_key(&key) {
+            missing.push(key);
+        }
+    };
+    let check_pair = |missing: &mut Vec<String>, base: &str| {
+        let scales = format!("{base}.scales");
+        let weight = format!("{base}.weight");
+        if params.contains_key(&scales) && !params.contains_key(&weight) {
+            missing.push(format!("{weight} (paired with {scales})"));
+        }
+    };
+
+    check_req(&mut missing, "embed_tokens.weight".to_string());
+    check_pair(&mut missing, "embed_tokens");
+    check_req(&mut missing, "norm.weight".to_string());
+    if !config.tie_word_embeddings {
+        check_req(&mut missing, "lm_head.weight".to_string());
+        check_pair(&mut missing, "lm_head");
+    }
+
+    let attention_bias = config.attention_bias.unwrap_or(false);
+    let num_layers = config.num_layers.max(0) as usize;
+    for i in 0..num_layers {
+        let prefix = format!("layers.{i}");
+        for suffix in [
+            "input_layernorm.weight",
+            "post_attention_layernorm.weight",
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.o_proj.weight",
+        ] {
+            check_req(&mut missing, format!("{prefix}.{suffix}"));
+        }
+        if config.use_qk_norm {
+            check_req(&mut missing, format!("{prefix}.self_attn.q_norm.weight"));
+            check_req(&mut missing, format!("{prefix}.self_attn.k_norm.weight"));
+        }
+        for attn_proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            let base = format!("{prefix}.self_attn.{attn_proj}");
+            check_pair(&mut missing, &base);
+            if attention_bias && attn_proj != "o_proj" {
+                check_req(&mut missing, format!("{base}.bias"));
+            }
+        }
+
+        let mlp_prefix = format!("{prefix}.mlp");
+        let bases = dense_mlp_proj_bases(&mlp_prefix);
+        let scaled_count = bases
+            .iter()
+            .filter(|b| params.contains_key(&format!("{b}.scales")))
+            .count();
+        for base in &bases {
+            check_req(&mut missing, format!("{base}.weight"));
+            check_pair(&mut missing, base);
+        }
+        if scaled_count > 0 && scaled_count < bases.len() {
+            return Err(Error::from_reason(format!(
+                "{FAMILY}: layer {i} MLP is partially quantized ({scaled_count}/3 projections \
+                 carry '.scales'); all three of gate_proj/up_proj/down_proj must be quantized \
+                 together or all dense"
+            )));
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(Error::from_reason(format!(
+            "{FAMILY}: missing {} mandatory weight tensor(s): {}",
+            missing.len(),
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn required<'a>(params: &'a HashMap<String, MxArray>, key: &str) -> Result<&'a MxArray> {
+    params
+        .get(key)
+        .ok_or_else(|| Error::from_reason(format!("{FAMILY}: missing tensor '{key}'")))
+}
+
+fn load_norm(params: &HashMap<String, MxArray>, key: &str, eps: f64) -> Result<RMSNorm> {
+    let w = required(params, key)?;
+    let mut norm = RMSNorm::new(w.shape_at(0)? as u32, Some(eps))?;
+    norm.set_weight(w)?;
+    Ok(norm)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_linear_proj(
+    params: &HashMap<String, MxArray>,
+    prefix: &str,
+    per_layer_quant: &HashMap<String, PerLayerQuant>,
+    default_plq: PerLayerQuant,
+    role: &'static str,
+    require_bias: bool,
+    tiled: &mut Vec<String>,
+) -> Result<LinearProj> {
+    let bias_key = format!("{prefix}.bias");
+    let bias = params.get(&bias_key);
+    if require_bias && bias.is_none() {
+        return Err(Error::from_reason(format!(
+            "{FAMILY}: attention_bias is true but '{bias_key}' is missing"
+        )));
+    }
+    if params.contains_key(&format!("{prefix}.scales")) {
+        let plq = effective_plq_for(prefix, per_layer_quant, default_plq, None);
+        let mut ql = build_ql(
+            params,
+            prefix,
+            plq,
+            QlBuildSpec {
+                fp8: QlFp8Policy::Reject { role },
+                sym8: QlSym8Policy::Allow,
+                tiling: QlTiling::TileCollect(tiled),
+                ..QlBuildSpec::standard(FAMILY)
+            },
+        )?
+        .ok_or_else(|| {
+            Error::from_reason(format!(
+                "{FAMILY}: quantized {role} '{prefix}' has '.scales' but could not be built \
+                 (missing or invalid packed group)"
+            ))
+        })?;
+        if let Some(b) = bias {
+            ql.set_bias(Some(b.clone()));
+        }
+        return Ok(LinearProj::Quantized(ql));
+    }
+
+    let weight_key = format!("{prefix}.weight");
+    let weight = required(params, &weight_key)?;
+    ensure_dense_weight_floating(&weight_key, weight)?;
+    Ok(LinearProj::Standard(Linear::from_weights(weight, bias)?))
+}
+
+fn build_dense_mlp(
+    params: &HashMap<String, MxArray>,
+    layer_idx: usize,
+    config: &Qwen3Config,
+    per_layer_quant: &HashMap<String, PerLayerQuant>,
+    default_plq: PerLayerQuant,
+    tiled: &mut Vec<String>,
+) -> Result<MLPVariant> {
+    let mlp_prefix = format!("layers.{layer_idx}.mlp");
+    let gate_base = format!("{mlp_prefix}.gate_proj");
+    let up_base = format!("{mlp_prefix}.up_proj");
+    let down_base = format!("{mlp_prefix}.down_proj");
+
+    if dense_mlp_is_quantized(params, &mlp_prefix) {
+        let mut build_proj = |base: &str| {
+            let plq = effective_plq_for(base, per_layer_quant, default_plq, None);
+            build_ql(
+                params,
+                base,
+                plq,
+                QlBuildSpec {
+                    fp8: QlFp8Policy::Reject { role: "projection" },
+                    tiling: QlTiling::TileCollect(tiled),
+                    ..QlBuildSpec::standard(FAMILY)
+                },
+            )?
+            .ok_or_else(|| {
+                Error::from_reason(format!(
+                    "{FAMILY}: quantized MLP projection '{base}' could not be built \
+                     (missing weight/scales)"
+                ))
+            })
+        };
+        let gate_proj = build_proj(&gate_base)?;
+        let up_proj = build_proj(&up_base)?;
+        let down_proj = build_proj(&down_base)?;
+        let mut mv = MLPVariant::Quantized {
+            gate_proj,
+            up_proj,
+            down_proj,
+            gate_up: None,
+        };
+        mv.finalize_gate_up()?;
+        Ok(mv)
+    } else {
+        let gate_w = required(params, &format!("{gate_base}.weight"))?;
+        let up_w = required(params, &format!("{up_base}.weight"))?;
+        let down_w = required(params, &format!("{down_base}.weight"))?;
+        ensure_dense_weight_floating(&format!("{gate_base}.weight"), gate_w)?;
+        ensure_dense_weight_floating(&format!("{up_base}.weight"), up_w)?;
+        ensure_dense_weight_floating(&format!("{down_base}.weight"), down_w)?;
+        let mut mlp = MLP::new(config.hidden_size as u32, config.intermediate_size as u32)?;
+        mlp.set_gate_proj_weight(gate_w)?;
+        mlp.set_up_proj_weight(up_w)?;
+        mlp.set_down_proj_weight(down_w)?;
+        mlp.finalize_gate_up()?;
+        Ok(MLPVariant::Standard(mlp))
+    }
+}
+
+/// Build an optimized inference-only `Qwen3Inner` (`Qwen3Layers::Inference`)
+/// from a validated, sanitized `params` map, releasing tiled K-quant row-major
+/// sources per layer so peak load memory stays bounded.
+fn build_inference_inner_from_params(
+    config: Qwen3Config,
+    params: &mut HashMap<String, MxArray>,
+    quant_bits: i32,
+    quant_group_size: i32,
+    top_level_mode: Option<PerLayerMode>,
+    per_layer_quant: &HashMap<String, PerLayerQuant>,
+) -> Result<(Qwen3Inner, u64)> {
+    validate_inference_geometry(&config)?;
+    validate_inference_weights(params, &config)?;
     info!(
-        "Loaded {} parameters from SafeTensors (mapped)",
-        mapped_params.len()
+        "Applying Qwen3 inference weights: {} tensors ({}L, h={}, heads={}/{}, head_dim={}, tied={})",
+        params.len(),
+        config.num_layers,
+        config.hidden_size,
+        config.num_heads,
+        config.num_kv_heads,
+        config.head_dim,
+        config.tie_word_embeddings,
     );
 
-    Ok(mapped_params)
+    let is_mxfp8 = is_mxfp8_checkpoint(params);
+    let default_mode = resolve_default_mode(top_level_mode, is_mxfp8);
+    let default_plq = default_per_layer_quant(quant_bits, quant_group_size, default_mode);
+
+    // Measure total resident checkpoint bytes BEFORE tiling releases row-major
+    // copies from `params` (the model retains same-sized tiled copies).
+    let weight_bytes = params_weight_bytes(params);
+
+    let mut embed_tokens =
+        Embedding::new_uninitialized(config.vocab_size as u32, config.hidden_size as u32)?;
+    load_embedding_quantized_or_bf16(
+        &mut embed_tokens,
+        params,
+        "embed_tokens",
+        per_layer_quant,
+        default_plq,
+        FAMILY,
+    )?;
+
+    let final_norm = load_norm(params, "norm.weight", config.rms_norm_eps)?;
+
+    let mut tiled = Vec::<String>::new();
+    let lm_head = if config.tie_word_embeddings {
+        None
+    } else {
+        let head = build_linear_proj(
+            params,
+            "lm_head",
+            per_layer_quant,
+            default_plq,
+            "lm_head",
+            false,
+            &mut tiled,
+        )?;
+        release_tiled_kquant_sources(params, &mut tiled);
+        Some(head)
+    };
+
+    let yarn = config.parsed_yarn_scaling()?;
+    let attention_bias = config.attention_bias.unwrap_or(false);
+    let num_layers = config.num_layers.max(0) as usize;
+    let mut layers = Vec::with_capacity(num_layers);
+
+    for i in 0..num_layers {
+        let prefix = format!("layers.{i}");
+        let attn_prefix = format!("{prefix}.self_attn");
+
+        let input_layernorm = load_norm(
+            params,
+            &format!("{prefix}.input_layernorm.weight"),
+            config.rms_norm_eps,
+        )?;
+        let post_attention_layernorm = load_norm(
+            params,
+            &format!("{prefix}.post_attention_layernorm.weight"),
+            config.rms_norm_eps,
+        )?;
+        let (q_norm, k_norm) = if config.use_qk_norm {
+            (
+                Some(load_norm(
+                    params,
+                    &format!("{attn_prefix}.q_norm.weight"),
+                    config.rms_norm_eps,
+                )?),
+                Some(load_norm(
+                    params,
+                    &format!("{attn_prefix}.k_norm.weight"),
+                    config.rms_norm_eps,
+                )?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let q_proj = build_linear_proj(
+            params,
+            &format!("{attn_prefix}.q_proj"),
+            per_layer_quant,
+            default_plq,
+            "projection",
+            attention_bias,
+            &mut tiled,
+        )?;
+        let k_proj = build_linear_proj(
+            params,
+            &format!("{attn_prefix}.k_proj"),
+            per_layer_quant,
+            default_plq,
+            "projection",
+            attention_bias,
+            &mut tiled,
+        )?;
+        let v_proj = build_linear_proj(
+            params,
+            &format!("{attn_prefix}.v_proj"),
+            per_layer_quant,
+            default_plq,
+            "projection",
+            attention_bias,
+            &mut tiled,
+        )?;
+        let o_proj = build_linear_proj(
+            params,
+            &format!("{attn_prefix}.o_proj"),
+            per_layer_quant,
+            default_plq,
+            "projection",
+            false,
+            &mut tiled,
+        )?;
+
+        let mut attention = Qwen3MoeAttention::from_loaded(
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            config.num_heads,
+            config.num_kv_heads,
+            config.head_dim,
+            config.rope_theta,
+            yarn,
+        )?;
+        attention.finalize_qkv_proj()?;
+
+        let mlp = Qwen3MoeMlp::Dense(Box::new(build_dense_mlp(
+            params,
+            i,
+            &config,
+            per_layer_quant,
+            default_plq,
+            &mut tiled,
+        )?));
+
+        release_tiled_kquant_sources(params, &mut tiled);
+
+        layers.push(Qwen3MoeDecoderLayer::from_loaded(
+            attention,
+            mlp,
+            input_layernorm,
+            post_attention_layernorm,
+        ));
+    }
+
+    let inner =
+        Qwen3Inner::from_loaded_inference(config, embed_tokens, layers, final_norm, lm_head)?;
+    Ok((inner, weight_bytes))
 }
 
 fn apply_loaded_parameters(
@@ -465,11 +949,12 @@ fn apply_loaded_parameters(
     if !config.tie_word_embeddings
         && let Some(array) = mapped_params.get("lm_head.weight")
     {
-        inner.lm_head.set_weight(array)?;
+        inner.lm_head.as_dense_mut()?.set_weight(array)?;
     }
 
     for (layer_idx, layer) in inner
         .layers
+        .as_dense_mut()?
         .iter_mut()
         .enumerate()
         .take(config.num_layers as usize)
@@ -516,220 +1001,213 @@ fn apply_loaded_parameters(
     Ok(())
 }
 
+/// Synchronously load a `Qwen3Inner` on the model thread.
+///
+/// With `preload_input`, `path` is the GGUF's native asset directory (with
+/// reconstructed `config.json`, `tokenizer.json`, `generation_config.json`)
+/// and tensors stream directly out of the `.gguf` file(s).
+pub(crate) fn load_inner(
+    path: &Path,
+    preload_input: Option<PreloadInput>,
+) -> Result<(Qwen3Inner, Option<Arc<Qwen3Tokenizer>>, u64, u64)> {
+    if !path.exists() {
+        return Err(Error::from_reason(format!(
+            "Model path does not exist: {}",
+            path.display()
+        )));
+    }
+
+    let config_path = path.join("config.json");
+    if !config_path.exists() {
+        return Err(Error::from_reason(format!(
+            "Config file not found: {}",
+            config_path.display()
+        )));
+    }
+
+    let config_data = fs::read_to_string(&config_path)
+        .map_err(|e| Error::from_reason(format!("Failed to read config: {e}")))?;
+    let raw_config: Value = serde_json::from_str(&config_data)
+        .map_err(|e| Error::from_reason(format!("Failed to parse config: {e}")))?;
+    let config = parse_config(&raw_config)?;
+    config.validate_num_layers()?;
+    let yarn = config.parsed_yarn_scaling()?;
+
+    // Validate quantization config block upfront so malformed / conflicting
+    // `quantization` vs `quantization_config` alias pairs fail loud before any
+    // tensor I/O.
+    let has_quant_block = select_quantization_block(&raw_config)?
+        .is_some_and(|block| block.as_object().is_some_and(|o| !o.is_empty()));
+
+    info!(
+        "Qwen3 config: {} layers, hidden={}, heads={}, kv_heads={}, head_dim={}, tied={}",
+        config.num_layers,
+        config.hidden_size,
+        config.num_heads,
+        config.num_kv_heads,
+        config.head_dim,
+        config.tie_word_embeddings,
+    );
+
+    let persist_env = std::env::var("MLX_PERSIST_PAGED_CACHE").ok();
+    let persist_cold =
+        resolve_persist_cold(FAMILY, persist_env.as_deref(), config.persist_paged_cache);
+    let gguf_identity = preload_input.as_ref().map(PreloadInput::identity);
+    let checkpoint_files = CheckpointFiles::new(path, gguf_identity.as_ref());
+    let mut checkpoint_load = CheckpointLoadGuard::before_read(checkpoint_files, persist_cold);
+
+    let from_gguf = preload_input.is_some();
+    let mut gguf = GgufPreloadGuard::load(preload_input.as_ref())?;
+
+    let mut raw_params = load_checkpoint(path, false, gguf.preload.as_mut())?;
+    checkpoint_load.record_read();
+
+    if !from_gguf {
+        prewarm_checkpoint_pages(path);
+    }
+    info!("Loaded {} raw tensors", raw_params.len());
+
+    let has_fp8_scales = raw_params
+        .keys()
+        .any(|k| k.ends_with(".weight_scale_inv") || k.ends_with(".weight_scale"));
+    let has_quant_scales = raw_params.keys().any(|k| k.ends_with(".scales"));
+    let has_attn_bias = raw_params.keys().any(|k| {
+        k.ends_with(".self_attn.q_proj.bias")
+            || k.ends_with(".self_attn.k_proj.bias")
+            || k.ends_with(".self_attn.v_proj.bias")
+            || k.ends_with(".self_attn.o_proj.bias")
+    });
+    let use_inference = from_gguf
+        || has_quant_block
+        || has_fp8_scales
+        || has_quant_scales
+        || yarn.is_some()
+        || config.attention_bias.unwrap_or(false)
+        || has_attn_bias;
+
+    let (mut inner, weight_bytes, weights_resident) = if use_inference {
+        let (quant_bits, quant_group_size, top_level_mode, per_layer_quant) =
+            load_quant_settings_from_disk(path, DEFAULT_QUANT_BITS, DEFAULT_QUANT_GROUP_SIZE)?;
+        dequant_fp8_weights(&mut raw_params, DType::BFloat16)?;
+        dequant_fp8_block_scale(&mut raw_params, DType::BFloat16)?;
+        let mut params = sanitize_inference_weights(raw_params, &config)?;
+        info!(
+            "Sanitized Qwen3 inference weights to {} tensors",
+            params.len()
+        );
+
+        let (mut inner, weight_bytes) = build_inference_inner_from_params(
+            config,
+            &mut params,
+            quant_bits,
+            quant_group_size,
+            top_level_mode,
+            &per_layer_quant,
+        )?;
+        inner.set_gen_defaults(parse_generation_defaults(path));
+        let weights_resident = {
+            let weight_refs: Vec<&MxArray> = params.values().collect();
+            crate::array::memory::materialize_weights(&weight_refs)?
+        };
+        (inner, weight_bytes, weights_resident)
+    } else {
+        let mapped_params = apply_rename_spec(raw_params, &QWEN3_RENAME_SPEC)?;
+        validate_loaded_parameters(&mapped_params, &config)?;
+
+        let mut inner = Qwen3Inner::new(config.clone())?;
+        inner.set_gen_defaults(parse_generation_defaults(path));
+        apply_loaded_parameters(&mut inner, &mapped_params, &config)?;
+
+        let weights_resident = {
+            let arrays: Vec<&MxArray> = mapped_params.values().collect();
+            crate::array::memory::materialize_weights(&arrays)?
+        };
+        let weight_bytes = params_weight_bytes(&mapped_params);
+        (inner, weight_bytes, weights_resident)
+    };
+
+    inner.size_paged_pool_after_weight_load()?;
+
+    let model_path_str = path.to_string_lossy();
+    if persist_cold
+        && let Some(ctx) =
+            inner.build_cold_tier_context(&model_path_str, checkpoint_files, &weights_resident)
+    {
+        if checkpoint_load.stable_after_fingerprint() {
+            inner.attach_cold_tier(ctx, &weights_resident);
+        } else {
+            tracing::warn!(
+                "cold-tier persistence disabled for {}: model directory changed during load \
+                 (shard identity mismatch); KV persistence stays off for safety",
+                path.display()
+            );
+        }
+    }
+
+    let tokenizer_path = path.join("tokenizer.json");
+    let tokenizer = if tokenizer_path.exists() {
+        info!("Loading tokenizer from: {}", tokenizer_path.display());
+        let tok = Arc::new(
+            Qwen3Tokenizer::from_file(&tokenizer_path)
+                .map_err(|e| Error::from_reason(format!("Failed to load tokenizer: {e}")))?,
+        );
+        inner.set_tokenizer(Arc::clone(&tok));
+        info!("Tokenizer loaded successfully");
+        Some(tok)
+    } else {
+        None
+    };
+
+    let pool_bytes = inner.paged_pool_allocated_bytes()?;
+    Ok((inner, tokenizer, weight_bytes, pool_bytes))
+}
+
 #[cfg(test)]
 pub(crate) fn load_inner_for_test(model_path: &Path) -> Result<Qwen3Inner> {
-    let config_path = model_path.join("config.json");
-    let config_data = fs::read_to_string(&config_path)
-        .map_err(|error| Error::from_reason(format!("Failed to read config: {error}")))?;
-    let raw_config: Value = serde_json::from_str(&config_data)
-        .map_err(|error| Error::from_reason(format!("Failed to parse config: {error}")))?;
-    let mut config = parse_config(&raw_config)?;
-    reject_quantized_checkpoint(&raw_config, &model_path.display().to_string())?;
-    let mapped_params = load_safetensors_mapped(model_path)?;
-    validate_loaded_parameters(&mapped_params, &config)?;
-    config.use_block_paged_cache = Some(true);
-    config.paged_cache_memory_mb = Some(256);
-    let mut inner = Qwen3Inner::new(config.clone())?;
-    apply_loaded_parameters(&mut inner, &mapped_params, &config)?;
-    let arrays: Vec<&MxArray> = mapped_params.values().collect();
-    crate::array::memory::materialize_weights(&arrays)?;
+    let (inner, _, _, _) = load_inner(model_path, None)?;
     Ok(inner)
 }
 
-/// Spawn a dedicated model thread, load all weights inside init_fn.
+/// Resolve `model_path` (either a safetensors directory or a direct `qwen3`
+/// GGUF file/directory) and spawn the dedicated Qwen3 model thread.
 ///
 /// Returns a thin `Qwen3Model` NAPI shell with the thread handle.
 pub async fn load_with_thread(model_path: &str) -> Result<Qwen3Model> {
-    let model_path = model_path.to_string();
+    let lease =
+        CheckpointLeaseGuard::resolve(Path::new(model_path), NativeGgufFamily::Qwen3).await?;
+    let loaded = load_with_source(lease.source()).await?;
+    lease.commit();
+    Ok(loaded)
+}
+
+/// Load a `Qwen3Model` from an already-resolved [`CheckpointSource`].
+/// The caller releases `source`'s lease if loading fails.
+pub(crate) async fn load_with_source(source: &CheckpointSource) -> Result<Qwen3Model> {
+    let model_assets_path = source.asset_dir().to_string_lossy().into_owned();
+    let model_path = model_assets_path.clone();
+    let preload_input = match source {
+        CheckpointSource::Dir(_) => None,
+        CheckpointSource::Gguf(checkpoint) => {
+            checkpoint.check_asset_config()?;
+            Some(checkpoint.preload_input(false))
+        }
+    };
 
     let (thread, (config, tokenizer, guards, paged_active)) = spawn_loaded_model_thread(
         "Model thread exited during load",
         move || {
-            let path = Path::new(&model_path);
-
-            if !path.exists() {
-                return Err(Error::from_reason(format!(
-                    "Model path does not exist: {}",
-                    model_path
-                )));
-            }
-
-            // Load the model and all its weights. The weight-byte
-            // footprint is computed deterministically inside and
-            // registered with the cache-limit coordinator after the
-            // load completes — no active-memory sampling, so no race
-            // with concurrent inference on the process-wide counter.
-            // See `cache_limit.rs` module docs.
-            let load_result: Result<(Qwen3Inner, Qwen3Config, Qwen3Tokenizer, u64, u64, bool)> =
-                (|| {
-                    // Load config
-                    let config_path = path.join("config.json");
-                    if !config_path.exists() {
-                        return Err(Error::from_reason(format!(
-                            "Config file not found: {}",
-                            config_path.display()
-                        )));
-                    }
-
-                    let config_data = fs::read_to_string(&config_path)
-                        .map_err(|e| Error::from_reason(format!("Failed to read config: {}", e)))?;
-                    let raw_config: Value = serde_json::from_str(&config_data).map_err(|e| {
-                        Error::from_reason(format!("Failed to parse config: {}", e))
-                    })?;
-
-                    let config = parse_config(&raw_config)?;
-
-                    // Fail CLOSED on a quantized checkpoint before the loader
-                    // misreads packed weights as dense.
-                    reject_quantized_checkpoint(&raw_config, &model_path)?;
-
-                    info!(
-                        "Qwen3 config: {} layers, hidden={}, heads={}, kv_heads={}",
-                        config.num_layers,
-                        config.hidden_size,
-                        config.num_heads,
-                        config.num_kv_heads,
-                    );
-
-                    // Snapshot each shard's on-disk identity BEFORE the mmap.
-                    // The mmap below (`load_safetensors_mapped`) maps+closes
-                    // internally, so Rust never holds the fd; this snapshot pins
-                    // the file the mmap is ABOUT to map, closing the window in
-                    // which a swap straddling the mmap syscall would leave OLD
-                    // bytes mapped under a NEW inode. Paired with the
-                    // after-fingerprint snapshot below it brackets the ENTIRE
-                    // load-to-fingerprint span. Only needed when persistence is
-                    // on. Precedence: explicit per-model config decision >
-                    // MLX_PERSIST_PAGED_CACHE env default > off (an explicit
-                    // config `false` beats an ambient env override).
-                    let persist_env = std::env::var("MLX_PERSIST_PAGED_CACHE").ok();
-                    let persist_cold = resolve_persist_cold(
-                        "qwen3",
-                        persist_env.as_deref(),
-                        config.persist_paged_cache,
-                    );
-                    let mut checkpoint_load =
-                        CheckpointLoadGuard::before_read(CheckpointFiles::Dir(path), persist_cold);
-
-                    // Load weights (mmap)
-                    let mapped_params = load_safetensors_mapped(path)?;
-
-                    // Second snapshot, against the same inodes the mmap pinned.
-                    // Re-checked (with the before-mmap snapshot and a third
-                    // snapshot taken after the fingerprint read) just before
-                    // enabling the cold tier so a mid-load model-directory swap
-                    // (a separate process reinstalling a different same-shaped
-                    // revision) can never bind the OLD weights to the NEW
-                    // revision's fingerprint.
-                    checkpoint_load.record_read();
-
-                    // WATCHDOG / cold-mmap pre-warm — must precede the FIRST GPU
-                    // eval of any mmap-backed weight (the per-layer `set_weight`
-                    // finalize below). On a slow/cold mmap source (e.g. a model
-                    // served off a USB SSD) the first GPU op to page-fault a cold
-                    // region can exceed the macOS GPU command-buffer watchdog
-                    // (~5 s) and abort uncatchably. Reading the shards on the CPU
-                    // first makes every later eval hit resident pages. See
-                    // `prewarm_checkpoint_pages`.
-                    prewarm_checkpoint_pages(path);
-
-                    // Validate parameters
-                    validate_loaded_parameters(&mapped_params, &config)?;
-
-                    // Load tokenizer
-                    let tokenizer_path = path.join("tokenizer.json");
-                    if !tokenizer_path.exists() {
-                        return Err(Error::new(
-                            Status::InvalidArg,
-                            format!("Tokenizer file not found: {}", tokenizer_path.display()),
-                        ));
-                    }
-                    info!("Loading tokenizer from: {}", tokenizer_path.display());
-                    let tokenizer =
-                        Qwen3Tokenizer::load_from_file_sync(tokenizer_path.to_str().ok_or_else(
-                            || Error::new(Status::InvalidArg, "tokenizer path is not valid UTF-8"),
-                        )?)?;
-                    info!("Tokenizer loaded successfully");
-
-                    // Create Qwen3Inner
-                    let mut inner = Qwen3Inner::new(config.clone())?;
-                    inner.set_gen_defaults(crate::engine::persistence::parse_generation_defaults(
-                        path,
-                    ));
-                    inner.set_tokenizer(Arc::new(tokenizer.clone()));
-
-                    apply_loaded_parameters(&mut inner, &mapped_params, &config)?;
-
-                    // Materialize all mmap-backed weight arrays
-                    let weights_resident = {
-                        let arrays: Vec<&MxArray> = mapped_params.values().collect();
-                        crate::array::memory::materialize_weights(&arrays)?
-                    };
-
-                    inner.size_paged_pool_after_weight_load()?;
-
-                    if persist_cold {
-                        // Fail-closed revalidation bracketing the WHOLE
-                        // load-to-materialize-to-fingerprint span. Compute the
-                        // content fingerprint FIRST (this reads the shards from
-                        // disk), then re-stat and require shard identity to be
-                        // unchanged across [before-mmap .. at-mmap .. after the
-                        // fingerprint read]. Only then attach the cold tier: any
-                        // change at any checkpoint — or an unreadable shard —
-                        // means the fingerprint could describe a different
-                        // revision than the weights the mmap actually loaded, so
-                        // leave persistence off.
-                        //
-                        // Both steps sit BELOW `materialize_weights` and take its
-                        // `WeightsResident` witness. MLX preads shard bytes
-                        // lazily through a held fd, so an identity read above
-                        // that pass would leave a window in which a same-inode
-                        // in-place rewrite binds persisted KV to bytes this
-                        // process never ran — and nothing re-derives the identity
-                        // at read time.
-                        if let Some(ctx) =
-                            inner.build_cold_tier_context(&model_path, &weights_resident)
-                        {
-                            if checkpoint_load.stable_after_fingerprint() {
-                                inner.attach_cold_tier(ctx, &weights_resident);
-                            } else {
-                                tracing::warn!(
-                                    "cold-tier persistence disabled for {model_path}: model \
-                                     directory changed during load (shard identity mismatch); \
-                                     KV persistence stays off for safety"
-                                );
-                            }
-                        }
-                    }
-
-                    // Deterministic weight-byte total for the cache-limit
-                    // coordinator. See `cache_limit.rs` module docs.
-                    let weight_bytes = params_weight_bytes(&mapped_params);
-                    let pool_bytes = inner.paged_pool_allocated_bytes()?;
-
-                    let paged_active = inner.paged_adapter.is_some();
-                    Ok((
-                        inner,
-                        config,
-                        tokenizer,
-                        weight_bytes,
-                        pool_bytes,
-                        paged_active,
-                    ))
-                })();
-            let (mut inner, config, tokenizer, weight_bytes, pool_bytes, paged_active) =
-                load_result?;
+            let (mut inner, tokenizer, weight_bytes, pool_bytes) =
+                load_inner(Path::new(&model_path), preload_input)?;
             let guards = register_loaded_weights_and_pool(
                 weight_bytes,
                 pool_bytes,
                 inner.pool_cache_limit_guard.take(),
             );
-            let config_out = config.clone();
-            let tokenizer_out = Some(Arc::new(tokenizer));
-
+            let config = inner.config.clone();
+            let paged_active = inner.paged_adapter.is_some();
             Ok((
                 QwenSchedulerState::new(inner)?,
-                (config_out, tokenizer_out, guards, paged_active),
+                (config, tokenizer, guards, paged_active),
             ))
         },
         |state, receiver| state.drive(receiver),
@@ -738,9 +1216,10 @@ pub async fn load_with_thread(model_path: &str) -> Result<Qwen3Model> {
 
     Ok(Qwen3Model {
         thread,
-        config: config.clone(),
+        config,
         tokenizer,
         paged_active,
+        model_assets_path,
         _cache_limit_guard: guards.cache_limit,
         _pool_cache_limit_guard: guards.pool_cache_limit,
     })
@@ -815,77 +1294,138 @@ mod tests {
         assert_eq!(absent.persist_paged_cache, None);
     }
 
-    /// A K-quant config that the dense loader cannot honor must fail CLOSED
-    /// with a mode-named, actionable error — never be silently ignored and
-    /// then decoded as dense (the 198 shape-mismatch wall). This is the
-    /// regression guarding "a quantization config resolving to nothing".
     #[test]
-    fn reject_quantized_checkpoint_fails_closed_on_kquant() {
-        let cfg = json!({
+    fn parse_config_handles_array_eos_attention_bias_and_yarn() {
+        let cfg = parse_config(&json!({
+            "vocab_size": 151936,
+            "hidden_size": 1024,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "intermediate_size": 3072,
+            "eos_token_id": [151645, 151643],
+            "bos_token_id": [151643],
+            "qkv_bias": true,
+            "rope_parameters": {
+                "rope_theta": 500000.0,
+                "rope_type": "yarn",
+                "factor": 2.0,
+                "original_max_position_embeddings": 32768
+            }
+        }))
+        .unwrap();
+        assert_eq!(cfg.eos_token_id, 151645);
+        assert_eq!(cfg.bos_token_id, 151643);
+        assert_eq!(cfg.attention_bias, Some(true));
+        assert!((cfg.rope_theta - 500_000.0).abs() < 1e-3);
+        let yarn = cfg.parsed_yarn_scaling().unwrap().expect("yarn scaling");
+        assert_eq!(yarn.factor, 2.0);
+        assert_eq!(yarn.original_max_position_embeddings, 32768);
+    }
+
+    /// Malformed or conflicting `quantization` / `quantization_config` alias
+    /// pairs must still fail closed before any tensor I/O, while valid affine,
+    /// K-quant, MXFP, and dense configs are accepted.
+    #[test]
+    fn quantization_block_validation_fails_closed_on_malformed_and_accepts_valid() {
+        // Conflicting alias pair -> Err
+        let conflict = json!({
             "model_type": "qwen3",
             "quantization": { "bits": 4, "group_size": 32, "mode": "q4k" },
-            "quantization_config": { "bits": 4, "group_size": 32, "mode": "q4k" },
+            "quantization_config": { "bits": 8, "group_size": 64, "mode": "affine" },
         });
-        let err = reject_quantized_checkpoint(&cfg, "/tmp/model")
-            .expect_err("q4k checkpoint must be rejected by the dense loader");
-        let msg = err.reason.clone();
-        assert!(msg.contains("q4k"), "error names the mode: {msg}");
-        assert!(
-            msg.contains("no quantized-weight support"),
-            "error is actionable: {msg}"
-        );
-    }
+        assert!(select_quantization_block(&conflict).is_err());
 
-    /// Affine GGUF imports (Q4_0 / Q8_0) hit the same dense-only wall and must
-    /// also fail closed. `mode` may be absent on legacy affine blocks, so the
-    /// message defaults to "affine" rather than panicking.
-    #[test]
-    fn reject_quantized_checkpoint_fails_closed_on_affine_without_mode() {
-        let cfg = json!({
+        // Non-object quantization -> Err
+        let non_object = json!({
             "model_type": "qwen3",
-            "quantization": { "bits": 8, "group_size": 32 },
+            "quantization": "q4k",
         });
-        let err = reject_quantized_checkpoint(&cfg, "/tmp/model")
-            .expect_err("affine 8-bit checkpoint must be rejected");
-        assert!(err.reason.contains("affine"), "defaults mode to affine");
+        assert!(select_quantization_block(&non_object).is_err());
+
+        // Valid matching K-quant, affine, MXFP, dense, and empty blocks -> Ok
+        for valid in [
+            json!({
+                "model_type": "qwen3",
+                "quantization": { "bits": 4, "group_size": 32, "mode": "q4k" },
+                "quantization_config": { "bits": 4, "group_size": 32, "mode": "q4k" },
+            }),
+            json!({
+                "model_type": "qwen3",
+                "quantization": { "bits": 4, "group_size": 64, "mode": "affine" },
+            }),
+            json!({
+                "model_type": "qwen3",
+                "quantization": { "bits": 4, "group_size": 32, "mode": "mxfp4" },
+            }),
+            json!({ "model_type": "qwen3", "hidden_size": 1024 }),
+            json!({ "model_type": "qwen3", "quantization": {} }),
+        ] {
+            assert!(
+                select_quantization_block(&valid).is_ok(),
+                "expected valid quantization config to pass: {valid}"
+            );
+        }
     }
 
-    /// A symmetric affine GGUF import — the shape whose `.biases` companions
-    /// live in `config.json` as a zero point instead of on disk — is rejected
-    /// here, before any weight is read. That is why `load_safetensors_mapped`
-    /// carries no companion-rebuilding step: this loader never reaches a
-    /// checkpoint that needs one, and it says so by name rather than failing
-    /// later on a missing tensor.
     #[test]
-    fn reject_quantized_checkpoint_fails_closed_on_symmetric_affine() {
-        let cfg = json!({
-            "model_type": "qwen3",
-            "quantization": {
-                "bits": 4,
-                "group_size": 32,
-                "mode": "affine",
-                "symmetric_zero_point": 8,
-            },
-        });
-        let err = reject_quantized_checkpoint(&cfg, "/tmp/model")
-            .expect_err("a symmetric Q4_0 import must be rejected by the dense loader");
-        assert!(
-            err.reason.contains("affine") && err.reason.contains("Q4_0"),
-            "error names the mode and the source format: {}",
-            err.reason
-        );
-    }
+    fn parse_config_and_validate_inference_weights_reject_unbounded_num_layers() {
+        // parse_config must reject negative, non-integer, and huge layer counts
+        // without silently truncating via `as i32`.
+        for bad in [
+            json!({ "num_hidden_layers": -1 }),
+            json!({ "num_hidden_layers": MAX_NUM_LAYERS + 1 }),
+            json!({ "num_hidden_layers": 1_000_000_000i64 }),
+            json!({ "num_hidden_layers": u32::MAX }),
+            json!({ "num_hidden_layers": (u64::from(u32::MAX)) + 3 }),
+            json!({ "num_hidden_layers": "28" }),
+        ] {
+            let err = parse_config(&bad).expect_err("invalid num_hidden_layers must fail");
+            assert!(
+                err.reason.contains("num_hidden_layers"),
+                "unexpected error for {bad}: {}",
+                err.reason
+            );
+        }
 
-    /// A dense checkpoint (no quantization block) and a config carrying only an
-    /// empty `quantization: {}` stub must both load unimpeded — the guard fires
-    /// only on real quant metadata, leaving the training path untouched.
-    #[test]
-    fn reject_quantized_checkpoint_allows_dense_and_empty_block() {
-        let dense = json!({ "model_type": "qwen3", "hidden_size": 1024 });
-        assert!(reject_quantized_checkpoint(&dense, "/tmp/model").is_ok());
-
-        let empty_block = json!({ "model_type": "qwen3", "quantization": {} });
-        assert!(reject_quantized_checkpoint(&empty_block, "/tmp/model").is_ok());
+        // validate_inference_weights must bound num_layers before iterating 0..num_layers
+        // so a malformed config cannot OOM accumulating missing tensor names.
+        let empty = HashMap::new();
+        for bad_layers in [-1i32, 0, MAX_NUM_LAYERS + 1, 1_000_000_000, i32::MAX] {
+            let cfg = Qwen3Config {
+                vocab_size: 128,
+                hidden_size: 256,
+                num_layers: bad_layers,
+                num_heads: 4,
+                num_kv_heads: 2,
+                intermediate_size: 256,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                max_position_embeddings: 4096,
+                head_dim: 128,
+                use_qk_norm: true,
+                tie_word_embeddings: true,
+                pad_token_id: 0,
+                eos_token_id: 1,
+                bos_token_id: 0,
+                paged_cache_memory_mb: None,
+                paged_block_size: None,
+                use_block_paged_cache: None,
+                persist_paged_cache: None,
+                attention_bias: None,
+                rope_scaling: None,
+                rope_parameters: None,
+            };
+            let err = validate_inference_weights(&empty, &cfg)
+                .expect_err("out-of-range num_layers must fail immediately");
+            assert!(
+                err.reason.contains("num_layers")
+                    && err.reason.contains(&format!("1..={MAX_NUM_LAYERS}")),
+                "unexpected error for num_layers={bad_layers}: {}",
+                err.reason
+            );
+        }
     }
 }
 
@@ -895,10 +1435,6 @@ mod persist_cold_resolution_tests {
 
     #[test]
     fn explicit_config_wins_over_env() {
-        // An explicit per-model config decision is authoritative in both
-        // directions and beats the env: a config `false` stays disabled even
-        // under an ambient `MLX_PERSIST_PAGED_CACHE=1`, and a config `true` stays
-        // enabled even under env `0`.
         assert!(
             !resolve_persist_cold("qwen3", Some("1"), Some(false)),
             "explicit config disable must win over env=1"
@@ -908,7 +1444,6 @@ mod persist_cold_resolution_tests {
             "explicit config enable must win over env=0"
         );
         assert!(resolve_persist_cold("qwen3", Some("off"), Some(true)));
-        // The env only supplies the default when the config is unset.
         assert!(
             resolve_persist_cold("qwen3", Some("1"), None),
             "env fills the default when config is unset"
@@ -919,20 +1454,12 @@ mod persist_cold_resolution_tests {
 
     #[test]
     fn allowlist_gate_beats_every_persist_signal() {
-        // The family allowlist is enforced inside `resolve_persist_cold`, so a
-        // family that is off the list can never engage the cold tier however
-        // loudly persistence is requested — not via an explicit config `true`,
-        // not via `MLX_PERSIST_PAGED_CACHE=1`. This is what keeps a loader's
-        // cold bracket dormant until its family is admitted, so an unproven
-        // path cannot be
-        // exercised by a direct library caller that bypasses the agent.
         for family in ["harrier", "not-a-family"] {
             assert!(
                 !resolve_persist_cold(family, Some("1"), Some(true)),
                 "{family} is off the allowlist and must never persist a cold tier"
             );
         }
-        // A family on the list still honours the config/env precedence above.
         assert!(resolve_persist_cold("qwen3", Some("0"), Some(true)));
         assert!(!resolve_persist_cold("qwen3_5", None, Some(true)));
         assert!(!resolve_persist_cold("qwen3_5_moe", Some("1"), None));
@@ -957,8 +1484,6 @@ mod persist_cold_resolution_tests {
 
     #[test]
     fn invalid_or_unset_env_falls_through_to_config() {
-        // An unrecognized value is ignored (falls through), and no env leaves
-        // the config alias authoritative.
         assert_eq!(parse_bool_env("maybe"), None);
         assert!(resolve_persist_cold("qwen3", Some("maybe"), Some(true)));
         assert!(!resolve_persist_cold("qwen3", Some("garbage"), Some(false)));
@@ -969,7 +1494,6 @@ mod persist_cold_resolution_tests {
 
     #[test]
     fn default_is_off_at_library_level() {
-        // No env, no config alias → persistence off by default.
         assert!(!resolve_persist_cold("qwen3", None, None));
     }
 }

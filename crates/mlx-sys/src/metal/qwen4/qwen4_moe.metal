@@ -6,6 +6,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "qwen4_moe_abi.h"
+#include "../common/moe_common.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -13,25 +14,6 @@ using namespace mpp::tensor_ops;
 // ============================================================================
 // Common Quantization Decode & Activation Helpers
 // ============================================================================
-
-inline void q4_load_bf16_32(
-    device const bfloat* src,
-    thread float4 (&x0)[4],
-    thread float4 (&x1)[4]) {
-  const device uint4* p = reinterpret_cast<device const uint4*>(src);
-  const uint4 a = p[0];
-  const uint4 b = p[1];
-  const uint4 c = p[2];
-  const uint4 d = p[3];
-  x0[0] = float4(as_type<bfloat4>(a.xy));
-  x0[1] = float4(as_type<bfloat4>(a.zw));
-  x0[2] = float4(as_type<bfloat4>(b.xy));
-  x0[3] = float4(as_type<bfloat4>(b.zw));
-  x1[0] = float4(as_type<bfloat4>(c.xy));
-  x1[1] = float4(as_type<bfloat4>(c.zw));
-  x1[2] = float4(as_type<bfloat4>(d.xy));
-  x1[3] = float4(as_type<bfloat4>(d.zw));
-}
 
 inline float q4_sum_bf16_32(const thread float4 (&x0)[4], const thread float4 (&x1)[4]) {
   const float4 s0 = (x0[0] + x0[1]) + (x0[2] + x0[3]);
@@ -53,30 +35,6 @@ inline void q4_decode_q4_32_regs(uint4 packed, thread uchar4 (&cw)[8]) {
   cw[5] = uchar4((w2 >> 16u) & 15u, (w2 >> 20u) & 15u, (w2 >> 24u) & 15u, w2 >> 28u);
   cw[6] = uchar4(w3 & 15u, (w3 >> 4u) & 15u, (w3 >> 8u) & 15u, (w3 >> 12u) & 15u);
   cw[7] = uchar4((w3 >> 16u) & 15u, (w3 >> 20u) & 15u, (w3 >> 24u) & 15u, w3 >> 28u);
-}
-
-inline uchar4 q4_unpack_q5_4(uint bits20) {
-  return uchar4(
-      uchar(bits20 & 31u),
-      uchar((bits20 >> 5u) & 31u),
-      uchar((bits20 >> 10u) & 31u),
-      uchar((bits20 >> 15u) & 31u));
-}
-
-inline void q4_decode_q5_32_regs(const device uint* w_ptr, thread uchar4 (&cw)[8]) {
-  const uint w0 = w_ptr[0];
-  const uint w1 = w_ptr[1];
-  const uint w2 = w_ptr[2];
-  const uint w3 = w_ptr[3];
-  const uint w4 = w_ptr[4];
-  cw[0] = q4_unpack_q5_4(w0);
-  cw[1] = q4_unpack_q5_4((w0 >> 20u) | (w1 << 12u));
-  cw[2] = q4_unpack_q5_4(w1 >> 8u);
-  cw[3] = q4_unpack_q5_4((w1 >> 28u) | (w2 << 4u));
-  cw[4] = q4_unpack_q5_4((w2 >> 16u) | (w3 << 16u));
-  cw[5] = q4_unpack_q5_4(w3 >> 4u);
-  cw[6] = q4_unpack_q5_4((w3 >> 24u) | (w4 << 8u));
-  cw[7] = q4_unpack_q5_4(w4 >> 12u);
 }
 
 inline float q4_dot_u8_32_regs(
@@ -123,7 +81,7 @@ inline void q4_stage_q4_32_raw_half(uint4 packed, threadgroup half* dst) {
 
 inline void q4_stage_q5_32_raw_half(const device uint* w_ptr, threadgroup half* dst) {
   uchar4 cw[8];
-  q4_decode_q5_32_regs(w_ptr, cw);
+  moe_decode_q5_32_regs(w_ptr, cw);
   threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(dst);
 #pragma unroll
   for (uint j = 0u; j < 8u; ++j) {
@@ -161,16 +119,6 @@ inline void q4_compute_tile_xsum8(
   if ((lane & 3u) == 0u) {
     dst_xs[r] = s;
   }
-}
-
-template <int KLanes>
-inline float q4_reduce_k_lanes(float v) {
-  if constexpr (KLanes >= 32) v += simd_shuffle_down(v, 16);
-  if constexpr (KLanes >= 16) v += simd_shuffle_down(v, 8);
-  if constexpr (KLanes >= 8)  v += simd_shuffle_down(v, 4);
-  if constexpr (KLanes >= 4)  v += simd_shuffle_down(v, 2);
-  if constexpr (KLanes >= 2)  v += simd_shuffle_down(v, 1);
-  return v;
 }
 
 // Exact routed SwiGLU matching `shared_expert_decode.metal.inc`:
@@ -457,33 +405,33 @@ inline void qwen4_moe_col_gu_run(
       q4_decode_q4_32_regs(gp, gw);
       q4_decode_q4_32_regs(up, uw);
     } else {
-      q4_decode_q5_32_regs(gw_row + ulong(g) * 5ul, gw);
-      q4_decode_q5_32_regs(uw_row + ulong(g) * 5ul, uw);
+      moe_decode_q5_32_regs(gw_row + ulong(g) * 5ul, gw);
+      moe_decode_q5_32_regs(uw_row + ulong(g) * 5ul, uw);
     }
 
     const uint k0 = g << 5u;
     float4 x0[4], x1[4];
-    q4_load_bf16_32(xp0 + k0, x0, x1);
+    moe_load_bf16_32(xp0 + k0, x0, x1);
     const float xsum0 = q4_sum_bf16_32(x0, x1);
     ag0 += fma(gs, q4_dot_u8_32_regs(gw, x0, x1), gb * xsum0);
     au0 += fma(us, q4_dot_u8_32_regs(uw, x0, x1), ub * xsum0);
 
     if (n_rows > 1u) {
-      q4_load_bf16_32(xp1 + k0, x0, x1);
+      moe_load_bf16_32(xp1 + k0, x0, x1);
       const float xsum1 = q4_sum_bf16_32(x0, x1);
       ag1 += fma(gs, q4_dot_u8_32_regs(gw, x0, x1), gb * xsum1);
       au1 += fma(us, q4_dot_u8_32_regs(uw, x0, x1), ub * xsum1);
     }
   }
 
-  ag0 = q4_reduce_k_lanes<kLanes>(ag0);
-  au0 = q4_reduce_k_lanes<kLanes>(au0);
+  ag0 = moe_reduce_k_lanes<kLanes>(ag0);
+  au0 = moe_reduce_k_lanes<kLanes>(au0);
   if (k_lane == 0u) {
     hidden[ulong(t.aux_base) * I + col] = q4_routed_swiglu(ag0, au0);
   }
   if (n_rows > 1u) {
-    ag1 = q4_reduce_k_lanes<kLanes>(ag1);
-    au1 = q4_reduce_k_lanes<kLanes>(au1);
+    ag1 = moe_reduce_k_lanes<kLanes>(ag1);
+    au1 = moe_reduce_k_lanes<kLanes>(au1);
     if (k_lane == 0u) {
       hidden[ulong(t.aux_base + 1u) * I + col] = q4_routed_swiglu(ag1, au1);
     }
@@ -840,12 +788,12 @@ inline void qwen4_moe_col_dn_run(
     const uint k0 = g << 5u;
     if constexpr (DownBits == 5) {
       uchar4 cw[8];
-      q4_decode_q5_32_regs(w_row + ulong(g) * 5ul, cw);
+      moe_decode_q5_32_regs(w_row + ulong(g) * 5ul, cw);
       float4 x0[4], x1[4];
-      q4_load_bf16_32(x0_row + k0, x0, x1);
+      moe_load_bf16_32(x0_row + k0, x0, x1);
       a0 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
       if (n_rows > 1u) {
-        q4_load_bf16_32(x1_row + k0, x0, x1);
+        moe_load_bf16_32(x1_row + k0, x0, x1);
         a1 += fma(sc, q4_dot_u8_32_regs(cw, x0, x1), bi * q4_sum_bf16_32(x0, x1));
       }
     } else {
@@ -853,21 +801,21 @@ inline void qwen4_moe_col_dn_run(
       const uint4 p0 = w_u4[g * 2u];
       const uint4 p1 = w_u4[g * 2u + 1u];
       float4 x0[4], x1[4];
-      q4_load_bf16_32(x0_row + k0, x0, x1);
+      moe_load_bf16_32(x0_row + k0, x0, x1);
       a0 += fma(sc, q4_dot_q8_32_u4(p0, p1, x0, x1), bi * q4_sum_bf16_32(x0, x1));
       if (n_rows > 1u) {
-        q4_load_bf16_32(x1_row + k0, x0, x1);
+        moe_load_bf16_32(x1_row + k0, x0, x1);
         a1 += fma(sc, q4_dot_q8_32_u4(p0, p1, x0, x1), bi * q4_sum_bf16_32(x0, x1));
       }
     }
   }
 
-  a0 = q4_reduce_k_lanes<kLanes>(a0);
+  a0 = moe_reduce_k_lanes<kLanes>(a0);
   if (k_lane == 0u) {
     projected[ulong(t.slot_base) * D + col] = bfloat(a0);
   }
   if (n_rows > 1u) {
-    a1 = q4_reduce_k_lanes<kLanes>(a1);
+    a1 = moe_reduce_k_lanes<kLanes>(a1);
     if (k_lane == 0u) {
       projected[ulong(t.slot_base + 1u) * D + col] = bfloat(a1);
     }

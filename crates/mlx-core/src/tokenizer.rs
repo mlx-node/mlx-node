@@ -2315,10 +2315,30 @@ impl Qwen3Tokenizer {
     }
 
     /// Register every helper the shipped chat templates rely on: the `tojson`
-    /// filter, Python-style string/map methods via the unknown-method callback,
-    /// and `raise_exception`. Extracted so template behaviour is unit-testable
-    /// without constructing a tokenizer or rendering a whole conversation.
+    /// filter, Python-style `iterable` test, Python-style string/map methods
+    /// via the unknown-method callback, and `raise_exception`. Extracted so
+    /// template behaviour is unit-testable without constructing a tokenizer or
+    /// rendering a whole conversation.
     fn install_template_helpers(env: &mut Environment<'_>) {
+        // Override MiniJinja's built-in `iterable` test.
+        //
+        // MiniJinja's default `is_iterable` delegates directly to
+        // `Value::try_iter().is_ok()`, which returns `true` for `none` and
+        // `undefined` (both yield an empty iterator). Meanwhile `none | length`
+        // throws `cannot calculate length of value of type none`, so the common
+        // HF / Qwen3-Coder / Nemotron guard
+        // `{% if x is iterable and x | length > 0 %}` crashes whenever `x` is
+        // `none` (e.g. `map.get(missing)` or an explicit `null` in JSON Schema
+        // or message metadata).
+        //
+        // In Python Jinja2 `None is iterable` is `False`; rejecting both `none`
+        // and `undefined` matches every shipped template's intent (including
+        // Qwen3.6/3.8's `elif content is none or content is undefined` placed
+        // after `elif content is iterable`).
+        env.add_test("iterable", |v: &minijinja::Value| -> bool {
+            !v.is_none() && !v.is_undefined() && v.try_iter().is_ok()
+        });
+
         // Add the tojson filter that Qwen3's template uses.
         //
         // Separators are Python's `json.dumps` defaults, not serde_json's compact
@@ -2480,6 +2500,33 @@ impl Qwen3Tokenizer {
                             pairs.push(minijinja::Value::from(vec![key, val]));
                         }
                         Ok(minijinja::Value::from(pairs))
+                    }
+                    // Qwen3-Coder's template (`mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit`)
+                    // walks extra JSON Schema fields on each tool parameter with
+                    // `param_fields.keys() | reject("in", handled_keys)`. Preserves
+                    // insertion order (matching `items` above).
+                    "keys" => {
+                        if !args.is_empty() {
+                            return Err(minijinja::Error::new(
+                                minijinja::ErrorKind::InvalidOperation,
+                                "keys takes no arguments",
+                            ));
+                        }
+                        let keys: Vec<minijinja::Value> = value.try_iter()?.collect();
+                        Ok(minijinja::Value::from(keys))
+                    }
+                    "values" => {
+                        if !args.is_empty() {
+                            return Err(minijinja::Error::new(
+                                minijinja::ErrorKind::InvalidOperation,
+                                "values takes no arguments",
+                            ));
+                        }
+                        let mut vals: Vec<minijinja::Value> = Vec::new();
+                        for key in value.try_iter()? {
+                            vals.push(value.get_item(&key)?);
+                        }
+                        Ok(minijinja::Value::from(vals))
                     }
                     _ => Err(minijinja::Error::new(
                         minijinja::ErrorKind::UnknownMethod,
@@ -3207,6 +3254,67 @@ impl Qwen3Tokenizer {
         Ok(Self::encode_internal(&self.tokenizer, text, Some(false))?
             .get_ids()
             .to_vec())
+    }
+
+    /// [`Self::apply_chat_template_with_config`] with the generation prompt,
+    /// plus the prompt's parts from the same tokenize. The count never fails
+    /// the render.
+    pub(crate) fn apply_chat_template_counted(
+        &self,
+        messages: &[ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        let text =
+            self.render_chat_template_with_config(messages, true, config, preserve_thinking)?;
+        let encoding = Self::encode_internal(&self.tokenizer, text.as_str(), Some(false))?;
+        let parts = crate::engine::prompt_parts::count_jinja(
+            self,
+            messages,
+            config,
+            preserve_thinking,
+            &text,
+            encoding.get_ids(),
+            encoding.get_offsets(),
+        );
+        Ok((encoding.get_ids().to_vec(), parts))
+    }
+
+    /// Each message's role, content and reasoning as the render writes them,
+    /// after its sanitizing.
+    pub(crate) fn rendered_fields(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Vec<(&'static str, String, Option<String>)> {
+        messages
+            .iter()
+            .map(|message| {
+                (
+                    Self::validate_chatml_role(&message.role),
+                    Self::sanitize_marker_content(
+                        &Self::sanitize_chatml_content(&message.content),
+                        self.control_markers,
+                    ),
+                    message
+                        .reasoning_content
+                        .as_deref()
+                        .map(|text| Self::sanitize_marker_content(text, self.control_markers)),
+                )
+            })
+            .collect()
+    }
+
+    /// The first token of the generation prompt, when it is an added token.
+    pub(crate) fn turn_opener_id(&self, config: &crate::engine::types::ChatConfig) -> Option<u32> {
+        let first = *self.generation_suffix(config).ok()??.first()?;
+        self.tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .contains_key(&first)
+            .then_some(first)
     }
 
     /// Apply chat template synchronously (for internal use by chat())
@@ -6665,6 +6773,571 @@ mod tests {
             );
             assert!(out.ends_with("<｜Assistant｜><think>"), "{effort}: {out}");
         }
+    }
+
+    /// Regression test for MiniJinja's built-in `is iterable` returning `true`
+    /// on `none` / `undefined` while `none | length` throws
+    /// `invalid operation: cannot calculate length of value of type none`
+    /// (issue #91). Also pins dict `.keys()` and `.values()` insertion-order
+    /// preservation needed by Qwen3-Coder's template.
+    #[test]
+    fn template_helpers_iterable_rejects_none_and_undefined_and_map_keys_values() {
+        let mut env = Environment::new();
+        Qwen3Tokenizer::install_template_helpers(&mut env);
+
+        let render = |tmpl: &str, ctx: minijinja::Value| {
+            env.render_str(tmpl, ctx)
+                .unwrap_or_else(|e| panic!("template {tmpl:?} failed: {e}"))
+        };
+
+        // Explicit `none` guarded by `is iterable and | length > 0`
+        assert_eq!(
+            render(
+                "{%- set x = none -%}{%- if x is iterable and x | length > 0 -%}bad{%- else -%}ok{%- endif -%}",
+                context! {},
+            ),
+            "ok",
+        );
+
+        // `map.get(missing)` returns `none` (Python `dict.get` semantics);
+        // before the custom `iterable` test this crashed on `| length`.
+        assert_eq!(
+            render(
+                "{%- if message.get('tool_calls') is iterable and message.get('tool_calls') | length > 0 -%}bad{%- else -%}ok{%- endif -%}",
+                context! { message => JinjaSerde(serde_json::json!({"role": "user", "content": "Hello"})) },
+            ),
+            "ok",
+        );
+        // Same pattern when `tool_calls` is present and non-empty.
+        assert_eq!(
+            render(
+                "{%- if message.get('tool_calls') is iterable and message.get('tool_calls') | length > 0 -%}has_calls{%- else -%}none{%- endif -%}",
+                context! { message => JinjaSerde(serde_json::json!({"role": "assistant", "tool_calls": [{"name": "f"}]})) },
+            ),
+            "has_calls",
+        );
+
+        // Truth table for `is iterable` across value kinds.
+        let cases = [
+            ("none is iterable", "False"),
+            ("missing_var is iterable", "False"),
+            ("123 is iterable", "False"),
+            ("true is iterable", "False"),
+            ("[] is iterable", "True"),
+            ("[1, 2] is iterable", "True"),
+            ("{} is iterable", "True"),
+            ("{'a': 1} is iterable", "True"),
+            ("'abc' is iterable", "True"),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(
+                render(&format!("{{{{ {expr} }}}}"), context! {}),
+                expected,
+                "expression: {expr}"
+            );
+        }
+
+        // Dict `.keys()` and `.values()` preserve insertion order and feed `reject("in", ...)`.
+        let ordered = minijinja::Value::from(JinjaSerde(serde_json::json!({
+            "type": "string",
+            "z_extra": 1,
+            "a_extra": 2,
+            "description": "ignored",
+        })));
+        assert_eq!(
+            render(
+                "{%- set handled = ['type', 'description'] -%}{{ d.keys() | reject('in', handled) | join(',') }}|{{ d.values() | join(',') }}",
+                context! { d => ordered },
+            ),
+            "z_extra,a_extra|string,1,2,ignored",
+        );
+        assert!(
+            env.render_str(
+                "{{ d.keys(1) }}",
+                context! { d => JinjaSerde(serde_json::json!({"a": 1})) }
+            )
+            .is_err(),
+            "dict.keys() must reject unexpected arguments"
+        );
+        assert!(
+            env.render_str(
+                "{{ d.values(1) }}",
+                context! { d => JinjaSerde(serde_json::json!({"a": 1})) }
+            )
+            .is_err(),
+            "dict.values() must reject unexpected arguments"
+        );
+    }
+
+    /// `Qwen/Qwen3-30B-A3B-Instruct-2507` official HF `tokenizer_config.json`
+    /// chat template, pinned byte-for-byte against HF `transformers==5.5.0`
+    /// (`render_fixture.py`) plus toolless, system-message, and multi-tool-response
+    /// edge cases.
+    #[test]
+    fn hf_fixture_qwen3_30b_a3b_instruct_2507() {
+        let template =
+            include_str!("tokenizer/fixtures/hf/qwen3-30b-a3b-instruct-2507-64f85b198065.jinja");
+        assert_eq!(sha256_prefix(template), "64f85b198065");
+        let hf = include_str!("tokenizer/fixtures/hf/qwen3-30b-a3b-instruct-2507-64f85b198065.txt");
+        let ours = render_separator_probe(template).unwrap();
+        if ours != hf {
+            let offset = first_difference(&ours, hf);
+            panic!(
+                "qwen3-30b-a3b-instruct-2507 diverges from HuggingFace at byte {offset}.\n  ours: {:?}\n  HF:   {:?}",
+                &ours[offset.saturating_sub(40)..(offset + 40).min(ours.len())],
+                &hf[offset.saturating_sub(40)..(offset + 40).min(hf.len())],
+            );
+        }
+
+        let plain = |role: &str, content: &str| ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: None,
+            audio: None,
+        };
+
+        // Single user message without tools.
+        let single = Qwen3Tokenizer::render_chat_template_jinja2(
+            template,
+            &[plain("user", "Hello")],
+            None,
+            true,
+            None,
+            BOS_PROBE,
+            EOS_PROBE,
+        )
+        .unwrap();
+        assert_eq!(
+            single,
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        // System message + consecutive tool responses grouped in one `<|im_start|>user` turn.
+        let mut call = plain("assistant", "");
+        call.tool_calls = Some(vec![
+            ToolCall {
+                id: Some("c1".to_string()),
+                name: "f1".to_string(),
+                arguments: r#"{"x": 1}"#.to_string(),
+            },
+            ToolCall {
+                id: Some("c2".to_string()),
+                name: "f2".to_string(),
+                arguments: r#"{"y": 2}"#.to_string(),
+            },
+        ]);
+        let mut t1 = plain("tool", "r1");
+        t1.tool_call_id = Some("c1".to_string());
+        let mut t2 = plain("tool", "r2");
+        t2.tool_call_id = Some("c2".to_string());
+        let grouped = Qwen3Tokenizer::render_chat_template_jinja2(
+            template,
+            &[plain("system", "Sys."), plain("user", "Go"), call, t1, t2],
+            None,
+            true,
+            None,
+            BOS_PROBE,
+            EOS_PROBE,
+        )
+        .unwrap();
+        assert_eq!(
+            grouped,
+            "<|im_start|>system\nSys.<|im_end|>\n\
+             <|im_start|>user\nGo<|im_end|>\n\
+             <|im_start|>assistant\n\
+             <tool_call>\n{\"name\": \"f1\", \"arguments\": {\"x\": 1}}\n</tool_call>\n\
+             <tool_call>\n{\"name\": \"f2\", \"arguments\": {\"y\": 2}}\n</tool_call><|im_end|>\n\
+             <|im_start|>user\n<tool_response>\nr1\n</tool_response>\n<tool_response>\nr2\n</tool_response><|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
+    }
+
+    /// `unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF` embedded GGUF chat template
+    /// (with `messages[::-1]` reverse slicing and `<think>` history stripping),
+    /// pinned byte-for-byte against HF `transformers==5.5.0` plus multi-turn
+    /// `<think>` history stripping and `preserve_thinking` coverage.
+    #[test]
+    fn hf_fixture_qwen3_30b_a3b_instruct_2507_gguf() {
+        let template = include_str!(
+            "tokenizer/fixtures/hf/qwen3-30b-a3b-instruct-2507-gguf-40c21f34cf67.jinja"
+        );
+        assert_eq!(sha256_prefix(template), "40c21f34cf67");
+        let hf =
+            include_str!("tokenizer/fixtures/hf/qwen3-30b-a3b-instruct-2507-gguf-40c21f34cf67.txt");
+        let ours = render_separator_probe(template).unwrap();
+        if ours != hf {
+            let offset = first_difference(&ours, hf);
+            panic!(
+                "qwen3-30b-a3b-instruct-2507-gguf diverges from HuggingFace at byte {offset}.\n  ours: {:?}\n  HF:   {:?}",
+                &ours[offset.saturating_sub(40)..(offset + 40).min(ours.len())],
+                &hf[offset.saturating_sub(40)..(offset + 40).min(hf.len())],
+            );
+        }
+
+        let plain = |role: &str, content: &str| ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: None,
+            audio: None,
+        };
+
+        // Multi-turn history exercising `messages[::-1]`, inline `</think>`
+        // splitting, `<tool_response>` user-message skipping, and the
+        // `loop.index0 > ns.last_query_index` history-stripping gate.
+        let mut recent_call = plain("assistant", "");
+        recent_call.reasoning_content = Some("recent tool thought".to_string());
+        recent_call.tool_calls = Some(vec![ToolCall {
+            id: Some("c1".to_string()),
+            name: "wx.forecast".to_string(),
+            arguments: r#"{"city": "Paris"}"#.to_string(),
+        }]);
+        let messages = vec![
+            plain("user", "Turn 1"),
+            plain(
+                "assistant",
+                "<think>\nold thought\n</think>\n\nTurn 1 answer.",
+            ),
+            plain("user", "Turn 2"),
+            recent_call,
+            // A user message wrapped in `<tool_response>...</tool_response>`
+            // must NOT move `last_query_index` past `recent_call`.
+            plain("user", "<tool_response>\n18C\n</tool_response>"),
+        ];
+
+        let render = |preserve_thinking: bool| {
+            Qwen3Tokenizer::render_chat_template_jinja2_with_content_order(
+                template,
+                &messages,
+                None,
+                true,
+                Some(true),
+                BOS_PROBE,
+                EOS_PROBE,
+                MultimodalContentOrder::TextThenMedia,
+                None,
+                RenderContextOptions {
+                    reasoning_effort: None,
+                    current_date: None,
+                    reasoning_strength: None,
+                    preserve_thinking,
+                },
+            )
+            .unwrap()
+        };
+
+        // Default one-shot render strips turn 1 `<think>`, keeps turn 2's
+        // `<think>` because `<tool_response>` was skipped by `messages[::-1]`.
+        let stripped = render(false);
+        assert!(
+            stripped.contains("<|im_start|>assistant\nTurn 1 answer.<|im_end|>\n"),
+            "older turn thinking should be stripped when preserve_thinking=false:\n{stripped}"
+        );
+        assert!(
+            !stripped.contains("old thought"),
+            "older turn thought leaked:\n{stripped}"
+        );
+        assert!(
+            stripped.contains(
+                "<|im_start|>assistant\n<think>\nrecent tool thought\n</think>\n\n<tool_call>"
+            ),
+            "recent tool-call thinking should be preserved past <tool_response>:\n{stripped}"
+        );
+
+        // Stateful session opt-in (`preserve_thinking=true`) keeps turn 1's `<think>`.
+        let preserved = render(true);
+        assert!(
+            preserved.contains("<|im_start|>assistant\n<think>\nold thought\n</think>\n\nTurn 1 answer.<|im_end|>\n"),
+            "older turn thinking should be kept when preserve_thinking=true:\n{preserved}"
+        );
+    }
+
+    /// Official `Qwen/Qwen3-Coder-30B-A3B-Instruct` `chat_template.jinja`,
+    /// pinned byte-for-byte against HF `transformers==5.5.0` (`render_fixture.py`).
+    #[test]
+    fn hf_fixture_qwen3_coder_30b_a3b_instruct() {
+        let template =
+            include_str!("tokenizer/fixtures/hf/qwen3-coder-30b-a3b-instruct-5a38bfa05833.jinja");
+        assert_eq!(sha256_prefix(template), "5a38bfa05833");
+        let hf =
+            include_str!("tokenizer/fixtures/hf/qwen3-coder-30b-a3b-instruct-5a38bfa05833.txt");
+        let ours = render_separator_probe(template).unwrap();
+        if ours != hf {
+            let offset = first_difference(&ours, hf);
+            panic!(
+                "qwen3-coder-30b-a3b-instruct diverges from HuggingFace at byte {offset}.\n  ours: {:?}\n  HF:   {:?}",
+                &ours[offset.saturating_sub(40)..(offset + 40).min(ours.len())],
+                &hf[offset.saturating_sub(40)..(offset + 40).min(hf.len())],
+            );
+        }
+    }
+
+    /// Exact `mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit` `chat_template.jinja`
+    /// (issue #91 repro): verifies toolless, empty-tools, explicit `tools: none`,
+    /// `messages[1:]`, `param_fields.keys() | reject("in", handled_keys)`,
+    /// `enum` / `enum: null` / `required` / extra schema fields, assistant
+    /// `tool_calls` with `arguments|items`, and consecutive `tool` responses
+    /// grouped via `loop.previtem` / `loop.nextitem`.
+    #[test]
+    fn hf_fixture_qwen3_coder_30b_a3b_instruct_mlx_issue_91() {
+        let template = include_str!(
+            "tokenizer/fixtures/hf/qwen3-coder-30b-a3b-instruct-mlx-672e747c77e9.jinja"
+        );
+        assert_eq!(sha256_prefix(template), "672e747c77e9");
+        let hf =
+            include_str!("tokenizer/fixtures/hf/qwen3-coder-30b-a3b-instruct-mlx-672e747c77e9.txt");
+        let ours = render_separator_probe(template).unwrap();
+        if ours != hf {
+            let offset = first_difference(&ours, hf);
+            panic!(
+                "qwen3-coder-30b-a3b-instruct-mlx diverges from HuggingFace at byte {offset}.\n  ours: {:?}\n  HF:   {:?}",
+                &ours[offset.saturating_sub(40)..(offset + 40).min(ours.len())],
+                &hf[offset.saturating_sub(40)..(offset + 40).min(hf.len())],
+            );
+        }
+
+        let plain = |role: &str, content: &str| ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            is_error: None,
+            reasoning_content: None,
+            thinking_enabled: None,
+            images: None,
+            audio: None,
+        };
+
+        // 1. Exact issue #91 repro: single user "Hello" with no tools.
+        let single_no_tools = Qwen3Tokenizer::render_chat_template_jinja2(
+            template,
+            &[plain("user", "Hello")],
+            None,
+            true,
+            None,
+            BOS_PROBE,
+            EOS_PROBE,
+        )
+        .unwrap();
+        assert_eq!(
+            single_no_tools,
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        // 2. Empty tools slice (`Some(&[])`).
+        let empty_tools: &[ToolDefinition] = &[];
+        let single_empty_tools = Qwen3Tokenizer::render_chat_template_jinja2(
+            template,
+            &[plain("user", "Hello")],
+            Some(empty_tools),
+            true,
+            None,
+            BOS_PROBE,
+            EOS_PROBE,
+        )
+        .unwrap();
+        assert_eq!(single_empty_tools, single_no_tools);
+
+        // 3. Explicit `tools: none` in the Jinja context (directly exercises
+        //    `tools is iterable and tools | length > 0` when `tools` is `none`,
+        //    the exact MiniJinja crash from issue #91).
+        let mut env = Environment::new();
+        env.set_syntax(
+            SyntaxConfig::builder()
+                .trim_blocks(true)
+                .lstrip_blocks(true)
+                .build()
+                .unwrap(),
+        );
+        Qwen3Tokenizer::install_template_helpers(&mut env);
+        let with_none_tools = env
+            .render_str(
+                template,
+                context! {
+                    messages => JinjaSerde(serde_json::json!([{"role": "user", "content": "Hello", "tool_calls": null}])),
+                    tools => minijinja::Value::from(()),
+                    add_generation_prompt => true,
+                },
+            )
+            .expect("explicit tools=none and tool_calls=none must render without crashing");
+        assert_eq!(with_none_tools, single_no_tools);
+
+        // 4. Full schema + multi-tool-call + consecutive tool-response conversation:
+        //    exercises `messages[1:]`, `tool.parameters.properties|items`,
+        //    `render_item_list` with `enum` and `enum: null` (`none is iterable`),
+        //    `param_fields.keys() | reject("in", handled_keys)` with `-`/` `/`$`,
+        //    `tool_call.arguments|items`, and `loop.previtem`/`loop.nextitem`.
+        let tools = [ToolDefinition {
+            r#type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "search_code".to_string(),
+                description: Some("  Search repository files.  ".to_string()),
+                parameters: Some(FunctionParameters {
+                    r#type: "object".to_string(),
+                    properties: Some(
+                        r#"{
+                            "query": {
+                                "type": "string",
+                                "description": " Search pattern ",
+                                "min-length": 1
+                            },
+                            "mode": {
+                                "type": "string",
+                                "enum": ["regex", "literal"],
+                                "default": "literal",
+                                "$meta info": {"case_sensitive": true}
+                            },
+                            "nullable_enum": {
+                                "type": "string",
+                                "enum": null
+                            }
+                        }"#
+                        .to_string(),
+                    ),
+                    required: Some(vec!["query".to_string()]),
+                }),
+            },
+        }];
+
+        let mut assistant_calls = plain("assistant", "Searching both.");
+        assistant_calls.tool_calls = Some(vec![
+            ToolCall {
+                id: Some("c1".to_string()),
+                name: "search_code".to_string(),
+                arguments: r#"{"query": "foo", "mode": "literal"}"#.to_string(),
+            },
+            ToolCall {
+                id: Some("c2".to_string()),
+                name: "search_code".to_string(),
+                arguments: r#"{"query": "bar", "mode": "regex"}"#.to_string(),
+            },
+        ]);
+        let mut resp1 = plain("tool", "foo.rs:10");
+        resp1.tool_call_id = Some("c1".to_string());
+        let mut resp2 = plain("tool", "bar.rs:20");
+        resp2.tool_call_id = Some("c2".to_string());
+
+        let rich = Qwen3Tokenizer::render_chat_template_jinja2(
+            template,
+            &[
+                plain("system", "Be concise."),
+                plain("user", "Find foo and bar"),
+                assistant_calls,
+                resp1,
+                resp2,
+                plain("assistant", "Found in foo.rs and bar.rs."),
+            ],
+            Some(&tools),
+            true,
+            None,
+            BOS_PROBE,
+            EOS_PROBE,
+        )
+        .unwrap();
+
+        // Exact output verified against HF `transformers==5.5.0` `_compile_jinja_template`.
+        let expected_rich = "\
+<|im_start|>system
+Be concise.
+
+You have access to the following functions:
+
+<tools>
+<function>
+<name>search_code</name>
+<description>Search repository files.</description>
+<parameters>
+<parameter>
+<name>query</name>
+<type>string</type>
+<description>Search pattern</description>
+<min_length>1</min_length>
+</parameter>
+<parameter>
+<name>mode</name>
+<type>string</type>
+<enum>[`regex`, `literal`]</enum>
+<default>literal</default>
+<meta_info>{\"case_sensitive\": true}</meta_info>
+</parameter>
+<parameter>
+<name>nullable_enum</name>
+<type>string</type>
+</parameter>
+<required>[`query`]</required>
+</parameters>
+</function>
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT><|im_end|>
+<|im_start|>user
+Find foo and bar<|im_end|>
+<|im_start|>assistant
+Searching both.
+
+<tool_call>
+<function=search_code>
+<parameter=query>
+foo
+</parameter>
+<parameter=mode>
+literal
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=search_code>
+<parameter=query>
+bar
+</parameter>
+<parameter=mode>
+regex
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+foo.rs:10
+</tool_response>
+<tool_response>
+bar.rs:20
+</tool_response>
+<|im_end|>
+<|im_start|>assistant
+Found in foo.rs and bar.rs.<|im_end|>
+<|im_start|>assistant
+";
+        assert_eq!(rich, expected_rich);
     }
 
     /// First byte at which two strings differ; `min(len)` when one is a prefix.

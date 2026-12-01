@@ -526,6 +526,10 @@ impl DFlash2TargetView for Inkling2TargetView<'_> {
         None
     }
 
+    fn target_lm_head_proj(&self) -> Option<&LinearProj> {
+        Some(self.lm_head)
+    }
+
     fn project_proposals_only(&self) -> bool {
         true
     }

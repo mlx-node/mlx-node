@@ -1,9 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { beforeAll, describe, expect, it } from 'vite-plus/test';
+
+import { PDFJS_WORKER, pdfjsBase, pdfjsFiles } from '../ui/pdfjs-assets.js';
+import { entryCount, LICENSES_FILE, NOTICES_FILE, readLicenseData } from '../ui/src/lib/licenses.js';
+import { packageDir } from '../ui/third-party-sources.js';
 
 // The published tarball must ship the built Vite SPA under `web/`, not just the server `dist/`. `tsc -b` (what CI
 // runs before publish) never builds `web/`, and `web/` is gitignored, so this asserts both that `build:ui` produces
@@ -16,24 +20,32 @@ const assetsDir = join(webDir, 'assets');
 
 /**
  * Ceilings in bytes that only an accident reaches: a whole library or its locales pulled in, source maps, a second
- * copy of a dependency. Features grow the bundle and stay far below them (JS 3.12 MB with pdf.js, CSS 414 KB on
- * 2026-11-27).
+ * copy of a dependency. Features grow the bundle and stay far below them (main JS 3.27 MB with pdf.js, the code
+ * highlighter's worker 1.49 MB with Shiki and its 29 grammars, CSS 429 KB on 2026-11-30).
  */
 const JS_CAP_BYTES = 4_000_000;
+const WORKER_CAP_BYTES = 2_500_000;
 const CSS_CAP_BYTES = 600_000;
+/** The one worker chunk: the code highlighter's tokenizer (`ui/src/lib/code-highlight.worker.ts`). */
+const WORKER_PREFIX = 'code-highlight.worker-';
 const FONTS_CAP_BYTES = 230_000;
+/** `third-party-licenses.json`: 238 KB on 2026-12-01 (113 entries, 46 distinct texts; Vite+ core's text is 108 KB). */
+const LICENSES_CAP_BYTES = 400_000;
 
 /** Strings only the dev harness carries. None may reach `web/`. */
 const HARNESS_STRINGS = ['__gallery', 'dev-fixture', '.dev-home', 'mlx:dev-', 'dev-open'];
 
 /**
  * Every URL the shipped JS may hold, by prefix. None is fetched at run time (CSP `connect-src 'self'`): XML namespace
- * names, the parse bases of a router and of pdf.js, library help text, and the Hugging Face model page and the web
- * search providers' key and billing pages that links open in the system browser. A new URL fails here so somebody
- * looks at it.
+ * names, the parse bases of a router and of pdf.js, library help text, pdf.js's licence notice, and the Hugging Face
+ * model page and the web search providers' key and billing pages that links open in the system browser. A new URL
+ * fails here so somebody looks at it.
  */
 const JS_URL_PREFIXES = [
   'http://www.w3.org/',
+  'http://ns.adobe.com/',
+  'http://www.xfa.org/schema/',
+  'http://www.apache.org/licenses/',
   'http://localhost',
   'http://127.0.0.1',
   'https://react.dev/errors/',
@@ -66,6 +78,28 @@ function filesUnder(dir: string): string[] {
     else out.push(path);
   }
   return out;
+}
+
+function isScript(path: string): boolean {
+  return endsWith(path, '.js') || endsWith(path, '.mjs');
+}
+
+/** `path` under `web/`, with `/` between folders. */
+function underWeb(path: string): string {
+  return relative(webDir, path).split(sep).join('/');
+}
+
+/** Every script under `web/`, at any depth, as a path under it. */
+function shippedScripts(): string[] {
+  return filesUnder(webDir).filter(isScript).map(underWeb).sort();
+}
+
+/** The scripts pdf.js loads by URL (its worker and the decoders that worker imports), as paths under `web/`. */
+function pdfjsScripts(): string[] {
+  const base = pdfjsBase();
+  return pdfjsFiles()
+    .map(([published]) => `${base}/${published}`)
+    .filter(isScript);
 }
 
 /**
@@ -144,6 +178,16 @@ function servedStyles(): { path: string; text: string } {
   return servedFile('<link rel="stylesheet"', 'href');
 }
 
+/** The highlighter's worker chunk; the main bundle starts it by this file name. */
+function workerFile(): { name: string; path: string; text: string } {
+  const names = assetNames().filter((name) => name.startsWith(WORKER_PREFIX) && endsWith(name, '.js'));
+  if (names.length !== 1)
+    throw new Error(`web/assets holds ${names.length} highlighter worker chunks: ${names.join(', ')}`);
+  const name = names[0]!;
+  const path = join(assetsDir, name);
+  return { name, path, text: readFileSync(path, 'utf8') };
+}
+
 /** Every package the dashboard uses. A package that is added or comes back must be added here on purpose. */
 const DEPENDENCIES = [
   '@huggingface/hub',
@@ -164,6 +208,9 @@ const DEV_DEPENDENCIES = [
   '@radix-ui/react-switch',
   '@radix-ui/react-tabs',
   '@radix-ui/react-tooltip',
+  '@shikijs/engine-javascript',
+  '@shikijs/langs',
+  '@shikijs/primitive',
   '@tailwindcss/vite',
   '@types/node',
   '@types/react',
@@ -182,6 +229,7 @@ const DEV_DEPENDENCIES = [
   'react-router-dom',
   'stream-markdown-parser',
   'tailwindcss',
+  'tm-grammars',
   'typescript',
   'vite',
   'vite-plus',
@@ -262,12 +310,14 @@ describe('dashboard npm pack ships the SPA', () => {
   });
 
   it('holds no URL in the built JS other than the listed non-request ones', () => {
-    const urls = urlsIn(withoutComments(servedBundle(), false));
-    const unlisted = urls.filter((url) => {
-      if (url === 'http://' || url === 'https://') return false;
-      return !JS_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
-    });
-    expect(unlisted).toEqual([]);
+    for (const path of shippedScripts()) {
+      const urls = urlsIn(withoutComments(readFileSync(join(webDir, path), 'utf8'), false));
+      const unlisted = urls.filter((url) => {
+        if (url === 'http://' || url === 'https://') return false;
+        return !JS_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
+      });
+      expect({ path, unlisted }).toEqual({ path, unlisted: [] });
+    }
   });
 
   it('carries nothing of the dev harness', () => {
@@ -280,12 +330,70 @@ describe('dashboard npm pack ships the SPA', () => {
     }
   });
 
-  it('stays inside the size caps: one JS chunk and one stylesheet', () => {
-    const scripts = assetNames().filter((name) => endsWith(name, '.js'));
+  it('writes the license list and its text twin at the web root, from the bundle', () => {
+    const jsonPath = join(webDir, LICENSES_FILE);
+    const textPath = join(webDir, NOTICES_FILE);
+    expect(existsSync(jsonPath)).toBe(true);
+    expect(existsSync(textPath)).toBe(true);
+    expect(statSync(jsonPath).size).toBeLessThanOrEqual(LICENSES_CAP_BYTES);
+    const data = readLicenseData(JSON.parse(readFileSync(jsonPath, 'utf8')));
+    expect(data).not.toBeNull();
+    const names = new Set(data!.groups.flatMap((group) => group.entries.map((entry) => entry.name)));
+    // `oniguruma-to-es` ships only in the highlighter's worker; tailwindcss only as generated styles.
+    for (const name of [
+      'Portato',
+      'react',
+      '@shikijs/langs',
+      'oniguruma-to-es',
+      'pdfjs-dist',
+      '@fontsource-variable/geist',
+      '@fontsource-variable/geist-mono',
+      '@fontsource-variable/inter',
+      'tailwindcss',
+      'Arc',
+      'Arc Pro activity terrain',
+      'TOML grammar',
+      'YAML grammar',
+    ]) {
+      expect([name, names.has(name)]).toEqual([name, true]);
+    }
+    // Parsed by the build but shaken out of the bundle.
+    for (const name of ['react-router-dom', 'cookie']) expect([name, names.has(name)]).toEqual([name, false]);
+    for (const group of data!.groups) {
+      for (const entry of group.entries) {
+        const hasTerms = entry.texts.length > 0 || entry.file !== undefined || entry.terms !== undefined;
+        expect([entry.name, hasTerms]).toEqual([entry.name, true]);
+        const empty = entry.texts.filter((index) => (data!.texts[index] ?? '').trim().length === 0);
+        expect([entry.name, empty]).toEqual([entry.name, []]);
+      }
+    }
+    // Vite's module preload polyfill is compiled into the main chunk: its package's license must ship.
+    const vite = JSON.parse(readFileSync(join(packageDir('vite'), 'package.json'), 'utf8')) as { name: string };
+    const viteEntry = data!.groups.flatMap((group) => group.entries).find((entry) => entry.name === vite.name);
+    expect(viteEntry?.note).toContain('vite/modulepreload-polyfill.js');
+    const viteText = (viteEntry?.texts ?? []).map((index) => data!.texts[index]).join('\n');
+    expect(viteText).toContain('Copyright (c) 2019-present, VoidZero Inc. and Vite contributors');
+    const text = readFileSync(textPath, 'utf8');
+    expect(text.startsWith('Third-party software in Portato')).toBe(true);
+    expect(text).toContain('Copyright (c) 2015 FichteFoll');
+    expect(entryCount(data!.groups)).toBeGreaterThan(100);
+    // The texts reach the page only by fetch: none is compiled into the main chunk.
+    expect(servedBundle()).not.toContain('Copyright (c) 2015 FichteFoll');
+  });
+
+  // markstream's optional peers load by `import()` and must stay inlined, so the page is one main chunk; the
+  // highlighter's grammars live only in its worker, which is one chunk too. pdf.js's own scripts ship as copies.
+  it('stays inside the size caps: one main JS chunk, one worker chunk, the pdf.js scripts and one stylesheet', () => {
+    const main = servedFile('<script type="module"', 'src');
+    const worker = workerFile();
+    const pdfjs = pdfjsScripts();
+    expect(pdfjs).toContain(`${pdfjsBase()}/${PDFJS_WORKER}`);
+    expect(shippedScripts()).toEqual([underWeb(main.path), underWeb(worker.path), ...pdfjs].sort());
     const sheets = assetNames().filter((name) => endsWith(name, '.css'));
-    expect(scripts).toHaveLength(1);
     expect(sheets).toHaveLength(1);
-    expect(statSync(join(assetsDir, scripts[0]!)).size).toBeLessThanOrEqual(JS_CAP_BYTES);
+    expect(main.text).toContain(`/assets/${worker.name}`);
+    expect(statSync(main.path).size).toBeLessThanOrEqual(JS_CAP_BYTES);
+    expect(statSync(worker.path).size).toBeLessThanOrEqual(WORKER_CAP_BYTES);
     expect(statSync(servedStyles().path).size).toBeLessThanOrEqual(CSS_CAP_BYTES);
   });
 });

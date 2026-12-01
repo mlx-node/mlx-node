@@ -1,0 +1,105 @@
+/* Tiers. The block has one column, two from 560 px and six from 880 px. This bento moves two to 720 and has twelve
+   from 1020 (7 + 5 columns a row), so a regular cell is never narrower than 291 px in a tier: 0.75 of the widest
+   regular sheet (Memory, 388). Below that the app's text would be too small to read. At 1440 the 7 + 5 rows give the
+   regular cells 440 px, where the block's own 4 + 2 rows gave them 349. The block names its own container `bento`.
+   The selectors name the block's own grid (section > .inner > ul) so they never reach a list inside a picture. */
+@container bento (min-width: 560px) and (max-width: 719.98px) {
+  .bento > div > ul {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bento > div > ul > li[data-size] {
+    grid-column: auto;
+  }
+}
+
+@container bento (min-width: 880px) and (max-width: 1019.98px) {
+  .bento > div > ul {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .bento > div > ul > li[data-size] {
+    grid-column: span 1;
+  }
+  .bento > div > ul > li[data-size='wide'] {
+    grid-column: span 2;
+  }
+}
+
+/* In the two-column tier the sixth cell would sit alone in its row, so it takes the whole row. */
+@container bento (min-width: 720px) and (max-width: 1019.98px) {
+  .bento > div > ul > li:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+/* From 1020 the three rows are 7 + 5 columns of 12, so every cell has a neighbor. Under 1020 the chart's box would be
+   narrower than 524 px (the speculation cell then draws the draft tile beside the tall Memory card), so the tier
+   starts there. */
+@container bento (min-width: 1020px) {
+  .bento > div > ul {
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+  }
+  .bento > div > ul > li[data-size] {
+    grid-column: span 5;
+  }
+  .bento > div > ul > li[data-size='wide'] {
+    grid-column: span 7;
+  }
+  .bento > div > ul > li:last-child {
+    grid-column: span 5;
+  }
+}
+
+/* Two frames, not three: the cell and the app's own card. The picture area runs to the cell's edges (the cell keeps
+   its border and clips its corners), and the cell's text sits under it with the cell's own padding. */
+.bento > div > ul > li {
+  gap: 0;
+  padding: 0;
+}
+.bento > div > ul > li > div:first-child {
+  padding: 0;
+  place-items: stretch;
+}
+.bento > div > ul > li > div:last-child {
+  padding: var(--space-4) var(--space-5) var(--space-5);
+}
+
+/* The panel: the page background, with a hairline under it, and the component centered on it. Its background is the
+   site's --background, which has the app's --background values in both themes (Arc's foundation in both), so the
+   panel is the app's own surface. On a phone the panel's padding is smaller, so the picture is drawn larger. */
+.panel {
+  display: grid;
+  min-width: 0;
+  align-items: center;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: var(--space-5);
+  background: var(--background);
+}
+
+@container bento (max-width: 520px) {
+  .panel {
+    padding: var(--space-3);
+  }
+  .bento > div > ul > li > div:last-child {
+    padding: var(--space-3) var(--space-4) var(--space-4);
+  }
+}
+
+/* Speculation: the chart is a fixed 698 px sheet, so under 524 px of picture width (a scale under 0.75) the cell
+   shows the Speculation tab's draft tile instead. Both are in the HTML; the cell's own width picks one. */
+.spec {
+  container: spec / inline-size;
+  width: 100%;
+}
+
+.chart {
+  display: none;
+}
+
+@container spec (min-width: 524px) {
+  .tile {
+    display: none;
+  }
+  .chart {
+    display: block;
+  }
+}

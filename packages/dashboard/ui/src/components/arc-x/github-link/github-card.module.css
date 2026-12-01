@@ -1,0 +1,174 @@
+/* The content of Arc's hover card surface, laid out as github.com's hover card. */
+.card {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+.card p {
+  margin: 0;
+}
+
+.top {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-2);
+}
+
+.repo {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.badges {
+  display: flex;
+  flex: none;
+  gap: var(--space-1);
+}
+
+.head {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+/* One line box tall and centred on the title's first line. */
+.icon {
+  width: 1rem;
+  height: calc(var(--leading-body) * 1em);
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.icon[data-tone='success'] {
+  color: var(--success);
+}
+
+.icon[data-tone='violet'] {
+  color: var(--tone-violet);
+}
+
+.icon[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.icon[data-tone='warning'] {
+  color: var(--warning);
+}
+
+.icon[data-tone='muted'] {
+  color: var(--text-muted);
+}
+
+.title {
+  min-width: 0;
+  color: var(--foreground);
+}
+
+.titleText {
+  font-weight: 500;
+}
+
+/* `#886`, a GHSA id or a sha: one word, never broken. */
+.id {
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.code {
+  font-family: var(--font-code);
+  font-size: calc(1em * 12 / 13);
+  letter-spacing: 0;
+}
+
+.excerpt {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-secondary);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* GitHub's label color is data: it paints the dot only, the words stay in the theme's colors. */
+.label {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.label > bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.label::before {
+  width: 0.5rem;
+  height: 0.5rem;
+  flex: none;
+  border-radius: var(--radius-pill);
+  background: var(--label-color, var(--text-muted));
+  box-shadow: inset 0 0 0 1px var(--border);
+  content: '';
+}
+
+.foot {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+
+.meta,
+.lines {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.added {
+  color: var(--success);
+}
+
+.removed {
+  color: var(--danger);
+}
+
+.note {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

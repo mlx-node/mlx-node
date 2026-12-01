@@ -597,8 +597,14 @@ impl MuseGlimmerInner {
             .count() as u32;
         // Hard cap from the live device: kernel limit, work tiles,
         // temporary-storage headroom and buffer length (0 = unavailable).
-        let max_stripes =
-            unsafe { mlx_sys::mlx_paged_grouped_d128_max_stripes(context, global_layers) };
+        let max_stripes = unsafe {
+            mlx_sys::mlx_paged_grouped_d128_max_stripes(
+                context,
+                global_layers,
+                text.num_attention_heads as u32,
+                text.num_key_value_heads as u32,
+            )
+        };
         let stripes = crate::engine::decode_tuning::grouped_partition_stripes(
             context,
             text.num_attention_heads as u32,
@@ -1018,6 +1024,7 @@ impl MuseGlimmerEmitter {
             cached_tokens: None,
             performance: None,
             is_reasoning: Some(false),
+            prompt_parts: None,
         }));
     }
 }
@@ -1095,6 +1102,7 @@ impl StreamEmitter for MuseGlimmerEmitter {
             cached_tokens: Some(result.cached_tokens),
             performance: result.performance.clone(),
             is_reasoning: None,
+            prompt_parts: None,
         }));
     }
 }
@@ -1268,6 +1276,20 @@ impl ChatBackend for MuseGlimmerInner {
 
     fn family_name(&self) -> &'static str {
         "muse_glimmer"
+    }
+
+    fn render_prompt_counted(
+        &self,
+        tok: &Qwen3Tokenizer,
+        messages: &[crate::tokenizer::ChatMessage],
+        config: &crate::engine::types::ChatConfig,
+        preserve_thinking: bool,
+    ) -> Result<(
+        Vec<u32>,
+        Vec<u32>,
+        Option<crate::engine::prompt_parts::PendingPromptParts>,
+    )> {
+        crate::engine::backend::render_jinja_counted(tok, messages, config, preserve_thinking)
     }
 
     fn set_turn_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {

@@ -712,6 +712,9 @@ pub(crate) struct RetryClock {
 pub(crate) struct SpeculativeRowResult {
     pub verified_tokens: u32,
     pub generated_tokens: Vec<u32>,
+    /// True when this decode step ran a single-row verify tree (up to
+    /// `MAX_TREE_NODES = 16` nodes) rather than the planned 1D chain.
+    pub tree_verified: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2527,8 +2530,13 @@ impl<P, Exclusive, Barrier> Scheduler<P, Exclusive, Barrier> {
                     ));
                 }
             } else if let Some(spec) = &output.speculative {
+                let max_verified = if spec.tree_verified {
+                    planned.num_tokens.max(16)
+                } else {
+                    planned.num_tokens
+                };
                 if planned.kind != StepKind::Decode
-                    || spec.verified_tokens > planned.num_tokens
+                    || spec.verified_tokens > max_verified
                     || output.num_computed_tokens > spec.verified_tokens
                     || output.generated_token.is_some()
                     || (!output.finished
@@ -2842,6 +2850,7 @@ mod tests {
                     speculative: Some(SpeculativeRowResult {
                         verified_tokens: row.num_tokens,
                         generated_tokens: vec![9],
+                        tree_verified: false,
                     }),
                     finished: false,
                     allocation_blocked: false,
@@ -2874,6 +2883,7 @@ mod tests {
                     speculative: Some(SpeculativeRowResult {
                         verified_tokens: row.num_tokens,
                         generated_tokens: vec![9, 10],
+                        tree_verified: false,
                     }),
                     finished: false,
                     allocation_blocked: false,
@@ -4844,5 +4854,107 @@ mod tests {
             "context_length_exceeded: requested 9000 tokens, paged cache capacity is 8192 tokens"
         ));
         assert!(!is_paged_allocation_blocked("unrelated model error"));
+    }
+
+    #[test]
+    fn tree_verified_speculative_result_allows_up_to_16_nodes_without_relaxing_1d() {
+        let mut scheduler = Scheduler::<_, (), ()>::new(2, 16).unwrap();
+        let mut row = turn(1, 4, &[4], None);
+        row.status = TurnStatus::Running;
+        row.token_history.push(8);
+        row.num_tokens += 1;
+        row.decode_draft_allowance = 7; // planned.num_tokens = 8
+        scheduler.running.push(row);
+
+        let plan = scheduler.build_plan(None);
+        assert_eq!(plan.rows.len(), 1);
+        assert_eq!(plan.rows[0].num_tokens, 8);
+
+        // 1D (`tree_verified: false`) must still reject `verified_tokens > planned.num_tokens`.
+        let rejected_1d = StepResult {
+            rows: vec![RowStepResult {
+                seq_id: 1,
+                num_computed_tokens: 9,
+                generated_token: None,
+                speculative: Some(SpeculativeRowResult {
+                    verified_tokens: 12,
+                    generated_tokens: (10..19).collect(),
+                    tree_verified: false,
+                }),
+                finished: false,
+                allocation_blocked: false,
+                prefill_micros: 0,
+                prefill_in_flight: false,
+            }],
+            executed_decode_batch: 1,
+            executed_greedy_epilogue_batch: 0,
+            rows_alloc_evicted: 0,
+            prefill_wall_micros: 0,
+            decode_wall_micros: 0,
+        };
+        assert!(
+            scheduler.apply_result(&plan, rejected_1d).is_err(),
+            "1D speculative row must reject verified_tokens > planned.num_tokens"
+        );
+
+        // Tree (`tree_verified: true`) must still reject `verified_tokens > 16`.
+        let rejected_over_16 = StepResult {
+            rows: vec![RowStepResult {
+                seq_id: 1,
+                num_computed_tokens: 10,
+                generated_token: None,
+                speculative: Some(SpeculativeRowResult {
+                    verified_tokens: 17,
+                    generated_tokens: (10..20).collect(),
+                    tree_verified: true,
+                }),
+                finished: false,
+                allocation_blocked: false,
+                prefill_micros: 0,
+                prefill_in_flight: false,
+            }],
+            executed_decode_batch: 1,
+            executed_greedy_epilogue_batch: 0,
+            rows_alloc_evicted: 0,
+            prefill_wall_micros: 0,
+            decode_wall_micros: 0,
+        };
+        assert!(
+            scheduler.apply_result(&plan, rejected_over_16).is_err(),
+            "tree_verified row must still reject verified_tokens > MAX_TREE_NODES (16)"
+        );
+
+        // Tree (`tree_verified: true`) accepts `verified_tokens = 16` with `num_computed_tokens = 11`
+        // while keeping `decode_draft_allowance = 7` untouched.
+        let accepted_tree = StepResult {
+            rows: vec![RowStepResult {
+                seq_id: 1,
+                num_computed_tokens: 11,
+                generated_token: None,
+                speculative: Some(SpeculativeRowResult {
+                    verified_tokens: 16,
+                    generated_tokens: (100..111).collect(),
+                    tree_verified: true,
+                }),
+                finished: false,
+                allocation_blocked: false,
+                prefill_micros: 0,
+                prefill_in_flight: false,
+            }],
+            executed_decode_batch: 1,
+            executed_greedy_epilogue_batch: 0,
+            rows_alloc_evicted: 0,
+            prefill_wall_micros: 0,
+            decode_wall_micros: 0,
+        };
+        scheduler
+            .apply_result(&plan, accepted_tree)
+            .expect("tree_verified row with <= 16 verified nodes must succeed");
+        let after = &scheduler.running()[0];
+        assert_eq!(after.num_computed_tokens, 15);
+        assert_eq!(after.num_tokens, 16);
+        assert_eq!(after.decode_draft_allowance, 7);
+        assert_eq!(after.token_history.len(), 16);
+        assert_eq!(after.token_history.last(), Some(&110));
     }
 }

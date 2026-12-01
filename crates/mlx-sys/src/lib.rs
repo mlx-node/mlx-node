@@ -1823,8 +1823,9 @@ unsafe extern "C-unwind" {
         output_f32: bool,
     ) -> *mut mlx_array;
 
-    /// End-to-end fused LoopController (`down + up_blend + rms_norm_from_sq`) in 1 MLX primitive
-    /// with persistent per-stream scratch. When `split_outputs == true` (`S == 3`), writes 3 direct
+    /// End-to-end fused LoopController (`down + fused atomic up_blend_norm`) in 1 MLX primitive
+    /// with persistent per-stream scratch and slice-free `msg_stream_offset` indexing into
+    /// batched cross-pass message banks. When `split_outputs == true` (`S == 3`), writes 3 direct
     /// `[T, D]` outputs `(out_0, out_1, out_2)` with zero slice/squeeze view nodes; when `false`,
     /// writes 1 output into `out_0`.
     #[allow(clippy::too_many_arguments)]
@@ -1838,6 +1839,7 @@ unsafe extern "C-unwind" {
         norm_eps: f32,
         output_f32: bool,
         split_outputs: bool,
+        msg_stream_offset: u32,
         out_0: *mut *mut mlx_array,
         out_1: *mut *mut mlx_array,
         out_2: *mut *mut mlx_array,
@@ -1862,6 +1864,47 @@ unsafe extern "C-unwind" {
         out_y: *mut *mut mlx_array,
         out_history: *mut *mut mlx_array,
         out_tape: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Fused `o_proj` (Sym-Q8_0 when `scales != null`, else BF16), static k=4 ragged ShortConv,
+    /// optional FP32 residual epilogue, Q=1 MLP Block AttnRes (+ optional FFN RMSNorm) over
+    /// `[frozen_sources..., y_out]`, and optional pre-conv tape output in 1 MLX primitive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_inkling2_oproj_sconv_k4_ragged_attn_res(
+        y: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        conv_weight: *mut mlx_array,
+        cu_seqlens: *mut mlx_array,
+        res_a: *mut mlx_array,
+        hists: *const *mut mlx_array,
+        num_seqs: u32,
+        packed_hist: bool,
+        tree_rows: *mut mlx_array,
+        frozen_sources: *const *mut mlx_array,
+        num_frozen: u32,
+        query: *mut mlx_array,
+        norm_weight: *mut mlx_array,
+        attn_res_eps: f32,
+        norm_eps: f32,
+        attn_res_output_f32: bool,
+        out_y: *mut *mut mlx_array,
+        out_history: *mut *mut mlx_array,
+        out_attn_res: *mut *mut mlx_array,
+        out_tape: *mut *mut mlx_array,
+    ) -> bool;
+
+    /// Batched k=4 ShortConv rollback tape commit on Metal (1 MLX primitive for up to `128`
+    /// streams, chunked into <= 8-stream concurrent dispatches): reads strided `rows_in[s]`
+    /// (`[T, C]` BF16) and `hists_in[s]` (`[3, C]` BF16) and writes contiguous `[3, C]` BF16
+    /// outputs into `hists_out[s]`.
+    pub fn mlx_inkling2_commit_short_conv_tapes(
+        hists_in: *const *mut mlx_array,
+        rows_in: *const *mut mlx_array,
+        n_streams: usize,
+        accepted_nodes: *mut mlx_array,
+        contiguous_keep: i32,
+        hists_out: *mut *mut mlx_array,
     ) -> bool;
 
     /// Fused Inkling2 multi-sequence ragged k=4 ShortConv + optional FP32 residual epilogue.
@@ -2646,8 +2689,14 @@ unsafe extern "C-unwind" {
     pub fn mlx_paged_grouped_d512_test_probe_reset();
     pub fn mlx_paged_grouped_d512_test_probe_count() -> u64;
 
-    /// Maximum legal D128 partitions under live pipeline, storage and context limits.
-    pub fn mlx_paged_grouped_d128_max_stripes(context: u32, attention_layers: u32) -> u32;
+    /// Maximum legal D128 partitions under live pipeline, storage and context limits
+    /// for the specified `(num_q_heads, num_kv_heads)` geometry.
+    pub fn mlx_paged_grouped_d128_max_stripes(
+        context: u32,
+        attention_layers: u32,
+        num_q_heads: u32,
+        num_kv_heads: u32,
+    ) -> u32;
 
     /// Return 1 when the canonical direct-read D512 Metal pipeline, reducer,
     /// and threadgroup limits
@@ -4670,6 +4719,13 @@ unsafe extern "C" {
         stage: i32,
     ) -> *mut mlx_array;
     pub fn mlx_splash_moe(
+        inputs: *const *mut mlx_array,
+        count: usize,
+        formats: *const u32,
+        top_k: i32,
+        normalize: bool,
+    ) -> *mut mlx_array;
+    pub fn mlx_splash_moe_routed(
         inputs: *const *mut mlx_array,
         count: usize,
         formats: *const u32,
