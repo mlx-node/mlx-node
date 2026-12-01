@@ -15,15 +15,16 @@ bool available();
 std::optional<array> grouped_routed_shared(const std::vector<array> &inputs);
 } // namespace mlx::core::qwen4_moe
 
-namespace {
-using mlx::core::metal::native_bf16_silu_table;
-using mlx::core::quantized_preamble::qmv_header;
+namespace mlx_node_internal {
+std::optional<mlx::core::array> qwen4_hc_down_act_aot(
+    const mlx::core::array &x, const mlx::core::array &w,
+    const mlx::core::array &scales, const mlx::core::array &biases);
 
 // A native sigmoid can choose a different exponential approximation from
 // metal::precise::exp at a BF16 halfway point (for example -6.84375).
 // Generate all 65536 BF16 results with the same compiled primitive used by
 // sigmoid_mul, then reuse this immutable 128 KiB table in the fused kernels.
-const array &native_bf16_sigmoid_table() {
+const array &qwen4_native_bf16_sigmoid_table() {
   static const array table = [] {
     std::vector<uint16_t> bits(65536);
     for (size_t i = 0; i < bits.size(); ++i)
@@ -43,6 +44,15 @@ const array &native_bf16_sigmoid_table() {
     return result;
   }();
   return table;
+}
+} // namespace mlx_node_internal
+
+namespace {
+using mlx::core::metal::native_bf16_silu_table;
+using mlx::core::quantized_preamble::qmv_header;
+
+inline const array &native_bf16_sigmoid_table() {
+  return mlx_node_internal::qwen4_native_bf16_sigmoid_table();
 }
 
 const std::string &expert_header() {
@@ -560,6 +570,9 @@ extern "C" mlx_array *mlx_qwen4_decode_mixer_act(mlx_array *input,
     const auto &b = *reinterpret_cast<array *>(biases);
     if (!mixer_act_admits(x, w, s, b, 1))
       return nullptr;
+    if (auto aot = mlx_node_internal::qwen4_hc_down_act_aot(x, w, s, b)) {
+      return reinterpret_cast<mlx_array *>(new array(std::move(*aot)));
+    }
     return mixer_act_run(x, w, s, b);
   } catch (const std::exception &e) {
     std::cerr << "Qwen4 reference decode mixer activation: " << e.what()
@@ -583,6 +596,9 @@ extern "C" mlx_array *mlx_qwen4_decode_mixer_act_rows(mlx_array *input,
     const auto &b = *reinterpret_cast<array *>(biases);
     if (!mixer_act_admits(x, w, s, b, 16))
       return nullptr;
+    if (auto aot = mlx_node_internal::qwen4_hc_down_act_aot(x, w, s, b)) {
+      return reinterpret_cast<mlx_array *>(new array(std::move(*aot)));
+    }
     return mixer_act_run(x, w, s, b);
   } catch (const std::exception &e) {
     std::cerr << "Qwen4 row-batched mixer activation: " << e.what()
@@ -752,6 +768,11 @@ extern "C" mlx_array *mlx_qwen4_routed_shared_experts(mlx_array *const *inputs,
     if (count != 22 || !collect_arrays(inputs, count, a) ||
         !routed_shared_admits(a, 1))
       return nullptr;
+    if (mlx::core::qwen4_moe::available()) {
+      if (auto grouped = mlx::core::qwen4_moe::grouped_routed_shared(a)) {
+        return reinterpret_cast<mlx_array *>(new array(std::move(*grouped)));
+      }
+    }
     a.push_back(native_bf16_sigmoid_table());
     return reinterpret_cast<mlx_array *>(
         new array(routed_shared_default()(a)[0]));
@@ -762,21 +783,24 @@ extern "C" mlx_array *mlx_qwen4_routed_shared_experts(mlx_array *const *inputs,
   return nullptr;
 }
 
-// Same inputs for up to sixteen rows: x [1,R,2560], ids [10R], scores 10R,
-// gate [1,R,1]. Row j carries the bits of the single-row entry on row j.
+// Same inputs for up to thirty-two rows: x [1,R,2560], ids [10R], scores 10R,
+// gate [1,R,1]. Routes M = 1..=32 directly through AOT `Qwen4GroupedMoe`
+// (zero JIT CB-size splits on both NAX and non-NAX Apple GPUs).
 extern "C" mlx_array *
 mlx_qwen4_routed_shared_experts_rows(mlx_array *const *inputs, size_t count) {
 #ifdef MLX_NODE_METAL_ENABLED
   try {
     std::vector<array> a;
     if (count != 22 || !collect_arrays(inputs, count, a) ||
-        !routed_shared_admits(a, 16))
+        !routed_shared_admits(a, 32))
       return nullptr;
-    if (a[0].shape(1) >= 5 && mlx::core::qwen4_moe::available()) {
+    if (mlx::core::qwen4_moe::available()) {
       if (auto grouped = mlx::core::qwen4_moe::grouped_routed_shared(a)) {
         return reinterpret_cast<mlx_array *>(new array(std::move(*grouped)));
       }
     }
+    if (a[0].shape(1) > 16)
+      return nullptr;
     a.push_back(native_bf16_sigmoid_table());
     return reinterpret_cast<mlx_array *>(
         new array(routed_shared_default()(a)[0]));

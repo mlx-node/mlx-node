@@ -10,17 +10,21 @@ use crate::engine::types::{ChatConfig, ChatResult};
 use decoder::{ChosenRows, DraftRecord, next_verify_rows};
 use std::collections::BTreeSet;
 
-const PRIOR: [f64; 3] = [0.981, 0.952, 0.941];
+const PRIOR: [f64; 7] = [0.981, 0.952, 0.941, 0.930, 0.920, 0.910, 0.900];
 const ALPHA: f64 = 0.12;
+
+fn pad7(prefix: [f64; 3]) -> [f64; 7] {
+    [prefix[0], prefix[1], prefix[2], 0.0, 0.0, 0.0, 0.0]
+}
 
 fn moved(rate: f64, label: f64) -> f64 {
     (1.0 - ALPHA) * rate + ALPHA * label
 }
 
-/// The rule's rows: never below one, never above the ceiling or four; the
+/// The rule's rows: never below one, never above the ceiling or eight; the
 /// same inputs give the same rows and leave the record as it was; then the
 /// table of the rule's answers and of the record's labels.
-/// MUTATION: the rule counts the anchor twice (rows above 4) → red (the
+/// MUTATION: the rule counts the anchor twice (rows above 8) → red (the
 /// bounds).
 /// MUTATION: the rule ignores the confidence → red (a confident proposal).
 #[test]
@@ -33,7 +37,7 @@ fn the_rows_are_a_pure_function_of_confidence_and_record() {
             for &c in &levels {
                 for confidence in &confidences {
                     for ceiling in 1..=8 {
-                        let record = DraftRecord::with_kept([a, b, c]);
+                        let record = DraftRecord::with_kept(pad7([a, b, c]));
                         let confidence = confidence.as_ref().map(|v| v.as_slice());
                         let rows = next_verify_rows(confidence, &record, ceiling);
                         assert!(
@@ -48,7 +52,7 @@ fn the_rows_are_a_pure_function_of_confidence_and_record() {
                         );
                         assert_eq!(
                             record,
-                            DraftRecord::with_kept([a, b, c]),
+                            DraftRecord::with_kept(pad7([a, b, c])),
                             "the rule leaves the record"
                         );
                         seen.insert(rows);
@@ -64,58 +68,71 @@ fn the_rows_are_a_pure_function_of_confidence_and_record() {
     );
 
     let nan = [f32::NAN];
-    let table: [(Option<&[f32]>, [f64; 3], usize, usize, &str); 15] = [
+    let table: [(Option<&[f32]>, [f64; 7], usize, usize, &str); 16] = [
         (None, PRIOR, 4, 4, "a turn's start"),
+        (None, PRIOR, 8, 8, "a turn's start at full M=8"),
         (None, PRIOR, 3, 3, "a turn's start, ceiling 3"),
         (None, PRIOR, 2, 2, "a turn's start, ceiling 2"),
         (None, PRIOR, 1, 1, "a turn's start, ceiling 1"),
-        (None, [0.0; 3], 4, 1, "a draft the target never keeps"),
+        (None, [0.0; 7], 4, 1, "a draft the target never keeps"),
         (
             None,
-            [0.5, 0.95, 0.95],
+            pad7([0.5, 0.95, 0.95]),
             4,
             4,
             "deep rows pay where two do not",
         ),
-        (None, [0.5, 0.95, 0.95], 2, 1, "the same at a ceiling of 2"),
-        (None, [0.55, 0.0, 0.0], 4, 1, "below the two-row break-even"),
+        (
+            None,
+            pad7([0.5, 0.95, 0.95]),
+            2,
+            1,
+            "the same at a ceiling of 2",
+        ),
+        (
+            None,
+            pad7([0.55, 0.0, 0.0]),
+            4,
+            1,
+            "below the two-row break-even",
+        ),
         (
             Some(&[1.0][..]),
-            [0.55, 0.0, 0.0],
+            pad7([0.55, 0.0, 0.0]),
             4,
             2,
             "a confident proposal",
         ),
         (
             Some(&[0.0][..]),
-            [0.55, 0.0, 0.0],
+            pad7([0.55, 0.0, 0.0]),
             4,
             1,
             "an unsure proposal",
         ),
         (
             Some(&nan[..]),
-            [0.55, 0.0, 0.0],
+            pad7([0.55, 0.0, 0.0]),
             4,
             1,
             "a confidence out of 0..1",
         ),
         (
             Some(&[1.0; 3][..]),
-            [0.8, 0.7, 0.0],
+            pad7([0.8, 0.7, 0.0]),
             4,
             3,
             "confident, two kept",
         ),
         (
             Some(&[0.0; 3][..]),
-            [0.8, 0.7, 0.0],
+            pad7([0.8, 0.7, 0.0]),
             4,
             1,
             "unsure, two kept",
         ),
-        (None, [0.8, 0.7, 0.0], 4, 3, "no confidence, two kept"),
-        (None, [1.0; 3], 8, 4, "a ceiling past the verify's rows"),
+        (None, pad7([0.8, 0.7, 0.0]), 4, 3, "no confidence, two kept"),
+        (None, [1.0; 7], 12, 8, "a ceiling past the verify's rows"),
     ];
     for (confidence, kept, ceiling, want, what) in table {
         assert_eq!(
@@ -131,7 +148,7 @@ fn the_rows_are_a_pure_function_of_confidence_and_record() {
         rows
     };
     let block = [10, 11, 12, 13, 14, 15, 16];
-    let labels: [(Vec<u32>, u32, [f64; 3], &str); 6] = [
+    let labels: [(Vec<u32>, u32, [f64; 7], &str); 6] = [
         (
             history(&[10, 11]),
             99,
@@ -139,6 +156,10 @@ fn the_rows_are_a_pure_function_of_confidence_and_record() {
                 moved(PRIOR[0], 1.0),
                 moved(PRIOR[1], 1.0),
                 moved(PRIOR[2], 0.0),
+                PRIOR[3],
+                PRIOR[4],
+                PRIOR[5],
+                PRIOR[6],
             ],
             "two kept, the third refused",
         ),
@@ -149,19 +170,39 @@ fn the_rows_are_a_pure_function_of_confidence_and_record() {
                 moved(PRIOR[0], 1.0),
                 moved(PRIOR[1], 1.0),
                 moved(PRIOR[2], 1.0),
+                PRIOR[3],
+                PRIOR[4],
+                PRIOR[5],
+                PRIOR[6],
             ],
             "two kept, the target's pick is the third",
         ),
         (
             history(&[]),
             10,
-            [moved(PRIOR[0], 1.0), PRIOR[1], PRIOR[2]],
+            [
+                moved(PRIOR[0], 1.0),
+                PRIOR[1],
+                PRIOR[2],
+                PRIOR[3],
+                PRIOR[4],
+                PRIOR[5],
+                PRIOR[6],
+            ],
             "one row: the target's pick is the first",
         ),
         (
             history(&[]),
             77,
-            [moved(PRIOR[0], 0.0), PRIOR[1], PRIOR[2]],
+            [
+                moved(PRIOR[0], 0.0),
+                PRIOR[1],
+                PRIOR[2],
+                PRIOR[3],
+                PRIOR[4],
+                PRIOR[5],
+                PRIOR[6],
+            ],
             "one row: the first refused",
         ),
         (
@@ -171,8 +212,8 @@ fn the_rows_are_a_pure_function_of_confidence_and_record() {
             "the row no longer holds the anchor",
         ),
         (
-            history(&[10, 11, 12, 13]),
-            14,
+            history(&[10, 11, 12, 13, 14, 15, 16, 17]),
+            18,
             PRIOR,
             "more rows than one verify keeps",
         ),
@@ -381,8 +422,8 @@ fn every_row_choice_gives_the_plain_text() {
         (
             "the rule",
             rule_config(MAX_NEW, None),
-            4,
-            &[1, 2, 3, 4],
+            decoder::DRAFT_VERIFY_ROWS,
+            &[1, 2, 3, 8],
             plain.text.as_str(),
             plain.finish.as_str(),
         ),

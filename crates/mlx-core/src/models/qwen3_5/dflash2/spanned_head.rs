@@ -24,6 +24,17 @@ pub(super) const QWEN38_SPANNED_LOW_END: i64 = 98_304;
 pub(super) const QWEN38_SPANNED_HIGH_START: i64 = 248_032;
 pub(super) const QWEN38_SPANNED_TAIL_TILE_START: i64 = 248_000;
 
+/// Splash `kQwenDraftVocabulary` for Qwen3.8-Flash-Next (`vocab_size == 248_320`):
+/// `[0..148_288) U [248_000..248_320)` — 148,608 rows (59.8% of vocab), both
+/// spans 64-aligned (`tail_skip_front = 0`, `tail_tile_len = 320`), covering
+/// English + code + Chinese + chat/tool/thinking special tokens. Overridable
+/// via `MLX_DFLASH2_SPANNED_LOW_END` (e.g. `98304` for EN/code-only turns).
+pub(crate) const QWEN4_FLASH_NEXT_SPANNED_LOW_END: i64 = 148_288;
+pub(crate) const QWEN4_FLASH_NEXT_SPANNED_TAIL_START: i64 = 248_000;
+/// Splash `DFlashDraft::kVocabularyWindow`: sliding window of recent tokens
+/// checked to decide narrow spanned vs full wide draft vocabulary.
+pub(crate) const SPANNED_VOCAB_WINDOW: usize = 64;
+
 /// Adaptive spanned draft vocabulary for Inkling-2-Mini o200k
 /// (`vocab_size == 201,024`, `valid_vocab_size == 200,058`):
 /// - `[0, low_end)`: top BPE tokens (`131,072 = 2048 * 64` by default,
@@ -130,6 +141,56 @@ pub(super) fn inkling2_spanned_low_end() -> i64 {
         }
         resolved
     })
+}
+
+pub(crate) fn parse_qwen4_spanned_low_end(raw: Option<&str>) -> i64 {
+    if let Some(val) = raw
+        && let Ok(parsed) = val.trim().parse::<i64>()
+        && (64..QWEN4_FLASH_NEXT_SPANNED_TAIL_START).contains(&parsed)
+        && parsed % 64 == 0
+    {
+        return parsed;
+    }
+    QWEN4_FLASH_NEXT_SPANNED_LOW_END
+}
+
+fn qwen4_spanned_low_end() -> i64 {
+    static LOW_END: OnceLock<i64> = OnceLock::new();
+    *LOW_END.get_or_init(|| {
+        let raw = std::env::var("MLX_DFLASH2_SPANNED_LOW_END").ok();
+        let resolved = parse_qwen4_spanned_low_end(raw.as_deref());
+        if let Some(val) = raw
+            && val.trim().parse::<i64>().ok() != Some(resolved)
+        {
+            tracing::warn!(
+                "Ignoring invalid MLX_DFLASH2_SPANNED_LOW_END='{}' (expected 64-aligned value in 64..{}); using {}",
+                val,
+                QWEN4_FLASH_NEXT_SPANNED_TAIL_START,
+                resolved,
+            );
+        }
+        resolved
+    })
+}
+
+/// Build Splash's Qwen3.8-Flash-Next spanned draft vocabulary layout:
+/// `[0..low_end) U [248_000..248_320)` (`low_end = 148_288` by default,
+/// overridable via `MLX_DFLASH2_SPANNED_LOW_END`).
+pub(crate) fn qwen4_flash_next_spanned_layout(low_end_override: Option<i64>) -> SpannedVocabLayout {
+    let low_end = low_end_override
+        .filter(|&v| (64..QWEN4_FLASH_NEXT_SPANNED_TAIL_START).contains(&v) && v % 64 == 0)
+        .unwrap_or_else(qwen4_spanned_low_end);
+    SpannedVocabLayout {
+        vocab_size: QWEN38_SPANNED_VOCAB_SIZE,
+        valid_vocab_size: QWEN38_SPANNED_VOCAB_SIZE,
+        low_end,
+        high_start: QWEN4_FLASH_NEXT_SPANNED_TAIL_START,
+        tail_tile_start: QWEN4_FLASH_NEXT_SPANNED_TAIL_START,
+        tail_tile_end: QWEN38_SPANNED_VOCAB_SIZE,
+        tail_skip_front: 0,
+        tail_keep_end: QWEN38_SPANNED_VOCAB_SIZE - QWEN4_FLASH_NEXT_SPANNED_TAIL_START,
+        id_shift: (QWEN4_FLASH_NEXT_SPANNED_TAIL_START - low_end) as i32,
+    }
 }
 
 pub(super) fn spanned_vocab_layout_for(
@@ -258,6 +319,103 @@ pub(super) struct SpannedDraftHeads {
     tail: QuantizedLinear,
 }
 
+/// Project a quantized draft head slice without triggering MLX's FP32 sidecar
+/// promotion on Metal affine Q8_0 g32 weights (`Float16` scales/biases with
+/// `BFloat16` activations, e.g. `qwen4_exp` zero-RAM spanned Q8_0 fallback).
+/// Routes `a4g64@t64` and non-Q8 projections straight to `ql.forward(hidden)`.
+fn forward_quantized_head_metal_aware(ql: &QuantizedLinear, hidden: &MxArray) -> Result<MxArray> {
+    if !crate::accelerator::cuda_ops_available()
+        && crate::accelerator::metal_ops_available()
+        && !ql.is_kquant_tiled()
+        && ql.grouped_moe_plain_projection()
+        && ql.mode() == "affine"
+        && ql.bits() == 8
+        && ql.group_size() == 32
+        && hidden.dtype()? == DType::BFloat16
+        && ql.get_scales().dtype()? == DType::Float16
+        && let Some(biases) = ql.get_biases()
+        && biases.dtype()? == DType::Float16
+    {
+        let w = ql.get_weight();
+        let s = ql.get_scales();
+        let shape = hidden.shape()?;
+        let k = shape.last().copied().unwrap_or(0);
+        let rows = if k > 0 { hidden.size()? as i64 / k } else { 0 };
+        let n = w.shape_at(0)?;
+        if rows == 1
+            && let Some(out) = crate::kernels::qwen4::metal::dense_decode(hidden, w, s, biases)?
+        {
+            return Ok(out);
+        }
+        let use_nax = (5..=16).contains(&rows) && (n > 1024 || (n == 1024 && rows > 8));
+        if use_nax
+            && crate::engine::persistence::compiled_forward_backend_available()
+            && let Some(out) = crate::kernels::qwen4::metal::dense_nax(hidden, w, s, biases)?
+        {
+            return Ok(out);
+        }
+        if (2..=16).contains(&rows) {
+            let flat = hidden.reshape(&[1, rows, k])?;
+            if let Some(out) = crate::kernels::qwen4::metal::dense_decode_rows(&flat, w, s, biases)?
+            {
+                let mut out_shape = shape.to_vec();
+                if let Some(last) = out_shape.last_mut() {
+                    *last = n;
+                }
+                return out.reshape(&out_shape);
+            }
+        }
+        if rows > 16 {
+            if let Some(out) = crate::kernels::qwen4::metal::dense_prefill(hidden, w, s, biases)? {
+                return Ok(out);
+            }
+            if rows <= 64 {
+                let flat = hidden.reshape(&[1, rows, k])?;
+                let mut parts = Vec::with_capacity(((rows + 15) / 16) as usize);
+                let mut ok = true;
+                for start in (0..rows).step_by(16) {
+                    let slice = flat.slice_axis(1, start, (start + 16).min(rows))?;
+                    let chunk_rows = slice.shape_at(1)?;
+                    let chunk_out = if (5..=16).contains(&chunk_rows)
+                        && (n > 1024 || (n == 1024 && chunk_rows > 8))
+                        && crate::engine::persistence::compiled_forward_backend_available()
+                    {
+                        crate::kernels::qwen4::metal::dense_nax(&slice, w, s, biases)?
+                    } else {
+                        None
+                    };
+                    let chunk_out = match chunk_out {
+                        Some(out) => Some(out),
+                        None => {
+                            crate::kernels::qwen4::metal::dense_decode_rows(&slice, w, s, biases)?
+                        }
+                    };
+                    match chunk_out {
+                        Some(out) => parts.push(out),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !parts.is_empty() {
+                    let combined = if parts.len() == 1 {
+                        parts.remove(0)
+                    } else {
+                        MxArray::concatenate_many(parts.iter().collect(), Some(1))?
+                    };
+                    let mut out_shape = shape.to_vec();
+                    if let Some(last) = out_shape.last_mut() {
+                        *last = n;
+                    }
+                    return combined.reshape(&out_shape);
+                }
+            }
+        }
+    }
+    ql.forward(hidden)
+}
+
 impl SpannedDraftHeads {
     #[inline]
     pub(super) fn layout(&self) -> SpannedVocabLayout {
@@ -299,7 +457,10 @@ impl SpannedDraftHeads {
             })?;
             (low, tail)
         } else {
-            (self.low.forward(hidden)?, self.tail.forward(hidden)?)
+            (
+                forward_quantized_head_metal_aware(&self.low, hidden)?,
+                forward_quantized_head_metal_aware(&self.tail, hidden)?,
+            )
         };
         self.concat_spanned_logits(low_logits, tail_raw, last_axis)
     }
@@ -328,7 +489,7 @@ impl SpannedDraftHeads {
                 .low
                 .forward(block_hidden)?
                 .slice_axis(1, start_row, end_row)?;
-            let tail_raw = self.tail.forward(draft_hidden)?;
+            let tail_raw = forward_quantized_head_metal_aware(&self.tail, draft_hidden)?;
             return self.concat_spanned_logits(low_logits, tail_raw, last_axis);
         }
         self.forward_logits(draft_hidden)
@@ -769,17 +930,96 @@ thread_local! {
 }
 
 impl DFlash2Model {
+    /// Opt this `DFlash2Model` into Qwen3.8-Flash-Next's fast draft `lm_head`:
+    /// - Draft-only Q4 `a4g64@t64` head (341 MiB full, 204 MiB spanned read,
+    ///   with `M = 8` NAX trick on solo blocks), automatically falling back to
+    ///   zero-RAM spanned Q8_0 if Q4 is disabled or KV-budget evicted.
+    /// - Splash's 59.8% spanned vocabulary `[0..148_288) U [248_000..248_320)`
+    ///   (overridable via `MLX_DFLASH2_SPANNED_LOW_END`).
+    /// - 64-token sliding window (`SPANNED_VOCAB_WINDOW`) for wide-vocab recovery.
+    #[allow(dead_code)]
+    pub(crate) fn configure_qwen4_flash_next_draft_head(&mut self) {
+        self.invalidate_compiled();
+        self.compiled.draft_af4g64_opt_in = true;
+        self.compiled.spanned_layout_override = Some(qwen4_flash_next_spanned_layout(None));
+        self.compiled.spanned_sliding_window = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_qwen4_flash_next_draft_head_with_layout(
+        &mut self,
+        layout: SpannedVocabLayout,
+    ) {
+        self.invalidate_compiled();
+        self.compiled.draft_af4g64_opt_in = true;
+        self.compiled.spanned_layout_override = Some(layout);
+        self.compiled.spanned_sliding_window = true;
+    }
+
+    #[inline]
+    pub(super) fn effective_spanned_layout(&self) -> Option<SpannedVocabLayout> {
+        self.compiled.spanned_layout_override.or_else(|| {
+            spanned_vocab_layout_for(self.config.vocab_size, self.config.valid_vocab_size, None)
+        })
+    }
+
+    /// True when Metal draft proposals vary by `wide_vocab` (either Inkling-2-Mini's
+    /// Q4 spanned head or an opted-in target such as `qwen4_exp` Flash Next, which
+    /// uses Q4 spanned or zero-RAM Q8_0 spanned fallback on narrow turns).
+    #[inline]
+    pub(super) fn has_spanned_metal_head(&self) -> bool {
+        if !crate::accelerator::metal_ops_available() || !spanned_head_enabled() {
+            return false;
+        }
+        if self.compiled.draft_af4g64_opt_in {
+            return self.effective_spanned_layout().is_some();
+        }
+        self.config.vocab_size == INKLING2_VOCAB_SIZE as usize && draft_lm_head_q4_enabled()
+    }
+
+    /// Effective `wide_vocab` decision for one lane: checks the 64-token sliding
+    /// window when `spanned_sliding_window` is enabled (`qwen4_exp`), else uses
+    /// the latched `context.wide_vocab()` flag (`qwen3_5` / `inkling2`).
+    #[inline]
+    pub(super) fn context_wide_vocab(
+        &self,
+        context: &super::cache::DFlash2ContextCache,
+        anchor: u32,
+    ) -> bool {
+        if self.compiled.spanned_sliding_window
+            && let Some(layout) = self.effective_spanned_layout()
+        {
+            return context.wide_vocab_window(layout, anchor);
+        }
+        context.wide_vocab()
+    }
+
     /// Eagerly build and cache the optional draft-only `af4g64` / `a4g64@t64`
-    /// `lm_head` for Inkling-2-Mini before KV pool sizing so its resident bytes
-    /// are present in `live_memory()` and accounted in `self.weight_bytes`.
+    /// `lm_head` before KV pool sizing so its resident bytes are present in
+    /// `live_memory()` and accounted in `self.weight_bytes`.
     ///
     /// Idempotent when called repeatedly for the same `target_lm_head` (and
     /// safe across `invalidate_compiled()` / head replacement), and fail-soft:
     /// returns `0` when disabled, inapplicable, or if optional Q4 construction
     /// falls back to the target `lm_head`.
     pub(crate) fn prebuild_draft_af4g64_head(&mut self, target_lm_head: &LinearProj) -> u64 {
+        self.prebuild_draft_af4g64_head_inner(EmbeddedLmHead::Proj(target_lm_head))
+    }
+
+    /// [`QuantizedLinear`] counterpart to [`Self::prebuild_draft_af4g64_head`]
+    /// for targets whose resident `output.weight` is exposed directly as a
+    /// [`QuantizedLinear`] (e.g. `qwen4_exp` Flash Next).
+    #[allow(dead_code)]
+    pub(crate) fn prebuild_draft_af4g64_head_from_qlinear(
+        &mut self,
+        target_lm_head: &QuantizedLinear,
+    ) -> u64 {
+        self.prebuild_draft_af4g64_head_inner(EmbeddedLmHead::Quantized(target_lm_head))
+    }
+
+    fn prebuild_draft_af4g64_head_inner(&mut self, target_lm_head: EmbeddedLmHead<'_>) -> u64 {
         let new_bytes = self
-            .draft_af4g64_head(EmbeddedLmHead::Proj(target_lm_head))
+            .draft_af4g64_head(target_lm_head)
             .ok()
             .flatten()
             .map_or(0, |built| built.resident_bytes());
@@ -848,14 +1088,13 @@ impl DFlash2Model {
         if (!cuda && !metal) || !draft_lm_head_q4_enabled() {
             return Ok(None);
         }
-        let Some(layout) =
-            spanned_vocab_layout_for(self.config.vocab_size, self.config.valid_vocab_size, None)
-        else {
+        let Some(layout) = self.effective_spanned_layout() else {
             return Ok(None);
         };
-        // Only Inkling-2-Mini builds a draft-only af4g64 lm_head; Qwen3.8 keeps
-        // its exact zero-extra-RAM Tiled64 / Q8_0 slice views unchanged.
-        if layout.vocab_size != INKLING2_VOCAB_SIZE {
+        // Only Inkling-2-Mini and opted-in targets (e.g. `qwen4_exp` Flash Next)
+        // build a draft-only af4g64 lm_head; Qwen3.8 (`qwen3_5`) keeps its exact
+        // zero-extra-RAM Tiled64 / Q8_0 behavior unchanged on Metal.
+        if layout.vocab_size != INKLING2_VOCAB_SIZE && !self.compiled.draft_af4g64_opt_in {
             return Ok(None);
         }
         let hidden = self.config.hidden_size as i64;
@@ -942,9 +1181,7 @@ impl DFlash2Model {
         &self,
         ql: &QuantizedLinear,
     ) -> Result<Option<Arc<SpannedDraftHeads>>> {
-        let Some(layout) =
-            spanned_vocab_layout_for(self.config.vocab_size, self.config.valid_vocab_size, None)
-        else {
+        let Some(layout) = self.effective_spanned_layout() else {
             return Ok(None);
         };
         let cuda_affine_q8 = crate::accelerator::cuda_ops_available()
@@ -955,13 +1192,22 @@ impl DFlash2Model {
             && ql.mode() == "affine"
             && ql.bits() == 4
             && ql.group_size() == 64;
+        let metal_opt_in_affine_q8 = crate::accelerator::metal_ops_available()
+            && self.compiled.draft_af4g64_opt_in
+            && ql.mode() == "affine"
+            && ql.bits() == 8
+            && ql.group_size() == 32;
         let weight_rows = ql.get_weight().shape_at(0)?;
-        let rows_ok = if layout.vocab_size == QWEN38_SPANNED_VOCAB_SIZE {
+        let rows_ok = if layout.vocab_size == QWEN38_SPANNED_VOCAB_SIZE
+            && self.compiled.spanned_layout_override.is_none()
+        {
             weight_rows == layout.vocab_size
         } else {
             weight_rows >= layout.tail_tile_end
         };
-        if (!ql.is_kquant_tiled() && !cuda_affine_q8 && !cuda_affine_q4) || !rows_ok {
+        if (!ql.is_kquant_tiled() && !cuda_affine_q8 && !cuda_affine_q4 && !metal_opt_in_affine_q8)
+            || !rows_ok
+        {
             return Ok(None);
         }
         let weight_handle = &ql.get_weight().handle;
@@ -1015,9 +1261,11 @@ impl DFlash2Model {
         wide_vocab: bool,
     ) -> Result<Option<ResolvedDraftHead>> {
         let cuda = crate::accelerator::cuda_ops_available();
-        let metal_inkling2 = crate::accelerator::metal_ops_available()
-            && self.config.vocab_size == INKLING2_VOCAB_SIZE as usize;
-        if !cuda && !metal_inkling2 {
+        let metal = crate::accelerator::metal_ops_available();
+        let metal_enabled = metal
+            && (self.compiled.draft_af4g64_opt_in
+                || self.config.vocab_size == INKLING2_VOCAB_SIZE as usize);
+        if !cuda && !metal_enabled {
             return Ok(None);
         }
         let Some(head) = target_head else {
@@ -1030,7 +1278,7 @@ impl DFlash2Model {
             }
             return Ok(Some(ResolvedDraftHead::FullAf4G64(af4)));
         }
-        if cuda
+        if (cuda || (metal && self.compiled.draft_af4g64_opt_in))
             && want_spanned
             && let Some(ql) = head.as_quantized()
             && let Some(spanned) = self.spanned_draft_heads_ql(ql)?
@@ -1885,5 +2133,226 @@ mod tests {
         drop(target_head);
         crate::array::synchronize();
         crate::array::clear_cache();
+    }
+
+    #[test]
+    fn qwen4_flash_next_spanned_layout_remapping_and_64_token_sliding_window() {
+        let layout = qwen4_flash_next_spanned_layout(Some(QWEN4_FLASH_NEXT_SPANNED_LOW_END));
+        assert_eq!(layout.vocab_size, 248_320);
+        assert_eq!(layout.valid_vocab_size, 248_320);
+        assert_eq!(layout.low_end, 148_288);
+        assert_eq!(layout.high_start, 248_000);
+        assert_eq!(layout.tail_tile_start, 248_000);
+        assert_eq!(layout.tail_tile_end, 248_320);
+        assert_eq!(layout.tail_skip_front, 0);
+        assert_eq!(layout.tail_keep_end, 320);
+        assert_eq!(layout.tail_tile_len(), 320);
+        assert_eq!(layout.packed_vocab_size(), 148_608);
+        assert_eq!(layout.id_shift, 99_712);
+
+        // Low-end override parsing (EN/code 98_304 accepted; unaligned / OOB fall back to 148_288).
+        assert_eq!(parse_qwen4_spanned_low_end(None), 148_288);
+        assert_eq!(parse_qwen4_spanned_low_end(Some("98304")), 98_304);
+        assert_eq!(parse_qwen4_spanned_low_end(Some("100")), 148_288);
+        assert_eq!(parse_qwen4_spanned_low_end(Some("248000")), 148_288);
+        assert_eq!(parse_qwen4_spanned_low_end(Some("bogus")), 148_288);
+
+        let override_98k = qwen4_flash_next_spanned_layout(Some(98_304));
+        assert_eq!(override_98k.low_end, 98_304);
+        assert_eq!(override_98k.packed_vocab_size(), 98_304 + 320);
+        assert_eq!(override_98k.id_shift, 248_000 - 98_304);
+
+        // Exact wide-token predicate boundaries.
+        assert!(!layout.is_wide_token(0));
+        assert!(!layout.is_wide_token(148_287));
+        assert!(layout.is_wide_token(148_288));
+        assert!(layout.is_wide_token(247_999));
+        assert!(!layout.is_wide_token(248_000));
+        assert!(!layout.is_wide_token(248_319));
+
+        // Exact candidate ID remapping.
+        let packed = MxArray::from_int32(&[0, 148_287, 148_288, 148_607], &[1, 4]).unwrap();
+        let remapped = remap_spanned_candidate_ids(&packed, layout)
+            .unwrap()
+            .to_int32()
+            .unwrap();
+        assert_eq!(remapped.as_ref(), &[0, 148_287, 248_000, 248_319]);
+
+        // 64-token sliding window recovery (`SPANNED_VOCAB_WINDOW = 64`):
+        // 1 wide token in history stays wide for 63 subsequent narrow history tokens + anchor,
+        // then recovers narrow on the 64th consecutive in-subset token!
+        let mut draft = tiny_inkling2_draft_for_head_tests();
+        draft.config.vocab_size = QWEN38_SPANNED_VOCAB_SIZE as usize;
+        draft.configure_qwen4_flash_next_draft_head_with_layout(layout);
+        let mut ctx = super::super::cache::DFlash2ContextCache::new(&draft.config);
+
+        assert!(!ctx.wide_vocab_window(layout, 42));
+        assert!(ctx.wide_vocab_window(layout, 150_000));
+        assert!(!ctx.wide_vocab_window(layout, 248_077)); // mask / special token in tail span
+
+        ctx.token_history.push(150_000); // 1 wide token in history
+        for _ in 0..62 {
+            ctx.token_history.push(100);
+        }
+        // History has [150_000, 100 x 62] (63 tokens): 150_000 is still in the last 63 tokens.
+        assert!(draft.context_wide_vocab(&ctx, 100));
+
+        // Push 1 more narrow token -> history tail of 63 is all 100, plus narrow anchor = 64 narrow tokens!
+        ctx.token_history.push(100);
+        assert!(
+            !draft.context_wide_vocab(&ctx, 100),
+            "64 consecutive narrow tokens must recover spanned head"
+        );
+        // A wide anchor immediately switches back to wide vocab.
+        assert!(draft.context_wide_vocab(&ctx, 200_000));
+    }
+
+    #[test]
+    fn qwen4_opt_in_prebuild_q4_and_zero_ram_spanned_q8_fallback_on_metal() {
+        if !crate::accelerator::metal_ops_available() {
+            return;
+        }
+        // `low_end = 1536 > 1024` exercises `dense_nax` on Q8_0 fallback;
+        // `tail = 128 <= 1024` exercises `dense_decode_rows` on Q8_0 fallback.
+        const VOCAB: i64 = 2048;
+        const HIDDEN: i64 = 1024;
+        let layout = SpannedVocabLayout {
+            vocab_size: VOCAB,
+            valid_vocab_size: VOCAB,
+            low_end: 1536,
+            high_start: 1920,
+            tail_tile_start: 1920,
+            tail_tile_end: VOCAB,
+            tail_skip_front: 0,
+            tail_keep_end: 128,
+            id_shift: 1920 - 1536,
+        };
+
+        // Build affine Q8_0 g32 with explicit Float16 scales + biases matching
+        // `qwen4_exp`'s `output.weight` format.
+        let groups_q8 = (HIDDEN / 32) as usize;
+        let mut q8_words = vec![0u32; (VOCAB * (HIDDEN / 4)) as usize];
+        let mut q8_scales = vec![0.0f32; VOCAB as usize * groups_q8];
+        for row in 0..VOCAB as usize {
+            for g in 0..groups_q8 {
+                let sc = 0.002 + ((row * 31 + g * 7) % 19) as f32 * 0.0005;
+                q8_scales[row * groups_q8 + g] = sc;
+                for q in 0..8 {
+                    let mut word = 0u32;
+                    for b in 0..4 {
+                        let qi = (((row * 17 + g * 13 + q * 5 + b * 3) % 201) as i32 - 100) as i8;
+                        let byte = (qi as u8) ^ 0x80;
+                        word |= u32::from(byte) << (b * 8);
+                    }
+                    q8_words[row * (HIDDEN / 4) as usize + g * 8 + q] = word;
+                }
+            }
+        }
+        let q8_w = MxArray::from_uint32(&q8_words, &[VOCAB, HIDDEN / 4]).unwrap();
+        let q8_s = MxArray::from_float32(&q8_scales, &[VOCAB, groups_q8 as i64])
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        let q8_b = q8_s
+            .mul_scalar(-128.0)
+            .unwrap()
+            .astype(DType::Float16)
+            .unwrap();
+        MxArray::eval_arrays(&[&q8_w, &q8_s, &q8_b]).unwrap();
+        let target_ql = QuantizedLinear::new(q8_w, q8_s, Some(q8_b), None, 32, 8, "affine".into());
+
+        let mut draft = tiny_inkling2_draft_for_head_tests();
+        draft.config.vocab_size = VOCAB as usize;
+        draft.config.valid_vocab_size = None;
+        draft.config.hidden_size = HIDDEN as usize;
+        draft.configure_qwen4_flash_next_draft_head_with_layout(layout);
+        assert!(draft.has_spanned_metal_head());
+
+        // 1. Eager Q4 prebuild from `&QuantizedLinear` builds a4g64@t64 + zero-copy spanned views.
+        let base_weight_bytes = draft.weight_bytes;
+        let built_bytes = draft.prebuild_draft_af4g64_head_from_qlinear(&target_ql);
+        assert!(built_bytes > 0, "opt-in Q4 prebuild must succeed on Metal");
+        assert_eq!(draft.weight_bytes, base_weight_bytes + built_bytes);
+        assert!(draft.has_prebuilt_draft_af4g64_head());
+
+        let narrow_q4 = draft
+            .resolve_draft_head(Some(EmbeddedLmHead::Quantized(&target_ql)), false)
+            .unwrap()
+            .expect("narrow turn must resolve to Q4 spanned head");
+        assert_eq!(narrow_q4.spanned_layout(), Some(layout));
+        let wide_q4 = draft
+            .resolve_draft_head(Some(EmbeddedLmHead::Quantized(&target_ql)), true)
+            .unwrap()
+            .expect("wide turn must resolve to full Q4 head");
+        assert_eq!(wide_q4.spanned_layout(), None);
+
+        // Verify M=8 NAX block proposal path produces expected packed spanned shape.
+        let x_vals: Vec<f32> = (0..(8 * HIDDEN) as usize)
+            .map(|i| (((i * 73 + 11) % 257) as f32 / 128.0 - 1.0) * 0.4)
+            .collect();
+        let block_x = MxArray::from_float32(&x_vals, &[1, 8, HIDDEN])
+            .unwrap()
+            .astype(DType::BFloat16)
+            .unwrap();
+        let draft_x = block_x.slice_axis(1, 1, 8).unwrap();
+        let y_q4_prop = narrow_q4
+            .forward_proposal_logits(&block_x, &draft_x, 1, 8)
+            .unwrap();
+        assert_eq!(y_q4_prop.shape().unwrap().as_ref(), &[1, 7, 1664]);
+
+        // 2. Evicting Q4 head reclaims bytes AND falls back to zero-RAM spanned Q8_0 on narrow turns!
+        let freed = draft.disable_draft_af4g64_head();
+        assert_eq!(freed, built_bytes);
+        assert_eq!(draft.weight_bytes, base_weight_bytes);
+        assert!(!draft.has_prebuilt_draft_af4g64_head());
+
+        let narrow_q8 = draft
+            .resolve_draft_head(Some(EmbeddedLmHead::Quantized(&target_ql)), false)
+            .unwrap()
+            .expect("narrow turn after Q4 eviction must fall back to zero-RAM spanned Q8_0");
+        assert_eq!(narrow_q8.spanned_layout(), Some(layout));
+        let ResolvedDraftHead::Spanned(ref spanned_q8) = narrow_q8 else {
+            panic!("expected ResolvedDraftHead::Spanned for zero-RAM Q8_0 fallback");
+        };
+        assert_eq!(spanned_q8.low_linear().mode(), "affine");
+        assert_eq!(spanned_q8.low_linear().bits(), 8);
+
+        // Wide turn after Q4 eviction falls back to `None` (caller runs full target Q8_0 head).
+        assert!(
+            draft
+                .resolve_draft_head(Some(EmbeddedLmHead::Quantized(&target_ql)), true)
+                .unwrap()
+                .is_none()
+        );
+
+        // Verify zero-RAM spanned Q8_0 logits match exact slices of full Q8_0 logits!
+        let y_spanned = narrow_q8
+            .forward_proposal_logits(&block_x, &draft_x, 1, 8)
+            .unwrap()
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap();
+        let y_full_arr = target_ql.forward(&draft_x).unwrap();
+        let y_ref = MxArray::concatenate(
+            &y_full_arr.slice_axis(2, 0, layout.low_end).unwrap(),
+            &y_full_arr
+                .slice_axis(2, layout.tail_tile_start, layout.tail_tile_end)
+                .unwrap(),
+            2,
+        )
+        .unwrap()
+        .astype(DType::Float32)
+        .unwrap()
+        .to_float32()
+        .unwrap();
+        assert_eq!(y_spanned.len(), y_ref.len());
+        for (i, (&got, &want)) in y_spanned.iter().zip(y_ref.iter()).enumerate() {
+            let tol = 2e-2 + 1.5e-2 * want.abs();
+            assert!(
+                (got - want).abs() <= tol,
+                "zero-RAM spanned Q8_0 fallback mismatch at {i}: got={got} want={want} (tol={tol})"
+            );
+        }
     }
 }

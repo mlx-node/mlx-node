@@ -851,6 +851,22 @@ unsafe extern "C-unwind" {
     /// Null (message on stderr) on error.
     pub fn mlx_kv_int8_dequantize_rows(q: *mut mlx_array, s: *mut mlx_array) -> *mut mlx_array;
 
+    /// Per-32 symmetric INT8 + BF16 scale quantization for cached FP32 GDN states.
+    pub fn mlx_state_codec_quantize_f32(
+        x: *mut mlx_array,
+        out_codes: *mut *mut mlx_array,
+        out_scales: *mut *mut mlx_array,
+    ) -> i32;
+    pub fn mlx_state_codec_quantize_f32_reference(
+        x: *mut mlx_array,
+        out_codes: *mut *mut mlx_array,
+        out_scales: *mut *mut mlx_array,
+    ) -> i32;
+    pub fn mlx_state_codec_dequantize_f32(
+        codes: *mut mlx_array,
+        scales: *mut mlx_array,
+    ) -> *mut mlx_array;
+
     /// Fused Q/K RMSNorm + partial RoPE in one dispatch, bit-identical to
     /// `fast::rms_norm` then `fast::rope(traditional = false)` on the
     /// `[B, H, T, D]` transpose. `q` `[B, T, HQ, D]`, `k` `[B, T, HK, D]`
@@ -4831,6 +4847,392 @@ unsafe extern "C" {
         mask: *mut mlx_array,
         out_y: *mut *mut mlx_array,
         out_state: *mut *mut mlx_array,
+    ) -> bool;
+
+    // Qwen3.8-Flash-Next (qwen4_exp) Metal AOT decode, tree-verify, and prefill primitives.
+    pub fn mlx_qwen4_paged_indexer_select(
+        iq_rot: *mut mlx_array,
+        plane: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        nb_per_row: *mut mlx_array,
+        topk: i32,
+        max_blocks: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_small_dense_bf16(
+        x: *mut mlx_array,
+        w: *mut mlx_array,
+        out_f32: bool,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_gdn_ab_proj_f32(
+        x: *mut mlx_array,
+        w_alpha: *mut mlx_array,
+        w_beta: *mut mlx_array,
+        out_a: *mut *mut mlx_array,
+        out_b: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_fused_router(
+        x: *mut mlx_array,
+        gate_w_bf16: *mut mlx_array,
+        shared_w_bf16: *mut mlx_array,
+        top_k: i32,
+        out_ids: *mut *mut mlx_array,
+        out_scores: *mut *mut mlx_array,
+        out_shared_g: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_stream_mean_bf16(x: *mut mlx_array) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_lm_head_q8_argmax(
+        x: *mut mlx_array,
+        w_u32: *mut mlx_array,
+        scales_f16: *mut mlx_array,
+        round_bf16: bool,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_paged_qsa_attention_tree_batch(
+        queries: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        selected_blocks: *mut mlx_array,
+        dense_mode: *mut mlx_array,
+        tree_ancestors: *mut mlx_array,
+        tree_anchors: *mut mlx_array,
+        scale: f32,
+        page_size: i32,
+        block_size: i32,
+        max_active_tokens: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_gdn_decode_batch(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_in: *mut mlx_array,
+        conv_in: *mut mlx_array,
+        eps: f64,
+        out_y: *mut *mut mlx_array,
+        out_state: *mut *mut mlx_array,
+        out_conv: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_gdn_verify_tree_deferred(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_in: *mut mlx_array,
+        conv_in: *mut mlx_array,
+        prev_qkv: *mut mlx_array,
+        prev_k: *mut mlx_array,
+        prev_v: *mut mlx_array,
+        prev_g: *mut mlx_array,
+        prev_beta: *mut mlx_array,
+        prev_path_mask: *mut mlx_array,
+        tree_ancestors: *mut mlx_array,
+        conv_taps: *mut mlx_array,
+        eps: f64,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+        outputs: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_ple_gate_conv_metal(
+        x: *mut mlx_array,
+        key: *mut mlx_array,
+        value: *mut mlx_array,
+        norm_key_w: *mut mlx_array,
+        norm_query_w: *mut mlx_array,
+        norm_conv_w: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        history: *mut mlx_array,
+        eps: f32,
+        weight_offset: f32,
+        fuse_residual: bool,
+        out_x: *mut *mut mlx_array,
+        out_hist: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_sparse_qsa_qkv_prep_store(
+        qg: *mut mlx_array,
+        k_in: *mut mlx_array,
+        v_in: *mut mlx_array,
+        q_norm_w: *mut mlx_array,
+        k_norm_w: *mut mlx_array,
+        cos_tbl: *mut mlx_array,
+        sin_tbl: *mut mlx_array,
+        block_table: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        base: i32,
+        page_size: i32,
+        rope_dims: i32,
+        eps: f32,
+        weight_offset: f32,
+        out_q_staged: *mut *mut mlx_array,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_sparse_qsa_prefill(
+        q_staged: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_table: *mut mlx_array,
+        selected: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        qg: *mut mlx_array,
+        base: i32,
+        rows: i32,
+        page_size: i32,
+        ratio: i32,
+        scale: f32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_prefill_int8_available() -> bool;
+
+    pub fn mlx_qwen4_prefill_int8_quantize(
+        x: *mut mlx_array,
+        out_xq: *mut *mut mlx_array,
+        out_x_sa: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_q8_prefill_int8_quantized(
+        xq: *mut mlx_array,
+        x_sa: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        aux: *mut mlx_array,
+        rows: i32,
+        epilogue: i32,
+        out_ndim: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_q8_prefill_int8(
+        x: *mut mlx_array,
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        aux: *mut mlx_array,
+        epilogue: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_gdn_prefill_fused(
+        qkv: *mut mlx_array,
+        z: *mut mlx_array,
+        a: *mut mlx_array,
+        b: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        scale: *mut mlx_array,
+        dt: *mut mlx_array,
+        norm_w: *mut mlx_array,
+        state_in: *mut mlx_array,
+        history_in: *mut mlx_array,
+        eps: f32,
+        tiled_heads: bool,
+        sigmoid_gate: bool,
+        out_y: *mut *mut mlx_array,
+        out_state: *mut *mut mlx_array,
+        out_history: *mut *mut mlx_array,
+    ) -> bool;
+
+    // Qwen3.8-Flash-Next Wave 3 Metal AOT primitives (`mlx_qwen4_tiled64.cpp`,
+    // `mlx_qwen4_moe_prefill.cpp`, `mlx_qwen4_ops_metal.cpp`, `mlx_qwen4_prefill_ops.cpp`).
+    pub fn mlx_qwen4_repack_q8_to_tiled64(
+        weight: *mut mlx_array,
+        scales: *mut mlx_array,
+        plane0_out: *mut *mut mlx_array,
+        meta_out: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_tiled64_int8_quantize(
+        x: *mut mlx_array,
+        xq_out: *mut *mut mlx_array,
+        x_sa_out: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_tiled64_q8_prefill_int8(
+        xq: *mut mlx_array,
+        x_sa: *mut mlx_array,
+        plane0: *mut mlx_array,
+        meta: *mut mlx_array,
+        aux: *mut mlx_array,
+        rows: i32,
+        epilogue: i32,
+        out_ndim: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_tiled64_q8_linear(
+        x: *mut mlx_array,
+        plane0: *mut mlx_array,
+        meta: *mut mlx_array,
+        aux: *mut mlx_array,
+        epilogue: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_hc_down_inject_fused(
+        x: *mut mlx_array,
+        w_down: *mut mlx_array,
+        scales_down: *mut mlx_array,
+        biases_down: *mut mlx_array,
+        is_tiled64: bool,
+        w_inject: *mut mlx_array,
+        post_scale: f32,
+        out_down: *mut *mut mlx_array,
+        out_inject: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_hc_inject_scale_bf16(w: *mut mlx_array, inv_hc: f32) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_paged_qsa_attention_gated_batch(
+        queries: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        selected_blocks: *mut mlx_array,
+        dense_mode: *mut mlx_array,
+        scale: f32,
+        page_size: i32,
+        block_size: i32,
+        gate_buf: *mut mlx_array,
+        gate_mode: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_paged_qsa_attention_tree_gated_batch(
+        queries: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        block_tables: *mut mlx_array,
+        row_to_lane: *mut mlx_array,
+        query_ends: *mut mlx_array,
+        selected_blocks: *mut mlx_array,
+        dense_mode: *mut mlx_array,
+        tree_ancestors: *mut mlx_array,
+        tree_anchors: *mut mlx_array,
+        scale: f32,
+        page_size: i32,
+        block_size: i32,
+        max_active_tokens: i32,
+        gate_buf: *mut mlx_array,
+        gate_mode: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_prefill_moe_fused(
+        inputs: *const *mut mlx_array,
+        count: usize,
+        num_experts: i32,
+        top_k: i32,
+        routed_gu_fmt: i32,
+        routed_dn_fmt: i32,
+        shared_gu_fmt: i32,
+        shared_dn_fmt: i32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_ple_gate_conv_tree_metal(
+        x: *mut mlx_array,
+        key: *mut mlx_array,
+        value: *mut mlx_array,
+        norm_key_w: *mut mlx_array,
+        norm_query_w: *mut mlx_array,
+        norm_conv_w: *mut mlx_array,
+        conv_w: *mut mlx_array,
+        history: *mut mlx_array,
+        parent_idx: *mut mlx_array,
+        kernel_size: i32,
+        dilation: i32,
+        eps: f32,
+        weight_offset: f32,
+        fuse_residual: bool,
+        out_x: *mut *mut mlx_array,
+        out_conv_in: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_sparse_qsa_qkv_prep_store_indexed(
+        qg: *mut mlx_array,
+        k_in: *mut mlx_array,
+        v_in: *mut mlx_array,
+        q_norm_w: *mut mlx_array,
+        k_norm_w: *mut mlx_array,
+        positions: *mut mlx_array,
+        cos_tbl: *mut mlx_array,
+        sin_tbl: *mut mlx_array,
+        slot_mapping: *mut mlx_array,
+        k_pool: *mut mlx_array,
+        v_pool: *mut mlx_array,
+        k_scales: *mut mlx_array,
+        v_scales: *mut mlx_array,
+        page_size: i32,
+        rope_dims: i32,
+        rope_theta: f32,
+        eps: f32,
+        weight_offset: f32,
+        out_q: *mut *mut mlx_array,
+        out_k_pool: *mut *mut mlx_array,
+        out_v_pool: *mut *mut mlx_array,
+        out_k_scales: *mut *mut mlx_array,
+        out_v_scales: *mut *mut mlx_array,
+    ) -> bool;
+
+    pub fn mlx_qwen4_block_indexer_q_prep(
+        iq_raw: *mut mlx_array,
+        q_norm_w: *mut mlx_array,
+        positions: *mut mlx_array,
+        cos_tbl: *mut mlx_array,
+        sin_tbl: *mut mlx_array,
+        num_heads: i32,
+        base_pos: i32,
+        rope_dims: i32,
+        rope_theta: f32,
+        eps: f32,
+        weight_offset: f32,
+    ) -> *mut mlx_array;
+
+    pub fn mlx_qwen4_block_indexer_k_pool_store(
+        k_rows: *mut mlx_array,
+        row_indices: *mut mlx_array,
+        k_norm_w: *mut mlx_array,
+        block_start_pos: *mut mlx_array,
+        cos_tbl: *mut mlx_array,
+        sin_tbl: *mut mlx_array,
+        block_slots: *mut mlx_array,
+        index_plane: *mut mlx_array,
+        num_blocks: i32,
+        ratio: i32,
+        base_pos: i32,
+        rope_dims: i32,
+        rope_theta: f32,
+        eps: f32,
+        weight_offset: f32,
+        out_keys: *mut *mut mlx_array,
+        out_plane: *mut *mut mlx_array,
     ) -> bool;
 
     // Qwen3.8-Flash-Next (qwen4_exp) CUDA primitives (`mlx_qwen4_moe_cuda.cpp`,

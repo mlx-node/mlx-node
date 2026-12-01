@@ -16,7 +16,7 @@
 //! over the same tokens, and a key match below a state's row proves the row
 //! is an end of the new prompt.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::decoder::GroupLimit;
 use crate::array::MxArray;
@@ -32,14 +32,52 @@ pub(super) const CHECKPOINT_INTERVAL: usize = 4096;
 /// Rows of one KV page: a state sits on a whole block.
 pub(super) const BLOCK_ROWS: usize = 32;
 
+/// Cached GDN recurrent matrix for one linear layer: per-32 symmetric INT8
+/// codes + BF16 scales (Splash StateCodec, 3.765x smaller), or FP32 fallback
+/// for tiny unit fixtures whose key head dimension is not a multiple of 32.
+#[derive(Clone)]
+pub(super) enum RecurrentCell {
+    Int8 { codes: MxArray, scales: MxArray },
+    F32(MxArray),
+}
+
+impl RecurrentCell {
+    pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
+        let (first, second) = match self {
+            Self::Int8 { codes, scales } => (Some(codes), Some(scales)),
+            Self::F32(array) => (Some(array), None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.arrays().map(|array| array.nbytes() as u64).sum()
+    }
+}
+
 /// One layer's part of a cell. A full-attention layer keeps only its count
 /// of pooled indexer blocks: at a block row no indexer key waits for a
 /// block, and the pooled keys live in the KV pages.
 pub(super) struct LayerCell {
     pub(super) conv: Option<MxArray>,
-    pub(super) recurrent: Option<MxArray>,
+    pub(super) recurrent: Option<RecurrentCell>,
     pub(super) ple_conv: Option<MxArray>,
     pub(super) index_blocks: usize,
+}
+
+impl LayerCell {
+    pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
+        self.conv
+            .iter()
+            .chain(self.recurrent.iter().flat_map(RecurrentCell::arrays))
+            .chain(self.ple_conv.iter())
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.conv.as_ref().map_or(0, |a| a.nbytes() as u64)
+            + self.recurrent.as_ref().map_or(0, RecurrentCell::bytes)
+            + self.ple_conv.as_ref().map_or(0, |a| a.nbytes() as u64)
+    }
 }
 
 /// Draft rows `[kW, (k + 1)W)` of one draft pass: F32 K and V
@@ -97,20 +135,24 @@ impl Cell {
     pub(super) fn arrays(&self) -> impl Iterator<Item = &MxArray> {
         self.layers
             .iter()
-            .flat_map(|layer| {
-                layer
-                    .conv
-                    .iter()
-                    .chain(layer.recurrent.iter())
-                    .chain(layer.ple_conv.iter())
-            })
+            .flat_map(LayerCell::arrays)
             .chain(self.draft.iter().flat_map(DraftCell::arrays))
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.layers.iter().map(LayerCell::bytes).sum::<u64>()
+            + self
+                .draft
+                .iter()
+                .flat_map(DraftCell::arrays)
+                .map(|array| array.nbytes() as u64)
+                .sum::<u64>()
     }
 }
 
 impl StateBytes for Cell {
     fn state_bytes(&self) -> u64 {
-        self.arrays().map(|array| array.nbytes() as u64).sum()
+        self.bytes()
     }
 }
 
@@ -444,11 +486,17 @@ pub(super) struct Counters {
 pub(super) struct Turn {
     pub(super) salt: u64,
     pub(super) prompt_len: usize,
+    /// Whether this turn is permitted to publish prefix states (`reuse_cache`).
+    pub(super) publish: bool,
     /// Whether this turn carries image media (`extra_keys` from
     /// [`image_block_keys`] rather than text [`pass_keys`]).
     pub(super) is_media: bool,
     /// The row the turn resumed at (0 when cold).
     pub(super) resume: usize,
+    /// Highest pass end reached so far (initialized to `resume`, updated in
+    /// [`Turn::reach`]) so late coalesce registrations never insert behind the
+    /// live frontier.
+    pub(super) last_end: usize,
     /// Every pass end of the prompt ([`pass_ends`]), ascending, the last at
     /// `prompt_len`.
     pub(super) ends: Vec<usize>,
@@ -459,6 +507,10 @@ pub(super) struct Turn {
     /// [`pass_keys`] of `lineage`'s whole blocks.
     pub(super) keys: Vec<Vec<u64>>,
     pub(super) points: Vec<Point>,
+    /// Rows dynamically inserted into `points` by cold-prefix coalescing
+    /// (kept disjoint from static `BP1`/`BP2`/checkpoint/replay points so
+    /// unregistering never removes static points).
+    pub(super) dynamic_points: HashSet<usize>,
     pub(super) cursor: usize,
     /// A pass ended at the replay point.
     pub(super) reached_replay: bool,
@@ -527,6 +579,7 @@ impl Turn {
     /// `cut_ok` tells whether the pass is the one a cold prefill runs there.
     pub(super) fn reach(&mut self, end: usize, cut_ok: bool) -> Option<Point> {
         self.canonical &= cut_ok;
+        self.last_end = self.last_end.max(end);
         while self
             .points
             .get(self.cursor)
@@ -543,6 +596,83 @@ impl Turn {
         let is_replay = self.points.last().is_some_and(|last| last.row == point.row);
         self.reached_replay |= is_replay;
         Some(point)
+    }
+
+    /// Whether this turn may lead cross-lane cold-prefix coalescing.
+    pub(super) fn can_lead_coalesce(&self) -> bool {
+        self.publish && !self.is_media && self.canonical
+    }
+
+    /// Canonical, block-aligned, publishable pass ends past `computed` that
+    /// a follower prompt can coalesce onto without mutating `self.ends` or
+    /// diverging `pass_keys`.
+    pub(super) fn extra_prefill_breaks(&self, computed: usize) -> Vec<u32> {
+        let floor = computed.max(self.last_end).max(self.resume);
+        self.ends
+            .iter()
+            .copied()
+            .filter(|&end| {
+                end > floor && end <= self.lineage.len() && end.is_multiple_of(BLOCK_ROWS)
+            })
+            .filter_map(|end| u32::try_from(end).ok())
+            .collect()
+    }
+
+    /// Register a dynamic coalesce publish point at canonical pass end `row`
+    /// without mutating `self.ends`. Returns `false` if `row` is not an
+    /// upcoming canonical block-aligned end in `self.ends` (causing the
+    /// scheduler's `try_coalesce_waiting_turn` to walk `extra_prefill_breaks`
+    /// downward to the largest canonical end <= `shared_break`).
+    pub(super) fn register_dynamic_point(&mut self, row: usize) -> bool {
+        if !self.can_lead_coalesce()
+            || row == 0
+            || !row.is_multiple_of(BLOCK_ROWS)
+            || row <= self.resume
+            || row <= self.last_end
+            || row > self.lineage.len()
+        {
+            return false;
+        }
+        let blocks = row / BLOCK_ROWS;
+        if blocks > self.chain.len() || blocks > self.keys.len() {
+            return false;
+        }
+        if self.ends.binary_search(&row).is_err() {
+            return false;
+        }
+        match self.points.binary_search_by_key(&row, |point| point.row) {
+            Ok(idx) => idx >= self.cursor,
+            Err(idx) => {
+                if idx < self.cursor {
+                    return false;
+                }
+                self.points.insert(
+                    idx,
+                    Point {
+                        row,
+                        checkpoint: false,
+                        head: true,
+                    },
+                );
+                self.dynamic_points.insert(row);
+                true
+            }
+        }
+    }
+
+    /// Remove a previously registered dynamic coalesce point if it has not yet
+    /// been reached; static `BP1`/`BP2`/checkpoint/replay points are untouched.
+    pub(super) fn unregister_dynamic_point(&mut self, row: usize) -> bool {
+        if !self.dynamic_points.remove(&row) {
+            return false;
+        }
+        if let Ok(idx) = self.points.binary_search_by_key(&row, |point| point.row)
+            && idx >= self.cursor
+        {
+            self.points.remove(idx);
+            return true;
+        }
+        false
     }
 
     /// The rows inside `(start, end)` a layer-major group over
@@ -596,6 +726,10 @@ pub(super) struct States {
     pub(super) user_open: Vec<u32>,
     pub(super) interval: usize,
     pub(super) counters: Counters,
+    /// Monotonic generation bumped whenever RAM-resident prefix states change
+    /// (`publish_prefix_point`, `reclaim_with`, `prune`, `release`, `reset`)
+    /// so `HybridSchedulerState::stored_prefix` re-probes waiting turns.
+    pub(super) probe_generation: u64,
     #[cfg(test)]
     pub(super) min_anchor_tokens: usize,
     #[cfg(test)]
@@ -616,11 +750,17 @@ impl States {
             user_open,
             interval: CHECKPOINT_INTERVAL,
             counters: Counters::default(),
+            probe_generation: 0,
             #[cfg(test)]
             min_anchor_tokens: crate::tools::inkling::MIN_STRUCTURAL_PREFIX_BREAKPOINT_TOKENS,
             #[cfg(test)]
             room_override: None,
         }
+    }
+
+    /// Advance the probe generation after any mutation to RAM-resident states.
+    pub(super) fn bump_probe_generation(&mut self) {
+        self.probe_generation = self.probe_generation.wrapping_add(1);
     }
 
     pub(super) fn structural_anchors(&self, tokens: &[u32]) -> Vec<usize> {
@@ -659,6 +799,7 @@ impl States {
         }
         if !keep_durable {
             self.store.clear();
+            self.bump_probe_generation();
             return;
         }
         let entries: Vec<(EntryId, bool)> = self
@@ -666,12 +807,19 @@ impl States {
             .entries()
             .map(|entry| (entry.id(), durable(entry)))
             .collect();
+        let mut changed = false;
         for (id, kept) in entries {
             if kept {
-                self.store.drop_ram(id);
-            } else {
-                self.store.remove(id);
+                if self.store.get(id).is_some_and(|e| e.ram().is_some()) {
+                    self.store.drop_ram(id);
+                    changed = true;
+                }
+            } else if self.store.remove(id) {
+                changed = true;
             }
+        }
+        if changed {
+            self.bump_probe_generation();
         }
     }
 
@@ -695,12 +843,54 @@ impl States {
                 (!cached).then(|| (entry.id(), durable(entry)))
             })
             .collect();
+        let mut changed = false;
         for (id, kept) in stale {
             if kept {
                 self.store.drop_ram(id);
+                changed = true;
             } else if self.store.remove(id) {
                 self.counters.dropped_kv += 1;
+                changed = true;
             }
+        }
+        if changed {
+            self.bump_probe_generation();
+        }
+    }
+
+    /// The deepest RAM-resident text state whose lineage is a strict prefix of
+    /// `tokens` under `keys` and `salt`, matching `grid`, AND whose entire KV
+    /// block chain (`0..depth/BLOCK_ROWS`) is currently hot in `adapter`.
+    /// Pure read-only probe suitable for `scheduled_prefix_probe`.
+    pub(super) fn match_ram(
+        &self,
+        adapter: &PagedKVCacheAdapter,
+        tokens: &[u32],
+        keys: &[Vec<u64>],
+        salt: u64,
+        grid: usize,
+    ) -> Option<StoreHit> {
+        let lineage = Lineage {
+            tokens,
+            extra_keys: keys,
+            salt,
+        };
+        let mut hit = self.store.lookup(lineage)?;
+        loop {
+            if let Some(entry) = self.store.get(hit.id)
+                && let Some(cell) = entry.ram()
+                && cell.grid == grid
+                && !cell.is_media()
+                && entry
+                    .chain()
+                    .iter()
+                    .all(|&hash| adapter.prefix_cached(hash))
+            {
+                return Some(hit);
+            }
+            hit = self
+                .store
+                .lookup_within(lineage, hit.depth.checked_sub(1)?)?;
         }
     }
 
@@ -842,7 +1032,9 @@ impl States {
     /// Memory gives up `id`'s RAM copy: a state whose whole chain is on disk
     /// stays there alone, any other goes.
     pub(super) fn release(&mut self, id: EntryId) {
-        release(&mut self.store, &mut self.counters, id);
+        if release(&mut self.store, &mut self.counters, id) {
+            self.bump_probe_generation();
+        }
     }
 
     /// Gives up RAM copies toward `shortfall` bytes; the bytes freed. Uses
@@ -864,12 +1056,21 @@ impl States {
 }
 
 /// [`States::release`] over the store and counters alone, while a turn is
-/// borrowed.
-pub(super) fn release(store: &mut HybridStateStore<Cell>, counters: &mut Counters, id: EntryId) {
+/// borrowed. Returns `true` when an entry's RAM copy was dropped or removed.
+pub(super) fn release(
+    store: &mut HybridStateStore<Cell>,
+    counters: &mut Counters,
+    id: EntryId,
+) -> bool {
     if store.get(id).is_some_and(durable) {
+        let had_ram = store.get(id).is_some_and(|entry| entry.ram().is_some());
         store.drop_ram(id);
+        had_ram
     } else if store.remove(id) {
         counters.dropped_memory += 1;
+        true
+    } else {
+        false
     }
 }
 
@@ -1080,13 +1281,16 @@ mod tests {
         let mut turn = Turn {
             salt: 0,
             prompt_len: 100,
+            publish: true,
             is_media: false,
             resume: 0,
+            last_end: 0,
             ends: ends.clone(),
             lineage: Vec::new(),
             chain: Vec::new(),
             keys: Vec::new(),
             points: plan_points(0, 96, &ends, 32, 32),
+            dynamic_points: HashSet::new(),
             cursor: 0,
             reached_replay: false,
             canonical: true,
@@ -1142,13 +1346,16 @@ mod tests {
         let turn = Turn {
             salt: 0,
             prompt_len: len,
+            publish: true,
             is_media: false,
             resume: 0,
+            last_end: 0,
             ends: ends.clone(),
             lineage: Vec::new(),
             chain: Vec::new(),
             keys: Vec::new(),
             points: plan_points(0, replay, &ends, 1_024, CHECKPOINT_INTERVAL),
+            dynamic_points: HashSet::new(),
             cursor: 0,
             reached_replay: false,
             canonical: true,
@@ -1360,13 +1567,16 @@ mod tests {
         let mut turn = Turn {
             salt: 0,
             prompt_len: t1.len(),
+            publish: true,
             is_media: false,
             resume: 0,
+            last_end: 0,
             ends: ends1.clone(),
             lineage: Vec::new(),
             chain: Vec::new(),
             keys: Vec::new(),
             points: points1.clone(),
+            dynamic_points: HashSet::new(),
             cursor: 0,
             reached_replay: false,
             canonical: true,
@@ -1492,5 +1702,87 @@ mod tests {
             na_replay > 12_640,
             "without asst_open, replay_row ({na_replay}) must not collapse onto BP1"
         );
+    }
+
+    #[test]
+    fn recurrent_cell_bytes_and_dynamic_coalesce_points() {
+        let codes = MxArray::from_int8(&vec![0i8; 48 * 128 * 128], &[1, 48, 128, 128]).unwrap();
+        let scales = MxArray::from_bfloat16(&vec![0u16; 48 * 128 * 4], &[1, 48, 128, 4]).unwrap();
+        let int8_layer = LayerCell {
+            conv: None,
+            recurrent: Some(RecurrentCell::Int8 { codes, scales }),
+            ple_conv: None,
+            index_blocks: 0,
+        };
+        assert_eq!(int8_layer.bytes(), 786_432 + 49_152);
+        let f32_layer = LayerCell {
+            conv: None,
+            recurrent: Some(RecurrentCell::F32(
+                MxArray::from_float32(&vec![0.0f32; 8 * 8], &[1, 1, 8, 8]).unwrap(),
+            )),
+            ple_conv: None,
+            index_blocks: 0,
+        };
+        assert_eq!(f32_layer.bytes(), 256);
+
+        let ends = pass_ends(5_000, &[], grid(1_024));
+        let replay = 4_096;
+        let blocks = replay / BLOCK_ROWS;
+        let mut turn = Turn {
+            salt: 0,
+            prompt_len: 5_000,
+            publish: true,
+            is_media: false,
+            resume: 0,
+            last_end: 0,
+            ends: ends.clone(),
+            lineage: vec![1u32; replay],
+            chain: vec![42u64; blocks],
+            keys: vec![vec![7u64]; blocks],
+            points: plan_points(0, replay, &ends, 1_024, CHECKPOINT_INTERVAL),
+            dynamic_points: HashSet::new(),
+            cursor: 0,
+            reached_replay: false,
+            canonical: true,
+            uses: Vec::new(),
+            checkpoint: None,
+            replay: None,
+        };
+        assert!(turn.can_lead_coalesce());
+        assert_eq!(
+            turn.extra_prefill_breaks(0),
+            vec![1_024, 2_048, 3_072, 4_096]
+        );
+        // Non-canonical row (not in turn.ends) is refused without mutating turn.ends.
+        assert!(!turn.register_dynamic_point(1_536));
+        assert_eq!(turn.ends, ends);
+        // Canonical row 2048 registers cleanly as dynamic head point.
+        assert!(turn.register_dynamic_point(2_048));
+        assert!(turn.dynamic_points.contains(&2_048));
+        assert_eq!(turn.points[0].row, 2_048);
+        assert!(turn.points[0].head && !turn.points[0].checkpoint);
+        // Static replay point 4096 returns true without entering dynamic_points.
+        assert!(turn.register_dynamic_point(4_096));
+        assert!(!turn.dynamic_points.contains(&4_096));
+        assert!(!turn.unregister_dynamic_point(4_096));
+        assert!(turn.points.iter().any(|p| p.row == 4_096));
+        // Unregistering dynamic 2048 removes it cleanly.
+        assert!(turn.unregister_dynamic_point(2_048));
+        assert!(!turn.points.iter().any(|p| p.row == 2_048));
+        // Advance past 1024 -> registering 1024 now fails.
+        assert_eq!(turn.reach(1_024, true), None);
+        assert!(!turn.register_dynamic_point(1_024));
+        // Re-register 3072, reach it, and verify unregister leaves reached point intact.
+        assert!(turn.register_dynamic_point(3_072));
+        assert_eq!(
+            turn.reach(3_072, true),
+            Some(Point {
+                row: 3_072,
+                checkpoint: false,
+                head: true,
+            })
+        );
+        assert!(!turn.unregister_dynamic_point(3_072));
+        assert_eq!(turn.cursor, 1);
     }
 }

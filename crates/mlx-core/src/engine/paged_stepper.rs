@@ -117,6 +117,18 @@ pub(crate) trait PagedStepModel {
     /// stepper collapses the sequence axis itself.
     fn paged_step(&mut self, token_id: u32) -> Result<MxArray>;
 
+    /// Whether this model supports a fused greedy-argmax paged decode step
+    /// ([`Self::paged_step_greedy`]) returning `[1]` Int32 directly.
+    fn supports_greedy_step(&self) -> bool {
+        false
+    }
+
+    /// Pure-greedy single-token paged decode step returning `[1]` Int32 argmax
+    /// token ID directly without materializing full vocabulary logits.
+    fn paged_step_greedy(&mut self, _token_id: u32) -> Result<MxArray> {
+        Err(Error::from_reason("paged_step_greedy: not supported"))
+    }
+
     /// Submit-ahead forward for the lazy-token pipeline — record the
     /// placeholder and build this step's forward from the caller's lazy
     /// `[1, 1]` ids (graph input, never drained). Only `PIPELINED` models
@@ -205,6 +217,14 @@ impl<M: PagedStepModel> DecodeStep for PagedStepper<M> {
         // contract downstream is unchanged.
         let logits = self.0.paged_step(token_id)?.squeeze(Some(&[1]))?;
         Ok((logits, false))
+    }
+
+    fn supports_greedy_step(&self) -> bool {
+        self.0.supports_greedy_step()
+    }
+
+    fn forward_with_token_greedy(&mut self, token_id: u32) -> Result<MxArray> {
+        self.0.paged_step_greedy(token_id)
     }
 
     fn supports_token_pipeline(&self) -> bool {

@@ -6923,6 +6923,18 @@ export interface Qwen4ExpLoadOptions {
    */
   draftModelPath?: string;
   /**
+   * Host-discovered candidate DFlash2 draft directory; soft-skipped with a
+   * warning if invalid, incompatible, or unable to preserve whole-store
+   * direct expert residency. Ignored when `draftModelPath` is set or
+   * `autoLoadDraft` is `false`.
+   */
+  autoDraftModelPath?: string;
+  /**
+   * Opt out of automatic DFlash2 draft discovery when `false` (default
+   * `true` when unset). Ignored when `draftModelPath` is explicitly set.
+   */
+  autoLoadDraft?: boolean;
+  /**
    * The Metal memory budget (`--max-memory`) the memory plan sizes the
    * stores, the pool and the windows within.
    */

@@ -12,6 +12,8 @@ pub(crate) mod cuda;
 pub(crate) mod metal;
 
 #[cfg(test)]
+mod metal_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use common::*;

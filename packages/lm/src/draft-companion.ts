@@ -31,6 +31,12 @@ export const INKLING2_DFLASH2 = {
   sizeGb: 1.0,
 } as const;
 
+export const QWEN38_FLASH_NEXT_DFLASH2 = {
+  label: 'Qwen3.8-Flash-Next DFlash2',
+  hfRepo: 'incoai/Qwen3.8-Flash-Next-DFlash2',
+  sizeGb: 1.21,
+} as const;
+
 export const HY4_FLASH_DFLY2_B6 = {
   label: 'Hy4-flash DFly2-B6',
   hfRepo: 'AngelSlim/Hy4-flash-DFly2-B6',
@@ -41,6 +47,7 @@ export type DraftCompanion =
   | typeof QWEN38_DFLASH2
   | typeof QWEN36_MOE_DFLASH2
   | typeof INKLING2_DFLASH2
+  | typeof QWEN38_FLASH_NEXT_DFLASH2
   | typeof HY4_FLASH_DFLY2_B6;
 
 const GGUF_SCALAR_BYTES = new Map<number, number>([
@@ -411,12 +418,16 @@ export function isHy4Dfly2Companion(dirPath: string): boolean {
  */
 export function isDraftCompanion(dirPath: string, modelType?: string): boolean {
   if (modelType === 'hy_v4_flash') return isHy4Dfly2Companion(dirPath);
-  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2') {
+  if (modelType === 'qwen3_5' || modelType === 'qwen3_5_moe' || modelType === 'inkling2' || modelType === 'qwen4_exp') {
     return isDFlash2Companion(dirPath);
   }
   if (modelType === undefined) return isDFlash2Companion(dirPath) || isHy4Dfly2Companion(dirPath);
   return false;
 }
+
+const QWEN38_FLASH_NEXT_PATTERN = /(?:^|[-_.])qwen3[._-]8[-_.]flash[-_.]next(?:[-_.]|$)/i;
+const QUANT_SUBDIR_PATTERN =
+  /^(?:UD-)?(?:(?:I?Q|TQ)[1-8](?:_[0-9A-Z]+)*|BF16|F16|F32|FP8(?:_[A-Z0-9]+)?|MXFP[48](?:_[A-Z0-9]+)?|NVFP4(?:_[A-Z0-9]+)?)$/i;
 
 function hasMoeDFlash2Geometry(path: string): boolean {
   try {
@@ -442,10 +453,26 @@ function hasInkling2DFlash2Geometry(path: string): boolean {
   }
 }
 
-function isEmbeddedDFlash2Companion(path: string, requiredGeometry: 'none' | 'moe' | 'inkling2'): boolean {
+function hasQwen4FlashNextDFlash2Geometry(path: string): boolean {
+  try {
+    const config = JSON.parse(readFileSync(join(path, 'config.json'), 'utf8')) as {
+      hidden_size?: unknown;
+      num_target_layers?: unknown;
+    } | null;
+    return config?.hidden_size === 2560 && config.num_target_layers === 48;
+  } catch {
+    return false;
+  }
+}
+
+function isEmbeddedDFlash2Companion(
+  path: string,
+  requiredGeometry: 'none' | 'moe' | 'inkling2' | 'qwen4_exp',
+): boolean {
   if (!isDFlash2Companion(path)) return false;
   if (requiredGeometry === 'moe') return hasMoeDFlash2Geometry(path);
   if (requiredGeometry === 'inkling2') return hasInkling2DFlash2Geometry(path);
+  if (requiredGeometry === 'qwen4_exp') return hasQwen4FlashNextDFlash2Geometry(path);
   return true;
 }
 
@@ -468,6 +495,17 @@ export function draftCompanionForModel(modelPath: string, modelType: string): Dr
   }
   if (modelType === 'inkling2') {
     return matchesTarget(/(?:^|[-_.])inkling[-_.]?2[-_.]mini(?:[-_.]|$)/i) ? INKLING2_DFLASH2 : undefined;
+  }
+  if (modelType === 'qwen4_exp') {
+    if (
+      matchesTarget(QWEN38_FLASH_NEXT_PATTERN) ||
+      (isGguf &&
+        !regularFile(join(modelDir, 'config.json')) &&
+        QWEN38_FLASH_NEXT_PATTERN.test(basename(dirname(modelDir))))
+    ) {
+      return QWEN38_FLASH_NEXT_DFLASH2;
+    }
+    return undefined;
   }
   if (modelType === 'hy_v4_flash') {
     return matchesTarget(/(?:^|[-_.])hy(?:_?v)?4[-_.]?flash(?:[-_.]|$)/i) ? HY4_FLASH_DFLY2_B6 : undefined;
@@ -547,6 +585,134 @@ export function findHy4Dfly2Draft(modelPath: string, modelsDir?: string): string
   return undefined;
 }
 
+function findDFlash2InRoot(root: string, slug: string): string | undefined {
+  try {
+    const candidates = readdirSync(root, { withFileTypes: true })
+      .filter((entry) => direntKind(root, entry) === 'dir' && entry.name.toLowerCase() === slug)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const candidate of candidates) {
+      const path = join(root, candidate.name);
+      if (isDFlash2Companion(path)) return path;
+    }
+  } catch {
+    // An absent/unreadable companion leaves ordinary target loading available.
+  }
+  return undefined;
+}
+
+function dedupeKey(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Discover a Qwen3.8-Flash-Next (`qwen4_exp`) DFlash2 companion.
+ *
+ * Handles configless quant-subfolder GGUF layouts
+ * (`.../qwen3.8-flash-next-gguf/UD-Q4_K_XL/Qwen3.8-Flash-Next-*.gguf`),
+ * symlinked repository directories (including self-symlinks via strictly
+ * non-recursive directory scans and `realpathSync` root deduplication),
+ * and standard repository/directory targets without ever wandering above a
+ * bare flat `modelsDir` store for standalone `.gguf` files.
+ */
+function findQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | undefined {
+  const isGguf = modelPath.toLowerCase().endsWith('.gguf');
+  let resolved = modelPath;
+  try {
+    resolved = realpathSync(modelPath);
+  } catch {
+    // Unresolvable path: fall back to lexical-only lookup.
+  }
+  const modelDir = isGguf ? dirname(modelPath) : modelPath;
+  const resolvedDir = isGguf ? dirname(resolved) : resolved;
+  const modelDirHasConfig = regularFile(join(modelDir, 'config.json'));
+  const resolvedDirHasConfig = regularFile(join(resolvedDir, 'config.json'));
+  const shardMatches = isGguf && QWEN38_FLASH_NEXT_PATTERN.test(basename(modelPath));
+
+  const quantRepoDirFor = (dir: string, hasConfig: boolean): string | undefined => {
+    if (!isGguf || hasConfig) return undefined;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    if (
+      QWEN38_FLASH_NEXT_PATTERN.test(basename(parent)) ||
+      regularFile(join(parent, 'config.json')) ||
+      (shardMatches && QUANT_SUBDIR_PATTERN.test(basename(dir)))
+    ) {
+      return parent;
+    }
+    return undefined;
+  };
+
+  const lexicalRepoDir = quantRepoDirFor(modelDir, modelDirHasConfig);
+  const resolvedRepoDir =
+    quantRepoDirFor(resolvedDir, resolvedDirHasConfig) ??
+    (lexicalRepoDir !== undefined && !resolvedDirHasConfig && dirname(resolvedDir) !== resolvedDir
+      ? dirname(resolvedDir)
+      : undefined);
+
+  // Check colocated `draft/` in `<modelDir>/draft/`, `<resolvedDir>/draft/`,
+  // and (for quant subfolders) `<repoDir>/draft/` / `<resolvedRepoDir>/draft/`.
+  // Require 2560x48 geometry whenever `isGguf` and the dir has no `config.json`
+  // so a shared flat store's generic `draft/` for another family cannot hijack.
+  const embeddedDirs: Array<{ dir: string; hasConfig: boolean }> = [
+    { dir: modelDir, hasConfig: modelDirHasConfig },
+    ...(resolvedDir !== modelDir ? [{ dir: resolvedDir, hasConfig: resolvedDirHasConfig }] : []),
+    ...(lexicalRepoDir !== undefined
+      ? [{ dir: lexicalRepoDir, hasConfig: regularFile(join(lexicalRepoDir, 'config.json')) }]
+      : []),
+    ...(resolvedRepoDir !== undefined && resolvedRepoDir !== lexicalRepoDir
+      ? [{ dir: resolvedRepoDir, hasConfig: regularFile(join(resolvedRepoDir, 'config.json')) }]
+      : []),
+  ];
+  const seenEmbedded = new Set<string>();
+  for (const { dir, hasConfig } of embeddedDirs) {
+    const key = dedupeKey(dir);
+    if (seenEmbedded.has(key)) continue;
+    seenEmbedded.add(key);
+    const candidate = join(dir, 'draft');
+    const req = !isGguf || hasConfig ? 'none' : 'qwen4_exp';
+    if (isEmbeddedDFlash2Companion(candidate, req)) return candidate;
+  }
+
+  const companion = draftCompanionForModel(modelPath, 'qwen4_exp');
+  if (companion === undefined) return undefined;
+  const slug = companion.hfRepo.split('/')[1].toLowerCase();
+
+  const isModelDirRepo = !isGguf || modelDirHasConfig || QWEN38_FLASH_NEXT_PATTERN.test(basename(modelDir));
+  const isResolvedDirRepo =
+    !isGguf || resolvedDirHasConfig || QWEN38_FLASH_NEXT_PATTERN.test(basename(resolvedDir)) || isModelDirRepo;
+
+  const rawRoots: string[] = [];
+  if (modelsDir !== undefined) rawRoots.push(modelsDir);
+  if (isGguf) {
+    rawRoots.push(modelDir);
+    if (isModelDirRepo) rawRoots.push(dirname(modelDir));
+    if (lexicalRepoDir !== undefined) {
+      rawRoots.push(lexicalRepoDir, dirname(lexicalRepoDir));
+    }
+    rawRoots.push(resolvedDir);
+    if (isResolvedDirRepo) rawRoots.push(dirname(resolvedDir));
+    if (resolvedRepoDir !== undefined) {
+      rawRoots.push(resolvedRepoDir, dirname(resolvedRepoDir));
+    }
+  } else {
+    rawRoots.push(dirname(modelDir), resolvedDir, dirname(resolvedDir));
+  }
+
+  const seenRoots = new Set<string>();
+  for (const root of rawRoots) {
+    const key = dedupeKey(root);
+    if (seenRoots.has(key)) continue;
+    seenRoots.add(key);
+    const found = findDFlash2InRoot(root, slug);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 /**
  * Prefer a target's explicit `draft/`, then its family's shared companion, and
  * for `inkling2` finally fall back to bundled DSpark (`mtp.safetensors` /
@@ -556,6 +722,7 @@ export function findHy4Dfly2Draft(modelPath: string, modelsDir?: string): string
  */
 export function findDFlash2Draft(modelPath: string, modelType: string, modelsDir?: string): string | undefined {
   if (modelType === 'hy_v4_flash') return findHy4Dfly2Draft(modelPath, modelsDir);
+  if (modelType === 'qwen4_exp') return findQwen4DFlash2Draft(modelPath, modelsDir);
   if (modelType !== 'qwen3_5' && modelType !== 'qwen3_5_moe' && modelType !== 'inkling2') return undefined;
   const isGguf = modelPath.toLowerCase().endsWith('.gguf');
   // Discovery records the lexical symlink path, and the recorded model path
@@ -717,4 +884,38 @@ export function findExternalHy4Dfly2Draft(modelPath: string, modelsDir?: string)
   if (nativeRoots.has(modelsDir) || nativeRoots.has(resolvedModelsDir)) return undefined;
   const slug = companion.hfRepo.split('/')[1].toLowerCase();
   return findHy4Dfly2InRoot(modelsDir, slug);
+}
+
+/**
+ * Returns an auto-discovered external shared Qwen3.8-Flash-Next DFlash2
+ * companion in `modelsDir` when `modelsDir` lies outside the model's immediate
+ * native discovery roots (`modelDir`, `dirname(modelDir)`, `resolvedDir`,
+ * `dirname(resolvedDir)`), independently of whether a colocated `draft/`
+ * exists.
+ *
+ * Native `Qwen4ExpModel::load` tries colocated `draft/` first and soft-falls
+ * back to `autoDraftModelPath` (or pure AR when residency/MTP gates reject it)
+ * instead of hard-failing startup.
+ */
+export function findExternalQwen4DFlash2Draft(modelPath: string, modelsDir?: string): string | undefined {
+  if (modelsDir === undefined) return undefined;
+  const companion = draftCompanionForModel(modelPath, 'qwen4_exp');
+  if (companion === undefined) return undefined;
+  const isGguf = modelPath.toLowerCase().endsWith('.gguf');
+  const modelDir = isGguf ? dirname(modelPath) : modelPath;
+  let resolved = modelPath;
+  try {
+    resolved = realpathSync(modelPath);
+  } catch {
+    // Keep lexical comparison when realpath is unavailable.
+  }
+  const resolvedDir = isGguf ? dirname(resolved) : resolved;
+  const resolvedModelsDir = dedupeKey(modelsDir);
+  const nativeRoots = new Set<string>([modelDir, dirname(modelDir), resolvedDir, dirname(resolvedDir)]);
+  for (const dir of Array.from(nativeRoots)) {
+    nativeRoots.add(dedupeKey(dir));
+  }
+  if (nativeRoots.has(modelsDir) || nativeRoots.has(resolvedModelsDir)) return undefined;
+  const slug = companion.hfRepo.split('/')[1].toLowerCase();
+  return findDFlash2InRoot(modelsDir, slug);
 }

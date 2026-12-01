@@ -12,6 +12,7 @@
 #include "mlx_paged_metallib.h"
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+extern "C" int mlx_gpu_core_count();
 
 namespace mlx::core::qwen4_dense_nax {
 
@@ -56,14 +59,15 @@ MTL::ComputePipelineState* get_cached_dense_nax_pipe(
   return pipe;
 }
 
-uint32_t choose_splits(uint32_t n, uint32_t k) {
+uint32_t choose_splits(uint32_t n, uint32_t k, uint32_t cores) {
   const uint32_t tiles = n / 64u;
-  if (tiles >= 24u) {
+  const uint32_t target_tgs = 3u * std::max<uint32_t>(cores, 1u);
+  if (tiles >= target_tgs) {
     return 1u;
   }
   const uint32_t steps = k / 32u;
   uint32_t splits = 1u;
-  while (splits < 16u && tiles * splits < 64u &&
+  while (splits < 16u && tiles * splits < target_tgs &&
          steps / (splits * 2u) >= 16u && steps % (splits * 2u) == 0u) {
     splits *= 2u;
   }
@@ -116,7 +120,8 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   out.set_data(allocator::malloc(out.nbytes()));
 
-  const uint32_t splits = choose_splits(n, k);
+  const uint32_t cores = static_cast<uint32_t>(std::max(1, mlx_gpu_core_count()));
+  const uint32_t splits = choose_splits(n, k, cores);
   const Qwen4DenseNaxParams params{m, n, k, splits};
   // Always route M in 1..=16 to `qwen4_q8_nax_m16`: native `matmul2d(16, 32, 32)`
   // is 30-45% faster than `matmul2d(8, 32, 32)` on M5 Max and already bounds-
@@ -127,9 +132,9 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   if (splits == 1u) {
     enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
-    enc.set_input_array(w, 0);
-    enc.set_input_array(scales, 1);
-    enc.set_input_array(biases, 2);
+    enc.set_input_array_with_budget(w, 0, 0);
+    enc.set_input_array_with_budget(scales, 1, 0);
+    enc.set_input_array_with_budget(biases, 2, 0);
     enc.set_input_array(x, 3);
     enc.set_output_array(out, 4);
     enc.set_bytes(dummy_f32, 5);
@@ -141,9 +146,9 @@ void Qwen4DenseNax::eval_gpu(const std::vector<array>& inputs, array& out) {
     enc.add_temporary(partials);
 
     enc.set_compute_pipeline_state(get_cached_dense_nax_pipe(d, kname));
-    enc.set_input_array(w, 0);
-    enc.set_input_array(scales, 1);
-    enc.set_input_array(biases, 2);
+    enc.set_input_array_with_budget(w, 0, 0);
+    enc.set_input_array_with_budget(scales, 1, 0);
+    enc.set_input_array_with_budget(biases, 2, 0);
     enc.set_input_array(x, 3);
     enc.set_bytes(dummy_f32, 4);
     enc.set_output_array(partials, 5);

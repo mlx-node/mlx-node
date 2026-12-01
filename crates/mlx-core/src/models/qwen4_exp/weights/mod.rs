@@ -108,6 +108,17 @@ impl Tensor {
             encoding: Encoding::Safe(dtype.into()),
         }
     }
+
+    /// A GGUF descriptor of `shape` in `ty` with no payload.
+    pub(super) fn gguf_descriptor(shape: Vec<usize>, ty: GgufTensorType) -> Self {
+        Self {
+            path: PathBuf::new(),
+            shape,
+            offset: 0,
+            bytes: 0,
+            encoding: Encoding::Gguf(ty),
+        }
+    }
 }
 impl Tensor {
     pub(super) fn is_gguf(&self) -> bool {
@@ -456,11 +467,32 @@ impl crate::utils::gguf_read::ReadAt for DirectGgufReader<'_> {
     }
 }
 
+/// Weight mode tag for in-place Splash Tiled64 Q8_0 resident dense banks.
+///
+/// Layout stored in `Weight` without adding struct fields (preserving all
+/// existing test/module struct literals):
+/// - `values`: zero-copy `[N, K]` `Uint8` view over `plane0` (`shape_at(0) == N`)
+/// - `dense_bf16`: `Some(plane0)` (`[N/64, K/32, 64, 32]` `Uint8`)
+/// - `scales`: `Some(meta)` (`[N/64, K/32, 64]` `Float16`)
+/// - `biases`: `None` (dropped — saves ~6% VRAM)
+pub(in super::super) const TILED64_Q8_MODE: &str = "tiled64_q8";
+
+/// Borrowed view of a Splash Tiled64 Q8_0 resident dense projection bank.
+#[derive(Clone, Copy)]
+pub(in crate::models::qwen4_exp) struct Tiled64Q8View<'a> {
+    pub plane0: &'a MxArray,
+    pub meta: &'a MxArray,
+    pub n: usize,
+    pub k: usize,
+}
+
 #[derive(Clone)]
 pub struct Weight {
     pub values: MxArray,
     // Evaluated once for admitted dense projection banks. Keep the source for
     // other activation dtypes and include both allocations in residency bytes.
+    // For `mode == TILED64_Q8_MODE`, stores the 4-D `[N/64, K/32, 64, 32]` u8
+    // `plane0` tensor whose zero-copy `[N, K]` alias lives in `values`.
     pub(super) dense_bf16: Option<MxArray>,
     pub(super) scales: Option<MxArray>,
     pub(super) biases: Option<MxArray>,
@@ -478,11 +510,92 @@ pub struct Weight {
     pub(super) qlinear: Option<Arc<QuantizedLinear>>,
 }
 impl Weight {
+    #[inline]
+    pub(in crate::models::qwen4_exp) fn is_tiled64_q8(&self) -> bool {
+        self.mode == TILED64_Q8_MODE
+    }
+
+    pub(in crate::models::qwen4_exp) fn tiled64_q8(&self) -> Result<Option<Tiled64Q8View<'_>>> {
+        if self.mode != TILED64_Q8_MODE {
+            return Ok(None);
+        }
+        let (Some(plane0), Some(meta)) = (&self.dense_bf16, &self.scales) else {
+            return Err(err("Tiled64 Q8_0 bank is missing plane0 or meta"));
+        };
+        if plane0.ndim()? != 4 || meta.ndim()? != 3 {
+            return Err(err("Invalid Tiled64 Q8_0 tensor rank"));
+        }
+        let n = usize::try_from(plane0.shape_at(0)?)
+            .ok()
+            .and_then(|t| t.checked_mul(64))
+            .ok_or_else(|| err("Invalid Tiled64 Q8_0 row count"))?;
+        let k = usize::try_from(plane0.shape_at(1)?)
+            .ok()
+            .and_then(|g| g.checked_mul(32))
+            .ok_or_else(|| err("Invalid Tiled64 Q8_0 column width"))?;
+        Ok(Some(Tiled64Q8View { plane0, meta, n, k }))
+    }
+
+    pub(in crate::models::qwen4_exp) fn from_tiled64(
+        plane0: MxArray,
+        meta: MxArray,
+    ) -> Result<Self> {
+        if plane0.ndim()? != 4 || meta.ndim()? != 3 {
+            return Err(err("Invalid Tiled64 Q8_0 tensor rank"));
+        }
+        let n = plane0.shape_at(0)? * 64;
+        let k = plane0.shape_at(1)? * 32;
+        let values = plane0.reshape(&[n, k])?;
+        Ok(Self {
+            values,
+            dense_bf16: Some(plane0),
+            scales: Some(meta),
+            biases: None,
+            group: 32,
+            bits: 8,
+            mode: TILED64_Q8_MODE.into(),
+            q8_symmetric_128: true,
+            qlinear: None,
+        })
+    }
+
+    /// Repack an eligible row-major `q8_symmetric_128` 2-D matrix into in-place
+    /// Splash Tiled64 Q8_0, dropping row-major `values`, `scales`, and `biases`.
+    /// Returns `self` unchanged if ineligible or if Metal repack declines.
+    pub(in crate::models::qwen4_exp) fn try_into_tiled64(self) -> Result<Self> {
+        if !self.q8_symmetric_128
+            || self.mode != "affine"
+            || self.bits != 8
+            || self.group != 32
+            || self.values.ndim()? != 2
+            || self.values.dtype()? != DType::Uint32
+        {
+            return Ok(self);
+        }
+        let Some(scales) = &self.scales else {
+            return Ok(self);
+        };
+        if scales.dtype()? != DType::Float16 {
+            return Ok(self);
+        }
+        let n = self.values.shape_at(0)?;
+        let k = self.values.shape_at(1)? * 4;
+        if n < 64 || n % 64 != 0 || k < 64 || k % 64 != 0 {
+            return Ok(self);
+        }
+        let Some((plane0, meta)) =
+            crate::kernels::qwen4::metal::repack_q8_to_tiled64(&self.values, scales)?
+        else {
+            return Ok(self);
+        };
+        Self::from_tiled64(plane0, meta)
+    }
+
     pub(super) fn stack(weights: &[Arc<Self>]) -> Result<Option<Self>> {
         let Some(first) = weights.first() else {
             return Ok(None);
         };
-        if first.scales.is_none() {
+        if first.scales.is_none() || first.is_tiled64_q8() {
             return Ok(None);
         }
         for w in weights {
@@ -546,7 +659,31 @@ impl Weight {
         MxArray::eval_arrays_with_context(&[&a], "qwen4::weights::dense")?;
         Ok(a)
     }
-    fn dense_pending(&self) -> Result<MxArray> {
+    pub(super) fn dense_pending(&self) -> Result<MxArray> {
+        if let Some(t64) = self.tiled64_q8()? {
+            let n_tiles = t64.plane0.shape_at(0)?;
+            let groups = t64.plane0.shape_at(1)?;
+            let n = t64.n as i64;
+            let k = t64.k as i64;
+            // Inverse of `qwen4_repack_q8_to_tiled64`:
+            // `[n_tiles, groups, 64, 4(chunk), 2(lo/hi16), 4(lane)]` -> `[n, groups, 32]`.
+            let codes = t64
+                .plane0
+                .reshape(&[n_tiles, groups, 64, 4, 2, 4])?
+                .transpose(Some(&[0, 2, 1, 4, 3, 5]))?
+                .reshape(&[n, groups, 32])?
+                .view(DType::Int8)?
+                .astype(DType::Float32)?;
+            let scales = t64
+                .meta
+                .transpose(Some(&[0, 2, 1]))?
+                .reshape(&[n, groups, 1])?
+                .astype(DType::Float32)?;
+            return codes
+                .mul(&scales)?
+                .reshape(&[n, k])?
+                .astype(DType::BFloat16);
+        }
         let Some(scales) = &self.scales else {
             return Ok(self.values.clone());
         };
@@ -580,6 +717,11 @@ impl Weight {
         self.qlinear.as_deref()
     }
     pub(super) fn bytes(&self) -> Result<u64> {
+        if let Some(t64) = self.tiled64_q8()? {
+            // `values` is a zero-copy `[N, K]` alias of `plane0` (`dense_bf16`);
+            // count the underlying `plane0` allocation once plus `meta` (`scales`).
+            return Ok(array_bytes(t64.plane0)? + array_bytes(t64.meta)?);
+        }
         let mut bytes = 0;
         for a in [
             Some(&self.values),
@@ -2059,6 +2201,27 @@ impl Store {
             .iter()
             .map(|x| u64::from_le_bytes(*x))
             .collect())
+    }
+
+    #[cfg(test)]
+    pub(in crate::models::qwen4_exp) fn install_test_bank(
+        &mut self,
+        name: &str,
+        shape: Vec<usize>,
+        weight: Weight,
+    ) {
+        self.tensors.insert(
+            name.to_owned(),
+            Tensor {
+                path: PathBuf::new(),
+                shape,
+                offset: 0,
+                bytes: 0,
+                encoding: Encoding::Gguf(GgufTensorType::Q8_0),
+            },
+        );
+        self.dense_cache.remove(name);
+        self.banks.insert(name.to_owned(), Arc::new(weight));
     }
 }
 

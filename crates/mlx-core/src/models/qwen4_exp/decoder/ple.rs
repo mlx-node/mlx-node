@@ -1,8 +1,191 @@
 use super::*;
 
+pub(super) const GGUF_PLE_KEY: &str = "per_layer_token_embd.weight";
+
+/// Precomputed immutable per-layer PLE constants, safetensors shard table, and
+/// formatted weight keys (populated once in `Decoder::new`).
+pub(super) struct PleLayerMeta {
+    pub(super) multipliers: Vec<u64>,
+    pub(super) sizes: Vec<u64>,
+    pub(super) offsets: Vec<u64>,
+    /// `None` for GGUF (`GGUF_PLE_KEY`); `Some` for safetensors `(shard_key, rows)`.
+    pub(super) shards: Option<Vec<(String, usize)>>,
+    pub(super) key_proj: String,
+    pub(super) value_proj: String,
+    pub(super) norm_key: String,
+    pub(super) norm_query: String,
+    pub(super) norm_conv: String,
+    pub(super) conv1d: String,
+}
+
+/// Stack-backed tail of at most `ngram_size - 1` tokens (2 tokens for Qwen4) so
+/// PLE prefetch never clones the entire multi-thousand-token `Decoder::history`.
+pub(super) enum HistoryTail {
+    Stack([u32; 8], usize),
+    Heap(Vec<u32>),
+}
+
+impl HistoryTail {
+    pub(super) fn from_slice(history: &[u32], need: usize) -> Self {
+        let take = history.len().min(need);
+        let tail = &history[history.len() - take..];
+        if take <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..take].copy_from_slice(tail);
+            Self::Stack(buf, take)
+        } else {
+            Self::Heap(tail.to_vec())
+        }
+    }
+
+    pub(super) fn from_concat(history: &[u32], extra: &[u32], need: usize) -> Self {
+        if extra.len() >= need {
+            return Self::from_slice(extra, need);
+        }
+        let take_extra = extra.len();
+        let take_hist = history.len().min(need - take_extra);
+        let total = take_hist + take_extra;
+        let h_slice = &history[history.len() - take_hist..];
+        if total <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..take_hist].copy_from_slice(h_slice);
+            buf[take_hist..total].copy_from_slice(extra);
+            Self::Stack(buf, total)
+        } else {
+            let mut v = Vec::with_capacity(total);
+            v.extend_from_slice(h_slice);
+            v.extend_from_slice(extra);
+            Self::Heap(v)
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Zero-allocation equivalent of `math::hash_ids`, emitting each hash ID via `out`.
+#[allow(clippy::too_many_arguments)]
+fn append_hash_ids(
+    out: &mut impl FnMut(u64),
+    token: u32,
+    previous: &[u32],
+    eos: u32,
+    ngram: usize,
+    heads: usize,
+    multipliers: &[u64],
+    sizes: &[u64],
+    offsets: &[u64],
+) -> Result<()> {
+    if multipliers.len() != ngram
+        || sizes.len() != (ngram - 1) * heads
+        || offsets.len() != sizes.len()
+        || sizes.contains(&0)
+    {
+        return Err(Error::from_reason("Invalid PLE hash constants"));
+    }
+    let mut mixed = (token as u64).wrapping_mul(multipliers[0]);
+    let mut stop = false;
+    for (back, &mult) in multipliers[1..ngram].iter().enumerate() {
+        let v = if back < previous.len() {
+            previous[previous.len() - 1 - back]
+        } else {
+            eos
+        };
+        stop |= v == eos;
+        let hist_val = if stop { eos } else { v } as u64;
+        mixed ^= hist_val.wrapping_mul(mult);
+        for h in 0..heads {
+            let idx = back * heads + h;
+            if mixed > i64::MAX as u64 {
+                return Err(Error::from_reason("PLE hash product exceeds signed int64"));
+            }
+            let id = (mixed % sizes[idx])
+                .checked_add(offsets[idx])
+                .ok_or_else(|| Error::from_reason("PLE index overflow"))?;
+            out(id);
+        }
+    }
+    Ok(())
+}
+
 impl Decoder {
-    /// `[multipliers, head sizes, head offsets]` of PLE layer `i`.
-    fn ple_constants(&self, i: usize) -> Result<[Vec<u64>; 3]> {
+    /// Populate cached per-layer PLE constants, shard bounds, and formatted
+    /// weight keys once during `Decoder::new`.
+    pub(super) fn init_ple_meta(&mut self) -> Result<()> {
+        let mut meta: Vec<Option<PleLayerMeta>> =
+            (0..self.config.num_hidden_layers).map(|_| None).collect();
+        let ple_layers = self.config.ple_layer_ids.clone();
+        for layer in ple_layers {
+            let Some(i) = layer.checked_sub(1) else {
+                continue;
+            };
+            if i >= self.config.num_hidden_layers {
+                continue;
+            }
+            let [multipliers, sizes, offsets] = self.load_ple_constants(i)?;
+            let p = format!("layers.{i}.ple");
+            let g = format!("blk.{i}");
+            let shards = if self.gguf() {
+                None
+            } else {
+                let s = (0..self.config.split_ngram_parts)
+                    .map(|shard| {
+                        let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
+                        let count = self.weights.descriptor(&key)?.rows()?;
+                        Ok((key, count))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Some(s)
+            };
+            meta[i] = Some(PleLayerMeta {
+                multipliers,
+                sizes,
+                offsets,
+                shards,
+                key_proj: self.key(
+                    &format!("{p}.key_proj.weight"),
+                    &format!("{g}.ple_key.weight"),
+                ),
+                value_proj: self.key(
+                    &format!("{p}.value_proj.weight"),
+                    &format!("{g}.ple_value.weight"),
+                ),
+                norm_key: self.key(
+                    &format!("{p}.norm_key.weight"),
+                    &format!("{g}.ple_norm_key.weight"),
+                ),
+                norm_query: self.key(
+                    &format!("{p}.norm_query.weight"),
+                    &format!("{g}.ple_norm_query.weight"),
+                ),
+                norm_conv: self.key(
+                    &format!("{p}.norm_conv.weight"),
+                    &format!("{g}.ple_norm_conv.weight"),
+                ),
+                conv1d: self.key(
+                    &format!("{p}.conv1d.weight"),
+                    &format!("{g}.ple_conv1d.weight"),
+                ),
+            });
+        }
+        self.ple_meta = meta;
+        Ok(())
+    }
+
+    #[inline]
+    fn ple_meta_for(&self, i: usize) -> Option<&PleLayerMeta> {
+        if !self.scope.is_empty() {
+            return None;
+        }
+        self.ple_meta.get(i).and_then(Option::as_ref)
+    }
+
+    /// `[multipliers, head sizes, head offsets]` of PLE layer `i` (cold loader).
+    fn load_ple_constants(&self, i: usize) -> Result<[Vec<u64>; 3]> {
         let p = format!("layers.{i}.ple");
         let constants = |name: &str| -> Result<Vec<u64>> {
             if self.gguf() {
@@ -28,6 +211,67 @@ impl Decoder {
         ])
     }
 
+    fn emit_ple_hash_ids_after(
+        &self,
+        i: usize,
+        history: &[u32],
+        tokens: &[u32],
+        mut emit: impl FnMut(u64),
+    ) -> Result<()> {
+        let c = &self.config;
+        let loaded;
+        let (multipliers, sizes, offsets): (&[u64], &[u64], &[u64]) =
+            if let Some(meta) = self.ple_meta_for(i) {
+                (&meta.multipliers, &meta.sizes, &meta.offsets)
+            } else {
+                loaded = self.load_ple_constants(i)?;
+                (&loaded[0], &loaded[1], &loaded[2])
+            };
+        let need = c.ngram_size.saturating_sub(1);
+        let mut scratch = [0u32; 8];
+        let mut heap_scratch = if need > scratch.len() && tokens.len() > 1 {
+            Vec::with_capacity(need)
+        } else {
+            Vec::new()
+        };
+        for (j, &token) in tokens.iter().enumerate() {
+            self.check_cancelled()?;
+            let prev: &[u32] = if need == 0 {
+                &[]
+            } else if j >= need {
+                &tokens[j - need..j]
+            } else if j == 0 {
+                let take_h = history.len().min(need);
+                &history[history.len() - take_h..]
+            } else {
+                let take_h = history.len().min(need - j);
+                let h_slice = &history[history.len() - take_h..];
+                if need <= scratch.len() {
+                    scratch[..take_h].copy_from_slice(h_slice);
+                    scratch[take_h..take_h + j].copy_from_slice(&tokens[..j]);
+                    &scratch[..take_h + j]
+                } else {
+                    heap_scratch.clear();
+                    heap_scratch.extend_from_slice(h_slice);
+                    heap_scratch.extend_from_slice(&tokens[..j]);
+                    &heap_scratch
+                }
+            };
+            append_hash_ids(
+                &mut emit,
+                token,
+                prev,
+                c.eos_token_id,
+                c.ngram_size,
+                c.heads_per_ngram,
+                multipliers,
+                sizes,
+                offsets,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Hash ids of `tokens` continuing the current history, in gather order.
     fn ple_hash_ids(&self, i: usize, tokens: &[u32]) -> Result<Vec<u64>> {
         self.ple_hash_ids_after(i, &self.history, tokens)
@@ -36,24 +280,9 @@ impl Decoder {
     /// The hash ids of `tokens` following `history` (the ngram context is
     /// its tail).
     fn ple_hash_ids_after(&self, i: usize, history: &[u32], tokens: &[u32]) -> Result<Vec<u64>> {
-        let c = &self.config;
-        let [multipliers, sizes, offsets] = self.ple_constants(i)?;
-        let mut previous = history[history.len().saturating_sub(c.ngram_size - 1)..].to_vec();
-        let mut ids = Vec::new();
-        for &token in tokens {
-            self.check_cancelled()?;
-            ids.extend(math::hash_ids(
-                token,
-                &previous,
-                c.eos_token_id,
-                c.ngram_size,
-                c.heads_per_ngram,
-                &multipliers,
-                &sizes,
-                &offsets,
-            )?);
-            previous.push(token);
-        }
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let mut ids = Vec::with_capacity(tokens.len().saturating_mul(per_tok));
+        self.emit_ple_hash_ids_after(i, history, tokens, |id| ids.push(id))?;
         Ok(ids)
     }
 
@@ -61,17 +290,24 @@ impl Decoder {
     /// (`parent[0] = -1`, `0 <= parent[j] < j`) following committed `history`.
     /// Each node walks `ngram_size - 1` ancestors back through `parent` (and
     /// into `history` past root) so branching paths compute exact AR hashes.
-    fn ple_hash_ids_tree(
+    fn emit_ple_hash_ids_tree(
         &self,
         i: usize,
         history: &[u32],
         tokens: &[u32],
         parent: &[i32],
-    ) -> Result<Vec<u64>> {
+        mut emit: impl FnMut(u64),
+    ) -> Result<()> {
         let c = &self.config;
-        let [multipliers, sizes, offsets] = self.ple_constants(i)?;
+        let loaded;
+        let (multipliers, sizes, offsets): (&[u64], &[u64], &[u64]) =
+            if let Some(meta) = self.ple_meta_for(i) {
+                (&meta.multipliers, &meta.sizes, &meta.offsets)
+            } else {
+                loaded = self.load_ple_constants(i)?;
+                (&loaded[0], &loaded[1], &loaded[2])
+            };
         let need = c.ngram_size.saturating_sub(1);
-        let mut ids = Vec::new();
         let mut previous = Vec::with_capacity(need);
         for (j, &token) in tokens.iter().enumerate() {
             self.check_cancelled()?;
@@ -92,29 +328,62 @@ impl Decoder {
                 }
             }
             previous.reverse();
-            ids.extend(math::hash_ids(
+            append_hash_ids(
+                &mut emit,
                 token,
                 &previous,
                 c.eos_token_id,
                 c.ngram_size,
                 c.heads_per_ngram,
-                &multipliers,
-                &sizes,
-                &offsets,
-            )?);
+                multipliers,
+                sizes,
+                offsets,
+            )?;
         }
+        Ok(())
+    }
+
+    fn ple_hash_ids_tree(
+        &self,
+        i: usize,
+        history: &[u32],
+        tokens: &[u32],
+        parent: &[i32],
+    ) -> Result<Vec<u64>> {
+        let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+        let mut ids = Vec::with_capacity(tokens.len().saturating_mul(per_tok));
+        self.emit_ple_hash_ids_tree(i, history, tokens, parent, |id| ids.push(id))?;
         Ok(ids)
     }
 
     /// Prefetch tree-aware PLE rows across every PLE layer before Layer 0 runs.
     pub(super) fn prefetch_tree_ple_rows(&mut self, tokens: &[u32], parent: &[i32]) -> Result<()> {
-        let history = self.history.clone();
+        let history =
+            HistoryTail::from_slice(&self.history, self.config.ngram_size.saturating_sub(1));
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let mut rows = Vec::with_capacity(
+                tokens
+                    .len()
+                    .saturating_mul(per_tok)
+                    .saturating_mul(self.config.ple_layer_ids.len()),
+            );
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                self.emit_ple_hash_ids_tree(i, history.as_slice(), tokens, parent, |id| {
+                    rows.push(id as usize);
+                })?;
+            }
+            return self.weights.prefetch_table_rows(GGUF_PLE_KEY, &rows);
+        }
         let mut keys = Vec::new();
         for &layer in &self.config.ple_layer_ids {
             let Some(i) = layer.checked_sub(1) else {
                 continue;
             };
-            let ids = self.ple_hash_ids_tree(i, &history, tokens, parent)?;
+            let ids = self.ple_hash_ids_tree(i, history.as_slice(), tokens, parent)?;
             keys.extend(self.ple_row_keys(i, &ids)?);
         }
         self.weights.prefetch_rows(&keys)
@@ -126,21 +395,29 @@ impl Decoder {
         if self.gguf() {
             return Ok(ids
                 .iter()
-                .map(|&id| ("per_layer_token_embd.weight".to_string(), id as usize))
+                .map(|&id| (GGUF_PLE_KEY.to_string(), id as usize))
                 .collect());
         }
-        let p = format!("layers.{i}.ple");
-        let shards = (0..self.config.split_ngram_parts)
-            .map(|shard| {
-                let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
-                let count = self.weights.descriptor(&key)?.rows()?;
-                Ok((key, count))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let loaded_shards;
+        let shards: &[(String, usize)] = if let Some(meta) = self.ple_meta_for(i)
+            && let Some(shards) = meta.shards.as_deref()
+        {
+            shards
+        } else {
+            let p = format!("layers.{i}.ple");
+            loaded_shards = (0..self.config.split_ngram_parts)
+                .map(|shard| {
+                    let key = format!("{p}.ple_embedding.ngram_embedding.shard_{shard}.weight");
+                    let count = self.weights.descriptor(&key)?.rows()?;
+                    Ok((key, count))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            &loaded_shards
+        };
         ids.iter()
             .map(|&id| {
                 let mut local = id as usize;
-                for (key, count) in &shards {
+                for (key, count) in shards {
                     if local < *count {
                         return Ok((key.clone(), local));
                     }
@@ -151,12 +428,61 @@ impl Decoder {
             .collect()
     }
 
+    /// Prefetch PLE rows of `tokens` following `history_tail` (which only needs
+    /// the last `ngram_size - 1` tokens of history).
+    pub(super) fn prefetch_ple_rows_after_tail(
+        &mut self,
+        history_tail: &[u32],
+        tokens: &[u32],
+    ) -> Result<()> {
+        if self.config.ple_layer_ids.is_empty() || tokens.is_empty() {
+            return Ok(());
+        }
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let total_rows = tokens
+                .len()
+                .saturating_mul(per_tok)
+                .saturating_mul(self.config.ple_layer_ids.len());
+            if total_rows <= 32 {
+                // Decode hot path (16 PLE rows): zero heap allocations.
+                let mut stack_rows = [0usize; 32];
+                let mut len = 0usize;
+                for &layer in &self.config.ple_layer_ids {
+                    let Some(i) = layer.checked_sub(1) else {
+                        continue;
+                    };
+                    self.emit_ple_hash_ids_after(i, history_tail, tokens, |id| {
+                        stack_rows[len] = id as usize;
+                        len += 1;
+                    })?;
+                }
+                return self
+                    .weights
+                    .prefetch_table_rows(GGUF_PLE_KEY, &stack_rows[..len]);
+            }
+            let mut rows = Vec::with_capacity(total_rows);
+            for &layer in &self.config.ple_layer_ids {
+                let Some(i) = layer.checked_sub(1) else {
+                    continue;
+                };
+                self.emit_ple_hash_ids_after(i, history_tail, tokens, |id| {
+                    rows.push(id as usize);
+                })?;
+            }
+            return self.weights.prefetch_table_rows(GGUF_PLE_KEY, &rows);
+        }
+        let keys = self.ple_row_keys_after(history_tail, tokens)?;
+        self.weights.prefetch_rows(&keys)
+    }
+
     /// Hand the reader threads the PLE rows `tokens` will need at their PLE
     /// layer, before the layers ahead of it are encoded. The embedding row
     /// is needed at once, so the model thread reads it itself.
     pub(super) fn prefetch_ple_rows(&mut self, tokens: &[u32]) -> Result<()> {
-        let keys = self.ple_row_keys_after(&self.history.clone(), tokens)?;
-        self.weights.prefetch_rows(&keys)
+        let history =
+            HistoryTail::from_slice(&self.history, self.config.ngram_size.saturating_sub(1));
+        self.prefetch_ple_rows_after_tail(history.as_slice(), tokens)
     }
 
     /// The PLE rows of `tokens` following `history`, over every PLE layer.
@@ -176,6 +502,59 @@ impl Decoder {
         Ok(keys)
     }
 
+    /// Request ONLY the current window's embedding and PLE rows (zero-alloc on
+    /// single-token GGUF decode and fast-return on warm LRU hits).
+    pub(super) fn prefetch_current_window_rows(
+        &mut self,
+        tokens: &[u32],
+        embed: bool,
+    ) -> Result<()> {
+        if embed && !tokens.is_empty() {
+            let embedding = self.embed_key();
+            if tokens.len() == 1 {
+                self.weights
+                    .prefetch_table_rows(&embedding, &[tokens[0] as usize])?;
+            } else {
+                let rows: Vec<usize> = tokens.iter().map(|&t| t as usize).collect();
+                self.weights.prefetch_table_rows(&embedding, &rows)?;
+            }
+        }
+        let history =
+            HistoryTail::from_slice(&self.history, self.config.ngram_size.saturating_sub(1));
+        self.prefetch_ple_rows_after_tail(history.as_slice(), tokens)
+    }
+
+    /// Request the next prefill window's embedding and PLE rows (after
+    /// `self.history ++ current_tokens`). Called once Layer 0 + PLE have
+    /// already been submitted to GPU so hashing/dedup/SSD `pread` for chunk
+    /// `k+1` runs in parallel with chunk `k` on GPU.
+    pub(super) fn prefetch_next_window_rows(
+        &mut self,
+        current_tokens: &[u32],
+        next: &[u32],
+        embed: bool,
+    ) -> Result<()> {
+        if next.is_empty() {
+            return Ok(());
+        }
+        if embed {
+            let embedding = self.embed_key();
+            if next.len() == 1 {
+                self.weights
+                    .prefetch_table_rows(&embedding, &[next[0] as usize])?;
+            } else {
+                let rows: Vec<usize> = next.iter().map(|&t| t as usize).collect();
+                self.weights.prefetch_table_rows(&embedding, &rows)?;
+            }
+        }
+        let through = HistoryTail::from_concat(
+            &self.history,
+            current_tokens,
+            self.config.ngram_size.saturating_sub(1),
+        );
+        self.prefetch_ple_rows_after_tail(through.as_slice(), next)
+    }
+
     /// A prefill window starts: request this window's rows, then, queued
     /// behind them, the rows of the window after it, so the reader threads
     /// fetch those while this window's layers run instead of the model
@@ -190,31 +569,8 @@ impl Decoder {
         next: &[u32],
         embed: bool,
     ) -> Result<()> {
-        let embedding = self.key("embed_tokens.weight", "token_embd.weight");
-        if embed {
-            let embed_keys: Vec<_> = tokens
-                .iter()
-                .map(|&t| (embedding.clone(), t as usize))
-                .collect();
-            self.weights.prefetch_rows(&embed_keys)?;
-        }
-        let history = self.history.clone();
-        let ple_keys = self.ple_row_keys_after(&history, tokens)?;
-        self.weights.prefetch_rows(&ple_keys)?;
-        if next.is_empty() {
-            return Ok(());
-        }
-        if embed {
-            let next_embed: Vec<_> = next
-                .iter()
-                .map(|&t| (embedding.clone(), t as usize))
-                .collect();
-            self.weights.prefetch_rows(&next_embed)?;
-        }
-        let mut through = history;
-        through.extend_from_slice(tokens);
-        let next_ple = self.ple_row_keys_after(&through, next)?;
-        self.weights.prefetch_rows(&next_ple)
+        self.prefetch_current_window_rows(tokens, embed)?;
+        self.prefetch_next_window_rows(tokens, next, embed)
     }
 
     /// Compute PLE delta and add to `x` (`x + ple`), fusing the residual add into
@@ -238,6 +594,28 @@ impl Decoder {
         i: usize,
         dtype: DType,
     ) -> Result<MxArray> {
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let total = tokens.len().saturating_mul(per_tok);
+            let emb = if total <= 32 {
+                let mut stack_rows = [0usize; 32];
+                let mut len = 0usize;
+                self.emit_ple_hash_ids_after(i, &self.history, tokens, |id| {
+                    stack_rows[len] = id as usize;
+                    len += 1;
+                })?;
+                self.weights.lookup_rows(GGUF_PLE_KEY, &stack_rows[..len])?
+            } else {
+                let mut rows = Vec::with_capacity(total);
+                self.emit_ple_hash_ids_after(i, &self.history, tokens, |id| {
+                    rows.push(id as usize);
+                })?;
+                self.weights.lookup_rows(GGUF_PLE_KEY, &rows)?
+            };
+            return emb
+                .reshape(&[1, tokens.len() as i64, self.config.ple_embed_dim as i64])?
+                .astype(dtype);
+        }
         let ids = self.ple_hash_ids(i, tokens)?;
         self.ple_embeddings_for_ids(&ids, tokens.len() as i64, i, dtype)
     }
@@ -250,6 +628,18 @@ impl Decoder {
         i: usize,
         dtype: DType,
     ) -> Result<MxArray> {
+        if self.gguf() {
+            let per_tok = self.config.ngram_size.saturating_sub(1) * self.config.heads_per_ngram;
+            let mut rows = Vec::with_capacity(tokens.len().saturating_mul(per_tok));
+            self.emit_ple_hash_ids_tree(i, &self.history, tokens, parent, |id| {
+                rows.push(id as usize);
+            })?;
+            return self
+                .weights
+                .lookup_rows(GGUF_PLE_KEY, &rows)?
+                .reshape(&[1, tokens.len() as i64, self.config.ple_embed_dim as i64])?
+                .astype(dtype);
+        }
         let ids = self.ple_hash_ids_tree(i, &self.history, tokens, parent)?;
         self.ple_embeddings_for_ids(&ids, tokens.len() as i64, i, dtype)
     }
@@ -262,6 +652,14 @@ impl Decoder {
         dtype: DType,
     ) -> Result<MxArray> {
         let c = self.config.clone();
+        if self.gguf() {
+            let rows: Vec<usize> = ids.iter().map(|&id| id as usize).collect();
+            return self
+                .weights
+                .lookup_rows(GGUF_PLE_KEY, &rows)?
+                .reshape(&[1, t, c.ple_embed_dim as i64])?
+                .astype(dtype);
+        }
         let mut groups: std::collections::BTreeMap<String, (Vec<usize>, Vec<usize>)> =
             Default::default();
         for (position, (name, row)) in self.ple_row_keys(i, ids)?.into_iter().enumerate() {
@@ -300,6 +698,20 @@ impl Decoder {
         emb: &MxArray,
         i: usize,
     ) -> Result<(MxArray, MxArray)> {
+        let pair_mode = self.verification.is_none()
+            && (super::super::cuda_qwen4_fast_enabled() || emb.shape_at(1)? > 16);
+        if self.scope.is_empty()
+            && let Some(Some(meta)) = self.ple_meta.get(i)
+        {
+            if pair_mode {
+                return self
+                    .weights
+                    .linear_pair_quantized(emb, &meta.key_proj, &meta.value_proj);
+            }
+            let key = self.weights.linear_ple_window(&meta.key_proj, emb)?;
+            let value = self.weights.linear_ple_window(&meta.value_proj, emb)?;
+            return Ok((key, value));
+        }
         let p = format!("layers.{i}.ple");
         let g = format!("blk.{i}");
         let key_name = self.key(
@@ -310,12 +722,13 @@ impl Decoder {
             &format!("{p}.value_proj.weight"),
             &format!("{g}.ple_value.weight"),
         );
-        if super::super::cuda_qwen4_fast_enabled() && self.verification.is_none() {
-            // On CUDA prefill (`M >= 17`), route directly through the batched cuBLAS
-            // dense prefill path instead of slicing into 64× M=16 `affine_q8_few` calls.
-            let key = self.weights.linear(&key_name, emb)?;
-            let value = self.weights.linear(&value_name, emb)?;
-            return Ok((key, value));
+        if pair_mode {
+            // On prefill (`M > 16`), run full-window projections directly
+            // (sharing one INT8 activation quantization across key/value on
+            // Metal 4 NAX) instead of slicing into 16-row `linear_ple_window` calls.
+            return self
+                .weights
+                .linear_pair_quantized(emb, &key_name, &value_name);
         }
         let key = self.weights.linear_ple_window(&key_name, emb)?;
         let value = self.weights.linear_ple_window(&value_name, emb)?;
@@ -323,18 +736,7 @@ impl Decoder {
     }
 
     /// The PLE gate and convolution over `x` (`[1, T, 4H]`) given the
-    /// window's key and value projections.
-    pub(super) fn ple_mix(
-        &mut self,
-        x: &MxArray,
-        key: &MxArray,
-        value: &MxArray,
-        i: usize,
-        cache: &mut LayerCache,
-    ) -> Result<MxArray> {
-        self.ple_mix_with_residual(x, key, value, i, cache, false)
-    }
-
+    /// window's key and value projections, optionally adding the residual `x`.
     pub(super) fn ple_mix_with_residual(
         &mut self,
         x: &MxArray,
@@ -346,9 +748,10 @@ impl Decoder {
     ) -> Result<MxArray> {
         let c = self.config.clone();
         let t = x.shape_at(1)?;
-        let p = format!("layers.{i}.ple");
-        let g = format!("blk.{i}");
-        if super::super::cuda_qwen4_fast_enabled()
+        let use_cuda_ple = super::super::cuda_qwen4_fast_enabled();
+        let use_metal_ple =
+            !use_cuda_ple && crate::engine::persistence::compiled_forward_backend_available();
+        if (use_cuda_ple || use_metal_ple)
             && c.hidden_size == 2560
             && c.hc_count == 4
             && c.ple_conv_kernel_size == 4
@@ -357,40 +760,74 @@ impl Decoder {
             && key.dtype()? == DType::BFloat16
             && value.dtype()? == DType::BFloat16
         {
-            let norm_key_w = self.dense(
-                &format!("{p}.norm_key.weight"),
-                &format!("{g}.ple_norm_key.weight"),
-            )?;
-            let norm_query_w = self.dense(
-                &format!("{p}.norm_query.weight"),
-                &format!("{g}.ple_norm_query.weight"),
-            )?;
-            let norm_conv_w = self.dense(
-                &format!("{p}.norm_conv.weight"),
-                &format!("{g}.ple_norm_conv.weight"),
-            )?;
-            let conv_w = self.dense(
-                &format!("{p}.conv1d.weight"),
-                &format!("{g}.ple_conv1d.weight"),
-            )?;
+            let (norm_key_w, norm_query_w, norm_conv_w, conv_w) = if self.scope.is_empty()
+                && let Some(Some(meta)) = self.ple_meta.get(i)
+            {
+                (
+                    self.weights.dense(&meta.norm_key)?,
+                    self.weights.dense(&meta.norm_query)?,
+                    self.weights.dense(&meta.norm_conv)?,
+                    self.weights.dense(&meta.conv1d)?,
+                )
+            } else {
+                let p = format!("layers.{i}.ple");
+                let g = format!("blk.{i}");
+                (
+                    self.dense(
+                        &format!("{p}.norm_key.weight"),
+                        &format!("{g}.ple_norm_key.weight"),
+                    )?,
+                    self.dense(
+                        &format!("{p}.norm_query.weight"),
+                        &format!("{g}.ple_norm_query.weight"),
+                    )?,
+                    self.dense(
+                        &format!("{p}.norm_conv.weight"),
+                        &format!("{g}.ple_norm_conv.weight"),
+                    )?,
+                    self.dense(
+                        &format!("{p}.conv1d.weight"),
+                        &format!("{g}.ple_conv1d.weight"),
+                    )?,
+                )
+            };
             let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
-            if let Some((out, next_hist)) = crate::kernels::qwen4::ple_gate_conv_cuda(
-                x,
-                key,
-                value,
-                &norm_key_w,
-                &norm_query_w,
-                &norm_conv_w,
-                &conv_w,
-                cache.ple_conv.as_ref(),
-                c.rms_norm_eps as f32,
-                weight_offset,
-                fuse_residual,
-            )? {
+            let fused = if use_cuda_ple {
+                crate::kernels::qwen4::ple_gate_conv_cuda(
+                    x,
+                    key,
+                    value,
+                    &norm_key_w,
+                    &norm_query_w,
+                    &norm_conv_w,
+                    &conv_w,
+                    cache.ple_conv.as_ref(),
+                    c.rms_norm_eps as f32,
+                    weight_offset,
+                    fuse_residual,
+                )?
+            } else {
+                crate::kernels::qwen4::metal::ple_gate_conv_metal(
+                    x,
+                    key,
+                    value,
+                    &norm_key_w,
+                    &norm_query_w,
+                    &norm_conv_w,
+                    &conv_w,
+                    cache.ple_conv.as_ref(),
+                    c.rms_norm_eps as f32,
+                    weight_offset,
+                    fuse_residual,
+                )?
+            };
+            if let Some((out, next_hist)) = fused {
                 cache.ple_conv = Some(next_hist);
                 return Ok(out);
             }
         }
+        let p = format!("layers.{i}.ple");
+        let g = format!("blk.{i}");
         let key = self
             .norm(
                 key,
@@ -518,6 +955,32 @@ impl Decoder {
         )
     }
 
+    /// Tree-aware dilated causal PLE conv (`k=4, d=3`) over `[1, T, 4H]`
+    /// following `parent` pointers without mutating `cache.ple_conv`.
+    pub(super) fn ple_conv_stateless_tree(
+        &mut self,
+        conv_in: &MxArray,
+        pre_conv: Option<&MxArray>,
+        parent: &[i32],
+        i: usize,
+    ) -> Result<MxArray> {
+        let c = self.config.clone();
+        let p = format!("layers.{i}.ple");
+        let g = format!("blk.{i}");
+        let weight = self.dense(
+            &format!("{p}.conv1d.weight"),
+            &format!("{g}.ple_conv1d.weight"),
+        )?;
+        math::conv_window_stateless_tree(
+            conv_in,
+            &weight,
+            pre_conv,
+            parent,
+            c.ple_conv_kernel_size,
+            c.ngram_size,
+        )
+    }
+
     /// Tree-aware Layer-1 PLE gate + dilated depthwise conv (`k=4, d=3`) with
     /// fused residual add (`x + ple`). Returns `(out_x [1, T, 10240], conv_in [T, 10240])`
     /// without mutating `cache.ple_conv` so `commit_tree_deferred` can rebuild
@@ -580,5 +1043,166 @@ impl Decoder {
             true,
         )?
         .ok_or_else(|| Error::from_reason("Qwen4 CUDA ple_gate_conv_tree_cuda failed"))
+    }
+
+    /// Single-dispatch Metal tree-aware PLE gate + dilated depthwise conv
+    /// (`k=4, d=3`) with fused residual add (`x + ple`). Returns
+    /// `(out_x [1, T, W], conv_in [T, W])` without mutating `cache.ple_conv`,
+    /// or `Ok(None)` when ineligible so callers fall back to `ple_pre_conv` +
+    /// `ple_conv_stateless_tree`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ple_mix_tree_metal(
+        &mut self,
+        x: &MxArray,
+        key: &MxArray,
+        value: &MxArray,
+        i: usize,
+        pre_ple_conv: Option<&MxArray>,
+        parent_i32: &MxArray,
+    ) -> Result<Option<(MxArray, MxArray)>> {
+        let c = self.config.clone();
+        if super::super::cuda_qwen4_fast_enabled()
+            || !crate::engine::persistence::compiled_forward_backend_available()
+            || c.hidden_size != 2560
+            || c.hc_count != 4
+            || c.ple_conv_kernel_size != 4
+            || c.ngram_size != 3
+            || x.dtype()? != DType::BFloat16
+            || key.dtype()? != DType::BFloat16
+            || value.dtype()? != DType::BFloat16
+        {
+            return Ok(None);
+        }
+        let (norm_key_w, norm_query_w, norm_conv_w, conv_w) = if self.scope.is_empty()
+            && let Some(Some(meta)) = self.ple_meta.get(i)
+        {
+            (
+                self.weights.dense(&meta.norm_key)?,
+                self.weights.dense(&meta.norm_query)?,
+                self.weights.dense(&meta.norm_conv)?,
+                self.weights.dense(&meta.conv1d)?,
+            )
+        } else {
+            let p = format!("layers.{i}.ple");
+            let g = format!("blk.{i}");
+            (
+                self.dense(
+                    &format!("{p}.norm_key.weight"),
+                    &format!("{g}.ple_norm_key.weight"),
+                )?,
+                self.dense(
+                    &format!("{p}.norm_query.weight"),
+                    &format!("{g}.ple_norm_query.weight"),
+                )?,
+                self.dense(
+                    &format!("{p}.norm_conv.weight"),
+                    &format!("{g}.ple_norm_conv.weight"),
+                )?,
+                self.dense(
+                    &format!("{p}.conv1d.weight"),
+                    &format!("{g}.ple_conv1d.weight"),
+                )?,
+            )
+        };
+        let weight_offset = if self.gguf() { 0.0 } else { 1.0 };
+        let Some((out_x, Some(conv_in))) = crate::kernels::qwen4::metal::ple_gate_conv_tree_metal(
+            x,
+            key,
+            value,
+            &norm_key_w,
+            &norm_query_w,
+            &norm_conv_w,
+            &conv_w,
+            pre_ple_conv,
+            parent_i32,
+            c.ple_conv_kernel_size,
+            c.ngram_size,
+            c.rms_norm_eps as f32,
+            weight_offset,
+            true,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((out_x, conv_in)))
+    }
+}
+
+#[cfg(test)]
+mod stage1d_ple_tests {
+    use super::*;
+
+    #[test]
+    fn history_tail_matches_slice_suffix_and_concat() {
+        for need in [0usize, 1, 2, 4, 8, 12] {
+            for history in [
+                &[][..],
+                &[7][..],
+                &[1, 2][..],
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..],
+            ] {
+                let want_slice = &history[history.len().saturating_sub(need)..];
+                assert_eq!(
+                    HistoryTail::from_slice(history, need).as_slice(),
+                    want_slice,
+                    "from_slice need={need} history={history:?}"
+                );
+                for extra in [
+                    &[][..],
+                    &[99][..],
+                    &[99, 100][..],
+                    &[11, 12, 13, 14, 15][..],
+                ] {
+                    let mut joined = history.to_vec();
+                    joined.extend_from_slice(extra);
+                    let want_concat = &joined[joined.len().saturating_sub(need)..];
+                    assert_eq!(
+                        HistoryTail::from_concat(history, extra, need).as_slice(),
+                        want_concat,
+                        "from_concat need={need} history={history:?} extra={extra:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn append_hash_ids_matches_math_hash_ids_bit_for_bit() {
+        let multipliers = [31u64, 131, 1313];
+        let sizes = [101u64, 103, 107, 109, 113, 127, 131, 137];
+        let mut offsets = Vec::with_capacity(sizes.len());
+        let mut acc = 0u64;
+        for &s in &sizes {
+            offsets.push(acc);
+            acc += s;
+        }
+        let eos = 2u32;
+        for prev in [
+            &[][..],
+            &[5][..],
+            &[2, 5][..],
+            &[5, 2][..],
+            &[10, 20, 30, 40][..],
+        ] {
+            for token in [0u32, 2, 17, 12345] {
+                let want =
+                    math::hash_ids(token, prev, eos, 3, 4, &multipliers, &sizes, &offsets).unwrap();
+                let mut got = Vec::new();
+                append_hash_ids(
+                    &mut |id| got.push(id),
+                    token,
+                    prev,
+                    eos,
+                    3,
+                    4,
+                    &multipliers,
+                    &sizes,
+                    &offsets,
+                )
+                .unwrap();
+                assert_eq!(got, want, "prev={prev:?} token={token}");
+            }
+        }
     }
 }

@@ -26,21 +26,26 @@ use std::time::Instant;
 
 mod cost_model;
 mod tree_cuda;
+mod tree_metal;
 
 use cost_model::{WaveCostModel, WaveLaneSpec};
 
-/// Rows one verify takes: the anchor and up to three proposals.
-pub(in super::super) const DRAFT_VERIFY_ROWS: usize = 4;
+/// Rows one verify takes: the anchor and up to seven proposals (`M = 8`).
+pub(in super::super) const DRAFT_VERIFY_ROWS: usize = 8;
 
 /// Cost of a verify by its rows (index = rows; one row = the plain step) and
 /// of a proposal with its commit. Only their ratios enter the rule.
-const VERIFY_COST: [f64; DRAFT_VERIFY_ROWS + 1] = [0.0, 19.293, 25.046, 30.894, 37.861];
+/// `VERIFY_COST[1..=4]` are measured single-lane timings; `[5..=8]` follow the
+/// analytical coupon-collector prior and are refined online by `WaveCostModel`.
+const VERIFY_COST: [f64; DRAFT_VERIFY_ROWS + 1] = [
+    0.0, 19.293, 25.046, 30.894, 37.861, 43.534, 49.287, 54.929, 60.461,
+];
 const PROPOSE_COST: f64 = 4.593 + 0.446;
 /// More than one row must give this many times the plain step's tokens per
 /// cost (the engine's own margin).
 const MINIMUM_SPEEDUP: f64 = 1.05;
 /// The kept rate of each proposal position a drafted turn starts from.
-const KEPT_PRIOR: [f64; DRAFT_VERIFY_ROWS - 1] = [0.981, 0.952, 0.941];
+const KEPT_PRIOR: [f64; DRAFT_VERIFY_ROWS - 1] = [0.981, 0.952, 0.941, 0.930, 0.920, 0.910, 0.900];
 const KEPT_ALPHA: f64 = 0.12;
 const CONFIDENCE_WEIGHT: f64 = 0.25;
 
@@ -655,6 +660,22 @@ impl<'a> DraftStepper<'a> {
 }
 
 impl DsparkStepper for DraftStepper<'_> {
+    fn device_sampled_rows(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.drawn.is_none()
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn supports_fused_greedy_verify(&self) -> bool {
+        self.decoder.supports_lm_head_greedy()
+            && !(self.decoder.paged.is_none() && super::super::cuda_qwen4_fast_enabled())
+    }
+
     /// The draft's whole block; the engine gets at most `rows - 1` of it.
     fn propose(
         &mut self,
@@ -665,8 +686,43 @@ impl DsparkStepper for DraftStepper<'_> {
     ) -> Result<DsparkProposal> {
         let want = max_len.min(self.rows - 1);
         let limit = (want > 0 && want < DFLASH2_DRAFT_PROPOSALS).then_some(want);
-        let block = self.propose_block_limited(anchor_id, params, rng, false, limit, false)?;
+        let keep_device_sparse = self.device_sampled_rows()
+            && self.decoder.config.vocab_size <= (1 << 24)
+            && crate::engine::dspark_turn::sampled_rows_take(params);
+        let block =
+            self.propose_block_limited(anchor_id, params, rng, false, limit, keep_device_sparse)?;
         Ok(block.proposal(want))
+    }
+
+    fn verify_greedy(&mut self, verify_ids: &[u32]) -> Result<MxArray> {
+        if self.verified.is_some() {
+            return Err(Error::from_reason(
+                "Qwen4 draft: the last verify was not committed",
+            ));
+        }
+        if verify_ids.is_empty() || verify_ids.len() > self.rows {
+            return Err(Error::from_reason(format!(
+                "Qwen4 draft verifies 1-{} rows, not {}",
+                self.rows,
+                verify_ids.len()
+            )));
+        }
+        let position = self.decoder.history.len();
+        if let Some(barrier) = self.barrier.as_mut() {
+            barrier.ensure_kv_headroom(self.decoder, position.saturating_add(verify_ids.len()))?;
+        }
+        let (argmax, states) = self.decoder.verify_chunk_greedy(verify_ids)?;
+        self.verified = Some(Verified::States {
+            position,
+            tokens: verify_ids.to_vec(),
+            states,
+            logits: argmax.clone(),
+        });
+        if argmax.dtype()? == DType::Int32 {
+            Ok(argmax)
+        } else {
+            argmax.astype(DType::Int32)
+        }
     }
 
     fn verify(&mut self, verify_ids: &[u32]) -> Result<DsparkVerifyOutput> {
@@ -880,6 +936,9 @@ pub(in super::super) fn load_draft(dir: &Path, c: &Config) -> Result<Arc<DFlash2
         .validate_target(shape)
         .map_err(|error| refused(error.reason))?;
     model.configure_dense_execution();
+    if c.vocab_size == 248_320 {
+        model.configure_qwen4_flash_next_draft_head();
+    }
     Ok(Arc::new(model))
 }
 
@@ -906,6 +965,15 @@ pub(in super::super) struct DraftLane {
     /// `follow_batch` so `restore_draft_handles` can still recover if Metal
     /// reports an error later during `eval_scheduled_draft_arrays`.
     pub(in super::super) pre_propose_rollback: Option<(DFlash2AppendRollback, Vec<TappedRows>)>,
+    /// Online Suffix Automaton (SAM) prompt/generation n-gram lookup index for
+    /// scheduled solo verify trees (`MIN_MATCH = 3..64`).
+    pub(in super::super) lookup_index: LookupIndex,
+    /// Online calibration of SAM lookup vs DFlash2 draft acceptance.
+    pub(in super::super) lookup_acceptance: LookupAcceptance,
+    /// Online per-depth verify tree acceptance calibration.
+    pub(in super::super) verify_budget: VerifyBudget,
+    /// Open uncommitted Metal solo verify-tree cycle for this sequence.
+    pub(in super::super) open_tree: Option<tree_metal::OpenMetalSoloTree>,
 }
 
 impl DraftLane {
@@ -919,6 +987,10 @@ impl DraftLane {
             record: DraftRecord::new(),
             pending_taps: Vec::new(),
             pre_propose_rollback: None,
+            lookup_index: LookupIndex::new(),
+            lookup_acceptance: LookupAcceptance::new(),
+            verify_budget: VerifyBudget::new(),
+            open_tree: None,
         }
     }
 
@@ -1541,6 +1613,10 @@ impl super::super::Inner {
             .or_insert_with(|| DraftLane::new(&slot.model));
         lane.active_turn = true;
         lane.record = DraftRecord::new();
+        lane.lookup_index.reset();
+        lane.lookup_acceptance = LookupAcceptance::new();
+        lane.verify_budget = VerifyBudget::new();
+        lane.open_tree = None;
         slot.last_seq = Some(seq);
         Ok(true)
     }
@@ -1571,6 +1647,7 @@ impl super::super::Inner {
     /// The drafted turn on `seq` ends: its last kept rows join its context,
     /// and the taps go off once no active drafted turn remains.
     pub(in super::super) fn end_draft_turn(&mut self, seq: SeqId) {
+        self.abort_scheduled_solo_verify_tree_metal(seq);
         if self.active_seq == Some(seq) {
             self.drain_active_taps_to_lane(seq);
         }
@@ -2252,7 +2329,30 @@ impl super::super::Inner {
                         .as_ref()
                         .map(|slot| slot.cost_model.select_wave_rows(&specs))
                 } else {
-                    None
+                    // Enforce total wave rows <= VERIFY_LANE_MAX_TOTAL_ROWS (16) even when
+                    // multiple fixed-depth lanes have `cap > 3` (e.g. 4 lanes at M=8 -> [4,4,4,4]).
+                    let mut fixed_rows: Vec<usize> = extracted
+                        .iter()
+                        .zip(&raw_results)
+                        .filter_map(|((_, _, _, cap, _, _, _), raw)| {
+                            raw.is_ok().then_some(*cap + 1)
+                        })
+                        .collect();
+                    let mut total: usize = fixed_rows.iter().sum();
+                    while total > super::VERIFY_LANE_MAX_TOTAL_ROWS {
+                        if let Some((idx, _)) = fixed_rows
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| **r > 1)
+                            .max_by_key(|(_, r)| **r)
+                        {
+                            fixed_rows[idx] -= 1;
+                            total -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(fixed_rows)
                 };
                 let mut ok_cursor = 0usize;
                 for (((idx, seq, pos, cap, rule, greedy, mut lane), raw), anchor) in
@@ -2264,6 +2364,8 @@ impl super::super::Inner {
                                 .as_ref()
                                 .and_then(|rows| rows.get(ok_cursor).copied());
                             ok_cursor += 1;
+                            let eff_cap =
+                                selected_rows.map_or(cap, |r| r.saturating_sub(1).min(cap));
                             let (proposal, draft_len) = match path {
                                 SelectorPath::Device(ids) => {
                                     let mut prop = DsparkProposal {
@@ -2274,7 +2376,7 @@ impl super::super::Inner {
                                         draft_sparse_dists: Vec::new(),
                                         keep_probabilities: None,
                                     };
-                                    prop.truncate(cap);
+                                    prop.truncate(eff_cap);
                                     let len = prop.draft_len().unwrap_or(0);
                                     lane.record.offer_count(pos, anchor, len);
                                     (prop, len)
@@ -2288,7 +2390,7 @@ impl super::super::Inner {
                                         draft_sparse_dists: Vec::new(),
                                         keep_probabilities: None,
                                     };
-                                    prop.truncate(cap);
+                                    prop.truncate(eff_cap);
                                     let len = prop.draft_len().unwrap_or(0);
                                     lane.record.offer_count(pos, anchor, len);
                                     (prop, len)
@@ -2312,7 +2414,7 @@ impl super::super::Inner {
                                         }
                                         rows
                                     } else {
-                                        cap + 1
+                                        eff_cap + 1
                                     };
                                     lane.record.offer(pos, anchor, &ids_u32);
                                     let mut prop = DsparkProposal {
@@ -2724,7 +2826,11 @@ impl super::super::Inner {
                                 let len = prop.draft_len().unwrap_or(0);
                                 (prop, len)
                             }
-                            DecodedPayload::Fixed { proposal, host_ids } => {
+                            DecodedPayload::Fixed {
+                                mut proposal,
+                                host_ids,
+                            } => {
+                                proposal.truncate(rows.saturating_sub(1));
                                 let len = proposal.draft_len().unwrap_or(0);
                                 match host_ids {
                                     Some(ids) => {

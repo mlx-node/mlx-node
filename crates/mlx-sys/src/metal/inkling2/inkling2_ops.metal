@@ -1338,7 +1338,7 @@ inkling2_qr_clip_sconv_k4_kv_prep_paged_bf16(
 // ============================================================================
 // 6c. inkling2_paged_kv_path_commit
 //     In-place KV slot compaction for speculative tree verification commit:
-//     copies `src_slots[i] -> dst_slots[i]` in ascending order across all 3 KV modes.
+//     copies `src_slots[i] -> dst_slots[i]` in ascending order across all 4 KV modes.
 //     Grid: (num_kv_heads, 1, 1), TG: (128, 1, 1).
 // ============================================================================
 struct Inkling2PagedKvPathCommitParams {
@@ -1346,7 +1346,7 @@ struct Inkling2PagedKvPathCommitParams {
   uint num_kv_heads;
   uint head_dim;
   uint block_size;
-  uint kv_mode; // 0 = INT8-KTM, 1 = BF16 vLLM (x=8), 2 = BF16 values_token_major
+  uint kv_mode; // 0 = INT8-KTM, 1 = BF16 vLLM (x=8), 2 = BF16 values_token_major, 4 = INT8 values_token_major
   uint _pad0;
   ulong total_slots;
 };
@@ -1418,6 +1418,22 @@ inkling2_paged_kv_path_commit(
         v_buf[(d_bh * hd + ulong(d)) * bs + d_tok] =
             v_buf[(s_bh * hd + ulong(d)) * bs + s_tok];
       }
+    } else if (params.kv_mode == 4u) {
+      // INT8 values_token_major: K/V [nb, nkv, bs, hd] int8, k_scale/v_scale [nb, nkv, bs] f32.
+      device char *k_buf = reinterpret_cast<device char *>(k_pool);
+      device char *v_buf = reinterpret_cast<device char *>(v_pool);
+      const ulong s_sc = s_bh * bs + s_tok;
+      const ulong d_sc = d_bh * bs + d_tok;
+      if (tid == 0u) {
+        k_scale[d_sc] = k_scale[s_sc];
+        v_scale[d_sc] = v_scale[s_sc];
+      }
+      const ulong s_base = s_sc * hd;
+      const ulong d_base = d_sc * hd;
+      for (uint d = tid; d < params.head_dim; d += tpg) {
+        k_buf[d_base + ulong(d)] = k_buf[s_base + ulong(d)];
+        v_buf[d_base + ulong(d)] = v_buf[s_base + ulong(d)];
+      }
     } else {
       device bfloat *k_buf = reinterpret_cast<device bfloat *>(k_pool);
       device bfloat *v_buf = reinterpret_cast<device bfloat *>(v_pool);
@@ -1428,6 +1444,7 @@ inkling2_paged_kv_path_commit(
         v_buf[d_base + ulong(d)] = v_buf[s_base + ulong(d)];
       }
     }
+    threadgroup_barrier(mem_flags::mem_device);
   }
 }
 

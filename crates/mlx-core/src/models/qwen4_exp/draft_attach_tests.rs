@@ -115,8 +115,8 @@ fn a_draft_of_the_targets_width_attaches_and_a_wider_one_fails_the_load() {
     let row = memory::row_state_bytes(&c);
     assert_eq!(
         inner.scheduled_state_candidate_bytes(7, 64, true),
-        row + decoder::DRAFT_VERIFY_ROWS as u64 * row,
-        "a drafted turn's state: its row and one snapshot per verify row"
+        row + memory::verify_wave_scratch_bytes(&c, decoder::DRAFT_VERIFY_ROWS),
+        "a drafted turn's state: its row and zero-clone verify wave scratch"
     );
 }
 

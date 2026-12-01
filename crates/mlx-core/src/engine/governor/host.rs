@@ -364,6 +364,7 @@ mod cross_platform_tests {
             purgeable: 0,
             wired: 0,
             compressor: 0,
+            ..RawHostMemory::default()
         }
     }
 

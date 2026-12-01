@@ -596,86 +596,111 @@ pub(crate) fn run_decode_loop<S: DecodeStep>(
         } else if step_idx + 1 < max_new_tokens && !is_terminal {
             let _stream_ctx = StreamContext::new(generation_stream);
 
-            profiler.begin("forward");
-            let next_ids = y.reshape(&[1, 1])?;
-            // `token_id` was already extracted from `y` at the loop top
-            // (`y.item_at_int32`); hand it down so a paged stepper need NOT
-            // re-`item_at` the fresh `next_ids` reshape (an extra per-step
-            // sync). Flat steppers ignore it via the default that delegates
-            // to `forward`. Byte-identical: same scalar, different source.
-            let (mut logits, needs_squeeze) = step.forward_with_token(&next_ids, token_id)?;
-            if needs_squeeze {
-                logits = logits.squeeze(Some(&[1]))?;
-            }
-            profiler.end();
+            let pure_greedy = step.supports_greedy_step()
+                && p.sampling_config
+                    .and_then(|cfg| cfg.temperature)
+                    .is_some_and(crate::sampling::is_greedy_temperature)
+                && p.repetition_penalty == 1.0
+                && p.presence_penalty == 0.0
+                && p.frequency_penalty == 0.0
+                && reasoning_tracker.peek_forced_token().is_none()
+                && reasoning_tracker.suppressed_open_token().is_none()
+                && !mtp_trace_logits();
 
-            let (next_token, budget_forced) =
-                if let Some(forced) = reasoning_tracker.take_forced_token() {
-                    (MxArray::from_int32(&[forced as i32], &[1])?, true)
-                } else {
-                    profiler.begin("rep_penalty");
-                    logits = apply_all_penalties(logits, token_history, p)?;
-                    logits = apply_suppressed_open_token(logits, reasoning_tracker)?;
-                    profiler.end();
+            if pure_greedy {
+                profiler.begin("forward");
+                let next_token = step.forward_with_token_greedy(token_id)?;
+                profiler.end();
 
-                    profiler.begin("sample");
-                    let t = crate::sampling::sample(&logits, p.sampling_config)?;
-                    profiler.end();
-                    (t, false)
-                };
+                profiler.begin("schedule_eval");
+                pending_evaluation.logits = Some(next_token.clone());
+                pending_evaluation.forced = false;
+                step.eval_step(&next_token, &next_token, false);
+                profiler.end();
 
-            // `eval_step` only schedules the sampled token/logit graph for
-            // asynchronous evaluation. Cache materialization is performed by
-            // the next forward boundary, so calling this phase `eval_caches`
-            // made traces look like duplicate cache work.
-            profiler.begin("schedule_eval");
-            pending_evaluation.logits = Some(logits.clone());
-            pending_evaluation.forced = budget_forced;
-            step.eval_step(&next_token, &logits, budget_forced);
-            profiler.end();
+                Some(next_token)
+            } else {
+                profiler.begin("forward");
+                let next_ids = y.reshape(&[1, 1])?;
+                // `token_id` was already extracted from `y` at the loop top
+                // (`y.item_at_int32`); hand it down so a paged stepper need NOT
+                // re-`item_at` the fresh `next_ids` reshape (an extra per-step
+                // sync). Flat steppers ignore it via the default that delegates
+                // to `forward`. Byte-identical: same scalar, different source.
+                let (mut logits, needs_squeeze) = step.forward_with_token(&next_ids, token_id)?;
+                if needs_squeeze {
+                    logits = logits.squeeze(Some(&[1]))?;
+                }
+                profiler.end();
 
-            // Diagnostic — `MLX_MTP_TRACE_LOGITS=1` per-token AR top-2
-            // logit trace. `logits` is the post-penalty single-token
-            // decode forward that PREDICTS the token at position
-            // `token_history.len()` (the current `y` was pushed at the
-            // loop top for the vLLM-aligned penalty context, so it now
-            // sits at `token_history.len() - 1`). `budget_forced` skips
-            // the real logits, so only trace the sampled path.
-            if !budget_forced && mtp_trace_logits() {
-                let logits_1d = if logits.ndim()? == 2 {
-                    logits.squeeze(Some(&[0]))?
-                } else {
-                    logits.clone()
-                };
-                let vocab = logits_1d.shape_at(0)?;
-                match trace_top2(&logits_1d, vocab) {
-                    Ok(t2) => {
-                        next_token.eval();
-                        let predicted = next_token.item_at_int32(0)?;
-                        eprintln!(
-                            "MTP_TRACE_LOGITS source=AR pos={} token_id={} \
-                             top1_id={} top1_logit={:.6} top2_id={} \
-                             top2_logit={:.6} gap={:.6}",
-                            token_history.len(),
-                            predicted,
-                            t2.top1_id,
-                            t2.top1_logit,
-                            t2.top2_id,
-                            t2.top2_logit,
-                            t2.top1_logit - t2.top2_logit,
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "MTP_TRACE_LOGITS source=AR pos={} ERROR {}",
-                            token_history.len(),
-                            e.reason,
-                        );
+                let (next_token, budget_forced) =
+                    if let Some(forced) = reasoning_tracker.take_forced_token() {
+                        (MxArray::from_int32(&[forced as i32], &[1])?, true)
+                    } else {
+                        profiler.begin("rep_penalty");
+                        logits = apply_all_penalties(logits, token_history, p)?;
+                        logits = apply_suppressed_open_token(logits, reasoning_tracker)?;
+                        profiler.end();
+
+                        profiler.begin("sample");
+                        let t = crate::sampling::sample(&logits, p.sampling_config)?;
+                        profiler.end();
+                        (t, false)
+                    };
+
+                // `eval_step` only schedules the sampled token/logit graph for
+                // asynchronous evaluation. Cache materialization is performed by
+                // the next forward boundary, so calling this phase `eval_caches`
+                // made traces look like duplicate cache work.
+                profiler.begin("schedule_eval");
+                pending_evaluation.logits = Some(logits.clone());
+                pending_evaluation.forced = budget_forced;
+                step.eval_step(&next_token, &logits, budget_forced);
+                profiler.end();
+
+                // Diagnostic — `MLX_MTP_TRACE_LOGITS=1` per-token AR top-2
+                // logit trace. `logits` is the post-penalty single-token
+                // decode forward that PREDICTS the token at position
+                // `token_history.len()` (the current `y` was pushed at the
+                // loop top for the vLLM-aligned penalty context, so it now
+                // sits at `token_history.len() - 1`). `budget_forced` skips
+                // the real logits, so only trace the sampled path.
+                if !budget_forced && mtp_trace_logits() {
+                    let logits_1d = if logits.ndim()? == 2 {
+                        logits.squeeze(Some(&[0]))?
+                    } else {
+                        logits.clone()
+                    };
+                    let vocab = logits_1d.shape_at(0)?;
+                    match trace_top2(&logits_1d, vocab) {
+                        Ok(t2) => {
+                            next_token.eval();
+                            let predicted = next_token.item_at_int32(0)?;
+                            eprintln!(
+                                "MTP_TRACE_LOGITS source=AR pos={} token_id={} \
+                                 top1_id={} top1_logit={:.6} top2_id={} \
+                                 top2_logit={:.6} gap={:.6}",
+                                token_history.len(),
+                                predicted,
+                                t2.top1_id,
+                                t2.top1_logit,
+                                t2.top2_id,
+                                t2.top2_logit,
+                                t2.top1_logit - t2.top2_logit,
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "MTP_TRACE_LOGITS source=AR pos={} ERROR {}",
+                                token_history.len(),
+                                e.reason,
+                            );
+                        }
                     }
                 }
-            }
 
-            Some(next_token)
+                Some(next_token)
+            }
         } else {
             None
         };

@@ -1074,9 +1074,7 @@ describe('createInferenceHost — out-of-band loadModel', () => {
     return { modelsDir, draft27b };
   }
 
-  // Mutation: discover a Flash Next draft in `findDFlash2Draft` → red (Flash Next).
-  // Mutation: `findDFlash2Draft` finds nothing for qwen3_5 → red (27B).
-  it('loads Flash Next with no draft found in the store; the 27B load keeps its draft', async () => {
+  it('keeps sibling Flash Next auto-discovery soft (never strict draftModelPath); 27B keeps its draft', async () => {
     const { modelsDir, draft27b } = await storeWithBothDrafts();
     const calls: Array<{ path: string; options?: LoadModelOptions }> = [];
     const host = await start({
@@ -1089,9 +1087,10 @@ describe('createInferenceHost — out-of-band loadModel', () => {
     expect(host.models.map((model) => model.name).sort()).toEqual(['qwen3.8-27b-mxfp4-mlx', 'qwen3.8-flash-next']);
     await host.loadModel('qwen3.8-flash-next');
     await host.loadModel('qwen3.8-27b-mxfp4-mlx');
-    expect(calls[0], 'Flash Next: no draft').toEqual({
+    const flashAutoEnabled = supportsAutomaticDFlash2('qwen4_exp');
+    expect(calls[0], 'Flash Next: soft native discovery (no strict draftModelPath)').toEqual({
       path: join(modelsDir, 'qwen3.8-flash-next'),
-      options: undefined,
+      options: flashAutoEnabled ? undefined : { autoLoadDraft: false },
     });
     expect(calls[1], '27B: its draft').toEqual({
       path: join(modelsDir, 'qwen3.8-27b-mxfp4-mlx'),
@@ -1099,9 +1098,7 @@ describe('createInferenceHost — out-of-band loadModel', () => {
     });
   });
 
-  // Mutation: discover a Flash Next draft in `findDFlash2Draft` → red (Flash Next).
-  // Mutation: `findDFlash2Draft` finds nothing for qwen3_5 → red (27B).
-  it('estimates Flash Next with no draft found in the store; the 27B estimate keeps its draft', async () => {
+  it('estimates sibling Flash Next with soft native discovery (never strict draftModelPath); 27B keeps its draft', async () => {
     const { modelsDir, draft27b } = await storeWithBothDrafts();
     const asked = new Map<string, unknown>();
     let done: () => void = () => undefined;
@@ -1115,10 +1112,62 @@ describe('createInferenceHost — out-of-band loadModel', () => {
       },
     });
     await both;
-    expect(asked.get('qwen4_exp'), 'Flash Next: no draft').toEqual({});
+    const flashAutoEnabled = supportsAutomaticDFlash2('qwen4_exp');
+    expect(asked.get('qwen4_exp'), 'Flash Next: soft native discovery').toEqual(
+      flashAutoEnabled ? {} : { autoLoadDraft: false },
+    );
     expect(asked.get('qwen3_5'), '27B: its draft').toEqual(
       process.platform === 'darwin' ? { draftModelPath: draft27b } : {},
     );
+  });
+
+  it('routes quant-subfolder qwen4_exp DFlash2 companion through autoDraftModelPath for load and estimate', async () => {
+    const modelsDir = await makeModelsDir([]);
+    const siblingDraft = join(modelsDir, 'qwen3.8-flash-next-dflash2');
+    await mkdir(siblingDraft);
+    await writeFile(
+      join(siblingDraft, 'config.json'),
+      JSON.stringify({ architectures: ['DFlash2DraftModel'], hidden_size: 2560, num_target_layers: 48 }),
+    );
+    await writeFile(join(siblingDraft, 'model.safetensors'), 'dflash2-weights');
+
+    const quantDir = join(modelsDir, 'qwen3.8-flash-next-gguf', 'UD-Q4_K_XL');
+    await mkdir(quantDir, { recursive: true });
+    const shard1 = join(quantDir, 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf');
+    await writeFile(shard1, ggufHeader('qwen4exp'));
+    await writeFile(join(quantDir, 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf'), 'shard');
+    await writeFile(join(quantDir, 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf'), 'shard');
+    await writeFile(join(quantDir, 'Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf'), 'shard');
+
+    const calls: Array<{ path: string; options?: LoadModelOptions }> = [];
+    let estOptions: unknown;
+    let estDone: () => void = () => undefined;
+    const estimated = new Promise<void>((resolve) => (estDone = resolve));
+    const host = await start({
+      modelsDir,
+      loadModel: async (path, options) => {
+        calls.push({ path, options });
+        return fakeModel();
+      },
+      estimateContextWindow: async (_path, _modelType, options) => {
+        estOptions = options;
+        estDone();
+        return null;
+      },
+    });
+    await estimated;
+    const autoEnabled = supportsAutomaticDFlash2('qwen4_exp');
+    expect(estOptions).toEqual(autoEnabled ? { autoDraftModelPath: siblingDraft } : { autoLoadDraft: false });
+
+    const modelName = host.models[0].name;
+    await host.loadModel(modelName);
+    expect(calls).toEqual([
+      {
+        path: shard1,
+        options: autoEnabled ? { autoDraftModelPath: siblingDraft } : { autoLoadDraft: false },
+      },
+    ]);
+    expect(calls[0].options?.draftModelPath).toBeUndefined();
   });
 
   // Mutation: drop the `kvFormat` pass-through → red (qwen3_5 load gets no kvFormat).

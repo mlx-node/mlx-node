@@ -4,11 +4,43 @@ use super::*;
 /// What every layer of one carried-window pass shares: the prompt length
 /// before its first window, and when its page writes and layers submit.
 #[derive(Clone, Copy)]
-struct GroupPass {
-    base: usize,
-    async_window: bool,
-    submit_span: usize,
-    defer_final: bool,
+pub(in super::super) struct GroupPass {
+    pub(in super::super) base: usize,
+    pub(in super::super) async_window: bool,
+    pub(in super::super) submit_span: usize,
+    pub(in super::super) defer_final: bool,
+}
+
+/// Paused mid-layer state for a budgeted prefill pass so decoding lanes can
+/// interleave every `budget_ms` without fragmenting canonical KV/prefix cuts.
+pub(in super::super) struct ResumablePrefill {
+    pub(in super::super) start: usize,
+    pub(in super::super) end: usize,
+    pub(in super::super) next_layer: usize,
+    pub(in super::super) total_layers: usize,
+    pub(in super::super) tokens: Vec<u32>,
+    pub(in super::super) streams: Vec<MxArray>,
+    pub(in super::super) prefill_normed: Option<MxArray>,
+    pub(in super::super) project_logits: bool,
+    pub(in super::super) pass_cfg: GroupPass,
+    pub(in super::super) started: std::time::Instant,
+    running_taps: Option<(Vec<Option<MxArray>>, bool)>,
+}
+
+impl ResumablePrefill {
+    /// Approximate rows completed so far (`(end - start) * next_layer / total_layers`),
+    /// feeding scheduler progress reporting and liveness checks.
+    pub(in super::super) fn progress_rows(&self) -> u32 {
+        ((self.end.saturating_sub(self.start)) * self.next_layer / self.total_layers.max(1)) as u32
+    }
+}
+
+/// Outcome of one budgeted layer-sliced prefill pass step.
+pub(in super::super) enum ResumablePrefillOutcome {
+    /// Budget expired cleanly at a layer boundary; resume after interleaved decode.
+    Paused(ResumablePrefill),
+    /// All layers completed; returns the final logits (or mixed hidden when `!project_logits`).
+    Done(MxArray),
 }
 
 /// The most windows a layer-major group holds on a store whose slots can
@@ -109,11 +141,13 @@ impl Decoder {
             self.weights.check_forward_headroom()?;
         }
         self.rotary_tables.get_mut().clear();
+        *self.rotary_cos_sin_cache.borrow_mut() = None;
         let started = std::time::Instant::now();
         let result = self.count_prefill(|decoder| {
             decoder.prefill_group_with_device_routes(&[tokens], next, embeddings, project_logits)
         });
         self.rotary_tables.get_mut().clear();
+        *self.rotary_cos_sin_cache.borrow_mut() = None;
         if result.is_err() {
             if let Some(adapter) = &mut self.paged {
                 super::super::paged::drain_paged_writes_before_release(adapter);
@@ -271,38 +305,44 @@ impl Decoder {
     pub fn prefill_prompt(&mut self, tokens: &[u32]) -> Result<MxArray> {
         let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(tokens.len() > 16);
         self.pre_reserve_flat_kv_for_prefill(tokens.len())?;
-        if let Some(limit) = self.group_limit(self.history.len(), tokens.len()) {
-            let (windows, tail) = self.group_windows(tokens);
-            let groups: Vec<_> = windows.chunks(limit.per_group()).collect();
-            let mut logits = None;
-            for (k, group) in groups.iter().enumerate() {
-                let last = k + 1 == groups.len();
-                let tail = if last { tail } else { &[] };
-                logits = Some(self.prefill_group(group, tail, last, false)?.0);
+        let prev_capture = self.set_capture_chunk_hidden(false);
+        let result = (|| -> Result<MxArray> {
+            if let Some(limit) = self.group_limit(self.history.len(), tokens.len()) {
+                let (windows, tail) = self.group_windows(tokens);
+                let groups: Vec<_> = windows.chunks(limit.per_group()).collect();
+                let mut logits = None;
+                for (k, group) in groups.iter().enumerate() {
+                    let last = k + 1 == groups.len();
+                    let tail = if last { tail } else { &[] };
+                    logits = Some(self.prefill_group(group, tail, last, false)?.0);
+                }
+                return logits.ok_or_else(|| Error::from_reason("Empty qwen4_exp prefill"));
             }
-            return logits.ok_or_else(|| Error::from_reason("Empty qwen4_exp prefill"));
-        }
-        let balance_tail = crate::accelerator::cuda_ops_available()
-            && self.weights.plan.direct
-            && self.scope.is_empty()
-            && super::super::cuda_qwen4_fast_enabled();
-        let mut logits = None;
-        let mut start = 0;
-        while start < tokens.len() {
-            let window = self.prefill_pass_window();
-            let take = Self::next_prefill_chunk_len(tokens.len() - start, window, balance_tail);
-            let end = start + take;
-            let next_take = Self::next_prefill_chunk_len(tokens.len() - end, window, balance_tail);
-            let next_end = end + next_take;
-            logits = Some(self.prefill_chunk_ahead(
-                &tokens[start..end],
-                &tokens[end..next_end],
-                None,
-                end == tokens.len(),
-            )?);
-            start = end;
-        }
-        logits.ok_or_else(|| Error::from_reason("Empty qwen4_exp prefill"))
+            let balance_tail = crate::accelerator::cuda_ops_available()
+                && self.weights.plan.direct
+                && self.scope.is_empty()
+                && super::super::cuda_qwen4_fast_enabled();
+            let mut logits = None;
+            let mut start = 0;
+            while start < tokens.len() {
+                let window = self.prefill_pass_window();
+                let take = Self::next_prefill_chunk_len(tokens.len() - start, window, balance_tail);
+                let end = start + take;
+                let next_take =
+                    Self::next_prefill_chunk_len(tokens.len() - end, window, balance_tail);
+                let next_end = end + next_take;
+                logits = Some(self.prefill_chunk_ahead(
+                    &tokens[start..end],
+                    &tokens[end..next_end],
+                    None,
+                    end == tokens.len(),
+                )?);
+                start = end;
+            }
+            logits.ok_or_else(|| Error::from_reason("Empty qwen4_exp prefill"))
+        })();
+        self.set_capture_chunk_hidden(prev_capture);
+        result
     }
 
     /// One layer-major group over `windows`, then `tail` as its own pass on
@@ -326,6 +366,7 @@ impl Decoder {
         let rows: Vec<usize> = windows.iter().map(|w| w.len()).collect();
         let total: usize = rows.iter().sum();
         self.rotary_tables.get_mut().clear();
+        *self.rotary_cos_sin_cache.borrow_mut() = None;
         self.rotary_tables.get_mut().reserve(windows.len());
         if windows.len() > 1 {
             // Writes a failed turn left lazy would otherwise ride on this
@@ -346,6 +387,7 @@ impl Decoder {
             )
         });
         self.rotary_tables.get_mut().clear();
+        *self.rotary_cos_sin_cache.borrow_mut() = None;
         let logits = match result {
             Ok(logits) => logits,
             Err(error) => {
@@ -443,17 +485,30 @@ impl Decoder {
     /// PLE rows, then the tail's, three requests in that order so sweep 0
     /// never queues behind sweep 1's rows and the tail's behind neither.
     fn prefetch_group_rows(&mut self, windows: &[&[u32]], tail: &[u32]) -> Result<()> {
-        let embedding = self.key("embed_tokens.weight", "token_embd.weight");
-        let keys: Vec<_> = windows
+        let embedding = self.embed_key();
+        let embed_rows: Vec<usize> = windows
             .iter()
-            .flat_map(|w| w.iter().map(|&t| (embedding.clone(), t as usize)))
+            .flat_map(|w| w.iter().map(|&t| t as usize))
             .collect();
-        self.weights.prefetch_rows(&keys)?;
-        let mut history = self.history.clone();
+        self.weights.prefetch_table_rows(&embedding, &embed_rows)?;
+        let need = self.config.ngram_size.saturating_sub(1);
+        let mut history = ple::HistoryTail::from_slice(&self.history, need);
+        if self.gguf() {
+            for window in windows {
+                self.prefetch_ple_rows_after_tail(history.as_slice(), window)?;
+                history = ple::HistoryTail::from_concat(history.as_slice(), window, need);
+            }
+            if tail.is_empty() {
+                return Ok(());
+            }
+            let tail_embed: Vec<usize> = tail.iter().map(|&t| t as usize).collect();
+            self.weights.prefetch_table_rows(&embedding, &tail_embed)?;
+            return self.prefetch_ple_rows_after_tail(history.as_slice(), tail);
+        }
         let mut keys = Vec::new();
         for window in windows {
-            keys.extend(self.ple_row_keys_after(&history, window)?);
-            history.extend_from_slice(window);
+            keys.extend(self.ple_row_keys_after(history.as_slice(), window)?);
+            history = ple::HistoryTail::from_concat(history.as_slice(), window, need);
         }
         self.weights.prefetch_rows(&keys)?;
         if tail.is_empty() {
@@ -461,9 +516,9 @@ impl Decoder {
         }
         let mut keys: Vec<_> = tail
             .iter()
-            .map(|&t| (embedding.clone(), t as usize))
+            .map(|&t| (embedding.as_ref().to_owned(), t as usize))
             .collect();
-        keys.extend(self.ple_row_keys_after(&history, tail)?);
+        keys.extend(self.ple_row_keys_after(history.as_slice(), tail)?);
         self.weights.prefetch_rows(&keys)
     }
 
@@ -491,24 +546,26 @@ impl Decoder {
             return Ok(());
         };
         let layer = (0..i).filter(|&l| !self.config.linear(l)).count() as u32;
-        let shape = [
-            rows as i64,
-            self.config.num_key_value_heads as i64,
-            self.config.head_dim as i64,
-        ];
-        let k = cache
-            .keys
-            .take()
-            .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no attention keys"))?
-            .transpose(Some(&[0, 2, 1, 3]))?
-            .reshape(&shape)?;
-        let v = cache
-            .values
-            .take()
-            .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no attention values"))?
-            .transpose(Some(&[0, 2, 1, 3]))?
-            .reshape(&shape)?;
-        super::super::paged::write_rows(adapter, layer, &k, &v, first as u32, floor as u32)?;
+        if !std::mem::take(&mut cache.paged_kv_prewritten) {
+            let shape = [
+                rows as i64,
+                self.config.num_key_value_heads as i64,
+                self.config.head_dim as i64,
+            ];
+            let k = cache
+                .keys
+                .take()
+                .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no attention keys"))?
+                .transpose(Some(&[0, 2, 1, 3]))?
+                .reshape(&shape)?;
+            let v = cache
+                .values
+                .take()
+                .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no attention values"))?
+                .transpose(Some(&[0, 2, 1, 3]))?
+                .reshape(&shape)?;
+            super::super::paged::write_rows(adapter, layer, &k, &v, first as u32, floor as u32)?;
+        }
         let layers = self.config.num_hidden_layers;
         if self.verification.is_none()
             && ((rows > 1 && !async_window)
@@ -546,7 +603,11 @@ impl Decoder {
     ) -> Result<()> {
         let group = windows.len() > 1;
         let union = self.union_lease(windows, i)?;
-        let carry_next_norm = !group && !union && super::super::cuda_qwen4_fast_enabled();
+        let carry_next_norm = !group
+            && !union
+            && (super::super::cuda_qwen4_fast_enabled()
+                || (self.gguf()
+                    && crate::engine::persistence::compiled_forward_backend_available()));
         let mut routed = Vec::new();
         let mut inputs = Vec::new();
         for (w, tokens_w) in windows.iter().enumerate() {
@@ -557,7 +618,7 @@ impl Decoder {
                 self.set_cursor(pass.base, windows, w);
             }
             let input = if i == 0 && w > 0 {
-                let embedding_key = self.key("embed_tokens.weight", "token_embd.weight");
+                let embedding_key = self.embed_key();
                 let rows: Vec<usize> = tokens_w.iter().map(|&t| t as usize).collect();
                 let e = self.weights.lookup_rows(&embedding_key, &rows)?.reshape(&[
                     1,
@@ -727,7 +788,11 @@ impl Decoder {
         if group {
             self.prefetch_group_rows(windows, next)?;
         } else {
-            self.prefetch_window_rows(tokens, next, embeddings.is_none())?;
+            // Prefetch ONLY the current chunk before Layer 0 so GPU starts
+            // Layer 0 immediately; `next` is dispatched right after the last
+            // PLE layer consumes this chunk's PLE rows so its hashing/dedup
+            // and SSD `pread` run in parallel with GPU layers 2..47.
+            self.prefetch_current_window_rows(tokens, embeddings.is_none())?;
         }
         let carry = tokens.len() > 1 && self.verification.is_none();
         if group && !carry {
@@ -736,7 +801,7 @@ impl Decoder {
             ));
         }
         let mut hidden = Vec::with_capacity(if carry { 0 } else { tokens.len() });
-        let embedding_key = self.key("embed_tokens.weight", "token_embd.weight");
+        let embedding_key = self.embed_key();
         let hc = self.config.hc_count as i32;
         let window_embedding = if embeddings.is_none() && tokens.len() > 1 {
             Some(
@@ -807,9 +872,21 @@ impl Decoder {
                     .collect(),
             );
         }
-        self.begin_taps();
+        if self.verification.is_some() {
+            self.begin_taps();
+        } else {
+            self.begin_taps_for_range(base, base + total);
+        }
         let mut prefill_normed: Option<MxArray> = None;
         let mut verify_normed: Option<MxArray> = None;
+        let prefetch_next_after = self
+            .config
+            .ple_layer_ids
+            .iter()
+            .filter_map(|&l| l.checked_sub(1))
+            .max()
+            .unwrap_or(0)
+            .min(layers.saturating_sub(1));
         for i in 0..layers {
             self.check_cancelled()?;
             let mut cache = std::mem::take(&mut self.caches[i]);
@@ -848,9 +925,10 @@ impl Decoder {
                     && crate::engine::persistence::compiled_forward_backend_available()
                 {
                     // On Metal direct verify: submit right after Layer 0 so GPU
-                    // overlaps with Layer 1 PLE, then every 8 layers (6 flushes
-                    // instead of 48).
-                    matches!(i, 0 | 8 | 16 | 24 | 32 | 40)
+                    // overlaps with Layer 1 PLE + L1..L3, then after Layer 3 so
+                    // L1..L3 hide L4..L23 build, then once at the midpoint
+                    // (Layer 23) before the end-of-step merged barrier.
+                    matches!(i, 0 | 3 | 23)
                 } else {
                     true
                 };
@@ -883,6 +961,9 @@ impl Decoder {
                 self.paged_chunk_start = base;
             }
             self.caches[i] = cache;
+            if !group && !next.is_empty() && i == prefetch_next_after {
+                self.prefetch_next_window_rows(tokens, next, embeddings.is_none())?;
+            }
             if group {
                 #[cfg(test)]
                 if let Some(mut hook) = self.after_sweep.take() {
@@ -909,24 +990,49 @@ impl Decoder {
                 return Ok(out);
             }
         }
-        if let Some(window) = final_window {
-            // Only public/MTP frontier capture needs token views. Keep one
-            // matrix across layer boundaries instead of rebuilding it twice
-            // per layer from thousands of token-sized lazy array objects.
-            hidden = (0..last_tokens.len())
-                .map(|j| window.slice_axis(1, j as i64, j as i64 + 1))
-                .collect::<Result<Vec<_>>>()?;
-        }
-        if let Some(states) = &mut self.verification {
-            for (state, h) in states.iter_mut().zip(&hidden) {
-                state.last_chunk_hidden = vec![h.clone()];
+        let last_hidden = if let Some(window) = final_window {
+            if self.verification.is_some() || self.capture_chunk_hidden {
+                // Only public/MTP/verification frontier capture needs token views.
+                // Keep one matrix across layer boundaries instead of rebuilding it
+                // twice per layer from thousands of token-sized lazy array objects.
+                hidden = (0..last_tokens.len())
+                    .map(|j| window.slice_axis(1, j as i64, j as i64 + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(states) = &mut self.verification {
+                    for (state, h) in states.iter_mut().zip(&hidden) {
+                        state.last_chunk_hidden = vec![h.clone()];
+                    }
+                }
+                let last = hidden
+                    .last()
+                    .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no hidden rows"))?
+                    .clone();
+                self.last_chunk_hidden = hidden;
+                last
+            } else {
+                // Non-MTP prefill: skip building up to 1,024 unused per-row
+                // `slice_axis` lazy arrays; slice only the final row for the
+                // output hyper-connection / logits head.
+                let n = last_tokens.len() as i64;
+                if n <= 0 {
+                    return Err(Error::from_reason("Qwen4 prefill produced no hidden rows"));
+                }
+                self.last_chunk_hidden.clear();
+                window.slice_axis(1, n - 1, n)?
             }
-        }
-        let last_hidden = hidden
-            .last()
-            .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no hidden rows"))?
-            .clone();
-        self.last_chunk_hidden = hidden;
+        } else {
+            if let Some(states) = &mut self.verification {
+                for (state, h) in states.iter_mut().zip(&hidden) {
+                    state.last_chunk_hidden = vec![h.clone()];
+                }
+            }
+            let last = hidden
+                .last()
+                .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no hidden rows"))?
+                .clone();
+            self.last_chunk_hidden = hidden;
+            last
+        };
         if self.verification.is_some() {
             self.history.extend_from_slice(tokens);
             return Ok(last_hidden);
@@ -968,5 +1074,234 @@ impl Decoder {
         }
         self.group_streams = if group { streams } else { Vec::new() };
         Ok(logits)
+    }
+
+    /// Begin a budgeted layer-sliced prefill pass over `tokens`, pausing cleanly
+    /// at full-attention layer boundaries once `budget_ms` has elapsed so other
+    /// lanes can interleave decode steps without fragmenting canonical KV/prefix
+    /// chunk boundaries.
+    pub(in super::super) fn begin_resumable_prefill_pass(
+        &mut self,
+        tokens: &[u32],
+        next: &[u32],
+        project_logits: bool,
+        budget_ms: f64,
+    ) -> Result<ResumablePrefillOutcome> {
+        if self.verification.is_some() {
+            return Err(Error::from_reason(
+                "Qwen4 resumable prefill pass cannot run during verification",
+            ));
+        }
+        if tokens.len() <= 1 {
+            return self
+                .prefill_chunk_ahead(tokens, next, None, project_logits)
+                .map(ResumablePrefillOutcome::Done);
+        }
+        if cfg!(target_os = "macos") {
+            self.weights.check_forward_headroom()?;
+        }
+        self.settle_cuda_pending_gdn()?;
+        self.settle_metal_pending_gdn()?;
+        let base = self.history.len();
+        let total = tokens.len();
+        let layers = self.config.num_hidden_layers;
+        let max_chunk = self
+            .cuda_prefill_chunk_cap()
+            .max(super::super::MAX_PREFILL_CHUNK);
+        if total > max_chunk
+            || base + total > self.context_window
+            || tokens.iter().any(|&t| t as usize >= self.config.vocab_size)
+        {
+            return Err(Error::from_reason(
+                "Qwen4 resumable prefill chunk exceeds token/context budget",
+            ));
+        }
+        self.paged_chunk_start = base;
+        if let Some(adapter) = &mut self.paged {
+            if adapter.request_tokens() != self.history {
+                return Err(Error::from_reason(
+                    "Qwen4 paged/recurrent frontier mismatch",
+                ));
+            }
+            adapter.record_tokens(tokens).map_err(Error::from_reason)?;
+        }
+        self.prefetch_window_rows(tokens, next, true)?;
+        let embedding_key = self.embed_key();
+        let hc = self.config.hc_count as i32;
+        let emb = self
+            .weights
+            .lookup_rows(
+                &embedding_key,
+                &tokens.iter().map(|&t| t as usize).collect::<Vec<_>>(),
+            )?
+            .reshape(&[1, total as i64, self.config.hidden_size as i64])?;
+        let stream = MxArray::tile(&emb, &[1, 1, hc])?;
+        self.begin_taps_for_range(base, base + total);
+        let running_taps = self.pause_taps();
+        let pass_cfg = GroupPass {
+            base,
+            async_window: total > 8 && self.async_device_prefill(),
+            submit_span: self.decode_submit_span(),
+            defer_final: false,
+        };
+        let run = ResumablePrefill {
+            start: base,
+            end: base + total,
+            next_layer: 0,
+            total_layers: layers,
+            tokens: tokens.to_vec(),
+            streams: vec![stream],
+            prefill_normed: None,
+            project_logits,
+            pass_cfg,
+            started: std::time::Instant::now(),
+            running_taps,
+        };
+        self.step_resumable_prefill_pass(run, budget_ms)
+    }
+
+    /// Continue a paused [`ResumablePrefill`] for up to `budget_ms`, yielding at
+    /// a full-attention boundary `(i + 1) % 4 == 0` when the budget expires
+    /// before the last layer.
+    pub(in super::super) fn step_resumable_prefill_pass(
+        &mut self,
+        mut run: ResumablePrefill,
+        budget_ms: f64,
+    ) -> Result<ResumablePrefillOutcome> {
+        if self.verification.is_some() {
+            return Err(Error::from_reason(
+                "Qwen4 resumable prefill pass cannot run during verification",
+            ));
+        }
+        if self.history.len() != run.start {
+            return Err(Error::from_reason(format!(
+                "Qwen4 resumable prefill history mismatch: expected {}, got {}",
+                run.start,
+                self.history.len()
+            )));
+        }
+        if let Some(adapter) = &self.paged
+            && adapter.request_tokens().len() != run.end
+        {
+            return Err(Error::from_reason(format!(
+                "Qwen4 resumable prefill recorded-token mismatch: expected {}, got {}",
+                run.end,
+                adapter.request_tokens().len()
+            )));
+        }
+        let pass_started = std::time::Instant::now();
+        let _cuda_graphs_guard = Self::cuda_prefill_graphs_guard(run.tokens.len() > 16);
+        self.rotary_tables.get_mut().clear();
+        *self.rotary_cos_sin_cache.borrow_mut() = None;
+        self.paged_chunk_start = run.start;
+        self.resume_taps(run.running_taps.take());
+
+        let result = self.count_prefill(|decoder| -> Result<ResumablePrefillOutcome> {
+            let layers = run.total_layers;
+            let tokens_slice: Vec<u32> = run.tokens.clone();
+            let windows: [&[u32]; 1] = [&tokens_slice];
+            for i in run.next_layer..layers {
+                decoder.check_cancelled()?;
+                let mut cache = std::mem::take(&mut decoder.caches[i]);
+                decoder.group_layer(
+                    i,
+                    &mut cache,
+                    &windows,
+                    &mut run.streams,
+                    &mut run.prefill_normed,
+                    run.pass_cfg,
+                )?;
+                decoder.tap_layer(i, &run.streams)?;
+                decoder.history.truncate(run.start);
+                decoder.caches[i] = cache;
+
+                let at_yield_boundary = (i + 1).is_multiple_of(4) && i + 1 < layers;
+                if at_yield_boundary
+                    && budget_ms > 0.0
+                    && pass_started.elapsed().as_secs_f64() * 1000.0 >= budget_ms
+                {
+                    if let Some(adapter) = &mut decoder.paged {
+                        adapter
+                            .eval_pending_pool_writes()
+                            .map_err(Error::from_reason)?;
+                    }
+                    let paused_taps = decoder.pause_taps();
+                    let mut flush: Vec<&MxArray> = Vec::new();
+                    for s in &run.streams {
+                        flush.push(s);
+                    }
+                    if let Some(ref n) = run.prefill_normed {
+                        flush.push(n);
+                    }
+                    for c in &decoder.caches[..=i] {
+                        flush.extend(c.arrays());
+                    }
+                    if let Some((ref taps, _)) = paused_taps {
+                        for t in taps.iter().flatten() {
+                            flush.push(t);
+                        }
+                    }
+                    if !flush.is_empty() {
+                        MxArray::eval_arrays_with_context(&flush, "qwen4::prefill::pause")?;
+                    }
+                    run.running_taps = paused_taps;
+                    run.next_layer = i + 1;
+                    return Ok(ResumablePrefillOutcome::Paused(run));
+                }
+            }
+            super::super::memory::maintain_freelist(decoder.weights.plan.physical_bytes);
+            decoder.finish_taps(run.start)?;
+            let final_window = run.streams.last().cloned().ok_or_else(|| {
+                Error::from_reason("Qwen4 resumable prefill lost its final residual stream")
+            })?;
+            let last_hidden = if decoder.capture_chunk_hidden {
+                let hidden = (0..run.tokens.len())
+                    .map(|j| final_window.slice_axis(1, j as i64, j as i64 + 1))
+                    .collect::<Result<Vec<_>>>()?;
+                let last = hidden
+                    .last()
+                    .ok_or_else(|| Error::from_reason("Qwen4 prefill produced no hidden rows"))?
+                    .clone();
+                decoder.last_chunk_hidden = hidden;
+                last
+            } else {
+                let n = run.tokens.len() as i64;
+                if n <= 0 {
+                    return Err(Error::from_reason("Qwen4 prefill produced no hidden rows"));
+                }
+                decoder.last_chunk_hidden.clear();
+                final_window.slice_axis(1, n - 1, n)?
+            };
+            let (mixed, _) =
+                decoder.hyper(&last_hidden, "hyper_connection_mixer", "output_hc", false)?;
+            let logits = if run.project_logits {
+                decoder.linear(&mixed, "lm_head.weight", "output.weight")?
+            } else {
+                mixed
+            };
+            let mut completed = vec![&logits];
+            if super::super::cuda_qwen4_fast_enabled() {
+                completed.extend(decoder.pending_state_arrays());
+            }
+            if let Some(taps) = &decoder.hidden_taps {
+                completed.extend(taps.last_pass_arrays().iter());
+            }
+            MxArray::eval_arrays_with_context(&completed, "qwen4::decoder::logits")?;
+            decoder.history.extend_from_slice(&run.tokens);
+            decoder.observe_pass(run.tokens.len(), run.started.elapsed());
+            Ok(ResumablePrefillOutcome::Done(logits))
+        });
+
+        self.rotary_tables.get_mut().clear();
+        *self.rotary_cos_sin_cache.borrow_mut() = None;
+        if result.is_err() {
+            if let Some(adapter) = &mut self.paged {
+                super::super::paged::drain_paged_writes_before_release(adapter);
+            } else {
+                super::super::paged::synchronize_gpu_streams();
+            }
+            self.reset();
+        }
+        result
     }
 }

@@ -669,6 +669,11 @@ fn verify_real_draft_sampled_cycles(trials: usize) {
             decoder::DraftStepper::new(&mut inner.decoder, &draft, &mut context, 2).unwrap();
         let mut rng = StdRng::seed_from_u64(trial as u64);
         let mut proposal = stepper.propose(anchor, 1, &params, &mut rng).unwrap();
+        if proposal.draft_sparse_dists.is_empty()
+            && let Some(dev) = proposal.device_draft_sparse.take()
+        {
+            proposal.draft_sparse_dists = dev.host().unwrap();
+        }
         assert_eq!(proposal.draft_sparse_dists.len(), 1, "one drawn row");
         let (cand_ids, cand_probs) = proposal.draft_sparse_dists[0].candidates();
         assert!(!cand_ids.is_empty(), "non-empty sparse support");
