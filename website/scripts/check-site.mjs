@@ -7,17 +7,24 @@
 //    viewport, og:title, og:description, an absolute og:image, canonical and og:url on SITE_URL (none on /404, which
 //    has robots noindex), lang="en", a non-empty theme script in <head>.
 // J9 one h1 per page; heading levels never skip (except /404); every package page has 4 or more h2; every img has alt
-//    (empty only for the app icon and the gallery thumbnails, whose button, or link without JavaScript, carries the
-//    name); every table has a caption or a heading right above it; no id twice on a page (mocks included).
+//    (empty only for the app icon); every table has a caption or a heading right above it; no id twice on a page
+//    (mocks included).
 // Mocks (J-A2, design 3 and 5.8): Portato's own components drawn as pictures ([data-portato-mock]) are taken out of
 //    the page before the J9 and J6 checks, because their headings, links and tables are the app's, inert and hidden
 //    from assistive technology. Each mock must carry `inert`, hold no inline `opacity: 0` or `visibility: hidden`,
 //    and link nowhere: every href inside is "#", or a Hugging Face model page (the catalog card's own links).
+// Frames: the one page that may be framed is /panel-frame (the Control Panel pictures, noindex). Every iframe's src is
+//    /panel-frame with a hash; it is inert, tabindex="-1", aria-hidden="true", loading="lazy" and has a title; an
+//    ancestor has role="img" with an aria-label, and an ancestor is [data-js-only]. /panel-frame itself links nowhere
+//    but the skip link and holds no mock in its HTML (its picture is drawn by script). /portato frames it once, and its
+//    #control-panel section holds no <img>: the Control Panel is drawn with the app's components, never captured.
+// Screenshots: dist/client has no shots/ folder, and no built HTML, CSS or JS file names "/shots/".
 // J6 every internal link and #anchor resolves, the pinned ids of D0 exist, the header menu links (src/data/nav.ts,
 //    not in the HTML while a menu is closed) and the footer links resolve, no heading or outline label holds "{#",
 //    frontmatter titles are unique and equal routes.ts, GitHub links point at files that exist (and at headings that
-//    exist in markdown files), docs/cuda.md exists, every download link is RELEASE, and no link goes to a release
-//    file, the WebGPU course, docs/dashboard.md or docs/paged-cache.md.
+//    exist in markdown files), docs/cuda.md exists, every download link is DOWNLOAD (the /download route, which must be
+//    in the built Worker), and no link goes to a release file, the WebGPU course, docs/dashboard.md or
+//    docs/paged-cache.md.
 // Assets: every image, icon, og:image, stylesheet and script URL in the built HTML, and every url() in the linked
 //    stylesheets, is a file in dist/client (none on another host).
 // Families: in #models on /, every maker in the orbit is a button with a name; the orbit's list by maker (script only)
@@ -44,10 +51,10 @@ if (!existsSync(join(DIST, 'index.html'))) {
 const { routes } = await import('../src/data/routes.ts');
 const { navHrefs } = await import('../src/data/nav.ts');
 const { packages } = await import('../src/data/packages.ts');
-const { RELEASE, RELEASES } = await import('../src/data/links.ts');
+const { DOWNLOAD, RELEASE, RELEASES } = await import('../src/data/links.ts');
 const familyData = await import('../src/data/models.ts');
 
-const raw = process.env.SITE_URL ?? 'https://mlx.void.app';
+const raw = process.env.SITE_URL ?? 'https://portato.void.app';
 const SITE_URL = raw.endsWith('/') ? raw.slice(0, -1) : raw;
 const COURSE_HOST = 'mlx.void.app';
 const GITHUB_PREFIX = 'https://github.com/mlx-node/mlx-node/';
@@ -319,6 +326,8 @@ for (const path of GONE) if (existsSync(fileFor(path))) fail(path, 'J2', 'this r
 const packagePaths = new Set(packages.map((row) => row.docs));
 let mockCount = 0;
 let mockLinkCount = 0;
+let frameCount = 0;
+const FRAME_PAGE = '/panel-frame';
 
 for (const route of routes) {
   const where = route.path;
@@ -412,12 +421,7 @@ for (const route of routes) {
     const src = img.attrs.src ?? '';
     if (!('alt' in img.attrs)) fail(where, 'J9', `img without alt: ${src}`);
     else if (img.attrs.alt === '') {
-      const appIcon = src === '/portato-icon.png';
-      const thumb = hasAncestor(
-        img,
-        (node) => (node.tag === 'button' || node.tag === 'a') && (node.attrs['aria-label'] ?? '').startsWith('Open '),
-      );
-      if (!appIcon && !thumb) fail(where, 'J9', `empty alt on ${src}`);
+      if (src !== '/portato-icon.png') fail(where, 'J9', `empty alt on ${src}`);
     }
   }
 
@@ -453,6 +457,44 @@ for (const route of routes) {
     walk(mock, count);
   }
   for (const [id, times] of seen) if (times > 1) fail(where, 'ids', `id "${id}" is used ${times} times`);
+
+  // frames
+  for (const iframe of byTag(body, 'iframe')) {
+    frameCount++;
+    const src = iframe.attrs.src ?? '';
+    if (!src.startsWith(`${FRAME_PAGE}#`))
+      fail(where, 'frames', `iframe src "${src}" is not ${FRAME_PAGE} with a hash`);
+    for (const [name, value] of [
+      ['tabindex', '-1'],
+      ['aria-hidden', 'true'],
+      ['loading', 'lazy'],
+    ]) {
+      if (iframe.attrs[name] !== value) fail(where, 'frames', `iframe ${src}: ${name} is not "${value}"`);
+    }
+    if (!('inert' in iframe.attrs)) fail(where, 'frames', `iframe ${src} is not inert`);
+    if (!iframe.attrs.title) fail(where, 'frames', `iframe ${src} has no title`);
+    const labelled = (node) => node.attrs.role === 'img' && (node.attrs['aria-label'] ?? '') !== '';
+    if (!hasAncestor(iframe, labelled)) fail(where, 'frames', `iframe ${src} has no labelled role="img" ancestor`);
+    if (!hasAncestor(iframe, (node) => 'data-js-only' in node.attrs))
+      fail(where, 'frames', `iframe ${src} is shown without JavaScript`);
+  }
+  if (route.path === '/portato') {
+    const frames = byTag(body, 'iframe').length;
+    if (frames !== 1) fail(where, 'frames', `${frames} iframes, expected the one Control Panel tour`);
+    const section = all(body, (element) => element.attrs.id === 'control-panel')[0];
+    if (section === undefined) fail(where, 'frames', 'no #control-panel section');
+    else {
+      for (const img of byTag(section, 'img'))
+        fail(where, 'frames', `#control-panel holds a picture file: ${img.attrs.src ?? ''}`);
+    }
+  }
+  if (route.path === FRAME_PAGE) {
+    for (const anchor of byTag(doc, 'a')) {
+      if ('href' in anchor.attrs && anchor.attrs.href !== '#content')
+        fail(where, 'frames', `the framed page links to ${anchor.attrs.href}`);
+    }
+    if (mocksOf.get(route.path).length > 0) fail(where, 'frames', 'the framed page holds a mock in its HTML');
+  }
 
   // mocks
   for (const mock of mocksOf.get(route.path)) {
@@ -648,10 +690,18 @@ function anchorsOf(rel) {
   return anchors;
 }
 
+/** Void registers each route file on the Worker's Hono app as `app.get("<pattern>", …)`. */
+const WORKER = join(SITE, 'dist', 'ssr', 'index.js');
+const downloadRouteBuilt = existsSync(WORKER) && readFileSync(WORKER, 'utf8').includes(`.get("${DOWNLOAD}",`);
+
 function checkHref(where, href, label) {
   if (href.startsWith('#')) {
     const id = decodeURIComponent(href.slice(1));
     if (id && !idsOf(where).has(id)) fail(where, 'J6', `anchor ${href} ("${label}") has no element`);
+    return;
+  }
+  if (href === DOWNLOAD) {
+    if (!downloadRouteBuilt) fail(where, 'J6', `${DOWNLOAD} ("${label}") has no route in dist/ssr/index.js`);
     return;
   }
   if (href.startsWith('/')) {
@@ -685,8 +735,8 @@ function checkHref(where, href, label) {
   if (url.pathname.includes('/releases') && href !== RELEASE && href !== RELEASES) {
     fail(where, 'J6', `release link that is not the latest release or the list: ${href}`);
   }
-  if (label.toLowerCase().includes('download') && href !== RELEASE)
-    fail(where, 'J6', `download link "${label}" goes to ${href}`);
+  if (label.toLowerCase().includes('download'))
+    fail(where, 'J6', `download link "${label}" goes to ${href}, not ${DOWNLOAD}`);
   if (href.startsWith(GITHUB_PREFIX)) {
     const rest = url.pathname.slice('/mlx-node/mlx-node/'.length);
     for (const kind of ['blob/', 'tree/']) {
@@ -816,6 +866,26 @@ for (const sheet of stylesheets) {
   for (const url of cssUrls(readFileSync(join(DIST, sheet), 'utf8'))) checkAsset(sheet, url, 'url() in CSS');
 }
 
+// ---------- screenshots ----------
+
+const SHOTS = '/shots/';
+let shotFilesScanned = 0;
+if (existsSync(join(DIST, 'shots'))) fail('dist/client', 'screenshots', 'a shots/ folder is shipped');
+{
+  const walkFiles = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walkFiles(path);
+      else if (name.endsWith('.html') || name.endsWith('.css') || name.endsWith('.js')) {
+        shotFilesScanned++;
+        if (readFileSync(path, 'utf8').includes(SHOTS))
+          fail(path.slice(DIST.length), 'screenshots', `names ${SHOTS}, a screenshot folder the site no longer has`);
+      }
+    }
+  };
+  walkFiles(DIST);
+}
+
 // ---------- J6 frontmatter ----------
 
 function frontmatter(text) {
@@ -907,7 +977,9 @@ else {
 console.log(
   `check-site: ${routes.length} routes, ${linkCount} links, ${navLinks.length} header menu links, ` +
     `${Object.values(PINNED).flat().length} pinned ids, ${titlesSeen.size} docs pages, ${assetCount} asset URLs ` +
-    `(${stylesheets.size} stylesheets), ${mockCount} mocks with ${mockLinkCount} links, ${familyCount} families of ` +
+    `(${stylesheets.size} stylesheets), ${mockCount} mocks with ${mockLinkCount} links, ${frameCount} frames, ` +
+    `${shotFilesScanned} files free of ${SHOTS}, ` +
+    `${familyCount} families of ` +
     `${makerCount} makers, ${vendoredLicenses.length} vendored licenses in the notices, SITE_URL ${SITE_URL}`,
 );
 if (failures.length) {

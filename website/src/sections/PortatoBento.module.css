@@ -75,6 +75,17 @@
   background: var(--background);
 }
 
+/* The chat cell's photo tile once the picture island made it live (LivePictures): the panel lies over the cell's
+   stretched link and lets every press through to it, except on the tile. */
+.panel:has(:global([data-portato-live])) {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+.panel :global([data-portato-live] > [role='listitem']) {
+  pointer-events: auto;
+}
+
 @container bento (max-width: 520px) {
   .panel {
     padding: var(--space-3);

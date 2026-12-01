@@ -1,4 +1,4 @@
-// The parts the Work mocks share: the permission chip, the folder group of the list, the marks a slice may pass.
+// The parts the Work mocks share: the permission chip, the folder group of the list, the marks of the slice.
 // Each is the app's own component with the props pages/chat.tsx and pages/chat/list-pane.tsx give it; the values are
 // constants here, where the page computes them from live state.
 import { conversations } from '@/data/portato-run';
@@ -13,14 +13,14 @@ import { noop } from './still';
 export const work = conversations.work;
 
 /** The folder's name, as the list group and the folder chip show it. */
-const FOLDER_NAME = 'todo-lib';
+const FOLDER_NAME = 'woff-build';
 
-/** The mode chip at rest in Auto, nothing blocked, as the page passes it for an open Work conversation in Auto. */
+/** The mode chip at rest in the run's mode (Bypass), nothing blocked, as the page passes it for an open conversation. */
 export function permissionChip(place: 'composer' | 'header'): ReactNode {
   return (
     <PermissionModeChip
       place={place}
-      mode="auto"
+      mode={work.permissionMode}
       block={{ chip: null, auto: null, bypass: null }}
       facts={{ folder: work.folder, userHooks: false, draft: false, openAllowOnce: 0, temp: null }}
       providers={null}
@@ -44,7 +44,7 @@ export function workGroups(): ConversationGroup[] {
           updatedAt: work.updatedAt,
           folder: work.folder,
           state: 'idle',
-          permissionMode: 'auto',
+          permissionMode: work.permissionMode,
         },
       ],
       fold: {
@@ -62,12 +62,17 @@ export function workGroups(): ConversationGroup[] {
 }
 
 /**
- * Only the "allowed" mark of the edit, for a slice of the transcript: the mode mark belongs to the first entry, which
- * a slice does not hold, and would draw its line on top.
+ * The "allowed" marks of the slice's calls: the rows say which mode allowed them. The open call's mark stays with the
+ * open call: a mark whose call the thread does not hold draws a line of its own.
  */
-export function editMarks(): PermissionMark[] {
-  return work.marks.filter((mark) => mark.kind === 'allowed' && mark.toolCallId === work.editCallId);
-}
+export const sliceMarks: readonly PermissionMark[] = work.marks.filter(
+  (mark) => mark.kind !== 'allowed' || mark.toolCallId !== work.open.id,
+);
 
-/** The edit call, so its card shows the diff open, as in the capture. */
-export const askCalls: ReadonlySet<string> = new Set([work.editCallId]);
+/** The open call's mark, for the picture that draws that call alone. */
+export const openMarks: readonly PermissionMark[] = work.marks.filter(
+  (mark) => mark.kind === 'allowed' && mark.toolCallId === work.open.id,
+);
+
+/** The call drawn open, its output under it (the app opens a row whose request waits, so the picture uses that). */
+export const askCalls: ReadonlySet<string> = new Set([work.open.id]);

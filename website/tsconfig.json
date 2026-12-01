@@ -22,10 +22,13 @@
       "react-dom": ["./node_modules/@types/react-dom"],
       "react-dom/*": ["./node_modules/@types/react-dom/*"],
       "@void/md/pages": ["./.void/md.d.ts"],
+      // This list replaces the one in .void/tsconfig.json, so the database entries are repeated here.
+      "void/db": ["./.void/db.d.ts"],
+      "@schema": ["./db/schema.ts"],
       "void/routes": ["./.void/routes.d.ts"]
     },
     "types": ["void/env", "vite-plus/client"]
   },
-  "include": ["pages", "src", "scripts", "vite.config.ts", "void.config.ts", ".void"],
+  "include": ["pages", "routes", "db", "src", "scripts", "vite.config.ts", "void.config.ts", ".void"],
   "exclude": ["node_modules", "dist"]
 }

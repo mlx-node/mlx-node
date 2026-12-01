@@ -1,0 +1,41 @@
+.tour {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+/* Seven labels do not fit a phone: the control scrolls sideways inside its own box, never the page. */
+.switch {
+  justify-self: start;
+  max-width: 100%;
+}
+
+.figure {
+  min-width: 0;
+  margin: 0;
+}
+
+/* The box width the frame is fitted to. */
+.stage {
+  container-type: inline-size;
+  min-width: 0;
+}
+
+/* Before the script measures, the box keeps the window's height for its width, so the page does not jump. */
+.box {
+  margin-inline: auto;
+  background: var(--surface);
+}
+.box:not([data-ready]) {
+  height: calc(var(--h) * 100cqw / var(--w));
+}
+.box:not([data-ready]) .frame {
+  visibility: hidden;
+}
+
+/* Laid out at the frame's own width and scaled as a whole: the pages inside measure their real size. */
+.frame {
+  display: block;
+  border: 0;
+  transform-origin: 0 0;
+}

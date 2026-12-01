@@ -57,14 +57,12 @@ Do not copy them out of this project. Each file keeps its Arc Pro notice.
 | mega-menu-morph | `mega-menu-morph/mega-menu-morph.tsx`, `mega-menu-morph/mega-menu-morph.module.css` |
 | feature-bento (block) | `blocks/feature-bento/feature-bento.tsx`, `blocks/feature-bento/feature-bento-data.ts`, `blocks/feature-bento/feature-bento.module.css` |
 | typewriter-terminal | `typewriter-terminal/typewriter-terminal.tsx`, `typewriter-terminal/typewriter-terminal.module.css` |
-| lightbox-gallery | `lightbox-gallery/lightbox-gallery.tsx`, `lightbox-gallery/lightbox-gallery.module.css` |
 | toc-progress | `toc-progress/toc-progress.tsx`, `toc-progress/toc-progress.module.css` |
 | orbit-logos | `orbit-logos/orbit-logos.tsx`, `orbit-logos/orbit-logos.module.css` |
 
-Two Pro items also ship a file under `lib/`: `feature-bento` ships `lib/media.ts` and `lightbox-gallery` ships
-`lib/arc-provider.tsx`. Both are the same files the free registry ships (`lib/arc-provider.tsx` compared byte for
-byte with the free `avatar` item, `lib/media.ts` compared by reading with the free `hero-section` item), so the free
-copies above stay and no Pro file lives outside the six Pro folders.
+One Pro item also ships a file under `lib/`: `feature-bento` ships `lib/media.ts`, the same file the free registry
+ships (compared by reading with the free `hero-section` item), so the free copy above stays and no Pro file lives
+outside the five Pro folders.
 
 ## Local changes
 
@@ -87,7 +85,7 @@ copies above stay and no Pro file lives outside the six Pro folders.
   | `.punctuation` | `color: var(--text-secondary);` | `color: var(--syn-punctuation);` |
   | the seven `:global(:root[data-theme="dark"]) .<class>` lines | one `oklch(...)` color each | removed |
 
-- None of the thirteen Pro files came with a notice, so each got this comment as its first line, or as its second line
+- None of the eleven Pro files came with a notice, so each got this comment as its first line, or as its second line
   after a `"use client";` directive:
 
   ```
@@ -117,33 +115,6 @@ copies above stay and no Pro file lives outside the six Pro folders.
   | --- | --- | --- |
   | `Cell` `initial` | `reduced ? false : { opacity: 0, y: 14 }` | `reduced \|\| !animateIn ? false : { opacity: 0, y: 14 }` |
   | `Cell` `animate` | `seen \|\| reduced ? { opacity: 1, y: 0 } : undefined` | `animateIn && (seen \|\| reduced) ? { opacity: 1, y: 0 } : undefined` |
-
-- `lightbox-gallery/lightbox-gallery.tsx` and `.module.css` (Arc Pro): one new prop, `rows?: boolean` (default
-  `false`), so `/portato`'s four captures sit in the page in the order they are seen and numbered. The masonry deals
-  photos into columns, so the page holds them column by column (1, 3, 2, 4 in two columns; 1, 4, 2, 3 in the three
-  the server renders before the width is measured) while they read row by row, and Tab and a screen reader followed
-  the page. With `rows` the thumbnails are one CSS grid in image order, and its column count is a CSS rule with the
-  masonry's own formula (as many as fit at `minColumnWidth`, at least two), so the server HTML and the hydrated page
-  agree. With the default the gallery behaves as shipped. The changes: the prop and its comment in
-  `LightboxGalleryProps`, its default in `LightboxGallery`, `CSSProperties` in the type import, the thumbnail button
-  moved unchanged into a local `thumb(index)` that both layouts call, the `rows` branch of the grid, and one rule in
-  the stylesheet:
-
-  ```css
-  .rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--gallery-min), calc((100% - var(--gallery-gap)) / 2)), 1fr)); align-items: start; }
-  ```
-
-- `lightbox-gallery/lightbox-gallery.tsx` (Arc Pro): focus returns to the grid photo when the viewer closes. Upstream
-  `onClosed` calls `setViewer(null)` and then focuses the photo the viewer showed last, in the same tick. That photo
-  still carries `data-hidden` (`visibility: hidden`) until React commits, so it cannot take focus, and focus falls to
-  `<body>` after Escape, the Close button or a click beside the photo (Chromium and WebKit). Here the close is
-  committed first, so the photo is visible when it is focused. Which photo gets focus is unchanged: the one the
-  viewer showed last, the slot the photo flies back to. Two lines change, with a `Local:` comment in the file:
-
-  | Line | Upstream | Here |
-  | --- | --- | --- |
-  | `react-dom` import | `import { createPortal } from "react-dom";` | `import { createPortal, flushSync } from "react-dom";` |
-  | `onClosed` | `setViewer(null);` | `flushSync(() => setViewer(null));` |
 
 - `orbit-logos/orbit-logos.tsx` and `.module.css` (Arc Pro): the landing page's orbit of model makers. L1, L7, L8,
   L9, L11, L12 and L13 change the component for every use (the landing page is the only one). L2 to L6 and L10 add four
@@ -200,9 +171,27 @@ Nothing else in this folder differs from what the registry and the Arc MCP tool 
 
 The Portato pictures on `/` and `/portato` (`src/portato/`) are drawn at build time with the Control Panel's own
 components, imported from `packages/dashboard/ui/src/`, not copied here. The Arc files they reach are the Control
-Panel's free (MIT) copies in `packages/dashboard/ui/src/components/arc/`, listed in that folder's `PROVENANCE.md`. The
-one Arc Pro adaptation there, `components/arc-x/activity-terrain/`, is not imported by any picture, and no file of it
-is in the site's build. Only the pictures' HTML and CSS ship; none of their script does.
+Panel's free (MIT) copies in `packages/dashboard/ui/src/components/arc/`, listed in that folder's `PROVENANCE.md`. Of
+those pictures only the HTML and CSS ship, except the photo tile of a sent picture: the picture island of `/` and
+`/portato` (`src/portato/LivePictures.tsx`) draws the app's live tile, with its hover card and picture viewer, so it
+ships as client script:
+
+| From `packages/dashboard/ui/src/components/` | License |
+| --- | --- |
+| `arc/`: `button`, `hover-card`, `motion-tokens.ts`, `tooltip` | Arc free items, MIT (that folder's `LICENSE`) |
+| `arc-x/`: `copy-action`, `icon-button`, `image-tile` (with `image-card.tsx`), `picture-strip`, `picture-viewer`, `motion/use-static-motion.ts` | the Control Panel's own code, MIT |
+
+The Control Panel pictures of `/portato` (Overview, three Metrics tabs, a session, Models and Engine) are different:
+they are drawn in the browser, inside the page `/panel-frame` (`src/portato/cp/`), so their script ships in one chunk,
+`PanelViews-*.js`, which only that page loads. It holds, as client script:
+
+| From `packages/dashboard/ui/src/components/` | License |
+| --- | --- |
+| `arc/`: `alert`, `animated-counter`, `badge`, `breadcrumb`, `button`, `copy-button` (with `lib/use-copy-feedback.ts`), `dialog`, `empty-state`, `input`, `lib/arc-provider.tsx`, `motion-tokens.ts`, `popover`, `progress`, `scroll-area`, `segmented-control`, `select`, `tabs`, `text-shimmer`, `toast-stack`, `tooltip` | Arc free items, MIT (that folder's `LICENSE`, the same text as `LICENSE` here) |
+| `arc-x/activity-terrain/`: `activity-terrain.tsx`, `activity-terrain.module.css`, `terrain-engine.ts`, `terrain-grid.ts` | adapted from the Arc Pro block `activity-terrain`: Arc Pro license, not MIT (that folder's `PROVENANCE.md`, "Adapted from Arc Pro") |
+
+The rest of the chunk is the Control Panel's own code (MIT) and npm packages, whose license texts the build writes
+into `third-party-notices.txt`. `THIRD_PARTY_NOTICES` at the repository root names both uses.
 
 ## Formatting and linting
 

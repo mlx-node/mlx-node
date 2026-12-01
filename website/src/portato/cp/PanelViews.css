@@ -1,0 +1,18 @@
+/* The window's macOS traffic lights, as MockFigure.module.css draws them for the other pictures: in the app macOS
+   draws them in the title bar's 74 px gap. */
+[data-cp-form='window'] [data-titlebar] > [class*='_lights_'] {
+  position: relative;
+}
+[data-cp-form='window'] [data-titlebar] > [class*='_lights_']::before {
+  position: absolute;
+  top: 50%;
+  left: 14px;
+  width: 52px;
+  height: 12px;
+  margin-top: -6px;
+  background:
+    radial-gradient(circle at 6px 6px, #ff5f57 5.25px, #e0443e 5.5px 6px, transparent 6.25px),
+    radial-gradient(circle at 26px 6px, #febc2e 5.25px, #dea123 5.5px 6px, transparent 6.25px),
+    radial-gradient(circle at 46px 6px, #28c840 5.25px, #1aab29 5.5px 6px, transparent 6.25px);
+  content: '';
+}

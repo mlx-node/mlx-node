@@ -12,7 +12,9 @@ name: Website
 #     styles at build time (`website/src/portato/`), with the app's code
 #     palette (`lib/code-theme.ts`, which `scripts/syntax-palette.mjs` also
 #     turns into the site's `--syn-*` colors); their packages come from the
-#     root install
+#     root install. The Control Panel pictures of /panel-frame ship the app's
+#     components as script, and the notices take one license text from
+#     `packages/dashboard/ui/license-overrides/`
 #   - README.md and docs/cuda.md (check-numbers, check-samples)
 #   - the repository files the site links on GitHub: the docs, the package
 #     READMEs, LICENSE, CONTRIBUTING.md, THIRD_PARTY_NOTICES (check-site)
@@ -34,6 +36,7 @@ on:
       - packages/*/src/**
       - packages/core/index.d.cts
       - packages/dashboard/ui/src/**
+      - packages/dashboard/ui/license-overrides/**
       - package.json
       - yarn.lock
       - .yarnrc.yml
@@ -54,6 +57,7 @@ on:
       - packages/*/src/**
       - packages/core/index.d.cts
       - packages/dashboard/ui/src/**
+      - packages/dashboard/ui/license-overrides/**
       - package.json
       - yarn.lock
       - .yarnrc.yml

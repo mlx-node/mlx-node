@@ -16,8 +16,8 @@ const CELLS: JoinedCell[] = [
     title: 'Work',
     text: (
       <>
-        The same agent, in a folder you choose, with a shell, your files and your MCP servers. Each edit is shown as a
-        diff. Three permission modes: Ask (each shell command gets a card when Portato&apos;s hook runs; file edits and
+        The same agent, in a folder you choose, with a shell, your files and your MCP servers. A file edit is shown as
+        a diff, and each command shows its output. Three permission modes: Ask (each shell command gets a card when Portato&apos;s hook runs; file edits and
         MCP tool calls do too, unless a saved grant or an allow rule covers them), Auto (plain commands and edits inside
         the folder or /tmp are answered for you) and Bypass (every request is answered for you). Reading and searching
         files never asks. A new conversation starts in Ask.{' '}
@@ -30,14 +30,15 @@ const CELLS: JoinedCell[] = [
 ];
 
 /**
- * The Work window's height. Its thread (the tail of the run) needs 956 to 959 px in Chromium, Firefox and WebKit at the
- * page widths that show the window; 980 holds it with room to spare, so the window never scrolls.
+ * The Work window's height. Its thread (turn 6 of the recorded session, whole) needs a window of 1,007 px in Chromium
+ * (Firefox and WebKit not measured); 1,024 holds it with room to spare, so the window never scrolls.
  */
-const WORK_HEIGHT = 980;
+const WORK_HEIGHT = 1024;
 
 /**
- * The Work pane's smallest good width: the Ran row's command holds without an ellipsis and every row on one line down
- * to 448 px in Chromium, Firefox and WebKit, so 8 px are spare.
+ * The Work pane's smallest good width. Every row (the Ran rows' commands take an ellipsis) holds on one line down to
+ * 360 px in Chromium (Firefox and WebKit not measured). 456 is kept from the earlier picture, so the text reads at
+ * the same size as before.
  */
 const PANE_MIN = 456;
 
@@ -56,8 +57,8 @@ export default function ChatWork() {
           <div className={styles.outdent}>
             <MockFigure
               max={1120}
-              label="Portato's Work window in Auto mode. The agent finds a bug in a small sample project, edits one file, shows the change as a diff, runs the tests and reports that they pass."
-              caption="Work mode in Auto, fixing a failing test in a small sample project. Portato's own interface, showing a recorded run."
+              label="Portato's Work window in Bypass mode, in the woff-build repository. The agent shows its change to the Yarn settings as a diff, commits and pushes it to pull request 91, waits for the CI run and reports what it found and did."
+              caption="Work mode in Bypass, fixing the CI of a dependency upgrade pull request. Portato's own interface, showing a recorded session. Speeds and times are scaled to the current engine (PR #456); the steps and tokens are as recorded."
               wide={<WorkWindow height={WORK_HEIGHT} />}
               narrow={<WorkPane />}
               paneMin={PANE_MIN}

@@ -1,8 +1,8 @@
 import { FeatureBento, type BentoFeature } from '@/components/arc/blocks/feature-bento/feature-bento';
 import { AcceptanceChart } from '@/portato/AcceptanceChart';
 import { CatalogCard } from '@/portato/CatalogCard';
-import { CodeBlock } from '@/portato/CodeBlock';
 import { DraftTile } from '@/portato/DraftTile';
+import { LetterChat } from '@/portato/LetterChat';
 import { MemoryCard } from '@/portato/MemoryCard';
 import { SpeedTiles } from '@/portato/SpeedTiles';
 import { WorkEdit } from '@/portato/WorkEdit';
@@ -11,17 +11,18 @@ import type { ReactNode } from 'react';
 import styles from './PortatoBento.module.css';
 
 /**
- * C3. Arc Pro feature-bento with six cells, static HTML (no island, `animateIn` off). Each cell's picture is one whole
+ * C3. Arc Pro feature-bento with six cells, static HTML (no island, `animateIn` off; the picture island of the page
+ * makes the chat picture's photo tile live). Each cell's picture is one whole
  * component of Portato's own UI, drawn at build time with data recorded from one run (src/portato, design D4). The
- * three that need more than 440 px (code, diff, chart) get the wide cells. `visual` is a required key; it is not drawn
- * when a replacement is set.
+ * chat turn with its table, the diff and the chart get the wide cells. `visual` is a required key; it is not drawn when
+ * a replacement is set.
  */
 const FEATURES: BentoFeature[] = [
   {
     id: 'chat',
     size: 'wide',
     title: 'Chat with a local model',
-    description: 'Attach text files, pictures and PDFs. Code in an answer is colored by language.',
+    description: 'Attach text files, pictures and PDFs. Here the model reads a photo of a letter in Japanese.',
     href: '/portato',
     visual: 'flow',
   },
@@ -45,7 +46,7 @@ const FEATURES: BentoFeature[] = [
     id: 'work',
     size: 'wide',
     title: 'Let an agent work in a folder',
-    description: 'It reads, edits and runs commands where you point it. Each edit is shown as a diff.',
+    description: 'It reads, edits and runs commands in the folder you point it at. Each command shows its output.',
     href: '/docs/portato#work',
     visual: 'flow',
   },
@@ -76,7 +77,7 @@ function panel(visual: ReactNode): ReactNode {
 }
 
 const VISUALS = {
-  chat: panel(<CodeBlock />),
+  chat: panel(<LetterChat />),
   models: panel(<CatalogCard />),
   metrics: panel(<SpeedTiles />),
   work: panel(<WorkEdit />),
@@ -97,7 +98,7 @@ export default function PortatoBento() {
   return (
     <FeatureBento
       title="Chat, coding work and a control panel in one app"
-      description="Portato bundles the engine, the mlx command and a coding agent. You need no Node.js and no terminal to start. Each picture is one of Portato's own components, showing data recorded from one session, not a benchmark."
+      description="Portato bundles the engine, the mlx command and a coding agent. You need no Node.js and no terminal to start. Each picture is one of Portato's own components, showing data recorded from real sessions, not a benchmark."
       features={FEATURES}
       visuals={VISUALS}
       animateIn={false}
