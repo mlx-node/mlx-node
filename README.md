@@ -1,6 +1,6 @@
-<p align="center"><img src="packages/desktop/build/icon.png" alt="" width="96"></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="images/portato-mlx-node-dark.svg"><img src="images/portato-mlx-node-light.svg" alt="Portato and mlx-node" width="426"></picture></p>
 
-<h1 align="center">Portato</h1>
+<p align="center"><a href="https://www.npmjs.com/package/@mlx-node/cli"><img src="https://img.shields.io/npm/v/@mlx-node/cli?label=%40mlx-node%2Fcli" alt="npm version"></a> <a href="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml"><img src="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml/badge.svg" alt="CI status"></a> <a href="#license"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT license"></a></p>
 
 <p align="center">
   Run local models on your Mac. Portato is a menu bar app for chat and coding work,<br>
@@ -8,13 +8,11 @@
   <a href="https://github.com/mlx-node/mlx-node/releases/latest"><b>Download for Mac</b></a> · macOS 26.2 or newer on Apple Silicon · preview builds for Windows ARM64 and Linux arm64 on the same page
 </p>
 
-<p align="center"><a href="images/portato-chat-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="images/portato-chat-dark.webp"><img src="images/portato-chat-light.webp" alt="A chat in Portato: a question about a TypeScript debounce function and the model's answer, with highlighted code" width="860"></picture></a><br><sub>A real chat with Qwen3.8-27B running on an M5 Max. The speed in the picture is from this one reply, not a benchmark.</sub></p>
+<p align="center"><a href="images/portato-chat-light.webp"><picture><source media="(prefers-color-scheme: dark)" srcset="images/portato-chat-dark.webp"><img src="images/portato-chat-light.webp" alt="A chat in Portato: the user attaches a one-page November card statement as a PDF and asks for spending by category. The model answers with a table of ten categories with amounts and shares, from Housing at $1,850.00 (50.05%) to Subscriptions at $37.97 (1.03%), for a total of $3,696.33." width="860"></picture></a><br><sub>A real chat with Qwen3.8-27B running on an M5 Max. It read a one-page card statement on the device and sorted it into categories. The statement is made up. The speed in the picture is from this one reply, not a benchmark.</sub></p>
 
-<h2 align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="images/logo-dark.svg"><img src="images/logo-light.svg" alt="mlx-node" width="180"></picture><br>mlx-node, the engine and libraries
-</h2>
+<h2 align="center">mlx-node, the engine and libraries</h2>
 
-<p align="center">Run <a href="https://github.com/ml-explore/mlx">MLX</a> models from Node.js: a CLI, an HTTP server and TypeScript packages on one native engine.<br><br><a href="https://www.npmjs.com/package/@mlx-node/cli"><img src="https://img.shields.io/npm/v/@mlx-node/cli?label=%40mlx-node%2Fcli" alt="npm version"></a> <a href="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml"><img src="https://github.com/mlx-node/mlx-node/actions/workflows/ci.yml/badge.svg" alt="CI status"></a> <a href="#license"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT license"></a></p>
+<p align="center">Run <a href="https://github.com/ml-explore/mlx">MLX</a> models from Node.js: a CLI, an HTTP server and TypeScript packages on one native engine.</p>
 
 <!-- SITE-LINK: when the new website is live, add one link row here (Website, Quickstart, Docs). Do not link https://mlx.void.app before that deploy. -->
 
