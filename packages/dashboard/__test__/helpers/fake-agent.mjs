@@ -2847,6 +2847,7 @@ function promptMode(session, asked) {
 }
 
 async function runPrompt(id, params) {
+  const promptAt = Date.now();
   const session = sessions.get(params?.sessionId);
   if (session === undefined) return replyError(id, -32602, 'Invalid params', { message: 'unknown session' });
   const block = Array.isArray(params.prompt) ? params.prompt[0] : null;
@@ -2933,9 +2934,17 @@ async function runPrompt(id, params) {
     const managed = builtin === 'workflow' ? (readPdfStart(session, text) ?? manageRun(session, text)) : null;
     const said = managed ?? (scripted ? scenario.hostTurnText?.[builtin] : undefined) ?? goalSaid ?? `Ran /${builtin}.`;
     update(session, 'agent_message_chunk', { content: { type: 'text', text: said }, _meta: { hostTurn: true } });
-    // v0.3.7 ends a `/workflow` turn with a live and stored `turn_completed`.
-    if (builtin === 'workflow')
-      update(session, 'turn_completed', { prompt_id: randomUUID(), stop_reason: 'end_turn', elapsed_ms: 28 }, true);
+    // v0.3.7 ends a `/workflow` turn with a live and stored `turn_completed`. Its `elapsed_ms` is the time since the
+    // prompt came, as the agent counts it: the host places the turn's start by it against a run's end.
+    if (builtin === 'workflow') {
+      const elapsed = Date.now() - promptAt;
+      update(
+        session,
+        'turn_completed',
+        { prompt_id: randomUUID(), stop_reason: 'end_turn', elapsed_ms: elapsed },
+        true,
+      );
+    }
     persistSummary(session);
     return reply(id, { stopReason: 'end_turn', _meta: { sessionId: session.id } });
   }
