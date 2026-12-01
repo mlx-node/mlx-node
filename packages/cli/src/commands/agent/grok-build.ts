@@ -211,12 +211,22 @@ const MLX_AGENT_LATEST_KEY = 'latest';
 
 /**
  * The platform's release asset for `tag`. Linux releases are musl-only: the
- * static binary runs on gnu and musl hosts alike.
+ * static binary runs on gnu and musl hosts alike. macOS releases require
+ * Apple Silicon (`arm64`) starting with {@link MLX_AGENT_MIN_RELEASE}.
  */
-function agentAssetName(tag: string): string {
-  const platform = process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux-musl';
-  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-  return `mlx-agent-${tag}-${platform}-${arch}.tar.gz`;
+export function agentAssetName(
+  tag: string,
+  platform: NodeJS.Platform = process.platform,
+  arch: NodeJS.Architecture = process.arch,
+): string {
+  if (platform === 'darwin' && arch !== 'arm64') {
+    throw new Error(
+      `mlx-agent requires Apple Silicon (arm64) on macOS; Intel macOS (${arch}) is not supported starting with ${MLX_AGENT_MIN_RELEASE}.`,
+    );
+  }
+  const os = platform === 'darwin' ? 'macos' : platform === 'win32' ? 'windows' : 'linux-musl';
+  const cpu = arch === 'arm64' ? 'aarch64' : 'x86_64';
+  return `mlx-agent-${tag}-${os}-${cpu}.tar.gz`;
 }
 
 /**
@@ -229,6 +239,7 @@ function agentAssetName(tag: string): string {
  * with no pin bump.
  */
 async function resolveReleaseCandidates(env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+  agentAssetName(MLX_AGENT_MIN_RELEASE);
   const pin = releasePin(env);
   if (pin !== undefined) return [pin];
   const candidates: string[] = [];
