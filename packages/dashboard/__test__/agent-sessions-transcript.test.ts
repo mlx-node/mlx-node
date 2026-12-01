@@ -60,6 +60,47 @@ function texts(lines: string[]): string[] {
   });
 }
 
+describe('the count a stored turn end carries (mlx-agent v0.3.9)', () => {
+  /** A stored `turn_completed`; `total` is the `_meta.totalTokens` v0.3.9 stamps on it. */
+  function end(promptId: string, total: number | null, n: number): string {
+    const line = JSON.parse(
+      xai({ sessionUpdate: 'turn_completed', prompt_id: promptId, stop_reason: 'end_turn', usage: {} }, n),
+    ) as { params: { _meta: Record<string, unknown> } };
+    if (total !== null) line.params._meta.totalTokens = total;
+    return JSON.stringify(line);
+  }
+  const parsed = (lines: string[]) => parseUpdates(lines.join('\n') + '\n');
+
+  it('is the newest end’s count; none from an end without one (before v0.3.9) or with 0', () => {
+    expect(parsed([user('one', 0), agent('a'), end('p1', 45_726, 3)]).endUsed).toBe(45_726);
+    expect(parsed([user('one', 0), end('p1', 45_726, 2), user('two', 1), end('p2', null, 4)]).endUsed).toBeNull();
+    expect(parsed([user('one', 0), end('p1', 0, 2)]).endUsed).toBeNull();
+    // A later line's count is the file's count, not the end's.
+    const later = JSON.parse(agent('late')) as { params: { _meta: Record<string, unknown> } };
+    later.params._meta.totalTokens = 47_000;
+    const both = parsed([user('one', 0), end('p1', 45_726, 2), JSON.stringify(later)]);
+    expect([both.endUsed, both.contextUsed]).toEqual([45_726, 47_000]);
+  });
+
+  // Mutation: drop the rewind check → the end that survived a rewind reads as the conversation's measured count.
+  it('a rewind after the newest end leaves none, until a turn ends after it', () => {
+    const before = [user('one', 0), end('p1', 40_000, 2), user('two', 1), end('p2', 45_726, 4)];
+    expect(parsed([...before, rewind(1)]).endUsed).toBeNull();
+    expect(parsed([...before, rewind(1), user('three', 1), end('p3', 41_000, 7)]).endUsed).toBe(41_000);
+  });
+});
+
+describe('the summary size a compaction stores (mlx-agent v0.3.9)', () => {
+  it('rides on its compaction entry; an older agent’s end has none', () => {
+    const done = (extra: object, n: number) =>
+      xai({ sessionUpdate: 'auto_compact_completed', tokens_before: 222_822, tokens_after: 31_204, ...extra }, n);
+    const marks = parseUpdates(
+      [user('one', 0), done({ summary_tokens: 4_210 }, 2), user('two', 1), done({}, 4)].join('\n') + '\n',
+    ).transcript.filter((e) => e.kind === 'compaction');
+    expect(marks.map((e) => (e.kind === 'compaction' ? (e.summaryTokens ?? null) : null))).toEqual([4_210, null]);
+  });
+});
+
 describe('splitCompleteLines', () => {
   it('drops a torn last line and blank lines, trims ASCII whitespace', () => {
     expect(splitCompleteLines('a\n\n  b \r\n{"torn":')).toEqual(['a', 'b']);

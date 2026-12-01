@@ -50,6 +50,11 @@ export interface ParsedUpdates {
   toolNames: ReadonlyMap<string, string>;
   /** The last `_meta.totalTokens` of the file: the conversation's current context in tokens; null when none. */
   contextUsed: number | null;
+  /**
+   * `_meta.totalTokens` of the newest `turn_completed` (mlx-agent v0.3.9+: the agent's measured count, the one its
+   * `session/prompt` reply gave); null when that line has none or a rewind marker comes after it.
+   */
+  endUsed: number | null;
 }
 
 type Json = Record<string, unknown>;
@@ -172,6 +177,18 @@ class UserRunTracker {
     this.inUser = false;
     this.currentPi = null;
   }
+}
+
+/** A rewind marker comes after the newest `turn_completed` line. */
+function rewoundSinceEnd(lines: readonly string[]): boolean {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (line.includes(REWIND_MARKER) && rewindStep(line).kind === 'rewind') return true;
+    if (!line.includes('turn_completed')) continue;
+    const n = parseLine(line);
+    if (n !== null && n.xai && n.update.sessionUpdate === 'turn_completed') return false;
+  }
+  return false;
 }
 
 /**
@@ -1185,6 +1202,7 @@ export class TranscriptReducer {
   private wakeRun: { entry: WakeEntry; promptIndex: number } | null = null;
   private model: string | null = null;
   private contextUsed: number | null = null;
+  private endUsed: number | null = null;
   private openTurn = false;
   private readonly helper: boolean;
   /** A user chunk with a `promptIndex` was seen: this agent build marks typed prompts, so a bare one can be a note. */
@@ -1292,10 +1310,12 @@ export class TranscriptReducer {
 
   /** A whole `updates.jsonl` text, rewinds applied first. Makes no ops. */
   applyText(text: string): void {
-    for (const line of filterRewindLines(splitCompleteLines(text))) {
+    const lines = splitCompleteLines(text);
+    for (const line of filterRewindLines(lines)) {
       const n = parseLine(line);
       if (n !== null) this.step(n);
     }
+    if (rewoundSinceEnd(lines)) this.endUsed = null;
   }
 
   /** One live line → its ops. */
@@ -1481,6 +1501,7 @@ export class TranscriptReducer {
       lastTs: this.lastTs,
       toolNames: this.toolNames,
       contextUsed: this.contextUsed,
+      endUsed: this.endUsed,
     };
   }
 
@@ -2165,6 +2186,7 @@ export class TranscriptReducer {
         this.openTurn = false;
         this.noteCounts.clear();
         const promptId = str(update.prompt_id);
+        this.endUsed = n.contextUsed !== null && n.contextUsed > 0 ? n.contextUsed : null;
         const prompt = this.turnPrompt;
         // The wake's own id wins over the host's guess, so a live row ends as the stored one.
         if (prompt?.kind === 'wake' && promptId !== null && promptId !== '') {
@@ -2454,6 +2476,7 @@ export class TranscriptReducer {
             outcome: 'done',
             ...(end.tokensBefore === null ? {} : { tokensBefore: end.tokensBefore }),
             ...(end.tokensAfter === null ? {} : { tokensAfter: end.tokensAfter }),
+            ...(end.summaryTokens === null ? {} : { summaryTokens: end.summaryTokens }),
           });
         } else if (end.kind === 'failed') {
           this.add({ kind: 'compaction', ts, outcome: 'failed', ...(end.retry ? { retry: true as const } : {}) });

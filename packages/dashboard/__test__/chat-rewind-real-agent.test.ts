@@ -201,6 +201,7 @@ describe.skipIf(BIN === undefined)('History ops on the real agent', () => {
           outcome: 'done',
           tokensBefore: expect.any(Number),
           tokensAfter: expect.any(Number),
+          summaryTokens: expect.any(Number),
         },
       ]);
       expect(real.host.isBusy(sessionId)).toBe(false);

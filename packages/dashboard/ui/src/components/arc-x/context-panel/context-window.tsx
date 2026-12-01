@@ -50,8 +50,8 @@ export interface ContextWindowProps {
   draft?: number;
   /** A compaction runs now: its phase and the words of what its request does. */
   compaction?: { phase: 'running' | 'stopping'; detail: string | null } | null;
-  /** The newest finished compaction; its counts are the agent's estimates. */
-  lastCompaction?: { ts: number; before?: number; after?: number } | null;
+  /** The newest finished compaction; its counts and its summary's size are the agent's estimates. */
+  lastCompaction?: { ts: number; before?: number; after?: number; summary?: number } | null;
   usage: SessionUsage;
   compact: {
     /** Why Compact now is off: its tooltip and description. Null when it may run. */
@@ -216,8 +216,21 @@ function sameDay(a: number, b: number): boolean {
   return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
 }
 
-/** The counts show only when `after` is at least 1% below `before`, the thread mark's rule. */
-function lastLine(last: { ts: number; before?: number; after?: number }): { shown: string; said: string } {
+/** The counts show only when `after` is at least 1% below `before`, the thread mark's rule; the summary's size when told. */
+function lastLine(last: { ts: number; before?: number; after?: number; summary?: number }): {
+  shown: string;
+  said: string;
+} {
+  const line = lastCounts(last);
+  if (last.summary === undefined) return line;
+  const n = formatTokenSize(last.summary);
+  return {
+    shown: fill(CHAT.history.contextLastSummary, { line: line.shown, n: approxShown(n, true) }),
+    said: fill(CHAT.history.contextLastSummary, { line: line.said, n: approxSaid(n, true) }),
+  };
+}
+
+function lastCounts(last: { ts: number; before?: number; after?: number }): { shown: string; said: string } {
   const time = formatClock(last.ts);
   const day = formatDay(last.ts);
   const today = sameDay(last.ts, Date.now());

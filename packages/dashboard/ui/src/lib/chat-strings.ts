@@ -1752,6 +1752,8 @@ export const CHAT = {
     contextLastOn: 'Last compacted {day}, {time} · {before} → {after} tokens',
     contextLastAtBare: 'Last compacted at {time}',
     contextLastOnBare: 'Last compacted {day}, {time}',
+    /** The last compaction's line, then the size of the summary it stored. */
+    contextLastSummary: '{line} · summary {n} tokens',
     contextFailed: 'Could not read the parts. Open the panel again to retry.',
     contextNoWindow: 'The window of this model is not known yet.',
     /** Rewind to here: the message menu, its dialog, the thread rule. */

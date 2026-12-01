@@ -40,8 +40,8 @@ export interface ContextFacts {
    * count at that end: the host's `measured` does.
    */
   counted: boolean;
-  /** The newest finished compaction; its counts are the agent's estimates. */
-  last: { ts: number; before?: number; after?: number } | null;
+  /** The newest finished compaction; its counts and its summary's size are the agent's estimates. */
+  last: { ts: number; before?: number; after?: number; summary?: number } | null;
 }
 
 /** What the thread tells of the panel's numbers while no answer and no compaction runs. */
@@ -53,7 +53,10 @@ export function contextFacts(entries: readonly TranscriptEntry[], marks: readonl
     if (entry.kind === 'turn-end') end ??= entry;
     else if (entry.kind === 'compaction' && entry.outcome === 'done') done ??= entry;
   }
-  const last = done === null ? null : { ts: done.ts, before: done.tokensBefore, after: done.tokensAfter };
+  const last =
+    done === null
+      ? null
+      : { ts: done.ts, before: done.tokensBefore, after: done.tokensAfter, summary: done.summaryTokens };
   if (end === null || end.stopReason !== 'end_turn' || (done !== null && done.ts > end.ts)) {
     return { counted: false, last };
   }

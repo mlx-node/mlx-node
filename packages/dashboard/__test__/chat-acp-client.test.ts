@@ -568,14 +568,22 @@ describe('message readers', () => {
         tokens_after: 31_204,
         elapsed_ms: 1_221_000,
         summary_preview: null,
+        summary_tokens: 4_210,
       }),
-    ).toEqual({ kind: 'completed', tokensBefore: 222_822, tokensAfter: 31_204, elapsedMs: 1_221_000 });
-    // Manual `/compact`: tokens_before and elapsed_ms may be missing.
+    ).toEqual({
+      kind: 'completed',
+      tokensBefore: 222_822,
+      tokensAfter: 31_204,
+      elapsedMs: 1_221_000,
+      summaryTokens: 4_210,
+    });
+    // Manual `/compact`: tokens_before and elapsed_ms may be missing; an agent before v0.3.9 sends no summary size.
     expect(readCompaction({ sessionUpdate: 'auto_compact_completed', tokens_after: 9 })).toEqual({
       kind: 'completed',
       tokensBefore: null,
       tokensAfter: 9,
       elapsedMs: null,
+      summaryTokens: null,
     });
     expect(
       readCompaction({
@@ -602,8 +610,9 @@ describe('message readers', () => {
         tokens_before: 1.5,
         tokens_after: null,
         elapsed_ms: {},
+        summary_tokens: -4,
       }),
-    ).toEqual({ kind: 'completed', tokensBefore: null, tokensAfter: null, elapsedMs: null });
+    ).toEqual({ kind: 'completed', tokensBefore: null, tokensAfter: null, elapsedMs: null, summaryTokens: null });
     expect(readCompaction({ sessionUpdate: 'auto_compact_failed', error: 7 })).toEqual({
       kind: 'failed',
       error: '',

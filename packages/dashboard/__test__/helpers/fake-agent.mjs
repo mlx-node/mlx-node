@@ -1198,6 +1198,8 @@ async function compactNow(id, params) {
       tokens_after: c.tokensAfter ?? 9_000,
       elapsed_ms: null,
       summary_preview: null,
+      // v0.3.9: the stored summary item's bytes / 4; none when the scenario names none, as before v0.3.9.
+      ...(typeof c.summaryTokens === 'number' ? { summary_tokens: c.summaryTokens } : {}),
     },
     true,
   );
@@ -3523,8 +3525,10 @@ async function runPrompt(id, params) {
       update(session, 'model_changed', { model_id: step.modelChanged }, true);
     } else if (step.turnCompleted !== undefined) {
       // A turn the agent gave up on (after `retry_state` `failed`) stores `stop_reason` "error" with its words and kind.
-      // `stopReason`: any other stored end (`end_turn` when unset).
+      // `stopReason`: any other stored end (`end_turn` when unset). `totalTokens`: the measured count v0.3.9 stamps on
+      // the end as `_meta.totalTokens` (none when unset, as before v0.3.9).
       const failed = step.turnCompleted.agentResult;
+      const endCount = step.turnCompleted.totalTokens;
       update(
         session,
         'turn_completed',
@@ -3546,6 +3550,7 @@ async function runPrompt(id, params) {
           elapsed_ms: step.turnCompleted.elapsed === 'turn' ? Date.now() - session.turn.startedAt : 10,
         },
         true,
+        typeof endCount === 'number' ? { totalTokens: endCount } : {},
       );
     } else if (step.lengthError !== undefined) {
       // As the agent on a reasoning-only length stop: the prompt's error reply, then its durable turn end line.
