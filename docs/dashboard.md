@@ -1550,7 +1550,7 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     `system, tools, user, thinking, text, toolCalls, toolResults, images` (sum = `promptTokens`), `opener` (the
     template tokens after the last message, inside `text`) and `messages` (per message: `role`, `tokens`, `thinking`,
     `toolCalls`, `images`; role markup counted in its message). Only a full render counts (every `/v1/messages`
-    request starts from history); a live continuation has none. Jinja families (qwen3, qwen3_5 dense and MoE, lfm2,
+    request starts from history); a live continuation has none. Jinja families (qwen3, qwen3_moe, qwen3_5 dense and MoE, lfm2,
     nemotron_h, muse_glimmer, deepseek_v41) count with shadow renders that swap each content field for a marker
     (`crates/mlx-core/src/engine/prompt_parts.rs`); a template that rewrites a field, or any doubt, gives no parts.
     Inkling2 counts through a counting `WireSink` (`render_inkling2_chat_messages_counted` in
