@@ -16,11 +16,11 @@ const CELLS: JoinedCell[] = [
     title: 'Work',
     text: (
       <>
-        The same agent, in a folder you choose, with a shell, your files and your MCP servers. A file edit is shown as
-        a diff, and each command shows its output. Three permission modes: Ask (each shell command gets a card when Portato&apos;s hook runs; file edits and
-        MCP tool calls do too, unless a saved grant or an allow rule covers them), Auto (plain commands and edits inside
-        the folder or /tmp are answered for you) and Bypass (every request is answered for you). Reading and searching
-        files never asks. A new conversation starts in Ask.{' '}
+        The same agent, in a folder you choose, with a shell, your files and your MCP servers. A file edit is shown as a
+        diff, and each command shows its output. Three permission modes: Ask (each shell command gets a card when
+        Portato&apos;s hook runs; file edits and MCP tool calls do too, unless a saved grant or an allow rule covers
+        them), Auto (plain commands and edits inside the folder or /tmp are answered for you) and Bypass (every request
+        is answered for you). Reading and searching files never asks. A new conversation starts in Ask.{' '}
         <a className={l.link} href="/docs/portato#permission-modes">
           What Ask does not cover
         </a>
