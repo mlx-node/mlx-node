@@ -1278,6 +1278,23 @@ void dispatch_reshape_and_cache(
     return;
   }
 
+  // Bind an in-place KV pool output without charging the full pool data_size()
+  // to CommandEncoder::buffer_sizes_, while preserving intra-encoder
+  // WAW/WAR/RAW barriers (`prev_outputs_` & `prev_inputs_`), cross-CB fences,
+  // and residency. A zero-size `copy_shared_buffer` alias + `set_output_array`
+  // avoids `register_output_array` revoking a `set_input_array_with_budget`
+  // discount via `restore_input_budget`.
+  auto bind_inplace_pool_output =
+      [](mlx::core::metal::CommandEncoder& enc, const mlx::core::array& pool,
+         int slot) {
+        mlx::core::array view(
+            mlx::core::Shape{0}, pool.dtype(), nullptr, {});
+        view.copy_shared_buffer(
+            pool, mlx::core::Strides{1}, pool.flags(), /*data_size=*/0,
+            /*offset=*/0);
+        enc.set_output_array(view, slot);
+      };
+
   if (kv_dtype == KvDtype::Int8) {
     const bool keys_token_major = !values_token_major && k_pool.ndim() == 4;
     MTL::ComputePipelineState* pipeline = load_pipeline(
@@ -1289,11 +1306,11 @@ void dispatch_reshape_and_cache(
     const int32_t row_stride = num_kv_heads * head_size;
     encoder.set_input_array(new_k, 0);
     encoder.set_input_array(new_v, 1);
-    encoder.set_output_array(k_pool, 2);
-    encoder.set_output_array(v_pool, 3);
+    bind_inplace_pool_output(encoder, k_pool, 2);
+    bind_inplace_pool_output(encoder, v_pool, 3);
     encoder.set_input_array(slot_mapping, 4);
-    encoder.set_output_array(k_scale, 5);
-    encoder.set_output_array(v_scale, 6);
+    bind_inplace_pool_output(encoder, k_scale, 5);
+    bind_inplace_pool_output(encoder, v_scale, 6);
     encoder.set_bytes(row_stride, 7);
     encoder.set_bytes(row_stride, 8);
     encoder.set_bytes<int32_t>(num_kv_heads, 9);
@@ -1329,8 +1346,8 @@ void dispatch_reshape_and_cache(
   //   buffer(4): slot_mapping  (read-only)
   encoder.set_input_array(new_k, 0);
   encoder.set_input_array(new_v, 1);
-  encoder.set_output_array(k_pool, 2);
-  encoder.set_output_array(v_pool, 3);
+  bind_inplace_pool_output(encoder, k_pool, 2);
+  bind_inplace_pool_output(encoder, v_pool, 3);
   encoder.set_input_array(slot_mapping, 4);
 
   // Constants — kernel takes them as `device const int &` which

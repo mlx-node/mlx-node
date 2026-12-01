@@ -340,7 +340,15 @@ using namespace metal;
     auto& encoder = metal::get_command_encoder(stream());
     encoder.set_compute_pipeline_state(
         device.get_kernel("mlx_node_paged_index_store", library));
-    encoder.set_output_array(out[0], 0);
+    // Bind persistent index plane in-place without charging full pool size to
+    // CommandEncoder::buffer_sizes_, while preserving intra-encoder WAW/WAR/RAW
+    // barriers (`prev_outputs_` & `prev_inputs_`), cross-CB fences, and residency.
+    // A zero-size `copy_shared_buffer` alias + `set_output_array` avoids
+    // `register_output_array` revoking a budget discount via `restore_input_budget`.
+    array plane_view(Shape{0}, out[0].dtype(), nullptr, {});
+    plane_view.copy_shared_buffer(
+        out[0], Strides{1}, out[0].flags(), /*data_size=*/0, /*offset=*/0);
+    encoder.set_output_array(plane_view, 0);
     encoder.set_input_array(rows, 1);
     encoder.set_input_array(slots, 2);
     const uint32_t dim = rows.shape(1);

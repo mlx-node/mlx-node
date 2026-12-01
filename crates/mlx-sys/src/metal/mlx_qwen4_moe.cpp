@@ -1,4 +1,4 @@
-// AOT Grouped MoE primitive for Qwen3.8-Flash-Next (E <= 512, top_k <= 16).
+// AOT Grouped MoE primitive for Qwen3.8-Flash-Next (E <= 512, top_k <= 16, M = 1..=32).
 // 100% GPU-resident grouping + indirect dispatch + unified shared Q8_0 +
 // deduped affine Q5_1/Q8_0 down, backed by `qwen4/qwen4_moe.metal` in
 // `paged_attn.metallib` (0 JIT).
@@ -31,57 +31,17 @@
 #include <utility>
 #include <vector>
 
+#ifdef MLX_NODE_METAL_ENABLED
+namespace mlx_node_internal {
+const mlx::core::array& qwen4_native_bf16_sigmoid_table();
+} // namespace mlx_node_internal
+#endif
+
 namespace mlx::core::qwen4_moe {
 
 namespace {
 
 #ifdef MLX_NODE_METAL_ENABLED
-// Build the 65,536-entry BF16 sigmoid LUT directly on CPU in an MLX allocator
-// buffer (128 KiB): zero Metal JIT compile and zero blocking GPU eval on cold
-// start. Matches Metal `unary_ops.h::Sigmoid` (`1 / (1 + precise::exp(|x|))`
-// with BF16 intermediate rounding) across all finite, subnormal, +-0, +-Inf,
-// and NaN bit patterns.
-const array& prebuilt_bf16_sigmoid_table() {
-  static const array table = [] {
-    auto f32_to_bf16_bits = [](float v) -> uint16_t {
-      uint32_t bits = 0;
-      std::memcpy(&bits, &v, sizeof(bits));
-      if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u) {
-        return static_cast<uint16_t>((bits >> 16) | 0x0040u);
-      }
-      const uint32_t round_bias = 0x7fffu + ((bits >> 16) & 1u);
-      return static_cast<uint16_t>((bits + round_bias) >> 16);
-    };
-    auto bf16_bits_to_f32 = [](uint16_t b) -> float {
-      const uint32_t bits = static_cast<uint32_t>(b) << 16;
-      float v = 0.0f;
-      std::memcpy(&v, &bits, sizeof(v));
-      return v;
-    };
-    auto bf16_round = [&](float v) -> float {
-      return bf16_bits_to_f32(f32_to_bf16_bits(v));
-    };
-
-    auto data = allocator::malloc(65536 * sizeof(uint16_t));
-    auto* dst = static_cast<uint16_t*>(data.buffer().raw_ptr());
-    for (uint32_t i = 0; i < 65536u; ++i) {
-      const float x = bf16_bits_to_f32(static_cast<uint16_t>(i));
-      if (std::isnan(x)) {
-        dst[i] = f32_to_bf16_bits(x);
-        continue;
-      }
-      const float ax = std::fabs(x);
-      const float ex_bf = bf16_round(std::exp(ax));
-      const float denom_bf = bf16_round(1.0f + ex_bf);
-      const float y_bf = bf16_round(1.0f / denom_bf);
-      const float out_bf = (x < 0.0f) ? y_bf : bf16_round(1.0f - y_bf);
-      dst[i] = f32_to_bf16_bits(out_bf);
-    }
-    return array(std::move(data), {65536}, bfloat16);
-  }();
-  return table;
-}
-
 MTL::ComputePipelineState* get_cached_q4_moe_pipe(
     metal::Device& d,
     const std::string& name) {
@@ -102,53 +62,53 @@ MTL::ComputePipelineState* get_cached_q4_moe_pipe(
   return pipe;
 }
 
+bool nax_enabled(metal::Device& d) {
+  static const bool force_non_nax = [] {
+    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
+    return v && v[0] != '\0' && v[0] != '0';
+  }();
+  return !force_non_nax &&
+      metal::is_nax_available() &&
+      d.get_architecture_gen() >= 17;
+}
+
 inline void bind_routed_weight(
     metal::CommandEncoder& enc,
     const array& weight,
     int idx,
     uint32_t num_experts,
     uint32_t expert_bound) {
-  // Charge only the active-expert upper bound (`min(E, R * top_k)`) to MLX's
-  // command-buffer memory budget so a single MoE visit does not force premature
-  // CB commits mid-layer.
-  const bool bounded = expert_bound < num_experts &&
-      weight.ndim() == 2 &&
-      (weight.shape(0) % static_cast<int>(num_experts)) == 0 &&
-      weight.flags().row_contiguous &&
-      weight.offset() == 0 &&
-      weight.data_size() == weight.size() &&
-      (weight.data_size() % num_experts) == 0;
-  if (bounded) {
-    const size_t units_per_expert = weight.data_size() / num_experts;
-    enc.set_input_array_with_budget(
-        weight, idx, units_per_expert * expert_bound);
-  } else {
-    enc.set_input_array(weight, idx);
-  }
+  const size_t active = std::min<size_t>(expert_bound, num_experts);
+  const size_t total_bytes = weight.nbytes();
+  const size_t touched_bytes =
+      (num_experts > 0u && active < num_experts)
+          ? (total_bytes / num_experts) * active
+          : total_bytes;
+  // Match mlx_inkling2_moe.cpp:206-237: normalize bytes by /32 so MLX's unit
+  // budget tracks real DRAM working set across M = 1..=32 (including when
+  // active == num_experts), avoiding premature mid-layer `size` CB splits.
+  const size_t budget_units = std::max<size_t>(1, touched_bytes / 32u);
+  enc.set_input_array_with_budget(weight, idx, budget_units);
 }
 
-// Single persistent stream workspace (< 5 MiB) for R <= 16:
-// For Flash-Next (R <= 16, top_k = 10, H = 2560, I = 640):
-//   gathered:  55 * 8 * 2560 * 2 = 2.15 MiB
-//   hidden:    (55 * 8 + 160) * 640 * 2 = 0.73 MiB
-//   projected: 176 * 2560 * 2 = 0.86 MiB
-//   meta:      < 0.01 MiB
-//   total:     ~3.75 MiB (< 5 MiB cap -> 100% persistent hit rate, 0 mallocs).
+// Single persistent stream workspace (16 MiB cap) covering M = 1..=32:
+// For Flash-Next (R <= 32, top_k = 10, H = 2560, I = 640):
+//   tiles + count + routes + inverse + tile_lists: < 0.02 MiB
+//   hidden:    352 * 640 * 2  = 0.43 MiB (tightly packed, zero gather padding)
+//   projected: 352 * 2560 * 2 = 1.72 MiB
+//   total:     ~2.17 MiB (< 16 MiB cap -> 100% persistent hit rate, 0 mallocs).
 const std::vector<array>* try_qwen4_moe_workspace(
     Stream s,
     metal::CommandEncoder& enc,
     const Q4MoeParams& p) {
-  if (p.rows > 16u || p.tile_rows != 8u || p.col_cutoff < 2u) {
+  if (p.rows > 32u) {
     return nullptr;
   }
-  constexpr size_t kWorkspaceCapBytes = size_t(5) << 20;
-  const uint32_t ws_rows = 16u;
+  constexpr size_t kWorkspaceCapBytes = size_t(16) << 20;
+  const uint32_t ws_rows = 32u;
   const uint32_t ws_total_routes = ws_rows * p.top_k;
   const uint32_t ws_shared_tiles = (ws_rows + 7u) / 8u;
   const uint32_t ws_max_tiles = ws_total_routes + ws_shared_tiles;
-  const uint32_t ws_max_nax_tiles = ws_total_routes / (p.col_cutoff + 1u) + ws_shared_tiles;
-  const uint32_t ws_nax_rows = ws_max_nax_tiles * 8u;
-  const uint32_t ws_hidden_rows = ws_nax_rows + ws_total_routes;
   const uint32_t ws_proj_rows = ws_total_routes + ws_rows;
 
   const size_t est_bytes =
@@ -156,29 +116,26 @@ const std::vector<array>* try_qwen4_moe_workspace(
       sizeof(Q4MoeTileCount) +
       size_t(ws_proj_rows) * 4 +
       size_t(ws_proj_rows) * 4 +
-      size_t(2u * ws_max_tiles) * 4 +
-      size_t(ws_nax_rows) * size_t(p.hidden) * 2 +
-      size_t(ws_hidden_rows) * size_t(p.intermediate) * 2 +
+      size_t(ws_max_tiles) * 4 +
+      size_t(ws_proj_rows) * size_t(p.intermediate) * 2 +
       size_t(ws_proj_rows) * size_t(p.hidden) * 2;
   if (est_bytes > kWorkspaceCapBytes) {
     return nullptr;
   }
 
   const uint64_t identity =
-      0x5157454E344D4F45ULL ^
+      0x5157454E344D4F46ULL ^
       (uint64_t(p.hidden) << 32) ^
       (uint64_t(p.intermediate) << 16) ^
-      (uint64_t(p.top_k) << 8) ^
-      uint64_t(p.col_cutoff);
+      (uint64_t(p.top_k) << 8);
 
   std::vector<splash_moe::persistent_workspace::Spec> specs = {
       {{static_cast<int>(ws_max_tiles), 4}, uint32},
       {{static_cast<int>(sizeof(Q4MoeTileCount) / sizeof(uint32_t))}, uint32},
       {{static_cast<int>(ws_proj_rows)}, uint32},
       {{static_cast<int>(ws_proj_rows)}, uint32},
-      {{static_cast<int>(2u * ws_max_tiles)}, uint32},
-      {{static_cast<int>(ws_nax_rows), static_cast<int>(p.hidden)}, bfloat16},
-      {{static_cast<int>(ws_hidden_rows), static_cast<int>(p.intermediate)}, bfloat16},
+      {{static_cast<int>(ws_max_tiles)}, uint32},
+      {{static_cast<int>(ws_proj_rows), static_cast<int>(p.intermediate)}, bfloat16},
       {{static_cast<int>(ws_proj_rows), static_cast<int>(p.hidden)}, bfloat16},
   };
   return splash_moe::persistent_workspace::try_workspace_capped(
@@ -215,7 +172,7 @@ class Qwen4GroupedMoe : public UnaryPrimitive {
   }
 
   void eval_cpu(const std::vector<array>&, array&) override {
-    throw std::runtime_error("Qwen4GroupedMoe requires a Metal 4 NAX device");
+    throw std::runtime_error("Qwen4GroupedMoe requires a Metal device");
   }
 
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -238,16 +195,29 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   Q4MoeParams p = p_;
   p.rows = static_cast<uint32_t>(a[0].shape(1));
+  const bool use_nax = nax_enabled(d);
+
+  // M = 1..=4 (or non-NAX) runs the bit-exact AOT direct-gather COL unified
+  // kernel matching `kquant.h` + host MoE bit-for-bit with identical arithmetic
+  // for every row across M = 1..=4.
+  // M >= 5 on NAX runs the single m16_unified NAX pipeline (warmed once at R=5,
+  // zero new pipelines across R = 7..32).
+  const bool use_m16_nax = use_nax && p.rows >= 5u;
+  p.tile_rows = use_m16_nax ? 16u : ((p.rows >= 9u) ? 16u : 8u);
+  p.col_cutoff = use_m16_nax ? 3u : p.tile_rows;
+  p.shared_active = 1u;
+  p.flags = use_m16_nax ? 1u : 0u; // bit 0 = enable_lpt_sort
+  p.k_part_gu = use_m16_nax ? 2u : 1u;
+  p.k_part_dn = use_m16_nax ? 2u : 1u;
+
   const uint32_t total_routes = p.rows * p.top_k;
   const uint32_t shared_tiles = (p.rows + p.tile_rows - 1u) / p.tile_rows;
   const uint32_t max_routed_tiles = std::min(
       total_routes,
       (total_routes + p.tile_rows - 1u) / p.tile_rows + p.experts - 1u);
   const uint32_t max_tiles = max_routed_tiles + shared_tiles;
-  const uint32_t max_nax_tiles =
-      total_routes / (p.col_cutoff + 1u) + shared_tiles;
   p.max_tiles = max_tiles;
-  p.max_nax_tiles = max_nax_tiles;
+  p.max_nax_tiles = max_tiles;
 
   out.set_data(allocator::malloc(out.nbytes()));
 
@@ -270,22 +240,18 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
     return workspace ? (*workspace)[slot] : make_temp(std::move(shape), dtype);
   };
 
-  const int nax_rows = static_cast<int>(max_nax_tiles * p.tile_rows);
-  const int hidden_rows = static_cast<int>(nax_rows + total_routes);
   const int proj_rows = static_cast<int>(total_routes + p.rows);
-
   auto tiles = scratch(0, {static_cast<int>(max_tiles), 4}, uint32);
   auto count = scratch(
       1, {static_cast<int>(sizeof(Q4MoeTileCount) / sizeof(uint32_t))}, uint32);
   auto routes = scratch(2, {proj_rows}, uint32);
   auto inverse = scratch(3, {proj_rows}, uint32);
-  auto tile_lists = scratch(4, {static_cast<int>(2u * max_tiles)}, uint32);
-  auto gathered = scratch(5, {nax_rows, static_cast<int>(p.hidden)}, bfloat16);
-  auto hidden = scratch(6, {hidden_rows, static_cast<int>(p.intermediate)}, bfloat16);
-  auto projected = scratch(7, {proj_rows, static_cast<int>(p.hidden)}, bfloat16);
+  auto tile_lists = scratch(4, {static_cast<int>(max_tiles)}, uint32);
+  auto hidden = scratch(5, {proj_rows, static_cast<int>(p.intermediate)}, bfloat16);
+  auto projected = scratch(6, {proj_rows, static_cast<int>(p.hidden)}, bfloat16);
 
-  // Stage 1: GPU grouping (1 TG x 512 threads, E <= 512, 0 host readback).
-  set_kernel("qwen4_moe_group");
+  // Stage 1: GPU unified planner (1 TG x 512 threads, E <= 512, optional LPT sort).
+  set_kernel("qwen4_moe_plan_m16");
   enc.set_input_array(a[1], 0);
   enc.set_output_array(tiles, 1);
   enc.set_output_array(count, 2);
@@ -295,67 +261,63 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   enc.set_bytes(p, 6);
   enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(512, 1, 1));
 
-  // Stage 2: Indirect gather for nax_tiles ONLY (zero-padded to 8 rows).
-  set_kernel("qwen4_moe_gather");
+  // Stage 2: Unified Direct-Gather Gate/Up + SwiGLU (routed + shared Q8_0 in 1 dispatch!).
+  std::string gu_kernel;
+  MTL::Size gu_tg(128u, 1u, 1u);
+  size_t gu_grid_off;
+  if (use_m16_nax) {
+    gu_kernel = gate_bits_ == 4
+        ? "qwen4_moe_nax_gu_q4k_m16_unified"
+        : "qwen4_moe_nax_gu_q5k_m16_unified";
+    gu_grid_off = offsetof(Q4MoeTileCount, nax_gu_grid);
+  } else {
+    gu_kernel = gate_bits_ == 4
+        ? "qwen4_moe_col_gu_q4k_unified"
+        : "qwen4_moe_col_gu_q5k_unified";
+    gu_grid_off = offsetof(Q4MoeTileCount, col_gu_grid);
+  }
+  set_kernel(gu_kernel);
   enc.set_input_array(a[0], 0);
   enc.set_input_array(routes, 1);
-  enc.set_input_array(tiles, 2);
-  enc.set_input_array(tile_lists, 3);
-  enc.set_input_array(count, 4);
-  enc.set_output_array(gathered, 5);
-  enc.set_bytes(p, 6);
+  enc.set_input_array(a[22], 2);
+  enc.set_input_array(tiles, 3);
+  enc.set_input_array(tile_lists, 4);
+  bind_routed(a[3], 5);
+  bind_routed(a[4], 6);
+  bind_routed(a[5], 7);
+  bind_routed(a[6], 8);
+  bind_routed(a[7], 9);
+  bind_routed(a[8], 10);
+  enc.set_input_array(count, 11);
+  enc.set_output_array(hidden, 12);
+  enc.set_bytes(p, 13);
+  enc.set_input_array(a[12], 14);
+  enc.set_input_array(a[13], 15);
+  enc.set_input_array(a[14], 16);
+  enc.set_input_array(a[15], 17);
+  enc.set_input_array(a[16], 18);
+  enc.set_input_array(a[17], 19);
   enc.dispatch_threadgroups_indirect(
       static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-      count.offset() + offsetof(Q4MoeTileCount, gather_grid),
-      MTL::Size(256, 1, 1));
+      count.offset() + gu_grid_off,
+      gu_tg);
 
-  // Stage 3A: Direct-gather COL Gate/Up (routed tiles with live_rows in 1..2).
-  // Binds routed gate/up banks once at slots 4..9 with sparse active-expert budget;
-  // Stage 3B immediately reuses the exact same slots 4..9 on the live encoder so
-  // MLX keeps the sparse CB budget discount intact without mid-layer CB flushes.
-  set_kernel(gate_bits_ == 4 ? "qwen4_moe_col_gu_q4k" : "qwen4_moe_col_gu_q5k");
-  enc.set_input_array(a[0], 0);
-  enc.set_input_array(routes, 1);
-  enc.set_input_array(tiles, 2);
-  enc.set_input_array(tile_lists, 3);
-  bind_routed(a[3], 4);
-  bind_routed(a[4], 5);
-  bind_routed(a[5], 6);
-  bind_routed(a[6], 7);
-  bind_routed(a[7], 8);
-  bind_routed(a[8], 9);
-  enc.set_input_array(count, 10);
-  enc.set_output_array(hidden, 11);
-  enc.set_bytes(p, 12);
-  enc.dispatch_threadgroups_indirect(
-      static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-      count.offset() + offsetof(Q4MoeTileCount, col_gu_grid),
-      MTL::Size(64, 1, 1));
-
-  // Stage 3B: 2-SG NAX Gate/Up (routed live >= 3 + unified shared Q8_0).
-  // Slots 4..9 remain bound to rg_w..ru_b from Stage 3A on the same encoder.
-  set_kernel(gate_bits_ == 4 ? "qwen4_moe_nax_gu_q4k" : "qwen4_moe_nax_gu_q5k");
-  enc.set_input_array(gathered, 0);
-  enc.set_input_array(a[22], 1);
-  enc.set_input_array(tiles, 2);
-  enc.set_input_array(tile_lists, 3);
-  enc.set_input_array(count, 10);
-  enc.set_output_array(hidden, 11);
-  enc.set_bytes(p, 12);
-  enc.set_input_array(a[12], 13);
-  enc.set_input_array(a[13], 14);
-  enc.set_input_array(a[14], 15);
-  enc.set_input_array(a[15], 16);
-  enc.set_input_array(a[16], 17);
-  enc.set_input_array(a[17], 18);
-  enc.dispatch_threadgroups_indirect(
-      static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-      count.offset() + offsetof(Q4MoeTileCount, nax_gu_grid),
-      MTL::Size(64, 1, 1));
-
-  // Stage 4A: COL Down (routed tiles with live_rows in 1..2, Affine Q5_1/Q8_0).
-  // Binds routed down bank once at slots 4..6 with sparse active-expert budget.
-  set_kernel(down_bits_ == 5 ? "qwen4_moe_col_dn_a5" : "qwen4_moe_col_dn_a8");
+  // Stage 3: Unified Direct-Gather Down (routed + shared Q8_0 in 1 dispatch!).
+  std::string dn_kernel;
+  MTL::Size dn_tg(128u, 1u, 1u);
+  size_t dn_grid_off;
+  if (use_m16_nax) {
+    dn_kernel = down_bits_ == 5
+        ? "qwen4_moe_nax_dn_a5_m16_unified"
+        : "qwen4_moe_nax_dn_a8_m16_unified";
+    dn_grid_off = offsetof(Q4MoeTileCount, nax_dn_grid);
+  } else {
+    dn_kernel = down_bits_ == 5
+        ? "qwen4_moe_col_dn_a5_unified"
+        : "qwen4_moe_col_dn_a8_unified";
+    dn_grid_off = offsetof(Q4MoeTileCount, col_dn_grid);
+  }
+  set_kernel(dn_kernel);
   enc.set_input_array(hidden, 0);
   enc.set_input_array(tiles, 1);
   enc.set_input_array(tile_lists, 2);
@@ -365,29 +327,15 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
   bind_routed(a[11], 6);
   enc.set_output_array(projected, 7);
   enc.set_bytes(p, 8);
-  enc.dispatch_threadgroups_indirect(
-      static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-      count.offset() + offsetof(Q4MoeTileCount, col_dn_grid),
-      MTL::Size(64, 1, 1));
-
-  // Stage 4B: 2-SG NAX Down (routed live >= 3 + unified shared Q8_0).
-  // Slots 4..6 remain bound to rd_w..rd_b from Stage 4A on the same encoder.
-  set_kernel(down_bits_ == 5 ? "qwen4_moe_nax_dn_a5" : "qwen4_moe_nax_dn_a8");
-  enc.set_input_array(hidden, 0);
-  enc.set_input_array(tiles, 1);
-  enc.set_input_array(tile_lists, 2);
-  enc.set_input_array(count, 3);
-  enc.set_output_array(projected, 7);
-  enc.set_bytes(p, 8);
   enc.set_input_array(a[18], 9);
   enc.set_input_array(a[19], 10);
   enc.set_input_array(a[20], 11);
   enc.dispatch_threadgroups_indirect(
       static_cast<const MTL::Buffer*>(count.buffer().ptr()),
-      count.offset() + offsetof(Q4MoeTileCount, nax_dn_grid),
-      MTL::Size(64, 1, 1));
+      count.offset() + dn_grid_off,
+      dn_tg);
 
-  // Stage 5: Atomic-free exact 8-lane fold + shared sigmoid combine.
+  // Stage 4: Atomic-free exact 8-lane fold + shared sigmoid combine.
   set_kernel(scores_f32_ ? "qwen4_moe_combine_f32" : "qwen4_moe_combine_bf16");
   enc.set_input_array(projected, 0);
   enc.set_input_array(inverse, 1);
@@ -402,7 +350,7 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>& inputs, array& out) {
 }
 #else
 void Qwen4GroupedMoe::eval_gpu(const std::vector<array>&, array&) {
-  throw std::runtime_error("Qwen4GroupedMoe requires a Metal 4 NAX device");
+  throw std::runtime_error("Qwen4GroupedMoe requires a Metal device");
 }
 #endif
 
@@ -410,16 +358,10 @@ void Qwen4GroupedMoe::eval_gpu(const std::vector<array>&, array&) {
 
 bool available() {
 #ifdef MLX_NODE_METAL_ENABLED
-  static const bool force_non_nax = [] {
-    const char* v = std::getenv("MLX_QWEN4_FORCE_NON_NAX");
-    return v && v[0] != '\0' && v[0] != '0';
-  }();
-  return !force_non_nax &&
-      !detail::in_grad_tracing() &&
+  return !detail::in_grad_tracing() &&
       default_device() == Device::gpu &&
       is_available(Device::gpu) &&
-      metal::is_nax_available() &&
-      metal::device(Device::gpu).get_architecture_gen() >= 17;
+      metal::is_available();
 #else
   return false;
 #endif
@@ -504,21 +446,23 @@ std::optional<array> grouped_routed_shared(const std::vector<array>& a) {
   p.intermediate = static_cast<uint32_t>(intermediate);
   p.experts = static_cast<uint32_t>(experts);
   p.top_k = static_cast<uint32_t>(top_k);
-  p.tile_rows = 8u;
-  p.col_cutoff = 2u;
+  p.tile_rows = (p.rows >= 5u) ? 16u : 8u;
+  p.col_cutoff = (p.rows >= 5u) ? 3u : 8u;
+  p.shared_active = 1u;
+  p.flags = (p.rows >= 5u) ? 1u : 0u;
   const uint32_t total_routes = p.rows * p.top_k;
-  const uint32_t shared_tiles = (p.rows + 7u) / 8u;
+  const uint32_t shared_tiles = (p.rows + p.tile_rows - 1u) / p.tile_rows;
   p.max_tiles = std::min(
       total_routes,
-      (total_routes + 7u) / 8u + p.experts - 1u) + shared_tiles;
-  p.max_nax_tiles = total_routes / 3u + shared_tiles;
+      (total_routes + p.tile_rows - 1u) / p.tile_rows + p.experts - 1u) + shared_tiles;
+  p.max_nax_tiles = p.max_tiles;
 
-  // Attach the CPU-prebuilt 128 KiB BF16 sigmoid table ONLY after every input
-  // shape/dtype check succeeds (zero work on rejected calls, zero JIT/eval).
+  // Attach the hardware-exact 128 KiB BF16 sigmoid table matching `sigmoid_mul`
+  // ONLY after every input shape/dtype check succeeds (cached once per process).
   std::vector<array> full;
   full.reserve(23);
   full.insert(full.end(), a.begin(), a.end());
-  full.push_back(prebuilt_bf16_sigmoid_table());
+  full.push_back(mlx_node_internal::qwen4_native_bf16_sigmoid_table());
 
   const bool scores_f32 = (a[2].dtype() == float32);
   return array(

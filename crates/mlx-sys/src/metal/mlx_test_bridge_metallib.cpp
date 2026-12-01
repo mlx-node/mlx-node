@@ -28,6 +28,15 @@ const std::vector<std::string>& kernel_names();
 namespace mlx::core::inkling2_moe {
 const std::vector<std::string>& kernel_names();
 }
+namespace mlx::core::qwen4_prefill {
+const std::vector<std::string>& kernel_names();
+}
+namespace mlx::core::qwen4_tiled64 {
+const std::vector<std::string>& kernel_names();
+}
+namespace mlx::core::qwen4_prefill_moe {
+const std::vector<std::string>& kernel_names();
+}
 #endif
 
 // True on a Metal device of no Apple GPU family (a hosted VM GPU): its
@@ -49,9 +58,10 @@ extern "C" bool mlx_test_gpu_lacks_apple_family() {
 }
 
 // `family` is "segmented_sdpa", "affine_mixed", "mixed_projection",
-// "splash_moe" or "paged_prefill". `counts` receives {names the
-// dispatcher can request, the family's functions in the library, pipelines
-// built}. `report` receives "missing <name>" / "unexpected <name>" lines.
+// "splash_moe", "paged_prefill", "inkling2" or "qwen4". `counts` receives
+// {names the dispatcher can request, the family's functions in the library,
+// pipelines built}. `report` receives "missing <name>" / "unexpected <name>"
+// lines.
 // `build_pipelines` also builds every pipeline the dispatcher can build (each
 // function-constant specialization for segmented SDPA) through the
 // dispatcher's own loader. False without Metal, for an unknown family, on
@@ -170,6 +180,130 @@ extern "C" bool mlx_test_bridge_metallib_check(const char *family,
               name == "inkling2_bf16_lm_head_softcap_argmax_p1";
           if (!nax_ok && is_nax_only) continue;
           fast::paged::get_prebuilt_kernel(d, "inkling2", "inkling2", name);
+          ++built;
+        }
+        return built;
+      };
+    } else if (std::strcmp(family, "qwen4") == 0) {
+      prefix = "qwen4_";
+      names = qwen4_prefill::kernel_names();
+      {
+        const auto& tiled64 = qwen4_tiled64::kernel_names();
+        names.insert(names.end(), tiled64.begin(), tiled64.end());
+        const auto& prefill_moe = qwen4_prefill_moe::kernel_names();
+        names.insert(names.end(), prefill_moe.begin(), prefill_moe.end());
+      }
+      static const std::vector<std::string> qwen4_extra_names = {
+          // gdn_verify_batch.metal (8)
+          "qwen4_gdn_decode_batch",
+          "qwen4_gdn_decode_batch_split",
+          "qwen4_gdn_replay_settle",
+          "qwen4_gdn_rms_gate",
+          "qwen4_gdn_verify_batch_deferred",
+          "qwen4_gdn_verify_batch_deferred_split",
+          "qwen4_gdn_verify_tree_deferred",
+          "qwen4_gdn_verify_tree_deferred_split",
+          // paged_indexer.metal (3)
+          "qwen4_paged_indexer_score_nax",
+          "qwen4_paged_indexer_score_simd",
+          "qwen4_paged_indexer_select_radix11",
+          // paged_qsa_attention.metal (26: 13 ungated + 13 gated)
+          "qwen4_paged_qsa_attn_d128_bf16_h1",
+          "qwen4_paged_qsa_attn_d128_bf16_h2",
+          "qwen4_paged_qsa_attn_d128_int8_h1",
+          "qwen4_paged_qsa_attn_d128_int8_h2",
+          "qwen4_paged_qsa_attn_d256_bf16_h1",
+          "qwen4_paged_qsa_attn_d256_bf16_h2",
+          "qwen4_paged_qsa_attn_d256_int8_h1",
+          "qwen4_paged_qsa_attn_d256_int8_h2",
+          "qwen4_paged_qsa_attn_reduce",
+          "qwen4_paged_qsa_attn_splitk_d128_h2_bf16",
+          "qwen4_paged_qsa_attn_splitk_d128_h2_q8",
+          "qwen4_paged_qsa_attn_splitk_h2_bf16",
+          "qwen4_paged_qsa_attn_splitk_h2_q8",
+          "qwen4_paged_qsa_attn_d128_bf16_h1_gated",
+          "qwen4_paged_qsa_attn_d128_bf16_h2_gated",
+          "qwen4_paged_qsa_attn_d128_int8_h1_gated",
+          "qwen4_paged_qsa_attn_d128_int8_h2_gated",
+          "qwen4_paged_qsa_attn_d256_bf16_h1_gated",
+          "qwen4_paged_qsa_attn_d256_bf16_h2_gated",
+          "qwen4_paged_qsa_attn_d256_int8_h1_gated",
+          "qwen4_paged_qsa_attn_d256_int8_h2_gated",
+          "qwen4_paged_qsa_attn_reduce_gated",
+          "qwen4_paged_qsa_attn_splitk_d128_h2_bf16_gated",
+          "qwen4_paged_qsa_attn_splitk_d128_h2_q8_gated",
+          "qwen4_paged_qsa_attn_splitk_h2_bf16_gated",
+          "qwen4_paged_qsa_attn_splitk_h2_q8_gated",
+          // qwen4_decode_ops.metal (13)
+          "qwen4_gdn_ab_proj_f32",
+          "qwen4_hc_down_act_q8_splitk_nax",
+          "qwen4_hc_down_act_q8_splitk_simd",
+          "qwen4_hc_down_act_reduce",
+          "qwen4_hc_down_inject_rowmajor",
+          "qwen4_hc_down_inject_tiled64",
+          "qwen4_hc_inject_scale_bf16",
+          "qwen4_inject_norm_bf16",
+          "qwen4_moe_route_select_e512",
+          "qwen4_moe_router_proj_f32",
+          "qwen4_small_dense_bf16_out_bf16",
+          "qwen4_small_dense_bf16_out_f32",
+          "qwen4_stream_mean_bf16",
+          // qwen4_dense_nax.metal (3)
+          "qwen4_q8_nax_m8",
+          "qwen4_q8_nax_m16",
+          "qwen4_q8_nax_split_reduce",
+          // qwen4_lm_head.metal (3)
+          "qwen4_lm_head_argmax_stage2",
+          "qwen4_lm_head_q8_argmax_stage1_nax",
+          "qwen4_lm_head_q8_argmax_stage1_simd",
+          // qwen4_moe.metal (29)
+          "qwen4_moe_group",
+          "qwen4_moe_gather",
+          "qwen4_moe_plan_m16",
+          "qwen4_moe_combine_bf16",
+          "qwen4_moe_combine_f32",
+          "qwen4_moe_col_gu_q4k",
+          "qwen4_moe_col_gu_q5k",
+          "qwen4_moe_col_dn_a5",
+          "qwen4_moe_col_dn_a8",
+          "qwen4_moe_col_gu_q4k_unified",
+          "qwen4_moe_col_gu_q5k_unified",
+          "qwen4_moe_col_dn_a5_unified",
+          "qwen4_moe_col_dn_a8_unified",
+          "qwen4_moe_nax_gu_q4k",
+          "qwen4_moe_nax_gu_q5k",
+          "qwen4_moe_nax_dn_a5",
+          "qwen4_moe_nax_dn_a8",
+          "qwen4_moe_nax_gu_q4k_m8k1",
+          "qwen4_moe_nax_gu_q5k_m8k1",
+          "qwen4_moe_nax_gu_q4k_m8k2",
+          "qwen4_moe_nax_gu_q5k_m8k2",
+          "qwen4_moe_nax_gu_q4k_m16_unified",
+          "qwen4_moe_nax_gu_q5k_m16_unified",
+          "qwen4_moe_nax_dn_a5_m8k1",
+          "qwen4_moe_nax_dn_a8_m8k1",
+          "qwen4_moe_nax_dn_a5_m8k2",
+          "qwen4_moe_nax_dn_a8_m8k2",
+          "qwen4_moe_nax_dn_a5_m16_unified",
+          "qwen4_moe_nax_dn_a8_m16_unified",
+      };
+      names.insert(names.end(), qwen4_extra_names.begin(), qwen4_extra_names.end());
+      build = [&d, &names] {
+        const bool lacks = mlx_test_gpu_lacks_apple_family();
+        const bool nax_ok = metal::is_nax_available();
+        const bool apple10 = d.get_architecture_gen() >= 17;
+        int64_t built = 0;
+        for (const auto& name : names) {
+          const bool is_mpp_sparse_qsa =
+              name == "qwen4_sparse_attn_q8_split_kv2_g12_d256" ||
+              name == "qwen4_sparse_attn_bf16_split_kv2_g12_d256";
+          if (lacks && is_mpp_sparse_qsa) continue;
+          const bool is_nax_only =
+              name.find("_nax") != std::string::npos ||
+              name == "qwen4_prefill_int8_quantize" ||
+              name == "qwen4_moe_plan_m16";
+          if ((!nax_ok || !apple10) && is_nax_only) continue;
+          fast::paged::get_prebuilt_kernel(d, "qwen4", "qwen4", name);
           ++built;
         }
         return built;
