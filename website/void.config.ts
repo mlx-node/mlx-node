@@ -1,6 +1,6 @@
 import { defineConfig } from 'void/config';
 
-const raw = process.env.SITE_URL ?? 'https://portato.void.app';
+const raw = process.env.SITE_URL ?? 'https://portato.si';
 const SITE_URL = raw.endsWith('/') ? raw.slice(0, -1) : raw;
 
 // Runs before first paint, so a stored or OS dark theme never flashes light.

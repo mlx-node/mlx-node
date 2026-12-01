@@ -54,7 +54,7 @@ const { packages } = await import('../src/data/packages.ts');
 const { DOWNLOAD, RELEASE, RELEASES } = await import('../src/data/links.ts');
 const familyData = await import('../src/data/models.ts');
 
-const raw = process.env.SITE_URL ?? 'https://portato.void.app';
+const raw = process.env.SITE_URL ?? 'https://portato.si';
 const SITE_URL = raw.endsWith('/') ? raw.slice(0, -1) : raw;
 const COURSE_HOST = 'mlx.void.app';
 const GITHUB_PREFIX = 'https://github.com/mlx-node/mlx-node/';

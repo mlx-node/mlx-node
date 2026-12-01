@@ -16,7 +16,7 @@ import { LICENSE, NOTICES } from './src/data/links';
 
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
-const raw = process.env.SITE_URL ?? 'https://portato.void.app';
+const raw = process.env.SITE_URL ?? 'https://portato.si';
 const SITE_URL = raw.endsWith('/') ? raw.slice(0, -1) : raw;
 
 /** Portato's UI source: the site draws the app's real components from it, rendered at build time. */
