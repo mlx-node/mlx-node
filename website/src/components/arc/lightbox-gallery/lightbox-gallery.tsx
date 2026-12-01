@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, Ref } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { AnimatePresence, animate, motion, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform } from "motion/react";
 import type { MotionValue, Transition } from "motion/react";
 import { ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut } from "lucide-react";
@@ -156,7 +156,8 @@ export function LightboxGallery({ images, minColumnWidth = 150, gap = 8, label =
   };
   const getThumb = useCallback((index: number) => thumbs.current[index] ?? null, []);
   const onClosed = useCallback((index: number) => {
-    setViewer(null);
+    // Local: commit the close before focusing, so the photo has lost data-hidden (visibility: hidden) and can take focus.
+    flushSync(() => setViewer(null));
     thumbs.current[index]?.focus({ preventScroll: true });
   }, []);
   const thumb = (index: number) => {

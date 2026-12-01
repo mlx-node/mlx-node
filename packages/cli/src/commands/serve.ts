@@ -49,11 +49,14 @@ Options:
   --kv-format <fmt>   Target K/V cache format: int8 or bf16 (default: int8
                       where the int8 kernels serve the model, else bf16).
                       Sets the block-paged pool (qwen3_5, qwen3_5_moe,
-                      qwen4_exp).
+                      qwen4_exp, inkling2; Inkling-2 off its paged backend
+                      takes int8 only on the CUDA fast path).
                       bf16 uses more memory.
   --max-memory <size> Metal memory budget, e.g. 28G; it can only lower the
                       automatic budget (default: auto). Qwen3.5 dense and
-                      MoE loads size their KV pool and windows from it.
+                      MoE and Inkling-2 loads size their KV pool and windows
+                      from it; Qwen3.8 Flash Next and Hy4-flash loads size
+                      their expert store from it too.
   --max-context <tokens>  Context token limit, e.g. 100K or 1M (K = 1024
                       tokens, M = 1000000 tokens), up to the model's limit,
                       at most 1048576; past its native window a model with
@@ -61,21 +64,28 @@ Options:
                       at every length, so pass more than the native window
                       only when a request needs it (default: auto, the
                       native window when memory holds it). Qwen3.5 dense,
-                      MoE and Qwen3.8 Flash Next take it; a load whose
-                      memory plan holds fewer tokens fails.
+                      MoE and Qwen3.8 Flash Next take at most 1010000
+                      (their YaRN window); Inkling-2 at most its trained
+                      window (1048576 by default), no YaRN. A larger
+                      count, or a load whose memory plan holds fewer
+                      tokens, fails. Hy4-flash takes at most 1010000 as a
+                      cap only: it serves at most 262144 tokens, fewer
+                      when memory holds fewer, no YaRN.
   --decode-share <share>  Decode time owed per unit of prefill time while
                       other requests generate (default: 0.5). Higher keeps
                       their output faster during a long prompt and slows
                       that prompt; 0 alternates one command each. Qwen3.5
-                      dense and MoE take it.
+                      dense and MoE and Inkling-2 take it.
   --activations <mode>  auto or bf16 (default: auto for Qwen3.5 dense with a
-                      DFlash2 draft, bf16 for dense with none and for
-                      MoE). On M5 and later Macs auto lets attention
-                      over the int8 KV cache score int8 queries for every
-                      token at position 7,168 or later, in prefill, verify
-                      and decode alike: faster at depth. bf16 keeps every
-                      query bf16. Both modes share one disk cache. Qwen3.5
-                      dense and MoE take it.
+                      DFlash2 draft and for Inkling-2, bf16 for dense with
+                      none and for MoE). On M5 and later Macs auto lets
+                      attention over the int8 KV cache score int8 queries
+                      for every token at position 256 or later, in
+                      prefill, verify and decode alike: faster at depth.
+                      bf16 keeps every query bf16. Qwen3.5 dense and MoE
+                      and Inkling-2 take it. Qwen3.5 keeps one disk cache
+                      for both modes; on M5 and later Inkling-2 keeps one
+                      per mode.
   --idle-release <duration>  Time without a request before the engine unwires
                       its memory and frees the weights: seconds, or with an
                       s, m or h suffix, e.g. 30m (default: 10m); off keeps
@@ -85,18 +95,22 @@ Options:
                       family that has one (default: on, unless
                       MLX_PERSIST_PAGED_CACHE turns it off): the cold tier of
                       Qwen3, Gemma4, Muse-Glimmer and LFM2, and the SSD state
-                      tier of Qwen3.5 dense and MoE.
+                      tier of Qwen3.5 dense and MoE, Inkling-2, Qwen3.8 Flash
+                      Next and Hy4-flash.
   --no-persist-cache  Turn it off, whatever MLX_PERSIST_PAGED_CACHE says; the
-                      Qwen3.5 state tier then keeps temporary files that go
+                      SSD state tiers then keep temporary files that go
                       when serve stops.
-  --max-cache-disk <size>  SSD quota for the states of Qwen3.5 dense and MoE
+  --max-cache-disk <size>  SSD quota for the stored states of Qwen3.5 dense
+                      and MoE, Inkling-2, Qwen3.8 Flash Next and Hy4-flash
                       loads: auto follows the volume, a quarter of its free
                       space beyond a floor of 10G (5% of a volume under
                       200G), at most 32G; a size such as 16G is held as
                       given while the volume keeps that floor; 0 disables
-                      (default: auto).
-  --cache-dir <dir>   Where the persistent Qwen3.5 state tier keeps its files
-                      (default: ~/.mlx-node/cache/prefix-cache).
+                      (default: auto). These models share one limit under
+                      the cache dir; the oldest idle model's states go first.
+  --cache-dir <dir>   Where the persistent SSD state tiers keep their files,
+                      one folder per model (default:
+                      ~/.mlx-node/cache/prefix-cache). Needs the cache on.
   --persist-whole-prompt  With the disk cache on, let one turn of Qwen3, Gemma4,
                       Muse-Glimmer and LFM2 write the whole prompt to the
                       cold tier: up to ${WHOLE_PROMPT_CAPTURE_BLOCKS} blocks within ${WHOLE_PROMPT_CAPTURE_BUDGET_MS} ms,

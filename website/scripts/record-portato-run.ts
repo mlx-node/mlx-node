@@ -7,7 +7,8 @@
 // `--manifest` the capture manifest (conversation ids, capture times, the stats lines and thought rows the pictures
 // showed), `--texts` the folder with the capture's page text (the Work thought rows are checked against it).
 //
-// Patches, and nothing else (entry text, tool input and output, token counts and times stay as recorded):
+// Patches, and nothing else (entry text, tool input and output, token counts and times stay as recorded, except for
+// the folder in 4):
 // 1. Thought times. The reader marks a thought as timed only from live lines; on disk the time is lost. Each thought
 //    gets `timed: true` and `endTs = ts + n`, n from the capture's page text (THOUGHT_MS below).
 // 2. A `card` on the Work "allowed" mark. The card lived in memory only; it draws the file line above the diff.
@@ -15,6 +16,12 @@
 //    blanked (the mocks draw thoughts closed, by their time only); the Work run starts at the answer "Found a bug.",
 //    the slice its mocks draw, with only the edit's "allowed" mark. A tool entry keeps the fields of TOOL_FIELDS, and
 //    its `output` only on the row the mocks draw open (the edit): a closed row never shows its output.
+// 4. The Work folder. The capture ran in `/private/var/tmp/todo-lib` (WORK_FOLDER), a temp folder outside the scratch
+//    home, and the app showed that path as is. Every string written (the folder field, tool titles, inputs, outputs,
+//    edit paths, the mark's card) has WORK_FOLDER replaced with the placeholder `/path/to/todo-lib` (SHOWN_FOLDER).
+//    Nothing else in those strings changes. The placeholder stays absolute because the app names a file inside the
+//    folder relative to it only when both are absolute (`relativeTo`, work-tools.ts): the Edited row keeps reading
+//    `src/slugify.js`. A `~/` form would turn that row into the full path, and a home path would hold a user name.
 //
 // The script fails when a stats line or a thought row differs from the capture, when a tool entry holds a field it
 // does not know, or when the output holds a home path, the user's name or e-mail, or a scratch path.
@@ -35,6 +42,8 @@ import type { CatalogBuildItem, CatalogItem } from '../../packages/dashboard/ui/
 
 const OUT = fileURLToPath(new URL('../src/data/portato-run.json', import.meta.url));
 const WORK_FOLDER = '/private/var/tmp/todo-lib';
+/** What the mocks show for WORK_FOLDER (patch 4). check-portato-mock holds the same pair. */
+const SHOWN_FOLDER = '/path/to/todo-lib';
 const MODEL_LABEL = 'Qwen3.8-27B';
 
 /** Thought times in ms, in order, read off the capture's page text ("Thought for 857 ms"). */
@@ -136,6 +145,26 @@ function drawnEntry(entry: TranscriptEntry, openCall: string | null): Transcript
     else if (key !== 'output') fail(`tool call ${entry.id} has a field the recorder does not know: ${key}`);
   }
   return out as TranscriptEntry;
+}
+
+const isNameChar = (ch: string | undefined): boolean =>
+  ch !== undefined &&
+  ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || '_.-'.includes(ch));
+
+/** Patch 4: every string with WORK_FOLDER (as a whole path segment) replaced with SHOWN_FOLDER. */
+function showFolder(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const parts = value.split(WORK_FOLDER);
+    for (const part of parts.slice(1)) {
+      if (isNameChar(part[0])) fail(`a string holds ${WORK_FOLDER} followed by "${part[0]}"`);
+    }
+    return parts.join(SHOWN_FOLDER);
+  }
+  if (Array.isArray(value)) return value.map(showFolder);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, showFolder(item)]));
+  }
+  return value;
 }
 
 function patchThoughts(name: Name, entries: TranscriptEntry[]): TranscriptEntry[] {
@@ -310,7 +339,7 @@ function main(): void {
       conversation.editCallId = mark.toolCallId;
     }
     conversation.entries = kept.map((entry) => drawnEntry(entry, openCall));
-    conversations[name] = conversation;
+    conversations[name] = showFolder(conversation);
   }
 
   const out = {
@@ -322,6 +351,8 @@ function main(): void {
   const json = JSON.stringify(out, null, 2) + '\n';
   const hits = bannedWords(home).filter((word) => json.includes(word));
   if (hits.length > 0) fail(`the output holds ${hits.length} banned word(s); nothing written`);
+  if (json.includes(WORK_FOLDER) || json.includes('/var/tmp/'))
+    fail('the output holds the capture folder; nothing written');
   writeFileSync(OUT, json);
   for (const line of report) console.log(line);
   console.log(`wrote ${json.length} bytes`);

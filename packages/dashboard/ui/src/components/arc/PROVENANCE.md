@@ -57,8 +57,8 @@ module-level directives): `lib/arc-provider.tsx`, `lib/use-copy-feedback.ts`, an
 except `arc-foundation` and `arc-motion-tokens`. No other file changed except the regex replacements below
 (this app commits no regex; the replacements are hand-written scanners in `ui/src/lib/text-scan.ts`, or a plain
 list where the pattern matched four fixed key names), the `button/button.module.css` overflow clip, the
-`number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes and the one
-`drawer/drawer.tsx` fix in the last rows of the table.
+`number-field/number-field.tsx` draft fix in the row for line 400, the `combobox/combobox.tsx` fixes, the one
+`drawer/drawer.tsx` fix and the `select` menu width option in the last rows of the table.
 
 | File | Line (here) | Upstream | Here |
 |---|---|---|---|
@@ -89,6 +89,10 @@ list where the pattern matched four fixed key names), the `button/button.module.
 | `combobox/combobox.tsx` | 258 | — | `onMouseDown={(event) => event.preventDefault()}` on the popover |
 | `drawer/drawer.tsx` | 97 | — | the comment line above the `offset` value |
 | `drawer/drawer.tsx` | 98 | `const offset = useMotionValue<number \| string>(0);` (four lines higher, above `pan`) | ``const offset = useMotionValue<number \| string>(reduced ? 0 : `${sign * 100}%`);`` |
+| `select/select.tsx` | 18–19 | — | the `menuWidth?: "trigger" \| "content"` prop and its comment line |
+| `select/select.tsx` | 32 | `…, disabled, onValueChange, ...rootProps },` | `…, disabled, onValueChange, menuWidth = "trigger", ...rootProps },` |
+| `select/select.tsx` | 69 | `<SelectPrimitive.Content className={styles.content} position="popper" …>` | the same with `data-menu-width={menuWidth === "content" ? "content" : undefined}` after `className` |
+| `select/select.module.css` | 18 | — | `.content[data-menu-width="content"] { width: max-content; }` |
 
 The button fix: `Button` crossfades labels inside `<AnimatePresence mode="popLayout">`. Motion's `PopChild` measures
 past `position: sticky` ancestors, so when a button inside a sticky bar swaps children during a scroll-root reset, the
@@ -111,6 +115,11 @@ kept by value, and an option that left the list has none. Upstream also closed t
 outside it, so Tab left the open list over the next control. The menu now closes when focus moves outside the field,
 and a press on the popover (its padding, or the list's scrollbar when scroll bars always show) no longer takes focus
 from the input, so that press does not close it and the arrow keys still work after it.
+
+The select menu width: upstream makes the menu exactly as wide as its trigger, so an option longer than a narrow
+trigger wraps to two lines inside the fixed 36 px item. `menuWidth="content"` (Settings, Licenses: SPDX ids such as
+`GPL-2.0-only WITH Font-exception-2.0`) lets the menu grow to its longest option, still at least the trigger's width
+and at most `max-width`. Without the prop the menu and its markup are as upstream.
 
 All files compile under `ui/tsconfig.json` as shipped; no type fix was needed.
 

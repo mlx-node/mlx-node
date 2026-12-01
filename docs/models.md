@@ -23,7 +23,7 @@ All language wrappers share a uniform `ChatSession<M>` surface (`send` / `sendSt
 | **LFM2.5**                 |     yes      |     yes     |     —      | Hybrid conv + attention                                                            |
 | **Nemotron 3.5 Lightning** |     yes      |     yes     |     —      | Hybrid Mamba-2 + MoE + attention; native MTP; inference-only                       |
 | **DeepSeek V4.1 Flash**    |      —       |     yes     |     —      | Split GGUF; routed experts stream from the SSD; text only; 16,384-token context    |
-| **Hy4-flash**              |      —       |     yes     |     —      | Split GGUF; experts stream from the SSD; text only; 256K context; MTP; scheduling  |
+| **Hy4-flash**              |      —       |     yes     |     —      | Split GGUF; experts stream from the SSD; images; 256K context; MTP; scheduling     |
 
 `Qwen3Model | Qwen35Model | Qwen35MoeModel` is the public `TrainableModel` union in `@mlx-node/lm` — Qwen3.8-Flash-Next, Gemma4, Muse-Glimmer, LFM2.5, Nemotron 3.5 Lightning, DeepSeek V4.1 Flash, and Hy4-flash are inference-only.
 
@@ -252,9 +252,9 @@ const reply = await session.send('Explain in one sentence why the sky is blue.',
 });
 ```
 
-Scope: text only, inference only. The context is at most 262,144 tokens. The
-MTP layer (`blk.42`) loads by default and every turn speculates with it
-unless the request sets `enableMtp: false`. Depth defaults to 1; a request may
+Scope: text and images, inference only. The context is at most 262,144 tokens.
+The MTP layer (`blk.42`) loads by default and every text turn speculates with
+it unless the request sets `enableMtp: false`. Depth defaults to 1; a request may
 ask for up to 3; adaptive depth is never used. Sampling defaults come from
 `generation_config.json`: temperature 0.9, top_p 1.0. `reasoningEffort` maps
 to the template's levels: `none` = `no_think`, `minimal` and `low` = `low`,
@@ -325,6 +325,15 @@ hits and reads, the bytes read from the shards, the prefix states and their
 gives the admitted window, the prefill chunk and `governorModelId`. Tuning
 switches are listed in [perf.md](perf.md#hy4-flash-ssd-streaming). No speed
 numbers have been measured yet.
+
+Images: the load pairs a companion `mmproj-*.gguf` vision tower (SigLIP2 ViT
+plus projector, `clip.projector_type = "hy_v4_flash"`) from the model's folder,
+then its parent folder; it takes the BF16 file before F16 and F32. Every catalog
+build (Q4_K_M, SPARK-4Bit, SPARK-4Bit-Fast) downloads
+`mmproj-Hy4-flash-bf16.gguf`. Without that file the model takes text only. A
+conversation holds up to 64 images; audio is rejected. An image turn runs as
+one whole turn without the MTP draft. The vision weights load on the first image
+that misses the prefix cache and the feature cache.
 
 ## Qwen3.8 DFlash2
 

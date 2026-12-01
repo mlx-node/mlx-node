@@ -11,7 +11,9 @@
 //    The recorded run also holds only what the mocks draw: no thought text, the Work run from the answer "Found a
 //    bug." on, and only the edit's "allowed" mark. Each entry holds only the fields of its kind in ENTRY_FIELDS, and a
 //    tool call its `output` only on the row the mocks draw open (the edit). No string in it holds an e-mail address or
-//    an absolute or home path outside the sample folder.
+//    an absolute or home path outside the sample folder `/path/to/todo-lib`. The capture's Work folder
+//    (`/private/var/tmp/todo-lib`, which the recorder writes as `/path/to/todo-lib`) is in no recorded file and no
+//    text file of dist/client.
 // 3. Colored code. Every code block a mock draws (figure[data-language] inside [data-portato-mock]) holds at least
 //    one role span, so a build never ships a block the highlighter did not color.
 // 4. Budget (design section 6). The site CSS, raw and gzip, against today's 182,032 B and 32,400 B plus the budget;
@@ -400,8 +402,16 @@ for (const [name, conversation] of Object.entries(recorded.conversations)) {
   }
 }
 
-const SAMPLE_FOLDER = '/private/var/tmp/todo-lib';
+/** What the mocks show for the capture's Work folder (CAPTURE_FOLDER); scripts/record-portato-run.ts maps one to the other. */
+const SAMPLE_FOLDER = '/path/to/todo-lib';
+const CAPTURE_FOLDER = '/private/var/tmp/todo-lib';
 if (recordedWork.folder !== SAMPLE_FOLDER) fail('recorded', `work: the folder is not ${SAMPLE_FOLDER}`);
+// No capture path remains: the recorded run and every text file of dist/client.
+for (const file of scanned) {
+  const text = readFileSync(file, 'utf8');
+  if (text.includes(CAPTURE_FOLDER) || text.includes('/var/tmp/'))
+    fail('capture path', `${file.slice(SITE.length + 1)} holds the capture's Work folder`);
+}
 const PATH_BEFORE = new Set([' ', '\n', '\t', '\r', '"', "'", '`', '(', '[', '{', '<', '=', ':', ',', ';', '|']);
 const isPathChar = (ch) => isWordChar(ch) || ch === '.' || ch === '-' || ch === '~' || ch === '+' || ch === '@';
 const isLetter = (ch) => ch !== undefined && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'));

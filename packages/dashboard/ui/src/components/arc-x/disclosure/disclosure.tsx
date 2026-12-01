@@ -18,6 +18,11 @@ export interface DisclosureProps {
   lazy?: boolean;
   children: ReactNode;
   className?: string;
+  /**
+   * Keep the header pinned at this `top` (a CSS length) while its open region scrolls under it. The header is filled
+   * with `--surface`, so use it only on a surface card.
+   */
+  stickyTop?: string;
 }
 
 const INSTANT = { duration: 0 } as const;
@@ -52,6 +57,8 @@ export function Disclosure(props: DisclosureProps): ReactElement {
         id={buttonId}
         type="button"
         className={styles.header}
+        data-sticky={props.stickyTop === undefined ? undefined : ''}
+        style={props.stickyTop === undefined ? undefined : { top: props.stickyTop }}
         aria-expanded={open}
         aria-controls={regionId}
         onClick={toggle}

@@ -5,15 +5,19 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite-plus';
 
 import { pdfjsAssets } from './pdfjs-assets';
+import { thirdPartyLicenses } from './third-party-licenses';
+import { licenseSources } from './third-party-sources';
 
 /** markstream's optional peers, loaded by bare dynamic imports; subpaths first, the first match wins. */
 const MARKSTREAM_OFF = resolve(import.meta.dirname, 'src/lib/markstream-off.ts');
+
+const licenses = thirdPartyLicenses(licenseSources());
 
 // No dev-server `/api` proxy: the SPA reaches the runtime over a MessagePort
 // handed to it by the desktop app's preload, not over HTTP. There is no port to
 // proxy to, and `vite dev` alone therefore has no backend.
 export default defineConfig({
-  plugins: [react(), tailwindcss(), pdfjsAssets()],
+  plugins: [react(), tailwindcss(), pdfjsAssets(), licenses.main],
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, 'src'),
@@ -34,5 +38,5 @@ export default defineConfig({
     rollupOptions: { output: { inlineDynamicImports: true } },
   },
   // The code highlighter's worker, with its grammars, is one file too (the build options above do not reach it).
-  worker: { format: 'es', rolldownOptions: { output: { codeSplitting: false } } },
+  worker: { format: 'es', plugins: () => [licenses.worker], rolldownOptions: { output: { codeSplitting: false } } },
 });

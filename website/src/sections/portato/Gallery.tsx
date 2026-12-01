@@ -2,7 +2,7 @@ import { LightboxGallery } from '@/components/arc/lightbox-gallery/lightbox-gall
 import arc from '@/components/arc/lightbox-gallery/lightbox-gallery.module.css';
 import { galleryImages } from '@/data/gallery';
 import type { Theme } from '@/data/shots';
-import { type CSSProperties, type RefObject, useEffect, useRef } from 'react';
+import { type CSSProperties, useEffect } from 'react';
 
 import styles from './Gallery.module.css';
 
@@ -10,38 +10,6 @@ const THEMES: Theme[] = ['light', 'dark'];
 const LABEL = 'Portato screenshots';
 const MIN_COLUMN = 480;
 const GAP = 12;
-
-/**
- * Arc's viewer closes by focusing the matching grid photo while that photo is still hidden, so the browser drops the
- * focus to <body>. Arc documents that focus returns to the photo; this restores it. The photo under an open viewer
- * carries data-hidden. When a photo loses it and no photo has it any more, the viewer has closed: on the next frame,
- * once the photo is visible, focus it if focus fell to <body>. The Arc file stays as installed.
- */
-function useFocusReturn(root: RefObject<HTMLDivElement | null>) {
-  useEffect(() => {
-    const node = root.current;
-    if (!node) return;
-    const observer = new MutationObserver((records) => {
-      if (node.querySelector('button[data-hidden]')) return;
-      for (const record of records) {
-        const photo = record.target;
-        if (record.oldValue === null || !(photo instanceof HTMLButtonElement)) continue;
-        requestAnimationFrame(() => {
-          const active = document.activeElement;
-          if (!active || active === document.body) photo.focus({ preventScroll: true });
-        });
-        return;
-      }
-    });
-    observer.observe(node, {
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-hidden'],
-      attributeOldValue: true,
-    });
-    return () => observer.disconnect();
-  }, [root]);
-}
 
 /**
  * In the viewer, Next is disabled on the last photo and Previous on the first. A click there leaves focus on a button
@@ -70,8 +38,6 @@ function useViewerFocus() {
 }
 
 function ThemeGallery({ theme }: { theme: Theme }) {
-  const root = useRef<HTMLDivElement>(null);
-  useFocusReturn(root);
   const images = galleryImages(theme);
   // Each photo shows its name on the picture (Gallery.module.css). The names come from the same data as the viewer's
   // captions, one custom property per photo; the button's own label stays what a screen reader reads.
@@ -84,7 +50,7 @@ function ThemeGallery({ theme }: { theme: Theme }) {
   // The viewer needs a script, so the gallery is in a script-only box. Its <noscript> twin draws the same grid with
   // Arc's classes, each picture a link to its full-size file, so no control on the page is dead.
   return (
-    <div ref={root} data-shot={theme} className={styles.root} style={names}>
+    <div data-shot={theme} className={styles.root} style={names}>
       <div data-js-only="">
         <LightboxGallery images={images} minColumnWidth={MIN_COLUMN} gap={GAP} rows label={LABEL} />
       </div>

@@ -12,6 +12,7 @@ import {
   PanelLeft,
   RefreshCw,
   RotateCcw,
+  Scale,
   SquareTerminal,
   Sun,
   Type,
@@ -24,6 +25,7 @@ import { chatTitle } from '../lib/chat-turns';
 import type { ChatHostState, ConversationRow } from '../lib/chat-types';
 import { FONTS } from '../lib/fonts-strings';
 import { formatBytes, formatRelativeTime } from '../lib/format';
+import { LICENSES } from '../lib/licenses-strings';
 import { tildePath } from '../lib/paths';
 import { isoMs, sessionTitle } from '../lib/sessions';
 import { SETTINGS } from '../lib/settings-strings';
@@ -134,6 +136,15 @@ export function globalCommands(deps: GlobalCommandDeps): AppCommand[] {
     keywords: [...SETTINGS.goToCoding.keywords],
     icon: glyph(CodeXml),
     run: () => deps.navigate('/settings?section=coding'),
+  });
+  goTo.push({
+    id: 'go:licenses',
+    label: LICENSES.goTo.label,
+    description: LICENSES.goTo.description,
+    group: 'Go to',
+    keywords: [...LICENSES.goTo.keywords],
+    icon: glyph(Scale),
+    run: () => deps.navigate('/settings?section=licenses'),
   });
   const actions: AppCommand[] = [
     {

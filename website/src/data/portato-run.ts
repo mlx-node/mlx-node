@@ -50,7 +50,7 @@ export interface RecordedConversation {
 }
 
 export interface RecordedWork extends RecordedConversation {
-  folder: '/private/var/tmp/todo-lib';
+  folder: '/path/to/todo-lib';
   marks: readonly PermissionMark[];
   /** The edit call whose diff the picture shows open. */
   editCallId: string;
