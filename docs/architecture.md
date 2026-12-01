@@ -141,7 +141,7 @@ core ── native addon boundary
 ```
 mlx-node/
 ├── Cargo.toml                  workspace manifest (6 crates)
-├── package.json                npm workspaces (12 top-level packages + examples)
+├── package.json                npm workspaces (12 top-level packages + examples + website), one yarn.lock
 ├── vite.config.ts              Vitest + Oxlint + Oxfmt config
 ├── tsconfig.json               TypeScript project references
 │

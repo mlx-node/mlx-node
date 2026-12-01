@@ -99,7 +99,8 @@ interface Capture {
 
 function fail(message: string): never {
   console.error(`record-portato-run: ${message}`);
-  process.exit(1);
+  // The site's tsconfig also loads the Workers types, which declare `process` as `any`, so `exit` is not `never` here.
+  return process.exit(1) as never;
 }
 
 interface Args {
