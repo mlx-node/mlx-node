@@ -15,11 +15,14 @@ import type { TranscriptEntry, TurnMetric } from '../src/agent-sessions/types.js
 import type { ApiRequest, WorkerApiContext } from '../src/api/context.js';
 import { handleContextCalls } from '../src/api/handlers/context-calls.js';
 import {
+  compactedSummary,
   DEFAULT_THRESHOLD,
+  endCount,
   exactParts,
   joinTurn,
   newestTurn,
   readContextSizes,
+  signalsThreshold,
   ThresholdReader,
   type ContextSizes,
   type PromptKinds,
@@ -113,6 +116,24 @@ describe('the parts of a session folder', () => {
       background: reminder(`<system-reminder>\nWhile you were idle ${fill(20)}</system-reminder>`) + 4,
     });
     expect(parts.counts).toEqual({ pictures: 2, toolCalls: 2, toolResults: 2 });
+  });
+
+  // mlx-agent v0.3.9 tags the session prefix: it counts as rules by its tag, whatever its first words.
+  it('a tagged session prefix is rules; the same text untagged with a prompt index is the user’s', () => {
+    const prefix = `<user_info>${fill(40)}</user_info>`;
+    const tagged = historyParts(
+      lines([
+        { type: 'system', content: fill(8) },
+        user(prefix, { synthetic_reason: 'session_prefix' }),
+        user(fill(24), { synthetic_reason: 'session_prefix' }),
+        user(`<user_query>${fill(8)}</user_query>`, { prompt_index: 0 }),
+      ]),
+    );
+    expect(tagged.files.rules).toBe(Math.floor((11 + 40 + 12) / 4) + 6);
+    expect(tagged.kinds.user).toBe(Math.floor((12 + 8 + 13) / 4));
+    expect(tagged.wire?.map((m) => (m.role === 'u' ? m.label : m.role))).toEqual(['s', 'rules', 'rules', 'typed']);
+    const typed = historyParts(lines([user(prefix, { prompt_index: 0 })]));
+    expect([typed.files.rules, typed.kinds.user]).toEqual([0, Math.floor((11 + 40 + 12) / 4)]);
   });
 
   it('after a compaction: the summary, and the prefix the compaction put back counts as rules', () => {
@@ -218,6 +239,38 @@ function call(over: Partial<TraceCall>): TraceCall {
     ...over,
   };
 }
+
+describe('the count the newest stored turn end carries (mlx-agent v0.3.9)', () => {
+  it('holds while the end is the model’s answer on the conversation’s model and nothing changed the count since', () => {
+    expect(endCount(45_726, ENTRIES, [metric()], 'qwen3.8-27b')).toBe(45_726);
+    expect(endCount(null, ENTRIES, [metric()], 'Qwen3.8-27B')).toBeNull();
+    expect(endCount(45_726, ENTRIES, [metric()], 'qwen3.5-9b')).toBeNull();
+    expect(endCount(45_726, [...ENTRIES.slice(0, 3), turnEnd(10_000, 'cancelled')], [metric()], 'Qwen3.8-27B')).toBe(
+      null,
+    );
+    expect(endCount(45_726, ENTRIES, [metric({ copied: true })], 'Qwen3.8-27B')).toBeNull();
+    expect(endCount(45_726, ENTRIES, [metric({ modelCalls: 0 })], 'Qwen3.8-27B')).toBeNull();
+    expect(endCount(45_726, ENTRIES, [metric({ modelCalls: null })], 'Qwen3.8-27B')).toBeNull();
+    const after = (entry: object) => [...ENTRIES, entry as TranscriptEntry];
+    expect(endCount(45_726, after({ kind: 'user', ts: 11_000, text: 'q' }), [metric()], 'Qwen3.8-27B')).toBeNull();
+    expect(
+      endCount(45_726, after({ kind: 'compaction', ts: 11_000, outcome: 'done' }), [metric()], 'Qwen3.8-27B'),
+    ).toBeNull();
+    expect(
+      endCount(45_726, after({ kind: 'compaction', ts: 11_000, outcome: 'failed' }), [metric()], 'Qwen3.8-27B'),
+    ).toBe(45_726);
+  });
+
+  it('the summary is the newest finished compaction’s own size, none when it told none', () => {
+    const done = (ts: number, summaryTokens?: number) =>
+      ({ kind: 'compaction', ts, outcome: 'done', ...(summaryTokens === undefined ? {} : { summaryTokens }) }) as const;
+    expect(compactedSummary([done(1, 900), done(2, 4_210), { kind: 'compaction', ts: 3, outcome: 'failed' }])).toBe(
+      4_210,
+    );
+    expect(compactedSummary([done(1, 900), done(2)])).toBeNull();
+    expect(compactedSummary(ENTRIES)).toBeNull();
+  });
+});
 
 describe('the engine’s count of the newest turn', () => {
   it('the window runs from the turn’s first entry; only a turn that ended on the model’s answer counts', () => {
@@ -481,6 +534,26 @@ describe('the engine’s exact parts of the newest turn', () => {
 });
 
 describe('the agent’s threshold with no record', () => {
+  // Mutation: read the guess first → a session whose signals.json names 70 shows the default 85.
+  it('the session’s signals.json names the one the agent resolved (v0.3.9); without it, the guess below', async () => {
+    const home = tempDir();
+    const session = tempDir();
+    const reader = new ThresholdReader(tempDir());
+    writeFileSync(join(session, 'signals.json'), JSON.stringify({ turnCount: 3, autoCompactThresholdPercent: 70 }));
+    expect(await reader.read(home, {}, session)).toBe(70);
+    // The agent's resolved value wins over every source the guess would read.
+    expect(await reader.read(home, { GROK_AUTO_COMPACT_THRESHOLD_PERCENT: '60' }, session)).toBe(70);
+    writeFileSync(join(session, 'signals.json'), JSON.stringify({ turnCount: 3 }));
+    expect(await reader.read(home, {}, session)).toBe(DEFAULT_THRESHOLD);
+    expect(await reader.read(home, { GROK_AUTO_COMPACT_THRESHOLD_PERCENT: '60' }, session)).toBeNull();
+    expect(await reader.read(home, {}, join(session, 'gone'))).toBe(DEFAULT_THRESHOLD);
+    expect(signalsThreshold('{"autoCompactThresholdPercent":0}')).toBe(0);
+    for (const text of ['{', '[]', '{"autoCompactThresholdPercent":101}', '{"autoCompactThresholdPercent":"70"}']) {
+      expect(signalsThreshold(text)).toBeNull();
+    }
+    expect(signalsThreshold('{"auto_compact_threshold_percent":70}')).toBeNull();
+  });
+
   it('its default, unless the environment or a file of its home can set another', async () => {
     const home = tempDir();
     const system = tempDir();

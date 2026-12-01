@@ -271,6 +271,8 @@ export type TranscriptEntry = (
       outcome: 'done' | 'failed' | 'stopped';
       tokensBefore?: number;
       tokensAfter?: number;
+      /** The size of the summary it stored, by bytes / 4 (mlx-agent v0.3.9+). */
+      summaryTokens?: number;
       /** A failure the agent tries again at its next step. */
       retry?: true;
     }
@@ -465,6 +467,8 @@ export interface SessionDetailResponse {
   transcriptError?: string;
   /** The last `_meta.totalTokens` in `updates.jsonl`: the conversation's current context in tokens. */
   contextUsed?: number;
+  /** `_meta.totalTokens` of the newest stored turn end when no finished compaction or rewind follows it. */
+  endUsed?: number;
   /** Null for a Chat conversation: a terminal cannot open the Chat agent's home. */
   resumeCommand: string | null;
 }

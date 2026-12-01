@@ -1,7 +1,8 @@
 /**
- * Cold sources of the Context panel beside the context record: the engine's own count of a conversation's newest
- * turn, found in the trace rows and accepted only when it checks itself, and the agent's compaction threshold when
- * nothing on disk can override its default.
+ * Cold sources of the Context panel beside the context record: the count the newest stored turn end carries, the
+ * engine's own count of a conversation's newest turn, found in the trace rows and accepted only when it checks itself,
+ * and the agent's compaction threshold from the session's `signals.json`, else its default when nothing on disk can
+ * override it.
  */
 
 import type { Stats } from 'node:fs';
@@ -10,6 +11,7 @@ import { join } from 'node:path';
 
 import type { ContextKinds, MessageLabel, WireMessage } from '../agent-sessions/context-parts.js';
 import type { TranscriptEntry, TurnMetric } from '../agent-sessions/types.js';
+import { recordMatches } from './context-record.js';
 
 /** The engine's split of one prompt by kind; the eight sum to the prompt. */
 export interface PromptKinds {
@@ -96,6 +98,40 @@ export function newestTurn(entries: readonly TranscriptEntry[], turns: readonly 
     outputTokens: metric.outputTokens,
     modelCalls: metric.modelCalls,
   };
+}
+
+/**
+ * The count the newest stored turn end carries (`endUsed`, mlx-agent v0.3.9+) when it still is the conversation's: that
+ * turn ended on the model's answer ({@link newestTurn}), on the conversation's model (case aside), and no prompt,
+ * answer step or finished compaction came after its end. Null otherwise.
+ */
+export function endCount(
+  endUsed: number | null,
+  entries: readonly TranscriptEntry[],
+  turns: readonly TurnMetric[],
+  modelId: string,
+): number | null {
+  const turn = newestTurn(entries, turns);
+  if (
+    endUsed === null ||
+    endUsed === 0 ||
+    turn === null ||
+    (turn.modelCalls ?? 0) <= 0 ||
+    turn.model.toLowerCase() !== modelId.toLowerCase()
+  ) {
+    return null;
+  }
+  const probe = { v: 1 as const, promptId: turn.promptId, used: endUsed, model: modelId, at: 0, parts: null };
+  return recordMatches(probe, entries, turns, modelId) ? endUsed : null;
+}
+
+/** The summary size the newest finished compaction stored (mlx-agent v0.3.9+); null when it gave none. */
+export function compactedSummary(entries: readonly TranscriptEntry[]): number | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.kind === 'compaction' && entry.outcome === 'done') return entry.summaryTokens ?? null;
+  }
+  return null;
 }
 
 /**
@@ -339,6 +375,10 @@ function addLabelled(out: ExactParts, label: MessageLabel, n: number, bytes: num
 
 /** The agent's default when no source sets the threshold. */
 export const DEFAULT_THRESHOLD = 85;
+/** The session's signals file and its key for the threshold the agent resolved (mlx-agent v0.3.9+). */
+const SIGNALS_FILE = 'signals.json';
+const SIGNALS_KEY = 'autoCompactThresholdPercent';
+const SIGNALS_MAX_BYTES = 1024 * 1024;
 const THRESHOLD_ENV = 'GROK_AUTO_COMPACT_THRESHOLD_PERCENT';
 const THRESHOLD_KEY = 'auto_compact_threshold_percent';
 /** The agent's inline config overlay: it can carry the threshold too. */
@@ -376,9 +416,34 @@ interface SourceMemo {
   sets: boolean;
 }
 
+/** The threshold a session's `signals.json` text names; null when it names none or does not read. */
+export function signalsThreshold(text: string): number | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+  const value = whole((parsed as Record<string, unknown>)[SIGNALS_KEY]);
+  return value !== null && value <= 100 ? value : null;
+}
+
+async function readSignals(sessionDir: string): Promise<number | null> {
+  try {
+    const path = join(sessionDir, SIGNALS_FILE);
+    const st = await stat(path);
+    if (!st.isFile() || st.size > SIGNALS_MAX_BYTES) return null;
+    return signalsThreshold(await readFile(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 /**
- * The agent's threshold where no record kept it: its default, unless the agent's environment, a file of its home or a
- * system layer could set another one (then null: no line is drawn).
+ * The agent's threshold where no record kept it: the one the agent resolved for the session at its last turn, from
+ * the session's `signals.json`; for a session with none there (written before mlx-agent v0.3.9), its default, unless
+ * the agent's environment, a file of its home or a system layer could set another one (then null: no line is drawn).
  */
 export class ThresholdReader {
   private readonly memo = new Map<string, SourceMemo>();
@@ -387,7 +452,13 @@ export class ThresholdReader {
   constructor(private readonly systemDir: string | null = process.platform === 'win32' ? null : SYSTEM_DIR) {}
 
   /** `env`: what the agent process gets of it, never the app's own when the agent does not inherit it. */
-  async read(home: string, env: Readonly<Record<string, string | undefined>>): Promise<number | null> {
+  async read(
+    home: string,
+    env: Readonly<Record<string, string | undefined>>,
+    sessionDir: string | null = null,
+  ): Promise<number | null> {
+    const resolved = sessionDir === null ? null : await readSignals(sessionDir);
+    if (resolved !== null) return resolved;
     if (env[THRESHOLD_ENV] !== undefined || env[OVERLAY_ENV]?.includes(THRESHOLD_KEY) === true) return null;
     const system = this.systemDir;
     const paths = HOME_FILES.map((name) => join(home, name));

@@ -4196,7 +4196,7 @@ export class AgentHost {
     ) {
       this.startWake(session);
     }
-    if (!countsMove(session)) line.meta = withoutCount(line.meta);
+    if (!countsMove(session) && !countedEnd(line)) line.meta = withoutCount(line.meta);
     const turn = session.turn;
     if (
       turn !== null &&
@@ -5256,11 +5256,19 @@ const WAKE_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * A live count moves the conversation's count only while a turn or a wake runs: after a load the agent counts the
- * loaded items by its own estimate, far below what the last answer measured.
+ * A live count moves the conversation's count only while a turn or a wake runs: after a load the agent restarts from
+ * the newest count it stored, which the disk already gave, and that can be an estimate.
  */
 function countsMove(session: HostSession): boolean {
   return (session.turn !== null && session.turn.phase !== 'starting') || session.wake !== null;
+}
+
+/**
+ * A turn end's count is the agent's current one (mlx-agent v0.3.10: measured after an answer, its estimate after any
+ * other end), also when it lands after the turn's reply.
+ */
+function countedEnd(line: UpdateLine): boolean {
+  return line.xai && line.update.sessionUpdate === 'turn_completed';
 }
 
 function withoutCount(meta: Record<string, unknown> | undefined): Record<string, unknown> | undefined {

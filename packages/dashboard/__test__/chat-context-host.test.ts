@@ -776,6 +776,53 @@ describe('the session folder and the engine’s trace rows', () => {
     }
   }, 30_000);
 
+  // Mutations: seed from the record only → the cold use is not measured; read signals.json after the guess → 85; take
+  // the folder's summary first → the older summary's 25.
+  it('mlx-agent v0.3.10, cold with no record: the turn end’s count, the threshold of signals.json, the compaction’s summary', async () => {
+    const fake = fakeService('chat-basic', {
+      mutate: (scenario) => {
+        measured(44_094, 44_111, 1_615)(scenario);
+        const steps = (scenario.prompts as Json[])[0]!.steps as Json[];
+        (steps[1]!.turnCompleted as Json).totalTokens = 45_726;
+        scenario.compactNow = { tokensBefore: 45_726, tokensAfter: 9_000, summaryTokens: 4_210 };
+      },
+    });
+    try {
+      const { conversation } = await fake.service.create({ mode: 'chat', text: 'hello there' });
+      const id = conversation.id;
+      await until(() => !fake.service.busyConversations().includes(id), 5_000);
+      const dir = fake.reader.scan().sessions.get(id)!.dir;
+      writeFolder(dir);
+      writeFileSync(join(dir, 'signals.json'), JSON.stringify({ turnCount: 1, autoCompactThresholdPercent: 70 }));
+      await fake.service.close();
+      rmSync(join(fake.paths.context, `${id}.json`));
+
+      const next = fake.restart();
+      expect(await next.context(id)).toEqual({
+        used: 45_726,
+        measured: true,
+        parts: { systemTokens: 500, toolCount: 2, toolTokens: 50, autoCompactPercent: 70, ...FOLDER },
+      });
+      await next.close();
+
+      // A compaction with its summary's size: that size is the Summary part, over the folder's older item.
+      const items = readFileSync(join(dir, 'chat_history.jsonl'), 'utf8');
+      const text = `This session is being continued ${'x'.repeat(68)}`;
+      const older = { type: 'user', synthetic_reason: 'compaction_meta', content: [{ type: 'text', text }] };
+      writeFileSync(join(dir, 'chat_history.jsonl'), `${items}${JSON.stringify(older)}\n`);
+      const after = fake.restart();
+      expect(await after.context(id)).toMatchObject({ parts: { summaryTokens: 25 } });
+      expect(await after.compact(id)).toEqual({});
+      await until(() => !after.busyConversations().includes(id), 5_000);
+      await after.close();
+      const last = fake.restart();
+      // The compaction's own count stands, an estimate: never the 45,726 the turn end measured before it.
+      expect(await last.context(id)).toMatchObject({ used: 9_000, measured: false, parts: { summaryTokens: 4_210 } });
+    } finally {
+      await fake.close();
+    }
+  }, 40_000);
+
   it('the trace rows of the newest turn give its count when they check out: kept as its record, read once', async () => {
     let calls: readonly TraceCall[] | null = [];
     const queries: TurnQuery[] = [];

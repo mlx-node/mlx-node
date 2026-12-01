@@ -12,12 +12,14 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vite-plus/test';
 
+import { historyParts } from '../src/agent-sessions/context-parts.js';
 import { parseUpdates, TranscriptReducer, type UpdateLine } from '../src/agent-sessions/transcript.js';
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { spawnAgent, type SpawnAgent } from '../src/chat/acp/process.js';
 import { type RuleDeny } from '../src/chat/agent/agent-host.js';
 import { neverNote, NeverRules } from '../src/chat/agent/never-rules.js';
 import { AGENT_ARGS, WORK_RULES, workGuardHookName } from '../src/chat/agent/profiles.js';
+import { signalsThreshold } from '../src/chat/context-sources.js';
 import { applyOp } from '../src/chat/conversation.js';
 import type { PermissionInteraction } from '../src/chat/types.js';
 import { CHAT, fill } from '../ui/src/lib/chat-strings.js';
@@ -810,7 +812,15 @@ describe.skipIf(BIN === undefined)('Work workflows on the real agent', () => {
     try {
       const { fake, engine, wire } = r;
       const id = await session(fake);
-      expect((await start(fake, id, `${MARK} one: answer one.${PAD}`).done).outcome).toBe('completed');
+      const first = await start(fake, id, `${MARK} one: answer one.${PAD}`).done;
+      expect(first.outcome).toBe('completed');
+      // v0.3.10: the stored end of an answered turn carries the measured count its reply gave.
+      expect(first.totalTokens).toBe(USED + DEFAULT_OUTPUT_TOKENS);
+      const endUsed = (): number | null => {
+        const file = listFiles(fake.agentHome).find((f) => f.includes(id) && f.endsWith('updates.jsonl'));
+        return file === undefined ? null : parseUpdates(readFileSync(join(fake.agentHome, file), 'utf8')).endUsed;
+      };
+      await until(() => endUsed() === first.totalTokens, AGENT_WAIT_MS);
       notes.contextAfterFirst = fake.events.updates
         .filter((u) => u.sessionId === id && typeof u.line.meta?.totalTokens === 'number')
         .map((u) => ({ kind: u.line.update.sessionUpdate, totalTokens: u.line.meta!.totalTokens }));
@@ -874,8 +884,37 @@ describe.skipIf(BIN === undefined)('Work workflows on the real agent', () => {
       const tokensBefore = completedLine.tokens_before as number;
       const tokensAfter = completedLine.tokens_after as number;
       expect(tokensBefore).toBe(startedLine.tokens_used);
+      // v0.3.9: the size of the summary it stored, by the same bytes / 4 rule the session folder's reader uses.
+      const summaryTokens = completedLine.summary_tokens as number;
+      expect(summaryTokens).toBeGreaterThan(0);
       const markers = entriesOf(fake, id).filter((e) => e.kind === 'compaction');
-      expect(markers).toEqual([{ kind: 'compaction', ts: markers[0]?.ts, outcome: 'done', tokensBefore, tokensAfter }]);
+      expect(markers).toEqual([
+        { kind: 'compaction', ts: markers[0]?.ts, outcome: 'done', tokensBefore, tokensAfter, summaryTokens },
+      ]);
+      const folder = (name: string): string | undefined =>
+        listFiles(fake.agentHome).find((f) => f.includes(id) && f.endsWith(name));
+      const historySummary = (): number | null => {
+        const file = folder('chat_history.jsonl');
+        return file === undefined ? null : historyParts(readFileSync(join(fake.agentHome, file), 'utf8')).summary;
+      };
+      await until(() => historySummary() === summaryTokens, AGENT_WAIT_MS);
+      // v0.3.10: the stored compaction end carries its count, `tokens_after`.
+      const storedCompaction = (): Json | null => {
+        const file = folder('updates.jsonl');
+        if (file === undefined) return null;
+        for (const text of readFileSync(join(fake.agentHome, file), 'utf8').split('\n')) {
+          if (!text.includes('auto_compact_completed')) continue;
+          const params = (JSON.parse(text) as Json).params as Json;
+          if ((params.update as Json).sessionUpdate === 'auto_compact_completed') return params;
+        }
+        return null;
+      };
+      await until(() => storedCompaction() !== null, AGENT_WAIT_MS);
+      expect((storedCompaction()!._meta as Json).totalTokens).toBe(tokensAfter);
+      // v0.3.9: signals.json names the threshold the agent resolved for the session.
+      const signals = folder('signals.json');
+      expect(signals).toBeDefined();
+      expect(signalsThreshold(readFileSync(join(fake.agentHome, signals!), 'utf8'))).toBe(85);
       // The agent reports the new history's count: below the count before, and the conversation's context drops to it.
       expect(tokensAfter).toBeLessThan(tokensBefore);
       expect(compactionText(markers[0]!)).toBe(

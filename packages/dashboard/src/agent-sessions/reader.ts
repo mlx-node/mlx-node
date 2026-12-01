@@ -137,6 +137,7 @@ const EMPTY_PARSED: ParsedUpdates = {
   lastTs: 0,
   toolNames: new Map(),
   contextUsed: null,
+  endUsed: null,
 };
 
 function fresh(entry: Stamp | undefined, st: Stats): boolean {
@@ -413,6 +414,7 @@ export class AgentSessionsReader {
       turns: updates.ok ? updates.parsed.turns : [],
       ...(updates.ok ? {} : { transcriptError: updates.error }),
       ...(updates.ok && updates.parsed.contextUsed !== null ? { contextUsed: updates.parsed.contextUsed } : {}),
+      ...(updates.ok && updates.parsed.endUsed !== null ? { endUsed: updates.parsed.endUsed } : {}),
       resumeCommand: this.origin === 'chat' ? null : resumeCommand(s.cwd, id, this.agentHome, this.defaultAgentHome),
     };
   }

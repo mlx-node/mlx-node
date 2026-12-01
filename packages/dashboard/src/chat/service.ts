@@ -83,6 +83,8 @@ import {
   type ContextRecordParts,
 } from './context-record.js';
 import {
+  compactedSummary,
+  endCount,
   exactParts,
   newestTurn,
   readContextSizes,
@@ -194,9 +196,9 @@ type AllowedMark = Extract<PermissionMark, { kind: 'allowed' }>;
 /**
  * The Context panel's answer from the agent's facts (null: not loaded, or the read failed), the conversation's use,
  * whether that use is measured, the parts a matching context record kept, the parts of the agent's session folder and
- * the threshold no record kept. A measured use wins over the agent's, which right after a load is its own estimate of
- * the loaded items. The system prompt and tools come from the agent, else the record, else the folder; `exact`, the
- * engine's sizes of the newest turn's final call, wins over all of them.
+ * the threshold no record kept. A measured use wins over the agent's. The system prompt and tools come from the agent,
+ * else the record, else the folder; the summary from the newest compaction's own size (`compacted`), else the folder;
+ * `exact`, the engine's sizes of the newest turn's final call, wins over all of them.
  */
 export function conversationContext(
   info: SessionInfoFacts | null,
@@ -206,6 +208,7 @@ export function conversationContext(
   disk: DiskContextParts | null = null,
   threshold: number | null = null,
   exact: ExactParts | null = null,
+  compacted: number | null = null,
 ): ConversationContext {
   const live = recordParts(info);
   const agent = live ?? kept;
@@ -249,7 +252,7 @@ export function conversationContext(
         : {
             ...base,
             files: disk?.files ?? null,
-            summaryTokens: disk?.summary ?? null,
+            summaryTokens: compacted ?? disk?.summary ?? null,
             kinds: disk?.kinds ?? null,
             counts: disk?.counts ?? null,
             exact: false,
@@ -1991,28 +1994,34 @@ export class ChatService {
     if (!counted && disk !== null) await this.countFromTraces(conversation, info, tools);
     const exact = disk === null ? null : await this.exactFromTraces(conversation, disk, tools);
     const kept = holds ? record.parts : null;
-    const threshold = live === null && kept === null && disk !== null ? await this.agentThreshold(mode) : null;
+    const threshold =
+      live === null && kept === null && disk !== null
+        ? await this.agentThreshold(mode, this.sessionDir(mode, id))
+        : null;
     const used = conversation.contextUsed();
-    return conversationContext(info, used, conversation.contextMeasured(), kept, disk, threshold, exact);
+    const compacted = compactedSummary(conversation.shownEntries());
+    return conversationContext(info, used, conversation.contextMeasured(), kept, disk, threshold, exact, compacted);
+  }
+
+  /** The agent's session folder of the conversation; null when it is not found. */
+  private sessionDir(mode: ChatMode, id: string): string | null {
+    if (mode === 'work') return this.workSessionDir(id);
+    const dir = this.chatDirs.get(id) ?? this.chatReader.scan().sessions.get(id)?.dir ?? null;
+    if (dir !== null) this.chatDirs.set(id, dir);
+    return dir;
   }
 
   /** The parts the agent's session folder holds; null when the folder or its items are not found. */
   private async diskParts(mode: ChatMode, id: string): Promise<DiskContextParts | null> {
-    let dir: string | null;
-    if (mode === 'work') {
-      dir = this.workSessionDir(id);
-    } else {
-      dir = this.chatDirs.get(id) ?? this.chatReader.scan().sessions.get(id)?.dir ?? null;
-      if (dir !== null) this.chatDirs.set(id, dir);
-    }
+    const dir = this.sessionDir(mode, id);
     return dir === null ? null : this.contextParts.read(dir).catch(() => null);
   }
 
-  private agentThreshold(mode: ChatMode): Promise<number | null> {
+  private agentThreshold(mode: ChatMode, dir: string | null): Promise<number | null> {
     const home = mode === 'work' ? this.workHome : this.opts.paths.chatAgent;
     // Chat's agent inherits none of the app's environment, and its own overlay carries no threshold.
     const env = mode === 'work' ? (this.opts.baseEnv ?? process.env) : {};
-    return this.thresholds.read(home, env).catch(() => null);
+    return this.thresholds.read(home, env, dir).catch(() => null);
   }
 
   /**
@@ -3238,13 +3247,16 @@ export class ChatService {
   }
 
   /**
-   * The transcript and count on disk. The stored count is the agent's estimate from before the last answer: the
-   * context record's count wins while the record holds.
+   * The transcript and count on disk. The count the newest stored turn end carries is measured while it holds
+   * (`endCount`); a session written before mlx-agent v0.3.9 has none, and then the context record's count wins while
+   * the record holds. Else the last stored count, an estimate.
    */
   private seedFromDisk(conversation: Conversation, detail: SessionDetailResponse, record: ContextRecord | null): void {
-    const holds = record !== null && recordMatches(record, detail.transcript, detail.turns, conversation.info.modelId);
-    const used = holds ? record.used : (detail.contextUsed ?? null);
-    conversation.seed(detail.transcript, detail.turns, detail.transcriptError ?? null, used, holds);
+    const { modelId } = conversation.info;
+    const ended = endCount(detail.endUsed ?? null, detail.transcript, detail.turns, modelId);
+    const holds = record !== null && recordMatches(record, detail.transcript, detail.turns, modelId);
+    const used = ended ?? (holds ? record.used : (detail.contextUsed ?? null));
+    conversation.seed(detail.transcript, detail.turns, detail.transcriptError ?? null, used, ended !== null || holds);
   }
 
   // ── the queue ────────────────────────────────────────────────────────────────────────────────────────────────────

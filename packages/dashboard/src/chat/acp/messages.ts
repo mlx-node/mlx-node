@@ -364,7 +364,14 @@ export function endsOnAnswer(facts: PromptResultFacts): boolean {
  */
 export type CompactionUpdate =
   | { kind: 'started'; tokensUsed: number | null; contextWindow: number | null }
-  | { kind: 'completed'; tokensBefore: number | null; tokensAfter: number | null; elapsedMs: number | null }
+  | {
+      kind: 'completed';
+      tokensBefore: number | null;
+      tokensAfter: number | null;
+      elapsedMs: number | null;
+      /** The stored summary item's size by bytes / 4 (mlx-agent v0.3.9+). */
+      summaryTokens: number | null;
+    }
   | { kind: 'failed'; error: string; retry: boolean }
   | { kind: 'cancelled' };
 
@@ -385,6 +392,7 @@ export function readCompaction(update: Json): CompactionUpdate | null {
         tokensBefore: count(update.tokens_before),
         tokensAfter: count(update.tokens_after),
         elapsedMs: count(update.elapsed_ms),
+        summaryTokens: count(update.summary_tokens),
       };
     case 'auto_compact_failed': {
       const error = str(update.error) ?? '';

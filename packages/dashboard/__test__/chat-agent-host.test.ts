@@ -173,11 +173,21 @@ describe('launchFromProbe', () => {
     expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.3.7' })).toEqual({
       failure: 'agent-too-old',
     });
+    // Mutation: the minimum left at v0.3.8 → Work starts an agent whose stored turn ends carry no count and whose
+    // signals.json names no threshold, so a cold Context panel shows the estimate.
     expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.3.8' })).toEqual({
+      failure: 'agent-too-old',
+    });
+    // Mutation: the minimum left at v0.3.9 → a stopped turn's end and a compaction's count leave the cold Context
+    // panel on the count from before them.
+    expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.3.9' })).toEqual({
+      failure: 'agent-too-old',
+    });
+    expect(launchFromProbe({ source: 'managed', path: '/m', effectiveTag: 'mlx-agent-v0.3.10' })).toEqual({
       command: '/m',
       args: ['--disable-web-search', 'agent', '--no-leader', 'stdio'],
       source: 'managed',
-      tag: 'mlx-agent-v0.3.8',
+      tag: 'mlx-agent-v0.3.10',
       versionVerified: true,
     });
     expect(launchFromProbe({ source: 'env', path: '/e' })).toMatchObject({

@@ -1160,6 +1160,11 @@ async function handle(message) {
   }
 }
 
+// v0.3.10 stamps a finished compaction's count, `tokens_after`, as `_meta.totalTokens` (none when 0).
+function compactedCount(after) {
+  return after > 0 ? { totalTokens: after } : {};
+}
+
 // `_x.ai/compact_conversation` (Compact now), as the agent runs it with no turn: no `auto_compact_started`; on success
 // one stored `auto_compact_completed` (no elapsed time, no preview), then `{}`; a failure or a `session/cancel` is a
 // JSON-RPC error whose `data.kind` names it. The scenario's `compactNow` holds it until `holdOn` exists or `ms`
@@ -1198,8 +1203,11 @@ async function compactNow(id, params) {
       tokens_after: c.tokensAfter ?? 9_000,
       elapsed_ms: null,
       summary_preview: null,
+      // v0.3.9: the stored summary item's bytes / 4; none when the scenario names none, as before v0.3.9.
+      ...(typeof c.summaryTokens === 'number' ? { summary_tokens: c.summaryTokens } : {}),
     },
     true,
+    compactedCount(c.tokensAfter ?? 9_000),
   );
   session.used = c.tokensAfter ?? 9_000;
   reply(id, {});
@@ -2839,6 +2847,7 @@ function promptMode(session, asked) {
 }
 
 async function runPrompt(id, params) {
+  const promptAt = Date.now();
   const session = sessions.get(params?.sessionId);
   if (session === undefined) return replyError(id, -32602, 'Invalid params', { message: 'unknown session' });
   const block = Array.isArray(params.prompt) ? params.prompt[0] : null;
@@ -2925,9 +2934,17 @@ async function runPrompt(id, params) {
     const managed = builtin === 'workflow' ? (readPdfStart(session, text) ?? manageRun(session, text)) : null;
     const said = managed ?? (scripted ? scenario.hostTurnText?.[builtin] : undefined) ?? goalSaid ?? `Ran /${builtin}.`;
     update(session, 'agent_message_chunk', { content: { type: 'text', text: said }, _meta: { hostTurn: true } });
-    // v0.3.7 ends a `/workflow` turn with a live and stored `turn_completed`.
-    if (builtin === 'workflow')
-      update(session, 'turn_completed', { prompt_id: randomUUID(), stop_reason: 'end_turn', elapsed_ms: 28 }, true);
+    // v0.3.7 ends a `/workflow` turn with a live and stored `turn_completed`. Its `elapsed_ms` is the time since the
+    // prompt came, as the agent counts it: the host places the turn's start by it against a run's end.
+    if (builtin === 'workflow') {
+      const elapsed = Date.now() - promptAt;
+      update(
+        session,
+        'turn_completed',
+        { prompt_id: randomUUID(), stop_reason: 'end_turn', elapsed_ms: elapsed },
+        true,
+      );
+    }
     persistSummary(session);
     return reply(id, { stopReason: 'end_turn', _meta: { sessionId: session.id } });
   }
@@ -3127,6 +3144,7 @@ async function runPrompt(id, params) {
             summary_preview: null,
           },
           true,
+          compactedCount(c.tokensAfter ?? 31_204),
         );
       continue;
     }
@@ -3523,8 +3541,10 @@ async function runPrompt(id, params) {
       update(session, 'model_changed', { model_id: step.modelChanged }, true);
     } else if (step.turnCompleted !== undefined) {
       // A turn the agent gave up on (after `retry_state` `failed`) stores `stop_reason` "error" with its words and kind.
-      // `stopReason`: any other stored end (`end_turn` when unset).
+      // `stopReason`: any other stored end (`end_turn` when unset). `totalTokens`: the count the agent stamps on the end
+      // as `_meta.totalTokens` (none when unset, as before v0.3.9).
       const failed = step.turnCompleted.agentResult;
+      const endCount = step.turnCompleted.totalTokens;
       update(
         session,
         'turn_completed',
@@ -3546,6 +3566,7 @@ async function runPrompt(id, params) {
           elapsed_ms: step.turnCompleted.elapsed === 'turn' ? Date.now() - session.turn.startedAt : 10,
         },
         true,
+        typeof endCount === 'number' ? { totalTokens: endCount } : {},
       );
     } else if (step.lengthError !== undefined) {
       // As the agent on a reasoning-only length stop: the prompt's error reply, then its durable turn end line.

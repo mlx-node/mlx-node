@@ -17,6 +17,7 @@ import {
 import type { TranscriptEntry } from '../src/agent-sessions/types.js';
 import { promptParams } from '../src/chat/agent/profiles.js';
 import { pdfNote, sentViews, type AttachmentInput } from '../src/chat/attachment-rule.js';
+import { endCount } from '../src/chat/context-sources.js';
 import { applyOp, Conversation, type HostView } from '../src/chat/conversation.js';
 import { redactEntry } from '../src/chat/redact.js';
 import type { ConversationEvent } from '../src/chat/types.js';
@@ -59,6 +60,75 @@ function texts(lines: string[]): string[] {
     return update?.content?.text ?? '?';
   });
 }
+
+describe('the count a stored turn end carries (mlx-agent v0.3.10)', () => {
+  const MODEL = 'qwen3.5-4b';
+  /** `meta` added to a line's `_meta`. */
+  function stamped(line: string, meta: Record<string, unknown>): string {
+    const parsed = JSON.parse(line) as { params: { _meta: Record<string, unknown> } };
+    Object.assign(parsed.params._meta, meta);
+    return JSON.stringify(parsed);
+  }
+  /** A stored `turn_completed` of one model call; `total` is the `_meta.totalTokens` the agent stamps on it. */
+  function end(promptId: string, total: number | null, n: number, stopReason = 'end_turn'): string {
+    const usage = { modelCalls: 1, modelUsage: { [MODEL]: { outputTokens: 10 } } };
+    const line = xai({ sessionUpdate: 'turn_completed', prompt_id: promptId, stop_reason: stopReason, usage }, n);
+    return total === null ? line : stamped(line, { totalTokens: total });
+  }
+  const parsed = (lines: string[]) => parseUpdates(lines.join('\n') + '\n');
+  const measured = (lines: string[]): number | null => {
+    const p = parsed(lines);
+    return endCount(p.endUsed, p.transcript, p.turns, MODEL);
+  };
+
+  it('is the newest end’s count; none from an end without one (before v0.3.9) or with 0', () => {
+    expect(parsed([user('one', 0), agent('a'), end('p1', 45_726, 3)]).endUsed).toBe(45_726);
+    expect(parsed([user('one', 0), end('p1', 45_726, 2), user('two', 1), end('p2', null, 4)]).endUsed).toBeNull();
+    expect(parsed([user('one', 0), end('p1', 0, 2)]).endUsed).toBeNull();
+    // A later line's count is the file's count, not the end's.
+    const both = parsed([user('one', 0), end('p1', 45_726, 2), stamped(agent('late'), { totalTokens: 47_000 })]);
+    expect([both.endUsed, both.contextUsed]).toEqual([45_726, 47_000]);
+  });
+
+  // Mutation: drop the rewind check → the end that survived a rewind reads as the conversation's measured count.
+  it('a rewind after the newest end leaves none, until a turn ends after it', () => {
+    const before = [user('one', 0), end('p1', 40_000, 2), user('two', 1), end('p2', 45_726, 4)];
+    expect(parsed([...before, rewind(1)]).endUsed).toBeNull();
+    expect(parsed([...before, rewind(1), user('three', 1), end('p3', 41_000, 7)]).endUsed).toBe(41_000);
+  });
+
+  // Mutation: keep the end's count past a compaction → a cold conversation shows 150K measured after it compacted.
+  it('a finished compaction after the newest end leaves none: the compaction’s count stands, an estimate', () => {
+    const compacted = (n: number) =>
+      stamped(xai({ sessionUpdate: 'auto_compact_completed', tokens_before: 150_000, tokens_after: 12_000 }, n), {
+        totalTokens: 12_000,
+      });
+    const before = [user('one', 0), agent('a'), end('p1', 150_000, 3), compacted(4)];
+    expect(parsed(before)).toMatchObject({ endUsed: null, contextUsed: 12_000 });
+    expect(measured(before)).toBeNull();
+    const answered = [...before, user('two', 1), agent('b'), end('p2', 13_500, 7)];
+    expect(parsed(answered)).toMatchObject({ endUsed: 13_500, contextUsed: 13_500 });
+    expect(measured(answered)).toBe(13_500);
+  });
+
+  it('a stopped turn’s end carries the agent’s estimate: the count, never measured', () => {
+    const counted = stamped(agent('partial'), { totalTokens: 133_000 });
+    const lines = [user('one', 0), counted, end('p1', 133_000, 3, 'cancelled')];
+    expect(parsed(lines)).toMatchObject({ endUsed: 133_000, contextUsed: 133_000 });
+    expect(measured(lines)).toBeNull();
+  });
+});
+
+describe('the summary size a compaction stores (mlx-agent v0.3.9)', () => {
+  it('rides on its compaction entry; an older agent’s end has none', () => {
+    const done = (extra: object, n: number) =>
+      xai({ sessionUpdate: 'auto_compact_completed', tokens_before: 222_822, tokens_after: 31_204, ...extra }, n);
+    const marks = parseUpdates(
+      [user('one', 0), done({ summary_tokens: 4_210 }, 2), user('two', 1), done({}, 4)].join('\n') + '\n',
+    ).transcript.filter((e) => e.kind === 'compaction');
+    expect(marks.map((e) => (e.kind === 'compaction' ? (e.summaryTokens ?? null) : null))).toEqual([4_210, null]);
+  });
+});
 
 describe('splitCompleteLines', () => {
   it('drops a torn last line and blank lines, trims ASCII whitespace', () => {

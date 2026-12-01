@@ -135,8 +135,8 @@ function xaiLines(fake: FakeHost, sessionId: string, kind: string): Json[] {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// The agent confirms a new schedule before it writes it (its state is saved on a 500 ms tick), and a stop before that
-// tick loses the schedule.
+// mlx-agent v0.3.9 writes a new schedule before it confirms it, so this holds at once. The wait stays: an agent that
+// confirms first saves on a 500 ms tick, and a stop before that tick loses the schedule.
 function scheduleOnDisk(root: string, scheduleId: string): boolean {
   return readdirSync(root, { recursive: true, encoding: 'utf8' })
     .filter((f) => f.endsWith('resources_state.json'))
