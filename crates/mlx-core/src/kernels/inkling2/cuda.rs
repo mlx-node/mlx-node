@@ -2941,7 +2941,7 @@ mod tests {
     /// Non-negative FP32 -> unsigned FP8 E4M3FN byte (`0x00..=0x7E`, satfinite, RN),
     /// matching `i2p_f32_to_ue4m3_rn` in `inkling2_moe_prefill.cu.inc`.
     fn f32_to_ue4m3_rn(x: f32) -> u8 {
-        if !(x > 0.0) {
+        if x.is_nan() || x <= 0.0 {
             return 0;
         }
         if x >= 448.0 {

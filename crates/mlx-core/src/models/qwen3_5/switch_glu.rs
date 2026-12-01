@@ -563,6 +563,8 @@ mod tests {
         let hidden = 256i64;
         let inter = 64i64;
         let top_k = 8i32;
+        // Exact BF16 value `0.25 + 2^-9` (`0.251953125f32`, bit-identical `0x3e810000`).
+        const LOGIT_E_LO: f32 = 0.25 + 1.0 / 512.0;
 
         // First verify directly that MLX eager BF16 `topk_from_logits` collapses
         // our near-cutoff probabilities to an exact BF16 tie and breaks ties in
@@ -578,7 +580,7 @@ mod tests {
             // Distinct exact BF16 logits whose FP32 softmax probabilities are
             // ~0.059624 (e_lo) vs ~0.059508 (e_hi), both comfortably inside the
             // BF16 rounding bucket of 0.0595703125 (244 * 2^-12).
-            logits[e_lo] = 0.251953125; // 0.25 + 2^-9, exact BF16
+            logits[e_lo] = LOGIT_E_LO; // 0.25 + 2^-9, exact BF16
             logits[e_hi] = 0.25; // exact BF16
 
             let logits_f32 = MxArray::from_float32(&logits, &[1, e])?;
@@ -654,7 +656,7 @@ mod tests {
                         let dom = 40 + ((row * 7 + rank * 29) % ((e as usize) - 80));
                         logits_vals[base + dom] = if rank < 6 { 1.0 } else { 0.9921875 };
                     }
-                    logits_vals[base + e_lo] = 0.251953125;
+                    logits_vals[base + e_lo] = LOGIT_E_LO;
                     logits_vals[base + e_hi] = 0.25;
                 }
                 let router_logits_bf16 =
@@ -729,7 +731,7 @@ mod tests {
                     } else {
                         // Softmax probability rounding before top-k:
                         // distinct BF16 logits whose FP32 probs share a BF16 bucket.
-                        rw_vals[e_lo * hidden as usize] = 0.251953125;
+                        rw_vals[e_lo * hidden as usize] = LOGIT_E_LO;
                         rw_vals[e_hi * hidden as usize] = 0.25;
                     }
                     let router_w_bf16 =

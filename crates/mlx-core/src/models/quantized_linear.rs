@@ -2683,8 +2683,7 @@ impl PlainFp8Weight {
 }
 
 /// CUDA-only lazily cached NVFP4 pre-swizzled 128x4 scales and BF16 `outer_scale` /
-/// `bias` views, boxed behind an `Option` on `QuantizedLinear` (8-byte inline
-/// footprint, zero heap allocation off CUDA or for non-NVFP4 modes).
+/// `bias` views, stored inside [`CudaLinearCache`].
 struct Nvfp4CudaCache {
     swizzled_scales: std::sync::OnceLock<Option<MxArray>>,
     outer_scale_bf16: std::sync::OnceLock<Option<MxArray>>,
@@ -2699,6 +2698,19 @@ impl Nvfp4CudaCache {
             bias_bf16: std::sync::OnceLock::new(),
         }
     }
+}
+
+/// CUDA-only per-projection transient caches, boxed behind a single `Option` on
+/// `QuantizedLinear` (8-byte niche-optimized inline footprint, zero heap
+/// allocation off CUDA).
+struct CudaLinearCache {
+    // Transient dense weights for K-quant prefill and DFlash2 verify batches.
+    // Single-row AR decode or turn cleanup releases retained weights for
+    // packed QMV.
+    dense_prefill: std::sync::Mutex<Option<crate::accelerator::RetainedDenseWeight>>,
+    // Lazily populated NVFP4 pre-swizzled 128x4 scales and BF16 `outer_scale`/
+    // `bias` cache (`Some` iff `mode == NVFP4_MODE`).
+    nvfp4: Option<Nvfp4CudaCache>,
 }
 
 pub struct QuantizedLinear {
@@ -2741,12 +2753,10 @@ pub struct QuantizedLinear {
     amax_keys: Option<Box<(String, Option<String>)>>,
     output_layout: QuantizedOutputLayout,
     hadamard: Option<HadamardTransform>,
-    // CUDA-only transient dense weights for K-quant prefill and DFlash2 verify
-    // batches. `None` (zero allocation, 8-byte niche-optimized inline footprint
-    // across all OSes) on Metal/CPU; single-row AR decode or turn cleanup
-    // releases retained weights for packed QMV.
-    cuda_dense_prefill:
-        Option<Box<std::sync::Mutex<Option<crate::accelerator::RetainedDenseWeight>>>>,
+    // CUDA-only transient dense prefill weights and lazily populated NVFP4
+    // caches. `None` (zero allocation, 8-byte niche-optimized inline footprint
+    // across all OSes) on Metal/CPU.
+    cuda_cache: Option<Box<CudaLinearCache>>,
     // Splash weight planes of the same rows (`attach_planes`). Every change of
     // the packed arrays drops them: stale planes would compute another layer.
     planes: Option<Box<AttachedPlanes>>,
@@ -2768,9 +2778,6 @@ pub struct QuantizedLinear {
     // `mlx_inkling2_q8_sym_matmul_bf16` directly on BF16 I/O with exact Float16
     // scales and zero `AsType(BF16->F32->BF16)` casts.
     q8_scales_f16: Option<MxArray>,
-    // CUDA-only lazily populated NVFP4 pre-swizzled 128x4 scales and BF16
-    // `outer_scale`/`bias` cache (`None` off CUDA or for non-NVFP4 modes).
-    nvfp4_cuda_cache: Option<Box<Nvfp4CudaCache>>,
 }
 
 /// One projection's planes and the planned tensor they were written for.
@@ -2938,7 +2945,7 @@ impl QuantizedLinear {
         bits: i32,
         mode: String,
     ) -> Self {
-        let nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&mode);
+        let cuda_cache = Self::new_cuda_cache_slot(&mode);
         Self {
             weight,
             scales,
@@ -2956,13 +2963,12 @@ impl QuantizedLinear {
             amax_keys: None,
             output_layout: QuantizedOutputLayout::Native,
             hadamard: None,
-            cuda_dense_prefill: Self::new_cuda_dense_prefill_slot(),
+            cuda_cache,
             planes: None,
             symmetric_q8: false,
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
-            nvfp4_cuda_cache,
         }
     }
 
@@ -2972,7 +2978,7 @@ impl QuantizedLinear {
         self.planes = None;
         self.q8_scales_f16 = None;
         self.outer_scale = Some(outer_scale);
-        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
+        self.reset_nvfp4_cuda_cache();
         self
     }
 
@@ -3260,7 +3266,7 @@ impl QuantizedLinear {
         self.q8_scales_f16 = None;
         self.mode = format!("{}{KQUANT_TILED_SUFFIX}", kq.mode_str);
         self.clear_cuda_dense_prefill();
-        self.nvfp4_cuda_cache = None;
+        self.reset_nvfp4_cuda_cache();
         Ok(true)
     }
 
@@ -3512,13 +3518,12 @@ impl QuantizedLinear {
                 amax_keys,
                 output_layout: QuantizedOutputLayout::Native,
                 hadamard: self.hadamard.clone(),
-                cuda_dense_prefill: Self::new_cuda_dense_prefill_slot(),
+                cuda_cache: Self::new_cuda_cache_slot(&self.mode),
                 planes: None,
                 symmetric_q8: false,
                 preserve_promoted_dtype: self.preserve_promoted_dtype,
                 q8_symmetric_128: false,
                 q8_scales_f16: None,
-                nvfp4_cuda_cache: None,
             }));
         }
         if self.symmetric_q8 != other.symmetric_q8
@@ -3628,13 +3633,12 @@ impl QuantizedLinear {
             amax_keys,
             output_layout: QuantizedOutputLayout::Native,
             hadamard: None,
-            cuda_dense_prefill: Self::new_cuda_dense_prefill_slot(),
+            cuda_cache: Self::new_cuda_cache_slot(&self.mode),
             planes: None,
             symmetric_q8: self.symmetric_q8,
             preserve_promoted_dtype: self.preserve_promoted_dtype,
             q8_symmetric_128,
             q8_scales_f16,
-            nvfp4_cuda_cache: Self::new_nvfp4_cuda_cache_slot(&self.mode),
         }))
     }
 
@@ -3694,13 +3698,12 @@ impl QuantizedLinear {
                 amax_keys: None,
                 output_layout: QuantizedOutputLayout::Native,
                 hadamard: self.hadamard.clone(),
-                cuda_dense_prefill: Self::new_cuda_dense_prefill_slot(),
+                cuda_cache: Self::new_cuda_cache_slot(&self.mode),
                 planes: None,
                 symmetric_q8: false,
                 preserve_promoted_dtype: self.preserve_promoted_dtype,
                 q8_symmetric_128: false,
                 q8_scales_f16: None,
-                nvfp4_cuda_cache: None,
             });
         }
         if self.fp8_dequant_weight.is_some()
@@ -3756,7 +3759,7 @@ impl QuantizedLinear {
             amax_keys: None,
             output_layout: QuantizedOutputLayout::Native,
             hadamard: None,
-            cuda_dense_prefill: Self::new_cuda_dense_prefill_slot(),
+            cuda_cache: Self::new_cuda_cache_slot(&self.mode),
             planes: None,
             symmetric_q8: self.symmetric_q8,
             preserve_promoted_dtype: self.preserve_promoted_dtype,
@@ -3766,7 +3769,6 @@ impl QuantizedLinear {
                 .as_ref()
                 .map(|s| s.slice_axis(0, start, end))
                 .transpose()?,
-            nvfp4_cuda_cache: Self::new_nvfp4_cuda_cache_slot(&self.mode),
         })
     }
 
@@ -3808,13 +3810,12 @@ impl QuantizedLinear {
             amax_keys: None,
             output_layout: QuantizedOutputLayout::Native,
             hadamard: None,
-            cuda_dense_prefill: Self::new_cuda_dense_prefill_slot(),
+            cuda_cache: Self::new_cuda_cache_slot(FP8_E4M3_MODE),
             planes: None,
             symmetric_q8: false,
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
-            nvfp4_cuda_cache: None,
         }
     }
 
@@ -4003,13 +4004,12 @@ impl QuantizedLinear {
             amax_keys: None,
             output_layout: QuantizedOutputLayout::Native,
             hadamard: None,
-            cuda_dense_prefill: Self::new_cuda_dense_prefill_slot(),
+            cuda_cache: Self::new_cuda_cache_slot(SYM8_MODE),
             planes: None,
             symmetric_q8: false,
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
-            nvfp4_cuda_cache: None,
         }
     }
 
@@ -5359,7 +5359,7 @@ impl QuantizedLinear {
         self.weight = weight;
         self.decode_sidecars = None;
         self.clear_cuda_dense_prefill();
-        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
+        self.reset_nvfp4_cuda_cache();
         self.planes = None;
         if self.mode == FP8_E4M3_MODE {
             // This infallible legacy mutator cannot validate/rebuild the plain
@@ -5373,7 +5373,7 @@ impl QuantizedLinear {
         self.scales = scales;
         self.decode_sidecars = None;
         self.clear_cuda_dense_prefill();
-        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
+        self.reset_nvfp4_cuda_cache();
         self.planes = None;
         self.q8_symmetric_128 = false;
         self.q8_scales_f16 = None;
@@ -5387,7 +5387,7 @@ impl QuantizedLinear {
         if self.bias.is_some() {
             self.q8_scales_f16 = None;
         }
-        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
+        self.reset_nvfp4_cuda_cache();
         self.planes = None;
     }
 
@@ -5577,14 +5577,29 @@ impl QuantizedLinear {
         &self.scales
     }
 
-    fn new_cuda_dense_prefill_slot()
-    -> Option<Box<std::sync::Mutex<Option<crate::accelerator::RetainedDenseWeight>>>> {
-        crate::accelerator::host_has_cuda().then(|| Box::new(std::sync::Mutex::new(None)))
+    fn new_nvfp4_cuda_cache_inner(mode: &str) -> Option<Nvfp4CudaCache> {
+        (mode == NVFP4_MODE).then(Nvfp4CudaCache::new)
     }
 
-    fn new_nvfp4_cuda_cache_slot(mode: &str) -> Option<Box<Nvfp4CudaCache>> {
-        (mode == NVFP4_MODE && crate::accelerator::host_has_cuda())
-            .then(|| Box::new(Nvfp4CudaCache::new()))
+    fn new_cuda_cache_slot(mode: &str) -> Option<Box<CudaLinearCache>> {
+        crate::accelerator::host_has_cuda().then(|| {
+            Box::new(CudaLinearCache {
+                dense_prefill: std::sync::Mutex::new(None),
+                nvfp4: Self::new_nvfp4_cuda_cache_inner(mode),
+            })
+        })
+    }
+
+    fn reset_nvfp4_cuda_cache(&mut self) {
+        if let Some(cache) = self.cuda_cache.as_deref_mut() {
+            cache.nvfp4 = Self::new_nvfp4_cuda_cache_inner(&self.mode);
+        }
+    }
+
+    fn nvfp4_cuda_cache(&self) -> Option<&Nvfp4CudaCache> {
+        self.cuda_cache
+            .as_deref()
+            .and_then(|cache| cache.nvfp4.as_ref())
     }
 
     fn nvfp4_swizzled_scales_for_prefill(
@@ -5610,7 +5625,7 @@ impl QuantizedLinear {
         if !needs_swizzle {
             return None;
         }
-        let cache = self.nvfp4_cuda_cache.as_deref()?;
+        let cache = self.nvfp4_cuda_cache()?;
         cache
             .swizzled_scales
             .get_or_init(|| {
@@ -5632,7 +5647,7 @@ impl QuantizedLinear {
             return Ok(Some(outer.clone()));
         }
         if !outer.is_settled_cuda_host()
-            && let Some(cache) = self.nvfp4_cuda_cache.as_deref()
+            && let Some(cache) = self.nvfp4_cuda_cache()
             && let Some(cached) = cache
                 .outer_scale_bf16
                 .get_or_init(|| {
@@ -5656,7 +5671,7 @@ impl QuantizedLinear {
             return Ok(Some(bias.clone()));
         }
         if !bias.is_settled_cuda_host()
-            && let Some(cache) = self.nvfp4_cuda_cache.as_deref()
+            && let Some(cache) = self.nvfp4_cuda_cache()
             && let Some(cached) = cache
                 .bias_bf16
                 .get_or_init(|| {
@@ -5675,11 +5690,11 @@ impl QuantizedLinear {
     fn cuda_dense_prefill_slot(
         &self,
     ) -> Option<&std::sync::Mutex<Option<crate::accelerator::RetainedDenseWeight>>> {
-        self.cuda_dense_prefill.as_deref()
+        self.cuda_cache.as_deref().map(|cache| &cache.dense_prefill)
     }
 
     pub(crate) fn clear_cuda_dense_prefill(&self) {
-        if let Some(slot) = self.cuda_dense_prefill.as_deref()
+        if let Some(slot) = self.cuda_dense_prefill_slot()
             && let Ok(mut dense) = slot.lock()
         {
             dense.take();
@@ -5688,8 +5703,7 @@ impl QuantizedLinear {
 
     #[cfg(test)]
     fn cuda_dense_prefill_resident(&self) -> bool {
-        self.cuda_dense_prefill
-            .as_deref()
+        self.cuda_dense_prefill_slot()
             .and_then(|slot| slot.lock().ok())
             .map(|dense| dense.is_some())
             .unwrap_or(false)
@@ -6042,7 +6056,7 @@ impl QuantizedLinear {
         }
         if promoted > 0 {
             self.clear_cuda_dense_prefill();
-            self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
+            self.reset_nvfp4_cuda_cache();
         }
         Ok(promoted)
     }
