@@ -21,7 +21,48 @@
     "timelineTurn": 1,
     "folder": "~/workspace/github/woff-build",
     "paths": ["~/workspace/github/woff-build", "/path/to/models", "/path/to/cache"],
-    "speedsInPictures": ["86.0", "83.5", "76.4", "126", "74.9", "125", "116", "118", "87.8", "697", "645", "2,320"]
+    "speedsInPictures": [
+      "86.0",
+      "83.5",
+      "76.4",
+      "126",
+      "74.9",
+      "125",
+      "116",
+      "118",
+      "87.8",
+      "87.4",
+      "87.9",
+      "87.3",
+      "87.6",
+      "87.5",
+      "88.3",
+      "87.7",
+      "77.9",
+      "92.5",
+      "94.1",
+      "93.7",
+      "95.0",
+      "95.2",
+      "94.2",
+      "94.7",
+      "93.4",
+      "87.2",
+      "84.2",
+      "80.9",
+      "81.9",
+      "82.0",
+      "84.4",
+      "89.8",
+      "86.5",
+      "89.1",
+      "88.0",
+      "95.1",
+      "82.3",
+      "697",
+      "645",
+      "2,320"
+    ]
   },
   "live": {
     "now": 1796074200000,
@@ -682,6 +723,1408 @@
       "inFlight": 1
     }
   ],
+  "liveFeed": {
+    "seconds": 71,
+    "sessions": ["019ad71f-6eaa-7369-96ff-93ce4450a619", "019adb1f-c422-77c6-9a3c-849b512d765c"],
+    "turns": [
+      {
+        "traceId": "019ad4db-b612-79cf-9d46-9957e0e91d73",
+        "session": 0,
+        "startedAt": 1796074192600,
+        "dispatch": "continue",
+        "promptTokens": 3581,
+        "cachedTokens": 3536,
+        "outputTokens": 1480
+      },
+      {
+        "traceId": "019adbe1-93bc-7c7f-9065-97058f4942ba",
+        "session": 1,
+        "startedAt": 1796074222196,
+        "dispatch": "start",
+        "promptTokens": 1690,
+        "cachedTokens": 1504,
+        "outputTokens": 843
+      },
+      {
+        "traceId": "019ad1ce-c5e8-7a6b-946f-fcaade937def",
+        "session": 1,
+        "startedAt": 1796074239151,
+        "dispatch": "continue",
+        "promptTokens": 2729,
+        "cachedTokens": 2528,
+        "outputTokens": 370
+      },
+      {
+        "traceId": "019addf7-04a7-7f66-98b0-305349d56b1a",
+        "session": 1,
+        "startedAt": 1796074252679,
+        "dispatch": "continue",
+        "promptTokens": 3304,
+        "cachedTokens": 3088,
+        "outputTokens": 239
+      }
+    ],
+    "frames": [
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 6988,
+            "prefillDone": 45,
+            "generatedTokens": 614
+          }
+        ],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 0
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 7988,
+            "prefillDone": 45,
+            "generatedTokens": 698
+          }
+        ],
+        "outputTps": 87.4,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 1000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 8988,
+            "prefillDone": 45,
+            "generatedTokens": 790
+          }
+        ],
+        "outputTps": 87.9,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 2000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 9988,
+            "prefillDone": 45,
+            "generatedTokens": 877
+          }
+        ],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 3000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 10988,
+            "prefillDone": 45,
+            "generatedTokens": 960
+          }
+        ],
+        "outputTps": 87.3,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 4000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 11988,
+            "prefillDone": 45,
+            "generatedTokens": 1051
+          }
+        ],
+        "outputTps": 87.6,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 5000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 12988,
+            "prefillDone": 45,
+            "generatedTokens": 1138
+          }
+        ],
+        "outputTps": 87.6,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 6000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 13988,
+            "prefillDone": 45,
+            "generatedTokens": 1225
+          }
+        ],
+        "outputTps": 87.5,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 7000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 14988,
+            "prefillDone": 45,
+            "generatedTokens": 1321
+          }
+        ],
+        "outputTps": 88.3,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 8000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 15988,
+            "prefillDone": 45,
+            "generatedTokens": 1403
+          }
+        ],
+        "outputTps": 87.7,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9000
+        },
+        "ok": 0,
+        "outputTokens": 0
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": null,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": null,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": null,
+        "work": {
+          "prepare": 0,
+          "prefill": 0,
+          "decode": 9868
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 235,
+            "prefillDone": 186,
+            "generatedTokens": 18
+          }
+        ],
+        "outputTps": 77.9,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 10103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 1235,
+            "prefillDone": 186,
+            "generatedTokens": 114
+          }
+        ],
+        "outputTps": 92.5,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 11103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 2235,
+            "prefillDone": 186,
+            "generatedTokens": 210
+          }
+        ],
+        "outputTps": 94.1,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 12103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 3235,
+            "prefillDone": 186,
+            "generatedTokens": 303
+          }
+        ],
+        "outputTps": 93.7,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 13103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 4235,
+            "prefillDone": 186,
+            "generatedTokens": 402
+          }
+        ],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 14103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 5235,
+            "prefillDone": 186,
+            "generatedTokens": 498
+          }
+        ],
+        "outputTps": 95.2,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 15103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 6235,
+            "prefillDone": 186,
+            "generatedTokens": 587
+          }
+        ],
+        "outputTps": 94.2,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 16103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 7235,
+            "prefillDone": 186,
+            "generatedTokens": 685
+          }
+        ],
+        "outputTps": 94.7,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 17103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [
+          {
+            "turn": 1,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 184,
+            "prefillElapsedMs": 385,
+            "decodeElapsedMs": 8235,
+            "prefillDone": 186,
+            "generatedTokens": 782
+          }
+        ],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18103
+        },
+        "ok": 1,
+        "outputTokens": 1480
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 95,
+        "work": {
+          "prepare": 184,
+          "prefill": 385,
+          "decode": 18745
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [
+          {
+            "turn": 2,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 30,
+            "prefillElapsedMs": 410,
+            "decodeElapsedMs": 408,
+            "prefillDone": 201,
+            "generatedTokens": 36
+          }
+        ],
+        "outputTps": 93.4,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 19153
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [
+          {
+            "turn": 2,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 30,
+            "prefillElapsedMs": 410,
+            "decodeElapsedMs": 1408,
+            "prefillDone": 201,
+            "generatedTokens": 119
+          }
+        ],
+        "outputTps": 87.7,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 20153
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [
+          {
+            "turn": 2,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 30,
+            "prefillElapsedMs": 410,
+            "decodeElapsedMs": 2408,
+            "prefillDone": 201,
+            "generatedTokens": 211
+          }
+        ],
+        "outputTps": 87.6,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 21153
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [
+          {
+            "turn": 2,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 30,
+            "prefillElapsedMs": 410,
+            "decodeElapsedMs": 3408,
+            "prefillDone": 201,
+            "generatedTokens": 301
+          }
+        ],
+        "outputTps": 88.3,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22153
+        },
+        "ok": 2,
+        "outputTokens": 2323
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 215,
+          "prefill": 795,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [
+          {
+            "turn": 3,
+            "loop": 0,
+            "phase": "prefill",
+            "prepareMs": 37,
+            "prefillElapsedMs": 284,
+            "decodeElapsedMs": null,
+            "prefillDone": 161,
+            "generatedTokens": null
+          }
+        ],
+        "outputTps": 87.2,
+        "work": {
+          "prepare": 252,
+          "prefill": 1079,
+          "decode": 22989
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [
+          {
+            "turn": 3,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 37,
+            "prefillElapsedMs": 379,
+            "decodeElapsedMs": 905,
+            "prefillDone": 216,
+            "generatedTokens": 76
+          }
+        ],
+        "outputTps": 84.2,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 23894
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [
+          {
+            "turn": 3,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 37,
+            "prefillElapsedMs": 379,
+            "decodeElapsedMs": 1905,
+            "prefillDone": 216,
+            "generatedTokens": 154
+          }
+        ],
+        "outputTps": 80.9,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 24894
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [
+          {
+            "turn": 3,
+            "loop": 0,
+            "phase": "decode",
+            "prepareMs": 37,
+            "prefillElapsedMs": 379,
+            "decodeElapsedMs": 2905,
+            "prefillDone": 216,
+            "generatedTokens": 238
+          }
+        ],
+        "outputTps": 81.9,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25894
+        },
+        "ok": 3,
+        "outputTokens": 2693
+      },
+      {
+        "turns": [],
+        "outputTps": 82,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [],
+        "outputTps": 82,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [],
+        "outputTps": 82,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [],
+        "outputTps": 82,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [],
+        "outputTps": 82,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [],
+        "outputTps": 82,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [],
+        "outputTps": 82,
+        "work": {
+          "prepare": 252,
+          "prefill": 1174,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 1,
+            "phase": "prefill",
+            "prepareMs": 31,
+            "prefillElapsedMs": 369,
+            "decodeElapsedMs": null,
+            "prefillDone": 43,
+            "generatedTokens": null
+          }
+        ],
+        "outputTps": 82,
+        "work": {
+          "prepare": 283,
+          "prefill": 1543,
+          "decode": 25905
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 1,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 988,
+            "prefillDone": 45,
+            "generatedTokens": 86
+          }
+        ],
+        "outputTps": 84.4,
+        "work": {
+          "prepare": 283,
+          "prefill": 1555,
+          "decode": 26893
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 1,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 1988,
+            "prefillDone": 45,
+            "generatedTokens": 179
+          }
+        ],
+        "outputTps": 89.8,
+        "work": {
+          "prepare": 283,
+          "prefill": 1555,
+          "decode": 27893
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 1,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 2988,
+            "prefillDone": 45,
+            "generatedTokens": 258
+          }
+        ],
+        "outputTps": 86.5,
+        "work": {
+          "prepare": 283,
+          "prefill": 1555,
+          "decode": 28893
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 1,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 3988,
+            "prefillDone": 45,
+            "generatedTokens": 355
+          }
+        ],
+        "outputTps": 89.1,
+        "work": {
+          "prepare": 283,
+          "prefill": 1555,
+          "decode": 29893
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 1,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 4988,
+            "prefillDone": 45,
+            "generatedTokens": 439
+          }
+        ],
+        "outputTps": 88,
+        "work": {
+          "prepare": 283,
+          "prefill": 1555,
+          "decode": 30893
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      },
+      {
+        "turns": [
+          {
+            "turn": 0,
+            "loop": 1,
+            "phase": "decode",
+            "prepareMs": 31,
+            "prefillElapsedMs": 381,
+            "decodeElapsedMs": 5988,
+            "prefillDone": 45,
+            "generatedTokens": 526
+          }
+        ],
+        "outputTps": 87.8,
+        "work": {
+          "prepare": 283,
+          "prefill": 1555,
+          "decode": 31893
+        },
+        "ok": 4,
+        "outputTokens": 2932
+      }
+    ],
+    "loop": {
+      "work": {
+        "prepare": 283,
+        "prefill": 1555,
+        "decode": 32893
+      },
+      "ok": 4,
+      "outputTokens": 2932
+    },
+    "rows": [
+      {
+        "traceId": "019ad4db-b612-79cf-9d46-9957e0e91d73",
+        "ts": 1796074209868,
+        "model": "Qwen3.8-27B-UD-Q4_K_XL",
+        "alias": null,
+        "modelType": "qwen3_5",
+        "outcome": "ok",
+        "errorKind": null,
+        "failPhase": null,
+        "finishReason": "stop",
+        "endpoint": "responses",
+        "stream": true,
+        "dispatch": "continue",
+        "promptTokens": 3581,
+        "cachedTokens": 3536,
+        "outputTokens": 1480,
+        "reasoningTokens": 562,
+        "ctxWindow": 262144,
+        "ctxFillPct": 1.9306182861328125,
+        "preDispatchMs": 0,
+        "queueMs": 0,
+        "loadWaitMs": null,
+        "resolveMs": null,
+        "waitMs": 0,
+        "slotMs": 0,
+        "prepareMs": 31,
+        "ttftMs": 412,
+        "prefillMs": 55.831,
+        "prefillTokens": 45,
+        "setupMs": 325.169,
+        "decodeMs": 16845.102505694762,
+        "durationMs": 17268.492,
+        "prefillTps": null,
+        "decodeTps": 87.8,
+        "mtpCycles": 268,
+        "mtpMeanAccepted": 5.522388059701493,
+        "coldHits": null,
+        "coldMisses": null,
+        "toolCount": 20,
+        "toolCallCount": 0,
+        "imageCount": 0,
+        "concurrency": 1,
+        "concurrencyPeak": 1,
+        "memActiveBytes": 49401434504,
+        "pipelinesCreated": null,
+        "pipelineCreateMs": null,
+        "pid": 4821
+      },
+      {
+        "traceId": "019adbe1-93bc-7c7f-9065-97058f4942ba",
+        "ts": 1796074231642,
+        "model": "Qwen3.8-27B-UD-Q4_K_XL",
+        "alias": null,
+        "modelType": "qwen3_5",
+        "outcome": "ok",
+        "errorKind": null,
+        "failPhase": null,
+        "finishReason": "stop",
+        "endpoint": "responses",
+        "stream": true,
+        "dispatch": "start",
+        "promptTokens": 1690,
+        "cachedTokens": 1504,
+        "outputTokens": 843,
+        "reasoningTokens": 433,
+        "ctxWindow": 262144,
+        "ctxFillPct": 0.9662628173828125,
+        "preDispatchMs": 4.106,
+        "queueMs": 0,
+        "loadWaitMs": null,
+        "resolveMs": null,
+        "waitMs": 0,
+        "slotMs": 0,
+        "prepareMs": 184.446,
+        "ttftMs": 569.346,
+        "prefillMs": 237.456,
+        "prefillTokens": 186,
+        "setupMs": 147.444,
+        "decodeMs": 8857.377290610339,
+        "durationMs": 9445.72,
+        "prefillTps": null,
+        "decodeTps": 95.062,
+        "mtpCycles": 142,
+        "mtpMeanAccepted": 5.936619718309859,
+        "coldHits": 1,
+        "coldMisses": 0,
+        "toolCount": 20,
+        "toolCallCount": 0,
+        "imageCount": 0,
+        "concurrency": 1,
+        "concurrencyPeak": 1,
+        "memActiveBytes": 49396517904,
+        "pipelinesCreated": null,
+        "pipelineCreateMs": null,
+        "pid": 4821
+      },
+      {
+        "traceId": "019ad1ce-c5e8-7a6b-946f-fcaade937def",
+        "ts": 1796074243836,
+        "model": "Qwen3.8-27B-UD-Q4_K_XL",
+        "alias": null,
+        "modelType": "qwen3_5",
+        "outcome": "ok",
+        "errorKind": null,
+        "failPhase": null,
+        "finishReason": "stop",
+        "endpoint": "responses",
+        "stream": true,
+        "dispatch": "continue",
+        "promptTokens": 2729,
+        "cachedTokens": 2528,
+        "outputTokens": 370,
+        "reasoningTokens": 109,
+        "ctxWindow": 262144,
+        "ctxFillPct": 1.1821746826171875,
+        "preDispatchMs": 4.012,
+        "queueMs": 0,
+        "loadWaitMs": null,
+        "resolveMs": null,
+        "waitMs": 0,
+        "slotMs": 0,
+        "prepareMs": 30.429,
+        "ttftMs": 440.572,
+        "prefillMs": 229.746,
+        "prefillTokens": 201,
+        "setupMs": 180.397,
+        "decodeMs": 4211.271141950651,
+        "durationMs": 4685.08,
+        "prefillTps": null,
+        "decodeTps": 87.622,
+        "mtpCycles": 68,
+        "mtpMeanAccepted": 5.4411764705882355,
+        "coldHits": null,
+        "coldMisses": null,
+        "toolCount": 20,
+        "toolCallCount": 0,
+        "imageCount": 0,
+        "concurrency": 1,
+        "concurrencyPeak": 1,
+        "memActiveBytes": 49399219304,
+        "pipelinesCreated": null,
+        "pipelineCreateMs": null,
+        "pid": 4821
+      },
+      {
+        "traceId": "019addf7-04a7-7f66-98b0-305349d56b1a",
+        "ts": 1796074256011,
+        "model": "Qwen3.8-27B-UD-Q4_K_XL",
+        "alias": null,
+        "modelType": "qwen3_5",
+        "outcome": "ok",
+        "errorKind": null,
+        "failPhase": null,
+        "finishReason": "stop",
+        "endpoint": "responses",
+        "stream": true,
+        "dispatch": "continue",
+        "promptTokens": 3304,
+        "cachedTokens": 3088,
+        "outputTokens": 239,
+        "reasoningTokens": 78,
+        "ctxWindow": 262144,
+        "ctxFillPct": 1.3515472412109375,
+        "preDispatchMs": 2.458,
+        "queueMs": 0,
+        "loadWaitMs": null,
+        "resolveMs": null,
+        "waitMs": 0,
+        "slotMs": 0,
+        "prepareMs": 37.008,
+        "ttftMs": 416.131,
+        "prefillMs": 261.384,
+        "prefillTokens": 216,
+        "setupMs": 117.73899999999995,
+        "decodeMs": 2892.983906257597,
+        "durationMs": 3331.358,
+        "prefillTps": null,
+        "decodeTps": 82.268,
+        "mtpCycles": 47,
+        "mtpMeanAccepted": 5.085106382978723,
+        "coldHits": null,
+        "coldMisses": null,
+        "toolCount": 20,
+        "toolCallCount": 0,
+        "imageCount": 0,
+        "concurrency": 1,
+        "concurrencyPeak": 1,
+        "memActiveBytes": 49400714304,
+        "pipelinesCreated": null,
+        "pipelineCreateMs": null,
+        "pid": 4821
+      }
+    ]
+  },
   "tokenActivity": {
     "today": "2026-11-30",
     "firstDay": "2026-04-13",

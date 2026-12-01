@@ -26,6 +26,21 @@
   zoom: var(--fit-s0, 1);
 }
 
+/* A filling box takes the container's height: a chain of column flex boxes, so no percent height has to resolve
+   and `zoom` scales nothing but the box's own content. */
+.fit[data-fill],
+.fit[data-fill] > .scale {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
+.fit[data-fill] > .scale > .box {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+}
+
 /* Stepped scale, for a browser without the rule at the end: at each container width the box is drawn at that step
    (Fit.tsx writes --fit-s<step> for every step under --fit-min; at or past --fit-min the step is 1). */
 

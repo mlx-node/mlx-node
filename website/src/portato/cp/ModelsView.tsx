@@ -1,7 +1,7 @@
 // The Models page, put together as pages/models.tsx puts its `ModelsPage`: the header, the four tiles, the local
 // models, the recommended list and the System One list, from the same hooks. That page itself registers palette
 // commands (shell/commands.ts), reads the home folder and holds the model drawer, so it is not drawn whole; the drawer
-// is closed in a picture. `loadedNow` is the page's own function, copied. check-portato-mock compares the shared labels
+// stays closed here. `loadedNow` is the page's own function, copied. check-portato-mock compares the shared labels
 // of the two files.
 import { StatGroup, StatTile } from '@dashboard/components/arc-x/stat-tile/stat-tile';
 import { Button } from '@dashboard/components/arc/button/button';

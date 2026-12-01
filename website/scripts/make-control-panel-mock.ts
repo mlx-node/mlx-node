@@ -53,6 +53,7 @@ import { openDashboardDb } from '../../packages/dashboard/src/db/open.ts';
 import { ingestRuntime } from '../../packages/dashboard/src/ingest/runtime.ts';
 import { ingestTraces } from '../../packages/dashboard/src/ingest/traces.ts';
 import { formatCount, formatTps } from '../../packages/dashboard/ui/src/lib/format.ts';
+import { LANE_HOLD_SECONDS, RATE_WINDOW_SECONDS } from '../../packages/dashboard/ui/src/lib/metric-strings.ts';
 import { decodeSpeed, prefillSpeed, ratedSpeed } from '../../packages/dashboard/ui/src/lib/metrics-view.ts';
 import { DECODE_FACTOR } from './engine-scale.ts';
 
@@ -1345,6 +1346,265 @@ const turnMetrics = recordedSession.detail.turns;
 const timeline = { ...recordedSession.timeline, asOfMs: NOW - 1_000 };
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The live feed: what the engine's live channel pushes after the frozen clock, one snapshot a second, as one loop the
+// frame replays (src/portato/cp/live.mock.ts). The Chat answer in flight at the clock ends. The person then starts a
+// new conversation: its first three answers are the three the conversation of that answer had today (the same prompts,
+// cached prefixes, outputs and speeds, from `calls`), and its fourth answer is the one in flight at the clock again,
+// so the loop has no seam. Only the pauses between answers are shorter than that conversation's (7 to 13 s, not a
+// minute), so the picture is not idle most of the time.
+// The feed has its own generator and is made last: nothing above depends on it.
+
+const feedRnd = mulberry32(SEED + 11);
+const feedBetween = (lo: number, hi: number): number => lo + (hi - lo) * feedRnd();
+function feedUuid(): string {
+  const hex = (n: number): string => {
+    let out = '';
+    for (let i = 0; i < n; i += 1) out += Math.floor(feedRnd() * 16).toString(16);
+    return out;
+  };
+  return `019ad${hex(3)}-${hex(4)}-7${hex(3)}-9${hex(3)}-${hex(12)}`;
+}
+
+/** The answer in flight at the clock, whole: 16.9 s of decode at its speed. */
+const LIVE_OUTPUT = 1_480;
+const earlier = calls.filter((call) => call.session === liveConv.session).sort((a, b) => a.start - b.start);
+if (earlier.length !== 3 || earlier[2]!.prompt + earlier[2]!.output !== liveConv.held)
+  throw new Error('the live conversation is not three answers that end at the live prompt');
+const liveCall: Call = {
+  traceId: liveTurn.traceId,
+  model: QWEN,
+  start: LIVE_STARTED,
+  end: Math.round(LIVE_STARTED + liveTtft + (LIVE_OUTPUT * 1000) / liveTps),
+  lanes: 1,
+  dispatch: 'continue',
+  outcome: 'ok',
+  prompt: livePrompt,
+  cached: liveTurn.cachedTokens,
+  output: LIVE_OUTPUT,
+  reasoning: Math.round(LIVE_OUTPUT * 0.38),
+  preMs: 0,
+  slotMs: 0,
+  prepareMs: LIVE_PREPARE_MS,
+  prefillMs: round3((liveTurn.prefillTotal * 1000) / 806),
+  ttftMs: liveTtft,
+  decodeTps: liveTps,
+  durationMs: round3(liveTtft + (LIVE_OUTPUT * 1000) / liveTps),
+  toolStep: false,
+  session: liveConv.session,
+  turn: liveConv.turnIndex,
+  coldHit: null,
+  mtp: speculation(QWEN, 1, liveTps, LIVE_OUTPUT),
+};
+const feedSession = feedUuid();
+const feedCalls: Call[] = [liveCall];
+for (const [index, source] of earlier.entries()) {
+  // A session's row stays in the live lists for LANE_HOLD_SECONDS after its call. The new conversation starts after
+  // the old one's row has left (the lists are empty for a moment, as in the app); its own answers follow each other
+  // inside the hold, so its row stays and reads Idle between them.
+  const pause = index === 0 ? feedBetween(11_500, 13_000) : feedBetween(6_500, 9_000);
+  const start = Math.round(feedCalls.at(-1)!.end + pause);
+  feedCalls.push({
+    ...source,
+    traceId: feedUuid(),
+    start,
+    end: Math.round(start + source.preMs + source.durationMs),
+    session: feedSession,
+    turn: index,
+  });
+}
+/** Whole seconds, with 7 to 8 s of pause before the answer in flight starts again. */
+const FEED_SECONDS = Math.ceil((feedCalls.at(-1)!.end - LIVE_STARTED + 7_000) / 1000);
+const FEED_MS = FEED_SECONDS * 1000;
+const RATE_WINDOW_MS = RATE_WINDOW_SECONDS * 1000;
+if (LANE_HOLD_SECONDS !== 10) throw new Error("the feed's pauses were set for a lane hold of 10 s");
+// The frozen snapshot's rate is the answer in flight alone: the loop's last answer has to be out of the rate window
+// by the loop's first frame. Then the frame after the last one is the first again.
+if (feedCalls.at(-1)!.end > NOW + FEED_MS - RATE_WINDOW_MS)
+  throw new Error("the loop's last answer is inside the rate window of its first frame");
+
+/** One answer of the feed as the live channel sees it; `loop` 1 is the answer in flight of the next loop. */
+interface FeedSpan {
+  turn: number;
+  loop: 0 | 1;
+  call: Call;
+  startedAt: number;
+  prefillFrom: number;
+  first: number;
+  end: number;
+}
+const feedSpan = (turn: number, loop: 0 | 1): FeedSpan => {
+  const call = feedCalls[turn]!;
+  const startedAt = Math.round(call.start + call.preMs) + loop * FEED_MS;
+  return {
+    turn,
+    loop,
+    call,
+    startedAt,
+    prefillFrom: startedAt + call.prepareMs,
+    first: startedAt + call.ttftMs,
+    end: call.end + loop * FEED_MS,
+  };
+};
+const feedSpans = [...feedCalls.map((_, turn) => feedSpan(turn, 0)), feedSpan(0, 1)];
+
+/**
+ * Tokens out of an answer at second `k` after the clock: its speed, and a few tokens more or less at each snapshot
+ * (a DFlash2 cycle commits 1 to 8 tokens). The wander is the same in every loop and none at the clock itself, where
+ * the count is the frozen snapshot's.
+ */
+const feedWander = feedCalls.map(() => Array.from({ length: FEED_SECONDS }, () => Math.round(feedBetween(-5, 5))));
+feedWander[0]![0] = 0;
+function steadyOut(span: FeedSpan, k: number): number {
+  const t = NOW + k * 1000;
+  if (t <= span.first) return 0;
+  if (t >= span.end) return span.call.output;
+  return (span.call.output * (t - span.first)) / (span.end - span.first);
+}
+function tokensOut(span: FeedSpan, k: number): number {
+  const t = NOW + k * 1000;
+  if (t <= span.first || t >= span.end) return steadyOut(span, k);
+  const wander =
+    feedWander[span.turn]![(((k - span.loop * FEED_SECONDS) % FEED_SECONDS) + FEED_SECONDS) % FEED_SECONDS]!;
+  return clamp(steadyOut(span, k) + wander, 1, span.call.output - 1);
+}
+const overlapMs = (a: number, b: number, from: number, to: number): number =>
+  Math.max(0, Math.min(b, to) - Math.max(a, from));
+
+interface FeedFrame {
+  turns: Array<{
+    turn: number;
+    loop: 0 | 1;
+    phase: 'prepare' | 'prefill' | 'decode';
+    prepareMs: number;
+    prefillElapsedMs: number | null;
+    decodeElapsedMs: number | null;
+    prefillDone: number;
+    generatedTokens: number | null;
+  }>;
+  outputTps: number | null;
+  /** Lane-ms since the clock, on top of `live`'s. */
+  work: { prepare: number; prefill: number; decode: number };
+  /** Answers ended since the clock, and their output tokens. */
+  ok: number;
+  outputTokens: number;
+}
+function feedFrame(k: number): FeedFrame {
+  const t = NOW + k * 1000;
+  const shown: FeedFrame['turns'] = [];
+  const work = { prepare: 0, prefill: 0, decode: 0 };
+  let tokens = 0;
+  let decodeMs = 0;
+  let ok = 0;
+  let outputTokens = 0;
+  for (const span of feedSpans) {
+    work.prepare += overlapMs(span.startedAt, span.prefillFrom, NOW, t);
+    work.prefill += overlapMs(span.prefillFrom, span.first, NOW, t);
+    work.decode += overlapMs(span.first, span.end, NOW, t);
+    // The window's far edge is the steady count: the rate wanders with the newest snapshot only, and holds still
+    // once the answer has ended.
+    tokens += tokensOut(span, k) - steadyOut(span, k - RATE_WINDOW_MS / 1000);
+    decodeMs += overlapMs(span.first, span.end, t - RATE_WINDOW_MS, t);
+    if (span.end <= t) {
+      ok += 1;
+      outputTokens += span.call.output;
+    }
+    if (t < span.startedAt || t >= span.end) continue;
+    const fresh = span.call.prompt - span.call.cached;
+    const phase = t < span.prefillFrom ? 'prepare' : t < span.first ? 'prefill' : 'decode';
+    shown.push({
+      turn: span.turn,
+      loop: span.loop,
+      phase,
+      prepareMs: Math.round(Math.min(t, span.prefillFrom) - span.startedAt),
+      prefillElapsedMs: phase === 'prepare' ? null : Math.round(Math.min(t, span.first) - span.prefillFrom),
+      decodeElapsedMs: phase === 'decode' ? Math.round(t - span.first) : null,
+      prefillDone:
+        phase === 'prepare'
+          ? 0
+          : phase === 'decode'
+            ? fresh
+            : Math.floor((fresh * (t - span.prefillFrom)) / (span.first - span.prefillFrom)),
+      generatedTokens: phase === 'decode' ? Math.round(tokensOut(span, k)) : null,
+    });
+  }
+  return {
+    turns: shown,
+    outputTps: decodeMs > 0 ? round1((tokens * 1000) / decodeMs) : null,
+    work: { prepare: Math.round(work.prepare), prefill: Math.round(work.prefill), decode: Math.round(work.decode) },
+    ok,
+    outputTokens,
+  };
+}
+const feedFrames = Array.from({ length: FEED_SECONDS }, (_, k) => feedFrame(k));
+const feedLoop = feedFrame(FEED_SECONDS);
+{
+  // The first frame is the frozen snapshot, and the frame after the last one is the first again.
+  const first = feedFrames[0]!;
+  const again = feedLoop.turns[0];
+  const now = first.turns[0];
+  if (
+    first.turns.length !== 1 ||
+    now === undefined ||
+    now.generatedTokens !== liveTurn.generatedTokens ||
+    now.decodeElapsedMs !== liveTurn.decodeElapsedMs ||
+    now.prefillElapsedMs !== liveTurn.prefillElapsedMs ||
+    first.outputTps !== liveTps ||
+    first.ok !== 0
+  )
+    throw new Error("the feed's first frame is not the frozen snapshot");
+  if (
+    feedLoop.turns.length !== 1 ||
+    again === undefined ||
+    again.loop !== 1 ||
+    again.generatedTokens !== now.generatedTokens ||
+    again.decodeElapsedMs !== now.decodeElapsedMs ||
+    feedLoop.outputTps !== first.outputTps ||
+    feedLoop.ok !== feedCalls.length
+  )
+    throw new Error('the feed does not loop: the frame after its last is not its first');
+  for (const [index, frame] of feedFrames.entries()) {
+    const before = feedFrames[index - 1];
+    for (const turn of frame.turns) {
+      const was = before?.turns.find((item) => item.turn === turn.turn && item.loop === turn.loop);
+      if (was != null && (was.generatedTokens ?? 0) > (turn.generatedTokens ?? 0))
+        throw new Error(`the feed takes tokens back at second ${String(index)}`);
+    }
+  }
+}
+
+// The rows the finished answers add to the app's turn list: the feed's calls as trace lines, through the app's ingest
+// and its `/metrics/turns` handler. Ingested after every other answer was read, so no total above counts them.
+const feedDir = mkdtempSync(join(tmpdir(), 'cp-feed-'));
+writeFileSync(join(feedDir, 'feed.jsonl'), `${feedCalls.map(traceLine).join('\n')}\n`);
+const feedIngested = await ingestTraces(dash, feedDir);
+rmSync(feedDir, { recursive: true, force: true });
+if (feedIngested.records !== feedCalls.length) throw new Error(`ingested ${feedIngested.records} feed lines`);
+const feedRows = handleMetricsTurns(ctx, request('/metrics/turns', { limit: feedCalls.length })).rows.toReversed();
+if (feedRows.some((row, index) => row.traceId !== feedCalls[index]!.traceId))
+  throw new Error('the newest turns are not the feed');
+
+const liveFeed = {
+  /** One loop, in seconds. Frame k is the snapshot k seconds after the clock, and k seconds into every later loop. */
+  seconds: FEED_SECONDS,
+  /** The conversation of the answer in flight at the clock, and the one started in the loop. */
+  sessions: [liveConv.session, feedSession],
+  turns: feedCalls.map((call, turn) => ({
+    traceId: call.traceId,
+    session: turn === 0 ? 0 : 1,
+    startedAt: feedSpans[turn]!.startedAt,
+    dispatch: call.dispatch,
+    promptTokens: call.prompt,
+    cachedTokens: call.cached,
+    outputTokens: call.output,
+  })),
+  frames: feedFrames,
+  /** What one whole loop adds to the counters. */
+  loop: { work: feedLoop.work, ok: feedLoop.ok, outputTokens: feedLoop.outputTokens },
+  /** The finished answers as rows of the turn list, in the order of `turns`. */
+  rows: feedRows,
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Checks, then the file.
 
 const body = {
@@ -1365,6 +1625,7 @@ const body = {
   },
   live,
   liveHistory,
+  liveFeed,
   tokenActivity: tokenActivityBody,
   summary24h,
   hourlyByModel,
@@ -1408,6 +1669,9 @@ body.meta.speedsInPictures = [
       sessionDecode(turnMetrics),
       turnMetrics[recordedSession.timelineTurn - 1]!.decodeTps,
       liveTps,
+      // The rates the replay prints, and the speeds of the answers it ends.
+      ...feedFrames.flatMap((frame) => (frame.outputTps === null ? [] : [frame.outputTps])),
+      ...feedRows.map((row) => row.decodeTps),
     ].map((value) => formatTps(value)),
     // Prefill speeds print as whole numbers (formatCount): the Speed tab's tile and the Summary's per-model rows.
     ...[prefillSpeed(summary7d.totals), ...summary7d.byModel.map((row) => prefillSpeed(row.totals))].map((value) =>

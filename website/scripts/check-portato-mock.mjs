@@ -27,16 +27,24 @@
 //    with its mocks removed); no highlighter worker or Shiki file in dist/client. No client script holds a mock but the
 //    Control Panel frame's chunk (PanelViews-*.js), and only the frame page's island (PanelFrame-*.js) names that
 //    chunk, so no other page loads the frame's code. The frame's chunk, its stylesheet and panel-frame.html have
-//    budgets of their own. The picture island (src/portato/LivePictures.tsx, the live photo tile) is the one other
-//    script with the app's code: on / and /portato, the chunks it loads that the page's other islands do not (read
-//    from the build manifest) have a budget.
-// 5. The Control Panel pictures' data (src/data/control-panel.json, design 3 and 5). The glue that puts the Metrics
-//    and session pages together (src/portato/cp) holds the labels the app's pages hold, and the app's session facts
-//    are the 13 the glue knows. Only the two catalog models of the pictures are named. Its numbers agree with each
+//    budgets of their own. Two other scripts hold code of the app. The picture island (src/portato/LivePictures.tsx,
+//    the live photo tile): on / and /portato, the chunks it loads that the page's other islands do not (read from the
+//    build manifest; the bento island is not counted among those others) have a budget. The bento island
+//    (src/portato/BentoPlay.tsx, which plays the bento's pictures and draws the app's NumberValue for the count-up):
+//    on /, the chunks it loads that no other island of the page does have a budget, and no other page has it.
+//    The tour island of /portato (src/sections/portato/ControlPanel.tsx: the control, the frame's box and what the
+//    two say to each other) has a budget for the chunks it loads that no other island of the page does.
+// 5. The Control Panel's data (src/data/control-panel.json, design 3 and 5). The glue that puts the Metrics and
+//    session pages and the shell together (src/portato/cp) holds the labels and the motion lines the app's files
+//    hold, and the app's session facts are the 13 the glue knows. Every label the frame turns off (limits.ts) is in
+//    the app's source. Only the two catalog models of the pictures are named. Its numbers agree with each
 //    other: totals with their series, the year with its days, the session with its turns, the timeline with its spans,
 //    the live turn with its rate, every time near the frozen clock, every speed in its measured band. The session is
 //    the recorded one of work-session.json, unchanged, with no subagent; its speeds and times are the recorded ones
 //    scaled by the rule of scripts/engine-scale.ts (PR #456), which this script redoes from the recorded figures.
+//    The live replay (liveFeed): its first frame is the frozen snapshot, the frame after its last is its first (the
+//    loop has no seam), no answer loses a token, every answer ends with its whole output and gets its row, the lane
+//    time of a second is at most a second, and every rate is in its model's band.
 //
 // Hand parsers only, no regular expressions. Exit 1 on any failure.
 import { execFileSync } from 'node:child_process';
@@ -614,10 +622,13 @@ for (const picture of FULL_PICTURES) {
 
 /** Design section 6. Today's site CSS is the build before the mocks (stage comp-1: 182,032 B, 32.40 kB gzip). */
 const CSS_TODAY = { raw: 182_032, gzip: 32_400 };
-// The frame's limits below are the sizes measured on 2026-12-01, with seven views (Models and Engine, the Speed and
-// Speculation tabs, and their data), plus about 8 %: PanelViews-*.js 1,081,794 B (309,208 B gzip; its data alone,
+// The frame's limits below were set on 2026-12-01 for seven still views (Models and Engine, the Speed and Speculation
+// tabs, and their data) at their sizes plus about 8 %: PanelViews-*.js 1,081,794 B (309,208 B gzip; its data alone,
 // control-panel.json, is 80.9 kB gzip, of which the Speed tab's 1,000 scatter rows are 42.5 kB), PanelViews-*.css
-// 83,099 B (13,847 B gzip), panel-frame.html 2,342 B.
+// 83,099 B (13,847 B gzip), panel-frame.html 2,342 B. The live frame of the same day (one document with the app's
+// router, page motion and sidebar glide, the replay and its 71 frames, the limits) is 1,096,688 B (310,919 B gzip)
+// with its own chunks, 26,811 B (5,060 B gzip) more than the still one, and its stylesheet 83,384 B (13.9 kB gzip):
+// the limits stay, with 6.7 % and 7.4 % of room.
 const CSS_BUDGET = { raw: 320_000, gzip: 55_000 };
 const HTML_BUDGET = { '/index.html': { raw: 180_000, gzip: 30_000 }, '/portato.html': { raw: 260_000, gzip: 40_000 } };
 
@@ -736,6 +747,12 @@ function islandIds(html) {
   }
   return ids;
 }
+// The bento island's own script on /: the chunks it loads that no other island of the page loads, so the figure is
+// what the island adds to the page. Measured on 2026-12-01 at 17,242 B raw and 7.0 kB gzip (the island 2.9 kB, the
+// app's NumberValue with Arc's AnimatedCounter 3.6 kB, motion's useTransform 0.6 kB), plus about 8 %. It loads when
+// the browser is idle. The code it shares with the picture island (2.2 kB gzip) stays in that island's figure.
+const BENTO_ISLAND = 'src/portato/BentoPlay.tsx';
+const BENTO_BUDGET = { raw: 18_500, gzip: 7_600 };
 const pictureSizes = [];
 if (manifest[PICTURE_ISLAND] === undefined) fail('budget', `the build manifest has no ${PICTURE_ISLAND}`);
 for (const where of ['/index.html', '/portato.html']) {
@@ -747,13 +764,66 @@ for (const where of ['/index.html', '/portato.html']) {
   if (!keys.includes(PICTURE_ISLAND)) fail('budget', `${where} has no picture island`);
   const { raw, gzip } = ownScript(
     PICTURE_ISLAND,
-    keys.filter((key) => key !== PICTURE_ISLAND),
+    keys.filter((key) => key !== PICTURE_ISLAND && key !== BENTO_ISLAND),
   );
   pictureSizes.push(`${where} ${raw} B (${kB(gzip)} gzip)`);
   if (raw > PICTURE_BUDGET.raw)
     fail('budget', `the picture island adds ${raw} B raw to ${where}, over ${PICTURE_BUDGET.raw}`);
   if (gzip > PICTURE_BUDGET.gzip)
     fail('budget', `the picture island adds ${gzip} B gzip to ${where}, over ${PICTURE_BUDGET.gzip}`);
+}
+
+let bentoSize = '';
+if (manifest[BENTO_ISLAND] === undefined) fail('budget', `the build manifest has no ${BENTO_ISLAND}`);
+for (const { where, html } of pages) {
+  const keys = islandIds(html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
+  const has = keys.includes(BENTO_ISLAND);
+  if (where !== '/index.html') {
+    if (has) fail('budget', `${where} has the bento island: only / plays the bento`);
+    continue;
+  }
+  if (!has) {
+    fail('budget', `${where} has no bento island`);
+    continue;
+  }
+  const { raw, gzip } = ownScript(
+    BENTO_ISLAND,
+    keys.filter((key) => key !== BENTO_ISLAND),
+  );
+  bentoSize = `${raw} B (${kB(gzip)} gzip)`;
+  if (raw > BENTO_BUDGET.raw)
+    fail('budget', `the bento island adds ${raw} B raw to ${where}, over ${BENTO_BUDGET.raw}`);
+  if (gzip > BENTO_BUDGET.gzip)
+    fail('budget', `the bento island adds ${gzip} B gzip to ${where}, over ${BENTO_BUDGET.gzip}`);
+}
+
+// The tour island's own script on /portato: the chunks it loads that no other island of the page loads (the control,
+// the frame's box and its height spring, protocol.ts). Measured on 2026-12-01 at 8,384 B raw and 3,647 B gzip, plus
+// about 8 %; the still tour before it was 7,592 B and 3,192 B. All island script of /portato together grew by 859 B
+// (494 B gzip): motion and Arc's SegmentedControl were on the page already.
+const TOUR_ISLAND = 'src/sections/portato/ControlPanel.tsx';
+const TOUR_BUDGET = { raw: 9_100, gzip: 3_950 };
+let tourSize = '';
+if (manifest[TOUR_ISLAND] === undefined) fail('budget', `the build manifest has no ${TOUR_ISLAND}`);
+for (const { where, html } of pages) {
+  const keys = islandIds(html).map((id) => [`${id}.tsx`, `${id}.ts`].find((key) => manifest[key] !== undefined));
+  const has = keys.includes(TOUR_ISLAND);
+  if (where !== '/portato.html') {
+    if (has) fail('budget', `${where} has the tour island: only /portato frames the Control Panel`);
+    continue;
+  }
+  if (!has) {
+    fail('budget', `${where} has no tour island`);
+    continue;
+  }
+  const { raw, gzip } = ownScript(
+    TOUR_ISLAND,
+    keys.filter((key) => key !== TOUR_ISLAND),
+  );
+  tourSize = `${raw} B (${gzip} B gzip)`;
+  if (raw > TOUR_BUDGET.raw) fail('budget', `the tour island adds ${raw} B raw to ${where}, over ${TOUR_BUDGET.raw}`);
+  if (gzip > TOUR_BUDGET.gzip)
+    fail('budget', `the tour island adds ${gzip} B gzip to ${where}, over ${TOUR_BUDGET.gzip}`);
 }
 
 const FRAME_HTML_BUDGET = 6_000;
@@ -765,7 +835,7 @@ else {
   if (bytes > FRAME_HTML_BUDGET) fail('budget', `panel-frame.html is ${bytes} B, over ${FRAME_HTML_BUDGET}`);
 }
 
-// ---------- 5. the Control Panel pictures ----------
+// ---------- 5. the Control Panel ----------
 
 // Glue drift: each needle (white space squashed) is in the app's page and in the site's glue.
 const squashSpace = (text) => {
@@ -800,6 +870,7 @@ const GLUE = [
       "case 'summary': return <SummaryTab />;",
       "case 'speed': return <SpeedTab />;",
       "case 'speculation': return <SpeculationTab />;",
+      '<TabsContent key={item.value} value={item.value}> {item.value === tab ? <TabBody tab={tab} /> : null} </TabsContent>',
     ],
   },
   {
@@ -879,6 +950,23 @@ const GLUE = [
       '{live?.supervisor == null ? null : <SupervisorPanel supervisor={live.supervisor} />}',
     ],
   },
+  {
+    // The shell's motion: the page swap, the sidebar's width.
+    app: 'packages/dashboard/ui/src/shell/app-shell.tsx',
+    glue: 'website/src/portato/cp/PanelWindow.tsx',
+    needles: [
+      'const EXPANDED_WIDTH_PX = 208;',
+      'const RAIL_WIDTH_PX = 52;',
+      'const controls = animate(width, target, motionX.spring.glide);',
+      'const { in: enter, out } = motionX.page;',
+      '<AnimatePresence mode="wait" initial={false}',
+      'initial={{ opacity: 0, y: enter.y }}',
+      'animate={{ opacity: 1, y: 0 }}',
+      'filter: `blur(${out.blur}px)`,',
+      'transition: { duration: out.duration, ease: [...out.ease] },',
+      'transition={{ duration: enter.duration, ease: [...enter.ease] }}',
+    ],
+  },
 ];
 /** The text of `function name(` up to its closing brace at the start of a line, white space squashed. */
 const functionText = (text, name) => {
@@ -930,6 +1018,18 @@ const SESSION_FACTS = 13;
   for (let at = body.indexOf("key: '"); at >= 0; at = body.indexOf("key: '", at + 1)) keys++;
   if (keys !== SESSION_FACTS)
     fail('glue', `facts() of ${GLUE[1].app} has ${keys} facts, not ${SESSION_FACTS}: update SessionView.tsx`);
+}
+
+// What the frame turns off is named by the app's own labels: each is still in the app's source.
+const limits = await import('../src/portato/cp/limits.ts');
+for (const off of [...limits.OFF_BUTTONS, ...limits.OFF_GROUPS]) {
+  needleCount++;
+  const app = `packages/dashboard/ui/src/${off.app}`;
+  const text = squashSpace(withoutComments(readFileSync(join(REPO, app), 'utf8')));
+  if (!text.includes(off.proof))
+    fail('glue', `${app} no longer holds ${off.proof}: the label "${off.label}" of limits.ts may be off no more`);
+  if (!off.proof.includes(off.label.trim()))
+    fail('glue', `limits.ts: the proof of "${off.label}" does not show the label`);
 }
 
 // Models: only the two the pictures use (design 3.1).
@@ -1446,6 +1546,121 @@ numbers(
   'a minute of the runtime series is over the wired limit',
 );
 
+// The live replay: one loop of snapshots, a second apart, from the frozen snapshot back to it.
+{
+  const feed = cp.liveFeed;
+  const frames = feed.frames;
+  numbers(
+    'feed',
+    frames.length === feed.seconds && feed.seconds >= 30,
+    `${frames.length} frames for ${feed.seconds} s`,
+  );
+  const first = frames[0];
+  const now = first.turns[0];
+  numbers(
+    'feed',
+    first.turns.length === 1 &&
+      now.turn === 0 &&
+      now.loop === 0 &&
+      now.phase === liveTurn.phase &&
+      now.generatedTokens === liveTurn.generatedTokens &&
+      now.decodeElapsedMs === liveTurn.decodeElapsedMs &&
+      now.prefillDone === liveTurn.prefillDone &&
+      first.outputTps === engine.rates.outputTps &&
+      first.ok === 0 &&
+      first.outputTokens === 0 &&
+      first.work.decode === 0 &&
+      feed.turns[0].traceId === liveTurn.traceId &&
+      feed.turns[0].startedAt === liveTurn.startedAt &&
+      feed.turns[0].promptTokens === liveTurn.promptTokens &&
+      feed.sessions[0] === liveTurn.clientSession,
+    'the first frame is not the frozen snapshot',
+  );
+  // The seam: the answer in flight at the clock is under way again at the loop's end, a second short of where the
+  // first frame has it.
+  const last = frames.at(-1);
+  const again = last.turns.find((turn) => turn.turn === 0 && turn.loop === 1);
+  numbers(
+    'feed',
+    again !== undefined &&
+      last.turns.length === 1 &&
+      again.decodeElapsedMs === now.decodeElapsedMs - 1000 &&
+      again.generatedTokens < now.generatedTokens &&
+      last.ok === feed.turns.length &&
+      feed.loop.ok === feed.turns.length &&
+      feed.loop.outputTokens === sumOf(feed.turns, (turn) => turn.outputTokens) &&
+      last.outputTokens === feed.loop.outputTokens,
+    'the last frame does not lead into the first',
+  );
+  const lane = { prepare: 0, prefill: 0, decode: 0 };
+  let ended = 0;
+  const out = new Map();
+  for (const [second, frame] of frames.entries()) {
+    const where = `second ${second}`;
+    numbers('feed', frame.ok >= ended && frame.ok - ended <= 1, `${where}: ${frame.ok} answers ended after ${ended}`);
+    ended = frame.ok;
+    for (const key of ['prepare', 'prefill', 'decode']) {
+      const grew = frame.work[key] - lane[key];
+      // One lane at a time: a second holds at most a second of each phase.
+      numbers('feed', grew >= 0 && grew <= 1000, `${where}: ${grew} ms of ${key} in one second`);
+      lane[key] = frame.work[key];
+    }
+    numbers('feed', frame.turns.length <= 1, `${where}: ${frame.turns.length} answers at once`);
+    numbers(
+      'feed',
+      frame.outputTps === null || inBand(frame.outputTps, BANDS[liveTurn.model]?.turn),
+      `${where}: ${frame.outputTps} tok/s`,
+    );
+    for (const turn of frame.turns) {
+      const of = feed.turns[turn.turn];
+      const key = `${turn.turn}-${turn.loop}`;
+      const tokens = turn.generatedTokens ?? 0;
+      numbers('feed', tokens >= (out.get(key) ?? 0), `${where}: answer ${key} lost tokens`);
+      numbers('feed', tokens < of.outputTokens, `${where}: answer ${key} is past its ${of.outputTokens} tokens`);
+      numbers(
+        'feed',
+        turn.prefillDone <= of.promptTokens - of.cachedTokens &&
+          (turn.phase === 'decode') === (turn.decodeElapsedMs !== null),
+        `${where}: answer ${key} is not in one phase`,
+      );
+      out.set(key, tokens);
+    }
+  }
+  numbers('feed', feed.loop.work.decode - lane.decode <= 1000, 'the loop decodes more than its frames show');
+  // Every answer the replay ends is a row of the turn list, made by the app's handler: the same call, in order, after
+  // the clock and inside the first loop.
+  numbers('feed', feed.rows.length === feed.turns.length, `${feed.rows.length} rows for ${feed.turns.length} answers`);
+  for (const [index, row] of feed.rows.entries()) {
+    const of = feed.turns[index];
+    numbers(
+      'feed',
+      row.traceId === of.traceId &&
+        row.outcome === 'ok' &&
+        row.model === liveTurn.model &&
+        row.promptTokens === of.promptTokens &&
+        row.cachedTokens === of.cachedTokens &&
+        row.outputTokens === of.outputTokens &&
+        row.ts > NOW &&
+        row.ts < NOW + feed.seconds * 1000 &&
+        (index === 0 || row.ts > feed.rows[index - 1].ts) &&
+        inBand(row.decodeTps, BANDS[row.model]?.turn),
+      `row ${index} is not answer ${index} of the feed`,
+    );
+    speedCount++;
+  }
+  // The loop is one conversation after the other: each answer holds what the one before left, and the fourth is the
+  // prompt of the answer in flight.
+  const held = (turn) => turn.promptTokens + turn.outputTokens;
+  numbers(
+    'feed',
+    feed.turns[1].dispatch === 'start' &&
+      feed.turns.slice(2).every((turn, index) => turn.promptTokens > held(feed.turns[index + 1])) &&
+      feed.turns[0].cachedTokens <= held(feed.turns.at(-1)) &&
+      feed.turns[0].promptTokens > held(feed.turns.at(-1)),
+    'the answers of the loop are not one conversation',
+  );
+}
+
 // ---------- report ----------
 
 console.log(`check-portato-mock: ${navRows} nav rows and ${realIcons.length} icon imports equal to the app's`);
@@ -1462,6 +1677,8 @@ console.log(
 );
 for (const line of frameSizes) console.log(`check-portato-mock: frame ${line}`);
 for (const line of pictureSizes) console.log(`check-portato-mock: picture island on ${line}`);
+if (bentoSize !== '') console.log(`check-portato-mock: bento island on /index.html ${bentoSize}`);
+if (tourSize !== '') console.log(`check-portato-mock: tour island on /portato.html ${tourSize}`);
 console.log(
   `check-portato-mock: control panel: ${needleCount} glue labels and ${SESSION_FACTS} session facts equal to the ` +
     `app's; ${modelStrings} model strings name only the two models; ${speedCount} speeds in their bands`,

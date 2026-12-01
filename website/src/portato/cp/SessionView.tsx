@@ -1,7 +1,7 @@
 // A session page on its Activity tab, put together as pages/session-detail.tsx puts it: the header, the facts panel
 // and the tab strip, then the app's whole Activity part. That page itself imports the transcript (markdown, the code
 // highlighter, the PDF viewer) and the session dialogs, so it is not drawn whole. One part is left out: the app draws
-// `SessionActions` (a "more" menu, from components/session-dialogs) between "Open in Chat" and Refresh, so the picture
+// `SessionActions` (a "more" menu, from components/session-dialogs) between "Open in Chat" and Refresh, so the frame
 // has one button fewer. check-portato-mock compares the shared labels of the two files and counts the app's facts.
 import { ButtonLink } from '@dashboard/components/arc-x/button-link/button-link';
 import { IconButton } from '@dashboard/components/arc-x/icon-button/icon-button';
@@ -25,6 +25,7 @@ import type { SessionDetailResponse } from '@dashboard/lib/types';
 import { Activity } from '@dashboard/pages/session-detail/activity';
 import { Page, PageHeader } from '@dashboard/shell/page';
 import { GitBranch, RefreshCw } from 'lucide-react';
+import { useState } from 'react';
 
 import { cp } from './answers';
 
@@ -103,6 +104,8 @@ function facts(): KeyValueItem[] {
 
 export function SessionView({ turn }: { turn: number }) {
   const session = data.session;
+  // The app keeps the turn in the route's `?turn=`; here the frame's router never changes the query, so it lives here.
+  const [selected, setSelected] = useState(turn);
   return (
     <Page>
       <PageHeader
@@ -144,8 +147,8 @@ export function SessionView({ turn }: { turn: number }) {
           <Activity
             data={data}
             groups={groups}
-            selected={turn}
-            onSelect={noop}
+            selected={selected}
+            onSelect={setSelected}
             transcriptLink={() => '#'}
             liveQuery={false}
             live={false}

@@ -1,4 +1,4 @@
-// The data of the Control Panel pictures (src/data/control-panel.json, made by scripts/make-control-panel-mock.ts)
+// The data of the Control Panel frame (src/data/control-panel.json, made by scripts/make-control-panel-mock.ts)
 // with every time moved into the visitor's zone, and the answer each API path of the app gets from it.
 import data from '@/data/control-panel.json';
 

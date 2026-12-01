@@ -120,7 +120,7 @@ export const routes: RouteMeta[] = [
     title: 'Platforms',
     description: 'What runs on macOS, and the state of the CUDA preview.',
   },
-  { path: '/panel-frame', title: 'Control Panel pictures', noindex: true },
+  { path: '/panel-frame', title: 'Portato Control Panel, example data', noindex: true },
   { path: '/404', title: 'Page not found', noindex: true },
 ];
 

@@ -181,9 +181,18 @@ ships as client script:
 | `arc/`: `button`, `hover-card`, `motion-tokens.ts`, `tooltip` | Arc free items, MIT (that folder's `LICENSE`) |
 | `arc-x/`: `copy-action`, `icon-button`, `image-tile` (with `image-card.tsx`), `picture-strip`, `picture-viewer`, `motion/use-static-motion.ts` | the Control Panel's own code, MIT |
 
-The Control Panel pictures of `/portato` (Overview, three Metrics tabs, a session, Models and Engine) are different:
-they are drawn in the browser, inside the page `/panel-frame` (`src/portato/cp/`), so their script ships in one chunk,
-`PanelViews-*.js`, which only that page loads. It holds, as client script:
+The bento island of `/` (`src/portato/BentoPlay.tsx`) plays each bento picture once as it scrolls into view. The
+pictures stay the HTML drawn at build time; the island changes which of a picture's states shows, and it draws one
+part of the app live, the value of a stat tile while it counts up, so that part ships as client script:
+
+| From `packages/dashboard/ui/src/components/` | License |
+| --- | --- |
+| `arc/`: `animated-counter`, `motion-tokens.ts` | Arc free items, MIT (that folder's `LICENSE`) |
+| `arc-x/`: `number-value` (with `parse-numeric.ts`), `swap-text`, `motion/use-entrance.ts`, `motion/use-static-motion.ts` | the Control Panel's own code, MIT |
+
+The Control Panel of `/portato`'s tour (Overview, three Metrics tabs, a session, Models and Engine) is different: it
+runs in the browser, live on example data, inside the page `/panel-frame` (`src/portato/cp/`), so its script ships in
+one chunk, `PanelViews-*.js`, which only that page loads. It holds, as client script:
 
 | From `packages/dashboard/ui/src/components/` | License |
 | --- | --- |

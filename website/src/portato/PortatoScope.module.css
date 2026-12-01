@@ -5,3 +5,13 @@
   padding: 12px;
   background: none;
 }
+
+/* A pane in a cell taller than its thread: the thread at the top, the message box at the bottom, as in the app's
+   window. 20 px is the least room between them. */
+.sheet:global(.portato)[data-fill] {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+  flex: 1;
+}

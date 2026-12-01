@@ -11,6 +11,7 @@
 }
 
 .figure {
+  position: relative;
   min-width: 0;
   margin: 0;
 }
@@ -26,6 +27,9 @@
   margin-inline: auto;
   background: var(--surface);
 }
+.figure figcaption:focus {
+  outline: none;
+}
 .box:not([data-ready]) {
   height: calc(var(--h) * 100cqw / var(--w));
 }
@@ -38,4 +42,28 @@
   display: block;
   border: 0;
   transform-origin: 0 0;
+}
+
+/* Before the frame's many controls in the tab order: shown while it has the keyboard's focus. */
+.skip {
+  position: absolute;
+  z-index: 2;
+  margin: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+.skip:not(:focus-visible) {
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

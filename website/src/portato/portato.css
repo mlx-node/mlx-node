@@ -27,10 +27,11 @@
 }
 
 /* A picture does not move. A live tile strip and the layer its hover card and viewer open in (LivePictures,
-   portal.site.tsx) move as in the app. */
-:root *:not([data-portato-live] *),
-:root *:not([data-portato-live] *)::before,
-:root *:not([data-portato-live] *)::after {
+   portal.site.tsx) move as in the app, and so does a bento picture while its play runs (BentoPlay.tsx sets
+   data-portato-play on the picture's stage for that time). */
+:root *:not([data-portato-live] *):not([data-portato-play] *),
+:root *:not([data-portato-live] *):not([data-portato-play] *)::before,
+:root *:not([data-portato-live] *):not([data-portato-play] *)::after {
   animation: none !important;
   transition: none !important;
 }

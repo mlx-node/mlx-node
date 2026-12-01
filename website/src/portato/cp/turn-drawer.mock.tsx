@@ -1,5 +1,6 @@
-// Served in place of the app's `components/turn-drawer.tsx` in the Control Panel pictures: a picture never opens the
-// turn drawer, and the drawer's dialog code stays out of the frame's script.
+// Served in place of the app's `components/turn-drawer.tsx` in the Control Panel frame: the frame never opens the
+// turn drawer (PanelViews' `viewAt` goes to no `?turn=` of the Overview, so a turn row's link is off), and the
+// drawer's dialog code stays out of the frame's script.
 import type { KeyValueItem } from '@dashboard/components/arc-x/key-value/key-value';
 import type { TurnRow } from '@dashboard/lib/types';
 import type { ReactElement } from 'react';
