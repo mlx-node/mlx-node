@@ -21261,9 +21261,12 @@ mod tests {
 
         adapter.reset_for_new_request(8).unwrap();
         assert_eq!(adapter.allocate_suffix_blocks(80).unwrap(), 10);
+        // Multi-extent allocation (10 blocks > extent=3) reclaims the 4 dead
+        // cached runway blocks first and grows 2 extents (4 -> 10) instead of
+        // jumping 4 extents (4 -> 16) while unused cache blocks sit idle.
         assert_eq!(
             pool.num_blocks(),
-            16,
+            10,
             "the pool grows again from the runway"
         );
     }

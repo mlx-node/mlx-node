@@ -1853,9 +1853,21 @@ mod stage2b1_prefill_moe_tests {
             dec.moe_batch(&x, 0).unwrap()
         };
         let diff = max_abs_diff(&fused_out, &legacy_out);
+        let max_mag = legacy_out
+            .astype(DType::Float32)
+            .unwrap()
+            .to_float32()
+            .unwrap()
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0f32, f32::max);
+        // Allow up to 1 BF16 ULP at the output's magnitude (e.g. 0.0625 on [8, 16))
+        // because non-NAX Apple Silicon SIMD vs MLX gather_qmm accumulate in
+        // different orders.
+        let tol = (max_mag * 0.008).max(0.065);
         assert!(
-            diff < 0.04,
-            "Qwen4PrefillMoe vs legacy moe_batch M={m} max_abs_diff={diff}"
+            diff <= tol,
+            "Qwen4PrefillMoe vs legacy moe_batch M={m} max_abs_diff={diff} max_mag={max_mag} tol={tol}"
         );
 
         // 2. Permuted `slot_table` produces identical bits to physical-ID routing,
