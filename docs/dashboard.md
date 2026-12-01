@@ -1440,18 +1440,19 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     keeps the panel open with focus on the button, and the message cells dim during the run. The use has no `~` only
     when no answer or compaction runs, the page has a count and the route's `measured` is true
     (`usedApprox = turn ∨ compaction ∨ ¬counted ∨ ¬measured`). A count stored on an answer's step is written before
-    the answer's last reply (0-65 % low on real sessions) and is not measured; mlx-agent v0.3.9 stamps its measured
-    count, the one the `session/prompt` reply gives, on the stored `turn_completed` (`_meta.totalTokens`, only when
-    above 0), and after a load (`noReplay`) the agent restarts from the newest count it stored (an estimate when a
-    later line or a rewind marker comes after that end). A live line's `_meta.totalTokens` moves the count only while
+    the answer's last reply (0-65 % low on real sessions) and is not measured. mlx-agent v0.3.10 stamps the
+    `session/prompt` reply's count on the stored `turn_completed` (`_meta.totalTokens`, only when above 0): measured
+    after an answer, its estimate after a stop, a failure, a turn cap or a `!cmd` turn. It stamps a finished
+    compaction's `auto_compact_completed` with its `tokens_after` too. After a load (`noReplay`) the agent restarts
+    from the newest count it stored (an estimate when a later line or a rewind marker comes after that end). A live line's `_meta.totalTokens` moves the count only while
     a turn or a wake runs, or when it is a `turn_completed` (`countsMove` and `countedEnd` in
     `src/chat/agent/agent-host.ts`): the advertise the agent sends after a load carries that restart value.
   - The 200-cell grid (`role="img"`, "Context window of {model}; …", the cell size in a tooltip) with the legend beside
     it, parts in order: System prompt, Tools (n), Files and memory (`--model-2`, drawn when above 0), Summary
     (`--model-6`, drawn when a summary item exists), Messages (the use minus the other four), In the draft (hatched),
     Free; then the key and one status line (compacting, past, near, or "Last compacted at 12:04 · ~218K → ~30.5K
-    tokens", with " · summary ~4.2K tokens" when the compaction told its summary's size, mlx-agent v0.3.9). System, tools, files and summary keep their sizes and Messages takes the rest; above the use the four
-    scale down to it. Files and memory and Messages open a disclosure under their legend row (closed by default; the
+    tokens", with " · summary ~4.2K tokens" when the compaction told its summary's size, mlx-agent v0.3.9+). System,
+    tools, files and summary keep their sizes and Messages takes the rest; above the use the four scale down to it. Files and memory and Messages open a disclosure under their legend row (closed by default; the
     row's label is the button, described by the row's size and share, its focus lights the part; a chevron turn and a
     fade, none under reduced motion): Rules and AGENTS.md, Skills and workflows, MCP servers; and User messages,
     Attachments, Pictures (n), Assistant replies, Thinking, Tool calls (n), Tool results (n), Background events,
@@ -1493,13 +1494,16 @@ The page is `ui/src/pages/chat.tsx` plus `ui/src/pages/chat/`.
     any new count line, a model change, a finished compaction, a rewind's cut, and the agent's unload. A measured count
     wins over the agent's own `used` (its restart value right after a load).
   - Stored turn end (mlx-agent v0.3.9+; `endUsed` of the session detail, `endCount` in `src/chat/context-sources.ts`):
-    the newest `turn_completed`'s `_meta.totalTokens`, none when a rewind marker comes after it. It holds by the
+    the newest `turn_completed`'s `_meta.totalTokens`, none when a finished compaction (`auto_compact_completed`) or a
+    rewind marker comes after it: the history changed since. After a compaction the cold use is then the last stored
+    count, the compaction's own `tokens_after`, an estimate, until the next answered turn ends. The record and the
+    trace rows do not hold after a finished compaction either (their "nothing after" rule). It holds by the
     trace count's turn rules below (a stored end with `end_turn`, `max_tokens` or `refusal`, no `agentStopped`, not
     a copy, the conversation's model case aside) and the record's "nothing after" rule; it then wins over the record.
     A session written by an older agent has none, and the record and trace rows stand as before.
   - Context record: `~/.mlx-node/chat/context/<id>.json` (`src/chat/context-record.ts`), mode 0600, written whole
     through a temp file at each user turn's end, after one soft `_x.ai/session/info`. Since mlx-agent v0.3.9 its count
-    repeats the stored turn end's; it stays the count of sessions written before that, and the only cold source of the
+    repeats an answered stored turn end's; it stays the count of sessions written before that, and the only cold source of the
     agent's system, tools and threshold split. The count is the `session/prompt`
     reply's `_meta.totalTokens`, taken only when the reply ended on the model's own answer (`stopReason` `end_turn`,
     `max_tokens` or `refusal`, no `_meta.cancellationCategory`; `endsOnAnswer` in `src/chat/acp/messages.ts`) and

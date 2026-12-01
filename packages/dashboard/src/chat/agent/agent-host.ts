@@ -5263,7 +5263,10 @@ function countsMove(session: HostSession): boolean {
   return (session.turn !== null && session.turn.phase !== 'starting') || session.wake !== null;
 }
 
-/** A turn end's count is the agent's measured one (mlx-agent v0.3.9+), also when it lands after the turn's reply. */
+/**
+ * A turn end's count is the agent's current one (mlx-agent v0.3.10: measured after an answer, its estimate after any
+ * other end), also when it lands after the turn's reply.
+ */
 function countedEnd(line: UpdateLine): boolean {
   return line.xai && line.update.sessionUpdate === 'turn_completed';
 }

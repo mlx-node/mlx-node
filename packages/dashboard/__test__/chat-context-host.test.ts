@@ -778,7 +778,7 @@ describe('the session folder and the engine’s trace rows', () => {
 
   // Mutations: seed from the record only → the cold use is not measured; read signals.json after the guess → 85; take
   // the folder's summary first → the older summary's 25.
-  it('mlx-agent v0.3.9, cold with no record: the turn end’s count, the threshold of signals.json, the compaction’s summary', async () => {
+  it('mlx-agent v0.3.10, cold with no record: the turn end’s count, the threshold of signals.json, the compaction’s summary', async () => {
     const fake = fakeService('chat-basic', {
       mutate: (scenario) => {
         measured(44_094, 44_111, 1_615)(scenario);
@@ -816,7 +816,8 @@ describe('the session folder and the engine’s trace rows', () => {
       await until(() => !after.busyConversations().includes(id), 5_000);
       await after.close();
       const last = fake.restart();
-      expect(await last.context(id)).toMatchObject({ measured: false, parts: { summaryTokens: 4_210 } });
+      // The compaction's own count stands, an estimate: never the 45,726 the turn end measured before it.
+      expect(await last.context(id)).toMatchObject({ used: 9_000, measured: false, parts: { summaryTokens: 4_210 } });
     } finally {
       await fake.close();
     }

@@ -51,8 +51,9 @@ export interface ParsedUpdates {
   /** The last `_meta.totalTokens` of the file: the conversation's current context in tokens; null when none. */
   contextUsed: number | null;
   /**
-   * `_meta.totalTokens` of the newest `turn_completed` (mlx-agent v0.3.9+: the agent's measured count, the one its
-   * `session/prompt` reply gave); null when that line has none or a rewind marker comes after it.
+   * `_meta.totalTokens` of the newest `turn_completed` (mlx-agent v0.3.10+: the agent's measured count after an
+   * answer, its estimate after any other end); null when that line has none, or a finished compaction or a rewind
+   * marker comes after it.
    */
   endUsed: number | null;
 }
@@ -2465,6 +2466,7 @@ export class TranscriptReducer {
         const end = readCompaction(update);
         if (end === null || end.kind === 'started') break;
         if (end.kind === 'completed') {
+          this.endUsed = null;
           // The lines after a compaction can keep the old count until the next answer: a lower count here wins now.
           if (end.tokensAfter !== null && this.contextUsed !== null && end.tokensAfter < this.contextUsed) {
             this.contextUsed = end.tokensAfter;

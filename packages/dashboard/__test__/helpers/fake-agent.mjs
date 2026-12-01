@@ -1160,6 +1160,11 @@ async function handle(message) {
   }
 }
 
+// v0.3.10 stamps a finished compaction's count, `tokens_after`, as `_meta.totalTokens` (none when 0).
+function compactedCount(after) {
+  return after > 0 ? { totalTokens: after } : {};
+}
+
 // `_x.ai/compact_conversation` (Compact now), as the agent runs it with no turn: no `auto_compact_started`; on success
 // one stored `auto_compact_completed` (no elapsed time, no preview), then `{}`; a failure or a `session/cancel` is a
 // JSON-RPC error whose `data.kind` names it. The scenario's `compactNow` holds it until `holdOn` exists or `ms`
@@ -1202,6 +1207,7 @@ async function compactNow(id, params) {
       ...(typeof c.summaryTokens === 'number' ? { summary_tokens: c.summaryTokens } : {}),
     },
     true,
+    compactedCount(c.tokensAfter ?? 9_000),
   );
   session.used = c.tokensAfter ?? 9_000;
   reply(id, {});
@@ -3129,6 +3135,7 @@ async function runPrompt(id, params) {
             summary_preview: null,
           },
           true,
+          compactedCount(c.tokensAfter ?? 31_204),
         );
       continue;
     }
@@ -3525,8 +3532,8 @@ async function runPrompt(id, params) {
       update(session, 'model_changed', { model_id: step.modelChanged }, true);
     } else if (step.turnCompleted !== undefined) {
       // A turn the agent gave up on (after `retry_state` `failed`) stores `stop_reason` "error" with its words and kind.
-      // `stopReason`: any other stored end (`end_turn` when unset). `totalTokens`: the measured count v0.3.9 stamps on
-      // the end as `_meta.totalTokens` (none when unset, as before v0.3.9).
+      // `stopReason`: any other stored end (`end_turn` when unset). `totalTokens`: the count the agent stamps on the end
+      // as `_meta.totalTokens` (none when unset, as before v0.3.9).
       const failed = step.turnCompleted.agentResult;
       const endCount = step.turnCompleted.totalTokens;
       update(

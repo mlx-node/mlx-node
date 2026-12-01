@@ -814,7 +814,7 @@ describe.skipIf(BIN === undefined)('Work workflows on the real agent', () => {
       const id = await session(fake);
       const first = await start(fake, id, `${MARK} one: answer one.${PAD}`).done;
       expect(first.outcome).toBe('completed');
-      // v0.3.9: the stored turn end carries the measured count its reply gave.
+      // v0.3.10: the stored end of an answered turn carries the measured count its reply gave.
       expect(first.totalTokens).toBe(USED + DEFAULT_OUTPUT_TOKENS);
       const endUsed = (): number | null => {
         const file = listFiles(fake.agentHome).find((f) => f.includes(id) && f.endsWith('updates.jsonl'));
@@ -898,6 +898,19 @@ describe.skipIf(BIN === undefined)('Work workflows on the real agent', () => {
         return file === undefined ? null : historyParts(readFileSync(join(fake.agentHome, file), 'utf8')).summary;
       };
       await until(() => historySummary() === summaryTokens, AGENT_WAIT_MS);
+      // v0.3.10: the stored compaction end carries its count, `tokens_after`.
+      const storedCompaction = (): Json | null => {
+        const file = folder('updates.jsonl');
+        if (file === undefined) return null;
+        for (const text of readFileSync(join(fake.agentHome, file), 'utf8').split('\n')) {
+          if (!text.includes('auto_compact_completed')) continue;
+          const params = (JSON.parse(text) as Json).params as Json;
+          if ((params.update as Json).sessionUpdate === 'auto_compact_completed') return params;
+        }
+        return null;
+      };
+      await until(() => storedCompaction() !== null, AGENT_WAIT_MS);
+      expect((storedCompaction()!._meta as Json).totalTokens).toBe(tokensAfter);
       // v0.3.9: signals.json names the threshold the agent resolved for the session.
       const signals = folder('signals.json');
       expect(signals).toBeDefined();
