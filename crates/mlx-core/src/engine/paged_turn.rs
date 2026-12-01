@@ -2703,6 +2703,7 @@ mod tests {
                     public_raw_text: None,
                     cached_tokens: 0,
                     performance: args.performance,
+                    prompt_parts: None,
                 })
             }
         }
