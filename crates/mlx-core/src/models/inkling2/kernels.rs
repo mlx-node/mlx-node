@@ -63,6 +63,7 @@ pub(crate) fn metal_is_available() -> bool {
 }
 
 /// Cached Metal NAX (Apple10/M5+) availability (static hardware capability).
+#[cfg(target_os = "macos")]
 #[inline]
 pub(crate) fn metal_is_nax_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
