@@ -972,7 +972,7 @@ impl crate::models::qwen3_5::paged_forward::PrefillTarget<DecoderLayer> for Qwen
     }
 
     fn use_store_epilogue(&self) -> bool {
-        !self.is_moe()
+        !self.is_moe() && !crate::accelerator::cuda_ops_available()
     }
 }
 

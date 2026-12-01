@@ -40,14 +40,21 @@ use crate::transformer::KVCache;
 pub(crate) const PREFILL_STEP_SIZE: i64 = 2048;
 
 /// Rows one Qwen3.5 paged prefill chunk feeds: `MLX_PAGED_PREFILL_CHUNK_SIZE`
-/// capped at the step, like Splash `ExecutionLimits::prefillTokenBudget`. The
-/// memory plan prices chunks of at most the step; a longer one overruns it.
+/// capped at the backend's paged prefill row cap (4096 on CUDA, 2048 on
+/// Metal/Splash).
 pub(crate) fn paged_prefill_chunk_rows() -> usize {
-    capped_paged_prefill_chunk_rows(crate::array::paged_prefill_chunk_size())
+    let step =
+        mlx_paged_attn::prefill_plan::max_prefill_rows(crate::accelerator::cuda_ops_available())
+            as usize;
+    capped_paged_prefill_chunk_rows_with_step(crate::array::paged_prefill_chunk_size(), step)
 }
 
+#[cfg(test)]
 pub(crate) fn capped_paged_prefill_chunk_rows(configured: i32) -> usize {
-    let step = PREFILL_STEP_SIZE as usize;
+    capped_paged_prefill_chunk_rows_with_step(configured, PREFILL_STEP_SIZE as usize)
+}
+
+pub(crate) fn capped_paged_prefill_chunk_rows_with_step(configured: i32, step: usize) -> usize {
     if configured > 0 {
         (configured as usize).min(step)
     } else {
@@ -623,5 +630,9 @@ mod tests {
         assert_eq!(capped_paged_prefill_chunk_rows(8192), 2048);
         assert_eq!(capped_paged_prefill_chunk_rows(2048), 2048);
         assert_eq!(capped_paged_prefill_chunk_rows(1024), 1024);
+        assert_eq!(capped_paged_prefill_chunk_rows_with_step(0, 4096), 4096);
+        assert_eq!(capped_paged_prefill_chunk_rows_with_step(8192, 4096), 4096);
+        assert_eq!(capped_paged_prefill_chunk_rows_with_step(4096, 4096), 4096);
+        assert_eq!(capped_paged_prefill_chunk_rows_with_step(2048, 4096), 2048);
     }
 }

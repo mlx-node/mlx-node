@@ -396,6 +396,101 @@ pub(crate) fn pack_short_conv_state(
     let hist = geom.conv_history as usize;
     let kv_elems = hist * geom.kv_dim as usize;
     let hidden_elems = hist * geom.hidden_size as usize;
+
+    // On CUDA, batch-copy all 4*N BF16 conv state tensors in ONE pinned GPU-gathered
+    // D2H transfer without calling `to_uint16_native()` (which calls
+    // `move_to_unified_memory` 192x and migrates live GPU state buffers to host).
+    if cfg!(target_endian = "little") && crate::accelerator::cuda_ops_available() {
+        let total_tensors = conv.visits.len().saturating_mul(4);
+        let mut bf16_arrays: Vec<MxArray> = Vec::with_capacity(total_tensors);
+        let mut dst_offsets: Vec<usize> = Vec::with_capacity(total_tensors);
+        let mut nbytes: Vec<usize> = Vec::with_capacity(total_tensors);
+        let mut cursor = 0usize;
+        let mut stage_bf16 =
+            |arr: &MxArray, expected_elems: usize| -> std::result::Result<(), String> {
+                let dt = arr
+                    .dtype()
+                    .map_err(|e| format!("Inkling2 ShortConv dtype failed: {e}"))?;
+                let bf16 = if dt == DType::BFloat16 {
+                    arr.clone()
+                } else {
+                    arr.astype(DType::BFloat16)
+                        .map_err(|e| format!("Inkling2 ShortConv cast to bf16 failed: {e}"))?
+                };
+                let actual_elems = bf16
+                    .size()
+                    .map_err(|e| format!("Inkling2 ShortConv size failed: {e}"))?;
+                if actual_elems != expected_elems as u64 {
+                    return Err(format!(
+                        "Inkling2 ShortConv element count {actual_elems} != {expected_elems}"
+                    ));
+                }
+                let byte_len = expected_elems
+                    .checked_mul(2)
+                    .ok_or_else(|| "Inkling2 ShortConv buffer overflow".to_string())?;
+                let next_cursor = cursor
+                    .checked_add(byte_len)
+                    .filter(|&end| end <= conv_buf.len())
+                    .ok_or_else(|| "Inkling2 ShortConv buffer overflow".to_string())?;
+                bf16_arrays.push(bf16);
+                dst_offsets.push(cursor);
+                nbytes.push(byte_len);
+                cursor = next_cursor;
+                Ok(())
+            };
+        for visit in &conv.visits {
+            stage_bf16(&visit.k, kv_elems)?;
+            stage_bf16(&visit.v, kv_elems)?;
+            stage_bf16(&visit.attn_post, hidden_elems)?;
+            stage_bf16(&visit.mlp_post, hidden_elems)?;
+        }
+        if cursor != conv_buf.len() {
+            return Err(format!(
+                "Inkling2 ShortConv packed bytes {cursor} != expected {}",
+                conv_buf.len()
+            ));
+        }
+
+        let pending: Vec<&MxArray> = bf16_arrays
+            .iter()
+            .filter(|arr| !arr.is_available())
+            .collect();
+        if !pending.is_empty() {
+            MxArray::eval_arrays(&pending)
+                .map_err(|e| format!("Inkling2 ShortConv eval failed: {e}"))?;
+        }
+
+        let srcs: Vec<*const mlx_sys::mlx_array> = bf16_arrays
+            .iter()
+            .map(|arr| arr.as_raw_ptr() as *const mlx_sys::mlx_array)
+            .collect();
+        let src_offsets = vec![0usize; srcs.len()];
+        let dst_base = conv_buf.as_mut_ptr();
+        let host_dsts: Vec<*mut std::ffi::c_void> = dst_offsets
+            .iter()
+            .map(|&off| {
+                // SAFETY: every `[off..off + byte_len)` window is disjoint and within `conv_buf`.
+                unsafe { dst_base.add(off) as *mut std::ffi::c_void }
+            })
+            .collect();
+
+        // SAFETY: `bf16_arrays` keeps every evaluated MLX array live and `conv_buf` stays
+        // exclusively borrowed through completion of this synchronized D2H batch copy.
+        let ok = unsafe {
+            mlx_sys::mlx_cuda_kv_copy_d2h_batch(
+                srcs.as_ptr(),
+                src_offsets.as_ptr(),
+                host_dsts.as_ptr(),
+                nbytes.as_ptr(),
+                srcs.len(),
+            )
+        };
+        if ok {
+            return Ok(Arc::new(conv_buf));
+        }
+        // Fallback below handles non-row-contiguous views or unavailable fast path.
+    }
+
     let mut cursor = 0usize;
     let mut write_bf16 =
         |arr: &MxArray, expected_elems: usize| -> std::result::Result<(), String> {

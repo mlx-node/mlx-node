@@ -547,9 +547,12 @@ impl Inkling2MoE {
         let act_dtype = x.dtype()?;
 
         // 0. Fast CUDA SM >= 8.0 Tensor Core MoE (`moe_forward_cuda`): runs router + top-8 +
-        //    grouped `gate_up` + SiTU(4, 25) + grouped `down` + combine in CUDA, returning `[T, D]`
-        //    BF16 directly into the ragged/tree `ffn_post_conv` + residual + tape epilogue below
-        //    (`post_conv_w: None` handles N=1, N>1 ragged batches, and verify trees uniformly).
+        //    grouped `gate_up` + SiTU(4, 25) + grouped `down` + combine in CUDA. For single-
+        //    sequence non-tree calls (`N == 1`, `tree_rows == None`) with matching BF16/F32
+        //    shapes, fuses `ffn_post_conv` + residual + history update (+ optional pre-conv tape)
+        //    directly inside `moe_forward_cuda` (0-ULP identical to `ink2_sconv_k4_ragged_cuda`,
+        //    saving 48 kernel/primitive dispatches and DRAM round-trips per wave); multi-lane
+        //    batches and verify trees keep `post_conv_w: None` and run the ragged/tree epilogue.
         if crate::kernels::inkling2::sm80_available()
             && act_dtype == DType::BFloat16
             && (1..=65535).contains(&t)
@@ -569,43 +572,78 @@ impl Inkling2MoE {
             if let (Some((gu, gu_mode)), Some((dn, dn_mode))) = (
                 gu_classified,
                 super::cuda_forward::classify_cuda_moe_proj(&self.down_proj, false)?,
-            ) && let Some(moe_res) = crate::kernels::inkling2::moe_forward_cuda(
-                &crate::kernels::inkling2::MoeForwardParams {
-                    x,
-                    router_w: &self.router_weight_f32,
-                    router_bias: self.router_bias_f32.as_ref(),
-                    gu_w: gu.get_weight(),
-                    gu_scales: gu.get_scales(),
-                    gu_biases: gu.get_biases(),
-                    gu_outer_scale: gu.outer_scale(),
-                    gu_mode,
-                    gu_interleaved: self.gate_up_interleaved,
-                    dn_w: dn.get_weight(),
-                    dn_scales: dn.get_scales(),
-                    dn_biases: dn.get_biases(),
-                    dn_outer_scale: dn.outer_scale(),
-                    dn_mode,
-                    route_scale: self.route_scale as f32,
-                    post_conv_w: None,
-                    hist_in: None,
-                    residual: None,
-                    conv_taps: None,
-                    update_hist: false,
-                    emit_pre_conv: false,
-                },
-            )? {
-                return super::short_conv::fused_short_conv_ragged_residual_taped_tree(
-                    &moe_res.y,
-                    &self.post_conv,
-                    None,
-                    residual,
-                    None,
-                    mlp_post_histories,
-                    cu_seqlens_q,
-                    cu_seqlens_arr,
-                    mlp_post_tapes,
-                    tree_rows,
-                );
+            ) {
+                let fuse_post_conv = mlp_post_histories.len() == 1
+                    && tree_rows.is_none()
+                    && cu_seqlens_q.len() == 2
+                    && cu_seqlens_q[0] == 0
+                    && cu_seqlens_q[1] == t as usize
+                    && self.post_conv.dtype()? == DType::Float32
+                    && self.post_conv.shape()?.as_ref() == [d, 4]
+                    && mlp_post_histories[0].dtype()? == DType::BFloat16
+                    && mlp_post_histories[0].shape()?.as_ref() == [3, d]
+                    && residual.is_none_or(|r| {
+                        r.dtype().ok() == Some(DType::BFloat16)
+                            && r.shape().ok().as_deref() == Some(&[t, d])
+                    });
+                let record_tape = fuse_post_conv && mlp_post_tapes.is_some();
+                if let Some(moe_res) = crate::kernels::inkling2::moe_forward_cuda(
+                    &crate::kernels::inkling2::MoeForwardParams {
+                        x,
+                        router_w: &self.router_weight_f32,
+                        router_bias: self.router_bias_f32.as_ref(),
+                        gu_w: gu.get_weight(),
+                        gu_scales: gu.get_scales(),
+                        gu_biases: gu.get_biases(),
+                        gu_outer_scale: gu.outer_scale(),
+                        gu_mode,
+                        gu_interleaved: self.gate_up_interleaved,
+                        dn_w: dn.get_weight(),
+                        dn_scales: dn.get_scales(),
+                        dn_biases: dn.get_biases(),
+                        dn_outer_scale: dn.outer_scale(),
+                        dn_mode,
+                        route_scale: self.route_scale as f32,
+                        post_conv_w: fuse_post_conv.then_some(&self.post_conv),
+                        hist_in: if fuse_post_conv {
+                            mlp_post_histories.first().map(|h| &**h)
+                        } else {
+                            None
+                        },
+                        residual: if fuse_post_conv { residual } else { None },
+                        conv_taps: None,
+                        update_hist: fuse_post_conv,
+                        emit_pre_conv: record_tape,
+                    },
+                )? {
+                    if fuse_post_conv {
+                        if let Some(tapes) = mlp_post_tapes
+                            && let Some(slot) = tapes.first_mut()
+                            && let Some(pre_conv) = moe_res.pre_conv
+                        {
+                            **slot = Some(super::short_conv::StreamShortConvTape {
+                                hist_before: mlp_post_histories[0].clone(),
+                                rows: pre_conv,
+                            });
+                        }
+                        if let Some(h) = moe_res.hist {
+                            *mlp_post_histories[0] = h;
+                        }
+                        return Ok(moe_res.y);
+                    }
+                    return super::short_conv::fused_short_conv_ragged_residual_taped_tree(
+                        &moe_res.y,
+                        &self.post_conv,
+                        None,
+                        residual,
+                        None,
+                        mlp_post_histories,
+                        cu_seqlens_q,
+                        cu_seqlens_arr,
+                        mlp_post_tapes,
+                        tree_rows,
+                    );
+                }
             }
         }
 

@@ -1,7 +1,7 @@
 //! Complete CUDA fast backbone for Inkling-2-Mini.
 //!
 //! Wires all 8 Wave 2 CUDA primitives into one clean forward pass supporting:
-//! - Linear chunked prefill (`CUDA_PREFILL_CHUNK = 1024`, matching SWA `ring_cap = 2048`)
+//! - Linear chunked prefill (`CUDA_PREFILL_CHUNK = 4096`, matching SWA `ring_cap = 5120`)
 //!   wrapped in [`CudaGraphsGuard::disable_for_prefill`]
 //! - Single-token AR decode (`T = 1`, zero host syncs on `ids_arr`, stable SWA ring pointers)
 //! - Speculative linear & tree verification (`T <= 16`, `CudaTreeInputs` + `Inkling2ShortConvTape`)
@@ -20,7 +20,7 @@ use crate::kernels::inkling2::{
     block_attn_res_norm_cuda, embed_rmsnorm_cuda, kv_conv_prep_store_cuda, lm_head_softcap_cuda,
     loop_blend_rms_norm_cuda, loop_ctrl_norm_cuda, loop_pair_rms_norm_cuda,
     loop_up_blend_rms_norm_cuda, moe_forward_cuda, sconv_k4_residual_cuda, sdpa_few_cuda,
-    sdpa_prefill_cuda,
+    sdpa_prefill_cuda, sm80_available, small_bf16_proj_cuda,
 };
 use crate::models::quantized_linear::{
     DEFAULT_QUANT_MODE, LinearProj, MXFP8_MODE, NVFP4_MODE, QuantizedSwitchLinear,
@@ -40,8 +40,10 @@ use super::short_conv::{
     Inkling2ShortConvTape, StreamShortConvTape, VisitShortConvState, VisitShortConvTape,
 };
 
-/// Prefill chunk size matching SWA `ring_cap = 2048` (`1024` window + `1024` chunk tokens).
-pub(crate) const CUDA_PREFILL_CHUNK: usize = 1024;
+/// Prefill chunk size matching SWA `ring_cap = 5120` (`1024` window + `4096` chunk tokens).
+/// At 4096 tokens, each of the 128 MoE experts sees ~256 tokens/chunk on average,
+/// moving Blackwell `sm_121a` FP4/INT8/FP8 MoE squarely into the compute-bound regime.
+pub(crate) const CUDA_PREFILL_CHUNK: usize = 4096;
 
 static INKLING2_CUDA_PROFILE: OnceLock<bool> = OnceLock::new();
 
@@ -355,11 +357,13 @@ fn slice_stream_2d(stacked: &MxArray, idx: i64, t: i64, d: i64) -> Result<MxArra
 
 /// Run LoopController + sublayer RMSNorm on CUDA:
 /// - `t_usize <= 16` (decode & verify tree): single-launch fused `loop_ctrl_norm_cuda`.
-/// - `t_usize > 16` (prefill): `loop_pair_rms_norm_cuda` -> cuBLAS `h = pair @ down_proj_t` ->
-///   fused `loop_up_blend_rms_norm_cuda` (eliminating the `[G, T, 2*D]` `gf` DRAM intermediate
-///   and second cuBLAS launch for BF16 weights on SM >= 8.0), falling back cleanly to
-///   `gf = h @ gain_forget_proj_t` -> `loop_blend_rms_norm_cuda` when declined (e.g. FP32
-///   loop controller weights via `MLX_INKLING2_LOOP_BF16=0`).
+/// - `t_usize > 16` (prefill, BF16 weights on SM >= 8.0, standard eps & D <= 2304):
+///   fused 2-stage `loop_ctrl_norm_cuda` (`ink2_loop_pair_norm_down_mma_cuda` ->
+///   tuned TILE_T=8 `ink2_loop_up_blend_rms_norm_cuda`), eliminating BOTH the
+///   `[G, T, 2*D]` `pair` AND `[G, T, 2*D]` `gf` DRAM intermediates!
+/// - Other prefill shapes/dtypes (e.g. FP32 loop controller weights via
+///   `MLX_INKLING2_LOOP_BF16=0`): `loop_pair_rms_norm_cuda` -> cuBLAS `down_proj` ->
+///   `loop_up_blend_rms_norm_cuda` / `loop_blend_rms_norm_cuda`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_cuda_loop_ctrl_norm(
     dest: &MxArray,
@@ -376,6 +380,31 @@ pub(super) fn run_cuda_loop_ctrl_norm(
 ) -> Result<Option<MxArray>> {
     if t_usize > 16 && (g_count == 3 || (g_count == 1 && squeeze_g1)) {
         let w_dtype = down_proj_t.dtype()?;
+        if w_dtype == DType::BFloat16
+            && gain_forget_proj_t.dtype()? == DType::BFloat16
+            && down_w.dtype()? == DType::BFloat16
+            && gain_forget_w.dtype()? == DType::BFloat16
+            && (norm_eps - ATTN_RES_EPS).abs() <= 1e-9
+            && sm80_available()
+        {
+            let d = *dest.shape()?.last().unwrap_or(&0);
+            if (16..=2304).contains(&d)
+                && (d & 15) == 0
+                && t_usize.div_ceil(8) <= 65535
+                && let Some(out) = loop_ctrl_norm_cuda(
+                    dest,
+                    msg,
+                    down_w,
+                    gain_forget_w,
+                    norm_w,
+                    norm_eps,
+                    g_count,
+                    squeeze_g1,
+                )?
+            {
+                return Ok(Some(out));
+            }
+        }
         if (w_dtype == DType::BFloat16 || w_dtype == DType::Float32)
             && gain_forget_proj_t.dtype()? == w_dtype
         {
@@ -383,7 +412,15 @@ pub(super) fn run_cuda_loop_ctrl_norm(
             if let Some(pair) =
                 loop_pair_rms_norm_cuda(dest, msg, g_count, ATTN_RES_EPS, out_is_bf16)?
             {
-                let h = pair.matmul(down_proj_t)?;
+                let h = if out_is_bf16 && t_usize >= 17 {
+                    if let Some(proj) = small_bf16_proj_cuda(&pair, down_w)? {
+                        proj
+                    } else {
+                        pair.matmul(down_proj_t)?
+                    }
+                } else {
+                    pair.matmul(down_proj_t)?
+                };
                 if let Some(out) = loop_up_blend_rms_norm_cuda(
                     dest,
                     msg,
@@ -395,7 +432,15 @@ pub(super) fn run_cuda_loop_ctrl_norm(
                 )? {
                     return Ok(Some(out));
                 }
-                let gf = h.matmul(gain_forget_proj_t)?;
+                let gf = if out_is_bf16 && t_usize >= 17 {
+                    if let Some(proj) = small_bf16_proj_cuda(&h, gain_forget_w)? {
+                        proj
+                    } else {
+                        h.matmul(gain_forget_proj_t)?
+                    }
+                } else {
+                    h.matmul(gain_forget_proj_t)?
+                };
                 if let Some(out) =
                     loop_blend_rms_norm_cuda(dest, msg, &gf, norm_w, g_count, norm_eps)?
                 {
@@ -445,25 +490,40 @@ fn forward_cuda_visit(
     visit_cache.ensure_capacity_for(t_usize)?;
     let write_offset = visit_cache.write_offset();
 
-    // 1. Optional cross-pass message read `[4, T, D]` FP32 (core passes 1 & 2, 1 CUDA launch).
+    // 1. Optional cross-pass message read `[4, T, D]` (core passes 1 & 2, 1 CUDA launch).
+    //    Prefill (T > 16) outputs BF16 via `inkling2_block_attn_res` (halving 8+ GB DRAM
+    //    across msgs/dest write + K1/K3 reads); decode/verify (T <= 16) stays exact FP32.
     let messages = match (bank_sources, &layer.loop_ctrl) {
         (Some(bank), Some(ctrl)) => {
             let t0 = profile.is_some().then(Instant::now);
             let bank_refs: Vec<&MxArray> = bank.iter().collect();
-            let msgs = block_attn_res_norm_cuda(
-                &bank_refs,
-                &ctrl.msg_queries,
-                None,
-                ATTN_RES_EPS,
-                false,
-            )?
-            .ok_or_else(|| {
-                Error::from_reason(format!(
-                    "forward_cuda_visit(phys={}): block_attn_res_norm_cuda declined cross-pass bank (n={})",
-                    layer.phys_idx,
-                    bank_refs.len()
-                ))
-            })?;
+            let msgs = if t_usize > 16 {
+                super::kernels::inkling2_block_attn_res(
+                    &bank_refs,
+                    None,
+                    &ctrl.msg_queries,
+                    None,
+                    ATTN_RES_EPS,
+                    ATTN_RES_EPS,
+                    false,
+                    DType::BFloat16,
+                )?
+            } else {
+                block_attn_res_norm_cuda(
+                    &bank_refs,
+                    &ctrl.msg_queries,
+                    None,
+                    ATTN_RES_EPS,
+                    false,
+                )?
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "forward_cuda_visit(phys={}): block_attn_res_norm_cuda declined cross-pass bank (n={})",
+                        layer.phys_idx,
+                        bank_refs.len()
+                    ))
+                })?
+            };
             if let (Some(prof), Some(started)) = (profile.as_deref_mut(), t0) {
                 CudaStageProfile::finish_stage(&mut prof.attn_res_us, started, &[&msgs])?;
             }
@@ -483,19 +543,32 @@ fn forward_cuda_visit(
         if let Some((ref msgs, ctrl)) = messages {
             // Core pass > 0: 1 launch for attn_dest + 1 launch for batched G=3 loop_ctrl_norm!
             let t0 = profile.is_some().then(Instant::now);
-            let attn_dest = block_attn_res_norm_cuda(
-                &sources,
-                q_res,
-                None,
-                ATTN_RES_EPS,
-                layer.is_local,
-            )?
-            .ok_or_else(|| {
-                Error::from_reason(format!(
-                    "forward_cuda_visit(phys={}): block_attn_res_norm_cuda declined attn_dest",
-                    layer.phys_idx
-                ))
-            })?;
+            let attn_dest = if t_usize > 16 {
+                super::kernels::inkling2_block_attn_res(
+                    &sources,
+                    None,
+                    q_res,
+                    None,
+                    ATTN_RES_EPS,
+                    layer.rms_norm_eps,
+                    layer.is_local,
+                    DType::BFloat16,
+                )?
+            } else {
+                block_attn_res_norm_cuda(
+                    &sources,
+                    q_res,
+                    None,
+                    ATTN_RES_EPS,
+                    layer.is_local,
+                )?
+                .ok_or_else(|| {
+                    Error::from_reason(format!(
+                        "forward_cuda_visit(phys={}): block_attn_res_norm_cuda declined attn_dest",
+                        layer.phys_idx
+                    ))
+                })?
+            };
             if let (Some(prof), Some(started)) = (profile.as_deref_mut(), t0) {
                 CudaStageProfile::finish_stage(&mut prof.attn_res_us, started, &[&attn_dest])?;
             }
@@ -886,14 +959,26 @@ fn forward_cuda_visit(
 
     let x_mlp = if let Some((ref msgs, ctrl)) = messages {
         let t0 = profile.is_some().then(Instant::now);
-        let dest_mlp =
+        let dest_mlp = if t_usize > 16 {
+            super::kernels::inkling2_block_attn_res(
+                &mlp_sources,
+                None,
+                &layer.ffn_res_query,
+                None,
+                ATTN_RES_EPS,
+                layer.rms_norm_eps,
+                true,
+                DType::BFloat16,
+            )?
+        } else {
             block_attn_res_norm_cuda(&mlp_sources, &layer.ffn_res_query, None, ATTN_RES_EPS, true)?
                 .ok_or_else(|| {
                     Error::from_reason(format!(
                         "forward_cuda_visit(phys={}): block_attn_res_norm_cuda declined mlp_dest",
                         layer.phys_idx
                     ))
-                })?;
+                })?
+        };
         if let (Some(prof), Some(started)) = (profile.as_deref_mut(), t0) {
             CudaStageProfile::finish_stage(&mut prof.attn_res_us, started, &[&dest_mlp])?;
         }
@@ -1528,7 +1613,7 @@ impl Inkling2Inner {
 
     /// Chunked CUDA prefill over `prompt_tokens`, wrapped in [`CudaGraphsGuard::disable_for_prefill`].
     ///
-    /// Processes `CUDA_PREFILL_CHUNK = 1024` tokens per chunk (matching SWA `ring_cap = 2048`),
+    /// Processes `CUDA_PREFILL_CHUNK = 4096` tokens per chunk (matching SWA `ring_cap = 5120`),
     /// skips LM head on intermediate chunks, evaluates KV + conv state cleanly between chunks so
     /// peak memory stays flat, and concatenates captured taps across chunks when `tap_visits` is
     /// requested. When `tap_tail_limit` is `Some(max_rows)` (e.g. DFlash2's bounded sliding
@@ -1914,7 +1999,7 @@ mod tests {
 
     #[test]
     fn chunk_tap_slice_range_bounds_dflash2_tail_and_preserves_full_dspark() {
-        // 10,000-token prompt chunked by 1024 with DFlash2 ring_rows = 2047 (tap_start = 7953).
+        // 10,000-token prompt chunked by CUDA_PREFILL_CHUNK with DFlash2 ring_rows = 2047 (tap_start = 7953).
         let total_len = 10_000usize;
         let ring_rows = 2047usize;
         let mut retained = Vec::new();
@@ -1932,8 +2017,10 @@ mod tests {
             }
             offset = end;
         }
-        // Chunks 0..7 ([0..7168]) lie completely before tap_start=7953 -> skipped.
-        assert_eq!(skipped_chunks, 7);
+        // Full chunks lying completely before tap_start=7953 are skipped.
+        let expected_skipped = (total_len - ring_rows) / CUDA_PREFILL_CHUNK;
+        assert!(expected_skipped >= 1);
+        assert_eq!(skipped_chunks, expected_skipped);
         assert_eq!(retained.len(), ring_rows);
         assert_eq!(retained.first().copied(), Some(total_len - ring_rows));
         assert_eq!(retained.last().copied(), Some(total_len - 1));

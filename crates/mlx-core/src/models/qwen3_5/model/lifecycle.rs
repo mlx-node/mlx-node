@@ -265,7 +265,15 @@ impl Qwen35Inner {
             crate::models::qwen3_5::dflash2_turn::DFlash2Target::embedding_dtype(&*self)?,
         )?;
         let (block_size, keys_token_major) = if is_moe {
-            (self.config.paged_block_size(), false)
+            if crate::accelerator::cuda_ops_available()
+                && self.config.paged_block_size.is_none()
+                && cache_dtype == mlx_paged_attn::metal::MetalDtype::Int8
+                && head_size == 256
+            {
+                (32, true)
+            } else {
+                (self.config.paged_block_size(), false)
+            }
         } else {
             let page = crate::models::qwen3_5::load_plan::pool_page(
                 &crate::models::qwen3_5::load_plan::PageInputs {
@@ -406,7 +414,7 @@ impl Qwen35Inner {
                             Arc::clone(&recency),
                         ),
                     ));
-                    let pool = if is_moe {
+                    let pool = if is_moe && !keys_token_major {
                         mlx_paged_attn::LayerKVPool::new(
                             pa_config,
                             num_blocks,

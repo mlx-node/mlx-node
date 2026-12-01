@@ -55,6 +55,15 @@ pub(crate) fn finish_paged_turn<B: PagedBackend>(
     backend: &mut B,
     args: FinishPagedTurnArgs<'_>,
 ) -> Result<TurnOutput> {
+    let generation_finished_at = Instant::now();
+    finish_paged_turn_at(backend, args, generation_finished_at)
+}
+
+fn finish_paged_turn_at<B: PagedBackend>(
+    backend: &mut B,
+    args: FinishPagedTurnArgs<'_>,
+    generation_finished_at: Instant,
+) -> Result<TurnOutput> {
     let keep_all = args.finish_reason == "length" && args.retain_final_length_token;
     let reconcile_ok = if args.reuse_cache {
         backend.reconcile_paged_request_tokens(
@@ -78,14 +87,22 @@ pub(crate) fn finish_paged_turn<B: PagedBackend>(
         backend.abort_paged_turn();
         return Err(error);
     }
-    emit_paged_turn_result(backend, args)
+    emit_paged_turn_result_at(backend, args, generation_finished_at)
 }
 
 /// The result half of [`finish_paged_turn`], for a turn whose pages were
 /// already handed back to the cache (Splash `vacateLane` at preemption).
 pub(crate) fn emit_paged_turn_result<B: PagedBackend>(
     backend: &mut B,
+    args: FinishPagedTurnArgs<'_>,
+) -> Result<TurnOutput> {
+    emit_paged_turn_result_at(backend, args, Instant::now())
+}
+
+fn emit_paged_turn_result_at<B: PagedBackend>(
+    backend: &mut B,
     mut args: FinishPagedTurnArgs<'_>,
+    generation_finished_at: Instant,
 ) -> Result<TurnOutput> {
     let perf_prefill_tokens =
         backend.paged_perf_prefill_tokens(args.prompt_tokens.len(), args.suffix_len);
@@ -97,6 +114,21 @@ pub(crate) fn emit_paged_turn_result<B: PagedBackend>(
             args.generated_tokens.len(),
         )
         .map(|mut metrics| {
+            // Anchor the decode window end at `generation_finished_at` so
+            // post-generation bookkeeping (`materialize_final`, `end_decode`,
+            // `finalize_paged_turn` / `capture_boundary`, `save_paged_history`)
+            // is never billed to `decode_tokens_per_second`.
+            if let Some(first_tok) = args.first_token_instant {
+                let decode_secs = generation_finished_at
+                    .saturating_duration_since(first_tok)
+                    .as_secs_f64();
+                let gen_toks = args.generated_tokens.len() as f64;
+                metrics.decode_tokens_per_second = if decode_secs > 0.0 && gen_toks > 1.0 {
+                    (gen_toks - 1.0) / decode_secs
+                } else {
+                    0.0
+                };
+            }
             backend.augment_performance(args.profiler, &mut metrics);
             metrics
         })
@@ -351,7 +383,18 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
 
     // ---- post-prefill cache clear (== forked core's
     // synchronize_and_clear_cache after the first sample) ----
-    crate::array::synchronize_and_clear_cache();
+    // On CUDA/WDDM, gate `clear_cache()` (`cudaMemPoolTrimTo(0)`) on the backend
+    // cache threshold to avoid ~150–500 ms stalls after every prefill; Metal stays
+    // unconditional.
+    if crate::accelerator::cuda_ops_available() {
+        crate::array::synchronize();
+        if crate::array::get_cache_memory() > crate::accelerator::cuda_cache_clear_threshold_bytes()
+        {
+            crate::array::clear_cache();
+        }
+    } else {
+        crate::array::synchronize_and_clear_cache();
+    }
 
     // ---- decode scope: stepper holds the long &mut self borrow ----
     // The stepper (from `begin_paged_decode`) holds `&mut backend` for the
@@ -384,6 +427,7 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
         }
         crate::engine::plan::DecoderPlan::Autoregressive => false,
     };
+    let mut generation_finished_at: Option<Instant> = None;
     let decode_result: Result<()> = (|| {
         let streaming_ctx = turn_streaming
             .as_mut()
@@ -411,6 +455,7 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
                 cancel_flag: args.cancelled,
                 streaming: streaming_ctx,
             })?;
+            generation_finished_at = Some(Instant::now());
             return Ok(());
         }
         let mut step = backend.begin_paged_decode()?;
@@ -442,6 +487,7 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
             },
             streaming_ctx,
         )?;
+        generation_finished_at = Some(Instant::now());
         // Materialize the final committed token's K/V on a LENGTH exit
         // (PAGED-only; default no-op for FLAT). The shared decode loop's
         // forward gate (`step_idx + 1 < max_new_tokens`) skips the last
@@ -484,11 +530,12 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
             true
         }
     };
+    let generation_finished_at = generation_finished_at.unwrap_or_else(Instant::now);
 
     let finish = if vacated {
-        emit_paged_turn_result::<B>
+        emit_paged_turn_result_at::<B>
     } else {
-        finish_paged_turn::<B>
+        finish_paged_turn_at::<B>
     };
     finish(
         backend,
@@ -520,6 +567,7 @@ pub(crate) fn run_paged_turn<B: PagedBackend>(
             sink: args.sink,
             emitter: turn_streaming.map(|ts| ts.emitter),
         },
+        generation_finished_at,
     )
 }
 
@@ -2559,5 +2607,198 @@ mod tests {
                 "streaming paged epilogue terminal thinking_enabled mismatch for effort={effort:?}"
             );
         }
+    }
+
+    #[test]
+    fn finalize_paged_turn_delay_is_excluded_from_decode_speed() {
+        const FINALIZE_DELAY: Duration = Duration::from_millis(150);
+
+        struct SlowFinalizeBackend {
+            tokenizer: Arc<Qwen3Tokenizer>,
+            finalize_delay: Duration,
+        }
+
+        struct DummyDecode;
+        impl DecodeStep for DummyDecode {
+            fn forward(&mut self, _input_ids: &MxArray) -> Result<(MxArray, bool)> {
+                unreachable!()
+            }
+        }
+
+        impl ChatBackend for SlowFinalizeBackend {
+            type Decode<'a>
+                = DummyDecode
+            where
+                Self: 'a;
+
+            fn tokenizer(&self) -> Result<Arc<Qwen3Tokenizer>> {
+                Ok(self.tokenizer.clone())
+            }
+            fn family_name(&self) -> &'static str {
+                "slow_finalize_mock"
+            }
+            fn session_eos_id(&self, _tok: &Qwen3Tokenizer) -> Result<u32> {
+                Ok(3)
+            }
+            fn cached_token_history(&self) -> &[u32] {
+                &[]
+            }
+            fn reset_caches(&mut self, _scope: ResetScope) -> Result<()> {
+                Ok(())
+            }
+            fn verify_cache_prefix(&self, _tokens: &[u32], _reuse_cache: bool) -> usize {
+                0
+            }
+            fn save_cache_state(&mut self, _args: SaveStateArgs<'_>) {}
+            fn eval_caches(&self) -> Result<()> {
+                Ok(())
+            }
+            fn prefill(&mut self, _tokens: &[u32], _stream: Stream) -> Result<MxArray> {
+                unreachable!()
+            }
+            fn begin_decode(&mut self, _turn: &TurnSetup<'_>) -> Result<Self::Decode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_turn(&self, args: FinalizeArgs<'_>) -> Result<ChatResult> {
+                Ok(ChatResult {
+                    text: "ok".to_string(),
+                    tool_calls: Vec::new(),
+                    thinking: None,
+                    thinking_enabled: args.thinking_enabled,
+                    num_tokens: args.generated_tokens.len() as u32,
+                    prompt_tokens: args.prompt_tokens,
+                    reasoning_tokens: args.reasoning.tokens,
+                    reasoning_close: args.reasoning.close_name(),
+                    reasoning_cut_at: args.reasoning.cut_at,
+                    reasoning_cycle_period: args.reasoning.cycle_period,
+                    reasoning_stray_closes: args.reasoning.reported_stray_closes(),
+                    finish_reason: args.finish_reason,
+                    raw_text: "ok".to_string(),
+                    public_raw_text: None,
+                    cached_tokens: 0,
+                    performance: args.performance,
+                })
+            }
+        }
+
+        impl PagedBackend for SlowFinalizeBackend {
+            type PagedDecode<'a>
+                = DummyDecode
+            where
+                Self: 'a;
+            type PrefixState = MockPrefix;
+
+            fn prime_prefix_state(
+                &mut self,
+                _tokens: &[u32],
+                _reuse_cache: bool,
+                _block_size: usize,
+                _extra_keys: &[u64],
+                _cache_salt: u64,
+            ) -> Result<Self::PrefixState> {
+                unreachable!()
+            }
+            fn paged_prefill(
+                &mut self,
+                _suffix: &[u32],
+                _prefix: &Self::PrefixState,
+                _stream: Stream,
+            ) -> Result<MxArray> {
+                unreachable!()
+            }
+            fn begin_paged_decode(&mut self) -> Result<Self::PagedDecode<'_>> {
+                Ok(DummyDecode)
+            }
+            fn finalize_paged_turn(&mut self, _reuse_cache: bool, _cache_salt: u64) {
+                std::thread::sleep(self.finalize_delay);
+            }
+            fn abort_paged_turn(&mut self) {}
+            fn reconcile_paged_request_tokens(
+                &mut self,
+                _prompt_len: usize,
+                _generated: &[u32],
+                _keep_all: bool,
+            ) -> bool {
+                true
+            }
+            fn save_paged_history(
+                &mut self,
+                _save_tokens: &[u32],
+                _generated: &[u32],
+                _keep_all: bool,
+                _reuse_cache: bool,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tokenizer = tiny_qwen3_tokenizer();
+        let mut backend = SlowFinalizeBackend {
+            tokenizer: tokenizer.clone(),
+            finalize_delay: FINALIZE_DELAY,
+        };
+        let prompt = [0u32, 1];
+        let generated = [1u32, 2, 1, 2];
+        let config = ChatConfig {
+            report_performance: Some(true),
+            ..Default::default()
+        };
+        let params = crate::engine::params::extract_chat_params(&config);
+        let profiler = DecodeProfiler::new("slow-finalize-test", "slow_finalize_mock");
+
+        let generation_start = Instant::now();
+        std::thread::sleep(Duration::from_millis(10));
+        let first_token_instant = Instant::now();
+        std::thread::sleep(Duration::from_millis(15));
+
+        let out = finish_paged_turn(
+            &mut backend,
+            FinishPagedTurnArgs {
+                tokenizer: &tokenizer,
+                params: &params,
+                config: &config,
+                thinking: ThinkingSetup {
+                    enabled: false,
+                    budget: None,
+                    cycle_guard: false,
+                },
+                is_delta: false,
+                reuse_cache: true,
+                prompt_tokens: &prompt,
+                effective_cached_prefix_len: 0,
+                suffix_len: prompt.len(),
+                generated_tokens: &generated,
+                finish_reason: "stop".to_string(),
+                retain_final_length_token: true,
+                generation_start: Some(generation_start),
+                first_token_instant: Some(first_token_instant),
+                reasoning: crate::engine::penalties::ReasoningOutcome::default(),
+                profiler: &profiler,
+                stream_skip_special: false,
+                streamed_text_len: 0,
+                last_is_reasoning: false,
+                sink: None,
+                emitter: None,
+            },
+        )
+        .expect("finish_paged_turn");
+        let returned = Instant::now();
+        let TurnOutput::Complete(result) = out else {
+            panic!("expected Complete");
+        };
+        let perf = result
+            .performance
+            .as_ref()
+            .expect("performance metrics must be populated");
+        assert!(perf.decode_tokens_per_second > 0.0);
+        let decode_window_ms =
+            ((generated.len() - 1) as f64) * 1000.0 / perf.decode_tokens_per_second;
+        let total_until_return_ms =
+            returned.duration_since(first_token_instant).as_secs_f64() * 1000.0;
+        assert!(
+            decode_window_ms + 100.0 <= total_until_return_ms,
+            "finalize_paged_turn delay was billed into decode speed \
+             (decode_window_ms={decode_window_ms:.1}, total_until_return_ms={total_until_return_ms:.1})"
+        );
     }
 }

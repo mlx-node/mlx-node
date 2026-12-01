@@ -2874,6 +2874,248 @@ mod tests {
         }
     }
 
+    static EXACT_MOE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ExactMoeEnvGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ExactMoeEnvGuard {
+        fn acquire(val: Option<&str>) -> Self {
+            let lock = EXACT_MOE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = std::env::var_os("MLX_INKLING2_EXACT_MOE");
+            // SAFETY: serialized across MoE CUDA unit tests via `EXACT_MOE_ENV_LOCK`.
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var("MLX_INKLING2_EXACT_MOE", v),
+                    None => std::env::remove_var("MLX_INKLING2_EXACT_MOE"),
+                }
+            }
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for ExactMoeEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized across MoE CUDA unit tests via `EXACT_MOE_ENV_LOCK`.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var("MLX_INKLING2_EXACT_MOE", v),
+                    None => std::env::remove_var("MLX_INKLING2_EXACT_MOE"),
+                }
+            }
+        }
+    }
+
+    fn cuda_sm_version() -> (i32, i32) {
+        let mut major = 0i32;
+        let mut minor = 0i32;
+        if unsafe { sys::mlx_cuda_compute_capability(&mut major, &mut minor) } {
+            (major, minor)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MoeActQuant {
+        Bf16,
+        Nvfp4,
+        Fp8G32,
+        Int8G32,
+    }
+
+    fn native_prefill_act_quant(mode: MoeQuantMode, sm: (i32, i32)) -> MoeActQuant {
+        let (major, minor) = sm;
+        match mode {
+            MoeQuantMode::Nvfp4 if major >= 12 => MoeActQuant::Nvfp4,
+            MoeQuantMode::Mxfp8 if major > 8 || (major == 8 && minor >= 9) => MoeActQuant::Fp8G32,
+            MoeQuantMode::SymQ8 | MoeQuantMode::AffineQ8 if major >= 8 => MoeActQuant::Int8G32,
+            _ => MoeActQuant::Bf16,
+        }
+    }
+
+    /// Non-negative FP32 -> unsigned FP8 E4M3FN byte (`0x00..=0x7E`, satfinite, RN),
+    /// matching `i2p_f32_to_ue4m3_rn` in `inkling2_moe_prefill.cu.inc`.
+    fn f32_to_ue4m3_rn(x: f32) -> u8 {
+        if !(x > 0.0) {
+            return 0;
+        }
+        if x >= 448.0 {
+            return 0x7E;
+        }
+        let u = x.to_bits();
+        let exp32 = ((u >> 23) & 0xFF) as i32;
+        let mant32 = u & 0x7F_FFFF;
+        let mut e8 = exp32 - 120;
+        if e8 > 0 {
+            let mut m3 = mant32 >> 20;
+            let rem = mant32 & 0xF_FFFF;
+            if rem > 0x8_0000 || (rem == 0x8_0000 && (m3 & 1) != 0) {
+                m3 += 1;
+                if m3 == 8 {
+                    m3 = 0;
+                    e8 += 1;
+                }
+            }
+            let res = ((e8 as u32) << 3) | m3;
+            return res.min(0x7E) as u8;
+        }
+        let k = (x * 512.0).round_ties_even() as i32;
+        k.clamp(0, 8) as u8
+    }
+
+    fn ue4m3_to_f32(b: u8) -> f32 {
+        let b7 = b & 0x7F;
+        let e = (b7 >> 3) & 0xF;
+        let m = b7 & 0x7;
+        if e == 0 {
+            (m as f32) * (1.0 / 512.0)
+        } else {
+            (1.0 + (m as f32) * 0.125) * 2.0f32.powi(i32::from(e) - 7)
+        }
+    }
+
+    /// Exact E2M1 round-to-nearest-even quantize-dequantize matching `i2p_f32_to_e2m1_sw`.
+    fn f32_to_e2m1_deq(x: f32) -> f32 {
+        let a = x.abs();
+        let mag = if a <= 0.25 {
+            0.0
+        } else if a < 0.75 {
+            0.5
+        } else if a <= 1.25 {
+            1.0
+        } else if a < 1.75 {
+            1.5
+        } else if a <= 2.5 {
+            2.0
+        } else if a < 3.5 {
+            3.0
+        } else if a <= 5.0 {
+            4.0
+        } else {
+            6.0
+        };
+        if x.is_sign_negative() { -mag } else { mag }
+    }
+
+    /// Quantize + dequantize activations `[rows, k]` to match `ink2_quant_bf16_to_nvfp4_cuda`
+    /// (`dynamic_row_scale = true`, `g_row = 2688 / row_amax`) or fused NVFP4 `mid` (`false`).
+    fn quant_deq_nvfp4_rows(
+        vals: &[f32],
+        rows: usize,
+        k: usize,
+        dynamic_row_scale: bool,
+    ) -> Vec<f32> {
+        assert_eq!(k % 16, 0);
+        let mut out = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            let row = &vals[r * k..(r + 1) * k];
+            let (valid_row, g_row, inv_g) = if dynamic_row_scale {
+                let row_amax = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let valid = row_amax > 0.0 && row_amax.is_finite();
+                if valid {
+                    (true, 2688.0 / row_amax, row_amax * (1.0 / 2688.0))
+                } else {
+                    (false, 1.0, 0.0)
+                }
+            } else {
+                (true, 1.0, 1.0)
+            };
+            for blk in 0..(k / 16) {
+                let base = blk * 16;
+                let slice = &row[base..base + 16];
+                let b_amax = slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let sf8 = if valid_row {
+                    f32_to_ue4m3_rn(g_row * b_amax * (1.0 / 6.0))
+                } else {
+                    0
+                };
+                let sf = ue4m3_to_f32(sf8);
+                let mul = if sf > 0.0 { g_row / sf } else { 0.0 };
+                for i in 0..16 {
+                    out[r * k + base + i] = f32_to_e2m1_deq(slice[i] * mul) * sf * inv_g;
+                }
+            }
+        }
+        out
+    }
+
+    /// Quantize + dequantize activations `[rows, k]` matching `ink2_quant_bf16_to_fp8_g32_cuda`.
+    fn quant_deq_fp8_e4m3_g32(vals: &[f32], rows: usize, k: usize) -> Vec<f32> {
+        assert_eq!(k % 32, 0);
+        let mut out = vec![0.0f32; rows * k];
+        for grp in 0..(rows * (k / 32)) {
+            let base = grp * 32;
+            let slice = &vals[base..base + 32];
+            let am = slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let valid = am > 0.0 && am.is_finite();
+            let inv = if valid { 448.0 / am } else { 0.0 };
+            let sc = if valid { am * (1.0 / 448.0) } else { 0.0 };
+            for i in 0..32 {
+                let scaled = slice[i] * inv;
+                let mag = ue4m3_to_f32(f32_to_ue4m3_rn(scaled.abs()));
+                out[base + i] = (if scaled.is_sign_negative() { -mag } else { mag }) * sc;
+            }
+        }
+        out
+    }
+
+    /// Quantize + dequantize activations `[rows, k]` matching `ink2_quant_bf16_to_i8_g32_cuda`.
+    fn quant_deq_i8_g32(vals: &[f32], rows: usize, k: usize) -> Vec<f32> {
+        assert_eq!(k % 32, 0);
+        let mut out = vec![0.0f32; rows * k];
+        for grp in 0..(rows * (k / 32)) {
+            let base = grp * 32;
+            let slice = &vals[base..base + 32];
+            let am = slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let valid = am > 0.0 && am.is_finite();
+            let inv = if valid { 127.0 / am } else { 0.0 };
+            let sc = if valid { am * (1.0 / 127.0) } else { 0.0 };
+            for i in 0..32 {
+                let q = if valid {
+                    (slice[i] * inv).round_ties_even().clamp(-127.0, 127.0)
+                } else {
+                    0.0
+                };
+                out[base + i] = q * sc;
+            }
+        }
+        out
+    }
+
+    fn apply_moe_act_quant(
+        arr: &MxArray,
+        quant: MoeActQuant,
+        dynamic_nvfp4_row_scale: bool,
+    ) -> MxArray {
+        match quant {
+            MoeActQuant::Bf16 => arr
+                .astype(DType::BFloat16)
+                .unwrap()
+                .astype(DType::Float32)
+                .unwrap(),
+            MoeActQuant::Nvfp4 | MoeActQuant::Fp8G32 | MoeActQuant::Int8G32 => {
+                let shape = arr.shape().unwrap();
+                let rows = shape[0] as usize;
+                let cols = shape[1] as usize;
+                let vals = arr.to_float32().unwrap();
+                let deq = match quant {
+                    MoeActQuant::Nvfp4 => {
+                        quant_deq_nvfp4_rows(vals.as_ref(), rows, cols, dynamic_nvfp4_row_scale)
+                    }
+                    MoeActQuant::Fp8G32 => quant_deq_fp8_e4m3_g32(vals.as_ref(), rows, cols),
+                    MoeActQuant::Int8G32 => quant_deq_i8_g32(vals.as_ref(), rows, cols),
+                    MoeActQuant::Bf16 => unreachable!(),
+                };
+                f32_arr(&deq, &[rows as i64, cols as i64])
+            }
+        }
+    }
+
     // =========================================================================
     // Test 6: Fused MoE across ALL 5 quant formats (NVFP4 split+interleaved+outer_scale,
     //         SymQ8, AffineQ8, Q5_K+SymQ8, MXFP8 interleaved), M=1, 8, 16, 48,
@@ -2884,6 +3126,7 @@ mod tests {
         if !host_has_cuda() || !sm80_available() {
             return;
         }
+        let sm = cuda_sm_version();
         let mut rng = Rng::new(0x0E12_BEEF);
         let e = 128usize;
         let top_k = 8usize;
@@ -2994,7 +3237,9 @@ mod tests {
                                     deq_dn_t: &[MxArray],
                                     gu_outer: Option<&[f32]>,
                                     dn_outer: Option<&[f32]>,
-                                    gu_interleaved: bool|
+                                    gu_interleaved: bool,
+                                    gu_act_quant: MoeActQuant,
+                                    dn_act_quant: MoeActQuant|
          -> MxArray {
             let m = x.shape().unwrap()[0] as usize;
             let x_f32 = x.astype(DType::Float32).unwrap();
@@ -3011,6 +3256,9 @@ mod tests {
             .unwrap();
             let gamma_f = gamma.to_float32().unwrap();
             let topk_i = topk.to_int32().unwrap();
+
+            // Pre-quantize `x` once per token exactly as `ink2_quant_bf16_to_*` does.
+            let x_for_gu = apply_moe_act_quant(&x_f32, gu_act_quant, true);
 
             // Group (tok, exp_id, effective_gamma) by base expert `exp_id % e_base`.
             let mut buckets: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); e_base];
@@ -3034,14 +3282,15 @@ mod tests {
                 let cnt = entries.len();
                 let tok_ids: Vec<i32> = entries.iter().map(|&(tok, _, _)| tok as i32).collect();
                 let tok_idx = MxArray::from_int32(&tok_ids, &[cnt as i64]).unwrap();
-                let x_be = x_f32.take(&tok_idx, 0).unwrap(); // [cnt, H]
-                let mut gu_be = x_be
-                    .matmul(&deq_gu_t[be])
-                    .unwrap()
-                    .astype(DType::BFloat16)
-                    .unwrap()
-                    .astype(DType::Float32)
-                    .unwrap(); // [cnt, 2*I]
+                let x_be = x_for_gu.take(&tok_idx, 0).unwrap(); // [cnt, H]
+                let mut gu_be = x_be.matmul(&deq_gu_t[be]).unwrap();
+                if gu_act_quant == MoeActQuant::Bf16 {
+                    gu_be = gu_be
+                        .astype(DType::BFloat16)
+                        .unwrap()
+                        .astype(DType::Float32)
+                        .unwrap();
+                }
                 if let Some(guo) = gu_outer {
                     let s_vec: Vec<f32> = entries.iter().map(|&(_, eid, _)| guo[eid]).collect();
                     let s_arr = f32_arr(&s_vec, &[cnt as i64, 1]);
@@ -3067,12 +3316,8 @@ mod tests {
                         .unwrap();
                     (g, u)
                 };
-                let act = situ_activation(&gate, &up, gate_cap, up_cap)
-                    .unwrap()
-                    .astype(DType::BFloat16)
-                    .unwrap()
-                    .astype(DType::Float32)
-                    .unwrap();
+                let act_raw = situ_activation(&gate, &up, gate_cap, up_cap).unwrap();
+                let act = apply_moe_act_quant(&act_raw, dn_act_quant, false);
                 let dn_be = act
                     .matmul(&deq_dn_t[be])
                     .unwrap()
@@ -3125,6 +3370,21 @@ mod tests {
 
             for &m in ms {
                 let x = bf16_arr(&x48_vals[..m * h], &[m as i64, h as i64]);
+                let native_gu_q = if m >= 17 {
+                    native_prefill_act_quant(gu_mode, sm)
+                } else {
+                    MoeActQuant::Bf16
+                };
+                let native_dn_q = if m >= 17 {
+                    native_prefill_act_quant(dn_mode, sm)
+                } else {
+                    MoeActQuant::Bf16
+                };
+                let uses_quant_act =
+                    native_gu_q != MoeActQuant::Bf16 || native_dn_q != MoeActQuant::Bf16;
+
+                // 0. Native path (quantized W4A4/W8A8 activations for M >= 17, exact BF16 for M <= 16)
+                let _native_guard = ExactMoeEnvGuard::acquire(None);
                 let ref_pre = run_ref_moe_pre_conv(
                     &x,
                     deq_gu_t,
@@ -3132,8 +3392,15 @@ mod tests {
                     gu_outer_sl,
                     dn_outer_sl,
                     gu_interleaved,
+                    native_gu_q,
+                    native_dn_q,
                 );
                 let ref_pre_f = ref_pre.to_float32().unwrap();
+                let (m_abs_tol, m_rel_tol) = if uses_quant_act {
+                    (abs_tol.max(0.20), rel_tol.max(2.5e-2))
+                } else {
+                    (abs_tol, rel_tol)
+                };
 
                 // 1. Plain MoE (no post_conv)
                 let out_plain = moe_forward_cuda(&MoeForwardParams {
@@ -3167,102 +3434,25 @@ mod tests {
                     &format!("moe {label} plain M={m}"),
                     out_plain_f.as_ref(),
                     ref_pre_f.as_ref(),
-                    abs_tol,
-                    rel_tol,
+                    m_abs_tol,
+                    m_rel_tol,
                 );
-
-                if !test_post_conv {
-                    continue;
-                }
 
                 // 2. Fused post_conv + residual + update_hist + emit_pre_conv (linear)
-                let res_m = res48.slice(&[0, 0], &[m as i64, h as i64]).unwrap();
-                let mut ref_hist = hist_in.clone();
-                let ref_conv = static_short_conv(&ref_pre, &post_conv_w, &mut ref_hist).unwrap();
-                let ref_y_lin = res_m
-                    .astype(DType::Float32)
-                    .unwrap()
-                    .add(&ref_conv.astype(DType::Float32).unwrap())
-                    .unwrap()
-                    .astype(DType::BFloat16)
-                    .unwrap();
+                if test_post_conv {
+                    let res_m = res48.slice(&[0, 0], &[m as i64, h as i64]).unwrap();
+                    let mut ref_hist = hist_in.clone();
+                    let ref_conv =
+                        static_short_conv(&ref_pre, &post_conv_w, &mut ref_hist).unwrap();
+                    let ref_y_lin = res_m
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .add(&ref_conv.astype(DType::Float32).unwrap())
+                        .unwrap()
+                        .astype(DType::BFloat16)
+                        .unwrap();
 
-                let out_fused = moe_forward_cuda(&MoeForwardParams {
-                    x: &x,
-                    router_w: &router_w,
-                    router_bias: Some(&router_bias),
-                    gu_w,
-                    gu_scales,
-                    gu_biases,
-                    gu_outer_scale: gu_outer_arr,
-                    gu_mode,
-                    gu_interleaved,
-                    dn_w,
-                    dn_scales,
-                    dn_biases,
-                    dn_outer_scale: dn_outer_arr,
-                    dn_mode,
-                    route_scale,
-                    post_conv_w: Some(&post_conv_w),
-                    hist_in: Some(&hist_in),
-                    residual: Some(&res_m),
-                    conv_taps: None,
-                    update_hist: true,
-                    emit_pre_conv: true,
-                })
-                .unwrap()
-                .expect("moe_forward_cuda fused linear must run on CUDA");
-                assert_close(
-                    &format!("moe {label} fused_lin y M={m}"),
-                    out_fused.y.to_float32().unwrap().as_ref(),
-                    ref_y_lin.to_float32().unwrap().as_ref(),
-                    abs_tol,
-                    rel_tol,
-                );
-                assert_close(
-                    &format!("moe {label} fused_lin pre_conv M={m}"),
-                    out_fused
-                        .pre_conv
-                        .as_ref()
-                        .unwrap()
-                        .to_float32()
-                        .unwrap()
-                        .as_ref(),
-                    ref_pre_f.as_ref(),
-                    abs_tol,
-                    rel_tol,
-                );
-                assert_close(
-                    &format!("moe {label} fused_lin hist M={m}"),
-                    out_fused
-                        .hist
-                        .as_ref()
-                        .unwrap()
-                        .to_float32()
-                        .unwrap()
-                        .as_ref(),
-                    ref_hist.to_float32().unwrap().as_ref(),
-                    abs_tol,
-                    rel_tol,
-                );
-
-                // 3. Fused post_conv + residual + emit_pre_conv with branching tree conv_taps
-                if m == 8 || m == 48 {
-                    let (taps_arr, taps_slice): (&MxArray, &[[i32; 4]]) = if m == 8 {
-                        (&tree_taps_8_arr, &tree_taps_8)
-                    } else {
-                        (&tree_taps_48_arr, &tree_taps_48)
-                    };
-                    let res_m_f = res_m.to_float32().unwrap();
-                    let ref_y_tree = ref_sconv_k4_tree(
-                        ref_pre_f.as_ref(),
-                        &post_conv_vals,
-                        hist_in_f.as_ref(),
-                        Some(res_m_f.as_ref()),
-                        taps_slice,
-                        h,
-                    );
-                    let out_tree = moe_forward_cuda(&MoeForwardParams {
+                    let out_fused = moe_forward_cuda(&MoeForwardParams {
                         x: &x,
                         router_w: &router_w,
                         router_bias: Some(&router_bias),
@@ -3281,23 +3471,22 @@ mod tests {
                         post_conv_w: Some(&post_conv_w),
                         hist_in: Some(&hist_in),
                         residual: Some(&res_m),
-                        conv_taps: Some(taps_arr),
-                        update_hist: false,
+                        conv_taps: None,
+                        update_hist: true,
                         emit_pre_conv: true,
                     })
                     .unwrap()
-                    .expect("moe_forward_cuda fused tree must run on CUDA");
-                    assert!(out_tree.hist.is_none());
+                    .expect("moe_forward_cuda fused linear must run on CUDA");
                     assert_close(
-                        &format!("moe {label} fused_tree y M={m}"),
-                        out_tree.y.to_float32().unwrap().as_ref(),
-                        &ref_y_tree,
-                        abs_tol,
-                        rel_tol,
+                        &format!("moe {label} fused_lin y M={m}"),
+                        out_fused.y.to_float32().unwrap().as_ref(),
+                        ref_y_lin.to_float32().unwrap().as_ref(),
+                        m_abs_tol,
+                        m_rel_tol,
                     );
                     assert_close(
-                        &format!("moe {label} fused_tree pre_conv M={m}"),
-                        out_tree
+                        &format!("moe {label} fused_lin pre_conv M={m}"),
+                        out_fused
                             .pre_conv
                             .as_ref()
                             .unwrap()
@@ -3305,6 +3494,134 @@ mod tests {
                             .unwrap()
                             .as_ref(),
                         ref_pre_f.as_ref(),
+                        m_abs_tol,
+                        m_rel_tol,
+                    );
+                    assert_close(
+                        &format!("moe {label} fused_lin hist M={m}"),
+                        out_fused
+                            .hist
+                            .as_ref()
+                            .unwrap()
+                            .to_float32()
+                            .unwrap()
+                            .as_ref(),
+                        ref_hist.to_float32().unwrap().as_ref(),
+                        m_abs_tol,
+                        m_rel_tol,
+                    );
+
+                    // 3. Fused post_conv + residual + emit_pre_conv with branching tree conv_taps
+                    if m == 8 || m == 48 {
+                        let (taps_arr, taps_slice): (&MxArray, &[[i32; 4]]) = if m == 8 {
+                            (&tree_taps_8_arr, &tree_taps_8)
+                        } else {
+                            (&tree_taps_48_arr, &tree_taps_48)
+                        };
+                        let res_m_f = res_m.to_float32().unwrap();
+                        let ref_y_tree = ref_sconv_k4_tree(
+                            ref_pre_f.as_ref(),
+                            &post_conv_vals,
+                            hist_in_f.as_ref(),
+                            Some(res_m_f.as_ref()),
+                            taps_slice,
+                            h,
+                        );
+                        let out_tree = moe_forward_cuda(&MoeForwardParams {
+                            x: &x,
+                            router_w: &router_w,
+                            router_bias: Some(&router_bias),
+                            gu_w,
+                            gu_scales,
+                            gu_biases,
+                            gu_outer_scale: gu_outer_arr,
+                            gu_mode,
+                            gu_interleaved,
+                            dn_w,
+                            dn_scales,
+                            dn_biases,
+                            dn_outer_scale: dn_outer_arr,
+                            dn_mode,
+                            route_scale,
+                            post_conv_w: Some(&post_conv_w),
+                            hist_in: Some(&hist_in),
+                            residual: Some(&res_m),
+                            conv_taps: Some(taps_arr),
+                            update_hist: false,
+                            emit_pre_conv: true,
+                        })
+                        .unwrap()
+                        .expect("moe_forward_cuda fused tree must run on CUDA");
+                        assert!(out_tree.hist.is_none());
+                        assert_close(
+                            &format!("moe {label} fused_tree y M={m}"),
+                            out_tree.y.to_float32().unwrap().as_ref(),
+                            &ref_y_tree,
+                            m_abs_tol,
+                            m_rel_tol,
+                        );
+                        assert_close(
+                            &format!("moe {label} fused_tree pre_conv M={m}"),
+                            out_tree
+                                .pre_conv
+                                .as_ref()
+                                .unwrap()
+                                .to_float32()
+                                .unwrap()
+                                .as_ref(),
+                            ref_pre_f.as_ref(),
+                            m_abs_tol,
+                            m_rel_tol,
+                        );
+                    }
+                }
+                drop(_native_guard);
+
+                // 4. Verify `MLX_INKLING2_EXACT_MOE=1` exact BF16-activation prefill path at tight tol
+                if uses_quant_act {
+                    let _exact_guard = ExactMoeEnvGuard::acquire(Some("1"));
+                    let ref_exact = run_ref_moe_pre_conv(
+                        &x,
+                        deq_gu_t,
+                        deq_dn_t,
+                        gu_outer_sl,
+                        dn_outer_sl,
+                        gu_interleaved,
+                        MoeActQuant::Bf16,
+                        MoeActQuant::Bf16,
+                    );
+                    let ref_exact_f = ref_exact.to_float32().unwrap();
+                    let out_exact = moe_forward_cuda(&MoeForwardParams {
+                        x: &x,
+                        router_w: &router_w,
+                        router_bias: Some(&router_bias),
+                        gu_w,
+                        gu_scales,
+                        gu_biases,
+                        gu_outer_scale: gu_outer_arr,
+                        gu_mode,
+                        gu_interleaved,
+                        dn_w,
+                        dn_scales,
+                        dn_biases,
+                        dn_outer_scale: dn_outer_arr,
+                        dn_mode,
+                        route_scale,
+                        post_conv_w: None,
+                        hist_in: None,
+                        residual: None,
+                        conv_taps: None,
+                        update_hist: false,
+                        emit_pre_conv: false,
+                    })
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("moe_forward_cuda EXACT_MOE=1 returned None for {label} M={m}")
+                    });
+                    assert_close(
+                        &format!("moe {label} EXACT_MOE=1 plain M={m}"),
+                        out_exact.y.to_float32().unwrap().as_ref(),
+                        ref_exact_f.as_ref(),
                         abs_tol,
                         rel_tol,
                     );
@@ -3749,14 +4066,231 @@ mod tests {
             "small_bf16_proj M=1 vs M=16 row 0 must be 0-ULP bit-identical"
         );
 
-        // Off-contract decline checks: M=17 or N=129 must cleanly return Ok(None).
-        let x17 = bf16_arr(&vec![0.1; 17 * 64], &[17, 64]);
-        let w24_64 = bf16_arr(&vec![0.1; 24 * 64], &[24, 64]);
-        assert!(small_bf16_proj_cuda(&x17, &w24_64).unwrap().is_none());
+        // Persistent-workspace cuBLASLt BF16 prefill path (M >= 17, any N >= 1, 2D & 3D batched).
+        for &(m, n, k_p) in &[
+            (17usize, 24usize, 64usize),
+            (17, 2304, 2304),
+            (64, 3072, 2304),
+            (128, 64, 4608),
+            (32, 37, 20), // non-multiple-of-8 K & N
+        ] {
+            let x_bf = bf16_arr(&rng.vec(m * k_p, 0.7), &[m as i64, k_p as i64]);
+            let w_bf = bf16_arr(&rng.vec(n * k_p, 0.35), &[n as i64, k_p as i64]);
+            let got_arr = small_bf16_proj_cuda(&x_bf, &w_bf)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("small_bf16_proj_cuda prefill declined M={m} N={n} K={k_p}")
+                });
+            assert_eq!(got_arr.dtype().unwrap(), DType::BFloat16);
+            assert_eq!(got_arr.shape().unwrap().as_ref(), &[m as i64, n as i64]);
+            let want_arr = x_bf
+                .astype(DType::Float32)
+                .unwrap()
+                .matmul(
+                    &w_bf
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .transpose(None)
+                        .unwrap(),
+                )
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            assert_close(
+                &format!("bf16_proj_prefill_2d M={m} N={n} K={k_p}"),
+                got_arr.to_float32().unwrap().as_ref(),
+                want_arr.to_float32().unwrap().as_ref(),
+                0.25,
+                5.0e-3,
+            );
+        }
+
+        // 3D batched persistent-workspace cuBLASLt path (LoopController G=3: [3, T, 2D] x [3, 64, 2D]).
+        for &(b, m, n, k_p) in &[(3usize, 17usize, 32usize, 128usize), (3, 64, 64, 4608)] {
+            let x_bf = bf16_arr(
+                &rng.vec(b * m * k_p, 0.5),
+                &[b as i64, m as i64, k_p as i64],
+            );
+            let w_bf = bf16_arr(
+                &rng.vec(b * n * k_p, 0.2),
+                &[b as i64, n as i64, k_p as i64],
+            );
+            let got_arr = small_bf16_proj_cuda(&x_bf, &w_bf)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!("small_bf16_proj_cuda batched declined B={b} M={m} N={n} K={k_p}")
+                });
+            assert_eq!(got_arr.dtype().unwrap(), DType::BFloat16);
+            assert_eq!(
+                got_arr.shape().unwrap().as_ref(),
+                &[b as i64, m as i64, n as i64]
+            );
+            let want_arr = x_bf
+                .astype(DType::Float32)
+                .unwrap()
+                .matmul(
+                    &w_bf
+                        .astype(DType::Float32)
+                        .unwrap()
+                        .transpose(Some(&[0, 2, 1]))
+                        .unwrap(),
+                )
+                .unwrap()
+                .astype(DType::BFloat16)
+                .unwrap();
+            assert_close(
+                &format!("bf16_proj_prefill_3d B={b} M={m} N={n} K={k_p}"),
+                got_arr.to_float32().unwrap().as_ref(),
+                want_arr.to_float32().unwrap().as_ref(),
+                0.25,
+                5.0e-3,
+            );
+        }
+
+        // Off-contract decline checks: small-M with N=129, K < 8, or 3D batched M <= 16 must return Ok(None).
         let x1 = bf16_arr(&vec![0.1; 64], &[1, 64]);
         let w129 = bf16_arr(&vec![0.1; 129 * 64], &[129, 64]);
         assert!(small_bf16_proj_cuda(&x1, &w129).unwrap().is_none());
+        let x_k7 = bf16_arr(&vec![0.1; 32 * 7], &[32, 7]);
+        let w_k7 = bf16_arr(&vec![0.1; 16 * 7], &[16, 7]);
+        assert!(small_bf16_proj_cuda(&x_k7, &w_k7).unwrap().is_none());
+        let x3_m16 = bf16_arr(&vec![0.1; 3 * 16 * 64], &[3, 16, 64]);
+        let w3_64 = bf16_arr(&vec![0.1; 3 * 32 * 64], &[3, 32, 64]);
+        assert!(small_bf16_proj_cuda(&x3_m16, &w3_64).unwrap().is_none());
         unsafe { sys::mlx_clear_cache() };
+    }
+
+    #[test]
+    fn cuda_small_bf16_proj_batched_graph_serialization_and_workspace_release() {
+        use crate::array::memory::{clear_cache, get_active_memory, get_cache_memory, synchronize};
+
+        if !available() {
+            assert!(!host_has_cuda(), "CUDA host must enable Inkling2 CUDA ops");
+            return;
+        }
+
+        synchronize();
+        clear_cache();
+        let baseline_active = get_active_memory();
+
+        {
+            let mut rng = Rng::new(0xC0B1_A517);
+            // Independent inputs & weights for 4 sibling M >= 17 projections evaluated in a single
+            // CUDA Graph batch (includes split-K workspace-using shapes + 3D batched shape).
+            let x1 = bf16_arr(&rng.vec(32 * 4608, 0.45), &[32, 4608]);
+            let w1 = bf16_arr(&rng.vec(64 * 4608, 0.25), &[64, 4608]);
+
+            let x2 = bf16_arr(&rng.vec(32 * 4608, 0.45), &[32, 4608]);
+            let w2 = bf16_arr(&rng.vec(64 * 4608, 0.25), &[64, 4608]);
+
+            let x3 = bf16_arr(&rng.vec(64 * 2304, 0.50), &[64, 2304]);
+            let w3 = bf16_arr(&rng.vec(256 * 2304, 0.25), &[256, 2304]);
+
+            let x4 = bf16_arr(&rng.vec(3 * 32 * 4608, 0.40), &[3, 32, 4608]);
+            let w4 = bf16_arr(&rng.vec(3 * 64 * 4608, 0.20), &[3, 64, 4608]);
+
+            let ref_2d = |x: &MxArray, w: &MxArray| -> Vec<f32> {
+                x.astype(DType::Float32)
+                    .unwrap()
+                    .matmul(&w.astype(DType::Float32).unwrap().transpose(None).unwrap())
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap()
+                    .to_vec()
+            };
+            let ref_3d = |x: &MxArray, w: &MxArray| -> Vec<f32> {
+                x.astype(DType::Float32)
+                    .unwrap()
+                    .matmul(
+                        &w.astype(DType::Float32)
+                            .unwrap()
+                            .transpose(Some(&[0, 2, 1]))
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .astype(DType::BFloat16)
+                    .unwrap()
+                    .to_float32()
+                    .unwrap()
+                    .to_vec()
+            };
+
+            let want1 = ref_2d(&x1, &w1);
+            let want2 = ref_2d(&x2, &w2);
+            let want3 = ref_2d(&x3, &w3);
+            let want4 = ref_3d(&x4, &w4);
+
+            // Replay 3 times:
+            // - pass 0: initial capture + graph instantiation
+            // - pass 1: graph replay via cudaGraphExecUpdate
+            // - pass 2: post-idle/clear_cache replay (verifies workspace reallocation + update)
+            for pass in 0..3 {
+                if pass == 2 {
+                    synchronize();
+                    clear_cache();
+                }
+                let y1 = small_bf16_proj_cuda(&x1, &w1)
+                    .unwrap()
+                    .expect("y1 must dispatch to cuBLASLt path");
+                let y2 = small_bf16_proj_cuda(&x2, &w2)
+                    .unwrap()
+                    .expect("y2 must dispatch to cuBLASLt path");
+                let y3 = small_bf16_proj_cuda(&x3, &w3)
+                    .unwrap()
+                    .expect("y3 must dispatch to cuBLASLt path");
+                let y4 = small_bf16_proj_cuda(&x4, &w4)
+                    .unwrap()
+                    .expect("y4 must dispatch to cuBLASLt path");
+
+                MxArray::eval_arrays(&[&y1, &y2, &y3, &y4]).unwrap();
+
+                assert_close(
+                    &format!("cublaslt_batch pass={pass} y1(32x64x4608)"),
+                    y1.to_float32().unwrap().as_ref(),
+                    &want1,
+                    0.25,
+                    5.0e-3,
+                );
+                assert_close(
+                    &format!("cublaslt_batch pass={pass} y2(32x64x4608)"),
+                    y2.to_float32().unwrap().as_ref(),
+                    &want2,
+                    0.25,
+                    5.0e-3,
+                );
+                assert_close(
+                    &format!("cublaslt_batch pass={pass} y3(64x256x2304)"),
+                    y3.to_float32().unwrap().as_ref(),
+                    &want3,
+                    0.25,
+                    5.0e-3,
+                );
+                assert_close(
+                    &format!("cublaslt_batch pass={pass} y4(3x32x64x4608)"),
+                    y4.to_float32().unwrap().as_ref(),
+                    &want4,
+                    0.25,
+                    5.0e-3,
+                );
+            }
+        }
+
+        // Dropping all test arrays + syncing + clearing cache must release any
+        // temporary cuBLASLt workspace active bytes back to baseline (0 delta).
+        synchronize();
+        clear_cache();
+        let active_after = get_active_memory();
+        assert_eq!(
+            active_after, baseline_active,
+            "CublasLtWorkspace must release all active GPU memory on idle (before={baseline_active}, after={active_after})"
+        );
+        assert_eq!(
+            get_cache_memory(),
+            0.0,
+            "clear_cache() must release recycled workspace cache memory"
+        );
     }
 
     #[test]
@@ -4577,6 +5111,8 @@ mod tests {
         h: usize,
         inter: usize,
         route_scale: f32,
+        gu_act_quant: MoeActQuant,
+        dn_act_quant: MoeActQuant,
     ) -> Vec<f32> {
         let m = x.shape().unwrap()[0] as usize;
         let e_base = deq_gu_t.len();
@@ -4595,6 +5131,7 @@ mod tests {
         .unwrap();
         let gamma_f = gamma.to_float32().unwrap();
         let topk_i = topk.to_int32().unwrap();
+        let x_for_gu = apply_moe_act_quant(&x_f32, gu_act_quant, true);
 
         let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); e_base];
         for tok in 0..m {
@@ -4613,7 +5150,7 @@ mod tests {
             let cnt = entries.len();
             let tok_ids: Vec<i32> = entries.iter().map(|&(tok, _)| tok as i32).collect();
             let tok_idx = MxArray::from_int32(&tok_ids, &[cnt as i64]).unwrap();
-            let x_be = x_f32.take(&tok_idx, 0).unwrap();
+            let x_be = x_for_gu.take(&tok_idx, 0).unwrap();
             let gu_be = x_be.matmul(&deq_gu_t[be]).unwrap();
             let (gate, up) = if gu_interleaved {
                 let paired = gu_be.reshape(&[cnt as i64, inter as i64, 2]).unwrap();
@@ -4635,7 +5172,8 @@ mod tests {
                     .unwrap();
                 (g, u)
             };
-            let act = situ_activation(&gate, &up, 4.0, 25.0).unwrap();
+            let act_raw = situ_activation(&gate, &up, 4.0, 25.0).unwrap();
+            let act = apply_moe_act_quant(&act_raw, dn_act_quant, false);
             let dn_be = act.matmul(&deq_dn_t[be]).unwrap().to_float32().unwrap();
             for (row_i, &(tok, g_val)) in entries.iter().enumerate() {
                 let src_row = &dn_be.as_ref()[row_i * h..(row_i + 1) * h];
@@ -4710,9 +5248,16 @@ mod tests {
         let dw = dw_b.tile(&tile_reps).unwrap();
         let ds = ds_b.tile(&tile_reps).unwrap();
 
+        let sm = cuda_sm_version();
         for &gu_interleaved in &[false, true] {
             for &t in &[1usize, 8, 16, 40] {
                 let x = bf16_arr(&x40_vals[..t * h], &[t as i64, h as i64]);
+                let native_q = if t >= 17 {
+                    native_prefill_act_quant(MoeQuantMode::Mxfp8, sm)
+                } else {
+                    MoeActQuant::Bf16
+                };
+                let _native_guard = ExactMoeEnvGuard::acquire(None);
                 let want = ref_moe_fp32(
                     &x,
                     &router_w_t,
@@ -4724,6 +5269,8 @@ mod tests {
                     h,
                     inter,
                     route_scale,
+                    native_q,
+                    native_q,
                 );
                 let rms = (want
                     .iter()
@@ -4765,13 +5312,73 @@ mod tests {
                 });
                 assert_eq!(out.y.dtype().unwrap(), DType::BFloat16);
                 assert_eq!(out.y.shape().unwrap().as_ref(), &[t as i64, h as i64]);
+                let (abs_tol, rel_tol) = if native_q != MoeActQuant::Bf16 {
+                    (3e-2, 2.5e-2)
+                } else {
+                    (2e-2, 1.5e-2)
+                };
                 assert_close(
                     &format!("moe_9warp MXFP8 interleaved={gu_interleaved} T={t}"),
                     out.y.to_float32().unwrap().as_ref(),
                     &want,
-                    2e-2,
-                    2e-2,
+                    abs_tol,
+                    rel_tol,
                 );
+                drop(_native_guard);
+
+                if native_q != MoeActQuant::Bf16 {
+                    let _exact_guard = ExactMoeEnvGuard::acquire(Some("1"));
+                    let want_exact = ref_moe_fp32(
+                        &x,
+                        &router_w_t,
+                        &router_bias,
+                        &deq_gu_t,
+                        &deq_dn_t,
+                        gu_interleaved,
+                        top_k,
+                        h,
+                        inter,
+                        route_scale,
+                        MoeActQuant::Bf16,
+                        MoeActQuant::Bf16,
+                    );
+                    let out_exact = moe_forward_cuda(&MoeForwardParams {
+                        x: &x,
+                        router_w: &router_w,
+                        router_bias: Some(&router_bias),
+                        gu_w: &gw,
+                        gu_scales: &gs,
+                        gu_biases: None,
+                        gu_outer_scale: None,
+                        gu_mode: MoeQuantMode::Mxfp8,
+                        gu_interleaved,
+                        dn_w: &dw,
+                        dn_scales: &ds,
+                        dn_biases: None,
+                        dn_outer_scale: None,
+                        dn_mode: MoeQuantMode::Mxfp8,
+                        route_scale,
+                        post_conv_w: None,
+                        hist_in: None,
+                        residual: None,
+                        conv_taps: None,
+                        update_hist: false,
+                        emit_pre_conv: false,
+                    })
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "moe_forward_cuda MXFP8 EXACT_MOE=1 declined (interleaved={gu_interleaved}, T={t})"
+                        )
+                    });
+                    assert_close(
+                        &format!("moe_9warp MXFP8 EXACT_MOE=1 interleaved={gu_interleaved} T={t}"),
+                        out_exact.y.to_float32().unwrap().as_ref(),
+                        &want_exact,
+                        2e-2,
+                        1.5e-2,
+                    );
+                }
             }
         }
         unsafe { sys::mlx_clear_cache() };
@@ -4865,6 +5472,8 @@ mod tests {
                     h,
                     inter,
                     route_scale,
+                    MoeActQuant::Bf16,
+                    MoeActQuant::Bf16,
                 );
                 let rms = (want
                     .iter()

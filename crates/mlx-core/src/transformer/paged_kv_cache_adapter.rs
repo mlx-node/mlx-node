@@ -635,20 +635,31 @@ fn require_paged_gpu_backend(op: &str) -> Result<(), String> {
 }
 
 /// Pages per split of this device's prefill launches (Splash
-/// `KernelCalibration::of` over the planned GPU cores).
+/// `KernelCalibration::of` over the planned GPU cores on Metal; CUDA
+/// FlashAttention-2 TC prefill heuristic on NVIDIA GPUs).
 fn device_pages_per_split() -> u32 {
     static PAGES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PAGES.get_or_init(|| {
         #[cfg(target_os = "macos")]
-        let (gpu_gen, cores) = {
+        {
             let gpu_gen = unsafe { mlx_sys::mlx_gpu_architecture_gen() };
             let cores =
                 u32::try_from(unsafe { mlx_sys::mlx_gpu_reported_core_count() }).unwrap_or(0);
-            (gpu_gen, cores)
-        };
+            mlx_paged_attn::prefill_plan::pages_per_split(gpu_gen, cores)
+        }
         #[cfg(not(target_os = "macos"))]
-        let (gpu_gen, cores) = (0, 0);
-        mlx_paged_attn::prefill_plan::pages_per_split(gpu_gen, cores)
+        {
+            if crate::accelerator::cuda_ops_available() {
+                // On CUDA, `mlx_paged_prefill_tc_d256_cuda` tiles Br=64 rows/CTA
+                // (2 CTAs/SM), saturating the GPU at splits=1 for rows >= 256 up
+                // to 16K context. 512 pages/split (16K tokens) keeps splits=1 at
+                // 2K-16K (avoiding FP32 workspace writeback + reduce launches)
+                // while ramping splits across 32K-128K contexts.
+                512
+            } else {
+                mlx_paged_attn::prefill_plan::pages_per_split(0, 0)
+            }
+        }
     })
 }
 
@@ -4675,7 +4686,7 @@ impl PagedKVCacheAdapter {
             .ok_or_else(|| {
                 "read_sliding_raw_blocks_flat_for: total size overflows u64".to_string()
             })?;
-        let block_stride = usize::try_from(block_stride_u64).map_err(|_| {
+        let _ = usize::try_from(block_stride_u64).map_err(|_| {
             "read_sliding_raw_blocks_flat_for: block stride overflows usize".to_string()
         })?;
         let total_bytes = usize::try_from(total_bytes_u64).map_err(|_| {
@@ -4683,6 +4694,7 @@ impl PagedKVCacheAdapter {
         })?;
 
         // Validate every live block slot before allocating the flat buffer.
+        let mut block_ids = Vec::with_capacity(live_blocks);
         for b_idx in first_live_block as usize..total_blocks as usize {
             let block = table.blocks().get(b_idx).ok_or_else(|| {
                 format!("read_sliding_raw_blocks_flat_for: missing block {b_idx} for seq {seq_id}")
@@ -4692,14 +4704,18 @@ impl PagedKVCacheAdapter {
                     "read_sliding_raw_blocks_flat_for: live block {b_idx} was already pruned to null"
                 ));
             }
+            block_ids.push(block.block_id);
         }
 
-        let mut out = vec![0u8; total_bytes];
-        for (slot_idx, b_idx) in (first_live_block as usize..total_blocks as usize).enumerate() {
-            let block_id = table.blocks()[b_idx].block_id;
-            let start = slot_idx * block_stride;
-            self.layer_kv_pool
-                .read_block_all_layers_into(block_id, &mut out[start..start + block_stride])?;
+        let mut out = Vec::<u8>::with_capacity(total_bytes);
+        self.layer_kv_pool.read_blocks_all_layers_into_uninit(
+            &block_ids,
+            &mut out.spare_capacity_mut()[..total_bytes],
+        )?;
+        // SAFETY: `read_blocks_all_layers_into_uninit` returned `Ok(())`, which
+        // guarantees every byte in `[0..total_bytes)` has been initialized.
+        unsafe {
+            out.set_len(total_bytes);
         }
         Ok(out)
     }
@@ -6324,6 +6340,46 @@ impl PagedKVCacheAdapter {
             other => {
                 return Err(format!(
                     "native_fused_write_pool_arrays: unsupported cache dtype {other:?}"
+                ));
+            }
+        };
+        Ok((pool.key, pool.value, pool.k_scale, pool.v_scale, kv_mode))
+    }
+
+    /// Return the current dependency-carrying pool arrays and CUDA fused write layout mode for
+    /// `layer_idx`: `(k_pool, v_pool, k_scale, v_scale, kv_mode)` where:
+    /// - `0`: INT8 KTM (`K [nb, Hkv, bs, D]`, `V [nb, Hkv, D, bs]`)
+    /// - `1`: BF16 vLLM (`K [nb, Hkv, D/8, bs, 8]`, `V [nb, Hkv, D, bs]`)
+    /// - `2`: BF16 VT (`K/V [nb, Hkv, bs, D]`)
+    /// - `3`: INT8 vLLM (`K [nb, Hkv, D/16, bs, 16]`, `V [nb, Hkv, D, bs]`)
+    /// - `4`: INT8 VT (`K/V [nb, Hkv, bs, D]`)
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn native_cuda_fused_write_pool_arrays(
+        &mut self,
+        layer_idx: u32,
+    ) -> Result<(MxArray, MxArray, MxArray, MxArray, u32), String> {
+        let pool = self.native_pool_arrays_for_layer(layer_idx)?;
+        let layout = self.layer_kv_pool.layout();
+        let kv_mode = match self.layer_kv_pool.cache_dtype() {
+            mlx_paged_attn::metal::MetalDtype::Int8 => {
+                if layout.values_token_major {
+                    4u32
+                } else if layout.keys_token_major {
+                    0u32
+                } else {
+                    3u32
+                }
+            }
+            mlx_paged_attn::metal::MetalDtype::BFloat16 => {
+                if layout.values_token_major {
+                    2u32
+                } else {
+                    1u32
+                }
+            }
+            other => {
+                return Err(format!(
+                    "native_cuda_fused_write_pool_arrays: unsupported cache dtype {other:?}"
                 ));
             }
         };

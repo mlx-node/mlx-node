@@ -4,11 +4,16 @@
 #include "mlx_common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
+#include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <algorithm>
+#include <cstring>
 #include <mutex>
+#include <utility>
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/backend/cuda/device.h"
+#include "mlx_cuda_ops.h"
 #endif
 
 #include <cstddef>
@@ -33,18 +38,172 @@ mlx_array* wrap(array a) {
   return reinterpret_cast<mlx_array*>(new array(std::move(a)));
 }
 
+struct KvStageDesc {
+  uint64_t dev_ptr;
+  uint64_t stage_off;
+  uint64_t nbytes;
+};
+static_assert(sizeof(KvStageDesc) == 24, "KvStageDesc layout mismatch");
+
+constexpr size_t kKvStageMaxBytes = size_t{128} << 20;  // 128 MiB staging cap
+constexpr size_t kKvStageAlignBytes = size_t{1} << 20;  // 1 MiB growth granularity
+constexpr size_t kKvMaxDescsPerChunk = 65536;
+constexpr size_t kKvCoalesceThreshold = 4;
+
+inline size_t align_up_stage(size_t n) noexcept {
+  if (n == 0) {
+    return kKvStageAlignBytes;
+  }
+  const size_t rem = n % kKvStageAlignBytes;
+  if (rem == 0) {
+    return n;
+  }
+  if (n > std::numeric_limits<size_t>::max() - (kKvStageAlignBytes - rem)) {
+    return kKvStageMaxBytes;
+  }
+  return n + (kKvStageAlignBytes - rem);
+}
+
+inline size_t align_up_16(size_t n) noexcept {
+  if (n > std::numeric_limits<size_t>::max() - 15) {
+    return n;
+  }
+  return (n + 15) & ~size_t{15};
+}
+
+constexpr char kKvStageCopyCudaSrc[] = R"cuda(
+typedef unsigned char u8_t;
+typedef unsigned int u32_t;
+typedef unsigned long long u64_t;
+
+struct KvStageDesc {
+  u64_t dev_ptr;
+  u64_t stage_off;
+  u64_t nbytes;
+};
+
+__device__ __forceinline__ void copy_slice_block(
+    u8_t* dst, const u8_t* src, u64_t nbytes) {
+  const u64_t tid = static_cast<u64_t>(threadIdx.x);
+  const u64_t stride = static_cast<u64_t>(blockDim.x);
+  const u64_t dst_addr = reinterpret_cast<u64_t>(dst);
+  const u64_t src_addr = reinterpret_cast<u64_t>(src);
+
+  if (((dst_addr | src_addr) & 15ull) == 0ull && nbytes >= 16ull) {
+    const u64_t vec_count = nbytes >> 4;
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    for (u64_t i = tid; i < vec_count; i += stride) {
+      d4[i] = s4[i];
+    }
+    const u64_t tail_off = vec_count << 4;
+    for (u64_t i = tail_off + tid; i < nbytes; i += stride) {
+      dst[i] = src[i];
+    }
+    return;
+  }
+
+  if (((dst_addr | src_addr) & 3ull) == 0ull && nbytes >= 4ull) {
+    const u64_t vec_count = nbytes >> 2;
+    u32_t* d1 = reinterpret_cast<u32_t*>(dst);
+    const u32_t* s1 = reinterpret_cast<const u32_t*>(src);
+    for (u64_t i = tid; i < vec_count; i += stride) {
+      d1[i] = s1[i];
+    }
+    const u64_t tail_off = vec_count << 2;
+    for (u64_t i = tail_off + tid; i < nbytes; i += stride) {
+      dst[i] = src[i];
+    }
+    return;
+  }
+
+  for (u64_t i = tid; i < nbytes; i += stride) {
+    dst[i] = src[i];
+  }
+}
+
+extern "C" __global__ void mlx_kv_gather_d2d_kernel(
+    u8_t* stage_base,
+    const KvStageDesc* descs,
+    u32_t count) {
+  for (u32_t op_idx = blockIdx.x; op_idx < count; op_idx += gridDim.x) {
+    const KvStageDesc d = descs[op_idx];
+    const u8_t* src = reinterpret_cast<const u8_t*>(d.dev_ptr);
+    u8_t* dst = stage_base + d.stage_off;
+    copy_slice_block(dst, src, d.nbytes);
+  }
+}
+
+extern "C" __global__ void mlx_kv_scatter_d2d_kernel(
+    const u8_t* stage_base,
+    const KvStageDesc* descs,
+    u32_t count) {
+  for (u32_t op_idx = blockIdx.x; op_idx < count; op_idx += gridDim.x) {
+    const KvStageDesc d = descs[op_idx];
+    const u8_t* src = stage_base + d.stage_off;
+    u8_t* dst = reinterpret_cast<u8_t*>(d.dev_ptr);
+    copy_slice_block(dst, src, d.nbytes);
+  }
+}
+)cuda";
+
 struct CudaAllocStream {
   std::mutex mu;
   cudaStream_t stream{nullptr};
   int dev{0};
+  // True when one or more `mlx_array_alloc_cuda_kv_plane` async zero-inits or
+  // `free_raw_device_ptr` async frees have been queued on `stream` without an
+  // intervening host sync.
+  bool kv_alloc_pending{false};
+
+  // Reusable pinned host and GPU staging buffers for batched D2H/H2D transfers.
+  // Owned by the leaked `cuda_alloc_stream()` singleton so static destructors
+  // never call CUDA APIs during process teardown / Windows Loader Lock.
+  void* pinned_stage{nullptr};
+  size_t pinned_stage_cap{0};
+  void* dev_stage{nullptr};
+  size_t dev_stage_cap{0};
+  KvStageDesc* pinned_descs{nullptr};
+  size_t pinned_descs_cap{0};
+  KvStageDesc* dev_descs{nullptr};
+  size_t dev_descs_cap{0};
+
+  void release_staging_locked() noexcept {
+    if (stream != nullptr) {
+      cudaStreamSynchronize(stream);
+      kv_alloc_pending = false;
+    }
+    if (dev_stage != nullptr) {
+      cudaFree(dev_stage);
+      dev_stage = nullptr;
+      dev_stage_cap = 0;
+    }
+    if (dev_descs != nullptr) {
+      cudaFree(dev_descs);
+      dev_descs = nullptr;
+      dev_descs_cap = 0;
+    }
+    if (pinned_stage != nullptr) {
+      cudaFreeHost(pinned_stage);
+      pinned_stage = nullptr;
+      pinned_stage_cap = 0;
+    }
+    if (pinned_descs != nullptr) {
+      cudaFreeHost(pinned_descs);
+      pinned_descs = nullptr;
+      pinned_descs_cap = 0;
+    }
+  }
 
   cudaStream_t ensure(int device_idx) {
     if (stream == nullptr || dev != device_idx) {
-      mlx::core::cu::device(device_idx).make_current();
       if (stream != nullptr) {
+        mlx::core::cu::device(dev).make_current();
+        release_staging_locked();
         cudaStreamDestroy(stream);
         stream = nullptr;
       }
+      mlx::core::cu::device(device_idx).make_current();
       cudaError_t err =
           cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
       if (err != cudaSuccess) {
@@ -57,6 +216,104 @@ struct CudaAllocStream {
       mlx::core::cu::device(device_idx).make_current();
     }
     return stream;
+  }
+
+  size_t ensure_pinned_stage_locked(size_t needed) {
+    const size_t target = std::min(
+        kKvStageMaxBytes, align_up_stage(std::max(needed, kKvStageAlignBytes)));
+    if (pinned_stage != nullptr && pinned_stage_cap >= target) {
+      return pinned_stage_cap;
+    }
+    void* next = nullptr;
+    if (cudaHostAlloc(&next, target, cudaHostAllocPortable) == cudaSuccess) {
+      if (pinned_stage != nullptr) {
+        cudaFreeHost(pinned_stage);
+      }
+      pinned_stage = next;
+      pinned_stage_cap = target;
+      return pinned_stage_cap;
+    }
+    cudaGetLastError();
+    if (pinned_stage != nullptr && pinned_stage_cap > 0) {
+      return pinned_stage_cap;
+    }
+    for (size_t try_cap = target / 2; try_cap >= kKvStageAlignBytes;
+         try_cap /= 2) {
+      const size_t aligned = align_up_stage(try_cap);
+      if (cudaHostAlloc(&next, aligned, cudaHostAllocPortable) == cudaSuccess) {
+        pinned_stage = next;
+        pinned_stage_cap = aligned;
+        return pinned_stage_cap;
+      }
+      cudaGetLastError();
+    }
+    return 0;
+  }
+
+  size_t ensure_dev_stage_locked(size_t needed) {
+    const size_t target = std::min(
+        kKvStageMaxBytes, align_up_stage(std::max(needed, kKvStageAlignBytes)));
+    if (dev_stage != nullptr && dev_stage_cap >= target) {
+      return dev_stage_cap;
+    }
+    void* next = nullptr;
+    if (cudaMalloc(&next, target) == cudaSuccess) {
+      if (dev_stage != nullptr) {
+        cudaFree(dev_stage);
+      }
+      dev_stage = next;
+      dev_stage_cap = target;
+      return dev_stage_cap;
+    }
+    cudaGetLastError();
+    if (dev_stage != nullptr && dev_stage_cap > 0) {
+      return dev_stage_cap;
+    }
+    for (size_t try_cap = target / 2; try_cap >= kKvStageAlignBytes;
+         try_cap /= 2) {
+      const size_t aligned = align_up_stage(try_cap);
+      if (cudaMalloc(&next, aligned) == cudaSuccess) {
+        dev_stage = next;
+        dev_stage_cap = aligned;
+        return dev_stage_cap;
+      }
+      cudaGetLastError();
+    }
+    return 0;
+  }
+
+  size_t ensure_descs_locked(size_t count) {
+    const size_t clamped = std::min(count, kKvMaxDescsPerChunk);
+    const size_t target =
+        std::min(kKvMaxDescsPerChunk, std::max<size_t>(clamped, 256));
+    if (pinned_descs == nullptr || pinned_descs_cap < target) {
+      void* next_host = nullptr;
+      if (cudaHostAlloc(
+              &next_host,
+              target * sizeof(KvStageDesc),
+              cudaHostAllocPortable) == cudaSuccess) {
+        if (pinned_descs != nullptr) {
+          cudaFreeHost(pinned_descs);
+        }
+        pinned_descs = static_cast<KvStageDesc*>(next_host);
+        pinned_descs_cap = target;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    if (dev_descs == nullptr || dev_descs_cap < target) {
+      void* next_dev = nullptr;
+      if (cudaMalloc(&next_dev, target * sizeof(KvStageDesc)) == cudaSuccess) {
+        if (dev_descs != nullptr) {
+          cudaFree(dev_descs);
+        }
+        dev_descs = static_cast<KvStageDesc*>(next_dev);
+        dev_descs_cap = target;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    return std::min(pinned_descs_cap, dev_descs_cap);
   }
 };
 
@@ -113,6 +370,7 @@ void free_raw_device_ptr(void* p, int dev) noexcept {
     if (mlx::core::cu::device(dev).memory_pools()) {
       cudaStream_t stream = s.ensure(dev);
       cudaFreeAsync(p, stream);
+      s.kv_alloc_pending = true;
     } else {
       mlx::core::cu::device(dev).make_current();
       cudaFree(p);
@@ -166,8 +424,9 @@ void free_external_kv_plane(mlx::core::allocator::Buffer b) noexcept {
 bool resolve_kv_array_slice(const array* arr,
                             size_t byte_offset,
                             size_t nbytes,
-                            void*& out_ptr) {
-  if (arr == nullptr || arr->status() != array::Status::available ||
+                            void*& out_ptr,
+                            int* out_device = nullptr) {
+  if (arr == nullptr || !arr->is_available() ||
       !arr->flags().row_contiguous || !arr->data_shared_ptr() ||
       arr->offset() < 0) {
     return false;
@@ -187,6 +446,9 @@ bool resolve_kv_array_slice(const array* arr,
     return false;
   }
   out_ptr = static_cast<char*>(cbuf->data) + base_offset + byte_offset;
+  if (out_device != nullptr) {
+    *out_device = cbuf->device;
+  }
   return true;
 }
 
@@ -194,7 +456,46 @@ struct ResolvedKvCopy {
   void* dst;
   const void* src;
   size_t nbytes;
+  int device{-1};
 };
+
+bool execute_direct_copies_locked(CudaAllocStream& s,
+                                  cudaStream_t stream,
+                                  const ResolvedKvCopy* ops,
+                                  size_t count,
+                                  const char* label) {
+  bool any_enqueued = false;
+  for (size_t i = 0; i < count; ++i) {
+    const auto& op = ops[i];
+    if (op.nbytes == 0 || op.dst == op.src) {
+      continue;
+    }
+    cudaError_t err = cudaMemcpyAsync(
+        op.dst, op.src, op.nbytes, cudaMemcpyDefault, stream);
+    if (err != cudaSuccess) {
+      // Drain any previously enqueued async copies before returning so caller
+      // host buffers cannot be freed while DMA is still in flight.
+      if (cudaStreamSynchronize(stream) == cudaSuccess) {
+        s.kv_alloc_pending = false;
+      }
+      std::fprintf(stderr, "[MLX] %s: cudaMemcpyAsync failed: %s\n", label,
+                   cudaGetErrorString(err));
+      return false;
+    }
+    any_enqueued = true;
+  }
+  if (!any_enqueued && !s.kv_alloc_pending) {
+    return true;
+  }
+  cudaError_t err = cudaStreamSynchronize(stream);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "[MLX] %s: cudaStreamSynchronize failed: %s\n", label,
+                 cudaGetErrorString(err));
+    return false;
+  }
+  s.kv_alloc_pending = false;
+  return true;
+}
 
 bool execute_resolved_kv_copies(int dev_idx,
                                 const std::vector<ResolvedKvCopy>& ops,
@@ -205,26 +506,635 @@ bool execute_resolved_kv_copies(int dev_idx,
   auto& s = cuda_alloc_stream();
   std::lock_guard<std::mutex> lock(s.mu);
   cudaStream_t stream = s.ensure(dev_idx);
-  for (const auto& op : ops) {
-    if (op.nbytes == 0 || op.dst == op.src) {
+  return execute_direct_copies_locked(s, stream, ops.data(), ops.size(), label);
+}
+
+bool has_overlapping_dsts(const ResolvedKvCopy* ops, size_t count) {
+  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+  ranges.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (ops[i].nbytes == 0 || ops[i].dst == ops[i].src) {
       continue;
     }
-    cudaError_t err = cudaMemcpyAsync(
-        op.dst, op.src, op.nbytes, cudaMemcpyDefault, stream);
-    if (err != cudaSuccess) {
-      // Drain any previously enqueued async copies before returning so caller
-      // host buffers cannot be freed while DMA is still in flight.
-      cudaStreamSynchronize(stream);
-      std::fprintf(stderr, "[MLX] %s: cudaMemcpyAsync failed: %s\n", label,
-                   cudaGetErrorString(err));
-      return false;
+    const auto start = reinterpret_cast<std::uintptr_t>(ops[i].dst);
+    if (ops[i].nbytes > std::numeric_limits<std::uintptr_t>::max() - start) {
+      return true;
+    }
+    ranges.emplace_back(start, start + ops[i].nbytes);
+  }
+  if (ranges.size() <= 1) {
+    return false;
+  }
+  std::sort(ranges.begin(), ranges.end());
+  for (size_t i = 1; i < ranges.size(); ++i) {
+    if (ranges[i].first < ranges[i - 1].second) {
+      return true;
     }
   }
-  cudaError_t err = cudaStreamSynchronize(stream);
-  if (err != cudaSuccess) {
-    std::fprintf(stderr, "[MLX] %s: cudaStreamSynchronize failed: %s\n", label,
-                 cudaGetErrorString(err));
-    return false;
+  return false;
+}
+
+bool execute_d2h_device_run_locked(CudaAllocStream& s,
+                                   cudaStream_t stream,
+                                   int dev_idx,
+                                   const ResolvedKvCopy* ops,
+                                   size_t count,
+                                   const char* label) {
+  size_t total_needed = 0;
+  size_t active_count = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (ops[i].nbytes == 0 || ops[i].dst == ops[i].src) {
+      continue;
+    }
+    ++active_count;
+    const size_t padded = align_up_16(ops[i].nbytes);
+    if (total_needed < kKvStageMaxBytes) {
+      const size_t room = kKvStageMaxBytes - total_needed;
+      total_needed += std::min(padded, room);
+    }
+  }
+  if (active_count == 0) {
+    return true;
+  }
+
+  const size_t pinned_cap = s.ensure_pinned_stage_locked(total_needed);
+  if (pinned_cap == 0) {
+    return execute_direct_copies_locked(s, stream, ops, count, label);
+  }
+
+  CUfunction gather_fn = nullptr;
+  size_t dev_cap = 0;
+  size_t desc_cap = 0;
+  if (active_count >= kKvCoalesceThreshold) {
+    dev_cap = s.ensure_dev_stage_locked(std::min(total_needed, pinned_cap));
+    desc_cap = s.ensure_descs_locked(active_count);
+    if (dev_cap >= kKvStageAlignBytes && desc_cap >= kKvCoalesceThreshold) {
+      try {
+        gather_fn = mlx::core::cu::jit_kernel(
+            mlx::core::cu::device(dev_idx),
+            kKvStageCopyCudaSrc,
+            "mlx_kv_gather_d2d_kernel");
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "[MLX] %s: gather JIT fallback: %s\n", label,
+                     e.what());
+        gather_fn = nullptr;
+      } catch (...) {
+        gather_fn = nullptr;
+      }
+    }
+  }
+  const bool can_gather = (gather_fn != nullptr);
+  const size_t chunk_cap =
+      can_gather ? std::min(pinned_cap, dev_cap) : pinned_cap;
+  const size_t max_chunk_ops =
+      can_gather ? desc_cap : std::numeric_limits<size_t>::max();
+
+  size_t idx = 0;
+  while (idx < count) {
+    if (ops[idx].nbytes == 0 || ops[idx].dst == ops[idx].src) {
+      ++idx;
+      continue;
+    }
+
+    // Oversized single op: stream through `pinned_stage` in `pinned_cap` slices.
+    if (ops[idx].nbytes > chunk_cap) {
+      const auto* src_bytes = static_cast<const uint8_t*>(ops[idx].src);
+      auto* dst_bytes = static_cast<uint8_t*>(ops[idx].dst);
+      size_t off = 0;
+      while (off < ops[idx].nbytes) {
+        const size_t slice = std::min(pinned_cap, ops[idx].nbytes - off);
+        cudaError_t err = cudaMemcpyAsync(
+            s.pinned_stage, src_bytes + off, slice, cudaMemcpyDeviceToHost,
+            stream);
+        if (err != cudaSuccess) {
+          cudaStreamSynchronize(stream);
+          std::fprintf(stderr, "[MLX] %s: cudaMemcpyAsync D2H failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+        err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+          std::fprintf(stderr,
+                       "[MLX] %s: cudaStreamSynchronize D2H failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+        s.kv_alloc_pending = false;
+        std::memcpy(dst_bytes + off, s.pinned_stage, slice);
+        off += slice;
+      }
+      ++idx;
+      continue;
+    }
+
+    size_t chunk_end = idx;
+    size_t chunk_ops = 0;
+    size_t padded_bytes = 0;
+    size_t raw_bytes = 0;
+    uint8_t* contig_base = nullptr;
+    bool host_contiguous = true;
+
+    while (chunk_end < count && chunk_ops < max_chunk_ops) {
+      const auto& op = ops[chunk_end];
+      if (op.nbytes == 0 || op.dst == op.src) {
+        ++chunk_end;
+        continue;
+      }
+      if (op.nbytes > chunk_cap) {
+        break;
+      }
+      const size_t padded = align_up_16(op.nbytes);
+      if (padded_bytes + padded > chunk_cap) {
+        break;
+      }
+      if (chunk_ops == 0) {
+        contig_base = static_cast<uint8_t*>(op.dst);
+      } else if (host_contiguous) {
+        const auto base_addr = reinterpret_cast<std::uintptr_t>(contig_base);
+        const auto cur_addr = reinterpret_cast<std::uintptr_t>(op.dst);
+        if (raw_bytes > std::numeric_limits<std::uintptr_t>::max() - base_addr ||
+            cur_addr != base_addr + raw_bytes) {
+          host_contiguous = false;
+        }
+      }
+      padded_bytes += padded;
+      raw_bytes += op.nbytes;
+      ++chunk_ops;
+      ++chunk_end;
+    }
+
+    if (can_gather && chunk_ops >= kKvCoalesceThreshold) {
+      size_t stage_off = 0;
+      size_t d_idx = 0;
+      for (size_t k = idx; k < chunk_end; ++k) {
+        const auto& op = ops[k];
+        if (op.nbytes == 0 || op.dst == op.src) {
+          continue;
+        }
+        s.pinned_descs[d_idx++] = KvStageDesc{
+            static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(op.src)),
+            static_cast<uint64_t>(stage_off),
+            static_cast<uint64_t>(op.nbytes)};
+        stage_off += host_contiguous ? op.nbytes : align_up_16(op.nbytes);
+      }
+      const size_t stage_bytes = stage_off;
+
+      cudaError_t err = cudaMemcpyAsync(
+          s.dev_descs, s.pinned_descs, chunk_ops * sizeof(KvStageDesc),
+          cudaMemcpyHostToDevice, stream);
+      if (err != cudaSuccess) {
+        cudaStreamSynchronize(stream);
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaMemcpyAsync gather descs failed: %s\n",
+                     label, cudaGetErrorString(err));
+        return false;
+      }
+
+      CUdeviceptr stage_arg = reinterpret_cast<CUdeviceptr>(s.dev_stage);
+      CUdeviceptr descs_arg = reinterpret_cast<CUdeviceptr>(s.dev_descs);
+      uint32_t count_arg = static_cast<uint32_t>(chunk_ops);
+      void* kernel_args[3] = {&stage_arg, &descs_arg, &count_arg};
+      const unsigned int grid_dim =
+          static_cast<unsigned int>(std::min<size_t>(chunk_ops, 4096));
+      CUresult cu_err = cuLaunchKernel(
+          gather_fn,
+          grid_dim, 1, 1,
+          128, 1, 1,
+          0,
+          static_cast<CUstream>(stream),
+          kernel_args,
+          nullptr);
+      if (cu_err != CUDA_SUCCESS) {
+        cudaStreamSynchronize(stream);
+        const char* err_str = nullptr;
+        cuGetErrorString(cu_err, &err_str);
+        std::fprintf(stderr, "[MLX] %s: gather cuLaunchKernel failed: %s\n",
+                     label, err_str ? err_str : "unknown");
+        return false;
+      }
+
+      err = cudaMemcpyAsync(
+          s.pinned_stage, s.dev_stage, stage_bytes, cudaMemcpyDeviceToHost,
+          stream);
+      if (err != cudaSuccess) {
+        cudaStreamSynchronize(stream);
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaMemcpyAsync stage D2H failed: %s\n", label,
+                     cudaGetErrorString(err));
+        return false;
+      }
+
+      err = cudaStreamSynchronize(stream);
+      if (err != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaStreamSynchronize gather D2H failed: %s\n",
+                     label, cudaGetErrorString(err));
+        return false;
+      }
+      s.kv_alloc_pending = false;
+
+      if (host_contiguous) {
+        std::memcpy(contig_base, s.pinned_stage, stage_bytes);
+      } else {
+        const auto* stage_bytes_ptr =
+            static_cast<const uint8_t*>(s.pinned_stage);
+        size_t desc_i = 0;
+        for (size_t k = idx; k < chunk_end; ++k) {
+          const auto& op = ops[k];
+          if (op.nbytes == 0 || op.dst == op.src) {
+            continue;
+          }
+          std::memcpy(
+              op.dst,
+              stage_bytes_ptr + s.pinned_descs[desc_i++].stage_off,
+              op.nbytes);
+        }
+      }
+    } else {
+      auto* stage_bytes_ptr = static_cast<uint8_t*>(s.pinned_stage);
+      size_t stage_off = 0;
+      for (size_t k = idx; k < chunk_end; ++k) {
+        const auto& op = ops[k];
+        if (op.nbytes == 0 || op.dst == op.src) {
+          continue;
+        }
+        cudaError_t err = cudaMemcpyAsync(
+            stage_bytes_ptr + stage_off, op.src, op.nbytes,
+            cudaMemcpyDeviceToHost, stream);
+        if (err != cudaSuccess) {
+          cudaStreamSynchronize(stream);
+          std::fprintf(stderr,
+                       "[MLX] %s: cudaMemcpyAsync pinned D2H failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+        stage_off += host_contiguous ? op.nbytes : align_up_16(op.nbytes);
+      }
+      cudaError_t err = cudaStreamSynchronize(stream);
+      if (err != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaStreamSynchronize pinned D2H failed: %s\n",
+                     label, cudaGetErrorString(err));
+        return false;
+      }
+      s.kv_alloc_pending = false;
+      if (host_contiguous) {
+        std::memcpy(contig_base, stage_bytes_ptr, raw_bytes);
+      } else {
+        stage_off = 0;
+        for (size_t k = idx; k < chunk_end; ++k) {
+          const auto& op = ops[k];
+          if (op.nbytes == 0 || op.dst == op.src) {
+            continue;
+          }
+          std::memcpy(op.dst, stage_bytes_ptr + stage_off, op.nbytes);
+          stage_off += align_up_16(op.nbytes);
+        }
+      }
+    }
+
+    idx = chunk_end;
+  }
+  return true;
+}
+
+bool execute_batched_kv_d2h(int dev_idx,
+                            const std::vector<ResolvedKvCopy>& ops,
+                            const char* label) {
+  size_t i = 0;
+  while (i < ops.size()) {
+    if (ops[i].nbytes == 0 || ops[i].dst == ops[i].src) {
+      ++i;
+      continue;
+    }
+    if (ops[i].device < 0) {
+      std::memcpy(ops[i].dst, ops[i].src, ops[i].nbytes);
+      ++i;
+      continue;
+    }
+    if (ops[i].device == dev_idx) {
+      size_t j = i + 1;
+      while (j < ops.size() &&
+             (ops[j].nbytes == 0 || ops[j].dst == ops[j].src ||
+              ops[j].device == dev_idx)) {
+        ++j;
+      }
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> lock(s.mu);
+      cudaStream_t stream = s.ensure(dev_idx);
+      if (!execute_d2h_device_run_locked(
+              s, stream, dev_idx, ops.data() + i, j - i, label)) {
+        return false;
+      }
+      i = j;
+      continue;
+    }
+    size_t j = i + 1;
+    while (j < ops.size() &&
+           (ops[j].nbytes == 0 || ops[j].dst == ops[j].src ||
+            (ops[j].device >= 0 && ops[j].device != dev_idx))) {
+      ++j;
+    }
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    cudaStream_t stream = s.ensure(dev_idx);
+    if (!execute_direct_copies_locked(s, stream, ops.data() + i, j - i, label)) {
+      return false;
+    }
+    i = j;
+  }
+  return true;
+}
+
+bool execute_h2d_device_run_locked(CudaAllocStream& s,
+                                   cudaStream_t stream,
+                                   int dev_idx,
+                                   const ResolvedKvCopy* ops,
+                                   size_t count,
+                                   const char* label) {
+  size_t total_needed = 0;
+  size_t active_count = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (ops[i].nbytes == 0 || ops[i].dst == ops[i].src) {
+      continue;
+    }
+    ++active_count;
+    const size_t padded = align_up_16(ops[i].nbytes);
+    if (total_needed < kKvStageMaxBytes) {
+      const size_t room = kKvStageMaxBytes - total_needed;
+      total_needed += std::min(padded, room);
+    }
+  }
+  if (active_count == 0) {
+    return true;
+  }
+
+  const size_t pinned_cap = s.ensure_pinned_stage_locked(total_needed);
+  if (pinned_cap == 0) {
+    return execute_direct_copies_locked(s, stream, ops, count, label);
+  }
+
+  CUfunction scatter_fn = nullptr;
+  size_t dev_cap = 0;
+  size_t desc_cap = 0;
+  if (active_count >= kKvCoalesceThreshold &&
+      !has_overlapping_dsts(ops, count)) {
+    dev_cap = s.ensure_dev_stage_locked(std::min(total_needed, pinned_cap));
+    desc_cap = s.ensure_descs_locked(active_count);
+    if (dev_cap >= kKvStageAlignBytes && desc_cap >= kKvCoalesceThreshold) {
+      try {
+        scatter_fn = mlx::core::cu::jit_kernel(
+            mlx::core::cu::device(dev_idx),
+            kKvStageCopyCudaSrc,
+            "mlx_kv_scatter_d2d_kernel");
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "[MLX] %s: scatter JIT fallback: %s\n", label,
+                     e.what());
+        scatter_fn = nullptr;
+      } catch (...) {
+        scatter_fn = nullptr;
+      }
+    }
+  }
+  const bool can_scatter = (scatter_fn != nullptr);
+  const size_t chunk_cap =
+      can_scatter ? std::min(pinned_cap, dev_cap) : pinned_cap;
+  const size_t max_chunk_ops =
+      can_scatter ? desc_cap : std::numeric_limits<size_t>::max();
+
+  size_t idx = 0;
+  while (idx < count) {
+    if (ops[idx].nbytes == 0 || ops[idx].dst == ops[idx].src) {
+      ++idx;
+      continue;
+    }
+
+    if (ops[idx].nbytes > chunk_cap) {
+      const auto* src_bytes = static_cast<const uint8_t*>(ops[idx].src);
+      auto* dst_bytes = static_cast<uint8_t*>(ops[idx].dst);
+      size_t off = 0;
+      while (off < ops[idx].nbytes) {
+        const size_t slice = std::min(pinned_cap, ops[idx].nbytes - off);
+        std::memcpy(s.pinned_stage, src_bytes + off, slice);
+        cudaError_t err = cudaMemcpyAsync(
+            dst_bytes + off, s.pinned_stage, slice, cudaMemcpyHostToDevice,
+            stream);
+        if (err != cudaSuccess) {
+          cudaStreamSynchronize(stream);
+          std::fprintf(stderr, "[MLX] %s: cudaMemcpyAsync H2D failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+        err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+          std::fprintf(stderr,
+                       "[MLX] %s: cudaStreamSynchronize H2D failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+        s.kv_alloc_pending = false;
+        off += slice;
+      }
+      ++idx;
+      continue;
+    }
+
+    size_t chunk_end = idx;
+    size_t chunk_ops = 0;
+    size_t padded_bytes = 0;
+    size_t raw_bytes = 0;
+    const uint8_t* contig_base = nullptr;
+    bool host_contiguous = true;
+
+    while (chunk_end < count && chunk_ops < max_chunk_ops) {
+      const auto& op = ops[chunk_end];
+      if (op.nbytes == 0 || op.dst == op.src) {
+        ++chunk_end;
+        continue;
+      }
+      if (op.nbytes > chunk_cap) {
+        break;
+      }
+      const size_t padded = align_up_16(op.nbytes);
+      if (padded_bytes + padded > chunk_cap) {
+        break;
+      }
+      if (chunk_ops == 0) {
+        contig_base = static_cast<const uint8_t*>(op.src);
+      } else if (host_contiguous) {
+        const auto base_addr = reinterpret_cast<std::uintptr_t>(contig_base);
+        const auto cur_addr = reinterpret_cast<std::uintptr_t>(op.src);
+        if (raw_bytes > std::numeric_limits<std::uintptr_t>::max() - base_addr ||
+            cur_addr != base_addr + raw_bytes) {
+          host_contiguous = false;
+        }
+      }
+      padded_bytes += padded;
+      raw_bytes += op.nbytes;
+      ++chunk_ops;
+      ++chunk_end;
+    }
+
+    auto* stage_bytes_ptr = static_cast<uint8_t*>(s.pinned_stage);
+    if (can_scatter && chunk_ops >= kKvCoalesceThreshold) {
+      size_t stage_off = 0;
+      size_t d_idx = 0;
+      if (host_contiguous) {
+        std::memcpy(stage_bytes_ptr, contig_base, raw_bytes);
+      }
+      for (size_t k = idx; k < chunk_end; ++k) {
+        const auto& op = ops[k];
+        if (op.nbytes == 0 || op.dst == op.src) {
+          continue;
+        }
+        if (!host_contiguous) {
+          std::memcpy(stage_bytes_ptr + stage_off, op.src, op.nbytes);
+        }
+        s.pinned_descs[d_idx++] = KvStageDesc{
+            static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(op.dst)),
+            static_cast<uint64_t>(stage_off),
+            static_cast<uint64_t>(op.nbytes)};
+        stage_off += host_contiguous ? op.nbytes : align_up_16(op.nbytes);
+      }
+      const size_t stage_bytes = stage_off;
+
+      cudaError_t err = cudaMemcpyAsync(
+          s.dev_stage, s.pinned_stage, stage_bytes, cudaMemcpyHostToDevice,
+          stream);
+      if (err != cudaSuccess) {
+        cudaStreamSynchronize(stream);
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaMemcpyAsync stage H2D failed: %s\n", label,
+                     cudaGetErrorString(err));
+        return false;
+      }
+
+      err = cudaMemcpyAsync(
+          s.dev_descs, s.pinned_descs, chunk_ops * sizeof(KvStageDesc),
+          cudaMemcpyHostToDevice, stream);
+      if (err != cudaSuccess) {
+        cudaStreamSynchronize(stream);
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaMemcpyAsync scatter descs failed: %s\n",
+                     label, cudaGetErrorString(err));
+        return false;
+      }
+
+      CUdeviceptr stage_arg = reinterpret_cast<CUdeviceptr>(s.dev_stage);
+      CUdeviceptr descs_arg = reinterpret_cast<CUdeviceptr>(s.dev_descs);
+      uint32_t count_arg = static_cast<uint32_t>(chunk_ops);
+      void* kernel_args[3] = {&stage_arg, &descs_arg, &count_arg};
+      const unsigned int grid_dim =
+          static_cast<unsigned int>(std::min<size_t>(chunk_ops, 4096));
+      CUresult cu_err = cuLaunchKernel(
+          scatter_fn,
+          grid_dim, 1, 1,
+          128, 1, 1,
+          0,
+          static_cast<CUstream>(stream),
+          kernel_args,
+          nullptr);
+      if (cu_err != CUDA_SUCCESS) {
+        cudaStreamSynchronize(stream);
+        const char* err_str = nullptr;
+        cuGetErrorString(cu_err, &err_str);
+        std::fprintf(stderr, "[MLX] %s: scatter cuLaunchKernel failed: %s\n",
+                     label, err_str ? err_str : "unknown");
+        return false;
+      }
+
+      err = cudaStreamSynchronize(stream);
+      if (err != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaStreamSynchronize scatter H2D failed: %s\n",
+                     label, cudaGetErrorString(err));
+        return false;
+      }
+      s.kv_alloc_pending = false;
+    } else {
+      if (host_contiguous) {
+        std::memcpy(stage_bytes_ptr, contig_base, raw_bytes);
+      }
+      size_t stage_off = 0;
+      for (size_t k = idx; k < chunk_end; ++k) {
+        const auto& op = ops[k];
+        if (op.nbytes == 0 || op.dst == op.src) {
+          continue;
+        }
+        if (!host_contiguous) {
+          std::memcpy(stage_bytes_ptr + stage_off, op.src, op.nbytes);
+        }
+        cudaError_t err = cudaMemcpyAsync(
+            op.dst, stage_bytes_ptr + stage_off, op.nbytes,
+            cudaMemcpyHostToDevice, stream);
+        if (err != cudaSuccess) {
+          cudaStreamSynchronize(stream);
+          std::fprintf(stderr,
+                       "[MLX] %s: cudaMemcpyAsync pinned H2D failed: %s\n",
+                       label, cudaGetErrorString(err));
+          return false;
+        }
+        stage_off += host_contiguous ? op.nbytes : align_up_16(op.nbytes);
+      }
+      cudaError_t err = cudaStreamSynchronize(stream);
+      if (err != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[MLX] %s: cudaStreamSynchronize pinned H2D failed: %s\n",
+                     label, cudaGetErrorString(err));
+        return false;
+      }
+      s.kv_alloc_pending = false;
+    }
+
+    idx = chunk_end;
+  }
+  return true;
+}
+
+bool execute_batched_kv_h2d(int dev_idx,
+                            const std::vector<ResolvedKvCopy>& ops,
+                            const char* label) {
+  size_t i = 0;
+  while (i < ops.size()) {
+    if (ops[i].nbytes == 0 || ops[i].dst == ops[i].src) {
+      ++i;
+      continue;
+    }
+    if (ops[i].device < 0) {
+      std::memcpy(ops[i].dst, ops[i].src, ops[i].nbytes);
+      ++i;
+      continue;
+    }
+    if (ops[i].device == dev_idx) {
+      size_t j = i + 1;
+      while (j < ops.size() &&
+             (ops[j].nbytes == 0 || ops[j].dst == ops[j].src ||
+              ops[j].device == dev_idx)) {
+        ++j;
+      }
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> lock(s.mu);
+      cudaStream_t stream = s.ensure(dev_idx);
+      if (!execute_h2d_device_run_locked(
+              s, stream, dev_idx, ops.data() + i, j - i, label)) {
+        return false;
+      }
+      i = j;
+      continue;
+    }
+    size_t j = i + 1;
+    while (j < ops.size() &&
+           (ops[j].nbytes == 0 || ops[j].dst == ops[j].src ||
+            (ops[j].device >= 0 && ops[j].device != dev_idx))) {
+      ++j;
+    }
+    auto& s = cuda_alloc_stream();
+    std::lock_guard<std::mutex> lock(s.mu);
+    cudaStream_t stream = s.ensure(dev_idx);
+    if (!execute_direct_copies_locked(s, stream, ops.data() + i, j - i, label)) {
+      return false;
+    }
+    i = j;
   }
   return true;
 }
@@ -282,6 +1192,7 @@ mlx_array* mlx_array_alloc_gpu_uninit(const int64_t* shape,
           std::string("cudaStreamSynchronize failed: ") +
           cudaGetErrorString(err));
     }
+    s.kv_alloc_pending = false;
     array a(std::move(data_owner), std::move(target), dtype);
     return wrap(std::move(a));
   } catch (const std::exception& e) {
@@ -340,6 +1251,7 @@ mlx_array* mlx_array_ensure_cuda_device(mlx_array* handle) {
           std::string("cudaStreamSynchronize H2D failed: ") +
           cudaGetErrorString(err));
     }
+    s.kv_alloc_pending = false;
     array out(std::move(data_owner), arr->shape(), arr->dtype());
     return wrap(std::move(out));
   } catch (const std::exception& e) {
@@ -375,6 +1287,15 @@ size_t mlx_array_cuda_host_bytes(mlx_array* handle) {
 // `cudaMallocAsync`/`cudaMalloc`, bypassing `cu::allocator()` so MLX's
 // `active_memory_` does not double-count `LayerKVPool` (which is tracked as
 // external memory via `mlx_core::cache_limit::register_pool`).
+//
+// `cudaMallocAsync` + `cudaMemsetAsync` are enqueued asynchronously on
+// `cuda_alloc_stream()` with ZERO per-plane host sync (avoiding 40+ sequential
+// WDDM sync stalls during pool creation and `grow_to()`). Callers flush once
+// per batch via `mlx_cuda_kv_copy_d2d_batch` (either with the batched D2D
+// copies in `grow_to`/`shrink_to`/`move_blocks`, or with `count == 0` in
+// `LayerKVPool::new*`); `free_external_kv_plane` also runs `cudaFreeAsync` on
+// the exact same `cuda_alloc_stream()`, preserving strict stream order on
+// early error drops.
 mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
                                          size_t ndim,
                                          int32_t dtype_code) {
@@ -418,7 +1339,25 @@ mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
       const bool use_pools = mlx::core::cu::device(dev_idx).memory_pools();
       cudaError_t err = use_pools ? cudaMallocAsync(&ptr, bytes, stream)
                                   : cudaMalloc(&ptr, bytes);
+      if (use_pools && err == cudaErrorMemoryAllocation) {
+        // Clear the sticky error, drain any queued async frees on `stream`,
+        // and trim cached free blocks in the default mempool back to OS/WDDM
+        // before retrying once.
+        cudaGetLastError();
+        if (cudaStreamSynchronize(stream) == cudaSuccess) {
+          s.kv_alloc_pending = false;
+        }
+        cudaMemPool_t mempool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&mempool, dev_idx) == cudaSuccess &&
+            mempool != nullptr) {
+          cudaMemPoolTrimTo(mempool, 0);
+        }
+        err = cudaMallocAsync(&ptr, bytes, stream);
+      }
       if (err != cudaSuccess || ptr == nullptr) {
+        if (err != cudaSuccess) {
+          cudaGetLastError();
+        }
         std::fprintf(stderr,
                      "[MLX] mlx_array_alloc_cuda_kv_plane: alloc failed (%zu bytes): %s\n",
                      bytes, cudaGetErrorString(err));
@@ -431,25 +1370,15 @@ mlx_array* mlx_array_alloc_cuda_kv_plane(const int64_t* shape,
         } else {
           cudaFree(ptr);
         }
-        cudaStreamSynchronize(stream);
+        if (cudaStreamSynchronize(stream) == cudaSuccess) {
+          s.kv_alloc_pending = false;
+        }
         std::fprintf(stderr,
                      "[MLX] mlx_array_alloc_cuda_kv_plane: cudaMemsetAsync failed: %s\n",
                      cudaGetErrorString(err));
         return nullptr;
       }
-      err = cudaStreamSynchronize(stream);
-      if (err != cudaSuccess) {
-        if (use_pools) {
-          cudaFreeAsync(ptr, stream);
-        } else {
-          cudaFree(ptr);
-        }
-        cudaStreamSynchronize(stream);
-        std::fprintf(stderr,
-                     "[MLX] mlx_array_alloc_cuda_kv_plane: cudaStreamSynchronize failed: %s\n",
-                     cudaGetErrorString(err));
-        return nullptr;
-      }
+      s.kv_alloc_pending = true;
     }
 
     // Construct CudaBuffer & allocator::Data OUTSIDE `cuda_alloc_stream().mu`
@@ -489,6 +1418,20 @@ bool mlx_cuda_kv_copy_d2d_batch(mlx_array* const* dsts,
       return false;
     }
     if (count == 0) {
+      auto& s = cuda_alloc_stream();
+      std::lock_guard<std::mutex> lock(s.mu);
+      if (s.kv_alloc_pending && s.stream != nullptr) {
+        mlx::core::cu::device(s.dev).make_current();
+        cudaError_t err = cudaStreamSynchronize(s.stream);
+        if (err != cudaSuccess) {
+          std::fprintf(
+              stderr,
+              "[MLX] mlx_cuda_kv_copy_d2d_batch: flush cudaStreamSynchronize failed: %s\n",
+              cudaGetErrorString(err));
+          return false;
+        }
+        s.kv_alloc_pending = false;
+      }
       return true;
     }
     if (dsts == nullptr || dst_offsets == nullptr || srcs == nullptr ||
@@ -521,7 +1464,7 @@ bool mlx_cuda_kv_copy_d2d_batch(mlx_array* const* dsts,
           return false;
         }
       }
-      ops.push_back(ResolvedKvCopy{dst_ptr, src_ptr, len});
+      ops.push_back(ResolvedKvCopy{dst_ptr, src_ptr, len, -1});
     }
     return execute_resolved_kv_copies(
         gpu_stream.device.index, ops, "mlx_cuda_kv_copy_d2d_batch");
@@ -586,17 +1529,18 @@ bool mlx_cuda_kv_copy_d2h_batch(const mlx_array* const* srcs,
     for (size_t i = 0; i < count; ++i) {
       const size_t len = nbytes[i];
       void* src_ptr = nullptr;
+      int src_device = -1;
       if (!resolve_kv_array_slice(
               reinterpret_cast<const array*>(srcs[i]), src_offsets[i], len,
-              src_ptr)) {
+              src_ptr, &src_device)) {
         return false;
       }
       if (len > 0 && host_dsts[i] == nullptr) {
         return false;
       }
-      ops.push_back(ResolvedKvCopy{host_dsts[i], src_ptr, len});
+      ops.push_back(ResolvedKvCopy{host_dsts[i], src_ptr, len, src_device});
     }
-    return execute_resolved_kv_copies(
+    return execute_batched_kv_d2h(
         gpu_stream.device.index, ops, "mlx_cuda_kv_copy_d2h_batch");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[MLX] mlx_cuda_kv_copy_d2h_batch: %s\n", e.what());
@@ -640,17 +1584,18 @@ bool mlx_cuda_kv_copy_h2d_batch(mlx_array* const* dsts,
     for (size_t i = 0; i < count; ++i) {
       const size_t len = nbytes[i];
       void* dst_ptr = nullptr;
+      int dst_device = -1;
       if (!resolve_kv_array_slice(
               reinterpret_cast<const array*>(dsts[i]), dst_offsets[i], len,
-              dst_ptr)) {
+              dst_ptr, &dst_device)) {
         return false;
       }
       if (len > 0 && host_srcs[i] == nullptr) {
         return false;
       }
-      ops.push_back(ResolvedKvCopy{dst_ptr, host_srcs[i], len});
+      ops.push_back(ResolvedKvCopy{dst_ptr, host_srcs[i], len, dst_device});
     }
-    return execute_resolved_kv_copies(
+    return execute_batched_kv_h2d(
         gpu_stream.device.index, ops, "mlx_cuda_kv_copy_h2d_batch");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[MLX] mlx_cuda_kv_copy_h2d_batch: %s\n", e.what());

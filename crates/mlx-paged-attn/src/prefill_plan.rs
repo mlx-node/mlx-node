@@ -9,6 +9,19 @@ pub const PAGE_TOKENS: u32 = 32;
 pub const TILE_ROWS: u32 = 8;
 /// Rows of one prefill chunk (Splash `SPLASH_PREFILL_TOKEN_BUDGET`).
 pub const PREFILL_MAX_ROWS: u32 = 2048;
+/// Rows of one CUDA paged prefill chunk (CUDA `kPagedPrefillMaxRows`).
+/// Above `PREFILL_MAX_ROWS`, `prefill_splits` always returns `1` so Stage 1
+/// writes BF16 output directly without touching the split-K reduction workspace.
+pub const CUDA_PREFILL_MAX_ROWS: u32 = 4096;
+
+/// Maximum rows in one paged prefill chunk for the active backend.
+pub const fn max_prefill_rows(cuda: bool) -> u32 {
+    if cuda {
+        CUDA_PREFILL_MAX_ROWS
+    } else {
+        PREFILL_MAX_ROWS
+    }
+}
 /// Splits of a prefill launch (Splash `SPLASH_PREFILL_ATTENTION_MAXIMUM_SPLITS`).
 pub const PREFILL_MAX_SPLITS: u32 = 32;
 /// Rows of a verify launch (Splash `SPLASH_TARGET_VERIFY_ROWS`).
@@ -388,5 +401,23 @@ mod tests {
             vec![(140_000, 2048, false)]
         );
         assert_eq!(tile_pieces(5, 3, Some(0)), vec![(5, 3, true)]);
+    }
+
+    #[test]
+    fn cuda_prefill_max_rows_always_uses_single_split() {
+        assert_eq!(max_prefill_rows(false), PREFILL_MAX_ROWS);
+        assert_eq!(max_prefill_rows(true), CUDA_PREFILL_MAX_ROWS);
+        assert_eq!(CUDA_PREFILL_MAX_ROWS, 4096);
+        for rows in (PREFILL_MAX_ROWS + 1)..=CUDA_PREFILL_MAX_ROWS {
+            for history in [0, 4096, 32768, 131072, 1_000_000] {
+                for pps in [32, 64] {
+                    assert_eq!(
+                        prefill_splits(rows, history, pps),
+                        1,
+                        "CUDA rows > 2048 must take splits == 1: ({rows}, {history}, {pps})"
+                    );
+                }
+            }
+        }
     }
 }

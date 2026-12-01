@@ -73,6 +73,7 @@ pub(crate) fn compute_layer_kinds(
 /// either a materialized hidden state (layer 0 after embedding) or a deferred
 /// `(h, delta)` pair from the previous layer's MLP whose sum is fused with
 /// this layer's `input_layernorm` (or `final_norm` after the last layer).
+#[derive(Clone)]
 pub(crate) enum LayerResidual {
     Hidden(MxArray),
     Pending { h: MxArray, delta: MxArray },
@@ -92,6 +93,13 @@ enum ResolvedInputNorm {
 }
 
 impl LayerResidual {
+    pub(crate) fn batch_size(&self) -> Result<i64> {
+        match self {
+            Self::Hidden(x) => x.shape_at(0),
+            Self::Pending { h, .. } => h.shape_at(0),
+        }
+    }
+
     pub(crate) fn seq_len(&self) -> Result<i64> {
         match self {
             Self::Hidden(x) => x.shape_at(1),
@@ -103,6 +111,33 @@ impl LayerResidual {
         match self {
             Self::Hidden(x) => Ok(x),
             Self::Pending { h, delta } => h.add(&delta),
+        }
+    }
+
+    pub(crate) fn nbytes(&self) -> u64 {
+        match self {
+            Self::Hidden(x) => x.nbytes() as u64,
+            Self::Pending { h, delta } => (h.nbytes() as u64).saturating_add(delta.nbytes() as u64),
+        }
+    }
+
+    pub(crate) fn shares_handle(&self, arr: &MxArray) -> bool {
+        match self {
+            Self::Hidden(x) => std::sync::Arc::ptr_eq(&x.handle, &arr.handle),
+            Self::Pending { h, delta } => {
+                std::sync::Arc::ptr_eq(&h.handle, &arr.handle)
+                    || std::sync::Arc::ptr_eq(&delta.handle, &arr.handle)
+            }
+        }
+    }
+
+    pub(crate) fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a MxArray>) {
+        match self {
+            Self::Hidden(x) => out.push(x),
+            Self::Pending { h, delta } => {
+                out.push(h);
+                out.push(delta);
+            }
         }
     }
 }
@@ -1068,6 +1103,204 @@ impl DecoderLayer {
         }
     }
 
+    /// Cross-layer `AddRMSNorm` (and CUDA Sym8 `Add+RMSNorm+Had+Quant`) variant
+    /// of [`Self::forward_paged_or_flat`]: resolves `input` through
+    /// `input_layernorm` (fusing the previous layer's MLP residual add when
+    /// `input` is [`LayerResidual::Pending`]), runs the Linear (GDN) or
+    /// `FullAttentionPaged` mixer, runs `post_attention_layernorm` + MLP/MoE
+    /// (fusing `Add+RMSNorm(+Had+Quant)`), and returns
+    /// `(completed_prev_x, LayerResidual::Pending { h, delta: mlp_out })`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_paged_or_flat_pending(
+        &mut self,
+        input: &LayerResidual,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        pass: PagedPass,
+        mask: Option<&MxArray>,
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+        use_kernel: bool,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+    ) -> Result<(MxArray, LayerResidual)> {
+        self.forward_paged_or_flat_pending_with_capture(
+            input,
+            kind,
+            adapter,
+            first_logical_position,
+            pass,
+            mask,
+            flat_cache,
+            position_ids,
+            use_kernel,
+            rope_position_offset,
+            mrope_cache,
+            None,
+        )
+    }
+
+    /// [`Self::forward_paged_or_flat_pending`] with optional single-row
+    /// mid-chunk GDN state capture `(chunk_relative_row, capture_slot)` on
+    /// `Linear` layers. Populates `capture_slot` with
+    /// `Qwen3_5LayerCache::Linear([conv_cap, rec_cap])` when `Some`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_paged_or_flat_pending_with_capture(
+        &mut self,
+        input: &LayerResidual,
+        kind: Qwen3_5LayerKind,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        pass: PagedPass,
+        mask: Option<&MxArray>,
+        flat_cache: Option<&mut Qwen3_5LayerCache>,
+        position_ids: Option<&MxArray>,
+        use_kernel: bool,
+        rope_position_offset: i32,
+        mrope_cache: &mut Option<(MxArray, MxArray)>,
+        gdn_capture: Option<(usize, &mut Qwen3_5LayerCache)>,
+    ) -> Result<(MxArray, LayerResidual)> {
+        let int8_act = pass == PagedPass::Prefill
+            && adapter.activations() == crate::transformer::Activations::Auto;
+        let (x, resolved) = self.resolve_input_norm(input.clone())?;
+        let attn_out = match (kind, &self.attn, resolved) {
+            (
+                Qwen3_5LayerKind::Linear,
+                AttentionType::Linear(gdn),
+                ResolvedInputNorm::PrequantLinear { normed, x_i8, s_x },
+            ) => {
+                let _ = (first_logical_position, rope_position_offset, position_ids);
+                let ac = flat_cache.and_then(|c| c.as_arrays_cache_mut());
+                if let Some((cap_row, capture_slot)) = gdn_capture {
+                    if mask.is_some() {
+                        return Err(Error::from_reason(
+                            "Qwen3_5DecoderLayer: GDN mid-chunk capture requires an unmasked pass",
+                        ));
+                    }
+                    let rows = [cap_row];
+                    let plan = super::gated_delta_net::GdnCapturePlan { rows: &rows };
+                    let (out, mut captured) = gdn.forward_captured_with_options(
+                        &normed,
+                        Some((&x_i8, &s_x)),
+                        ac,
+                        use_kernel,
+                        &plan,
+                        false,
+                    )?;
+                    let cap = captured.pop().ok_or_else(|| {
+                        Error::from_reason("GDN mid-chunk capture produced no snapshot")
+                    })?;
+                    let mut cap_cache = super::arrays_cache::ArraysCache::new(2);
+                    cap_cache.set(0, cap.conv)?;
+                    cap_cache.set(1, cap.rec)?;
+                    *capture_slot = Qwen3_5LayerCache::Linear(cap_cache);
+                    out
+                } else {
+                    gdn.forward_with_tape_deferred_tree_prequant_sym8(
+                        &normed,
+                        (&x_i8, &s_x),
+                        mask,
+                        ac,
+                        use_kernel,
+                        None,
+                        None,
+                        None,
+                    )?
+                }
+            }
+            (
+                Qwen3_5LayerKind::Linear,
+                AttentionType::Linear(gdn),
+                ResolvedInputNorm::Normed(normed),
+            ) => {
+                let _ = (first_logical_position, rope_position_offset, position_ids);
+                let ac = flat_cache.and_then(|c| c.as_arrays_cache_mut());
+                if let Some((cap_row, capture_slot)) = gdn_capture {
+                    if mask.is_some() {
+                        return Err(Error::from_reason(
+                            "Qwen3_5DecoderLayer: GDN mid-chunk capture requires an unmasked pass",
+                        ));
+                    }
+                    let rows = [cap_row];
+                    let plan = super::gated_delta_net::GdnCapturePlan { rows: &rows };
+                    let (out, mut captured) = gdn.forward_captured_with_options(
+                        &normed, None, ac, use_kernel, &plan, int8_act,
+                    )?;
+                    let cap = captured.pop().ok_or_else(|| {
+                        Error::from_reason("GDN mid-chunk capture produced no snapshot")
+                    })?;
+                    let mut cap_cache = super::arrays_cache::ArraysCache::new(2);
+                    cap_cache.set(0, cap.conv)?;
+                    cap_cache.set(1, cap.rec)?;
+                    *capture_slot = Qwen3_5LayerCache::Linear(cap_cache);
+                    out
+                } else if int8_act {
+                    gdn.forward_with_tape_int8(&normed, mask, ac, use_kernel, None, true)?
+                } else {
+                    gdn.forward_with_tape(&normed, mask, ac, use_kernel, None)?
+                }
+            }
+            (
+                Qwen3_5LayerKind::FullAttentionPaged { paged_idx },
+                AttentionType::Full(attn),
+                ResolvedInputNorm::PrequantFull { x_i8, s_x },
+            ) => {
+                let _ = (flat_cache, use_kernel, mask, gdn_capture);
+                attn.forward_paged_prequant_sym8(
+                    &x_i8,
+                    &s_x,
+                    adapter,
+                    paged_idx,
+                    first_logical_position,
+                    pass,
+                    position_ids,
+                    rope_position_offset,
+                    mrope_cache,
+                )?
+            }
+            (
+                Qwen3_5LayerKind::FullAttentionPaged { paged_idx },
+                AttentionType::Full(attn),
+                ResolvedInputNorm::Normed(normed),
+            ) => {
+                let _ = (flat_cache, use_kernel, mask, gdn_capture);
+                attn.forward_paged(
+                    &normed,
+                    adapter,
+                    paged_idx,
+                    first_logical_position,
+                    pass,
+                    position_ids,
+                    rope_position_offset,
+                    mrope_cache,
+                )?
+            }
+            (Qwen3_5LayerKind::Linear, AttentionType::Full(_), _) => {
+                return Err(Error::from_reason(
+                    "Qwen3_5DecoderLayer::forward_paged_or_flat_pending: kind=Linear applied to a \
+                     FullAttention operator",
+                ));
+            }
+            (Qwen3_5LayerKind::FullAttentionPaged { .. }, AttentionType::Linear(_), _) => {
+                return Err(Error::from_reason(
+                    "Qwen3_5DecoderLayer::forward_paged_or_flat_pending: kind=FullAttentionPaged \
+                     applied to a Linear (GDN) operator",
+                ));
+            }
+            _ => unreachable!("resolve_input_norm variant always matches self.attn"),
+        };
+        let (h, mlp_out) = if int8_act && self.mlp.can_fuse_norm_sym8_cuda().is_none() {
+            let (h, normed) =
+                Self::add_residual_norm(&self.post_attention_layernorm, &x, &attn_out)?;
+            let mlp_out = self.mlp.forward_with_int8(&normed, true)?;
+            (h, mlp_out)
+        } else {
+            self.post_attention_mlp_pending(&x, &attn_out)?
+        };
+        Ok((x, LayerResidual::Pending { h, delta: mlp_out }))
+    }
+
     /// [`Self::forward_paged_or_flat`] for a paged prefill chunk
     /// (`PagedPass::Prefill`, no mask, kernels on): the mixer output
     /// projection adds the residual in its GEMM store when its shape takes
@@ -1185,6 +1418,105 @@ impl DecoderLayer {
             first_logical_position,
             rope_position_offset,
         )
+    }
+
+    /// Cross-layer `AddRMSNorm` (and CUDA Sym8) variant of [`Self::store_paged_kv`]:
+    /// resolves `input` through `input_layernorm` (fusing the previous layer's
+    /// MLP residual add when `input` is [`LayerResidual::Pending`]), stores the
+    /// chunk's K/V into the paged pool, and returns the completed previous-layer
+    /// hidden state (`x`) for tap capture and eval roots.
+    pub(crate) fn store_paged_kv_pending(
+        &self,
+        input: &LayerResidual,
+        paged_idx: u32,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        rope_position_offset: i32,
+    ) -> Result<MxArray> {
+        let AttentionType::Full(attn) = &self.attn else {
+            return Err(Error::from_reason(
+                "Qwen3_5DecoderLayer::store_paged_kv_pending: a Linear (GDN) operator stores no K/V",
+            ));
+        };
+        let (x, resolved) = self.resolve_input_norm(input.clone())?;
+        match resolved {
+            ResolvedInputNorm::PrequantFull { x_i8, s_x } => {
+                attn.store_paged_kv_prequant_sym8(
+                    &x_i8,
+                    &s_x,
+                    adapter,
+                    paged_idx,
+                    first_logical_position,
+                    rope_position_offset,
+                )?;
+            }
+            ResolvedInputNorm::Normed(normed) => {
+                attn.store_paged_kv(
+                    &normed,
+                    adapter,
+                    paged_idx,
+                    first_logical_position,
+                    rope_position_offset,
+                )?;
+            }
+            ResolvedInputNorm::PrequantLinear { .. } => {
+                unreachable!("resolve_input_norm variant always matches self.attn")
+            }
+        }
+        Ok(x)
+    }
+
+    /// Final-chunk paged prefill tail pruning when the last layer is a
+    /// `FullAttentionPaged` layer past the last tap and only the last row's
+    /// output is read (`position_ids == None`, `batch == 1`, `seq_len > 1`):
+    /// resolves `input` through `input_layernorm` (preserving cross-layer
+    /// `AddRMSNorm` / CUDA Sym8 fusion), stores K/V for ALL `seq_len` rows into
+    /// the paged pool, then runs Q/SDPA/gate/O + `post_attention_layernorm` +
+    /// MLP/MoE on ONLY the last row (`seq_len - 1`), returning
+    /// `Some((prev_completed, LayerResidual::Pending { h, delta }))` where
+    /// `h` and `delta` have shape `[1, 1, hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_final_paged_prefill_pruned_pending(
+        &self,
+        input: &LayerResidual,
+        paged_idx: u32,
+        adapter: &mut PagedKVCacheAdapter,
+        first_logical_position: u32,
+        rope_position_offset: i32,
+    ) -> Result<Option<(MxArray, LayerResidual)>> {
+        let AttentionType::Full(attn) = &self.attn else {
+            return Ok(None);
+        };
+        let batch = input.batch_size()?;
+        let seq_len = input.seq_len()?;
+        if batch != 1 || seq_len <= 1 {
+            return Ok(None);
+        }
+        let (x, resolved) = self.resolve_input_norm(input.clone())?;
+        let attn_last = match resolved {
+            ResolvedInputNorm::PrequantFull { x_i8, s_x } => attn
+                .forward_paged_last_row_prefill_prequant_sym8(
+                    &x_i8,
+                    &s_x,
+                    adapter,
+                    paged_idx,
+                    first_logical_position,
+                    rope_position_offset,
+                )?,
+            ResolvedInputNorm::Normed(normed) => attn.forward_paged_last_row_prefill(
+                &normed,
+                adapter,
+                paged_idx,
+                first_logical_position,
+                rope_position_offset,
+            )?,
+            ResolvedInputNorm::PrequantLinear { .. } => {
+                unreachable!("resolve_input_norm variant always matches self.attn")
+            }
+        };
+        let x_last = x.slice_axis(1, seq_len - 1, seq_len)?;
+        let (h, mlp_out) = self.post_attention_mlp_pending(&x_last, &attn_last)?;
+        Ok(Some((x, LayerResidual::Pending { h, delta: mlp_out })))
     }
 
     /// One uniform decode forward over independent recurrent-state rows.

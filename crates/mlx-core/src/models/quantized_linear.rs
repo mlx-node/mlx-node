@@ -46,7 +46,7 @@ pub(crate) fn cuda_kquant_multi_ql(
     }
     let k = x.shape_at(ndim - 1)?;
     let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-    if rows < 1 || k < 2048 || k % 256 != 0 {
+    if rows < 1 || k < 512 || k % 256 != 0 {
         return Ok(None);
     }
     if !projs.iter().all(|q| is_cuda_kquant_multi_eligible(q, rows)) {
@@ -82,7 +82,7 @@ fn cuda_mixed_projection_forward(
     }
     let k = x.shape_at(ndim - 1)?;
     let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
-    if rows < 1 || k < 2048 || k % 256 != 0 {
+    if rows < 1 || k < 512 || k % 256 != 0 {
         return Ok(None);
     }
     let mut kq_indices = Vec::with_capacity(projections.len());
@@ -2391,6 +2391,25 @@ pub fn try_build_kquant_quantized_linear_tiled(
     family: &str,
     tiled: &mut Vec<String>,
 ) -> Result<Option<QuantizedLinear>> {
+    try_build_kquant_quantized_linear_tiled_with_host_policy(
+        params, key_prefix, mode, layout, family, tiled, false,
+    )
+}
+
+/// Like [`try_build_kquant_quantized_linear_tiled`], but when
+/// `preserve_host_backed` is `true` on a CUDA host and the built projection
+/// already holds settled CUDA host-backed storage (`device < 0`), skips the
+/// load-time Tiled64 repack so overflow weights stay host-backed instead of
+/// being materialized onto the GPU.
+pub(crate) fn try_build_kquant_quantized_linear_tiled_with_host_policy(
+    params: &HashMap<String, MxArray>,
+    key_prefix: &str,
+    mode: PerLayerMode,
+    layout: KQuantLayout,
+    family: &str,
+    tiled: &mut Vec<String>,
+    preserve_host_backed: bool,
+) -> Result<Option<QuantizedLinear>> {
     let Some(mut ql) = try_build_kquant_quantized_linear(params, key_prefix, mode, layout, family)?
     else {
         return Ok(None);
@@ -2401,7 +2420,12 @@ pub fn try_build_kquant_quantized_linear_tiled(
             tiled.push(key_prefix.to_string());
         }
         KQuantLayout::RowMajor => {
-            if crate::models::quant_dispatch::kquant_tiled_enabled() && ql.tile_kquant_layout()? {
+            if crate::models::quant_dispatch::kquant_mode_tiled_enabled(mode)
+                && !(preserve_host_backed
+                    && crate::accelerator::host_has_cuda()
+                    && ql.has_settled_cuda_host_storage())
+                && ql.tile_kquant_layout()?
+            {
                 tiled.push(key_prefix.to_string());
             }
         }
@@ -2640,6 +2664,25 @@ impl PlainFp8Weight {
     }
 }
 
+/// CUDA-only lazily cached NVFP4 pre-swizzled 128x4 scales and BF16 `outer_scale` /
+/// `bias` views, boxed behind an `Option` on `QuantizedLinear` (8-byte inline
+/// footprint, zero heap allocation off CUDA or for non-NVFP4 modes).
+struct Nvfp4CudaCache {
+    swizzled_scales: std::sync::OnceLock<Option<MxArray>>,
+    outer_scale_bf16: std::sync::OnceLock<Option<MxArray>>,
+    bias_bf16: std::sync::OnceLock<Option<MxArray>>,
+}
+
+impl Nvfp4CudaCache {
+    fn new() -> Self {
+        Self {
+            swizzled_scales: std::sync::OnceLock::new(),
+            outer_scale_bf16: std::sync::OnceLock::new(),
+            bias_bf16: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 pub struct QuantizedLinear {
     weight: MxArray, // Packed uint32 quantized weights [out, in_packed]
     scales: MxArray, // Quantization scales
@@ -2707,6 +2750,9 @@ pub struct QuantizedLinear {
     // `mlx_inkling2_q8_sym_matmul_bf16` directly on BF16 I/O with exact Float16
     // scales and zero `AsType(BF16->F32->BF16)` casts.
     q8_scales_f16: Option<MxArray>,
+    // CUDA-only lazily populated NVFP4 pre-swizzled 128x4 scales and BF16
+    // `outer_scale`/`bias` cache (`None` off CUDA or for non-NVFP4 modes).
+    nvfp4_cuda_cache: Option<Box<Nvfp4CudaCache>>,
 }
 
 /// One projection's planes and the planned tensor they were written for.
@@ -2838,6 +2884,32 @@ pub(crate) fn mixed_affine_qmv_enabled() -> bool {
     })
 }
 
+/// Parses `MLX_HY4_NVFP4_PREFILL_MODE` (`"auto"` -> `Auto`, `"bf16"` -> `Bf16Tc`,
+/// `"fp4"` -> `CublasFp4`) for CUDA `QuantizedLinear` NVFP4 prefill dispatch.
+fn cuda_nvfp4_prefill_mode() -> crate::kernels::hy4::Nvfp4PrefillMode {
+    use crate::kernels::hy4::Nvfp4PrefillMode;
+    match std::env::var("MLX_HY4_NVFP4_PREFILL_MODE") {
+        Ok(raw) => {
+            let v = raw.trim();
+            if v.eq_ignore_ascii_case("bf16")
+                || v.eq_ignore_ascii_case("bf16tc")
+                || v.eq_ignore_ascii_case("bf16_tc")
+            {
+                Nvfp4PrefillMode::Bf16Tc
+            } else if v.eq_ignore_ascii_case("fp4")
+                || v.eq_ignore_ascii_case("cublas")
+                || v.eq_ignore_ascii_case("cublasfp4")
+                || v.eq_ignore_ascii_case("cublas_fp4")
+            {
+                Nvfp4PrefillMode::CublasFp4
+            } else {
+                Nvfp4PrefillMode::Auto
+            }
+        }
+        Err(_) => Nvfp4PrefillMode::Auto,
+    }
+}
+
 impl QuantizedLinear {
     pub fn new(
         weight: MxArray,
@@ -2848,6 +2920,7 @@ impl QuantizedLinear {
         bits: i32,
         mode: String,
     ) -> Self {
+        let nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&mode);
         Self {
             weight,
             scales,
@@ -2871,6 +2944,7 @@ impl QuantizedLinear {
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
+            nvfp4_cuda_cache,
         }
     }
 
@@ -2880,6 +2954,7 @@ impl QuantizedLinear {
         self.planes = None;
         self.q8_scales_f16 = None;
         self.outer_scale = Some(outer_scale);
+        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
         self
     }
 
@@ -2947,6 +3022,51 @@ impl QuantizedLinear {
         self.biases = None;
         self.q8_scales_f16 = None;
         self.symmetric_q8 = true;
+        Ok(true)
+    }
+
+    /// Verify exact symmetric Q8_0 (`mode == "affine"`, `bits == 8`, `group_size == 32`,
+    /// Float16 `scales` & `biases` with `max(|biases + 128 * scales|) == 0`) and set
+    /// `q8_symmetric_128 = true` WITHOUT dropping `biases`, keeping row-coupled
+    /// transforms (`finalize_packed_q_gate_block`, `concat_rows`) compatible while
+    /// enabling `general_bias = false` in CUDA `q8_prefill_cuda`.
+    pub fn detect_q8_symmetric_128_f16(&mut self) -> Result<bool> {
+        if self.q8_symmetric_128 || self.symmetric_q8 {
+            return Ok(true);
+        }
+        if self.mode != DEFAULT_QUANT_MODE
+            || self.bits != 8
+            || self.group_size != 32
+            || self.outer_scale.is_some()
+            || self.decode_sidecars.is_some()
+            || self.fp8_dequant_weight.is_some()
+            || self.s_w.is_some()
+            || self.scales.dtype()? != crate::array::DType::Float16
+            || self.weight.dtype()? != crate::array::DType::Uint32
+            || self.scales.size()? == 0
+        {
+            return Ok(false);
+        }
+        let Some(ref biases) = self.biases else {
+            return Ok(false);
+        };
+        if biases.dtype()? != crate::array::DType::Float16 {
+            return Ok(false);
+        }
+        let expected_neg = self
+            .scales
+            .astype(crate::array::DType::Float32)?
+            .mul_scalar(128.0)?;
+        let diff = biases
+            .astype(crate::array::DType::Float32)?
+            .add(&expected_neg)?
+            .abs()?
+            .max(None, None)?;
+        let max_err = diff.item_at_float32(0)?;
+        if max_err != 0.0 {
+            return Ok(false);
+        }
+        self.q8_symmetric_128 = true;
         Ok(true)
     }
 
@@ -3122,6 +3242,7 @@ impl QuantizedLinear {
         self.q8_scales_f16 = None;
         self.mode = format!("{}{KQUANT_TILED_SUFFIX}", kq.mode_str);
         self.clear_cuda_dense_prefill();
+        self.nvfp4_cuda_cache = None;
         Ok(true)
     }
 
@@ -3379,6 +3500,7 @@ impl QuantizedLinear {
                 preserve_promoted_dtype: self.preserve_promoted_dtype,
                 q8_symmetric_128: false,
                 q8_scales_f16: None,
+                nvfp4_cuda_cache: None,
             }));
         }
         if self.symmetric_q8 != other.symmetric_q8
@@ -3494,6 +3616,7 @@ impl QuantizedLinear {
             preserve_promoted_dtype: self.preserve_promoted_dtype,
             q8_symmetric_128,
             q8_scales_f16,
+            nvfp4_cuda_cache: Self::new_nvfp4_cuda_cache_slot(&self.mode),
         }))
     }
 
@@ -3559,6 +3682,7 @@ impl QuantizedLinear {
                 preserve_promoted_dtype: self.preserve_promoted_dtype,
                 q8_symmetric_128: false,
                 q8_scales_f16: None,
+                nvfp4_cuda_cache: None,
             });
         }
         if self.fp8_dequant_weight.is_some()
@@ -3624,6 +3748,7 @@ impl QuantizedLinear {
                 .as_ref()
                 .map(|s| s.slice_axis(0, start, end))
                 .transpose()?,
+            nvfp4_cuda_cache: Self::new_nvfp4_cuda_cache_slot(&self.mode),
         })
     }
 
@@ -3671,6 +3796,7 @@ impl QuantizedLinear {
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
+            nvfp4_cuda_cache: None,
         }
     }
 
@@ -3865,6 +3991,7 @@ impl QuantizedLinear {
             preserve_promoted_dtype: false,
             q8_symmetric_128: false,
             q8_scales_f16: None,
+            nvfp4_cuda_cache: None,
         }
     }
 
@@ -4711,7 +4838,6 @@ impl QuantizedLinear {
             && activation_dtype == Some(crate::array::DType::BFloat16)
             && self.bits == 8
             && self.group_size == 32
-            && self.bias.is_none()
             && self.outer_scale.is_none()
             && (self.biases.is_some() || self.symmetric_q8)
         {
@@ -4728,6 +4854,15 @@ impl QuantizedLinear {
                         | crate::array::DType::Float16
                 )
             {
+                let apply_bf16_bias = |mut out: MxArray| -> Result<MxArray> {
+                    if let Some(ref b) = self.bias {
+                        out = out.add(b)?;
+                        if out.dtype()? != crate::array::DType::BFloat16 {
+                            out = out.astype(crate::array::DType::BFloat16)?;
+                        }
+                    }
+                    Ok(out)
+                };
                 let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
                 let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
                 if (1..=16).contains(&rows)
@@ -4745,7 +4880,7 @@ impl QuantizedLinear {
                     if rows == 1 && !crate::accelerator::caps().is_unified_memory {
                         self.clear_cuda_dense_prefill();
                     }
-                    return Ok(out);
+                    return apply_bf16_bias(out);
                 }
                 if rows >= 17 {
                     if scale_dtype == crate::array::DType::Float16
@@ -4758,7 +4893,7 @@ impl QuantizedLinear {
                             !(self.q8_symmetric_128 || self.symmetric_q8),
                         )?
                     {
-                        return Ok(out);
+                        return apply_bf16_bias(out);
                     }
                     let mut dense = self
                         .cuda_dense_prefill_slot()
@@ -4769,7 +4904,8 @@ impl QuantizedLinear {
                         })
                         .transpose()?;
                     if let Some(weight) = dense.as_deref().and_then(Option::as_ref) {
-                        return x.matmul(&weight.array().transpose(Some(&[1, 0]))?);
+                        let result = x.matmul(&weight.array().transpose(Some(&[1, 0]))?)?;
+                        return apply_bf16_bias(result);
                     }
                     let weight = if let Some(fast) = crate::kernels::linear::dequant_q8_bf16_cuda(
                         &self.weight,
@@ -4791,7 +4927,7 @@ impl QuantizedLinear {
                     {
                         *slot = Some(retained);
                     }
-                    return Ok(result);
+                    return apply_bf16_bias(result);
                 }
                 if !crate::accelerator::caps().is_unified_memory {
                     self.clear_cuda_dense_prefill();
@@ -4853,7 +4989,7 @@ impl QuantizedLinear {
             let k = x.shape_at(x.ndim()?.saturating_sub(1))?;
             let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
             if (1..=16).contains(&rows)
-                && k >= 2048
+                && k >= 512
                 && matches!(
                     crate::models::quant_dispatch::split_kquant_layout(&self.mode).0,
                     "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
@@ -4875,7 +5011,7 @@ impl QuantizedLinear {
                 return Ok(out);
             }
             if rows >= 17
-                && k >= 2048
+                && k >= 512
                 && matches!(
                     crate::models::quant_dispatch::split_kquant_layout(&self.mode).0,
                     "q3k" | "q4k" | "q5k" | "q6k" | "iq4nl" | "iq4xs"
@@ -4958,6 +5094,71 @@ impl QuantizedLinear {
                 )?
             {
                 return Ok(out);
+            }
+        }
+
+        // Native CUDA NVFP4 (`bits=4, group_size=16`, BF16 activations):
+        // - M in 1..=16: packed warp kernel (`hy4::nvfp4_few`)
+        // - M >= 17: Blackwell FP4xFP4 Tensor-Core GEMM (`hy4::nvfp4_prefill`
+        //   with lazily cached pre-swizzled 128x4 scales) or exact BF16 TC
+        //   fallback inside C++, honoring `MLX_HY4_NVFP4_PREFILL_MODE`.
+        // Replaces MLX's `qmm_sm80` / `qmm_naive` fallback and avoids the 3-pass
+        // FP32 cast when `outer_scale` is present on BF16 outputs.
+        if crate::accelerator::cuda_ops_available()
+            && self.mode == NVFP4_MODE
+            && self.bits == NVFP4_BITS
+            && self.group_size == NVFP4_GROUP_SIZE
+            && self.hadamard.is_none()
+            && self.input_amax.is_none()
+            && x.dtype()? == crate::array::DType::BFloat16
+            && self.weight.ndim()? == 2
+        {
+            let ndim = x.ndim()?;
+            if ndim >= 2 {
+                let k = x.shape_at(ndim - 1)?;
+                let rows = if k > 0 { x.size()? as i64 / k } else { 0 };
+                if rows >= 1 && k >= 64 && k % 64 == 0 {
+                    let raw = if rows <= 16 {
+                        crate::kernels::hy4::nvfp4_few(x, &self.weight, &self.scales)?
+                    } else {
+                        let prefill_mode = cuda_nvfp4_prefill_mode();
+                        let n = self.weight.shape_at(0)?;
+                        let swizzled =
+                            self.nvfp4_swizzled_scales_for_prefill(rows, n, k, prefill_mode);
+                        crate::kernels::hy4::nvfp4_prefill(
+                            x,
+                            &self.weight,
+                            &self.scales,
+                            swizzled,
+                            prefill_mode,
+                        )?
+                    };
+                    if let Some(mut result) = raw {
+                        if round_affine_to_act {
+                            if let Some(outer_bf16) = self.nvfp4_outer_scale_bf16()? {
+                                result = result.mul(&outer_bf16)?;
+                            }
+                            if let Some(bias_bf16) = self.nvfp4_bias_bf16()? {
+                                result = result.add(&bias_bf16)?;
+                            }
+                        } else {
+                            if let Some(ref outer) = self.outer_scale {
+                                let outer_f32 = if outer.dtype()? == crate::array::DType::Float32 {
+                                    outer.clone()
+                                } else {
+                                    outer.astype(crate::array::DType::Float32)?
+                                };
+                                result = result
+                                    .astype(crate::array::DType::Float32)?
+                                    .mul(&outer_f32)?;
+                            }
+                            if let Some(ref b) = self.bias {
+                                result = result.add(b)?;
+                            }
+                        }
+                        return Ok(result);
+                    }
+                }
             }
         }
 
@@ -5140,6 +5341,7 @@ impl QuantizedLinear {
         self.weight = weight;
         self.decode_sidecars = None;
         self.clear_cuda_dense_prefill();
+        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
         self.planes = None;
         if self.mode == FP8_E4M3_MODE {
             // This infallible legacy mutator cannot validate/rebuild the plain
@@ -5153,6 +5355,7 @@ impl QuantizedLinear {
         self.scales = scales;
         self.decode_sidecars = None;
         self.clear_cuda_dense_prefill();
+        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
         self.planes = None;
         self.q8_symmetric_128 = false;
         self.q8_scales_f16 = None;
@@ -5166,6 +5369,7 @@ impl QuantizedLinear {
         if self.bias.is_some() {
             self.q8_scales_f16 = None;
         }
+        self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
         self.planes = None;
     }
 
@@ -5358,6 +5562,96 @@ impl QuantizedLinear {
     fn new_cuda_dense_prefill_slot()
     -> Option<Box<std::sync::Mutex<Option<crate::accelerator::RetainedDenseWeight>>>> {
         crate::accelerator::host_has_cuda().then(|| Box::new(std::sync::Mutex::new(None)))
+    }
+
+    fn new_nvfp4_cuda_cache_slot(mode: &str) -> Option<Box<Nvfp4CudaCache>> {
+        (mode == NVFP4_MODE && crate::accelerator::host_has_cuda())
+            .then(|| Box::new(Nvfp4CudaCache::new()))
+    }
+
+    fn nvfp4_swizzled_scales_for_prefill(
+        &self,
+        rows: i64,
+        n: i64,
+        k: i64,
+        mode: crate::kernels::hy4::Nvfp4PrefillMode,
+    ) -> Option<&MxArray> {
+        use crate::kernels::hy4::Nvfp4PrefillMode;
+        let sm_major = crate::accelerator::caps().cuda_sm.map_or(0, |(maj, _)| maj);
+        let needs_swizzle = sm_major >= 10
+            && k >= 64
+            && k % 64 == 0
+            && self.scales.ndim().ok() == Some(2)
+            && self.scales.dtype().ok() == Some(crate::array::DType::Uint8)
+            && !self.scales.is_settled_cuda_host()
+            && match mode {
+                Nvfp4PrefillMode::Auto => rows >= 64 && n >= 128 && n % 128 == 0,
+                Nvfp4PrefillMode::CublasFp4 => rows >= 2 && n >= 16 && n % 16 == 0,
+                Nvfp4PrefillMode::Bf16Tc => false,
+            };
+        if !needs_swizzle {
+            return None;
+        }
+        let cache = self.nvfp4_cuda_cache.as_deref()?;
+        cache
+            .swizzled_scales
+            .get_or_init(|| {
+                let mut sw = crate::kernels::hy4::nvfp4_swizzle_scales(&self.scales)
+                    .ok()
+                    .flatten()?;
+                sw.eval();
+                let _ = sw.promote_cuda_device();
+                Some(sw)
+            })
+            .as_ref()
+    }
+
+    fn nvfp4_outer_scale_bf16(&self) -> Result<Option<MxArray>> {
+        let Some(ref outer) = self.outer_scale else {
+            return Ok(None);
+        };
+        if outer.dtype()? == crate::array::DType::BFloat16 {
+            return Ok(Some(outer.clone()));
+        }
+        if !outer.is_settled_cuda_host()
+            && let Some(cache) = self.nvfp4_cuda_cache.as_deref()
+            && let Some(cached) = cache
+                .outer_scale_bf16
+                .get_or_init(|| {
+                    let mut cast = outer.astype(crate::array::DType::BFloat16).ok()?;
+                    cast.eval();
+                    let _ = cast.promote_cuda_device();
+                    Some(cast)
+                })
+                .as_ref()
+        {
+            return Ok(Some(cached.clone()));
+        }
+        Ok(Some(outer.astype(crate::array::DType::BFloat16)?))
+    }
+
+    fn nvfp4_bias_bf16(&self) -> Result<Option<MxArray>> {
+        let Some(ref bias) = self.bias else {
+            return Ok(None);
+        };
+        if bias.dtype()? == crate::array::DType::BFloat16 {
+            return Ok(Some(bias.clone()));
+        }
+        if !bias.is_settled_cuda_host()
+            && let Some(cache) = self.nvfp4_cuda_cache.as_deref()
+            && let Some(cached) = cache
+                .bias_bf16
+                .get_or_init(|| {
+                    let mut cast = bias.astype(crate::array::DType::BFloat16).ok()?;
+                    cast.eval();
+                    let _ = cast.promote_cuda_device();
+                    Some(cast)
+                })
+                .as_ref()
+        {
+            return Ok(Some(cached.clone()));
+        }
+        Ok(Some(bias.astype(crate::array::DType::BFloat16)?))
     }
 
     fn cuda_dense_prefill_slot(
@@ -5730,6 +6024,7 @@ impl QuantizedLinear {
         }
         if promoted > 0 {
             self.clear_cuda_dense_prefill();
+            self.nvfp4_cuda_cache = Self::new_nvfp4_cuda_cache_slot(&self.mode);
         }
         Ok(promoted)
     }
@@ -9210,8 +9505,8 @@ mod kquant_tiled_tests {
     }
 
     fn gpu() -> bool {
-        // SAFETY: nullary predicate that catches internally.
-        unsafe { mlx_sys::mlx_metal_is_available() }
+        // SAFETY: nullary predicates that catch internally.
+        unsafe { mlx_sys::mlx_metal_is_available() || mlx_sys::mlx_cuda_is_available() }
     }
 
     #[test]
@@ -9427,6 +9722,91 @@ mod kquant_tiled_tests {
             bits_of(&misdeclared.forward(&input).unwrap()),
             bits_of(&tiled.forward(&input).unwrap())
         );
+    }
+
+    #[test]
+    fn kquant_tiled_builder_honours_preserve_host_backed_policy() {
+        let (n, k) = (128i64, 512i64);
+        let row_major = q4k(n, k, 9);
+        let expect_tiled =
+            crate::models::quant_dispatch::kquant_mode_tiled_enabled(PerLayerMode::Q4K);
+        let host_params = HashMap::from([
+            ("p.weight".to_string(), row_major.get_weight().clone()),
+            ("p.scales".to_string(), row_major.get_scales().clone()),
+            (
+                "p.biases".to_string(),
+                row_major.get_biases().unwrap().clone(),
+            ),
+        ]);
+
+        // Default (`preserve_host_backed = false`): tiles row-major Q4K on Metal & CUDA
+        // even when the source arrays start in settled CUDA host memory.
+        let mut recorded_default = Vec::new();
+        let built_default = try_build_kquant_quantized_linear_tiled_with_host_policy(
+            &host_params,
+            "p",
+            PerLayerMode::Q4K,
+            KQuantLayout::RowMajor,
+            "test",
+            &mut recorded_default,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(built_default.is_kquant_tiled(), expect_tiled);
+        assert_eq!(recorded_default.len(), usize::from(expect_tiled));
+
+        // `preserve_host_backed = true`: skips tiling on CUDA when the backing storage
+        // is already settled on host, keeping it row-major and host-backed.
+        let mut recorded_host = Vec::new();
+        let built_host = try_build_kquant_quantized_linear_tiled_with_host_policy(
+            &host_params,
+            "p",
+            PerLayerMode::Q4K,
+            KQuantLayout::RowMajor,
+            "test",
+            &mut recorded_host,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let skip_for_cuda_host =
+            crate::accelerator::host_has_cuda() && row_major.has_settled_cuda_host_storage();
+        if skip_for_cuda_host {
+            assert!(!built_host.is_kquant_tiled());
+            assert!(recorded_host.is_empty());
+            assert!(built_host.has_settled_cuda_host_storage());
+        } else {
+            assert_eq!(built_host.is_kquant_tiled(), expect_tiled);
+            assert_eq!(recorded_host.len(), usize::from(expect_tiled));
+        }
+
+        // `preserve_host_backed = true` on device-resident weights still tiles on CUDA.
+        let mut dev_w = row_major.get_weight().clone();
+        let mut dev_s = row_major.get_scales().clone();
+        let mut dev_b = row_major.get_biases().unwrap().clone();
+        dev_w.promote_cuda_device().unwrap();
+        dev_s.promote_cuda_device().unwrap();
+        dev_b.promote_cuda_device().unwrap();
+        let dev_params = HashMap::from([
+            ("p.weight".to_string(), dev_w),
+            ("p.scales".to_string(), dev_s),
+            ("p.biases".to_string(), dev_b),
+        ]);
+        let mut recorded_dev = Vec::new();
+        let built_dev = try_build_kquant_quantized_linear_tiled_with_host_policy(
+            &dev_params,
+            "p",
+            PerLayerMode::Q4K,
+            KQuantLayout::RowMajor,
+            "test",
+            &mut recorded_dev,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(built_dev.is_kquant_tiled(), expect_tiled);
+        assert_eq!(recorded_dev.len(), usize::from(expect_tiled));
     }
 
     #[test]
@@ -11779,6 +12159,473 @@ mod clef_row_gather_tests {
             assert_eq!(f8, f16, "M=8 vs M=16 lane-0 F32 bit invariance");
             assert_eq!(f8, f32_l0, "M=8 vs M=32 lane-0 F32 bit invariance");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cuda_phase3c_tests {
+    use super::*;
+    use crate::array::DType;
+
+    #[test]
+    fn detect_q8_symmetric_128_f16_keeps_biases_and_rejects_asymmetric() -> Result<()> {
+        let (n, k) = (64i64, 512i64);
+        let groups = (n * (k / 32)) as usize;
+        let weight =
+            MxArray::from_uint32(&vec![0x8182_8384u32; (n * (k / 4)) as usize], &[n, k / 4])?;
+        let scale_f32: Vec<f32> = (0..groups)
+            .map(|i| ((i % 17) as f32 + 1.0) * 0.0025)
+            .collect();
+        let scales_u16: Vec<u16> = scale_f32
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .collect();
+        let sym_biases_u16: Vec<u16> = scales_u16
+            .iter()
+            .map(|&bits| {
+                let s = half::f16::from_bits(bits).to_f32();
+                half::f16::from_f32(-128.0 * s).to_bits()
+            })
+            .collect();
+        let asym_biases_u16: Vec<u16> = sym_biases_u16
+            .iter()
+            .enumerate()
+            .map(|(i, &bits)| {
+                if i == 0 {
+                    half::f16::from_f32(half::f16::from_bits(bits).to_f32() + 0.5).to_bits()
+                } else {
+                    bits
+                }
+            })
+            .collect();
+
+        let scales = MxArray::from_float16(&scales_u16, &[n, k / 32])?;
+        let sym_biases = MxArray::from_float16(&sym_biases_u16, &[n, k / 32])?;
+        let asym_biases = MxArray::from_float16(&asym_biases_u16, &[n, k / 32])?;
+
+        let mut sym = QuantizedLinear::new(
+            weight.clone(),
+            scales.clone(),
+            Some(sym_biases),
+            None,
+            32,
+            8,
+            DEFAULT_QUANT_MODE.to_string(),
+        );
+        assert!(!sym.is_q8_symmetric_128());
+        assert!(sym.detect_q8_symmetric_128_f16()?);
+        assert!(sym.is_q8_symmetric_128());
+        assert!(sym.get_biases().is_some(), "biases must remain intact");
+
+        // Survives concat_rows and finalize_packed_q_gate_block.
+        let merged = sym
+            .concat_rows(&sym)?
+            .expect("symmetric Q8_0 rows must concatenate");
+        assert!(merged.is_q8_symmetric_128());
+        let mut qg = QuantizedLinear::new(
+            weight.clone(),
+            scales.clone(),
+            sym.get_biases().cloned(),
+            None,
+            32,
+            8,
+            DEFAULT_QUANT_MODE.to_string(),
+        );
+        assert!(qg.detect_q8_symmetric_128_f16()?);
+        assert!(qg.finalize_packed_q_gate_block(2, 16)?);
+        assert!(qg.is_q8_symmetric_128());
+
+        let mut asym = QuantizedLinear::new(
+            weight,
+            scales,
+            Some(asym_biases),
+            None,
+            32,
+            8,
+            DEFAULT_QUANT_MODE.to_string(),
+        );
+        assert!(!asym.detect_q8_symmetric_128_f16()?);
+        assert!(!asym.is_q8_symmetric_128());
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_q8_f16_prefill_and_few_apply_additive_bias_at_k512() -> Result<()> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(());
+        }
+        // Matches shared_expert.down_proj K=512 (smaller N=256 for fast test).
+        let (n, k) = (256i64, 512i64);
+        let packed: Vec<u32> = (0..(n * (k / 4)) as usize)
+            .map(|i| 0x0123_4567u32.wrapping_mul(i as u32 + 1) ^ 0x5a5a_5a5a)
+            .collect();
+        let scales_u16: Vec<u16> = (0..(n * (k / 32)) as usize)
+            .map(|i| half::f16::from_f32(((i % 13) as f32 + 1.0) * 0.002).to_bits())
+            .collect();
+        let biases_u16: Vec<u16> = scales_u16
+            .iter()
+            .map(|&bits| {
+                half::f16::from_f32(-128.0 * half::f16::from_bits(bits).to_f32()).to_bits()
+            })
+            .collect();
+        let bias_vals: Vec<f32> = (0..n as usize).map(|i| (i as f32 - 128.0) * 0.05).collect();
+        let bias = MxArray::from_float32(&bias_vals, &[n])?;
+
+        let mut ql = QuantizedLinear::new(
+            MxArray::from_uint32(&packed, &[n, k / 4])?,
+            MxArray::from_float16(&scales_u16, &[n, k / 32])?,
+            Some(MxArray::from_float16(&biases_u16, &[n, k / 32])?),
+            Some(bias.clone()),
+            32,
+            8,
+            DEFAULT_QUANT_MODE.to_string(),
+        );
+        assert!(ql.detect_q8_symmetric_128_f16()?);
+        let ref_w_t = ql
+            .dequantize_current_weight()?
+            .astype(DType::Float32)?
+            .transpose(Some(&[1, 0]))?;
+
+        for m in [8i64, 32, 128] {
+            let x = MxArray::random_normal(&[1, m, k], 0.0, 0.25, Some(DType::BFloat16))?;
+            let got = ql.forward(&x)?;
+            assert_eq!(got.dtype()?, DType::BFloat16);
+            assert!(
+                !ql.cuda_dense_prefill_resident(),
+                "Q8_0 F16 K=512 M={m} must use direct CUDA kernel, not dense BF16 cache"
+            );
+            let want = x.astype(DType::Float32)?.matmul(&ref_w_t)?.add(&bias)?;
+            let a = got.astype(DType::Float32)?.to_float32()?;
+            let e = want.to_float32()?;
+            let mut err_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for (&av, &ev) in a.iter().zip(e.iter()) {
+                let d = f64::from(av - ev);
+                err_sq += d * d;
+                ref_sq += f64::from(ev) * f64::from(ev);
+            }
+            let nrmse = (err_sq / ref_sq.max(1e-12)).sqrt();
+            let lim = if m >= 128 { 1.5e-2 } else { 6e-3 };
+            assert!(
+                nrmse <= lim,
+                "Q8_0+bias K=512 M={m}: nrmse={nrmse:.3e} > {lim:.3e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_nvfp4_dense_few_and_prefill_outer_scale_bias_and_cache_invalidation() -> Result<()> {
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(());
+        }
+        // Test both 128-aligned N (hits Blackwell FP4 TC qqmm_impl at M>=64) and
+        // non-128-aligned N=96 (hits exact BF16 TC fallback inside Hy4Nvfp4PrefillCuda).
+        let k = 128i64;
+        for n in [128i64, 96i64] {
+            // E2M1 code 2 = 1.0; E4M3 0x38 = 1.0 -> all weights = 1.0.
+            let w =
+                MxArray::from_uint32(&vec![0x2222_2222u32; (n * (k / 8)) as usize], &[n, k / 8])?;
+            let s1 = MxArray::from_uint8(&vec![0x38u8; (n * (k / 16)) as usize], &[n, k / 16])?;
+            let bias_vals: Vec<f32> = (0..n as usize).map(|j| (j as f32 + 1.0) * 0.25).collect();
+            let bias = MxArray::from_float32(&bias_vals, &[n])?;
+
+            let mut ql = QuantizedLinear::new(
+                w,
+                s1,
+                None,
+                Some(bias),
+                NVFP4_GROUP_SIZE,
+                NVFP4_BITS,
+                NVFP4_MODE.to_string(),
+            )
+            .with_outer_scale(MxArray::from_float32(&[0.5f32], &[1])?);
+
+            // Use x = 0.75 so amax/6.0 = 0.125 (exact power of 2 in E4M3FN) and
+            // 0.75 / 0.125 = 6.0 (exact in E2M1), keeping Blackwell FP4xFP4 qqmm exact.
+            for m in [1i64, 8, 32, 64] {
+                let x = MxArray::from_float32(&vec![0.75f32; (m * k) as usize], &[1, m, k])?
+                    .astype(DType::BFloat16)?;
+                let y = ql.forward(&x)?;
+                assert_eq!(y.dtype()?, DType::BFloat16);
+                let vals = y.astype(DType::Float32)?.to_float32()?;
+                // Raw dot = 128 * 0.75 = 96.0; scaled by outer_scale 0.5 -> 48.0; + bias_j (unscaled!).
+                for row in 0..m as usize {
+                    for j in 0..n as usize {
+                        let want = 48.0 + (j as f32 + 1.0) * 0.25;
+                        let got = vals[row * n as usize + j];
+                        assert!(
+                            (got - want).abs() < 0.5,
+                            "NVFP4 N={n} M={m} row={row} col={j}: got {got}, want {want}"
+                        );
+                    }
+                }
+            }
+
+            // `forward_keep_f32` preserves Float32 when `outer_scale` is present.
+            let x64 = MxArray::from_float32(&vec![0.75f32; (64 * k) as usize], &[1, 64, k])?
+                .astype(DType::BFloat16)?;
+            let y_f32 = ql.forward_keep_f32(&x64)?;
+            assert_eq!(y_f32.dtype()?, DType::Float32);
+
+            // `set_scales` must invalidate cached pre-swizzled scales: E4M3 0x40 = 2.0.
+            let s2 = MxArray::from_uint8(&vec![0x40u8; (n * (k / 16)) as usize], &[n, k / 16])?;
+            ql.set_scales(s2);
+            let y2 = ql.forward(&x64)?.astype(DType::Float32)?.to_float32()?;
+            // Raw dot = 256 * 0.75 = 192.0; * 0.5 -> 96.0; + bias_j.
+            for j in 0..n as usize {
+                let want = 96.0 + (j as f32 + 1.0) * 0.25;
+                assert!(
+                    (y2[j] - want).abs() < 0.5,
+                    "NVFP4 post-set_scales N={n} col={j}: got {}, want {want}",
+                    y2[j]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_kquant_k512_prefill_and_few_use_packed_kernels_and_persistent_workspace() -> Result<()>
+    {
+        use crate::models::quant_dispatch::kquant_mode_tiled_enabled;
+        if crate::accelerator::host_has_cuda() {
+            for mode in [
+                PerLayerMode::Q3K,
+                PerLayerMode::Q4K,
+                PerLayerMode::Q5K,
+                PerLayerMode::Q6K,
+                PerLayerMode::IQ4NL,
+                PerLayerMode::IQ4XS,
+            ] {
+                assert!(
+                    kquant_mode_tiled_enabled(mode),
+                    "{mode:?} must tile on CUDA"
+                );
+            }
+            assert!(!kquant_mode_tiled_enabled(PerLayerMode::Q2K));
+        }
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(());
+        }
+        let (n, k) = (128i64, 512i64);
+        let packed: Vec<u32> = (0..(n * (k / 8)) as usize)
+            .map(|i| 0x0123_4567u32.wrapping_mul(i as u32 + 1) ^ 0x5a5a_5a5a)
+            .collect();
+        let scales_u8: Vec<u8> = (0..(n * (k / 16)) as usize)
+            .map(|i| (i % 47 + 1) as u8)
+            .collect();
+        let biases_u16: Vec<u16> = (0..(n * (k / 128)) as usize)
+            .map(|i| half::f16::from_f32(if i % 2 == 0 { 0.01 } else { 0.001 }).to_bits())
+            .collect();
+        let weight = MxArray::from_uint32(&packed, &[n, k / 8])?;
+        let scales = MxArray::from_uint8(&scales_u8, &[n, k / 16])?;
+        let biases = MxArray::from_float16(&biases_u16, &[n, k / 128])?;
+
+        let mut tiled = QuantizedLinear::new(
+            weight.clone(),
+            scales.clone(),
+            Some(biases.clone()),
+            None,
+            32,
+            4,
+            "q4k".to_string(),
+        );
+        assert!(tiled.tile_kquant_layout()?);
+
+        // Run M=8 (few), M=64 (prefill #1), and M=128 (prefill #2, growing persistent workspace).
+        for m in [8i64, 64, 128] {
+            let x = MxArray::random_normal(&[1, m, k], 0.0, 0.5, Some(DType::BFloat16))?;
+            let got = tiled.forward(&x)?;
+            assert!(
+                !tiled.cuda_dense_prefill_resident(),
+                "Q4K@t64 K=512 M={m} must use packed CUDA kernel, not dense BF16 cache"
+            );
+            let reference = MxArray::from_handle(
+                unsafe {
+                    sys::mlx_quantized_matmul(
+                        x.handle.0,
+                        weight.handle.0,
+                        scales.handle.0,
+                        biases.handle.0,
+                        true,
+                        32,
+                        4,
+                        c"q4k".as_ptr(),
+                    )
+                },
+                "q4k k512 reference",
+            )?;
+            let actual = got.astype(DType::Float32)?.to_float32()?;
+            let expected = reference.astype(DType::Float32)?.to_float32()?;
+            let mut err = 0.0f64;
+            let mut norm = 0.0f64;
+            for (&a, &e) in actual.iter().zip(expected.iter()) {
+                err += f64::from(a - e).powi(2);
+                norm += f64::from(e).powi(2);
+            }
+            let nmse = err / norm.max(f64::MIN_POSITIVE);
+            assert!(nmse < 5e-4, "Q4K@t64 K=512 M={m}: NMSE={nmse}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cuda_kquant_prefill_workspace_releases_on_idle_and_reuses() -> Result<()> {
+        use crate::array::memory::{clear_cache, get_active_memory, get_cache_memory, synchronize};
+
+        if !crate::accelerator::cuda_ops_available() {
+            return Ok(());
+        }
+
+        synchronize();
+        clear_cache();
+        let baseline_active = get_active_memory();
+
+        let make_tiled_q4k =
+            |n: i64, k: i64, seed: u32| -> Result<(QuantizedLinear, MxArray, MxArray, MxArray)> {
+                let packed: Vec<u32> = (0..(n * (k / 8)) as usize)
+                    .map(|i| seed.wrapping_mul(i as u32 + 1) ^ 0x5a5a_5a5a)
+                    .collect();
+                let scales_u8: Vec<u8> = (0..(n * (k / 16)) as usize)
+                    .map(|i| ((i + seed as usize) % 47 + 1) as u8)
+                    .collect();
+                let biases_u16: Vec<u16> = (0..(n * (k / 128)) as usize)
+                    .map(|i| half::f16::from_f32(if i % 2 == 0 { 0.01 } else { 0.001 }).to_bits())
+                    .collect();
+                let weight = MxArray::from_uint32(&packed, &[n, k / 8])?;
+                let scales = MxArray::from_uint8(&scales_u8, &[n, k / 16])?;
+                let biases = MxArray::from_float16(&biases_u16, &[n, k / 128])?;
+                let mut ql = QuantizedLinear::new(
+                    weight.clone(),
+                    scales.clone(),
+                    Some(biases.clone()),
+                    None,
+                    32,
+                    4,
+                    "q4k".to_string(),
+                );
+                assert!(ql.tile_kquant_layout()?);
+                Ok((ql, weight, scales, biases))
+            };
+
+        let check_nmse = |label: &str,
+                          got: &MxArray,
+                          x: &MxArray,
+                          w: &MxArray,
+                          s: &MxArray,
+                          b: &MxArray|
+         -> Result<()> {
+            let reference = MxArray::from_handle(
+                unsafe {
+                    sys::mlx_quantized_matmul(
+                        x.handle.0,
+                        w.handle.0,
+                        s.handle.0,
+                        b.handle.0,
+                        true,
+                        32,
+                        4,
+                        c"q4k".as_ptr(),
+                    )
+                },
+                "q4k workspace test reference",
+            )?;
+            let actual = got.astype(DType::Float32)?.to_float32()?;
+            let expected = reference.astype(DType::Float32)?.to_float32()?;
+            let mut err = 0.0f64;
+            let mut norm = 0.0f64;
+            for (&a, &e) in actual.iter().zip(expected.iter()) {
+                err += f64::from(a - e).powi(2);
+                norm += f64::from(e).powi(2);
+            }
+            let nmse = err / norm.max(f64::MIN_POSITIVE);
+            assert!(nmse < 5e-4, "{label}: NMSE={nmse}");
+            Ok(())
+        };
+
+        // Run two full cycles (allocate -> reuse & grow -> idle release -> reallocate -> release).
+        for cycle in 0..2 {
+            {
+                let k = 512i64;
+                let (ql1, w1, s1, b1) = make_tiled_q4k(128, k, 0x0123_4567 + cycle)?;
+                let (ql2, w2, s2, b2) = make_tiled_q4k(256, k, 0x0765_4321 + cycle)?;
+
+                // Batched single-op KQuantPrefill reuse in one CUDA Graph (M=64) + growth (M=256).
+                for m in [64i64, 256] {
+                    // Use deterministic host BF16 input (avoids touching MLX's global RNG KeySequence).
+                    let x_bits: Vec<u16> = (0..(m * k) as usize)
+                        .map(|i| {
+                            let v = ((((i as u32)
+                                .wrapping_mul(1664525)
+                                .wrapping_add(1013904223 ^ cycle))
+                                >> 16) as f32
+                                / 32768.0
+                                - 1.0)
+                                * 0.5;
+                            half::bf16::from_f32(v).to_bits()
+                        })
+                        .collect();
+                    let x = MxArray::from_bfloat16(&x_bits, &[1, m, k])?;
+                    let y1 = ql1.forward(&x)?;
+                    let y2 = ql2.forward(&x)?;
+                    MxArray::eval_arrays(&[&y1, &y2])?;
+                    check_nmse(
+                        &format!("cycle={cycle} single1 M={m}"),
+                        &y1,
+                        &x,
+                        &w1,
+                        &s1,
+                        &b1,
+                    )?;
+                    check_nmse(
+                        &format!("cycle={cycle} single2 M={m}"),
+                        &y2,
+                        &x,
+                        &w2,
+                        &s2,
+                        &b2,
+                    )?;
+
+                    // Multi-projection KQuantPrefillMulti sharing the same workspace.
+                    let multi = cuda_kquant_multi_ql(&x, &[&ql1, &ql2])?
+                        .expect("tiled Q4K prefill must dispatch to KQuantPrefillMulti");
+                    assert_eq!(multi.len(), 2);
+                    MxArray::eval_arrays(&[&multi[0], &multi[1]])?;
+                    check_nmse(
+                        &format!("cycle={cycle} multi0 M={m}"),
+                        &multi[0],
+                        &x,
+                        &w1,
+                        &s1,
+                        &b1,
+                    )?;
+                    check_nmse(
+                        &format!("cycle={cycle} multi1 M={m}"),
+                        &multi[1],
+                        &x,
+                        &w2,
+                        &s2,
+                        &b2,
+                    )?;
+                }
+            }
+
+            synchronize();
+            clear_cache();
+            let active_after = get_active_memory();
+            assert_eq!(
+                active_after, baseline_active,
+                "cycle={cycle}: KQuantPrefillWorkspace must release all active GPU memory on idle (before={baseline_active}, after={active_after})"
+            );
+            assert_eq!(
+                get_cache_memory(),
+                0.0,
+                "cycle={cycle}: clear_cache() must release recycled KQuant workspace memory"
+            );
+        }
+
         Ok(())
     }
 }

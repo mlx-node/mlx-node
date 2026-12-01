@@ -3970,11 +3970,14 @@ fn apply_weights_inner_with_residency_with_cuda_ctx(
                 tiling: QlTiling::TileCollect(&mut tiled_prefixes.borrow_mut()),
                 input_amax: InputAmaxPolicy::ActivationFp8SitesOnly,
                 promote_affine_sidecars: AffineSidecarPromotion::None,
+                preserve_host_backed,
                 ..QlBuildSpec::standard(family)
             },
         )?;
         let built = if plq.mode == PerLayerMode::Affine {
             let q8_sym128 = resolve_sym_zp_for(symmetric_zero_points, prefix) == Some(128);
+            let sym_zp_unspecified = symmetric_zero_points.default.is_none()
+                && symmetric_zero_points.per_layer.is_empty();
             built
                 .map(|ql| -> Result<_> {
                     // Mark `q8_symmetric_128` BEFORE promoting sidecars to F32 so
@@ -3983,6 +3986,19 @@ fn apply_weights_inner_with_residency_with_cuda_ctx(
                     // F32 sidecars for M=1..=8 decode/verify (`mixed_projection_forward`
                     // and `affine_bf16_matmul_few`).
                     let mut ql = ql.with_q8_symmetric_128(q8_sym128);
+                    // On CUDA, when the caller did not supply explicit `SymmetricZeroPoints`
+                    // metadata (e.g. Qwen3.5 MoE loaders and GGUF checkpoints without
+                    // `symmetric_zero_point` config), verify exact `biases == -128 * scales`
+                    // directly on F16 Q8_0 weights so `q8_prefill_cuda` runs with
+                    // `general_bias = false` (skipping `x_qsum` and extra bias reads/FMAs)
+                    // while keeping `biases` intact for row-coupled transforms.
+                    if keep_cuda_q8_f16
+                        && !ql.is_q8_symmetric_128()
+                        && sym_zp_unspecified
+                        && !(preserve_host_backed && ql.has_settled_cuda_host_storage())
+                    {
+                        ql.detect_q8_symmetric_128_f16()?;
+                    }
                     match promote_affine_sidecars {
                         AffineSidecarPromotion::None => {}
                         AffineSidecarPromotion::ToBf16 => {
@@ -4048,15 +4064,16 @@ fn apply_weights_inner_with_residency_with_cuda_ctx(
     };
 
     // On CUDA with BF16 activations, GGUF exports small dense projections such
-    // as `ssm_alpha`/`ssm_beta` (`in_proj_ba`) as Float16. Leaving them Float16
-    // makes `BF16 @ F16` promote to FP32 (casting `x` and `W` to F32 and running
-    // FP32 cuBLAS on every forward, bypassing `bf16_gemm_few` and BF16 TC).
-    // Aligning F16 dense linear weights to BF16 once at load keeps decode and
-    // prefill on native BF16 kernels with zero runtime cast overhead.
+    // as `ssm_alpha`/`ssm_beta` (`in_proj_ba`) and `shared_expert_gate` as
+    // Float16 or Float32. Leaving them F16/F32 makes `BF16 @ W` promote to
+    // FP32 (casting `x` to F32 and running FP32 cuBLAS SGEMM on every forward,
+    // bypassing `bf16_gemm_few` and BF16 TC). Aligning F16/F32 dense linear
+    // weights to BF16 once at load keeps decode and prefill on native BF16
+    // kernels with zero runtime cast overhead.
     let align_cuda_dense_bf16 = |weight: &MxArray| -> Result<MxArray> {
         if crate::accelerator::cuda_ops_available()
             && compute_dtype == DType::BFloat16
-            && weight.dtype()? == DType::Float16
+            && matches!(weight.dtype()?, DType::Float16 | DType::Float32)
         {
             let cast = if preserve_host_backed && weight.is_settled_cuda_host() {
                 weight.astype_cpu(DType::BFloat16)?
@@ -4767,7 +4784,8 @@ fn apply_weights_inner_with_residency_with_cuda_ctx(
                             &format!("{}.mlp.shared_expert_gate.weight", prefix),
                             w,
                         )?;
-                        moe.set_shared_expert_gate_weight(w)?;
+                        let aligned = align_cuda_dense_bf16(w)?;
+                        moe.set_shared_expert_gate_weight(&aligned)?;
                     }
                 } else {
                     if let Some(w) = params.get(&format!("{}.mlp.gate.weight", prefix)) {
@@ -4835,7 +4853,8 @@ fn apply_weights_inner_with_residency_with_cuda_ctx(
                             &format!("{}.mlp.shared_expert_gate.weight", prefix),
                             w,
                         )?;
-                        moe.set_shared_expert_gate_weight(w)?;
+                        let aligned = align_cuda_dense_bf16(w)?;
+                        moe.set_shared_expert_gate_weight(&aligned)?;
                     }
                 }
             }
@@ -7230,8 +7249,8 @@ mod tests {
                 panic!("unexpected Qwen35Inner::new failure in {label}: {message}");
             }
         };
-        // SAFETY: nullary predicate that catches internally.
-        let metal = unsafe { mlx_sys::mlx_metal_is_available() };
+        let expect_tiled =
+            crate::models::quant_dispatch::kquant_mode_tiled_enabled(PerLayerMode::Q4K);
 
         // A deterministic q4k [256 x 256] group: 32 words, 16 (sc, m) bytes,
         // 2 (d, dmin) halves per row.
@@ -7344,13 +7363,13 @@ mod tests {
                 .collect()
         };
         // The marker tensor is tiled on every host (the bytes already are);
-        // the row-major ones are tiled on Metal and stay row-major elsewhere.
+        // the row-major ones are tiled on Metal and CUDA and stay row-major on CPU.
         assert!(down_proj.is_kquant_tiled());
         assert_eq!(down_proj.mode(), "q4k@t64");
         assert_eq!(bits_of(down_proj.get_weight()), bits_of(&down_tw));
-        assert_eq!(gate_proj.is_kquant_tiled(), metal);
-        assert_eq!(up_proj.is_kquant_tiled(), metal);
-        if metal {
+        assert_eq!(gate_proj.is_kquant_tiled(), expect_tiled);
+        assert_eq!(up_proj.is_kquant_tiled(), expect_tiled);
+        if expect_tiled {
             let (up_tw, _, _) = tile(&up_w, &up_s, &up_b);
             assert_eq!(bits_of(up_proj.get_weight()), bits_of(&up_tw));
         }

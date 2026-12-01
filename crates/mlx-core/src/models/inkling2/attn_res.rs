@@ -540,8 +540,26 @@ impl LoopController {
         if crate::engine::persistence::paged_kv_backend_available() {
             let w_dtype = self.down_proj_w.dtype()?;
             let pair = super::kernels::inkling2_pair_rms_norm(dest, msg, ATTN_RES_EPS, w_dtype)?;
-            let h = pair.matmul(&self.down_proj_t)?;
-            let gf = h.matmul(&self.gain_forget_proj_t)?;
+            let h = if crate::kernels::inkling2::available()
+                && w_dtype == DType::BFloat16
+                && t >= 17
+                && let Some(proj) =
+                    crate::kernels::inkling2::small_bf16_proj_cuda(&pair, &self.down_proj_w)?
+            {
+                proj
+            } else {
+                pair.matmul(&self.down_proj_t)?
+            };
+            let gf = if crate::kernels::inkling2::available()
+                && w_dtype == DType::BFloat16
+                && t >= 17
+                && let Some(proj) =
+                    crate::kernels::inkling2::small_bf16_proj_cuda(&h, &self.gain_forget_w)?
+            {
+                proj
+            } else {
+                h.matmul(&self.gain_forget_proj_t)?
+            };
             let gain_raw = gf.slice(&[0, 0], &[t, d])?;
             let forget_raw = gf.slice(&[0, d], &[t, 2 * d])?;
             return super::kernels::inkling2_loop_blend_rms_norm(
@@ -810,8 +828,26 @@ impl LoopLayerControllers {
             let w_dtype = self.qkv_down_w.dtype()?;
             let pair_3 =
                 super::kernels::inkling2_pair_rms_norm(dest, msgs_qkv, ATTN_RES_EPS, w_dtype)?;
-            let h_3 = pair_3.matmul(&self.qkv_down_proj_t)?;
-            let gf_3 = h_3.matmul(&self.qkv_gain_forget_proj_t)?;
+            let h_3 = if crate::kernels::inkling2::available()
+                && w_dtype == DType::BFloat16
+                && t >= 17
+                && let Some(proj) =
+                    crate::kernels::inkling2::small_bf16_proj_cuda(&pair_3, &self.qkv_down_w)?
+            {
+                proj
+            } else {
+                pair_3.matmul(&self.qkv_down_proj_t)?
+            };
+            let gf_3 = if crate::kernels::inkling2::available()
+                && w_dtype == DType::BFloat16
+                && t >= 17
+                && let Some(proj) =
+                    crate::kernels::inkling2::small_bf16_proj_cuda(&h_3, &self.qkv_gain_forget_w)?
+            {
+                proj
+            } else {
+                h_3.matmul(&self.qkv_gain_forget_proj_t)?
+            };
             let gain_3 = gf_3.slice(&[0, 0, 0], &[3, t, d])?;
             let forget_3 = gf_3.slice(&[0, 0, d], &[3, t, 2 * d])?;
             let out_3 = super::kernels::inkling2_loop_blend_rms_norm(

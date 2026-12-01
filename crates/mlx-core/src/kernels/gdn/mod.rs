@@ -437,6 +437,43 @@ pub(crate) fn prefill_chain_gated_with_gate(
     }
 }
 
+/// Register-resident single-block-per-head CUDA GDN prefill recurrence with
+/// fused strided-`z` `RMSNormGated` epilogue (SiLU gate) and mid-pass
+/// recurrent state capture after `capture_step` tokens (`1..=T`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_chain_gated_cap(
+    q: &MxArray,
+    k: &MxArray,
+    v: &MxArray,
+    g: &MxArray,
+    beta: &MxArray,
+    state: &MxArray,
+    z: &MxArray,
+    norm_weight: &MxArray,
+    eps: f32,
+    tiled_heads: bool,
+    capture_step: i32,
+) -> Result<Option<(MxArray, MxArray, MxArray)>> {
+    match active_backend() {
+        ActiveBackend::CudaGpu => cuda::prefill_chain_gated_cap_with_gate(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            z,
+            norm_weight,
+            eps,
+            tiled_heads,
+            false,
+            capture_step,
+        ),
+        ActiveBackend::MetalGpu | ActiveBackend::Cpu => Ok(None),
+    }
+}
+
 /// Fused accepted-prefix recurrent state replay for eager-MTP GDN rollback.
 #[inline]
 #[allow(clippy::too_many_arguments)]

@@ -1066,3 +1066,45 @@ extern "C" bool mlx_inkling2_paged_prefill_attention_forward(
     mlx_array** out_workspace);
 
 extern "C" bool mlx_inkling2_paged_prefill_mpp_supported();
+
+// CUDA-only thread-local gate fusion scope for `mlx_paged_prefill_attention_forward`.
+// Defined with `#else` stubs in `mlx_paged_ops_cuda.cpp` on non-CUDA builds.
+extern "C" bool mlx_paged_prefill_gate_scope_arm_cuda(
+    mlx_array* gate,
+    int base_committed,
+    int total_rows,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size);
+
+extern "C" int32_t mlx_paged_prefill_gate_scope_disarm_cuda();
+
+// Single-launch fused CUDA QK-Norm + partial NeoX RoPE + paged KV write (D=256).
+// `kv_mode`: 0=INT8-KTM, 1=BF16-vLLM, 2=BF16-VT, 3=INT8-vLLM, 4=INT8-VT.
+extern "C" bool mlx_paged_qk_norm_rope_kv_write_cuda(
+    mlx_array* q_raw,
+    mlx_array* k_raw,
+    mlx_array* v_raw,
+    mlx_array* wq,
+    mlx_array* wk,
+    mlx_array* slot_mapping,
+    mlx_array* k_pool,
+    mlx_array* v_pool,
+    mlx_array* k_scale,
+    mlx_array* v_scale,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_size,
+    int block_size,
+    int rope_dims,
+    int rope_offset,
+    float eps,
+    float rope_base,
+    float rope_scale,
+    uint32_t kv_mode,
+    bool precise_f32,
+    mlx_array** out_q,
+    mlx_array** out_k_pool,
+    mlx_array** out_v_pool,
+    mlx_array** out_k_scale,
+    mlx_array** out_v_scale);

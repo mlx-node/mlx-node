@@ -680,6 +680,9 @@ class Inkling2SdpaPrefillCuda final : public UnaryPrimitive {
     }
     encoder.set_output_array(out);
 
+    const bool use_gqa3_turbo = (gqa == 3) && (T >= 17) &&
+        (static_cast<int64_t>(T) * 3 <= std::numeric_limits<int32_t>::max());
+
     // [is_local][is_int8][sink_is_f32]
     static constexpr const char* kPrefillEntries[2][2][2] = {
         {{"mlx_inkling2_sdpa_prefill<false,false,false>",
@@ -691,11 +694,25 @@ class Inkling2SdpaPrefillCuda final : public UnaryPrimitive {
          {"mlx_inkling2_sdpa_prefill<true,true,false>",
           "mlx_inkling2_sdpa_prefill<true,true,true>"}},
     };
+    static constexpr const char* kPrefillGqa3Entries[2][2][2] = {
+        {{"mlx_inkling2_sdpa_prefill_gqa3<false,false,false>",
+          "mlx_inkling2_sdpa_prefill_gqa3<false,false,true>"},
+         {"mlx_inkling2_sdpa_prefill_gqa3<false,true,false>",
+          "mlx_inkling2_sdpa_prefill_gqa3<false,true,true>"}},
+        {{"mlx_inkling2_sdpa_prefill_gqa3<true,false,false>",
+          "mlx_inkling2_sdpa_prefill_gqa3<true,false,true>"},
+         {"mlx_inkling2_sdpa_prefill_gqa3<true,true,false>",
+          "mlx_inkling2_sdpa_prefill_gqa3<true,true,true>"}},
+    };
+    const char* entry = use_gqa3_turbo
+        ? kPrefillGqa3Entries[is_local_ ? 1 : 0][is_int8_ ? 1 : 0]
+                             [sink_is_f32_ ? 1 : 0]
+        : kPrefillEntries[is_local_ ? 1 : 0][is_int8_ ? 1 : 0]
+                         [sink_is_f32_ ? 1 : 0];
     auto kernel = cu::jit_kernel(
         encoder.device(),
         inkling2_sdpa_prefill_source,
-        kPrefillEntries[is_local_ ? 1 : 0][is_int8_ ? 1 : 0]
-                       [sink_is_f32_ ? 1 : 0]);
+        entry);
     cu::KernelArgs args;
     args.append(q);
     args.append(r);
@@ -742,10 +759,19 @@ class Inkling2SdpaPrefillCuda final : public UnaryPrimitive {
     args.append<float>(kScaleLog2);
     args.append<float>(kLog2E);
 
-    encoder.add_kernel_node_raw(
-        kernel,
-        dim3(static_cast<uint32_t>(num_q_blocks * gqa), Hkv, B),
-        dim3(128, 1, 1), {}, 0, args.args());
+    if (use_gqa3_turbo) {
+      const uint32_t gqa3_blocks =
+          static_cast<uint32_t>((static_cast<int64_t>(T) * 3 + 127) / 128);
+      encoder.add_kernel_node_raw(
+          kernel,
+          dim3(gqa3_blocks, Hkv, B),
+          dim3(256, 1, 1), {}, 0, args.args());
+    } else {
+      encoder.add_kernel_node_raw(
+          kernel,
+          dim3(static_cast<uint32_t>(num_q_blocks * gqa), Hkv, B),
+          dim3(128, 1, 1), {}, 0, args.args());
+    }
   }
 
   DEFINE_NAME(Inkling2SdpaPrefillCuda)

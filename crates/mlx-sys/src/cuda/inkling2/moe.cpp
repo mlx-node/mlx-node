@@ -1,3 +1,13 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "cuda/inkling2/common.h"
 
 #ifdef MLX_NODE_CUDA_ENABLED
@@ -27,8 +37,8 @@ constexpr char inkling2_moe_prefill_source[] =
 #include "cuda/inkling2_moe_prefill.cu.inc"
     ;
 
-// Best-effort SMEM/L1 carveout hint (50% = 64 KB SMEM / 64 KB L1 on Blackwell
-// sm_121a so 3 CTAs/SM x 21 KB SMEM fit inside 64 KB while doubling L1 for x/mid).
+// Best-effort SMEM/L1 carveout hint (100% = 100 KB SMEM on Blackwell sm_121a
+// so 2 CTAs/SM x 38-42.5 KB SMEM fit for BM=128 persistent MoE kernels).
 void ensure_smem_carveout(CUfunction fn, int carveout_pct) {
   static std::mutex mu;
   static std::unordered_map<CUfunction, int> configured;
@@ -40,6 +50,57 @@ void ensure_smem_carveout(CUfunction fn, int carveout_pct) {
   (void)cuFuncSetAttribute(
       fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout_pct);
   configured[fn] = carveout_pct;
+}
+
+int moe_sm_count(int dev_ordinal) {
+  static std::mutex mu;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(dev_ordinal);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  int sms = 48;
+  CUdevice dev = 0;
+  if (cuDeviceGet(&dev, dev_ordinal) == CUDA_SUCCESS) {
+    int val = 0;
+    if (cuDeviceGetAttribute(
+            &val, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == CUDA_SUCCESS &&
+        val > 0) {
+      sms = val;
+    }
+  }
+  cache[dev_ordinal] = sms;
+  return sms;
+}
+
+// Compute 1 exact full resident wave (active_blocks_per_sm * num_sms) for
+// persistent MoE GEMM kernels. Must be called AFTER ensure_smem_carveout!
+int moe_persistent_ctas(
+    CUfunction fn, int block_size, int dev_ordinal, int max_units) {
+  static std::mutex mu;
+  static std::unordered_map<CUfunction, int> active_cache;
+  int active_per_sm = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = active_cache.find(fn);
+    if (it != active_cache.end()) {
+      active_per_sm = it->second;
+    } else {
+      int blocks = 0;
+      if (cuOccupancyMaxActiveBlocksPerMultiprocessor(
+              &blocks, fn, block_size, 0) == CUDA_SUCCESS &&
+          blocks > 0) {
+        active_per_sm = blocks;
+      } else {
+        active_per_sm = (block_size >= 256) ? 2 : 4;
+      }
+      active_cache[fn] = active_per_sm;
+    }
+  }
+  const int num_sms = moe_sm_count(dev_ordinal);
+  const int target = active_per_sm * num_sms;
+  return std::max(1, std::min(max_units, target));
 }
 
 inline int nonq5k_mode_index(int mode) {
@@ -68,6 +129,312 @@ inline bool check_expert_bank(
 
 inline bool is_f16_or_bf16(Dtype dt) {
   return dt == float16 || dt == bfloat16;
+}
+
+inline bool exact_moe_enabled() {
+#ifdef _WIN32
+  char buf[16] = {};
+  const DWORD n = GetEnvironmentVariableA(
+      "MLX_INKLING2_EXACT_MOE", buf, static_cast<DWORD>(sizeof(buf)));
+  if (n == 0) return false;
+  if (n >= sizeof(buf)) {
+    std::vector<char> big(n);
+    const DWORD n2 = GetEnvironmentVariableA("MLX_INKLING2_EXACT_MOE", big.data(), n);
+    return n2 > 0 && big[0] != '\0' && big[0] != '0';
+  }
+  return buf[0] != '\0' && buf[0] != '0';
+#else
+  const char* v = std::getenv("MLX_INKLING2_EXACT_MOE");
+  return v != nullptr && v[0] != '\0' && v[0] != '0';
+#endif
+}
+
+inline array alloc_persistent(
+    Shape shape, Dtype dtype, cu::CommandEncoder& encoder) {
+  array a(std::move(shape), dtype, nullptr, {});
+  a.set_data(cu::malloc_async(a.nbytes(), encoder));
+  return a;
+}
+
+// Persistent bucketed per-(device, stream) workspace for Inkling2MoeCuda prefill.
+// Eliminates per-layer cu::malloc_async churn (~6 GB/chunk across 24 layers);
+// generation-gated stream completion handler returns all buffers to MLX's
+// buffer_cache_ once the stream finishes queued layers.
+struct Inkling2MoePrefillWorkspace {
+  std::mutex mu;
+  uint64_t use_gen = 0;
+  int cap_m = 0;
+  int cap_tiles = 0;
+
+  // Core buffers (allocated at bucketed M_cap)
+  std::optional<array> logits;
+  std::optional<array> expert_ids;
+  std::optional<array> gamma;
+  std::optional<array> sorted_pairs;
+  std::optional<array> inv_perm;
+  std::optional<array> tile_expert;
+  std::optional<array> tile_begin;
+  std::optional<array> tile_end;
+  std::optional<array> num_tiles;
+  std::optional<array> down_out;
+
+  // Optional output scratch (lazily allocated only for tree-taps post_conv)
+  std::optional<array> moe_out;
+
+  // Optional format-specific scratch (lazily allocated on demand, retired on grow/idle)
+  std::optional<array> mid_bf16;
+  std::optional<array> mid_q_fp4;
+  std::optional<array> mid_s_fp4;
+  std::optional<array> mid_inv_g;
+  std::optional<array> mid_q_8;
+  std::optional<array> mid_sc_32;
+  std::optional<array> mid_sum_32;
+  std::optional<array> xq_fp4;
+  std::optional<array> xs_fp4;
+  std::optional<array> x_inv_g;
+  std::optional<array> xq_8;
+  std::optional<array> x_sc_32;
+  std::optional<array> x_aux_32;
+
+  void reset_locked() {
+    logits.reset();
+    expert_ids.reset();
+    gamma.reset();
+    sorted_pairs.reset();
+    inv_perm.reset();
+    tile_expert.reset();
+    tile_begin.reset();
+    tile_end.reset();
+    num_tiles.reset();
+    down_out.reset();
+    moe_out.reset();
+    mid_bf16.reset();
+    mid_q_fp4.reset();
+    mid_s_fp4.reset();
+    mid_inv_g.reset();
+    mid_q_8.reset();
+    mid_sc_32.reset();
+    mid_sum_32.reset();
+    xq_fp4.reset();
+    xs_fp4.reset();
+    x_inv_g.reset();
+    xq_8.reset();
+    x_sc_32.reset();
+    x_aux_32.reset();
+    cap_m = 0;
+    cap_tiles = 0;
+  }
+
+  void ensure_locked(
+      int M, int max_tiles,
+      bool need_moe_out,
+      bool need_mid_bf16,
+      bool need_mid_fp4,
+      bool need_mid_inv_g,
+      bool need_mid_8,
+      bool need_mid_sum,
+      bool need_x_fp4,
+      bool need_x_8,
+      bool need_x_aux,
+      cu::CommandEncoder& encoder) {
+    const bool grow = (M > cap_m || max_tiles > cap_tiles ||
+                       !logits || !expert_ids || !gamma || !sorted_pairs ||
+                       !inv_perm || !tile_expert || !tile_begin || !tile_end ||
+                       !num_tiles || !down_out);
+    const bool alloc_moe_out = need_moe_out && (grow || !moe_out);
+    const bool alloc_mid_bf16 = need_mid_bf16 && (grow || !mid_bf16);
+    const bool alloc_mid_fp4 =
+        need_mid_fp4 && (grow || !mid_q_fp4 || !mid_s_fp4);
+    const bool alloc_mid_inv_g = need_mid_inv_g && (grow || !mid_inv_g);
+    const bool alloc_mid_8 = need_mid_8 && (grow || !mid_q_8 || !mid_sc_32);
+    const bool alloc_mid_sum = need_mid_sum && (grow || !mid_sum_32);
+    const bool alloc_x_fp4 =
+        need_x_fp4 && (grow || !xq_fp4 || !xs_fp4 || !x_inv_g);
+    const bool alloc_x_8 = need_x_8 && (grow || !xq_8 || !x_sc_32);
+    const bool alloc_x_aux = need_x_aux && (grow || !x_aux_32);
+    if (!grow && !alloc_moe_out && !alloc_mid_bf16 && !alloc_mid_fp4 &&
+        !alloc_mid_inv_g && !alloc_mid_8 && !alloc_mid_sum && !alloc_x_fp4 &&
+        !alloc_x_8 && !alloc_x_aux) {
+      return;
+    }
+
+    // Bucket M to 256-token multiples (2048 pairs) so chunk variations avoid churn.
+    const int bm = grow
+        ? std::max(cap_m, std::max(256, ((M + 255) / 256) * 256))
+        : cap_m;
+    const int bp = bm * kTopK;
+    const int bt = grow
+        ? std::max(cap_tiles, std::max(max_tiles, (bp + 31) / 32 + kNumExperts))
+        : cap_tiles;
+
+    // Allocate all replacement buffers into local temporaries first so any OOM
+    // leaves the existing workspace intact.
+    std::optional<array> next_logits, next_expert_ids, next_gamma;
+    std::optional<array> next_sorted_pairs, next_inv_perm;
+    std::optional<array> next_tile_expert, next_tile_begin, next_tile_end;
+    std::optional<array> next_num_tiles, next_down_out;
+    std::optional<array> next_moe_out, next_mid_bf16;
+    std::optional<array> next_mid_q_fp4, next_mid_s_fp4, next_mid_inv_g;
+    std::optional<array> next_mid_q_8, next_mid_sc_32, next_mid_sum_32;
+    std::optional<array> next_xq_fp4, next_xs_fp4, next_x_inv_g;
+    std::optional<array> next_xq_8, next_x_sc_32, next_x_aux_32;
+
+    if (grow) {
+      next_logits = alloc_persistent({bm, kNumExperts}, float32, encoder);
+      next_expert_ids = alloc_persistent({bp}, int32, encoder);
+      next_gamma = alloc_persistent({bp}, float32, encoder);
+      next_sorted_pairs = alloc_persistent({bp}, int32, encoder);
+      next_inv_perm = alloc_persistent({bp}, int32, encoder);
+      next_tile_expert = alloc_persistent({bt}, int32, encoder);
+      next_tile_begin = alloc_persistent({bt}, int32, encoder);
+      next_tile_end = alloc_persistent({bt}, int32, encoder);
+      next_num_tiles = alloc_persistent({2}, int32, encoder);
+      next_down_out = alloc_persistent({bp, kHidden}, bfloat16, encoder);
+    }
+    if (alloc_moe_out) {
+      next_moe_out = alloc_persistent({bm, kHidden}, bfloat16, encoder);
+    }
+    if (alloc_mid_bf16) {
+      next_mid_bf16 = alloc_persistent({bp, kInter}, bfloat16, encoder);
+    }
+    if (alloc_mid_fp4) {
+      next_mid_q_fp4 = alloc_persistent({bp, kInter / 8}, uint32, encoder);
+      next_mid_s_fp4 = alloc_persistent({bp, kInter / 16}, uint8, encoder);
+    }
+    if (alloc_mid_inv_g) {
+      next_mid_inv_g = alloc_persistent({bp}, float32, encoder);
+    }
+    if (alloc_mid_8) {
+      next_mid_q_8 = alloc_persistent({bp, kInter}, uint8, encoder);
+      next_mid_sc_32 = alloc_persistent({bp, kInter / 32}, float32, encoder);
+    }
+    if (alloc_mid_sum) {
+      next_mid_sum_32 = alloc_persistent({bp, kInter / 32}, float32, encoder);
+    }
+    if (alloc_x_fp4) {
+      next_xq_fp4 = alloc_persistent({bm, kHidden / 8}, uint32, encoder);
+      next_xs_fp4 = alloc_persistent({bm, kHidden / 16}, uint8, encoder);
+      next_x_inv_g = alloc_persistent({bm}, float32, encoder);
+    }
+    if (alloc_x_8) {
+      next_xq_8 = alloc_persistent({bm, kHidden}, uint8, encoder);
+      next_x_sc_32 = alloc_persistent({bm, kHidden / 32}, float32, encoder);
+    }
+    if (alloc_x_aux) {
+      next_x_aux_32 = alloc_persistent({bm, kHidden / 32}, float32, encoder);
+    }
+
+    // Atomically publish new buffers + capacities, then retire replaced ones
+    // through encoder completion.
+    std::optional<array> old_bufs[24];
+    size_t n_old = 0;
+    auto stage_retire = [&](std::optional<array>& slot) {
+      if (slot) {
+        old_bufs[n_old++].emplace(std::move(*slot));
+        slot.reset();
+      }
+    };
+    if (grow) {
+      stage_retire(logits);
+      stage_retire(expert_ids);
+      stage_retire(gamma);
+      stage_retire(sorted_pairs);
+      stage_retire(inv_perm);
+      stage_retire(tile_expert);
+      stage_retire(tile_begin);
+      stage_retire(tile_end);
+      stage_retire(num_tiles);
+      stage_retire(down_out);
+      stage_retire(moe_out);
+      stage_retire(mid_bf16);
+      stage_retire(mid_q_fp4);
+      stage_retire(mid_s_fp4);
+      stage_retire(mid_inv_g);
+      stage_retire(mid_q_8);
+      stage_retire(mid_sc_32);
+      stage_retire(mid_sum_32);
+      stage_retire(xq_fp4);
+      stage_retire(xs_fp4);
+      stage_retire(x_inv_g);
+      stage_retire(xq_8);
+      stage_retire(x_sc_32);
+      stage_retire(x_aux_32);
+
+      logits = std::move(next_logits);
+      expert_ids = std::move(next_expert_ids);
+      gamma = std::move(next_gamma);
+      sorted_pairs = std::move(next_sorted_pairs);
+      inv_perm = std::move(next_inv_perm);
+      tile_expert = std::move(next_tile_expert);
+      tile_begin = std::move(next_tile_begin);
+      tile_end = std::move(next_tile_end);
+      num_tiles = std::move(next_num_tiles);
+      down_out = std::move(next_down_out);
+      cap_m = bm;
+      cap_tiles = bt;
+    }
+    if (alloc_moe_out) {
+      stage_retire(moe_out);
+      moe_out = std::move(next_moe_out);
+    }
+    if (alloc_mid_bf16) {
+      stage_retire(mid_bf16);
+      mid_bf16 = std::move(next_mid_bf16);
+    }
+    if (alloc_mid_fp4) {
+      stage_retire(mid_q_fp4);
+      stage_retire(mid_s_fp4);
+      mid_q_fp4 = std::move(next_mid_q_fp4);
+      mid_s_fp4 = std::move(next_mid_s_fp4);
+    }
+    if (alloc_mid_inv_g) {
+      stage_retire(mid_inv_g);
+      mid_inv_g = std::move(next_mid_inv_g);
+    }
+    if (alloc_mid_8) {
+      stage_retire(mid_q_8);
+      stage_retire(mid_sc_32);
+      mid_q_8 = std::move(next_mid_q_8);
+      mid_sc_32 = std::move(next_mid_sc_32);
+    }
+    if (alloc_mid_sum) {
+      stage_retire(mid_sum_32);
+      mid_sum_32 = std::move(next_mid_sum_32);
+    }
+    if (alloc_x_fp4) {
+      stage_retire(xq_fp4);
+      stage_retire(xs_fp4);
+      stage_retire(x_inv_g);
+      xq_fp4 = std::move(next_xq_fp4);
+      xs_fp4 = std::move(next_xs_fp4);
+      x_inv_g = std::move(next_x_inv_g);
+    }
+    if (alloc_x_8) {
+      stage_retire(xq_8);
+      stage_retire(x_sc_32);
+      xq_8 = std::move(next_xq_8);
+      x_sc_32 = std::move(next_x_sc_32);
+    }
+    if (alloc_x_aux) {
+      stage_retire(x_aux_32);
+      x_aux_32 = std::move(next_x_aux_32);
+    }
+    for (size_t i = 0; i < n_old; ++i) {
+      encoder.add_temporary(std::move(*old_bufs[i]));
+    }
+  }
+};
+
+inline Inkling2MoePrefillWorkspace& get_prefill_workspace(
+    int dev, int stream_idx) {
+  static std::mutex map_mu;
+  static auto* map =
+      new std::unordered_map<uint64_t, Inkling2MoePrefillWorkspace>();
+  const uint64_t key =
+      (static_cast<uint64_t>(static_cast<uint32_t>(dev)) << 32) |
+      static_cast<uint32_t>(stream_idx);
+  std::lock_guard<std::mutex> lk(map_mu);
+  return map->try_emplace(key).first->second;
 }
 
 struct Inkling2MoeConfig {
@@ -748,55 +1115,174 @@ class Inkling2MoeCuda final : public Primitive {
       array* out_pre_conv, cu::CommandEncoder& encoder) {
     const int P = M * kTopK;
     const bool is_q5k = (cfg_.gu_mode == 3);
-    const int bm_shift = is_q5k ? 5 : 6;
-    const int bm = 1 << bm_shift;
-    const int max_tiles = (P + bm - 1) / bm + kNumExperts;
+    const int cc_major = encoder.device().compute_capability_major();
+    const int cc_minor = encoder.device().compute_capability_minor();
+    const bool exact = exact_moe_enabled();
+    const bool has_sm120_fp4 = (cc_major >= 12) && !exact;
+    const bool has_fp8_tc =
+        (cc_major > 8 || (cc_major == 8 && cc_minor >= 9)) && !exact;
+    const bool has_i8_tc = (cc_major >= 8) && !exact;
+
+    const bool gu_use_fp4 = (cfg_.gu_mode == 0) && has_sm120_fp4;
+    const bool gu_use_i8 =
+        (cfg_.gu_mode == 1 || cfg_.gu_mode == 2) && has_i8_tc;
+    const bool gu_use_fp8 = (cfg_.gu_mode == 4) && has_fp8_tc;
+
+    const bool dn_use_fp4 = (cfg_.dn_mode == 0) && has_sm120_fp4;
+    const bool dn_use_i8 =
+        (cfg_.dn_mode == 1 || cfg_.dn_mode == 2) && has_i8_tc;
+    const bool dn_use_fp8 = (cfg_.dn_mode == 4) && has_fp8_tc;
+
+    const bool fuse_mid_fp4 = gu_use_fp4 && dn_use_fp4;
+    const bool fuse_mid_i8 = gu_use_i8 && dn_use_i8;
+    const bool fuse_mid_fp8 = gu_use_fp8 && dn_use_fp8;
+
+    const bool need_bm64_fallback =
+        (!is_q5k && !gu_use_fp4 && !gu_use_i8 && !gu_use_fp8) ||
+        (!dn_use_fp4 && !dn_use_i8 && !dn_use_fp8);
+    const int bm_hot_shift = need_bm64_fallback ? 6 : 7;
+    const int bm_hot = 1 << bm_hot_shift;
+
+    // 2-bucket LPT hot (BM=128 native turbo, BM=64 exact fallback) / cold (BM=32)
+    // for all non-Q5_K layers; Q5_K keeps BM=32 (num_tiles[1]=0 -> all tiles cold).
+    const int max_hot_tiles =
+        is_q5k ? 0 : ((P >= 33) ? (std::min(kNumExperts, P / 33) + P / bm_hot) : 0);
+    const int max_cold_tiles =
+        is_q5k ? ((P + 31) / 32 + kNumExperts) : std::min(kNumExperts, P);
+    const int max_tiles = max_hot_tiles + max_cold_tiles;
     if (max_tiles > 65535) {
       throw std::invalid_argument("Inkling2MoeCuda: prefill max_tiles > 65535");
     }
     const int gu_sb_bf16 = (in.gu_scales.dtype() == bfloat16) ? 1 : 0;
     const int dn_sb_bf16 = (in.dn_scales.dtype() == bfloat16) ? 1 : 0;
+    const int dev_ordinal = encoder.device().cuda_device();
 
-    // Allocate exact-sized per-invocation scratch via MLX's pooled BufferCache
-    // (zero process-lifetime VRAM retention and exception-safe on OOM).
-    array logits = alloc_temp({M, kNumExperts}, float32, encoder);
-    array expert_ids = alloc_temp({P}, int32, encoder);
-    array gamma = alloc_temp({P}, float32, encoder);
-    array sorted_pairs = alloc_temp({P}, int32, encoder);
-    array inv_perm = alloc_temp({P}, int32, encoder);
-    array tile_expert = alloc_temp({max_tiles}, int32, encoder);
-    array tile_begin = alloc_temp({max_tiles}, int32, encoder);
-    array tile_end = alloc_temp({max_tiles}, int32, encoder);
-    array num_tiles = alloc_temp({1}, int32, encoder);
-    array mid = alloc_temp({P, kInter}, bfloat16, encoder);
-    array down_out = alloc_temp({P, kHidden}, bfloat16, encoder);
-    std::optional<array> moe_out;
-    if (cfg_.has_post_conv && !out_pre_conv) {
-      moe_out = alloc_temp({M, kHidden}, bfloat16, encoder);
-    }
-    std::optional<array> xq, x_scales, x_qsums;
-    if (is_q5k) {
-      xq = alloc_temp({M * kHidden}, uint8, encoder);
-      x_scales = alloc_temp({M * (kHidden / 256)}, float32, encoder);
-      x_qsums = alloc_temp({M * (kHidden / 32)}, int16, encoder);
-    }
+    // Linear post_conv fuses combine + sconv_res directly from down_out (0 moe_out);
+    // only tree-taps post_conv without emit_pre_conv needs intermediate moe_out.
+    const bool need_moe_out = cfg_.has_post_conv && cfg_.has_taps && !out_pre_conv;
+    const bool need_mid_bf16 =
+        !(fuse_mid_fp4 || fuse_mid_i8 || fuse_mid_fp8);
+    const bool need_mid_fp4 = dn_use_fp4;
+    const bool need_mid_inv_g = dn_use_fp4 && !fuse_mid_fp4;
+    const bool need_mid_8 = dn_use_i8 || dn_use_fp8;
+    const bool need_mid_sum = dn_use_i8 && (cfg_.dn_mode == 2);
+    const bool need_x_fp4 = gu_use_fp4;
+    const bool need_x_8 = is_q5k || gu_use_i8 || gu_use_fp8;
+    const bool need_x_aux = is_q5k || (gu_use_i8 && cfg_.gu_mode == 2);
 
-    // 1. Exact-FP32 Router GEMM
+    // Acquire persistent per-(device, stream) bucketed workspace.
+    auto& ws = get_prefill_workspace(dev_ordinal, stream().index);
+    uint64_t my_gen = 0;
+    std::optional<array> logits_ref, eids_ref, gamma_ref, sp_ref, invp_ref;
+    std::optional<array> te_ref, tb_ref, tend_ref, nt_ref, dn_ref, mo_ref;
+    std::optional<array> m_bf16_ref, m_qfp4_ref, m_sfp4_ref, m_invg_ref;
+    std::optional<array> m_q8_ref, m_sc32_ref, m_sum32_ref;
+    std::optional<array> x_qfp4_ref, x_sfp4_ref, x_invg_ref;
+    std::optional<array> x_q8_ref, x_sc32_ref, x_aux32_ref;
+    {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      ws.ensure_locked(
+          M, max_tiles, need_moe_out,
+          need_mid_bf16, need_mid_fp4, need_mid_inv_g, need_mid_8,
+          need_mid_sum, need_x_fp4, need_x_8, need_x_aux, encoder);
+      my_gen = ++ws.use_gen;
+      logits_ref = *ws.logits;
+      eids_ref = *ws.expert_ids;
+      gamma_ref = *ws.gamma;
+      sp_ref = *ws.sorted_pairs;
+      invp_ref = *ws.inv_perm;
+      te_ref = *ws.tile_expert;
+      tb_ref = *ws.tile_begin;
+      tend_ref = *ws.tile_end;
+      nt_ref = *ws.num_tiles;
+      dn_ref = *ws.down_out;
+      if (need_moe_out) mo_ref = *ws.moe_out;
+      if (need_mid_bf16) m_bf16_ref = *ws.mid_bf16;
+      if (need_mid_fp4) { m_qfp4_ref = *ws.mid_q_fp4; m_sfp4_ref = *ws.mid_s_fp4; }
+      if (need_mid_inv_g) m_invg_ref = *ws.mid_inv_g;
+      if (need_mid_8) { m_q8_ref = *ws.mid_q_8; m_sc32_ref = *ws.mid_sc_32; }
+      if (need_mid_sum) m_sum32_ref = *ws.mid_sum_32;
+      if (need_x_fp4) { x_qfp4_ref = *ws.xq_fp4; x_sfp4_ref = *ws.xs_fp4; x_invg_ref = *ws.x_inv_g; }
+      if (need_x_8) { x_q8_ref = *ws.xq_8; x_sc32_ref = *ws.x_sc_32; }
+      if (need_x_aux) x_aux32_ref = *ws.x_aux_32;
+    }
+    encoder.add_completed_handler([&ws, my_gen]() {
+      std::lock_guard<std::mutex> lk(ws.mu);
+      if (ws.use_gen == my_gen) {
+        ws.reset_locked();
+      }
+    });
+
+    const array& logits = *logits_ref;
+    const array& expert_ids = *eids_ref;
+    const array& gamma = *gamma_ref;
+    const array& sorted_pairs = *sp_ref;
+    const array& inv_perm = *invp_ref;
+    const array& tile_expert = *te_ref;
+    const array& tile_begin = *tb_ref;
+    const array& tile_end = *tend_ref;
+    const array& num_tiles = *nt_ref;
+    const array& down_out = *dn_ref;
+
+    auto mark_ws_released = [&]() {
+      // Mark every touched workspace buffer as an output on the final kernel so
+      // MLX's CUDA Graph dependency tracker enforces a strict happens-before
+      // edge before any subsequent MoE layer reuses the workspace.
+      encoder.set_output_array(logits);
+      encoder.set_output_array(expert_ids);
+      encoder.set_output_array(gamma);
+      encoder.set_output_array(sorted_pairs);
+      encoder.set_output_array(inv_perm);
+      encoder.set_output_array(tile_expert);
+      encoder.set_output_array(tile_begin);
+      encoder.set_output_array(tile_end);
+      encoder.set_output_array(num_tiles);
+      encoder.set_output_array(down_out);
+      if (mo_ref) encoder.set_output_array(*mo_ref);
+      if (m_bf16_ref) encoder.set_output_array(*m_bf16_ref);
+      if (m_qfp4_ref) { encoder.set_output_array(*m_qfp4_ref); encoder.set_output_array(*m_sfp4_ref); }
+      if (m_invg_ref) encoder.set_output_array(*m_invg_ref);
+      if (m_q8_ref) { encoder.set_output_array(*m_q8_ref); encoder.set_output_array(*m_sc32_ref); }
+      if (m_sum32_ref) encoder.set_output_array(*m_sum32_ref);
+      if (x_qfp4_ref) {
+        encoder.set_output_array(*x_qfp4_ref);
+        encoder.set_output_array(*x_sfp4_ref);
+        encoder.set_output_array(*x_invg_ref);
+      }
+      if (x_q8_ref) { encoder.set_output_array(*x_q8_ref); encoder.set_output_array(*x_sc32_ref); }
+      if (x_aux32_ref) encoder.set_output_array(*x_aux32_ref);
+    };
+
+    // 1. Router GEMM: Hi+Lo BF16-TC by default, exact scalar FP32 when MLX_INKLING2_EXACT_MOE=1
     {
       encoder.set_input_array(in.x);
       encoder.set_input_array(in.router_w);
       encoder.set_output_array(logits);
-      auto k_rg = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          "inkling2_moe_prefill_router_gemm");
-      cu::KernelArgs args;
-      args.append(in.x);
-      args.append(in.router_w);
-      args.append(logits);
-      args.append<int32_t>(M);
-      encoder.add_kernel_node_raw(
-          k_rg, dim3(kNumExperts / 16, (M + 15) / 16, 1), dim3(16, 16, 1),
-          {}, 0, args.args());
+      if (!exact) {
+        auto k_rg = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            "inkling2_moe_prefill_router_gemm_tc");
+        cu::KernelArgs args;
+        args.append(in.x);
+        args.append(in.router_w);
+        args.append(logits);
+        args.append<int32_t>(M);
+        encoder.add_kernel_node_raw(
+            k_rg, dim3(kNumExperts / 64, (M + 63) / 64, 1), dim3(32, 4, 1),
+            {}, 0, args.args());
+      } else {
+        auto k_rg = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            "inkling2_moe_prefill_router_gemm");
+        cu::KernelArgs args;
+        args.append(in.x);
+        args.append(in.router_w);
+        args.append(logits);
+        args.append<int32_t>(M);
+        encoder.add_kernel_node_raw(
+            k_rg, dim3(kNumExperts / 16, (M + 15) / 16, 1), dim3(16, 16, 1),
+            {}, 0, args.args());
+      }
     }
 
     // 2A. Exact Top-8 Routing
@@ -823,7 +1309,8 @@ class Inkling2MoeCuda final : public Primitive {
           k_tk, dim3((M + 7) / 8, 1, 1), dim3(32, 8, 1), {}, 0, args.args());
     }
 
-    // 2B. Counting Sort + Variable BM (32 for Q5_K, 64 for NVFP4/SymQ8/AffineQ8/MXFP8) Tile Table
+    // 2B. Route Sort: 512-thread 2-Bucket LPT (hot BM=128 native / BM=64 exact + cold BM=32)
+    //     for non-Q5_K, BM=32 counting sort for Q5_K.
     {
       encoder.set_input_array(expert_ids);
       encoder.set_output_array(sorted_pairs);
@@ -832,59 +1319,129 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_output_array(tile_begin);
       encoder.set_output_array(tile_end);
       encoder.set_output_array(num_tiles);
-      auto k_rs = cu::jit_kernel(
-          encoder.device(), inkling2_moe_prefill_source,
-          "inkling2_moe_prefill_route_sort");
-      cu::KernelArgs args;
-      args.append(expert_ids);
-      args.append(sorted_pairs);
-      args.append(inv_perm);
-      args.append(tile_expert);
-      args.append(tile_begin);
-      args.append(tile_end);
-      args.append(num_tiles);
-      args.append<int32_t>(P);
-      args.append<int32_t>(bm_shift);
-      encoder.add_kernel_node_raw(
-          k_rs, dim3(1, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+      if (is_q5k) {
+        auto k_rs = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            "inkling2_moe_prefill_route_sort");
+        cu::KernelArgs args;
+        args.append(expert_ids);
+        args.append(sorted_pairs);
+        args.append(inv_perm);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        args.append<int32_t>(P);
+        args.append<int32_t>(5);
+        encoder.add_kernel_node_raw(
+            k_rs, dim3(1, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+      } else {
+        auto k_rs = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            "inkling2_moe_prefill_route_sort_v2");
+        cu::KernelArgs args;
+        args.append(expert_ids);
+        args.append(sorted_pairs);
+        args.append(inv_perm);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        args.append<int32_t>(P);
+        args.append<int32_t>(bm_hot_shift);
+        encoder.add_kernel_node_raw(
+            k_rs, dim3(1, 1, 1), dim3(512, 1, 1), {}, 0, args.args());
+      }
     }
 
-    // 2C. Optional GS=256 X Quantizer (for Q5_K gate_up)
+    // 2C. Activation Quantizer (if native FP4/INT8/FP8 or Q5_K)
     if (is_q5k) {
       encoder.set_input_array(in.x);
-      encoder.set_output_array(*xq);
-      encoder.set_output_array(*x_scales);
-      encoder.set_output_array(*x_qsums);
+      encoder.set_output_array(*x_q8_ref);
+      encoder.set_output_array(*x_sc32_ref);
+      encoder.set_output_array(*x_aux32_ref);
       auto k_qx = cu::jit_kernel(
           encoder.device(), inkling2_moe_prefill_source,
           "inkling2_moe_prefill_quantize_x_q5k");
       cu::KernelArgs args;
       args.append(in.x);
-      args.append(*xq);
-      args.append(*x_scales);
-      args.append(*x_qsums);
+      args.append(*x_q8_ref);
+      args.append(*x_sc32_ref);
+      args.append(*x_aux32_ref);
       args.append<int32_t>(M);
       const uint32_t grid_x =
           static_cast<uint32_t>((M * (kHidden / 256) + 7) / 8);
       encoder.add_kernel_node_raw(
           k_qx, dim3(grid_x, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+    } else if (gu_use_fp4) {
+      encoder.set_input_array(in.x);
+      encoder.set_output_array(*x_qfp4_ref);
+      encoder.set_output_array(*x_sfp4_ref);
+      encoder.set_output_array(*x_invg_ref);
+      auto k_qx = cu::jit_kernel(
+          encoder.device(), inkling2_moe_prefill_source,
+          "ink2_quant_bf16_to_nvfp4_cuda");
+      cu::KernelArgs args;
+      args.append(in.x);
+      args.append(*x_qfp4_ref);
+      args.append(*x_sfp4_ref);
+      args.append(*x_invg_ref);
+      args.append<int32_t>(M);
+      args.append<int32_t>(kHidden);
+      encoder.add_kernel_node_raw(
+          k_qx, dim3(M, 1, 1), dim3(160, 1, 1), {}, 0, args.args());
+    } else if (gu_use_i8) {
+      encoder.set_input_array(in.x);
+      encoder.set_output_array(*x_q8_ref);
+      encoder.set_output_array(*x_sc32_ref);
+      if (cfg_.gu_mode == 2) encoder.set_output_array(*x_aux32_ref);
+      auto k_qx = cu::jit_kernel(
+          encoder.device(), inkling2_moe_prefill_source,
+          "ink2_quant_bf16_to_i8_g32_cuda");
+      cu::KernelArgs args;
+      args.append(in.x);
+      args.append(*x_q8_ref);
+      args.append(*x_sc32_ref);
+      if (cfg_.gu_mode == 2) args.append(*x_aux32_ref);
+      else args.append<CUdeviceptr>(0);
+      args.append<int32_t>(M);
+      args.append<int32_t>(kHidden);
+      const uint32_t gx = static_cast<uint32_t>((M * (kHidden / 32) + 63) / 64);
+      encoder.add_kernel_node_raw(
+          k_qx, dim3(gx, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+    } else if (gu_use_fp8) {
+      encoder.set_input_array(in.x);
+      encoder.set_output_array(*x_q8_ref);
+      encoder.set_output_array(*x_sc32_ref);
+      auto k_qx = cu::jit_kernel(
+          encoder.device(), inkling2_moe_prefill_source,
+          "ink2_quant_bf16_to_fp8_g32_cuda");
+      cu::KernelArgs args;
+      args.append(in.x);
+      args.append(*x_q8_ref);
+      args.append(*x_sc32_ref);
+      args.append<int32_t>(M);
+      args.append<int32_t>(kHidden);
+      const uint32_t gx = static_cast<uint32_t>((M * (kHidden / 32) + 63) / 64);
+      encoder.add_kernel_node_raw(
+          k_qx, dim3(gx, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
     }
 
-    // 3. Grouped Prefill BM=32 Gate + Up + SiTU(4, 25) -> mid[P, 1152] BF16
+    // 3. Grouped Prefill Gate + Up + SiTU(4, 25)
     if (is_q5k) {
       encoder.set_input_array(in.gu_w);
       encoder.set_input_array(in.gu_scales);
       encoder.set_input_array(*in.gu_biases);
       if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
-      encoder.set_input_array(*xq);
-      encoder.set_input_array(*x_scales);
-      encoder.set_input_array(*x_qsums);
+      encoder.set_input_array(*x_q8_ref);
+      encoder.set_input_array(*x_sc32_ref);
+      encoder.set_input_array(*x_aux32_ref);
       encoder.set_input_array(sorted_pairs);
       encoder.set_input_array(tile_expert);
       encoder.set_input_array(tile_begin);
       encoder.set_input_array(tile_end);
       encoder.set_input_array(num_tiles);
-      encoder.set_output_array(mid);
+      encoder.set_output_array(*m_bf16_ref);
       auto k_gu = cu::jit_kernel(
           encoder.device(), inkling2_moe_prefill_source,
           cfg_.gu_interleaved
@@ -896,19 +1453,237 @@ class Inkling2MoeCuda final : public Primitive {
       args.append(*in.gu_biases);
       if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
       else args.append<CUdeviceptr>(0);
-      args.append(*xq);
-      args.append(*x_scales);
-      args.append(*x_qsums);
+      args.append(*x_q8_ref);
+      args.append(*x_sc32_ref);
+      args.append(*x_aux32_ref);
       args.append(sorted_pairs);
       args.append(tile_expert);
       args.append(tile_begin);
       args.append(tile_end);
       args.append(num_tiles);
-      args.append(mid);
+      args.append(*m_bf16_ref);
       encoder.add_kernel_node_raw(
           k_gu, dim3(kInter / 64, max_tiles, 1), dim3(32, 4, 1), {}, 0,
           args.args());
+    } else if (gu_use_fp4) {
+      // Blackwell native sm_120a/sm_121a FP4xFP4 Persistent Gate+Up + Fused SiTU -> NVFP4 (or BF16)
+      static constexpr const char* kFp4GuEntries[2][2][2] = {
+          // [is_cold][interleaved][fuse_nvfp4]
+          {{"ink2_moe_fp4_gate_up_situ_cuda<128, false, false, false>",
+            "ink2_moe_fp4_gate_up_situ_cuda<128, false, false, true>"},
+           {"ink2_moe_fp4_gate_up_situ_cuda<128, true, false, false>",
+            "ink2_moe_fp4_gate_up_situ_cuda<128, true, false, true>"}},
+          {{"ink2_moe_fp4_gate_up_situ_cuda<32, false, true, false>",
+            "ink2_moe_fp4_gate_up_situ_cuda<32, false, true, true>"},
+           {"ink2_moe_fp4_gate_up_situ_cuda<32, true, true, false>",
+            "ink2_moe_fp4_gate_up_situ_cuda<32, true, true, true>"}},
+      };
+      auto launch_fp4_gu = [&](bool is_cold, int gy) {
+        if (gy <= 0) return;
+        encoder.set_input_array(in.gu_w);
+        encoder.set_input_array(in.gu_scales);
+        if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
+        encoder.set_input_array(*x_qfp4_ref);
+        encoder.set_input_array(*x_sfp4_ref);
+        encoder.set_input_array(*x_invg_ref);
+        encoder.set_input_array(sorted_pairs);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        if (fuse_mid_fp4) {
+          encoder.set_output_array(*m_qfp4_ref);
+          encoder.set_output_array(*m_sfp4_ref);
+        } else {
+          encoder.set_output_array(*m_bf16_ref);
+        }
+        auto k_gu = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            kFp4GuEntries[is_cold ? 1 : 0][cfg_.gu_interleaved ? 1 : 0][fuse_mid_fp4 ? 1 : 0]);
+        const int block_sz = is_cold ? 128 : 256;
+        ensure_smem_carveout(k_gu, 100);
+        const int grid_x = moe_persistent_ctas(
+            k_gu, block_sz, dev_ordinal, gy * (kInter / 64));
+        cu::KernelArgs args;
+        args.append(in.gu_w);
+        args.append(in.gu_scales);
+        if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
+        else args.append<CUdeviceptr>(0);
+        args.append(*x_qfp4_ref);
+        args.append(*x_sfp4_ref);
+        args.append(*x_invg_ref);
+        args.append(sorted_pairs);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        if (fuse_mid_fp4) {
+          args.append(*m_qfp4_ref);
+          args.append(*m_sfp4_ref);
+          args.append<CUdeviceptr>(0);
+        } else {
+          args.append<CUdeviceptr>(0);
+          args.append<CUdeviceptr>(0);
+          args.append(*m_bf16_ref);
+        }
+        encoder.add_kernel_node_raw(
+            k_gu, dim3(static_cast<uint32_t>(grid_x), 1, 1),
+            dim3(static_cast<uint32_t>(block_sz), 1, 1), {}, 0, args.args());
+      };
+      launch_fp4_gu(false, max_hot_tiles);
+      launch_fp4_gu(true, max_cold_tiles);
+    } else if (gu_use_i8) {
+      // INT8-TC (m16n8k32.s8) Persistent Gate+Up + Fused SiTU -> INT8 g=32 (or BF16)
+      static constexpr const char* kI8GuEntries[2][2][2][2] = {
+          // [mode_idx 0=SymQ8,1=AffineQ8][is_cold][interleaved][fuse_i8]
+          {{{"ink2_moe_i8_gate_up_situ_cuda<1, 128, false, false, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<1, 128, false, false, 1>"},
+            {"ink2_moe_i8_gate_up_situ_cuda<1, 128, true, false, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<1, 128, true, false, 1>"}},
+           {{"ink2_moe_i8_gate_up_situ_cuda<1, 32, false, true, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<1, 32, false, true, 1>"},
+            {"ink2_moe_i8_gate_up_situ_cuda<1, 32, true, true, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<1, 32, true, true, 1>"}}},
+          {{{"ink2_moe_i8_gate_up_situ_cuda<2, 128, false, false, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<2, 128, false, false, 1>"},
+            {"ink2_moe_i8_gate_up_situ_cuda<2, 128, true, false, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<2, 128, true, false, 1>"}},
+           {{"ink2_moe_i8_gate_up_situ_cuda<2, 32, false, true, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<2, 32, false, true, 1>"},
+            {"ink2_moe_i8_gate_up_situ_cuda<2, 32, true, true, 0>",
+             "ink2_moe_i8_gate_up_situ_cuda<2, 32, true, true, 1>"}}},
+      };
+      const int mi = (cfg_.gu_mode == 2) ? 1 : 0;
+      auto launch_i8_gu = [&](bool is_cold, int gy) {
+        if (gy <= 0) return;
+        encoder.set_input_array(in.gu_w);
+        encoder.set_input_array(in.gu_scales);
+        if (in.gu_biases) encoder.set_input_array(*in.gu_biases);
+        if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
+        encoder.set_input_array(*x_q8_ref);
+        encoder.set_input_array(*x_sc32_ref);
+        if (cfg_.gu_mode == 2) encoder.set_input_array(*x_aux32_ref);
+        encoder.set_input_array(sorted_pairs);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        if (fuse_mid_i8) {
+          encoder.set_output_array(*m_q8_ref);
+          encoder.set_output_array(*m_sc32_ref);
+          if (need_mid_sum) encoder.set_output_array(*m_sum32_ref);
+        } else {
+          encoder.set_output_array(*m_bf16_ref);
+        }
+        auto k_gu = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            kI8GuEntries[mi][is_cold ? 1 : 0][cfg_.gu_interleaved ? 1 : 0][fuse_mid_i8 ? 1 : 0]);
+        const int block_sz = is_cold ? 128 : 256;
+        ensure_smem_carveout(k_gu, 100);
+        const int grid_x = moe_persistent_ctas(
+            k_gu, block_sz, dev_ordinal, gy * (kInter / 64));
+        cu::KernelArgs args;
+        args.append(in.gu_w);
+        args.append(in.gu_scales);
+        if (in.gu_biases) args.append(*in.gu_biases);
+        else args.append<CUdeviceptr>(0);
+        if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
+        else args.append<CUdeviceptr>(0);
+        args.append(*x_q8_ref);
+        args.append(*x_sc32_ref);
+        if (cfg_.gu_mode == 2) args.append(*x_aux32_ref);
+        else args.append<CUdeviceptr>(0);
+        args.append(sorted_pairs);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        if (fuse_mid_i8) {
+          args.append(*m_q8_ref);
+          args.append(*m_sc32_ref);
+          if (need_mid_sum) args.append(*m_sum32_ref);
+          else args.append<CUdeviceptr>(0);
+          args.append<CUdeviceptr>(0);
+        } else {
+          args.append<CUdeviceptr>(0);
+          args.append<CUdeviceptr>(0);
+          args.append<CUdeviceptr>(0);
+          args.append(*m_bf16_ref);
+        }
+        args.append<int32_t>(gu_sb_bf16);
+        encoder.add_kernel_node_raw(
+            k_gu, dim3(static_cast<uint32_t>(grid_x), 1, 1),
+            dim3(static_cast<uint32_t>(block_sz), 1, 1), {}, 0, args.args());
+      };
+      launch_i8_gu(false, max_hot_tiles);
+      launch_i8_gu(true, max_cold_tiles);
+    } else if (gu_use_fp8) {
+      // FP8-TC (m16n8k32.e4m3) Persistent Gate+Up + Fused SiTU -> FP8 g=32 (or BF16)
+      static constexpr const char* kFp8GuEntries[2][2][2] = {
+          // [is_cold][interleaved][fuse_fp8]
+          {{"ink2_moe_fp8_gate_up_situ_cuda<128, false, false, 0>",
+            "ink2_moe_fp8_gate_up_situ_cuda<128, false, false, 2>"},
+           {"ink2_moe_fp8_gate_up_situ_cuda<128, true, false, 0>",
+            "ink2_moe_fp8_gate_up_situ_cuda<128, true, false, 2>"}},
+          {{"ink2_moe_fp8_gate_up_situ_cuda<32, false, true, 0>",
+            "ink2_moe_fp8_gate_up_situ_cuda<32, false, true, 2>"},
+           {"ink2_moe_fp8_gate_up_situ_cuda<32, true, true, 0>",
+            "ink2_moe_fp8_gate_up_situ_cuda<32, true, true, 2>"}},
+      };
+      auto launch_fp8_gu = [&](bool is_cold, int gy) {
+        if (gy <= 0) return;
+        encoder.set_input_array(in.gu_w);
+        encoder.set_input_array(in.gu_scales);
+        if (in.gu_outer_scale) encoder.set_input_array(*in.gu_outer_scale);
+        encoder.set_input_array(*x_q8_ref);
+        encoder.set_input_array(*x_sc32_ref);
+        encoder.set_input_array(sorted_pairs);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        if (fuse_mid_fp8) {
+          encoder.set_output_array(*m_q8_ref);
+          encoder.set_output_array(*m_sc32_ref);
+        } else {
+          encoder.set_output_array(*m_bf16_ref);
+        }
+        auto k_gu = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            kFp8GuEntries[is_cold ? 1 : 0][cfg_.gu_interleaved ? 1 : 0][fuse_mid_fp8 ? 1 : 0]);
+        const int block_sz = is_cold ? 128 : 256;
+        ensure_smem_carveout(k_gu, 100);
+        const int grid_x = moe_persistent_ctas(
+            k_gu, block_sz, dev_ordinal, gy * (kInter / 64));
+        cu::KernelArgs args;
+        args.append(in.gu_w);
+        args.append(in.gu_scales);
+        if (in.gu_outer_scale) args.append(*in.gu_outer_scale);
+        else args.append<CUdeviceptr>(0);
+        args.append(*x_q8_ref);
+        args.append(*x_sc32_ref);
+        args.append(sorted_pairs);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        if (fuse_mid_fp8) {
+          args.append(*m_q8_ref);
+          args.append(*m_sc32_ref);
+          args.append<CUdeviceptr>(0);
+        } else {
+          args.append<CUdeviceptr>(0);
+          args.append<CUdeviceptr>(0);
+          args.append(*m_bf16_ref);
+        }
+        encoder.add_kernel_node_raw(
+            k_gu, dim3(static_cast<uint32_t>(grid_x), 1, 1),
+            dim3(static_cast<uint32_t>(block_sz), 1, 1), {}, 0, args.args());
+      };
+      launch_fp8_gu(false, max_hot_tiles);
+      launch_fp8_gu(true, max_cold_tiles);
     } else {
+      // Exact BF16-TC fallback (MLX_INKLING2_EXACT_MOE=1 or cc < 12 / cc < 8.9)
       encoder.set_input_array(in.gu_w);
       encoder.set_input_array(in.gu_scales);
       if (in.gu_biases) encoder.set_input_array(*in.gu_biases);
@@ -919,7 +1694,7 @@ class Inkling2MoeCuda final : public Primitive {
       encoder.set_input_array(tile_begin);
       encoder.set_input_array(tile_end);
       encoder.set_input_array(num_tiles);
-      encoder.set_output_array(mid);
+      encoder.set_output_array(*m_bf16_ref);
       static constexpr const char* kPreGuEntries[4][2] = {
           {"inkling2_moe_prefill_gate_up_situ_bm64<0, false>",
            "inkling2_moe_prefill_gate_up_situ_bm64<0, true>"},
@@ -948,19 +1723,192 @@ class Inkling2MoeCuda final : public Primitive {
       args.append(tile_begin);
       args.append(tile_end);
       args.append(num_tiles);
-      args.append(mid);
+      args.append(*m_bf16_ref);
       args.append<int32_t>(gu_sb_bf16);
       encoder.add_kernel_node_raw(
           k_gu, dim3(kInter / 128, max_tiles, 1), dim3(32, 8, 1), {}, 0,
           args.args());
     }
 
-    // 4. Grouped Prefill BM=64/BN=128 Down Projection -> down_out[P, 2304] BF16
-    {
+    // 4. Grouped Prefill Down Projection -> coalesced BF16 down_out[P, 2304]
+    //    Non-persistent 2D grid dim3(18, max_tiles) keeps all 18 N-blocks of a
+    //    tile co-resident in L2 for 18x mid reuse!
+    if (dn_use_fp4) {
+      if (!fuse_mid_fp4) {
+        encoder.set_input_array(*m_bf16_ref);
+        encoder.set_output_array(*m_qfp4_ref);
+        encoder.set_output_array(*m_sfp4_ref);
+        encoder.set_output_array(*m_invg_ref);
+        auto k_qm = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            "ink2_quant_bf16_to_nvfp4_cuda");
+        cu::KernelArgs args;
+        args.append(*m_bf16_ref);
+        args.append(*m_qfp4_ref);
+        args.append(*m_sfp4_ref);
+        args.append(*m_invg_ref);
+        args.append<int32_t>(P);
+        args.append<int32_t>(kInter);
+        encoder.add_kernel_node_raw(
+            k_qm, dim3(P, 1, 1), dim3(160, 1, 1), {}, 0, args.args());
+      }
+      auto launch_fp4_dn = [&](bool is_cold, int gy) {
+        if (gy <= 0) return;
+        encoder.set_input_array(in.dn_w);
+        encoder.set_input_array(in.dn_scales);
+        encoder.set_input_array(*m_qfp4_ref);
+        encoder.set_input_array(*m_sfp4_ref);
+        if (m_invg_ref) encoder.set_input_array(*m_invg_ref);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        encoder.set_output_array(down_out);
+        auto k_dn = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            is_cold ? "ink2_moe_fp4_down_cuda<32, true>"
+                    : "ink2_moe_fp4_down_cuda<128, false>");
+        const int block_sz = is_cold ? 128 : 256;
+        ensure_smem_carveout(k_dn, 100);
+        cu::KernelArgs args;
+        args.append(in.dn_w);
+        args.append(in.dn_scales);
+        args.append(*m_qfp4_ref);
+        args.append(*m_sfp4_ref);
+        if (m_invg_ref) args.append(*m_invg_ref);
+        else args.append<CUdeviceptr>(0);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        args.append(down_out);
+        encoder.add_kernel_node_raw(
+            k_dn, dim3(kHidden / 128, static_cast<uint32_t>(gy), 1),
+            dim3(static_cast<uint32_t>(block_sz), 1, 1), {}, 0, args.args());
+      };
+      launch_fp4_dn(false, max_hot_tiles);
+      launch_fp4_dn(true, max_cold_tiles);
+    } else if (dn_use_i8) {
+      if (!fuse_mid_i8) {
+        encoder.set_input_array(*m_bf16_ref);
+        encoder.set_output_array(*m_q8_ref);
+        encoder.set_output_array(*m_sc32_ref);
+        if (need_mid_sum) encoder.set_output_array(*m_sum32_ref);
+        auto k_qm = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            "ink2_quant_bf16_to_i8_g32_cuda");
+        cu::KernelArgs args;
+        args.append(*m_bf16_ref);
+        args.append(*m_q8_ref);
+        args.append(*m_sc32_ref);
+        if (need_mid_sum) args.append(*m_sum32_ref);
+        else args.append<CUdeviceptr>(0);
+        args.append<int32_t>(P);
+        args.append<int32_t>(kInter);
+        const uint32_t gx = static_cast<uint32_t>((P * (kInter / 32) + 63) / 64);
+        encoder.add_kernel_node_raw(
+            k_qm, dim3(gx, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+      }
+      static constexpr const char* kI8DnEntries[2][2] = {
+          {"ink2_moe_i8_down_cuda<1, 128, false>", "ink2_moe_i8_down_cuda<1, 32, true>"},
+          {"ink2_moe_i8_down_cuda<2, 128, false>", "ink2_moe_i8_down_cuda<2, 32, true>"},
+      };
+      const int di = (cfg_.dn_mode == 2) ? 1 : 0;
+      auto launch_i8_dn = [&](bool is_cold, int gy) {
+        if (gy <= 0) return;
+        encoder.set_input_array(in.dn_w);
+        encoder.set_input_array(in.dn_scales);
+        if (in.dn_biases) encoder.set_input_array(*in.dn_biases);
+        encoder.set_input_array(*m_q8_ref);
+        encoder.set_input_array(*m_sc32_ref);
+        if (need_mid_sum) encoder.set_input_array(*m_sum32_ref);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        encoder.set_output_array(down_out);
+        auto k_dn = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            kI8DnEntries[di][is_cold ? 1 : 0]);
+        const int block_sz = is_cold ? 128 : 256;
+        ensure_smem_carveout(k_dn, 100);
+        cu::KernelArgs args;
+        args.append(in.dn_w);
+        args.append(in.dn_scales);
+        if (in.dn_biases) args.append(*in.dn_biases);
+        else args.append<CUdeviceptr>(0);
+        args.append(*m_q8_ref);
+        args.append(*m_sc32_ref);
+        if (need_mid_sum) args.append(*m_sum32_ref);
+        else args.append<CUdeviceptr>(0);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        args.append(down_out);
+        args.append<int32_t>(dn_sb_bf16);
+        encoder.add_kernel_node_raw(
+            k_dn, dim3(kHidden / 128, static_cast<uint32_t>(gy), 1),
+            dim3(static_cast<uint32_t>(block_sz), 1, 1), {}, 0, args.args());
+      };
+      launch_i8_dn(false, max_hot_tiles);
+      launch_i8_dn(true, max_cold_tiles);
+    } else if (dn_use_fp8) {
+      if (!fuse_mid_fp8) {
+        encoder.set_input_array(*m_bf16_ref);
+        encoder.set_output_array(*m_q8_ref);
+        encoder.set_output_array(*m_sc32_ref);
+        auto k_qm = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            "ink2_quant_bf16_to_fp8_g32_cuda");
+        cu::KernelArgs args;
+        args.append(*m_bf16_ref);
+        args.append(*m_q8_ref);
+        args.append(*m_sc32_ref);
+        args.append<int32_t>(P);
+        args.append<int32_t>(kInter);
+        const uint32_t gx = static_cast<uint32_t>((P * (kInter / 32) + 63) / 64);
+        encoder.add_kernel_node_raw(
+            k_qm, dim3(gx, 1, 1), dim3(256, 1, 1), {}, 0, args.args());
+      }
+      auto launch_fp8_dn = [&](bool is_cold, int gy) {
+        if (gy <= 0) return;
+        encoder.set_input_array(in.dn_w);
+        encoder.set_input_array(in.dn_scales);
+        encoder.set_input_array(*m_q8_ref);
+        encoder.set_input_array(*m_sc32_ref);
+        encoder.set_input_array(tile_expert);
+        encoder.set_input_array(tile_begin);
+        encoder.set_input_array(tile_end);
+        encoder.set_input_array(num_tiles);
+        encoder.set_output_array(down_out);
+        auto k_dn = cu::jit_kernel(
+            encoder.device(), inkling2_moe_prefill_source,
+            is_cold ? "ink2_moe_fp8_down_cuda<32, true>"
+                    : "ink2_moe_fp8_down_cuda<128, false>");
+        const int block_sz = is_cold ? 128 : 256;
+        ensure_smem_carveout(k_dn, 100);
+        cu::KernelArgs args;
+        args.append(in.dn_w);
+        args.append(in.dn_scales);
+        args.append(*m_q8_ref);
+        args.append(*m_sc32_ref);
+        args.append(tile_expert);
+        args.append(tile_begin);
+        args.append(tile_end);
+        args.append(num_tiles);
+        args.append(down_out);
+        encoder.add_kernel_node_raw(
+            k_dn, dim3(kHidden / 128, static_cast<uint32_t>(gy), 1),
+            dim3(static_cast<uint32_t>(block_sz), 1, 1), {}, 0, args.args());
+      };
+      launch_fp8_dn(false, max_hot_tiles);
+      launch_fp8_dn(true, max_cold_tiles);
+    } else {
       encoder.set_input_array(in.dn_w);
       encoder.set_input_array(in.dn_scales);
       if (in.dn_biases) encoder.set_input_array(*in.dn_biases);
-      encoder.set_input_array(mid);
+      encoder.set_input_array(*m_bf16_ref);
       encoder.set_input_array(tile_expert);
       encoder.set_input_array(tile_begin);
       encoder.set_input_array(tile_end);
@@ -981,7 +1929,7 @@ class Inkling2MoeCuda final : public Primitive {
       args.append(in.dn_scales);
       if (in.dn_biases) args.append(*in.dn_biases);
       else args.append<CUdeviceptr>(0);
-      args.append(mid);
+      args.append(*m_bf16_ref);
       args.append(tile_expert);
       args.append(tile_begin);
       args.append(tile_end);
@@ -993,13 +1941,14 @@ class Inkling2MoeCuda final : public Primitive {
           args.args());
     }
 
-    // 5A. Vectorized Unsort + Weighted Combine
+    // 5. Finalize: Unsort + Weighted Combine (+ Fused Linear ShortConv/Residual/Hist)
     if (!cfg_.has_post_conv) {
       encoder.set_input_array(down_out);
       encoder.set_input_array(gamma);
       encoder.set_input_array(inv_perm);
       encoder.set_output_array(out_y);
       if (out_pre_conv) encoder.set_output_array(*out_pre_conv);
+      mark_ws_released();
       auto k_comb = cu::jit_kernel(
           encoder.device(), inkling2_moe_prefill_source,
           cfg_.emit_pre_conv ? "inkling2_moe_prefill_combine<true>"
@@ -1014,8 +1963,53 @@ class Inkling2MoeCuda final : public Primitive {
       args.append<int32_t>(M);
       encoder.add_kernel_node_raw(
           k_comb, dim3(1, M, 1), dim3(288, 1, 1), {}, 0, args.args());
+    } else if (!cfg_.has_taps) {
+      // Single-kernel fused Combine + Linear ShortConv(k=4) + Residual + Hist
+      // (0-ULP bit-exact with unfused combine + sconv_res, eliminates moe_out DRAM round-trip!)
+      encoder.set_input_array(down_out);
+      encoder.set_input_array(gamma);
+      encoder.set_input_array(inv_perm);
+      encoder.set_input_array(*in.post_conv_w);
+      encoder.set_input_array(*in.hist_in);
+      if (in.residual) encoder.set_input_array(*in.residual);
+      encoder.set_output_array(out_y);
+      if (out_hist) encoder.set_output_array(*out_hist);
+      if (out_pre_conv) encoder.set_output_array(*out_pre_conv);
+      mark_ws_released();
+      static constexpr const char* kCombConvEntries[2][2] = {
+          {"inkling2_moe_prefill_combine_sconv_res<false, false>",
+           "inkling2_moe_prefill_combine_sconv_res<false, true>"},
+          {"inkling2_moe_prefill_combine_sconv_res<true, false>",
+           "inkling2_moe_prefill_combine_sconv_res<true, true>"},
+      };
+      auto k_cc = cu::jit_kernel(
+          encoder.device(), inkling2_moe_prefill_source,
+          kCombConvEntries[cfg_.has_residual ? 1 : 0][cfg_.emit_pre_conv ? 1 : 0]);
+      cu::KernelArgs args;
+      args.append(down_out);
+      args.append(gamma);
+      args.append(inv_perm);
+      args.append(*in.post_conv_w);
+      args.append(*in.hist_in);
+      if (in.residual) args.append(*in.residual);
+      else args.append<CUdeviceptr>(0);
+      args.append(out_y);
+      if (out_hist) args.append(*out_hist);
+      else args.append<CUdeviceptr>(0);
+      if (out_pre_conv) args.append(*out_pre_conv);
+      else args.append<CUdeviceptr>(0);
+      args.append<int32_t>(M);
+      args.append<int32_t>(cfg_.update_hist ? 1 : 0);
+      const int sms = moe_sm_count(dev_ordinal);
+      const int target_gy = std::max(1, (sms * 6 + 8) / 9);
+      const int max_gy = std::max(1, M / 64);
+      const uint32_t grid_y = static_cast<uint32_t>(std::min(max_gy, target_gy));
+      encoder.add_kernel_node_raw(
+          k_cc, dim3(9, grid_y, 1), dim3(64, 1, 1), {}, 0, args.args());
     } else {
-      const array& pre_conv_buf = out_pre_conv ? *out_pre_conv : *moe_out;
+      // Tree-taps post_conv (speculative tree verification with M >= 17):
+      // combine once into pre_conv_buf so shared tree parents never re-read down_out.
+      const array& pre_conv_buf = out_pre_conv ? *out_pre_conv : *mo_ref;
       {
         encoder.set_input_array(down_out);
         encoder.set_input_array(gamma);
@@ -1034,7 +2028,7 @@ class Inkling2MoeCuda final : public Primitive {
         encoder.add_kernel_node_raw(
             k_comb, dim3(1, M, 1), dim3(288, 1, 1), {}, 0, args.args());
       }
-      // 5B. Static ShortConv(k=4, linear OR tree) + Optional Residual + Hist
+      // 5B. Static ShortConv(k=4, tree) + Optional Residual + Hist
       {
         encoder.set_input_array(pre_conv_buf);
         encoder.set_input_array(*in.post_conv_w);
@@ -1043,15 +2037,14 @@ class Inkling2MoeCuda final : public Primitive {
         if (in.conv_taps) encoder.set_input_array(*in.conv_taps);
         encoder.set_output_array(out_y);
         if (out_hist) encoder.set_output_array(*out_hist);
-        static constexpr const char* kPreConvEntries[2][2] = {
-            {"inkling2_moe_prefill_sconv_res<false, false>",
-             "inkling2_moe_prefill_sconv_res<false, true>"},
-            {"inkling2_moe_prefill_sconv_res<true, false>",
-             "inkling2_moe_prefill_sconv_res<true, true>"},
+        mark_ws_released();
+        static constexpr const char* kPreConvTreeEntries[2] = {
+            "inkling2_moe_prefill_sconv_res<false, true>",
+            "inkling2_moe_prefill_sconv_res<true, true>",
         };
         auto k_sc = cu::jit_kernel(
             encoder.device(), inkling2_moe_prefill_source,
-            kPreConvEntries[cfg_.has_residual ? 1 : 0][cfg_.has_taps ? 1 : 0]);
+            kPreConvTreeEntries[cfg_.has_residual ? 1 : 0]);
         cu::KernelArgs args;
         args.append(pre_conv_buf);
         args.append(*in.post_conv_w);

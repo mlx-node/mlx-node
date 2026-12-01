@@ -66,7 +66,7 @@ use super::kernels::{
     inkling2_qr_clip, inkling2_qr_clip_sconv_k4_kv_prep_paged_tree,
 };
 use super::kv_cache::{
-    INKLING2_PAGED_PREFILL_MAX_CHUNK, Inkling2KVCacheCoordinator, Inkling2PagedConfig,
+    Inkling2KVCacheCoordinator, Inkling2PagedConfig, default_inkling2_paged_prefill_max_chunk,
 };
 use super::model::{AttnInputNorm, Inkling2Inner, Inkling2PhysicalLayer, overwrite_image_pad_rows};
 use super::short_conv::{
@@ -281,8 +281,8 @@ impl Inkling2PagedRuntime {
         paged_cfg: Inkling2PagedConfig,
         recency: Arc<CacheRecency>,
     ) -> Result<Self> {
-        let prefill_chunk_size =
-            (paged_cfg.max_chunk as usize).clamp(1, INKLING2_PAGED_PREFILL_MAX_CHUNK as usize);
+        let prefill_chunk_size = (paged_cfg.max_chunk as usize)
+            .clamp(1, default_inkling2_paged_prefill_max_chunk() as usize);
         let coordinator = Inkling2KVCacheCoordinator::new_for_config_with_recency(
             config,
             paged_cfg,
@@ -327,7 +327,7 @@ impl Inkling2PagedRuntime {
     ) -> Self {
         let block_size = coordinator.block_size();
         let prefill_chunk_size =
-            (max_chunk as usize).clamp(1, INKLING2_PAGED_PREFILL_MAX_CHUNK as usize);
+            (max_chunk as usize).clamp(1, default_inkling2_paged_prefill_max_chunk() as usize);
         Self {
             coordinator,
             conv_states: HashMap::new(),
@@ -987,12 +987,43 @@ pub(crate) fn resolved_int8_query_from(
     }
 }
 
-/// Maximum per-lane persistent MPP workspace size kept across verify waves (`16 MiB` = 4M floats).
-/// Larger prefill workspaces are released after the prefill chunk finishes instead of pinned.
+/// Maximum per-lane persistent MPP workspace size kept across verify waves on Metal (`16 MiB` = 4M floats).
+/// Larger prefill workspaces are released after the prefill chunk finishes instead of pinned on Metal.
 const MAX_PERSISTENT_MPP_WORKSPACE_FLOATS: usize = 4 * 1024 * 1024;
 
+/// Maximum per-lane persistent MPP workspace size kept across chunks/waves on CUDA (`128 MiB` = 32M floats),
+/// eliminating per-chunk `MxArray::zeros` realloc + zero-fill churn for `splits > 1` prefill chunks up to 4096 rows.
+const MAX_PERSISTENT_MPP_WORKSPACE_FLOATS_CUDA: usize = 32 * 1024 * 1024;
+
+#[inline]
+fn max_persistent_mpp_workspace_floats() -> usize {
+    if crate::accelerator::cuda_ops_available() {
+        MAX_PERSISTENT_MPP_WORKSPACE_FLOATS_CUDA
+    } else {
+        MAX_PERSISTENT_MPP_WORKSPACE_FLOATS
+    }
+}
+
+/// Persist a completed MPP workspace into `rt.persistent_mpp_workspaces[lane_idx]` when within cap.
+fn return_mpp_workspace_to_runtime(
+    rt: &mut Inkling2PagedRuntime,
+    lane_idx: usize,
+    ws_opt: Option<MxArray>,
+) {
+    let max_floats = max_persistent_mpp_workspace_floats();
+    if let Some(ws) = ws_opt
+        && ws.size().ok().is_some_and(|n| (n as usize) <= max_floats)
+    {
+        if rt.persistent_mpp_workspaces.len() <= lane_idx {
+            rt.persistent_mpp_workspaces
+                .resize_with(lane_idx + 1, || None);
+        }
+        rt.persistent_mpp_workspaces[lane_idx] = Some(ws);
+    }
+}
+
 /// Reuse a completed persistent MPP workspace (`is_available()` guarantees the previous wave's
-/// Metal command buffer finished and its MLX graph node is detached) or allocate a fresh buffer.
+/// GPU command buffer finished and its MLX graph node is detached) or allocate a fresh buffer.
 fn take_or_alloc_mpp_workspace(cached: Option<MxArray>, needed_floats: u64) -> Result<MxArray> {
     if let Some(ws) = cached
         && ws.is_available()
@@ -1096,7 +1127,10 @@ fn build_group_attention_meta_for_mode(
             let bt_1d = MxArray::from_int32(&seq_bt, &[nb as i64])?;
             if let Some(specs) = fallback_lane_specs {
                 if let Some((first_pos, q_len)) = specs.get(s_idx).copied().flatten() {
-                    let bt_lane = bt_1d.reshape(&[1, nb as i64])?;
+                    // Build directly as a host-available leaf array (`Status::available`) rather
+                    // than a lazy `reshape` view (`Status::evaluated`) so CUDA `read_metadata_host`
+                    // takes the zero-sync host `memcpy` path.
+                    let bt_lane = MxArray::from_int32(&seq_bt, &[1, nb as i64])?;
                     let sl_lane = MxArray::from_int32(&[(first_pos + q_len) as i32], &[1])?;
                     let cu_lane = MxArray::from_int32(&[0, q_len as i32], &[2])?;
                     per_seq_fallback_meta.push(Some((bt_lane, sl_lane, cu_lane)));
@@ -1109,7 +1143,10 @@ fn build_group_attention_meta_for_mode(
     }
     let block_table_2d = MxArray::from_int32(&bt_flat, &[num_seqs as i64, max_blocks as i64])?;
     let block_table_1d = if need_block_table_1d && num_seqs == 1 {
-        Some(block_table_2d.reshape(&[max_blocks as i64])?)
+        // Construct directly as a host-available 1D leaf array (`Status::available`) rather than
+        // `block_table_2d.reshape(...)` (whose `Reshape` primitive leaves `Status::evaluated` and
+        // would force `cudaStreamSynchronize` 48x/chunk in `read_metadata_host`).
+        Some(MxArray::from_int32(&bt_flat, &[max_blocks as i64])?)
     } else {
         None
     };
@@ -1178,28 +1215,97 @@ fn maybe_submit_paged_visit(visit_idx: usize, num_visits: usize, partial: &MxArr
     Ok(())
 }
 
+/// Effective paged-prefill `async_eval` visit cadence for Inkling-2-Mini.
+///
+/// Honors an explicit `MLX_PAGED_PREFILL_EVAL_INTERVAL` override on every backend.
+/// When unset:
+/// - CUDA defaults to `12` visits (4 barriers per 48-visit chunk instead of 6, cutting host
+///   graph-split overhead while keeping peak activation + optional mid-chunk ShortConv capture
+///   memory safely bounded).
+/// - Metal / CPU keep [`crate::array::paged_prefill_eval_interval()`] (default `8`).
+#[inline]
+fn inkling2_prefill_eval_interval() -> i32 {
+    if crate::accelerator::cuda_ops_available() {
+        static CACHED: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| match std::env::var("MLX_PAGED_PREFILL_EVAL_INTERVAL") {
+            Ok(s) => match s.trim().parse::<i32>() {
+                Ok(n) if n > 0 => n,
+                _ => 12,
+            },
+            Err(_) => 12,
+        })
+    } else {
+        crate::array::paged_prefill_eval_interval()
+    }
+}
+
+/// Extract a standalone `[history_len, C]` ShortConv snapshot at `cap_off` (`1 <= cap_off < T`)
+/// from a single-visit tape without retaining a view into the full `[T, C]` pre-conv tensor.
+fn detach_mid_conv_stream(
+    tape: Option<StreamShortConvTape>,
+    cap_off: usize,
+    stream_name: &'static str,
+) -> Result<MxArray> {
+    let tape = tape.ok_or_else(|| {
+        Error::from_reason(format!(
+            "Inkling2 mid-chunk ShortConv capture missing `{stream_name}` tape at offset {cap_off}"
+        ))
+    })?;
+    let hist_len = tape.hist_before.shape_at(0)? as usize;
+    let sliced = tape.commit_prefix(cap_off)?;
+    if cap_off >= hist_len {
+        sliced.deep_copy()
+    } else {
+        // `commit_prefix` already allocated a fresh `[hist_len, C]` buffer via `concatenate`.
+        Ok(sliced)
+    }
+}
+
 /// Multi-token paged prefill per-visit memory/pipeline barrier.
 ///
-/// On Metal (`supports_async_overlap()`), flushes a non-blocking checked graph barrier every
-/// `paged_prefill_eval_interval()` visits (default 8, skipping the final visit), eliminating 6
-/// blocking CPU stalls + 6 `clear_cache()` wipes per prefill chunk. Off Metal, preserves the
-/// synchronous `eval` + `clear_cache` fallback.
+/// On Metal (`supports_async_overlap()`) and CUDA (`cuda_ops_available()`), submits a non-blocking
+/// checked `async_eval` barrier every `inkling2_prefill_eval_interval()` visits (default 8 on
+/// Metal, 12 on CUDA, skipping the final visit), eliminating blocking CPU stalls + `clear_cache()`
+/// (`cudaMemPoolTrimTo`) wipes per prefill chunk while detaching upstream graph intermediates
+/// (including any mid-chunk ShortConv capture slices in `pending_mid_eval`) every K visits.
+///
+/// CUDA single-stream safety: on CUDA `Stream::generation()` collapses to
+/// `Stream::default(DeviceType::Gpu)` (`supports_secondary_gpu_streams() == false`), and every
+/// Inkling2 paged prefill primitive executes on `default_stream(Device::gpu)` with no CPU
+/// primitives. `eval_impl(..., async = true)` therefore records a single-stream GPU
+/// `CopyableCudaEvent` (`signal_value == 1`, zero cross-stream `cu::AtomicEvent::wait` — matching
+/// `dflash2_decode.rs::async_flush_cuda_*`), subsequent visits execute strictly in stream FIFO
+/// order, chunk completion synchronously evaluates the final outputs/pool writes, and
+/// `rollback_prefill_unit` calls `crate::array::synchronize()` before freeing KV slots on abort.
+///
+/// On CPU-only hosts, preserves the synchronous `eval` + `clear_cache` fallback.
 #[inline]
 fn maybe_submit_inkling2_prefill_visit(
     visit_idx: usize,
     num_visits: usize,
     partial: &MxArray,
+    pending_mid_eval: &mut Vec<MxArray>,
 ) -> Result<()> {
     if visit_idx + 1 >= num_visits {
         return Ok(());
     }
-    if crate::accelerator::supports_async_overlap() {
-        let interval = crate::array::paged_prefill_eval_interval();
+    if crate::accelerator::supports_async_overlap() || crate::accelerator::cuda_ops_available() {
+        let interval = inkling2_prefill_eval_interval();
         if interval > 0 && (visit_idx + 1).is_multiple_of(interval as usize) {
-            MxArray::flush_graph_barrier_with_context(
-                &[partial],
-                "inkling2_prefill_layer_barrier",
-            )?;
+            if pending_mid_eval.is_empty() {
+                MxArray::async_eval_arrays_with_context(
+                    &[partial],
+                    "inkling2_prefill_layer_barrier",
+                )?;
+            } else {
+                let mut refs: Vec<&MxArray> = Vec::with_capacity(1 + pending_mid_eval.len());
+                refs.push(partial);
+                for arr in pending_mid_eval.iter() {
+                    refs.push(arr);
+                }
+                MxArray::async_eval_arrays_with_context(&refs, "inkling2_prefill_layer_barrier")?;
+                pending_mid_eval.clear();
+            }
         }
         Ok(())
     } else {
@@ -1412,15 +1518,48 @@ impl Inkling2Inner {
             .map_or(32, |rt| rt.coordinator.block_size())
             .max(1);
         let mut breaks = planned_rolling_checkpoints(prompt_tokens, cached_prefix, block_size);
-        let junction = (prompt_tokens.saturating_sub(1) / block_size) * block_size;
-        if junction > cached_prefix && junction > 0 && junction < prompt_tokens {
-            breaks.push(junction);
-        }
-        if let Some(extra) = self
+        let extra = self
             .paged
             .as_ref()
-            .and_then(|rt| rt.seq_extra_capture_boundaries.get(&seq_id))
-        {
+            .and_then(|rt| rt.seq_extra_capture_boundaries.get(&seq_id));
+        let has_extra = extra.is_some_and(|e| !e.is_empty());
+        let chunk_limit_u32 = self
+            .paged
+            .as_ref()
+            .map_or(default_inkling2_paged_prefill_max_chunk() as usize, |rt| {
+                rt.prefill_chunk_size
+            })
+            .clamp(1, u32::MAX as usize) as u32;
+        let can_fold_junction = crate::accelerator::cuda_ops_available()
+            && self.config.sconv_kernel_size == 4
+            && !has_extra
+            && self.dflash2.is_none()
+            && self.dspark.is_none()
+            && !self.scheduled_dspark.seq_lanes.contains_key(&seq_id);
+        let junction = (prompt_tokens.saturating_sub(1) / block_size) * block_size;
+        if junction > cached_prefix && junction > 0 && junction < prompt_tokens {
+            // On CUDA without extra breakpoints or draft taps, omit the trailing `junction`
+            // scheduler break whenever `[prev_grid_start..prompt_tokens)` fits in a single
+            // prefill chunk so `run_paged_prefill_pass` captures `junction` in-pass (avoiding
+            // 48 cold MoE visits on the trailing micro-chunk).
+            let omit_junction = if can_fold_junction && !breaks.contains(&junction) {
+                let last_prior = breaks.last().copied().unwrap_or(cached_prefix);
+                if junction > last_prior {
+                    let dist = junction - last_prior;
+                    let prev_grid_start =
+                        last_prior + ((dist - 1) / chunk_limit_u32) * chunk_limit_u32;
+                    prompt_tokens.saturating_sub(prev_grid_start) <= chunk_limit_u32
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !omit_junction {
+                breaks.push(junction);
+            }
+        }
+        if let Some(extra) = extra {
             for &b in extra {
                 if b > cached_prefix && b < prompt_tokens {
                     breaks.push(b);
@@ -1990,6 +2129,13 @@ impl Inkling2Inner {
                 source.len()
             )));
         }
+        // Disable CUDA Graph capture during multi-row paged prefill passes so
+        // dynamic prefill shapes don't incur graph-capture churn or 48x/chunk
+        // `encoder.commit()` graph breaks in `Inkling2QrClipSconvK4KvPrepPagedCuda`.
+        // Scoped to this pass call so interleaved `[N, 1]` decode steps between
+        // `ScheduledPrefillPass::Paused` keep CUDA graphs enabled.
+        let _graphs_guard =
+            (end - start > 1).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
         let bs = {
             let rt = self
                 .paged
@@ -2003,14 +2149,25 @@ impl Inkling2Inner {
         // internal rolling checkpoint or prompt junction when `reuse_cache` permits publication),
         // committing atomically at `end` or rolling back the entire unit to `start` on error.
         if budget_ms.is_none() && !self.prefill_runs.contains_key(&seq_id) {
-            let subs = if reuse_cache {
+            let (mut subs, has_extra, chunk_limit) = {
                 let extra = self
                     .paged
                     .as_ref()
                     .and_then(|rt| rt.seq_extra_capture_boundaries.get(&seq_id));
-                prefill_sub_boundaries_with_extra(start, end, source.len(), bs, extra)
-            } else {
-                vec![end]
+                let has_extra = extra.is_some_and(|e| !e.is_empty());
+                let chunk_limit = self
+                    .paged
+                    .as_ref()
+                    .map_or(default_inkling2_paged_prefill_max_chunk() as usize, |rt| {
+                        rt.prefill_chunk_size
+                    })
+                    .max(1);
+                let subs = if reuse_cache {
+                    prefill_sub_boundaries_with_extra(start, end, source.len(), bs, extra)
+                } else {
+                    vec![end]
+                };
+                (subs, has_extra, chunk_limit)
             };
             let tap_visits = if self.scheduled_dspark.seq_lanes.contains_key(&seq_id) {
                 self.active_draft_tap_visits()
@@ -2021,6 +2178,34 @@ impl Inkling2Inner {
             } else {
                 Vec::new()
             };
+            let can_fold_junction = crate::accelerator::cuda_ops_available()
+                && reuse_cache
+                && self.config.sconv_kernel_size == 4
+                && tap_visits.is_empty()
+                && self.dflash2.is_none()
+                && self.dspark.is_none()
+                && !has_extra;
+            let mut folded_mid_junction: Option<usize> = None;
+            if can_fold_junction && subs.len() >= 2 {
+                let last = subs[subs.len() - 1];
+                let prev = subs[subs.len() - 2];
+                let prev_start = if subs.len() >= 3 {
+                    subs[subs.len() - 3]
+                } else {
+                    start
+                };
+                let bs_usize = bs.max(1) as usize;
+                let junction = (source.len().saturating_sub(1) / bs_usize) * bs_usize;
+                if last == source.len()
+                    && prev == junction
+                    && junction > prev_start
+                    && junction < source.len()
+                    && last - prev_start <= chunk_limit
+                {
+                    subs.remove(subs.len() - 2);
+                    folded_mid_junction = Some(junction);
+                }
+            }
             // Proactively reclaim idle Group 1 SWA owners for the whole unit before sub-slice 0.
             let unit_end_u32 = u32::try_from(end).unwrap_or(u32::MAX);
             self.ensure_swa_headroom_for_total(seq_id, unit_end_u32);
@@ -2050,10 +2235,14 @@ impl Inkling2Inner {
             let fast_res: Result<(Option<MxArray>, StagedPrefillUnit)> = (|| {
                 let mut sub_start = start;
                 let mut final_logits_opt = None;
-                let mut pending_subs: Vec<PendingPrefillSubSlice> = Vec::with_capacity(subs.len());
+                let mut pending_subs: Vec<PendingPrefillSubSlice> =
+                    Vec::with_capacity(subs.len() + usize::from(folded_mid_junction.is_some()));
                 let unit_start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
                 for sub_end in subs {
                     let chunk = &source[sub_start..sub_end];
+                    let mid_junction =
+                        folded_mid_junction.filter(|&j| j > sub_start && j < sub_end);
+                    let mid_cap_off = mid_junction.map(|j| j - sub_start);
                     self.ensure_swa_headroom_for_total(seq_id, unit_end_u32);
                     let first_pos = {
                         let rt = self.paged.as_mut().ok_or_else(|| {
@@ -2074,14 +2263,16 @@ impl Inkling2Inner {
                             .map_err(Error::from_reason)?;
                         pos
                     };
-                    let (logits_opt, taps) = self.forward_paged_single_chunk_with_taps(
-                        seq_id,
-                        chunk,
-                        None,
-                        first_pos,
-                        sub_end == source.len(),
-                        &tap_visits,
-                    )?;
+                    let (logits_opt, taps, mid_conv_opt) = self
+                        .forward_paged_single_chunk_with_taps_and_mid_conv(
+                            seq_id,
+                            chunk,
+                            None,
+                            first_pos,
+                            sub_end == source.len(),
+                            &tap_visits,
+                            mid_cap_off,
+                        )?;
                     if sub_end < end {
                         // Anchor SWA pruning at `unit_start` so both lossless rollback and
                         // boundary checkpoint capture keep every in-window block alive.
@@ -2108,10 +2299,21 @@ impl Inkling2Inner {
                                 "Inkling2 prefill fast path: missing conv state for seq {seq_id}"
                             ))
                         })?;
+                    if let (Some(j_abs), Some(mid_conv)) = (mid_junction, mid_conv_opt) {
+                        pending_subs.push(PendingPrefillSubSlice {
+                            first_pos,
+                            end: j_abs,
+                            rows: j_abs - sub_start,
+                            conv_after: mid_conv,
+                            captured_taps: Vec::new(),
+                        });
+                    }
                     pending_subs.push(PendingPrefillSubSlice {
-                        first_pos,
+                        first_pos: mid_junction
+                            .and_then(|j| u32::try_from(j).ok())
+                            .unwrap_or(first_pos),
                         end: sub_end,
-                        rows: chunk.len(),
+                        rows: mid_junction.map_or(chunk.len(), |j| sub_end - j),
                         conv_after,
                         captured_taps: taps,
                     });
@@ -2617,7 +2819,16 @@ impl Inkling2Inner {
                     "scheduled prefill pass",
                 );
                 self.finish_committed_prefill_settle(seq_id, "scheduled prefill pass");
+                if let Some(rt) = self.paged.as_mut() {
+                    return_mpp_workspace_to_runtime(rt, 0, run.mpp_workspace.take());
+                }
                 return Ok(ScheduledPrefillPass::Done(logits));
+            }
+
+            // Return the completed sub-slice's MPP workspace before initializing the next sub-slice
+            // so `init_prefill_run` reuses it without reallocating + zero-filling.
+            if let Some(rt) = self.paged.as_mut() {
+                return_mpp_workspace_to_runtime(rt, 0, run.mpp_workspace.take());
             }
 
             // Advance to next internal sub-slice while preserving `unit_start`,
@@ -2788,13 +2999,24 @@ impl Inkling2Inner {
                             prefill_plan::splits(mpp_pass, rows, first_pos, pages_per_split)
                         }
                     };
-                    let floats = prefill_plan::workspace_floats(
-                        rows,
-                        splits_needed,
-                        self.config.num_attention_heads as u32,
-                        self.config.head_dim as u32,
-                    );
-                    Some(MxArray::zeros(&[floats as i64], Some(DType::Float32))?)
+                    // On CUDA, `splits == 1` writes directly to `out_attn` / `lse_out` without
+                    // touching `workspace`, so a 1-float placeholder avoids allocating & zeroing
+                    // 25–51 MiB per chunk.
+                    let floats = if crate::accelerator::cuda_ops_available() && splits_needed == 1 {
+                        1
+                    } else {
+                        prefill_plan::workspace_floats(
+                            rows,
+                            splits_needed,
+                            self.config.num_attention_heads as u32,
+                            self.config.head_dim as u32,
+                        )
+                    };
+                    let cached = rt
+                        .persistent_mpp_workspaces
+                        .first_mut()
+                        .and_then(Option::take);
+                    Some(take_or_alloc_mpp_workspace(cached, floats)?)
                 } else {
                     None
                 };
@@ -3503,6 +3725,11 @@ impl Inkling2Inner {
                 "Inkling2Model::paged_prefill_sequence: empty tokens",
             ));
         }
+        // Disable CUDA Graph capture across multi-row paged prefill chunks (avoids
+        // 48x/chunk `encoder.commit()` graph breaks & dynamic-shape capture churn);
+        // re-enabled automatically on drop before decode / verify runs.
+        let _graphs_guard =
+            (tokens.len() > 1).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
         let (chunk_limit, bs, existing) = {
             let rt = self.paged.as_ref().ok_or_else(|| {
                 Error::from_reason("Inkling2Model: paged runtime not initialized")
@@ -3578,6 +3805,13 @@ impl Inkling2Inner {
         } else {
             "DSpark prefill"
         };
+        let can_fold_junction = crate::accelerator::cuda_ops_available()
+            && capture_prefix.is_some()
+            && self.config.sconv_kernel_size == 4
+            && effective_tap_visits.is_empty()
+            && self.dflash2.is_none()
+            && self.dspark.is_none()
+            && extra_boundaries.as_ref().is_none_or(|e| e.is_empty());
         let mut offset = 0usize;
         let mut total_pruned = 0u32;
         let mut final_logits = None;
@@ -3586,7 +3820,7 @@ impl Inkling2Inner {
             let chunk_end = (offset + chunk_limit).min(total_len);
             let abs_chunk_start = abs_base + offset;
             let abs_chunk_end = abs_base + chunk_end;
-            let subs = if capture_prefix.is_some() {
+            let mut subs = if capture_prefix.is_some() {
                 prefill_sub_boundaries_with_extra(
                     abs_chunk_start,
                     abs_chunk_end,
@@ -3597,6 +3831,30 @@ impl Inkling2Inner {
             } else {
                 vec![abs_chunk_end]
             };
+            // On CUDA without draft taps or extra breakpoints, fold the final
+            // `[prev..junction)` + `[junction..prompt_len)` tail split into ONE pass with
+            // single-pass mid-chunk 3-row ShortConv capture (saves 48 cold MoE visits!).
+            let mut folded_mid_junction: Option<usize> = None;
+            if can_fold_junction && subs.len() >= 2 {
+                let last = subs[subs.len() - 1];
+                let prev = subs[subs.len() - 2];
+                let prev_start = if subs.len() >= 3 {
+                    subs[subs.len() - 3]
+                } else {
+                    abs_chunk_start
+                };
+                let bs_usize = bs as usize;
+                let junction = (full_prompt_len.saturating_sub(1) / bs_usize) * bs_usize;
+                if last == full_prompt_len
+                    && prev == junction
+                    && junction > prev_start
+                    && junction < full_prompt_len
+                    && last - prev_start <= chunk_limit
+                {
+                    subs.remove(subs.len() - 2);
+                    folded_mid_junction = Some(junction);
+                }
+            }
             let mut abs_sub_start = abs_chunk_start;
 
             for abs_sub_end in subs {
@@ -3611,6 +3869,9 @@ impl Inkling2Inner {
                 let sub_end = abs_sub_end - abs_base;
                 let chunk = &tokens[sub_start..sub_end];
                 let is_final_chunk = sub_end == total_len;
+                let mid_junction =
+                    folded_mid_junction.filter(|&j| j > abs_sub_start && j < abs_sub_end);
+                let mid_cap_off = mid_junction.map(|j| j - abs_sub_start);
 
                 // Slice image embeddings belonging to this sub-chunk (if any).
                 let chunk_img = if let Some(img_emb) = image_embeddings {
@@ -3650,21 +3911,50 @@ impl Inkling2Inner {
                 self.record_tokens_all_exclusive(seq_id, chunk)
                     .map_err(Error::from_reason)?;
 
-                let chunk_res = self.forward_paged_single_chunk_with_taps(
+                let chunk_res = self.forward_paged_single_chunk_with_taps_and_mid_conv(
                     seq_id,
                     chunk,
                     chunk_img.as_ref(),
                     first_pos,
                     /* compute_last_logits */ is_final_chunk,
                     effective_tap_visits,
+                    mid_cap_off,
                 );
-                let (logits_opt, taps) = match chunk_res {
+                let (logits_opt, taps, mid_conv_opt) = match chunk_res {
                     Ok(out) => out,
                     Err(err) => {
                         self.rollback_prefill_unit(seq_id, first_pos as usize, pre_chunk_conv);
                         return Err(err);
                     }
                 };
+
+                // Capture the folded `junction` boundary BEFORE `settle_paged_step` prunes SWA
+                // blocks past `junction` (all KV blocks `0..junction/bs` are live and untouched
+                // by `[junction..prompt_len)` because `junction` is block-aligned!).
+                if let (Some(j_abs), Some(mid_conv)) = (mid_junction, mid_conv_opt) {
+                    if let Some(rt) = self.paged.as_mut() {
+                        rt.coordinator
+                            .eval_pending_pool_writes_all()
+                            .map_err(Error::from_reason)?;
+                    }
+                    if let Ok(j_u32) = u32::try_from(j_abs) {
+                        if let Some(rt) = self.paged.as_mut() {
+                            rt.push_block_boundary_conv(seq_id, j_u32, mid_conv.clone());
+                        }
+                        if let Some(prefix) = capture_prefix
+                            && j_abs <= prefix.full_tokens.len()
+                        {
+                            self.maybe_capture_rolling_checkpoint_with_conv_best_effort(
+                                seq_id,
+                                &prefix.full_tokens,
+                                j_abs,
+                                &mid_conv,
+                                prefix.cache_salt,
+                                capture_context,
+                            );
+                        }
+                    }
+                }
 
                 // Materialize pending pool writes + ShortConv state and prune expired SWA blocks
                 // before launching the next sub-chunk (keeps SWA pool usage bounded to O(window + chunk)).
@@ -3722,7 +4012,15 @@ impl Inkling2Inner {
                             "inkling2_prefill_chunk",
                         )?;
                     }
-                    crate::array::clear_cache();
+                    // On CUDA, skip unconditional `cudaMemPoolTrimTo(0)` between chunks unless
+                    // cache retention exceeds the backend threshold (prevents ~500 ms WDDM trim
+                    // stalls on unified-memory hosts while keeping discrete GPUs bounded at 1 GiB).
+                    if !crate::accelerator::cuda_ops_available()
+                        || crate::array::get_cache_memory()
+                            > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                    {
+                        crate::array::clear_cache();
+                    }
                 }
                 abs_sub_start = abs_sub_end;
             }
@@ -3800,11 +4098,12 @@ impl Inkling2Inner {
             /* last_only */ true,
             tap_visits,
             None,
+            None,
             /* save_pre_wave_convs */ !save_prev_snapshot,
         );
         let (logits, taps) = match forward_res {
-            Ok((Some(l), taps)) => (l, taps),
-            Ok((None, _)) => {
+            Ok((Some(l), taps, _)) => (l, taps),
+            Ok((None, _, _)) => {
                 if let Some(rt) = self.paged.as_mut() {
                     let _ = rt.coordinator.rollback_last_tokens_all(seq_id, 1);
                     if save_prev_snapshot
@@ -3961,7 +4260,7 @@ impl Inkling2Inner {
             Vec::new()
         };
 
-        let (logits_opt, taps) = match self.forward_paged_wave_inner(
+        let (logits_opt, taps, _) = match self.forward_paged_wave_inner(
             WaveTokenIds::Host(&token_ids),
             None,
             &seq_ids,
@@ -3975,6 +4274,7 @@ impl Inkling2Inner {
             logits_output,
             /* last_only */ false,
             &tap_visits,
+            None,
             None,
             /* save_pre_wave_convs */ false,
         ) {
@@ -4269,7 +4569,7 @@ impl Inkling2Inner {
             .map(|_| Inkling2ShortConvTape::new(num_visits))
             .collect();
 
-        let (logits_opt, taps) = self.forward_paged_wave_inner(
+        let (logits_opt, taps, _) = self.forward_paged_wave_inner(
             token_ids,
             None,
             &seq_ids,
@@ -4289,6 +4589,7 @@ impl Inkling2Inner {
             /* last_only */ false,
             tap_visit_indices,
             Some(&mut tapes),
+            None,
             /* save_pre_wave_convs */ false,
         )?;
         let logits = logits_opt
@@ -4362,8 +4663,37 @@ impl Inkling2Inner {
         compute_last_logits: bool,
         tap_visit_indices: &[usize],
     ) -> Result<(Option<MxArray>, Vec<MxArray>)> {
+        let (logits_opt, taps, _) = self.forward_paged_single_chunk_with_taps_and_mid_conv(
+            seq_id,
+            chunk,
+            chunk_img,
+            first_pos,
+            compute_last_logits,
+            tap_visit_indices,
+            None,
+        )?;
+        Ok((logits_opt, taps))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_paged_single_chunk_with_taps_and_mid_conv(
+        &mut self,
+        seq_id: SeqId,
+        chunk: &[u32],
+        chunk_img: Option<&MxArray>,
+        first_pos: u32,
+        compute_last_logits: bool,
+        tap_visit_indices: &[usize],
+        mid_capture_offset: Option<usize>,
+    ) -> Result<(
+        Option<MxArray>,
+        Vec<MxArray>,
+        Option<Inkling2ShortConvState>,
+    )> {
         let rows = u32::try_from(chunk.len())
             .map_err(|_| Error::from_reason("Inkling2 chunk length overflows u32"))?;
+        let _graphs_guard =
+            (rows > 1).then(crate::accelerator::CudaGraphsGuard::disable_for_prefill);
         let positions: Vec<u32> = (0..rows).map(|i| first_pos + i).collect();
         let cu_seqlens_q = [0usize, chunk.len()];
         let seq_ids = [seq_id];
@@ -4404,6 +4734,7 @@ impl Inkling2Inner {
             /* last_only */ true,
             tap_visit_indices,
             None,
+            mid_capture_offset,
             /* save_pre_wave_convs */ true,
         )
     }
@@ -4421,7 +4752,7 @@ impl Inkling2Inner {
         last_only: bool,
         tap_visit_indices: &[usize],
     ) -> Result<(MxArray, Vec<MxArray>)> {
-        let (logits_opt, taps) = self.forward_paged_wave_inner(
+        let (logits_opt, taps, _) = self.forward_paged_wave_inner(
             WaveTokenIds::Host(token_ids),
             image_embeddings,
             seq_ids,
@@ -4433,6 +4764,7 @@ impl Inkling2Inner {
             LogitsOutput::FullSoftcap,
             last_only,
             tap_visit_indices,
+            None,
             None,
             /* save_pre_wave_convs */ true,
         )?;
@@ -4456,8 +4788,13 @@ impl Inkling2Inner {
         last_only: bool,
         tap_visit_indices: &[usize],
         mut conv_tapes: Option<&mut [Inkling2ShortConvTape]>,
+        mid_capture_offset: Option<usize>,
         save_pre_wave_convs: bool,
-    ) -> Result<(Option<MxArray>, Vec<MxArray>)> {
+    ) -> Result<(
+        Option<MxArray>,
+        Vec<MxArray>,
+        Option<Inkling2ShortConvState>,
+    )> {
         let act_dtype = DType::BFloat16;
         let t = token_ids.len();
         let ids_owned;
@@ -4608,12 +4945,20 @@ impl Inkling2Inner {
                             prefill_plan::splits(mpp_pass, rows, first_pos, pages_per_split)
                         }
                     };
-                    let floats = prefill_plan::workspace_floats(
-                        rows,
-                        max_splits_needed,
-                        self.config.num_attention_heads as u32,
-                        self.config.head_dim as u32,
-                    );
+                    // On CUDA, `splits == 1` writes directly to `out_attn` / `lse_out` without
+                    // touching `workspace`, so a 1-float placeholder avoids allocating & zeroing
+                    // 25–51 MiB per chunk.
+                    let floats =
+                        if crate::accelerator::cuda_ops_available() && max_splits_needed == 1 {
+                            1
+                        } else {
+                            prefill_plan::workspace_floats(
+                                rows,
+                                max_splits_needed,
+                                self.config.num_attention_heads as u32,
+                                self.config.head_dim as u32,
+                            )
+                        };
                     let cached = rt
                         .persistent_mpp_workspaces
                         .first_mut()
@@ -4713,6 +5058,18 @@ impl Inkling2Inner {
             }
         }
 
+        let mid_cap_off = mid_capture_offset
+            .filter(|&off| off > 0 && off < t && active_convs.len() == 1 && conv_tapes.is_none());
+        let mid_kernel_size = active_convs
+            .first()
+            .map_or(self.config.sconv_kernel_size, |(_, st)| st.kernel_size);
+        let mut mid_conv_visits: Vec<VisitShortConvState> = if mid_cap_off.is_some() {
+            Vec::with_capacity(num_visits)
+        } else {
+            Vec::new()
+        };
+        let mut pending_mid_eval: Vec<MxArray> = Vec::new();
+
         let wave_res: Result<()> = (|| {
             let mut run_visit = |visit_idx: usize,
                                  layer: &Inkling2PhysicalLayer,
@@ -4767,25 +5124,75 @@ impl Inkling2Inner {
                             )?;
                         }
                         None => {
-                            forward_physical_layer_paged(
-                                layer,
-                                blocks,
-                                partial,
-                                block_size_res,
-                                route.physical_layer_ordinal as u32,
-                                adapter,
-                                group_meta,
-                                kv_dtype,
-                                block_size,
-                                &mode,
-                                cu_seqlens_q,
-                                global_tau.as_ref(),
-                                &mut single_conv,
-                                None,
-                                bank_opt,
-                                &mut mpp_workspaces,
-                                act_dtype,
-                            )?;
+                            if let Some(cap_off) = mid_cap_off {
+                                let mut visit_tape = VisitShortConvTape::empty();
+                                let mut single_tape = [&mut visit_tape];
+                                forward_physical_layer_paged(
+                                    layer,
+                                    blocks,
+                                    partial,
+                                    block_size_res,
+                                    route.physical_layer_ordinal as u32,
+                                    adapter,
+                                    group_meta,
+                                    kv_dtype,
+                                    block_size,
+                                    &mode,
+                                    cu_seqlens_q,
+                                    global_tau.as_ref(),
+                                    &mut single_conv,
+                                    Some(&mut single_tape),
+                                    bank_opt,
+                                    &mut mpp_workspaces,
+                                    act_dtype,
+                                )?;
+                                // Extract 4 standalone `[3, C]` mid-chunk ShortConv slices and
+                                // drop `visit_tape` immediately; `pending_mid_eval` is flushed
+                                // at every periodic `async_eval` barrier so `[T, C]` activations
+                                // are released promptly and NEVER pinned across all 48 visits.
+                                let VisitShortConvTape {
+                                    k,
+                                    v,
+                                    attn_post,
+                                    mlp_post,
+                                } = visit_tape;
+                                let k_mid = detach_mid_conv_stream(k, cap_off, "k")?;
+                                let v_mid = detach_mid_conv_stream(v, cap_off, "v")?;
+                                let attn_mid =
+                                    detach_mid_conv_stream(attn_post, cap_off, "attn_post")?;
+                                let mlp_mid =
+                                    detach_mid_conv_stream(mlp_post, cap_off, "mlp_post")?;
+                                pending_mid_eval.push(k_mid.clone());
+                                pending_mid_eval.push(v_mid.clone());
+                                pending_mid_eval.push(attn_mid.clone());
+                                pending_mid_eval.push(mlp_mid.clone());
+                                mid_conv_visits.push(VisitShortConvState {
+                                    k: k_mid,
+                                    v: v_mid,
+                                    attn_post: attn_mid,
+                                    mlp_post: mlp_mid,
+                                });
+                            } else {
+                                forward_physical_layer_paged(
+                                    layer,
+                                    blocks,
+                                    partial,
+                                    block_size_res,
+                                    route.physical_layer_ordinal as u32,
+                                    adapter,
+                                    group_meta,
+                                    kv_dtype,
+                                    block_size,
+                                    &mode,
+                                    cu_seqlens_q,
+                                    global_tau.as_ref(),
+                                    &mut single_conv,
+                                    None,
+                                    bank_opt,
+                                    &mut mpp_workspaces,
+                                    act_dtype,
+                                )?;
+                            }
                         }
                     }
                 } else {
@@ -4818,11 +5225,16 @@ impl Inkling2Inner {
                     )?;
                 }
 
-                // Multi-token prefill: non-blocking Metal barrier every K visits (sync+clear off Metal).
+                // Multi-token prefill: non-blocking Metal/CUDA barrier every K visits (sync+clear off GPU).
                 // Decode / verify: pipeline early + periodic checked async Metal flushes so the GPU
                 // executes visits while the CPU finishes building the rest of the 48-visit graph!
                 if is_multi_token_prefill {
-                    maybe_submit_inkling2_prefill_visit(visit_idx, num_visits, partial)?;
+                    maybe_submit_inkling2_prefill_visit(
+                        visit_idx,
+                        num_visits,
+                        partial,
+                        &mut pending_mid_eval,
+                    )?;
                 } else {
                     maybe_submit_paged_visit(visit_idx, num_visits, partial)?;
                 }
@@ -4884,19 +5296,8 @@ impl Inkling2Inner {
                 rt.conv_states.insert(sid, st);
             }
             if !mpp_workspaces.is_empty() {
-                if rt.persistent_mpp_workspaces.len() < mpp_workspaces.len() {
-                    rt.persistent_mpp_workspaces
-                        .resize_with(mpp_workspaces.len(), || None);
-                }
                 for (lane_idx, ws_opt) in mpp_workspaces.into_iter().enumerate() {
-                    if let Some(ws) = ws_opt
-                        && ws
-                            .size()
-                            .ok()
-                            .is_some_and(|n| (n as usize) <= MAX_PERSISTENT_MPP_WORKSPACE_FLOATS)
-                    {
-                        rt.persistent_mpp_workspaces[lane_idx] = Some(ws);
-                    }
+                    return_mpp_workspace_to_runtime(rt, lane_idx, ws_opt);
                 }
             }
         } else {
@@ -4933,16 +5334,60 @@ impl Inkling2Inner {
             captured_taps.push(norm_all);
         }
         if logits_opt.is_none() {
-            // Coalesce `partial` and all `captured_taps` (including `final_norm_opt` just pushed
-            // above) into ONE checked GPU sync instead of syncing `partial` and `taps` separately.
-            let mut to_eval: Vec<&MxArray> = Vec::with_capacity(1 + captured_taps.len());
+            // Coalesce `partial`, all `captured_taps`, and any mid-chunk ShortConv capture
+            // slices into ONE checked GPU sync.
+            let mut to_eval: Vec<&MxArray> =
+                Vec::with_capacity(1 + captured_taps.len() + mid_conv_visits.len() * 4);
             to_eval.push(&partial);
             for tap in &captured_taps {
                 to_eval.push(tap);
             }
+            for v in &mid_conv_visits {
+                for arr in [&v.k, &v.v, &v.attn_post, &v.mlp_post] {
+                    if !arr.is_available() {
+                        to_eval.push(arr);
+                    }
+                }
+            }
             MxArray::eval_arrays_with_context(&to_eval, "inkling2_prefill_subslice")?;
+        } else if mid_cap_off.is_some() {
+            // Materialize all mid-chunk ShortConv capture slices alongside `logits_opt` so
+            // all remaining `[T, C]` tape tensors are freed and `mid_conv_state` is ready for
+            // immediate boundary capture before SWA pruning.
+            let mut to_eval: Vec<&MxArray> =
+                Vec::with_capacity(1 + captured_taps.len() + mid_conv_visits.len() * 4);
+            if let Some(ref logits) = logits_opt {
+                to_eval.push(logits);
+            }
+            for tap in &captured_taps {
+                to_eval.push(tap);
+            }
+            for v in &mid_conv_visits {
+                for arr in [&v.k, &v.v, &v.attn_post, &v.mlp_post] {
+                    if !arr.is_available() {
+                        to_eval.push(arr);
+                    }
+                }
+            }
+            if !to_eval.is_empty() {
+                MxArray::eval_arrays_with_context(&to_eval, "inkling2_prefill_mid_conv_capture")?;
+            }
         }
-        Ok((logits_opt, captured_taps))
+        let mid_conv_state = if mid_cap_off.is_some() {
+            if mid_conv_visits.len() != num_visits {
+                return Err(Error::from_reason(format!(
+                    "Inkling2 mid-chunk ShortConv capture produced {} visits, expected {num_visits}",
+                    mid_conv_visits.len()
+                )));
+            }
+            Some(Inkling2ShortConvState {
+                visits: mid_conv_visits,
+                kernel_size: mid_kernel_size,
+            })
+        } else {
+            None
+        };
+        Ok((logits_opt, captured_taps, mid_conv_state))
     }
 }
 
@@ -4971,7 +5416,14 @@ fn forward_physical_layer_paged(
     let d = partial.shape_at(1)?;
 
     // Optional cross-pass message read (passes 1 & 2 of looped core layers):
-    // 1 fused `inkling2_block_attn_res` dispatch over raw BF16 bank -> `[4, T, D]` FP32!
+    // 1 fused `inkling2_block_attn_res` dispatch over raw BF16 bank -> `[4, T, D]`!
+    // On CUDA prefill (`t > 16`), store intermediate loop `msgs`/`dest` in BF16 to halve
+    // ~8.3 GB of DRAM traffic; Metal and CUDA decode/verify (`t <= 16`) stay exact FP32.
+    let loop_mix_dtype = if crate::kernels::inkling2::available() && t > 16 {
+        DType::BFloat16
+    } else {
+        DType::Float32
+    };
     let messages = match (cross_pass_bank, &layer.loop_ctrl) {
         (Some(bank), Some(ctrl)) => {
             let bank_refs: Vec<&MxArray> = bank.iter().collect();
@@ -4983,7 +5435,7 @@ fn forward_physical_layer_paged(
                 ATTN_RES_EPS,
                 ATTN_RES_EPS,
                 false,
-                DType::Float32,
+                loop_mix_dtype,
             )?;
             Some((msgs, ctrl))
         }
@@ -4998,7 +5450,7 @@ fn forward_physical_layer_paged(
     attn_srcs.push(partial);
 
     let (x_q, x_k_v_normed) = if let Some((ref msgs, ctrl)) = messages {
-        // Loop visits (passes 1 & 2): raw FP32 AttnRes mix -> batched Q/K/V loop controllers (4 dispatches!)
+        // Loop visits (passes 1 & 2): AttnRes mix -> batched Q/K/V loop controllers (4 dispatches!)
         let dest = if let Some(ref q_res) = layer.attn_res_query {
             inkling2_block_attn_res(
                 &attn_srcs,
@@ -5008,10 +5460,10 @@ fn forward_physical_layer_paged(
                 ATTN_RES_EPS,
                 layer.rms_norm_eps,
                 layer.is_local,
-                DType::Float32,
+                loop_mix_dtype,
             )?
         } else {
-            partial.astype(DType::Float32)?
+            partial.astype(loop_mix_dtype)?
         };
         let msgs_qkv = msgs.slice(&[0, 0, 0], &[3, t, d])?;
         let norm_w = match &layer.attn_inp_norm {
@@ -5125,7 +5577,7 @@ fn forward_physical_layer_paged(
             ATTN_RES_EPS,
             layer.rms_norm_eps,
             true,
-            DType::Float32,
+            loop_mix_dtype,
         )?;
         let msg_mlp = msgs.slice(&[3, 0, 0], &[4, t, d])?.squeeze(Some(&[0]))?;
         ctrl.mlp_ctrl.forward_fused_rms_norm(
@@ -7459,7 +7911,16 @@ impl ChatBackend for Inkling2Inner {
 
             let y = crate::sampling::sample(&first_logits, args.params.sampling_config)?;
             y.eval();
-            crate::array::synchronize_and_clear_cache();
+            if crate::accelerator::cuda_ops_available() {
+                crate::array::synchronize();
+                if crate::array::get_cache_memory()
+                    > crate::accelerator::cuda_cache_clear_threshold_bytes()
+                {
+                    crate::array::clear_cache();
+                }
+            } else {
+                crate::array::synchronize_and_clear_cache();
+            }
 
             let close = self.think_end_for_turn(args.config, args.tokenizer);
             let mut reasoning_tracker =

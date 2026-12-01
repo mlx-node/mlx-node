@@ -50,7 +50,15 @@ uint32_t resolved_attn_res_vec4_max_t() {
       const int v = std::atoi(env);
       return v > 0 ? static_cast<uint32_t>(v) : 0u;
     }
+#ifdef MLX_NODE_CUDA_ENABLED
+    // On CUDA, `ink2_block_attn_res_cuda` launches 1 CTA (256 threads) per row
+    // with 1,440 B static smem and 64-bit indexing across rows; enabling vec4
+    // up to 4096 rows avoids the 4x slower scalar fallback during prefill while
+    // also matching M=1 decode's vec4 reduction order (0-ULP parity).
+    return 4096u;
+#else
     return 64u;
+#endif
   }();
   return kMaxT;
 }

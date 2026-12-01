@@ -4,8 +4,42 @@
 #include "mlx_cuda_ops.h"
 #include "mlx/primitives.h"
 
+#include <mutex>
+#include <unordered_map>
+
 namespace mlx::core {
 namespace {
+
+inline int gdn_device_sm_count(int cuda_dev) {
+  static std::mutex mu;
+  static std::unordered_map<int, int> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = cache.find(cuda_dev); it != cache.end()) {
+    return it->second;
+  }
+  int sm = 0;
+  if (cuDeviceGetAttribute(
+          &sm, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cuda_dev) !=
+          CUDA_SUCCESS ||
+      sm <= 0) {
+    sm = 0;
+  }
+  cache[cuda_dev] = sm;
+  return sm;
+}
+
+inline void gdn_set_smem_carveout(CUfunction fn, int carveout_pct) {
+  static std::mutex mu;
+  static std::unordered_map<CUfunction, int> configured;
+  std::lock_guard<std::mutex> lk(mu);
+  if (auto it = configured.find(fn);
+      it != configured.end() && it->second == carveout_pct) {
+    return;
+  }
+  cuFuncSetAttribute(
+      fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, carveout_pct);
+  configured[fn] = carveout_pct;
+}
 
 constexpr char gdn_fused_step_source[] =
 #include "cuda/gdn_fused_step.cu.inc"
@@ -374,12 +408,13 @@ class GdnPrefillChainCuda : public Primitive {
 public:
   GdnPrefillChainCuda(
       Stream stream, int tiled_heads, bool fuse_gated_norm, float eps,
-      bool sigmoid_gate = false)
+      bool sigmoid_gate = false, int capture_step = 0)
       : Primitive(stream),
         tiled_heads_(tiled_heads),
         fuse_gated_norm_(fuse_gated_norm),
         eps_(eps),
-        sigmoid_gate_(sigmoid_gate) {}
+        sigmoid_gate_(sigmoid_gate),
+        capture_step_(capture_step) {}
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
     throw std::runtime_error("GDN prefill chain CUDA requires a GPU");
@@ -401,17 +436,14 @@ public:
     const int hk = q.shape(2);
     const int hv = v.shape(2);
 
+    const bool has_capture = (capture_step_ > 0);
     auto& y_out = outputs[0];
     auto& state_out = outputs[1];
     y_out.set_data(cu::malloc_async(y_out.nbytes(), encoder));
     state_out.set_data(cu::malloc_async(state_out.nbytes(), encoder));
-
-    encoder.set_input_array(q);
-    encoder.set_input_array(k);
-    encoder.set_input_array(v);
-    encoder.set_input_array(g);
-    encoder.set_input_array(beta);
-    encoder.set_input_array(state);
+    if (has_capture) {
+      outputs[2].set_data(cu::malloc_async(outputs[2].nbytes(), encoder));
+    }
 
     int64_t z_stride_b = 0;
     int64_t z_stride_t = 0;
@@ -437,6 +469,109 @@ public:
       w_owned = std::move(w);
     }
 
+    const int sm_count = gdn_device_sm_count(encoder.device().cuda_device());
+    const bool use_split64 =
+        (W >= 64) && (sm_count > 0) &&
+        (static_cast<int64_t>(hv) * static_cast<int64_t>(B) < sm_count);
+    const bool beta_is_bf16 = (beta.dtype() == bfloat16);
+
+    if (use_split64) {
+      array y_tmp(0.0f);
+      if (fuse_gated_norm_) {
+        y_tmp = array({B, W, hv, 128}, bfloat16, nullptr, {});
+        y_tmp.set_data(cu::malloc_async(y_tmp.nbytes(), encoder));
+        encoder.add_temporary(y_tmp);
+      }
+      const array& y_rec = fuse_gated_norm_ ? y_tmp : y_out;
+
+      // 1. 64-row split GDN recurrence (2 CTAs per head -> 2x SM occupancy)
+      {
+        encoder.set_input_array(q);
+        encoder.set_input_array(k);
+        encoder.set_input_array(v);
+        encoder.set_input_array(g);
+        encoder.set_input_array(beta);
+        encoder.set_input_array(state);
+        encoder.set_output_array(y_rec);
+        encoder.set_output_array(state_out);
+        if (has_capture) {
+          encoder.set_output_array(outputs[2]);
+        }
+
+        static constexpr const char* kSplitEntries[2][2] = {
+            {"mlx_gdn_prefill_chain_split64_cuda_kernel<false,false>",
+             "mlx_gdn_prefill_chain_split64_cuda_kernel<false,true>"},
+            {"mlx_gdn_prefill_chain_split64_cuda_kernel<true,false>",
+             "mlx_gdn_prefill_chain_split64_cuda_kernel<true,true>"},
+        };
+        const char* split_entry = kSplitEntries[beta_is_bf16][has_capture];
+        auto kernel = cu::jit_kernel(
+            encoder.device(), gdn_prefill_chain_source, split_entry);
+        gdn_set_smem_carveout(kernel, 100);
+        cu::KernelArgs args;
+        args.append(q);
+        args.append(k);
+        args.append(v);
+        args.append(g);
+        args.append(beta);
+        args.append(state);
+        args.append(y_rec);
+        args.append(state_out);
+        args.append<int32_t>(W);
+        args.append<int32_t>(hk);
+        args.append<int32_t>(hv);
+        args.append<int32_t>(tiled_heads_);
+        args.append<int32_t>(capture_step_);
+        if (has_capture) {
+          args.append(outputs[2]);
+        } else {
+          args.append<CUdeviceptr>(0);
+        }
+        encoder.add_kernel_node_raw(
+            kernel,
+            dim3(static_cast<uint32_t>(hv), 2u, static_cast<uint32_t>(B)),
+            dim3(128, 1, 1), {}, 0, args.args());
+      }
+
+      // 2. Post-recurrence RMSNormGated epilogue (bit-exact with fused path)
+      if (fuse_gated_norm_) {
+        encoder.set_input_array(y_tmp);
+        encoder.set_input_array(z_owned);
+        encoder.set_input_array(w_owned);
+        encoder.set_output_array(y_out);
+
+        const char* norm_entry = sigmoid_gate_
+            ? "mlx_gdn_post_gated_norm_cuda_kernel<true>"
+            : "mlx_gdn_post_gated_norm_cuda_kernel<false>";
+        auto k_norm = cu::jit_kernel(
+            encoder.device(), gdn_prefill_chain_source, norm_entry);
+        cu::KernelArgs args;
+        args.append(y_tmp);
+        args.append(z_owned);
+        args.append(w_owned);
+        args.append(y_out);
+        args.append<int32_t>(W);
+        args.append<int32_t>(hv);
+        args.append<int64_t>(z_stride_b);
+        args.append<int64_t>(z_stride_t);
+        args.append<float>(eps_);
+        args.append<int32_t>(w_is_f32);
+        const uint32_t grid_x = static_cast<uint32_t>(
+            (static_cast<int64_t>(W) * hv + 7) / 8);
+        encoder.add_kernel_node_raw(
+            k_norm, dim3(grid_x, static_cast<uint32_t>(B), 1),
+            dim3(32, 8, 1), {}, 0, args.args());
+      }
+      return;
+    }
+
+    encoder.set_input_array(q);
+    encoder.set_input_array(k);
+    encoder.set_input_array(v);
+    encoder.set_input_array(g);
+    encoder.set_input_array(beta);
+    encoder.set_input_array(state);
+
     cu::KernelArgs args;
     args.append(q);
     args.append(k);
@@ -455,19 +590,30 @@ public:
     }
     encoder.set_output_array(y_out);
     encoder.set_output_array(state_out);
+    if (has_capture) {
+      encoder.set_output_array(outputs[2]);
+    }
 
-    static constexpr const char* kEntries[2][2][2] = {
-        {{"mlx_gdn_prefill_chain_cuda_kernel<false,false,false>",
-          "mlx_gdn_prefill_chain_cuda_kernel<false,false,true>"},
-         {"mlx_gdn_prefill_chain_cuda_kernel<false,true,false>",
-          "mlx_gdn_prefill_chain_cuda_kernel<false,true,true>"}},
-        {{"mlx_gdn_prefill_chain_cuda_kernel<true,false,false>",
-          "mlx_gdn_prefill_chain_cuda_kernel<true,false,true>"},
-         {"mlx_gdn_prefill_chain_cuda_kernel<true,true,false>",
-          "mlx_gdn_prefill_chain_cuda_kernel<true,true,true>"}},
+    static constexpr const char* kEntries[2][2][2][2] = {
+        {{{"mlx_gdn_prefill_chain_cuda_kernel<false,false,false,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<false,false,false,true>"},
+          {"mlx_gdn_prefill_chain_cuda_kernel<false,false,true,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<false,false,true,true>"}},
+         {{"mlx_gdn_prefill_chain_cuda_kernel<false,true,false,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<false,true,false,true>"},
+          {"mlx_gdn_prefill_chain_cuda_kernel<false,true,true,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<false,true,true,true>"}}},
+        {{{"mlx_gdn_prefill_chain_cuda_kernel<true,false,false,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<true,false,false,true>"},
+          {"mlx_gdn_prefill_chain_cuda_kernel<true,false,true,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<true,false,true,true>"}},
+         {{"mlx_gdn_prefill_chain_cuda_kernel<true,true,false,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<true,true,false,true>"},
+          {"mlx_gdn_prefill_chain_cuda_kernel<true,true,true,false>",
+           "mlx_gdn_prefill_chain_cuda_kernel<true,true,true,true>"}}},
     };
     const bool sg = fuse_gated_norm_ && sigmoid_gate_;
-    const char* entry = kEntries[beta.dtype() == bfloat16][fuse_gated_norm_][sg];
+    const char* entry = kEntries[beta_is_bf16][fuse_gated_norm_][sg][has_capture];
     auto kernel = cu::jit_kernel(encoder.device(), gdn_prefill_chain_source, entry);
     args.append(y_out);
     args.append(state_out);
@@ -479,6 +625,12 @@ public:
     args.append<int64_t>(z_stride_t);
     args.append<float>(eps_);
     args.append<int32_t>(w_is_f32);
+    args.append<int32_t>(capture_step_);
+    if (has_capture) {
+      args.append(outputs[2]);
+    } else {
+      args.append<CUdeviceptr>(0);
+    }
     encoder.add_kernel_node_raw(
         kernel, dim3(hv, B, 1), dim3(256, 1, 1), {}, 0, args.args());
   }
@@ -488,14 +640,18 @@ public:
     const auto* rhs = dynamic_cast<const GdnPrefillChainCuda*>(&other);
     return rhs && rhs->tiled_heads_ == tiled_heads_ &&
         rhs->fuse_gated_norm_ == fuse_gated_norm_ && rhs->eps_ == eps_ &&
-        rhs->sigmoid_gate_ == sigmoid_gate_;
+        rhs->sigmoid_gate_ == sigmoid_gate_ &&
+        rhs->capture_step_ == capture_step_;
   }
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
-    if (fuse_gated_norm_) {
-      const auto& v = inputs[2];
-      return {{v.shape(0), v.shape(1), v.shape(2) * v.shape(3)}, inputs[5].shape()};
+    Shape y_shape = fuse_gated_norm_
+        ? Shape{inputs[2].shape(0), inputs[2].shape(1),
+                inputs[2].shape(2) * inputs[2].shape(3)}
+        : inputs[2].shape();
+    if (capture_step_ > 0) {
+      return {std::move(y_shape), inputs[5].shape(), inputs[5].shape()};
     }
-    return {inputs[2].shape(), inputs[5].shape()};
+    return {std::move(y_shape), inputs[5].shape()};
   }
 
 private:
@@ -503,6 +659,7 @@ private:
   bool fuse_gated_norm_;
   float eps_;
   bool sigmoid_gate_;
+  int capture_step_;
 };
 
 class GdnDeferredStepCuda : public Primitive {
@@ -1183,11 +1340,11 @@ extern "C" bool mlx_gdn_prefill_chain_cuda(
 #endif
 }
 
-extern "C" bool mlx_gdn_prefill_chain_gated_cuda_ex(
+extern "C" bool mlx_gdn_prefill_chain_gated_cuda_cap(
     mlx_array* q, mlx_array* k, mlx_array* v, mlx_array* g, mlx_array* beta,
     mlx_array* state, mlx_array* z, mlx_array* norm_weight,
-    float eps, int32_t tiled_heads, bool sigmoid_gate,
-    mlx_array** out_y, mlx_array** out_state) {
+    float eps, int32_t tiled_heads, bool sigmoid_gate, int32_t capture_step,
+    mlx_array** out_y, mlx_array** out_state, mlx_array** out_state_cap) {
 #ifdef MLX_NODE_CUDA_ENABLED
   if (out_y) {
     *out_y = nullptr;
@@ -1195,10 +1352,17 @@ extern "C" bool mlx_gdn_prefill_chain_gated_cuda_ex(
   if (out_state) {
     *out_state = nullptr;
   }
+  if (out_state_cap) {
+    *out_state_cap = nullptr;
+  }
   try {
     using namespace mlx::core;
     if (!q || !k || !v || !g || !beta || !state || !z || !norm_weight ||
         !out_y || !out_state || default_device() != Device::gpu) {
+      return false;
+    }
+    const bool want_cap = (capture_step > 0);
+    if (want_cap && !out_state_cap) {
       return false;
     }
     const auto& qa = *reinterpret_cast<array*>(q);
@@ -1222,6 +1386,9 @@ extern "C" bool mlx_gdn_prefill_chain_gated_cuda_ex(
     const int W = qa.shape(1);
     const int hk = qa.shape(2);
     const int hv = va.shape(2);
+    if (want_cap && capture_step > W) {
+      return false;
+    }
     const bool z_shape_ok =
         (za.ndim() == 3 && za.shape(0) == B && za.shape(1) == W && za.shape(2) == hv * 128) ||
         (za.ndim() == 4 && za.shape(0) == B && za.shape(1) == W && za.shape(2) == hv && za.shape(3) == 128);
@@ -1237,26 +1404,50 @@ extern "C" bool mlx_gdn_prefill_chain_gated_cuda_ex(
       return false;
     }
     auto stream = default_stream(Device::gpu);
-    auto results = array::make_arrays(
-        {Shape{B, W, hv * 128}, sa.shape()},
-        {bfloat16, float32},
-        std::make_shared<GdnPrefillChainCuda>(
-            stream, tiled_heads ? 1 : 0, true, eps, sigmoid_gate),
-        {qa, ka, va, ga, ba, sa, za, wa});
-    *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
-    *out_state = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    if (want_cap) {
+      auto results = array::make_arrays(
+          {Shape{B, W, hv * 128}, sa.shape(), sa.shape()},
+          {bfloat16, float32, float32},
+          std::make_shared<GdnPrefillChainCuda>(
+              stream, tiled_heads ? 1 : 0, true, eps, sigmoid_gate, capture_step),
+          {qa, ka, va, ga, ba, sa, za, wa});
+      *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
+      *out_state = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+      *out_state_cap = reinterpret_cast<mlx_array*>(new array(std::move(results[2])));
+    } else {
+      auto results = array::make_arrays(
+          {Shape{B, W, hv * 128}, sa.shape()},
+          {bfloat16, float32},
+          std::make_shared<GdnPrefillChainCuda>(
+              stream, tiled_heads ? 1 : 0, true, eps, sigmoid_gate, 0),
+          {qa, ka, va, ga, ba, sa, za, wa});
+      *out_y = reinterpret_cast<mlx_array*>(new array(std::move(results[0])));
+      *out_state = reinterpret_cast<mlx_array*>(new array(std::move(results[1])));
+    }
     return true;
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "mlx_gdn_prefill_chain_gated_cuda_ex: %s\n", error.what());
+    std::fprintf(stderr, "mlx_gdn_prefill_chain_gated_cuda_cap: %s\n", error.what());
     return false;
   }
 #else
   (void)q; (void)k; (void)v; (void)g; (void)beta; (void)state;
   (void)z; (void)norm_weight; (void)eps; (void)tiled_heads; (void)sigmoid_gate;
+  (void)capture_step;
   if (out_y) { *out_y = nullptr; }
   if (out_state) { *out_state = nullptr; }
+  if (out_state_cap) { *out_state_cap = nullptr; }
   return false;
 #endif
+}
+
+extern "C" bool mlx_gdn_prefill_chain_gated_cuda_ex(
+    mlx_array* q, mlx_array* k, mlx_array* v, mlx_array* g, mlx_array* beta,
+    mlx_array* state, mlx_array* z, mlx_array* norm_weight,
+    float eps, int32_t tiled_heads, bool sigmoid_gate,
+    mlx_array** out_y, mlx_array** out_state) {
+  return mlx_gdn_prefill_chain_gated_cuda_cap(
+      q, k, v, g, beta, state, z, norm_weight, eps, tiled_heads, sigmoid_gate,
+      0, out_y, out_state, nullptr);
 }
 
 extern "C" bool mlx_gdn_prefill_chain_gated_cuda(
