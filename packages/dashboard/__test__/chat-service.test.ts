@@ -987,28 +987,84 @@ describe('Chat service — engine facts and unload', () => {
     }
   });
 
-  it('preload: one select per engine, only while the engine holds, loads and runs nothing', async () => {
-    let snapshot = liveWith([], ['qwen3.5-4b']);
-    const fake = fakeService('chat-basic', {
-      mutate: scripted,
-      live: { subscribe: () => () => {}, readNow: async () => snapshot },
-    });
-    try {
-      const engine = await fake.engine();
-      const selects = (): number => engine.requests.filter((r) => r.path === '/v1/messages/count_tokens').length;
-      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
-      snapshot = liveWith([load('qwen3.5-4b', 1)], []);
-      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
-      snapshot = liveWith([], []);
-      expect(await fake.service.preload('no-such-model')).toEqual({ started: false });
-      expect(selects()).toBe(0);
-      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: true });
-      await until(() => selects() === 1, 5_000);
-      expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
-      expect(selects()).toBe(1);
-    } finally {
-      await fake.close();
+  describe('preload', () => {
+    const ZERO = { ok: 0, error: 0, cancelled: 0, outputTokens: 0, loads: 0, rejected: 0 };
+    const engineLive = (patch: Parameters<typeof liveProcess>[0] = {}): RuntimeLive => {
+      const engine = liveProcess({
+        pid: process.pid,
+        ageMs: 100,
+        loading: [],
+        models: [],
+        turns: [],
+        counters: ZERO,
+        ...patch,
+      });
+      return { ...live(), processes: [{ ...engine, intervalMs: 1_000 }] } as unknown as RuntimeLive;
+    };
+
+    async function withEngine(
+      first: RuntimeLive | null,
+      body: (
+        fake: ReturnType<typeof fakeService>,
+        set: (next: RuntimeLive | null) => void,
+        selects: () => number,
+      ) => Promise<void>,
+    ): Promise<void> {
+      let snapshot = first;
+      const fake = fakeService('chat-basic', {
+        mutate: scripted,
+        live: { subscribe: () => () => {}, readNow: async () => snapshot! },
+      });
+      try {
+        const engine = await fake.engine();
+        const selects = (): number => engine.requests.filter((r) => r.path === '/v1/messages/count_tokens').length;
+        await body(fake, (next) => (snapshot = next), selects);
+      } finally {
+        await fake.close();
+      }
     }
+
+    it('waits for a fresh heartbeat, then sends one select to an untouched engine, once', async () => {
+      await withEngine(null, async (fake, set, selects) => {
+        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false, retry: true });
+        set(engineLive({ ageMs: 5_000 }));
+        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false, retry: true });
+        set(engineLive());
+        expect(await fake.service.preload('no-such-model')).toEqual({ started: false });
+        expect(selects()).toBe(0);
+        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: true });
+        await until(() => selects() === 1, 5_000);
+        expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
+        expect(selects()).toBe(1);
+      });
+    });
+
+    it('never selects on an engine that holds, loads or ran anything, and stays off for that engine', async () => {
+      const patches: Array<Parameters<typeof liveProcess>[0]> = [
+        { models: [liveModel('qwen3.5-4b')] },
+        { loading: [load('qwen3.5-4b', 1)] },
+        { turns: [liveTurn('t-1')] },
+        { counters: { ...ZERO, loads: 1 } },
+        { counters: { ...ZERO, ok: 1 } },
+      ];
+      for (const patch of patches) {
+        await withEngine(engineLive(patch), async (fake, set, selects) => {
+          expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
+          set(engineLive());
+          expect(await fake.service.preload('qwen3.5-4b')).toEqual({ started: false });
+          expect(selects()).toBe(0);
+        });
+      }
+    });
+
+    it('two overlapping calls send one select', async () => {
+      await withEngine(engineLive(), async (fake, _set, selects) => {
+        const answers = await Promise.all([fake.service.preload('qwen3.5-4b'), fake.service.preload('qwen3.5-4b')]);
+        expect(answers.filter((a) => a.started)).toHaveLength(1);
+        await until(() => selects() === 1, 5_000);
+        expect(selects()).toBe(1);
+      });
+    });
   });
 
   it('after an unload, a heartbeat written before it does not list the unloaded model; a later one does', async () => {

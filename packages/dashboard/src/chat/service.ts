@@ -2894,17 +2894,24 @@ export class ChatService {
 
   /**
    * Loads `modelId` (and runs its load-time kernel warm-up) before the first turn needs it: the select call a turn
-   * sends, so a turn that arrives meanwhile waits on the same load. Once per engine, and only while the engine holds
-   * no chat model, loads none and runs no turn.
+   * sends, so a turn that arrives meanwhile waits on the same load. Only on an engine whose fresh heartbeat shows it
+   * untouched (no model, load, turn or request yet), and at most once per engine. `retry`: no fresh heartbeat yet.
    */
-  async preload(modelId: string): Promise<{ started: boolean }> {
+  async preload(modelId: string): Promise<{ started: boolean; retry?: boolean }> {
     this.assertOpen();
     const endpoint = await this.endpoint();
     if (endpoint === null || this.preloadedPid === endpoint.pid) return { started: false };
-    const state = await this.state();
-    if (state.resident.length > 0 || state.loading.length > 0 || this.liveWork() > 0) return { started: false };
-    if (!state.models.some((model) => model.id === modelId)) return { started: false };
+    if (!endpoint.models.some((m) => m.name === modelId && !isDecisionModel(m))) return { started: false };
+    const live = await this.readLive();
+    // Checked again after the reads: two calls must not both send a select.
+    if (this.preloadedPid === endpoint.pid) return { started: false };
+    const engine = live?.processes.find((p) => p.status === 'running' && p.pid === endpoint.pid);
+    if (engine === undefined || engine.ageMs > 2 * engine.intervalMs) return { started: false, retry: true };
+    const c = engine.counters;
+    const used = c.loads + c.ok + c.error + c.cancelled + c.rejected > 0;
+    const busy = engine.models.length > 0 || engine.loading.length > 0 || engine.turns.length > 0;
     this.preloadedPid = endpoint.pid;
+    if (used || busy || this.liveWork() > 0) return { started: false };
     void selectModel(endpoint, modelId, { maxMs: MODEL_SELECT_MAX_MS }).finally(() => this.scheduleState());
     this.scheduleState();
     return { started: true };
