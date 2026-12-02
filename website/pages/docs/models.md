@@ -11,8 +11,8 @@ The first-run picker in Portato and `mlx agent` offers four chat models.
 
 | Model              | Download               | Offered on              | Notes                                                                       |
 | ------------------ | ---------------------- | ----------------------- | --------------------------------------------------------------------------- |
-| Qwen3.8-27B        | 17.5 to 18.6 GB        | Every supported machine | The default. A 3.85 GB draft model comes with it                            |
-| Inkling-2-Mini     | 17.7 to 20.2 GB        | Every supported machine | A 1.0 GB draft model comes with it                                          |
+| Inkling-2-Mini     | 17.7 to 20.2 GB        | Every supported machine | The default. A 1.0 GB draft model comes with it                             |
+| Qwen3.8-27B        | 17.5 to 18.6 GB        | Every supported machine | A 3.85 GB draft model comes with it                                         |
 | Qwen3.8-Flash-Next | 112.2 GB               | 96 GiB of RAM or more   | Experts are read from the SSD                                               |
 | Hy4-flash          | 169.4 GB (macOS build) | 96 GiB of RAM or more   | Experts are read from the SSD. A 6.24 GB draft model comes with it on macOS |
 

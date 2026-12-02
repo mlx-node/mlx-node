@@ -7,7 +7,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test';
 
 import { bumpConnectionGeneration } from '../ui/src/lib/connection.js';
-import { nowItems } from '../ui/src/lib/engine-view.js';
+import { sparkPoints, tickerChip, tickerDelta } from '../ui/src/lib/engine-view.js';
 import {
   LIVE_HISTORY_MAX,
   recordLiveSnapshot,
@@ -138,14 +138,15 @@ describe('live history', () => {
     act(() => {
       for (let t = now - 70_000; t <= now; t += 1_000) recordLiveSnapshot(two(t, 40, t < now - 30_000 ? 20 : 30));
     });
-    const second = nowItems(fixtureProcess({ pid: 900, rates: rates(30), startedAt: 0 }), latest, now);
-    const spark = second[0].spark?.data.filter((value): value is number => value !== null) ?? [];
+    const pick = (sample: (typeof latest)[number]) => sample.outputTps;
+    const spark = sparkPoints(latest, pick, now, 900).filter((value): value is number => value !== null);
     expect(spark.length).toBeGreaterThan(0);
     expect(Math.max(...spark)).toBe(30);
-    expect(second[0].delta?.text).toBe('+10.0');
-    const first = nowItems(fixtureProcess({ pid: 812, rates: rates(40), startedAt: 0 }), latest, now);
-    expect(Math.max(...(first[0].spark?.data.filter((value): value is number => value !== null) ?? []))).toBe(40);
-    expect(first[0].delta?.text).toBe('0');
+    expect(tickerChip(tickerDelta(latest, pick, now, 900), 1, 'up')?.text).toBe('+10.0');
+    expect(Math.max(...sparkPoints(latest, pick, now, 812).filter((value): value is number => value !== null))).toBe(
+      40,
+    );
+    expect(tickerChip(tickerDelta(latest, pick, now, 812), 1, 'up')?.text).toBe('0');
     unmount();
   });
 

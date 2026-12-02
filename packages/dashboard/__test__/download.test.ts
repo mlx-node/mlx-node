@@ -446,7 +446,7 @@ function catalogBuild(label: string, id: string): CatalogBuild {
   return build;
 }
 
-/** The first build of the default model (Qwen3.8-27B UD-Q4_K_XL): the build most cases install. */
+/** The first build of Qwen3.8-27B (UD-Q4_K_XL): the build most cases install. */
 const BUILD = catalogBuild('Qwen3.8-27B', 'UD-Q4_K_XL');
 // Resolved through `catalogBuildRepo`, matching the target `start` looks up — the
 // catalog can carry a different build per platform, so the raw `hfRepo` would be
